@@ -16,6 +16,7 @@ mod theme;
 pub(crate) mod wl;
 
 use super::screen::Screen;
+use crate::lock::Lock;
 use super::session::{EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform};
 use crate::net::Sender;
 use crate::protocol::{Codec, HostType, MacDisplay};
@@ -99,6 +100,10 @@ impl Platform for Linux {
         screen()
     }
 
+    fn lock(&self) -> crate::lock::Ask {
+        Box::new(lock)
+    }
+
     fn files(&self) -> Option<Arc<dyn crate::host::files::FileDesk>> {
         Some(Arc::new(files::Desk))
     }
@@ -124,6 +129,27 @@ impl Platform for Linux {
 
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<sound::Sound>, String> {
         sound::Sound::start(out).map(Some)
+    }
+}
+
+/// Whether this computer is locked, for what may be taken from it: its files and its clipboard. The one
+/// place where a desktop answers that.
+pub fn lock() -> Lock {
+    lock_of(seat::shows_someone_else(), hyprland::is_here(), || hyprland::lock_answer().or_else(|_| hyprland::lock_answer()))
+}
+
+/// Hyprland can always tell, so its silence is no reason to give anything away. Other desktops can't.
+fn lock_of(someone_else: bool, hyprland: bool, answer: impl FnOnce() -> Result<bool, &'static str>) -> Lock {
+    if someone_else {
+        return Lock::Locked;
+    }
+    if !hyprland {
+        return Lock::Open;
+    }
+    match answer() {
+        Ok(true) => Lock::Locked,
+        Ok(false) => Lock::Open,
+        Err(why) => Lock::Unknown(why),
     }
 }
 
@@ -206,5 +232,20 @@ mod tests {
         for (someone_else, answer, locked) in [(false, Some(true), true), (false, Some(false), false), (false, None, false), (true, Some(false), true), (true, None, true)] {
             assert_eq!(screen_of(someone_else, || answer).locked(), locked, "{someone_else} {answer:?}");
         }
+    }
+
+    #[test]
+    fn nothing_is_taken_while_hyprland_is_locked_or_silent() {
+        for (someone_else, hyprland, answer, want) in [
+            (true, false, Err("no"), Lock::Locked),
+            (true, true, Ok(false), Lock::Locked),
+            (false, false, Err("no"), Lock::Open),
+            (false, true, Ok(false), Lock::Open),
+            (false, true, Ok(true), Lock::Locked),
+            (false, true, Err("no"), Lock::Unknown("no")),
+        ] {
+            assert_eq!(lock_of(someone_else, hyprland, || answer), want, "{someone_else} {hyprland} {answer:?}");
+        }
+        assert_eq!([Lock::Open, Lock::Locked, Lock::Unknown("no")].map(|l| l.is_locked("files")), [false, true, true]);
     }
 }

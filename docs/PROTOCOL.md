@@ -1177,6 +1177,18 @@ negotiation: each side applies it to its own clipboard.
   `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or
   `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` holding DWORD 0.
 - Linux by default skips content offered with the type `x-kde-passwordManagerHint`, whatever its value.
+- **A locked computer sends nothing of its own clipboard**, whichever end of the session it is. Locked is
+  what it is for files (§6.7): also a screen saver that asks for a password, and another user at the
+  screen. It looks when a change is noticed and again before the content is sent. What is copied while it
+  is locked isn't sent after unlocking either, not even the last item; only what is copied from then on.
+  That holds too if the computer was busy sending something else and notices the copy only after unlocking.
+  A message that has begun is finished. Copied files aren't announced, and those announced before are
+  withdrawn once something else is copied. One thing still goes: if the other side may hold a secret from
+  here and this clipboard changes, a clear (format 3). It has no content, and leaving the secret there
+  would be worse. Ordinary content that is cleared here stays there. What the other side sends is applied
+  as always.
+- A computer that doesn't get an answer from its system asks again for about 2 seconds, and then counts as
+  locked for that copy. The next one is asked about anew. The log says why, once.
 - Skipping logs a line without the content. Opt in to syncing such secrets, on the computer they are
   copied on: a host's host.json `"clipboard": {"syncConcealed": true}`; the Windows viewer's
   `--clipboard-sync-secrets` or `GLIDE_CLIPBOARD_SYNC_SECRETS=1`; the Mac viewer's viewer.json
@@ -1432,6 +1444,15 @@ input. Then:
   modification time is not the listed one, before or after reading it (reason 10, `detail` = its
   path).
 
+**Locked host.** While the host is locked, or runs a screen saver that asks for a password, it answers
+`FileClipList` with `status` 1 and `FileClipFetch` with `FileCancel` reason 1, whenever the files were
+copied, and `FilePull` (§6.2) with status 1 too. `detail` says that it is locked. A file of a fetch that
+is on its way may finish, but the next one isn't started: the host ends the fetch the same way. The clip
+stays known, so after unlocking the same requests work again. A transfer that a `FilePull` started
+before the lock ends like that too: the file on its way may finish, then the host sends `FileCancel`
+reason 1. If the host is locked after `FilePullResult` 0 but before the offer, it sends no offer but
+another `FilePullResult`, with `status` 1. Files that the person at the host sends (§6.4) aren't affected.
+
 **Receiver rules.** The viewer must not let a file look complete before it is verified: it holds
 back the last chunk until `FileEnd` arrived and the SHA-256 matches, and fails the read otherwise,
 so the pasting program sees an error, not an end of file. When the connection ends, every read in
@@ -1490,6 +1511,11 @@ reads. Here the controlled computer asks, so the viewer gives away less by itsel
    The same holds for every `detail`.
 5. The host asks for names or contents only when a program there really pastes (the receiver rules of
    §6.7): names when something reads the promised list of files, contents when it reads a file.
+6. While the viewer's computer is locked, it answers `FileClipList` and every new `FileClipFetch` as a
+   locked host does (§6.7). The clip stays known, so after unlocking the same requests work again. A fetch
+   that runs when the computer locks goes on to its end, with all its files. That differs from a locked
+   host on purpose: the paste began while the computer was open, normally by the person in front of it, and
+   a computer that only watches locks by itself after a few minutes, so a large folder would never arrive.
 
 A host that can't put a promise on its clipboard doesn't set bit 3. The viewer then sends copied files as
 an ordinary transfer into the host's download folder when the user asks for it.

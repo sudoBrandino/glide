@@ -647,6 +647,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         }
         f.onLog = { viewerLog("files: \($0)") }
         f.beforeListing = { [weak self] list in DispatchQueue.main.async { self?.clipSync?.look(); list() } }
+        f.isLocked = { ScreenLock.isLocked }
         let name = label
         f.onNotice = { [weak self] n in
             switch n {

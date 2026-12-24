@@ -40,7 +40,7 @@ final class SessionFiles: @unchecked Sendable {
     /// Everything sent and received, however it ended (managed sessions: the audit event).
     /// `partial`: only a part of that one file was sent.
     var onAudit: ((_ sent: Bool, _ count: Int, _ bytes: UInt64, _ names: [String], _ partial: Bool) -> Void)?
-    /// What `pull` asks, for tests.
+    /// What `pull` and `copied` ask, for tests.
     var isLocked: () -> Bool = { ScreenLock.isLocked }
     var pasteboard = NSPasteboard.general
 
@@ -69,6 +69,7 @@ final class SessionFiles: @unchecked Sendable {
                 }
             }
             c.canSendBulk = engine.canSendBulk
+            c.isLocked = { [weak self] in self?.isLocked() ?? true }
             c.onEvent = { [weak self] e in self?.on(e) }
         }
     }
@@ -117,6 +118,8 @@ final class SessionFiles: @unchecked Sendable {
         engine.stop { pastes.notify(queue: self.engine.queue) { withExtendedLifetime(self) { done?() } } }
     }
 
+    private static let locked = "The other computer is locked"
+
     /// The viewer asked for the files copied in Finder.
     func pull() {
         guard allowSend else {
@@ -128,7 +131,7 @@ final class SessionFiles: @unchecked Sendable {
             // lock isn't theirs to take.
             guard !isLocked() else {
                 log("pull: this Mac is locked, the copied files weren't sent")
-                engine.send(.pullResult(status: FileStatus.declined, detail: "The other computer is locked"), false)
+                engine.send(.pullResult(status: FileStatus.declined, detail: Self.locked), false)
                 return
             }
             let urls = (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
@@ -139,7 +142,11 @@ final class SessionFiles: @unchecked Sendable {
             }
             log("pull: sending \(urls.count) copied item(s)")
             engine.send(.pullResult(status: FileStatus.ok, detail: ""), false)
-            engine.sendItems(urls)
+            engine.sendItems(urls, withheld: { [weak self] in
+                guard self?.isLocked() ?? true else { return nil }
+                self?.log("pull: this Mac was locked, the rest of the copied files wasn't sent")
+                return Self.locked
+            })
         }
     }
 

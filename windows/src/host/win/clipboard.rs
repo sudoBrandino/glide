@@ -137,12 +137,12 @@ fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
         // up with the viewer's.
         let incoming = s.incoming.lock().unwrap().take();
         if let Some((d, privacy)) = incoming {
-            c.apply(sync, d, privacy);
+            c.held_up(sync, |sync| c.apply(sync, d, privacy));
         }
         let left = look_at.map(|t| t.saturating_duration_since(Instant::now()));
         if left == Some(Duration::ZERO) {
             look_at = None;
-            c.look(sync);
+            c.held_up(sync, |sync| c.look(sync));
             continue;
         }
         // Rounded up, so that it doesn't wake just before the time.
@@ -153,6 +153,7 @@ fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                 if m.message == WM_CLIPBOARDUPDATE {
+                    sync.noticed();
                     look_at = Some(Instant::now() + Duration::from_millis(SETTLE_MS.into()));
                 }
                 DispatchMessageW(&m);
@@ -187,6 +188,15 @@ impl Desk<'_> {
             }
             h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
         })
+    }
+
+    /// Runs `f`, during which no change is noticed.
+    fn held_up(&self, sync: &mut ClipSync, f: impl FnOnce(&mut ClipSync)) {
+        let watch = sync.watch();
+        f(sync);
+        if watch.is_some_and(|w| self.aside(|| w.was_locked())) {
+            sync.locked_meanwhile(marker());
+        }
     }
 
     /// Empties the clipboard, as `ClipSync::switched` or `ended` asked.
@@ -225,6 +235,12 @@ impl Desk<'_> {
 
     /// The clipboard may have changed.
     fn look(&self, sync: &mut ClipSync) {
+        // SAFETY: no preconditions.
+        let ours = unsafe { GetClipboardOwner() }.is_ok_and(crate::win::paste::owns);
+        // Before it is open: the answer may take a moment.
+        if !ours && !self.aside(|| sync.may_look(marker())) {
+            return;
+        }
         if !self.open() {
             if sync.changed(marker(), false) {
                 sync.unsent();
@@ -547,6 +563,91 @@ pub(crate) mod tests {
         drop(c);
         app.wait("the session is over", &(None, false));
         crate::host::clipboard::secrets_gone(Duration::from_secs(5));
+    }
+
+    /// See `syncs_with_the_real_clipboard`. The PC isn't really locked.
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn a_locked_pc_sends_nothing() {
+        use crate::lock::{tests::Says, Lock::*};
+        use ClipboardPrivacy::*;
+        let (app, pc) = (App::new(), Says::default());
+        let (sync, mut p) = Peer::on(&pc, true, true, true);
+        let c = Clipboard::start(sync).unwrap();
+        p.got();
+        nothing(&mut p);
+        app.copy(&text("hunter2"), Concealed);
+        assert_eq!(next(&mut p), (text("hunter2"), Concealed));
+        pc.set(Locked);
+        app.copy(&text("while locked"), Ordinary);
+        assert_eq!(next(&mut p), (ClipboardData::default(), Clear));
+        app.copy(&text("the last"), Ordinary);
+        nothing(&mut p);
+        c.apply(text("from the Mac"), Ordinary);
+        app.wait("a locked PC still takes it", &(Some(text("from the Mac")), false));
+        app.copy(&text("the last"), Ordinary);
+        // Unlocked before Glide reads it.
+        rest(u64::from(SETTLE_MS) / 3);
+        pc.set(Open);
+        nothing(&mut p);
+        app.copy(&text("after unlocking"), Ordinary);
+        assert_eq!(next(&mut p), (text("after unlocking"), Ordinary));
+    }
+
+    /// See `syncs_with_the_real_clipboard`. Something else is copied while a copy is still being sent.
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn copies_made_while_one_is_sent() {
+        use crate::lock::{tests::Says, Lock::*};
+        use ClipboardPrivacy::Ordinary;
+        let (app, pc) = (App::new(), Says::default());
+        let (tx, mut p) = Peer::link();
+        let _c = Clipboard::start(ClipSync::new(tx, pc.ask(), true, true, true)).unwrap();
+        p.got();
+        nothing(&mut p);
+        // Two large pictures in a row.
+        for seed in [7u32, 11] {
+            let mut n = seed;
+            let mut noise = || {
+                n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (n >> 24) as u8
+            };
+            let px = (0..700 * 500 * 4).map(|i| if i % 4 == 3 { 255 } else { noise() }).collect();
+            let png = rgba_to_png(&Rgba { w: 700, h: 500, px }).unwrap();
+            assert!(png.len() > 1_000_000);
+            let picture = ClipboardData { seq: 0, text: None, png: Some(png) };
+            app.copy(&picture, Ordinary);
+            assert!(next(&mut p) == (picture, Ordinary), "picture {seed}");
+        }
+        nothing(&mut p);
+        // Slow connection: the first copy is on its way, and another is made meanwhile.
+        let meanwhile = |p: &Peer, first: &str, second: &str, locked: bool| {
+            let stalled = p.stall();
+            app.copy(&text(first), Ordinary);
+            rest(u64::from(SETTLE_MS) + 300);
+            if locked {
+                pc.set(Locked);
+                rest(100);
+            }
+            app.copy(&text(second), Ordinary);
+            pc.set(Open);
+            drop(stalled);
+        };
+        meanwhile(&p, "one", "two", false);
+        assert_eq!(next(&mut p), (text("one"), Ordinary));
+        assert_eq!(next(&mut p), (text("two"), Ordinary));
+        meanwhile(&p, "three", "while locked", true);
+        assert_eq!(next(&mut p), (text("three"), Ordinary));
+        nothing(&mut p);
+        app.copy(&text("after unlocking"), Ordinary);
+        assert_eq!(next(&mut p), (text("after unlocking"), Ordinary));
+    }
+
+    /// The real question, on a PC that somebody uses.
+    #[test]
+    fn windows_says_whether_this_pc_is_locked() {
+        let a = crate::host::win::desktop::lock();
+        assert!(!matches!(a, crate::lock::Lock::Unknown(_)), "{a:?}");
     }
 
     /// Replaces what is on this PC's clipboard, so it is ignored elsewhere than in CI.

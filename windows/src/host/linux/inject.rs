@@ -515,7 +515,7 @@ mod tests {
         i.release_all();
 
         let sealer = crate::crypto::Sealer::new(&crate::identity::Identity::generate().public());
-        let mut c = ClipSync::new(crate::net::Sender::with_writer(Box::new(std::io::sink()), None, sealer), true, false, true);
+        let mut c = ClipSync::new(crate::net::Sender::with_writer(Box::new(std::io::sink()), None, sealer), Box::new(|| crate::lock::Lock::Open), true, false, true);
         c.start(1);
         let large = COPIED.repeat(CLIPBOARD_MAX_BYTES / COPIED.len() + 1);
         assert!(!c.changed(2, true));

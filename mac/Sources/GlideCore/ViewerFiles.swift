@@ -61,6 +61,9 @@ public final class ViewerFiles: @unchecked Sendable {
     /// Runs its argument once `announce` and `withdraw` were called for what is on the clipboard at
     /// this moment: the other computer is about to get a list of copied files, and only of those.
     public var beforeListing: (@escaping () -> Void) -> Void = { $0() }
+    /// This Mac is locked now: a program on the other computer can't start to paste files copied here
+    /// (§6.8). Set it before the first message; asked on the queue of the copied files.
+    public var isLocked: () -> Bool = { false }
 
     public let downloadDir: URL
     let engine: FileTransferEngine
@@ -173,6 +176,7 @@ public final class ViewerFiles: @unchecked Sendable {
                 if before == nil {
                     let c = makeCopied(FileLimits(maxTotalBytes: maxTotalBytes, maxFiles: Int(maxFiles)))
                     c.onEvent = { [weak self] in self?.on($0) }
+                    c.isLocked = { [weak self] in self?.isLocked() ?? true }
                     copied = c
                 }
                 return nil

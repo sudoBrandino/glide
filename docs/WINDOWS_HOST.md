@@ -336,6 +336,9 @@ you connected stays where it is, and nothing over 16 MiB is sent.
   of the clipboard history, and when the password manager clears it, it's cleared on the other side too.
   It is also taken off the other computer's clipboard when the session ends, when you turn the sync off,
   and when Glide quits there.
+- While one of the two computers is locked, or runs a screen saver that asks for a password, nothing that a
+  program copies on it is sent, also not after unlocking. What you copied before stays on the other
+  computer, and what is copied there still arrives.
 - To keep this PC's clipboard to itself, whoever connects, set `"clipboard": {"enabled": false}` in its
   `host.json`. Files copied on it stay there too.
 - macOS may ask on the Mac whether Glide may paste from other apps. If you say no, copies made on the
@@ -359,8 +362,10 @@ Files and folders go both ways over the session's encrypted connection.
 - The title bar and the connection bar show how far a transfer is. ⌃⌥⇧X cancels it.
 - Nothing is overwritten: a second `a.txt` becomes `a (2).txt`. Every file is checked after it arrives, and
   marked as downloaded from the internet. Glide never opens received files.
-- While the PC is locked, ⌃⌥⇧V gets nothing: what was copied before the lock stays there until someone
-  unlocks the PC. A transfer that already runs goes on, and the PC still takes files.
+- While the PC is locked, or a screen saver that asks for a password runs, the files copied there stay there
+  until someone unlocks the PC: ⌃⌥⇧V gets nothing, and pasting them on a Windows PC doesn't work either. That
+  also goes for a computer that was connected when they were copied. If the PC is locked while files are on their
+  way, the file it is at still arrives, and the next one isn't started. The PC still takes files.
 - Files copied by a program that marks them as private aren't sent, unless `"clipboard":
   {"syncConcealed": true}` is in the PC's `host.json`.
 - To turn it off on the Mac: Settings → General → **Exchange files with the other computer**. On the PC, set
@@ -384,6 +389,8 @@ a Mac.
   has begun can finish after that.
 - The session shows what is being sent, and ⌃⌥⇧X cancels it. After that the PC gets nothing more of those
   files until you copy something again.
+- While the Mac is locked, the PC can't start to paste its files. A paste that runs when the Mac locks goes on
+  until all its files are there.
 - It needs clipboard sync and file exchange on both computers. In a session managed by Glide Cloud, it needs
   control, and both the clipboard and files allowed toward the PC.
 - The PC's limits (`maxTotalBytes`, `maxFiles`) and the Mac's own hold for one copy. A pasted file is marked as
