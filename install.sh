@@ -425,14 +425,28 @@ login_item_on() {
   grep -qxE 'login-item=(on|needsApproval)|app-login-item=(enabled|requiresApproval)' <<<"$out"
 }
 
-# Unregisters APP's own login item, leaving this script's LaunchAgent alone (`unregister`, 0.5 and
-# later; earlier hosts only know `off`, which is the same for them). Prints the host's error.
+# Unregisters APP's own login item (`unregister`, 0.5 and later; earlier hosts only know `off`,
+# which is the same for them). Prints the host's error. Never while this script's LaunchAgent is
+# in place: macOS keeps one record for both (same label), so this would turn the LaunchAgent off,
+# and Glide would no longer start at the next login.
 login_item_unregister() {
   local bin="$1/Contents/MacOS/glide-host" out=""
   out="$("$bin" --login-item unregister 2>&1)" && return 0
   if grep -q '^usage:' <<<"$out"; then out="$("$bin" --login-item off 2>&1)" && return 0; fi
   printf '%s' "$out" | grep -v '^login-item=\|^app-login-item=' | head -n 3
   return 1
+}
+
+# login_state APP: does macOS start Glide at login? enabled; requiresApproval: turned off in System Settings
+# by the user, which stays as it is; notRegistered: macOS has it off without the user having
+# chosen that; notFound, unknown: macOS doesn't confirm it. Nothing for hosts before 0.5, which
+# don't say.
+login_state() { { "$1/Contents/MacOS/glide-host" --login-item status 2>/dev/null || true; } | sed -n 's/^app-login-item=//p' | head -n 1; }
+
+# Puts the plist FILE in place.
+place_plist() {
+  if [[ -d "$PLIST" ]]; then rm -f "$1"; die "$PLIST is a folder; can't write the LaunchAgent"; fi
+  mv -f "$1" "$PLIST"
 }
 
 # Fills LABEL, NEW_VERSION, APP, PLIST from the app to install. REPLACED_APP: the Glide Host.app
@@ -623,7 +637,7 @@ migrate_legacy_agent() {
 
 install_files() {
   step "Installing"
-  local label_x="" bin_x="" home_x="" parent="" a="" seen=":" err="" l="" old_id="" reset=""
+  local label_x="" bin_x="" home_x="" parent="" a="" seen=":" err="" l="" old_id="" reset="" new_plist="" from="" own_item=0 same_build=0 state=""
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
   if [[ $IN_PLACE != 1 ]]; then
     # Copy next to the destination first, then swap it in with two renames: a copy that fails
@@ -634,25 +648,28 @@ install_files() {
     STAGE="$(mktemp -d "$parent/.glide-install.XXXXXX")" || die "can't write to $parent"
     # ditto keeps the bundle's symlinks, extended attributes and code signature intact.
     ditto "$SRC_APP" "$STAGE/new" || die "could not copy the app to $parent; the installed one is unchanged"
+    # The app's signature is part of its program, so an equal program is the same build.
+    if cmp -s "$(app_bin "$STAGE/new")" "$(app_bin "$APP")"; then same_build=1; fi
   fi
   # A login item (the setup window's Start at Login) and this script's LaunchAgent would be two
   # launchd jobs with the same label: the LaunchAgent takes over. Other copies lose theirs too, so
-  # only one host starts at login.
+  # only one host starts at login. This has to come before the plist is written: afterwards it would
+  # turn off the LaunchAgent (login_item_unregister). And only while launchd runs the app's own item
+  # (it then has no plist as its path: "(submitted by smd…)"). Otherwise what macOS reports is about
+  # this script's LaunchAgent, also after its plist is gone (`brew upgrade` removes it): turned off,
+  # it would stay off for the same build. An item the user turned off in System Settings stays too.
+  from="$(agent_path "$LABEL")"
+  if [[ -n "$from" && "$from" != *.plist ]]; then own_item=1; fi
   for a in "$APP" "$REPLACED_APP" "$SYS_APPS/$APP_NAME" "$HOME/Applications/$APP_NAME" \
            "$SYS_APPS/$LEGACY_APP_NAME" "$HOME/Applications/$LEGACY_APP_NAME"; do
     [[ -n "$a" ]] || continue
     [[ "$seen" == *":$a:"* ]] && continue
     seen="$seen$a:"
-    if login_item_on "$a"; then
+    if [[ $own_item == 1 && "$(login_state "$a")" != requiresApproval ]] && login_item_on "$a"; then
       info "$a starts at login as a login item (Start at Login in its setup window)."
       if err="$(login_item_unregister "$a")"; then
         LOGIN_ITEM_REMOVED="$a"
         ok "removed the login item: the LaunchAgent below starts the host instead"
-      elif [[ -f "$PLIST" ]]; then
-        # macOS can count this script's own LaunchAgent (same label) as the app's login item and
-        # then refuses to unregister it ("Requestor lacks required entitlement"). Starting the
-        # host below replaces whatever runs under the label.
-        info "${D}macOS reports the existing LaunchAgent as its login item (${err:-no details}); it is replaced below.${N}"
       else
         warn "could not turn that login item off: ${err:-no details}"
         warn "If Glide starts twice at login, turn off Start at Login in its setup window."
@@ -704,7 +721,8 @@ install_files() {
   # KeepAlive PathState: launchd restarts the host whenever it exits, but only while the binary
   # exists. Deleting the app (or `brew uninstall`) leaves nothing retrying in the background, and
   # when an upgrade puts the app back, launchd starts it by itself.
-  cat > "$PLIST" <<PLIST
+  new_plist="$PLIST.new"
+  cat > "$new_plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -726,7 +744,19 @@ install_files() {
 </dict>
 </plist>
 PLIST
-  plutil -lint "$PLIST" >/dev/null || die "wrote an invalid $PLIST"
+  if ! plutil -lint "$new_plist" >/dev/null; then rm -f "$new_plist"; die "wrote an invalid $PLIST"; fi
+  # With another build of Glide the plist is written even when it hasn't changed: macOS then looks
+  # at the new program, and what it says until then is about the old one. An app set up in place
+  # (glide-setup) counts as another build: what was there before isn't known. The same plist is left
+  # alone for the build macOS already starts at login, and when the user turned Glide off in System
+  # Settings.
+  state="$(login_state "$APP")"
+  if [[ -f "$PLIST" ]] && cmp -s "$new_plist" "$PLIST" &&
+     [[ "$state" == requiresApproval || ( $same_build == 1 && ( -z "$state" || "$state" == enabled ) ) ]]; then
+    rm -f "$new_plist"
+  else
+    place_plist "$new_plist"
+  fi
   FILES_DONE=1
   ok "$PLIST (starts at login, restarts if it exits)"
   # Glide.app does what Glide Host.app and Glide Viewer.app did: both go (settings, pairings and
@@ -940,10 +970,9 @@ start_host() {
   if [[ ! -x "$APP/Contents/MacOS/Glide" ]]; then
     pkill -f "^$(regex_escape "$APP")/Contents/MacOS/glide-host\$" 2>/dev/null || true
   fi
-  # The app's own login item has this same label. One registered since the install step (an
-  # earlier build opened by hand re-registers it) would be loaded already, and launchd refuses a
-  # second job under the label.
-  if login_item_on "$APP"; then login_item_unregister "$APP" >/dev/null || true; fi
+  # The app's own login item has this same label, and launchd refuses a second job under it: the
+  # loop stops whatever is loaded. Not with `--login-item unregister`: that turns off the
+  # LaunchAgent (login_item_unregister).
   for i in 1 2 3 4 5; do
     # Whatever runs under the label now goes first: a KeepAlive job only stops with bootout
     # (pkill just makes launchd start it again).
@@ -972,6 +1001,41 @@ start_host() {
   else
     warn "started, but it isn't answering yet. Check ~/Library/Logs/glide-host.log"
   fi
+  check_start_at_login
+}
+
+# Running now says nothing about the next login: macOS starts the LaunchAgent only while its own
+# record of it is on. It notices a new plist a moment later: macOS 27 turns a new build on after 5 to 7
+# seconds (notRegistered until then), and a slow Mac takes 10 and more to see a first install at all
+# (notFound). Worth the wait, or a good install gets a warning.
+# A build without a login item of its own inside always says notFound: no use waiting for that.
+check_start_at_login() {
+  local state="" start="$SECONDS" limit=5 told=0
+  if [[ -f "$APP/Contents/Library/LaunchAgents/$LABEL.plist" ]]; then limit=30; fi
+  while :; do
+    state="$(login_state "$APP")"
+    case "$state" in
+      ""|enabled|requiresApproval) break ;;
+      notRegistered) (( SECONDS - start < 15 )) || break ;;
+      *) (( SECONDS - start < limit )) || break ;;
+    esac
+    if (( told == 0 && SECONDS - start >= 5 )); then info "Waiting for macOS to register Glide…"; told=1; fi
+    sleep 0.2
+  done
+  case "$state" in
+    ""|enabled) ;;
+    requiresApproval)
+      warn "Glide is turned off in System Settings, so it won't start at login."
+      warn "To change that: System Settings → General → Login Items, and allow Glide there." ;;
+    notRegistered)
+      # An installer of 0.5.0 to 0.9.6 turned the item off, and this is the same build of Glide:
+      # macOS turns it on again with the next one.
+      warn "Glide runs, but macOS won't start it at your next login. The next version of Glide puts"
+      warn "that right when you install it. Until then, open Glide after you log in." ;;
+    *)
+      warn "Glide runs, but macOS doesn't confirm that it will start it at your next login. If Glide"
+      warn "isn't running then, open it." ;;
+  esac
 }
 
 pairing() {

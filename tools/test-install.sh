@@ -45,7 +45,13 @@ cat > "$T/bin/launchctl" <<SHIM
 #!/bin/bash
 echo "launchctl \$*" >> "$T/launchctl.log"
 for id in $REAL_IDS; do [[ "\$*" == *"\$id"* ]] && { echo "REAL launchctl \$*" >> "$T/real.log"; exit 1; }; done
+# While this file is there, launchd runs the app's own login item (Start at Login) under the label.
+if [[ -e "$T/own-item" && "\$2" == */$LABEL ]]; then
+  case "\$1" in print) echo "	path = (submitted by smd.1)"; exit 0 ;; bootout) rm "$T/own-item"; exit 0 ;; esac
+fi
 case "\$1" in print|bootout) exec /bin/launchctl "\$@" ;; esac
+# Pretends to load the job (nothing is loaded or started), only where a test asks for it.
+[[ "\$1" == bootstrap && "\${GLIDE_TEST_BOOTSTRAP:-}" == 1 ]] && exit 0
 exit 1   # bootstrap and the rest: never with --no-start; refuse anything unexpected
 SHIM
 # install.sh asks before installing on an Intel Mac, and with --yes declines. CI also runs this on
@@ -184,7 +190,7 @@ check "  agent points into that app" \
 # The setup window installs to /Applications and may register a login item with the same launchd
 # label as the LaunchAgent. The installer updates that copy and lets the LaunchAgent take over.
 SYSAPP="$GLIDE_APPLICATIONS_DIR/Glide.app"
-rm -rf "$APP"
+rm -rf "$APP" "$PLIST"
 ditto "$SRC" "$SYSAPP"
 rm -f "$SYSAPP/Contents/MacOS/glide-host"
 cat > "$SYSAPP/Contents/MacOS/glide-host" <<STUB
@@ -192,14 +198,17 @@ cat > "$SYSAPP/Contents/MacOS/glide-host" <<STUB
 case "\$*" in
   "--login-item status") echo "login-item=on" ;;
   "--login-item unregister") echo "usage: glide-host (a build before 0.5)"; exit 2 ;;
-  "--login-item off") echo off >> "$T/login-item.log"; echo "login-item=off" ;;
+  "--login-item off") echo off >> "$T/login-item.log"; echo "login-item=off"
+    [ ! -e "$PLIST" ] || echo late >> "$T/login-item.log" ;;
 esac
 STUB
 chmod 0755 "$SYSAPP/Contents/MacOS/glide-host"
+touch "$T/own-item"
 check "an app in /Applications is updated there" run --yes --no-start --app "$SRC"
 check "  replaced in /Applications" cmp -s "$SYSAPP/Contents/MacOS/glide-host" "$SRC/Contents/MacOS/Glide"
 check "  no second copy in ~/Applications" test ! -e "$APP"
 check "  its login item turned off" grep -qx off "$T/login-item.log"
+check "  before the LaunchAgent was written (afterwards it would turn that off)" bash -c '! grep -qx late "$0"' "$T/login-item.log"
 check "  agent points into /Applications" \
   test "$(plutil -extract ProgramArguments.0 raw -o - "$PLIST")" == "$SYSAPP/Contents/MacOS/Glide"
 check "  no staging folder left" no_stage "$GLIDE_APPLICATIONS_DIR"
@@ -207,6 +216,82 @@ check "--dir still picks the folder" run --yes --no-start --app "$SRC" --dir "$H
 check "  app in ~/Applications" test -x "$APP/Contents/MacOS/glide-host"
 check "  says the other copy is there" grep -qF "another copy is at $SYSAPP" "$T/out"
 rm -rf "$SYSAPP"
+
+# Start at login. macOS keeps one record for the app's own login item and for the LaunchAgent (same
+# label): `--login-item unregister` turns the LaunchAgent off too, and Glide no longer starts after
+# a restart. This app's binary keeps that record in a file; everything else goes to the real one.
+STATE="$T/login-state"
+STUBSRC="$T/stub/Glide.app"
+make_app "$STUBSRC" Glide "$LABEL" 9.9.9
+cat > "$STUBSRC/Contents/MacOS/Glide" <<STUB
+#!/bin/bash
+echo "\$*" >> "$T/calls.log"
+case "\$*" in
+  "--login-item status") echo "login-item=onViaScript"; echo "app-login-item=\$(cat "$STATE")" ;;
+  "--login-item unregister"|"--login-item off") echo notRegistered > "$STATE" ;;
+  *) exec "$BIN" "\$@" ;;
+esac
+STUB
+codesign --force --sign - --identifier "$LABEL" "$STUBSRC" 2>/dev/null
+start_run() { : > "$T/calls.log"; GLIDE_TEST_BOOTSTRAP=1 "$ROOT/install.sh" --yes --app "$STUBSRC" --dir "$HOME/Applications" >"$T/out" 2>&1; }
+file_id() { stat -f '%i %Fm' "$1"; }
+rm -rf "$APP"
+# Something that answers on the control socket, so the installer doesn't wait for a real host.
+python3 -I -c 'import socket, sys, time
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(8)
+while True:
+    c, _ = s.accept()
+    c.sendall(b"sessions host=none viewer=none\n" if c.recv(256).strip() == b"sessions" else b"ok\n"); c.close()' "$GLIDE_HOST_CONFIG_DIR/control.sock" &
+CTL_PID=$!
+echo enabled > "$STATE"
+check "an update that starts Glide" start_run
+check "  starts at login afterwards" test "$(cat "$STATE")" == enabled
+check "  the login item is never unregistered next to the LaunchAgent" bash -c '! grep -qE "unregister|--login-item off" "$0"' "$T/calls.log"
+before="$(file_id "$PLIST")"
+check "the same update again" start_run
+check "  an unchanged LaunchAgent is not written again" test "$(file_id "$PLIST")" == "$before"
+rm -f "$PLIST"   # as brew upgrade does; macOS still reports the item as on
+check "the same build after its LaunchAgent was removed" start_run
+check "  the login item is not unregistered: that would turn the new LaunchAgent off" bash -c '! grep -qE "unregister|--login-item off" "$0"' "$T/calls.log"
+check "  starts at login afterwards" test "$(cat "$STATE")" == enabled
+before="$(file_id "$PLIST")"
+echo "# another build" >> "$STUBSRC/Contents/MacOS/Glide"
+codesign --force --sign - --identifier "$LABEL" "$STUBSRC" 2>/dev/null
+check "another build with the same LaunchAgent" start_run
+check "  the LaunchAgent is written again, so that macOS looks at the new build" test "$(file_id "$PLIST")" != "$before"
+check "  no warning about the next login" bash -c '! grep -q "next login" "$0"' "$T/out"
+before="$(file_id "$PLIST")"
+echo "# and another" >> "$STUBSRC/Contents/MacOS/Glide"
+codesign --force --sign - --identifier "$LABEL" "$STUBSRC" 2>/dev/null
+echo requiresApproval > "$STATE"
+check "an update after the user turned Glide off in System Settings" start_run
+check "  the LaunchAgent is not written again" test "$(file_id "$PLIST")" == "$before"
+check "  says where to allow it" grep -q "turned off in System Settings" "$T/out"
+echo notRegistered > "$STATE"
+before="$(file_id "$PLIST")"
+check "the same build while macOS has the item off" start_run
+check "  the LaunchAgent is written again" test "$(file_id "$PLIST")" != "$before"
+check "  says that Glide won't start at login" grep -q "macOS won't start it at your next login" "$T/out"
+echo notFound > "$STATE"
+before="$(file_id "$PLIST")"
+check "the same build while macOS doesn't know the item" start_run
+check "  the LaunchAgent is written again" test "$(file_id "$PLIST")" != "$before"
+check "  says that macOS doesn't confirm the next login" grep -q "macOS doesn't confirm that it will start it at your next login" "$T/out"
+check "  no temporary plist left" test ! -e "$PLIST.new"
+# A first install on a slow Mac: macOS sees the new item only after a while. (Only a build with its
+# own login item inside, like a release, is worth waiting for.)
+mkdir -p "$STUBSRC/Contents/Library/LaunchAgents"
+cp "$PLIST" "$STUBSRC/Contents/Library/LaunchAgents/$LABEL.plist"
+codesign --force --sign - --identifier "$LABEL" "$STUBSRC" 2>/dev/null
+rm -f "$PLIST"
+( while [[ ! -e "$PLIST" ]]; do sleep 0.2; done; sleep 9; echo enabled > "$STATE" ) &
+LATE_PID=$!
+check "a first install that macOS sees late" start_run
+check "  waits for it, and says so" grep -q "Waiting for macOS to register Glide" "$T/out"
+check "  no warning about the next login" bash -c '! grep -q "next login" "$0"' "$T/out"
+kill "$LATE_PID" 2>/dev/null || true; wait "$LATE_PID" 2>/dev/null || true
+kill "$CTL_PID" 2>/dev/null || true; wait "$CTL_PID" 2>/dev/null || true
+rm -rf "$APP" "$GLIDE_HOST_CONFIG_DIR/control.sock"
 
 # Upgrade from 0.7: Glide.app takes the place of Glide Host.app (same bundle id), its LaunchAgent
 # starts Glide.app, and Glide Host.app and the retired Glide Viewer.app go to the Trash.

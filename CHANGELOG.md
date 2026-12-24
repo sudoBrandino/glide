@@ -29,6 +29,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Mac: Glide ran after an install or update with `install.sh` or `glide-setup`, but often didn't start
+  again after the next restart or login, so the Mac couldn't be reached. The installer turned off its
+  own entry in macOS's login items. The installers of 0.5.0 to 0.9.6 can do this. Installing this
+  version puts it right: run the `install.sh` command from the [install guide](docs/INSTALL.md), or with
+  Homebrew `brew upgrade` and then `glide-setup` once. You don't have to pair again.
+- Mac: `install.sh` checks that macOS will start Glide at the next login, and says so if it won't. If you
+  turned Glide off in System Settings, the installer leaves that as it is.
 - Windows viewer: closing the window right after pressing a key no longer hangs for half a second, and the
   other computer lets go of the key at once.
 - Windows: Settings and the installer said that with **Open Glide when I sign in** Glide waits in the
