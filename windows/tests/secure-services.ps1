@@ -569,6 +569,8 @@ try {
     Check 'the window hears who asks' (Wait-For { (Peek-Probe $w) -contains '1 asks: Mac 6' }) (Peek-Probe $w)
     Say-Code (($code + 1) % 1000000)
     Check 'a wrong code ends the attempt' (Wait-For { (Peek-Probe $w) -match 'Failed.*n: 1.*WrongCode' }) (Peek-Probe $w)
+    # The probe reads on after its person has answered.
+    New-Item "$answers\no" | Out-Null
     Check 'and the viewer hears that' (Wait-For { (Peek-Probe $p) -match 'AuthResult\([1-9]' }) (Peek-Probe $p)
     if (-not $p.Process.HasExited) { $p.Process.Kill() }
     Check 'the window never hears the code' (-not (((Peek-Probe $w) -join ' ') -match "\b0*$code\b")) ''

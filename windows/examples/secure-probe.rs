@@ -328,6 +328,7 @@ mod probe {
     fn window(time: Duration, folder: &str) {
         let c = std::sync::Arc::new(Conn::open(PIPE_C, SYSTEM_SID).unwrap_or_else(|e| {
             say(format!("no set-up: {e}"));
+            say("done");
             std::process::exit(0);
         }));
         let send = |m: FromWindow| c.write(&m.encode(), SHORT).is_ok();
