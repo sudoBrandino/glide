@@ -195,8 +195,9 @@ cmd_host() {
     || die "Info.plist CFBundleExecutable != Glide"
   local zip="$OUT/$MAC_PREFIX-$arch_name.zip"
   rm -f "$OUT"/"$MAC_PREFIX"-*.zip
-  # ditto keeps the bundle's symlinks, extended attributes and code signature intact.
-  ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+  # ditto keeps the bundle's symlinks. Without extended attributes: newer versions of macOS put one on
+  # every file, and each would be an entry of its own (._Glide). The signature is in the files themselves.
+  ditto -c -k --norsrc --noextattr --keepParent "$app" "$zip"
   rm -rf "$stage"
   echo "wrote $zip"
 }
