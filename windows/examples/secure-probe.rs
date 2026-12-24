@@ -354,7 +354,7 @@ mod probe {
                 // The broker wants half a second after the picture.
                 let Some(f) = folder.map(|f| std::path::Path::new(f).join(name)).filter(|_| open != 0 && shown.is_some_and(|(p, t)| p == open && t.elapsed().as_millis() > 700)) else { continue };
                 let Ok(text) = std::fs::read_to_string(&f) else { continue };
-                if std::fs::remove_file(&f).is_err() {
+                if text.is_empty() || std::fs::remove_file(&f).is_err() {
                     continue; // still being written
                 }
                 for c in text.chars() {

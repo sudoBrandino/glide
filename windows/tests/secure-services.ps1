@@ -674,10 +674,11 @@ try {
     function Set-Off { Stop-Both; [IO.File]::WriteAllText("$data\viewers.json", '{"version":1,"viewers":[]}'); foreach ($s in 'GlideSecureBroker', 'GlideSecure') { sc.exe config $s start= disabled | Out-Null } }
     function Get-Services { (Get-Service GlideSecure, GlideSecureBroker | ForEach-Object { "$($_.Status) $($_.StartType)" }) -join ', ' }
     function Start-SetUp { Start-Process "$program\glide-secure.exe" '--setup' -PassThru }
-    # What is in the window, once this is there, and a picture of it.
-    function Wait-Page([string]$What, [string]$Name) {
+    # What is in the window, once this is there and the window is on the screen, and a picture of it. Not `$What`: that is
+    # Wait-For's own.
+    function Wait-Page([string]$Text, [string]$Name) {
         $found = @{ Page = @() }
-        $null = Wait-For { $found.Page = Probe admin 'set-up', "$answers\window-$Name.bmp"; $found.Page -match $What }
+        $null = Wait-For { $found.Page = Probe admin 'set-up', "$answers\window-$Name.bmp"; $found.Page -match $Text -and $found.Page -contains 'on the screen: true' }
         , $found.Page
     }
     function Press([string]$Keys) { $null = Probe admin 'set-up-keys', $Keys }
@@ -758,6 +759,7 @@ try {
     $r = Wait-Page 'Press Ctrl\+Alt\+Del' 'compare'
     Check 'Esc leads back to the window' ((Wait-For { (Wait-Page 'Press Ctrl' 'compare') -contains 'on the screen: true' })) $r
     Press '~$_'
+    Start-Sleep 1
     Check 'Esc, Enter and Space do nothing there' ((Wait-Page 'Press Ctrl' 'compare') -match 'Press Ctrl')
     # The person confirms at the viewer while the PC still shows the Ctrl+Alt+Del screen, and takes their time.
     $null = Probe-System 'attention'
@@ -848,6 +850,7 @@ try {
     Remove-Item "$answers\yes" -ErrorAction SilentlyContinue
     New-Item "$answers\yes" | Out-Null
     $r = Wait-Page 'This computer is allowed' 'done-again'
+    $null = Wait-For { (Get-Services) -eq 'Running Automatic, Running Automatic' }
     Stop-Window
     Check 'the services stay on for somebody who is allowed, also when the window crashes then' ($w.WaitForExit(15000) -and $w.ExitCode -eq 1 -and (Get-Allowed).Count -eq 1 -and (Get-Services) -eq 'Running Automatic, Running Automatic') "$($w.ExitCode) $((Get-Allowed).Count) $(Get-Services) $r"
     if (-not $p.Process.HasExited) { $p.Process.Kill() }
@@ -862,10 +865,15 @@ try {
     Stop-Window
     $good = Wait-For { -not (Test-Path "$program\set-up.lock") } 30
     Check 'the next set-up could begin while a program keeps the screen' ($good -and -not $w.HasExited) (Get-Services)
+    # The next one starts the service again as soon as that has stopped.
+    sc.exe config GlideSecureBroker start= demand | Out-Null
+    $next = Get-Service GlideSecureBroker
     Resume-It $h
-    $null = Wait-For { (Get-Service GlideSecureBroker).Status -eq 'Stopped' }
+    $good = $false
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $good -and $t.ElapsedMilliseconds -lt 15000) { try { $next.Start(); $good = $true } catch { } }
     Start-Sleep 2
-    Check 'then the old one stops nothing any more' ((Get-Services) -eq 'Running Disabled, Stopped Disabled') (Get-Services)
+    Check 'and the old one stops nothing any more' ($good -and (Get-Services) -eq 'Running Disabled, Running Manual') "started: $good, $(Get-Services)"
     if (-not $c.Process.HasExited) { $c.Process.Kill() }
     Check 'and names the service that hung, also after a crash' ($w.WaitForExit(10000) -and $w.ExitCode -eq 8 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
 
@@ -899,6 +907,7 @@ try {
     $null = $c.Process.WaitForExit(5000)
     # Enter does nothing until *Cancel* has the keys.
     Press '$'
+    Start-Sleep 1
     Check 'Enter alone ends nothing' ((Wait-Page 'Waiting' 'waiting') -contains 'on the screen: true')
     Press '|$'
     Check 'Cancel ends it' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"

@@ -611,6 +611,16 @@ fn the_helper_can_be_first() {
     pc.screen(false);
     pc.screen(true);
     assert_eq!(pc.told(), [COVERED]);
+    // It counts for one time that the window was away, and another program is there right after that.
+    let mut pc = Pc::new(List::default());
+    pc.compares();
+    pc.sees(pc.now, OPEN);
+    pc.screen(false);
+    pc.screen(true);
+    assert_eq!(pc.told(), []);
+    pc.screen(false);
+    pc.screen(true);
+    assert_eq!(pc.told(), [COVERED]);
 }
 
 /// Before a code was typed, nothing may cover the window, for no time at all: a program could show a copy of it with a code
