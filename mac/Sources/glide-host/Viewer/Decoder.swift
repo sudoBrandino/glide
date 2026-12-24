@@ -23,7 +23,7 @@ final class VideoDecoder: @unchecked Sendable {
     private func retireOutput(_ epoch: Int? = nil) { output.retire(epoch) }
 
     /// A decoded frame and how long it took to decode in µs (called on a VideoToolbox output thread).
-    var onFrame: ((CVPixelBuffer, UInt64) -> Void)?
+    var onFrame: ((CVPixelBuffer, UInt64, FrameArrival) -> Void)?
     /// A frame couldn't be decoded (or arrived before any parameter sets): ask for a keyframe.
     var onError: ((String) -> Void)?
 
@@ -39,12 +39,12 @@ final class VideoDecoder: @unchecked Sendable {
     static let maxQueuedFrames = 8
     private let slots = DispatchSemaphore(value: VideoDecoder.maxQueuedFrames)
 
-    func decode(_ annexB: Data) {
+    func decode(_ annexB: Data, _ arrival: FrameArrival) {
         let slots = self.slots
         slots.wait()
         decodeQueue.async { [weak self] in
             defer { slots.signal() }
-            self?.decodeOnQueue(annexB)
+            self?.decodeOnQueue(annexB, arrival)
         }
     }
 
@@ -83,7 +83,7 @@ final class VideoDecoder: @unchecked Sendable {
         self.codec = codec
     }
 
-    private func decodeOnQueue(_ annexB: Data) {
+    private func decodeOnQueue(_ annexB: Data, _ arrival: FrameArrival) {
         guard !invalidated else { return }
         annexB.withUnsafeBytes { raw in
             guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count >= 3 else { return }
@@ -154,7 +154,7 @@ final class VideoDecoder: @unchecked Sendable {
                 // Checked under the epoch lock, delivered outside it: the handler enqueues into the
                 // display layer and must not hold up retireOutput on other threads.
                 let took = hostTimeMicros() &- submitted
-                self.output.deliver(frameEpoch) { handler?(img, took) }
+                self.output.deliver(frameEpoch) { handler?(img, took, arrival) }
             }
             if st != noErr { retireOutput(frameEpoch); onError?("decode submit \(st)") }
         }

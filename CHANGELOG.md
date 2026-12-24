@@ -43,6 +43,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Changed
 
+- Mac, controlling a PC: the log says how a session went, for example its delays, frame rate and why it
+  ended. It has no names of files, no clipboard contents and nothing you type.
 - Mac, controlling a PC: ⌃⌥⇧→, ⌃⌥⇧←, ⌃⌥⇧G and ⌃⌥⇧A are session shortcuts now and are no longer sent
   to the PC.
 - Windows: the computer list is a new, modern window with Glide's own look. It follows Windows'
@@ -78,6 +80,7 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Mac, controlling a PC: switching to full screen and back no longer stops the picture for a moment.
 - Mac, controlling a PC: Caps Lock on the PC no longer ends up the opposite of the Mac's, and the keypad
   types digits even if Num Lock was off on the PC. Needs this version on both computers.
 - Mac, controlling another computer: Glide now knows whether that is Windows, a Mac or Linux and names it that
@@ -94,11 +97,18 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - When a PC you control is locked and shows the clock, nothing you type is sent there any more. Before,
   the first keys of a password could still arrive on the PC's normal desktop. Needs this version on the
   PC only.
+- The logs no longer name the files you send or receive, only how many and how large they are. A PC's log
+  no longer says which keys were still held down when a session ended. Earlier versions wrote both to the
+  logs on your own computers, and for file names the privacy policy said they didn't. Nothing was uploaded.
+  - To remove what is there, quit Glide and delete `~/Library/Logs/glide-host.log` and `glide-host.log.1`
+    on the Mac, and `*.log` and `*.log.1` in `%LOCALAPPDATA%\Glide` on the PC.
+  - Removing Glide together with its data (`--purge`, Homebrew `--zap`, Windows `-Purge`) left the older
+    log file behind. Now it goes too.
 
 ### Security
 
-- Windows, controlling another computer: the names it gives itself and its monitors are cleaned of control
-  characters before Glide shows them, and cut to 128 characters. That includes computer names that
+- Windows and Mac, controlling another computer: the names it gives itself and its monitors are cleaned of
+  control characters before Glide shows them, and cut to 128 characters. That includes computer names that
   earlier versions saved, and those that come from Tailscale.
 - The host on Windows and Linux with `--test-mode` no longer logs which keys the other computer sends.
 

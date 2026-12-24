@@ -39,6 +39,14 @@ public struct PairedViewer: Codable, Equatable {
         self.paired = ISO8601DateFormatter().string(from: paired)
     }
 
+    /// The name is the viewer's: cleaned again when read, whoever wrote the file.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = Self.displayName(try c.decode(String.self, forKey: .name))
+        key = try c.decode(String.self, forKey: .key)
+        paired = try c.decode(String.self, forKey: .paired)
+    }
+
     public var keyData: Data? {
         guard key.count == 64, let d = Data(hex: key), d.count == 32 else { return nil }
         return d
