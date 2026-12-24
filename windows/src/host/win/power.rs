@@ -89,8 +89,19 @@ pub fn lock() -> Result<(), Error> {
     unsafe { LockWorkStation() }
 }
 
+/// For the privacy screen, which has to be sure: the third time, this user's session is disconnected
+/// from the screen, as Windows does when users are switched. That leads to the sign-in screen, too.
+pub fn try_lock(again: u32) -> Result<(), Error> {
+    if again >= 2 && lock_allowed() {
+        desktop::disconnect()
+    } else {
+        lock()
+    }
+}
+
+/// Nobody gets to this user's desktop at the screen without signing in.
 pub fn locked() -> bool {
-    desktop::locked()
+    desktop::locked() || desktop::disconnected()
 }
 
 /// A policy can turn locking off ("Remove Lock Computer").

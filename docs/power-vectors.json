@@ -28,6 +28,8 @@
   {"name": "PrivacyState", "hex": "d40003", "fields": {"on": 0, "reason": 3}},
   {"name": "PrivacyState", "hex": "d40004", "fields": {"on": 0, "reason": 4}},
   {"name": "PrivacyState", "hex": "d40005", "fields": {"on": 0, "reason": 5}},
+  {"name": "PrivacyState", "hex": "d40006", "fields": {"on": 0, "reason": 6}},
+  {"name": "PrivacyState", "hex": "d40007", "fields": {"on": 0, "reason": 7}},
   {"name": "PrivacyState", "hex": "d400c8", "fields": {"on": 0, "reason": 200}}
  ],
  "refused": [

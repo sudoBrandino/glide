@@ -104,6 +104,7 @@ other can't handle.
 - **A hidden screen isn't hidden completely:** the Start menu, notifications, administrator prompts and the
   on-screen keyboard show above the black, because Windows draws them above every normal program. A touch screen or
   a pen can't be ignored, so using one takes the PC back, like Esc.
+  [More limits](USER_GUIDE.md#hide-the-screen).
 - **One display at a time:** the main one, or the one picked on the Mac
   ([Session controls](#session-controls)). Mirrored monitors count as one.
 - Whole frames are encoded when the screen changes (no dirty-rect patches yet).

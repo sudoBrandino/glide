@@ -37,6 +37,10 @@ public enum PrivacyReason {
     /// It ended, and the computer could not be locked.
     public static let notLocked: UInt8 = 4
     public static let locked: UInt8 = 5
+    /// Nothing would lock the computer if Glide crashed there.
+    public static let noGuard: UInt8 = 6
+    /// Locking the computer wouldn't make it ask for a password.
+    public static let noPassword: UInt8 = 7
 }
 
 /// `PowerCaps.privacy`.

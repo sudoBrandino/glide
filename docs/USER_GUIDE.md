@@ -139,14 +139,23 @@ Somebody at the computer can always take it back:
 
 | Computer | How to take it back there | What it can't hide or stop |
 |---|---|---|
-| Mac | Esc or a double-click | The mouse pointer can stay visible |
+| Mac | Esc or a double-click | The mouse pointer can stay visible. While the cursor is in a password field, keys pressed there reach it, and only the double-click takes the Mac back. A display you plug in shows the desktop for a moment |
 | Windows (10 version 2004 or later) | Esc or a double-click, or touching the screen | The Start menu, notifications, administrator prompts and the on-screen keyboard show above the black. While a program that runs as administrator is in front, the keyboard and mouse there work, too |
-| Linux with Hyprland or Sway | Any key, or moving the mouse | The black can't show a text. While you type or move the mouse yourself, use at the computer isn't noticed until you pause for a moment. Not on GNOME or KDE |
+| Linux with Hyprland or Sway | Any key, or moving the mouse | The black can't show a text. While you type or move the mouse yourself, use at the computer isn't noticed until you pause for a moment. The text consoles (Ctrl+Alt+F2) aren't hidden. Not on GNOME or KDE |
 
 Taking it back locks the computer first, so whoever does it has to sign in. The same happens when your connection
-ends, unless you are back within 10 seconds, and when Glide quits or crashes there. A computer without a password,
-or a Linux computer without a screen locker (hyprlock, swaylock), can't be protected that way: Glide tells you
-before it starts.
+ends, unless you are back within 10 seconds, and when Glide quits, crashes or hangs there. A computer without a
+password, or a Linux computer without a screen locker (hyprlock, swaylock), can't be protected that way: Glide tells
+you before it starts. A Mac that is set never to ask for a password after locking (System Settings → **Lock Screen**)
+doesn't hide its screen.
+
+Good to know, on every computer:
+
+- **Sound still plays there.** Mute that computer if nobody should hear it.
+- **Tools that change or press keys** (key remappers, macro tools) get around it: keys pressed there through one can
+  reach the hidden desktop, and its Esc may not work. The double-click still does, if no tool changes the mouse.
+- **If locking doesn't work,** the desktop shows again after 5 seconds, so that nobody is shut out of their own
+  computer. Glide tells you that it is **not** locked, and offers to try again.
 
 ### Turn it off
 

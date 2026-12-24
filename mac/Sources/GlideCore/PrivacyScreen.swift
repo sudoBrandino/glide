@@ -6,7 +6,8 @@ import Foundation
 // draws it.
 //
 // It belongs to the host, not to a session: it outlives one for a moment, so that a short interruption
-// doesn't show the desktop. A second process locks the Mac if this one dies.
+// doesn't show the desktop. A second process locks the Mac if this one dies, and ends this one if it hangs
+// while the screens are black. Without that process nothing is hidden.
 
 /// Something that happened at the computer.
 public enum PrivacyEvent: Equatable, Sendable {
@@ -20,12 +21,29 @@ public enum PrivacyEvent: Equatable, Sendable {
 public protocol PrivacyCurtain: AnyObject {
     /// Makes every screen black, or none and says why.
     func cover() -> String?
+    /// Only starts it: nothing here may wait for a window that hangs.
     func uncover()
+    /// The black is really gone.
+    var isGone: Bool { get }
     /// Asked ten times a second while it covers.
     func event() -> PrivacyEvent?
-    /// Starts locking the computer. Says why it can't.
-    func lock() -> String?
+    /// Starts locking the computer, and doesn't wait for it. `again`: how often that was tried already
+    /// without success; then in another way.
+    func lock(again: Int)
     var isLocked: Bool { get }
+    /// A reason not to start at all (`PrivacyReason`).
+    var refusal: UInt8? { get }
+}
+
+/// The second process, seen from here. Nothing in it waits.
+public protocol PrivacyWatcher: AnyObject {
+    var isAlive: Bool { get }
+    /// The screens are black, and this process works.
+    func beat()
+    /// The black must be gone within `PrivacyGuard.gone`.
+    func going()
+    /// Everything is over: it ends without locking.
+    func over()
 }
 
 public struct PrivacyMachine {
@@ -33,7 +51,16 @@ public struct PrivacyMachine {
     public static let grace: TimeInterval = 10
     /// The way out always works: if the computer isn't locked by then, the desktop is shown.
     public static let lockLimit: TimeInterval = 5
+    /// If it isn't locked after so long, it is tried again in another way.
+    static let lockAgain: TimeInterval = 1.5
     public static let tick: TimeInterval = 0.1
+    /// How often the second process hears that this one still works.
+    static let beat: TimeInterval = 1
+    /// If the black isn't gone by then, this process ends itself: the second one, which may lock the Mac
+    /// first, had its time.
+    static let giveUp: TimeInterval = 12
+    /// A second process that lasted no longer than this isn't started again.
+    static let guardLasts: TimeInterval = 10
 
     /// Tells the viewer (`PrivacyState`).
     public typealias Tell = (_ on: Bool, _ reason: UInt8) -> Void
@@ -43,20 +70,25 @@ public struct PrivacyMachine {
         /// `alone`: since when no session has been there.
         case on(viewer: Data, alone: TimeInterval?)
         /// Black until the computer is locked. `reason` is for the viewer.
-        case locking(until: TimeInterval, reason: UInt8)
+        case locking(since: TimeInterval, tries: Int, reason: UInt8)
+        /// Locked, or allowed to be seen. Off once the black is really gone.
+        case going(since: TimeInterval, reason: UInt8)
     }
 
     private let curtain: PrivacyCurtain
     private let log: (String) -> Void
-    /// Starts the second process. The answer ends it without locking.
-    private let startGuard: () -> (() -> Void)?
+    private let startGuard: () -> PrivacyWatcher?
+    /// Ends this process, and the black with it.
+    private let die: () -> Void
     private var state = State.off
     /// The session that runs now, if its viewer knows the privacy screen.
     private var session: (id: Int, tell: Tell)?
-    private var endGuard: (() -> Void)?
+    /// Since when it runs.
+    private var watcher: (it: PrivacyWatcher, since: TimeInterval)?
+    private var beaten: TimeInterval?
 
-    public init(curtain: PrivacyCurtain, startGuard: @escaping () -> (() -> Void)?, log: @escaping (String) -> Void) {
-        self.curtain = curtain; self.startGuard = startGuard; self.log = log
+    public init(curtain: PrivacyCurtain, startGuard: @escaping () -> PrivacyWatcher?, die: @escaping () -> Void, log: @escaping (String) -> Void) {
+        self.curtain = curtain; self.startGuard = startGuard; self.die = die; self.log = log
     }
 
     public var isOff: Bool {
@@ -64,18 +96,32 @@ public struct PrivacyMachine {
         return false
     }
 
-    public mutating func turnOn(viewer: Data) {
+    /// Nothing is protected by the black any more: whoever waited for that may go on.
+    public var isOver: Bool {
+        switch state {
+        case .off, .going: return true
+        case .on, .locking: return false
+        }
+    }
+
+    public mutating func turnOn(viewer: Data, now: TimeInterval) {
         switch state {
         case .on: tell(true, PrivacyReason.asked)
-        case .locking: break  // its end is told
+        case .locking, .going: break  // its end is told
         case .off:
-            guard !curtain.isLocked else { tell(false, PrivacyReason.locked); return }
+            guard !curtain.isLocked else { return tell(false, PrivacyReason.locked) }
+            if let no = curtain.refusal {
+                log("privacy screen: refused (reason \(no))")
+                return tell(false, no)
+            }
             // Before the desktop is hidden: from then on, dying must lock it.
-            endGuard = startGuard()
+            guard guardAgain(now) else {
+                log("privacy screen: not possible: nothing would lock this Mac if Glide crashed")
+                return tell(false, PrivacyReason.noGuard)
+            }
             if let why = curtain.cover() {
                 log("privacy screen: not possible: \(why)")
-                releaseGuard()
-                tell(false, PrivacyReason.failed)
+                show(PrivacyReason.failed, now)
             } else {
                 log("privacy screen: this Mac's screens are black")
                 state = .on(viewer: viewer, alone: nil)
@@ -84,12 +130,33 @@ public struct PrivacyMachine {
         }
     }
 
+    private mutating func guardAgain(_ now: TimeInterval) -> Bool {
+        watcher = startGuard().map { ($0, now) }
+        beaten = nil
+        return watcher != nil
+    }
+
+    /// The second process is there, or is again. False: nothing would lock the Mac any more.
+    private mutating func guarded(_ now: TimeInterval) -> Bool {
+        guard let w = watcher else { return false }
+        if w.it.isAlive {
+            if beaten.map({ now - $0 >= Self.beat }) ?? true {
+                beaten = now
+                w.it.beat()
+            }
+            return true
+        }
+        log("privacy screen: the second process ended")
+        watcher = nil
+        return now - w.since > Self.guardLasts && guardAgain(now)
+    }
+
     /// The viewer who asked for it wants the desktop back on the screens.
-    public mutating func turnOff() {
+    public mutating func turnOff(now: TimeInterval) {
         switch state {
-        case .on: show(PrivacyReason.asked)
+        case .on: show(PrivacyReason.asked, now)
         case .off: tell(false, PrivacyReason.asked)
-        case .locking: break
+        case .locking, .going: break
         }
     }
 
@@ -119,7 +186,7 @@ public struct PrivacyMachine {
     /// has to wait until this is over.
     public mutating func claim(viewer: Data, able: Bool, now: TimeInterval) -> Bool {
         switch state {
-        case .off: return true
+        case .off, .going: return true
         case .locking: return false
         case let .on(v, _):
             if able && v == viewer { return true }
@@ -138,7 +205,7 @@ public struct PrivacyMachine {
         case let .on(_, alone):
             // Locked by the viewer, a timeout or a policy: the lock protects the desktop now, and whoever
             // signs in at the computer must not end up in front of a black screen.
-            if curtain.isLocked { return show(PrivacyReason.locked) }
+            if curtain.isLocked { return show(PrivacyReason.locked, now) }
             switch curtain.event() {
             case .takenBack:
                 log("privacy screen: somebody at this Mac takes it back; locking")
@@ -147,38 +214,56 @@ public struct PrivacyMachine {
                 log("privacy screen: \(why); locking")
                 lock(PrivacyReason.failed, now)
             case nil:
-                guard let alone, now - alone >= Self.grace else { return }
-                log("privacy screen: the viewer is gone; locking")
-                lock(PrivacyReason.locked, now)
+                if let alone, now - alone >= Self.grace {
+                    log("privacy screen: the viewer is gone; locking")
+                    lock(PrivacyReason.locked, now)
+                } else if !guarded(now) {
+                    log("privacy screen: nothing would lock this Mac if Glide crashed; locking")
+                    lock(PrivacyReason.noGuard, now)
+                }
             }
-        case let .locking(until, reason):
+        case let .locking(since, tries, reason):
+            _ = guarded(now)
             if curtain.isLocked {
-                show(reason)
-            } else if now >= until {
-                log("privacy screen: this Mac isn't locked; showing the desktop anyway")
-                show(PrivacyReason.notLocked)
+                show(reason, now)
+            } else if now - since >= Self.lockLimit {
+                log("privacy screen: this Mac is NOT locked; showing the desktop anyway")
+                show(PrivacyReason.notLocked, now)
+            } else if now - since >= Self.lockAgain * Double(tries) {
+                log("privacy screen: not locked yet; trying again")
+                curtain.lock(again: tries)
+                state = .locking(since: since, tries: tries + 1, reason: reason)
             }
+        case .going: seeItGone(now)
         }
     }
 
     /// Locks, and shows the screens when that is done.
     private mutating func lock(_ reason: UInt8, _ now: TimeInterval) {
         guard case .on = state else { return }
-        if let why = curtain.lock() { log("privacy screen: this Mac couldn't be locked: \(why)") }
-        state = .locking(until: now + Self.lockLimit, reason: reason)
+        curtain.lock(again: 0)
+        state = .locking(since: now, tries: 1, reason: reason)
     }
 
-    private mutating func show(_ reason: UInt8) {
+    private mutating func show(_ reason: UInt8, _ now: TimeInterval) {
+        watcher?.it.going()
         curtain.uncover()
-        releaseGuard()
-        state = .off
-        log("privacy screen: ended (reason \(reason))")
-        tell(false, reason)
+        state = .going(since: now, reason: reason)
+        seeItGone(now)
     }
 
-    private mutating func releaseGuard() {
-        endGuard?()
-        endGuard = nil
+    private mutating func seeItGone(_ now: TimeInterval) {
+        guard case let .going(since, reason) = state else { return }
+        if curtain.isGone {
+            watcher?.it.over()
+            watcher = nil
+            state = .off
+            log("privacy screen: ended (reason \(reason))")
+            tell(false, reason)
+        } else if now - since >= Self.giveUp {
+            log("privacy screen: the black doesn't go away; ending Glide")
+            die()
+        }
     }
 
     private func tell(_ on: Bool, _ reason: UInt8) { session?.tell(on, reason) }
@@ -238,22 +323,86 @@ public struct LocalInputFilter: Sendable {
     }
 }
 
-/// The second process: it waits for the end of the first one, and locks the Mac unless it was told that
-/// everything is over.
+/// What the second process hears from the first one, and what it makes of it. The same as in
+/// windows/src/host/privacy.rs.
 public enum PrivacyGuard {
     public static let argument = "--privacy-guard"
-    static let over = UInt8(ascii: ".")
+    /// It says this once it watches.
+    public static let ready = UInt8(ascii: "+")
+    public static let beats = UInt8(ascii: "b"), going = UInt8(ascii: "g"), over = UInt8(ascii: ".")
+    /// It hasn't heard `beats` for so long: the first one hangs.
+    public static let hung: TimeInterval = 10
+    /// The black has to be gone by then, or the second process ends the one that draws it.
+    public static let gone: TimeInterval = 3
 
-    public static func release(_ to: FileHandle) {
-        #if canImport(Darwin)
-        _ = fcntl(to.fileDescriptor, F_SETNOSIGPIPE, 1)  // it may be gone already
-        #endif
-        try? to.write(contentsOf: Data([over]))
-        try? to.close()
+    public enum End: Equatable, Sendable {
+        /// It was told that everything is over.
+        case over
+        /// The first process is gone, and the black with it.
+        case died
+        /// The first process is there, but it hangs, or its black doesn't go away.
+        case hangs
     }
 
-    /// Returns whether everything was over.
-    public static func wait(_ from: FileHandle) -> Bool { (try? from.read(upToCount: 1)) == Data([over]) }
+    /// `next`: the next byte, nil at the end of the pipe. It runs on a thread of its own.
+    public static func listen(hung: TimeInterval = hung, gone: TimeInterval = gone, next: @escaping () -> UInt8?) -> End {
+        final class Heard: @unchecked Sendable {
+            let lock = NSLock(), more = DispatchSemaphore(value: 0)
+            var all: [UInt8?] = []
+        }
+        let heard = Heard()
+        Thread.detachNewThread {
+            while true {
+                let b = next()
+                heard.lock.withLock { heard.all.append(b) }
+                heard.more.signal()
+                if b == nil { return }
+            }
+        }
+        var limit: TimeInterval?
+        while true {
+            let until = limit.map { DispatchTime.now() + $0 } ?? .distantFuture
+            guard heard.more.wait(timeout: until) == .success else { return .hangs }
+            switch heard.lock.withLock({ heard.all.removeFirst() }) {
+            case beats: limit = hung
+            case Self.going: limit = gone
+            case over: return .over
+            default: return .died
+            }
+        }
+    }
+
+    /// Locks the Mac, in every way there is. Not waited for longer than the way out allows.
+    public static func lock(isLocked: () -> Bool, _ lock: @escaping @Sendable (Int) -> Void) {
+        let since = DispatchTime.now().uptimeNanoseconds
+        var tries = 0
+        while !isLocked() {
+            let t = Double(DispatchTime.now().uptimeNanoseconds - since) / 1e9
+            if t >= PrivacyMachine.lockLimit { return }
+            if t >= PrivacyMachine.lockAgain * Double(tries) {
+                let n = tries
+                Thread.detachNewThread { lock(n) }
+                tries += 1
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+    }
+}
+
+/// `sysadminctl -screenLock status`: when macOS asks for the password after locking.
+public enum PasswordAfterLock: Equatable, Sendable {
+    case atOnce, after(seconds: Double), never
+
+    /// nil: it doesn't say.
+    public static func parse(_ said: String) -> PasswordAfterLock? {
+        let s = said.lowercased()
+        guard let at = s.range(of: "screenlock ") else { return nil }
+        let words = s[at.upperBound...].split(whereSeparator: \.isWhitespace)
+        if words.starts(with: ["is", "off"]) { return .never }
+        guard words.starts(with: ["delay", "is"]), words.count > 2 else { return nil }
+        if words[2] == "immediate" { return .atOnce }
+        return Double(words[2]).map { $0 == 0 ? .atOnce : .after(seconds: $0) }
+    }
 }
 
 /// `pmset -g`: whether macOS wakes for the network ("womp 1"). nil: it doesn't say.

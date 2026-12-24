@@ -2914,8 +2914,10 @@ behind the black is unlocked, so only the viewer who hid it gets it back unlocke
 | 1 | somebody at the computer took it back, and it is locked now |
 | 2 | it didn't work, or stopped working. If it was hidden before, the computer is locked now |
 | 3 | not allowed: turned off on the host, or by the session's permissions |
-| 4 | it ended, whatever the cause, and the computer could not be locked: its screens show the desktop |
+| 4 | it ended, whatever the cause, and the computer could not be locked: its screens show the desktop. The viewer says so in a message that stays, and offers to lock it again |
 | 5 | the computer was locked: by the viewer, by itself, or because another viewer connected |
+| 6 | nothing would lock the computer if Glide crashed there (see below). If it was hidden before, the computer is locked now |
+| 7 | the host is set not to ask for a password after locking |
 
 - **All displays or none.** The host covers every display, also one that is connected later. If it can't, it covers
   none and answers `{0, 2}`.
@@ -2925,8 +2927,9 @@ behind the black is unlocked, so only the viewer who hid it gets it back unlocke
   its keyboard and mouse, the black screen says how: press Esc, or double-click. Input from the viewer never counts.
   Where the host can't ignore them (`privacy` bit 3), any use of them is the way out.
 - **Taking it back locks the computer first.** The host locks, waits until it is locked, and only then takes the
-  black away. If it isn't locked after 5 seconds, it takes the black away all the same, because the way out always
-  works (`reason` 4).
+  black away. It tries again after 1.5 and after 3 seconds, in another way if there is one. If the computer isn't
+  locked after 5 seconds, the host takes the black away all the same, because the way out always works (`reason` 4).
+- **It is over when the black is really gone.** Only then does the host send `PrivacyState {0, …}`.
 - **The end of the session does the same,** whatever ended it. The host first keeps the screen black for 10 seconds.
   If the same viewer is back by then, the new session has the privacy screen, and `PrivacyState {1, 0}` follows the
   `PowerCaps`. For any other session, also one of the same viewer without
@@ -2937,9 +2940,17 @@ behind the black is unlocked, so only the viewer who hid it gets it back unlocke
 - **Glide quitting on the host** locks it, then shows the screen. **If Glide crashes,** the system takes the black
   away at once, because it belongs to the process. A second process that only waits for this then locks the
   computer. The desktop can be seen for a moment.
+- **Without that second process, nothing is hidden** (`reason` 6). It first has to say that it watches. If it ends
+  while the screens are black, the host starts it again. If that fails, or the new one ends within 10 seconds, the
+  host locks the computer and ends the privacy screen.
+- **If Glide hangs,** the second process locks the computer, waits at most 5 seconds for that, and ends the process
+  that draws the black. It does so when it hasn't heard from it for 10 seconds, or when the black isn't gone 3 seconds
+  after it should be.
 - **The viewer says what can go wrong before it starts,** and asks: with bit 2, that parts of the system can still
   show; without bit 4, that anyone at the computer can open the desktop; with bit 5, that this is so if there is no
   password.
+- **A Mac that never asks for a password after locking** refuses (`reason` 7): Esc would open the desktop. If it asks
+  only after a delay, the host waits until macOS says that the screen is locked, as always.
 
 **What each system can do without a driver:**
 

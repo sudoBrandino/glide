@@ -91,6 +91,13 @@ public struct HostPower: Sendable {
         (hidden ? nil : privacyQuestion(name), Chosen(what: .hide(!hidden), connection: connection))
     }
 
+    /// After `PrivacyReason.notLocked`: the person has to know, and may try to lock it.
+    public func notLocked(on name: String) -> (question: PowerQuestion?, chosen: Chosen)? {
+        guard let c = caps, c.has(.lock) else { return nil }  // it was said before the screens went black
+        let text = "Its screens show your desktop again, and locking it didn’t work. Anyone there can use it until it is locked."
+        return (PowerQuestion(title: "“\(name)” is NOT locked", text: text, yes: "Lock It Now", danger: false), Chosen(what: .act(.lock), connection: connection))
+    }
+
     /// The person wants it: what to send. nil: that connection is over, and the one there is now may be to
     /// another computer.
     public mutating func confirmed(_ c: Chosen) -> ClientMessage? {
@@ -175,7 +182,11 @@ public struct HostPower: Sendable {
         switch reason {
         case PrivacyReason.asked: return was ? "The screens of \(the) show the desktop again." : nil
         case PrivacyReason.endedLocally: return "Somebody at \(the) took it back. It is locked now."
-        case PrivacyReason.notLocked: return "The screens of \(the) show the desktop again, and it couldn’t be locked."
+        case PrivacyReason.notLocked: return "\(capital(the)) is NOT locked: its screens show the desktop, and locking it didn’t work."
+        case PrivacyReason.noGuard:
+            return was ? "The part of Glide that locks \(the) after a crash stopped working, so it is locked now and its screens aren’t black any more."
+                : "Glide doesn’t hide the screen of \(the): the part that would lock it after a crash didn’t start there."
+        case PrivacyReason.noPassword: return "Glide doesn’t hide the screen of \(the): it is set not to ask for a password after locking."
         case PrivacyReason.locked: return was ? "\(capital(the)) is locked, so its screens aren’t black any more." : "\(capital(the)) is locked: its screens show nothing of yours."
         case PrivacyReason.notAllowed: return was ? "Hiding the screen was turned off on \(the). It is locked now." : "Hiding the screen isn’t allowed on \(the)."
         default: return was ? "The screens of \(the) couldn’t be kept black, so it was locked." : "The screens of \(the) can’t be made black now."

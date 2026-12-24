@@ -16,12 +16,12 @@ final class PrivacyHost {
     /// Told when the screens are what they were before.
     private var waiting: [DispatchSemaphore] = []
 
-    init(curtain: PrivacyCurtain, startGuard: @escaping () -> (() -> Void)?) {
-        machine = PrivacyMachine(curtain: curtain, startGuard: startGuard, log: { log($0) })
+    init(curtain: PrivacyCurtain, startGuard: @escaping () -> PrivacyWatcher?) {
+        machine = PrivacyMachine(curtain: curtain, startGuard: startGuard, die: { abort() }, log: { log($0) })
     }
 
-    func turnOn(viewer: Data) { run { m, _ in m.turnOn(viewer: viewer) } }
-    func turnOff() { run { m, _ in m.turnOff() } }
+    func turnOn(viewer: Data) { run { m, now in m.turnOn(viewer: viewer, now: now) } }
+    func turnOff() { run { m, now in m.turnOff(now: now) } }
     /// Its owner doesn't allow it any more. What was hidden is locked before it shows.
     func forbid() { run { m, now in m.forbid(now: now) } }
     func began(viewer: Data, session: Int, tell: @escaping PrivacyMachine.Tell) {
@@ -41,7 +41,7 @@ final class PrivacyHost {
     func finish() {
         wait { m, now in
             m.finish(now: now)
-            return m.isOff
+            return m.isOver
         }
     }
 
@@ -62,11 +62,13 @@ final class PrivacyHost {
 
     private func step() {
         machine.tick(now: ProcessInfo.processInfo.systemUptime)
+        if machine.isOver {
+            waiting.forEach { $0.signal() }
+            waiting = []
+        }
         if machine.isOff {
             timer?.cancel()
             timer = nil
-            waiting.forEach { $0.signal() }
-            waiting = []
         } else if timer == nil {
             let t = DispatchSource.makeTimerSource(queue: queue)
             t.schedule(deadline: .now() + PrivacyMachine.tick, repeating: PrivacyMachine.tick)
@@ -76,37 +78,73 @@ final class PrivacyHost {
         }
     }
 
-    /// The second process (`Glide --privacy-guard`), which locks the Mac if this one dies.
-    private static func startGuard() -> (() -> Void)? {
-        guard let me = Bundle.main.executableURL else { return nil }
-        let p = Process(), pipe = Pipe()
-        p.executableURL = me
-        p.arguments = [PrivacyGuard.argument]
-        p.standardInput = pipe
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        let end = pipe.fileHandleForWriting
-        // Another program that Glide starts must not keep it open.
-        _ = fcntl(end.fileDescriptor, F_SETFD, FD_CLOEXEC)
-        do { try p.run() } catch {
-            log("privacy screen: nothing would lock this Mac if Glide crashed (\(error.localizedDescription))")
+    /// The second process (`Glide --privacy-guard`). It locks the Mac if this one dies, and ends this one if
+    /// it hangs or its black doesn't go away.
+    private static func startGuard() -> PrivacyWatcher? {
+        do { return try SecondProcess() } catch {
+            log("privacy screen: the second process didn't start (\(error.localizedDescription))")
             return nil
         }
-        return { PrivacyGuard.release(end) }
     }
 
     /// That second process. Quitting signals mean the host, which then ends this one.
     static func guardMain() -> Never {
+        let host = getppid()
         _ = setsid()  // launchd ends what is left of a job's process group
-        for s in [SIGTERM, SIGINT, SIGHUP, SIGQUIT] { signal(s, SIG_IGN) }
-        if !PrivacyGuard.wait(FileHandle.standardInput) {
-            for _ in 0..<5 where !ScreenLock.isLocked {
-                _ = LockNow.lock()
-                Thread.sleep(forTimeInterval: 1)
-            }
+        for s in [SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGPIPE] { signal(s, SIG_IGN) }
+        guard host > 1, (try? FileHandle.standardOutput.write(contentsOf: Data([PrivacyGuard.ready]))) != nil else { exit(1) }
+        let end = PrivacyGuard.listen { (try? FileHandle.standardInput.read(upToCount: 1))?.first }
+        if end != .over {
+            // Locked first, then the black goes: also when it is this process that takes it away.
+            PrivacyGuard.lock(isLocked: { ScreenLock.isLocked }) { _ = LockNow.lock(again: $0) }
+            // An orphan has another parent, so this is still the host.
+            if end == .hangs, getppid() == host { kill(host, SIGKILL) }
         }
         exit(0)
     }
+}
+
+/// That process, for the host.
+private final class SecondProcess: PrivacyWatcher {
+    private struct Silent: LocalizedError { var errorDescription: String? { "it doesn't answer" } }
+    private let process = Process(), pipe = Pipe()
+    /// A full pipe must not hold up the privacy screen.
+    private let say = DispatchQueue(label: "glide.privacy.guard", qos: .userInteractive)
+
+    init() throws {
+        guard let me = Bundle.main.executableURL else { throw Silent() }
+        let answer = Pipe()
+        process.executableURL = me
+        process.arguments = [PrivacyGuard.argument]
+        process.standardInput = pipe
+        process.standardOutput = answer
+        process.standardError = FileHandle.nullDevice
+        let to = pipe.fileHandleForWriting.fileDescriptor
+        // Another program that Glide starts must not keep it open.
+        _ = fcntl(to, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(to, F_SETNOSIGPIPE, 1)  // it may be gone already
+        try process.run()
+        // It ends when that process does, at the latest.
+        let ready = DispatchSemaphore(value: 0), works = Locked(false)
+        DispatchQueue.global(qos: .userInteractive).async {
+            works.value = (try? answer.fileHandleForReading.read(upToCount: 1)) == Data([PrivacyGuard.ready])
+            ready.signal()
+        }
+        guard ready.wait(timeout: .now() + 3) == .success, works.value else {
+            kill(process.processIdentifier, SIGKILL)
+            throw Silent()
+        }
+    }
+
+    var isAlive: Bool { process.isRunning }
+    func beat() { tell(PrivacyGuard.beats) }
+    func going() { tell(PrivacyGuard.going) }
+    func over() {
+        tell(PrivacyGuard.over)
+        say.async { [pipe] in try? pipe.fileHandleForWriting.close() }
+    }
+
+    private func tell(_ b: UInt8) { say.async { [pipe] in try? pipe.fileHandleForWriting.write(contentsOf: Data([b])) } }
 }
 
 /// Black windows, the capture that doesn't see them, and the ignored keyboard and mouse.
@@ -114,6 +152,11 @@ private final class MacCurtain: PrivacyCurtain {
     private let screens = BlackScreens()
     private var input: LocalInput?
     private var cover_: Int?
+    /// Set on the main thread, which closes the windows.
+    private let gone = Locked(true)
+    var isGone: Bool { gone.value }
+
+    var refusal: UInt8? { LockNow.passwordAfterLock() == .never ? PrivacyReason.noPassword : nil }
 
     func cover() -> String? {
         let text = LockNow.protection.contains(.locks) ? "Press Esc or double-click to take it back. You’ll need to sign in." : "Press Esc or double-click to take it back."
@@ -142,9 +185,11 @@ private final class MacCurtain: PrivacyCurtain {
         input = nil
         let turn = cover_
         cover_ = nil
-        // Not waited for: the main thread may be the one that waits for this.
-        DispatchQueue.main.async { [screens] in
+        // Not waited for: the main thread may be the one that waits for this, or hang.
+        gone.value = false
+        DispatchQueue.main.async { [screens, gone] in
             screens.close()
+            gone.value = true
             guard let turn else { return }
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { CaptureCover.end(turn) }
         }
@@ -158,11 +203,10 @@ private final class MacCurtain: PrivacyCurtain {
     }
 
     /// Not waited for: if macOS took its time, nothing would end the black after `lockLimit`.
-    func lock() -> String? {
+    func lock(again: Int) {
         DispatchQueue.global(qos: .userInteractive).async {
-            if let why = LockNow.lock() { log("privacy screen: this Mac couldn't be locked: \(why)") }
+            if let why = LockNow.lock(again: again) { log("privacy screen: this Mac couldn't be locked: \(why)") }
         }
-        return nil
     }
     var isLocked: Bool { ScreenLock.isLocked }
 

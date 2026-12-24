@@ -59,18 +59,27 @@ pub mod win;
 /// own, so the two systems of a dual-boot PC keep separate pins.
 pub const DEFAULT_PORT: u16 = if cfg!(target_os = "linux") { 7422 } else { 7421 };
 
-/// Locks this computer, for the privacy screen's second process.
-pub fn lock_now() {
+/// Locks this computer, for the privacy screen's second process ([`privacy::Curtain::lock`]).
+pub fn lock_now(again: u32) {
     #[cfg(windows)]
-    let r = win::power::lock().map_err(|e| win::hr(&e));
+    let r = win::power::try_lock(again).map_err(|e| win::hr(&e));
     #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
-    let r = linux::power::lock();
+    let r = linux::power::try_lock(again);
     #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
-    let r = Err::<(), _>("not on this system");
-    log(&match r {
-        Ok(()) => "the host ended while this computer's screens were black; locked".to_string(),
-        Err(e) => format!("this computer couldn't be locked: {e}"),
-    });
+    let r = Err::<(), _>(format!("not on this system ({again})"));
+    if let Err(e) = r {
+        log(&format!("this computer couldn't be locked: {e}"));
+    }
+}
+
+/// The same process asks whether that worked.
+pub fn locked_now() -> bool {
+    #[cfg(windows)]
+    return win::power::locked();
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    return linux::power::locked();
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
+    false
 }
 
 /// One log line on stderr with a wall-clock time stamp (UTC, `HH:MM:SS.mmm`).

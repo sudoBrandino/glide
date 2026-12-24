@@ -9,7 +9,7 @@
 //! | `Glide.exe --session ID [viewer options]` | One viewer session (a saved computer), started by the app on Connect. |
 //! | `Glide.exe --host-agent [host options]` | The host core (lets other computers control this one), headless, started by the app while the switch is on. |
 //! | `Glide.exe --viewer [glide-client options]` | The old glide-client command line (what `glide-client.exe` forwards). |
-//! | `Glide.exe --privacy-guard` | Locks this computer if the host dies while its screens are black (`host::privacy`). |
+//! | `Glide.exe --privacy-guard` | Locks this computer if the host dies while its screens are black, and ends a host that hangs then (`host::privacy`). |
 //! | `Glide.exe --usb-setup …` | The elevated USB sharing step (one UAC prompt, `usb::setup`). |
 
 /// One saved computer per process: `--session ID`.

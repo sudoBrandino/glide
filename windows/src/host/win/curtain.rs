@@ -6,7 +6,7 @@
 //! in front, the hooks don't see the keyboard and mouse. Ctrl+Alt+Del always works.
 
 use super::{hr, power};
-use crate::host::privacy::{Curtain, Event};
+use crate::host::privacy::{in_background, Curtain, Event};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -57,6 +57,8 @@ fn windows_build() -> Option<u32> {
 #[derive(Default)]
 pub struct Shade {
     up: Option<Up>,
+    /// The thread of a window that should be gone.
+    going: Option<JoinHandle<()>>,
 }
 
 struct Up {
@@ -87,10 +89,19 @@ impl Curtain for Shade {
 
     fn uncover(&mut self) {
         if let Some(u) = self.up.take() {
-            // SAFETY: the window belongs to that thread and is gone at the latest when it ends.
+            // SAFETY: only a message to a window, which is gone already or belongs to that thread.
             let _ = unsafe { PostMessageW(Some(HWND(u.hwnd as _)), END, WPARAM(0), LPARAM(0)) };
-            let _ = u.thread.join();
+            self.going = Some(u.thread);
         }
+    }
+
+    /// The window goes at the latest when its thread ends.
+    fn gone(&mut self) -> bool {
+        if self.going.as_ref().is_some_and(|t| !t.is_finished()) {
+            return false;
+        }
+        self.going = None;
+        true
     }
 
     fn event(&mut self) -> Option<Event> {
@@ -101,8 +112,8 @@ impl Curtain for Shade {
         }
     }
 
-    fn lock(&mut self) -> Result<(), String> {
-        power::lock().map_err(|e| hr(&e))
+    fn lock(&mut self, again: u32) {
+        in_background(move || power::try_lock(again).map_err(|e| hr(&e)));
     }
 
     fn locked(&mut self) -> bool {

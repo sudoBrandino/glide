@@ -1217,6 +1217,14 @@ impl View {
                     self.note(&note);
                 }
             }
+            E::NotLocked if self.question.is_none() && self.live() => {
+                let host = self.shared.host_name.lock().unwrap().clone();
+                let asked = self.shared.power.lock().unwrap().not_locked(&host);
+                if let Some((q, chosen)) = asked {
+                    self.ask_in_window(window, Question::before(chosen, q, self.focused, Instant::now()));
+                }
+            }
+            E::NotLocked => {} // the note says it
             E::PairingNotSaved(text) => {
                 eprintln!("{text}");
                 self.note("The pairing couldn’t be saved");

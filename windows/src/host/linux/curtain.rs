@@ -8,7 +8,7 @@
 
 use super::power;
 use super::wl::{wait, Desktop, Output};
-use crate::host::privacy::{Curtain, Event};
+use crate::host::privacy::{in_background, Curtain, Event};
 use crate::util::now_us;
 use std::io::{Seek, Write};
 use std::os::fd::{AsFd, FromRawFd};
@@ -68,6 +68,11 @@ impl Curtain for Gamma {
         COVERS.store(false, Ordering::SeqCst);
     }
 
+    /// The desktop puts the colours back when the connection closes, and that is done.
+    fn gone(&mut self) -> bool {
+        self.0.is_none()
+    }
+
     fn event(&mut self) -> Option<Event> {
         let c = self.0.as_mut()?;
         match c.look() {
@@ -77,8 +82,8 @@ impl Curtain for Gamma {
         }
     }
 
-    fn lock(&mut self) -> Result<(), String> {
-        power::lock()
+    fn lock(&mut self, again: u32) {
+        in_background(move || power::try_lock(again));
     }
 
     fn locked(&mut self) -> bool {

@@ -41,6 +41,8 @@ pub(crate) enum Event {
     HostScreen,
     /// DisplayList or DisplayChanged arrived (§3.5).
     Displays,
+    /// The host's screens show the desktop, and it couldn't be locked (`HostPower::not_locked`).
+    NotLocked,
     /// Paired, but the pairing couldn't be saved: the text for the user.
     PairingNotSaved(String),
 }
@@ -1629,6 +1631,9 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 if let Some(t) = shared.power.lock().unwrap().privacy(on, reason, host) {
                     tx.send(RenderCmd::Toast(t));
                 }
+                if !on && reason == crate::power::PRIVACY_NOT_LOCKED {
+                    platform.post(Event::NotLocked);
+                }
             }
             NetEvent::Msg(HostMsg::DisplayInfo { preference, mode_w, mode_h, hidpi }) => {
                 let d = menu_model::DisplayInfo { preference, mode_w, mode_h, hidpi };
@@ -1895,6 +1900,7 @@ mod tests {
                 Event::HostType => "host type",
                 Event::HostScreen => "host screen",
                 Event::Displays => "displays",
+                Event::NotLocked => "not locked",
                 Event::PairingNotSaved(_) => "pairing not saved",
             };
             self.seen.lock().unwrap().push(name.into());

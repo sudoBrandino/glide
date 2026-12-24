@@ -97,8 +97,11 @@ fn own_session() -> Option<String> {
 /// The program that locks this desktop.
 fn locker() -> Option<&'static str> {
     let name = if hyprland::is_here() { "hyprlock" } else { "swaylock" };
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).any(|d| d.join(name).is_file()).then_some(name)
+    installed(name).then_some(name)
+}
+
+fn installed(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(name).is_file()))
 }
 
 /// Its process is there. The name in /proc is the program's, cut off after 15 characters.
@@ -139,6 +142,23 @@ pub fn lock() -> Result<(), String> {
         }
     }
     let name = locker().ok_or("no program that locks this desktop (hyprlock or swaylock)")?;
+    if locker_runs(name) {
+        return Ok(()); // about to
+    }
+    start(name)
+}
+
+/// For the privacy screen, which has to be sure: the second time the locker itself, without asking the
+/// desktop's setup and waiting for it; then another locker, if this desktop takes it and there is one.
+pub fn try_lock(again: u32) -> Result<(), String> {
+    if again == 0 {
+        return lock();
+    }
+    if locked() {
+        return Ok(());
+    }
+    let other = again >= 2 && hyprland::is_here() && installed("swaylock");
+    let name = if other { Some("swaylock") } else { locker() }.ok_or("no program that locks this desktop")?;
     if locker_runs(name) {
         return Ok(()); // about to
     }

@@ -1421,6 +1421,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             guard phase == .streaming else { return }
             viewerLog("privacy screen: \(on ? "on" : "off") (reason \(reason))")
             if let words = power.privacy(on: on, reason: reason, on: hostType) { toast.show(words, seconds: 6) }
+            if !on, reason == PrivacyReason.notLocked, let q = power.notLocked(on: computerName) { ask(q) }
             renderControls()
         default:
             break

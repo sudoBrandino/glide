@@ -16,7 +16,7 @@ use windows::core::{s, w, Error, BOOL, PWSTR};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SESSION, WTS_INFO_CLASS, WTS_PROCESS_INFOW, WTS_SESSIONSTATE_LOCK,
+    ProcessIdToSessionId, WTSDisconnected, WTSGetActiveConsoleSessionId, WTSSessionInfoEx, WTSINFOEXW, WTSINFOEX_LEVEL1_W, WTS_CURRENT_SESSION, WTS_INFO_CLASS, WTS_PROCESS_INFOW, WTS_SESSIONSTATE_LOCK,
 };
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
@@ -82,15 +82,17 @@ fn secure_screen() -> Screen {
 /// A running program: its session and file name.
 type Program = (u32, String);
 
-/// `WTSEnumerateProcessesW`, `WTSQuerySessionInformationW` and `WTSFreeMemory`.
+/// `WTSEnumerateProcessesW`, `WTSQuerySessionInformationW`, `WTSDisconnectSession` and `WTSFreeMemory`.
 #[derive(Clone, Copy)]
 struct Wts {
     list: ListPrograms,
     query: QuerySession,
+    disconnect: Disconnect,
     free: FreeMemory,
 }
 type ListPrograms = unsafe extern "system" fn(HANDLE, u32, u32, *mut *mut WTS_PROCESS_INFOW, *mut u32) -> BOOL;
 type QuerySession = unsafe extern "system" fn(HANDLE, u32, WTS_INFO_CLASS, *mut PWSTR, *mut u32) -> BOOL;
+type Disconnect = unsafe extern "system" fn(HANDLE, u32, BOOL) -> BOOL;
 type FreeMemory = unsafe extern "system" fn(*mut std::ffi::c_void);
 
 /// Loaded when it's needed, from System32, and kept. Glide must not be linked to wtsapi32.dll: that
@@ -107,11 +109,13 @@ fn wts() -> Result<Wts, Error> {
         let lib = LoadLibraryExW(w!("wtsapi32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
         let list = GetProcAddress(lib, s!("WTSEnumerateProcessesW")).ok_or_else(Error::from_thread)?;
         let query = GetProcAddress(lib, s!("WTSQuerySessionInformationW")).ok_or_else(Error::from_thread)?;
+        let disconnect = GetProcAddress(lib, s!("WTSDisconnectSession")).ok_or_else(Error::from_thread)?;
         let free = GetProcAddress(lib, s!("WTSFreeMemory")).ok_or_else(Error::from_thread)?;
         let list: ListPrograms = std::mem::transmute(list);
         let query: QuerySession = std::mem::transmute(query);
+        let disconnect: Disconnect = std::mem::transmute(disconnect);
         let free: FreeMemory = std::mem::transmute(free);
-        Wts { list, query, free }
+        Wts { list, query, disconnect, free }
     };
     Ok(*WTS.get_or_init(|| f))
 }
@@ -119,17 +123,32 @@ fn wts() -> Result<Wts, Error> {
 /// Whether this session is locked. If Windows doesn't say, it counts as not locked: a viewer must not
 /// lose its input at the desktop over a question that failed.
 pub(super) fn locked() -> bool {
-    let Ok(wts) = wts() else { return false };
+    session().is_some_and(|i| i.SessionFlags == WTS_SESSIONSTATE_LOCK as i32)
+}
+
+/// Whether this session has no screen, neither here nor somewhere else.
+pub(super) fn disconnected() -> bool {
+    session().is_some_and(|i| i.SessionState == WTSDisconnected)
+}
+
+/// Takes this session off the screen. Its programs go on.
+pub(super) fn disconnect() -> Result<(), Error> {
+    // SAFETY: no handle means this PC; otherwise numbers.
+    unsafe { (wts()?.disconnect)(HANDLE::default(), WTS_CURRENT_SESSION, false.into()) }.ok()
+}
+
+fn session() -> Option<WTSINFOEX_LEVEL1_W> {
+    let wts = wts().ok()?;
     let (mut p, mut len) = (PWSTR::null(), 0u32);
     // SAFETY: no handle means this PC; valid out pointers. The buffer holds `len` bytes and is read
     // only if that is the whole structure, whose level 1 is the only one; then it is freed.
     unsafe {
         if (wts.query)(HANDLE::default(), WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut p, &mut len).ok().is_err() || p.is_null() {
-            return false;
+            return None;
         }
         let info = (len as usize >= std::mem::size_of::<WTSINFOEXW>()).then(|| p.0.cast::<WTSINFOEXW>().read_unaligned());
         (wts.free)(p.0.cast());
-        info.is_some_and(|i| i.Level == 1 && i.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32)
+        info.filter(|i| i.Level == 1).map(|i| i.Data.WTSInfoExLevel1)
     }
 }
 

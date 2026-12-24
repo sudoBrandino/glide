@@ -25,9 +25,18 @@ private final class FakeCurtain: PrivacyCurtain {
     func takeBack() { mutex.withLock { taken = true } }
     func cover() -> String? { mutex.withLock { black = true }; return nil }
     func uncover() { mutex.withLock { black = false } }
+    var isGone: Bool { !isBlack }
+    var refusal: UInt8? { nil }
     func event() -> PrivacyEvent? { mutex.withLock { taken ? .takenBack : nil } }
-    func lock() -> String? { mutex.withLock { locked = true }; return nil }
+    func lock(again: Int) { mutex.withLock { locked = true } }
     var isLocked: Bool { mutex.withLock { locked } }
+}
+
+private final class FakeWatcher: PrivacyWatcher {
+    var isAlive: Bool { true }
+    func beat() {}
+    func going() {}
+    func over() {}
 }
 
 private final class Sent {
@@ -54,7 +63,7 @@ private final class Sent {
         return s
     }
 
-    private func privacyHost() -> PrivacyHost { PrivacyHost(curtain: curtain, startGuard: { nil }) }
+    private func privacyHost() -> PrivacyHost { PrivacyHost(curtain: curtain, startGuard: { FakeWatcher() }) }
 
     @Test func offersWhatIsAllowed() async {
         _ = session(privacyHost())
@@ -87,6 +96,12 @@ private final class Sent {
         curtain.takeBack()
         #expect(await sent.has(.privacyState(on: false, reason: PrivacyReason.endedLocally)))
         #expect(curtain.isLocked && !curtain.isBlack)
+    }
+
+    @Test func hidesNothingWithoutTheSecondProcess() async {
+        session(PrivacyHost(curtain: curtain, startGuard: { nil })).hide(true)
+        #expect(await sent.has(.privacyState(on: false, reason: PrivacyReason.noGuard)))
+        #expect(!curtain.isBlack && !curtain.isLocked)
     }
 
     @Test func anotherViewerFindsALockedMac() async {

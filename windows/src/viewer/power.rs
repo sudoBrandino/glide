@@ -132,6 +132,16 @@ impl HostPower {
         (question, Chosen { what, connection: self.connection })
     }
 
+    /// After [`PRIVACY_NOT_LOCKED`]: the person has to know, and may try to lock it.
+    pub fn not_locked(&self, host: &str) -> Option<(Question, Chosen)> {
+        if self.caps.as_ref()?.actions & Action::Lock.bit() == 0 {
+            return None; // it was said before the screens went black
+        }
+        let title = format!("“{host}” is NOT locked");
+        let text = "Its screens show your desktop again, and locking it didn’t work. Anyone there can use it until it is locked.".into();
+        Some((Question { title, text, yes: "Lock it now", danger: false }, Chosen { what: What::Do(Action::Lock), connection: self.connection }))
+    }
+
     /// The person wants it: what to send. None: that connection is over, and the one there is now may
     /// be to another computer.
     pub fn confirmed(&mut self, c: Chosen) -> Option<ClientMsg> {
@@ -191,7 +201,10 @@ impl HostPower {
             PRIVACY_ASKED if was => format!("The screens of {the} show the desktop again"),
             PRIVACY_ASKED => return None,
             PRIVACY_ENDED_LOCALLY => format!("Somebody at {the} took it back. It is locked now"),
-            PRIVACY_NOT_LOCKED => format!("The screens of {the} show the desktop again, and it couldn’t be locked"),
+            PRIVACY_NOT_LOCKED => format!("{} is NOT locked: its screens show the desktop, and locking it didn’t work", capital(the)),
+            PRIVACY_NO_GUARD if was => format!("The part of Glide that locks {the} after a crash stopped working, so it is locked now and its screens aren’t black any more"),
+            PRIVACY_NO_GUARD => format!("Glide doesn’t hide the screen of {the}: the part that would lock it after a crash didn’t start there"),
+            PRIVACY_NO_PASSWORD => format!("Glide doesn’t hide the screen of {the}: it is set not to ask for a password after locking"),
             PRIVACY_LOCKED if was => format!("{} is locked, so its screens aren’t black any more", capital(the)),
             PRIVACY_LOCKED => format!("{} is locked: its screens show nothing of yours", capital(the)),
             PRIVACY_NOT_ALLOWED if was => format!("Hiding the screen was turned off on {the}. It is locked now"),
@@ -394,6 +407,20 @@ mod tests {
         assert!(windows.contains("notifications, the Start menu") && windows.contains("if it has a password") && windows.contains("presses Esc"), "{windows}");
         assert!(ask(0).unwrap().contains("as you left it"));
         assert!(ask(PRIVACY_ENDS_ON_USE).unwrap().contains("uses the keyboard or mouse"));
+    }
+
+    #[test]
+    fn an_open_computer_is_said_clearly() {
+        let mut h = host(caps(Action::Lock.bit(), 0, PRIVACY_AVAILABLE));
+        h.privacy(true, 0, None);
+        assert!(h.privacy(false, PRIVACY_NOT_LOCKED, None).unwrap().contains("NOT locked"));
+        let (q, chosen) = h.not_locked("Studio").unwrap();
+        assert_eq!((q.title.as_str(), q.yes), ("“Studio” is NOT locked", "Lock it now"));
+        assert_eq!(h.confirmed(chosen), Some(ClientMsg::PowerCommand { action: Action::Lock.wire() }));
+        assert!(host(caps(0, 0, PRIVACY_AVAILABLE)).not_locked("Studio").is_none(), "it can't lock itself");
+        for why in [PRIVACY_NO_GUARD, PRIVACY_NO_PASSWORD] {
+            assert!(h.privacy(false, why, None).unwrap().contains("doesn’t hide the screen"));
+        }
     }
 
     #[test]

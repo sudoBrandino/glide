@@ -101,6 +101,7 @@ for every computer. On Linux:
 - Hiding the screen needs Hyprland, Sway or another desktop with `wlr-gamma-control` and `ext-idle-notify`. Any key
   or mouse movement at this PC takes it back and locks it. A black monitor can't show a text that says so. While a
   color filter such as hyprsunset runs, it can't start: only one program can use the monitors' color tables.
+  [More limits](USER_GUIDE.md#hide-the-screen).
 - To turn it off, set `"power": {"enabled": false}` or `"privacyScreen": {"enabled": false}` in
   `~/.config/glide/host.json`. Both apply at once.
 

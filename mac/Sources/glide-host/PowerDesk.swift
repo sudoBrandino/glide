@@ -201,22 +201,48 @@ struct MacPowerDesk: PowerDesk {
 
 /// Locking this Mac.
 enum LockNow {
-    /// Starts it (`ScreenLock.isLocked` says when it's done), or says why it can't.
-    static func lock() -> String? {
-        // What the Apple menu's Lock Screen does; there is no public call for it.
+    /// Starts it (`ScreenLock.isLocked` says when it's done), or says why it can't. `again`: how often that
+    /// didn't lock it; every other time, the second way comes first.
+    static func lock(again: Int = 0) -> String? {
+        if again % 2 == 0 { return system() || shortcut() ? nil : "macOS didn't lock the screen" }
+        return shortcut() || system() ? nil : "macOS didn't lock the screen"
+    }
+
+    /// What the Apple menu's Lock Screen does; there is no public call for it.
+    private static func system() -> Bool {
         typealias Lock = @convention(c) () -> Int32
-        if let login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
-           let f = dlsym(login, "SACLockScreenImmediate"), unsafeBitCast(f, to: Lock.self)() == 0 {
-            return nil
-        }
-        // Its shortcut, Control-Command-Q.
-        guard AXIsProcessTrusted() else { return "macOS didn't lock the screen" }
-        for down in [true, false] {
-            guard let e = CGEvent(keyboardEventSource: nil, virtualKey: 12, keyDown: down) else { return "macOS didn't lock the screen" }
+        guard let login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
+              let f = dlsym(login, "SACLockScreenImmediate") else { return false }
+        return unsafeBitCast(f, to: Lock.self)() == 0
+    }
+
+    /// Its shortcut, Control-Command-Q.
+    private static func shortcut() -> Bool {
+        guard AXIsProcessTrusted(), let down = CGEvent(keyboardEventSource: nil, virtualKey: 12, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 12, keyDown: false) else { return false }
+        for e in [down, up] {
             e.flags = [.maskControl, .maskCommand]
             e.post(tap: .cghidEventTap)
         }
-        return nil
+        return true
+    }
+
+    /// System Settings → Lock Screen → "Require password…". nil: macOS doesn't say.
+    static func passwordAfterLock() -> PasswordAfterLock? {
+        let p = Process(), out = Pipe(), over = DispatchSemaphore(value: 0)
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/sysadminctl")
+        p.arguments = ["-screenLock", "status"]
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = out
+        p.standardError = out
+        p.terminationHandler = { _ in over.signal() }
+        guard (try? p.run()) != nil else { return nil }
+        guard over.wait(timeout: .now() + 2) == .success else {
+            p.terminate()
+            return nil
+        }
+        // One line: it fits into the pipe.
+        return PasswordAfterLock.parse(String(decoding: out.fileHandleForReading.availableData, as: UTF8.self))
     }
 
     /// Whether the lock keeps anybody out.

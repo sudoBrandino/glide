@@ -143,7 +143,7 @@ private func hostPowerTests() {
         _ = p.offered(PowerCaps(privacy: f))
         check(p.choseHiding(on: "PC").question?.text.contains(words) == true, "privacy: says first: \(words)")
     }
-    for r in UInt8(0)...6 {
+    for r in UInt8(0)...8 {
         var on = HostPower(); on.connected(host: mac)
         _ = on.privacy(on: true, reason: 0, on: .windows)
         let text = on.privacy(on: false, reason: r, on: .windows)
@@ -151,6 +151,13 @@ private func hostPowerTests() {
         on.connected(host: mac)
         check(on.offered(full) == nil, "privacy: not started again after it ended (\(r))")
     }
+
+    var open = HostPower(); open.connected(host: mac)
+    check(open.notLocked(on: "Studio") == nil, "privacy: no offer to lock where that isn't offered")
+    _ = open.offered(full)
+    check(open.privacy(on: false, reason: PrivacyReason.notLocked, on: .mac)?.contains("is NOT locked") == true
+          && open.notLocked(on: "Studio")?.question?.title == "“Studio” is NOT locked"
+          && sends(open.confirmed(open.notLocked(on: "Studio")!.chosen), "d101"), "privacy: a computer that is open is said clearly, and can be locked")
 
     let ends: [(PowerAction, HostPower.Ended?)] = [(.lock, nil), (.sleep, .asleep), (.signOut, .signedOut), (.restart, .restarting), (.shutDown, .off)]
     for (a, e) in ends {
@@ -165,11 +172,24 @@ private func hostPowerTests() {
 }
 
 private final class FakeCurtain: PrivacyCurtain {
-    var black = false, isLocked = false, locks = true, problem: String?, next: PrivacyEvent?, asked = 0
+    var black = false, isLocked = false, locks = true, problem: String?, next: PrivacyEvent?, refusal: UInt8?
+    /// The windows hang.
+    var sticks = false
+    /// How each try to lock was asked for.
+    var tries: [Int] = []
+    var asked: Int { tries.count }
     func cover() -> String? { black = problem == nil; return problem }
-    func uncover() { black = false }
+    func uncover() { black = black && sticks }
+    var isGone: Bool { !black }
     func event() -> PrivacyEvent? { defer { next = nil }; return next }
-    func lock() -> String? { asked += 1; if locks { isLocked = true }; return locks ? nil : "no" }
+    func lock(again: Int) { tries.append(again); if locks { isLocked = true } }
+}
+
+private final class FakeWatcher: PrivacyWatcher {
+    var isAlive = true, said = ""
+    func beat() { said += "b" }
+    func going() { said += "g" }
+    func over() { said += "." }
 }
 
 private func privacyMachineTests() {
@@ -178,24 +198,29 @@ private func privacyMachineTests() {
     final class Rig {
         let c = FakeCurtain()
         var m: PrivacyMachine!
-        var told: [String] = [], guards = 0
+        var told: [String] = [], guards: [FakeWatcher] = [], guarding = true, dead = 0
         init() {
-            m = PrivacyMachine(curtain: c, startGuard: { [unowned self] in guards += 1; return { self.guards -= 1 } }, log: { _ in })
+            m = PrivacyMachine(curtain: c, startGuard: { [unowned self] in
+                guard guarding else { return nil }
+                guards.append(FakeWatcher())
+                return guards.last
+            }, die: { [unowned self] in dead += 1 }, log: { _ in })
             m.began(viewer: Data([1]), session: 1, now: 0) { [unowned self] on, r in told.append("\(on ? 1 : 0)\(r)") }
         }
-        func on() { m.turnOn(viewer: Data([1])); told = [] }
+        func on() { m.turnOn(viewer: Data([1]), now: 0); told = [] }
+        var over: Bool { guards.allSatisfy { $0.said.hasSuffix("g.") } }
     }
     var r = Rig()
-    r.m.turnOn(viewer: a)
-    check(r.c.black && r.told == ["10"] && r.guards == 1, "privacy screen: on, with a second process watching")
-    r.m.turnOff()
-    check(!r.c.black && r.told == ["10", "00"] && r.c.asked == 0 && r.guards == 0 && r.m.isOff, "privacy screen: the viewer's own stop doesn't lock")
+    r.m.turnOn(viewer: a, now: 0)
+    check(r.c.black && r.told == ["10"] && r.guards.count == 1, "privacy screen: on, with a second process watching")
+    r.m.turnOff(now: 0)
+    check(!r.c.black && r.told == ["10", "00"] && r.c.asked == 0 && r.over && r.m.isOff, "privacy screen: the viewer's own stop doesn't lock")
 
     r = Rig(); r.on(); r.c.next = .takenBack; r.c.locks = false
     r.m.tick(now: 1)
     check(r.c.black && r.c.asked == 1 && r.told.isEmpty, "privacy screen: taking it back locks first")
     r.c.isLocked = true; r.m.tick(now: 1.5)
-    check(!r.c.black && r.told == ["01"] && r.guards == 0, "privacy screen: and shows the screen when it is locked")
+    check(!r.c.black && r.told == ["01"] && r.over, "privacy screen: and shows the screen when it is locked")
 
     r = Rig(); r.on(); r.c.next = .takenBack; r.c.locks = false
     r.m.tick(now: 1); r.m.tick(now: 5.9)
@@ -209,11 +234,11 @@ private func privacyMachineTests() {
 
     r = Rig(); r.on(); r.c.isLocked = true; r.m.tick(now: 1)
     check(!r.c.black && r.told == ["05"] && r.c.asked == 0, "privacy screen: a locked Mac needs none")
-    r.told = []; r.m.turnOn(viewer: a)
+    r.told = []; r.m.turnOn(viewer: a, now: 1)
     check(!r.c.black && r.told == ["05"], "privacy screen: nor does it start on one")
 
-    r = Rig(); r.c.problem = "no"; r.m.turnOn(viewer: a)
-    check(r.told == ["02"] && r.guards == 0 && r.m.isOff, "privacy screen: not possible")
+    r = Rig(); r.c.problem = "no"; r.m.turnOn(viewer: a, now: 0)
+    check(r.told == ["02"] && r.over && r.m.isOff, "privacy screen: not possible")
 
     r = Rig(); r.on(); r.m.ended(session: 1, now: 1); r.m.tick(now: 10.9)
     check(r.c.black, "privacy screen: stays for a short interruption")
@@ -239,7 +264,60 @@ private func privacyMachineTests() {
     r = Rig(); r.m.forbid(now: 1); r.m.finish(now: 1)
     check(r.c.asked == 0 && r.told.isEmpty && r.m.isOff, "privacy screen: nothing to end while it is off")
     r = Rig(); r.on(); r.m.finish(now: 1); r.m.tick(now: 1.1)
-    check(r.c.isLocked && !r.c.black && r.guards == 0, "privacy screen: quitting locks")
+    check(r.c.isLocked && !r.c.black && r.over, "privacy screen: quitting locks")
+    privacyGuardTests()
+
+    r = Rig(); r.guarding = false; r.m.turnOn(viewer: a, now: 0)
+    check(!r.c.black && r.told == ["06"] && r.m.isOff, "privacy screen: nothing is hidden without the second process")
+    r = Rig(); r.c.refusal = PrivacyReason.noPassword; r.m.turnOn(viewer: a, now: 0)
+    check(!r.c.black && r.told == ["07"] && r.guards.isEmpty, "privacy screen: nor if locking asks for no password")
+
+    r = Rig(); r.on()
+    for i in 0..<31 { r.m.tick(now: Double(i) / 10) }
+    check(r.guards[0].said == "bbbb", "privacy screen: the second process hears once a second that all is well")
+    r.guards[0].isAlive = false; r.m.tick(now: 11)
+    check(r.guards.count == 2 && r.c.black && r.told.isEmpty, "privacy screen: a second process that ends is started again")
+    r.guards[1].isAlive = false; r.m.tick(now: 12)
+    check(r.guards.count == 2 && r.c.black && r.c.asked == 1, "privacy screen: if it ends again at once, the Mac is locked")
+    r.m.tick(now: 12.1)
+    check(!r.c.black && r.told == ["06"], "privacy screen: and the viewer hears why")
+    r = Rig(); r.on(); r.guards[0].isAlive = false; r.guarding = false; r.m.tick(now: 60)
+    check(r.c.asked == 1, "privacy screen: so it is if it can't be started again")
+
+    r = Rig(); r.on(); r.c.next = .takenBack; r.c.locks = false
+    for i in 0..<50 { r.m.tick(now: 1 + Double(i) / 10) }
+    check(r.c.tries == [0, 1, 2, 3] && r.c.black, "privacy screen: a lock that doesn't come is tried again")
+
+    r = Rig(); r.on(); r.c.sticks = true; r.c.next = .takenBack
+    r.m.tick(now: 1); r.m.tick(now: 1.1)
+    check(r.m.isOver && !r.m.isOff && r.told.isEmpty && r.guards[0].said == "g", "privacy screen: not over before the black is really gone")
+    r.m.tick(now: 13)
+    check(r.dead == 0, "privacy screen: the second process has its time first")
+    r.m.tick(now: 13.1)
+    check(r.dead == 1, "privacy screen: black that doesn't go away ends Glide")
+    r.c.black = false; r.m.tick(now: 13.2)
+    check(r.m.isOff && r.told == ["01"] && r.over, "privacy screen: over when it is gone")
+}
+
+private func privacyGuardTests() {
+    /// What the second process makes of `said`; then the pipe is closed, or nothing comes any more.
+    func end(_ said: String, open: Bool = false) -> PrivacyGuard.End {
+        let pipe = Pipe()
+        try? pipe.fileHandleForWriting.write(contentsOf: Data(said.utf8))
+        if !open { try? pipe.fileHandleForWriting.close() }
+        defer { try? pipe.fileHandleForWriting.close() }
+        return PrivacyGuard.listen(hung: 0.1, gone: 0.05) { (try? pipe.fileHandleForReading.read(upToCount: 1))?.first }
+    }
+    check(end("bbg.") == .over, "privacy guard: told that it is over")
+    check(end("") == .died && end("bg") == .died && end("x", open: true) == .died, "privacy guard: notices the end of the host")
+    check(end("bb", open: true) == .hangs && end("bg", open: true) == .hangs, "privacy guard: notices a host that hangs")
+
+    let words: [(String, PasswordAfterLock?)] = [
+        ("2026-12-24 12:00:00.000 sysadminctl[1:2] screenLock delay is immediate\n", .atOnce), ("screenLock is off", .never),
+        ("screenLock delay is 300 seconds", .after(seconds: 300)), ("screenLock delay is 0 seconds", .atOnce),
+        ("screenLock delay is", nil), ("sysadminctl: not known", nil), ("", nil),
+    ]
+    for (said, means) in words { check(PasswordAfterLock.parse(said) == means, "password after locking: “\(said.trimmingCharacters(in: .newlines))”") }
 }
 
 private func localInputTests() {
@@ -256,10 +334,4 @@ private func localInputTests() {
           && f.see(.buttonDown(1), sender: 0, at: 1) == .drop && f.see(.buttonUp(1), sender: 0, at: 1) == .drop, "local input: a dropped press has no release")
     check(f.see(.modifiers(shift | command), sender: 0, at: 2) == .drop && f.see(.modifiers(shift), sender: 0, at: 2) == .drop
           && f.see(.modifiers(0), sender: 0, at: 2) == .pass && f.see(.modifiers(shift), sender: 0, at: 2) == .drop, "local input: modifiers only come up")
-    let pipe = Pipe()
-    PrivacyGuard.release(pipe.fileHandleForWriting)
-    check(PrivacyGuard.wait(pipe.fileHandleForReading), "privacy guard: told that it is over")
-    let dead = Pipe()
-    try? dead.fileHandleForWriting.close()
-    check(!PrivacyGuard.wait(dead.fileHandleForReading), "privacy guard: notices the end of the host")
 }

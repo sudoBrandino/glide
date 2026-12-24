@@ -30,6 +30,10 @@ pub const PRIVACY_FAILED: u8 = 2;
 pub const PRIVACY_NOT_ALLOWED: u8 = 3;
 pub const PRIVACY_NOT_LOCKED: u8 = 4;
 pub const PRIVACY_LOCKED: u8 = 5;
+/// Nothing would lock the computer if Glide crashed there.
+pub const PRIVACY_NO_GUARD: u8 = 6;
+/// Locking the computer wouldn't make it ask for a password.
+pub const PRIVACY_NO_PASSWORD: u8 = 7;
 
 pub const CARD_UNKNOWN: u8 = 0;
 pub const CARD_WIRED: u8 = 1;
