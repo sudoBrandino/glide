@@ -1,0 +1,833 @@
+{
+ "comment": "Made by tools/glide_away.py from docs/AWAY_PROTOCOL.md. bytes are hex; null = refused.",
+ "links": [
+  {
+   "text": "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": {
+    "tls": true,
+    "origin": "meet.example.org:443",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "https://meet.example.org#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": {
+    "tls": true,
+    "origin": "meet.example.org:443",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": {
+    "tls": true,
+    "origin": "meet.example.org:443",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "HTTPS://Meet.Example.ORG:443/#aebagbafaydqqcikbmga2dqpca",
+   "is": {
+    "tls": true,
+    "origin": "meet.example.org:443",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "  https://meet.example.org:8443/#AEBAGBAFAYDQQCIKBMGA2DQPCA\n",
+   "is": {
+    "tls": true,
+    "origin": "meet.example.org:8443",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "https://meet.example.org:8443/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "https://meet.example.org/#aeba-gbaf aydq-qcik-bmga-2dqp-ca",
+   "is": {
+    "tls": true,
+    "origin": "meet.example.org:443",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "https://192.168.1.20:8443/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": {
+    "tls": true,
+    "origin": "192.168.1.20:8443",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "https://192.168.1.20:8443/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "https://[2001:DB8::5]:8443/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": {
+    "tls": true,
+    "origin": "[2001:db8::5]:8443",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "https://[2001:db8::5]:8443/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "[::1]/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": {
+    "tls": true,
+    "origin": "[::1]:443",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "https://[::1]/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "http://127.0.0.1:8080/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": {
+    "tls": false,
+    "origin": "127.0.0.1:8080",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "http://127.0.0.1:8080/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "http://[::1]/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": {
+    "tls": false,
+    "origin": "[::1]:80",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "http://[::1]/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "http://127.8.9.10/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": {
+    "tls": false,
+    "origin": "127.8.9.10:80",
+    "key": "AEBAGBAFAYDQQCIKBMGA2DQPCA",
+    "text": "http://127.8.9.10/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+   }
+  },
+  {
+   "text": "",
+   "is": null
+  },
+  {
+   "text": "#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org/",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org/#",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org/x#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org/?a=b#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://user@meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org//#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "ftp://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "wss://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "http://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "http://localhost/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "http://192.168.1.20/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org:0/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org:65536/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org:/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org:+1/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://[::1/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://::1/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://[fe80::1%25eth0]/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://[12345::]/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://1.2.3/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://1.2.3.256/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://01.2.3.4/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://meet..example/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://-meet.example/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.example/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://m\u00e4et.example/#AEBAGBAFAYDQQCIKBMGA2DQPCA",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPC",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCAA",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCB",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPC1",
+   "is": null
+  },
+  {
+   "text": "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA#",
+   "is": null
+  }
+ ],
+ "keys": {
+  "host_private": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+  "host_public": "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c",
+  "viewer_private": "65666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081828384",
+  "viewer_public": "5714769d116bf76436ae74bc793d2c30ad1903c59ac5273805c7e2698b410c36",
+  "shared": "c9ea6a3f79a000b60b076d4afc990b272f3f0b5aaa3f0b8713c209273e363863",
+  "pair": "7c5d449000d241f9992bd60ef4cda121ce230efbfcb55e51e30abe02f97bac10",
+  "ring_key": "3f943a6392f3a5d803d507f2d7ce43ef1b1bc0ab740decb65ffa068dc214f2f8",
+  "ans_key": "46fefa9b7f4bfe441032071b4adb2ab8f629f11c337538508a5526c4c32a18f0",
+  "boxes": [
+   {
+    "origin": "meet.example.org:443",
+    "box": "a74a43cfbf8cd84e209cacee621b94f0a2ef96b96b4641dc5f154d07bead8201"
+   },
+   {
+    "origin": "other.example.org:443",
+    "box": "15398dc8ca59e3db1818db93883641b57bc3c9b5b1ea97e7676ed829a9a09ab3"
+   },
+   {
+    "origin": "[::1]:8443",
+    "box": "08a575863f967f2cc2eca39ee88752fae5eb2354f5acdff44c3185d9972a0fa3"
+   }
+  ],
+  "n_v": "000102030405060708090a0b0c0d0e0f",
+  "n_h": "404142434445464748494a4b4c4d4e4f",
+  "key_v2h": "ac12487afd0916a02edb4ff0dfdaacd4c6af43c2fbee854adbd5e925cbee989a",
+  "key_h2v": "84b578ff10a7e4e44b13e86684b03248a0c4d74da97a8137ea15b2154809bbe7"
+ },
+ "low_order_public_keys": [
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+  "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+ ],
+ "ring": {
+  "box": "a74a43cfbf8cd84e209cacee621b94f0a2ef96b96b4641dc5f154d07bead8201",
+  "nonce": "202122232425262728292a2b",
+  "n_v": "000102030405060708090a0b0c0d0e0f",
+  "sealed": "202122232425262728292a2b1e3a6fd3f3ad821fc456780a39e9179cde78d0acd4a05ab48f5ad7de52cc736ea0"
+ },
+ "answer": {
+  "box": "a74a43cfbf8cd84e209cacee621b94f0a2ef96b96b4641dc5f154d07bead8201",
+  "nonce": "303132333435363738393a3b",
+  "n_v": "000102030405060708090a0b0c0d0e0f",
+  "status": 0,
+  "n_h": "404142434445464748494a4b4c4d4e4f",
+  "sealed": "303132333435363738393a3b0f76dfc68dbe25524089820cfc2ec6c4a892046c72815ef9bcac56c93e88b0c1980f"
+ },
+ "open_ring": [
+  {
+   "name": "ring",
+   "sealed": "202122232425262728292a2b1e3a6fd3f3ad821fc456780a39e9179cde78d0acd4a05ab48f5ad7de52cc736ea0",
+   "n_v": "000102030405060708090a0b0c0d0e0f"
+  },
+  {
+   "name": "with more fields",
+   "sealed": "202122232425262728292a2b1e3a6fd3f3ad821fc456780a39e9179cdea24d8a183b0edd4e9d935439d92f1bbe3bfade1ee1",
+   "n_v": "000102030405060708090a0b0c0d0e0f"
+  },
+  {
+   "name": "version 2",
+   "sealed": "202122232425262728292a2b1d3a6fd3f3ad821fc456780a39e9179cde447791f5354cdeaeea59ad10553278e7",
+   "n_v": null
+  },
+  {
+   "name": "another box",
+   "sealed": "202122232425262728292a2b1e3a6fd3f3ad821fc456780a39e9179cdeff0fb86a8e506ab6cfb22407b4569b84",
+   "n_v": null
+  },
+  {
+   "name": "an answer",
+   "sealed": "303132333435363738393a3b0f76dfc68dbe25524089820cfc2ec6c4a892046c72815ef9bcac56c93e88b0c1980f",
+   "n_v": null
+  },
+  {
+   "name": "cut short",
+   "sealed": "202122232425262728292a2b1e3a6fd3f3ad821fc456780a39e9179cde78d0acd4a05ab48f5ad7de52cc736e",
+   "n_v": null
+  },
+  {
+   "name": "nothing",
+   "sealed": "",
+   "n_v": null
+  },
+  {
+   "name": "one bit",
+   "sealed": "202122232425262728292a2b1e3a6fd3f3ad821fc556780a39e9179cde78d0acd4a05ab48f5ad7de52cc736ea0",
+   "n_v": null
+  },
+  {
+   "name": "short text",
+   "sealed": "202122232425262728292a2b1e3a6fd3f3ad821fc456780a39e9179ce364f376f5ac7a26314b7872b3dd7c40",
+   "n_v": null
+  }
+ ],
+ "open_answer": [
+  {
+   "name": "yes",
+   "sealed": "303132333435363738393a3b0f76dfc68dbe25524089820cfc2ec6c4a892046c72815ef9bcac56c93e88b0c1980f",
+   "is": {
+    "status": 0,
+    "n_h": "404142434445464748494a4b4c4d4e4f"
+   }
+  },
+  {
+   "name": "busy",
+   "sealed": "303132333435363738393a3b0f779f87cffd611706ceca45b6658a89e6dde78bb8534744e1c18e6fa8ce3d6e5854",
+   "is": {
+    "status": 1,
+    "n_h": "00000000000000000000000000000000"
+   }
+  },
+  {
+   "name": "not now, more fields",
+   "sealed": "303132333435363738393a3b0f749f87cffd611706ceca45b6658a89e6dd67b945b3f4c91116207b5d9b723e4e05b2cf832eb1",
+   "is": {
+    "status": 2,
+    "n_h": "00000000000000000000000000000000"
+   }
+  },
+  {
+   "name": "to another ring",
+   "sealed": "303132333435363738393a3b0f76dfc68dbe25524089820cfc2ec6c4a8928a7e58f04ae9568d3e889ab1fbbed53d",
+   "is": null
+  },
+  {
+   "name": "a ring",
+   "sealed": "202122232425262728292a2b1e3a6fd3f3ad821fc456780a39e9179cde78d0acd4a05ab48f5ad7de52cc736ea0",
+   "is": null
+  }
+ ],
+ "meet": [
+  {
+   "message": {
+    "type": "welcome",
+    "flags": 1,
+    "relay_kbps": 20000,
+    "stun": [
+     "meet.example.org:3478",
+     "stun.example.net:3478"
+    ]
+   },
+   "bytes": "100101204e00000215006d6565742e6578616d706c652e6f72673a3334373815007374756e2e6578616d706c652e6e65743a33343738"
+  },
+  {
+   "message": {
+    "type": "welcome",
+    "flags": 0,
+    "relay_kbps": 0,
+    "stun": []
+   },
+   "bytes": "1001000000000000"
+  },
+  {
+   "message": {
+    "type": "wait",
+    "boxes": [
+     "a74a43cfbf8cd84e209cacee621b94f0a2ef96b96b4641dc5f154d07bead8201",
+     "15398dc8ca59e3db1818db93883641b57bc3c9b5b1ea97e7676ed829a9a09ab3"
+    ]
+   },
+   "bytes": "0102a74a43cfbf8cd84e209cacee621b94f0a2ef96b96b4641dc5f154d07bead820115398dc8ca59e3db1818db93883641b57bc3c9b5b1ea97e7676ed829a9a09ab3"
+  },
+  {
+   "message": {
+    "type": "wait",
+    "boxes": []
+   },
+   "bytes": "0100"
+  },
+  {
+   "message": {
+    "type": "ring",
+    "call": 7,
+    "box": "a74a43cfbf8cd84e209cacee621b94f0a2ef96b96b4641dc5f154d07bead8201",
+    "sealed": "202122232425262728292a2b1e3a6fd3f3ad821fc456780a39e9179cde78d0acd4a05ab48f5ad7de52cc736ea0"
+   },
+   "bytes": "0207000000a74a43cfbf8cd84e209cacee621b94f0a2ef96b96b4641dc5f154d07bead8201202122232425262728292a2b1e3a6fd3f3ad821fc456780a39e9179cde78d0acd4a05ab48f5ad7de52cc736ea0"
+  },
+  {
+   "message": {
+    "type": "answer",
+    "call": 16909060,
+    "sealed": "303132333435363738393a3b0f76dfc68dbe25524089820cfc2ec6c4a892046c72815ef9bcac56c93e88b0c1980f"
+   },
+   "bytes": "0304030201303132333435363738393a3b0f76dfc68dbe25524089820cfc2ec6c4a892046c72815ef9bcac56c93e88b0c1980f"
+  },
+  {
+   "message": {
+    "type": "data",
+    "call": 7,
+    "packets": [
+     "c511111111111111111111111111111111111111111111111111111111111111111111111111111111",
+     "c5"
+    ]
+   },
+   "bytes": "04070000002900c5111111111111111111111111111111111111111111111111111111111111111111111111111111110100c5"
+  },
+  {
+   "message": {
+    "type": "end",
+    "call": 7,
+    "reason": 3
+   },
+   "bytes": "050700000003"
+  }
+ ],
+ "meet_bad": [
+  "",
+  "10",
+  "1002000000000000",
+  "10010100000000050000",
+  "1001010000000001ff00",
+  "10010100000000010100ff",
+  "0141",
+  "010100000000000000000000000000000000000000000000000000000000000000",
+  "010000",
+  "02000000000000000000000000000000000000000000000000000000000000000000000000",
+  "02000000000000000000000000000000000000000000000000000000000000000000000000111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111",
+  "0300000000",
+  "0400000000",
+  "04000000000000",
+  "0400000000b10400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+  "0400000000050000",
+  "05000000000300",
+  "0500000000",
+  "0600000000"
+ ],
+ "packets": [
+  {
+   "dir": "v2h",
+   "seq": 0,
+   "frames": [
+    {
+     "type": "ping",
+     "id": 1
+    }
+   ],
+   "plain": "0101000000",
+   "packet": "c500000000000000001a2e16af8a94fadc570fbe0dd9ddd2226d2989b018"
+  },
+  {
+   "dir": "h2v",
+   "seq": 0,
+   "frames": [
+    {
+     "type": "pong",
+     "id": 4294967295
+    },
+    {
+     "type": "pad",
+     "len": 10
+    }
+   ],
+   "plain": "02ffffffff0000000000000000000000",
+   "packet": "c500000000000000000c03904664be600f16f82a65ce4a8471a0e5cb58d125a1db4d59c3b5653ee1e1"
+  },
+  {
+   "dir": "v2h",
+   "seq": 1,
+   "frames": [
+    {
+     "type": "stream",
+     "offset": 1099511627776,
+     "data": "68656c6c6f"
+    },
+    {
+     "type": "finish",
+     "length": 1099511627781
+    }
+   ],
+   "plain": "030000000000010000050068656c6c6f040500000000010000",
+   "packet": "c501000000000000001d2a4dc6f5c5de32b4e333bda8015316e532ffec5390995876d9cde636e6c1da962faf82dab601da60"
+  },
+  {
+   "dir": "h2v",
+   "seq": 255,
+   "frames": [
+    {
+     "type": "ack",
+     "largest": 100,
+     "delay_us": 250,
+     "credit": 4194304,
+     "ranges": [
+      [
+       0,
+       3
+      ],
+      [
+       2,
+       5
+      ],
+      [
+       1,
+       1
+      ]
+     ]
+    },
+    {
+     "type": "stream",
+     "offset": 0,
+     "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b"
+    }
+   ],
+   "plain": "056400000000000000fa0000000000400000000000030000000003000000020000000500000001000000010000000300000000000000004c04000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b",
+   "packet": "c5ff000000000000006ad2b26cf4538d791264dff071267f8de0b6b2491d84b30b6cdac70af30df6bf39ff8f54ec2c39c1b4df95a7699f39ead31864a10c1fa44349e717cf6ed581cced4e56371e6d0efad203e6cbb67c1eb3986164cc3bea44af6c121b81aaa4ab6b4f2196ddca65316fdcfda42b6e004c92a004748347ddcb422286f499bbbae377998ef2fd0f3ed22b03f98ea6735fcd9705fc37c0baf551f15e2a535cd3284beda2730a2b7f54cd875d0c373856f851926f36f8d0a475e04690471bbad9806c7fa0a1535f2663df3f7dc09976689859657023e51b2fe3f3e2a317b7e95dc3bfa1f2c3f3f5b3dfdde701cd2aee195ff914d8dbe40f43d90ac12128dc1d1a8bcb665e78c724d3bdb93e05256daa52848227c5d66d009d1e5a3bf8fc7526b2bbc8dcaa765179eef38c59a80954f9002142203a7989317a4bcc55ad608bd45006d59582bccb76134478f66d31b46c3dcad981983b3ae46a678e11c0f4cf388bbf69c836c474ce18e98fd964aa3ce562a03ea474cd833d904888d030d20a289540e656ec4c7f1ad88131a47a9ca84c068911dd86ac778ee37add3d3efddac76565b4a303e253ea4cb1d8e7f49e4ae2c2a5a0aab613374628ce42cac175012ea3d01061fc1cb953ff9d6f3c1fcf8daeaa9d62a3bd9b2d575f4d87b0232e2cff6010abd6322ea3a5d51d625af85fbb2003f1db7029b647bbaa324fa781d06b007a4f20a0d978414f378e1e65b74840907345d3e9f803e7aa0778b736fa561c4f772710891ce0d5a8fcdb99b1f9921300b17e0aee354f0b984c4b38b72aa4426a745ebc2e59d494e1b4e39e06d0fe624a19132961e785c63fae46150c96a9c7acb02409f9dba2791636d8b1e211ed4948da1f52c5375b07f9710dc14cbfef848a98b53d5db87b4175efb5c077163421ed3289e29048100444d9aa3e564ae3caf75cd31cea2c8b3b5d947c75b0bd09a4100034ba069b3e128d7b52518c368904e95f26cae8515ca1aaca16e70cb0630459377f99c6aecca09112612dee0fd2a8ad9692b61895335e6b0dfc0d4d0a8f97481be8b99747f3b3a79915d6dbf58431190cbb097d3cc65d7fc18ba180e3bd2cff519a81a2f342061dab45b0f2f1238811c7c78b2beb0ead4921cb8e26f6360775e2dc8cdaddc3107122923735c8b9f2d2c381809dede6c6c68955acd60e9898eacd057b8e3b3913b31321edeb5b2f9f53a16bb59a60d4dfee4035ac64534f1cd74531e5947821459f5506dd3242249fa1bc13ba34d2bece70201e1d06f18b8cbe26af9aa39f18cf5f917a9a36baba0cea6410052244d76e45d9a68c8ef7a3c69f706eaaa287049001697863e559c55d3bc51a0a6e4d49d87423b90d92251b1c788e9f8a2b28f3947108332ed727b25235aa2e9fbf8e8b3b2d3dc845c95109e677af41f39e98922c0daf73a04b10d6c85b484367647a2de1b08a0ca5d1a1a2c800721b79f9acbfe758b1e93b3f3dc4b34d1a9ed70b31ad9928a3dbddf1a729784bf8dcd1e5a9c4c44de5a71655e34886eac9baf23af5d50679d46ca7d8aae490b0ce3c9597fdc4618567db7ea5519d75c2ccf975f79fab76542e306b9e7fc4f48b2d7636fb76812c668752ba6fe7618c81b1fd70b65e770ed1e842d8e87d145ccd6778cef0f0ee0a52f8"
+  },
+  {
+   "dir": "v2h",
+   "seq": 8589934592,
+   "frames": [
+    {
+     "type": "ack",
+     "largest": 0,
+     "delay_us": 0,
+     "credit": 0,
+     "ranges": [
+      [
+       0,
+       1
+      ]
+     ]
+    }
+   ],
+   "plain": "050000000000000000000000000000000000000000010000000001000000",
+   "packet": "c5000000000200000078312945092f53ed3697f732cf060d66a8b1392fc7579f0c361da2f24643f7c8c3ccd91e6e1330b0e4f548820800"
+  },
+  {
+   "dir": "h2v",
+   "seq": 18446744073709551615,
+   "frames": [
+    {
+     "type": "addresses",
+     "list": [
+      "192.168.1.20:50000",
+      "[2606:4700::1111]:50001"
+     ]
+    },
+    {
+     "type": "close",
+     "reason": 1
+    }
+   ],
+   "plain": "060204c0a8011450c3062606470000000000000000000000111151c30701",
+   "packet": "c5ffffffffffffffff6e1f23b65f7513d030318d2d5e94c8b1cf2d08ba7c62fcf53987d176e1121ba2dfe4f85b6fe8825ba6b1f5f7908e"
+  }
+ ],
+ "frames_bad": [
+  {
+   "name": "unknown type after a good one",
+   "plain": "010100000008",
+   "frames": [
+    {
+     "type": "ping",
+     "id": 1
+    }
+   ]
+  },
+  {
+   "name": "cut ping",
+   "plain": "01010000",
+   "frames": []
+  },
+  {
+   "name": "empty stream",
+   "plain": "0300000000000000000000",
+   "frames": []
+  },
+  {
+   "name": "stream longer than the packet",
+   "plain": "030000000000000000050000000000",
+   "frames": []
+  },
+  {
+   "name": "stream end too large",
+   "plain": "03ffffffffffffff7f010000",
+   "frames": []
+  },
+  {
+   "name": "ack without ranges",
+   "plain": "05000000000000000000000000000000000000000000",
+   "frames": []
+  },
+  {
+   "name": "ack of nothing",
+   "plain": "050000000000000000000000000000000000000000010000000000000000",
+   "frames": []
+  },
+  {
+   "name": "ack first skip",
+   "plain": "050a00000000000000000000000000000000000000010100000001000000",
+   "frames": []
+  },
+  {
+   "name": "ack second skip 0",
+   "plain": "050a000000000000000000000000000000000000000200000000010000000000000001000000",
+   "frames": []
+  },
+  {
+   "name": "ack below 0",
+   "plain": "050000000000000000000000000000000000000000010000000002000000",
+   "frames": []
+  },
+  {
+   "name": "33 ranges",
+   "plain": "05ff0000000000000000000000000000000000000021000000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000010000000100000001000000",
+   "frames": []
+  },
+  {
+   "name": "no addresses",
+   "plain": "0600",
+   "frames": []
+  },
+  {
+   "name": "9 addresses",
+   "plain": "0609040102030400c8040102030400c8040102030400c8040102030400c8040102030400c8040102030400c8040102030400c8040102030400c8040102030400c8",
+   "frames": []
+  },
+  {
+   "name": "family 5",
+   "plain": "0601050102030400c8",
+   "frames": []
+  },
+  {
+   "name": "pad hides the rest",
+   "plain": "0001010000000101000000",
+   "frames": [
+    {
+     "type": "pad",
+     "len": 10
+    }
+   ]
+  }
+ ],
+ "may_send": [
+  {
+   "ip": "8.8.8.8",
+   "port": 50000,
+   "ok": true
+  },
+  {
+   "ip": "8.8.8.8",
+   "port": 1024,
+   "ok": true
+  },
+  {
+   "ip": "8.8.8.8",
+   "port": 1023,
+   "ok": false
+  },
+  {
+   "ip": "8.8.8.8",
+   "port": 53,
+   "ok": false
+  },
+  {
+   "ip": "192.168.1.20",
+   "port": 50000,
+   "ok": true
+  },
+  {
+   "ip": "10.0.0.1",
+   "port": 50000,
+   "ok": true
+  },
+  {
+   "ip": "100.64.0.1",
+   "port": 50000,
+   "ok": true
+  },
+  {
+   "ip": "0.0.0.0",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "0.1.2.3",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "127.0.0.1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "169.254.1.1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "224.0.0.251",
+   "port": 5353,
+   "ok": false
+  },
+  {
+   "ip": "239.1.1.1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "255.255.255.255",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "240.0.0.1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "192.0.2.1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "198.51.100.1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "203.0.113.1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "2606:4700::1111",
+   "port": 50000,
+   "ok": true
+  },
+  {
+   "ip": "fd00::1",
+   "port": 50000,
+   "ok": true
+  },
+  {
+   "ip": "::",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "::1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "fe80::1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "febf::1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "fec0::1",
+   "port": 50000,
+   "ok": true
+  },
+  {
+   "ip": "ff02::1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "2001:db8::1",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "::ffff:8.8.8.8",
+   "port": 50000,
+   "ok": false
+  },
+  {
+   "ip": "64:ff9b::808:808",
+   "port": 50000,
+   "ok": false
+  }
+ ]
+}

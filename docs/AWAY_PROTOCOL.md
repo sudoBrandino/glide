@@ -14,12 +14,13 @@ inside the tunnel, unchanged, from `ClientPreamble` on.
 
 `https://HOST[:PORT]/#KEY`
 
-- `HOST` is a DNS name or an IP address (IPv6 in brackets), `PORT` defaults to 443. The path is empty or `/`.
+- `HOST` is a DNS name in ASCII, an IPv4 address (four plain decimal numbers) or an IPv6 address in brackets.
+  `PORT` defaults to 443 (80 with `http`). The path is empty or `/`.
 - `KEY` is the access key: 16 random bytes in RFC 4648 base32 without padding (26 characters). Apps accept lower
-  case, and ignore spaces and hyphens in it. It is behind `#` so that a browser never sends it.
+  case, and ignore spaces and hyphens in it. The two spare bits of the last character are zero. It is behind `#` so that a browser never sends it.
 - The scheme may be left out. `http://` is accepted only when `HOST` is a loopback IP address (`127.0.0.0/8`,
   `::1`). Anything else (user info, query, another scheme, a key of another length) is an error.
-- The **origin** is `HOST:PORT`, the host in lower case, always with the port. It goes into the key derivation (§2).
+- The **origin** is `HOST:PORT`, the host as written but in lower case, always with the port. It goes into the key derivation (§2).
 
 ## 2. Keys
 
@@ -127,10 +128,10 @@ A packet holds one or more frames, back to back. An unknown or malformed frame d
 - **Reliable:** `Stream`, `Finish`, `Addresses`. A packet that holds one of them is acknowledged, and its frames are sent again
   in a new packet when it is lost. `Ping`, `Pong`, `Ack` and `Close` aren't.
 - **Ack:** `largest` is the highest `seq` received. Going down from it, each pair skips `skip` numbers that didn't
-  arrive and confirms the next `count` (≥ 1). The first `skip` is 0. `credit` is the stream offset up to which the sender of
+  arrive and confirms the next `count` (≥ 1). The first `skip` is 0, later ones are at least 1. `credit` is the stream offset up to which the sender of
   the `Ack` takes data (4 MiB ahead of what it has passed on); it never goes down. An `Ack` goes out after two packets
   to acknowledge, at once when one is missing, and after 5 ms otherwise.
-- Each direction is one stream of bytes. Data past the credit, or that contradicts `Finish`, closes the tunnel.
+- Each direction is one stream of bytes, with offsets under 2^63. Data past the credit, or that contradicts `Finish`, closes the tunnel.
 
 ### 4.3 Paths
 
