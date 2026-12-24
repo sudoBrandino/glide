@@ -350,8 +350,10 @@ impl Service {
     }
 
     pub fn from_window(&mut self, m: FromWindow, now: Tick) -> Vec<FromService> {
-        if let FromWindow::Typed { n, code, may } = m {
-            self.setup.typed(n, code, may, &mut self.list, now);
+        match m {
+            FromWindow::Typed { n, code, may } => self.setup.typed(n, code, may, &mut self.list, now),
+            FromWindow::Screen { mine } => self.setup.on_screen(mine, now),
+            FromWindow::Hello { .. } => {}
         }
         self.setup_says()
     }
@@ -720,9 +722,9 @@ impl Service {
     }
 
     /// The session that needs the helper now, if one does. Any other that runs has to stop. For set-up it shows a code on the
-    /// Ctrl+Alt+Del screen.
+    /// Ctrl+Alt+Del screen, and looks whether that is what is on the screen.
     pub fn needs_helper(&self) -> Option<Session> {
-        self.setup.shows().map(|(s, ..)| s).or_else(|| self.watched.iter().find(|(_, w)| w.needs_helper).map(|(s, _)| *s))
+        self.setup.shows().map(|(s, ..)| s).or_else(|| self.setup.looks()).or_else(|| self.watched.iter().find(|(_, w)| w.needs_helper).map(|(s, _)| *s))
     }
 
     /// The one before must have ended, with its last word.
@@ -809,6 +811,7 @@ impl Service {
         match m {
             FromHelper::Saw { at, view } => {
                 h.saw = Some((at, view));
+                self.setup.saw(h.session, view, at);
                 vec![]
             }
             // The caller writes them to the event log.

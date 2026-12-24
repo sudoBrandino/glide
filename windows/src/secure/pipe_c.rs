@@ -18,6 +18,8 @@ pub enum FromWindow {
     Hello { version: u32 },
     /// The code that the person typed for this viewer, and what it may do from now on.
     Typed { n: u32, code: u32, may: Permissions },
+    /// Whether the window's own desktop is on the screen. At first it is.
+    Screen { mine: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +67,8 @@ pub enum Closed {
     Contested = 7,
     /// Nobody asked for so long.
     TimedOut = 8,
+    /// Something that is neither the window nor Windows' own Ctrl+Alt+Del screen was on the screen.
+    Covered = 9,
 }
 
 fn permissions(p: &Permissions) -> u8 {
@@ -76,6 +80,7 @@ impl FromWindow {
         match self {
             FromWindow::Hello { version } => Put::new(1).u32(*version),
             FromWindow::Typed { n, code, may } => Put::new(2).u32(*n).u32(*code).bytes(&[permissions(may)]),
+            FromWindow::Screen { mine } => Put::new(3).bytes(&[*mine as u8]),
         }
         .0
     }
@@ -92,6 +97,13 @@ impl FromWindow {
                 }
                 FromWindow::Typed { n, code, may: Permissions { prompts: may & 1 != 0, lock: may & 2 != 0 } }
             }
+            3 => FromWindow::Screen {
+                mine: match t.u8() {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Malformed("yes or no")),
+                },
+            },
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -140,6 +152,7 @@ impl ToWindow {
                 6 => Closed::TooManyFailures,
                 7 => Closed::Contested,
                 8 => Closed::TimedOut,
+                9 => Closed::Covered,
                 _ => return Err(Malformed("reason")),
             }),
             _ => return Err(Malformed("unknown type")),
@@ -156,19 +169,19 @@ mod tests {
     #[test]
     fn messages_survive_the_pipe() {
         let may = |prompts, lock| Permissions { prompts, lock };
-        for m in [FromWindow::Hello { version: 1 }, FromWindow::Typed { n: 7, code: 0, may: may(false, true) }, FromWindow::Typed { n: u32::MAX, code: 999_999, may: may(true, true) }] {
+        for m in [FromWindow::Hello { version: 1 }, FromWindow::Typed { n: 7, code: 0, may: may(false, true) }, FromWindow::Typed { n: u32::MAX, code: 999_999, may: may(true, true) }, FromWindow::Screen { mine: true }, FromWindow::Screen { mine: false }] {
             assert_eq!(FromWindow::decode(&m.encode()), Ok(m));
         }
         for m in [FromWindow::Typed { n: 7, code: CODES, may: may(false, true) }, FromWindow::Typed { n: 7, code: 1, may: may(false, false) }] {
             assert!(FromWindow::decode(&m.encode()).is_err(), "{m:?}");
         }
         let failures = [Failure::WrongCode, Failure::NotTyped, Failure::NotConfirmed, Failure::NotSaved].map(|why| ToWindow::Failed { n: 3, why });
-        let ends = [Closed::NotAtThePc, Closed::Policy, Closed::Busy, Closed::NoBroker, Closed::Version, Closed::TooManyFailures, Closed::Contested, Closed::TimedOut].map(ToWindow::Closed);
+        let ends = [Closed::NotAtThePc, Closed::Policy, Closed::Busy, Closed::NoBroker, Closed::Version, Closed::TooManyFailures, Closed::Contested, Closed::TimedOut, Closed::Covered].map(ToWindow::Closed);
         let rest = [ToWindow::Hello { version: 1 }, ToWindow::Ready { account: Text::new("PC\\Kim") }, ToWindow::Asks { n: 1, name: Text::new("Studio Mac") }, ToWindow::Compare { n: 1 }, ToWindow::Done { n: 1 }];
         for m in failures.into_iter().chain(ends).chain(rest) {
             assert_eq!(ToWindow::decode(&m.encode()), Ok(m));
         }
-        for m in [[0; SIZE], [2; SIZE], [7; SIZE]] {
+        for m in [[0; SIZE], [2; SIZE], [3; SIZE], [7; SIZE]] {
             assert!(FromWindow::decode(&m).is_err());
         }
     }

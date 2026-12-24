@@ -4,7 +4,7 @@ use super::super::front::{Act, Front, Pipe};
 use super::super::pipe_a::{Answer, Ask, Reader};
 use super::super::pipe_b::ToService;
 use super::super::pipe_c::FromWindow;
-use super::super::pipe_h::ToHelper;
+use super::super::pipe_h::{FromHelper, ToHelper};
 use super::super::service::Service;
 use super::super::store::tests::{entry, KIM, LEE};
 use super::super::watch::{tests::desktop, Facts, Policy};
@@ -185,6 +185,12 @@ impl Pc {
             let says = self.service.look_at_window(&desktop(1, KIM), Policy::default(), self.now);
             self.broker_hears(says);
         }
+    }
+    /// The window says whether its desktop is on the screen.
+    fn screen(&mut self, mine: bool) {
+        let m = FromWindow::Screen { mine };
+        let says = self.service.from_window(FromWindow::decode(&m.encode()).unwrap(), self.now);
+        self.broker_hears(says);
     }
     fn code_shown(&mut self) -> Option<Option<u32>> {
         std::mem::take(&mut self.helper).into_iter().map(|m| if let ToHelper::Code(c) = m { c.map(|c| c.1) } else { None }).next_back()
@@ -411,4 +417,75 @@ fn a_stop_undoes_what_is_not_finished() {
     pc.writes = false;
     pc.confirms(&mut v, true);
     assert_eq!(pc.service.last_write(), Some(&List::with(vec![entry(9, KIM)])));
+}
+
+/// Only Windows' own desktop with the Ctrl+Alt+Del screen may take the place of the window's.
+#[test]
+fn something_else_on_the_screen_ends_it() {
+    let open = View::Open { program: crate::secure::helper::Program::Lock, pid: 5, prompt: 9 };
+    let elsewhere = View::Elsewhere { for_ms: 0 };
+    let covered = [ToWindow::Closed(Closed::Covered)];
+    // What the helper sees every half second, and whether set-up is over after that.
+    for (what, views, over) in [
+        ("the Ctrl+Alt+Del screen", vec![View::Unknown, open, open, open, open, open, open, open], false),
+        ("Windows' desktop with a program on it", vec![View::Blocked(crate::secure::wire::Why::OtherWindow); 8], false),
+        ("on the way back", vec![open, open, View::Other], false),
+        ("back late: the first look sees the window's desktop already", vec![View::Other], false),
+        ("the normal desktop", vec![elsewhere; 5], true),
+        ("another one", vec![View::Other; 5], true),
+        ("another one after the Ctrl+Alt+Del screen", vec![open, View::Other, View::Other, elsewhere, View::Other], true),
+    ] {
+        let mut pc = Pc::new(List::default());
+        pc.opens();
+        let (mut v, n) = pc.asks(5, 1);
+        pc.types(n, v.code);
+        pc.told();
+        pc.screen(false);
+        assert_eq!(pc.service.needs_helper(), Some(1));
+        pc.service.helper_started(1, pc.now);
+        for view in views {
+            pc.now += 500;
+            pc.service.from_helper(FromHelper::Saw { at: pc.now, view }, pc.now);
+            pc.settle();
+            let says = pc.service.look_at_window(&desktop(1, KIM), Policy::default(), pc.now);
+            pc.broker_hears(says);
+        }
+        if over {
+            assert_eq!((pc.told(), pc.service.window()), (covered.to_vec(), None), "{what}");
+            assert!(pc.log.pop().unwrap().contains("something else was on the screen"));
+            pc.confirms(&mut v, true);
+            assert_eq!(pc.file, List::default(), "{what}");
+        } else {
+            // Back again. How long doesn't matter any more.
+            pc.screen(true);
+            pc.wait(20_000);
+            assert_eq!((pc.told(), pc.service.window()), (vec![], Some(1)), "{what}");
+        }
+    }
+}
+
+#[test]
+fn without_the_helper_nobody_knows_what_is_on_the_screen() {
+    let mut pc = Pc::new(List::default());
+    pc.opens();
+    pc.wait(20_000);
+    assert_eq!((pc.service.needs_helper(), pc.told()), (None, vec![]), "the window is there, so nobody has to look");
+    pc.screen(false);
+    // Before anybody asks, too.
+    assert_eq!(pc.service.needs_helper(), Some(1));
+    pc.wait(UNSEEN);
+    // It is still elsewhere, which is no news.
+    pc.screen(false);
+    assert_eq!(pc.told(), []);
+    // What it saw before that doesn't count, nor what another session's helper sees.
+    pc.service.helper_started(1, pc.now);
+    pc.service.from_helper(FromHelper::Saw { at: pc.now - UNSEEN - 1, view: View::Unknown }, pc.now);
+    pc.wait(1000);
+    assert_eq!(pc.told(), [ToWindow::Closed(Closed::Covered)]);
+    assert_eq!(pc.service.needs_helper(), None);
+    // A window that has gone says nothing about the next one.
+    pc.screen(false);
+    pc.opens();
+    pc.wait(20_000);
+    assert_eq!(pc.service.window(), Some(1));
 }

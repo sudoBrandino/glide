@@ -1,0 +1,647 @@
+//! `glide-secure.exe --setup`: the set-up window, on a desktop of its own (docs/design/SECURE_DESKTOP.md, "Consent"). The
+//! settings start it with an administrator's rights. What it shows and sends is in `pages`.
+//!
+//! It is two processes. The first one makes the desktop, starts the second one there and gives the screen back to the
+//! user's desktop afterwards, also when the second one has crashed. That one has the window.
+
+use super::io::{security, Access, Conn};
+use super::lib::library;
+use super::line::shown_name;
+use super::{start, wide, wts, Result, PIPE_C, SYSTEM_SID};
+use crate::secure::broker::Permissions;
+use crate::secure::pages::{Over, Page, Pages};
+use crate::secure::pipe_b::SIZE;
+use crate::secure::pipe_c::{Closed, FromWindow, ToWindow, VERSION};
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Security::Authorization::SE_WINDOW_OBJECT;
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::System::Threading::{GetCurrentThreadId, GetExitCodeProcess, WaitForSingleObject, INFINITE};
+use windows::Win32::UI::Controls::EM_LIMITTEXT;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+library!(User32, "user32.dll", {
+    CreateDesktopW: fn(PCWSTR, PCWSTR, *const c_void, DESKTOP_CONTROL_FLAGS, u32, *const SECURITY_ATTRIBUTES) -> HDESK,
+    OpenDesktopW: fn(PCWSTR, DESKTOP_CONTROL_FLAGS, BOOL, u32) -> HDESK,
+    OpenInputDesktop: fn(DESKTOP_CONTROL_FLAGS, BOOL, DESKTOP_ACCESS_FLAGS) -> HDESK,
+    CloseDesktop: fn(HDESK) -> BOOL,
+    SwitchDesktop: fn(HDESK) -> BOOL,
+    GetThreadDesktop: fn(u32) -> HDESK,
+    GetUserObjectInformationW: fn(HANDLE, USER_OBJECT_INFORMATION_INDEX, *mut c_void, u32, *mut u32) -> BOOL,
+    RegisterClassW: fn(*const WNDCLASSW) -> u16,
+    DefWindowProcW: fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    CreateWindowExW: fn(WINDOW_EX_STYLE, PCWSTR, PCWSTR, WINDOW_STYLE, i32, i32, i32, i32, HWND, HMENU, HINSTANCE, *const c_void) -> HWND,
+    DestroyWindow: fn(HWND) -> BOOL,
+    SetWindowPos: fn(HWND, HWND, i32, i32, i32, i32, SET_WINDOW_POS_FLAGS) -> BOOL,
+    SetForegroundWindow: fn(HWND) -> BOOL,
+    SetFocus: fn(HWND) -> HWND,
+    EnableWindow: fn(HWND, BOOL) -> BOOL,
+    GetWindowTextW: fn(HWND, *mut u16, i32) -> i32,
+    SendMessageW: fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    PostMessageW: fn(HWND, u32, WPARAM, LPARAM) -> BOOL,
+    GetMessageW: fn(*mut MSG, HWND, u32, u32) -> i32,
+    TranslateMessage: fn(*const MSG) -> BOOL,
+    DispatchMessageW: fn(*const MSG) -> LRESULT,
+    IsDialogMessageW: fn(HWND, *const MSG) -> BOOL,
+    SetTimer: fn(HWND, usize, u32, *const c_void) -> usize,
+    GetSystemMetrics: fn(SYSTEM_METRICS_INDEX) -> i32,
+    GetDpiForSystem: fn() -> u32,
+    LoadCursorW: fn(HINSTANCE, PCWSTR) -> HCURSOR,
+    BeginPaint: fn(HWND, *mut PAINTSTRUCT) -> HDC,
+    EndPaint: fn(HWND, *const PAINTSTRUCT) -> BOOL,
+    InvalidateRect: fn(HWND, *const RECT, BOOL) -> BOOL,
+    GetDC: fn(HWND) -> HDC,
+    ReleaseDC: fn(HWND, HDC) -> i32,
+    FillRect: fn(HDC, *const RECT, HBRUSH) -> i32,
+    DrawTextW: fn(HDC, *const u16, i32, *mut RECT, DRAW_TEXT_FORMAT) -> i32,
+    GetSysColor: fn(SYS_COLOR_INDEX) -> u32,
+    GetSysColorBrush: fn(SYS_COLOR_INDEX) -> HBRUSH,
+});
+
+library!(Gdi32, "gdi32.dll", {
+    CreateFontIndirectW: fn(*const LOGFONTW) -> HFONT,
+    CreateSolidBrush: fn(COLORREF) -> HBRUSH,
+    SelectObject: fn(HDC, HGDIOBJ) -> HGDIOBJ,
+    DeleteObject: fn(HGDIOBJ) -> BOOL,
+    SetTextColor: fn(HDC, COLORREF) -> COLORREF,
+    SetBkColor: fn(HDC, COLORREF) -> COLORREF,
+});
+
+/// Administrators own the desktop, and only they and SYSTEM get in. In the token of an administrator's ordinary programs
+/// that group only forbids.
+const ACCESS: &str = "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)";
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+/// Of the second process: a computer was allowed; or not.
+pub const ALLOWED: u8 = 0;
+pub const NOT_ALLOWED: u8 = 5;
+/// Windows' own prompt for an administrator has just closed when this starts, and the screen can still be there.
+const SWITCH: Duration = Duration::from_secs(10);
+/// The services may have been started just now.
+const CONNECT: Duration = Duration::from_secs(15);
+const PATIENCE: Duration = Duration::from_secs(2);
+/// How often it looks what is on the screen, in ms.
+const LOOK: u32 = 100;
+/// When nothing more can come, the window closes by itself after so long: nobody can use the PC from away meanwhile.
+const LINGER: Duration = Duration::from_secs(300);
+
+fn failed(what: &str) -> String {
+    format!("{what}: {}", windows::core::Error::from_thread())
+}
+
+// ---- the desktop ----
+
+/// Only this program's desktop: not one that somebody else made with that name, and never the user's.
+fn check(user: User32, d: HDESK) -> Result<String> {
+    let (owner, allowed) = security(HANDLE(d.0), SE_WINDOW_OBJECT)?;
+    let right = |s: &String| s == SYSTEM_SID || s == ADMINISTRATORS;
+    if owner != ADMINISTRATORS || allowed.is_empty() || !allowed.iter().all(right) {
+        return Err(format!("the desktop belongs to {owner}, and {} can open it", allowed.join(", ")));
+    }
+    name(user, d).ok_or_else(|| failed("the desktop's name"))
+}
+
+fn name(user: User32, d: HDESK) -> Option<String> {
+    let (mut name, mut n) = ([0u16; 64], 0);
+    // SAFETY: the buffer has the size that is passed.
+    unsafe { (user.GetUserObjectInformationW)(HANDLE(d.0), UOI_NAME, name.as_mut_ptr().cast(), size_of_val(&name) as u32, &mut n) }.ok().ok()?;
+    let len = name.iter().position(|c| *c == 0)?;
+    Some(String::from_utf16_lossy(&name[..len]))
+}
+
+/// Whether this desktop is the one on the screen.
+fn on_screen(user: User32, d: HDESK) -> bool {
+    let (mut yes, mut n) = (0u32, 0);
+    // SAFETY: the buffer has the size that is passed.
+    unsafe { (user.GetUserObjectInformationW)(HANDLE(d.0), UOI_IO, (&raw mut yes).cast(), 4, &mut n) }.as_bool() && yes != 0
+}
+
+/// The name of the desktop on the screen. None: administrators can't open it, as Windows' own.
+fn input(user: User32) -> Option<String> {
+    // SAFETY: the desktop is closed after its use.
+    unsafe {
+        let d = (user.OpenInputDesktop)(DESKTOP_CONTROL_FLAGS(0), false.into(), DESKTOP_READOBJECTS);
+        if d.is_invalid() {
+            return None;
+        }
+        let n = name(user, d);
+        let _ = (user.CloseDesktop)(d);
+        n
+    }
+}
+
+/// Puts the user's desktop on the screen again. While Windows' own one is there, nobody can: then it waits for that. If this
+/// desktop went before, nobody knows where Windows would go back to.
+fn give_back(user: User32, own: HDESK) {
+    loop {
+        if on_screen(user, own) {
+            // SAFETY: the name ends with 0, and the desktop is closed after its use.
+            unsafe {
+                let d = (user.OpenDesktopW)(w!("Default"), DESKTOP_CONTROL_FLAGS(0), false.into(), DESKTOP_SWITCHDESKTOP.0);
+                let done = !d.is_invalid() && (user.SwitchDesktop)(d).as_bool();
+                if !d.is_invalid() {
+                    let _ = (user.CloseDesktop)(d);
+                }
+                if done {
+                    return;
+                }
+            }
+        } else if input(user).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The first process. Its answer is whether a computer was allowed.
+pub fn run() -> Result<bool> {
+    let user = User32::load()?;
+    // Whoever manages the PC has the last word: then nothing is turned on.
+    let turned_on = wts::policy().allows() && super::scm::turn_on()?;
+    let allowed = on_own_desktop(user);
+    if turned_on && !matches!(allowed, Ok(true)) {
+        super::scm::turn_off()?;
+    }
+    allowed
+}
+
+fn on_own_desktop(user: User32) -> Result<bool> {
+    let mut n = [0u8; 16];
+    getrandom::fill(&mut n).map_err(|e| format!("random numbers: {e}"))?;
+    let name = format!("Glide-{:032x}", u128::from_le_bytes(n));
+    let access = Access::new(ACCESS)?;
+    let wname = wide(&name);
+    // SAFETY: name and access list outlive the call.
+    let own = unsafe { (user.CreateDesktopW)(PCWSTR(wname.as_ptr()), PCWSTR::null(), std::ptr::null(), DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, &access.attributes()) };
+    if own.is_invalid() {
+        return Err(failed("a desktop"));
+    }
+    let ended = check(user, own).and_then(|_| start::run(None, "--setup-window", &format!(r"winsta0\{name}"), &[])).and_then(|(process, _job)| {
+        let mut code = 0;
+        // SAFETY: a valid handle and out pointer.
+        unsafe {
+            WaitForSingleObject(process.0, INFINITE);
+            GetExitCodeProcess(process.0, &mut code).map_err(|e| format!("the window: {e}"))?;
+        }
+        match u8::try_from(code) {
+            Ok(ALLOWED) => Ok(true),
+            Ok(NOT_ALLOWED) => Ok(false),
+            _ => Err(format!("the window ended with {code:#x}")),
+        }
+    });
+    give_back(user, own);
+    // SAFETY: this call made it, and nothing here uses it any more.
+    let _ = unsafe { (user.CloseDesktop)(own) };
+    ended
+}
+
+// ---- the pipe ----
+
+enum Heard {
+    Open(Arc<Conn>),
+    Says(ToWindow),
+    Over(Over),
+}
+
+/// Runs on a thread of its own. `heard` also wakes the window.
+fn talk(heard: impl Fn(Heard)) -> Over {
+    let start = Instant::now();
+    let c = loop {
+        match Conn::open_if_free(PIPE_C, SYSTEM_SID) {
+            Ok(Some(c)) => break Arc::new(c),
+            // One window at a time.
+            Ok(None) => return Over::Closed(Closed::Busy),
+            Err(_) if start.elapsed() < CONNECT => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => return Over::NoService,
+        }
+    };
+    if c.write(&FromWindow::Hello { version: VERSION }.encode(), PATIENCE).is_err() {
+        return Over::NoService;
+    }
+    heard(Heard::Open(c.clone()));
+    let mut buf = [0u8; SIZE];
+    while c.read_exact(&mut buf, None).is_ok() {
+        match ToWindow::decode(&buf) {
+            Ok(ToWindow::Hello { version }) if version != VERSION => return Over::Closed(Closed::Version),
+            Ok(m) => heard(Heard::Says(m)),
+            Err(_) => return Over::Closed(Closed::Version),
+        }
+    }
+    Over::NoService
+}
+
+// ---- the window ----
+
+const CONTINUE: u32 = IDOK.0 as u32;
+/// Also what Windows sends for Alt+F4.
+const CLOSE: u32 = IDCANCEL.0 as u32;
+const USE_LOCK: u32 = 10;
+const USE_PROMPTS: u32 = 11;
+const CODE: u32 = 20;
+const TEXT: u32 = 30;
+
+/// Behind the card: the colour of the line on the secure screen.
+const BACK: COLORREF = COLORREF(0x0050_2A10);
+
+/// What the window's procedure has to know. Windows calls it in the middle of other calls, so it changes nothing.
+#[derive(Clone, Copy)]
+struct Canvas {
+    user: User32,
+    gdi: Gdi32,
+    back: HBRUSH,
+    card: RECT,
+}
+
+/// What it was told, for the loop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Command(u32, u32),
+    Layout,
+}
+
+thread_local! {
+    static CANVAS: Cell<Option<Canvas>> = const { Cell::new(None) };
+    static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(vec![]) };
+}
+
+unsafe extern "system" fn procedure(window: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let Some(c) = CANVAS.get() else { return LRESULT(0) };
+    let push = |e| EVENTS.with_borrow_mut(|v| v.push(e));
+    // SAFETY: Windows passes a valid window, and what the message says that it passes.
+    unsafe {
+        match m {
+            WM_COMMAND => push(Event::Command(wp.0 as u32 & 0xFFFF, wp.0 as u32 >> 16)),
+            WM_CLOSE => push(Event::Command(CLOSE, 0)),
+            WM_PAINT => {
+                let mut p = PAINTSTRUCT::default();
+                let dc = (c.user.BeginPaint)(window, &mut p);
+                (c.user.FillRect)(dc, &p.rcPaint, c.back);
+                (c.user.FillRect)(dc, &c.card, (c.user.GetSysColorBrush)(COLOR_WINDOW));
+                let _ = (c.user.EndPaint)(window, &p);
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+                let dc = HDC(wp.0 as *mut c_void);
+                (c.gdi.SetTextColor)(dc, COLORREF((c.user.GetSysColor)(COLOR_WINDOWTEXT)));
+                (c.gdi.SetBkColor)(dc, COLORREF((c.user.GetSysColor)(COLOR_WINDOW)));
+                return LRESULT((c.user.GetSysColorBrush)(COLOR_WINDOW).0 as isize);
+            }
+            WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+                push(Event::Layout);
+                return (c.user.DefWindowProcW)(window, m, wp, lp);
+            }
+            _ => return (c.user.DefWindowProcW)(window, m, wp, lp),
+        }
+    }
+    LRESULT(0)
+}
+
+/// One control, before it is made. The place is inside the card.
+struct Item {
+    class: PCWSTR,
+    text: Vec<u16>,
+    style: u32,
+    id: u32,
+    font: usize,
+    at: RECT,
+}
+
+/// Size and weight of the letters: title, what matters, everything else, the code.
+const FONTS: [(i32, i32); 4] = [(22, 600), (15, 600), (15, 400), (30, 600)];
+const TITLE: usize = 0;
+const STRONG: usize = 1;
+const PLAIN: usize = 2;
+const DIGITS: usize = 3;
+
+struct Ui {
+    user: User32,
+    gdi: Gdi32,
+    window: HWND,
+    module: HINSTANCE,
+    fonts: Vec<HFONT>,
+    controls: Vec<(u32, HWND)>,
+    /// What the controls were made for.
+    drawn: Option<Page>,
+    /// Width of the first display and dots per inch, for the name as the line will show it.
+    width: i32,
+    dpi: u32,
+}
+
+impl Ui {
+    fn new() -> Result<Ui> {
+        let (user, gdi) = (User32::load()?, Gdi32::load()?);
+        // SAFETY: all names end with 0, the class outlives the call, and `procedure` has the right form.
+        unsafe {
+            let module: HINSTANCE = GetModuleHandleW(None).map_err(|e| format!("this program: {e}"))?.into();
+            CANVAS.set(Some(Canvas { user, gdi, back: (gdi.CreateSolidBrush)(BACK), card: RECT::default() }));
+            let class = WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: module, lpszClassName: w!("GlideSetup"), hCursor: (user.LoadCursorW)(HINSTANCE::default(), IDC_ARROW), ..Default::default() };
+            if (user.RegisterClassW)(&class) == 0 {
+                return Err(failed("the window"));
+            }
+            let window = (user.CreateWindowExW)(WS_EX_CONTROLPARENT, w!("GlideSetup"), w!("Glide"), WS_POPUP | WS_CLIPCHILDREN, 0, 0, 1, 1, HWND::default(), HMENU::default(), module, std::ptr::null());
+            if window.is_invalid() {
+                return Err(failed("the window"));
+            }
+            Ok(Ui { user, gdi, window, module, fonts: vec![], controls: vec![], drawn: None, width: (user.GetSystemMetrics)(SM_CXSCREEN), dpi: (user.GetDpiForSystem)() })
+        }
+    }
+
+    fn control(&self, id: u32) -> Option<HWND> {
+        self.controls.iter().find(|(i, _)| *i == id).map(|(_, h)| *h)
+    }
+
+    /// Makes the controls anew, unless only what the person has just done differs.
+    fn show(&mut self, page: Page) -> Result<()> {
+        let same = self.drawn.as_ref().is_some_and(|d| d.attempt == page.attempt && d.title == page.title && d.notice == page.notice && d.text == page.text && d.choices.is_some() == page.choices.is_some());
+        if !same {
+            self.lay_out(&page)?;
+        }
+        if let (Some(yes), Some(h)) = (page.go_on, self.control(CONTINUE)) {
+            // SAFETY: this thread made the control.
+            let _ = unsafe { (self.user.EnableWindow)(h, yes.into()) };
+        }
+        self.drawn = Some(page);
+        Ok(())
+    }
+
+    fn lay_out(&mut self, page: &Page) -> Result<()> {
+        let user = self.user;
+        // SAFETY: this thread made window, controls and fonts, and no control uses a font any more when that is deleted.
+        unsafe {
+            for (_, h) in self.controls.drain(..) {
+                let _ = (user.DestroyWindow)(h);
+            }
+            self.forget_fonts();
+            // What was on its way from the controls before.
+            EVENTS.with_borrow_mut(Vec::clear);
+            let metric = |m| (user.GetSystemMetrics)(m);
+            let (left, top) = (metric(SM_XVIRTUALSCREEN), metric(SM_YVIRTUALSCREEN));
+            let (width, height) = (metric(SM_CXSCREEN), metric(SM_CYSCREEN));
+            self.width = width;
+            // Smaller where it wouldn't fit.
+            let mut dpi = self.dpi as i32;
+            let (items, size) = loop {
+                self.forget_fonts();
+                self.fonts = FONTS.iter().map(|(size, weight)| self.font(size * dpi / 96, *weight)).collect();
+                let (items, size) = self.items(page, dpi, width);
+                if size.cy <= height || dpi < 60 {
+                    break (items, size);
+                }
+                dpi = dpi * 9 / 10;
+            };
+            // On the first display. Its corner is 0,0, and the window begins where the leftmost and topmost one does.
+            let (x, y) = ((width - size.cx) / 2 - left, ((height - size.cy) / 2).max(0) - top);
+            let mut c = CANVAS.get().expect("set in `new`");
+            c.card = RECT { left: x, top: y, right: x + size.cx, bottom: y + size.cy };
+            CANVAS.set(Some(c));
+            (user.SetWindowPos)(self.window, HWND_TOP, left, top, metric(SM_CXVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN), SWP_SHOWWINDOW).ok().map_err(|e| format!("the window: {e}"))?;
+            for i in items {
+                let r = i.at;
+                let h = (user.CreateWindowExW)(WINDOW_EX_STYLE(0), i.class, PCWSTR(i.text.as_ptr()), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(i.style), x + r.left, y + r.top, r.right - r.left, r.bottom - r.top, self.window, HMENU(i.id as usize as *mut c_void), self.module, std::ptr::null());
+                if h.is_invalid() {
+                    return Err(failed("a control"));
+                }
+                (user.SendMessageW)(h, WM_SETFONT, WPARAM(self.fonts[i.font].0 as usize), LPARAM(1));
+                self.controls.push((i.id, h));
+            }
+            if let Some(h) = self.control(CODE) {
+                // With the space that the other computer shows.
+                (user.SendMessageW)(h, EM_LIMITTEXT, WPARAM(7), LPARAM(0));
+            }
+            let _ = (user.InvalidateRect)(self.window, std::ptr::null(), true.into());
+            // Not on *Cancel*: a key that was meant for the Ctrl+Alt+Del screen mustn't end it.
+            let first = if page.choices.is_some() { self.control(USE_LOCK) } else if page.close == "Close" { self.control(CLOSE) } else { None };
+            (user.SetFocus)(first.unwrap_or(self.window));
+        }
+        Ok(())
+    }
+
+    unsafe fn forget_fonts(&mut self) {
+        for f in self.fonts.drain(..) {
+            let _ = unsafe { (self.gdi.DeleteObject)(f.into()) };
+        }
+    }
+
+    unsafe fn font(&self, height: i32, weight: i32) -> HFONT {
+        let mut f = LOGFONTW { lfHeight: -height.max(1), lfWeight: weight, lfCharSet: DEFAULT_CHARSET, lfQuality: CLEARTYPE_QUALITY, ..Default::default() };
+        for (to, c) in f.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+            *to = c;
+        }
+        unsafe { (self.gdi.CreateFontIndirectW)(&f) }
+    }
+
+    /// How high and wide this text is, in lines of at most `width`.
+    unsafe fn measure(&self, text: &[u16], font: usize, width: i32) -> SIZE {
+        unsafe {
+            let dc = (self.user.GetDC)(self.window);
+            let old = (self.gdi.SelectObject)(dc, self.fonts[font].into());
+            let mut r = RECT { left: 0, top: 0, right: width, bottom: 0 };
+            (self.user.DrawTextW)(dc, text.as_ptr(), -1, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+            (self.gdi.SelectObject)(dc, old);
+            (self.user.ReleaseDC)(self.window, dc);
+            SIZE { cx: r.right, cy: r.bottom }
+        }
+    }
+
+    /// The controls from top to bottom, which is also the order of the Tab key, and the size of the card.
+    unsafe fn items(&self, page: &Page, dpi: i32, screen: i32) -> (Vec<Item>, SIZE) {
+        let px = |n: i32| n * dpi / 96;
+        let card = px(600).min(screen);
+        let (edge, mut y, mut items) = (px(32), px(28), vec![]);
+        let inside = card - 2 * edge;
+        let mut add = |class, text: &str, style: u32, id, font, indent: i32, least: i32, y: &mut i32| {
+            let text = wide(text);
+            let size = unsafe { self.measure(&text, font, inside - indent) };
+            let at = RECT { left: edge + indent, top: *y, right: card - edge, bottom: *y + size.cy.max(least) };
+            *y = at.bottom;
+            items.push(Item { class, text, style, id, font, at });
+        };
+        // SS_NOPREFIX: a name can have an "&" in it. SS_EDITCONTROL: lines break where `measure` breaks them.
+        let label = 0x80 | 0x2000;
+        add(w!("Static"), &page.title, label, TEXT, TITLE, 0, 0, &mut y);
+        if let Some(n) = page.notice {
+            y += px(12);
+            add(w!("Static"), n, label, TEXT, STRONG, 0, 0, &mut y);
+        }
+        for t in &page.text {
+            y += px(12);
+            add(w!("Static"), t, label, TEXT, PLAIN, 0, 0, &mut y);
+        }
+        for (c, id) in page.choices.iter().flatten().zip([USE_LOCK, USE_PROMPTS]) {
+            y += px(18);
+            add(w!("Button"), c.label, BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, id, STRONG, 0, px(22), &mut y);
+            add(w!("Static"), c.means, label, TEXT, PLAIN, px(22), 0, &mut y);
+        }
+        if let Some(t) = &page.code {
+            y += px(20);
+            add(w!("Static"), t, label, TEXT, STRONG, 0, 0, &mut y);
+            y += px(8);
+            add(w!("Edit"), "", ES_CENTER as u32 | ES_AUTOHSCROLL as u32 | WS_BORDER.0 | WS_TABSTOP.0, CODE, DIGITS, 0, px(46), &mut y);
+        }
+        y += px(28);
+        let (mut right, bottom) = (card - edge, y + px(34));
+        for i in &mut items {
+            if i.id == CODE {
+                (i.text, i.at.right) = (vec![0], i.at.left + px(190));
+            }
+        }
+        // *Continue* comes first for the Tab key, and is left of the other one.
+        let mut buttons = vec![(page.close, CLOSE, BS_PUSHBUTTON)];
+        if page.go_on.is_some() {
+            buttons.push(("Continue", CONTINUE, BS_DEFPUSHBUTTON));
+        }
+        let mut row = vec![];
+        for (text, id, style) in buttons {
+            row.push(Item { class: w!("Button"), text: wide(text), style: style as u32 | WS_TABSTOP.0, id, font: PLAIN, at: RECT { left: right - px(110), top: y, right, bottom } });
+            right -= px(122);
+        }
+        items.extend(row.into_iter().rev());
+        (items, SIZE { cx: card, cy: bottom + px(24) })
+    }
+
+    fn ticked(&self, id: u32) -> bool {
+        // SAFETY: this thread made the control.
+        self.control(id).is_some_and(|h| unsafe { (self.user.SendMessageW)(h, BM_GETCHECK, WPARAM(0), LPARAM(0)) }.0 == 1)
+    }
+
+    fn typed(&self) -> String {
+        let mut b = [0u16; 16];
+        // SAFETY: the length goes with the buffer.
+        let n = self.control(CODE).map_or(0, |h| unsafe { (self.user.GetWindowTextW)(h, b.as_mut_ptr(), b.len() as i32) });
+        String::from_utf16_lossy(&b[..n.clamp(0, 16) as usize])
+    }
+}
+
+/// The second process, which was started on its own desktop.
+pub fn show() -> Result<bool> {
+    let mut ui = Ui::new()?;
+    let user = ui.user;
+    // SAFETY: no pointers. The thread keeps this desktop.
+    let own = unsafe { (user.GetThreadDesktop)(GetCurrentThreadId()) };
+    // Before it shows anything.
+    let own_name = check(user, own)?;
+    let mut pages = Pages::default();
+    ui.show(pages.page())?;
+    let start = Instant::now();
+    // SAFETY: no pointers.
+    while !unsafe { (user.SwitchDesktop)(own) }.as_bool() || !on_screen(user, own) {
+        if start.elapsed() > SWITCH {
+            return Err(failed("the desktop doesn't come to the screen"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: this thread made the window.
+    let _ = unsafe { (user.SetForegroundWindow)(ui.window) };
+    let (to, from) = channel();
+    if wts::policy().allows() {
+        listen(user, ui.window, to)?;
+    } else {
+        pages.stop(Over::Closed(Closed::Policy));
+    }
+    let result = messages(&mut ui, &mut pages, own, &own_name, from);
+    give_back(user, own);
+    result.map(|_| pages.allowed())
+}
+
+fn listen(user: User32, window: HWND, to: Sender<Heard>) -> Result<()> {
+    let window = window.0 as usize;
+    let heard = move |h| {
+        let _ = to.send(h);
+        // SAFETY: no pointers, and a window that is gone may be passed too.
+        let _ = unsafe { (user.PostMessageW)(HWND(window as *mut c_void), WM_APP, WPARAM(0), LPARAM(0)) };
+    };
+    let run = move || {
+        let end = talk(&heard);
+        heard(Heard::Over(end));
+    };
+    std::thread::Builder::new().name("service".into()).spawn(run).map(drop).map_err(|e| format!("thread: {e}"))
+}
+
+/// Until the person closes the window.
+fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Receiver<Heard>) -> Result<()> {
+    let user = ui.user;
+    // SAFETY: this thread made the window.
+    if unsafe { (user.SetTimer)(ui.window, 1, LOOK, std::ptr::null()) } == 0 {
+        return Err(failed("a timer"));
+    }
+    let (mut conn, mut mine, mut over): (Option<Arc<Conn>>, bool, Option<Instant>) = (None, true, None);
+    loop {
+        ui.show(pages.page())?;
+        if pages.over() && over.is_none() {
+            over = Some(Instant::now());
+            // Whatever isn't finished is undone.
+            if let Some(c) = conn.take() {
+                c.close();
+            }
+            if pages.covered() {
+                // For the reason, and so that nobody goes on with something false.
+                // SAFETY: no pointers.
+                let _ = unsafe { (user.SwitchDesktop)(own) };
+            }
+        }
+        if over.is_some_and(|t| t.elapsed() > LINGER) {
+            return Ok(());
+        }
+        let mut m = MSG::default();
+        // SAFETY: a valid structure, and this thread's own window.
+        unsafe {
+            if (user.GetMessageW)(&mut m, HWND::default(), 0, 0) <= 0 {
+                return Err(failed("messages"));
+            }
+            // Esc is the way back from the Ctrl+Alt+Del screen. Pressed twice, it mustn't end set-up.
+            if matches!(m.message, WM_KEYDOWN | WM_KEYUP) && m.wParam.0 == VK_ESCAPE.0 as usize {
+                continue;
+            }
+            if !(user.IsDialogMessageW)(ui.window, &m).as_bool() {
+                let _ = (user.TranslateMessage)(&m);
+                (user.DispatchMessageW)(&m);
+            }
+        }
+        let mut say = vec![];
+        for e in EVENTS.with_borrow_mut(std::mem::take) {
+            match e {
+                Event::Command(CLOSE, _) => return Ok(()),
+                Event::Command(CONTINUE, _) => say.extend(pages.go_on()),
+                Event::Command(USE_LOCK | USE_PROMPTS, BN_CLICKED) => pages.choose(Permissions { lock: ui.ticked(USE_LOCK), prompts: ui.ticked(USE_PROMPTS) }),
+                Event::Command(CODE, EN_CHANGE) => pages.type_code(&ui.typed()),
+                // With what was ticked and typed so far gone, so that both say the same.
+                Event::Layout => {
+                    ui.drawn = None;
+                    pages.type_code("");
+                    pages.choose(Permissions::default());
+                }
+                _ => {}
+            }
+        }
+        for h in from.try_iter() {
+            match h {
+                Heard::Open(c) => conn = Some(c),
+                Heard::Says(m) => pages.told(m, |name| shown_name(name, ui.width, ui.dpi)),
+                Heard::Over(why) => pages.stop(why),
+            }
+        }
+        if !pages.over() {
+            let now = on_screen(user, own);
+            if now != mine {
+                mine = now;
+                say.push(FromWindow::Screen { mine });
+            }
+            // One that it can open is neither Windows' own nor, a moment later, this one.
+            if !now && input(user).is_some_and(|n| n != own_name && !n.eq_ignore_ascii_case("Winlogon")) {
+                pages.stop(Over::Closed(Closed::Covered));
+            }
+        }
+        for m in say {
+            if conn.as_ref().is_some_and(|c| c.write(&m.encode(), PATIENCE).is_err()) {
+                pages.stop(Over::NoService);
+            }
+        }
+    }
+}

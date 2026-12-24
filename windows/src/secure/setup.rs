@@ -8,6 +8,7 @@
 //! The account comes from Windows. Neither window nor broker can name another one.
 
 use super::broker::{Key, Permissions, Session};
+use super::helper::View;
 use super::pipe_b::{FromService, Tick};
 use super::pipe_c::{Closed, Failure, ToWindow};
 use super::pipe_h::Text;
@@ -17,6 +18,11 @@ use super::store::{Entry, List};
 const IDLE: Tick = 600_000;
 /// No step of an attempt takes longer: the broker ends each of them before that. In ms.
 const STEP: Tick = 130_000;
+/// While the window isn't on the screen, only Windows' Ctrl+Alt+Del screen may be. From one to the other the helper can see
+/// neither for a moment. In ms.
+const BETWEEN: Tick = 1000;
+/// And for so long nobody may have looked: the helper has to start first. In ms.
+const UNSEEN: Tick = 10_000;
 /// The broker closes the window after so many.
 const FAILURES: u32 = 3;
 
@@ -53,6 +59,16 @@ struct Window {
     failed: u32,
     /// When it opened, or the last attempt ended.
     idle: Tick,
+    /// Since when something else is on the screen.
+    away: Option<Away>,
+}
+
+struct Away {
+    since: Tick,
+    /// When the helper looked last. Before that, when it began.
+    seen: Tick,
+    /// Since when it has seen something else than Windows' own desktop.
+    foreign: Option<Tick>,
 }
 
 #[derive(Default)]
@@ -69,7 +85,7 @@ pub struct Setup {
 impl Setup {
     /// A window of an administrator, in this session with this account. `label` is what the person calls the account.
     pub fn open(&mut self, session: Session, account: &str, label: &str, by: &str, now: Tick) {
-        self.window = Some(Window { session, account: account.into(), by: by.into(), attempt: None, failed: 0, idle: now });
+        self.window = Some(Window { session, account: account.into(), by: by.into(), attempt: None, failed: 0, idle: now, away: None });
         self.to_window = vec![ToWindow::Ready { account: Text::new(label) }];
         self.to_broker.push(FromService::Window { session: Some(session) });
     }
@@ -108,6 +124,27 @@ impl Setup {
     pub fn broker_gone(&mut self, list: &mut List) {
         self.close(Closed::NoBroker, list);
         self.to_broker.clear();
+    }
+
+    /// What the window says about its own desktop.
+    pub fn on_screen(&mut self, mine: bool, now: Tick) {
+        if let Some(w) = &mut self.window {
+            w.away = if mine { None } else { w.away.take().or(Some(Away { since: now, seen: now, foreign: None })) };
+        }
+    }
+
+    /// The session where the helper has to look what is on the screen. An administrator's program can't tell Windows' own
+    /// desktop from one that a program closed to administrators.
+    pub fn looks(&self) -> Option<Session> {
+        self.window.as_ref().filter(|w| w.away.is_some()).map(|w| w.session)
+    }
+
+    /// The helper has looked, and began at `at`.
+    pub fn saw(&mut self, session: Session, view: View, at: Tick) {
+        let Some(w) = self.window.as_mut().filter(|w| w.session == session) else { return };
+        let Some(a) = w.away.as_mut().filter(|a| at >= a.since) else { return };
+        a.seen = at;
+        a.foreign = if matches!(view, View::Elsewhere { .. } | View::Other) { a.foreign.or(Some(at)) } else { None };
     }
 
     /// The broker says that a viewer asks.
@@ -205,6 +242,10 @@ impl Setup {
 
     pub fn tick(&mut self, list: &mut List, now: Tick) {
         let Some(w) = &self.window else { return };
+        if w.away.as_ref().is_some_and(|a| a.foreign.is_some_and(|t| now.saturating_sub(t) > BETWEEN) || now.saturating_sub(a.seen) > UNSEEN) {
+            self.log.push(format!("Set-up by {} was closed: something else was on the screen.", w.by));
+            return self.close(Closed::Covered, list);
+        }
         match &w.attempt {
             // The broker should have ended it. One that hangs doesn't keep anything open.
             Some(a) if now.saturating_sub(a.since) > STEP => self.close(Closed::NoBroker, list),

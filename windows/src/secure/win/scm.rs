@@ -1,10 +1,10 @@
 //! Being a Windows service: start, stop, and what Windows announces about sessions.
 
-use super::{log, wide, Result};
+use super::{is, log, wide, Result, BROKER, SERVICE as MAIN};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
 use windows::Win32::System::RemoteDesktop::WTSSESSION_NOTIFICATION;
 use windows::Win32::System::Services::*;
 use windows::Win32::UI::WindowsAndMessaging::WTS_SESSION_LOCK;
@@ -118,4 +118,79 @@ pub fn wait(until: Option<Instant>, mut ready: impl FnMut() -> bool) -> Told {
         }
         told = s.wake.wait_timeout(told, left).unwrap_or_else(PoisonError::into_inner).0;
     }
+}
+
+// ---- on and off ----
+
+/// Closed when dropped.
+struct Open(SC_HANDLE);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // SAFETY: this is the only owner.
+        let _ = unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+/// Both services, the one that the broker needs first. For an administrator.
+fn both() -> Result<[Open; 2]> {
+    // SAFETY: no names: this PC, and its one database. `Open` closes the handles.
+    let manager = Open(unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.map_err(|e| format!("services: {e}"))?);
+    let open = |name: &str| {
+        let (wname, rights) = (wide(name), SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP);
+        // SAFETY: the name ends with 0 and outlives the call.
+        unsafe { OpenServiceW(manager.0, PCWSTR(wname.as_ptr()), rights) }.map(Open).map_err(|e| format!("{name}: {e}"))
+    };
+    Ok([open(MAIN)?, open(BROKER)?])
+}
+
+fn change(s: &Open, how: SERVICE_START_TYPE) -> Result<()> {
+    // SAFETY: nothing but the start type changes.
+    unsafe { ChangeServiceConfigW(s.0, ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE), how, SERVICE_ERROR(SERVICE_NO_CHANGE), None, None, None, None, None, None, None) }.map_err(|e| format!("services: {e}"))
+}
+
+fn disabled(s: &Open) -> Result<bool> {
+    // Windows' own limit for the answer. u64 for the alignment.
+    let (mut buf, mut len) = (vec![0u64; 1024], 0);
+    // SAFETY: the buffer has the size that is passed, and begins with the structure afterwards.
+    unsafe {
+        let c = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        QueryServiceConfigW(s.0, Some(c), 8192, &mut len).map_err(|e| format!("services: {e}"))?;
+        Ok((*c).dwStartType == SERVICE_DISABLED)
+    }
+}
+
+/// The installer leaves both services off. True: they were, and now they start with Windows. They run in any case.
+pub fn turn_on() -> Result<bool> {
+    let both = both()?;
+    let mut were_off = false;
+    for s in &both {
+        if disabled(s)? {
+            were_off = true;
+            change(s, SERVICE_AUTO_START)?;
+        }
+    }
+    for s in &both {
+        // SAFETY: a valid handle.
+        match unsafe { StartServiceW(s.0, None) } {
+            Err(e) if !is(&e, ERROR_SERVICE_ALREADY_RUNNING) => return Err(format!("services: {e}")),
+            _ => {}
+        }
+    }
+    Ok(were_off)
+}
+
+/// As the installer left them.
+pub fn turn_off() -> Result<()> {
+    let both = both()?;
+    for s in both.iter().rev() {
+        change(s, SERVICE_DISABLED)?;
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: a valid handle and out pointer.
+        match unsafe { ControlService(s.0, SERVICE_CONTROL_STOP, &mut status) } {
+            Err(e) if !is(&e, ERROR_SERVICE_NOT_ACTIVE) => return Err(format!("services: {e}")),
+            _ => {}
+        }
+    }
+    Ok(())
 }

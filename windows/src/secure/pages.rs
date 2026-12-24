@@ -1,0 +1,327 @@
+//! What the set-up window shows (docs/design/SECURE_DESKTOP.md, "Consent"), and what a click there sends to the service.
+//! Without Windows calls: `win::window` draws it.
+
+use super::broker::Permissions;
+use super::pipe_c::{Closed, Failure, FromWindow, ToWindow};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Step {
+    /// The service hasn't said yet whether set-up is open.
+    Opening,
+    /// Nobody asks. With the reason why the last attempt failed.
+    Waiting(Option<Failure>),
+    /// The person types the code of this one.
+    Asks { n: u32, name: String },
+    /// The service compares.
+    Sent { name: String },
+    /// The person compares, on the Ctrl+Alt+Del screen.
+    Compares { name: String },
+    Done { name: String },
+    Over(Over),
+}
+
+/// Why it can't go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    Closed(Closed),
+    /// The service isn't there, or ended in the middle.
+    NoService,
+}
+
+pub struct Pages {
+    step: Step,
+    account: String,
+    may: Permissions,
+    /// What they chose for the one that is allowed now.
+    given: Permissions,
+    code: String,
+    /// The last attempt's number.
+    n: u32,
+}
+
+/// One of the two boxes to tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice {
+    pub label: &'static str,
+    pub means: &'static str,
+    pub on: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    /// Another one for each computer that asks: what is ticked and typed belongs to it.
+    pub attempt: u32,
+    pub title: String,
+    /// What went wrong before.
+    pub notice: Option<&'static str>,
+    pub text: Vec<String>,
+    /// The lock screen, then administrator prompts.
+    pub choices: Option<[Choice; 2]>,
+    /// The line above the field for the code. None: no field.
+    pub code: Option<String>,
+    /// Whether *Continue* can be clicked. None: it isn't there.
+    pub go_on: Option<bool>,
+    pub close: &'static str,
+}
+
+const LOCK: &str = "Use the lock screen";
+const LOCK_MEANS: &str = "It sees the lock screen and can type there. The password or PIN is still needed. When it disconnects, this PC locks again.";
+const PROMPTS: &str = "Answer administrator prompts";
+const PROMPTS_MEANS: &str = "Whoever uses that computer can then install software and change anything on this PC. That makes them an administrator of this PC.";
+
+impl Default for Pages {
+    fn default() -> Pages {
+        let none = Permissions::default();
+        Pages { step: Step::Opening, account: String::new(), may: none, given: none, code: String::new(), n: 0 }
+    }
+}
+
+impl Pages {
+    /// `shown`: how a name looks later, on the line at the top of the secure screen.
+    pub fn told(&mut self, m: ToWindow, shown: impl Fn(&str) -> String) {
+        if self.over() {
+            return;
+        }
+        match m {
+            ToWindow::Hello { .. } => {}
+            ToWindow::Ready { account } => (self.account, self.step) = (account.to_string(), Step::Waiting(None)),
+            ToWindow::Asks { n, name } => {
+                // What was chosen or typed for one computer never counts for another.
+                (self.may, self.code) = (Permissions::default(), String::new());
+                self.n = n;
+                self.step = Step::Asks { n, name: shown(&name.to_string()) };
+            }
+            ToWindow::Compare { .. } => self.step = Step::Compares { name: self.name() },
+            ToWindow::Done { .. } => self.step = Step::Done { name: self.name() },
+            ToWindow::Failed { why, .. } => self.step = Step::Waiting(Some(why)),
+            ToWindow::Closed(why) => self.step = Step::Over(Over::Closed(why)),
+        }
+    }
+
+    /// The window has to stop, for a reason that the service didn't give.
+    pub fn stop(&mut self, why: Over) {
+        if !self.over() {
+            self.step = Step::Over(why);
+        }
+    }
+
+    /// Nothing more comes: only *Close* is left.
+    pub fn over(&self) -> bool {
+        matches!(self.step, Step::Done { .. } | Step::Over(_))
+    }
+
+    pub fn allowed(&self) -> bool {
+        matches!(self.step, Step::Done { .. })
+    }
+
+    pub fn covered(&self) -> bool {
+        self.step == Step::Over(Over::Closed(Closed::Covered))
+    }
+
+    /// The person ticks a box, or takes the tick away.
+    pub fn choose(&mut self, may: Permissions) {
+        if matches!(self.step, Step::Asks { .. }) {
+            self.may = may;
+        }
+    }
+
+    pub fn type_code(&mut self, text: &str) {
+        if matches!(self.step, Step::Asks { .. }) {
+            self.code = text.into();
+        }
+    }
+
+    /// The person clicks *Continue*. That counts once for each attempt.
+    pub fn go_on(&mut self) -> Option<FromWindow> {
+        let (Step::Asks { n, name }, Some(code)) = (&self.step, self.ready()) else { return None };
+        let m = FromWindow::Typed { n: *n, code, may: self.may };
+        (self.given, self.step) = (self.may, Step::Sent { name: name.clone() });
+        Some(m)
+    }
+
+    /// The code, once all is filled in: six digits, with or without the space that the other computer shows.
+    fn ready(&self) -> Option<u32> {
+        let digits: String = self.code.chars().filter(|c| !c.is_whitespace()).collect();
+        let whole = digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit());
+        digits.parse().ok().filter(|_| whole && (self.may.lock || self.may.prompts))
+    }
+
+    fn name(&self) -> String {
+        match &self.step {
+            Step::Asks { name, .. } | Step::Sent { name } | Step::Compares { name } | Step::Done { name } => name.clone(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn page(&self) -> Page {
+        let page = |title: String, text: Vec<String>| Page { attempt: self.n, title, notice: None, text, choices: None, code: None, go_on: None, close: if self.over() { "Close" } else { "Cancel" } };
+        let account = format!("This is for the account {} on this PC.", self.account);
+        match &self.step {
+            Step::Opening => page("Administrator prompts and lock screen".into(), vec!["One moment\u{2026}".into()]),
+            Step::Waiting(failed) => Page {
+                notice: failed.map(failure),
+                ..page(
+                    "Allow another computer".into(),
+                    vec![
+                        "Another computer can use this PC's lock screen and answer its administrator prompts through Glide, if you allow it here.".into(),
+                        account,
+                        "On the other computer, connect to this PC with Glide and choose \u{201C}Administrator prompts and lock screen\u{2026}\u{201D} there. It shows a code, which you type here.".into(),
+                        "Waiting for the other computer\u{2026}".into(),
+                    ],
+                )
+            },
+            Step::Asks { name, .. } | Step::Sent { name } => {
+                let sent = matches!(self.step, Step::Sent { .. });
+                Page {
+                    choices: Some([Choice { label: LOCK, means: LOCK_MEANS, on: self.may.lock }, Choice { label: PROMPTS, means: PROMPTS_MEANS, on: self.may.prompts }]),
+                    code: Some("Type the code that the other computer is showing:".into()),
+                    go_on: Some(!sent && self.ready().is_some()),
+                    ..page(format!("What may \u{201C}{name}\u{201D} do?"), vec![account, "Any computer can call itself that. If none is showing you a code right now, click Cancel.".into()])
+                }
+            }
+            Step::Compares { name } => page(
+                "Now check it from the other side".into(),
+                vec![
+                    "1.  Press Ctrl+Alt+Del on this PC's keyboard.".into(),
+                    format!("2.  At the top of that screen, Glide shows \u{201C}{name}\u{201D} and a code. Compare it with the one on the other computer."),
+                    "3.  Answer on the other computer whether they are the same.".into(),
+                    "4.  Press Esc here to come back.".into(),
+                    "No code at the top of that screen? Then something is wrong: answer that it doesn't match.".into(),
+                ],
+            ),
+            Step::Done { name } => page(
+                format!("\u{201C}{name}\u{201D} is allowed"),
+                vec![
+                    match (self.given.lock, self.given.prompts) {
+                        (true, true) => "It can use the lock screen and answer administrator prompts on this PC.",
+                        (true, false) => "It can use the lock screen of this PC.",
+                        _ => "It can answer administrator prompts on this PC.",
+                    }
+                    .into(),
+                    account,
+                    "You can take that back at any time in Glide's settings on this PC.".into(),
+                ],
+            ),
+            Step::Over(why) => page(if *why == Over::Closed(Closed::Policy) { "Turned off on this PC" } else { "Nothing was allowed" }.into(), vec![over(*why).into()]),
+        }
+    }
+}
+
+fn failure(why: Failure) -> &'static str {
+    match why {
+        Failure::WrongCode => "That wasn't the right code. Start again on the other computer.",
+        Failure::NotTyped => "The other computer stopped asking, or it took too long. Start again there.",
+        Failure::NotConfirmed => "The codes weren't confirmed on the other computer. Start again there. If they were different, don't go on: somebody may be between the two computers.",
+        Failure::NotSaved => "This PC couldn't save it. The list may be full: take a computer off it in Glide's settings.",
+    }
+}
+
+fn over(why: Over) -> &'static str {
+    match why {
+        Over::NoService => "Glide's service on this PC doesn't answer. Restart the PC and try again.",
+        Over::Closed(c) => match c {
+            Closed::NotAtThePc => "This works only while you are signed in at the PC itself, and it isn't locked.",
+            Closed::Policy => "Whoever manages this PC doesn't allow it.",
+            Closed::Busy => "Another window for this is open already.",
+            Closed::NoBroker => "Glide's service on this PC has stopped. Try again in a minute.",
+            Closed::Version => "Glide was just updated. Restart the PC and try again.",
+            Closed::TooManyFailures => "It failed three times, so it was stopped. If the codes were different, don't try again on this network.",
+            Closed::Contested => "Two computers asked at the same time. One of them may only pretend to be yours. Make sure that only yours asks, and try again.",
+            Closed::TimedOut => "No computer asked within ten minutes.",
+            Closed::Covered => "Another program put something else on the screen. Close other programs and try again.",
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::pipe_h::Text;
+    use super::*;
+
+    const NONE: Permissions = Permissions { prompts: false, lock: false };
+    const LOCK_ONLY: Permissions = Permissions { prompts: false, lock: true };
+
+    fn asked(n: u32) -> ToWindow {
+        ToWindow::Asks { n, name: Text::new("Studio Mac") }
+    }
+
+    fn open() -> Pages {
+        let mut p = Pages::default();
+        p.told(ToWindow::Ready { account: Text::new("PC\\Kim") }, |_| unreachable!());
+        p
+    }
+
+    fn asks(p: &mut Pages, n: u32) {
+        p.told(asked(n), |name| name.to_uppercase());
+    }
+
+    #[test]
+    fn from_the_question_to_the_end() {
+        let mut p = open();
+        assert!(p.page().text.iter().any(|t| t.contains("PC\\Kim")));
+        assert_eq!((p.page().go_on, p.page().code), (None, None));
+        asks(&mut p, 4);
+        let page = p.page();
+        assert_eq!(page.title, "What may \u{201C}STUDIO MAC\u{201D} do?", "as the line shows it later");
+        assert!(page.choices.unwrap().iter().all(|c| !c.on), "both are off");
+        assert_eq!((page.go_on, p.go_on()), (Some(false), None));
+        p.type_code("123 456");
+        assert_eq!(p.go_on(), None, "nothing chosen");
+        p.choose(LOCK_ONLY);
+        assert_eq!(p.page().go_on, Some(true));
+        assert_eq!(p.go_on(), Some(FromWindow::Typed { n: 4, code: 123_456, may: LOCK_ONLY }));
+        // Once, and what is ticked now doesn't change it any more.
+        p.choose(Permissions { prompts: true, lock: true });
+        assert_eq!((p.go_on(), p.page().go_on), (None, Some(false)));
+        p.told(ToWindow::Compare { n: 4 }, |_| unreachable!());
+        assert!(p.page().text[1].contains("STUDIO MAC") && !p.page().text.concat().contains("123"));
+        assert_eq!(p.page().close, "Cancel");
+        p.told(ToWindow::Done { n: 4 }, |_| unreachable!());
+        assert_eq!((p.page().title, p.page().text.remove(0)), ("\u{201C}STUDIO MAC\u{201D} is allowed".into(), "It can use the lock screen of this PC.".into()));
+        // The service hangs up after that, which is no failure.
+        p.stop(Over::NoService);
+        assert!(p.over() && p.page().title.ends_with("allowed") && p.page().close == "Close");
+    }
+
+    #[test]
+    fn only_six_digits_are_a_code() {
+        let mut p = open();
+        asks(&mut p, 1);
+        p.choose(LOCK_ONLY);
+        for (text, code) in [("", None), ("12345", None), ("1234567", None), ("+12345", None), ("12a456", None), ("\u{0661}23456", None), ("000 007", Some(7)), (" 999999 ", Some(999_999))] {
+            p.type_code(text);
+            assert_eq!(p.ready(), code, "{text:?}");
+        }
+    }
+
+    /// Another computer can ask right after the first one has gone.
+    #[test]
+    fn nothing_chosen_or_typed_counts_for_the_next_one() {
+        let mut p = open();
+        asks(&mut p, 1);
+        p.choose(Permissions { prompts: true, lock: true });
+        p.type_code("123456");
+        p.told(ToWindow::Failed { n: 1, why: Failure::NotTyped }, |_| unreachable!());
+        assert!(p.page().notice.is_some());
+        // Nobody asks: there is nothing to choose for.
+        p.choose(LOCK_ONLY);
+        p.type_code("123456");
+        assert_eq!(p.go_on(), None);
+        asks(&mut p, 2);
+        assert_eq!((p.go_on(), p.page().notice, p.may, p.code), (None, None, NONE, String::new()));
+    }
+
+    #[test]
+    fn after_the_end_nothing_changes() {
+        for why in [Closed::NotAtThePc, Closed::Policy, Closed::Busy, Closed::NoBroker, Closed::Version, Closed::TooManyFailures, Closed::Contested, Closed::TimedOut, Closed::Covered] {
+            let mut p = open();
+            asks(&mut p, 1);
+            p.told(ToWindow::Closed(why), |_| unreachable!());
+            let page = p.page();
+            assert!(p.over() && page.go_on.is_none() && page.code.is_none() && page.close == "Close", "{why:?}");
+            asks(&mut p, 2);
+            p.stop(Over::NoService);
+            assert_eq!(p.page(), page, "{why:?}");
+        }
+    }
+}
