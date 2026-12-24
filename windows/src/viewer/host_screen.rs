@@ -206,7 +206,9 @@ impl InputGate {
             ClientMsg::Key { hid_usage, down } => (Held::Key(hid_usage), down),
             ClientMsg::ConsumerKey { usage, down } => (Held::Consumer(usage), down),
             ClientMsg::MouseButton { button, down } => (Held::Button(button), down),
-            ClientMsg::MouseMove { .. } | ClientMsg::MouseDelta { .. } | ClientMsg::MouseWheel { .. } | ClientMsg::Scroll { .. } => return self.open,
+            ClientMsg::MouseMove { .. } | ClientMsg::MouseDelta { .. } | ClientMsg::MouseWheel { .. } | ClientMsg::Scroll { .. } | ClientMsg::Text(_) => {
+                return self.open;
+            }
             ClientMsg::LockState { .. } => {
                 if !self.open {
                     self.locks = Some(m.clone());

@@ -49,6 +49,8 @@ pub enum InputEvent {
         usage: u16,
         down: bool,
     },
+    /// Typed text, whatever the keyboard layout here (§3.6). Not while Ctrl, Alt or Windows is held.
+    Text(crate::protocol::InputText),
     /// Fingers that changed (§3.10), as `ClientMsg::decode` checked them.
     Touch(Vec<Contact>),
     Pen(PenState),
@@ -167,6 +169,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::MouseDelta { dx, dy } => Action::Input(InputEvent::MouseDelta { dx, dy }),
         ClientMsg::LockState { locks } => Action::Input(InputEvent::Locks(locks)),
         ClientMsg::ConsumerKey { usage, down } => Action::Input(InputEvent::Consumer { usage, down }),
+        ClientMsg::Text(t) => Action::Input(InputEvent::Text(t)),
         ClientMsg::MouseButton { button, down } => {
             if button > super::input::MAX_BUTTON {
                 return Err(format!("unknown mouse button {button}"));

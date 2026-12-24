@@ -29,7 +29,7 @@ use crate::host::log;
 use crate::host::session::{InputSink, OutputInfo, VIEWER_SILENT};
 use crate::host::stream::InputEvent;
 use crate::protocol::{
-    INPUT_CAPS_CONSUMER, INPUT_CAPS_LOCKS, INPUT_CAPS_PEN, INPUT_CAPS_RELATIVE, INPUT_CAPS_SCROLL, INPUT_CAPS_TOUCH, LOCK_CAPS, LOCK_NUM, MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE,
+    INPUT_CAPS_CONSUMER, INPUT_CAPS_LOCKS, INPUT_CAPS_PEN, INPUT_CAPS_RELATIVE, INPUT_CAPS_SCROLL, INPUT_CAPS_TEXT, INPUT_CAPS_TOUCH, LOCK_CAPS, LOCK_NUM, MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE,
     MOUSE_RIGHT,
 };
 use crate::win::pipe::{current_integrity, process_integrity};
@@ -280,6 +280,19 @@ fn key_input(code: KeyCode, down: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
 }
 
+/// One UTF-16 unit of typed text. Windows puts the two halves of an emoji together again.
+fn unit_input(unit: u16, down: bool) -> INPUT {
+    let up = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
+    let ki = KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: unit, dwFlags: KEYEVENTF_UNICODE | up, time: 0, dwExtraInfo: FROM_VIEWER };
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
+}
+
+/// Ctrl, Alt or the Windows key is down, from the viewer or on this PC's own keyboard: typed text would be a
+/// shortcut.
+fn shortcut_held() -> bool {
+    [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
+}
+
 fn button_input(b: u8, down: bool) -> Option<INPUT> {
     let (flags, data) = match (b, down) {
         (MOUSE_LEFT, true) => (MOUSEEVENTF_LEFTDOWN, 0),
@@ -378,7 +391,7 @@ impl Injector {
                     self.end_saver();
                 }
             }
-            InputEvent::Key { .. } | InputEvent::MouseButton { .. } | InputEvent::MouseMove { .. } | InputEvent::MouseDelta { .. } | InputEvent::Wheel { .. } | InputEvent::Consumer { .. } => {
+            InputEvent::Key { .. } | InputEvent::MouseButton { .. } | InputEvent::MouseMove { .. } | InputEvent::MouseDelta { .. } | InputEvent::Wheel { .. } | InputEvent::Consumer { .. } | InputEvent::Text(_) => {
                 self.end_saver()
             }
         }
@@ -529,6 +542,13 @@ impl Injector {
                     self.send(&[key_input(code, true), key_input(code, false)]);
                 }
             }
+            // Pressed and released at once, like media keys.
+            InputEvent::Text(ref t) => {
+                if !shortcut_held() {
+                    let keys: Vec<INPUT> = t.as_str().encode_utf16().flat_map(|unit| [unit_input(unit, true), unit_input(unit, false)]).collect();
+                    self.send(&keys);
+                }
+            }
             InputEvent::ReleaseAll => self.release_all(),
         }
     }
@@ -606,7 +626,7 @@ impl InputSink for Injector {
         let _ = self.pointers.leave(stream);
     }
     fn caps(&self) -> u32 {
-        INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER
+        INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER | INPUT_CAPS_TEXT
     }
     fn pointer_caps(&self) -> u32 {
         if super::pointer::available() { INPUT_CAPS_TOUCH | INPUT_CAPS_PEN } else { 0 }

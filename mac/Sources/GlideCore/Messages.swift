@@ -69,10 +69,11 @@ public struct InputCaps: OptionSet, Sendable {
     public static let relative = InputCaps(rawValue: 1 << 1)
     public static let locks = InputCaps(rawValue: 1 << 2)
     public static let consumer = InputCaps(rawValue: 1 << 3)
+    public static let text = InputCaps(rawValue: 1 << 4)
     /// Only to viewers with `CodecCaps.pointerInput` (§3.10).
     public static let touch = InputCaps(rawValue: 1 << 5)
     public static let pen = InputCaps(rawValue: 1 << 6)
-    public static let all: InputCaps = [.scroll, .relative, .locks, .consumer]
+    public static let all: InputCaps = [.scroll, .relative, .locks, .consumer, .text]
 
     /// What this Mac's host takes from a viewer: there is no way to inject touch on a Mac.
     public static func macHost(_ viewer: CodecCaps) -> InputCaps { viewer.contains(.pointerInput) ? all.union(.pen) : all }
@@ -84,10 +85,58 @@ public enum KeyExtra: Equatable, Sendable {
     case lockState(UInt8)
     /// HID Consumer page (0x0C) usage.
     case consumerKey(usage: UInt16, down: Bool)
+    /// Typed text, whatever the host's keyboard layout.
+    case text(InputText)
     /// A kind this host doesn't know: ignored.
     case unknown(kind: UInt8)
 
     public static let capsLock: UInt8 = 1, numLock: UInt8 = 2, scrollLock: UInt8 = 4
+}
+
+/// The text of a `KeyExtra` Text (§3.6): 1 to 256 bytes that may be typed on a host. Like keys, it is never
+/// logged: its description doesn't show it.
+public struct InputText: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public static let maxBytes = 256
+    public let string: String
+
+    /// nil: empty, too long, or it holds a character that isn't text (`allows`).
+    public init?(_ s: String) {
+        guard !s.isEmpty, s.utf8.count <= Self.maxBytes, s.unicodeScalars.allSatisfy(Self.allows) else { return nil }
+        string = s
+    }
+
+    /// Not text: control characters (Enter, Tab, Backspace and Esc are keys), line and paragraph separators, and
+    /// the private characters from U+F700, which macOS uses for arrow and function keys.
+    public static func allows(_ c: Unicode.Scalar) -> Bool {
+        switch c.value {
+        case 0..<0x20, 0x7F..<0xA0, 0x2028, 0x2029, 0xF700...0xF8FF: return false
+        default: return true
+        }
+    }
+
+    /// `s` in pieces that fit, without what `allows` refuses. A character made of several code points stays
+    /// whole, unless it alone is too long.
+    public static func pieces(_ s: String) -> [InputText] {
+        var out: [InputText] = [], piece = ""
+        func flush() {
+            if let t = InputText(piece) { out.append(t) }
+            piece = ""
+        }
+        for c in s {
+            let scalars = c.unicodeScalars.filter(allows)
+            if piece.utf8.count + String(String.UnicodeScalarView(scalars)).utf8.count > maxBytes { flush() }
+            for u in scalars {
+                if piece.utf8.count + UTF8.width(u) > maxBytes { flush() }
+                piece.unicodeScalars.append(u)
+            }
+        }
+        flush()
+        return out
+    }
+
+    public var description: String { "text" }
+    public var debugDescription: String { "text" }
+    public var customMirror: Mirror { Mirror(self, children: []) }
 }
 
 /// One file of a FileOffer (PROTOCOL.md §6). `path` is '/'-separated and relative; receivers sanitize it.
@@ -649,11 +698,12 @@ public enum ClientMessage {
         case let .mouseDelta(dx, dy):
             var w = ByteWriter(capacity: 5); w.u8(0x18); w.u16(UInt16(bitPattern: dx)); w.u16(UInt16(bitPattern: dy)); return w.data
         case let .keyExtra(k):
-            var w = ByteWriter(capacity: 5)
+            var w = ByteWriter(capacity: 8)
             w.u8(0x19)
             switch k {
             case let .lockState(l): w.u8(0); w.u8(l)
             case let .consumerKey(u, d): w.u8(1); w.u16(u); w.u8(d ? 1 : 0)
+            case let .text(t): w.u8(2); w.str(t.string)
             case let .unknown(kind): w.u8(kind)
             }
             return w.data
@@ -723,6 +773,11 @@ public enum ClientMessage {
             switch try r.u8() {
             case 0: return .keyExtra(.lockState(try r.u8()))
             case 1: return .keyExtra(.consumerKey(usage: try r.u16(), down: try r.u8() != 0))
+            case 2:
+                let bytes = try r.bytes(Int(try r.u16())), s = String(decoding: bytes, as: UTF8.self)
+                // Invalid UTF-8 comes out as other bytes. The error doesn't say what was typed.
+                guard bytes.elementsEqual(s.utf8), let t = InputText(s) else { throw WireError.malformed("typed text") }
+                return .keyExtra(.text(t))
             case let k: return .keyExtra(.unknown(kind: k))
             }
         default: throw WireError.unknownMessage(t)

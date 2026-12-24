@@ -448,8 +448,24 @@ final class InputInjector {
             postFlagsChanged(0x39)  // kVK_CapsLock
         case let .consumerKey(usage, down):
             if let sys = HIDKeymap.systemKey(forConsumerUsage: usage) { systemKey(sys, down: down) }
+        case let .text(t):
+            type(t)
         case .unknown:
             break
+        }
+    }
+
+    /// Types characters, whatever this Mac's keyboard layout. Never logged.
+    private func type(_ t: InputText) {
+        // With one of these held it would be a shortcut (§3.6).
+        guard flags.isDisjoint(with: [.maskControl, .maskAlternate, .maskCommand]) else { return }
+        for part in TextInput.events(t.string) {
+            for down in [true, false] {
+                let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
+                e?.flags = []  // the text says what is meant: neither Shift nor Caps Lock changes it
+                e?.keyboardSetUnicodeString(stringLength: part.count, unicodeString: part)
+                e?.post(tap: .cghidEventTap)
+            }
         }
     }
 

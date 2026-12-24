@@ -383,6 +383,7 @@ pub const INPUT_CAPS_SCROLL: u32 = 1 << 0;
 pub const INPUT_CAPS_RELATIVE: u32 = 1 << 1;
 pub const INPUT_CAPS_LOCKS: u32 = 1 << 2;
 pub const INPUT_CAPS_CONSUMER: u32 = 1 << 3;
+pub const INPUT_CAPS_TEXT: u32 = 1 << 4;
 /// §3.10, only to viewers with `CAP_POINTER_INPUT`.
 pub const INPUT_CAPS_TOUCH: u32 = 1 << 5;
 pub const INPUT_CAPS_PEN: u32 = 1 << 6;
@@ -391,6 +392,7 @@ pub const SCROLL_PRECISE: u8 = 1;
 /// KeyExtra kinds.
 pub const KEY_EXTRA_LOCKS: u8 = 0;
 pub const KEY_EXTRA_CONSUMER: u8 = 1;
+pub const KEY_EXTRA_TEXT: u8 = 2;
 /// LockState bits.
 pub const LOCK_CAPS: u8 = 1;
 pub const LOCK_NUM: u8 = 2;
@@ -1030,6 +1032,8 @@ pub enum ClientMsg {
     PrivacySwitch { on: u8 },
     /// §3.9: the viewer's meeting point, for a host that said it has none.
     AwayServer(AwayServer),
+    /// §3.6 KeyExtra kind 2: typed text.
+    Text(InputText),
     /// §3.10: the fingers that changed.
     Touch(Vec<Contact>),
     /// §3.10: the pen's whole state.
@@ -1040,6 +1044,36 @@ pub enum ClientMsg {
     Stream(crate::streams::Msg<'static>),
     /// §13: a message about an extra stream.
     OnStream(u8, Box<ClientMsg>),
+}
+
+/// The text of a `KeyExtra` Text (§3.6): 1 to 256 bytes that may be typed on a host. Like keys, it is never
+/// logged: `Debug` doesn't show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct InputText(String);
+
+impl InputText {
+    pub const MAX_BYTES: usize = 256;
+
+    /// None: empty, too long, or it holds a character that isn't text.
+    pub fn new(s: String) -> Option<InputText> {
+        (!s.is_empty() && s.len() <= Self::MAX_BYTES && s.chars().all(Self::allows)).then_some(InputText(s))
+    }
+
+    /// Not text: control characters (Enter, Tab, Backspace and Esc are keys), line and paragraph separators, and
+    /// the private characters from U+F700, which macOS uses for arrow and function keys.
+    fn allows(c: char) -> bool {
+        !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}' | '\u{F700}'..='\u{F8FF}')
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for InputText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("text")
+    }
 }
 
 /// One Mac display from DisplayList (§3.5). `id` is volatile (this connection only).
@@ -1392,6 +1426,7 @@ impl ClientMsg {
             ClientMsg::MouseDelta { dx, dy } => Writer::new(MSG_MOUSE_DELTA).u16(*dx as u16).u16(*dy as u16).finish(),
             ClientMsg::LockState { locks } => Writer::new(MSG_KEY_EXTRA).u8(KEY_EXTRA_LOCKS).u8(*locks).finish(),
             ClientMsg::ConsumerKey { usage, down } => Writer::new(MSG_KEY_EXTRA).u8(KEY_EXTRA_CONSUMER).u16(*usage).u8(*down as u8).finish(),
+            ClientMsg::Text(t) => Writer::new(MSG_KEY_EXTRA).u8(KEY_EXTRA_TEXT).str(t.as_str()).finish(),
             ClientMsg::Touch(contacts) => pointer::encode_touch(contacts),
             ClientMsg::Pen(p) => pointer::encode_pen(p),
             ClientMsg::Pad(m) => m.encode(),
@@ -1463,6 +1498,7 @@ impl ClientMsg {
             MSG_KEY_EXTRA => match r.u8()? {
                 KEY_EXTRA_LOCKS => ClientMsg::LockState { locks: r.u8()? },
                 KEY_EXTRA_CONSUMER => ClientMsg::ConsumerKey { usage: r.u16()?, down: r.u8()? != 0 },
+                KEY_EXTRA_TEXT => ClientMsg::Text(InputText::new(r.str()?).ok_or(DecodeError::BadLength(t))?),
                 _ => return Err(DecodeError::BadLength(t)), // unknown kind: a host ignores it
             },
             t if crate::seckey::SkMsg::is_sk_type(t) => ClientMsg::Sk(crate::seckey::SkMsg::decode(buf)?),
@@ -2061,7 +2097,7 @@ mod tests {
             let m = msgs.iter().find(|m| m["name"] == name).unwrap_or_else(|| panic!("no vector {name}"));
             crate::util::unhex(m["hex"].as_str().unwrap())
         };
-        let caps = HostMsg::InputCaps { flags: INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER };
+        let caps = HostMsg::InputCaps { flags: INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER | INPUT_CAPS_TEXT };
         assert_eq!(caps.encode(), get("InputCaps"));
         assert_eq!(HostMsg::decode(get("InputCaps")).unwrap(), caps);
         let cases = [
@@ -2070,6 +2106,7 @@ mod tests {
             ("MouseDelta", ClientMsg::MouseDelta { dx: 5, dy: -3 }),
             ("LockState", ClientMsg::LockState { locks: LOCK_CAPS }),
             ("ConsumerKey", ClientMsg::ConsumerKey { usage: 0xCD, down: true }),
+            ("Text", ClientMsg::Text(InputText::new("ßé字👩\u{200D}💻".into()).unwrap())),
         ];
         assert_eq!(cases.len() + 1, msgs.len(), "one case per reference message");
         for (name, m) in cases {
@@ -2133,6 +2170,20 @@ mod tests {
         }
         assert_eq!(HostMsg::decode(vec![MSG_PAD_RUMBLE, 0]).unwrap(), HostMsg::Unknown { msg_type: MSG_PAD_RUMBLE });
         assert_eq!((CAP_GAMEPADS, CAP_POINTER_INPUT), (0x0400_0000, 0x1000_0000));
+    }
+
+    #[test]
+    fn typed_text_is_only_text() {
+        let decode = |b: &[u8]| ClientMsg::decode(&[&[MSG_KEY_EXTRA, KEY_EXTRA_TEXT], &(b.len() as u16).to_le_bytes()[..], b].concat());
+        assert!(decode(&[b'a'; 256]).is_ok());
+        let bad: [&[u8]; 12] =
+            [b"", &[b'a'; 257], b"a\n", b"\t", b"\x1b", b"\x7f", "\u{85}".as_bytes(), "\u{2028}".as_bytes(), "\u{F700}".as_bytes(), b"\xc3", b"\xff", b"\xc0\x80"];
+        for b in bad {
+            assert!(decode(b).is_err(), "{b:?}");
+        }
+        // Neither an error nor a log line says what was typed.
+        let said = format!("{:?} {}", decode(b"secret").unwrap(), decode(b"secret\n").unwrap_err());
+        assert!(!said.contains("secret"), "{said}");
     }
 
     /// docs/file-transfer-vectors.json "messages" (also checked by glide-selftest and mock_host.py).

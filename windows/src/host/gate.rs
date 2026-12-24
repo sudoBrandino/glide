@@ -210,6 +210,20 @@ mod tests {
         }
     }
 
+    /// Typed text (§3.6) is control like the keys, and never comes in an envelope.
+    #[test]
+    fn typed_text_needs_everything_and_no_envelope() {
+        let pt = ClientMsg::Text(InputText::new("a".into()).unwrap()).encode();
+        let a = dispatch(&pt).unwrap();
+        for allows in [Allows::Nothing, Allows::ToWatch, Allows::Everything] {
+            assert_eq!(Gate::new(move || allows).lets_in(&pt, &a), allows == Allows::Everything, "{allows:?}");
+        }
+        for stream in 0..=streams::MAX_STREAM {
+            let w = streams::wrap(stream, &pt);
+            assert!(streams::Msg::decode(&w, streams::From::Viewer).is_none() && dispatch(&w).is_err(), "{stream}");
+        }
+    }
+
     /// As the test above: secure screens (§10) need everything allowed, and never come in an envelope.
     #[test]
     fn secure_screens_need_everything_and_no_envelope() {
