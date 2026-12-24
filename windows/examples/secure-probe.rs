@@ -98,11 +98,20 @@ mod probe {
             // The real one: what is on it, and a picture of its desktop in FILE.
             ["set-up", file] => on_set_up(|w| {
                 controls(w);
+                keys(w);
                 pointer();
                 screenshot(file);
             }),
             // Keys for it, as from the PC's own keyboard: "_" is Space, "|" is Tab, "^" opens the menu of what has the keys.
             ["set-up-keys", text] => on_set_up(|_| type_here(text)),
+            // Windows says that it is the active one again, as when it comes back to the screen.
+            ["set-up-active"] => on_set_up(|w| {
+                use windows::Win32::Foundation::WPARAM;
+                use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WA_ACTIVE, WM_ACTIVATE};
+                unsafe { SendMessageW(w, WM_ACTIVATE, Some(WPARAM(WA_ACTIVE as usize)), None) };
+                std::thread::sleep(Duration::from_millis(500));
+                keys(w);
+            }),
             // The name of the desktop on the screen.
             ["on-screen"] => say(input_desktop()),
             // Puts another desktop on the screen, which administrators can open, or can't ("closed"). "keep": and again and again.
@@ -941,6 +950,21 @@ mod probe {
                 let off = !IsWindowEnabled(c).as_bool();
                 say(format!("{class}{}{}: {text}", if class == "Button" && ticked { " ticked" } else { "" }, if off { " off" } else { "" }));
             }
+        }
+    }
+
+    /// Which control has the keys.
+    fn keys(window: windows::Win32::Foundation::HWND) {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut i = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        let mut text = [0u16; 64];
+        unsafe {
+            if let Err(e) = GetGUIThreadInfo(GetWindowThreadProcessId(window, None), &mut i) {
+                return say(format!("the keys: {e}"));
+            }
+            let n = GetWindowTextW(i.hwndFocus, &mut text) as usize;
+            let what = if i.hwndFocus == window { "the window".into() } else if i.hwndFocus.is_invalid() { "nothing".into() } else { String::from_utf16_lossy(&text[..n]) };
+            say(format!("the keys: {what}"));
         }
     }
 

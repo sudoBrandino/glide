@@ -792,6 +792,9 @@ try {
         $r = Wait-Page 'put something else on the screen' "covered-$how"
         Check "another desktop on the screen ends set-up ($how to administrators)" ($r -match 'put something else on the screen' -and (Peek-Probe $c) -contains 'covered: true') ($r + (Peek-Probe $c))
         Check 'and the window is back on the screen to say so' ($r -contains 'on the screen: true') $r
+        # Windows can give the keys to the window itself then.
+        $r = Probe admin 'set-up-active'
+        Check 'and Enter closes it, also when Windows has made it the active one again' ($r -contains 'the keys: Close') $r
         Press '$'
         Check 'then it goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 5) $w.ExitCode
         if (-not $c.Process.HasExited) { $c.Process.Kill() }

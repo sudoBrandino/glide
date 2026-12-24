@@ -513,6 +513,8 @@ struct Ui {
     letters: Letters,
     fonts: Vec<Font>,
     controls: Vec<(u32, HWND)>,
+    /// The control that has the keys, or had them last.
+    keys: Option<HWND>,
     /// What the controls were made for.
     drawn: Option<Page>,
     /// Width of the first display and dots per inch, for the name as the line will show it.
@@ -540,7 +542,7 @@ impl Ui {
             if window.is_invalid() {
                 return Err(failed("the window"));
             }
-            Ok(Ui { user, gdi, window, module, letters: Letters::load()?, fonts: vec![], controls: vec![], drawn: None, width: (user.GetSystemMetrics)(SM_CXSCREEN), dpi: (user.GetDpiForSystem)() })
+            Ok(Ui { user, gdi, window, module, letters: Letters::load()?, fonts: vec![], controls: vec![], keys: None, drawn: None, width: (user.GetSystemMetrics)(SM_CXSCREEN), dpi: (user.GetDpiForSystem)() })
         }
     }
 
@@ -619,9 +621,24 @@ impl Ui {
             let _ = (user.InvalidateRect)(self.window, std::ptr::null(), true.into());
             // Not on *Cancel*: a key that was meant for the Ctrl+Alt+Del screen mustn't end it.
             let first = if page.choices.is_some() { self.control(USE_LOCK) } else if page.close == "Close" { self.control(CLOSE) } else { None };
+            self.keys = first;
             (user.SetFocus)(first.unwrap_or(self.window));
         }
         Ok(())
+    }
+
+    /// When this window comes back to the screen, Windows can give the keys to the window itself instead of the control that
+    /// had them. Enter would do nothing then, and what is typed wouldn't arrive.
+    fn keep_keys(&mut self) {
+        // SAFETY: no pointers, and this thread made the control.
+        unsafe {
+            let now = (self.user.GetFocus)();
+            if self.controls.iter().any(|(_, h)| *h == now) {
+                self.keys = Some(now);
+            } else if let (true, Some(h)) = (now == self.window, self.keys) {
+                (self.user.SetFocus)(h);
+            }
+        }
     }
 
     /// How high and wide this text is, in lines of at most `width`.
@@ -801,6 +818,7 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
             if (user.GetMessageW)(&mut m, HWND::default(), 0, 0) <= 0 {
                 return Err(failed("messages"));
             }
+            ui.keep_keys();
             // Esc is the way back from the Ctrl+Alt+Del screen. Pressed twice, it mustn't end set-up.
             if matches!(m.message, WM_KEYDOWN | WM_KEYUP) && m.wParam.0 == VK_ESCAPE.0 as usize {
                 continue;
