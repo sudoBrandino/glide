@@ -90,6 +90,10 @@ impl EchoGuard {
     pub fn baseline(&mut self, marker: u64) {
         self.last_marker = Some(marker);
     }
+    /// What `changed` would say, without taking note of it.
+    pub fn is_news(&self, marker: u64) -> bool {
+        Some(marker) != self.last_marker && Some(marker) != self.own_marker
+    }
     /// True when the clipboard changed since the last call and it isn't our own write.
     pub fn changed(&mut self, marker: u64) -> bool {
         if Some(marker) == self.last_marker {

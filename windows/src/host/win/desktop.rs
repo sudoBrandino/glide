@@ -10,6 +10,7 @@
 
 use crate::host::log;
 use crate::host::screen::Screen;
+use crate::lock::Lock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use windows::core::{s, w, Error, BOOL, PWSTR};
@@ -116,6 +117,25 @@ fn wts() -> Result<Wts, Error> {
     Ok(*WTS.get_or_init(|| f))
 }
 
+/// Whether this PC is locked, for what may be taken from it: its files and its clipboard. A screen saver
+/// that asks for a password counts.
+pub fn lock() -> Lock {
+    // The saver first: if it ends meanwhile, what comes after it is seen below.
+    if super::saver::asks_for_password() {
+        return Lock::Locked;
+    }
+    match screen() {
+        s if s.locked() => Lock::Locked,
+        // A moment ago Windows switched to a screen of its own.
+        Screen::Protected => Lock::Unknown("Windows shows a protected screen, and it isn't clear whether that is the lock screen"),
+        _ => match lock_state() {
+            Some(true) => Lock::Locked,
+            Some(false) => Lock::Open,
+            None => Lock::Unknown("Windows doesn't say whether this PC is locked"),
+        },
+    }
+}
+
 /// Whether this session is locked. If Windows doesn't say, it counts as not locked: a viewer must not
 /// lose its input at the desktop over a question that failed.
 pub(super) fn locked() -> bool {
@@ -123,7 +143,7 @@ pub(super) fn locked() -> bool {
 }
 
 /// None: Windows doesn't say whether this session is locked.
-pub(super) fn lock_state() -> Option<bool> {
+fn lock_state() -> Option<bool> {
     let wts = wts().ok()?;
     let (mut p, mut len) = (PWSTR::null(), 0u32);
     // SAFETY: no handle means this PC; valid out pointers. The buffer holds `len` bytes and is read

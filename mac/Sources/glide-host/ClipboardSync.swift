@@ -48,6 +48,9 @@ final class ClipboardSync: @unchecked Sendable {
     var takesFiles: () -> Bool = { true }
     /// Whether it may be told about them right now (`CopiedFilesGate`).
     var mayAnnounceFiles: () -> Bool = { true }
+    /// Whether this Mac is locked: then nothing that is copied on it is sent, now or later. nil: macOS
+    /// doesn't say.
+    var isLocked: () -> Bool? = { ScreenLock.answer }
 
     /// Whether sync is on (`turn`). Every change gets a number, odd while it is on: what was read before
     /// a change never goes out after it, however soon sync is on again. `switchLock` is held while
@@ -73,6 +76,9 @@ final class ClipboardSync: @unchecked Sendable {
     private var emptyMarker: Int?
     private var stopped = false
     private var copiedFiles = CopiedFilesGate()
+    private var lockGate = ClipboardLockGate()
+    /// The log says that copies stay here (until one is sent again), and that macOS didn't answer.
+    private var saidLocked = false, saidNoAnswer = false
 
     /// `switches`: the viewer may `turn` sync on and off, and `on` says how it starts there.
     init(peer: Peer, on: Bool = true, switches: Bool = false, privacyNegotiated: Bool, syncConcealed: Bool = false, allowSend: Bool = true, allowReceive: Bool = true,
@@ -245,8 +251,22 @@ final class ClipboardSync: @unchecked Sendable {
         let pb = pasteboard
         let marker = pb.changeCount
         guard Self.isOn(follows) else { return echo.baseline(marker: marker) }  // not even read
-        step(copiedFiles.look(marker: marker, keyboard: mayAnnounceFiles()))
+        let locked = isLocked()
+        if locked == nil, !saidNoAnswer {
+            saidNoAnswer = true
+            log("macOS doesn't say whether this Mac is locked. While that is so, nothing that is copied here is sent")
+        }
+        // Copied before the lock, they may wait for the keyboard until after it.
+        step(copiedFiles.look(marker: marker, keyboard: locked == false && mayAnnounceFiles()))
+        switch lockGate.poll(locked: locked, changed: echo.isNews(marker: marker)) {
+        case .look: break
+        case .ask: return
+        case .keep:
+            echo.baseline(marker: marker)
+            return staysHere()
+        }
         guard echo.changed(marker: marker) else { return }
+        saidLocked = false
         let t0 = Date()
         let content = ClipboardPasteboard.read(pb, syncConcealed: syncConcealed, files: onFiles != nil && takesFiles())
         if Date().timeIntervalSince(t0) > 0.5 {
@@ -255,6 +275,7 @@ final class ClipboardSync: @unchecked Sendable {
         guard pb.changeCount == marker else { return }
         if let urls = content?.fileURLs {
             unsent()  // before they are announced
+            guard isLocked() == false else { return lockedMeanwhile() }
             return step(copiedFiles.copied(urls, marker: marker, keyboard: mayAnnounceFiles()))
         }
         // One empty read may be a copy in progress (`emptyMarker`).
@@ -278,6 +299,7 @@ final class ClipboardSync: @unchecked Sendable {
             guard let self, !self.stopped, pb.changeCount == marker else { return }
             switch result {
             case let .success(c):
+                guard self.isLocked() == false else { return self.lockedMeanwhile() }
                 guard self.sending(at: at, { self.sendMessage(c) }) else { return }
                 self.sentSecret = c.privacy == .concealed ? marker : nil
                 self.log("-> \(self.peerName): \(c.summary)")
@@ -293,6 +315,23 @@ final class ClipboardSync: @unchecked Sendable {
                 DispatchQueue.main.async { deliver(result) }
             }
         } else { deliver(content.message(seq: seq, maxBytes: maxBytes)) }
+    }
+
+    /// What was copied isn't sent, because this Mac is locked. The other computer still loses a secret or
+    /// files that it replaced.
+    private func staysHere() {
+        if !saidLocked { log("this Mac is locked, so what is copied on it isn't sent") }
+        saidLocked = true
+        emptyMarker = nil
+        step(copiedFiles.replaced())
+        unsent()
+    }
+
+    /// The same for what was read already. The next poll looks at it again: if macOS just didn't answer, it
+    /// goes then.
+    private func lockedMeanwhile() {
+        echo.forget()
+        echo.recheck()
     }
 
     private func nextSeq() -> UInt32 {

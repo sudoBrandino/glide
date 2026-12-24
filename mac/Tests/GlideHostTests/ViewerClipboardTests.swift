@@ -102,6 +102,8 @@ import Testing
         var files: [String] = []
         var keyboard = true
         var takesFiles = true
+        /// What macOS says about this Mac's lock.
+        var locked: Bool? = false
 
         init(_ peer: ClipboardSync.Peer, on: Bool = true, switches: Bool = false, privacy: Bool = true, secrets: Bool = false, send: Bool = true, receive: Bool = true) {
             pasteboard.clearContents()
@@ -116,6 +118,7 @@ import Testing
             }
             sync.takesFiles = { [weak self] in MainActor.assumeIsolated { self?.takesFiles == true } }
             sync.mayAnnounceFiles = { [weak self] in MainActor.assumeIsolated { self?.keyboard == true } }
+            sync.isLocked = { [weak self] in MainActor.assumeIsolated { self?.locked } }
             sync.start()
         }
 
@@ -174,6 +177,77 @@ import Testing
         mac.copy("in the session")
         #expect(try await Self.wait { mac.sent.count == 1 })
         #expect(mac.sent.first?.text == "in the session")
+    }
+
+    @Test(arguments: [true, false]) @MainActor func aLockedMacSendsNothingCopiedOnIt(controlled: Bool) async throws {
+        let mac = End(controlled ? .viewer(id: 1) : .host(formats: Self.all, maxBytes: 1000), secrets: true)
+        defer { mac.close() }
+        try await Self.settle()
+        mac.copy("hunter2", concealed: true)
+        #expect(try await Self.wait { mac.sent.count == 1 })
+        mac.locked = true
+        try await Self.settle()
+        #expect(mac.sent.count == 1, "it is still on the clipboard")
+        mac.copy("while locked")
+        #expect(try await Self.wait { mac.sent.count == 2 })
+        #expect(mac.sent.last?.privacy == .clear && mac.sent.last?.text == nil, "only that the secret is gone")
+        mac.copy("the last")
+        mac.copyFiles("a.txt")
+        mac.copy("the last")
+        try await Self.settle()
+        mac.sync.apply(ClipboardData(seq: 1, text: "from there"))
+        #expect(try await Self.wait { mac.text == "from there" }, "it still arrives")
+        mac.copy("the last")
+        try await Self.settle()
+        mac.pasteboard.clearContents()
+        try await Self.settle()
+        mac.copy("the last")
+        try await Self.settle()
+        mac.locked = false
+        try await Self.settle()
+        #expect(mac.sent.count == 2 && mac.files.isEmpty, "not after unlocking either")
+        mac.copy("the last")
+        #expect(try await Self.wait { mac.sent.count == 3 })
+        #expect(mac.sent.last?.text == "the last")
+    }
+
+    @Test @MainActor func filesAnnouncedBeforeTheLockStayUntilSomethingElseIsCopied() async throws {
+        let mac = End(.host(formats: Self.all, maxBytes: 1000))
+        defer { mac.close() }
+        try await Self.settle()
+        mac.copyFiles("a.txt")
+        #expect(try await Self.wait { mac.files == ["a.txt"] })
+        mac.locked = true
+        try await Self.settle()
+        #expect(mac.files == ["a.txt"])
+        mac.copyFiles("b.txt")
+        #expect(try await Self.wait { mac.files == ["a.txt", "gone"] })
+        mac.locked = false
+        try await Self.settle()
+        #expect(mac.files == ["a.txt", "gone"])
+    }
+
+    @Test @MainActor func aMacThatDoesNotSayWhetherItIsLockedIsAskedAgain() async throws {
+        let mac = End(.host(formats: Self.all, maxBytes: 1000))
+        defer { mac.close() }
+        try await Self.settle()
+        mac.locked = nil
+        mac.copy("soon")
+        try await Self.settle()
+        #expect(mac.sent.isEmpty)
+        mac.locked = false
+        #expect(try await Self.wait { mac.sent.count == 1 })
+        // It locks once the copy was read.
+        var asked = 0
+        let pasteboard = mac.pasteboard, before = pasteboard.changeCount
+        mac.sync.isLocked = {
+            guard pasteboard.changeCount != before else { return false }
+            asked += 1
+            return asked > 1
+        }
+        mac.copy("on its way")
+        try await Self.settle()
+        #expect(asked > 1 && mac.sent.count == 1)
     }
 
     @Test @MainActor func respectsWhatTheOtherComputerTakes() async throws {

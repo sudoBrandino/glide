@@ -336,6 +336,9 @@ you connected stays where it is, and nothing over 16 MiB is sent.
   of the clipboard history, and when the password manager clears it, it's cleared on the other side too.
   It is also taken off the other computer's clipboard when the session ends, when you turn the sync off,
   and when Glide quits there.
+- While one of the two computers is locked, or runs a screen saver that asks for a password, nothing that a
+  program copies on it is sent, also not after unlocking. What you copied before stays on the other
+  computer, and what is copied there still arrives.
 - To keep this PC's clipboard to itself, whoever connects, set `"clipboard": {"enabled": false}` in its
   `host.json`. Files copied on it stay there too.
 - macOS may ask on the Mac whether Glide may paste from other apps. If you say no, copies made on the

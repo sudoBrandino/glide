@@ -3,7 +3,11 @@ import Foundation
 
 /// Whether this Mac is locked, or another user is at its screen (fast user switching).
 enum ScreenLock {
-    static var isLocked: Bool { isLocked(CGSessionCopyCurrentDictionary() as? [String: Any]) }
+    static var isLocked: Bool { isLocked(session) }
+    /// nil: macOS doesn't say.
+    static var answer: Bool? { session.map(isLocked) }
+
+    private static var session: [String: Any]? { CGSessionCopyCurrentDictionary() as? [String: Any] }
 
     /// `session`: what macOS says about this user's session. Without an answer it counts as locked, as
     /// for files on the other hosts: only they ask. The lock key isn't documented; macOS leaves it out

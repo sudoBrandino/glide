@@ -355,6 +355,9 @@ impl Link {
     /// The clipboard's content changed: sends it if the viewer should have it.
     fn changed(&mut self, shared: &Shared, sync: &mut ClipSync) -> Result<(), String> {
         let marker = self.state.marker();
+        if !sync.may_look(marker) {
+            return Ok(());
+        }
         let Some(offer) = self.state.offer.clone() else {
             sync.emptied(marker);
             return Ok(());

@@ -195,6 +195,8 @@ pub trait Platform {
     fn screen(&self) -> Screen {
         Screen::Desktop
     }
+    /// Whether this computer is locked, for its clipboard.
+    fn lock(&self) -> crate::lock::Ask;
     /// Captures `display` (an id from `displays`), or the main one if that is None or gone.
     fn pipeline(&self, display: Option<u32>) -> Result<Self::Pipeline, String>;
     fn input(&self, out: &OutputInfo) -> Self::Input;
@@ -473,7 +475,7 @@ fn start_clipboard<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, p
     if caps & CAP_CLIPBOARD == 0 && !switches || dir == Direction::Off {
         return None;
     }
-    let mut sync = ClipSync::new(tx.clone(), caps & CAP_CLIPBOARD_PRIVACY != 0, o.sync_concealed, dir.to_viewer());
+    let mut sync = ClipSync::new(tx.clone(), platform.lock(), caps & CAP_CLIPBOARD_PRIVACY != 0, o.sync_concealed, dir.to_viewer());
     if let Some((queue, session)) = audit {
         sync.on_transfer(Box::new(move |to_host, image, bytes| queue.clipboard(&session, to_host, image, bytes)));
     }
@@ -1098,6 +1100,7 @@ mod tests {
     use super::*;
     use crate::crypto::{Opener, Sealer};
     use crate::host::auth::Hello;
+    use crate::lock::Lock;
     use crate::protocol::{ClientMsg, CAP_H264_420, CAP_HEVC_420};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
@@ -1221,6 +1224,10 @@ mod tests {
         fn screen(&self) -> Screen {
             self.desk().screen.unwrap_or(Screen::Desktop)
         }
+        fn lock(&self) -> crate::lock::Ask {
+            let f = self.clone();
+            Box::new(move || if f.screen().locked() { Lock::Locked } else { Lock::Open })
+        }
         fn displays(&self) -> Option<Vec<MacDisplay>> {
             Some(self.desk().displays.clone()).filter(|d| !d.is_empty())
         }
@@ -1243,13 +1250,14 @@ mod tests {
         }
         fn clipboard(&self, mut sync: ClipSync) -> Result<Option<FakeClipboard>, String> {
             sync.start(1);
-            if let Some(t) = self.desk().copied_here.clone() {
-                if sync.changed(2, false) {
+            let text = self.desk().copied_here.clone(); // not in the `if`: the lock question needs the desk
+            if let Some(t) = text {
+                if sync.may_look(2) && sync.changed(2, false) {
                     sync.local(crate::clipboard::LocalClip::Text(t), false, 2);
                 }
             }
             let files = self.desk().files_here.clone();
-            if !files.is_empty() && sync.changed_to_files(3, false) {
+            if !files.is_empty() && sync.may_look(3) && sync.changed_to_files(3, false) {
                 sync.files(files, 3);
             }
             let sync = Arc::new(Mutex::new(sync));

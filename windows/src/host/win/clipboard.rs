@@ -153,6 +153,7 @@ fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                 if m.message == WM_CLIPBOARDUPDATE {
+                    sync.noticed();
                     look_at = Some(Instant::now() + Duration::from_millis(SETTLE_MS.into()));
                 }
                 DispatchMessageW(&m);
@@ -225,6 +226,12 @@ impl Desk<'_> {
 
     /// The clipboard may have changed.
     fn look(&self, sync: &mut ClipSync) {
+        // SAFETY: no preconditions.
+        let ours = unsafe { GetClipboardOwner() }.is_ok_and(crate::win::paste::owns);
+        // Before it is open: the answer may take a moment.
+        if !ours && !self.aside(|| sync.may_look(marker())) {
+            return;
+        }
         if !self.open() {
             if sync.changed(marker(), false) {
                 sync.unsent();
@@ -547,6 +554,42 @@ pub(crate) mod tests {
         drop(c);
         app.wait("the session is over", &(None, false));
         crate::host::clipboard::secrets_gone(Duration::from_secs(5));
+    }
+
+    /// See `syncs_with_the_real_clipboard`. The PC isn't really locked.
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn a_locked_pc_sends_nothing() {
+        use crate::lock::{tests::Says, Lock::*};
+        use ClipboardPrivacy::*;
+        let (app, pc) = (App::new(), Says::default());
+        let (sync, mut p) = Peer::on(&pc, true, true, true);
+        let c = Clipboard::start(sync).unwrap();
+        p.got();
+        nothing(&mut p);
+        app.copy(&text("hunter2"), Concealed);
+        assert_eq!(next(&mut p), (text("hunter2"), Concealed));
+        pc.set(Locked);
+        app.copy(&text("while locked"), Ordinary);
+        assert_eq!(next(&mut p), (ClipboardData::default(), Clear));
+        app.copy(&text("the last"), Ordinary);
+        nothing(&mut p);
+        c.apply(text("from the Mac"), Ordinary);
+        app.wait("a locked PC still takes it", &(Some(text("from the Mac")), false));
+        app.copy(&text("the last"), Ordinary);
+        // Unlocked before Glide reads it.
+        rest(u64::from(SETTLE_MS) / 3);
+        pc.set(Open);
+        nothing(&mut p);
+        app.copy(&text("after unlocking"), Ordinary);
+        assert_eq!(next(&mut p), (text("after unlocking"), Ordinary));
+    }
+
+    /// The real question, on a PC that somebody uses.
+    #[test]
+    fn windows_says_whether_this_pc_is_locked() {
+        let a = crate::host::win::desktop::lock();
+        assert!(!matches!(a, crate::lock::Lock::Unknown(_)), "{a:?}");
     }
 
     /// Replaces what is on this PC's clipboard, so it is ignored elsewhere than in CI.

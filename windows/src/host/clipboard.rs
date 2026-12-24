@@ -6,6 +6,7 @@
 use super::files::SessionFiles;
 use super::log;
 use crate::clipboard::{content_hash, data_hash, png_refusal, EchoGuard, LocalClip};
+use crate::lock::{Ask, Lock, Question, Sent};
 use crate::net::Sender;
 use crate::protocol::{
     ClipboardData, ClipboardPrivacy, HostMsg, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_PRIVACY, CLIP_CAPS_SWITCH, CLIP_CAPS_TEXT, CLIP_FORMAT_PNG,
@@ -136,6 +137,12 @@ pub struct ClipSync {
     files: Option<Arc<SessionFiles>>,
     /// The viewer was told about files that are still on the clipboard.
     announced: bool,
+    /// Whether this computer is locked: then nothing that is copied here goes out, now or later.
+    lock: Question,
+    /// It was when the change was reported that `may_look` is asked about next.
+    noticed_locked: bool,
+    /// The log says that copies stay here; until one is sent again.
+    said_locked: bool,
 }
 
 struct Incoming {
@@ -150,15 +157,15 @@ struct Incoming {
 pub type OnTransfer = Box<dyn Fn(bool, bool, usize) + Send>;
 
 impl ClipSync {
-    /// `privacy`: the viewer has CAP_CLIPBOARD_PRIVACY.
-    pub fn new(tx: Sender, privacy: bool, sync_concealed: bool, to_viewer: bool) -> ClipSync {
-        ClipSync { tx, switch: None, follows: 1, secret: None, guard: EchoGuard::default(), seq: 0, privacy, sync_concealed, to_viewer, wayland: false, sent_secret: None, incoming: None, on_transfer: None, host_takes: None, off: false, files: None, announced: false }
+    /// `privacy`: the viewer has CAP_CLIPBOARD_PRIVACY. `lock`: whether this computer is locked.
+    pub fn new(tx: Sender, lock: Ask, privacy: bool, sync_concealed: bool, to_viewer: bool) -> ClipSync {
+        ClipSync { tx, switch: None, follows: 1, secret: None, guard: EchoGuard::default(), seq: 0, privacy, sync_concealed, to_viewer, wayland: false, sent_secret: None, incoming: None, on_transfer: None, host_takes: None, off: false, files: None, announced: false, lock: Question::new(lock), noticed_locked: false, said_locked: false }
     }
 
     /// The viewer's side, once the host has sent its ClipboardCaps.
-    pub fn of_viewer(tx: Sender, formats: u32, max_bytes: u32, sync_concealed: bool) -> ClipSync {
+    pub fn of_viewer(tx: Sender, lock: Ask, formats: u32, max_bytes: u32, sync_concealed: bool) -> ClipSync {
         let takes = (formats, (max_bytes as usize).min(CLIPBOARD_MAX_BYTES));
-        ClipSync { host_takes: Some(takes), ..ClipSync::new(tx, formats & CLIP_CAPS_PRIVACY != 0, sync_concealed, true) }
+        ClipSync { host_takes: Some(takes), ..ClipSync::new(tx, lock, formats & CLIP_CAPS_PRIVACY != 0, sync_concealed, true) }
     }
 
     /// The setting changed during the session. Nothing new goes either way while it is off, and what is
@@ -255,6 +262,38 @@ impl ClipSync {
         }
     }
 
+    /// A change was reported that will be looked at in a moment (`may_look`). Once for every report:
+    /// the last one counts.
+    pub fn noticed(&mut self) {
+        self.noticed_locked = self.on() && self.to_viewer && self.lock.now() == Lock::Locked;
+    }
+
+    /// The clipboard may have changed, and is at `marker`: asked before anything on it is looked at.
+    /// False = this computer is locked. What is there stays here for good, but the other side loses a
+    /// secret or files that it replaced. Can take a moment.
+    pub fn may_look(&mut self, marker: u64) -> bool {
+        let noticed = std::mem::take(&mut self.noticed_locked);
+        if !self.on() || !self.to_viewer || !self.guard.is_news(marker) {
+            return true; // nothing goes out anyway
+        }
+        if !noticed && !self.lock.locked() {
+            self.said_locked = false;
+            return true;
+        }
+        self.guard.baseline(marker);
+        self.stays_here();
+        false
+    }
+
+    /// What was copied isn't sent, because this computer is locked.
+    fn stays_here(&mut self) {
+        if !std::mem::replace(&mut self.said_locked, true) {
+            log("clipboard: this computer is locked, so what is copied on it isn't sent");
+        }
+        self.withdraw();
+        self.unsent();
+    }
+
     /// The clipboard changed, to copied files, marked as a secret or not. True = read their paths
     /// and call `files`. False also where `changed` should be asked instead: this viewer can't paste
     /// them.
@@ -283,7 +322,13 @@ impl ClipSync {
         }
         // Before they are announced: a viewer may put them where the secret was.
         self.unsent();
-        let Some(f) = self.announces().filter(|_| !paths.is_empty()) else { return self.withdraw() };
+        if self.announces().is_none() || paths.is_empty() {
+            return self.withdraw();
+        }
+        if self.lock.locked() {
+            return self.stays_here();
+        }
+        let Some(f) = self.announces() else { return };
         f.announce(paths);
         self.announced = true;
         // The viewer's clipboard has them now: the content before them would be a new copy.
@@ -349,6 +394,7 @@ impl ClipSync {
         if self.privacy {
             // The same content copied again is a new copy.
             self.guard.forget();
+            // Also while this computer is locked: it says nothing but that.
             if !self.send(ClipboardData { seq: self.seq + 1, ..Default::default() }, ClipboardPrivacy::Clear) {
                 self.sent_secret = secret; // see `switched`
             }
@@ -371,9 +417,17 @@ impl ClipSync {
         match clip.into_data(self.seq + 1, max) {
             Ok(d) => {
                 let (image, bytes) = (d.text.is_none(), d.payload_len());
-                if self.send(d, if concealed { ClipboardPrivacy::Concealed } else { ClipboardPrivacy::Ordinary }) {
-                    self.sent_secret = concealed.then_some(marker);
-                    self.transferred(false, image, bytes);
+                let m = self.message(d, if concealed { ClipboardPrivacy::Concealed } else { ClipboardPrivacy::Ordinary });
+                match self.lock.send(&self.tx, &m, || self.on()) {
+                    Ok(Sent::Yes) => {
+                        self.sent_secret = concealed.then_some(marker);
+                        self.transferred(false, image, bytes);
+                    }
+                    Ok(Sent::Locked) => {
+                        self.guard.forget(); // the same content copied again is a new copy
+                        self.stays_here();
+                    }
+                    Ok(Sent::Stopped) | Err(_) => {}
                 }
             }
             Err(e) => {
@@ -399,9 +453,14 @@ impl ClipSync {
 
     /// False = the viewer turned sync off before its turn came, or the connection is gone.
     fn send(&mut self, d: ClipboardData, privacy: ClipboardPrivacy) -> bool {
+        let m = self.message(d, privacy);
+        self.tx.send_bulk_plaintext_if(&m, || self.on()).unwrap_or(false)
+    }
+
+    /// To be sent behind input and video: an image can be 16 MiB.
+    fn message(&mut self, d: ClipboardData, privacy: ClipboardPrivacy) -> Vec<u8> {
         self.seq += 1;
-        // Behind input and video: an image can be 16 MiB.
-        self.tx.send_bulk_plaintext_if(&HostMsg::ClipboardWithPrivacy(d, privacy).encode(), || self.on()).unwrap_or(false)
+        HostMsg::ClipboardWithPrivacy(d, privacy).encode()
     }
 
     /// Content from the viewer: what to put on the clipboard, which is at `marker`. After doing so
@@ -465,6 +524,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::crypto::{Opener, Sealer};
     use crate::host::trust::HostConfig;
+    use crate::lock::tests::Says;
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
@@ -497,8 +557,13 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn new(privacy: bool, secrets: bool, to_viewer: bool) -> (ClipSync, Peer) {
+            Peer::on(&Says::default(), privacy, secrets, to_viewer)
+        }
+
+        /// `new`, on a computer that can be locked.
+        pub(crate) fn on(computer: &Says, privacy: bool, secrets: bool, to_viewer: bool) -> (ClipSync, Peer) {
             let (tx, p) = Peer::link();
-            (ClipSync::new(tx, privacy, secrets, to_viewer), p)
+            (ClipSync::new(tx, computer.ask(), privacy, secrets, to_viewer), p)
         }
 
         /// A connection, and its other side.
@@ -905,6 +970,170 @@ pub(crate) mod tests {
         assert!(matches!(p.got()[..], [HostMsg::ClipboardWithPrivacy(_, ClipboardPrivacy::Clear)]));
     }
 
+    /// What a platform does with a change, and what the other side gets.
+    fn copy(c: &mut ClipSync, p: &mut Peer, s: &str, concealed: bool, marker: u64) -> Vec<HostMsg> {
+        c.noticed();
+        if c.may_look(marker) && c.changed(marker, concealed) {
+            c.local(text(s), concealed, marker);
+        }
+        p.got()
+    }
+    fn empty(c: &mut ClipSync, p: &mut Peer, marker: u64) -> Vec<HostMsg> {
+        c.noticed();
+        if c.may_look(marker) {
+            c.emptied(marker);
+        }
+        p.got()
+    }
+    fn cleared(got: &[HostMsg]) -> bool {
+        matches!(got, [HostMsg::ClipboardWithPrivacy(ClipboardData { text: None, png: None, .. }, ClipboardPrivacy::Clear)])
+    }
+
+    #[test]
+    fn a_locked_computer_sends_nothing_that_is_copied_on_it() {
+        use Lock::*;
+        let pc = Says::default();
+        let (mut c, mut p) = Peer::on(&pc, true, false, true);
+        c.start(1);
+        p.got();
+        assert_eq!(copy(&mut c, &mut p, "before", false, 2).len(), 1);
+        pc.set(Locked);
+        assert_eq!(copy(&mut c, &mut p, "while locked", false, 3), []);
+        assert_eq!(empty(&mut c, &mut p, 4), [], "the viewer keeps what it has");
+        assert_eq!(copy(&mut c, &mut p, "the last", false, 5), []);
+        // The viewer's copies still arrive, and don't come back.
+        assert_eq!(c.incoming(data("from the Mac"), ClipboardPrivacy::Ordinary, 5), set("from the Mac", false));
+        c.applied(100);
+        assert_eq!(copy(&mut c, &mut p, "from the Mac", false, 100), []);
+        assert_eq!(copy(&mut c, &mut p, "the last", false, 6), []);
+
+        pc.set(Open);
+        assert_eq!(copy(&mut c, &mut p, "the last", false, 6), [], "not after unlocking either");
+        assert_eq!(copy(&mut c, &mut p, "the last", false, 7).len(), 1, "but copied again it is a new copy");
+        // Locked when the change was reported, and unlocked when Glide looks.
+        pc.next(&[Locked, Open]);
+        assert_eq!(copy(&mut c, &mut p, "just before unlocking", false, 8), []);
+        // The next copy is reported before Glide looked at the last one.
+        pc.set(Locked);
+        c.noticed();
+        pc.set(Open);
+        assert_eq!(copy(&mut c, &mut p, "after unlocking", false, 10).len(), 1);
+        // The other way round.
+        pc.next(&[Open, Locked]);
+        assert_eq!(copy(&mut c, &mut p, "just before locking", false, 11), []);
+    }
+
+    #[test]
+    fn locked_between_reading_and_sending() {
+        use Lock::*;
+        let pc = Says::default();
+        let (mut c, mut p) = Peer::on(&pc, true, true, true);
+        c.start(1);
+        p.got();
+        for (marker, secret) in [(2, false), (4, true)] {
+            assert_eq!(copy(&mut c, &mut p, "sent", secret, marker).len(), 1);
+            // Reported, looked at, and when it is to be sent.
+            pc.next(&[Open, Open, Locked]);
+            let got = copy(&mut c, &mut p, "on its way", secret, marker + 1);
+            assert!(if secret { cleared(&got) } else { got.is_empty() }, "{got:?}");
+            pc.set(Open);
+            assert_eq!(copy(&mut c, &mut p, "on its way", secret, marker + 10).len(), 1, "copied again");
+        }
+    }
+
+    #[test]
+    fn a_secret_goes_there_too_when_a_locked_computer_replaces_it() {
+        type Replace = fn(&mut ClipSync, &mut Peer) -> Vec<HostMsg>;
+        let cases: [(&str, Replace); 3] = [
+            ("text", |c, p| copy(c, p, "new", false, 3)),
+            ("another secret", |c, p| copy(c, p, "new", true, 3)),
+            ("emptied", |c, p| empty(c, p, 3)),
+        ];
+        for (what, replace) in cases {
+            for secret in [true, false] {
+                let pc = Says::default();
+                let (mut c, mut p) = Peer::on(&pc, true, true, true);
+                c.start(1);
+                p.got();
+                assert_eq!(copy(&mut c, &mut p, "hunter2", secret, 2).len(), 1);
+                pc.set(Lock::Locked);
+                let got = replace(&mut c, &mut p);
+                assert!(if secret { cleared(&got) } else { got.is_empty() }, "{what}: {got:?}");
+                assert_eq!(empty(&mut c, &mut p, 4), [], "{what}: once");
+            }
+        }
+    }
+
+    #[test]
+    fn files_copied_while_locked_are_not_announced() {
+        use crate::protocol::FileMsg;
+        use Lock::*;
+        let clip = |clip, items| HostMsg::File(FileMsg::Clip { clip, items });
+        let pc = Says::default();
+        let (mut c, mut p) = Peer::on(&pc, true, false, true);
+        let _files = with_files(&mut c);
+        c.start(1);
+        p.got();
+        let files = |c: &mut ClipSync, p: &mut Peer, marker| {
+            c.noticed();
+            if c.may_look(marker) && c.changed_to_files(marker, false) {
+                c.files(vec!["a".into()], marker);
+            }
+            p.got()
+        };
+        assert_eq!(files(&mut c, &mut p, 2), [clip(1, 1)]);
+        pc.set(Locked);
+        assert_eq!(files(&mut c, &mut p, 2), [], "the offer from before the lock stays");
+        assert_eq!(files(&mut c, &mut p, 3), [clip(2, 0)], "until something else is copied");
+        assert_eq!(files(&mut c, &mut p, 4), []);
+        pc.set(Open);
+        assert_eq!(files(&mut c, &mut p, 4), []);
+        assert_eq!(files(&mut c, &mut p, 5), [clip(3, 1)]);
+        pc.next(&[Open, Open, Locked]);
+        assert_eq!(files(&mut c, &mut p, 6), [clip(4, 0)], "locked while they were read");
+    }
+
+    #[test]
+    fn a_computer_that_does_not_say_whether_it_is_locked() {
+        use Lock::*;
+        const NO_ANSWER: Lock = Unknown("a test doesn't say");
+        let pc = Says::default();
+        let (mut c, mut p) = Peer::on(&pc, true, false, true);
+        c.start(1);
+        p.got();
+        pc.next(&[NO_ANSWER, NO_ANSWER, NO_ANSWER, Open]);
+        assert_eq!(copy(&mut c, &mut p, "a moment later it does", false, 2).len(), 1);
+        pc.next(&[NO_ANSWER, NO_ANSWER, Locked]);
+        assert_eq!(copy(&mut c, &mut p, "locked", false, 3), []);
+        pc.set(NO_ANSWER);
+        assert_eq!(copy(&mut c, &mut p, "never", false, 4), []);
+        pc.set(Open);
+        assert_eq!(copy(&mut c, &mut p, "never", false, 4), []);
+        assert_eq!(copy(&mut c, &mut p, "the next copy", false, 5).len(), 1);
+        // Nothing is asked about what doesn't go out anyway.
+        let asked = pc.asked();
+        let (mut c, _p) = Peer::on(&pc, true, false, false);
+        c.start(1);
+        c.noticed();
+        assert!(c.may_look(2) && !c.changed(2, false));
+        assert_eq!(pc.asked(), asked);
+    }
+
+    /// The viewer's side is the same code; so is this.
+    #[test]
+    fn a_locked_viewer_sends_nothing_either() {
+        let (tx, mut p) = Peer::link();
+        let pc = Says::default();
+        let mut c = ClipSync::of_viewer(tx, pc.ask(), CLIP_CAPS_TEXT, 100, false);
+        c.start(1);
+        pc.set(Lock::Locked);
+        assert_eq!(copy(&mut c, &mut p, "mine", false, 2), []);
+        assert_eq!(c.incoming(data("theirs"), ClipboardPrivacy::Ordinary, 2), set("theirs", false));
+        c.applied(100);
+        pc.set(Lock::Open);
+        assert_eq!(copy(&mut c, &mut p, "mine", false, 3).len(), 1);
+    }
+
     #[test]
     fn a_clear_only_removes_what_this_session_wrote() {
         let (mut c, _p) = Peer::sync(true, false, true);
@@ -938,7 +1167,7 @@ pub(crate) mod tests {
         let key = crate::identity::Identity::generate().public();
         let mut p = Peer { wire: wire.clone(), opener: Opener::new(&key) };
         let tx = Sender::with_writer(Box::new(wire), None, Sealer::new(&key));
-        let mut c = ClipSync::of_viewer(tx, CLIP_CAPS_TEXT, 5, false);
+        let mut c = ClipSync::of_viewer(tx, Says::default().ask(), CLIP_CAPS_TEXT, 5, false);
         c.start(1);
         assert_eq!(p.got(), [], "only hosts send caps");
         assert!(c.changed(2, false));

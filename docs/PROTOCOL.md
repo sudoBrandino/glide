@@ -1150,6 +1150,17 @@ negotiation: each side applies it to its own clipboard.
   `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or
   `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` holding DWORD 0.
 - Linux by default skips content offered with the type `x-kde-passwordManagerHint`, whatever its value.
+- **A locked computer sends nothing of its own clipboard**, whichever end of the session it is. Locked is
+  what it is for files (§6.7): also a screen saver that asks for a password, and another user at the
+  screen. It looks when a change is noticed and again before the content is sent. What is copied while it
+  is locked isn't sent after unlocking either, not even the last item; only what is copied from then on.
+  A message that has begun is finished. Copied files aren't announced, and those announced before are
+  withdrawn once something else is copied. One thing still goes: if the other side may hold a secret from
+  here and this clipboard changes, a clear (format 3). It has no content, and leaving the secret there
+  would be worse. Ordinary content that is cleared here stays there. What the other side sends is applied
+  as always.
+- A computer that doesn't get an answer from its system asks again for about 2 seconds, and then counts as
+  locked for that copy. The next one is asked about anew. The log says why, once.
 - Skipping logs a line without the content. Opt in to syncing such secrets, on the computer they are
   copied on: a host's host.json `"clipboard": {"syncConcealed": true}`; the Windows viewer's
   `--clipboard-sync-secrets` or `GLIDE_CLIPBOARD_SYNC_SECRETS=1`; the Mac viewer's viewer.json

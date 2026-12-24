@@ -13,6 +13,7 @@ import Testing
         #expect(ScreenLock.isLocked([atScreen: true, "CGSSessionScreenIsLocked": true]))
         #expect(!ScreenLock.isLocked([atScreen: true, "CGSSessionScreenIsLocked": false]))
         #expect(ScreenLock.isLocked([atScreen: false]), "another user is at the screen")
+        #expect((ScreenLock.answer ?? true) == ScreenLock.isLocked, "without an answer it counts as locked")
     }
 
     @Test @MainActor func copiedFilesStayUntilItIsUnlocked() async throws {

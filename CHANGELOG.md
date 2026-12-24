@@ -88,6 +88,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - While a computer is locked, or runs a screen saver that asks for a password, a computer that controls it can no
   longer paste files copied there, even if they were copied before. A file that is on its way then still arrives,
   the next one isn't started. After unlocking, pasting works again. On Linux this needs Hyprland, as in Omarchy.
+- Text and pictures that a program copies while a computer is locked, or runs a screen saver that asks for a
+  password, now stay on that computer, also after it is unlocked. That goes for both computers. On Linux this
+  needs Hyprland, as in Omarchy.
 
 ## [0.9.7] - 2026-12-24
 
