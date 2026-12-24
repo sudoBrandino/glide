@@ -339,7 +339,8 @@ mod probe {
                 if text.is_empty() || std::fs::remove_file(&f).is_err() {
                     continue; // still being written
                 }
-                for c in text.chars() {
+                // This one is no key.
+                for c in text.chars().filter(|c| *c != '\0') {
                     let (usage, modifiers) = usage(c);
                     let input = if c == '^' { Input::SecureAttention } else { Input::KeyPress { usage, modifiers } };
                     send(&sealer.seal(&ToBroker::Input { challenge, prompt: open ^ other, input }.encode()));

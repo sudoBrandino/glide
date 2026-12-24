@@ -90,28 +90,40 @@ function Start-Session {
 }
 function Get-UserSession { $m = [regex]::Match((query.exe session) -join "`n", 'glidetest\s+(\d+)\s+Active'); if ($m.Success) { [int]$m.Groups[1].Value } }
 
-# Starts the probe; Read-Probe waits for it. Its lines are always an array, also a single one (`,`).
-#   admin   the account at the screen, in its session
-#   there   the test user, in its own session
-#   user    the test user's account, but in the session at the screen
-function Start-Probe([string]$As, [string[]]$Do) {
-    $out = "$work\$([guid]::NewGuid().ToString('N')).txt"
-    if ($As -eq 'there') {
-        $task = Split-Path $out -LeafBase
+# In the test user's session. Right after a sign-in Windows sometimes drops the request to start a task (2 of 80 times): its
+# result stays 0x41303, "has not run". That says nothing about Glide, so it mustn't look like an answer of the probe.
+function Start-There([string[]]$Do) {
+    foreach ($try in 1..4) {
+        $task = [guid]::NewGuid().ToString('N')
+        $out = "$work\$task.txt"
         $a = New-ScheduledTaskAction -Execute "$work\secure-probe.exe" -Argument ((@($out) + @($Do | ForEach-Object { "`"$_`"" })) -join ' ') -WorkingDirectory $work
         Register-ScheduledTask $task -Action $a -Principal (New-ScheduledTaskPrincipal -UserId glidetest -LogonType Interactive) | Out-Null
         Start-ScheduledTask $task
         # Its process, or None if it is over already.
         $found = @{ P = $null }
-        $null = Wait-For {
+        $started = Wait-For {
             $found.P = Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object { Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)" | Where-Object CommandLine -match $task } | Select-Object -First 1
             $found.P -or ((Test-Path $out) -and (Get-Item $out).Length)
-        }
+        } 8
+        $result = '0x{0:x}' -f (Get-ScheduledTaskInfo $task).LastTaskResult
+        # One that is still to come doesn't start any more then.
         Unregister-ScheduledTask $task -Confirm:$false
-        $p = $found.P
-        if (-not $p) { $p = [pscustomobject]@{ HasExited = $true }; $p | Add-Member ScriptMethod WaitForExit { $true }; $p | Add-Member ScriptMethod Kill { } }
-        return [pscustomobject]@{ Process = $p; Out = $out }
+        if ($started) {
+            $p = $found.P
+            if (-not $p) { $p = [pscustomobject]@{ HasExited = $true }; $p | Add-Member ScriptMethod WaitForExit { $true }; $p | Add-Member ScriptMethod Kill { } }
+            return [pscustomobject]@{ Process = $p; Out = $out }
+        }
+        Write-Host "Windows didn't start '$Do' in the test user's session: $result"
     }
+    throw "Windows doesn't start programs in the test user's session: $result"
+}
+# Starts the probe; Read-Probe waits for it. Its lines are always an array, also a single one (`,`).
+#   admin   the account at the screen, in its session
+#   there   the test user, in its own session
+#   user    the test user's account, but in the session at the screen
+function Start-Probe([string]$As, [string[]]$Do) {
+    if ($As -eq 'there') { return Start-There $Do }
+    $out = "$work\$([guid]::NewGuid().ToString('N')).txt"
     $a = @{ FilePath = "$work\secure-probe.exe"; ArgumentList = @($out) + @($Do | ForEach-Object { "`"$_`"" }); WorkingDirectory = $work; PassThru = $true }
     if ($As -eq 'user') { $a.Credential = $user }
     [pscustomobject]@{ Process = Start-Process @a; Out = $out }
@@ -274,7 +286,10 @@ try {
     Start-Session
     $there = Get-UserSession
     "the user's session: $there"
-    Check 'signing in opens a pipe' (Wait-For { (Get-Places there).Count -eq 1 })
+    # First without a program in that session: the pipe is for the account, wherever it asks.
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    $good = Wait-For { (Get-Places user).Count -eq 1 }
+    Check 'signing in opens a pipe' $good "$($t.ElapsedMilliseconds) ms"
     $mine, $its = (Get-Places admin), (Get-Places there)
     Check 'each account has one, and not the same' ($mine.Count -eq 1 -and $its.Count -eq 1 -and $mine[0] -ne $its[0]) "$mine", "$its"
     $r = Probe user 'status'
@@ -1115,7 +1130,8 @@ try {
         New-Item "$work\pics\next\wait" | Out-Null
         $p = Start-Probe admin 'viewer', '1', '60', "$work\pics\next"
         Start-Sleep 1
-        [IO.File]::WriteAllText("$work\pics\type", $Text)
+        # An empty file would be one that is still being written.
+        [IO.File]::WriteAllText("$work\pics\type", $(if ($Text) { $Text } else { "`0" }))
         $null = Wait-For { (& $shown) -and (Peek-Probe $p) -match 'frame' }
         # Until the screen has come to rest, after a wrong password too.
         Start-Sleep 5
