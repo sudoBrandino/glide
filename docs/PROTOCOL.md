@@ -1099,7 +1099,9 @@ synced earlier stay on both clipboards, but not concealed ones: see "Secrets don
 **On** sends nothing by itself, as with connecting: only what is copied from then on. Both sides keep
 following their own clipboard's change marker while sync is off, so that what was copied meanwhile
 isn't taken for a new copy, and forget the content hash (guard 2 below) when it goes on, so that
-copying the same thing again is sent.
+copying the same thing again is sent. The one exception: if the last item the host sent before Off was
+concealed and something else has replaced it since, the host sends a clear. The viewer removed that item
+at Off, unless it was still on its way.
 
 Off and soon On again: what the host sent before it read Off can reach a viewer that is on again, which
 then applies it. That is accepted, because the user wants sync at both moments. A list or a fetch for a

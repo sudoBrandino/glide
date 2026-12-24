@@ -61,6 +61,9 @@ final class ClipboardSync: @unchecked Sendable {
     /// changeCount at which the pasteboard holds a secret of the peer's.
     private var secret: Int? { didSet { Self.holdSecrets[ObjectIdentifier(self)] = secret == nil ? nil : self } }
     private static var holdSecrets: [ObjectIdentifier: ClipboardSync] = [:]
+    /// changeCount at which a secret was sent. nil once the peer got something else: it may hold the
+    /// secret until then.
+    private var sentSecret: Int?
     private var echo = ClipboardEchoGuard()
     private var timer: Timer?
     private var seq: UInt32 = 0
@@ -140,8 +143,12 @@ final class ClipboardSync: @unchecked Sendable {
     func stop() {
         guard Thread.isMainThread else { return DispatchQueue.main.async { self.stop() } }
         guard !stopped else { return }
-        // Sync was turned off: the computer controlled from here no longer has them to paste.
-        if case .host = peer { step(copiedFiles.replaced()) }
+        // Sync was turned off: the computer controlled from here no longer has them to paste. And if it
+        // can't be told about the switch, it doesn't know that a secret has to go.
+        if case let .host(formats, _) = peer {
+            if formats & ClipboardData.capsSwitch == 0 { unsent() }
+            step(copiedFiles.replaced())
+        }
         stopped = true
         timer?.invalidate()
         timer = nil
@@ -174,6 +181,8 @@ final class ClipboardSync: @unchecked Sendable {
         emptyMarker = nil
         copiedFiles = CopiedFilesGate()
         if wasOn { removeSecret() }
+        // The viewer removed it, unless it was still on its way while sync was off for a moment.
+        if Self.isOn(now), let at = sentSecret, pasteboard.changeCount != at { unsent() }
         log("sync turned \(Self.isOn(now) ? "on" : "off") in the viewer")
     }
 
@@ -198,6 +207,17 @@ final class ClipboardSync: @unchecked Sendable {
         guard pasteboard.changeCount == at else { return }
         echo.baseline(marker: pasteboard.clearContents())
         log("a secret from the \(peerName) was removed, because its sync ended")
+    }
+
+    /// Main thread: something that isn't sent took the place of what was sent. If that was a secret, the
+    /// peer must not keep it.
+    private func unsent() {
+        guard let at = sentSecret else { return }
+        let clear = ClipboardData(seq: nextSeq(), privacy: .clear)
+        sentSecret = nil  // before sending: if that fails, it may end this sync
+        guard sending(at: follows, { sendMessage(clear) }) else { return sentSecret = at }  // see `follow`
+        echo.forget()  // the same secret copied again is a new copy
+        log("-> \(peerName): the secret sent before is no longer on this Mac's clipboard, cleared")
     }
 
     /// Main thread, when Glide quits: the same for every session.
@@ -234,17 +254,24 @@ final class ClipboardSync: @unchecked Sendable {
         }
         guard pb.changeCount == marker else { return }
         if let urls = content?.fileURLs {
+            unsent()  // before they are announced
             return step(copiedFiles.copied(urls, marker: marker, keyboard: mayAnnounceFiles()))
         }
         // One empty read may be a copy in progress (`emptyMarker`).
         if content != .clear || emptyMarker == marker { step(copiedFiles.replaced()) }
-        guard let content else { return }
+        guard let content else { return unsent() }
         if case .clear = content {
             guard emptyMarker == marker else { emptyMarker = marker; echo.recheck(); return }
             guard privacyNegotiated else { return }
         }
-        if case let .skipped(why) = content { return log(why) }
-        guard content.isTaken(formats: formats) else { return log("the other computer doesn't take this kind of content, not sent") }
+        if case let .skipped(why) = content {
+            log(why)
+            return unsent()
+        }
+        guard content.isTaken(formats: formats) else {
+            log("the other computer doesn't take this kind of content, not sent")
+            return unsent()
+        }
         guard let hash = content.hash, echo.shouldSend(hash: hash, marker: marker) else { return }
         let seq = nextSeq(), at = follows
         let deliver: (Result<ClipboardData, ClipboardRefusal>) -> Void = { [weak self] result in
@@ -252,9 +279,12 @@ final class ClipboardSync: @unchecked Sendable {
             switch result {
             case let .success(c):
                 guard self.sending(at: at, { self.sendMessage(c) }) else { return }
+                self.sentSecret = c.privacy == .concealed ? marker : nil
                 self.log("-> \(self.peerName): \(c.summary)")
                 self.transferred(c, sent: true)
-            case let .failure(r): self.log(r.reason)
+            case let .failure(r):
+                self.log(r.reason)
+                self.unsent()
             }
         }
         if content.needsConversion {
@@ -298,6 +328,7 @@ final class ClipboardSync: @unchecked Sendable {
                     }
                     echo.didApply(hash: hash, marker: marker)
                     secret = data.privacy == .concealed ? marker : nil
+                    sentSecret = nil
                     step(copiedFiles.replaced())
                     log("<- \(peerName): \(data.summary)")
                     transferred(data, sent: false)

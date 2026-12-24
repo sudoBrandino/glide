@@ -339,6 +339,22 @@ pub(crate) mod tests {
             assert!(unsafe { self.1.write_and_close(self.0 .0, &p) }.unwrap().0);
         }
 
+        /// As Explorer copies them (DROPFILES).
+        pub(crate) fn copy_files(&self, paths: &[std::path::PathBuf]) {
+            use std::os::windows::ffi::OsStrExt;
+            let mut drop = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+            for f in paths {
+                drop.extend(f.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
+            }
+            drop.extend([0, 0]);
+            self.open();
+            unsafe {
+                EmptyClipboard().unwrap();
+                assert!(crate::win::clipboard::set_global(crate::win::clipboard::CF_HDROP, &drop));
+                CloseClipboard().unwrap();
+            }
+        }
+
         fn clear(&self) {
             self.open();
             unsafe {
@@ -393,7 +409,6 @@ pub(crate) mod tests {
     fn announces_copied_files() {
         use crate::host::files::{FileDesk, OnClipboard};
         use crate::protocol::FileMsg;
-        use std::os::windows::ffi::OsStrExt;
         let app = App::new();
         let (mut sync, mut p) = Peer::new(true, false, true);
         let _files = crate::host::clipboard::tests::with_files(&mut sync);
@@ -401,19 +416,8 @@ pub(crate) mod tests {
         assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { .. }, HostMsg::File(FileMsg::Caps { .. })]));
         nothing(&mut p);
 
-        // As Explorer copies them (DROPFILES).
         let paths: Vec<std::path::PathBuf> = [r"C:\Windows\notepad.exe", r"C:\Übung ✓\a b.txt"].map(Into::into).into();
-        let mut drop = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
-        for f in &paths {
-            drop.extend(f.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
-        }
-        drop.extend([0, 0]);
-        app.open();
-        unsafe {
-            EmptyClipboard().unwrap();
-            assert!(crate::win::clipboard::set_global(crate::win::clipboard::CF_HDROP, &drop));
-            CloseClipboard().unwrap();
-        }
+        app.copy_files(&paths);
         let next = |p: &mut Peer| {
             let until = Instant::now() + Duration::from_secs(5);
             loop {

@@ -20,7 +20,7 @@ use crate::protocol::{ClientMsg, ClipboardData, ClipboardPrivacy, CLIP_CAPS_PRIV
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::Duration;
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -55,10 +55,14 @@ struct Peer {
     generation: u32,
     /// What the host takes the user's switch for.
     told: bool,
+    /// The last content it got was a secret, so it may still hold that.
+    has_secret: Arc<AtomicBool>,
 }
 
 enum Job {
     Outgoing { clip: LocalClip, seq: u32, max_bytes: usize, generation: u32, privacy: ClipboardPrivacy },
+    /// Something that isn't sent took the place of what was sent (generation).
+    Unsent(u32),
     /// (…, generation, order)
     Incoming(ClipboardData, ClipboardPrivacy, u32, u64),
 }
@@ -253,6 +257,10 @@ pub fn set_active(hwnd: HWND, on: bool) {
             let generation = c.generation.fetch_add(1, Ordering::SeqCst) + 1;
             if let Some(p) = peer.as_mut() {
                 p.generation = generation;
+                // A host that follows the switch removes a secret itself. An older one has to be asked.
+                if p.formats & CLIP_CAPS_SWITCH == 0 {
+                    let _ = c.jobs.lock().unwrap().send(Job::Unsent(generation));
+                }
             }
             *c.pending.lock().unwrap() = None;
             drop(peer);
@@ -362,7 +370,7 @@ pub fn enable(sender: Sender, formats: u32, max_bytes: u32) {
     {
         let mut peer = c.peer.lock().unwrap();
         let generation = c.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *peer = Some(Peer { sender, max_bytes, formats, generation, told });
+        *peer = Some(Peer { sender, max_bytes, formats, generation, told, has_secret: Arc::default() });
     }
     // The user may have changed it since the ClientHello.
     tell_host(c);
@@ -487,14 +495,23 @@ pub fn on_clipboard_update(hwnd: HWND) {
     }
 }
 
-fn retry(hwnd: HWND, timer: usize, tries: u32, what: &str) {
+/// False = given up.
+fn retry(hwnd: HWND, timer: usize, tries: u32, what: &str) -> bool {
     if tries < MAX_TRIES {
         unsafe {
             SetTimer(Some(hwnd), timer, 30, None);
         }
-    } else {
-        eprintln!("clipboard: {what}: clipboard stayed locked by another app, giving up");
+        return true;
     }
+    eprintln!("clipboard: {what}: clipboard stayed locked by another app, giving up");
+    false
+}
+
+/// UI thread: what was copied here isn't sent. The host must not keep a secret that it replaced (§5).
+fn unsent(c: &Clip, generation: u32) {
+    // The same content copied again is a new copy.
+    UI.with(|u| u.borrow_mut().guard.forget());
+    let _ = c.jobs.lock().unwrap().send(Job::Unsent(generation));
 }
 
 fn read_and_send(hwnd: HWND) {
@@ -513,7 +530,10 @@ fn read_and_send(hwnd: HWND) {
             u.read_tries += 1;
             u.read_tries
         });
-        return retry(hwnd, READ_TIMER, tries, "read");
+        if !retry(hwnd, READ_TIMER, tries, "read") {
+            unsent(c, generation);
+        }
+        return;
     }
     if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd || super::paste::owns(o)) {
         unsafe { let _ = CloseClipboard(); }
@@ -526,8 +546,11 @@ fn read_and_send(hwnd: HWND) {
     }
     let (clip, privacy) = match clip {
         Ok(Some(clip)) => clip,
-        Ok(None) => return,
-        Err(why) => return eprintln!("clipboard: {why}"),
+        Ok(None) => return unsent(c, generation),
+        Err(why) => {
+            eprintln!("clipboard: {why}");
+            return unsent(c, generation);
+        }
     };
     let hash = if privacy == ClipboardPrivacy::Concealed { !clip.hash() } else { clip.hash() };
     if !UI.with(|u| {
@@ -537,8 +560,12 @@ fn read_and_send(hwnd: HWND) {
     }) {
         return; // same content as last sent/applied
     }
-    let seq = c.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
+    let seq = next_seq(c);
     let _ = c.jobs.lock().unwrap().send(Job::Outgoing { clip, seq, max_bytes, generation, privacy });
+}
+
+fn next_seq(c: &Clip) -> u32 {
+    c.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1)
 }
 
 /// Copy a clipboard format's HGLOBAL contents. Clipboard must be open.
@@ -605,7 +632,8 @@ fn apply_pending(hwnd: HWND) {
             u.apply_tries += 1;
             u.apply_tries
         });
-        return retry(hwnd, APPLY_TIMER, tries, "apply");
+        retry(hwnd, APPLY_TIMER, tries, "apply");
+        return;
     }
     let Some(p) = c.pending.lock().unwrap().take() else {
         unsafe {
@@ -677,6 +705,22 @@ pub(crate) unsafe fn set_global(fmt: u32, bytes: &[u8]) -> bool {
     true
 }
 
+/// Worker: sends a secret's clear if the host may still hold one.
+fn clear_there(c: &Clip, sender: &Sender, has_secret: &AtomicBool, generation: u32) {
+    if !has_secret.load(Ordering::SeqCst) {
+        return;
+    }
+    let clear = ClientMsg::ClipboardWithPrivacy(ClipboardData { seq: next_seq(c), ..Default::default() }, ClipboardPrivacy::Clear);
+    match sender.send_bulk_plaintext_if(&clear.encode(), || c.generation.load(Ordering::SeqCst) == generation) {
+        Ok(true) => {
+            has_secret.store(false, Ordering::SeqCst);
+            eprintln!("clipboard -> host: the secret sent before is no longer on this clipboard, cleared");
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("clipboard: send failed: {e}"),
+    }
+}
+
 fn worker(rx: mpsc::Receiver<Job>) {
     while let Ok(first) = rx.recv() {
         // Coalesce bursts: only the newest outgoing and newest incoming clipboard matter.
@@ -684,25 +728,31 @@ fn worker(rx: mpsc::Receiver<Job>) {
         let mut inc = None;
         for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(1)).ok())) {
             match job {
-                j @ Job::Outgoing { .. } => out = Some(j),
+                j @ (Job::Outgoing { .. } | Job::Unsent(_)) => out = Some(j),
                 Job::Incoming(d, privacy, generation, order) => inc = Some((d, privacy, generation, order)),
             }
         }
         let Some(c) = CLIP.get() else { return };
-        if let Some(Job::Outgoing { clip, seq, max_bytes, generation, privacy }) = out {
-            match clip.into_data(seq, max_bytes) {
-                Ok(data) => {
-                    let sender = c.peer.lock().unwrap().as_ref().filter(|p| p.generation == generation).map(|p| p.sender.clone());
-                    if let Some(s) = sender {
+        let peer = |generation| c.peer.lock().unwrap().as_ref().filter(|p| p.generation == generation).map(|p| (p.sender.clone(), p.has_secret.clone()));
+        match out {
+            Some(Job::Outgoing { clip, seq, max_bytes, generation, privacy }) => {
+                let data = clip.into_data(seq, max_bytes);
+                match (data, peer(generation)) {
+                    (Ok(data), Some((s, has_secret))) => {
                         let what = data.describe();
                         let (image, bytes) = (data.png.is_some(), data.png.as_ref().map(|p| p.len()).or(data.text.as_ref().map(|t| t.len())).unwrap_or(0));
                         let msg = match privacy {
                             ClipboardPrivacy::Ordinary => ClientMsg::Clipboard(data),
                             _ => ClientMsg::ClipboardWithPrivacy(data, privacy),
                         };
+                        let secret = privacy == ClipboardPrivacy::Concealed;
+                        if secret {
+                            has_secret.store(true, Ordering::SeqCst); // also if sending it breaks off
+                        }
                         // Behind input, and not at all once sync is off.
                         match s.send_bulk_plaintext_if(&msg.encode(), || c.generation.load(Ordering::SeqCst) == generation) {
                             Ok(true) => {
+                                has_secret.store(secret, Ordering::SeqCst);
                                 eprintln!("clipboard -> host: {what}");
                                 super::managed::audit(|q, sid| q.clipboard(sid, true, image, bytes));
                             }
@@ -710,9 +760,21 @@ fn worker(rx: mpsc::Receiver<Job>) {
                             Err(e) => eprintln!("clipboard: send failed: {e}"),
                         }
                     }
+                    (Ok(_), None) => {}
+                    (Err(e), peer) => {
+                        eprintln!("clipboard: {e}");
+                        if let Some((s, has_secret)) = peer {
+                            clear_there(c, &s, &has_secret, generation);
+                        }
+                    }
                 }
-                Err(e) => eprintln!("clipboard: {e}"),
             }
+            Some(Job::Unsent(generation)) => {
+                if let Some((s, has_secret)) = peer(generation) {
+                    clear_there(c, &s, &has_secret, generation);
+                }
+            }
+            _ => {}
         }
         if let Some((d, privacy, generation, order)) = inc {
             match prepare_with_privacy(&d, privacy) {
@@ -1052,6 +1114,52 @@ mod tests {
         assert!(!needs_reconnect());
         set_active(hwnd, true);
         assert!(needs_reconnect());
+
+        // A secret of this PC's that is replaced here goes there too, also by something that isn't sent.
+        let clear = || ClientMsg::ClipboardWithPrivacy(ClipboardData::default(), Clear);
+        let secret = |s: &str| ClientMsg::ClipboardWithPrivacy(text(s), Concealed);
+        set_sync_secrets(true);
+        let (tx, mut h) = Host::link();
+        for_hello(true);
+        enable(tx, FORMATS, 100);
+        let large = text(&"x".repeat(150));
+        let replace: [(&str, &dyn Fn()); 3] = [
+            ("another one, and they are no longer sent", &|| {
+                set_sync_secrets(false);
+                app.copy(&text("other"), Concealed);
+            }),
+            ("too large", &|| app.copy(&large, Ordinary)),
+            ("files", &|| app.copy_files(&[r"C:\Windows\notepad.exe".into()])),
+        ];
+        for (what, replace) in replace {
+            for _ in 0..2 {
+                app.copy(&text("hunter2"), Concealed);
+                assert_eq!(after_a_moment(&mut h), [secret("hunter2")], "{what}: also the same one again");
+                app.copy(&text("hunter2"), Concealed);
+                assert_eq!(after_a_moment(&mut h), [], "{what}: still there");
+                replace();
+                assert_eq!(after_a_moment(&mut h), [clear()], "{what}");
+                set_sync_secrets(true);
+            }
+            app.copy(&text("ordinary"), Ordinary);
+            assert_eq!(after_a_moment(&mut h), [copy("ordinary")]);
+            replace();
+            assert_eq!(after_a_moment(&mut h), [], "{what}: ordinary content stays there");
+            set_sync_secrets(true);
+        }
+        // Sync goes off: a host that isn't told gets the clear.
+        for (formats, want) in [(FORMATS, switch(false)), (FORMATS & !CLIP_CAPS_SWITCH, clear())] {
+            let mut h = connect(true, formats);
+            app.copy(&text("hunter2"), Concealed);
+            assert_eq!(after_a_moment(&mut h), [secret("hunter2")]);
+            set_active(hwnd, false);
+            assert_eq!(after_a_moment(&mut h), [want]);
+            app.copy(&text("mine"), Ordinary);
+            assert_eq!(after_a_moment(&mut h), []);
+            disable();
+            set_active(hwnd, true);
+        }
+        set_sync_secrets(false);
 
         // Glide quits.
         let _h = connect(true, FORMATS);

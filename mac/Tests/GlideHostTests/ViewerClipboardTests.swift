@@ -357,6 +357,80 @@ import Testing
         for e in [off, quits, replaced] { e.close() }
     }
 
+    /// The other computer must not keep a secret that something here replaced, also if that isn't sent.
+    @Test @MainActor func aReplacedSecretGoesFromTheOtherComputerToo() async throws {
+        let image = { (e: End) in
+            e.pasteboard.clearContents()
+            e.pasteboard.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+        }
+        let replace: [(String, UInt32, (End) -> Void)] = [
+            ("another secret, and they are no longer sent", Self.all, { $0.sync.setSyncConcealed(false); $0.copy("other", concealed: true) }),
+            ("too large", Self.all, { $0.copy(String(repeating: "x", count: 101)) }),
+            ("an image that the other computer doesn't take", Self.all & ~ClipboardData.capsPNG, image),
+            ("nothing that Glide can read", Self.all, { e in
+                e.pasteboard.clearContents()
+                e.pasteboard.setData(Data([1]), forType: NSPasteboard.PasteboardType("org.example.glide-test"))
+            }),
+            ("sync went off, to an older Glide", Self.all, { $0.sync.stop() }),
+        ]
+        for (what, formats, replace) in replace {
+            for secret in [true, false] {
+                let e = End(.host(formats: formats, maxBytes: 100), secrets: true)
+                defer { e.close() }
+                try await Self.settle()
+                e.copy("hunter2", concealed: secret)
+                #expect(try await Self.wait { e.sent.count == 1 })
+                replace(e)
+                try await Self.settle()
+                #expect(e.sent.dropFirst().map(\.privacy) == (secret ? [.clear] : []), "\(what), secret: \(secret)")
+            }
+        }
+
+        // The same secret copied again is new after a clear, and not a replacement before one.
+        let again = End(.viewer(id: 1), secrets: true)
+        defer { again.close() }
+        try await Self.settle()
+        for _ in 0..<2 {
+            again.copy("hunter2", concealed: true)
+            try await Self.settle()
+        }
+        #expect(again.sent.map(\.privacy) == [.concealed])
+        again.copyFiles("a.txt")
+        #expect(try await Self.wait { again.files == ["a.txt"] })
+        #expect(again.sent.map(\.privacy) == [.concealed, .clear])
+        again.copy("hunter2", concealed: true)
+        #expect(try await Self.wait { again.sent.count == 3 })
+        #expect(again.sent.last?.text == "hunter2")
+
+        // Their own copy replaced it there.
+        again.sync.apply(ClipboardData(seq: 1, text: "theirs"))
+        #expect(try await Self.wait { again.text == "theirs" })
+        again.copyFiles("b.txt")
+        #expect(try await Self.wait { again.files.last == "b.txt" })
+        #expect(again.sent.count == 3)
+    }
+
+    /// The other computer removes it itself when the switch reaches it. One that is on again by then
+    /// may still have got the secret.
+    @Test @MainActor func aSecretAndTheSwitch() async throws {
+        let host = End(.viewer(id: 1), switches: true, secrets: true)
+        let viewer = End(.host(formats: Self.withSwitch, maxBytes: 100), secrets: true)
+        defer { host.close(); viewer.close() }
+        try await Self.settle()
+        for e in [host, viewer] { e.copy("hunter2", concealed: true) }
+        #expect(try await Self.wait { host.sent.count == 1 && viewer.sent.count == 1 })
+        viewer.sync.stop()
+        #expect(host.sync.turn(on: false))
+        host.copy("mine")
+        try await Self.settle()
+        #expect(host.sent.count == 1 && viewer.sent.count == 1, "nothing goes out while it is off")
+        #expect(host.sync.turn(on: true))
+        #expect(try await Self.wait { host.sent.count == 2 })
+        #expect(host.sent.last?.privacy == .clear)
+        try await Self.settle()
+        #expect(host.sent.count == 2)
+    }
+
     /// The viewer's sync went off: nobody can read the files copied before (§6.7).
     @Test func copiedFilesAreForgotten() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
