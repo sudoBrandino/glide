@@ -130,7 +130,7 @@ private final class SecondProcess: PrivacyWatcher {
             works.value = (try? answer.fileHandleForReading.read(upToCount: 1)) == Data([PrivacyGuard.ready])
             ready.signal()
         }
-        guard ready.wait(timeout: .now() + 3) == .success, works.value else {
+        guard ready.wait(timeout: .now() + 2) == .success, works.value else {
             kill(process.processIdentifier, SIGKILL)
             throw Silent()
         }
@@ -394,7 +394,7 @@ enum CaptureCover {
 /// Drops what this Mac's own keyboard and mouse do, except the way out.
 private final class LocalInput {
     private let lock = NSLock()
-    private var filter = LocalInputFilter(doubleClick: NSEvent.doubleClickInterval,
+    private var filter = LocalInputFilter(doubleClick: NSEvent.doubleClickInterval, glide: Int64(getpid()),
                                           held: CGEventSource.flagsState(.hidSystemState).rawValue)
     private var out = false
     private var tap: CFMachPort?

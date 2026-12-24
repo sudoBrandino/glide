@@ -773,13 +773,19 @@ func auditTests() {
     r.files(sent: false, sessionId: "ses_1", count: 2, bytes: 10, names: ["secret.pdf"])
     r.localEnd(sessionId: "ses_1", byHostUser: true)
     r.files(sent: true, sessionId: "ses_1", count: 1, bytes: 7, names: ["secret.pdf"], partial: true)
-    check(waitUntil { lock.withLock { sent.reduce(0) { $0 + $1.events.count } == 4 } }, "audit: client events batched and sent")
+    r.power(sessionId: "ses_1", action: PowerAction.signOut.auditName)
+    r.privacyScreen(sessionId: "ses_1", ended: nil)
+    r.privacyScreen(sessionId: "ses_1", ended: PrivacyReason.auditName(PrivacyReason.endedLocally))
+    check(waitUntil { lock.withLock { sent.reduce(0) { $0 + $1.events.count } == 7 } }, "audit: client events batched and sent")
     let evs = lock.withLock { sent.flatMap(\.events) }
-    check(evs.map(\.type) == ["session.clipboard", "session.file_received", "session.local_end", "session.file_sent"], "audit: only §9 client types (\(evs.map(\.type)))")
+    check(evs.map(\.type) == ["session.clipboard", "session.file_received", "session.local_end", "session.file_sent",
+                                "session.power", "session.privacy_screen", "session.privacy_screen"], "audit: only §9 client types (\(evs.map(\.type)))")
     check(evs[0].detail == .object(["direction": .string("to_host"), "kind": .string("text"), "bytes": .int(42)]), "audit: clipboard detail (never contents)")
     check(evs[3].detail["partial"] == .bool(true) && evs[1].detail["partial"] == nil, "audit: a file sent in part says so")
     check(evs[1].detail["names"] == nil && evs[1].detail["count"] == .int(2), "audit: audit_file_names false -> counts and sizes only")
     check(evs[2].detail == .object(["by": .string("host_user")]), "audit: session.local_end by host_user")
+    check(evs[4].detail == .object(["action": .string("sign_out")]) && evs[5].detail == .object(["on": .bool(true)])
+          && evs[6].detail == .object(["on": .bool(false), "reason": .string("taken_back")]), "audit: power commands and the privacy screen")
 
     // Quitting: drain sends every batch, bounded.
     var batches: [AuditBatch] = []

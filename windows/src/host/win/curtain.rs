@@ -3,19 +3,20 @@
 //!
 //! What Windows doesn't let a normal program do: its Start menu, notifications and administrator
 //! prompts are drawn above every program's windows, and while a program that runs as administrator is
-//! in front, the hooks don't see the keyboard and mouse. Ctrl+Alt+Del always works.
+//! in front, the hooks don't see the keyboard and mouse. Ctrl+Alt+Del always works, and is a way out.
 
-use super::{hr, power};
+use super::inject::FROM_VIEWER;
+use super::{desktop, hr, power};
 use crate::host::privacy::{in_background, Curtain, Event};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{w, Error, BOOL};
+use windows::core::{s, w, Error, BOOL, HRESULT};
 use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::{GetRawInputData, GetRawInputDeviceInfoW, RegisterRawInputDevices, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_DEVICENAME, RID_HEADER};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, VK_ESCAPE};
@@ -24,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// The text on the black. `touch`: this PC has a touch screen or a pen. `locks`: false where a policy
 /// turned locking off.
 fn words(touch: bool, locks: bool) -> String {
-    let how = if touch { "Press Esc or touch the screen" } else { "Press Esc" };
+    let how = if touch { "Press Esc or Ctrl+Alt+Del, or touch the screen," } else { "Press Esc or Ctrl+Alt+Del" };
     let then = if locks { "; you'll need to sign in" } else { "" };
     format!("In use from another computer.\n{how} to take it back{then}.")
 }
@@ -34,6 +35,8 @@ const END: u32 = WM_APP;
 const RAISE: u32 = 100;
 /// How long the hooks can be gone. [`RAISE`] sees to it that there are messages.
 const RENEW: Duration = Duration::from_secs(1);
+/// Locking leads to the same screen a moment before Windows says that it is locked.
+const ASKS: Duration = Duration::from_millis(500);
 /// Wider than a 4K display on every side.
 const MARGIN: i32 = 4096;
 
@@ -59,6 +62,8 @@ pub struct Shade {
     up: Option<Up>,
     /// The thread of a window that should be gone.
     going: Option<JoinHandle<()>>,
+    /// Since when the screen of Ctrl+Alt+Del is up.
+    asks: Option<Instant>,
 }
 
 struct Up {
@@ -76,6 +81,7 @@ impl Curtain for Shade {
         match answer.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(hwnd)) => {
                 self.up = Some(Up { hwnd, events, thread });
+                self.asks = None;
                 Ok(())
             }
             Ok(Err(e)) => {
@@ -107,7 +113,12 @@ impl Curtain for Shade {
     fn event(&mut self) -> Option<Event> {
         match self.up.as_ref()?.events.try_recv() {
             Ok(e) => Some(e),
-            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Empty) => {
+                // The hooks don't see these keys, and while a program that runs as administrator is in
+                // front, no others either.
+                self.asks = desktop::asks_for_windows().then(|| self.asks.unwrap_or_else(Instant::now));
+                self.asks.is_some_and(|t| t.elapsed() >= ASKS).then_some(Event::TakenBack)
+            }
             Err(mpsc::TryRecvError::Disconnected) => Some(Event::Broken("the black window is gone".into())),
         }
     }
@@ -325,7 +336,29 @@ unsafe fn check(hwnd: HWND) -> Result<(), String> {
     if a != WDA_EXCLUDEFROMCAPTURE.0 {
         return Err("the viewer would see the black window".into());
     }
+    // Another program can hide it or make it see-through, and Windows itself can keep it off the screen.
+    let (mut alpha, mut how) = (0, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+    GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut how)).map_err(|e| hr(&e))?;
+    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || how != LWA_ALPHA || alpha != 255 || cloaked(hwnd) {
+        return Err("the black window was hidden".into());
+    }
     Ok(())
+}
+
+/// Windows doesn't show it, although it counts as visible: on another virtual desktop, for example.
+fn cloaked(hwnd: HWND) -> bool {
+    type Get = unsafe extern "system" fn(HWND, u32, *mut std::ffi::c_void, u32) -> HRESULT;
+    const DWMWA_CLOAKED: u32 = 14;
+    static GET: OnceLock<Option<Get>> = OnceLock::new();
+    // From System32 when it's needed, as `win::ui_window` does.
+    // SAFETY: the documented signature of this export; the library is never unloaded.
+    let get = GET.get_or_init(|| unsafe {
+        let lib = LoadLibraryExW(w!("dwmapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        GetProcAddress(lib, s!("DwmGetWindowAttribute")).map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, Get>(f))
+    });
+    let mut v = 0u32;
+    // SAFETY: `v` has the 4 bytes that this attribute takes.
+    get.is_some_and(|f| unsafe { f(hwnd, DWMWA_CLOAKED, (&raw mut v).cast(), 4) }.is_ok() && v != 0)
 }
 
 fn tell(e: Event) {
@@ -396,7 +429,28 @@ unsafe extern "system" fn write_on(_: HMONITOR, _: HDC, r: *mut RECT, at: LPARAM
     true.into()
 }
 
-/// What to do with something from this PC's own keyboard or mouse.
+/// Who pressed something.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// This PC's keyboard or mouse.
+    Here,
+    /// Another program: one that changes keys, the on-screen keyboard, or one that the viewer uses. It
+    /// works, but the way out counts from there, too.
+    Program,
+    Viewer,
+}
+
+impl By {
+    fn of(injected: bool, extra: usize) -> By {
+        match (injected, extra) {
+            (true, FROM_VIEWER) => By::Viewer,
+            (true, _) => By::Program,
+            _ => By::Here,
+        }
+    }
+}
+
+/// What to do with something that was pressed.
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Pass,
@@ -406,7 +460,12 @@ enum Verdict {
 }
 
 impl Local {
-    fn key(&mut self, vk: u32, up: bool) -> Verdict {
+    fn key(&mut self, vk: u32, up: bool, from: By) -> Verdict {
+        match from {
+            By::Viewer => return Verdict::Pass,
+            By::Program => return if vk == u32::from(VK_ESCAPE.0) && !up { Verdict::Out } else { Verdict::Pass },
+            By::Here => {}
+        }
         let Some(held) = self.keys.get_mut(vk as usize) else { return Verdict::Drop };
         match (up, std::mem::replace(held, !up)) {
             // Pressed before the screen went black.
@@ -417,14 +476,17 @@ impl Local {
     }
 
     /// `button`: its bit.
-    fn button(&mut self, button: u32, up: bool, time: u32, at: POINT, double: u32) -> Verdict {
-        let held = self.buttons & button != 0;
-        self.buttons = if up { self.buttons & !button } else { self.buttons | button };
-        if up {
-            return if held { Verdict::Drop } else { Verdict::Pass };
+    fn button(&mut self, button: u32, up: bool, time: u32, at: POINT, double: u32, from: By) -> Verdict {
+        let not_out = if from == By::Here { Verdict::Drop } else { Verdict::Pass };
+        if from == By::Here {
+            let held = self.buttons & button != 0;
+            self.buttons = if up { self.buttons & !button } else { self.buttons | button };
+            if up {
+                return if held { Verdict::Drop } else { Verdict::Pass };
+            }
         }
-        if button != 1 {
-            return Verdict::Drop;
+        if button != 1 || up || from == By::Viewer {
+            return not_out;
         }
         let near = |p: POINT| (p.x - at.x).abs() <= 8 && (p.y - at.y).abs() <= 8;
         if self.click.is_some_and(|(t, p)| time.wrapping_sub(t) <= double && near(p)) {
@@ -432,7 +494,7 @@ impl Local {
             return Verdict::Out;
         }
         self.click = Some((time, at));
-        Verdict::Drop
+        not_out
     }
 }
 
@@ -448,8 +510,8 @@ fn decide(f: impl FnOnce(&mut Local) -> Verdict) -> bool {
 unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-        // The viewer's keys (`SendInput`) are marked.
-        if !k.flags.contains(LLKHF_INJECTED) && decide(|l| l.key(k.vkCode, k.flags.contains(LLKHF_UP))) {
+        let from = By::of(k.flags.contains(LLKHF_INJECTED), k.dwExtraInfo);
+        if decide(|l| l.key(k.vkCode, k.flags.contains(LLKHF_UP), from)) {
             return LRESULT(1);
         }
     }
@@ -472,8 +534,9 @@ unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             _ => None,
         };
         let double = GetDoubleClickTime();
-        let own = m.flags & LLMHF_INJECTED == 0;
-        if own && decide(|l| what.map_or(Verdict::Drop, |(b, up)| l.button(b, up, m.time, m.pt, double))) {
+        let from = By::of(m.flags & LLMHF_INJECTED != 0, m.dwExtraInfo);
+        let moved = if from == By::Here { Verdict::Drop } else { Verdict::Pass };
+        if decide(|l| what.map_or(moved, |(b, up)| l.button(b, up, m.time, m.pt, double, from))) {
             return LRESULT(1);
         }
     }
@@ -490,8 +553,8 @@ mod tests {
 
     #[test]
     fn the_black_says_how_to_get_out() {
-        assert_eq!(words(false, true), "In use from another computer.\nPress Esc to take it back; you'll need to sign in.");
-        assert_eq!(words(true, false), "In use from another computer.\nPress Esc or touch the screen to take it back.");
+        assert_eq!(words(false, true), "In use from another computer.\nPress Esc or Ctrl+Alt+Del to take it back; you'll need to sign in.");
+        assert_eq!(words(true, false), "In use from another computer.\nPress Esc or Ctrl+Alt+Del, or touch the screen, to take it back.");
     }
 
     #[test]
@@ -503,24 +566,43 @@ mod tests {
     #[test]
     fn only_esc_is_a_way_out() {
         let mut l = local();
-        assert_eq!(l.key(65, false), Verdict::Drop);
-        assert_eq!(l.key(65, true), Verdict::Drop);
-        assert_eq!(l.key(16, true), Verdict::Pass, "held since before");
-        assert_eq!(l.key(27, false), Verdict::Out);
-        assert_eq!(l.key(27, false), Verdict::Drop, "it repeats");
-        assert_eq!(l.key(27, true), Verdict::Drop);
+        assert_eq!(l.key(65, false, By::Here), Verdict::Drop);
+        assert_eq!(l.key(65, true, By::Here), Verdict::Drop);
+        assert_eq!(l.key(16, true, By::Here), Verdict::Pass, "held since before");
+        assert_eq!(l.key(27, false, By::Here), Verdict::Out);
+        assert_eq!(l.key(27, false, By::Here), Verdict::Drop, "it repeats");
+        assert_eq!(l.key(27, true, By::Here), Verdict::Drop);
     }
 
     #[test]
     fn a_double_click_is_the_other() {
         let mut l = local();
         let p = |x, y| POINT { x, y };
-        assert_eq!(l.button(2, true, 0, p(0, 0), 500), Verdict::Pass, "held since before");
-        assert_eq!(l.button(1, false, 1000, p(10, 10), 500), Verdict::Drop);
-        assert_eq!(l.button(1, true, 1050, p(10, 10), 500), Verdict::Drop);
-        assert_eq!(l.button(1, false, 1600, p(10, 10), 500), Verdict::Drop, "too late");
-        assert_eq!(l.button(1, false, 1700, p(90, 10), 500), Verdict::Drop, "elsewhere");
-        assert_eq!(l.button(1, false, 1900, p(91, 12), 500), Verdict::Out);
-        assert_eq!(l.button(2, false, 1950, p(91, 12), 500), Verdict::Drop);
+        assert_eq!(l.button(2, true, 0, p(0, 0), 500, By::Here), Verdict::Pass, "held since before");
+        assert_eq!(l.button(1, false, 1000, p(10, 10), 500, By::Here), Verdict::Drop);
+        assert_eq!(l.button(1, true, 1050, p(10, 10), 500, By::Here), Verdict::Drop);
+        assert_eq!(l.button(1, false, 1600, p(10, 10), 500, By::Here), Verdict::Drop, "too late");
+        assert_eq!(l.button(1, false, 1700, p(90, 10), 500, By::Here), Verdict::Drop, "elsewhere");
+        assert_eq!(l.button(1, false, 1900, p(91, 12), 500, By::Here), Verdict::Out);
+        assert_eq!(l.button(2, false, 1950, p(91, 12), 500, By::Here), Verdict::Drop);
+    }
+
+    #[test]
+    fn what_a_program_presses_works_and_can_be_the_way_out() {
+        assert!(By::of(true, FROM_VIEWER) == By::Viewer && By::of(true, 0) == By::Program && By::of(false, FROM_VIEWER) == By::Here);
+        let mut l = local();
+        let p = POINT { x: 10, y: 10 };
+        for from in [By::Viewer, By::Program] {
+            assert_eq!((l.key(65, false, from), l.key(65, true, from)), (Verdict::Pass, Verdict::Pass));
+            assert_eq!((l.button(2, false, 0, p, 500, from), l.button(1, false, 0, p, 500, from), l.button(1, true, 0, p, 500, from)), (Verdict::Pass, Verdict::Pass, Verdict::Pass));
+            l.click = None;
+        }
+        // Esc from a program that changes keys, or from the on-screen keyboard.
+        assert_eq!(l.key(27, false, By::Program), Verdict::Out);
+        assert_eq!(l.key(27, false, By::Viewer), Verdict::Pass);
+        for (from, second) in [(By::Program, Verdict::Out), (By::Viewer, Verdict::Pass)] {
+            assert_eq!(l.button(1, false, 1000, p, 500, from), Verdict::Pass);
+            assert_eq!(l.button(1, false, 1100, p, 500, from), second);
+        }
     }
 }

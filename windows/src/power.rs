@@ -34,6 +34,20 @@ pub const PRIVACY_LOCKED: u8 = 5;
 pub const PRIVACY_NO_GUARD: u8 = 6;
 /// Locking the computer wouldn't make it ask for a password.
 pub const PRIVACY_NO_PASSWORD: u8 = 7;
+/// Somebody at the computer took it back a short while ago.
+pub const PRIVACY_TAKEN_BACK: u8 = 8;
+
+/// Why the privacy screen ended, for an organization's audit log (docs/ENTERPRISE.md §9).
+pub fn privacy_audit_name(reason: u8) -> &'static str {
+    match reason {
+        PRIVACY_ASKED => "viewer",
+        PRIVACY_ENDED_LOCALLY => "taken_back",
+        PRIVACY_NOT_ALLOWED => "not_allowed",
+        PRIVACY_NOT_LOCKED => "not_locked",
+        PRIVACY_LOCKED => "locked",
+        _ => "failed",
+    }
+}
 
 pub const CARD_UNKNOWN: u8 = 0;
 pub const CARD_WIRED: u8 = 1;
@@ -85,6 +99,11 @@ impl Action {
             Action::Restart => "Restart",
             Action::ShutDown => "Shut down",
         }
+    }
+
+    /// In an organization's audit log (docs/ENTERPRISE.md §9).
+    pub fn audit_name(self) -> &'static str {
+        ["lock", "sleep", "sign_out", "restart", "shut_down"][self as usize]
     }
 
     /// The connection ends with it.

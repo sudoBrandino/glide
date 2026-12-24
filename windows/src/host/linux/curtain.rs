@@ -31,6 +31,12 @@ const IDLE_MS: u32 = 400;
 /// Input this long after the viewer's last isn't the viewer's: the time above, and what the desktop
 /// and the connection need.
 const NOT_THE_VIEWERS: Duration = Duration::from_millis(1200);
+/// A viewer that never pauses would hide what is done here. After so long without a pause, its input is
+/// held back for a moment.
+const NO_PAUSE: Duration = Duration::from_secs(30);
+/// How long: the time above, and what the desktop and the connection need. Whatever comes then is
+/// somebody's here.
+const HOLD: Duration = Duration::from_millis(900);
 /// Glide's own display without a screen, which only the viewer sees (docs/design/FITTED_SCREEN.md).
 const FITTED: &str = "GLIDE";
 const ANSWER: Duration = Duration::from_secs(2);
@@ -40,7 +46,15 @@ static INJECTED: AtomicU64 = AtomicU64::new(0);
 /// The displays are black now.
 static COVERS: AtomicBool = AtomicBool::new(false);
 
+/// The viewer's input has to wait.
+static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Before the viewer's input goes to the desktop: waits while it is held back.
 pub fn note_injected() {
+    let end = Instant::now() + HOLD * 2;
+    while HELD.load(Ordering::SeqCst) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     INJECTED.store(now_us(), Ordering::SeqCst);
 }
 
@@ -115,6 +129,39 @@ struct Cover {
     /// What the displays were like when they went black.
     modes: Modes,
     since: Instant,
+    watch: Watch,
+}
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        HELD.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Finds out whether somebody uses this computer, while the viewer uses it, too.
+struct Watch {
+    /// The last time nobody used it, neither here nor from the viewer.
+    pause: Instant,
+    /// Since when the viewer's input is held back.
+    held: Option<Instant>,
+}
+
+impl Watch {
+    /// `quiet`: since when neither the viewer did something nor the screens went black.
+    fn see(&mut self, idle: bool, quiet: Duration, now: Instant) -> bool {
+        if idle {
+            (self.pause, self.held) = (now, None);
+            return false;
+        }
+        match self.held {
+            Some(t) => now.saturating_duration_since(t) >= HOLD,
+            None if quiet >= NOT_THE_VIEWERS => true,
+            None => {
+                self.held = (now.saturating_duration_since(self.pause) >= NO_PAUSE).then_some(now);
+                false
+            }
+        }
+    }
 }
 
 impl Cover {
@@ -144,7 +191,7 @@ impl Cover {
         }
         notifier.get_input_idle_notification(IDLE_MS, &seat, &qh, ());
         let modes = modes(&desktop);
-        Ok(Cover { conn, q, state, displays, desktop, modes, since: Instant::now() })
+        Ok(Cover { conn, q, state, displays, desktop, modes, since: Instant::now(), watch: Watch { pause: Instant::now(), held: None } })
     }
 
     fn black(&mut self) -> Result<(), String> {
@@ -160,6 +207,7 @@ impl Cover {
             }
         }
         self.since = Instant::now();
+        self.watch.pause = self.since;
         self.state.whole()
     }
 
@@ -178,7 +226,9 @@ impl Cover {
         self.state.whole()?;
         let _ = self.conn.flush();
         let viewer = Duration::from_micros(now_us().saturating_sub(INJECTED.load(Ordering::SeqCst)));
-        Ok(used(self.state.idle, viewer.min(self.since.elapsed())))
+        let used = self.watch.see(self.state.idle, viewer.min(self.since.elapsed()), Instant::now());
+        HELD.store(self.watch.held.is_some(), Ordering::SeqCst);
+        Ok(used)
     }
 }
 
@@ -193,11 +243,6 @@ fn modes(d: &Desktop) -> Modes {
     let mut all: Modes = screens(d).map(|o| (o.name.clone(), o.mode, o.refresh)).collect();
     all.sort();
     all
-}
-
-/// `quiet`: since when neither the viewer did something nor the screens went black.
-fn used(idle: bool, quiet: Duration) -> bool {
-    !idle && quiet >= NOT_THE_VIEWERS
 }
 
 impl State {
@@ -261,10 +306,36 @@ mod tests {
 
     #[test]
     fn only_input_that_is_not_the_viewers_counts() {
-        let s = Duration::from_secs;
-        assert!(!used(true, s(100)));
-        assert!(!used(false, s(1)), "the viewer has just moved the mouse");
-        assert!(used(false, s(2)));
+        let (s, now) = (Duration::from_secs, Instant::now());
+        let mut w = Watch { pause: now, held: None };
+        assert!(!w.see(true, s(100), now));
+        assert!(!w.see(false, s(1), now), "the viewer has just moved the mouse");
+        assert!(w.see(false, s(2), now));
+    }
+
+    #[test]
+    fn a_viewer_that_never_pauses_does_not_close_the_way_out() {
+        let (ms, now) = (Duration::from_millis, Instant::now());
+        // The viewer moves the mouse all the time. Is somebody here, too?
+        for here in [false, true] {
+            let mut w = Watch { pause: now, held: None };
+            let mut at = now;
+            while w.held.is_none() {
+                assert!(!w.see(false, ms(50), at));
+                at += ms(100);
+            }
+            assert!(at - now >= NO_PAUSE && at - now < NO_PAUSE * 2);
+            // From here on the viewer's input waits.
+            let held = at;
+            let mut found = false;
+            while !found && w.held.is_some() {
+                at += ms(100);
+                found = w.see(!here && at - held >= ms(500), at - held, at);
+            }
+            assert_eq!(found, here);
+            assert!(at - held <= HOLD + ms(100));
+            assert!(here || !w.see(false, ms(50), at + NO_PAUSE / 2), "and it isn't held again right away");
+        }
     }
 
     #[test]

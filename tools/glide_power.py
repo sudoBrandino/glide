@@ -123,7 +123,7 @@ MESSAGES = [
     *[("PowerCommand", {"action": a}) for a in (LOCK, SLEEP, SIGN_OUT, RESTART, SHUT_DOWN, 200)],
     *[("PowerResult", {"action": RESTART, "status": s}) for s in (0, 1, 2, 3, 4, 200)],
     *[("PrivacySwitch", {"on": v}) for v in (0, 1, 2)],
-    *[("PrivacyState", {"on": o, "reason": r}) for o, r in ((1, 0), (0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (0, 7), (0, 200))],
+    *[("PrivacyState", {"on": o, "reason": r}) for o, r in ((1, 0), (0, 0), (0, 1), (0, 2), (0, 3), (0, 4), (0, 5), (0, 6), (0, 7), (0, 8), (0, 200))],
 ]
 
 REFUSED = [

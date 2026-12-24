@@ -45,10 +45,6 @@ public struct HostPower: Sendable {
     public private(set) var caps: PowerCaps?
     /// Its own screens are black now.
     public private(set) var hidden = false
-    /// The host (its key) whose screens the person wants black: asked for again after an interruption, and
-    /// of no other computer.
-    private var wantHidden: Data?
-    private var host = Data()
     /// Which connection this is about.
     private var connection = 0
     /// The last command that it accepted.
@@ -56,22 +52,16 @@ public struct HostPower: Sendable {
 
     public init() {}
 
-    /// A new connection. What the person wants stays.
-    public mutating func connected(host: Data) {
-        let want = wantHidden == host ? host : nil, n = connection + 1
+    /// A new connection. Whether its screens are still black, the host says itself: nothing is asked for
+    /// again, because somebody may be using that computer by now.
+    public mutating func connected() {
+        let n = connection + 1
         self = HostPower()
-        (self.host, wantHidden, connection) = (host, want, n)
+        connection = n
     }
 
-    /// The person ended the connection: the next one starts with the screens as they are.
-    public mutating func left() { wantHidden = nil }
-
-    /// `PowerCaps`. The answer, if there is one to send.
-    public mutating func offered(_ c: PowerCaps) -> ClientMessage? {
-        let again = caps == nil && wantHidden != nil && c.hidesScreen
-        caps = c
-        return again ? .privacySwitch(on: 1) : nil
-    }
+    /// `PowerCaps`.
+    public mutating func offered(_ c: PowerCaps) { caps = c }
 
     public var menu: PowerMenu? {
         guard let c = caps else { return nil }
@@ -100,13 +90,11 @@ public struct HostPower: Sendable {
 
     /// The person wants it: what to send. nil: that connection is over, and the one there is now may be to
     /// another computer.
-    public mutating func confirmed(_ c: Chosen) -> ClientMessage? {
+    public func confirmed(_ c: Chosen) -> ClientMessage? {
         guard c.connection == connection else { return nil }
         switch c.what {
         case let .act(a): return .powerCommand(action: a.rawValue)
-        case let .hide(on):
-            wantHidden = on ? host : nil
-            return .privacySwitch(on: on ? 1 : 0)
+        case let .hide(on): return .privacySwitch(on: on ? 1 : 0)
         }
     }
 
@@ -143,6 +131,7 @@ public struct HostPower: Sendable {
         } else {
             text.append("\(wayOut) takes it back, and it locks.")
         }
+        text.append("Sound still plays there.")
         return PowerQuestion(title: "Hide the screen of “\(name)”?", text: text.joined(separator: "\n\n"), yes: "Hide It", danger: false)
     }
 
@@ -175,10 +164,8 @@ public struct HostPower: Sendable {
         let was = hidden, the = type.theOther
         hidden = on
         if on {
-            wantHidden = host
             return was ? nil : "The screens of \(the) are black now. Only you see the desktop."
         }
-        wantHidden = nil
         switch reason {
         case PrivacyReason.asked: return was ? "The screens of \(the) show the desktop again." : nil
         case PrivacyReason.endedLocally: return "Somebody at \(the) took it back. It is locked now."
@@ -187,6 +174,7 @@ public struct HostPower: Sendable {
             return was ? "The part of Glide that locks \(the) after a crash stopped working, so it is locked now and its screens aren’t black any more."
                 : "Glide doesn’t hide the screen of \(the): the part that would lock it after a crash didn’t start there."
         case PrivacyReason.noPassword: return "Glide doesn’t hide the screen of \(the): it is set not to ask for a password after locking."
+        case PrivacyReason.takenBack: return "Somebody at \(the) took the screen back a short while ago. You can hide it again 10 minutes after that."
         case PrivacyReason.locked: return was ? "\(capital(the)) is locked, so its screens aren’t black any more." : "\(capital(the)) is locked: its screens show nothing of yours."
         case PrivacyReason.notAllowed: return was ? "Hiding the screen was turned off on \(the). It is locked now." : "Hiding the screen isn’t allowed on \(the)."
         default: return was ? "The screens of \(the) couldn’t be kept black, so it was locked." : "The screens of \(the) can’t be made black now."

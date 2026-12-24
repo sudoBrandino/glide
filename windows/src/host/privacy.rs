@@ -7,7 +7,7 @@
 //! ends this one if it hangs while the screens are black. Without that process nothing is hidden.
 
 use super::log;
-use crate::power::{PRIVACY_ASKED, PRIVACY_ENDED_LOCALLY, PRIVACY_FAILED, PRIVACY_LOCKED, PRIVACY_NOT_ALLOWED, PRIVACY_NOT_LOCKED, PRIVACY_NO_GUARD};
+use crate::power::{PRIVACY_ASKED, PRIVACY_ENDED_LOCALLY, PRIVACY_FAILED, PRIVACY_LOCKED, PRIVACY_NOT_ALLOWED, PRIVACY_NOT_LOCKED, PRIVACY_NO_GUARD, PRIVACY_TAKEN_BACK};
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -28,6 +28,8 @@ const HUNG: Duration = Duration::from_secs(10);
 const GONE: Duration = Duration::from_secs(3);
 /// If even that didn't happen, this one ends itself: the second one may lock the computer first.
 const GIVE_UP: Duration = Duration::from_secs(12);
+/// After somebody at the computer took it back, no viewer can hide it for so long.
+const LEFT_ALONE: Duration = Duration::from_secs(600);
 /// A second process that lasted no longer than this isn't started again.
 const GUARD_LASTS: Duration = Duration::from_secs(10);
 
@@ -56,7 +58,7 @@ pub trait Curtain: Send {
     fn locked(&mut self) -> bool;
 }
 
-/// Tells the viewer (`PrivacyState`).
+/// Tells the viewer (`PrivacyState`). It must not wait for the network: Esc would have to wait as well.
 pub type Tell = Arc<dyn Fn(bool, u8) + Send + Sync>;
 type ViewerKey = [u8; 32];
 
@@ -86,7 +88,9 @@ struct Machine {
     curtain: Box<dyn Curtain>,
     state: State,
     /// The session that runs now, if its viewer knows the privacy screen.
-    tell: Option<Tell>,
+    session: Option<(u64, Tell)>,
+    /// When somebody at the computer last took it back.
+    taken_back: Option<Instant>,
     start_guard: StartGuard,
     /// Since when it runs.
     guard: Option<(Box<dyn Guard>, Instant)>,
@@ -97,16 +101,20 @@ struct Machine {
 
 impl Machine {
     fn tell(&self, on: bool, reason: u8) {
-        if let Some(t) = &self.tell {
-            t(on, reason);
+        if let Some((_, tell)) = &self.session {
+            tell(on, reason);
         }
     }
 
     fn turn_on(&mut self, viewer: ViewerKey, now: Instant) {
         match self.state {
-            State::On { .. } => return self.tell(true, PRIVACY_ASKED),
-            State::Locking { .. } | State::Going { .. } => return, // its end is told
+            // It knows that already, or its end is told.
+            State::On { .. } | State::Locking { .. } | State::Going { .. } => return,
             State::Off => {}
+        }
+        if self.taken_back.is_some_and(|t| now.saturating_duration_since(t) < LEFT_ALONE) {
+            log("privacy screen: refused: somebody at this computer took it back a short while ago");
+            return self.tell(false, PRIVACY_TAKEN_BACK);
         }
         if self.curtain.locked() {
             return self.tell(false, PRIVACY_LOCKED);
@@ -138,14 +146,16 @@ impl Machine {
     /// The second process is there, or is again. False: nothing would lock the computer any more.
     fn guarded(&mut self, now: Instant) -> bool {
         let lasted = match &mut self.guard {
-            Some((g, _)) if g.alive() => {
-                if self.beaten.is_none_or(|t| now.saturating_duration_since(t) >= BEAT) {
-                    self.beaten = Some(now);
-                    g.beat();
+            Some((g, since)) => {
+                if g.alive() {
+                    if self.beaten.is_none_or(|t| now.saturating_duration_since(t) >= BEAT) {
+                        self.beaten = Some(now);
+                        g.beat();
+                    }
+                    return true;
                 }
-                return true;
+                now.saturating_duration_since(*since) > GUARD_LASTS
             }
-            Some((_, since)) => now.saturating_duration_since(*since) > GUARD_LASTS,
             None => return false,
         };
         log("privacy screen: the second process ended");
@@ -157,13 +167,11 @@ impl Machine {
     fn turn_off(&mut self, now: Instant) {
         if let State::On { .. } = self.state {
             self.show(PRIVACY_ASKED, now);
-        } else if let State::Off = self.state {
-            self.tell(false, PRIVACY_ASKED);
         }
     }
 
-    fn began(&mut self, viewer: ViewerKey, tell: Tell, now: Instant) {
-        self.tell = Some(tell);
+    fn began(&mut self, viewer: ViewerKey, session: u64, tell: Tell, now: Instant) {
+        self.session = Some((session, tell));
         match &mut self.state {
             State::On { viewer: v, alone } if *v == viewer => {
                 *alone = None;
@@ -188,8 +196,12 @@ impl Machine {
         }
     }
 
-    fn ended(&mut self, now: Instant) {
-        self.tell = None;
+    /// The late end of an older session changes nothing for the one there is now.
+    fn ended(&mut self, session: u64, now: Instant) {
+        if self.session.as_ref().is_none_or(|(id, _)| *id != session) {
+            return;
+        }
+        self.session = None;
         if let State::On { alone, .. } = &mut self.state {
             alone.get_or_insert(now);
         }
@@ -239,6 +251,7 @@ impl Machine {
                 match self.curtain.event() {
                     Some(Event::TakenBack) => {
                         log("privacy screen: somebody at this computer takes it back; locking");
+                        self.taken_back = Some(now);
                         self.lock(PRIVACY_ENDED_LOCALLY, now);
                     }
                     Some(Event::Broken(why)) => {
@@ -313,8 +326,8 @@ enum Cmd {
     Off,
     /// Turned off in this computer's settings.
     Forbid,
-    Began(ViewerKey, Tell),
-    Ended,
+    Began(ViewerKey, u64, Tell),
+    Ended(u64),
     /// Answers when the session may start.
     Claim(ViewerKey, bool, mpsc::Sender<()>),
     /// Lock and show now, without waiting for the viewer; answers when it is done.
@@ -352,7 +365,7 @@ impl Privacy {
     fn start(curtain: Box<dyn Curtain>, start_guard: StartGuard) -> Privacy {
         let (tx, rx) = mpsc::channel();
         let run = move || {
-            let mut m = Machine { curtain, state: State::Off, tell: None, start_guard, guard: None, beaten: None, die: || std::process::abort() };
+            let mut m = Machine { curtain, state: State::Off, session: None, taken_back: None, start_guard, guard: None, beaten: None, die: || std::process::abort() };
             let mut waiting: Vec<mpsc::Sender<()>> = Vec::new();
             loop {
                 let cmd = if m.off() { rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected) } else { rx.recv_timeout(TICK) };
@@ -361,8 +374,8 @@ impl Privacy {
                     Ok(Cmd::On(v)) => m.turn_on(v, now),
                     Ok(Cmd::Off) => m.turn_off(now),
                     Ok(Cmd::Forbid) => m.lock(PRIVACY_NOT_ALLOWED, now),
-                    Ok(Cmd::Began(v, t)) => m.began(v, t, now),
-                    Ok(Cmd::Ended) => m.ended(now),
+                    Ok(Cmd::Began(v, id, t)) => m.began(v, id, t, now),
+                    Ok(Cmd::Ended(id)) => m.ended(id, now),
                     Ok(Cmd::Claim(v, able, done)) => {
                         if !m.claim(v, able, now) {
                             waiting.push(done);
@@ -399,16 +412,16 @@ impl Privacy {
     }
 
     /// A session began. If it is that of the viewer who made the screens black, they stay so.
-    pub fn began(&self, viewer: ViewerKey, tell: Tell) {
-        self.send(Cmd::Began(viewer, tell));
+    pub fn began(&self, viewer: ViewerKey, session: u64, tell: Tell) {
+        self.send(Cmd::Began(viewer, session, tell));
     }
 
     fn claim(&self, viewer: ViewerKey, able: bool) {
         self.wait(|done| Cmd::Claim(viewer, able, done));
     }
 
-    pub fn ended(&self) {
-        self.send(Cmd::Ended);
+    pub fn ended(&self, session: u64) {
+        self.send(Cmd::Ended(session));
     }
 
     /// Locks the computer if the screens are black, and returns when that is over.
@@ -429,7 +442,7 @@ pub const GUARD_ARG: &str = "--privacy-guard";
 #[cfg(windows)]
 const PARENT: &str = "GLIDE_GUARDED";
 /// How long it may need to start.
-const READY_IN: Duration = Duration::from_secs(3);
+const READY_IN: Duration = Duration::from_secs(2);
 /// It says this once it watches.
 const READY: u8 = b'+';
 /// What it is told: [`Guard`]'s `beat`, `going` and `over`.
@@ -445,13 +458,25 @@ struct Second {
 }
 
 fn watch() -> Option<Box<dyn Guard>> {
-    start_second().map_err(|e| log(&format!("privacy screen: the second process didn't start: {e}"))).ok().map(|g| Box::new(g) as Box<dyn Guard>)
+    let second = own_program().map_err(|e| e.to_string()).and_then(|mut c| {
+        c.arg(GUARD_ARG);
+        start_second(c)
+    });
+    second.map_err(|e| log(&format!("privacy screen: the second process didn't start: {e}"))).ok().map(|g| Box::new(g) as Box<dyn Guard>)
 }
 
-fn start_second() -> Result<Second, String> {
+/// The program that runs now. On Linux also after an update replaced its file: this link leads to the
+/// file itself, and the new process follows it before it becomes another program.
+fn own_program() -> std::io::Result<Command> {
+    #[cfg(target_os = "linux")]
+    return Ok(Command::new("/proc/self/exe"));
+    #[cfg(not(target_os = "linux"))]
+    std::env::current_exe().map(Command::new)
+}
+
+fn start_second(mut c: Command) -> Result<Second, String> {
     let text = |e: std::io::Error| e.to_string();
-    let mut c = Command::new(std::env::current_exe().map_err(text)?);
-    c.arg(GUARD_ARG).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
@@ -701,7 +726,7 @@ mod tests {
     }
 
     fn off(desk: &Arc<Mutex<Desk>>) -> Machine {
-        Machine { curtain: Box::new(Fake(desk.clone())), state: State::Off, tell: None, start_guard: guards(desk), guard: None, beaten: None, die: || panic!("dies") }
+        Machine { curtain: Box::new(Fake(desk.clone())), state: State::Off, session: None, taken_back: None, start_guard: guards(desk), guard: None, beaten: None, die: || panic!("dies") }
     }
 
     type Told = Arc<Mutex<Vec<(bool, u8)>>>;
@@ -717,7 +742,7 @@ mod tests {
         let now = Instant::now();
         let mut m = off(&desk);
         let (t, tell) = told();
-        m.began([1; 32], tell, now);
+        m.began([1; 32], 1, tell, now);
         m.turn_on([1; 32], now);
         (m, desk, t, now)
     }
@@ -761,10 +786,11 @@ mod tests {
     #[test]
     fn a_short_interruption_shows_nothing() {
         let (mut m, desk, t, now) = machine(true);
-        m.ended(now);
+        m.ended(1, now);
         m.tick(now + GRACE - SEC);
         let (again, tell) = told();
-        m.began([1; 32], tell, now + GRACE - SEC);
+        m.began([1; 32], 2, tell, now + GRACE - SEC);
+        m.ended(1, now + GRACE); // late
         m.tick(now + GRACE * 3);
         assert!(desk.lock().unwrap().black);
         assert_eq!(*again.lock().unwrap(), [(true, PRIVACY_ASKED)]);
@@ -774,7 +800,7 @@ mod tests {
     #[test]
     fn a_viewer_that_stays_away_leaves_a_locked_computer() {
         let (mut m, desk, _, now) = machine(true);
-        m.ended(now);
+        m.ended(1, now);
         m.tick(now + GRACE);
         m.tick(now + GRACE);
         assert_eq!(desk.lock().unwrap().log, ["black", "lock", "shown"]);
@@ -784,9 +810,9 @@ mod tests {
     #[test]
     fn another_viewer_never_gets_the_unlocked_desktop() {
         let (mut m, desk, _, now) = machine(true);
-        m.ended(now);
+        m.ended(1, now);
         let (other, tell) = told();
-        m.began([2; 32], tell, now);
+        m.began([2; 32], 2, tell, now);
         m.tick(now);
         assert_eq!(desk.lock().unwrap().log, ["black", "lock", "shown"]);
         assert_eq!(*other.lock().unwrap(), [(false, PRIVACY_LOCKED)]);
@@ -848,7 +874,7 @@ mod tests {
         let desk = Arc::new(Mutex::new(Desk { fails: true, ..Default::default() }));
         let mut m = off(&desk);
         let (t, tell) = told();
-        m.began([1; 32], tell, Instant::now());
+        m.began([1; 32], 1, tell, Instant::now());
         m.turn_on([1; 32], Instant::now());
         assert_eq!(*t.lock().unwrap(), [(false, PRIVACY_FAILED)]);
         assert!(m.off());
@@ -865,12 +891,44 @@ mod tests {
     }
 
     #[test]
+    fn whoever_took_it_back_is_left_alone() {
+        for locks in [true, false] {
+            let (mut m, desk, t, now) = machine(locks);
+            desk.lock().unwrap().event = Some(Event::TakenBack);
+            m.tick(now);
+            m.tick(now + LOCK_LIMIT);
+            assert!(m.off());
+            // Somebody signs in. The same viewer, and another one, want the screens black again.
+            desk.lock().unwrap().locked = false;
+            t.lock().unwrap().clear();
+            m.turn_on([1; 32], now + LOCK_LIMIT);
+            let (other, tell) = told();
+            m.ended(1, now);
+            m.began([2; 32], 2, tell, now + LOCK_LIMIT);
+            m.turn_on([2; 32], now + LEFT_ALONE - SEC);
+            assert!(!desk.lock().unwrap().black);
+            assert_eq!((t.lock().unwrap().clone(), other.lock().unwrap().clone()), (vec![(false, PRIVACY_TAKEN_BACK)], vec![(false, PRIVACY_TAKEN_BACK)]));
+            m.turn_on([2; 32], now + LEFT_ALONE);
+            assert!(desk.lock().unwrap().black);
+        }
+    }
+
+    #[test]
+    fn says_nothing_twice() {
+        let (mut m, _, t, now) = machine(true);
+        m.turn_on([1; 32], now);
+        m.turn_off(now);
+        m.turn_off(now);
+        assert_eq!(*t.lock().unwrap(), [(true, PRIVACY_ASKED), (false, PRIVACY_ASKED)]);
+    }
+
+    #[test]
     fn nothing_is_hidden_without_the_second_process() {
         let desk = Arc::new(Mutex::new(Desk { no_guard: true, ..Default::default() }));
         let mut m = off(&desk);
         let (t, tell) = told();
         let now = Instant::now();
-        m.began([1; 32], tell, now);
+        m.began([1; 32], 1, tell, now);
         m.turn_on([1; 32], now);
         assert_eq!(*t.lock().unwrap(), [(false, PRIVACY_NO_GUARD)]);
         assert!(m.off() && desk.lock().unwrap().log.is_empty());
@@ -957,31 +1015,34 @@ mod tests {
     }
 
     /// This test plays all three: itself, a host that says that the black should go and then hangs, and
-    /// that one's second process.
-    #[cfg(unix)]
+    /// that one's second process. The host's program is gone by then, as after an update.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_second_process_ends_a_host_that_hangs() {
         use std::os::unix::process::ExitStatusExt;
         const ROLE: &str = "GLIDE_TEST_GUARD";
-        let start = |role: &str| {
-            let mut c = Command::new(std::env::current_exe().unwrap());
+        let role = |mut c: Command, role: &str| {
             c.args(["--exact", "host::privacy::tests::the_second_process_ends_a_host_that_hangs", "--nocapture"]).env(ROLE, role);
-            c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap()
+            c
         };
         match std::env::var(ROLE).as_deref() {
             Ok("second") => return guard_main(|_| (), || true),
             Ok(_) => {
-                let mut second = start("second");
-                let said = second.stdout.take().unwrap().bytes().any(|b| b.unwrap() == READY);
-                assert!(said, "it watches");
+                std::fs::remove_file(std::env::current_exe().unwrap()).unwrap();
+                // What the test program prints first isn't the answer.
+                let mut c = role(own_program().unwrap(), "second");
+                let mut second = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+                assert!(second.stdout.take().unwrap().bytes().any(|b| b.unwrap() == READY), "it watches");
                 second.stdin.as_mut().unwrap().write_all(&[BEATS, GOING]).unwrap();
                 std::thread::sleep(Duration::from_secs(60));
                 return;
             }
             Err(_) => {}
         }
+        let copy = std::env::temp_dir().join(format!("glide-guard-test-{}", std::process::id()));
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
         let since = Instant::now();
-        let mut host = start("host");
+        let mut host = role(Command::new(&copy), "host").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let end = loop {
             if let Some(s) = host.try_wait().unwrap() {
                 break s;
@@ -989,7 +1050,29 @@ mod tests {
             assert!(since.elapsed() < Duration::from_secs(40), "it still hangs");
             std::thread::sleep(TICK);
         };
+        assert!(!copy.exists());
         assert_eq!(end.signal(), Some(libc::SIGKILL));
         assert!(since.elapsed() >= GONE);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_process_has_to_say_that_it_watches() {
+        let start = |says: &str| {
+            let mut c = Command::new("sh");
+            c.args(["-c", says]);
+            start_second(c)
+        };
+        let since = Instant::now();
+        assert!(start("exit 0").is_err() && start("echo no; sleep 9").is_err());
+        assert!(since.elapsed() < READY_IN, "that is known at once");
+        assert!(start("exec sleep 9").is_err());
+        assert!(since.elapsed() >= READY_IN);
+        let mut g = start("printf +; read -r x").unwrap();
+        assert!(g.alive());
+        Box::new(g).over();
+        let mut g = start("printf +").unwrap();
+        std::thread::sleep(TICK * 5);
+        assert!(!g.alive(), "it ended");
     }
 }

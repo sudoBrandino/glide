@@ -7,9 +7,11 @@ use crate::host::log;
 use crate::host::power::PowerDesk;
 use crate::host::privacy::Curtain;
 use crate::power::*;
+use std::ffi::{OsStr, OsString};
 use std::net::Ipv4Addr;
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 pub struct Desk;
@@ -65,8 +67,43 @@ impl PowerDesk for Desk {
     }
 }
 
+/// Each of these programs only asks another one, which may hang.
+const ANSWER: Duration = Duration::from_secs(5);
+
+/// Its output, if it ends in time. It is little: it fits into the pipe.
+fn output(c: &mut Command) -> Result<Output, String> {
+    let name = c.get_program().display().to_string();
+    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{name}: {e}"))?;
+    let end = Instant::now() + ANSWER;
+    loop {
+        match child.try_wait() {
+            // What it started may keep the pipes open: only what is there already is read.
+            Ok(Some(status)) => return Ok(Output { status, stdout: there(child.stdout.take()), stderr: there(child.stderr.take()) }),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+            r => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(r.map_or_else(|e| format!("{name}: {e}"), |_| format!("{name} doesn't answer")));
+            }
+        }
+    }
+}
+
+fn there(from: Option<impl std::io::Read + std::os::fd::AsRawFd>) -> Vec<u8> {
+    let Some(mut from) = from else { return Vec::new() };
+    let mut out = vec![0; 1 << 16];
+    // SAFETY: an open descriptor and numbers.
+    let ready = unsafe { libc::fcntl(from.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == 0;
+    let mut n = 0;
+    while let Ok(more @ 1..) = if ready { from.read(&mut out[n..]) } else { Ok(0) } {
+        n += more;
+    }
+    out.truncate(n);
+    out
+}
+
 fn run(c: &mut Command) -> Result<(), String> {
-    let out = c.stdin(Stdio::null()).output().map_err(|e| format!("{}: {e}", c.get_program().display()))?;
+    let out = output(c)?;
     if out.status.success() {
         return Ok(());
     }
@@ -76,7 +113,7 @@ fn run(c: &mut Command) -> Result<(), String> {
 
 fn login1(call: &[&str]) -> Option<String> {
     let to = ["--no-pager", "call", "org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager"];
-    let out = Command::new("busctl").args(to).args(call).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let out = output(Command::new("busctl").args(to).args(call)).ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -89,7 +126,7 @@ fn allowed(answer: &str) -> bool {
 fn own_session() -> Option<String> {
     // SAFETY: no arguments, can't fail.
     let uid = unsafe { libc::geteuid() }.to_string();
-    let out = Command::new("loginctl").args(["show-user", &uid, "--property=Display", "--value"]).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let out = output(Command::new("loginctl").args(["show-user", &uid, "--property=Display", "--value"])).ok()?;
     let id = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!id.is_empty()).then_some(id)
 }
@@ -104,10 +141,39 @@ fn installed(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(name).is_file()))
 }
 
-/// Its process is there. The name in /proc is the program's, cut off after 15 characters.
+/// Its process is there, on this desktop.
 fn locker_runs(name: &str) -> bool {
-    let Ok(all) = std::fs::read_dir("/proc") else { return false };
-    all.flatten().any(|p| std::fs::read_to_string(p.path().join("comm")).is_ok_and(|c| c.trim_end() == name))
+    // SAFETY: no arguments, can't fail.
+    let uid = unsafe { libc::getuid() };
+    runs_in(Path::new("/proc"), name, uid, display(|k| std::env::var_os(k)))
+}
+
+/// The socket of a program's desktop, from its environment.
+fn display(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    // An absolute name stands for itself.
+    Some(PathBuf::from(get("XDG_RUNTIME_DIR")?).join(get("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into())))
+}
+
+/// Only a process of this user counts, and none of another desktop of theirs: another account could give
+/// any program this name, or lock its own desktop.
+fn runs_in(proc: &Path, name: &str, uid: u32, here: Option<PathBuf>) -> bool {
+    let Ok(all) = std::fs::read_dir(proc) else { return false };
+    all.flatten().map(|p| p.path()).any(|p| {
+        // The name in /proc is the program's, cut off after 15 characters.
+        if !std::fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim_end() == name) {
+            return false;
+        }
+        // The file's owner isn't enough: it is root for a program that may check passwords.
+        let status = std::fs::read_to_string(p.join("status")).unwrap_or_default();
+        let real = status.lines().find_map(|l| l.strip_prefix("Uid:")?.split_whitespace().next()?.parse::<u32>().ok());
+        if real != Some(uid) {
+            return false;
+        }
+        // The system doesn't tell the environment of such a program.
+        let Ok(env) = std::fs::read(p.join("environ")) else { return true };
+        let var = |k: &str| env.split(|b| *b == 0).find_map(|v| v.strip_prefix(k.as_bytes())?.strip_prefix(b"=")).map(|v| OsStr::from_bytes(v).to_owned());
+        env.is_empty() || display(var) == here
+    })
 }
 
 pub fn locked() -> bool {
@@ -165,6 +231,12 @@ pub fn try_lock(again: u32) -> Result<(), String> {
     start(name)
 }
 
+/// The host is gone, and the desktop shows: the locker itself comes first, because the desktop's own setup
+/// may take seconds or not be there.
+pub fn lock_after_crash(again: u32) -> Result<(), String> {
+    try_lock([1, 0].get(again as usize).copied().unwrap_or(again))
+}
+
 /// Outside of Glide's own service: when that stops, systemd ends everything in it, and a desktop whose
 /// locker dies stays locked without a way to unlock it.
 fn start(name: &'static str) -> Result<(), String> {
@@ -174,9 +246,14 @@ fn start(name: &'static str) -> Result<(), String> {
     c.args(scope).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if name == "swaylock" {
         STARTING.store(true, std::sync::atomic::Ordering::SeqCst);
-        let r = run(&mut c);
-        STARTING.store(false, std::sync::atomic::Ordering::SeqCst);
-        return r;
+        let (tx, done) = std::sync::mpsc::channel();
+        let wait = move || {
+            let r = c.status().map_err(|e| format!("systemd-run: {e}")).and_then(|s| if s.success() { Ok(()) } else { Err(format!("swaylock: {s}")) });
+            STARTING.store(false, std::sync::atomic::Ordering::SeqCst);
+            let _ = tx.send(r);
+        };
+        std::thread::Builder::new().name("glide-locker".into()).spawn(wait).map_err(|e| e.to_string())?;
+        return done.recv_timeout(ANSWER).unwrap_or_else(|_| Err("swaylock doesn't answer".into()));
     }
     let mut child = c.spawn().map_err(|e| format!("systemd-run: {e}"))?;
     // It stays until somebody signs in.
@@ -217,6 +294,41 @@ mod tests {
     fn only_a_yes_counts() {
         assert!(allowed("s \"yes\"\n"));
         assert!(!["s \"challenge\"", "s \"na\"", "s \"no\"", ""].iter().any(|a| allowed(a)));
+    }
+
+    #[test]
+    fn only_a_locker_on_this_desktop_counts() {
+        let proc = std::env::temp_dir().join(format!("glide-proc-{}", std::process::id()));
+        let here = || Some(PathBuf::from("/run/user/1000/wayland-1"));
+        let counts = |comm: &str, uid: u32, env: Option<&str>| {
+            let p = proc.join("42");
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("comm"), format!("{comm}\n")).unwrap();
+            std::fs::write(p.join("status"), format!("Name:\t{comm}\nUid:\t{uid}\t0\t0\t0\n")).unwrap();
+            if let Some(e) = env {
+                std::fs::write(p.join("environ"), e).unwrap();
+            }
+            let r = runs_in(&proc, "swaylock", 1000, here());
+            std::fs::remove_dir_all(&proc).unwrap();
+            r
+        };
+        let env = "HOME=/home/a\0XDG_RUNTIME_DIR=/run/user/1000\0WAYLAND_DISPLAY=wayland-1\0";
+        assert!(counts("swaylock", 1000, Some(env)));
+        assert!(counts("swaylock", 1000, Some("XDG_RUNTIME_DIR=/run/user/1000\0WAYLAND_DISPLAY=/run/user/1000/wayland-1\0")));
+        assert!(counts("swaylock", 1000, None), "the system doesn't tell");
+        assert!(!counts("swaylock", 1001, Some(env)), "another account's program with that name");
+        assert!(!counts("swaylock", 1000, Some("XDG_RUNTIME_DIR=/run/user/1000\0WAYLAND_DISPLAY=wayland-2\0")), "another desktop");
+        assert!(!counts("sway", 1000, Some(env)));
+    }
+
+    #[test]
+    fn a_program_that_hangs_is_not_waited_for() {
+        let since = Instant::now();
+        assert_eq!(output(Command::new("sh").args(["-c", "echo yes; sleep 60 & exit 0"])).unwrap().stdout, b"yes\n");
+        assert!(since.elapsed() < ANSWER);
+        assert!(run(Command::new("sh").args(["-c", "echo no >&2; exit 1"])).is_err_and(|e| e == "no"));
+        assert!(run(Command::new("sleep").arg("60")).is_err_and(|e| e == "sleep doesn't answer"));
+        assert!(since.elapsed() < ANSWER * 3);
     }
 
     #[test]

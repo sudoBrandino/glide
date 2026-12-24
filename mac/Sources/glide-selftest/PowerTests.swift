@@ -113,55 +113,53 @@ private func wakerTests() {
 }
 
 private func hostPowerTests() {
-    let mac = Data(repeating: 1, count: 32), other = Data(repeating: 2, count: 32)
     let full = PowerCaps(actions: 0b11111, flags: PowerCaps.unlocks, privacy: [.available, .ignoresLocal, .locks], cards: [card])
     var p = HostPower()
-    p.connected(host: mac)
+    p.connected()
     check(p.menu == nil, "power menu: nothing before the host offers it")
-    check(p.offered(full) == nil && p.menu?.actions.map(\.action) == PowerAction.allCases && p.menu?.actions.map(\.asks) == [false, false, true, true, true] && p.menu?.hidden == false,
+    p.offered(full)
+    check(p.menu?.actions.map(\.action) == PowerAction.allCases && p.menu?.actions.map(\.asks) == [false, false, true, true, true] && p.menu?.hidden == false,
           "power menu: what the host offers, and what asks first")
     check(p.chosen(.sleep, on: "Studio").question == nil && p.chosen(.restart, on: "Studio").question?.title == "Restart “Studio”?", "power: questions")
-    var locked = HostPower(); locked.connected(host: mac)
-    _ = locked.offered(PowerCaps(actions: 1))
+    var locked = HostPower(); locked.connected()
+    locked.offered(PowerCaps(actions: 1))
     check(locked.chosen(.lock, on: "PC").question?.text.contains("can't unlock it from here") == true && locked.menu?.hidden == nil, "power: lock asks when it can't be unlocked from here")
 
     func sends(_ m: ClientMessage?, _ hex: String) -> Bool { m?.encoded.hex == hex }
     let hide = p.choseHiding(on: "Studio")
     check(hide.question == nil && sends(p.confirmed(hide.chosen), "d301"), "privacy: starts at once where nothing can go wrong")
     check(p.privacy(on: true, reason: 0, on: .mac)?.contains("black now") == true && p.menu?.hidden == true, "privacy: the viewer says that it is on")
-    p.connected(host: mac)
-    check(sends(p.offered(full), "d301") && p.offered(full) == nil, "privacy: asked for again after an interruption, once")
     let restart = p.chosen(.restart, on: "Studio").chosen
-    p.connected(host: other)
-    check(p.offered(full) == nil && p.confirmed(restart) == nil, "power: nothing meant for one computer reaches another")
-    p.connected(host: mac)
-    check(p.offered(full) == nil, "privacy: what was meant for the first computer is forgotten")
+    p.connected()
+    p.offered(full)
+    check(p.confirmed(restart) == nil, "power: nothing meant for one computer reaches another")
+    check(p.menu?.hidden == false && p.privacy(on: true, reason: 0, on: .mac)?.contains("black now") == true, "privacy: a new connection starts with what the host says")
 
     let said: [(PrivacyFeatures, String)] = [([.available, .locks, .partsShow], "Start menu"), ([.available, .endsOnUse], "Whoever uses the keyboard or mouse there gets the desktop"),
                                              ([.available, .locks, .passwordUnknown], "Glide can't tell")]
     for (f, words) in said {
-        _ = p.offered(PowerCaps(privacy: f))
-        check(p.choseHiding(on: "PC").question?.text.contains(words) == true, "privacy: says first: \(words)")
+        p.connected()
+        p.offered(PowerCaps(privacy: f))
+        let text = p.choseHiding(on: "PC").question?.text ?? ""
+        check(text.contains(words) && text.hasSuffix("Sound still plays there."), "privacy: says first: \(words)")
     }
     for r in UInt8(0)...8 {
-        var on = HostPower(); on.connected(host: mac)
+        var on = HostPower(); on.connected()
         _ = on.privacy(on: true, reason: 0, on: .windows)
         let text = on.privacy(on: false, reason: r, on: .windows)
         check(text != nil && on.menu == nil, "privacy: the end is always said (\(r))")
-        on.connected(host: mac)
-        check(on.offered(full) == nil, "privacy: not started again after it ended (\(r))")
     }
 
-    var open = HostPower(); open.connected(host: mac)
+    var open = HostPower(); open.connected()
     check(open.notLocked(on: "Studio") == nil, "privacy: no offer to lock where that isn't offered")
-    _ = open.offered(full)
+    open.offered(full)
     check(open.privacy(on: false, reason: PrivacyReason.notLocked, on: .mac)?.contains("is NOT locked") == true
           && open.notLocked(on: "Studio")?.question?.title == "“Studio” is NOT locked"
-          && sends(open.confirmed(open.notLocked(on: "Studio")!.chosen), "d101"), "privacy: a computer that is open is said clearly, and can be locked")
+          && sends(open.confirmed(open.notLocked(on: "Studio")!.chosen), "d100"), "privacy: a computer that is open is said clearly, and can be locked")
 
     let ends: [(PowerAction, HostPower.Ended?)] = [(.lock, nil), (.sleep, .asleep), (.signOut, .signedOut), (.restart, .restarting), (.shutDown, .off)]
     for (a, e) in ends {
-        var q = HostPower(); q.connected(host: mac)
+        var q = HostPower(); q.connected()
         check(q.answered(action: a.rawValue, status: 0, on: .mac, now: 10) != nil && q.ended(now: 100) == e && q.ended(now: 700) == nil, "power: the end after \(a.words)")
         _ = q.answered(action: a.rawValue, status: 3, on: .mac, now: 12)
         check(q.ended(now: 100) == nil, "power: taken back: \(a.words)")
@@ -215,6 +213,22 @@ private func privacyMachineTests() {
     check(r.c.black && r.told == ["10"] && r.guards.count == 1, "privacy screen: on, with a second process watching")
     r.m.turnOff(now: 0)
     check(!r.c.black && r.told == ["10", "00"] && r.c.asked == 0 && r.over && r.m.isOff, "privacy screen: the viewer's own stop doesn't lock")
+
+    r = Rig(); r.m.turnOff(now: 0); r.m.turnOn(viewer: a, now: 0); r.m.turnOn(viewer: a, now: 0)
+    check(r.told == ["10"], "privacy screen: says nothing twice")
+
+    for locks in [true, false] {
+        r = Rig(); r.on(); r.c.next = .takenBack; r.c.locks = locks
+        r.m.tick(now: 1); r.m.tick(now: 6)
+        r.c.isLocked = false; r.told = []  // somebody signs in
+        r.m.turnOn(viewer: a, now: 6)
+        var other: [String] = []
+        r.m.began(viewer: b, session: 2, now: 7) { on, x in other.append("\(on ? 1 : 0)\(x)") }
+        r.m.turnOn(viewer: b, now: 600)
+        check(r.told == ["08"] && other == ["08"] && !r.c.black, "privacy screen: whoever took it back is left alone (locks: \(locks))")
+        r.m.turnOn(viewer: b, now: 601)
+        check(r.c.black && other == ["08", "10"], "privacy screen: for ten minutes")
+    }
 
     r = Rig(); r.on(); r.c.next = .takenBack; r.c.locks = false
     r.m.tick(now: 1)
@@ -290,7 +304,7 @@ private func privacyMachineTests() {
 
     r = Rig(); r.on(); r.c.sticks = true; r.c.next = .takenBack
     r.m.tick(now: 1); r.m.tick(now: 1.1)
-    check(r.m.isOver && !r.m.isOff && r.told.isEmpty && r.guards[0].said == "g", "privacy screen: not over before the black is really gone")
+    check(r.m.isOver && !r.m.isOff && r.told.isEmpty && r.guards[0].said == "bg", "privacy screen: not over before the black is really gone")
     r.m.tick(now: 13)
     check(r.dead == 0, "privacy screen: the second process has its time first")
     r.m.tick(now: 13.1)
@@ -321,14 +335,18 @@ private func privacyGuardTests() {
 }
 
 private func localInputTests() {
-    var f = LocalInputFilter(doubleClick: 0.5)
+    var f = LocalInputFilter(doubleClick: 0.5, glide: 77)
     check(f.see(.keyDown(code: 53), sender: 77, at: 0) == .pass && f.see(.buttonDown(0), sender: 77, at: 0) == .pass && f.see(.buttonDown(0), sender: 77, at: 0.1) == .pass,
           "local input: the viewer's never counts")
+    check(f.see(.keyDown(code: 0), sender: 88, at: 0) == .pass && f.see(.keyDown(code: 53), sender: 88, at: 0) == .takenBack
+          && f.see(.buttonDown(0), sender: 88, at: 0.1) == .pass && f.see(.buttonDown(0), sender: 88, at: 0.2) == .takenBack,
+          "local input: a key that another program passes on is a way out as well")
+    f = LocalInputFilter(doubleClick: 0.5, glide: 77)
     check(f.see(.keyDown(code: 0), sender: 0, at: 1) == .drop && f.see(.other, sender: 0, at: 1) == .drop, "local input: ignored")
     check(f.see(.keyDown(code: 53), sender: 0, at: 1) == .takenBack, "local input: Esc takes it back")
     check(f.see(.buttonDown(0), sender: 0, at: 2) == .drop && f.see(.buttonDown(0), sender: 0, at: 3) == .drop && f.see(.buttonDown(0), sender: 0, at: 3.4) == .takenBack, "local input: so does a double-click")
     let shift: UInt64 = 0x2_0000, command: UInt64 = 0x10_0000
-    f = LocalInputFilter(doubleClick: 0.5, held: shift | 0x100)
+    f = LocalInputFilter(doubleClick: 0.5, glide: 77, held: shift | 0x100)
     check(f.see(.keyUp(code: 7), sender: 0, at: 0) == .pass && f.see(.buttonUp(1), sender: 0, at: 0) == .pass, "local input: what was held before comes up")
     check(f.see(.keyDown(code: 7), sender: 0, at: 1) == .drop && f.see(.keyUp(code: 7), sender: 0, at: 1) == .drop
           && f.see(.buttonDown(1), sender: 0, at: 1) == .drop && f.see(.buttonUp(1), sender: 0, at: 1) == .drop, "local input: a dropped press has no release")

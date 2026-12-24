@@ -10,7 +10,10 @@ private final class FakeDesk: PowerDesk {
     private var stored: [PowerAction] = []
     var done: [PowerAction] { lock.withLock { stored } }
     var actions: UInt8 { PowerAction.lock.bit | PowerAction.sleep.bit | PowerAction.restart.bit }
+    /// Called before each one.
+    var before: () -> Void = {}
     func act(_ a: PowerAction) -> UInt8? {
+        before()
         lock.withLock { stored.append(a) }
         return a == .restart ? PowerStatus.needsPermission : nil
     }
@@ -57,8 +60,9 @@ private final class Sent {
 @Suite struct HostPowerTests {
     private let desk = FakeDesk(), curtain = FakeCurtain(), sent = Sent()
 
-    private func session(_ host: PrivacyHost, relayed: Bool = false, commands: Bool = true, hiding: Bool = true, end: @escaping () -> Void = {}) -> SessionPower {
-        let s = SessionPower(id: 1, viewer: Data([1]), desk: desk, hider: host, relayed: relayed, commands: commands, hiding: hiding, send: sent.add, endSession: end)
+    private func session(_ host: PrivacyHost, relayed: Bool = false, commands: Bool = true, hiding: Bool = true, audit: @escaping (SessionPower.Note) -> Void = { _ in },
+                         end: @escaping () -> Void = {}) -> SessionPower {
+        let s = SessionPower(id: 1, viewer: Data([1]), desk: desk, hider: host, relayed: relayed, commands: commands, hiding: hiding, audit: audit, send: sent.add, endSession: end)
         s.start()
         return s
     }
@@ -86,6 +90,72 @@ private final class Sent {
         s.allow(commands: false, hiding: true)
         s.command(PowerAction.lock.rawValue)
         #expect(await sent.has(.powerResult(action: PowerAction.lock.rawValue, status: PowerStatus.notAllowed)))
+    }
+
+    @Test func nothingWaitsLongerThanItsSession() async {
+        let runs = DispatchSemaphore(value: 0), goOn = DispatchSemaphore(value: 0)
+        desk.before = { runs.signal(); goOn.wait() }
+        let s = session(privacyHost())
+        s.command(PowerAction.lock.rawValue)
+        #expect(await sent.has(.powerResult(action: PowerAction.lock.rawValue, status: PowerStatus.ok)))
+        for _ in 0..<100 { s.command(9) }
+        s.hide(true)
+        s.stop()
+        goOn.signal()
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        #expect(desk.done == [.lock] && !curtain.isBlack)
+        #expect(sent.all.count == 2)  // PowerCaps, and the first command's answer
+    }
+
+    @Test func onlySoManyWait() async {
+        let goOn = DispatchSemaphore(value: 0)
+        desk.before = { goOn.wait() }
+        let s = session(privacyHost())
+        s.command(PowerAction.lock.rawValue)
+        #expect(await sent.has(.powerResult(action: PowerAction.lock.rawValue, status: PowerStatus.ok)))
+        for _ in 0..<100 { s.command(9) }
+        goOn.signal()
+        try? await Task.sleep(nanoseconds: 800_000_000)
+        #expect(sent.all.count == 2 + SessionPower.most)
+    }
+
+    @Test func locksBeforeARestart() async {
+        var black: [Bool] = []
+        desk.before = { [curtain] in black.append(curtain.isBlack || !curtain.isLocked) }
+        let s = session(privacyHost())
+        s.hide(true)
+        #expect(await sent.has(.privacyState(on: true, reason: PrivacyReason.asked)))
+        s.command(PowerAction.restart.rawValue)
+        #expect(await sent.has(.powerResult(action: PowerAction.restart.rawValue, status: PowerStatus.needsPermission)))
+        #expect(black == [false])
+    }
+
+    @Test func anOrganizationSeesWhatWasDone() async {
+        let lock = NSLock()
+        var notes: [SessionPower.Note] = []
+        let s = session(privacyHost(), audit: { n in lock.withLock { notes.append(n) } })
+        s.command(PowerAction.shutDown.rawValue)  // not possible: nothing was done
+        s.hide(false)
+        s.hide(true)
+        #expect(await sent.has(.privacyState(on: true, reason: PrivacyReason.asked)))
+        s.command(PowerAction.lock.rawValue)
+        #expect(await sent.has(.powerResult(action: PowerAction.lock.rawValue, status: PowerStatus.ok)))
+        curtain.takeBack()
+        #expect(await sent.has(.privacyState(on: false, reason: PrivacyReason.endedLocally)))
+        #expect(lock.withLock { notes } == [.hidden, .command(.lock), .shown(reason: PrivacyReason.endedLocally)])
+    }
+
+    @Test func asksOnlyOneQuestionAtATime() async {
+        let q = OneAtATime(), answer = DispatchSemaphore(value: 0)
+        #expect(q.start { answer.wait() })
+        #expect(!q.start {})
+        answer.signal()
+        var again = false
+        for _ in 0..<200 where !again {
+            again = q.start {}
+            if !again { try? await Task.sleep(nanoseconds: 10_000_000) }
+        }
+        #expect(again)
     }
 
     @Test func takingItBackLocksFirst() async {

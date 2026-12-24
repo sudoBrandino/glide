@@ -1462,7 +1462,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     shared.input_caps.store(0, Ordering::Relaxed); // until this host sends InputCaps
     *shared.host_type.lock().unwrap() = None; // until this host sends HostType (§3.8)
     shared.set_host_screen(None, tx);
-    shared.power.lock().unwrap().connected(conn.host_key);
+    shared.power.lock().unwrap().connected();
     *shared.clock.lock().unwrap() = Some(conn.clock.clone());
     {
         // Fresh cursor state for the new host session.
@@ -1614,9 +1614,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 if !platform.managed_active() {
                     platform.store().lock().unwrap().update(|g| power::save_cards(g, &shared.pin_target, &c.cards));
                 }
-                if let Some(m) = shared.power.lock().unwrap().offered(c) {
-                    let _ = sender.send(&m);
-                }
+                shared.power.lock().unwrap().offered(c);
             }
             NetEvent::Msg(HostMsg::PowerResult { action, status }) => {
                 crate::viewer_log!("power: command {action}: status {status}");
@@ -1816,9 +1814,6 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     crate::viewer_log!("{}", log.total(&shared.stats.session, now_us(), log_counters(s), &state));
     // Disconnect, Reconnect, Forget and quit are the user's: the USB devices don't come back.
     extras.ended(shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) || shared.reconnect.load(Ordering::Relaxed));
-    if shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
-        shared.power.lock().unwrap().left();
-    }
     if let Some(a) = &sound {
         a.on_disconnected();
     }

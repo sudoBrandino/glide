@@ -17,10 +17,6 @@ pub struct HostPower {
     caps: Option<PowerCaps>,
     /// Its own screens are black now.
     hidden: bool,
-    /// The host (its key) whose screens the person wants black: asked for again after an interruption,
-    /// and of no other computer.
-    want_hidden: Option<[u8; 32]>,
-    host: [u8; 32],
     /// Which connection this is about.
     connection: u64,
     /// The last command that it accepted.
@@ -60,22 +56,15 @@ pub enum Ended {
 }
 
 impl HostPower {
-    /// A new connection. What the person wants stays.
-    pub fn connected(&mut self, host: [u8; 32]) {
-        *self = HostPower { want_hidden: self.want_hidden.filter(|h| *h == host), host, connection: self.connection + 1, ..Default::default() };
+    /// A new connection. Whether its screens are still black, the host says itself: nothing is asked for
+    /// again, because somebody may be using that computer by now.
+    pub fn connected(&mut self) {
+        *self = HostPower { connection: self.connection + 1, ..Default::default() };
     }
 
-    /// The person ended the connection: the next one starts with the screens as they are.
-    pub fn left(&mut self) {
-        self.want_hidden = None;
-    }
-
-    /// `PowerCaps`. The answer, if there is one to send.
-    pub fn offered(&mut self, c: PowerCaps) -> Option<ClientMsg> {
-        let first = self.caps.is_none();
-        let again = first && self.want_hidden.is_some() && c.hides_screen();
+    /// `PowerCaps`.
+    pub fn offered(&mut self, c: PowerCaps) {
         self.caps = Some(c);
-        again.then_some(ClientMsg::PrivacySwitch { on: 1 })
     }
 
     pub fn menu(&self) -> Option<PowerMenu> {
@@ -118,6 +107,7 @@ impl HostPower {
             (true, true) => format!("{way_out} takes it back, and it locks. That only helps if it has a password; Glide can't tell."),
             (true, false) => format!("{way_out} takes it back, and it locks."),
         });
+        text.push("Sound still plays there.".into());
         Some(Question { title: format!("Hide the screen of “{host}”?"), text: text.join("\n\n"), yes: "Hide it", danger: false })
     }
 
@@ -144,16 +134,13 @@ impl HostPower {
 
     /// The person wants it: what to send. None: that connection is over, and the one there is now may
     /// be to another computer.
-    pub fn confirmed(&mut self, c: Chosen) -> Option<ClientMsg> {
+    pub fn confirmed(&self, c: Chosen) -> Option<ClientMsg> {
         if c.connection != self.connection {
             return None;
         }
         Some(match c.what {
             What::Do(a) => ClientMsg::PowerCommand { action: a.wire() },
-            What::Hide(on) => {
-                self.want_hidden = on.then_some(self.host);
-                ClientMsg::PrivacySwitch { on: u8::from(on) }
-            }
+            What::Hide(on) => ClientMsg::PrivacySwitch { on: u8::from(on) },
         })
     }
 
@@ -193,10 +180,8 @@ impl HostPower {
         let was = std::mem::replace(&mut self.hidden, on);
         let the = HostType::the(host);
         if on {
-            self.want_hidden = Some(self.host);
             return (!was).then(|| format!("The screens of {the} are black now; only you see the desktop"));
         }
-        self.want_hidden = None;
         Some(match reason {
             PRIVACY_ASKED if was => format!("The screens of {the} show the desktop again"),
             PRIVACY_ASKED => return None,
@@ -205,6 +190,7 @@ impl HostPower {
             PRIVACY_NO_GUARD if was => format!("The part of Glide that locks {the} after a crash stopped working, so it is locked now and its screens aren’t black any more"),
             PRIVACY_NO_GUARD => format!("Glide doesn’t hide the screen of {the}: the part that would lock it after a crash didn’t start there"),
             PRIVACY_NO_PASSWORD => format!("Glide doesn’t hide the screen of {the}: it is set not to ask for a password after locking"),
+            PRIVACY_TAKEN_BACK => format!("Somebody at {the} took the screen back a short while ago. You can hide it again 10 minutes after that"),
             PRIVACY_LOCKED if was => format!("{} is locked, so its screens aren’t black any more", capital(the)),
             PRIVACY_LOCKED => format!("{} is locked: its screens show nothing of yours", capital(the)),
             PRIVACY_NOT_ALLOWED if was => format!("Hiding the screen was turned off on {the}. It is locked now"),
@@ -376,7 +362,7 @@ mod tests {
 
     fn host(c: PowerCaps) -> HostPower {
         let mut h = HostPower::default();
-        assert_eq!(h.offered(c), None);
+        h.offered(c);
         h
     }
 
@@ -424,35 +410,15 @@ mod tests {
     }
 
     #[test]
-    fn the_privacy_screen_comes_back_after_an_interruption_only() {
-        const ON: ClientMsg = ClientMsg::PrivacySwitch { on: 1 };
-        const STUDIO: [u8; 32] = [1; 32];
-        let c = || caps(0, 0, PRIVACY_AVAILABLE);
-        let hide = |h: &mut HostPower| {
-            let chosen = h.chosen(Cmd::TogglePrivacy, "Studio").1;
-            assert_eq!(h.confirmed(chosen), Some(ON));
-        };
-        let mut h = HostPower::default();
-        h.connected(STUDIO);
-        assert_eq!(h.offered(c()), None);
-        hide(&mut h);
+    fn a_new_connection_starts_with_what_the_host_says() {
+        let mut h = host(caps(0, 0, PRIVACY_AVAILABLE));
         assert!(h.privacy(true, 0, None).is_some());
-        h.connected(STUDIO);
-        assert_eq!(h.offered(c()), Some(ON));
-        assert_eq!(h.offered(c()), None, "once per connection");
-        // Taken back there: it stays off.
+        h.connected();
+        h.offered(caps(0, 0, PRIVACY_AVAILABLE));
+        assert_eq!(h.menu().unwrap().hidden, Some(false));
+        assert!(h.privacy(true, 0, None).unwrap().contains("black now"), "the host kept it for this viewer");
         assert!(h.privacy(false, PRIVACY_ENDED_LOCALLY, None).unwrap().contains("locked now"));
-        h.connected(STUDIO);
-        assert_eq!(h.offered(c()), None);
-        // Disconnected by the person.
-        hide(&mut h);
-        h.left();
-        h.connected(STUDIO);
-        assert_eq!(h.offered(c()), None);
-        // Another computer.
-        hide(&mut h);
-        h.connected([2; 32]);
-        assert_eq!(h.offered(c()), None);
+        assert!(h.privacy(false, PRIVACY_TAKEN_BACK, None).unwrap().contains("10 minutes"));
     }
 
     #[test]
@@ -468,7 +434,7 @@ mod tests {
         let (q, show) = h.chosen(Cmd::TogglePrivacy, "Studio");
         assert_eq!((q, h.confirmed(show)), (None, Some(ClientMsg::PrivacySwitch { on: 0 })));
         // Another connection, perhaps to another computer.
-        h.connected([2; 32]);
+        h.connected();
         assert_eq!(h.confirmed(restart), None);
         assert!(!h.stands(restart));
     }

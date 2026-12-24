@@ -1329,7 +1329,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             inputGate = HostInputGate()
             hostSaysType = nil
             backBy = nil
-            power.connected(host: currentPin() ?? Data())
+            power.connected()
             overlay.streamStarted()
             applyOverlay()
             applyConfig(cfg)
@@ -1410,7 +1410,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             renderControls()
         case let .powerCaps(c):
             guard phase == .streaming else { return }
-            if let m = power.offered(c) { send(m) }
+            power.offered(c)
             keepWakeCards(c.cards)
             renderControls()
         case let .powerResult(action, status):
@@ -1772,7 +1772,6 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         phase = .stopped
         stopWaking()
         backBy = nil
-        power.left()
         if let message { viewerLog(message) }
         overlay.stopped(title: SessionCardText.stopped(label, wasStreaming: hasStreamed), detail: message ?? "")
         applyOverlay()

@@ -21,6 +21,12 @@ public enum PowerAction: UInt8, CaseIterable, Sendable {
 
     /// Inside a sentence.
     public var words: String { title.lowercased() }
+
+    /// In an organization's audit log (docs/ENTERPRISE.md §9).
+    public var auditName: String { words.replacingOccurrences(of: " ", with: "_") }
+
+    /// The connection ends with it.
+    public var endsSession: Bool { self != .lock }
 }
 
 /// `PowerResult.status`.
@@ -41,6 +47,20 @@ public enum PrivacyReason {
     public static let noGuard: UInt8 = 6
     /// Locking the computer wouldn't make it ask for a password.
     public static let noPassword: UInt8 = 7
+    /// Somebody at the computer took it back a short while ago.
+    public static let takenBack: UInt8 = 8
+
+    /// Why it ended, for an organization's audit log (docs/ENTERPRISE.md §9).
+    public static func auditName(_ reason: UInt8) -> String {
+        switch reason {
+        case asked: return "viewer"
+        case endedLocally: return "taken_back"
+        case notAllowed: return "not_allowed"
+        case notLocked: return "not_locked"
+        case locked: return "locked"
+        default: return "failed"
+        }
+    }
 }
 
 /// `PowerCaps.privacy`.

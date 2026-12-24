@@ -537,7 +537,9 @@ Reported by clients through `POST /v1/audit`, attributed to the reporting device
 for a session that device is part of (or none): `session.file_sent`, `session.file_received`
 (`count`, `bytes`, `names?`, `names_omitted?`, `partial?`), `session.clipboard` (`direction`,
 `kind`: `text`|`image`, `bytes`; never contents), `session.local_end` (`by`:
-`host_user`|`viewer_user`), `client.error` (`code`, `message`).
+`host_user`|`viewer_user`), `session.power` (`action`: `lock`|`sleep`|`sign_out`|`restart`|`shut_down`,
+a command the host accepted), `session.privacy_screen` (`on`; when it ended, also `reason`:
+`viewer`|`taken_back`|`not_allowed`|`not_locked`|`locked`|`failed`), `client.error` (`code`, `message`).
 
 **Files.** A sender reports what it sent, however the transfer ended and whether or not the other
 side confirmed it; that includes files copied on one computer and pasted on the other

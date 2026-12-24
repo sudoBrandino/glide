@@ -4,12 +4,14 @@
 use super::log;
 use super::privacy::{self, Curtain};
 use super::trust::HostConfig;
+use crate::cloud::audit::AuditQueue;
 use crate::cloud::Permissions;
 use crate::net::Sender;
 use crate::power::*;
 use crate::protocol::{HostMsg, CAP_POWER};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -26,7 +28,7 @@ pub type Switches = Arc<dyn Fn() -> PowerOptions + Send + Sync>;
 
 /// Keeps the last answer while the file can't be read.
 pub fn switches(path: std::path::PathBuf, now: PowerOptions) -> Switches {
-    let last = std::sync::Mutex::new(now);
+    let last = Mutex::new(now);
     Arc::new(move || {
         let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(c) = HostConfig::load(&path) {
@@ -65,6 +67,10 @@ pub trait PowerDesk: Send + Sync {
     fn privacy(&self) -> u8;
     fn curtain(&self) -> Box<dyn Curtain>;
     fn cards(&self) -> Vec<Card>;
+    /// Before the session or the computer may end: a privacy screen is over, and the computer locked first.
+    fn end_privacy(&self) {
+        privacy::quit();
+    }
 }
 
 /// After a command that was accepted, the next one has to wait.
@@ -74,45 +80,104 @@ const LOOK: Duration = Duration::from_secs(1);
 /// For the answer to reach the viewer before the system stops the network.
 const FLUSH: Duration = Duration::from_millis(400);
 
+/// So many wait at most. Nobody asks faster, and each one takes a moment.
+const WAITING: usize = 16;
+
 enum Ask {
     Command(u8),
     Privacy(bool),
 }
 
+/// What goes to the viewer, sent by a thread of its own: a viewer that reads slowly or not at all must not
+/// hold up the privacy screen, or a switch that somebody at the computer turned off.
+#[derive(Default)]
+struct Outbox {
+    /// And whether nothing more comes.
+    waiting: Mutex<(VecDeque<HostMsg>, bool)>,
+    more: Condvar,
+}
+
+impl Outbox {
+    fn open(tx: Sender) -> std::io::Result<Arc<Outbox>> {
+        let out = Arc::new(Outbox::default());
+        let from = out.clone();
+        let send = move || {
+            while let Some(m) = from.next() {
+                let _ = tx.send_plaintext(&m.encode());
+            }
+        };
+        std::thread::Builder::new().name("glide-power-out".into()).spawn(send)?;
+        Ok(out)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, (VecDeque<HostMsg>, bool)> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn next(&self) -> Option<HostMsg> {
+        let mut g = self.lock();
+        while g.0.is_empty() && !g.1 {
+            g = self.more.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        g.0.pop_front()
+    }
+
+    fn send(&self, m: HostMsg) {
+        let mut g = self.lock();
+        // Of a state, only the latest counts.
+        if !matches!(m, HostMsg::PowerResult { .. }) {
+            g.0.retain(|old| std::mem::discriminant(old) != std::mem::discriminant(&m));
+        } else if g.0.len() >= 2 * WAITING {
+            return;
+        }
+        g.0.push_back(m);
+        self.more.notify_one();
+    }
+
+    fn close(&self) {
+        self.lock().1 = true;
+        self.more.notify_one();
+    }
+}
+
 /// Ends with the session: dropping it waits until a command that runs has been given to the system.
 pub struct SessionPower {
-    tx: Option<mpsc::Sender<Ask>>,
+    tx: Option<mpsc::SyncSender<Ask>>,
+    /// The session is over: what still waits isn't done any more.
+    over: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl SessionPower {
     /// None: the viewer doesn't know it, or may only watch.
     #[allow(clippy::too_many_arguments)]
-    pub fn start(id: u64, desk: Arc<dyn PowerDesk>, switches: Switches, caps: u32, perms: Option<Permissions>, unlocks: bool, viewer: [u8; 32], tx: Sender, stop: Arc<AtomicBool>) -> Option<SessionPower> {
+    pub fn start(id: u64, desk: Arc<dyn PowerDesk>, switches: Switches, caps: u32, perms: Option<Permissions>, unlocks: bool, viewer: [u8; 32], audit: Option<(Arc<AuditQueue>, String)>, tx: Sender, stop: Arc<AtomicBool>) -> Option<SessionPower> {
         if caps & CAP_POWER == 0 || perms.is_some_and(|p| !p.control) {
             return None;
         }
-        let (ask, asked) = mpsc::channel();
+        let (ask, asked) = mpsc::sync_channel(WAITING);
+        let out = Outbox::open(tx).ok()?;
+        let over = Arc::new(AtomicBool::new(false));
+        let ended = over.clone();
         let relayed = perms.is_some();
         let work = move || {
-            let mut w = Worker { id, desk, o: switches(), caps: PowerCaps::default(), tx, stop, accepted: None };
+            let mut w = Worker { id, desk, o: switches(), caps: PowerCaps::default(), out: out.clone(), audit, stop, accepted: None };
             let mut screen: Option<&'static privacy::Privacy> = None;
             let mut first = true;
             loop {
                 let next = if first { Err(mpsc::RecvTimeoutError::Timeout) } else { asked.recv_timeout(LOOK) };
-                if matches!(next, Err(mpsc::RecvTimeoutError::Disconnected)) {
+                if matches!(next, Err(mpsc::RecvTimeoutError::Disconnected)) || ended.load(Ordering::SeqCst) || w.stop.load(Ordering::SeqCst) {
                     break;
                 }
                 let o = switches();
                 if std::mem::take(&mut first) || o != w.o {
                     w.o = o;
                     w.caps = offer(&*w.desk, o, unlocks, relayed);
-                    w.send(&HostMsg::PowerCaps(w.caps.clone()));
+                    w.out.send(HostMsg::PowerCaps(w.caps.clone()));
                     match screen {
                         None if w.caps.hides_screen() => {
                             let p = privacy::host(|| w.desk.curtain());
-                            let tx = w.tx.clone();
-                            p.began(viewer, Arc::new(move |on, reason| drop(tx.send_plaintext(&HostMsg::PrivacyState { on, reason }.encode()))));
+                            p.began(viewer, id, w.tells());
                             screen = Some(p);
                         }
                         Some(p) if !o.privacy => p.forbid(),
@@ -125,16 +190,17 @@ impl SessionPower {
                         log(&format!("session {id}: the viewer turns the privacy screen {}", if on { "on" } else { "off" }));
                         p.switch(viewer, on);
                     }
-                    (Ok(Ask::Privacy(_)), None) => w.send(&HostMsg::PrivacyState { on: false, reason: if o.privacy { PRIVACY_FAILED } else { PRIVACY_NOT_ALLOWED } }),
+                    (Ok(Ask::Privacy(_)), None) => w.out.send(HostMsg::PrivacyState { on: false, reason: if o.privacy { PRIVACY_FAILED } else { PRIVACY_NOT_ALLOWED } }),
                     (Err(_), _) => {}
                 }
             }
             if let Some(p) = screen {
-                p.ended();
+                p.ended(id);
             }
+            w.out.close();
         };
         let worker = std::thread::Builder::new().name("glide-power".into()).spawn(work).ok()?;
-        Some(SessionPower { tx: Some(ask), worker: Some(worker) })
+        Some(SessionPower { tx: Some(ask), over, worker: Some(worker) })
     }
 
     pub fn command(&self, action: u8) {
@@ -147,13 +213,14 @@ impl SessionPower {
 
     fn ask(&self, a: Ask) {
         if let Some(t) = &self.tx {
-            let _ = t.send(a);
+            let _ = t.try_send(a);
         }
     }
 }
 
 impl Drop for SessionPower {
     fn drop(&mut self) {
+        self.over.store(true, Ordering::SeqCst);
         self.tx = None;
         if let Some(w) = self.worker.take() {
             let _ = w.join();
@@ -176,38 +243,52 @@ struct Worker {
     desk: Arc<dyn PowerDesk>,
     o: PowerOptions,
     caps: PowerCaps,
-    tx: Sender,
+    out: Arc<Outbox>,
+    audit: Option<(Arc<AuditQueue>, String)>,
     stop: Arc<AtomicBool>,
     accepted: Option<Instant>,
 }
 
 impl Worker {
-    fn send(&self, m: &HostMsg) {
-        let _ = self.tx.send_plaintext(&m.encode());
+    fn tells(&self) -> privacy::Tell {
+        let (out, audit, was) = (self.out.clone(), self.audit.clone(), AtomicBool::new(false));
+        Arc::new(move |on, reason| {
+            out.send(HostMsg::PrivacyState { on, reason });
+            if let Some((q, session)) = audit.as_ref().filter(|_| was.swap(on, Ordering::SeqCst) != on) {
+                q.privacy_screen(session, (!on).then(|| privacy_audit_name(reason)));
+            }
+        })
     }
 
     fn command(&mut self, wire: u8) {
         let result = |status| HostMsg::PowerResult { action: wire, status };
         let a = match Action::from_wire(wire) {
-            _ if !self.o.commands => return self.send(&result(STATUS_NOT_ALLOWED)),
+            _ if !self.o.commands => return self.out.send(result(STATUS_NOT_ALLOWED)),
             Some(a) if self.caps.has(a) => a,
-            _ => return self.send(&result(STATUS_NOT_POSSIBLE)),
+            _ => return self.out.send(result(STATUS_NOT_POSSIBLE)),
         };
         if self.accepted.is_some_and(|t| t.elapsed() < PAUSE) {
-            return self.send(&result(STATUS_FAILED));
+            return self.out.send(result(STATUS_FAILED));
         }
         self.accepted = Some(Instant::now());
         log(&format!("session {}: the viewer asked for: {}", self.id, a.name()));
-        self.send(&result(STATUS_OK));
+        if let Some((q, session)) = &self.audit {
+            q.power(session, a.audit_name());
+        }
+        self.out.send(result(STATUS_OK));
         std::thread::sleep(FLUSH);
         if a == Action::Sleep {
             // The network may stop in the middle of anything.
             self.stop.store(true, Ordering::SeqCst);
-            privacy::quit();
+        }
+        if a.ends_session() {
+            // A program with unsaved work can stop a restart when Glide is gone already, and with it what
+            // would lock the desktop.
+            self.desk.end_privacy();
         }
         if let Err(status) = self.desk.act(a) {
             log(&format!("session {}: {}: the system didn't do it (status {status})", self.id, a.name()));
-            self.send(&result(status));
+            self.out.send(result(status));
         }
     }
 }
@@ -216,12 +297,13 @@ impl Worker {
 pub mod tests {
     use super::*;
     use crate::host::privacy::Event;
-    use std::sync::Mutex;
 
     /// Remembers what it was asked for, and does nothing.
     #[derive(Default)]
     pub struct FakeDesk {
         pub done: Mutex<Vec<Action>>,
+        /// How many of them were done when a privacy screen was ended.
+        pub hid_nothing_after: Mutex<Vec<usize>>,
     }
 
     struct NoCurtain;
@@ -230,12 +312,13 @@ pub mod tests {
             Err("a test".into())
         }
         fn uncover(&mut self) {}
+        fn gone(&mut self) -> bool {
+            true
+        }
         fn event(&mut self) -> Option<Event> {
             None
         }
-        fn lock(&mut self) -> Result<(), String> {
-            Ok(())
-        }
+        fn lock(&mut self, _: u32) {}
         fn locked(&mut self) -> bool {
             false
         }
@@ -258,6 +341,105 @@ pub mod tests {
         fn cards(&self) -> Vec<Card> {
             vec![Card { mac: [2, 0, 0, 0, 0, 1], kind: CARD_WIRED, wake: WAKE_ON, ip: [192, 168, 1, 50].into() }]
         }
+        fn end_privacy(&self) {
+            let n = self.done.lock().unwrap().len();
+            self.hid_nothing_after.lock().unwrap().push(n);
+        }
+    }
+
+    /// Takes nothing until it is told to go on.
+    struct Stuck(mpsc::Receiver<()>, Arc<AtomicBool>);
+    impl std::io::Write for Stuck {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.1.store(true, Ordering::SeqCst);
+            let _ = self.0.recv();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn sender(w: impl std::io::Write + Send + 'static) -> Sender {
+        Sender::with_writer(Box::new(w), None, crate::crypto::Sealer::new(&[7; 32]))
+    }
+
+    fn wait_for(what: &AtomicBool) {
+        let since = Instant::now();
+        while !what.load(Ordering::SeqCst) {
+            assert!(since.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_viewer_that_does_not_read_holds_nothing_up() {
+        let (go, stuck) = mpsc::channel();
+        let writes = Arc::new(AtomicBool::new(false));
+        let out = Outbox::open(sender(Stuck(stuck, writes.clone()))).unwrap();
+        out.send(HostMsg::PowerCaps(PowerCaps::default()));
+        wait_for(&writes);
+        let since = Instant::now();
+        for i in 0..1000 {
+            out.send(HostMsg::PrivacyState { on: i % 2 == 0, reason: 0 });
+            out.send(HostMsg::PowerResult { action: 0, status: 0 });
+        }
+        out.send(HostMsg::PrivacyState { on: false, reason: PRIVACY_ENDED_LOCALLY });
+        assert!(since.elapsed() < Duration::from_secs(5));
+        let all = out.lock().0.clone();
+        assert!(all.len() <= 2 * WAITING + 1, "{}", all.len());
+        assert_eq!(all.iter().filter(|m| matches!(m, HostMsg::PrivacyState { .. })).collect::<Vec<_>>(), [&HostMsg::PrivacyState { on: false, reason: PRIVACY_ENDED_LOCALLY }]);
+        out.close();
+        drop(go);
+    }
+
+    #[test]
+    fn nothing_waits_longer_than_its_session() {
+        for by_stop in [true, false] {
+            let (desk, stop) = (Arc::new(FakeDesk::default()), Arc::new(AtomicBool::new(false)));
+            let (go, gate) = mpsc::channel::<()>();
+            let (gate, reads) = (Mutex::new(gate), Arc::new(Mutex::new(0)));
+            let count = reads.clone();
+            // Reading the switches takes until `go` is dropped.
+            let o: Switches = Arc::new(move || {
+                *count.lock().unwrap() += 1;
+                let _ = gate.lock().unwrap().recv();
+                PowerOptions { commands: true, privacy: false }
+            });
+            let s = SessionPower::start(1, desk.clone(), o, CAP_POWER, None, true, [1; 32], None, sender(std::io::sink()), stop.clone()).unwrap();
+            for _ in 0..1000 {
+                s.command(Action::Restart.wire());
+            }
+            if by_stop {
+                stop.store(true, Ordering::SeqCst); // the pairing was removed
+                drop(go);
+                std::thread::sleep(Duration::from_millis(100));
+                drop(s);
+            } else {
+                let end = std::thread::spawn(move || drop(s));
+                std::thread::sleep(Duration::from_millis(100));
+                drop(go);
+                end.join().unwrap();
+            }
+            assert!(desk.done.lock().unwrap().is_empty());
+            assert!(*reads.lock().unwrap() <= 3, "nor does it hold up the next session");
+        }
+    }
+
+    #[test]
+    fn an_organization_sees_what_was_done() {
+        let q = Arc::new(AuditQueue::default());
+        let (desk, stop) = (Arc::new(FakeDesk::default()), Arc::new(AtomicBool::new(false)));
+        let o: Switches = Arc::new(|| PowerOptions { commands: true, privacy: false });
+        let s = SessionPower::start(1, desk.clone(), o, CAP_POWER, None, true, [1; 32], Some((q.clone(), "ses_1".into())), sender(std::io::sink()), stop).unwrap();
+        s.command(Action::Lock.wire());
+        s.command(Action::Lock.wire()); // too soon: not done, so not reported
+        let since = Instant::now();
+        while desk.done.lock().unwrap().is_empty() && since.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(s);
+        assert_eq!(q.len(), 1);
     }
 
     #[test]

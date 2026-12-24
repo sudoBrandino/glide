@@ -11,7 +11,7 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::OnceLock;
 use windows::core::{s, w, Error, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_SHUTDOWN_IN_PROGRESS, ERROR_SUCCESS, HANDLE, WIN32_ERROR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_MACHINE_LOCKED, ERROR_SHUTDOWN_IN_PROGRESS, ERROR_SUCCESS, HANDLE, WIN32_ERROR};
 use windows::Win32::Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Power::SYSTEM_POWER_CAPABILITIES;
@@ -55,6 +55,9 @@ impl PowerDesk for Desk {
                 // SAFETY: no strings, otherwise numbers.
                 match WIN32_ERROR(unsafe { InitiateShutdownW(None, None, 0, SHUTDOWN_RESTART | SHUTDOWN_ARSO, reason) }) {
                     ERROR_SUCCESS | ERROR_SHUTDOWN_IN_PROGRESS => Ok(()),
+                    // Not while this PC is locked. This works then, too, but signs nobody in afterwards.
+                    // SAFETY: numbers only.
+                    ERROR_MACHINE_LOCKED => unsafe { ExitWindowsEx(EWX_REBOOT, reason) }.map_err(failed),
                     e => Err(failed(e.into())),
                 }
             }

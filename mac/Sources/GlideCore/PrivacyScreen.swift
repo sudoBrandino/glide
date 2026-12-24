@@ -59,6 +59,8 @@ public struct PrivacyMachine {
     /// If the black isn't gone by then, this process ends itself: the second one, which may lock the Mac
     /// first, had its time.
     static let giveUp: TimeInterval = 12
+    /// After somebody at the computer took it back, no viewer can hide it for so long.
+    public static let leftAlone: TimeInterval = 600
     /// A second process that lasted no longer than this isn't started again.
     static let guardLasts: TimeInterval = 10
 
@@ -83,6 +85,8 @@ public struct PrivacyMachine {
     private var state = State.off
     /// The session that runs now, if its viewer knows the privacy screen.
     private var session: (id: Int, tell: Tell)?
+    /// When somebody at the computer last took it back.
+    private var takenBack: TimeInterval?
     /// Since when it runs.
     private var watcher: (it: PrivacyWatcher, since: TimeInterval)?
     private var beaten: TimeInterval?
@@ -106,9 +110,12 @@ public struct PrivacyMachine {
 
     public mutating func turnOn(viewer: Data, now: TimeInterval) {
         switch state {
-        case .on: tell(true, PrivacyReason.asked)
-        case .locking, .going: break  // its end is told
+        case .on, .locking, .going: break  // it knows that already, or its end is told
         case .off:
+            if let t = takenBack, now - t < Self.leftAlone {
+                log("privacy screen: refused: somebody at this Mac took it back a short while ago")
+                return tell(false, PrivacyReason.takenBack)
+            }
             guard !curtain.isLocked else { return tell(false, PrivacyReason.locked) }
             if let no = curtain.refusal {
                 log("privacy screen: refused (reason \(no))")
@@ -153,11 +160,7 @@ public struct PrivacyMachine {
 
     /// The viewer who asked for it wants the desktop back on the screens.
     public mutating func turnOff(now: TimeInterval) {
-        switch state {
-        case .on: show(PrivacyReason.asked, now)
-        case .off: tell(false, PrivacyReason.asked)
-        case .locking, .going: break
-        }
+        if case .on = state { show(PrivacyReason.asked, now) }
     }
 
     /// Turned off in this Mac's settings.
@@ -209,6 +212,7 @@ public struct PrivacyMachine {
             switch curtain.event() {
             case .takenBack:
                 log("privacy screen: somebody at this Mac takes it back; locking")
+                takenBack = now
                 lock(PrivacyReason.endedLocally, now)
             case let .broken(why):
                 log("privacy screen: \(why); locking")
@@ -290,16 +294,28 @@ public struct LocalInputFilter: Sendable {
     private var keys: Set<Int64> = [], buttons: Set<Int64> = []
     private var held: UInt64
 
+    /// The process that types and clicks for the viewer.
+    private let glide: Int64
+
     /// `held`: the flags of the modifier keys that are down now.
-    public init(doubleClick: TimeInterval, held: UInt64 = 0) {
+    public init(doubleClick: TimeInterval, glide: Int64, held: UInt64 = 0) {
         self.doubleClick = doubleClick
+        self.glide = glide
         self.held = held & Self.modifierBits
     }
 
-    /// `sender`: the process that made the event; 0 = a keyboard or mouse. Only those are ignored, so the
-    /// viewer's input and that of the Mac's own programs still work, and never count as the way out.
+    /// `sender`: the process that made the event; 0 = a keyboard or mouse. Only those are ignored. What other
+    /// programs press goes on, but their Esc and double-click are a way out as well: they may only pass on
+    /// what somebody pressed at this Mac. The viewer's input never counts.
     public mutating func see(_ kind: Kind, sender: Int64, at now: TimeInterval) -> Verdict {
-        guard sender == 0 else { return .pass }
+        if sender == glide { return .pass }
+        if sender != 0 {
+            switch kind {
+            case .keyDown(code: Self.escape): return .takenBack
+            case .buttonDown(0): return clicked(now) ? .takenBack : .pass
+            default: return .pass
+            }
+        }
         switch kind {
         case .keyDown(code: Self.escape): return .takenBack
         case let .keyDown(code):
@@ -308,10 +324,7 @@ public struct LocalInputFilter: Sendable {
         case let .keyUp(code): return keys.remove(code) == nil ? .pass : .drop
         case let .buttonDown(b):
             buttons.insert(b)
-            guard b == 0 else { return .drop }
-            defer { lastClick = now }
-            if let l = lastClick, now - l <= doubleClick { return .takenBack }
-            return .drop
+            return b == 0 && clicked(now) ? .takenBack : .drop
         case let .buttonUp(b): return buttons.remove(b) == nil ? .pass : .drop
         case let .modifiers(flags):
             let down = flags & Self.modifierBits
@@ -320,6 +333,12 @@ public struct LocalInputFilter: Sendable {
             return .pass
         case .keyRepeat, .other: return .drop
         }
+    }
+
+    /// Whether this was the second click of two.
+    private mutating func clicked(_ now: TimeInterval) -> Bool {
+        defer { lastClick = now }
+        return lastClick.map { now - $0 <= doubleClick } ?? false
     }
 }
 

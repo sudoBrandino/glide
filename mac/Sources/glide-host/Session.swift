@@ -747,7 +747,16 @@ final class Session: @unchecked Sendable {
                 usb = SessionUSB(sessionId: id, queue: channel.queue, settings: usbSetting, permissions: perms) { [weak self] m in self?.send(.usb(m)) }
             }
             if hides {
-                power = SessionPower(id: id, viewer: viewerKey ?? Data(), relayed: relaySessionId != nil, commands: powerSetting.commands, hiding: powerSetting.hiding,
+                let audit = audit, sid = grant?.sessionId
+                let note = { (n: SessionPower.Note) in
+                    guard let audit, let sid else { return }
+                    switch n {
+                    case let .command(a): audit.power(sessionId: sid, action: a.auditName)
+                    case .hidden: audit.privacyScreen(sessionId: sid, ended: nil)
+                    case let .shown(reason): audit.privacyScreen(sessionId: sid, ended: PrivacyReason.auditName(reason))
+                    }
+                }
+                power = SessionPower(id: id, viewer: viewerKey ?? Data(), relayed: relaySessionId != nil, commands: powerSetting.commands, hiding: powerSetting.hiding, audit: note,
                                      send: { [weak self] m in self?.send(m) }, endSession: { [weak self] in self?.end() })
             }
             // Size the virtual display for this viewer (pixels and refresh rate; max_fps is the viewer

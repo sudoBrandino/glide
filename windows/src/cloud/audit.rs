@@ -397,6 +397,17 @@ impl AuditQueue {
         self.push(event(audit_type::LOCAL_END, Some(session_id), json!({ "by": if host_user { "host_user" } else { "viewer_user" } })));
     }
 
+    /// `session.power`: the host accepted this command (`Action::audit_name`).
+    pub fn power(&self, session_id: &str, action: &str) {
+        self.push(event(audit_type::POWER, Some(session_id), json!({ "action": action })));
+    }
+
+    /// `session.privacy_screen`: the host's screens went black, or show something again (`ended`: why).
+    pub fn privacy_screen(&self, session_id: &str, ended: Option<&str>) {
+        let d = ended.map_or_else(|| json!({ "on": true }), |why| json!({ "on": false, "reason": why }));
+        self.push(event(audit_type::PRIVACY_SCREEN, Some(session_id), d));
+    }
+
     pub fn client_error(&self, session_id: Option<&str>, code: &str, message: &str) {
         let message: String = message.chars().take(500).collect();
         self.push(event(audit_type::CLIENT_ERROR, session_id, json!({ "code": shorten(code, CODE_BYTES), "message": shorten(&message, MESSAGE_BYTES) })));

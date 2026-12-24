@@ -253,8 +253,12 @@ pub fn virtual_desktop() -> PxRect {
     }
 }
 
+/// On everything a viewer does here. The privacy screen tells it from what this PC's own keyboard and
+/// mouse do, also when a program there changes that and sends it on (`curtain`).
+pub const FROM_VIEWER: usize = 0x476C_6964;
+
 fn mouse(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
-    INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
+    INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: data, dwFlags: flags, time: 0, dwExtraInfo: FROM_VIEWER } } }
 }
 
 fn key_input(code: KeyCode, down: bool) -> INPUT {
@@ -262,11 +266,11 @@ fn key_input(code: KeyCode, down: bool) -> INPUT {
     let ki = match code {
         KeyCode::Scan(sc) => {
             let ext = if sc & crate::hid::EXT != 0 { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
-            KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: sc & 0xFF, dwFlags: KEYEVENTF_SCANCODE | ext | up, time: 0, dwExtraInfo: 0 }
+            KEYBDINPUT { wVk: VIRTUAL_KEY(0), wScan: sc & 0xFF, dwFlags: KEYEVENTF_SCANCODE | ext | up, time: 0, dwExtraInfo: FROM_VIEWER }
         }
         KeyCode::Vk { vk, extended } => {
             let ext = if extended { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
-            KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: ext | up, time: 0, dwExtraInfo: 0 }
+            KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: ext | up, time: 0, dwExtraInfo: FROM_VIEWER }
         }
     };
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }

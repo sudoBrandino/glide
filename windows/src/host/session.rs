@@ -388,6 +388,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     let able = hello.codec_caps & crate::protocol::CAP_POWER != 0 && perms.is_none_or(|p| p.control) && (opts.power)().privacy;
     super::privacy::claim(viewer_key, able);
     let info = SessionInfo { id, viewer: viewer_name, caps: hello.codec_caps, perms, audit: audit.clone() };
+    let power_audit = audit.clone();
     let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info));
     let _files = Ending(files.clone());
     let clipboard = opts.clipboard.enabled.then(|| start_clipboard(platform, id, &tx, hello.codec_caps, perms, audit, opts.clipboard, files.as_ref())).flatten();
@@ -458,7 +459,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         picks: 0,
         stats: VideoLog::new(now_us()),
     };
-    let power = platform.power().and_then(|d| SessionPower::start(id, d, opts.power.clone(), hello.codec_caps, perms, P::LOCK_USABLE, viewer_key, tx.clone(), stop.clone()));
+    let power = platform.power().and_then(|d| SessionPower::start(id, d, opts.power.clone(), hello.codec_caps, perms, P::LOCK_USABLE, viewer_key, power_audit, tx.clone(), stop.clone()));
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
         thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, clip_switch.flatten(), sound_switch, files, power, perms))
@@ -1614,13 +1615,15 @@ mod tests {
         v.send(ClientMsg::PowerCommand { action: Action::Lock.wire() });
         assert_eq!(next(&mut v), result(Action::Restart, STATUS_NEEDS_PERMISSION), "accepted, but it didn't work");
         assert_eq!(next(&mut v), result(Action::Lock, STATUS_FAILED), "too soon");
+        // This test program can't be the second process, and nothing is hidden without one.
         v.send(ClientMsg::PrivacySwitch { on: 1 });
-        assert_eq!(next(&mut v), HostMsg::PrivacyState { on: false, reason: PRIVACY_FAILED });
+        assert_eq!(next(&mut v), HostMsg::PrivacyState { on: false, reason: PRIVACY_NO_GUARD });
         thread::sleep(Duration::from_secs(2));
         v.send(ClientMsg::PowerCommand { action: Action::Sleep.wire() });
         assert_eq!(next(&mut v), result(Action::Sleep, STATUS_OK));
         v.join(); // the session ends before the network does
         assert_eq!(*power.done.lock().unwrap(), [Action::Restart, Action::Sleep]);
+        assert_eq!(*power.hid_nothing_after.lock().unwrap(), [0, 1], "a privacy screen is over before each of them");
     }
 
     fn two_displays() -> Fake {

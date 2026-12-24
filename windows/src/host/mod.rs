@@ -64,7 +64,7 @@ pub fn lock_now(again: u32) {
     #[cfg(windows)]
     let r = win::power::try_lock(again).map_err(|e| win::hr(&e));
     #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
-    let r = linux::power::try_lock(again);
+    let r = linux::power::lock_after_crash(again);
     #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
     let r = Err::<(), _>(format!("not on this system ({again})"));
     if let Err(e) = r {

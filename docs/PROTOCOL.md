@@ -2848,8 +2848,9 @@ somebody changes a setting on the host. The latest one counts.
   user has no password. Bit 5: the host can't tell whether there is a password.
 - A card is 12 bytes: `u8[6] mac`, `u8 kind` (0 unknown, 1 wired, 2 Wi-Fi), `u8 wake` (0 unknown, 1 the system says
   it can be woken through this card, 2 the system says that is off), `u8[4] ipv4` in network order. At most 4 cards,
-  wired ones first. More than 4 is malformed. The host lists real network cards that are up and have an IPv4
-  address, never tunnels, bridges or virtual cards.
+  wired ones first. More than 4 is malformed. The host lists network cards that are up and have an IPv4 address, and
+  leaves out tunnels as far as the system names them. Some others can be among them: virtual cards on Windows, bridges
+  on Linux. Waking through a virtual card does nothing. A bridge often has the address of its real card.
 
 ### 12.2 Power commands
 
@@ -2868,7 +2869,9 @@ sends one `PowerCommand`. The host answers each with a `PowerResult`:
   status takes it back.
 - The host doesn't force apps to quit. An app with unsaved work can stop a sign-out, a restart or a shutdown. The
   session then simply goes on.
-- Before sleep, the host ends the session itself. If its screen is hidden, it locks itself first.
+- If its screen is hidden (§12.4), the host locks itself before it sleeps, signs out, restarts or shuts down, also if
+  an app then stops that. Before sleep, it also ends the session itself.
+- A command that still waits when the session ends isn't carried out. At most 16 wait; more are ignored.
 - For 2 seconds after a `PowerCommand` that it accepted, the host answers another one with status 3.
 
 What the viewer does when the connection ends within 10 minutes of status 0:
@@ -2905,8 +2908,9 @@ Glide. Waking gives no access. The viewer then connects like always.
 ### 12.4 Privacy screen
 
 `PrivacySwitch {1}` makes the host's own displays black. The viewer still gets the normal picture, and its input
-still works. The host answers with `PrivacyState`, and sends another one each time the state changes. The desktop
-behind the black is unlocked, so only the viewer who hid it gets it back unlocked.
+still works. The host sends `PrivacyState` each time the state changes, and when it refuses. A `PrivacySwitch` that
+changes nothing gets no answer. The desktop behind the black is unlocked, so only the viewer who hid it gets it back
+unlocked.
 
 | `reason` | meaning |
 |----|----|
@@ -2918,14 +2922,24 @@ behind the black is unlocked, so only the viewer who hid it gets it back unlocke
 | 5 | the computer was locked: by the viewer, by itself, or because another viewer connected |
 | 6 | nothing would lock the computer if Glide crashed there (see below). If it was hidden before, the computer is locked now |
 | 7 | the host is set not to ask for a password after locking |
+| 8 | refused: somebody at the computer took it back less than 10 minutes ago |
 
 - **All displays or none.** The host covers every display, also one that is connected later. If it can't, it covers
-  none and answers `{0, 2}`.
+  none and answers `{0, 2}`. On Linux, a display that is connected later ends it instead, and shows the desktop until the
+  computer is locked.
 - **Never a black picture for the viewer.** If the host can't keep the cover out of the captured picture, it ends the
   privacy screen.
 - **There is always a way out at the computer,** and nothing in the session can turn it off. Where the host ignores
-  its keyboard and mouse, the black screen says how: press Esc, or double-click. Input from the viewer never counts.
-  Where the host can't ignore them (`privacy` bit 3), any use of them is the way out.
+  its keyboard and mouse, the black screen says how: press Esc, or double-click; on Windows, Ctrl+Alt+Del as well.
+  Input from the viewer never counts: the host marks it, or knows it by its process. Esc or a double-click from another
+  program on the host does count, because a key remapper passes on what somebody pressed there.
+  Where the host can't ignore them (`privacy` bit 3), any use of them is the way out. Such a host can't tell them from
+  the viewer's input. It listens while the viewer pauses, and if the viewer hasn't paused for 30 seconds, it holds the
+  viewer's input back for up to 0.9 seconds and listens then.
+- **Whoever takes it back is left alone.** For 10 minutes, the host refuses every viewer (`reason` 8). A viewer never
+  asks for the privacy screen by itself, also not after an interruption.
+- **Nothing in the session holds the way out up.** The host doesn't wait for the network there: a viewer that stops
+  reading changes nothing.
 - **Taking it back locks the computer first.** The host locks, waits until it is locked, and only then takes the
   black away. It tries again after 1.5 and after 3 seconds, in another way if there is one. If the computer isn't
   locked after 5 seconds, the host takes the black away all the same, because the way out always works (`reason` 4).
@@ -2940,7 +2954,7 @@ behind the black is unlocked, so only the viewer who hid it gets it back unlocke
 - **Glide quitting on the host** locks it, then shows the screen. **If Glide crashes,** the system takes the black
   away at once, because it belongs to the process. A second process that only waits for this then locks the
   computer. The desktop can be seen for a moment.
-- **Without that second process, nothing is hidden** (`reason` 6). It first has to say that it watches. If it ends
+- **Without that second process, nothing is hidden** (`reason` 6). It first has to say, within 2 seconds, that it watches. If it ends
   while the screens are black, the host starts it again. If that fails, or the new one ends within 10 seconds, the
   host locks the computer and ends the privacy screen.
 - **If Glide hangs,** the second process locks the computer, waits at most 5 seconds for that, and ends the process
@@ -2948,7 +2962,7 @@ behind the black is unlocked, so only the viewer who hid it gets it back unlocke
   after it should be.
 - **The viewer says what can go wrong before it starts,** and asks: with bit 2, that parts of the system can still
   show; without bit 4, that anyone at the computer can open the desktop; with bit 5, that this is so if there is no
-  password.
+  password. That sound still plays there is part of the same question.
 - **A Mac that never asks for a password after locking** refuses (`reason` 7): Esc would open the desktop. If it asks
   only after a delay, the host waits until macOS says that the screen is locked, as always.
 
@@ -2957,7 +2971,7 @@ behind the black is unlocked, so only the viewer who hid it gets it back unlocke
 | host | how | limits |
 |----|----|----|
 | Mac | a black window above everything, left out of the capture. An event tap ignores the Mac's own keyboard and mouse | the pointer stays visible. While a password field has the keyboard, macOS hides key presses from Glide: they reach that field, and only the double-click is a way out |
-| Windows 10 (2004) and newer | a black window above everything, left out of the capture. Input hooks ignore the PC's own keyboard and mouse; using a touch screen or a pen takes it back, like Esc | Windows draws the Start menu, notifications, administrator prompts and its on-screen keyboard above every normal window: they can show (bit 2). While an app that runs as administrator is in front, Windows keeps the hooks from seeing the keys. Ctrl+Alt+Del always works |
+| Windows 10 (2004) and newer | a black window above everything, left out of the capture. Input hooks ignore the PC's own keyboard and mouse; using a touch screen or a pen takes it back, like Esc | Windows draws the Start menu, notifications, administrator prompts and its on-screen keyboard above every normal window: they can show (bit 2). While an app that runs as administrator is in front, Windows keeps the hooks from seeing the keys. Ctrl+Alt+Del always works, and takes it back. An administrator prompt doesn't |
 | Linux with `wlr-gamma-control` and `ext-idle-notify` (Hyprland, Sway) | black color tables in the graphics card, which captures don't contain | ignoring the keyboard and mouse needs rights Glide doesn't have: any use is the way out (bit 3). A black color table can't show text. Locking needs a screen locker, such as hyprlock or swaylock |
 
 Left out: older Windows, where the cover would also be black for the viewer; turning the monitor off through its cable,

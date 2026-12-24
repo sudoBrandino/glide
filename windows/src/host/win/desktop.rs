@@ -79,6 +79,26 @@ fn secure_screen() -> Screen {
     Screen::Protected
 }
 
+/// Somebody pressed Ctrl+Alt+Del at this PC: the screen that this leads to is up, and Windows isn't
+/// locked. An administrator prompt never counts, whatever else runs.
+pub(super) fn asks_for_windows() -> bool {
+    // SAFETY: a plain open; the handle is closed right away.
+    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+        Ok(d) => {
+            // SAFETY: opened above.
+            let _ = unsafe { CloseDesktop(d) };
+            false
+        }
+        Err(_) if !at_console() || locked() => false,
+        Err(_) => session_of(std::process::id()).zip(programs().ok()).is_some_and(|(mine, all)| only_sign_in(mine, &all)),
+    }
+}
+
+fn only_sign_in(mine: u32, all: &[Program]) -> bool {
+    let runs = |s| all.iter().any(|(session, exe)| *session == mine && drawn_by(exe) == Some(s));
+    runs(Screen::Lock) && !runs(Screen::AdminPrompt)
+}
+
 /// A running program: its session and file name.
 type Program = (u32, String);
 
@@ -237,6 +257,11 @@ mod tests {
         let locked = [p(1, "consent.exe"), p(1, "LogonUI.exe"), p(2, "consent.exe")];
         assert_eq!(drawn_in(1, &locked), Some(Screen::Lock), "locked while a prompt was open");
         assert_eq!(drawn_in(2, &locked), Some(Screen::AdminPrompt));
+
+        // Ctrl+Alt+Del, for the privacy screen.
+        assert!(only_sign_in(1, &[p(1, "winlogon.exe"), p(1, "LogonUI.exe"), p(2, "consent.exe")]));
+        assert!(!only_sign_in(1, &prompt) && !only_sign_in(1, &locked), "never while an administrator prompt is open");
+        assert!(!only_sign_in(1, &[p(2, "LogonUI.exe")]), "somebody else's");
 
         assert_eq!(unclear_because(Some(1), &Ok(vec![p(1, "winlogon.exe")])), "1 programs run, neither LogonUI.exe nor consent.exe; this is session 1");
         assert_eq!(unclear_because(Some(1), &Ok(vec![p(2, "consent.exe")])), "1 programs run, consent.exe in session 2; this is session 1");

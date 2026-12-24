@@ -21,10 +21,18 @@ protocol PowerDesk {
 }
 
 final class SessionPower {
+    /// For the organization of a managed session: an accepted command, and what the screens do (`ended`: why).
+    enum Note: Equatable {
+        case command(PowerAction), hidden
+        case shown(reason: UInt8)
+    }
+
     /// After a command that was accepted, the next one has to wait.
     static let pause: TimeInterval = 2
     /// For the answer to reach the viewer before the system stops the network.
     static let flush: TimeInterval = 0.4
+    /// So many wait at most. Nobody asks faster, and each one takes a moment.
+    static let most = 16
 
     private let id: Int
     private let viewer: Data
@@ -33,19 +41,22 @@ final class SessionPower {
     /// Over Glide Cloud: that viewer isn't in this Mac's network, so it gets no cards.
     private let relayed: Bool
     private let send: (HostMessage) -> Void
+    private let audit: (Note) -> Void
     private let endSession: () -> Void
     private let queue: DispatchQueue
+    private let gate = NSLock()
+    /// Under `gate`, not on `queue`: once the session is over, what still waits there isn't done any more.
+    private var over = false, waiting = 0
     // On `queue`.
     private var allowed: (commands: Bool, hiding: Bool)
     private var caps: PowerCaps?
     private var accepted: TimeInterval?
     private var knownToHider = false
-    private var stopped = false
 
     init(id: Int, viewer: Data, desk: PowerDesk = MacPowerDesk(), hider: PrivacyHost = .shared, relayed: Bool,
-         commands: Bool, hiding: Bool, send: @escaping (HostMessage) -> Void, endSession: @escaping () -> Void) {
+         commands: Bool, hiding: Bool, audit: @escaping (Note) -> Void = { _ in }, send: @escaping (HostMessage) -> Void, endSession: @escaping () -> Void) {
         self.id = id; self.viewer = viewer; self.desk = desk; self.hider = hider; self.relayed = relayed
-        self.send = send; self.endSession = endSession
+        self.audit = audit; self.send = send; self.endSession = endSession
         allowed = (commands, hiding)
         queue = DispatchQueue(label: "glide.power.\(id)")
     }
@@ -63,30 +74,51 @@ final class SessionPower {
     }
 
     func stop() {
+        gate.withLock { over = true }
         queue.async { [self] in
-            stopped = true
             if knownToHider { hider.ended(session: id) }
         }
     }
 
+    private var isOver: Bool { gate.withLock { over } }
+
+    /// Something the viewer asks for, done in its turn.
+    private func ask(_ f: @escaping (PowerCaps) -> Void) {
+        let fits = gate.withLock { () -> Bool in
+            guard !over, waiting < Self.most else { return false }
+            waiting += 1
+            return true
+        }
+        guard fits else { return }
+        queue.async { [self] in
+            gate.withLock { waiting -= 1 }
+            if !isOver, let caps { f(caps) }
+        }
+    }
+
     private func offer() {
-        guard !stopped else { return }
+        guard !isOver else { return }
         let c = PowerCaps(actions: allowed.commands ? desk.actions : 0, flags: PowerCaps.unlocks, privacy: allowed.hiding ? desk.privacy : [],
                           cards: allowed.commands && !relayed ? PowerCard.best(desk.cards) : [])
         caps = c
         send(.powerCaps(c))
         if !knownToHider, c.hidesScreen {
             knownToHider = true
-            let send = send
-            hider.began(viewer: viewer, session: id) { send(.privacyState(on: $0, reason: $1)) }
+            let send = send, audit = audit
+            var was = false  // on the privacy screen's queue
+            hider.began(viewer: viewer, session: id) { on, reason in
+                send(.privacyState(on: on, reason: reason))
+                guard on != was else { return }
+                was = on
+                audit(on ? .hidden : .shown(reason: reason))
+            }
         } else if knownToHider, !allowed.hiding {
             hider.forbid()
         }
     }
 
     func hide(_ on: Bool) {
-        queue.async { [self] in
-            guard !stopped, let caps else { return }
+        ask { [self] caps in
             guard caps.hidesScreen else {
                 return send(.privacyState(on: false, reason: allowed.hiding ? PrivacyReason.failed : PrivacyReason.notAllowed))
             }
@@ -96,8 +128,7 @@ final class SessionPower {
     }
 
     func command(_ wire: UInt8) {
-        queue.async { [self] in
-            guard !stopped, let caps else { return }
+        ask { [self] caps in
             let answer = { [self] status in send(.powerResult(action: wire, status: status)) }
             guard allowed.commands else { return answer(PowerStatus.notAllowed) }
             guard let a = PowerAction(rawValue: wire), caps.has(a) else { return answer(PowerStatus.notPossible) }
@@ -105,13 +136,14 @@ final class SessionPower {
             if let t = accepted, now - t < Self.pause { return answer(PowerStatus.failed) }
             accepted = now
             log("session \(id): the viewer asked for: \(a.words)")
+            audit(.command(a))
             answer(PowerStatus.ok)
             Thread.sleep(forTimeInterval: Self.flush)
-            if a == .sleep {
-                // The network may stop in the middle of anything.
-                endSession()
-                hider.finish()
-            }
+            // The network may stop in the middle of anything.
+            if a == .sleep { endSession() }
+            // An app with unsaved work can stop a restart when Glide is gone already, and with it what would
+            // lock the Mac.
+            if a.endsSession { hider.finish() }
             if let status = desk.act(a) {
                 log("session \(id): \(a.words): the system didn't do it (status \(status))")
                 answer(status)
@@ -262,13 +294,15 @@ enum LoginWindow {
     static let shutDown: AEEventID = 0x7368_7574  // shut
     private static let core: AEEventClass = 0x6165_7674  // aevt
 
+    private static let question = OneAtATime()
+
     /// nil = sent, else `PowerStatus`.
     static func ask(_ event: AEEventID) -> UInt8? {
         let target = NSAppleEventDescriptor(bundleIdentifier: "com.apple.loginwindow")
         switch permission(target, event, ask: false) {
         case 0: break
         case -1744:  // macOS hasn't asked yet; the call returns once somebody answered
-            DispatchQueue.global().async { _ = permission(target, event, ask: true) }
+            question.start { _ = permission(target, event, ask: true) }
             return PowerStatus.needsPermission
         case -1743: return PowerStatus.needsPermission  // refused before
         case let e:
@@ -286,5 +320,26 @@ enum LoginWindow {
     private static func permission(_ target: NSAppleEventDescriptor, _ event: AEEventID, ask: Bool) -> OSStatus {
         guard let address = target.aeDesc else { return -1 }
         return withExtendedLifetime(target) { AEDeterminePermissionToAutomateTarget(address, core, event, ask) }
+    }
+}
+
+/// Runs something that may take long, unless it runs already: a question that nobody answers must not be
+/// asked once more by every command.
+final class OneAtATime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var runs = false
+
+    @discardableResult
+    func start(_ f: @escaping @Sendable () -> Void) -> Bool {
+        let mine = lock.withLock { () -> Bool in
+            defer { runs = true }
+            return !runs
+        }
+        guard mine else { return false }
+        DispatchQueue.global().async { [self] in
+            f()
+            lock.withLock { runs = false }
+        }
+        return true
     }
 }
