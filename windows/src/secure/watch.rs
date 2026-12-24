@@ -25,6 +25,8 @@ pub struct Facts {
     pub confirmed: Option<(Program, u32)>,
     /// How to get past the clock of the lock screen. None: Windows doesn't say.
     pub clock: Option<PastClock>,
+    /// This account's sessions can be locked: no policy turns that off, and Windows says so.
+    pub can_lock: bool,
 }
 
 /// What Windows wants at the clock, by its settings.
@@ -109,6 +111,10 @@ pub fn screen(session: u32, f: &Facts, policy: Policy, may: Permissions, helper:
     if !policy.allows() {
         return if kind == Kind::Desktop { Screen::DESKTOP } else { Screen::closed(kind, Why::Policy) };
     }
+    if kind == Kind::Lock && !f.can_lock {
+        // After a remote unlock the PC would stay open.
+        return Screen::closed(kind, Why::Policy);
+    }
     let view = match helper {
         Helper::NotNeeded if kind == Kind::Desktop => return Screen::DESKTOP,
         Helper::NotNeeded | Helper::Says(None) => View::Unknown,
@@ -159,7 +165,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn desktop(session: u32, account: &str) -> Facts {
-        Facts { at_the_screen: Some(session), active: true, remote: false, account: Some(account.into()), locked: Some(false), programs: Some(Programs::default()), confirmed: None, clock: None }
+        Facts { at_the_screen: Some(session), active: true, remote: false, account: Some(account.into()), locked: Some(false), programs: Some(Programs::default()), confirmed: None, clock: None, can_lock: true }
     }
 
     #[test]
@@ -235,6 +241,7 @@ pub(crate) mod tests {
         let locked = Facts { locked: Some(true), programs: run(false, true), confirmed: Some((Program::Lock, 5)), ..desktop(1, "S") };
         let see = |f: &Facts, may, v| screen(1, f, Policy::default(), may, Helper::Says(Some(v)));
         assert_eq!(see(&locked, LOCK, open), Screen::open(Kind::Lock, 9));
+        assert_eq!(see(&Facts { can_lock: false, ..locked.clone() }, LOCK, open), Screen::closed(Kind::Lock, Why::Policy), "it couldn't be locked again");
         assert_eq!(see(&locked, Permissions { prompts: true, lock: false }, open), Screen::closed(Kind::Lock, Why::NotAllowed));
         for why in [Why::OtherWindow, Why::AccessibilityMenu] {
             assert_eq!(see(&locked, LOCK, View::Blocked(why)), Screen::closed(Kind::Lock, why));

@@ -7,7 +7,7 @@ use super::{files, log, scm, tick, Result, BROKER, BROKER_SID, PIPE_A, PIPE_B, P
 use crate::secure::broker::Session;
 use crate::secure::front::{Act, Front, Pipe};
 use crate::secure::pipe_a::{PER_SESSION, PLACES};
-use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
+use crate::secure::pipe_b::{FromService, Tick, ToService, SIZE, VERSION};
 use crate::secure::store::{decode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::HashMap;
 use std::path::Path;
@@ -15,7 +15,7 @@ use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryS
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use x25519_dalek::StaticSecret;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const TICK: Duration = Duration::from_millis(100);
 /// The other side of a pipe has this long to take what is written.
@@ -232,7 +232,8 @@ pub fn run() -> Result<()> {
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Err("no more events".into()),
         };
-        let now = Instant::now();
+        // The same moment on both clocks: input is checked at `now`, and from then on its age counts.
+        let (now, at) = (Instant::now(), tick());
         let mut acts = match e {
             None => vec![],
             Some(Event::Stop) => return Ok(()),
@@ -249,7 +250,7 @@ pub fn run() -> Result<()> {
                 service = None;
                 front.service_gone()
             }
-            Some(Event::FromService(m)) => front.from_service(m, now, tick()),
+            Some(Event::FromService(m)) => front.from_service(m, now, at),
             Some(Event::Connected { place, conn, session, account }) => {
                 last += 1;
                 let room = programs.values().filter(|p| p.session == session).count() < PER_SESSION;
@@ -268,6 +269,7 @@ pub fn run() -> Result<()> {
             }
             Some(Event::Encoder(Done::Copied(p))) => front.copied(p),
             Some(Event::Encoder(Done::Encoded(p, whole, data))) => front.encoded(p, whole, data, now),
+            Some(Event::Encoder(Done::Nothing(session))) => front.not_encoded(session),
             Some(Event::Bytes(pipe, b)) => front.bytes(pipe, &b, now),
             Some(Event::Gone(pipe)) => {
                 programs.remove(&pipe);
@@ -300,18 +302,18 @@ pub fn run() -> Result<()> {
                     Act::Open { place, account } => places[*place].open(*place, account, &tell)?,
                     Act::Shut(place) => places[*place].shut()?,
                     Act::Memory { session, handle } => drop(pictures.send(Work::Memory { session: *session, handle: *handle })),
-                    Act::Encode(p) => drop(pictures.send(Work::Encode(*p))),
-                    Act::Keyframe { session, prompt } => drop(pictures.send(Work::Keyframe { session: *session, prompt: *prompt })),
+                    Act::Encode(p, whole) => drop(pictures.send(Work::Encode(*p, *whole))),
+                    Act::Keyframe { session, watch, prompt } => drop(pictures.send(Work::Keyframe { session: *session, watch: *watch, prompt: *prompt })),
                     _ => {}
                 }
             }
-            acts = carry_out(acts, &mut front, &mut programs, &mut service, &mut lists);
+            acts = carry_out(acts, at, &mut front, &mut programs, &mut service, &mut lists);
         }
     }
 }
 
 /// It returns what follows from it.
-fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Program>, service: &mut Option<Arc<Conn>>, lists: &mut Lists) -> Vec<Act> {
+fn carry_out(acts: Vec<Act>, at: Tick, front: &mut Front, programs: &mut HashMap<Pipe, Program>, service: &mut Option<Arc<Conn>>, lists: &mut Lists) -> Vec<Act> {
     let mut more = vec![];
     for a in acts {
         match a {
@@ -330,7 +332,7 @@ fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Pro
                 }
             }
             Act::Service(m) => {
-                if service.as_ref().is_some_and(|c| c.write(&m.clone().sent(tick()).encode(), PATIENCE).is_err()) {
+                if service.as_ref().is_some_and(|c| c.write(&*Zeroizing::new(m.clone().sent(at).encode()), PATIENCE).is_err()) {
                     if let Some(c) = service.take() {
                         c.close();
                     }
@@ -339,7 +341,7 @@ fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Pro
             }
             Act::ReadList => more.extend(front.list(lists.read(), Instant::now())),
             // Done above.
-            Act::Open { .. } | Act::Shut(_) | Act::Memory { .. } | Act::Encode(_) | Act::Keyframe { .. } => {}
+            Act::Open { .. } | Act::Shut(_) | Act::Memory { .. } | Act::Encode(..) | Act::Keyframe { .. } => {}
         }
     }
     more
