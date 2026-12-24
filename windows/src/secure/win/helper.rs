@@ -9,10 +9,11 @@ use super::line::Line;
 use super::program::{identify, Found};
 use super::{tick, Result};
 use crate::secure::hands::{Do, Hands as Rules, Now};
-use crate::secure::helper::{picture_size, Display, Helper, Look, Program, View, Window};
+use crate::secure::helper::{is_winlogon, picture_size, Display, Helper, Look, Program, View, Window};
 use crate::secure::pipe_b::{Tick, SIZE};
 use crate::secure::pipe_h::{Before, FromHelper, Text, ToHelper};
 use crate::secure::picture::MEMORY;
+use crate::secure::redraw::{Need, Redraw};
 use crate::secure::wire::Input;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -21,12 +22,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Memory::{MapViewOfFile, FILE_MAP_WRITE};
 use windows::Win32::System::StationsAndDesktops::{DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME, USER_OBJECT_INFORMATION_INDEX};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::WindowsAndMessaging::{SEND_MESSAGE_TIMEOUT_FLAGS, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL};
 
 /// How often it looks. The service hears of a change at once, and otherwise every `SAY`.
 const LOOK: Duration = Duration::from_millis(50);
@@ -37,8 +39,11 @@ const PICTURE: Duration = Duration::from_millis(100);
 const PATIENCE: Duration = Duration::from_secs(2);
 /// So long after Escape, what it closes is gone.
 const ESCAPED: Duration = Duration::from_millis(100);
-/// How long the field is tried. With the last pause and look less than the service waits for the end of this program.
+/// At the end the field is tried for so long. With the last pause and look less than the service waits for this program.
 const CLEARING: Duration = Duration::from_millis(250);
+
+/// The program with the field has so long to answer, in ms. Less than the service waits for news.
+const ANSWER: u32 = 150;
 
 type EachWindow = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
 
@@ -50,6 +55,7 @@ library!(User32, "user32.dll", {
     IsWindowVisible: fn(HWND) -> BOOL,
     GetWindowRect: fn(HWND, *mut RECT) -> BOOL,
     GetWindowThreadProcessId: fn(HWND, *mut u32) -> u32,
+    SendMessageTimeoutW: fn(HWND, u32, WPARAM, LPARAM, SEND_MESSAGE_TIMEOUT_FLAGS, u32, *mut usize) -> LRESULT,
     GetForegroundWindow: fn() -> HWND,
     MonitorFromWindow: fn(HWND, MONITOR_FROM_FLAGS) -> HMONITOR,
     GetMonitorInfoW: fn(HMONITOR, *mut MONITORINFO) -> BOOL,
@@ -123,7 +129,21 @@ impl Eyes {
             known.ok().ok()?;
         }
         let len = name.iter().position(|c| *c == 0)?;
-        Some(String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Winlogon"))
+        is_winlogon(&String::from_utf16_lossy(&name[..len]))
+    }
+
+    /// Whether the program behind this window takes messages now. The message has no contents and does nothing.
+    fn answers(&self, w: Window) -> bool {
+        let window = HWND(w.id as *mut c_void);
+        let still = || {
+            let mut pid = 0;
+            // SAFETY: a valid out pointer, and any window handle may be passed.
+            unsafe { (self.user.GetWindowThreadProcessId)(window, &mut pid) != 0 && pid == w.pid }
+        };
+        let mut said = 0;
+        // The message's own result is 0 also when it was taken. What counts is what the call returns.
+        // SAFETY: as above, and it waits no longer than `ANSWER`.
+        still() && unsafe { (self.user.SendMessageTimeoutW)(window, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, ANSWER, &mut said) }.0 != 0 && still()
     }
 
     /// All that can be seen on this desktop.
@@ -186,6 +206,14 @@ impl Canvas {
             }
             Ok(c)
         }
+    }
+
+    /// The same canvas again, unless the size has changed.
+    fn of(canvas: &mut Option<Canvas>, gdi: Gdi32, size: (u16, u16)) -> Result<&mut Canvas> {
+        if canvas.as_ref().is_none_or(|c| c.size != size) {
+            *canvas = Some(Canvas::new(gdi, size)?);
+        }
+        Ok(canvas.as_mut().expect("made above"))
     }
 
     fn copy(&mut self, user: &User32, d: &Display) -> bool {
@@ -279,9 +307,9 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
     // What the service said last: the window whose pictures it wants, whether it wants a whole one now, what the viewer is
     // called, and whether the broker still reads the picture in the memory.
     let (mut show, mut fresh, mut name, mut reading) = (0, false, String::new(), false);
-    // What the viewer before has typed is still there: the next one sees nothing and types nothing until it has gone.
-    // And the number of the service's question about that.
-    let (mut clearing, mut asked) = (false, 0);
+    // What the viewer before has typed may still be there: the next one sees nothing and types nothing until it has gone,
+    // from the screen too. And the number of the service's question about that, and when the field may be tried again.
+    let (mut clearing, mut asked, mut redraw, mut again) = (false, 0, Redraw::default(), 0);
     loop {
         let at = tick();
         let look = eyes.look();
@@ -299,19 +327,49 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
         if hands.at_the_pc(look.winlogon == Some(true)) {
             rules.pressed_here(at);
         }
-        if look.winlogon == Some(true) {
-            // Something was open above the field when the viewer changed, and may have gone now.
-            if clearing {
+        if clearing && rules.more_to_clear() {
+            redraw.start();
+            // Something can be open above the field. Then this goes on until it has gone.
+            if look.winlogon == Some(true) && at >= again {
                 clear_once(&helper, view, &mut hands, &mut rules);
-                clearing = rules.more_to_clear();
+                again = tick() + ESCAPED.as_millis() as Tick;
                 if let Some(why) = rules.left(at, false) {
                     say(FromHelper::Left(why))?;
                 }
-                // Before the first picture.
-                if !clearing {
-                    say(FromHelper::Clean { n: asked, clean: true })?;
-                }
             }
+        } else if clearing {
+            match (helper.prompt(), look.front) {
+                (Some((prompt, display)), Some((front, _))) => match redraw.needs(prompt, tick()) {
+                    Need::Nothing => {}
+                    Need::Answer => {
+                        let yes = eyes.answers(front);
+                        let look = eyes.look();
+                        helper.look(&look, tick());
+                        if hands.at_the_pc(look.winlogon == Some(true)) {
+                            rules.pressed_here(tick());
+                        }
+                        if redraw.answered(yes, helper.prompt().map(|p| p.0), tick()) && !rules.more_to_clear() {
+                            clearing = false;
+                            rules.empty();
+                            // Before the first picture.
+                            say(FromHelper::Clean { n: asked, clean: true })?;
+                        }
+                    }
+                    Need::Picture => {
+                        let c = Canvas::of(&mut canvas, gdi, picture_size(display.width, display.height))?;
+                        let copied = c.copy(&user, &display);
+                        helper.look(&eyes.look(), tick());
+                        if copied && helper.prompt() == Some((prompt, display)) {
+                            redraw.picture(c.bytes(), tick());
+                        } else {
+                            redraw.start();
+                        }
+                    }
+                },
+                _ => redraw.start(),
+            }
+        }
+        if look.winlogon == Some(true) {
             let now = Now { at, prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
             hands.send(&rules.rest(&now), &Display::default());
         }
@@ -331,10 +389,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
         if let Some((prompt, display)) = helper.prompt().filter(|(n, _)| *n == show && due && !reading && !clearing && line.names(&name)) {
             last_picture = Some(Instant::now());
             let size = picture_size(display.width, display.height);
-            if canvas.as_ref().is_none_or(|c| c.size != size) {
-                canvas = Some(Canvas::new(gdi, size)?);
-            }
-            let c = canvas.as_mut().expect("made above");
+            let c = Canvas::of(&mut canvas, gdi, size)?;
             let copied = c.copy(&user, &display);
             // Only a picture of this window and no other: it was the same before and after.
             helper.look(&eyes.look(), tick());
@@ -367,15 +422,16 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 ToHelper::DropSeen => rules.seen(),
                 ToHelper::Pressing => hands.coming(),
                 ToHelper::Clear { n, before } => {
-                    asked = n;
                     match before {
                         Before::Nothing => rules.empty(),
-                        Before::Known => drop(clear(&mut eyes, &mut helper, &mut hands, &mut rules)),
-                        Before::LeftOver => rules.left_over(tick()),
+                        Before::Known => {}
+                        Before::LeftOver => rules.left_over(hands.last_input()),
                     }
-                    clearing = rules.more_to_clear();
-                    say(FromHelper::Clean { n, clean: !clearing })?;
+                    // Also with nothing to clear: an Enter takes the letters from the field, but not at once from the screen.
+                    (clearing, asked, again) = (true, n, 0);
+                    redraw.start();
                 }
+                // Without waiting until the field was drawn again: the next helper does that before its first picture.
                 ToHelper::End(n) => {
                     let stays = clear(&mut eyes, &mut helper, &mut hands, &mut rules);
                     hands.release();

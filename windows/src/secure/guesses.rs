@@ -15,6 +15,11 @@ const FREE: u32 = 3;
 /// somebody unlocks with another account's password in between), and whoever sits at the PC has the others left.
 const PAUSES: [Tick; 3] = [5000, 10_000, 20_000];
 const LONGEST: Tick = 900_000;
+/// Windows' count for an account goes on as long as less than this lies between two wrong passwords. In ms.
+const ROW: Tick = 600_000;
+/// From this try on in such a row, the pause is the longest one, whatever unlocked the PC in between. An unlock can be
+/// somebody else's at the PC, and says nothing about the account that was tried. Windows locks that one after ten.
+const MOST: u32 = 8;
 /// If the PC is still locked after so long, Windows has said no. Until then the event log doesn't count a try as a wrong
 /// one, unless the next input shows it earlier. In ms.
 const ANSWER: Tick = 30_000;
@@ -31,6 +36,15 @@ struct Entry {
     /// The last one, or when one was forgotten.
     since: Tick,
     until: Tick,
+    /// The tries in a row as Windows counts them, right ones too: which account they were for, nobody knows.
+    row: u32,
+    last: Option<Tick>,
+    /// Those of them since the last unlock, and whether one was wrong for certain. Without that it is somebody who unlocks
+    /// the PC again and again, for example because their connection drops.
+    open: u32,
+    wrong: bool,
+    /// An unlock doesn't end this pause. Otherwise it does: nobody has to wait after the right password.
+    firm: bool,
     /// When an unlock last took off more than its own try.
     forgiven: Option<Tick>,
     locked: Option<bool>,
@@ -77,8 +91,16 @@ impl Guesses {
         e.forget(now);
         e.tries = e.tries.saturating_add(1);
         e.since = now;
-        if let Some(n) = e.tries.checked_sub(FREE) {
-            let pause = PAUSES.get(n as usize).copied().unwrap_or(LONGEST);
+        if e.last.replace(now).is_none_or(|t| now.saturating_sub(t) >= ROW) {
+            (e.row, e.open, e.wrong) = (0, 0, false);
+        }
+        // Another one is only needed because the one before didn't unlock.
+        e.wrong |= e.open > 0;
+        (e.row, e.open) = (e.row.saturating_add(1), e.open.saturating_add(1));
+        let long = e.row >= MOST;
+        e.firm = long && e.wrong;
+        if long || e.tries >= FREE {
+            let pause = if long { LONGEST } else { PAUSES.get((e.tries - FREE) as usize).copied().unwrap_or(LONGEST) };
             e.until = now + pause;
             e.news = Some((e.tries, (pause / 1000) as u16));
         }
@@ -97,7 +119,8 @@ impl Guesses {
             if e.tries > off && e.forgiven.is_none_or(|t| now.saturating_sub(t) >= FORGET) {
                 (off, e.forgiven) = (FREE, Some(now));
             }
-            (e.tries, e.until, e.typed, e.moved, e.news) = (e.tries.saturating_sub(off), 0, false, false, None);
+            (e.tries, e.open, e.typed, e.moved, e.news) = (e.tries.saturating_sub(off), 0, false, false, None);
+            e.until = if e.firm { e.until } else { 0 };
         }
         e.locked = locked.or(e.locked);
     }
@@ -196,6 +219,59 @@ mod tests {
         assert!(most + 4 <= WINDOWS.0);
     }
 
+    /// Whoever sits there unlocks with their own password now and then, while a Mac tries another account's.
+    #[test]
+    fn nor_when_somebody_else_unlocks_at_the_pc_in_between() {
+        // After which of the first 12 tries they do that, every pattern. Then after none.
+        for at_the_pc in 0..1u32 << 12 {
+            let mut g = locked();
+            let (mut now, mut last, mut count, mut own) = (T, T, 0, 0);
+            for n in 0..40 {
+                g.look(1, Some(true), now);
+                count = if now - last >= WINDOWS.1 { 1 } else { count + 1 };
+                last = now;
+                // Only somebody who unlocks after each single one of the first makes it more: seven times in a row for one
+                // more, and nine times for the ten that lock the account.
+                assert!(count + 2 <= WINDOWS.0 || own >= 7, "{at_the_pc:b}: {count}");
+                assert!(count < WINDOWS.0 || own >= 9, "{at_the_pc:b}: {count}");
+                guess(&mut g, now);
+                if at_the_pc >> n.min(31) & 1 == 1 {
+                    g.look(1, Some(false), now + 1000);
+                    own += 1;
+                }
+                now = g.sessions[&1].until.max(now + 2000);
+            }
+        }
+    }
+
+    #[test]
+    fn a_connection_that_drops_all_the_time_costs_nobody_a_quarter_of_an_hour() {
+        let mut g = locked();
+        for n in 0..50 {
+            let now = T + n * 60_000;
+            g.look(1, Some(true), now);
+            guess(&mut g, now);
+            g.look(1, Some(false), now + 1000);
+            assert_eq!(g.input(1, &key(4), now + 1000), Ok(()), "{n}");
+        }
+        // A wrong one after so many does. And with wrong ones among eight, the pause stays, whoever unlocks.
+        let now = T + 50 * 60_000;
+        g.look(1, Some(true), now);
+        assert_eq!(guess(&mut g, now), 900);
+        let mut now = now + LONGEST;
+        for n in 1..=MOST {
+            g.look(1, Some(true), now);
+            let pause = guess(&mut g, now);
+            assert_eq!(pause == 900, n == MOST, "{n}");
+            if n % 2 == 0 {
+                g.look(1, Some(false), now + 1000);
+            }
+            now += if n == MOST { 0 } else { Tick::from(pause) * 1000 };
+        }
+        assert_eq!(g.input(1, &key(4), now + 1000), Err(899));
+        assert_eq!(g.input(1, &key(4), now + LONGEST), Ok(()));
+    }
+
     #[test]
     fn what_counts_as_a_try() {
         let tries = |inputs: &[Input]| {
@@ -252,6 +328,7 @@ mod tests {
                 if n % wrong == wrong - 1 {
                     guess(&mut g, now);
                     g.look(1, Some(false), now);
+                    now = now.max(g.sessions[&1].until);
                 }
             }
             assert!(now - T > 3 * 3_600_000, "{wrong}: {} min", (now - T) / 60_000);

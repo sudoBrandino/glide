@@ -84,8 +84,11 @@ mod probe {
             ["list", file] => say(format!("{:?}", List::decode(&std::fs::read(file).unwrap()))),
             ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap(), None),
             // Writes the pictures to FOLDER, asks for the sign-in field when a file `ask` is there, and types what is
-            // in a file `type`, where ^ is Ctrl+Alt+Del. `type-wrong`: for a window that isn't there.
+            // in a file `type`, where ^ is Ctrl+Alt+Del. `type-wrong`: for a window that isn't there. While there is a file
+            // `wait`, it doesn't connect. After typing, it removes the one in FOLDER\next: another viewer comes right then.
             ["viewer", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder)),
+            // What has changed on the screen from the picture with this number to the last one in FOLDER.
+            ["pictures", folder, from] => pictures(folder, from.parse().unwrap()),
             ["status"] => ask(Ask::Status),
             ["remove", n] => ask(Ask::Remove(public(n))),
             ["remove-all"] => ask(Ask::RemoveAll),
@@ -203,6 +206,9 @@ mod probe {
 
     /// A Mac: the whole inner connection. It says what the broker tells it, with the time in ms.
     fn viewer(n: &str, seconds: u64, folder: Option<&str>) {
+        while folder.is_some_and(|f| std::path::Path::new(&format!("{f}\\wait")).exists()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let (c, start) = (find().unwrap(), Instant::now());
         let send = |b: &[u8]| c.write(&Ask::Data(b.to_vec()).encode(), SHORT).is_ok();
         c.write(&Ask::Carry.encode(), SHORT).unwrap();
@@ -266,7 +272,7 @@ mod probe {
             }
             for (name, other) in [("type", 0), ("type-wrong", 1)] {
                 // The broker wants half a second after the picture.
-                let Some(f) = folder.map(|f| format!("{f}\\{name}")).filter(|_| open != 0 && shown.is_some_and(|(p, t)| p == open && t.elapsed().as_millis() > 700)) else { continue };
+                let Some(f) = folder.map(|f| std::path::Path::new(f).join(name)).filter(|_| open != 0 && shown.is_some_and(|(p, t)| p == open && t.elapsed().as_millis() > 700)) else { continue };
                 let Ok(text) = std::fs::read_to_string(&f) else { continue };
                 if std::fs::remove_file(&f).is_err() {
                     continue; // still being written
@@ -277,6 +283,7 @@ mod probe {
                     send(&sealer.seal(&ToBroker::Input { challenge, prompt: open ^ other, input }.encode()));
                     std::thread::sleep(Duration::from_millis(30));
                 }
+                let _ = std::fs::remove_file(f.with_file_name("next").join("wait"));
                 say(format!("{} typed {} keys", start.elapsed().as_millis(), text.len()));
             }
             if folder.is_some_and(|f| std::fs::remove_file(format!("{f}\\ask")).is_ok()) {
@@ -285,6 +292,92 @@ mod probe {
             }
             start.elapsed().as_secs() < seconds
         });
+    }
+
+    fn pictures(folder: &str, from: u32) {
+        let mut files: Vec<u32> = std::fs::read_dir(folder).unwrap().filter_map(|f| f.unwrap().file_name().to_str()?.strip_suffix(".h264")?.parse().ok()).collect();
+        files.sort();
+        let start = *files.iter().rfind(|n| **n <= from).unwrap();
+        let read = |n: u32| {
+            let mut data = vec![];
+            // The viewer can still be writing.
+            let open = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 7).open(format!("{folder}\\{n}.h264"));
+            std::io::Read::read_to_end(&mut open.unwrap(), &mut data).unwrap();
+            decode(&data).unwrap()
+        };
+        let ((w, h, old), (w2, h2, new)) = (read(start), read(*files.last().unwrap()));
+        assert_eq!((w, h), (w2, h2));
+        let (a, b) = (&old[(from - start) as usize], new.last().unwrap());
+        let (mut n, mut l, mut t, mut r, mut u) = (0, w, h, 0, 0);
+        for i in (0..w * h).filter(|i| a[*i].abs_diff(b[*i]) > 40) {
+            (n, l, t, r, u) = (n + 1, l.min(i % w), t.min(i / w), r.max(i % w), u.max(i / w));
+        }
+        say(format!("{n} pixels differ, from {l},{t} to {r},{u} of {w}x{h}, {} pictures since", old.len() - 1 - (from - start) as usize + if start == *files.last().unwrap() { 0 } else { new.len() }));
+    }
+
+    /// The brightness of every picture of a stream.
+    fn decode(data: &[u8]) -> windows::core::Result<(usize, usize, Vec<Vec<u8>>)> {
+        use windows::Win32::Media::MediaFoundation::*;
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+        // SAFETY: all objects are Windows' own, and every pointer is valid during its call.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+            let mft: IMFTransform = CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+            let kind = MFCreateMediaType()?;
+            kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            kind.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            mft.SetInputType(0, &kind, 0)?;
+            // The width and height in memory.
+            let set = || -> windows::core::Result<(usize, usize)> {
+                let mut i = 0;
+                loop {
+                    let t = mft.GetOutputAvailableType(0, i)?;
+                    if t.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
+                        mft.SetOutputType(0, &t, 0)?;
+                        let size = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                        return Ok(((size >> 32) as usize, size as u32 as usize));
+                    }
+                    i += 1;
+                }
+            };
+            let mut size = set()?;
+            let (sample, buffer) = (MFCreateSample()?, MFCreateMemoryBuffer(data.len() as u32)?);
+            let mut to = std::ptr::null_mut();
+            buffer.Lock(&mut to, None, None)?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(data.len() as u32)?;
+            sample.AddBuffer(&buffer)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            mft.ProcessInput(0, &sample, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+            let mut all = vec![];
+            loop {
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&MFCreateMemoryBuffer(mft.GetOutputStreamInfo(0)?.cbSize)?)?;
+                let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: std::mem::ManuallyDrop::new(Some(sample)), ..Default::default() }];
+                let result = mft.ProcessOutput(0, &mut out, &mut 0);
+                let [mut o] = out;
+                let sample = std::mem::ManuallyDrop::take(&mut o.pSample).unwrap();
+                drop(std::mem::ManuallyDrop::take(&mut o.pEvents));
+                match result {
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok((size.0, size.1, all)),
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        size = set()?;
+                        continue;
+                    }
+                    r => r?,
+                }
+                let buffer = sample.ConvertToContiguousBuffer()?;
+                let (mut from, mut len) = (std::ptr::null_mut(), 0);
+                buffer.Lock(&mut from, None, Some(&mut len))?;
+                all.push(std::slice::from_raw_parts(from, (len as usize).min(size.0 * size.1)).to_vec());
+                buffer.Unlock()?;
+            }
+        }
     }
 
     /// The line at the top of the screen, with Windows' own letters: also where Segoe UI has none.

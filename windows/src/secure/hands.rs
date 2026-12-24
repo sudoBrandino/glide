@@ -118,6 +118,12 @@ impl AtThePc {
     }
 }
 
+/// When the last input was, on the helper's clock. `input`: as Windows says it, the lower half of that clock. If that lies
+/// ahead, or weeks back: now.
+pub fn last_input(now: Tick, input: u32) -> Tick {
+    now.saturating_sub((now as u32).wrapping_sub(input).cast_signed().max(0) as Tick)
+}
+
 #[derive(Debug, Default)]
 pub struct Hands {
     /// The window that the service lets input go to; 0: none.
@@ -133,6 +139,9 @@ pub struct Hands {
     /// something was open above it. And whether something else may have the focus there since: then an Enter can have
     /// done anything.
     typed: Option<Process>,
+    /// Windows took the keys that clear the field. `typed` stays until the field was drawn again: if somebody at the PC
+    /// presses something before that, it starts anew.
+    emptied: bool,
     moved: bool,
     /// An earlier helper left something, and nobody knows in which program: it counts for the first one in front.
     left_over: bool,
@@ -193,7 +202,7 @@ impl Hands {
                 if text(usage) {
                     self.moved = self.moved && self.typed == now.program || !plain;
                     self.tabs = if self.moved { self.tabs } else { 0 };
-                    self.typed = now.program;
+                    (self.typed, self.emptied) = (now.program, false);
                 } else if ENTER.contains(&usage) && plain && !self.moved {
                     // It takes everything in the field, whoever typed it.
                     (self.typed, self.here) = (None, None);
@@ -233,6 +242,7 @@ impl Hands {
     pub fn pressed_here(&mut self, at: Tick) {
         self.here = Some(at);
         self.moved |= self.typed.is_some();
+        self.emptied = false;
         self.tabs = 0;
     }
 
@@ -252,15 +262,16 @@ impl Hands {
     ///
     /// Nothing happens while somebody uses the PC's own keyboard: the letters in the field can be theirs.
     ///
-    /// `cleared` has to follow, and then the next call after a new look, as long as there is `more_to_clear`.
+    /// `cleared` has to follow, and then the next call after a new look, as long as there is `more_to_clear`. After that
+    /// the field has to be drawn again (`secure::redraw`), and then comes `empty`.
     pub fn clear(&mut self, now: &Now, down: impl Fn(u16) -> bool) -> Vec<Event> {
         let mut events = vec![];
         self.asked = false;
         if self.left_over && now.program.is_some() {
-            (self.typed, self.moved, self.left_over) = (now.program, true, false);
+            (self.typed, self.moved, self.left_over, self.emptied) = (now.program, true, false, false);
         }
         if self.typed.is_some() && self.typed == now.program {
-            if !self.somebody(now.at) {
+            if !self.emptied && !self.somebody(now.at) {
                 self.tries = self.tries.saturating_add(1);
                 // It goes on, but not at every look.
                 self.asked = self.tries <= TRIES || self.tries.is_multiple_of(TRIES);
@@ -296,7 +307,9 @@ impl Hands {
             return;
         }
         if !self.moved || self.round {
+            let typed = self.typed;
             self.empty();
+            (self.typed, self.emptied) = (typed, true);
         } else {
             // A prompt gets Escape again until it has gone.
             self.round = lock;
@@ -304,14 +317,16 @@ impl Hands {
     }
 
     pub fn more_to_clear(&self) -> bool {
-        self.typed.is_some() || self.left_over
+        self.typed.is_some() && !self.emptied || self.left_over
     }
 
     /// The helper before this one couldn't clear the field, or ended without a word. Whoever sat at the PC then may still be
-    /// typing, and this one hasn't seen them: they get the whole minute.
-    pub fn left_over(&mut self, at: Tick) {
+    /// typing, and this one hasn't seen them. `last`: the last input of anybody there, as Windows says. The minute counts
+    /// from that, not from the start of this helper: otherwise a viewer whose connection drops every minute never gets a
+    /// picture.
+    pub fn left_over(&mut self, last: Tick) {
         self.empty();
-        (self.left_over, self.here) = (true, Some(at));
+        (self.left_over, self.here) = (true, Some(last));
         // The one before has written it to the event log.
         self.left = Some(Left::SomebodyIsThere);
     }
@@ -319,7 +334,7 @@ impl Hands {
     /// After `clear`: why something is still in the field, if that is worth a line in the event log. Each reason once.
     /// `ends`: there will be no further try.
     pub fn left(&mut self, at: Tick, ends: bool) -> Option<Left> {
-        self.typed?;
+        self.typed.filter(|_| !self.emptied)?;
         let why = if self.somebody(at) {
             Left::SomebodyIsThere
         } else if ends || self.tries >= TRIES {
@@ -330,9 +345,9 @@ impl Hands {
         (self.left.replace(why) != Some(why)).then_some(why)
     }
 
-    /// Also when Windows has made the field anew.
+    /// Nothing of a viewer is in the field any more, and the screen shows that. Or Windows has made the field anew.
     pub fn empty(&mut self) {
-        (self.typed, self.moved, self.left_over, self.round, self.tabs, self.tries, self.left) = (None, false, false, false, 0, 0, None);
+        (self.typed, self.emptied, self.moved, self.left_over, self.round, self.tabs, self.tries, self.left) = (None, false, false, false, false, 0, 0, None);
     }
 
     /// The input is over, but the desktop is still there: puts Caps Lock back.
@@ -786,6 +801,44 @@ mod tests {
             send(&mut h, i, now(T));
         }
         assert_eq!((clear(&mut h, T), h.more_to_clear()), (keys(EMPTY), false));
+    }
+
+    #[test]
+    fn keys_that_clear_count_only_once_the_field_was_drawn_again() {
+        let cleared = || {
+            let mut h = hands();
+            send(&mut h, A, now(T));
+            assert_eq!(h.clear(&now(T), |_| false), keys(EMPTY));
+            h.cleared(true, true);
+            assert_eq!((h.more_to_clear(), h.left(T, true)), (false, None));
+            h
+        };
+        // Until then somebody at the PC can type something of their own there.
+        let mut h = cleared();
+        h.pressed_here(T + 100);
+        assert_eq!((h.clear(&now(T + 100), |_| false), h.more_to_clear()), (vec![], true));
+        assert_ne!(h.clear(&now(T + 100 + THEIRS), |_| false), []);
+        // After it, what they type is no viewer's business.
+        let mut h = cleared();
+        h.empty();
+        h.pressed_here(T + 1000);
+        assert_eq!((h.clear(&now(T + 1000), |_| false), h.more_to_clear()), (vec![], false));
+    }
+
+    #[test]
+    fn the_quiet_minute_counts_from_the_last_input() {
+        // Five helpers one after the other, each only for 20 seconds: the viewer's connection drops all the time.
+        let sent: Vec<bool> = (0..5).map(|n| T + n * 20_000).map(|start| {
+            let mut h = hands();
+            h.left_over(last_input(start, T as u32));
+            (0..20).any(|s| !h.clear(&now(start + s * 1000), |_| false).is_empty())
+        }).collect();
+        assert_eq!(sent, [false, false, false, true, true]);
+        // Windows has only the lower half of the clock.
+        let day = u64::from(u32::MAX);
+        for (now, input, last) in [(5000, 4000, 4000), (day + 1001, u32::MAX, day), (day + 1001, 900, day + 901), (5000, 5003, 5000), (5000, 0, 0)] {
+            assert_eq!(last_input(now, input), last, "{now} {input}");
+        }
     }
 
     #[test]

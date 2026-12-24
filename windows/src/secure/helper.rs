@@ -47,7 +47,8 @@ pub enum Program {
 /// One look at the desktop.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Look {
-    /// The desktop that gets the input is `Winlogon`. None: Windows doesn't say.
+    /// The desktop that gets the input is `Winlogon`; false: `Default`, the normal one, where also the clock is. None: any
+    /// other, for example a screen saver's, or Windows doesn't say. Then a field with letters can be behind it.
     pub winlogon: Option<bool>,
     /// Every visible window there. None as the program: any other.
     pub windows: Vec<(Window, Option<Program>)>,
@@ -60,7 +61,7 @@ pub struct Look {
 pub enum View {
     /// Nobody knows. Never the desktop.
     Unknown,
-    /// Another desktop than `Winlogon` has had the input for `for_ms`.
+    /// The normal desktop has had the input for `for_ms`.
     Elsewhere { for_ms: u32 },
     /// Something on that desktop keeps picture and input away.
     Blocked(Why),
@@ -71,10 +72,19 @@ pub enum View {
 /// What the numbers are for: a new one each time any of it changes.
 type Shown = (Window, Display, Program);
 
+/// `Look::winlogon`, by the name of the desktop with the input.
+pub fn is_winlogon(desktop: &str) -> Option<bool> {
+    match desktop {
+        d if d.eq_ignore_ascii_case("Winlogon") => Some(true),
+        d if d.eq_ignore_ascii_case("Default") => Some(false),
+        _ => None,
+    }
+}
+
 pub struct Helper<R> {
     random: R,
     shown: Option<(Shown, u64)>,
-    /// When another desktop got the input.
+    /// When the normal desktop got the input.
     away: Option<Tick>,
 }
 
@@ -236,6 +246,15 @@ pub(crate) mod tests {
             assert_eq!(h.prompt(), None);
             assert_ne!(number(h.look(&l, 2)), before, "{gap:?}");
         }
+    }
+
+    /// Behind any other desktop, such as a screen saver's, the lock screen's field can still have letters.
+    #[test]
+    fn only_the_normal_desktop_is_elsewhere() {
+        for (name, view) in [("Default", View::Elsewhere { for_ms: 0 }), ("default", View::Elsewhere { for_ms: 0 }), ("Screen-saver", View::Unknown), ("Winlogon2", View::Unknown), ("", View::Unknown)] {
+            assert_eq!(helper().look(&Look { winlogon: is_winlogon(name), ..Look::default() }, 1), view, "{name}");
+        }
+        assert_eq!(is_winlogon("WinLogon"), Some(true));
     }
 
     #[test]

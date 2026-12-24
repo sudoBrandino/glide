@@ -460,7 +460,9 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   is no note. Letters in the field unlock nothing by themselves. But Windows can take minutes over a right password,
   for example when it asks a server. So after Enter, Space, a digit (the last one of a PIN sends it off), a click or
   the key at the clock, an unlock in the next five minutes counts, whether or not the Mac is still there. If it
-  isn't, the PC is locked again at once. That can hit somebody at the PC too, once.
+  isn't, the PC is locked again at once. That can hit somebody at the PC too: once when a Mac just went, but **again and
+  again** if an allowed Mac does it on purpose. It connects after each lock, clicks and goes. The person at the PC then
+  has about half a minute at a time. That is enough to take the Mac off the list (*Forget*), and that ends it.
 - The note survives a restart of the service, but not of the PC. It is cleared when the session is locked.
 - **Only input that really goes out counts:** the service has seen this session's lock screen open for this Mac, and
   passes the input on to the helper. What the broker asks for otherwise leaves no mark, whatever session it names.
@@ -624,12 +626,17 @@ Glide.
   An unlock ends the pause and takes its own try off the count, and once in 15 minutes two slips before it as well.
   Not all: it can be the unlock of another account than the one that was tried, again and again. One more is forgotten
   every 15 minutes. A PIN is sent off without Enter, so it isn't counted; the PC's security chip limits those tries
-  itself. **Why the jump to 15 minutes:** new Windows 11 PCs lock an account for ten minutes after ten wrong
+  itself. A prompt that asks for a password counts as well, but nothing there says that it was right (2.7).
+
+  **Why the jump to 15 minutes:** new Windows 11 PCs lock an account for ten minutes after ten wrong
   passwords, and count from the start again ten minutes after the last one
-  ([Microsoft](https://learn.microsoft.com/windows/security/identity-protection/account-lockout-policy)). So a Mac
-  never gets further than six in a row, or eight with the right password of another account in between, and the person
-  at the PC isn't locked out. A prompt that asks for a password counts as well, but nothing there says that it was
-  right (2.7).
+  ([Microsoft](https://learn.microsoft.com/windows/security/identity-protection/account-lockout-policy)). A Mac alone
+  gets no further than six in a row. But an unlock says nothing about the account that was tried: it can be somebody
+  at the PC with their own password. So the service also counts as Windows does, all tries less than ten minutes apart,
+  and an unlock takes nothing off that count. From the eighth on, the pause is always 15 minutes. The unlock that
+  follows ends it only if every try before was followed by one too. That is somebody whose connection drops all the
+  time, and who knows the password. So Windows counts eight at most. It could count ten only if somebody at the PC
+  unlocked it after each of the first nine, every time within ten minutes.
 - **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
   the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
   desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper also sends
@@ -643,16 +650,30 @@ Glide.
   chosen account stays. *(Seen on Server 2025; on Windows 11 in stage 3.)* Caps Lock comes back at the same time.
   The service gives the helper half a second for this before it ends it.
 
-  The service doesn't rely on time for any of this. For each new viewer it asks the helper with a number, and passes
+  Windows takes the keys at once and draws the empty field some time later. Until then a picture would still show the
+  letters. That is so after an Enter as well, which leaves nothing to clear. So the helper says "clean" only when all of
+  this came together, one after the other, for the same window: its program answers a message without contents, half a
+  second goes by, two pictures at least 0.1 seconds apart are equal, and the program answers again. If one of them
+  fails, the check starts anew, without an end and without more keys. A busy PC gets more time that way, and a
+  program that hangs shows its old field without a change, but doesn't answer. These pictures stay in the helper's own
+  memory. All of it together is a good margin and not proof: Windows doesn't say when a field was drawn again. Each
+  new viewer waits for it, so the first picture comes about 0.7 seconds later.
+
+  The service doesn't rely on time for this. For each new viewer it asks the helper with a number, and passes
   on no picture until the answer to exactly this question says that the field is clean. So a picture that was on its
   way at that moment goes nowhere, although the window has the same number for both viewers. A helper that ends
   answers too, and the next one starts only after that one's process has ended. If the answer was no, or none came
   because the helper hung or crashed after keys had gone to it, the service remembers that for the session. The next
-  helper then starts as if it had typed into whatever is in front, with somebody at the PC a moment ago: its viewer
-  gets nothing until the PC's keyboard has been quiet for a minute and the field has been cleared. A prompt gets
-  Escape then. This ends early when the field itself has gone: neither of Windows' two programs runs in the unlocked
-  session any more, the clock is back (it empties the field; seen on Server 2025), or nobody is signed in there.
-  Without a viewer the service looks every five seconds for that, as long as it remembers something.
+  helper then starts as if it had typed into whatever is in front, and takes the last input in that session, as Windows
+  says it, for somebody's at the PC: its viewer gets nothing until that is a minute ago and the field has been cleared.
+  So a connection that drops again and again doesn't start the minute anew. A prompt gets Escape then. This ends early
+  when the field itself has gone: neither of Windows' two programs runs in the unlocked session any more, the clock is
+  back (it empties the field; seen on Server 2025), or nobody is signed in there. The clock is on the normal desktop,
+  `Default`. Any other one, such as a screen saver's, says nothing about the field. Without a viewer the service looks
+  every five seconds for that, as long as it remembers something.
+
+  If a helper that was told to end is still running after ten seconds, the event log says so: no other one starts
+  until it has ended, and nobody gets a secure screen of this PC until then.
 
   Somebody at the PC may be typing at the same time, and nothing tells their letters from the viewer's in the field.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
@@ -926,6 +947,11 @@ Left for the later parts by the security review of 2.3:
   push old lines out by connecting again and again.
 - **2.7:** the helper remembers letters in one program only. Half a password at a prompt is forgotten when the PC is
   locked in between, and the clock of that lock screen must not count as "the field has gone" for it.
+- **Before a release:** an allowed Mac that has the PC locked again and again on purpose ([Consent](#consent)).
+  Refusing it for 15 minutes after two such locks in a row covers only a Mac that has gone when the PC is unlocked. One
+  that stays until then looks just like somebody with a bad connection, who must not be refused.
+- **Before a release:** a Mac that connects while a screen saver with a password runs. The screen is unknown then, so
+  the Mac sees and does nothing until somebody at the PC ends it.
 
 **Getting past the clock** belongs to 2.2. The password field appears after any key press, and that press
 holds no secret. The clock is on the normal desktop, so the helper doesn't serve it. The Mac asks with

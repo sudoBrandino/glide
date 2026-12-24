@@ -1,5 +1,5 @@
 //! Locking the PC again after a viewer has unlocked it, and another account's session that was opened at a lock
-//! screen where a viewer had typed (docs/design/SECURE_DESKTOP.md, "Lasting access" and "The lock screen and
+//! screen where a viewer had typed (docs/design/SECURE_DESKTOP.md, "Consent" and "The lock screen and
 //! other accounts"). Without Windows calls.
 //!
 //! Windows doesn't tell a service who typed the password. So any key and any click of a viewer that reached the lock

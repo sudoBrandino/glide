@@ -5,8 +5,9 @@ use super::lib::library;
 use super::{tick, Result};
 use crate::hid::EXT;
 use crate::host::input::{hid_to_key, to_absolute, to_pixel, KeyCode, PxRect};
-use crate::secure::hands::{undo, AtThePc, Event};
+use crate::secure::hands::{last_input, undo, AtThePc, Event};
 use crate::secure::helper::Display;
+use crate::secure::pipe_b::Tick;
 use crate::secure::wire::{Button, Input};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, POINT, WPARAM};
@@ -50,6 +51,14 @@ impl Hands {
         let pressed = self.pc.pressed(last.dwTime, (p.x, p.y));
         // If Windows doesn't say, it can be somebody.
         std::mem::replace(&mut self.here, here) && here && (pressed || !known)
+    }
+
+    /// When there was input last in this session, from anybody. If Windows doesn't say: now.
+    pub fn last_input(&self) -> Tick {
+        let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        // SAFETY: a valid out pointer with its size.
+        let known = unsafe { (self.user.GetLastInputInfo)(&mut last) }.as_bool();
+        if known { last_input(tick(), last.dwTime) } else { tick() }
     }
 
     /// The service is about to press a key.
