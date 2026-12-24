@@ -76,6 +76,8 @@ there they are offered only if the computer has a single display.
   shortcut takes the controller back, too.
 - **A locked computer sends nothing.** Windows and macOS don't always tell a window that the lock screen has come,
   and controllers keep reporting. So the viewers ask before they send.
+- **On Linux, controllers stop when this user isn't at the screen.** After "switch user" Glide closes them, and opens
+  them again when the user is back. It asks systemd-logind for that, as the host does, and "can't tell" is a no.
 - **What was already pressed** when the window gets the keyboard counts only after it was released.
 - **It isn't on the window's thread.** A slow window doesn't delay a controller. A window that hangs for 2 seconds
   counts as one without the keyboard, so nothing keeps running unattended.

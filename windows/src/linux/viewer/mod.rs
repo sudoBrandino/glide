@@ -20,7 +20,7 @@ use crate::hotkeys::Action;
 use crate::files::Notice;
 use crate::hud;
 use crate::host::clipboard::ClipSync;
-use crate::host::linux::{clipboard::Clipboard, wl::Wake};
+use crate::host::linux::{clipboard::Clipboard, seat, wl::Wake};
 use crate::host::session::ClipboardTask;
 use crate::input::WheelState;
 use crate::menu_model::{self, Cmd, MenuState};
@@ -304,7 +304,10 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let heard = post.clone();
     let files = Files::start(&o.store.config, move |n| heard.send(News::File(n)));
 
-    let sticks = joysticks::source().inspect_err(|e| crate::viewer_log!("no game controllers: {e}")).ok();
+    if !seat::can_tell() {
+        crate::viewer_log!("no game controllers: systemd-logind can’t be asked who is at the screen");
+    }
+    let sticks = joysticks::source(seat::is_ours).inspect_err(|e| crate::viewer_log!("no game controllers: {e}")).ok();
     let play = o.store.config.controllers;
     let top = window.refresh().unwrap_or(60).clamp(30, 240) as u8;
     let pace = pace(top, choice.kind);

@@ -542,6 +542,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         }
         if let Some(k) = s.keyboard.take_if(|_| !keyboard) {
             k.release();
+            s.events.push(Event::Focus(false));
         }
         if pointer && s.pointer.is_none() {
             let p = seat.get_pointer(qh, ());

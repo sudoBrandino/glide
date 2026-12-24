@@ -40,11 +40,9 @@ pub trait Source {
     /// Waits for news up to `limit`, or until the waker is used. When states are wanted for the first time (again),
     /// it gives those of all controllers without waiting.
     fn wait(&mut self, limit: Duration, want: Want, news: &mut Vec<News>);
-    /// This user's own windows have what is pressed on this computer: no lock screen, no admin prompt. For systems
+    /// This user's own windows have what is pressed on this computer: no lock screen, no admin prompt, no other user. For systems
     /// where the window isn't told. Asked before anything is sent.
-    fn ours(&self) -> bool {
-        true
-    }
+    fn ours(&self) -> bool;
     /// The strong and the weak motor, until this is called again.
     fn motors(&mut self, id: Id, strong: u16, weak: u16);
 }

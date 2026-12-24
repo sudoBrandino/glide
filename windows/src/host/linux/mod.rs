@@ -10,7 +10,7 @@ mod encode;
 pub(crate) mod files;
 mod hyprland;
 mod inject;
-mod seat;
+pub(crate) mod seat;
 mod sound;
 mod theme;
 pub(crate) mod wl;

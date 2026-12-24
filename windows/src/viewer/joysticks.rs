@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const DIR: &str = "/dev/input";
+/// While controllers are open, or wait for this user to come back to the screen, that is looked at this often.
+const LOOK: Duration = Duration::from_millis(500);
 
 /// linux/input-event-codes.h, input.h
 mod code {
@@ -341,6 +343,7 @@ pub struct Joysticks {
     fresh: HashSet<OsString>,
     next: Id,
     was: Want,
+    ours: fn() -> bool,
 }
 
 fn descriptor(fd: i32) -> std::io::Result<File> {
@@ -363,19 +366,29 @@ fn changes() -> std::io::Result<File> {
 }
 
 /// What `pads::start` needs.
-pub fn source() -> std::io::Result<(Waker, impl FnOnce() -> Joysticks + Send + 'static)> {
+///
+/// `ours`: this user is the one at the screen, and "can't tell" is a no. A file that is open stays readable after
+/// "switch user", and the desktop may not tell the window about that. So controllers are closed then, and opened again
+/// only if this user may still do that.
+pub fn source(ours: fn() -> bool) -> std::io::Result<(Waker, impl FnOnce() -> Joysticks + Send + 'static)> {
     // SAFETY: a new descriptor, checked by `descriptor`.
     let wake = Arc::new(descriptor(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?);
     let waker = wake.clone();
     // Writing fails only when it is awake already.
     let waker = Box::new(move || drop((&*waker).write(&1u64.to_ne_bytes())));
-    Ok((waker, move || Joysticks::new(wake)))
+    Ok((waker, move || Joysticks::new(wake, ours)))
 }
 
 impl Joysticks {
-    fn new(wake: Arc<File>) -> Joysticks {
+    fn new(wake: Arc<File>, ours: fn() -> bool) -> Joysticks {
         let changes = changes().inspect_err(|e| crate::viewer_log!("controllers plugged in later won't be found: {e}")).ok();
-        Joysticks { wake, changes, sticks: BTreeMap::new(), fresh: HashSet::new(), next: 0, was: Want::Nothing }
+        Joysticks { wake, changes, sticks: BTreeMap::new(), fresh: HashSet::new(), next: 0, was: Want::Nothing, ours }
+    }
+
+    fn close(&mut self, news: &mut Vec<News>) {
+        self.was = Want::Nothing;
+        self.fresh.clear();
+        news.extend(std::mem::take(&mut self.sticks).into_keys().map(|id| News::Gone { id }));
     }
 
     /// Opens what is new.
@@ -414,11 +427,16 @@ fn names(mut b: &[u8]) -> Vec<OsString> {
 }
 
 impl Source for Joysticks {
+    fn ours(&self) -> bool {
+        (self.ours)()
+    }
+
     fn wait(&mut self, limit: Duration, want: Want, news: &mut Vec<News>) {
+        let away = want != Want::Nothing && !self.ours();
+        let want = if away { Want::Nothing } else { want };
         let was = std::mem::replace(&mut self.was, want);
         if want == Want::Nothing {
-            self.fresh.clear();
-            news.extend(std::mem::take(&mut self.sticks).into_keys().map(|id| News::Gone { id }));
+            self.close(news);
         } else {
             if was == Want::Nothing {
                 self.fresh = std::fs::read_dir(DIR).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
@@ -435,6 +453,7 @@ impl Source for Joysticks {
         let mut fds = vec![fd(&self.wake, true)];
         fds.extend(self.sticks.values().map(|s| fd(&s.f, watched)));
         fds.extend(self.changes.iter().map(|f| fd(f, true)));
+        let limit = if away || !self.sticks.is_empty() { limit.min(LOOK) } else { limit };
         let limit = if news.is_empty() && caught_up { limit } else { Duration::ZERO };
         let ts = libc::timespec { tv_sec: limit.as_secs() as libc::time_t, tv_nsec: limit.subsec_nanos() as libc::c_long };
         // SAFETY: a valid array of its length; the signal mask isn't changed.
@@ -444,6 +463,10 @@ impl Source for Joysticks {
         }
         if fds[0].revents != 0 {
             let _ = (&*self.wake).read(&mut [0; 8]);
+        }
+        // Somebody else may have come to the screen while this waited.
+        if !self.sticks.is_empty() && !self.ours() {
+            return self.close(news);
         }
         let gone = |r: i16| r & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0;
         let mut states = vec![];
@@ -476,6 +499,7 @@ impl Source for Joysticks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const XPAD: &[u16] = &[ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y];
 
@@ -539,10 +563,50 @@ mod tests {
         assert_eq!(request::RUMBLE, 0x4030_4580);
     }
 
+    #[test]
+    fn closed_while_somebody_else_is_at_the_screen() {
+        static OURS: AtomicBool = AtomicBool::new(true);
+        let mut ends = [0; 2];
+        // SAFETY: room for two descriptors, which are checked and then belong to the files.
+        let (r, mut w) = unsafe {
+            assert_eq!(libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC), 0);
+            (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1]))
+        };
+        let event = |kind: u16, code: u16, value: i32| {
+            let mut e = vec![0; std::mem::size_of::<libc::input_event>() - 8];
+            e.extend(kind.to_ne_bytes().into_iter().chain(code.to_ne_bytes()).chain(value.to_ne_bytes()));
+            e
+        };
+        let press = |down| [event(EV_KEY, BTN_SOUTH, down), event(0, 0, 0)].concat();
+        let (wake, make) = source(|| OURS.load(Ordering::Relaxed)).unwrap();
+        let mut j = make();
+        // As if it had been opened and looked at.
+        (j.was, j.next) = (Want::States, 1);
+        j.sticks.insert(1, Stick { path: "test".into(), f: r, layout: Layout::new(&axes(XPAD), MICROSOFT), axes: vec![], keys: keys(&[]), at: at(&[]), effect: -1, behind: false });
+        let wait = |j: &mut Joysticks| {
+            let mut news = vec![];
+            j.wait(Duration::from_secs(5), Want::States, &mut news);
+            news
+        };
+        w.write_all(&press(1)).unwrap();
+        assert_eq!(wait(&mut j), [News::State { id: 1, state: PadState { buttons: button::SOUTH, ..PadState::default() } }]);
+        // Not even read, though it's there; and the file is closed.
+        w.write_all(&press(0)).unwrap();
+        OURS.store(false, Ordering::Relaxed);
+        assert_eq!(wait(&mut j), [News::Gone { id: 1 }]);
+        assert_eq!(w.write_all(&press(1)).unwrap_err().kind(), ErrorKind::BrokenPipe);
+        assert_eq!((wait(&mut j), j.was, j.ours()), (vec![], Want::Nothing, false));
+        // Back again: looks for controllers as at the beginning.
+        OURS.store(true, Ordering::Relaxed);
+        wake();
+        wait(&mut j);
+        assert_eq!(j.was, Want::States);
+    }
+
     /// Runs with whatever is plugged in here, which is nothing on most servers.
     #[test]
     fn it_wakes_up() {
-        let (wake, make) = source().unwrap();
+        let (wake, make) = source(|| true).unwrap();
         let mut j = make();
         let mut news = vec![];
         for want in [Want::Nothing, Want::Presence, Want::States, Want::Nothing] {
