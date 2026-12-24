@@ -6,6 +6,7 @@ use crate::host::trust::{config_dir, HostConfig, CONFIG_FILE};
 use crate::host_main::typed_answer;
 use crate::ipc::{AgentStatus, Msg, Role, VERSION};
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -73,6 +74,19 @@ fn is_running() -> bool {
     systemctl(&["is-active", "--quiet", SERVICE]).is_ok()
 }
 
+/// A host runs that systemd didn't start: `glide --host-agent`, in a terminal or a script. Only asked
+/// while the service isn't running: a host that starts in this very moment would find the lock taken.
+/// Err = that can't be found out, which must never be told as "nobody can control this computer".
+fn runs_by_hand(dir: Option<&Path>) -> Result<bool, String> {
+    let lock = dir.ok_or("$HOME is not set")?.join("host-agent.lock");
+    let unknown = |e: String| format!("Glide can't find out whether a host that was started by hand still runs: {e}");
+    match lock.try_exists() {
+        Ok(true) => socket::only_one(&lock).map(|free| free.is_none()).map_err(unknown),
+        Ok(false) => Ok(false),
+        Err(e) => Err(unknown(format!("{}: {e}", lock.display()))),
+    }
+}
+
 fn config() -> Result<HostConfig, String> {
     HostConfig::load(&config_dir().ok_or("$HOME is not set")?.join(CONFIG_FILE))
 }
@@ -104,15 +118,31 @@ fn on() -> Result<(), String> {
 
 fn off() -> Result<(), String> {
     systemctl(&["disable", "--now", SERVICE]).map_err(|e| format!("Glide couldn't be turned off: {e}"))?;
+    let dir = config_dir();
+    if runs_by_hand(dir.as_deref())? {
+        if let Ok(a) = Agent::wait(Duration::from_secs(4)) {
+            let _ = a.conn.send(&Msg::Quit {});
+            let until = Instant::now() + Duration::from_secs(8);
+            while runs_by_hand(dir.as_deref())? && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        if runs_by_hand(dir.as_deref())? {
+            return Err("Glide won't start at login any more, but a host that was started by hand (glide --host-agent) still runs,\nand paired computers can still control this one. End it where it was started.".into());
+        }
+    }
     say!("This computer can't be controlled any more. Paired computers stay paired for the next time.");
     Ok(())
 }
 
 fn status() -> Result<(), String> {
-    let (on, running) = (is_on(), is_running());
+    let (on, service) = (is_on(), is_running());
+    let by_hand = !service && runs_by_hand(config_dir().as_deref())?;
+    let running = service || by_hand;
     say!(
         "{}",
-        match (on, running) {
+        match (on, service) {
+            _ if by_hand => "Running, started by hand (glide --host-agent): paired computers can control this one. End it with: glide host off",
             (true, true) => "On: paired computers can control this one.",
             (true, false) => "On, but not running. It starts with your desktop session (see: journalctl --user -u glide-host.service -n 20).",
             (false, true) => "Running until you log out, but not turned on for good (glide host on).",
@@ -368,6 +398,23 @@ mod tests {
         assert_eq!(p.message(Msg::PromptDone { seq: 9 }), Step::Wait, "another question");
         assert!(matches!(p.message(Msg::PromptDone { seq: 1 }), Step::Say(_)));
         assert!(matches!(p.message(left(None)), Step::End(_)));
+    }
+
+    #[test]
+    fn a_host_started_by_hand_is_noticed() {
+        let d = std::env::temp_dir().join(format!("glide-by-hand-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(runs_by_hand(None).is_err());
+        assert_eq!(runs_by_hand(Some(&d)), Ok(false));
+        assert!(!d.join("host-agent.lock").exists(), "asking creates nothing");
+        let held = socket::only_one(&d.join("host-agent.lock")).unwrap();
+        assert!(held.is_some() && runs_by_hand(Some(&d)) == Ok(true));
+        drop(held);
+        assert_eq!(runs_by_hand(Some(&d)), Ok(false), "the file stays, the host is gone");
+        std::fs::remove_file(d.join("host-agent.lock")).unwrap();
+        std::fs::create_dir(d.join("host-agent.lock")).unwrap();
+        assert!(runs_by_hand(Some(&d)).is_err(), "unreadable: not taken for off");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

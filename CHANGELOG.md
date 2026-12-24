@@ -100,6 +100,7 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Windows, controlling another computer: the names it gives itself and its monitors are cleaned of control
   characters before Glide shows them, and cut to 128 characters. That includes computer names that
   earlier versions saved, and those that come from Tailscale.
+- The host on Windows and Linux with `--test-mode` no longer logs which keys the other computer sends.
 
 ## [0.9.5] - 2026-12-23
 
