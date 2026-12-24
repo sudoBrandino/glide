@@ -16,7 +16,7 @@ use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wayland_client::globals::GlobalListContents;
-use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_registry, wl_seat};
+use wayland_client::protocol::{wl_callback, wl_keyboard, wl_pointer, wl_registry, wl_seat};
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
@@ -28,6 +28,10 @@ use xkbcommon::xkb;
 
 /// Scroll distance Wayland gives one wheel notch.
 const NOTCH: f64 = 15.0;
+/// A touchpad's scrolling is over after this long without more of it. Programs work out their own
+/// momentum from what came in the last 200 ms before the end (Chrome; GTK 150). The viewer's has
+/// been in what it sent, so the end has to come later than that.
+const SCROLL_OVER: Duration = Duration::from_millis(250);
 /// A lost connection is tried again at most this often.
 const RETRY: Duration = Duration::from_secs(1);
 
@@ -95,6 +99,24 @@ impl Injector {
         self.held.released(r, true);
     }
 
+    /// Tells programs that the touchpad's scrolling is over, once it is: otherwise what they do with
+    /// it, like swiping back a page, stays half done.
+    fn end_scroll(&mut self) {
+        if self.devices.as_ref().is_some_and(|d| d.scroll.over_in(Instant::now()) == Some(Duration::ZERO)) {
+            self.with(Devices::scroll_over);
+        }
+    }
+
+    /// Before the devices go.
+    fn close(&mut self) {
+        self.release_all();
+        if let Some(rest) = self.devices.as_ref().and_then(|d| d.scroll.over_in(Instant::now())) {
+            std::thread::sleep(rest);
+            self.end_scroll();
+        }
+        self.devices = None;
+    }
+
     fn release_all(&mut self) {
         let all = self.held.all();
         if !all.is_empty() {
@@ -145,16 +167,18 @@ impl InputSink for Injector {
 
     fn set_output(&mut self, out: &OutputInfo) {
         // The pointer is bound to a display object of its connection: connect again.
-        self.release_all();
+        self.close();
         self.display = out.name.clone();
-        self.devices = None;
         self.last_try = None;
         self.connect();
     }
 
+    fn retry_due(&mut self) {
+        self.end_scroll();
+    }
+
     fn finish(&mut self) {
-        self.release_all();
-        self.devices = None;
+        self.close();
     }
 }
 
@@ -168,6 +192,8 @@ impl Drop for Injector {
 struct State {
     /// The desktop's keymap: xkb text in a file, and its length.
     keymap: Option<(OwnedFd, u32)>,
+    /// The desktop has done everything asked of it before the devices went.
+    closed: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
@@ -178,6 +204,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         if let wl_keyboard::Event::Keymap { format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } = ev {
             s.keymap = Some((fd, size));
         }
+    }
+}
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        s.closed = true;
     }
 }
 delegate_noop!(State: ignore wl_seat::WlSeat);
@@ -194,6 +225,21 @@ struct Xkb(xkb::State);
 // move to another thread), and it is used by one thread at a time (`&mut`).
 unsafe impl Send for Xkb {}
 
+/// A touchpad's scrolling that programs haven't been told the end of.
+#[derive(Default)]
+struct Scroll {
+    last: Option<Instant>,
+    vertical: bool,
+    horizontal: bool,
+}
+
+impl Scroll {
+    /// How long until it counts as over; None = there is none.
+    fn over_in(&self, now: Instant) -> Option<Duration> {
+        self.last.map(|t| SCROLL_OVER.saturating_sub(now.saturating_duration_since(t)))
+    }
+}
+
 struct Devices {
     conn: Connection,
     q: EventQueue<State>,
@@ -203,6 +249,7 @@ struct Devices {
     xkb: Xkb,
     /// Modifier state the desktop was last told.
     mods: (u32, u32, u32, u32),
+    scroll: Scroll,
 }
 
 impl Devices {
@@ -237,7 +284,7 @@ impl Devices {
             .flatten()
             .ok_or("the desktop's keyboard layout can't be read")?;
         let pointer = pointers.create_virtual_pointer_with_output(Some(&seat), Some(&s.output.proxy), &qh, ());
-        let mut d = Devices { conn: s.conn, q, state, keyboard, pointer, xkb: Xkb(xkb::State::new(&keymap)), mods: (0, 0, 0, 0) };
+        let mut d = Devices { conn: s.conn, q, state, keyboard, pointer, xkb: Xkb(xkb::State::new(&keymap)), mods: (0, 0, 0, 0), scroll: Scroll::default() };
         d.flush()?;
         Ok(d)
     }
@@ -294,11 +341,26 @@ impl Devices {
                 // 12), which Omarchy evens out there, for each program.
                 self.pointer.axis(Self::time(), axis, notches * NOTCH);
                 self.pointer.axis_source(wl_pointer::AxisSource::Finger);
+                self.scroll.last = Some(Instant::now());
+                match axis {
+                    wl_pointer::Axis::VerticalScroll => self.scroll.vertical = true,
+                    _ => self.scroll.horizontal = true,
+                }
             }
         }
         if any {
             self.pointer.frame();
         }
+    }
+
+    fn scroll_over(&mut self) {
+        let was = std::mem::take(&mut self.scroll);
+        for (axis, _) in [(wl_pointer::Axis::VerticalScroll, was.vertical), (wl_pointer::Axis::HorizontalScroll, was.horizontal)].into_iter().filter(|a| a.1) {
+            self.pointer.axis_stop(Self::time(), axis);
+            // The source belongs to the axis named last; a wheel may have been used since.
+            self.pointer.axis_source(wl_pointer::AxisSource::Finger);
+        }
+        self.pointer.frame();
     }
 
     /// Sends what is queued and reads what came in, without waiting.
@@ -335,7 +397,10 @@ impl Drop for Devices {
     fn drop(&mut self) {
         self.pointer.destroy();
         self.keyboard.destroy();
-        let _ = self.conn.flush();
+        // A desktop throws away what it hasn't read yet when the connection closes: without its
+        // answer, the last releases and the end of scrolling would be lost.
+        self.conn.display().sync(&self.q.handle(), ());
+        let _ = wait_until(&mut self.q, &mut self.state, Duration::from_millis(500), "end of input", |s| s.closed);
     }
 }
 
@@ -347,6 +412,18 @@ mod tests {
     use crate::protocol::{ClipboardData, ClipboardPrivacy, ClientMsg, CLIPBOARD_MAX_BYTES};
 
     const COPIED: &str = "divorce-papers";
+
+    /// The end comes after the time in which programs would make momentum of their own from it.
+    #[test]
+    fn a_touchpads_scrolling_ends_after_a_pause() {
+        let (t, ms) = (Instant::now(), Duration::from_millis);
+        let mut s = Scroll::default();
+        assert_eq!(s.over_in(t), None, "nothing to end");
+        s.last = Some(t);
+        assert_eq!(s.over_in(t + ms(100)), Some(ms(150)));
+        assert_eq!(s.over_in(t + ms(250)), Some(ms(0)));
+        assert_eq!(s.over_in(t + ms(900)), Some(ms(0)));
+    }
 
     /// PRIVACY.md promises that this host's log doesn't say what was typed or copied. Runs
     /// `log_samples` in a process of its own and reads everything it logged.
