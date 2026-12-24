@@ -619,6 +619,8 @@ try {
     rundll32.exe user32.dll,LockWorkStation
     if (-not $v.Process.HasExited) { $v.Process.Kill() }
     function Open-Field([string]$Seconds) {
+        # Viewers before this one count their pictures from 1 too.
+        Remove-Item "$work\pics\*.h264" -Force -ErrorAction SilentlyContinue
         $p = Start-Probe admin 'viewer', '1', $Seconds, "$work\pics"
         $null = Wait-For { ((Peek-Probe $p) -match ' screen ' | Select-Object -Last 1) -match 'screen Lock Control None' -and (Peek-Probe $p) -match 'frame' }
         $n = @((Peek-Probe $p) -match ' frame ').Count
