@@ -82,6 +82,8 @@ pub enum Action {
     AudioEnable(bool),
     /// Only from a viewer that got `FileCaps`; otherwise it is ignored.
     File(crate::protocol::FileMsg),
+    /// About the UDP path (§9); only from a viewer that was offered one, otherwise it is ignored.
+    Udp(super::udp::FromViewer),
     /// Valid but unused here (not negotiated or not implemented); logged at most once per type.
     Ignore(&'static str),
 }
@@ -89,6 +91,9 @@ pub enum Action {
 /// Decodes one plaintext from an authenticated viewer. Err = malformed or invalid input: the
 /// host logs and drops it and the session continues (§3).
 pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
+    if let Some(m) = super::udp::FromViewer::decode(pt) {
+        return m.map(Action::Udp);
+    }
     let m = ClientMsg::decode(pt).map_err(|e| e.to_string())?;
     let finite = |v: f32, max: f32| v.is_finite() && v.abs() <= max;
     let wheel = |dx: f32, dy: f32, precise: bool| {

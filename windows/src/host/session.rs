@@ -17,6 +17,8 @@
 //! - An encoder that fails at runtime is re-created, and capture that is lost starts again.
 //! - Where the platform can list its displays, the viewer picks the one to stream (`displays`,
 //!   PROTOCOL.md §3.5). The list is read again every `DISPLAYS_EVERY`.
+//! - Where the viewer can take it, the frames go over UDP (`udp`, PROTOCOL.md §9): everything else,
+//!   the configurations included, stays on TCP. The path has its own pacing and picks the bitrate.
 //! - What the screen shows (a prompt or lock screen the viewer can't use) is checked every
 //!   `SCREEN_EVERY` and told to the viewer (PROTOCOL.md §3.7).
 
@@ -29,6 +31,7 @@ use super::input::PxRect;
 use super::log;
 use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
+use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use crate::cloud::audit::AuditQueue;
 use crate::net::Sender;
@@ -48,6 +51,7 @@ pub struct SessionOpts {
     /// Send what this computer plays.
     pub audio: bool,
     pub files: FileOptions,
+    pub udp: UdpOptions,
 }
 
 /// The display being streamed.
@@ -102,6 +106,11 @@ pub trait Pipeline {
     /// (Re)builds what depends on `p`. The next encoded frame is a keyframe. `Fault::Encoder` = no
     /// encoder for this codec works.
     fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault>;
+    /// Changes the running encoder's bitrate, without a keyframe. False = it can't: the session
+    /// builds a new encoder instead, but seldom.
+    fn set_bitrate(&mut self, _kbps: u32) -> bool {
+        false
+    }
     /// Waits up to `timeout` for a new picture. Some = there is one, with its capture time.
     fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault>;
     /// Encodes the latest picture; what came out (perhaps of earlier ones) is added to `out`, also
@@ -200,6 +209,9 @@ const DISPLAYS_EVERY: Duration = Duration::from_secs(1);
 const SWITCH_TRIES: u32 = 4;
 /// Capture that couldn't start is tried again after this long, or as soon as the desktop is back.
 const CAPTURE_RETRY: Duration = Duration::from_millis(500);
+/// A bitrate for the UDP path that needs a new encoder waits until the last one is this old, and
+/// has to differ by a quarter.
+const BITRATE_REBUILD: Duration = Duration::from_secs(3);
 /// Encoder setup that failed is tried again after this long.
 const SETUP_RETRY: Duration = Duration::from_millis(1000);
 
@@ -218,13 +230,15 @@ struct Control {
     fps: AtomicU32,
     /// SelectDisplay messages to answer.
     select: Mutex<Vec<u32>>,
+    /// About the UDP path.
+    udp: Mutex<Vec<FromViewer>>,
     /// The viewer can't use the screen this computer shows: nothing it presses or types is passed on.
     /// Most such screens refuse input themselves, but at the clock of the lock screen Windows takes it.
     no_input: AtomicBool,
 }
 
-/// SelectDisplay messages waiting for the video loop; a viewer sending more is flooding.
-const MAX_SELECTS: usize = 16;
+/// SelectDisplay or UDP path messages waiting for the video loop; a viewer sending more is flooding.
+const MAX_WAITING: usize = 16;
 
 impl Control {
     fn request_keyframe(&self) {
@@ -367,6 +381,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         bitrate: AtomicU32::new(opts.bitrate_kbps.unwrap_or(0)),
         fps: AtomicU32::new(fps),
         select: Mutex::default(),
+        udp: Mutex::default(),
         // Before the first message is read, in case the PC is locked now.
         no_input: AtomicBool::new(!ScreenState::new(P::LOCK_USABLE).usable(platform.screen())),
     });
@@ -405,6 +420,11 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         displays_checked: None,
         announce: None,
         switch_failures: 0,
+        udp: SessionUdp::new(id, &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp),
+        await_keyframe: false,
+        full_kbps: 0,
+        path_kbps: None,
+        built: Instant::now(),
         picks: 0,
     };
     let receiver = {
@@ -534,8 +554,14 @@ fn receive<I: InputSink, C: ClipboardTask>(
             Ok(Action::RequestKeyframe) => control.request_keyframe(),
             Ok(Action::SelectDisplay(display)) => {
                 let mut q = control.select.lock().unwrap();
-                if q.len() < MAX_SELECTS {
+                if q.len() < MAX_WAITING {
                     q.push(display);
+                }
+            }
+            Ok(Action::Udp(m)) => {
+                let mut q = control.udp.lock().unwrap();
+                if q.len() < MAX_WAITING {
+                    q.push(m);
                 }
             }
             Ok(Action::SetMode { mode, bitrate_kbps, max_fps }) => {
@@ -598,6 +624,16 @@ struct Video<P: Platform> {
     announce: Option<u32>,
     /// Failed starts since the viewer picked a display.
     switch_failures: u32,
+    udp: SessionUdp,
+    /// The video moved between TCP and UDP, or the UDP path lost a frame: nothing before the next
+    /// keyframe can be decoded.
+    await_keyframe: bool,
+    /// The bitrate without the UDP path's limit.
+    full_kbps: u32,
+    /// The path's bitrate, for an encoder that can't change its own.
+    path_kbps: Option<u32>,
+    /// When the encoder was built.
+    built: Instant,
     /// How often the viewer picked a display.
     picks: u32,
 }
@@ -735,9 +771,67 @@ impl<P: Platform> Video<P> {
         }
     }
 
+    /// The sender is behind: don't encode new frames now.
+    fn busy(&self) -> bool {
+        if self.udp.on() { self.udp.backed_up() } else { self.out.busy() }
+    }
+
+    fn need_keyframe(&mut self) {
+        self.await_keyframe = true;
+        self.control.request_keyframe();
+    }
+
+    fn full_bps(&self) -> u64 {
+        u64::from(self.full_kbps) * 1000
+    }
+
+    fn check_udp(&mut self) {
+        let from_viewer = std::mem::take(&mut *self.control.udp.lock().unwrap());
+        for t in self.udp.step(from_viewer) {
+            match t {
+                Todo::Tell(m) => {
+                    self.out.send(m);
+                }
+                Todo::Down(m) => {
+                    self.out.send(m);
+                    self.out.send(HostMsg::VideoConfig(self.sent).encode());
+                    self.need_keyframe();
+                    self.set_bitrate(self.full_kbps);
+                }
+                Todo::Bitrate(bps) => self.set_bitrate((bps / 1000) as u32),
+                // Unless one was made in the meantime.
+                Todo::Keyframe if self.udp.keyframe_unsent() => {}
+                Todo::Keyframe => self.need_keyframe(),
+            }
+        }
+        // Not before there is a picture to send: only then is the bitrate known.
+        if self.udp.ready() && self.params.is_some() {
+            if let Some(m) = self.udp.begin(self.full_bps()) {
+                self.out.send(HostMsg::VideoConfig(self.sent).encode());
+                self.out.send(m);
+                self.need_keyframe();
+            }
+        }
+        if let Some(p) = self.params {
+            let want = self.path_kbps.unwrap_or(self.full_kbps);
+            if want.abs_diff(p.kbps) > p.kbps / 4 && self.built.elapsed() >= BITRATE_REBUILD {
+                self.control.reconfig.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) {
+        if self.pipe.as_mut().is_some_and(|p| p.set_bitrate(kbps)) {
+            self.path_kbps = None;
+        } else {
+            self.path_kbps = Some(kbps).filter(|k| *k < self.full_kbps);
+        }
+    }
+
     fn step(&mut self, platform: &P, input: &Mutex<P::Input>, cursor: &P::Cursor) {
         self.check_screen(platform, input);
         self.check_displays(platform);
+        self.check_udp();
         if self.pipe.is_none() {
             if self.capture_retry.is_some_and(|t| Instant::now() < t) {
                 thread::sleep(Duration::from_millis(50));
@@ -790,10 +884,14 @@ impl<P: Platform> Video<P> {
                 return;
             }
         }
+        if !self.await_keyframe && self.udp.keyframe_unsent() {
+            // It answers every request made so far.
+            self.keyframe_acked = self.control.keyframe_req.load(Ordering::SeqCst);
+        }
         let fps = self.control.fps.load(Ordering::SeqCst).max(1);
         let period = Duration::from_micros(1_000_000 / fps as u64);
         let want = self.has_frame && (self.dirty || self.control.keyframe_req.load(Ordering::SeqCst) > self.keyframe_acked);
-        let timeout = match (want, self.out.busy()) {
+        let timeout = match (want, self.busy()) {
             // Due now: don't wait for another picture, just collect any.
             (true, false) => self.next_due.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)),
             (true, true) => Duration::from_millis(4), // the sender is behind: check again soon
@@ -805,11 +903,12 @@ impl<P: Platform> Video<P> {
             Ok(None) => {}
             Err(f) => return self.fault(f),
         }
+        let busy = self.busy();
         let Some(p) = self.pipe.as_mut() else { return };
         let mut frames = Vec::new();
         let keyframe_req = self.control.keyframe_req.load(Ordering::SeqCst);
         let keyframe = keyframe_req > self.keyframe_acked;
-        if !(self.has_frame && (self.dirty || keyframe) && Instant::now() >= self.next_due && !self.out.busy()) {
+        if !(self.has_frame && (self.dirty || keyframe) && Instant::now() >= self.next_due && !busy) {
             // Nothing to encode now: still collect a frame the encoder finished late, or the viewer
             // would keep the previous picture until the screen changes again.
             let r = p.idle(&mut frames);
@@ -837,6 +936,9 @@ impl<P: Platform> Video<P> {
             if f.keyframe {
                 // Answers the requests made before its input was submitted, not later ones.
                 self.keyframe_acked = self.keyframe_acked.max(f.request_gen);
+                self.await_keyframe = false;
+            } else if self.await_keyframe {
+                continue;
             }
             self.frame_id = self.frame_id.wrapping_add(1);
             let m = HostMsg::VideoFrame {
@@ -846,7 +948,9 @@ impl<P: Platform> Video<P> {
                 rects: None,
                 data: f.data,
             };
-            if !self.out.send(m.encode()) {
+            if self.udp.on() {
+                self.udp.send(m.encode(), f.keyframe);
+            } else if !self.out.send(m.encode()) {
                 return;
             }
         }
@@ -862,7 +966,9 @@ impl<P: Platform> Video<P> {
         let nw = o.rect.width() as u32;
         let (width, height) = encode_size(nw, o.rect.height() as u32, view_w);
         let bitrate = self.control.bitrate.load(Ordering::SeqCst);
-        let params = |codec| EncodeParams { width, height, codec, kbps: if bitrate == 0 { default_bitrate_kbps(width, height, fps, codec) } else { bitrate }, fps };
+        let full = |codec| if bitrate == 0 { default_bitrate_kbps(width, height, fps, codec) } else { bitrate };
+        let limit = self.path_kbps.filter(|_| self.udp.on()).unwrap_or(u32::MAX);
+        let params = |codec| EncodeParams { width, height, codec, kbps: full(codec).min(limit), fps };
         if self.params == Some(params(self.codec)) {
             return Ok(());
         }
@@ -881,6 +987,11 @@ impl<P: Platform> Video<P> {
             f => format!("{f:?}"),
         })?;
         self.params = Some(params(used));
+        self.built = Instant::now();
+        self.full_kbps = full(used);
+        if let Some(bps) = self.udp.set_ceiling(self.full_bps()) {
+            self.set_bitrate((bps / 1000) as u32);
+        }
         cursor.set_scale(cursor_scale(width, nw));
         let cfg = video_config(width, height, used, o.scale);
         // A new encoder starts with a keyframe; make sure the first frame goes out soon.
@@ -888,7 +999,8 @@ impl<P: Platform> Video<P> {
         self.control.request_keyframe();
         let announce = self.announce.take();
         let other_display = self.displays.as_ref().is_some_and(|d| announce.is_some() && d.streamed().is_some() && d.streamed() != announce);
-        if cfg != self.sent || other_display {
+        let new = cfg != self.sent || other_display;
+        if new {
             log(&format!("session {}: new video configuration {} {width}x{height}", self.id, used.name()));
             // Through the sender thread: it must reach the viewer before the frames that use it.
             if self.out.send(HostMsg::VideoConfig(cfg).encode()) {
@@ -899,6 +1011,14 @@ impl<P: Platform> Video<P> {
         if let (Some(id), Some(d)) = (announce, &mut self.displays) {
             let msgs = d.captured(id);
             self.send_all(msgs);
+        }
+        // Its frames are a new epoch, which starts with a keyframe (§9.6). Last, because they may
+        // be there before anything else that goes on TCP.
+        if new && self.udp.on() {
+            if let Some(m) = self.udp.begin(self.full_bps()) {
+                self.out.send(m);
+            }
+            self.await_keyframe = true;
         }
         Ok(())
     }
@@ -936,6 +1056,9 @@ mod tests {
         input: Vec<InputEvent>,
         finished: bool,
         input_caps: u32,
+        /// The encoder can change its bitrate, and what it was told.
+        live_bitrate: bool,
+        bitrates: Vec<u32>,
         copied: Vec<String>,
         /// On this computer, when the session starts.
         copied_here: Option<String>,
@@ -1057,6 +1180,13 @@ mod tests {
             // HEVC may be announced, but no encoder starts.
             if p.codec == Codec::H264 { Ok(()) } else { Err(Fault::Encoder("none".into())) }
         }
+        fn set_bitrate(&mut self, kbps: u32) -> bool {
+            let mut d = self.0.desk();
+            if d.live_bitrate {
+                d.bitrates.push(kbps);
+            }
+            d.live_bitrate
+        }
         fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault> {
             if self.0.desk().broken {
                 panic!("bug in the video code (expected by a test)");
@@ -1164,7 +1294,7 @@ mod tests {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2) = (desk.clone(), stop.clone());
-            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default() }, stop2));
+            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() } }, stop2));
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
         }
 
@@ -1496,6 +1626,11 @@ mod tests {
         }
     }
 
+    /// For what takes the place of a sealer or opener that moved elsewhere.
+    fn unused_key() -> [u8; 32] {
+        crate::identity::Identity::generate().public()
+    }
+
     /// The real viewer's file transfer, on a session with a desk that has `there/note.txt` copied.
     struct Files {
         dir: std::path::PathBuf,
@@ -1530,7 +1665,7 @@ mod tests {
                 move |n| drop(tx.send(n)),
             );
             let paste = crate::paste::Paste::new(Limits::default(), true, |_| {});
-            let sealer = std::mem::replace(&mut v.sealer, Sealer::new(&[0; 32]));
+            let sealer = std::mem::replace(&mut v.sealer, Sealer::new(&unused_key()));
             let out = Sender::with_writer(Box::new(v.s.try_clone().unwrap()), None, sealer);
             let send: SendFn = Arc::new(move |m: &FileMsg, _| out.send_plaintext(&m.encode()));
             service.connected(send.clone(), None);
@@ -1559,7 +1694,7 @@ mod tests {
                     _ => {}
                 }
             }
-            let opener = std::mem::replace(&mut self.v.opener, Opener::new(&[0; 32]));
+            let opener = std::mem::replace(&mut self.v.opener, Opener::new(&unused_key()));
             let (mut s, mut opener, service, paste, ended) = (self.v.s.try_clone().unwrap(), opener, self.service.clone(), self.paste.clone(), self.ended.clone());
             self.reader = Some(thread::spawn(move || {
                 while let Ok(pt) = opener.read_record(&mut s, &mut Vec::new()) {
@@ -1849,5 +1984,131 @@ mod tests {
         assert!(d.finished && d.cursor_stopped);
         // The desk, this test and nobody else: no receiver thread is left that could apply input.
         assert_eq!(Arc::strong_count(&desk.0), 1);
+    }
+
+    /// The real viewer: what it shows, and where the video comes from.
+    #[derive(Debug, PartialEq)]
+    enum Shown {
+        Udp(bool),
+        Config(u16),
+        Frame { keyframe: bool, us: u64 },
+    }
+
+    #[test]
+    fn the_video_moves_to_udp_and_back() {
+        use crate::net::{Connection, NetEvent};
+        use crate::udp::wire::Control;
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420 | crate::protocol::CAP_UDP_VIDEO);
+        let random = || crate::identity::Identity::generate().public();
+        let (sealer, opener) = (std::mem::replace(&mut v.sealer, Sealer::new(&random())), std::mem::replace(&mut v.opener, Opener::new(&random())));
+        let mut c = Connection::after_handshake(v.s.try_clone().unwrap(), sealer, opener);
+        let (tx, rx) = mpsc::channel();
+        let receiver = c.spawn_receiver(move |e| {
+            let _ = tx.send(match e {
+                NetEvent::VideoPath(on) => Shown::Udp(on),
+                NetEvent::Msg(HostMsg::VideoConfig(c)) => Shown::Config(c.width),
+                NetEvent::Msg(HostMsg::VideoFrame { flags, capture_time_us: us, .. }) => Shown::Frame { keyframe: flags & FRAME_FLAG_KEYFRAME != 0, us },
+                _ => return,
+            });
+        });
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // It starts on TCP.
+        while next() != Shown::Udp(true) {}
+        let Shown::Frame { keyframe: true, .. } = next() else { panic!("a path starts with a keyframe") };
+        let show = |us: u64| {
+            desk.desk().pictures.push(us);
+            loop {
+                match next() {
+                    Shown::Frame { us: u, keyframe } if u == us => return keyframe,
+                    Shown::Frame { .. } => {}
+                    e => panic!("{e:?}"),
+                }
+            }
+        };
+        for us in 5000..5020 {
+            assert!(!show(us));
+        }
+        // Another size: its configuration comes first, then a keyframe.
+        c.sender.send(&ClientMsg::ViewSize { view_w: 1280, view_h: 720 }).unwrap();
+        while next() != Shown::Config(1280) {}
+        assert!(matches!(next(), Shown::Frame { keyframe: true, .. }));
+        assert!(!show(6000));
+        // The viewer gives the path up.
+        c.sender.send_plaintext(&Control::Close { epoch: 2, reason: 2 }.encode()).unwrap();
+        while next() != Shown::Udp(false) {}
+        while next() != Shown::Config(1280) {}
+        assert!(matches!(next(), Shown::Frame { keyframe: true, .. }));
+        assert!(!show(7000));
+        c.sender.shutdown();
+        v.join();
+        receiver.join().unwrap();
+    }
+
+    /// Reports a queue on the path until the encoder's bitrate falls.
+    fn congested(live: bool) -> Vec<u32> {
+        use crate::udp::{crypto, wire::*};
+        let desk = Fake::default();
+        desk.desk().live_bitrate = live;
+        let mut v = Viewer::new(&desk, CAP_H264_420 | crate::protocol::CAP_UDP_VIDEO);
+        let raw = |v: &mut Viewer, t: u8| loop {
+            let m = v.opener.read_record(&mut v.s, &mut Vec::new()).unwrap().to_vec();
+            if m[0] == t {
+                return Control::decode(&m).unwrap();
+            }
+        };
+        let Control::Offer(o) = raw(&mut v, OFFER) else { panic!() };
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        udp.connect(("127.0.0.1", o.port)).unwrap();
+        let answer = v.sealer.seal(&Control::Answer(udp.local_addr().unwrap().port()).encode());
+        v.s.write_all(&answer).unwrap();
+        // The rest of what comes on TCP isn't looked at.
+        let mut tcp = v.s.try_clone().unwrap();
+        thread::spawn(move || std::io::copy(&mut tcp, &mut std::io::sink()));
+        let (host, me) = (crypto::Key::new(&o.h2c, o.conn_id), crypto::Key::new(&o.c2h, o.conn_id));
+        let (mut replay, mut seq, mut packets, mut us) = (crypto::Replay::default(), 0, 0, 10_000);
+        let mut say = |p: Payload| {
+            udp.send(&me.seal(seq, &p.encode())).unwrap();
+            seq += 1;
+        };
+        let start = Instant::now();
+        let first = desk.desk().configured.len();
+        let mut buf = [0; 1453];
+        loop {
+            let done = { let d = desk.desk(); !d.bitrates.is_empty() || d.configured.len() > first.max(1) };
+            if done {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(12), "the bitrate never fell");
+            us += 1;
+            desk.desk().pictures.push(us);
+            let Ok(n) = udp.recv(&mut buf) else { continue };
+            packets += 1;
+            let mut next = None;
+            match Payload::decode(host.open(&mut buf[..n], &mut replay).unwrap(), 1151, true).unwrap() {
+                Payload::Probe { ack: false, id, sent } => say(Payload::Probe { ack: true, id, sent }),
+                Payload::Fragment(f) => next = Some((f.epoch, f.seq + 1)),
+                _ => {}
+            }
+            if let Some((epoch, next)) = next {
+                say(Payload::Feedback(Feedback { epoch, next, highest: replay.highest, packets, bytes: 0, delay: 40_000, resync_after: u32::MAX, nacks: vec![] }));
+            }
+        }
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        let d = desk.desk();
+        let full = d.configured[0].kbps;
+        assert!(d.configured.iter().all(|p| p.kbps <= full));
+        [vec![full], d.bitrates.clone(), d.configured[1..].iter().map(|p| p.kbps).collect()].concat()
+    }
+
+    #[test]
+    fn the_encoder_follows_the_udp_path_s_bitrate() {
+        let r = congested(true);
+        assert_eq!(r[1], (f64::from(r[0]) * 0.8) as u32, "{r:?}");
+        // One that can't is built again, once the difference is worth it.
+        let r = congested(false);
+        assert!(r[1] < r[0] * 3 / 4, "{r:?}");
     }
 }

@@ -542,6 +542,13 @@ impl Encoder {
     }
 
     /// Inputs handed to the encoder whose output hasn't come out yet.
+    /// Changes the bitrate of the running encoder. False = it can't.
+    pub fn set_bitrate(&mut self, kbps: u32) -> bool {
+        // Hardware encoders take this between frames (it is one of the settings Windows requires them
+        // to change while they run); some software ones refuse.
+        self.codec_api.as_ref().is_some_and(|api| unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps.saturating_mul(1000))) }.is_ok())
+    }
+
     pub fn in_flight(&self) -> usize {
         self.in_flight.pending().count()
     }

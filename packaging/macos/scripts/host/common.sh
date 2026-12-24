@@ -9,20 +9,29 @@ AGENT="/Library/LaunchAgents/$LABEL.plist"
 
 log() { echo "glide $(basename "$0"): $*"; }
 
-# Runs a command, killing it after $1 seconds (Installer must never hang on us).
+# Runs a command, killing it after $1 seconds (Installer must never hang on us, whatever a user has
+# put in their home). SIGKILL to the command's whole process group: a program can ignore SIGTERM. And
+# its output goes through files: a process that left the group would otherwise keep $(with_timeout …)
+# waiting for as long as it holds the pipe.
 # Explicit `<&0` keeps piped stdin intact in macOS /bin/bash 3.2 (which otherwise redirects a
 # backgrounded command's stdin to /dev/null).
 with_timeout() {
-  local secs="$1" pid="" watcher="" rc=0
+  local secs="$1" pid="" watcher="" rc=0 dir=""
   shift
-  "$@" <&0 &
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/glide-pkg.XXXXXX")" || return 1
+  set -m   # gives the command its own process group
+  "$@" <&0 >"$dir/out" 2>"$dir/err" &
   pid=$!
+  set +m
   # The watcher must not hold the caller's stdout: $(with_timeout …) would wait for its sleep.
-  ( sleep "$secs"; kill "$pid" 2>/dev/null ) >/dev/null 2>&1 &
+  ( sleep "$secs"; kill -KILL -- "-$pid" 2>/dev/null ) >/dev/null 2>&1 &
   watcher=$!
   wait "$pid" 2>/dev/null || rc=$?
   kill "$watcher" 2>/dev/null
   wait "$watcher" 2>/dev/null
+  head -c 65536 "$dir/out"
+  head -c 65536 "$dir/err" >&2
+  rm -rf "$dir"
   return "$rc"
 }
 
