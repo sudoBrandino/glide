@@ -69,6 +69,9 @@
   --udp-ignore-resync (implies --udp-abandon) then ignores that request and logs PASS or WARN
   for whether the viewer sends UdpClose reason 2. Failed paths retry with fresh offers after
   10, 30 and 90 s. --selftest includes an impaired UDP loopback.
+- Every display at once (§13, caps bit 29): the same video for each display the viewer opens a stream
+  for, with --displays N to choose from and up to --max-streams beside the first (0 = a host that can't).
+  Over UDP each has a path of its own. --display-unplug-after also ends such a stream.
 
 Usage:
   python3 tools/mock_host.py [--port 7421 | --connect HOST:PORT [--once]] [--fps 60]
@@ -90,6 +93,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import glide_noise as gn  # noqa: E402
+import glide_streams as gs  # noqa: E402
 import glide_udp as gu  # noqa: E402
 import glide_pads as gpads  # noqa: E402
 T0 = time.monotonic_ns()
@@ -479,6 +483,7 @@ def selftest():
     sk_selftest(check)
     usb_selftest(check)
     udp_selftest(check)
+    stream_selftest(check)
     check(crc8(b"123456789") == 0xF4, "CRC-8/SMBUS check value")
     check("".join(map(str, block_bits(0x12345678, 1, 5))) == BLOCK_REF, "block code reference bits (docs/LATENCY.md)")
     ft = frame_timing(7, 1_000_000, 1, 1_001_500, 1_001_600, 1_009_800, 1_009_900, 1_010_100)
@@ -3658,6 +3663,9 @@ class Session:
         self.file_clips = collections.OrderedDict()  # clip id -> dict(paths, items: None until listed)
         self.fetches = {}  # fetch id -> dict(acked, over)
         self.timing = False
+        self.max_streams = 0  # §13: extra streams this session may have; 0 = not negotiated
+        self.extras = {}  # §13: number -> ExtraStream
+        self.hybrid = self.paused = False
 
     def recv_exact(self, n):
         buf = bytearray()
@@ -3813,7 +3821,7 @@ class Session:
                 st = argparse.Namespace(w=pw, h=ph, codec=1, chroma=0, path="latency-pattern (live)")
             else:
                 st = self.streams["hevc"] if self.hybrid else self.pick_stream(caps, mode)
-            self.caps = caps
+            self.caps, self.current = caps, st
             host = self.args.name.encode()
             self.send_msg(bytes([0x02]) + struct.pack("<H", 2) + struct.pack("<H", len(host)) + host + self.config_body(st))
             if self.args.host_type != "none":  # none = a host before 0.9.6
@@ -3857,6 +3865,10 @@ class Session:
             if caps & CAP_DISPLAYS:
                 self.mock_displays = [BUILTIN, DELL_A, DELL_B, VIRTUAL][:max(1, min(self.args.displays, 4))]
                 self.streamed, self.selected = BUILTIN["id"], 0
+                if caps & gs.CAP_STREAMS and self.args.max_streams and not self.args.latency_pattern:
+                    self.max_streams = self.args.max_streams
+                    self.send_msg(gs.caps(self.max_streams))
+                    log(f"{self.addr}: every display at once negotiated (caps bit 29): up to {self.max_streams} extra streams")
                 self.send_display_list()
                 log(f"{self.addr}: display selection negotiated (caps bit 13): {len(self.mock_displays)} displays")
                 if self.args.display_unplug_after > 0:
@@ -3878,6 +3890,8 @@ class Session:
             log(f"{self.addr}: error: {type(e).__name__}: {e}")
         finally:
             self.alive = False
+            for x in list(self.extras.values()):
+                x.alive = False
             if self.udp:
                 self.udp.close()
             try:
@@ -3976,6 +3990,10 @@ class Session:
         last_switch = time.monotonic()
         try:
             while self.alive:
+                if self.paused:  # §13 StreamClose(0)
+                    nxt = time.monotonic() + .02
+                    self.wait_frame(nxt)
+                    continue
                 if self.args.switch_every and time.monotonic() - last_switch > self.args.switch_every:
                     last_switch = time.monotonic()
                     opts = [s for k, s in self.streams.items() if s is not st and (
@@ -3987,6 +4005,7 @@ class Session:
                 switched = self.switch_to is not None
                 if switched:
                     st, self.switch_to = self.switch_to, None
+                    self.current = st
                 reset = self.video_path(st, switched) or self.restart.is_set()
                 if reset:
                     self.restart.clear()
@@ -4570,7 +4589,7 @@ class Session:
     def send_display_list(self):
         with self.lock:
             ds = list(self.mock_displays)
-        self.send_msg(display_list(self.streamed, self.selected, ds))
+        self.send_msg(display_list(0 if self.paused else self.streamed, self.selected, ds))
 
     def on_select_display(self, did):
         ids = [d["id"] for d in self.mock_displays]
@@ -4580,10 +4599,65 @@ class Session:
             return
         self.selected = did
         self.streamed = did or BUILTIN["id"]
+        if self.paused:  # §13: answered when the main stream goes on
+            log(f"{self.addr}: SelectDisplay {did or 'automatic'} noted for the paused main stream")
+            return
+        self.end_extras(lambda x: x.display == self.streamed, gs.R_TAKEN)
         name = next(d["name"] for d in self.mock_displays if d["id"] == self.streamed)
         log(f"{self.addr}: SelectDisplay {did or 'automatic'} -> streaming {self.streamed} {name!r} (video unchanged)")
         self.send_display_list()
         self.send_msg(display_changed(self.streamed, REASON_SELECTED, did))
+
+    # Every display at once (§13).
+
+    def end_extras(self, which, reason):
+        for n, x in list(self.extras.items()):
+            if which(x):
+                self.extras.pop(n).end(reason)
+
+    def open_refused(self, display):
+        """Why an extra stream of a display can't start, or None."""
+        if display not in [d["id"] for d in self.mock_displays]:
+            return gs.R_NO_DISPLAY
+        if any(x.display == display for x in self.extras.values()) or display == self.streamed and not self.paused:
+            return gs.R_TAKEN
+        return gs.R_FULL if len(self.extras) >= self.max_streams else None
+
+    def on_stream(self, m):
+        if not self.max_streams:
+            log(f"{self.addr}: {m[0]:#x} dropped: every display at once isn't negotiated")
+            return
+        try:
+            kind, f = gs.decode(m, False)
+        except gs.DecodeError as e:
+            log(f"{self.addr}: {m[0]:#x} dropped: {e}")
+            return
+        n, x = f["stream"], self.extras.get(f["stream"])
+        if kind == "StreamData":
+            if x:
+                x.on_inner(bytes.fromhex(f["inner"]))
+            return
+        log(f"{self.addr}: {kind} {f}")
+        if kind == "StreamOpen" and n == 0:
+            if self.paused:
+                self.end_extras(lambda x: x.display == self.streamed, gs.R_TAKEN)
+                self.paused = False
+                self.send_msg(gs.state(0, True, self.streamed))
+                self.send_display_list()
+                self.send_msg(b"\x03" + self.config_body(self.current))
+                self.restart.set()
+        elif kind == "StreamOpen" and not x:
+            why = self.open_refused(f["display_id"])
+            if why is None:
+                self.extras[n] = ExtraStream(self, n, f["display_id"])
+            else:
+                self.send_msg(gs.state(n, False, f["display_id"], why))
+        elif kind == "StreamClose" and n == 0 and not self.paused:
+            self.paused = True
+            self.send_msg(gs.state(0, False, 0))
+            self.send_display_list()
+        elif kind == "StreamClose" and x:
+            self.extras.pop(n).end(gs.R_ASKED)
 
     def display_hotplug_loop(self):
         n = self.args.display_unplug_after
@@ -4595,6 +4669,8 @@ class Session:
             log(f"{self.addr}: hot-plug: unplugging {sel['name']!r} ({sel['id']})")
             with self.lock:
                 self.mock_displays = [d for d in self.mock_displays if d is not sel]
+            self.end_extras(lambda x: x.display == sel["id"], gs.R_NO_DISPLAY)
+            self.end_extras(lambda x: x.display == BUILTIN["id"], gs.R_TAKEN)
             self.streamed = BUILTIN["id"]
             self.send_display_list()
             self.send_msg(display_changed(self.streamed, REASON_FALLBACK, sel["id"]))
@@ -4699,6 +4775,8 @@ class Session:
                     log(f"{self.addr}: UdpAnswer port {answer['port']}")
             elif t == gu.MSG_UDP_CLOSE:
                 self.on_udp_close(m)
+            elif 0xE8 <= t <= 0xEF:
+                self.on_stream(m)
             elif t == 0x20:
                 log(f"{self.addr}: RequestKeyframe -> restarting stream at first keyframe")
                 self.restart.set()
@@ -4726,6 +4804,8 @@ class Session:
                     udp.set_rate(kbps)
                 try:
                     self.switch_to = self.pick_stream(self.caps, mode)
+                    for x in list(self.extras.values()):
+                        x.switch_to = self.switch_to
                 except ValueError as e:
                     log(f"{self.addr}: {e}")
             else:
@@ -4745,6 +4825,102 @@ class Session:
             self.send_msg(gpads.pad_rumble(f["pad"], 65535 if on else 0, 0))
         if not self.args.quiet_input:
             log(f"{self.addr}: {kind} {f}")
+
+
+class ExtraStream(Session):
+    """An extra stream (§13): the video part of a session once more, for another display. What it says
+    travels in StreamData, but for its UDP path."""
+
+    def __init__(self, session, number, display):
+        super().__init__(session.sock, f"{session.addr} stream {number}", session.args, session.streams, session.trust, session.listener)
+        self.session, self.number, self.display = session, number, display
+        self.caps, self.hybrid, self.kbps = session.caps, session.hybrid, session.kbps
+        self.sharp_idrs = getattr(session, "sharp_idrs", [])
+        self.send_lock = threading.Lock()
+        st = session.current
+        session.send_msg(gs.state(number, True, display))
+        self.send_msg(b"\x03" + self.config_body(st))
+        if self.hybrid:
+            self.send_msg(b"\x04" + self.config_body(self.streams["hevc444"]))
+        if session.udp:
+            self.offer_udp()
+        threading.Thread(target=self.video_loop, args=(st,), daemon=True).start()
+
+    def send_msg(self, pt):
+        with self.send_lock:
+            if self.alive:  # nothing about it after its StreamState closed
+                self.session.send_msg(gs.data(self.number, pt))
+
+    def end(self, reason):
+        with self.send_lock:
+            self.alive = False
+            self.session.send_msg(gs.state(self.number, False, self.display, reason))
+        if self.udp:
+            self.udp.close()
+        log(f"{self.addr}: ended, reason {reason}; sent {self.stats['frames']} frames of display {self.display}")
+
+    def on_inner(self, m):
+        t = m[0]
+        if t == 0x10 and len(m) == 9:
+            x, y = struct.unpack("<ff", m[1:9])
+            if not self.args.quiet_input:
+                log(f"{self.addr}: MouseMove x={x:.4f} y={y:.4f} on display {self.display}")
+        elif t == 0x15 and len(m) == 5:
+            log(f"{self.addr}: ViewSize {'%dx%d' % struct.unpack('<HH', m[1:5])}")
+        elif t == 0x20:
+            self.restart.set()
+        elif t == gu.MSG_UDP_ANSWER:
+            if self.udp and self.udp.answer is None:
+                self.udp.answer = time.monotonic(), gu.dec_udp_answer(m)["port"]
+        elif t == gu.MSG_UDP_CLOSE:
+            self.on_udp_close(m)
+
+
+def stream_selftest(check):
+    """§13 as a viewer sees it: what a session answers, without a connection."""
+    args = argparse.Namespace(fps=200.0, switch_every=0, hybrid_period=60, quiet_input=True, max_streams=2)
+    clip = argparse.Namespace(w=640, h=480, codec=2, chroma=0, path="-", aus=[(b"key", True), (b"delta", False)])
+    sent = []
+    s = Session(None, "selftest", args, {"h264": clip}, None)
+    s.send_msg = sent.append
+    s.caps, s.current, s.max_streams = 4 | CAP_DISPLAYS | gs.CAP_STREAMS, clip, 2
+    s.mock_displays, s.streamed, s.selected = [BUILTIN, DELL_A, DELL_B, VIRTUAL], BUILTIN["id"], 0
+    a, b, c = (d["id"] for d in (DELL_A, DELL_B, VIRTUAL))
+
+    def states():
+        got = [gs.decode(m, True)[1] for m in sent if m[0] == gs.MSG_STATE]
+        return [(g["stream"], g["open"], g["display_id"], g["reason"]) for g in got]
+
+    def inner(n):
+        return [m[2] for m in list(sent) if m[0] == gs.MSG_DATA and m[1] == n]
+
+    s.on_stream(gs.open_(1, a, 640, 480))
+    deadline = time.monotonic() + 5
+    while inner(1).count(0x40) < 3 and time.monotonic() < deadline:
+        time.sleep(.005)
+    check(states() == [(1, 1, a, 0)] and inner(1)[0] == 0x03 and 0x40 in inner(1), "a stream opens: StreamState, VideoConfig, frames")
+    s.on_stream(gs.open_(1, b, 640, 480))
+    check(len(states()) == 1, "StreamOpen for a number in use is dropped")
+    s.on_stream(gs.open_(2, 999, 640, 480))
+    s.on_stream(gs.open_(2, a, 640, 480))
+    s.on_stream(gs.open_(2, BUILTIN["id"], 640, 480))
+    s.on_stream(gs.open_(2, b, 640, 480))
+    s.on_stream(gs.open_(3, c, 640, 480))
+    check([x[3] for x in states()[1:4]] == [gs.R_NO_DISPLAY, gs.R_TAKEN, gs.R_TAKEN]
+          and states()[4:] == [(2, 1, b, 0), (3, 0, c, gs.R_FULL)], "refusals: no such display, taken, too many")
+    s.on_select_display(b)
+    check(states()[-1] == (2, 0, b, gs.R_TAKEN) and sent[-1][0] == 0x07, "the main stream takes a display from another")
+    s.on_stream(gs.close(0))
+    check(states()[-1] == (0, 0, 0, 0) and s.paused and display_decode(sent[-1])[1]["streamed"] == 0, "StreamClose(0) pauses the main stream")
+    s.on_stream(gs.open_(0, 0, 640, 480))
+    check(states()[-1] == (0, 1, b, 0) and not s.paused and sent[-1][0] == 0x03, "StreamOpen(0) lets it go on")
+    s.on_stream(gs.close(1))
+    at = len(sent)
+    time.sleep(.05)
+    check(states()[-1] == (1, 0, a, gs.R_ASKED) and len(sent) == at and not s.extras, "nothing comes after StreamState closed")
+    s.max_streams = 0
+    s.on_stream(gs.open_(1, a, 640, 480))
+    check(len(sent) == at, "without the capability it is dropped")
 
 
 def main():
@@ -4803,6 +4979,8 @@ def main():
     ap.add_argument("--file-vectors", metavar="OUT", help="write docs/file-transfer-vectors.json to OUT and exit")
     ap.add_argument("--display-vectors", metavar="OUT", help="write docs/display-vectors.json to OUT and exit")
     ap.add_argument("--displays", type=int, default=2, help="number of Mac displays to pretend (§3.5, caps bit 13; 1-4)")
+    ap.add_argument("--max-streams", type=int, default=3, metavar="N",
+                    help="displays to stream beside the first at the same time (§13, caps bit 29); 0 = a host that can't")
     ap.add_argument("--display-unplug-after", type=float, default=0, metavar="SECONDS",
                     help="unplug the selected external display after N s, plug it back N s later (§3.5 hot-plug)")
     ap.add_argument("--input-vectors", metavar="OUT", help="write docs/input-vectors.json to OUT and exit")
