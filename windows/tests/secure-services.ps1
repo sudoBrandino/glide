@@ -578,6 +578,7 @@ try {
     Start-Session $env:USERNAME
     $twice = Get-UserSessions $env:USERNAME
     $good = Wait-For { (Get-Places admin).Count -eq 2 }
+    $places = @($places) + @(Get-Places admin)
     Check 'signed in twice: two pipes' ($good -and $twice.Count -eq 2 -and $twice -contains $here) "sessions $twice", "places $(Get-Places admin)"
     foreach ($s in $twice) {
         $r = Probe-System "in $s status"
