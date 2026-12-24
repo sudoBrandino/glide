@@ -545,14 +545,14 @@ impl AuditQueue {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cloud::client::fake::FakeHttp;
     use crate::cloud::transport::{Http, Request, Response, WebSocket, WsConnectError};
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
-    fn take(q: &AuditQueue) -> Vec<AuditEvent> {
+    pub(crate) fn take(q: &AuditQueue) -> Vec<AuditEvent> {
         q.lock().batch().events
     }
 

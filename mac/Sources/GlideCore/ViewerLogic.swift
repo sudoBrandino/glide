@@ -155,11 +155,66 @@ public struct ScrollAccumulator {
 
 /// The viewer's ClientHello (PROTOCOL.md §3): HEVC 4:2:0 and H.264, the features the viewer has, fast mode.
 public enum ViewerHello {
-    public static let caps: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState]
+    /// `clipboard`: whether clipboard sync is on, and with it the privacy marks (PROTOCOL.md §5).
+    public static func caps(clipboard: Bool) -> CodecCaps {
+        var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState]
+        if clipboard { c.formUnion([.clipboard, .clipboardPrivacy]) }
+        return c
+    }
 
-    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String) -> ClientMessage {
-        .hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
+    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool) -> ClientMessage {
+        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
                mode: .fast, maxFps: UInt8(clamping: max(maxFps, 1)), name: name)
+    }
+}
+
+/// Where clipboard sync with the computer being controlled stands (PROTOCOL.md §5).
+public struct ViewerClipboard: Equatable, Sendable {
+    public struct Offer: Equatable, Sendable {
+        public var formats: UInt32
+        public var maxBytes: Int
+        public var privacy: Bool { formats & ClipboardData.capsPrivacy != 0 }
+    }
+
+    /// What a change of the setting takes.
+    public enum Change: Equatable, Sendable { case none, start(Offer), stop, reconnect }
+
+    /// The setting (viewer.json `clipboard`).
+    public private(set) var on: Bool
+    /// This connection's ClientHello asked for it.
+    public private(set) var asked = false
+    /// The other computer's `ClipboardCaps`.
+    public private(set) var offer: Offer?
+
+    public init(on: Bool) { self.on = on }
+
+    /// `caps`: what this connection's ClientHello says, with a managed session's permissions applied.
+    public mutating func hello(_ caps: CodecCaps) { asked = caps.contains(.clipboard); offer = nil }
+
+    /// The host's answer. nil = nothing to start (it is off here, or this connection didn't ask).
+    public mutating func offered(formats: UInt32, maxBytes: UInt32) -> Offer? {
+        guard asked else { return nil }
+        let o = Offer(formats: formats, maxBytes: min(Int(maxBytes), ClipboardData.maxBytes))
+        offer = o
+        return on ? o : nil
+    }
+
+    public mutating func ended() { asked = false; offer = nil }
+
+    /// `streaming`: a session runs, and it may be connected again to change what was negotiated.
+    public mutating func set(_ on: Bool, streaming: Bool) -> Change {
+        guard on != self.on else { return .none }
+        self.on = on
+        if !on { return offer == nil ? .none : .stop }
+        if let offer { return .start(offer) }
+        return streaming && !asked ? .reconnect : .none
+    }
+
+    /// The checkmark in the menu. nil = this session has none: the organization doesn't allow it
+    /// (`allowed`), or the other computer was asked and offers none (an older Glide, or off there).
+    public func checked(streaming: Bool, allowed: Bool) -> Bool? {
+        guard allowed, !(streaming && asked && offer == nil) else { return nil }
+        return on
     }
 }
 

@@ -271,6 +271,8 @@ pub struct Authed {
     pub conn_id: u64,
     /// Managed session: the grant this viewer was admitted with (permissions, user).
     pub grant: Option<Grant>,
+    /// Managed session: where what was transferred is recorded.
+    pub audit: Option<Arc<crate::cloud::audit::AuditQueue>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,7 +412,7 @@ pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, 
                 super::log(&s);
             }
             let _ = stream.set_read_timeout(None);
-            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant })
+            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant, audit: None })
         }
         Err(f) => {
             let now = Instant::now();
@@ -440,7 +442,7 @@ pub fn accept_relay(stream: TcpStream, session_id: &str, ctx: &HostCtx) -> Resul
     match accept_inner(&stream, peer, ctx, id, Some(session_id)) {
         Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant)) => {
             let _ = stream.set_read_timeout(None);
-            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant })
+            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant, audit: None })
         }
         Err(f) => {
             super::log(&format!("conn {id}: managed session {session_id}: {f}"));

@@ -413,8 +413,8 @@ is created on first run and rewritten when settings change. Most of it is in the
   - **Menu items** (`src/menu_model.rs`):
     - Display ▸ which Mac display to show: Automatic (Mac's main display), one item per display, Next / Previous display. Also in the title-bar (system) menu. With several displays the bar names the one shown, e.g. `mac · DELL U2723QE (2/3)`.
     - Picture ▸ stream mode (Fast / Hybrid / Sharp), stream resolution (Match window / Up to 2560 wide / Up to 1920 wide), Refresh picture, Stats overlay, Latency test.
-    - Mac display mode ▸ Automatic (keep Mac's resolution) / Crisp / Retina / Smooth (each switches the Mac's resolution for the session) / Don't change Mac's resolution, plus a "Now: 1920×1080 Retina" line. This uses `SetDisplayPreference` / `DisplayInfo` (PROTOCOL.md §3.3), applies for the current session, and is disabled for hosts that don't send `DisplayInfo`.
-    - Send to Mac ▸ Spotlight (Cmd+Space), Mission Control (Ctrl+Up), App switcher (Cmd+Tab), Force Quit (Cmd+Opt+Esc), Lock screen (Ctrl+Cmd+Q), Screenshot (Cmd+Shift+5).
+    - Mac display mode ▸ (not when the host says it isn't a Mac, PROTOCOL.md §3.8) Automatic (keep Mac's resolution) / Crisp / Retina / Smooth (each switches the Mac's resolution for the session) / Don't change Mac's resolution, plus a "Now: 1920×1080 Retina" line. This uses `SetDisplayPreference` / `DisplayInfo` (PROTOCOL.md §3.3), applies for the current session, and is disabled for hosts that don't send `DisplayInfo`.
+    - Send to Mac ▸ (the same) Spotlight (Cmd+Space), Mission Control (Ctrl+Up), App switcher (Cmd+Tab), Force Quit (Cmd+Opt+Esc), Lock screen (Ctrl+Cmd+Q), Screenshot (Cmd+Shift+5).
     - Files ▸ Send files / Send folder to the Mac… (enabled while the host accepts files), Receive files copied on the Mac, Cancel file transfer, Open received files folder.
     - USB devices on *host* ▸ (when this PC allows it; see docs/USB_REDIRECTION.md).
     - Input ▸ Ctrl as Command (Win as Control), Natural scrolling, Relative mouse (games, 3D), Release keyboard. The first two are saved
@@ -446,7 +446,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   - Tuning (environment): `GLIDE_AUDIO_TARGET_MS` (jitter target, default 30), `GLIDE_AUDIO_FILL_MS` (audio kept
     queued in the device, default 16), `GLIDE_AUDIO_LOWLAT=1` (IAudioClient3 minimum engine period, if the device
     supports one below 10 ms; the CORSAIR headset doesn't).
-- Modifier remap (on by default; turn it off with `--no-ctrl-as-cmd`): Ctrl → Command, Win → Control, Alt → Option.
+- Modifier remap (on by default; turn it off with `--no-ctrl-as-cmd`): Ctrl → Command, Win → Control, Alt → Option. Only for a Mac: a host that says it is a PC or a Linux computer gets the keys as they are.
 - When a key is held, its typematic repeats are sent as repeated `Key down=1` messages.
 - **Clipboard sync** (PROTOCOL.md §5; off with `--no-clipboard`): text and images, both directions,
   while connected to a host that answers caps bit 8 with `ClipboardCaps`.

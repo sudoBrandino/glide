@@ -31,6 +31,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Mac, controlling a PC: you hear what the PC plays, and it follows when you plug in headphones on either
   computer. **Controls → Mute Sound** or ⌃⌥⇧A turns it off; the Mac remembers that. Needs this version
   on both computers.
+- Mac, controlling a PC: copy on one computer and paste on the other, text and images, both ways.
+  Passwords from password managers aren't sent unless you turn that on in Settings → General.
+  **Controls → Clipboard Sync** turns it off. Needs this version on both computers.
 - Mac, controlling a PC: a relative mouse for games and 3D programs, under **Controls → Input** or with
   ⌃⌥⇧G. The view keeps turning instead of stopping at the edge of the picture. Needs this version on
   both computers.
@@ -68,6 +71,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
     same one, is gone. Every keyboard
     shortcut is the same and is still shown beside its entry.
   - The menus of the icon beside the clock match.
+- Windows, controlling a PC or a Linux computer: Ctrl+C, Ctrl+V and the other shortcuts now arrive as they
+  are. Before, Ctrl arrived as the Windows key unless you turned "Ctrl as Command" off. The Glide menu also
+  leaves out what only a Mac has (*Mac display mode*, *Send to Mac*), and texts no longer say "the Mac".
+  Needs this version on both computers.
 
 ### Fixed
 
@@ -81,6 +88,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - When a PC you control shows an administrator prompt or its lock screen, the other computer now says
   which of the two it is. In 0.9.5 it only said that the PC is showing a protected screen. Needs this
   version on the PC only.
+- Windows, controlling another computer: while Glide was connected, copying could hang the program you
+  copied in for a second and fail with a message about the clipboard. Glide now waits until the program
+  is done.
 - When a PC you control is locked and shows the clock, nothing you type is sent there any more. Before,
   the first keys of a password could still arrive on the PC's normal desktop. Needs this version on the
   PC only.

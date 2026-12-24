@@ -1074,9 +1074,10 @@ its limit.
   `ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`, or
   `CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard` holding DWORD 0.
 - Linux by default skips content offered with the type `x-kde-passwordManagerHint`, whatever its value.
-- Skipping logs a line without the content. Opt in to syncing such secrets: host.json
-  `"clipboard": {"syncConcealed": true}`; viewer `--clipboard-sync-secrets` or
-  `GLIDE_CLIPBOARD_SYNC_SECRETS=1`.
+- Skipping logs a line without the content. Opt in to syncing such secrets, on the computer they are
+  copied on: a host's host.json `"clipboard": {"syncConcealed": true}`; the Windows viewer's
+  `--clipboard-sync-secrets` or `GLIDE_CLIPBOARD_SYNC_SECRETS=1`; the Mac viewer's viewer.json
+  `"clipboardSecrets": true`.
 
 ### Receiver rules
 
@@ -1091,8 +1092,8 @@ A peer that applies a received `Clipboard` to its local clipboard MUST NOT send 
 Both implementations use the same guards (`ClipboardEchoGuard` in Swift, `EchoGuard` in Rust):
 
 1. **Change marker** — after writing the clipboard, record the OS change marker (macOS
-   `NSPasteboard.changeCount`, Windows `GetClipboardSequenceNumber()`; Windows also checks
-   `GetClipboardOwner()` == the viewer window). A local change whose marker equals the recorded
+   `NSPasteboard.changeCount`, Windows `GetClipboardSequenceNumber()`; the Windows viewer also
+   checks `GetClipboardOwner()` == its own window). A local change whose marker equals the recorded
    one is our own write and is not sent.
 2. **Content hash** — remember a 64-bit FNV-1a hash of the last content sent *or* applied (the
    UTF-8 text if there is text, else the image bytes — the PNG as received/sent, or the raw

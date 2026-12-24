@@ -559,7 +559,10 @@ impl Computers {
             }
             ui.allocate_rect(Rect::from_min_max(top, pos2(area.right(), y)), Sense::hover());
         });
-        ui.ctx().accesskit_node_builder(list_id, |n| n.set_role(Role::List));
+        ui.ctx().accesskit_node_builder(list_id, |n| {
+            n.set_role(Role::List);
+            n.set_label("Computers");
+        });
         self.rows = rows;
         self.focus_list = false;
     }
@@ -656,6 +659,7 @@ impl Computers {
                 self.selected = Some(r.id.clone());
                 self.menu = Some(more_at);
             }
+            ui.ctx().accesskit_node_builder(me.with("more"), |n| n.set_label(format!("More for {}", r.name)));
         }
         if act {
             let mut buttons = ui.new_child(egui::UiBuilder::new().id_salt(me.with("act")).max_rect(at));
@@ -670,6 +674,14 @@ impl Computers {
                     self.connect(r, false, out);
                 }
             }
+            // Read on its own when the keyboard moves there.
+            let of = match label {
+                "Cancel" => format!("Cancel connecting to {}", r.name),
+                "Show window" => format!("Show window of {}", r.name),
+                "Pair" => format!("Pair with {}", r.name),
+                _ => format!("Connect to {}", r.name),
+            };
+            ui.ctx().accesskit_node_builder(me.with("connect"), |n| n.set_label(of));
         }
         if resp.secondary_clicked() && items {
             let at = resp.interact_pointer_pos().unwrap_or(at.center());
@@ -1364,6 +1376,68 @@ mod tests {
         press(&mut w, &mut v, vec![]);
         let got = press(&mut w, &mut v, vec![key(Key::ArrowDown, Modifiers::NONE), key(Key::Enter, Modifiers::NONE)]);
         assert_eq!(got, vec![Action::Connect { id: "b".into(), view_only: false }], "not the one that was selected before");
+    }
+
+    /// A button held for long still works when it is released, as everywhere on Windows, and how
+    /// far apart the clicks of a double-click may be is what Windows says.
+    #[test]
+    fn slow_clicks_count() {
+        for (speed, gap, want) in [(500, 0.7, 0), (900, 0.7, 1)] {
+            let (mut w, mut v) = (Window::new(DARK, (980.0, 680.0), 1.0), view());
+            w.surface.set_double_click(std::time::Duration::from_millis(speed));
+            w.settle(|ui| _ = v.ui(ui));
+            let at = w.place(row_id("b")).left_center() + vec2(80.0, 0.0);
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                for (i, e) in click(at, egui::PointerButton::Primary).into_iter().enumerate() {
+                    w.frame(if i == 0 { gap - 0.1 } else { 0.05 }, e, |ui| out.extend(v.ui(ui)));
+                }
+            }
+            assert_eq!(out.len(), want, "{speed} ms");
+        }
+        let (mut w, mut v) = (Window::new(DARK, (980.0, 680.0), 1.0), view());
+        w.settle(|ui| _ = v.ui(ui));
+        let at = w.place(row_id("b").with("connect")).center();
+        let mut out = Vec::new();
+        for e in click(at, egui::PointerButton::Primary) {
+            w.frame(3.0, e, |ui| out.extend(v.ui(ui)));
+        }
+        assert_eq!(out, [Action::Connect { id: "b".into(), view_only: false }]);
+    }
+
+    /// A screen reader reads a row's button alone: it says which computer it is for.
+    #[test]
+    fn every_button_has_its_own_name() {
+        let (mut w, mut v) = (Window::new(DARK, (980.0, 900.0), 1.0), view());
+        w.surface.enable_accessibility();
+        w.settle(|ui| _ = v.ui(ui));
+        let tree = w.frame(0.1, Vec::new(), |ui| _ = v.ui(ui)).tree.expect("it is described");
+        let names: Vec<&str> = tree.nodes.iter().filter(|(_, n)| n.role() == Role::Button).map(|(_, n)| n.label().expect("a name")).collect();
+        let once: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(once.len(), names.len(), "{names:?}");
+        assert!(names.contains(&"Connect to MacBook Pro") && names.contains(&"Pair with Front desk"), "{names:?}");
+    }
+
+    /// Tab goes round the form's own fields and buttons, and nothing one can't see.
+    #[test]
+    fn tab_stays_on_what_a_sheet_shows() {
+        let (mut w, mut v) = (Window::new(DARK, (980.0, 680.0), 1.0), view());
+        w.settle(|ui| _ = v.ui(ui));
+        press(&mut w, &mut v, vec![key(Key::N, Modifiers::COMMAND)]);
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            press(&mut w, &mut v, vec![key(Key::Tab, Modifiers::NONE)]);
+            let mut now = None;
+            w.frame(0.05, Vec::new(), |ui| {
+                v.ui(ui);
+                now = ui.memory(|m| m.focused());
+            });
+            let now = now.expect("something has the focus");
+            assert!(w.place(now).width() < 900.0, "the whole window has the focus");
+            seen.push(now);
+        }
+        // Address, name, more options, cancel, add.
+        assert_eq!(seen[0], seen[5]);
     }
 
     #[test]

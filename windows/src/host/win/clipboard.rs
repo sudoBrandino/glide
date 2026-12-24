@@ -1,0 +1,422 @@
+//! This PC's clipboard (docs/PROTOCOL.md §5), on a thread of its own: `ClipSync` decides, and the
+//! Win32 code is the viewer's (`win::clipboard`). What the viewer copied stays on the clipboard after
+//! the session: Windows holds it, not Glide.
+
+use crate::clipboard::prepare_with_privacy;
+use crate::host::clipboard::{Apply, ClipSync};
+use crate::host::log;
+use crate::host::session::ClipboardTask;
+use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_TEXT};
+use crate::win::audio::Event;
+use crate::win::clipboard::{Formats, SETTLE_MS};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::w;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::DataExchange::*;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// How long another program may keep the clipboard to itself before Glide gives up on this change.
+const OPEN_LIMIT: Duration = Duration::from_secs(2);
+const OPEN_RETRY_MS: u32 = 30;
+const KINDS: u32 = CLIP_CAPS_TEXT | CLIP_CAPS_PNG;
+
+struct Shared {
+    /// The latest from the viewer, not applied yet.
+    incoming: Mutex<Option<(ClipboardData, ClipboardPrivacy)>>,
+    ended: AtomicBool,
+    /// Signals either.
+    wake: Event,
+}
+
+// SAFETY: an event handle may be used from any thread.
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+impl Shared {
+    fn wake(&self) {
+        // SAFETY: the handle lives as long as `self`.
+        let _ = unsafe { SetEvent(self.wake.0) };
+    }
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+}
+
+pub struct Clipboard(Arc<Shared>);
+
+impl Clipboard {
+    pub fn start(mut sync: ClipSync) -> Result<Clipboard, String> {
+        // SAFETY: plain Win32 calls; the event is closed by `Event`.
+        let wake = Event(unsafe { CreateEventW(None, false, false, None) }.map_err(|e| format!("event: {e}"))?);
+        let shared = Arc::new(Shared { incoming: Mutex::default(), ended: AtomicBool::new(false), wake });
+        sync.start(marker());
+        let s = shared.clone();
+        // Never joined: a program that hands out its content late can hold the thread up.
+        std::thread::Builder::new()
+            .name("glide-clipboard".into())
+            .spawn(move || {
+                if let Err(e) = run(&s, &mut sync) {
+                    log(&format!("clipboard: {e}"));
+                }
+            })
+            .map_err(|e| format!("thread: {e}"))?;
+        Ok(Clipboard(shared))
+    }
+}
+
+impl ClipboardTask for Clipboard {
+    fn apply(&self, d: ClipboardData, privacy: ClipboardPrivacy) {
+        *self.0.incoming.lock().unwrap() = Some((d, privacy));
+        self.0.wake();
+    }
+}
+
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        self.0.ended.store(true, Ordering::SeqCst);
+        self.0.wake();
+    }
+}
+
+/// Changes with the clipboard's content.
+fn marker() -> u64 {
+    // SAFETY: no preconditions.
+    u64::from(unsafe { GetClipboardSequenceNumber() })
+}
+
+/// An invisible window: Windows tells it about changes, and it owns what Glide puts there.
+struct Window(HWND);
+
+impl Window {
+    fn new() -> windows::core::Result<Window> {
+        // SAFETY: a window of a system class, used and destroyed on this thread only.
+        unsafe {
+            let w = Window(CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Glide clipboard"), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)?);
+            AddClipboardFormatListener(w.0)?;
+            Ok(w)
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: see `new`.
+        unsafe {
+            let _ = RemoveClipboardFormatListener(self.0);
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
+    let c = Desk { window: Window::new().map_err(|e| format!("no clipboard window: {e}"))?, formats: Formats::register(), s };
+    // When to look at what was copied here. Something may have been copied before the window listened.
+    let mut look_at = Some(Instant::now());
+    loop {
+        if s.ended() {
+            return Ok(());
+        }
+        // Before looking at what was copied here: of two copies at the same time, both computers end
+        // up with the viewer's.
+        let incoming = s.incoming.lock().unwrap().take();
+        if let Some((d, privacy)) = incoming {
+            c.apply(sync, d, privacy);
+        }
+        let left = look_at.map(|t| t.saturating_duration_since(Instant::now()));
+        if left == Some(Duration::ZERO) {
+            look_at = None;
+            c.look(sync);
+            continue;
+        }
+        // Rounded up, so that it doesn't wake just before the time.
+        let wait = left.map_or(INFINITE, |d| d.as_millis() as u32 + 1);
+        // SAFETY: waits for the event or a message, and takes this thread's messages.
+        unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&[s.wake.0]), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                if m.message == WM_CLIPBOARDUPDATE {
+                    look_at = Some(Instant::now() + Duration::from_millis(SETTLE_MS.into()));
+                }
+                DispatchMessageW(&m);
+            }
+        }
+    }
+}
+
+/// Lets other programs' messages to this thread's window through for up to `ms`. A program that empties
+/// the clipboard tells its owner and waits for that, so an owner's thread may never just sleep or work.
+fn pause(ms: u32) {
+    // SAFETY: `PeekMessageW` delivers what was sent; posted messages stay in the queue.
+    unsafe {
+        MsgWaitForMultipleObjectsEx(None, ms, QS_SENDMESSAGE, MWMO_NONE);
+        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+    }
+}
+
+struct Desk<'a> {
+    window: Window,
+    formats: Formats,
+    s: &'a Shared,
+}
+
+impl Desk<'_> {
+    /// Runs `f`, which can take a while, on another thread.
+    fn aside<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|t| {
+            let h = t.spawn(f);
+            while !h.is_finished() {
+                pause(2);
+            }
+            h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+        })
+    }
+
+    /// False = the session is over, or another program keeps the clipboard.
+    fn open(&self) -> bool {
+        let until = Instant::now() + OPEN_LIMIT;
+        while !self.s.ended() {
+            // SAFETY: closed by the callers, on this thread.
+            if unsafe { OpenClipboard(Some(self.window.0)) }.is_ok() {
+                return true;
+            }
+            if Instant::now() >= until {
+                log("clipboard: another program keeps it locked; giving up on this change");
+                return false;
+            }
+            pause(OPEN_RETRY_MS);
+        }
+        false
+    }
+
+    /// The clipboard may have changed.
+    fn look(&self, sync: &mut ClipSync) {
+        if !self.open() {
+            return;
+        }
+        let at = marker();
+        // SAFETY: the clipboard is open, and closed here on every way out.
+        let read = unsafe {
+            let read = if CountClipboardFormats() == 0 {
+                Err(())
+            } else {
+                let private = self.formats.private().is_some();
+                Ok(sync.changed(at, private).then(|| self.formats.content(KINDS, CLIPBOARD_MAX_BYTES)).flatten().map(|c| (c, private)))
+            };
+            // Programs that hand out their content only when it's read change the marker by that.
+            let at = marker();
+            let _ = CloseClipboard();
+            read.map(|r| (r, at))
+        };
+        match read {
+            Err(()) => sync.emptied(at),
+            Ok((Some((clip, private)), at)) => self.aside(|| sync.local(clip, private, at)),
+            Ok((None, _)) => {}
+        }
+    }
+
+    fn apply(&self, sync: &mut ClipSync, d: ClipboardData, privacy: ClipboardPrivacy) {
+        let (seq, at) = (d.seq, marker());
+        let (d, privacy) = match sync.incoming(d, privacy, at) {
+            None => return,
+            Some(Apply::Clear) => (ClipboardData { seq, ..Default::default() }, ClipboardPrivacy::Clear),
+            Some(Apply::Set { text, png, concealed }) => {
+                (ClipboardData { seq, text, png }, if concealed { ClipboardPrivacy::Concealed } else { ClipboardPrivacy::Ordinary })
+            }
+        };
+        let p = match self.aside(|| prepare_with_privacy(&d, privacy)) {
+            Ok(p) => p,
+            Err(e) => return log(&format!("clipboard: {e}")),
+        };
+        if !self.open() {
+            return;
+        }
+        // SAFETY: the clipboard is open, and closed on both ways.
+        let written = unsafe {
+            if privacy == ClipboardPrivacy::Clear && marker() != at {
+                let _ = CloseClipboard();
+                return; // somebody copied something else in between
+            }
+            self.formats.write_and_close(self.window.0, &p)
+        };
+        match written {
+            Ok((all, at)) => {
+                if !all {
+                    log("clipboard: Windows didn't take every format of what the viewer copied");
+                }
+                sync.applied(at);
+            }
+            Err(e) => log(&format!("clipboard: what the viewer copied was not applied: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::{dib_to_rgba, rgba_to_dib, rgba_to_png, Rgba};
+    use crate::host::clipboard::tests::Peer;
+    use crate::protocol::HostMsg;
+    use crate::win::clipboard::CF_UNICODETEXT;
+
+    /// Like a program that is idle: Glide can take the clipboard from it meanwhile.
+    fn rest(ms: u64) {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < until {
+            pause(5);
+        }
+    }
+
+    /// Another program: its own window, and its own thread's clipboard access.
+    struct App(Window, Formats);
+
+    impl App {
+        fn new() -> App {
+            App(Window::new().unwrap(), Formats::register())
+        }
+
+        fn open(&self) {
+            let until = Instant::now() + OPEN_LIMIT;
+            while unsafe { OpenClipboard(Some(self.0 .0)) }.is_err() {
+                assert!(Instant::now() < until, "the clipboard stays locked");
+                pause(5);
+            }
+        }
+
+        fn copy(&self, d: &ClipboardData, privacy: ClipboardPrivacy) {
+            let p = prepare_with_privacy(d, privacy).unwrap();
+            self.open();
+            assert!(unsafe { self.1.write_and_close(self.0 .0, &p) }.unwrap().0);
+        }
+
+        fn clear(&self) {
+            self.open();
+            unsafe {
+                EmptyClipboard().unwrap();
+                CloseClipboard().unwrap();
+            }
+        }
+
+        /// The content, and whether it is marked as a secret.
+        fn paste(&self) -> (Option<ClipboardData>, bool) {
+            self.open();
+            let (c, private) = unsafe { (self.1.content(KINDS, CLIPBOARD_MAX_BYTES), self.1.private().is_some()) };
+            unsafe { CloseClipboard() }.unwrap();
+            (c.map(|c| c.into_data(0, CLIPBOARD_MAX_BYTES).unwrap()), private)
+        }
+
+        fn wait(&self, what: &str, want: &(Option<ClipboardData>, bool)) {
+            let until = Instant::now() + Duration::from_secs(5);
+            while self.paste() != *want {
+                assert!(Instant::now() < until, "{what}: {:?}", self.paste());
+                pause(10);
+            }
+        }
+    }
+
+    fn text(s: &str) -> ClipboardData {
+        ClipboardData { seq: 0, text: Some(s.into()), png: None }
+    }
+
+    /// The next content the viewer gets; its number doesn't matter.
+    fn next(p: &mut Peer) -> (ClipboardData, ClipboardPrivacy) {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match p.got().into_iter().next() {
+                Some(HostMsg::Clipboard(d)) => return (ClipboardData { seq: 0, ..d }, ClipboardPrivacy::Ordinary),
+                Some(HostMsg::ClipboardWithPrivacy(d, privacy)) => return (ClipboardData { seq: 0, ..d }, privacy),
+                Some(m) => panic!("{m:?}"),
+                None => assert!(Instant::now() < until, "nothing was sent"),
+            }
+            pause(5);
+        }
+    }
+
+    fn nothing(p: &mut Peer) {
+        rest(300);
+        assert_eq!(p.got(), []);
+    }
+
+    /// Replaces what is on this PC's clipboard, so it is ignored elsewhere than in CI.
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn syncs_with_the_real_clipboard() {
+        use ClipboardPrivacy::*;
+        let app = App::new();
+        app.copy(&text("before the session"), Ordinary);
+        let (sync, mut p) = Peer::new(true, true, true);
+        let c = Clipboard::start(sync).unwrap();
+        assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { formats: 7, .. }]));
+        nothing(&mut p);
+
+        // Copied here.
+        app.copy(&text("line 1\nline 2 ✓"), Ordinary);
+        assert_eq!(next(&mut p), (text("line 1\nline 2 ✓"), Ordinary));
+        app.copy(&text("hunter2"), Concealed);
+        assert_eq!(next(&mut p), (text("hunter2"), Concealed));
+        app.clear();
+        assert_eq!(next(&mut p), (ClipboardData::default(), Clear));
+        let img = Rgba { w: 4, h: 3, px: (0..48).map(|i| if i % 4 == 3 { 255 } else { i as u8 * 5 }).collect() };
+        let png = rgba_to_png(&img).unwrap();
+        let image = ClipboardData { seq: 0, text: None, png: Some(png.clone()) };
+        app.copy(&image, Ordinary);
+        assert_eq!(next(&mut p), (image.clone(), Ordinary));
+        assert_eq!(dib_to_rgba(&rgba_to_dib(&img)).unwrap().px, img.px);
+
+        // A program that promises text first, and a moment later opens the clipboard again to put it
+        // there. It doesn't answer meanwhile, so Glide must not have asked for the text yet.
+        app.open();
+        unsafe {
+            EmptyClipboard().unwrap();
+            let _ = SetClipboardData(CF_UNICODETEXT, None); // a promise returns no handle
+            CloseClipboard().unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            OpenClipboard(Some(app.0 .0)).expect("Glide holds the clipboard while the program copies");
+            CloseClipboard().unwrap();
+        }
+        app.copy(&text("kept its promise"), Ordinary);
+        assert_eq!(next(&mut p), (text("kept its promise"), Ordinary));
+
+        // Copied on the viewer: it doesn't come back.
+        c.apply(text("from the Mac"), Ordinary);
+        app.wait("text", &(Some(text("from the Mac")), false));
+        c.apply(image.clone(), Ordinary);
+        app.wait("image", &(Some(image), false));
+        c.apply(text("secret"), Concealed);
+        app.wait("secret", &(Some(text("secret")), true));
+        c.apply(ClipboardData::default(), Clear);
+        app.wait("cleared", &(None, false));
+        nothing(&mut p);
+
+        // A clear only takes what the viewer put there.
+        app.copy(&text("mine"), Ordinary);
+        assert_eq!(next(&mut p), (text("mine"), Ordinary));
+        c.apply(ClipboardData::default(), Clear);
+        nothing(&mut p);
+        assert_eq!(app.paste(), (Some(text("mine")), false));
+
+        // Another program has the clipboard open, and then empties what Glide put there: it must
+        // not have to wait for Glide.
+        c.apply(text("from the Mac"), Ordinary);
+        app.wait("text", &(Some(text("from the Mac")), false));
+        app.open();
+        c.apply(text("waits for the other program"), Ordinary);
+        rest(100);
+        let t = Instant::now();
+        unsafe { EmptyClipboard() }.unwrap();
+        assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+        unsafe { CloseClipboard() }.unwrap();
+        app.wait("after the lock", &(Some(text("waits for the other program")), false));
+
+        // The session is over: the content stays, and nothing is sent any more.
+        p.got();
+        drop(c);
+        rest(100);
+        assert_eq!(app.paste().0, Some(text("waits for the other program")));
+        app.copy(&text("after the session"), Ordinary);
+        nothing(&mut p);
+    }
+}

@@ -128,6 +128,7 @@ pub fn run(spec: &Spec, page: &dyn Page) -> windows::core::Result<()> {
         register(hinst);
         let surface = Surface::new(palette());
         surface.set_motion(motion());
+        surface.set_double_click(Duration::from_millis(GetDoubleClickTime() as u64));
         let mut parts = vec![Part::Close];
         if spec.main {
             parts = vec![Part::Minimize, Part::Maximize, Part::Close];
@@ -1102,6 +1103,7 @@ mod tests {
     use super::*;
     use crate::connections::Row;
     use crate::ui::computers::{Action, Computers, Facts};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     thread_local! {
         pub(super) static SCALE: Cell<Option<f32>> = const { Cell::new(None) };
@@ -1120,7 +1122,9 @@ mod tests {
 
     impl<F: Fn(Driver) + Copy + Send + 'static> Page for Test<F> {
         fn draw(&self, ui: &mut Ui) -> bool {
-            self.chosen.borrow_mut().extend(self.view.borrow_mut().ui(ui));
+            let mut chosen = self.chosen.borrow_mut();
+            chosen.extend(self.view.borrow_mut().ui(ui));
+            CHOSEN.store(chosen.len(), Ordering::SeqCst);
             false
         }
         fn act(&self, _: HWND) {}
@@ -1135,12 +1139,14 @@ mod tests {
             }
             let (h, drive) = (h.0 as isize, self.drive);
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(500));
                 drive(Driver(h));
                 Driver(h).post(WM_CLOSE, 0, 0);
             });
         }
     }
+
+    /// How much the open window's list has asked for so far (one window at a time: `screen`).
+    static CHOSEN: AtomicUsize = AtomicUsize::new(0);
 
     #[derive(Clone, Copy)]
     struct Driver(isize);
@@ -1153,6 +1159,23 @@ mod tests {
         }
         fn rest(self, ms: u64) {
             std::thread::sleep(Duration::from_millis(ms));
+        }
+        /// Until the list has asked for `n` things.
+        fn chosen(self, n: usize) {
+            let start = std::time::Instant::now();
+            while CHOSEN.load(Ordering::SeqCst) < n && start.elapsed() < Duration::from_secs(20) {
+                self.rest(5);
+            }
+        }
+        /// The real pointer goes there too: Windows repeats its place on its own, for example
+        /// when a button is released, and a move elsewhere makes the next click a drag.
+        fn move_to(self, x: i32, y: i32) -> isize {
+            unsafe {
+                let mut p = POINT { x, y };
+                let _ = ClientToScreen(HWND(self.0 as *mut _), &mut p);
+                let _ = SetCursorPos(p.x, p.y);
+            }
+            Self::at(x, y)
         }
         fn key(self, k: VIRTUAL_KEY) {
             self.post(WM_KEYDOWN, k.0 as usize, 0);
@@ -1184,12 +1207,12 @@ mod tests {
     fn open<F: Fn(Driver) + Copy + Send + 'static>(size: Option<(i32, i32)>, n: usize, drive: F) -> Test<F> {
         let mut view = Computers::new(Facts { app: true, pairing_allowed: true, ..Default::default() });
         view.set_rows(rows(n), None);
+        CHOSEN.store(0, Ordering::SeqCst);
         let t = Test { view: RefCell::new(view), chosen: RefCell::new(Vec::new()), size, phases: RefCell::new(Vec::new()), drive };
         run(&Spec { title: "Glide test", size: (980.0, 680.0), min: (560.0, 440.0), owner: None, main: true, prompt: None, menu: None }, &t).unwrap();
         t
     }
 
-    /// Keys, text and the mouse, as Windows sends them, do what they say.
     #[test]
     fn a_menu_stays_on_the_screen() {
         let screen = RECT { left: 1920, top: 0, right: 3840, bottom: 1040 };
@@ -1208,24 +1231,23 @@ mod tests {
         assert_eq!((below(2880, 3000).top, below(2880, 3000).bottom), (0, 1040));
     }
 
+    /// Keys, text and the mouse, as Windows sends them, do what they say.
     #[test]
     fn a_window_takes_input() {
         let _screen = screen();
+        // Right away, while it is still opening.
         let t = open(None, 5, |d| {
             d.key(VK_DOWN);
             d.key(VK_RETURN);
-            d.rest(200);
+            d.chosen(1);
             // The third computer, right of its name.
-            let k = 1;
-            let at = Driver::at(600 * k, 330 * k);
+            let at = d.move_to(600, 330);
             d.post(WM_MOUSEMOVE, 0, at);
             for _ in 0..2 {
                 d.post(WM_LBUTTONDOWN, 1, at);
-                d.rest(30);
                 d.post(WM_LBUTTONUP, 0, at);
-                d.rest(30);
             }
-            d.rest(300);
+            d.chosen(2);
         });
         let chosen = t.chosen.take();
         assert_eq!(chosen.first(), Some(&Action::Connect { id: "c1".into(), view_only: false }));
@@ -1238,7 +1260,7 @@ mod tests {
     fn an_idle_window_rests() {
         let _screen = screen();
         let t = open(None, 5, |d| {
-            d.rest(700);
+            d.rest(1200);
             d.post(WM_PAGE, 0, 0);
             d.rest(1500);
             d.post(WM_PAGE, 0, 0);
@@ -1257,6 +1279,7 @@ mod tests {
         SCALE.set(Some(1.5));
         for (name, w, h) in [("980 x 680", 1470, 1020), ("3840 x 2160", 3840, 2160)] {
             let t = open(Some((w, h)), 40, move |d| {
+                d.rest(500);
                 let phase = |d: Driver| {
                     d.rest(400);
                     d.post(WM_PAGE, 0, 0);

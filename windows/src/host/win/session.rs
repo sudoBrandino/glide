@@ -77,7 +77,7 @@ impl Platform for Windows {
     type Pipeline = Pipe;
     type Input = Injector;
     type Cursor = Cursor;
-    type Clipboard = std::convert::Infallible;
+    type Clipboard = super::clipboard::Clipboard;
     type Sound = super::sound::Sound;
     const TYPE: HostType = HostType::Windows;
 
@@ -116,8 +116,8 @@ impl Platform for Windows {
         Ok(Cursor::start(tx, self.pointer.clone(), scale))
     }
 
-    fn clipboard(&self, _: crate::host::clipboard::ClipSync) -> Result<Option<std::convert::Infallible>, String> {
-        Ok(None)
+    fn clipboard(&self, sync: crate::host::clipboard::ClipSync) -> Result<Option<super::clipboard::Clipboard>, String> {
+        super::clipboard::Clipboard::start(sync).map(Some)
     }
 
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<super::sound::Sound>, String> {
