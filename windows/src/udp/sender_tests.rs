@@ -1,16 +1,20 @@
 //! The host's sender against hand-made viewers, and against the real receiver over a simulated link.
-use super::crypto::{Key, Replay};
+use super::crypto::{random_key, Key, Replay};
 use super::receiver::{self, Receiver};
 use super::sender::{Event, Output, Phase, Sender};
 use super::wire::*;
 use crate::protocol::{HostMsg, FRAME_FLAG_KEYFRAME};
 use std::net::SocketAddr;
+use std::sync::OnceLock;
 
 const MS: u64 = 1000;
 const NONE: u32 = u32::MAX;
 
+/// The same in the whole test, with keys of its own in each run.
 fn offer() -> Offer {
-    Offer { version: 1, port: 7421, conn_id: 42, max_datagram: 1200, h2c: [1; 32], c2h: [2; 32] }
+    static KEYS: OnceLock<[[u8; 32]; 2]> = OnceLock::new();
+    let [h2c, c2h] = *KEYS.get_or_init(|| [random_key(), random_key()]);
+    Offer { version: 1, port: 7421, conn_id: 42, max_datagram: 1200, h2c, c2h }
 }
 fn addr(s: &str) -> SocketAddr {
     s.parse().unwrap()
@@ -114,7 +118,7 @@ fn a_path_comes_up_when_a_probe_is_answered_from_where_it_went() {
     assert_eq!(s.poll(20 * MS).datagrams.len(), 1, "every 20 ms");
     assert!(!s.begin(1), "no epoch before the path works");
     let probe = v.probes(&first, home())[0];
-    let forged = Key::new(&[9; 32], 42).seal(0, &Payload::Probe { ack: true, id: probe.0, sent: probe.1 }.encode());
+    let forged = Key::new(&random_key(), 42).seal(0, &Payload::Probe { ack: true, id: probe.0, sent: probe.1 }.encode());
     assert!(!hear(&mut s, forged, home(), 21 * MS));
     assert!(!hear(&mut s, vec![1; 9], home(), 21 * MS));
     // An answer from elsewhere (an address translator, or a replay) makes that address a candidate.
