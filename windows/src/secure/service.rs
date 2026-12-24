@@ -20,10 +20,8 @@ const GONE: Duration = Duration::from_secs(30);
 /// More sessions than a PC ever has at its screen. A broker that names more is broken.
 const SESSIONS: usize = 16;
 
-/// Where the list is kept.
-pub trait Save {
-    fn save(&mut self, list: &List) -> bool;
-}
+/// Removals that wait for the disk. A broker that sends more is broken.
+const REMOVALS: usize = 64;
 
 struct Watched {
     /// The broker's number for it.
@@ -34,19 +32,28 @@ struct Watched {
     noted: bool,
 }
 
-pub struct Service<S> {
+/// What a write to the file has in it that somebody waits for.
+#[derive(Default)]
+struct Removals {
+    /// A viewer is off the list, and the file still has it.
+    any: bool,
+    /// The broker's numbers for the answers.
+    tickets: Vec<u32>,
+}
+
+pub struct Service {
     list: List,
-    file: S,
-    /// The file has something else than `list`.
+    /// The list has something that no write has taken yet.
     unsaved: bool,
-    /// It still has a viewer that was taken off the list: writing it failed.
-    still_there: bool,
+    removals: Removals,
+    /// The write that is on its way, with its removals.
+    writing: Option<Removals>,
     watched: HashMap<Session, Watched>,
 }
 
-impl<S: Save> Service<S> {
-    pub fn new(list: List, file: S) -> Self {
-        Service { list, file, unsaved: false, still_there: false, watched: HashMap::new() }
+impl Service {
+    pub fn new(list: List) -> Self {
+        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new() }
     }
 
     /// The sessions to look at now and every `LOOK_EVERY`: those with a viewer. Without one, nothing
@@ -57,23 +64,51 @@ impl<S: Save> Service<S> {
         v
     }
 
-    /// Whether the file still has to be written. The caller then calls `save` again every now and then, and
-    /// before the service stops: a viewer that was taken off the list must not be on it again after that.
+    /// Whether the list has to be written. Not while a write is on its way.
     pub fn unsaved(&self) -> bool {
-        self.unsaved
+        self.unsaved && self.writing.is_none()
     }
 
+    /// The list to write now. The disk can be slow, so the caller does it aside and says `written` after it.
+    /// Meanwhile this goes on looking at the screens.
+    pub fn write(&mut self) -> Option<List> {
+        if !self.unsaved() {
+            return None;
+        }
+        self.unsaved = false;
+        self.writing = Some(std::mem::take(&mut self.removals));
+        Some(self.list.clone())
+    }
+
+    /// The write is over. After one that failed, the caller tries again every now and then, and before the
+    /// service stops: a viewer that was taken off the list must not be on it again after that.
+    ///
     /// The broker reads the file, so it hears of every new one, and only then. Until a removal is in the
     /// file, it goes on showing the viewer as allowed, which is what the PC would do after a restart.
-    pub fn save(&mut self) -> Option<FromService> {
-        self.unsaved = !self.file.save(&self.list);
-        self.still_there &= self.unsaved;
-        (!self.unsaved).then_some(FromService::ListChanged)
+    pub fn written(&mut self, ok: bool) -> Vec<FromService> {
+        let Some(r) = self.writing.take() else { return vec![] };
+        if !ok {
+            self.unsaved = true;
+            self.removals.any |= r.any;
+        }
+        let was = if ok { Was::Removed } else { Was::NotSaved };
+        let answers = r.tickets.into_iter().map(|ticket| FromService::Removed { ticket, was });
+        ok.then_some(FromService::ListChanged).into_iter().chain(answers).collect()
+    }
+
+    /// For the end of the service: what the file must have, if it doesn't have it for sure.
+    pub fn last_write(&self) -> Option<&List> {
+        (self.unsaved || self.writing.is_some()).then_some(&self.list)
     }
 
     /// The broker is gone, or a new one came.
     pub fn broker_gone(&mut self) {
         self.watched.clear();
+        // Its removals stay, but nobody waits for the answers any more.
+        self.removals.tickets.clear();
+        if let Some(w) = &mut self.writing {
+            w.tickets.clear();
+        }
     }
 
     pub fn from_broker(&mut self, m: ToService, now: Instant) -> Vec<FromService> {
@@ -99,14 +134,20 @@ impl<S: Save> Service<S> {
                 _ => vec![unwatched(session, watch)],
             },
             ToService::Remove { ticket, account, viewer } => {
-                let removed = self.list.remove(&account, viewer.as_ref());
-                self.still_there |= removed;
-                if !self.still_there {
-                    return vec![FromService::Removed { ticket, was: Was::NotThere }];
+                if self.list.remove(&account, viewer.as_ref()) {
+                    (self.unsaved, self.removals.any) = (true, true);
                 }
-                let new = self.save();
-                let was = if new.is_some() { Was::Removed } else { Was::NotSaved };
-                new.into_iter().chain([FromService::Removed { ticket, was }]).collect()
+                let answer = |was| vec![FromService::Removed { ticket, was }];
+                if !self.removals.any && !self.writing.as_ref().is_some_and(|w| w.any) {
+                    return answer(Was::NotThere);
+                }
+                if self.removals.tickets.len() >= REMOVALS {
+                    return answer(Was::NotSaved);
+                }
+                // The answer comes with the next write, also if this one was taken off before.
+                self.unsaved = true;
+                self.removals.tickets.push(ticket);
+                vec![]
             }
         }
     }
@@ -157,30 +198,14 @@ pub(crate) mod tests {
     use super::super::store::tests::{entry, KIM, LEE};
     use super::super::watch::tests::desktop;
     use super::*;
-    use std::cell::RefCell;
-    use std::rc::Rc;
 
-    #[derive(Clone, Default)]
-    pub(crate) struct Disk {
-        pub saved: Rc<RefCell<Vec<List>>>,
-        pub full: Rc<RefCell<bool>>,
-    }
-    impl Save for Disk {
-        fn save(&mut self, list: &List) -> bool {
-            let ok = !*self.full.borrow();
-            if ok {
-                self.saved.borrow_mut().push(list.clone());
-            }
-            ok
-        }
-    }
-
-    fn with(viewer: u8) -> (Service<Disk>, Disk, Instant) {
-        let (disk, t) = (Disk::default(), Instant::now());
-        let mut s = Service::new(List::with(vec![entry(1, KIM), entry(2, LEE)]), disk.clone());
+    fn with(viewer: u8) -> (Service, Instant) {
+        let t = Instant::now();
+        let mut s = Service::new(List::with(vec![entry(1, KIM), entry(2, LEE)]));
         s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([viewer; 32]) }, t);
-        (s, disk, t)
+        (s, t)
     }
+
     fn says(kind: Kind) -> Vec<FromService> {
         let screen = if kind == Kind::Desktop { Screen::DESKTOP } else { Screen::closed(kind, Why::None) };
         vec![FromService::Screen { session: 1, watch: 6, screen }]
@@ -188,25 +213,25 @@ pub(crate) mod tests {
 
     #[test]
     fn the_desktop_is_reported_for_the_right_viewer_and_account_only() {
-        let (mut s, disk, t) = with(1);
+        let (mut s, t) = with(1);
         assert_eq!(s.sessions(), [1]);
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 99), says(Kind::Desktop));
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 100), says(Kind::Desktop), "every look, not only changes");
-        assert!(disk.saved.borrow().is_empty(), "reported before anything is written");
-        assert_eq!((s.unsaved(), s.save(), s.unsaved()), (true, Some(FromService::ListChanged), false), "last use");
+        assert_eq!(s.write().unwrap().of(KIM).next().unwrap().last_used, 99);
+        assert_eq!((s.written(true), s.unsaved()), (vec![FromService::ListChanged], false));
         s.look(1, &desktop(1, KIM), Policy::default(), t, 101);
         assert!(!s.unsaved(), "once per connection");
         assert_eq!(s.look(1, &desktop(1, LEE), Policy::default(), t, 100), says(Kind::Other), "another account");
-        let (mut s, disk, t) = with(2);
+        let (mut s, t) = with(2);
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 99), says(Kind::Other), "allowed for another account");
         assert_eq!(s.look(1, &desktop(3, KIM), Policy::default(), t, 99), says(Kind::OtherSession));
-        assert!(disk.saved.borrow().is_empty());
+        assert!(!s.unsaved(), "no use");
         assert_eq!(s.look(5, &desktop(5, LEE), Policy::default(), t, 99), [], "no viewer there");
     }
 
     #[test]
     fn a_notice_closes_the_desktop_until_the_next_look() {
-        let (mut s, _, t) = with(1);
+        let (mut s, t) = with(1);
         let f = desktop(1, KIM);
         s.look(1, &f, Policy::default(), t, 1);
         assert_eq!(s.notice(1, Notice::Locked), says(Kind::Lock));
@@ -219,7 +244,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_new_connection_hears_the_screen_again() {
-        let (mut s, _, t) = with(1);
+        let (mut s, t) = with(1);
         s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
         s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([1; 32]) }, t);
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Desktop));
@@ -227,7 +252,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_silent_viewer_is_not_watched_any_more() {
-        let (mut s, _, t) = with(1);
+        let (mut s, t) = with(1);
         let at = |n| t + Duration::from_secs(n);
         s.from_broker(ToService::Alive { session: 1, watch: 6 }, at(20));
         s.look(1, &desktop(1, KIM), Policy::default(), at(50), 1);
@@ -242,53 +267,79 @@ pub(crate) mod tests {
 
     #[test]
     fn a_broker_cannot_name_sessions_without_end() {
-        let (mut s, _, t) = with(1);
+        let (mut s, t) = with(1);
         for session in 0..1000 {
             s.from_broker(ToService::Viewer { session, watch: 6, viewer: Some([1; 32]) }, t);
         }
         assert_eq!(s.sessions().len(), SESSIONS);
     }
 
-    #[test]
-    fn removing_counts_at_once_and_for_one_account() {
-        let (mut s, disk, t) = with(1);
-        s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
-        let remove = |account: &str, viewer| ToService::Remove { ticket: 7, account: account.into(), viewer };
-        // The broker reads the file again only when there is a new one.
-        let answer = |was| match was {
-            Was::Removed => vec![FromService::ListChanged, FromService::Removed { ticket: 7, was }],
-            _ => vec![FromService::Removed { ticket: 7, was }],
-        };
-        assert_eq!(s.from_broker(remove(LEE, Some([1; 32])), t), answer(Was::NotThere));
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Desktop));
-        assert_eq!(s.from_broker(remove(KIM, Some([1; 32])), t), answer(Was::Removed));
-        assert_eq!(disk.saved.borrow().last(), Some(&List::with(vec![entry(2, LEE)])));
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Other), "also before the broker reacts");
-        *disk.full.borrow_mut() = true;
-        assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::NotSaved));
-        assert!(s.unsaved());
-        assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::NotSaved), "off the list, but the file still has it");
-        *disk.full.borrow_mut() = false;
-        assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::Removed));
-        assert_eq!((s.unsaved(), disk.saved.borrow().last()), (false, Some(&List::default())));
-        assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::NotThere));
+    const DONE: bool = true;
+    const FAILED: bool = false;
+
+    fn remove(ticket: u32, account: &str) -> ToService {
+        ToService::Remove { ticket, account: account.into(), viewer: None }
+    }
+    fn answer(ticket: u32, was: Was) -> FromService {
+        FromService::Removed { ticket, was }
     }
 
-    /// Whatever saves the list next saves the removal too, and the broker has to hear of it.
     #[test]
-    fn a_removal_that_was_saved_late_is_told() {
-        for by_a_new_viewer in [false, true] {
-            let (mut s, disk, t) = with(1);
-            *disk.full.borrow_mut() = true;
-            let remove = ToService::Remove { ticket: 7, account: LEE.into(), viewer: None };
-            assert_eq!(s.from_broker(remove, t), [FromService::Removed { ticket: 7, was: Was::NotSaved }]);
-            assert_eq!((s.save(), s.unsaved()), (None, true), "still full");
-            *disk.full.borrow_mut() = false;
-            if by_a_new_viewer {
-                s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
-            }
-            assert_eq!((s.save(), s.unsaved()), (Some(FromService::ListChanged), false));
-            assert!(disk.saved.borrow().last().unwrap().of(LEE).next().is_none());
-        }
+    fn removing_counts_at_once_and_for_one_account() {
+        let (mut s, t) = with(1);
+        s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
+        s.write();
+        s.written(DONE);
+        let one = |account: &str| ToService::Remove { ticket: 7, account: account.into(), viewer: Some([1; 32]) };
+        assert_eq!(s.from_broker(one(LEE), t), [answer(7, Was::NotThere)]);
+        assert!(!s.unsaved());
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Desktop));
+        assert_eq!(s.from_broker(one(KIM), t), [], "the answer waits for the disk");
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Other), "the permission is gone already");
+        assert_eq!(s.write(), Some(List::with(vec![entry(2, LEE)])));
+        assert_eq!(s.written(DONE), [FromService::ListChanged, answer(7, Was::Removed)]);
+        assert_eq!(s.from_broker(one(KIM), t), [answer(7, Was::NotThere)]);
+    }
+
+    #[test]
+    fn a_removal_is_done_when_the_file_has_it() {
+        let (mut s, t) = with(1);
+        s.from_broker(remove(1, LEE), t);
+        assert!(s.write().is_some());
+        assert_eq!((s.unsaved(), s.write()), (false, None), "one write at a time");
+        // Asked again while the disk is busy, and one more.
+        assert_eq!(s.from_broker(remove(2, LEE), t), []);
+        assert_eq!(s.from_broker(remove(3, KIM), t), []);
+        assert_eq!(s.written(FAILED), [answer(1, Was::NotSaved)], "no new file, so nothing to read");
+        assert_eq!(s.last_write(), Some(&List::default()));
+        assert!(s.write().is_some());
+        assert_eq!(s.written(FAILED), [answer(2, Was::NotSaved), answer(3, Was::NotSaved)]);
+        assert_eq!(s.from_broker(remove(4, LEE), t), [], "off the list, but the file still has it");
+        s.broker_gone();
+        // Nobody waits any more. It is written all the same, and told.
+        assert_eq!(s.write(), Some(List::default()));
+        assert_eq!((s.written(DONE), s.unsaved(), s.last_write()), (vec![FromService::ListChanged], false, None));
+        assert_eq!(s.from_broker(remove(5, LEE), t), [answer(5, Was::NotThere)]);
+    }
+
+    /// The file on its way doesn't have it yet, so that write mustn't answer for it.
+    #[test]
+    fn a_removal_during_a_write_waits_for_the_next() {
+        let (mut s, t) = with(1);
+        s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
+        assert!(s.write().unwrap().of(LEE).next().is_some());
+        assert_eq!(s.from_broker(remove(1, LEE), t), []);
+        assert_eq!(s.last_write().unwrap().of(LEE).count(), 0, "if the service stops now");
+        assert_eq!(s.written(DONE), [FromService::ListChanged]);
+        assert_eq!(s.from_broker(remove(2, LEE), t), []);
+        assert!(s.write().unwrap().of(LEE).next().is_none());
+        assert_eq!(s.written(DONE), [FromService::ListChanged, answer(1, Was::Removed), answer(2, Was::Removed)]);
+    }
+
+    #[test]
+    fn a_broker_cannot_wait_for_removals_without_end() {
+        let (mut s, t) = with(1);
+        let refused = (0..1000).filter(|n| s.from_broker(remove(*n, LEE), t) == [answer(*n, Was::NotSaved)]).count();
+        assert_eq!(refused, 1000 - REMOVALS);
     }
 }

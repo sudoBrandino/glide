@@ -2,30 +2,31 @@
 //! but messages of one fixed size from it.
 
 use super::io::{Access, Conn, Stop};
-use super::{files, log, scm, wts, Result, BROKER_SID, PIPE_B, SERVICE, SYSTEM_SID};
+use super::{files, log, scm, wts, Result, BROKER_SID, INSTANCES, PIPE_B, SERVICE, SYSTEM_SID};
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
-use crate::secure::service::{Save, Service, LOOK_EVERY};
+use crate::secure::service::{Service, LOOK_EVERY};
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroize;
 
-/// The broker has this long for its first message, and to take all that the service has to say at once.
+/// The broker has this long for its first message, and to take what the service writes.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Messages that wait for the service. The broker waits when there are more.
 const WAITING: usize = 16;
-/// How soon it tries again to write the list: each time after twice as long, up to the second.
-const SAVE_AGAIN: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(10));
-/// At least so long between two looks, whatever the broker says.
-const LOOK_AGAIN: Duration = Duration::from_millis(50);
+/// How soon it tries again to write the list, if nobody asks before.
+const SAVE_AGAIN: Duration = Duration::from_secs(10);
 
-struct Disk(PathBuf);
+/// Where the list is kept. One write at a time.
+struct Disk(Mutex<PathBuf>);
 
-impl Save for Disk {
-    fn save(&mut self, list: &List) -> bool {
-        match files::write(&self.0, files::LIST, &list.encode()) {
+impl Disk {
+    fn save(&self, list: &List) -> bool {
+        let folder = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match files::write(&folder, files::LIST, &list.encode()) {
             Ok(()) => true,
             Err(e) => {
                 log(SERVICE, &format!("The list of allowed computers couldn't be saved: {e}"));
@@ -39,9 +40,11 @@ enum Event {
     Connected,
     Message(ToService),
     Gone,
+    /// The list was written, or couldn't be.
+    Written(bool),
 }
 
-/// Between the thread that reads the pipe and the service.
+/// Between the threads that read the pipe and write the list, and the service.
 #[derive(Default)]
 struct Inbox {
     events: Mutex<VecDeque<Event>>,
@@ -98,11 +101,12 @@ fn prepare(folder: &std::path::Path) -> Result<List> {
 
 pub fn run() -> Result<()> {
     let folder = files::folder()?;
-    let mut service = Service::new(prepare(&folder)?, Disk(folder));
+    let mut service = Service::new(prepare(&folder)?);
+    let disk = Arc::new(Disk(Mutex::new(folder)));
     // SYSTEM is the owner explicitly: otherwise it would be the administrators. The broker checks it.
     let access = Access::new(&format!("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;{:#x};;;{BROKER_SID})", super::PIPE_CLIENT))?;
     // The one instance is never closed, so the name can't be taken while the service runs.
-    let (pipe, left) = Conn::first(PIPE_B, &access, super::INSTANCES, SYSTEM_SID)?;
+    let (pipe, left) = Conn::first(PIPE_B, &access, INSTANCES, SYSTEM_SID)?;
     if left {
         log(SERVICE, "A program still has a connection to the service that ran before.");
     }
@@ -112,31 +116,36 @@ pub fn run() -> Result<()> {
         let (pipe, inbox) = (pipe.clone(), inbox.clone());
         std::thread::Builder::new().name("pipe".into()).spawn(move || serve(&pipe, &inbox)).map_err(|e| format!("thread: {e}"))?;
     }
+    // Aside: a disk that hangs mustn't keep the service from looking at the screen.
+    let (to_disk, lists) = sync_channel::<List>(1);
+    {
+        let (disk, inbox) = (disk.clone(), inbox.clone());
+        let write = move || lists.iter().for_each(|l| inbox.push(Event::Written(disk.save(&l))));
+        std::thread::Builder::new().name("disk".into()).spawn(write).map_err(|e| format!("thread: {e}"))?;
+    }
 
-    let (mut next_look, mut last_look) = (Instant::now(), None::<Instant>);
-    let (mut next_save, mut save_again) = (Instant::now(), SAVE_AGAIN.0);
+    let (mut next_look, mut next_save) = (Instant::now(), Instant::now());
     let mut broker = false;
     loop {
         let look = (!service.sessions().is_empty()).then_some(next_look);
         let save = service.unsaved().then_some(next_save);
         let told = scm::wait(look.into_iter().chain(save).min(), || !inbox.is_empty());
         if told.stop {
-            // The last chance for a removal that couldn't be written yet.
-            if service.unsaved() {
-                service.save();
+            // The last chance for a removal that isn't in the file yet.
+            if let Some(list) = service.last_write() {
+                disk.save(list);
             }
             pipe.close();
             pipe.next_client();
             return Ok(());
         }
-        let (mut say, mut soon) = (vec![], false);
+        let mut say = vec![];
+        let mut look = Instant::now() >= next_look;
         // First what Windows says: the screen isn't the desktop from here on.
         for (session, notice) in told.notices {
             say.extend(service.notice(session, notice));
-            soon = true;
+            look = true;
         }
-        // Before anything that writes to the disk, which can take long.
-        send(&pipe, &mut say);
         for e in inbox.take() {
             match e {
                 Event::Connected => {
@@ -151,42 +160,48 @@ pub fn run() -> Result<()> {
                     say.clear();
                 }
                 Event::Message(m) => {
-                    soon |= matches!(m, ToService::Viewer { .. });
+                    look |= matches!(m, ToService::Viewer { .. });
+                    if matches!(m, ToService::Remove { .. }) {
+                        next_save = Instant::now();
+                    }
                     say.extend(service.from_broker(m, Instant::now()));
+                }
+                Event::Written(ok) => {
+                    let news = service.written(ok);
+                    next_save = Instant::now() + if ok { Duration::ZERO } else { SAVE_AGAIN };
+                    // A new broker reads the file anyway, and hears "hello" first.
+                    if broker {
+                        say.extend(news);
+                    }
                 }
             }
         }
         send(&pipe, &mut say);
-        if soon {
-            next_look = last_look.map_or(Instant::now(), |t| next_look.min(t + LOOK_AGAIN));
-        }
-        if Instant::now() >= next_look {
+        if look {
             let policy = wts::policy();
             let seconds = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             for session in service.sessions() {
                 say.extend(service.look(session, &wts::facts(session), policy, Instant::now(), seconds));
             }
             send(&pipe, &mut say);
-            last_look = Some(Instant::now());
             next_look = Instant::now() + LOOK_EVERY;
         }
-        if !service.unsaved() {
-            (next_save, save_again) = (Instant::now() + SAVE_AGAIN.0, SAVE_AGAIN.0);
-        } else if Instant::now() >= next_save {
-            // A new broker reads the file anyway, and hears "hello" first.
-            say.extend(service.save().filter(|_| broker));
-            send(&pipe, &mut say);
-            save_again = (save_again * 2).min(SAVE_AGAIN.1);
-            next_save = Instant::now() + save_again;
+        if Instant::now() >= next_save {
+            // There is room: this is the only write.
+            if let Some(list) = service.write() {
+                to_disk.send(list).map_err(|_| "the thread for the disk has ended")?;
+            }
         }
     }
 }
 
 /// A broker that doesn't take a message is as good as gone: it would go on with an old screen.
 fn send(pipe: &Conn, say: &mut Vec<FromService>) {
-    let all: Vec<u8> = say.drain(..).flat_map(|m| m.encode()).collect();
-    if pipe.write(&all, PATIENCE).is_err() {
-        pipe.next_client();
+    for m in say.drain(..) {
+        if pipe.write(&m.encode(), PATIENCE).is_err() {
+            pipe.next_client();
+            return;
+        }
     }
 }
 

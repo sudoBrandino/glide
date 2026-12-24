@@ -259,13 +259,12 @@ impl Conn {
         Ok(())
     }
 
-    /// All of it, in this time.
+    /// All of it. `wait` is for each part that the other side takes.
     pub fn write(&self, mut bytes: &[u8], wait: Duration) -> std::result::Result<(), Stop> {
         let _one = self.write.lock().unwrap_or_else(|e| e.into_inner());
-        let until = Instant::now() + wait;
         while !bytes.is_empty() {
             // SAFETY: as in `read`.
-            let n = self.run(Some(until.saturating_duration_since(Instant::now())), true, |ov| unsafe { WriteFile(self.h.0, Some(bytes), None, Some(ov)) }.map(|_| false))?;
+            let n = self.run(Some(wait), true, |ov| unsafe { WriteFile(self.h.0, Some(bytes), None, Some(ov)) }.map(|_| false))?;
             if n == 0 {
                 return Err(Stop::Gone("nothing written".into()));
             }

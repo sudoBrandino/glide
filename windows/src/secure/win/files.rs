@@ -5,7 +5,6 @@
 use super::io::{owner, Access, Handle};
 use super::{is, ok, wide, Result, BROKER_SID, SYSTEM_SID};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
@@ -112,9 +111,6 @@ pub fn read(folder: &Path, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// How long it waits for somebody who reads the old file.
-const READERS: Duration = Duration::from_millis(100);
-
 /// The whole new file or the old one, never half of it. For the service.
 pub fn write(folder: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let failed = |e: &dyn std::fmt::Display| format!("{name}: {e}");
@@ -132,14 +128,6 @@ pub fn write(folder: &Path, name: &str, bytes: &[u8]) -> Result<()> {
         }
         FlushFileBuffers(h.0).map_err(|e| failed(&e))?;
         drop(h);
-    }
-    let start = Instant::now();
-    loop {
-        // SAFETY: both names end with 0.
-        match unsafe { MoveFileExW(PCWSTR(wnew.as_ptr()), PCWSTR(wto.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } {
-            // The broker reads it just now.
-            Err(e) if (is(&e, ERROR_ACCESS_DENIED) || is(&e, ERROR_SHARING_VIOLATION)) && start.elapsed() < READERS => std::thread::sleep(Duration::from_millis(10)),
-            r => return r.map_err(|e| failed(&e)),
-        }
+        MoveFileExW(PCWSTR(wnew.as_ptr()), PCWSTR(wto.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH).map_err(|e| failed(&e))
     }
 }

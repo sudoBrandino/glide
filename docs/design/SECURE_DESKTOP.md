@@ -101,11 +101,13 @@ second whether that session is locked, and whether `consent.exe` or `LogonUI.exe
 starts the helper, which sees the desktop itself. The broker reports the desktop only if the service finds
 neither, or the helper sees that the normal desktop is back. What the agent says never counts for that, and
 if a check fails, the screen counts as unknown. The service reports every look, not only changes, and the
-broker takes a report that is older than two seconds as "unknown": a service that hangs, for example on a
-full or busy disk, leaves no old "desktop" standing while a prompt opens. *(CI in stage 2.)*
+broker takes a report that is older than two seconds as "unknown": a service that hangs leaves no old "desktop"
+standing while a prompt opens. Writing to the disk has its own thread, so a slow disk doesn't stop the looking.
+*(CI in stage 2.)*
 
-The two program names can miss a program that shows something else on the secure desktop. So the helper checks
-the name of the desktop itself before anything can be typed. *(Part 2.)*
+The two program names can miss another program on the secure desktop. So the helper checks the name of the desktop
+itself before anything can be typed, and a program there that it doesn't know makes the screen unknown, never the
+desktop. *(Part 2.)*
 
 **A locked session never counts as the desktop**, whatever the helper sees: Windows draws the lock screen's
 clock on the normal desktop. If the broker reported the desktop then, the first keys of a password typed at

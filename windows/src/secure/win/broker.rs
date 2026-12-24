@@ -23,8 +23,6 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const WAITING: usize = 256;
 /// A program has this long to read its last answer.
 const GRACE: Duration = Duration::from_secs(1);
-/// How soon it tries again to read a list that couldn't be read.
-const READ_AGAIN: Duration = Duration::from_secs(1);
 
 enum Event {
     /// The service is there and has the same version.
@@ -60,34 +58,13 @@ fn read_key(folder: &Path) -> Result<StaticSecret> {
     Ok(secret)
 }
 
-/// The list of allowed viewers, as the service wrote it.
-struct Lists<'a> {
-    folder: &'a Path,
-    /// It couldn't be read. Then it is read again at this time.
-    again: Option<Instant>,
-    said: String,
-}
-
-impl Lists<'_> {
-    /// A list that can't be read allows nobody.
-    fn read(&mut self) -> List {
-        let list = files::read(self.folder, files::LIST, MAX_LIST).and_then(|f| f.map_or(Ok(List::default()), |f| List::decode(&f).map_err(String::from)));
-        self.again = list.is_err().then(|| Instant::now() + READ_AGAIN);
-        match list {
-            Ok(list) => {
-                self.said.clear();
-                list
-            }
-            Err(e) => {
-                // Once for each reason.
-                if e != self.said {
-                    log(BROKER, &format!("The list of allowed computers can't be read, so none is allowed: {e}"));
-                    self.said = e;
-                }
-                List::default()
-            }
-        }
-    }
+/// A list that can't be read allows nobody.
+fn read_list(folder: &Path) -> List {
+    let list = files::read(folder, files::LIST, MAX_LIST).and_then(|f| f.map_or(Ok(List::default()), |f| List::decode(&f).map_err(String::from)));
+    list.unwrap_or_else(|e| {
+        log(BROKER, &format!("The list of allowed computers can't be read, so none is allowed: {e}"));
+        List::default()
+    })
 }
 
 pub fn run() -> Result<()> {
@@ -117,8 +94,7 @@ pub fn run() -> Result<()> {
     };
     let identity = read_key(&folder)?;
     let public = crate::handshake::identity_public(&identity);
-    let mut lists = Lists { folder: &folder, again: None, said: String::new() };
-    let mut front = Front::new(identity, lists.read());
+    let mut front = Front::new(identity, read_list(&folder));
     front.service(true);
     // Signed-in users of this PC, and not over the network. Only the broker creates instances.
     let access = Access::new(&format!("O:{BROKER_SID}G:{BROKER_SID}D:P(D;;GA;;;NU)(A;;GA;;;{BROKER_SID})(A;;{PIPE_CLIENT:#x};;;IU)S:(ML;;NW;;;ME)"))?;
@@ -158,7 +134,7 @@ pub fn run() -> Result<()> {
                 }
                 service = Some(c);
                 front.service(true);
-                front.list(lists.read(), now)
+                front.list(read_list(&folder), now)
             }
             Some(Event::ServiceGone) => {
                 service = None;
@@ -189,19 +165,16 @@ pub fn run() -> Result<()> {
         };
         if now >= next_tick {
             acts.extend(front.tick(now));
-            if lists.again.is_some_and(|t| now >= t) {
-                acts.extend(front.list(lists.read(), now));
-            }
             next_tick = now + TICK;
         }
         while !acts.is_empty() {
-            acts = carry_out(acts, &mut front, &mut programs, &mut service, &mut lists);
+            acts = carry_out(acts, &mut front, &mut programs, &mut service, &folder);
         }
     }
 }
 
 /// It returns what follows from it.
-fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Program>, service: &mut Option<Arc<Conn>>, lists: &mut Lists) -> Vec<Act> {
+fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Program>, service: &mut Option<Arc<Conn>>, folder: &Path) -> Vec<Act> {
     let mut more = vec![];
     for a in acts {
         match a {
@@ -224,7 +197,7 @@ fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Pro
                     more.extend(front.service(false));
                 }
             }
-            Act::ReadList => more.extend(front.list(lists.read(), Instant::now())),
+            Act::ReadList => more.extend(front.list(read_list(folder), Instant::now())),
         }
     }
     more

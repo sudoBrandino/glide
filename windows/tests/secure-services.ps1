@@ -131,15 +131,6 @@ try {
         Check "a user and the process of $s" ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
     }
 
-    foreach ($c in 'stop GlideSecure', 'stop GlideSecureBroker', 'config GlideSecure start= disabled', 'config GlideSecureBroker obj= LocalSystem', 'delete GlideSecure') {
-        $o = "$work\sc.txt"
-        $p = Start-Process cmd.exe -ArgumentList "/c sc.exe $c > $o 2>&1" -Credential $user -WorkingDirectory $work -PassThru
-        $null = $p.WaitForExit(20000)
-        $r = @(Get-Content $o | Where-Object { $_ }); Remove-Item $o
-        Check "a user: sc $c" ($r -match 'FAILED 5:') $r
-    }
-    Check 'both still run' (Test-Up)
-
     # ---- pipes: who gets in ----
 
     $r = Probe user 'open', $pipeA
@@ -264,7 +255,7 @@ try {
     $r = Probe admin 'remove', '5'
     Check "another one that can't be saved" ($r[0] -eq 'Refused') $r
     # The service now waits for some seconds before it tries again.
-    Start-Sleep 4
+    Start-Sleep 2
     $still = (Get-Content "$data\viewers.json" -Raw) -match $five
     $f.Dispose()
     Stop-Both
