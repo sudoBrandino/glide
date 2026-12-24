@@ -379,7 +379,7 @@ pub enum Closed {
     /// This side closed it (`Sender::shutdown`). The error that then breaks the pending read is
     /// only its echo.
     Local,
-    /// The host closed it in order.
+    /// The other side closed it in order.
     ByHost,
     /// The network gave out, or the host vanished.
     Lost(String),
@@ -400,7 +400,7 @@ impl std::fmt::Display for Closed {
 
 impl Closed {
     /// Why reading failed. `sender` closed first: its reason, not the read error that followed.
-    fn from_read(e: &CryptoError, sender: &Sender) -> Closed {
+    pub(crate) fn from_read(e: &CryptoError, sender: &Sender) -> Closed {
         if sender.is_closed() {
             return sender.closed();
         }

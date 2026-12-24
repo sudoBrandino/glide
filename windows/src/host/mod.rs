@@ -46,6 +46,7 @@ pub mod stream;
 pub mod trust;
 pub mod udp;
 pub mod video;
+pub mod video_log;
 
 #[cfg(windows)]
 pub mod win;

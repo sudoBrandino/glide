@@ -27,6 +27,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold
   up the installation.
+- The log of a PC or Linux computer being controlled (`host.log`) now says once a minute how the picture is
+  doing: frames per second, bitrate, delay and what was skipped. At the end it says whether the other
+  computer disconnected or the connection was lost.
 
 ## [0.9.7] - 2026-12-24
 

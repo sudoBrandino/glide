@@ -33,8 +33,9 @@ use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
 use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
+use super::video_log::{why, VideoLog};
 use crate::cloud::audit::AuditQueue;
-use crate::net::Sender;
+use crate::net::{Closed, Sender};
 use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
 use crate::util::now_us;
 use std::collections::HashSet;
@@ -113,6 +114,11 @@ pub trait Pipeline {
     }
     /// Waits up to `timeout` for a new picture. Some = there is one, with its capture time.
     fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault>;
+    /// How many changes of the screen the last picture from `acquire` has besides its own, because
+    /// they came too fast to be captured one by one. For the log.
+    fn merged(&self) -> u32 {
+        0
+    }
     /// Encodes the latest picture; what came out (perhaps of earlier ones) is added to `out`, also
     /// when it fails after that. Returns when it started; None = the encoder is still busy, try again.
     fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault>;
@@ -235,6 +241,8 @@ struct Control {
     /// The viewer can't use the screen this computer shows: nothing it presses or types is passed on.
     /// Most such screens refuse input themselves, but at the clock of the lock screen Windows takes it.
     no_input: AtomicBool,
+    /// Why reading from the viewer ended.
+    end: Mutex<Option<Closed>>,
 }
 
 /// SelectDisplay or UDP path messages waiting for the video loop; a viewer sending more is flooding.
@@ -384,6 +392,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         udp: Mutex::default(),
         // Before the first message is read, in case the PC is locked now.
         no_input: AtomicBool::new(!ScreenState::new(P::LOCK_USABLE).usable(platform.screen())),
+        end: Mutex::default(),
     });
     let input = platform.input(&out);
     if hello.codec_caps & crate::protocol::CAP_INPUT_EXT != 0 && input.caps() != 0 {
@@ -426,6 +435,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         path_kbps: None,
         built: Instant::now(),
         picks: 0,
+        stats: VideoLog::new(now_us()),
     };
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
@@ -437,7 +447,10 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         v.step(platform, &input, &cursor);
     }
     drop(teardown);
-    log(&format!("session {id}: ended ({} frames sent)", v.frame_id));
+    // Read by the receiver, or else what broke the sending; `Local` if neither.
+    let end = v.control.end.lock().unwrap().take().unwrap_or_else(|| tx.closed());
+    log(&format!("session {id}: {}", v.stats.total(now_us(), &v.sent_video())));
+    log(&format!("session {id}: ended: {}", why(&end, perms.is_some())));
 }
 
 /// None = the viewer or the managed session has no clipboard sync, or the desktop can't.
@@ -503,7 +516,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
             Ok(None) => continue, // read timeout: check the stop flag; framing progress is kept
             Err(e) => {
                 if !stop.load(Ordering::SeqCst) {
-                    log(&format!("session {id}: connection closed: {e}"));
+                    *control.end.lock().unwrap() = Some(Closed::from_read(&e, &tx));
                 }
                 break;
             }
@@ -636,6 +649,7 @@ struct Video<P: Platform> {
     built: Instant,
     /// How often the viewer picked a display.
     picks: u32,
+    stats: VideoLog,
 }
 
 impl<P: Platform> Video<P> {
@@ -645,6 +659,11 @@ impl<P: Platform> Video<P> {
             log(&format!("session {}: {e}", self.id));
             self.last_error = Some(e);
         }
+    }
+
+    /// Size and codec, as the viewer was last told.
+    fn sent_video(&self) -> String {
+        format!("{}x{} {}", self.sent.width, self.sent.height, self.sent.codec.name())
     }
 
     fn drop_pipe(&mut self) {
@@ -829,6 +848,11 @@ impl<P: Platform> Video<P> {
     }
 
     fn step(&mut self, platform: &P, input: &Mutex<P::Input>, cursor: &P::Cursor) {
+        let now = now_us();
+        if self.stats.due(now) {
+            let video = self.sent_video();
+            log(&format!("session {}: {}", self.id, self.stats.period(now, &video)));
+        }
         self.check_screen(platform, input);
         self.check_displays(platform);
         self.check_udp();
@@ -899,7 +923,11 @@ impl<P: Platform> Video<P> {
         };
         let Some(p) = self.pipe.as_mut() else { return };
         match p.acquire(timeout) {
-            Ok(Some(us)) => self.new_picture(us),
+            Ok(Some(us)) => {
+                let merged = p.merged();
+                self.stats.captured(merged, self.dirty, self.busy());
+                self.new_picture(us);
+            }
             Ok(None) => {}
             Err(f) => return self.fault(f),
         }
@@ -932,7 +960,9 @@ impl<P: Platform> Video<P> {
 
     /// Queues encoded access units as VideoFrames, each with the capture time of its picture.
     fn send_frames(&mut self, frames: Vec<EncodedFrame>) {
+        let now = now_us();
         for f in frames {
+            self.stats.encoded(f.capture_us, now);
             if f.keyframe {
                 // Answers the requests made before its input was submitted, not later ones.
                 self.keyframe_acked = self.keyframe_acked.max(f.request_gen);
@@ -941,6 +971,7 @@ impl<P: Platform> Video<P> {
                 continue;
             }
             self.frame_id = self.frame_id.wrapping_add(1);
+            self.stats.sent(f.data.len(), self.udp.on());
             let m = HostMsg::VideoFrame {
                 frame_id: self.frame_id,
                 capture_time_us: f.capture_us,
@@ -1858,6 +1889,42 @@ mod tests {
         let mut buf = [0; 99];
         assert_eq!(f.paste.reader(&l, 0).unwrap().read(&mut buf, &w), Ok(13));
         f.end();
+    }
+
+    #[test]
+    fn the_log_says_why_a_session_ended() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["three_ends_of_a_session", "--ignored", "--nocapture"]).output().unwrap();
+        let log = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        assert!(out.status.success(), "{log}");
+        let ends: Vec<_> = log.lines().filter_map(|l| l.split_once("session 1: ended: ").map(|l| l.1)).collect();
+        assert_eq!(ends[..2], ["the viewer disconnected", "closed by this computer"], "{log}");
+        assert!(ends[2].starts_with("connection lost (connection "), "{log}");
+        assert_eq!(log.matches("session 1: video total 0 s: TCP, 1920x1080 H.264, ").count(), 3, "{log}");
+    }
+
+    #[test]
+    #[ignore = "the_log_says_why_a_session_ended runs it"]
+    fn three_ends_of_a_session() {
+        let desk = Fake::default();
+        let start = || {
+            let mut v = Viewer::new(&desk, CAP_H264_420);
+            v.config();
+            v.frame();
+            v
+        };
+        let mut v = start();
+        v.s.shutdown(std::net::Shutdown::Both).unwrap();
+        v.join();
+        let mut v = start();
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        // Closing with something unread resets the connection, as a network that gave out does.
+        let mut v = start();
+        v.send(ClientMsg::Ping { client_time_us: 1 });
+        v.s.peek(&mut [0]).unwrap();
+        let host = v.host.take().unwrap();
+        drop(v);
+        host.join().unwrap();
     }
 
     /// Secure screens (PROTOCOL.md §10) are in no release: a viewer that offers them (bit 23) gets
