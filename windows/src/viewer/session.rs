@@ -1914,13 +1914,18 @@ mod tests {
     impl Rig {
         fn new(paired: bool, paused: bool) -> Rig {
             let host = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = host.local_addr().unwrap().to_string();
-            let (host_id, viewer_id) = (Identity::generate(), Identity::generate());
+            let host_id = Identity::generate();
             let dir = crate::cloud::store::temp_dir("viewer-session");
-            let mut store = Store::open(Some(dir.clone())).0;
             if paired {
-                store.pin_host("mac", &host_id.public(), "fake").unwrap();
+                Store::open(Some(dir.clone())).0.pin_host("mac", &host_id.public(), "fake").unwrap();
             }
+            Rig::on(host, "mac", host_id, Identity::generate(), dir, paused)
+        }
+
+        /// A session with what listens on `host`, and what is saved in `dir`.
+        fn on(host: TcpListener, pin_target: &str, host_id: Identity, viewer_id: Identity, dir: std::path::PathBuf, paused: bool) -> Rig {
+            let addr = host.local_addr().unwrap().to_string();
+            let store = Store::open(Some(dir.clone())).0;
             let desk = Arc::new(Desk {
                 seen: Arc::default(),
                 store: Mutex::new(store),
@@ -1942,7 +1947,7 @@ mod tests {
             let connector = Connector {
                 target: Target::Connect(addr),
                 identity: viewer_id.clone(),
-                pin_target: "mac".into(),
+                pin_target: pin_target.into(),
                 pin_fallback: None,
                 hello,
                 prefer_tailscale: false,
@@ -2032,6 +2037,60 @@ mod tests {
         assert_eq!(r.shared.unsteady(9_000_000), None);
         *r.shared.clock.lock().unwrap() = None;
         assert_eq!(r.shared.unsteady(60_000_000), None);
+    }
+
+    /// The router gave the saved address to another computer: the names lead to the right one, and the
+    /// next start goes straight there.
+    #[test]
+    fn a_computer_that_moved_is_found_by_its_name() {
+        let other = TcpListener::bind("127.77.0.1:0").unwrap();
+        let saved = other.local_addr().unwrap().to_string();
+        let now = TcpListener::bind(("127.77.0.2", other.local_addr().unwrap().port())).unwrap();
+        let (host_id, viewer_id) = (Identity::generate(), Identity::generate());
+        let dir = crate::cloud::store::temp_dir("viewer-moved");
+        {
+            let mut store = Store::open(Some(dir.clone())).0;
+            store.pin_host(&saved, &host_id.public(), "fake").unwrap();
+            // An address in place of a name, so that the test needs no name server.
+            store.remember_place(&saved, &host_id.public(), vec!["127.77.0.2".into()], None);
+        }
+        let mut right = HostCfg::new(host_id.clone());
+        right.paired = vec![viewer_id.public()];
+        // Would pair with anybody, and must not get the chance.
+        let mut wrong = HostCfg::new(Identity::generate());
+        wrong.pairing_open = true;
+
+        let mut r = Rig::on(other, &saved, host_id.clone(), viewer_id.clone(), dir.clone(), false);
+        r.start();
+        let out = serve(r.host.accept().unwrap().0, &wrong);
+        assert!(!matches!(out, Outcome::Streaming { .. }), "{out:?}");
+        let out = serve_with(now.accept().unwrap().0, &right, |s, _, _| {
+            r.until("connected", |r| r.seen().iter().any(|e| e == "connected"));
+            let store = r.desk.store.lock().unwrap();
+            let pin = &store.config.pinned_hosts[&saved];
+            assert_eq!(pin.key_bytes(), Some(host_id.public()));
+            assert_eq!(pin.found_at.as_deref(), Some(now.local_addr().unwrap().to_string().as_str()));
+            assert_eq!(pin.network_names, ["127.77.0.2", "fake.local"]);
+            drop(store);
+            r.shared.quit();
+            drop(s);
+        });
+        assert!(matches!(out, Outcome::Streaming { paired_now: false, .. }), "{out:?}");
+        r.quit();
+
+        // The next start. The other computer still has the saved address and isn't asked.
+        let other = r.host.try_clone().unwrap();
+        other.set_nonblocking(true).unwrap();
+        let mut r = Rig::on(other, &saved, host_id, viewer_id, dir, false);
+        r.start();
+        let out = serve_with(now.accept().unwrap().0, &right, |s, _, _| {
+            r.until("connected", |r| r.seen().iter().any(|e| e == "connected"));
+            assert_eq!(r.host.accept().map(|_| ()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            r.shared.quit();
+            drop(s);
+        });
+        assert!(matches!(out, Outcome::Streaming { paired_now: false, .. }), "{out:?}");
+        r.quit();
     }
 
     #[test]

@@ -32,6 +32,8 @@ fn can_change(ip: IpAddr) -> bool {
         return false;
     }
     match ip {
+        // For the tests with real connections: two addresses that every Linux and Windows PC has.
+        IpAddr::V4(v4) if cfg!(test) && v4.octets()[..2] == [127, 77] => true,
         IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => v6.octets()[0] & 0xFE == 0xFC,
     }
