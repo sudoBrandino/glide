@@ -18,7 +18,11 @@ enum ViewerStore {
             try ViewerPaths.ensureDirectory()
             // Several glide-viewer processes share viewer.json: ConfigFile.update holds a lock
             // (viewer.json.lock) across the whole read-modify-write, so no update (a new pin) is lost.
-            _ = try ConfigFile.update(ViewerPaths.config, defaults: { ViewerConfig() }) { c in change(&c) }
+            _ = try ConfigFile.update(ViewerPaths.config, defaults: { ViewerConfig() }) { c in
+                change(&c)
+                // Also for a session that was still open when its computer was removed.
+                c.forgetRemovedDisplays()
+            }
             return nil
         } catch {
             viewerLog("error: \(error)")
@@ -144,6 +148,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var streamStart = 0.0
     private var lastAppliedSize: CGSize?
     private var pingTimer: Timer?
+    private var pingTicks = 0
+    /// What the toast says while the host doesn't answer.
+    private var silenceWords: String?
     private var hostName = ""
     private var config: VideoConfig?
     private var sentViewSize: (w: Int, h: Int)?
@@ -172,6 +179,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var hostSaysType: HostType?
     private let guessedType: HostType
     private var hostType: HostType { hostSaysType ?? guessedType }
+    /// For advice about the other computer: `.unknown` rather than a guess.
+    private let knownType: HostType
+    private var adviceType: HostType { hostSaysType ?? knownType }
     private let titlebarButton = SessionTitlebarButton()
     /// Full screen only: the bar at the top (`bar` decides when it shows).
     private let barView = ConnectionBarView()
@@ -198,6 +208,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var controlsMenu: NSMenu?
     private var hintShown = false
     private let toast = ToastView()
+    /// What the toast said last about the host's screen (§3.7).
+    private var screenWords: String?
     /// Commands the app carries out: windows of its own, and the settings every session shares.
     var onAppCommand: ((SessionCommand) -> Void)?
     /// Managed session (ENTERPRISE.md §5.3): the cloud connector, else nil for a LAN connection.
@@ -205,7 +217,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     let cloud: CloudConnector?
 
     init(target: ViewerTarget, dialCandidates: (() -> [ViewerTarget])? = nil, connectionID: String?, label: String, identity: Curve25519.KeyAgreement.PrivateKey,
-         remap: Bool, forcePair: Bool, fullscreen: Bool, settings: ViewerConfig, platform: String?, cloud: CloudConnector? = nil) {
+         remap: Bool, forcePair: Bool, fullscreen: Bool, settings: ViewerConfig, platform: String?, kind: HostType, cloud: CloudConnector? = nil) {
         self.cloud = cloud
         self.target = target
         self.candidatesProvider = dialCandidates
@@ -222,7 +234,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         clipSecrets = settings.clipboardSecrets
         filesOn = settings.files
         udpVideo = settings.udpVideo
-        guessedType = SessionMenuState.guessedType(platform: platform, port: target.port)
+        knownType = kind
+        guessedType = SessionMenuState.guessedType(platform: platform, port: target.port, known: kind)
         keys = KeyCapture(remap: remap)
 
         let frame = NSRect(x: 0, y: 0, width: 960, height: 540)
@@ -296,7 +309,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         barView.perform = { [weak self] c in self?.perform(c) }
         barView.onMenu = { [weak self] v in self?.showControls(under: v) }
         pill.onClick = { [weak self] in self?.setKeyboardReleased(false) }
-        pill.toolTip = "Shortcuts stay on this Mac. Click here or in the session, or press \(ShortcutBindings.label(.releaseKeyboard)), to send keys to the PC again."
+        pill.toolTip = "Shortcuts stay on this Mac. Click here or in the session, or press \(ShortcutBindings.label(.releaseKeyboard)), to send keys to the other computer again."
     }
 
     func start() {
@@ -929,7 +942,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 self.channel = nil
                 self.connectCandidate(index: index + 1, gen: gen)
             } else {
-                self.failed(gen, msg + "\n" + ViewerStatusText.portHint(cand.port), retryAfter: nil)
+                self.failed(gen, msg + "\n" + ViewerStatusText.portHint(cand.port, type: self.adviceType), retryAfter: nil)
             }
         }
         conn.stateUpdateHandler = { [weak self] st in
@@ -1055,7 +1068,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             switch self.phase {
             case .connecting, .handshaking, .pairing, .authenticating:
                 if self.fallBackFromSubstitute(gen, "Timed out \(what)") { return }
-                let hint = self.phase == .connecting && self.cloud == nil ? "\n" + ViewerStatusText.portHint(self.target.port) : ""
+                let hint = self.phase == .connecting && self.cloud == nil ? "\n" + ViewerStatusText.portHint(self.target.port, type: self.adviceType) : ""
                 self.failed(gen, "Timed out \(what) (\(self.label))" + hint, retryAfter: nil)
             default: break
             }
@@ -1098,10 +1111,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             case SecureChannel.ViewerFailure.hostKeyChanged(_, let presented) where cloud != nil:
                 stop(message: "The computer presented a key (\(GlideHandshake.fingerprint(presented))) that isn't the one Glide Cloud named. Not connecting.")
             case SecureChannel.ViewerFailure.hostKeyChanged(_, let presented):
-                stop(message: ViewerStatusText.hostKeyChanged(host: target.display, presented: presented))
-                showAlert("Host key changed", ViewerStatusText.hostKeyChanged(host: target.display, presented: presented))
+                stop(message: ViewerStatusText.hostKeyChanged(host: target.display, presented: presented, type: adviceType))
+                showAlert("Host key changed", ViewerStatusText.hostKeyChanged(host: target.display, presented: presented, type: adviceType))
             case SecureChannel.ViewerFailure.hostPairingClosed:
-                failed(gen, ViewerStatusText.pairingClosed(host: label), retryAfter: 3)
+                failed(gen, ViewerStatusText.pairingClosed(host: label, type: adviceType), retryAfter: 3)
             case SecureChannel.ViewerFailure.hostIsV1:
                 failed(gen, "\(label) closed the connection without answering (not a Glide v2 host?)", retryAfter: nil)
             case GlideHandshake.HandshakeError.status(let version, let st):
@@ -1256,7 +1269,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 sendHello(ch)
                 return
             }
-            let text = ViewerStatusText.authResult(code, host: label)
+            let text = ViewerStatusText.authResult(code, host: label, type: adviceType)
             if code != .ok, fallBackFromSubstitute(gen, text) { return }
             if cloud != nil {
                 cloud?.reportError("handshake_failed", "the host refused the session (\(code))")
@@ -1312,6 +1325,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             applyConfig(cfg)
         case let .pong(c, _):
             lastPong = ProcessInfo.processInfo.systemUptime
+            show(silence: nil)
             if lastPong - streamStart >= 10 { backoff.reset() }
             let now = hostTimeMicros()
             if now >= c {
@@ -1341,6 +1355,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .hostType(t):
             guard phase == .streaming else { return }
             hostSaysType = t
+            if cloud == nil {
+                let to = target, id = connectionID
+                ViewerStore.update { $0.markSystem(t, id: id, target: to) }
+            }
             viewerLog("host type: \(t)")
         case let .displayList(streamed, selected, list):
             guard phase == .streaming else { return }
@@ -1349,7 +1367,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             } else {
                 // The connection's first: go back to the display chosen last time.
                 displays = ViewerDisplays(streamed: streamed, selected: selected, list: list)
-                viewerLog("the PC's displays: \((displays?.list ?? []).map(\.summary).joined(separator: "; "))")
+                viewerLog("the host's displays: \((displays?.list ?? []).map(\.summary).joined(separator: "; "))")
                 let last = cloud == nil ? (try? ViewerStore.load())?.lastDisplays[target.pinKey] : nil
                 if let id = displays?.restore(last) { send(.selectDisplay(id: id)) }
             }
@@ -1409,7 +1427,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         syncLocks()
         overlay.hostScreenChanged(s, on: hostType)
         applyOverlay()
-        if s.access == [.shown] { toast.show(HostScreenText.viewOnly(s.screen, on: hostType), seconds: 8) }
+        if let old = screenWords { toast.hide(old) }
+        screenWords = HostScreenText.shown(s, on: hostType, control: cloud?.permissions?.control ?? true)
+        if let words = screenWords { toast.show(words, seconds: 8) }
     }
 
     // MARK: Relative mouse and lock keys (§3.6)
@@ -1484,18 +1504,34 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     private func startPing() {
         pingTimer?.invalidate()
-        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        pingTicks = 0
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self, self.phase == .streaming else { return }
-            if ProcessInfo.processInfo.systemUptime - Swift.max(self.lastPong, self.gate.lastPongAt) > 6 {
+            let silence = ProcessInfo.processInfo.systemUptime - Swift.max(self.lastPong, self.gate.lastPongAt)
+            if silence > ConnectionSilence.dead {
                 self.failed(self.generation, "Connection to \(self.label) timed out", retryAfter: nil)
                 return
             }
+            self.show(silence: ConnectionSilence.text(after: silence, on: self.hostType))
+            self.pingTicks += 1
+            guard self.pingTicks % 2 == 0 else { return }  // once a second
             self.sampleStats()
             self.channel?.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
         }
         RunLoop.main.add(t, forMode: .common)
         pingTimer = t
         channel?.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
+    }
+
+    /// Keeps the line up while the host doesn't answer. nil: it does, or the connection is over.
+    private func show(silence words: String?) {
+        if let words {
+            if silenceWords == nil { viewerLog("connection unsteady: no answer for \(Int(ConnectionSilence.unsteady)) s") }
+            toast.show(words, seconds: 2)
+        } else if let old = silenceWords {
+            toast.hide(old)
+        }
+        silenceWords = words
     }
 
     /// Ends attempt / session `gen` and, unless told otherwise, reconnects with backoff.
@@ -1557,6 +1593,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         deadlineWork = nil
         pingTimer?.invalidate()
         pingTimer = nil
+        show(silence: nil)
         stopCountdown()
         dismissPairingAlert()
         if phase == .streaming { channel?.send(ClientMessage.releaseAll.encoded) }
@@ -1632,10 +1669,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         applyOverlay()
         if released {
             if !overlay.showsKeyboardPill {
-                toast.show("Keyboard released: shortcuts stay on this Mac. Click the session or press \(ShortcutBindings.label(.releaseKeyboard)) to send keys to the PC again.", seconds: 5)
+                toast.show("Keyboard released: shortcuts stay on this Mac. Click the session or press \(ShortcutBindings.label(.releaseKeyboard)) to send keys to \(hostType.theOther) again.", seconds: 5)
             }
         } else {
-            toast.show("Keys go to the PC again.", seconds: 2)
+            toast.show("Keys go to \(hostType.theOther) again.", seconds: 2)
         }
     }
 
@@ -1684,7 +1721,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             ch.send(ClientMessage.pairConfirm(ok).encoded)
             if ok {
                 self.pairConfirmed = true
-                self.showBusy("Waiting for the PC to confirm the code…")
+                self.showBusy("Waiting for \(adviceType.theOther) to confirm the code…")
             } else {
                 self.stop(message: "Pairing cancelled on this Mac.")
             }

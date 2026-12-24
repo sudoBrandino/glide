@@ -211,14 +211,15 @@ func tailscaleTests() throws {
     check(dial("100.64.0.20") == [t("100.64.0.20")], "tailscale: Tailscale IP target unchanged")
     check(dial("gaming-pc", prefer: false) == [t("gaming-pc")] && dial("gaming-pc", nil) == [t("gaming-pc")], "tailscale: preference off / no Tailscale: target only")
 
-    func hint(_ host: String, paired: Bool = false, allowed: Bool = true) -> String {
-        ViewerStatusText.setupHint(target: t(host), status: st, paired: paired, mayPair: allowed)
+    func hint(_ host: String, paired: Bool = false, allowed: Bool = true, type: HostType = .windows) -> String {
+        ViewerStatusText.setupHint(target: t(host), status: st, paired: paired, mayPair: allowed, type: type)
     }
     check(hint("old-pc").contains("Offline"), "PC setup: offline peer")
-    check(hint("100.64.0.20").contains("Pair New Mac"), "PC setup: unpaired Tailscale IP")
+    check(hint("100.64.0.20").contains("Pair a computer") && hint("100.64.0.20", type: .mac).contains("Pair New Viewer")
+          && hint("100.64.0.20", type: .linux).contains("glide host pair"), "PC setup: unpaired Tailscale IP")
     check(hint("gaming-pc", paired: true).contains("Paired."), "PC setup: previously paired")
-    check(!hint("gaming-pc", allowed: false).contains("Pair New Mac"), "PC setup: managed pairing restriction")
-    check(ViewerStatusText.portHint(7531).contains("7531"), "PC setup: custom listener port")
+    check(!hint("gaming-pc", allowed: false).contains("Pair a computer"), "PC setup: managed pairing restriction")
+    check(HostType.allCases.allSatisfy { ViewerStatusText.portHint(7531, type: $0).contains("7531") }, "PC setup: custom listener port")
 
     // 7. HostConfig tailscale settings roundtrip & reset
     var hc = HostConfig()

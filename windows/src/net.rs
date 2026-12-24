@@ -580,14 +580,11 @@ pub enum ConnectError {
     InboundPairingClosed { peer: String },
 }
 
-/// How to let the other computer accept a new one, and how to forget the one that was paired.
-#[cfg(not(target_os = "linux"))]
-const HOW: (&str, &str) = ("On the Mac choose Glide → Pair New Viewer…", "use the tray menu: Forget host (unpair), then pair again");
-#[cfg(target_os = "linux")]
-const HOW: (&str, &str) = (
-    "There, choose Glide → Pair New Viewer… (Mac) or This computer → Pair a computer (Windows), or run “glide host pair” (Linux)",
-    "run “glide forget ADDRESS” in a terminal, then pair again",
-);
+/// How to let the other computer accept a new one. It hasn't said what it is before the two are paired.
+const ALLOW_PAIRING: &str = "There, choose Glide → Pair New Viewer… (Mac) or This computer → Pair a computer (Windows), or run “glide host pair” (Linux)";
+
+/// How to forget the one that was paired.
+const FORGET: &str = if cfg!(target_os = "linux") { "run “glide forget ADDRESS” in a terminal, then pair again" } else { "use the tray menu: Forget host (unpair), then pair again" };
 
 impl ConnectError {
     /// The attempt got an answer, not a connection failure: the host's AuthResult, or a pairing
@@ -609,7 +606,7 @@ impl ConnectError {
         use crate::protocol::*;
         match self {
             ConnectError::HostIsV1 => {
-                format!("{host} uses Glide v1. Update Glide on the Mac")
+                format!("{host} uses Glide v1. Update Glide there")
             }
             ConnectError::ClosedBeforeHandshake => {
                 format!("{host} closed the connection before the handshake. Check that Glide accepts LAN connections and that the address and port are correct")
@@ -623,22 +620,22 @@ impl ConnectError {
             ConnectError::HostKeyChanged { presented, .. } => format!(
                 "HOST KEY CHANGED for {host} (now {}). This could be an impersonation attempt. If you reset or reinstalled Glide, {}",
                 crate::handshake::fingerprint(presented),
-                HOW.1
+                FORGET
             ),
             ConnectError::Rejected(AUTH_UNKNOWN_VIEWER) => {
-                format!("{host} doesn't recognize this PC. {}; a code will appear here", HOW.0)
+                format!("{host} doesn't recognize this PC. {ALLOW_PAIRING}; a code will appear here")
             }
             ConnectError::Rejected(AUTH_PAIRING_CLOSED) | ConnectError::HostPairingClosed => {
-                format!("Not paired with {host} yet, and {} isn't accepting pairing. {}; a code will appear here", if cfg!(target_os = "linux") { "it" } else { "the Mac" }, HOW.0)
+                format!("Not paired with {host} yet, and it isn't accepting pairing. {ALLOW_PAIRING}; a code will appear here")
             }
             ConnectError::InboundPairingClosed { peer } => format!(
                 "A Mac at {peer} asked to pair, but this PC accepts pairing from the Mac only in the first {} minutes after Glide starts. To allow it, choose “Allow the Mac to pair” in the tray icon menu",
                 crate::peers::INBOUND_PAIRING_WINDOW.as_secs() / 60
             ),
-            ConnectError::Rejected(AUTH_DECLINED) => "Pairing was declined on the Mac".into(),
-            ConnectError::Rejected(AUTH_TIMEOUT) => "Pairing timed out (nobody confirmed the code on the Mac)".into(),
+            ConnectError::Rejected(AUTH_DECLINED) => "Pairing was declined on the other computer".into(),
+            ConnectError::Rejected(AUTH_TIMEOUT) => "Pairing timed out (nobody confirmed the code on the other computer)".into(),
             ConnectError::Rejected(AUTH_BUSY) => format!(
-                "{host} is busy: another device asked to pair at the same time (so {host} stopped pairing), or another session is running. If you were pairing, choose Pair New Viewer… on the Mac again; if that wasn't you, someone else may be trying to pair"
+                "{host} is busy: another device asked to pair at the same time (so {host} stopped pairing), or another session is running. If you were pairing, start pairing there again; if that wasn't you, someone else may be trying to pair"
             ),
             ConnectError::Rejected(c) => format!("{host} rejected this viewer (code {c})"),
             ConnectError::PairingCancelled => "Pairing cancelled on this PC".into(),
@@ -1108,7 +1105,7 @@ impl Connection {
                 Err(ConnectError::Io(e)) if is_eof(&e) => return Err(ConnectError::PairingFailed("the host closed the connection".into())),
                 Err(ConnectError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
                     let _ = stream.shutdown(Shutdown::Both);
-                    return Err(ConnectError::PairingFailed("timed out waiting for the Mac to confirm".into()));
+                    return Err(ConnectError::PairingFailed("timed out waiting for the other computer to confirm".into()));
                 }
                 Err(e) => return Err(ConnectError::PairingFailed(e.to_string())),
             }
@@ -1530,6 +1527,30 @@ pub(crate) mod tests {
         assert_eq!(out, Outcome::Rejected(crate::protocol::AUTH_UNKNOWN_VIEWER));
     }
 
+    /// Before the first pairing nothing says whether the other computer is a Mac, a PC or a Linux
+    /// computer, so the advice has to fit all three.
+    #[test]
+    fn advice_fits_any_other_computer() {
+        use crate::protocol::{AUTH_BUSY, AUTH_DECLINED, AUTH_PAIRING_CLOSED, AUTH_TIMEOUT, AUTH_UNKNOWN_VIEWER};
+        for e in [ConnectError::Rejected(AUTH_UNKNOWN_VIEWER), ConnectError::Rejected(AUTH_PAIRING_CLOSED), ConnectError::HostPairingClosed] {
+            let m = e.user_message("studio");
+            for way in ["Pair New Viewer… (Mac)", "Pair a computer (Windows)", "“glide host pair” (Linux)"] {
+                assert!(m.contains(way), "{m}");
+            }
+        }
+        for e in [
+            ConnectError::HostIsV1,
+            ConnectError::HostKeyChanged { pinned: [1; 32], presented: [2; 32] },
+            ConnectError::Rejected(AUTH_PAIRING_CLOSED),
+            ConnectError::Rejected(AUTH_DECLINED),
+            ConnectError::Rejected(AUTH_TIMEOUT),
+            ConnectError::Rejected(AUTH_BUSY),
+        ] {
+            let m = e.user_message("studio");
+            assert!(!m.contains("the Mac"), "{m}");
+        }
+    }
+
     #[test]
     fn pairing_flow_both_confirm() {
         let (host, viewer) = (Identity::generate(), Identity::generate());
@@ -1731,7 +1752,7 @@ pub(crate) mod tests {
         let e = r.err().unwrap();
         assert!(matches!(e, ConnectError::HostKeyChanged { presented, .. } if presented == host.public()));
         assert!(e.user_message("mac").contains("HOST KEY CHANGED"));
-        assert!(e.user_message("mac").contains(&format!("If you reset or reinstalled Glide, {}", HOW.1)), "{}", e.user_message("mac"));
+        assert!(e.user_message("mac").contains(&format!("If you reset or reinstalled Glide, {FORGET}")), "{}", e.user_message("mac"));
         assert!(matches!(out, Outcome::Closed(_)));
         // v1 host: reads 54 bytes and hangs up
         let mut cfg = HostCfg::new(host.clone());
@@ -1743,7 +1764,7 @@ pub(crate) mod tests {
         assert!(e.user_message("mac").contains("Check that Glide accepts LAN connections"), "{}", e.user_message("mac"));
         // 0.8 has one app on the Mac: no "Glide Host" in what the user reads.
         assert!(!ConnectError::HostIsV1.user_message("mac").contains("Glide Host"));
-        assert!(ConnectError::HostIsV1.user_message("mac").ends_with("Update Glide on the Mac"));
+        assert!(ConnectError::HostIsV1.user_message("mac").ends_with("Update Glide there"));
         // rate limited / paused
         for st in [crate::handshake::ST_RATE_LIMITED, crate::handshake::ST_PAUSED] {
             let mut cfg = HostCfg::new(host.clone());
@@ -1852,7 +1873,7 @@ pub(crate) mod tests {
     #[test]
     fn a_bulk_message_can_be_taken_back_while_it_waits() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let s = Sender::with_writer(Box::new(SlowLink::new(log.clone(), Arc::default(), 0)), None, Sealer::new(&[1; 32]));
+        let s = Sender::with_writer(Box::new(SlowLink::new(log.clone(), Arc::default(), 0)), None, Sealer::new(&crate::handshake::random32()));
         assert!(s.send_bulk_plaintext_if(&[1], || true).unwrap());
         assert!(!s.send_bulk_plaintext_if(&[1], || false).unwrap());
         s.urgent.fetch_add(1, Ordering::SeqCst);
@@ -2088,7 +2109,7 @@ pub(crate) mod tests {
             ConnectError::Rejected(crate::protocol::AUTH_DECLINED),
             ConnectError::Rejected(crate::protocol::AUTH_UNKNOWN_VIEWER),
             ConnectError::PairingCancelled,
-            ConnectError::PairingFailed("timed out waiting for the Mac to confirm".into()),
+            ConnectError::PairingFailed("timed out waiting for the other computer to confirm".into()),
         ] {
             let mut skip = false;
             let mut tried = Vec::new();

@@ -59,8 +59,8 @@ final class ClipboardSync: @unchecked Sendable {
     /// The change that the state below follows.
     private var follows: UInt32
     /// changeCount at which the pasteboard holds a secret of the peer's.
-    private var secret: Int? { didSet { Self.holdSecrets[ObjectIdentifier(self)] = secret == nil ? nil : self } }
-    private static var holdSecrets: [ObjectIdentifier: ClipboardSync] = [:]
+    private var secret: Int? { didSet { Self.holders[ObjectIdentifier(self)] = secret == nil ? nil : self } }
+    private static var holders: [ObjectIdentifier: ClipboardSync] = [:]
     /// changeCount at which a secret was sent. nil once the peer got something else: it may hold the
     /// secret until then.
     private var sentSecret: Int?
@@ -221,7 +221,7 @@ final class ClipboardSync: @unchecked Sendable {
     }
 
     /// Main thread, when Glide quits: the same for every session.
-    static func removeSecrets() { for s in Array(holdSecrets.values) { s.removeSecret() } }
+    static func removeSecrets() { for s in Array(holders.values) { s.removeSecret() } }
 
     // MARK: Local -> peer
 

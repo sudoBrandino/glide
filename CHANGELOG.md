@@ -46,8 +46,17 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
-- Windows and Linux viewer: when the other computer stops answering, for example because the network is gone,
-  the window says so after 3 seconds. Before, the picture just stood still for up to 15 seconds.
+- Mac: the computer list says what each computer is. A Linux computer was called a Windows PC, with a
+  PC's icon. A computer you just added is simply a "Computer" until you connect to it for the first time.
+- Mac: when a computer doesn't answer or isn't paired yet, the advice fits a Windows PC, a Mac or a
+  Linux computer and uses the names in today's Glide. Before, it was always about "Glide Host" and the
+  Windows Firewall.
+- Mac: **Remove…** also forgets which of the computer's displays you last chose, with the display's name
+  and serial number. What earlier versions left behind is deleted when Glide starts.
+- Mac, controlling a computer whose lock screen you can see and use, such as one with Linux: Glide tells you
+  that it is the lock screen and that you can unlock it from the Mac.
+- When the computer you control stops answering, for example because the network is gone, the window says so after
+  3 seconds. Before, the picture just stood still, for up to 6 seconds on a Mac and 15 on Windows and Linux.
 - Linux computer being controlled: scrolling with a touchpad follows that computer's touchpad settings. On
   Omarchy, pages in Chrome moved almost four times as far as on a Mac; now it's one and a half times.
 - Linux computer being controlled: a key held down while the viewer disconnects no longer stays pressed. Before,
@@ -55,6 +64,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Linux computer being controlled: when the network goes away while a key is held down, that computer releases
   the key after about 2 seconds. Before, programs could go on typing or deleting for more than half a minute.
 - Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
+- Windows viewer: when pairing doesn't work, the message now says what to do on a PC or a Linux computer too, not
+  only on a Mac.
 - Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
   message is no longer cut off. Both follow when you change the window's width.
 - Windows viewer: the log says how a session went when you end it by closing the window, too.

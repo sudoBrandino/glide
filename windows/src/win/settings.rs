@@ -136,7 +136,7 @@ pub fn show_at(owner: Option<HWND>, place: Place) {
     }
     let restart = o.restart.take();
     if !restart.is_empty() && super::app::is_viewer() {
-        let text = "The connection to the Mac closes and opens again. If you restart later, the changes apply then.";
+        let text = "The connection closes and opens again. If you restart later, the changes apply then.";
         if prompt::confirm(Some(o.owner), Mark::Info, &format!("Restart Glide now to use the new {}?", logic::join_words(&restart)), text, ("Restart now", Kind::Primary), "Later") {
             // Keep this run's launch arguments (a Mac address or --listen on the command line wins
             // over the saved connection), so the restart reopens the same target.

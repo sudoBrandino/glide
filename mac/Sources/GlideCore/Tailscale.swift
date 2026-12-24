@@ -95,6 +95,15 @@ public enum TailscaleOS: Equatable, Sendable {
         }
     }
 
+    public var hostType: HostType {
+        switch self {
+        case .macOS: return .mac
+        case .windows: return .windows
+        case .linux: return .linux
+        default: return .unknown
+        }
+    }
+
     /// Default Glide host TCP port for this OS (7420 for Mac host, 7421 for Windows host).
     public var defaultHostPort: UInt16? {
         switch self {

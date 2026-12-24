@@ -93,7 +93,7 @@ extension ViewerConfig {
     /// the duplicate-name check).
     public func validate(_ draft: ConnectionDraft, editing: String? = nil) -> Result<ValidConnection, ConnectionDraftError> {
         let raw = draft.address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return .failure(ConnectionDraftError(.address, "Enter the PC's address (a name or an IP address)")) }
+        guard !raw.isEmpty else { return .failure(ConnectionDraftError(.address, "Enter the computer's address (a name or an IP address)")) }
         guard !raw.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "@" || $0 == "?" || $0 == "#" }) else {
             return .failure(ConnectionDraftError(.address, "Enter only a host name or an IP address, e.g. 192.168.1.20"))
         }
@@ -129,7 +129,7 @@ extension ViewerConfig {
         s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
-    /// Adds a validated draft (a Windows host). Returns the new connection.
+    /// Adds a validated draft; its first session says what kind of computer it is. Returns the new connection.
     public mutating func addConnection(_ draft: ConnectionDraft) -> Result<SavedConnection, ConnectionDraftError> {
         validate(draft).map { v in
             let c = SavedConnection(name: v.name, platform: "windows", address: v.address, group: v.group, favorite: v.favorite)
@@ -171,14 +171,15 @@ extension ViewerConfig {
         return copy.id
     }
 
-    /// Deletes a connection. Its pinned host key is forgotten unless another saved connection still
-    /// uses the same address.
+    /// Deletes a connection. Its pinned host key and remembered display are forgotten unless another
+    /// saved connection still uses the same address.
     public mutating func removeConnection(id: String) -> RemovedConnection? {
         guard let pos = connections.firstIndex(where: { $0.id == id }) else { return nil }
         let s = connections.remove(at: pos)
         var out = RemovedConnection(name: s.name, unpaired: false)
         if let key = s.target?.pinKey, !connections.contains(where: { $0.target?.pinKey == key }) {
             out.unpaired = pinnedHosts.removeValue(forKey: key) != nil
+            lastDisplays[key] = nil
         }
         return out
     }
