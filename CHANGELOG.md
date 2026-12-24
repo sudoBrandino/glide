@@ -97,14 +97,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
     on the Mac, and `*.log` and `*.log.1` in `%LOCALAPPDATA%\Glide` on the PC.
   - Removing Glide together with its data (`--purge`, Homebrew `--zap`, Windows `-Purge`) left the older
     log file behind. Now it goes too.
-- Mac, controlling another computer: invisible characters and reversed text in that computer's name, or in
-  the names of its displays, no longer appear in the window's title, the menus and the saved list, and a
-  very long name is cut.
 
 ### Security
 
-- Windows, controlling another computer: the names it gives itself and its monitors are cleaned of control
-  characters before Glide shows them, and cut to 128 characters. That includes computer names that
+- Windows and Mac, controlling another computer: the names it gives itself and its monitors are cleaned of
+  control characters before Glide shows them, and cut to 128 characters. That includes computer names that
   earlier versions saved, and those that come from Tailscale.
 
 ## [0.9.5] - 2026-12-23
