@@ -1100,6 +1100,7 @@ try {
     [IO.File]::WriteAllText("$work\pics\type", "`n")
     Check 'after three wrong passwords nothing more is taken for some seconds' (Wait-For { (Peek-Probe $v) -match 'dropped Wait\([1-5]\)' } 4) (Peek-Probe $v)
     Check 'the event log says so' (((Get-Log) -join ' ') -match 'has sent 3 passwords to session \d+ through Glide without unlocking it') (Get-Log)
+    $waits = [Diagnostics.Stopwatch]::StartNew()
     # Another connection, another helper and another broker don't get around it: the next one is the fourth.
     $v.Process.Kill()
     $null = Wait-For { -not (Get-Helper).Count } 5
@@ -1108,7 +1109,8 @@ try {
     $null = Wait-For { (Get-ServicePid GlideSecureBroker) -notin 0, $before -and (Test-Up) } 20
     $v = Start-Probe admin 'viewer', '1', '150', "$work\pics"
     $null = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
-    Start-Sleep 1
+    # The new ones can be there before the five seconds are over, and until then nothing counts.
+    while ($waits.Elapsed.TotalSeconds -lt 6) { Start-Sleep -Milliseconds 200 }
     # Windows' message about the third one can have gone when another viewer comes. So this Enter counts as a try.
     [IO.File]::WriteAllText("$work\pics\type", "`n")
     $null = Wait-For { (Peek-Probe $v) -match 'typed 1 keys' }
