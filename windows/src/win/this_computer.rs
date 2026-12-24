@@ -204,6 +204,10 @@ impl ThisComputer {
         let Some(p) = t.list().into_iter().find(|p| p.key == key) else { return Ok(()) };
         t.remove(key).map_err(|e| format!("{} couldn’t be removed, and can still control this PC. {e}", p.name))?;
         crate::viewer_log!("removed the paired device {} ({})", p.name, p.fingerprint());
+        // Its server goes with it; the page says so.
+        if let Some(Err(e)) = crate::away::settings::path().map(|f| crate::away::settings::check_giver(&f, |k| t.is_paired(k))) {
+            crate::viewer_log!("away: {e}");
+        }
         Ok(())
     }
 

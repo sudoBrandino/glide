@@ -118,7 +118,9 @@ pub struct Anywhere {
     pub server: Option<String>,
     /// The computer that it came from, when nobody typed it here.
     pub from: Option<String>,
-    /// Nobody here has seen that yet.
+    /// The computer whose server was given up because it was removed.
+    pub gone: Option<String>,
+    /// Nobody here has seen that yet, whichever it is.
     pub unseen: bool,
     pub status: (String, Tone),
 }
@@ -133,7 +135,24 @@ impl Anywhere {
             None => ("Connecting to the server…".into(), Tone::Idle),
             Some(s) => (s.text.clone(), if s.ready { Tone::Good } else { Tone::Attention }),
         };
-        Anywhere { from: a.from.clone().filter(|_| server.is_some()), unseen: a.unseen && server.is_some(), server, status }
+        let gone = a.gone.clone().filter(|_| server.is_none());
+        Anywhere { from: a.from.clone().filter(|_| server.is_some()), unseen: a.unseen && server.is_some() || gone.is_some(), gone, server, status }
+    }
+
+    /// What nobody here has seen yet: a title, and more.
+    pub fn news(&self) -> Option<(&'static str, String)> {
+        match (&self.server, &self.from, &self.gone) {
+            _ if !self.unseen => None,
+            (Some(server), Some(from), _) => Some((
+                "This computer can now be reached from anywhere",
+                format!("“{from}” gave this computer its server, {server}. Your paired computers can now reach this one over the internet, and nobody else can."),
+            )),
+            (None, _, Some(from)) => Some((
+                "This computer can no longer be reached from anywhere",
+                format!("It used the server of “{from}”, which you removed. To be reachable again, paste the link of a server of your own below, under From anywhere."),
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -403,13 +422,13 @@ impl Settings {
         let Some(h) = self.facts.host.clone() else { return };
         let c = p.colors();
         // Another computer turned something on here: said until somebody has read it.
-        if let Some((server, from)) = h.anywhere.as_ref().filter(|a| a.unseen).and_then(|a| a.server.as_ref().zip(a.from.as_ref())) {
+        if let Some((title, text)) = h.anywhere.as_ref().and_then(Anywhere::news) {
+            let can_turn_off = h.anywhere.as_ref().is_some_and(|a| a.server.is_some());
             let mut card = Card::new(p);
-            let text = format!("“{from}” gave this computer its server, {server}. Your paired computers can now reach this one over the internet, and nobody else can.");
             card.row(80.0, |ui, r| {
                 icons::INFO.draw(ui.painter(), pos2(r.left() + 10.0, r.top() + 11.0), 19.0, tone(&c, Tone::Attention));
                 let (x, width) = (r.left() + 32.0, r.width() - 32.0);
-                w::text_in(ui.painter(), pos2(x, r.top() + 11.0), Align2::LEFT_CENTER, "This computer can now be reached from anywhere", Type::Strong, c.text, width);
+                w::text_in(ui.painter(), pos2(x, r.top() + 11.0), Align2::LEFT_CENTER, title, Type::Strong, c.text, width);
                 let y = r.top() + 24.0 + w::paragraph(ui, id("anywhere-new"), pos2(x, r.top() + 24.0), &text, Type::Body, c.muted, width) + 12.0;
                 let ok = Button::new("OK", Kind::Primary);
                 let ok_at = Rect::from_min_size(pos2(x, y), vec2(ok.width(ui.painter()).max(88.0), 34.0));
@@ -418,7 +437,7 @@ impl Settings {
                 }
                 let off = Button::new("Turn off", Kind::Secondary);
                 let off_at = Rect::from_min_size(pos2(ok_at.right() + 10.0, y), vec2(off.width(ui.painter()).max(88.0), 34.0));
-                if off.show(ui, id("anywhere-no"), off_at).clicked() {
+                if can_turn_off && off.show(ui, id("anywhere-no"), off_at).clicked() {
                     out.push(Action::AnywhereOff);
                 }
                 y + 34.0 - r.top()
@@ -994,7 +1013,7 @@ mod tests {
                     Paired { key: "b".into(), name: "Studio Mac".into(), day: "2026-11-02".into(), fingerprint: "41d7 e6b9 0a3c 88f2".into() },
                 ],
                 can_pair: true,
-                anywhere: Some(Anywhere { server: Some("meet.example.org".into()), from: None, unseen: false, status: ("Paired computers can reach this one from anywhere.".into(), Tone::Good) }),
+                anywhere: Some(Anywhere { server: Some("meet.example.org".into()), from: None, gone: None, unseen: false, status: ("Paired computers can reach this one from anywhere.".into(), Tone::Good) }),
                 pairing_note: "Opens pairing for two minutes. Both screens show the same code.".into(),
                 firewall: Some(Firewall { text: "Windows Firewall lets Glide in on private networks.".into(), tone: Tone::Good, ..Default::default() }),
                 ..Default::default()
@@ -1069,6 +1088,9 @@ mod tests {
                     let a = h.anywhere.as_mut().unwrap();
                     (a.from, a.unseen) = (Some("MacBook Pro".into()), true);
                     show("anywhere-new", (880.0, 900.0), v);
+                    let mut v = view(Place::ThisComputer);
+                    v.facts.host.as_mut().unwrap().anywhere = Some(Anywhere { gone: Some("MacBook Pro".into()), unseen: true, ..Default::default() });
+                    show("anywhere-gone", (880.0, 900.0), v);
                     let mut v = view(Place::ThisComputer);
                     v.facts.host.as_mut().unwrap().anywhere = Some(Anywhere::default());
                     v.link.0 = "meet.example.org".into();
@@ -1153,10 +1175,16 @@ mod tests {
         let mut a = crate::away::settings::Away { server: Some(link.to_string()), from: Some("Mac".into()), unseen: true, ..Default::default() };
         let ready = crate::ipc::AwayStatus { ready: true, text: "Yes.".into() };
         let shown = Anywhere::of(&a, true, Some(&ready));
-        assert_eq!((shown.server.as_deref(), shown.from.as_deref(), shown.unseen, shown.status), (Some("a.example"), Some("Mac"), true, ("Yes.".into(), Tone::Good)));
+        assert_eq!((shown.server.as_deref(), shown.from.as_deref(), shown.unseen), (Some("a.example"), Some("Mac"), true));
+        assert_eq!(shown.status, ("Yes.".into(), Tone::Good));
         assert_eq!(Anywhere::of(&a, false, None).status.1, Tone::Idle);
+        assert!(shown.news().unwrap().1.contains("a.example"));
         a.off = true;
         assert_eq!(Anywhere::of(&a, true, Some(&ready)), Anywhere::default());
+        // Its giver was removed.
+        a = crate::away::settings::Away { gone: Some("Mac".into()), ..Default::default() };
+        let shown = Anywhere::of(&a, true, None);
+        assert!(shown.server.is_none() && shown.news().unwrap().1.contains("“Mac”"));
     }
 
     #[test]

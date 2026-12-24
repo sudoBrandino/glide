@@ -983,7 +983,9 @@ Rules:
   rely on that (§3.6). It offers only a link that a person set on the viewer, never one that it got from another computer. A view-only viewer offers
   nothing.
 - **What a host does with an offer:** if it still has no server and nobody turned this off, it uses this one, and says so on its
-  own screen until somebody there has seen it. The first offer in a session counts.
+  own screen until somebody there has seen it. The first offer in a session counts. It remembers the viewer's key with the link: when that viewer
+  is removed, the host stops using the server at once and says so on its screen.
+- **Only `https`.** A link in this message with `http` is ignored on both sides, also one to a loopback address (AWAY_PROTOCOL.md §1).
 - **What a viewer does with the host's link:** it keeps it for this host only, next to the host's pinned key, and uses it for no other. State 0 and 2 remove it (with
   0, the link it offers takes its place).
 - Neither side sends this in a managed session, on a managed device or when LAN mode is off. Both ignore one that arrives there.

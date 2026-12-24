@@ -2,19 +2,40 @@
 //! the system's certificates.
 use super::link::Link;
 use crate::cloud::transport::{WebSocket, WsConnectError};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 pub fn connect(link: &Link) -> Result<Arc<dyn WebSocket>, WsConnectError> {
-    let url = format!("{}://{}:{}/v1/meet", if link.tls() { "wss" } else { "ws" }, link.host(), link.port());
+    let url = format!("{}://{}:{}/v1/meet", if uses_tls(link) { "wss" } else { "ws" }, link.host(), link.port());
     let headers = [("Authorization".to_string(), format!("Bearer {}", link.key()))];
     #[cfg(windows)]
     {
-        crate::cloud::platform_http().ok_or_else(|| WsConnectError::Transport("no HTTP on this system".into()))?.websocket(&url, &headers)
+        // One of its own, which doesn't say which version of Glide or Windows this is.
+        static HTTP: std::sync::OnceLock<crate::cloud::winhttp::WinHttp> = std::sync::OnceLock::new();
+        crate::cloud::transport::Http::websocket(HTTP.get_or_init(|| crate::cloud::winhttp::WinHttp::named("Glide")), &url, &headers)
     }
     #[cfg(not(windows))]
     {
         client::connect(link, &url, &headers)
     }
+}
+
+/// Whether the connection's other end is the server and not a web proxy. Only Windows uses those.
+pub fn is_the_server(link: &Link, ip: IpAddr) -> bool {
+    use std::net::ToSocketAddrs;
+    !cfg!(windows) || (link.host().trim_matches(['[', ']']), link.port()).to_socket_addrs().is_ok_and(|mut all| all.any(|a| a.ip().to_canonical() == ip))
+}
+
+/// Links of the tests' servers, which have no certificate: `HOST:PORT`.
+#[cfg(test)]
+pub static PLAIN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn uses_tls(link: &Link) -> bool {
+    #[cfg(test)]
+    if PLAIN.lock().unwrap().contains(&link.origin()) {
+        return false;
+    }
+    link.tls()
 }
 
 #[cfg(not(windows))]
@@ -87,7 +108,7 @@ mod client {
     }
 
     pub fn connect(link: &Link, url: &str, headers: &[(String, String)]) -> Result<Arc<dyn WebSocket>, WsConnectError> {
-        let tls = if link.tls() { Some(tls_config().map_err(WsConnectError::Transport)?) } else { None };
+        let tls = if uses_tls(link) { Some(tls_config().map_err(WsConnectError::Transport)?) } else { None };
         connect_with(link, url, headers, tls)
     }
 
@@ -211,6 +232,10 @@ mod client {
             }
             let _ = self.socket.shutdown(Shutdown::Both);
         }
+
+        fn peer(&self) -> Option<std::net::IpAddr> {
+            self.socket.peer_addr().ok().map(|a| a.ip().to_canonical())
+        }
     }
 
     impl Drop for Client {
@@ -244,6 +269,7 @@ mod client {
             });
             let link = Link::parse(&format!("http://127.0.0.1:{port}/#{}", "A".repeat(26))).unwrap();
             let ws = super::super::connect(&link).unwrap();
+            assert_eq!(ws.peer(), Some([127, 0, 0, 1].into()));
             let sender = {
                 let ws = ws.clone();
                 thread::spawn(move || (0..N).for_each(|i| ws.send_binary(&vec![i as u8; 16 << 10]).unwrap()))

@@ -82,15 +82,6 @@ extension AwayAddress {
     }
 }
 
-extension AwayLink {
-    /// Whether the server is on this computer or in this network, so that its STUN server may be, too.
-    /// Looks its name up.
-    var isNear: Bool {
-        let all = AwayAddress.resolve(host, port: port)
-        return !all.isEmpty && all.allSatisfy(\.isPrivate)
-    }
-}
-
 private func option(_ fd: Int32, _ level: Int32, _ name: Int32, _ value: Int32) -> Bool {
     var v = value
     return setsockopt(fd, level, name, &v, socklen_t(MemoryLayout<Int32>.size)) == 0

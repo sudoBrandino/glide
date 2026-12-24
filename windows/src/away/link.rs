@@ -70,6 +70,12 @@ impl Link {
         Some(Link { tls, host, port, key: parse_key(key)? })
     }
 
+    /// A link that another computer sent (PROTOCOL.md §3.9): never one to this computer without TLS, which would
+    /// have this one ask its own programs.
+    pub fn from_other(text: &str) -> Option<Link> {
+        Link::parse(text).filter(|l| l.tls)
+    }
+
     /// `HOST:PORT`, what the box numbers are made for.
     pub fn origin(&self) -> String {
         format!("{}:{}", self.host, self.port)

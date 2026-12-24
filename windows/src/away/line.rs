@@ -6,6 +6,7 @@ use super::ws;
 use crate::cloud::transport::{WebSocket, WsConnectError, WsMsg};
 use crate::util::StopFlag;
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -62,6 +63,8 @@ struct Out {
 pub struct Line {
     ws: Arc<dyn WebSocket>,
     pub welcome: Welcome,
+    /// The address of the connection. None = not known.
+    pub server: Option<IpAddr>,
     out: Mutex<Out>,
     more: Condvar,
     calls: Mutex<HashMap<u32, Arc<dyn OnCall>>>,
@@ -110,14 +113,16 @@ impl Line {
             WsConnectError::Status(_) => NoLine::NotOne,
             WsConnectError::Transport(e) => NoLine::Network(e),
         })?;
-        Self::over(ws, on_ring)
+        let server = ws.peer().filter(|ip| ws::is_the_server(link, *ip));
+        Self::over(ws, server, on_ring)
     }
 
-    fn over(ws: Arc<dyn WebSocket>, on_ring: Option<OnRing>) -> Result<Arc<Line>, NoLine> {
+    fn over(ws: Arc<dyn WebSocket>, server: Option<IpAddr>, on_ring: Option<OnRing>) -> Result<Arc<Line>, NoLine> {
         let welcome = first_message(&ws, WELCOME)?;
         let line = Arc::new(Line {
             ws,
             welcome,
+            server,
             out: Mutex::default(),
             more: Condvar::new(),
             calls: Mutex::default(),
@@ -192,6 +197,11 @@ impl Line {
         if lock(&self.calls).remove(&call).is_some() {
             self.say(wire::end(call, 3));
         }
+    }
+
+    /// Ends a call that wasn't taken, so that it doesn't keep a place at the server.
+    pub fn refuse(&self, call: u32) {
+        self.say(wire::end(call, 3));
     }
 
     /// Queues a tunnel packet, or drops it.
@@ -337,7 +347,7 @@ mod tests {
     fn a_connection() {
         let (app, server) = fake::pair();
         server.send_binary(&HELLO).unwrap();
-        let line = Line::over(app, None).unwrap();
+        let line = Line::over(app, None, None).unwrap();
         assert!(line.welcome.relays);
         let (tx, rx) = mpsc::channel();
         let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -380,7 +390,7 @@ mod tests {
         for m in [WsMsg::Text("hello".into()), WsMsg::Binary(vec![1, 2]), WsMsg::Binary([&[0x10, 2][..], &HELLO[2..]].concat())] {
             let (app, server) = fake::pair();
             server.send(m).unwrap();
-            assert_eq!(Line::over(app, None).err(), Some(NoLine::NotOne));
+            assert_eq!(Line::over(app, None, None).err(), Some(NoLine::NotOne));
         }
     }
 }

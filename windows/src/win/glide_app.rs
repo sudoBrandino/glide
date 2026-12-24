@@ -1424,10 +1424,10 @@ fn update_tray() {
 fn announce(v: &View) {
     thread_local!(static SAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
     let news = super::this_computer::anywhere(v).filter(|a| a.unseen);
-    let Some((server, from)) = news.and_then(|a| a.server.zip(a.from)) else { return SAID.with(|s| s.set(false)) };
+    let Some((title, text)) = news.and_then(|a| a.news()) else { return SAID.with(|s| s.set(false)) };
     TRAY.with(|t| {
         if let Some(t) = t.borrow().as_ref().filter(|_| !SAID.with(|s| s.replace(true))) {
-            t.notify("This PC can now be reached from anywhere", &format!("“{from}” gave it the server {server}. Only paired computers can connect. Settings → This computer turns it off."));
+            t.notify(title, &text);
         }
     });
 }

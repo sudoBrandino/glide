@@ -56,12 +56,19 @@ public struct AwayAddress: Hashable, Sendable, CustomStringConvertible {
             let documentation = [[192, 0, 2], [198, 51, 100], [203, 0, 113]].contains(Array(ip[..<3]))
             return !(ip[0] == 0 || ip[0] >= 224 || isLoopback || (ip[0] == 169 && ip[1] == 254) || documentation)
         }
-        let unspecified = ip.allSatisfy { $0 == 0 }
-        let linkLocal = ip[0] == 0xfe && ip[1] & 0xc0 == 0x80
-        let documentation = Array(ip[..<4]) == [0x20, 0x01, 0x0d, 0xb8]
-        let translated = Array(ip[..<12]) == [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]
-        return !(unspecified || isLoopback || ip[0] == 0xff || linkLocal || documentation || mapped != nil || translated)
+        func starts(_ with: [UInt8]) -> Bool { ip.starts(with: with) }
+        let here = ip[0] == 0xfe && ip[1] & 0x80 == 0x80  // fe80::/10 and fec0::/10
+        let documentation = starts([0x20, 0x01, 0x0d, 0xb8])
+        let translated = starts([0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]) || starts([0, 0x64, 0xff, 0x9b, 0, 1])
+        let tunneled = starts([0x20, 0x02]) || starts([0x20, 0x01, 0, 0])
+        // ::/96 has the unspecified address and loopback, too.
+        let v4Inside = mapped != nil || starts([UInt8](repeating: 0, count: 12)) || translated || tunneled
+        return !(ip[0] == 0xff || here || documentation || v4Inside)
     }
+
+    /// Whether to ask a STUN server here that a meeting point named: never this computer or one nearby. Such
+    /// a server couldn't say how this computer looks from outside anyway.
+    public var mayAsk: Bool { maySend && !isPrivate }
 
     public var ipText: String {
         var out = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))

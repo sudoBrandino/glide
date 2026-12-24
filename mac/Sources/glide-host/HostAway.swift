@@ -9,10 +9,19 @@ final class HostAway: @unchecked Sendable {
     static let shared = HostAway()
     static var file: URL { HostConfig.dir.appendingPathComponent(AwaySettings.file) }
 
-    /// A server that another computer gave to this Mac, until somebody has seen that.
+    /// Another computer gave this Mac a server, or was removed with it, until somebody has seen that.
     struct Notice: Equatable {
-        var server: String, from: String
-        var text: String { "“\(from)” set this Mac up to be reached from anywhere, through \(server)." }
+        /// nil = its server isn't used any more.
+        var server: String?, from: String
+        var title: String { server == nil ? "This Mac can no longer be reached from anywhere" : "This Mac can be reached from anywhere" }
+        var text: String {
+            server.map { "“\(from)” set this Mac up to be reached from anywhere, through \($0)." }
+                ?? "It used the server of “\(from)”, which you removed. To be reachable again, paste the link of a server of your own in Settings → This Computer."
+        }
+        /// For the menu.
+        var short: String {
+            server.map { "⚠︎ Reachable from Anywhere through \($0), Set Up by “\(from)”…" } ?? "⚠︎ No Longer Reachable from Anywhere, “\(from)” Was Removed…"
+        }
     }
 
     private let lock = NSLock()
@@ -21,14 +30,27 @@ final class HostAway: @unchecked Sendable {
     /// How a session hands the server over; nil on a managed Mac.
     static func handover(tailscaleOnly: Bool) -> AwayHandover? {
         guard HostStatus.shared.snapshot.managed == nil else { return nil }
-        return AwayHandover(file: file, closed: tailscaleOnly) { log($0) }
+        return AwayHandover(file: file, closed: tailscaleOnly, paired: { TrustStore.shared.isPaired($0) }, log: { log($0) })
+    }
+
+    /// Gives up the server of a computer that isn't paired any more.
+    private func checkGiver() {
+        // The file decides: one that can't be read says nothing about who is paired.
+        guard HostStatus.shared.snapshot.managed == nil, AwaySettings.current(Self.file).from != nil,
+              let viewers = try? ConfigFile.read(HostConfig.self, from: HostConfig.url)?.pairedViewers,
+              AwayHandover(file: Self.file, closed: false, paired: { PairedViewers.contains(viewers, key: $0) }, log: { log($0) }).check() else { return }
+        refreshNotice()
+        if let n = HostStatus.shared.snapshot.awayNotice { HostNotifier.shared.server(n) }
     }
 
     func start(identity: Curve25519.KeyAgreement.PrivateKey, server: Server) {
         lock.lock(); defer { lock.unlock() }
         guard agent == nil else { return }
         agent = AwayHost(own: identity, hooks: .init(
-            link: { [weak server] in server.flatMap { Self.handover(tailscaleOnly: $0.settings.tailscaleBindOnly) }?.link },
+            link: { [weak self, weak server] in
+                self?.checkGiver()
+                return server.flatMap { Self.handover(tailscaleOnly: $0.settings.tailscaleBindOnly) }?.link
+            },
             viewers: { [weak server] in
                 guard let server, !server.isPaused, server.isLANAllowed else { return [] }
                 return TrustStore.shared.list.compactMap(\.keyData)
@@ -52,8 +74,9 @@ final class HostAway: @unchecked Sendable {
         a?.stop()
     }
 
-    /// Settings changed `away.json`, a viewer was paired or removed.
+    /// Settings changed `away.json`, or a viewer was removed. Calls through a server that isn't used any more end.
     func changed() {
+        checkGiver()
         lock.lock(); let a = agent; lock.unlock()
         a?.check()
         refreshNotice()
@@ -62,7 +85,7 @@ final class HostAway: @unchecked Sendable {
     /// A viewer gave this Mac its server.
     func given() {
         changed()
-        if let n = HostStatus.shared.snapshot.awayNotice { HostNotifier.shared.givenServer(n.text) }
+        if let n = HostStatus.shared.snapshot.awayNotice { HostNotifier.shared.server(n) }
     }
 
     func seen() {
@@ -84,7 +107,7 @@ final class HostAway: @unchecked Sendable {
 
     private func refreshNotice() {
         let a = AwaySettings.current(Self.file)
-        let n = a.unseen ? a.link.map { Notice(server: $0.name, from: a.from ?? "?") } : nil
+        let n = a.gone.map { Notice(server: nil, from: $0) } ?? (a.unseen ? a.link.map { Notice(server: $0.name, from: a.from ?? "?") } : nil)
         HostStatus.shared.update { $0.awayNotice = n }
     }
 }

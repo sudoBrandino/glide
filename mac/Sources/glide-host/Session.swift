@@ -842,7 +842,7 @@ final class Session: @unchecked Sendable {
         case let .awayServer(m):
             guard let handover, !heardAwayServer else { return }
             heardAwayServer = true
-            if handover.heard(m, viewer: clientName) { HostAway.shared.given() }
+            if handover.heard(m, viewer: clientName, key: viewerKey ?? Data()) { HostAway.shared.given() }
         case let .udp(.answer(st, port)):
             if case let .late(reply) = udpLateAnswers.answer(status: st) {
                 // The answer to an offer that timed out: an accepting viewer made path state, which

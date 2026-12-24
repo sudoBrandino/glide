@@ -2428,8 +2428,9 @@ mod tests {
         }
         settings::set(&r.dir.join(settings::FILE), &server.link).unwrap();
         let theirs = r.dir.join("host").join(settings::FILE);
-        let handover = settings::Handover { path: theirs.clone(), closed: false, tell: |_, _| {} };
         let ctx = Arc::new(HostCtx::new(r.host_id.clone(), TrustStore::new(None, HostConfig::default()), Arc::new(Nobody)));
+        let trust = ctx.clone();
+        let handover = settings::Handover { path: theirs.clone(), closed: false, paired: Arc::new(move |k| trust.trust.is_paired(k)), tell: |_| {} };
         ctx.trust.add("pc", &r.viewer_id.public()).unwrap();
         r.start();
 
@@ -2449,21 +2450,23 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         session.join().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        let over = Arc::new(AtomicBool::new(false));
         let hooks = Hooks {
             link: Box::new({
-                let p = theirs.clone();
-                move || settings::current(&p).link()
+                let h = handover.clone();
+                move || h.link()
             }),
             viewers: Box::new({
                 let ctx = ctx.clone();
                 move || ctx.trust.list().iter().filter_map(|v| v.key_bytes()).collect()
             }),
             session: Box::new({
-                let (ctx, stop) = (ctx.clone(), stop.clone());
+                let (ctx, stop, over) = (ctx.clone(), stop.clone(), over.clone());
                 move |s, tunnel, viewer| {
                     let mut a = accept_away(s, &viewer, &ctx).unwrap();
                     a.away = Some(tunnel);
                     run_busy(a, Some(handover.clone()), stop.clone());
+                    over.store(true, Ordering::SeqCst);
                 }
             }),
             changed: Box::new(|| {}),
@@ -2479,6 +2482,10 @@ mod tests {
             r.until("pictures", |r| r.shared.stats.bytes.load(Ordering::Relaxed) > before + 90);
         }
         assert_eq!(learned(&r), Some(server.link.to_string()));
+        // Turned off at the viewer's computer: the session ends.
+        assert!(!over.load(Ordering::SeqCst));
+        settings::turn_off(&r.dir.join(settings::FILE)).unwrap();
+        r.until("the session is over", |_| over.load(Ordering::SeqCst));
         r.quit();
         stop.store(true, Ordering::SeqCst);
         agent.stop();

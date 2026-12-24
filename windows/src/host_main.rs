@@ -723,7 +723,7 @@ impl Late {
 #[cfg(target_os = "linux")]
 use crate::linux::host_command::tell_about_server;
 #[cfg(not(target_os = "linux"))]
-fn tell_about_server(_: &str, _: &str) {}
+fn tell_about_server(_: &crate::away::settings::News) {}
 
 /// The link to the app: status, prompts, and what the app asks for.
 #[cfg(any(windows, target_os = "linux"))]
@@ -862,6 +862,13 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         for v in removed {
             println!("Removed {} ({}). A running glide-host ends its session within about a second.", v.name, v.fingerprint());
         }
+        // Its server goes with it. A running glide-host would see that, too, but maybe none does.
+        let trust = TrustStore::new(Some(cfg_path.clone()), Default::default());
+        match cfg_path.parent().map(|d| crate::away::settings::check_giver(&d.join(crate::away::settings::FILE), |k| trust.is_paired(k))) {
+            Some(Ok(Some((server, from)))) => println!("“{from}” had given this computer its server, {server}. It isn't used any more."),
+            Some(Err(e)) => eprintln!("glide-host: {e}"),
+            _ => {}
+        }
         return ExitCode::SUCCESS;
     }
     // A network-facing host running as administrator would let paired Macs drive elevated
@@ -989,7 +996,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     }
 
     // Not on a managed computer: its organization decides how it is reached (docs/ENTERPRISE.md).
-    let handover = crate::away::settings::path().filter(|_| managed.is_none()).map(|path| crate::away::settings::Handover { path, closed: tailscale_only || explicit_bind, tell: tell_about_server });
+    let handover = crate::away::settings::path().filter(|_| managed.is_none()).map(|path| {
+        let ctx = ctx.clone();
+        crate::away::settings::Handover { path, closed: tailscale_only || explicit_bind, paired: Arc::new(move |k| ctx.trust.is_paired(k)), tell: tell_about_server }
+    });
     let slot: Arc<SessionSlot> = ctx.slot.clone();
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
     let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, handover: handover.clone() });
@@ -1067,7 +1077,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         #[cfg(any(windows, target_os = "linux"))]
         let link = link.clone();
         let hooks = Hooks {
-            link: Box::new(move || h.link()),
+            link: Box::new(move || {
+                h.check();
+                h.link()
+            }),
             viewers: Box::new(move || if ctx1.lan_allowed() { ctx1.trust.list().iter().filter_map(|v| v.key_bytes()).collect() } else { Vec::new() }),
             session: Box::new(move |stream, tunnel, viewer| {
                 // A failed handshake is logged there.

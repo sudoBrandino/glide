@@ -92,7 +92,7 @@ fn server(store: &Mutex<Store>, target: &str, fallback: Option<&str>) -> Option<
     if own.off {
         return None;
     }
-    let learned = st.config.pin_entry(target, fallback).and_then(|(_, p)| p.away.as_deref()).and_then(Link::parse);
+    let learned = st.config.pin_entry(target, fallback).and_then(|(_, p)| p.away.as_deref()).and_then(Link::from_other);
     learned.map(|l| (l, true)).or_else(|| own.offers().map(|l| (l, false)))
 }
 
@@ -160,6 +160,7 @@ impl Elsewhere {
             Ok(c) => {
                 if let Some(a) = c.away() {
                     log_way(&link, a);
+                    end_when_off(store, a);
                 }
                 *self = Elsewhere::default();
             }
@@ -177,6 +178,23 @@ impl Elsewhere {
     }
 }
 
+/// Turning it off or changing the server at this computer also ends a connection from away.
+fn end_when_off(store: &Mutex<Store>, tunnel: &Arc<Carrier>) {
+    let Some(file) = store.lock().unwrap().dir.as_ref().map(|d| d.join(settings::FILE)) else { return };
+    let (tunnel, was) = (tunnel.clone(), settings::current(&file));
+    let watch = move || {
+        while tunnel.wait_for_the_end(Duration::from_secs(1)) {
+            if settings::current(&file).ends(&was) {
+                crate::viewer_log!("away: turned off or changed here; the connection from away ends");
+                return tunnel.close();
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("glide-away-off".into()).spawn(watch) {
+        crate::viewer_log!("away: {e}");
+    }
+}
+
 fn log_way(link: &Link, a: &Carrier) {
     crate::viewer_log!("connected from away through {}{}", link.name(), if a.direct().is_some() { ", directly" } else { "" });
 }
@@ -187,7 +205,7 @@ pub(super) fn heard(store: &Mutex<Store>, target: &str, fallback: Option<&str>, 
     let mut st = store.lock().unwrap();
     let own = settings::current(&st.dir.as_ref()?.join(settings::FILE));
     let (learned, tell) = match m {
-        AwayServer::At(l) => (Some(Link::parse(l)?), None),
+        AwayServer::At(l) => (Link::from_other(l), None),
         AwayServer::Off => (None, None),
         // It takes this one, so it is known from now on.
         AwayServer::None => (own.offers(), own.offers()),

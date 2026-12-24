@@ -91,6 +91,8 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var viewerManaged = ManagedViewer.shared.isManaged
     /// away.json (This Computer → From anywhere); nil while it can't be read.
     @Published private(set) var away: AwaySettings? = AwaySettings()
+    /// The computer whose server went with it, while Settings still shows that.
+    @Published private(set) var awayGone: String?
     @Published var awayDraft = ""
     @Published private(set) var awayError: String?
     /// This Mac's viewer key (the PC shows it when pairing); nil until known.
@@ -210,7 +212,7 @@ final class SettingsModel: ObservableObject {
             return
         }
         log("away: server \(link.name) set in Settings")
-        (awayError, awayDraft) = (nil, "")
+        (awayError, awayDraft, awayGone) = (nil, "", nil)
         HostAway.shared.changed()
         refreshAway()
     }
@@ -221,7 +223,12 @@ final class SettingsModel: ObservableObject {
     }
 
     /// The section says it itself, once it is on the screen.
-    func sawAway() { if away?.unseen == true { HostAway.shared.seen(); refreshAway() } }
+    func sawAway() {
+        guard let a = away, a.unseen || a.gone != nil else { return }
+        awayGone = a.gone
+        HostAway.shared.seen()
+        refreshAway()
+    }
 
     var awayStatus: String {
         guard let a = away, a.link != nil else { return "" }
@@ -889,6 +896,11 @@ struct SettingsView: View {
                     .onAppear { m.sawAway() }
                     .onChange(of: a.unseen) { _, _ in m.sawAway() }
                 } else {
+                    if let from = m.away?.gone ?? m.awayGone {
+                        Text("This Mac can no longer be reached from anywhere. It used the server of “\(from)”, which was removed.")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                            .onAppear { m.sawAway() }
+                    }
                     HStack {
                         TextField("Server link", text: $m.awayDraft, prompt: Text("https://meet.example.org/#KEY")).onSubmit { m.setAway() }
                         Button("Use") { m.setAway() }.disabled(m.awayDraft.trimmingCharacters(in: .whitespaces).isEmpty)

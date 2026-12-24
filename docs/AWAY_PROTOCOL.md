@@ -58,7 +58,9 @@ it is there (§4.3).
 
 **Limits on rings.** The server is untrusted, and could repeat or flood them. The host answers only a ring it could open, remembers
 the last 256 `n_v` and drops a repeated one. It opens at most 60 rings a minute and answers at most 6 at once plus one every 5 s
-for each paired viewer; it has at most 4 tunnels at a time, of which 2 without a valid packet yet. It never judges by the clock,
+for each paired viewer; it has at most 4 tunnels at a time, 3 of them with the same viewer and 2 without a valid packet yet. A viewer that
+rings again has given up its tunnel that still waits for a first packet: the host closes that one. After every answer other than yes, and
+for a ring it doesn't answer, the host sends `End` (§3.2), so that the call keeps no place at the server. It never judges by the clock,
 since home computers' clocks can be wrong.
 
 ## 3. Meeting messages
@@ -67,18 +69,18 @@ since home computers' clocks can be wrong.
 
 `GET /v1/meet` with `Upgrade: websocket` and `Authorization: Bearer KEY` (canonical: 26 capitals). A wrong or
 missing key gets `401`, whatever else the request says; an address with too many connections, or too many attempts in a
-minute, gets `429`. `GET /` answers with a short text for people. Everything else is `404`.
+minute, gets `429`. The server may drop a connection that hasn't shown a key yet at any time. `GET /` answers with a short text for people. Everything else is `404`.
 
 Messages are binary frames, one message each. A text frame `ping` is answered with the text frame `pong`; apps send
 one every 25 s and give up on the connection when nothing arrived for 60 s. Any malformed message closes the
-connection (1002).
+connection (1002). So does ringing on and on after the server has refused with reason 2 (1008).
 
 ### 3.2 Messages
 
 | dir | type | name | payload |
 |----|----|----|----|
 | S→A | `0x10` | Welcome | `u8 version` (= 1), `u8 flags` (bit0: relays), `u32 relay_kbps` (0 = no limit named), `u8 n` (≤ 4), n × `str` STUN server as `host:port` |
-| A→S | `0x01` | Wait | `u8 n` (≤ 64), n × `[32] box`: the boxes this connection waits in, replacing the earlier list |
+| A→S | `0x01` | Wait | `u8 n` (≤ 64), n × `[32] box`: the boxes this connection waits in, replacing the earlier list. Calls in a box that isn't in the new list end |
 | both | `0x02` | Ring | `u32 call`, `[32] box`, sealed ring (≤ 512 bytes) |
 | both | `0x03` | Answer | `u32 call`, sealed answer (≤ 512 bytes) |
 | both | `0x04` | Data | `u32 call`, then one or more (`u16 len`, tunnel packet); the message is at most 16 KiB |
@@ -158,11 +160,15 @@ connection to the server ends. A **direct** path is a pair of one local UDP sock
 7. A tunnel on which nothing arrives for 10 s, or without any path for 10 s, is over.
 
 **Addresses never sent to:** port below 1024, unspecified (`0.0.0.0/8`, `::`), loopback, multicast, broadcast, link-local
-(`169.254.0.0/16`, `fe80::/10`), documentation and reserved ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `240.0.0.0/4`,
-`2001:db8::/32`), IPv4 inside IPv6 (`::ffff:0:0/96`, `64:ff9b::/96`). Private ranges are allowed, since both computers may be in the same network.
-A STUN server is asked only on a public address, unless the meeting point itself was reached on a private or loopback one. So the most a paired
-computer gone bad can make another one send to a stranger is 36 packets of 62 bytes in 10 s for each address, and it takes at most 64 addresses
-over a tunnel's life.
+(`169.254.0.0/16`, `fe80::/10`, the old `fec0::/10`), documentation and reserved ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `240.0.0.0/4`,
+`2001:db8::/32`), IPv4 inside IPv6 (`::/96`, `::ffff:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48`, `2002::/16`, `2001::/32`). Private ranges are allowed, since both computers may be in the same network.
+A STUN server is asked only under the same rules, and only on a public address. An app may ask one on a private address if its connection to the
+meeting point itself goes to a private address, and one on loopback if that goes to loopback; it judges by the address it is really connected to, not by a lookup.
+
+So a paired computer gone bad can make another one send this to a stranger: 36 packets of 62 bytes in the first 10 s for each address, then
+one every 5 s, to at most 8 told addresses at a time. A tunnel takes at most 64 told addresses over its life. When a direct path is lost, the addresses it has at that moment are
+tried again from the start. For that the computer must first have proven a path and then let it go silent for 2.5 s, so this comes back
+every few seconds at most, for as long as the tunnel lasts.
 
 ### 4.4 Sending (policy)
 
@@ -198,6 +204,8 @@ and §9.7's fallback puts the video back into the tunnel.
 ## 5. Rules for the apps
 
 - **Off without a link.** Without one, an app sends nothing to any meeting point or STUN server.
+- **Off means now.** When a person turns this off or changes the server, every tunnel that came about through the old one ends within a few
+  seconds, also one that runs directly between the two.
 - **Off in managed mode.** A device with a `CloudURL` policy, or with LAN mode turned off, doesn't use a meeting point,
   doesn't offer one and doesn't take one.
 - **The host** connects while it accepts connections and has a paired viewer. It waits in one box per paired viewer, and
@@ -209,4 +217,5 @@ and §9.7's fallback puts the video back into the tunnel.
   if the other way fails too.
 - **Limited to some networks.** A host that listens only on Tailscale or on one named address says "off" and never takes a server
   from a viewer. It uses one only if a person set it there.
-- **Handing over the link:** `AwayServer`, PROTOCOL.md §3.9.
+- **Handing over the link:** `AwayServer`, PROTOCOL.md §3.9. A link from another computer must be `https`, and a host uses it only while the
+  computer that gave it is paired.

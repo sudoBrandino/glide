@@ -26,6 +26,7 @@ func awayTests(vectorsDir: URL) throws {
     try settingsTests()
     doormanTests()
     restTests()
+    hostTests()
     networkTests()
 }
 
@@ -37,25 +38,60 @@ private func settingsTests() throws {
     defer { try? FileManager.default.removeItem(at: dir) }
     let file = dir.appendingPathComponent(AwaySettings.file)
     let a = link("a.example"), b = link("b.example")
-    let h = AwayHandover(file: file, closed: false) { _ in }, closed = AwayHandover(file: file, closed: true) { _ in }
+    let mac = Data(repeating: 1, count: 32), other = Data(repeating: 2, count: 32)
+    var paired = [mac, other]
+    let h = AwayHandover(file: file, closed: false, paired: { paired.contains($0) }, log: { _ in })
+    let closed = AwayHandover(file: file, closed: true, paired: { paired.contains($0) }, log: { _ in })
     func now() -> AwaySettings { try! AwaySettings.load(file) }
-    closed.heard(.at(a.text), viewer: "Mac")
+    closed.heard(.at(a.text), viewer: "Mac", key: mac)
     check(h.says == .none && closed.says == .off && !FileManager.default.fileExists(atPath: file.path), "away settings: nothing set, and nothing taken by a host limited to Tailscale")
-    h.heard(.at("https://nonsense"), viewer: "Mac")
-    h.heard(.off, viewer: "Mac")
-    check(h.says == .none, "away settings: only a good link is taken")
-    check(h.heard(.at(a.text), viewer: "Mac\u{202e}Book") && now().link == a && now().from == "MacBook" && now().unseen, "away settings: a server from a paired computer is taken and announced")
+    h.heard(.at("https://nonsense"), viewer: "Mac", key: mac)
+    h.heard(.at("http://127.0.0.1:8080/#" + String(repeating: "A", count: 26)), viewer: "Mac", key: mac)
+    h.heard(.off, viewer: "Mac", key: mac)
+    check(h.says == .none, "away settings: only a good link is taken, and none without TLS")
+    h.heard(.at(a.text), viewer: "Stranger", key: Data(repeating: 3, count: 32))
+    check(h.says == .none, "away settings: only from a paired computer")
+    check(h.heard(.at(a.text), viewer: "Mac\u{202e}Book", key: mac) && now().link == a && now().from == "MacBook" && now().unseen, "away settings: a server from a paired computer is taken and announced")
     check(h.says == .at(a.text) && now().offers == nil, "away settings: said to this host's viewers, offered to no other host")
-    check(!h.heard(.at(b.text), viewer: "Other") && h.says == .at(a.text), "away settings: the first one stays")
+    check(!h.heard(.at(b.text), viewer: "Other", key: other) && h.says == .at(a.text), "away settings: the first one stays")
     check(closed.link == nil && closed.says == .off, "away settings: limited to Tailscale since then")
     try AwaySettings.seen(file)
     check(!now().unseen, "away settings: seen")
     try AwaySettings.turnOff(file)
-    h.heard(.at(b.text), viewer: "Other")
+    h.heard(.at(b.text), viewer: "Other", key: other)
     check(h.says == .off && now().link == nil, "away settings: off stays off")
     try AwaySettings.set(file, b)
-    h.heard(.at(a.text), viewer: "Mac")
+    h.heard(.at(a.text), viewer: "Mac", key: mac)
     check(h.says == .at(b.text) && now().offers == b && closed.says == .at(b.text), "away settings: a typed one counts, and is never replaced")
+    paired = []
+    check(!h.check() && h.says == .at(b.text), "away settings: a typed one doesn't depend on who is paired")
+    // The giver is removed: not used from that moment on, and said once.
+    paired = [mac, other]
+    try FileManager.default.removeItem(at: file)
+    h.heard(.at(a.text), viewer: "Mac", key: mac)
+    check(!h.check() && h.link == a, "away settings: used while its giver is paired")
+    paired = [other]
+    check(h.link == nil && h.says == .none, "away settings: a removed computer's server isn't used")
+    check(h.check() && !h.check() && now().server == nil && now().from == nil && now().fromKey == nil && now().gone == "Mac" && !now().off, "away settings: and is given up")
+    h.heard(.at(b.text), viewer: "Other", key: other)
+    check(h.link == b && now().gone == nil, "away settings: another one's can take its place")
+    paired = []
+    check(h.check(), "away settings: until that one is removed, too")
+    try AwaySettings.seen(file)
+    check(now().gone == nil, "away settings: seen, too")
+    try Data("{ \"server\": \"\(a.text)\", \"from\": \"Mac\" }".utf8).write(to: file)
+    paired = [mac]
+    check(h.link == nil, "away settings: a giver without its key counts as removed")
+    // What a running connection from away asks.
+    var was = AwaySettings(), new = AwaySettings()
+    new.server = a.text
+    check(!new.ends(was) && !new.ends(new), "away settings: a first server ends no connection")
+    was.server = b.text
+    check(new.ends(was) && AwaySettings().ends(was), "away settings: another one does")
+    new = was
+    new.off = true
+    check(new.ends(was), "away settings: turning it off does")
+    try AwaySettings.set(file, b)
     check(!String(reflecting: now()).contains("AAAA"), "away settings: the key isn't printed")
     try Data("{ \"server\": \"\(a.text)\", \"later\": [1] }".utf8).write(to: file)
     try AwaySettings.turnOff(file)
@@ -63,7 +99,7 @@ private func settingsTests() throws {
     for bad in ["{ oops", "{ \"server\": [\"\(a.text)\"] }"] {
         try Data(bad.utf8).write(to: file)
         var said = ""
-        AwayHandover(file: file, closed: false) { said += $0 }.heard(.at(a.text), viewer: "Mac")
+        AwayHandover(file: file, closed: false, paired: { _ in true }, log: { said += $0 }).heard(.at(a.text), viewer: "Mac", key: mac)
         check(try h.says == .off && String(contentsOf: file, encoding: .utf8) == bad && !said.isEmpty && !said.contains("AAAA"), "away settings: a file that can't be read is neither used nor lost")
     }
 
@@ -94,6 +130,102 @@ private func doormanTests() {
     check(answers == 60, "doorman: at most 60 rings a minute are opened (\(answers))")
 }
 
+/// The host agent with a server that this test plays: which calls it takes, and which it ends.
+private func hostTests() {
+    final class Server: CloudWebSocket, @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiting: [WSMessage] = [], reader: ((Result<WSMessage, Error>) -> Void)?, said: [Data] = []
+        private(set) var closed = false
+        var upgradeStatus: Int? { nil }
+        var closeCode: Int? { nil }
+        func start() { hear(Data([0x10, 1, 1, 0, 0, 0, 0, 0])) }
+        func send(_ m: WSMessage, completion: @escaping (Error?) -> Void) {
+            if case let .binary(d) = m { lock.withLock { said.append(d) } }
+            completion(nil)
+        }
+        func receive(_ completion: @escaping (Result<WSMessage, Error>) -> Void) {
+            let m: WSMessage? = lock.withLock {
+                if waiting.isEmpty { reader = completion; return nil }
+                return waiting.removeFirst()
+            }
+            if let m { completion(.success(m)) }
+        }
+        func close(code: Int) { lock.withLock { closed = true } }
+        func hear(_ d: Data) {
+            let r: ((Result<WSMessage, Error>) -> Void)? = lock.withLock {
+                defer { reader = nil }
+                if reader == nil { waiting.append(.binary(d)) }
+                return reader
+            }
+            r?(.success(.binary(d)))
+        }
+        /// What the host said about this call. The messages look the same in both directions.
+        func about(_ call: UInt32) -> (answer: Data?, ended: Bool) {
+            var r: (answer: Data?, ended: Bool) = (nil, false)
+            for m in lock.withLock({ said }).compactMap(AwayWire.fromServer) {
+                switch m {
+                case .answer(call, let sealed): r.answer = sealed
+                case .end(call, _): r.ended = true
+                default: break
+                }
+            }
+            return r
+        }
+    }
+    final class State: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _link: AwayLink?, _viewers: [Data] = [], _calls: [(carrier: AwayCarrier, over: Bool)] = []
+        var link: AwayLink? { get { lock.withLock { _link } } set { lock.withLock { _link = newValue } } }
+        var viewers: [Data] { get { lock.withLock { _viewers } } set { lock.withLock { _viewers = newValue } } }
+        var over: [Bool] { lock.withLock { _calls.map(\.over) } }
+        var last: AwayCarrier? { lock.withLock { _calls.last?.carrier } }
+        func add(_ c: AwayCarrier) {
+            let i = lock.withLock { () -> Int in _calls.append((c, false)); return _calls.count - 1 }
+            c.onOver { self.lock.withLock { self._calls[i].over = true } }
+        }
+    }
+    func within(_ f: () -> Bool) -> Bool {
+        for _ in 0..<1000 { if f() { return true }; usleep(5000) }
+        return false
+    }
+    let a = link("a.example"), own = Curve25519.KeyAgreement.PrivateKey(), state = State(), server = Server()
+    let people = (0..<3).map { _ in Curve25519.KeyAgreement.PrivateKey() }
+    let pairs = people.map { AwayPair(viewer: $0, host: own.publicKey.rawRepresentation)! }
+    (state.link, state.viewers) = (a, people.map(\.publicKey.rawRepresentation))
+    let ready = DispatchSemaphore(value: 0)
+    let agent = AwayHost(own: own, hooks: .init(link: { state.link }, viewers: { state.viewers }, session: { c, _ in state.add(c) },
+                                               changed: { if $0 == .ready { ready.signal() } }, log: { _ in }), factory: { _ in server })
+    check(ready.wait(timeout: .now() + 5) == .success, "away host: waits")
+    var call: UInt32 = 0x8000_0000
+    /// Rings, and returns the answer and whether the host ended the call.
+    func ring(_ who: Int, box: Data? = nil, nonsense: Bool = false) -> (status: AwayPair.Status?, ended: Bool) {
+        call += 1
+        let nV = Data((0..<16).map { _ in UInt8.random(in: 0...255) }), at = pairs[who].box(at: a.origin)
+        server.hear(AwayWire.ring(call, box: box ?? at, sealed: nonsense ? Data(count: 60) : pairs[who].sealRing(box: at, viewer: nV)))
+        let this = call
+        _ = within { server.about(this).answer != nil || server.about(this).ended }
+        let status = server.about(this).answer.flatMap { pairs[who].openAnswer(box: at, viewer: nV, $0)?.0 }
+        return (status, status == .yes ? server.about(this).ended : within { server.about(this).ended })
+    }
+    check(ring(0, box: Data(count: 32)) == (nil, true) && ring(0, nonsense: true) == (nil, true), "away host: a ring that gets no answer doesn't keep its place")
+    check(ring(0) == (.yes, false) && ring(0) == (.yes, false) && within { state.over == [true, false] }, "away host: a viewer's second call replaces the one that still waits")
+    check(ring(1) == (.yes, false) && state.over == [true, false, false], "away host: another viewer finds a place")
+    check(ring(2) == (.busy, true), "away host: a busy host ends the call")
+    state.viewers.removeFirst()
+    check(ring(0) == (.notNow, true), "away host: and so does one that doesn't take this viewer")
+    var off = false
+    state.last?.end(when: { off }, every: 0.01)
+    usleep(50000)
+    check(state.over == [true, true, false], "away host: a call goes on")
+    off = true
+    check(within { state.over == [true, true, true] }, "away host: until its end is asked for")
+    check(ring(1) == (.yes, false) && ring(2) == (.yes, false), "away host: then there are places again")
+    state.link = link("b.example")
+    agent.check()
+    check(within { state.over == [Bool](repeating: true, count: 5) && server.closed }, "away host: another server ends every call at once")
+    agent.stop()
+}
+
 private func restTests() {
     let a = link("a.example"), b = link("b.example")
     var r = AwayRests()
@@ -116,8 +248,8 @@ private func restTests() {
     check(AwayRests.server(own: own, learned: nil) == nil, "away: but not one that another computer gave")
     own.from = nil
     let say = { (m: AwayServer, offer: Bool) in AwayRests.heard(m, own: own, mayOffer: offer) }
-    check(say(.none, true).map { $0.learned == b && $0.reply == .at(b.text) } == true && say(.none, false).map { $0.learned == nil && $0.reply == nil } == true, "away: offered to a host without one")
-    check(say(.at(a.text), true).map { $0.learned == a && $0.reply == nil } == true && say(.off, true).map { $0.learned == nil && $0.reply == nil } == true && say(.at("x"), true) == nil, "away: not to a host with one, or that turned it off")
+    check(say(.none, true) == (b, .at(b.text)) && say(.none, false) == (nil, nil), "away: offered to a host without one")
+    check(say(.at(a.text), true) == (a, nil) && say(.off, true) == (nil, nil) && say(.at("x"), true).learned == nil, "away: not to a host with one, or that turned it off")
     own.off = true
     check(AwayRests.server(own: own, learned: a.text) == nil, "away: turned off here")
     check(AwayRests.homeSaysMore(answered: true, learned: true, away: .notThere) && AwayRests.homeSaysMore(answered: false, learned: false, away: .notThere)
@@ -140,6 +272,10 @@ private func linkTests(_ v: Obj) {
         AwayAddress(ip: $0["ip"] as! String, port: UInt16(num($0["port"])))?.maySend != $0["ok"] as? Bool
     }.map { $0["ip"] as! String }
     check(bad.isEmpty, "away: addresses never sent to \(bad)")
+    let ask = ["9.9.9.9", "2606:4700::1", "9.9.9.9:53", "127.0.0.1", "::1", "192.168.0.1", "100.64.0.1", "fd00::1", "fe80::1", "224.0.0.1"].filter { t in
+        AwayAddress(ip: t.replacingOccurrences(of: ":53", with: ""), port: t.hasSuffix(":53") ? 53 : 3478)!.mayAsk
+    }
+    check(ask == ["9.9.9.9", "2606:4700::1"], "away: STUN servers that are asked \(ask)")
     let loose = ["01.2.3.4", "1.2.3.04", "1.2.3.00", "1.2.3", "0x1.2.3.4", "fe80::1%en0", "::1%1", "::ffff:01.2.3.4"].filter { AwayAddress(ip: $0, port: 1) != nil }
     let plain = ["0.0.0.0", "10.0.0.1", "::", "fd00::1", "::ffff:10.0.0.1"].filter { AwayAddress(ip: $0, port: 1) == nil }
     check(loose.isEmpty && plain.isEmpty, "away: addresses only in their plain form \(loose + plain)")

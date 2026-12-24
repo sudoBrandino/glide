@@ -65,6 +65,10 @@ const ANSWERS: f64 = 6.0;
 const ANSWER_EVERY: f64 = 5.0;
 const TUNNELS: usize = 4;
 const TUNNELS_NOT_AWAKE: usize = 2;
+/// Of one viewer, so that others always find a place.
+const TUNNELS_EACH: usize = 3;
+/// How often a call looks whether its server is still in use.
+const STILL: Duration = Duration::from_secs(1);
 
 /// So many at once, and then so many per second.
 struct Allowance {
@@ -119,7 +123,7 @@ pub struct Agent {
     hooks: Hooks,
     reach: Mutex<Reach>,
     doorman: Mutex<Doorman>,
-    tunnels: Mutex<Vec<Weak<Carrier>>>,
+    tunnels: Mutex<Vec<(Key, Link, Weak<Carrier>)>>,
     asked: AtomicBool,
     /// Nudged when there is something to look at.
     stop: Arc<StopFlag>,
@@ -152,7 +156,7 @@ impl Agent {
         lock(&self.reach).clone()
     }
 
-    /// Something that the hooks say may have changed: asks now. Sessions that run go on.
+    /// Something that the hooks say may have changed: asks now. Calls through a server that isn't used any more end.
     pub fn look(&self) {
         self.asked.store(true, Ordering::SeqCst);
         self.stop.nudge();
@@ -195,14 +199,15 @@ impl Agent {
             if !matches!(self.reach(), Reach::Failed(_)) {
                 self.now_is(Reach::Connecting);
             }
-            let near = super::is_near(&link);
             let boxes: Arc<Mutex<Boxes>> = Arc::new(Mutex::new(self.boxes(&link, &viewers, &mut known)));
             let on_ring: OnRing = {
-                let (me, boxes) = (Arc::downgrade(&self), boxes.clone());
+                let (me, boxes, link) = (Arc::downgrade(&self), boxes.clone(), link.clone());
                 Box::new(move |line, call, at, sealed| {
                     let found = lock(&boxes).get(at).cloned();
                     if let (Some(me), Some((key, pair))) = (me.upgrade(), found) {
-                        me.ring(line, call, at, sealed, key, &pair, near);
+                        me.ring(&link, line, call, at, sealed, key, &pair);
+                    } else {
+                        line.refuse(call);
                     }
                 })
             };
@@ -213,7 +218,7 @@ impl Agent {
                     crate::host::log(&format!("away: waiting for paired computers at {}", link.name()));
                     self.now_is(Reach::Ready);
                     self.watch(&line, &link, viewers, &boxes, &mut known);
-                    line.close();
+                    line.close_after_the_rest();
                     NoLine::Network("the connection ended".into())
                 }
                 Err(e) => e,
@@ -233,7 +238,8 @@ impl Agent {
             wait = (wait * 2).min(LONGEST_WAIT);
             // Not all computers at the same moment after the server was restarted.
             let spread = 0.8 + 0.4 * f64::from(random16()[0]) / 255.0;
-            self.stop.nap(pause.mul_f64(spread));
+            let until = Instant::now() + pause.mul_f64(spread);
+            while Instant::now() < until && self.stop.nap(LOOK.min(until - Instant::now())) && (self.hooks.link)().as_ref() == Some(&link) {}
         }
         self.now_is(Reach::Off);
     }
@@ -249,6 +255,8 @@ impl Agent {
             }
             looked = Instant::now();
             if (self.hooks.link)().as_ref() != Some(link) {
+                // While the way through the server is there to say goodbye. `end_with` finds the others.
+                lock(&self.tunnels).iter().filter(|t| t.1 == *link).filter_map(|t| t.2.upgrade()).for_each(|t| t.close());
                 return;
             }
             let now = (self.hooks.viewers)();
@@ -264,35 +272,62 @@ impl Agent {
         }
     }
 
-    fn ring(self: &Arc<Self>, line: &Arc<Line>, call: u32, at: &Box32, sealed: &[u8], viewer: Key, pair: &Pair, near: bool) {
-        let Some(n_v) = lock(&self.doorman).ring(Instant::now(), &viewer, pair, at, sealed) else { return };
-        let say = |s: Status, n_h: &Random| line.answer(call, &pair.seal_answer(at, &n_v, s, n_h));
+    #[allow(clippy::too_many_arguments)]
+    fn ring(self: &Arc<Self>, link: &Link, line: &Arc<Line>, call: u32, at: &Box32, sealed: &[u8], viewer: Key, pair: &Pair) {
+        let Some(n_v) = lock(&self.doorman).ring(Instant::now(), &viewer, pair, at, sealed) else { return line.refuse(call) };
+        let answer = |s: Status, n_h: &Random| line.answer(call, &pair.seal_answer(at, &n_v, s, n_h));
+        let no = |s: Status| {
+            answer(s, &[0; 16]);
+            line.refuse(call);
+        };
         let mut tunnels = lock(&self.tunnels);
-        tunnels.retain(|t| t.upgrade().is_some_and(|t| !t.is_over()));
-        let asleep = tunnels.iter().filter(|t| t.upgrade().is_some_and(|t| !t.awake())).count();
-        if tunnels.len() >= TUNNELS || asleep >= TUNNELS_NOT_AWAKE {
-            return say(Status::Busy, &[0; 16]);
+        tunnels.retain(|(_, _, t)| t.upgrade().is_some_and(|t| !t.is_over()));
+        // Who calls again has given up the call that still waits.
+        tunnels.retain(|(k, _, t)| {
+            let old = t.upgrade().filter(|t| *k == viewer && !t.awake());
+            old.as_ref().inspect(|t| t.close());
+            old.is_none()
+        });
+        let asleep = tunnels.iter().filter(|(_, _, t)| t.upgrade().is_some_and(|t| !t.awake())).count();
+        let own = tunnels.iter().filter(|(k, _, _)| *k == viewer).count();
+        if tunnels.len() >= TUNNELS || asleep >= TUNNELS_NOT_AWAKE || own >= TUNNELS_EACH {
+            return no(Status::Busy);
         }
-        if !(self.hooks.viewers)().contains(&viewer) {
-            return say(Status::NotNow, &[0; 16]);
+        if !(self.hooks.viewers)().contains(&viewer) || (self.hooks.link)().as_ref() != Some(link) {
+            return no(Status::NotNow);
         }
         let n_h = random16();
-        let started = Carrier::start(line.clone(), call, false, &pair.tunnel(&n_v, &n_h), near).and_then(|(app, carrier)| {
+        let started = Carrier::start(line.clone(), call, false, &pair.tunnel(&n_v, &n_h)).and_then(|(app, carrier)| {
+            self.end_with(link, &carrier).inspect_err(|_| carrier.close())?;
             let (me, c) = (self.clone(), carrier.clone());
             thread::Builder::new().name("glide-away-session".into()).spawn(move || (me.hooks.session)(app, c, viewer)).inspect_err(|_| carrier.close())?;
             Ok(carrier)
         });
         match started {
             Ok(carrier) => {
-                tunnels.push(Arc::downgrade(&carrier));
+                tunnels.push((viewer, link.clone(), Arc::downgrade(&carrier)));
                 line.take(call, carrier);
-                say(Status::Yes, &n_h);
+                answer(Status::Yes, &n_h);
             }
             Err(e) => {
                 crate::host::log(&format!("away: a paired computer called, but its connection couldn't start: {e}"));
-                say(Status::Busy, &[0; 16]);
+                no(Status::Busy);
             }
         }
+    }
+
+    /// Ends the call when `link` is turned off or replaced, also while it runs directly between the two.
+    fn end_with(self: &Arc<Self>, link: &Link, carrier: &Arc<Carrier>) -> std::io::Result<()> {
+        let (me, link, carrier) = (self.clone(), link.clone(), carrier.clone());
+        let watch = move || {
+            while carrier.wait_for_the_end(STILL) {
+                if (me.hooks.link)().as_ref() != Some(&link) {
+                    crate::host::log(&format!("away: {} isn't used any more; the connection from there ends", link.name()));
+                    return carrier.close();
+                }
+            }
+        };
+        thread::Builder::new().name("glide-away-still".into()).spawn(watch).map(drop)
     }
 }
 

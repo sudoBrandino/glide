@@ -1,7 +1,10 @@
 //! Two computers and the real server (`meet/`) on this one, over real sockets.
 use super::host::{Agent, Hooks, Reach};
+use super::keys::{random16, Pair};
+use super::line::{Line, OnCall};
 use super::link::Link;
 use super::viewer::{call, NoCall};
+use super::wire::End;
 use super::{Carrier, NoLine};
 use crate::identity::Identity;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -43,7 +46,8 @@ impl Server {
         let mut log = String::new();
         BufReader::new(program.stdout.take().unwrap()).read_line(&mut log).unwrap();
         let port = log.trim().rsplit(':').next().unwrap().to_string();
-        let link = Link::parse(&link.trim().replace("https://meet.example.org", &format!("http://127.0.0.1:{port}"))).unwrap();
+        let link = Link::parse(&link.trim().replace("https://meet.example.org", &format!("https://127.0.0.1:{port}"))).unwrap();
+        super::ws::PLAIN.lock().unwrap().push(link.origin());
         Server { program, link, config }
     }
     fn stop(&mut self) {
@@ -180,7 +184,7 @@ fn only_for_paired_viewers() {
     let (viewer, stranger) = (Identity::generate(), Identity::generate());
     let h = host(&server.link, &[&viewer]);
     assert_eq!(call(&server.link, &stranger, &h.id.public(), &go()).err(), Some(NoCall::NotThere));
-    let wrong = Link::parse(&format!("http://127.0.0.1:{}/#{}", server.link.port(), "A".repeat(26))).unwrap();
+    let wrong = Link::parse(&format!("https://127.0.0.1:{}/#{}", server.link.port(), "A".repeat(26))).unwrap();
     assert_eq!(call(&wrong, &viewer, &h.id.public(), &go()).err(), Some(NoCall::Line(NoLine::Key)));
     // Paired while the host waits, and removed again.
     h.paired.lock().unwrap().push(stranger.public());
@@ -193,6 +197,55 @@ fn only_for_paired_viewers() {
     h.agent.look();
     until("it is off", || h.agent.reach() == Reach::Off);
     assert_eq!(call(&server.link, &viewer, &h.id.public(), &go()).err(), Some(NoCall::NotThere));
+}
+
+/// Whether the call runs through the server or directly between the two.
+#[test]
+fn turning_it_off_or_changing_the_server_ends_every_call() {
+    let (server, other) = (Server::start(|t| t), Server::start(|t| t));
+    let viewer = Identity::generate();
+    for (direct, then) in [(false, None), (true, None), (true, Some(other.link.clone()))] {
+        if direct && !has_a_network() {
+            continue;
+        }
+        let h = host(&server.link, &[&viewer]);
+        let (app, tunnel) = call(&server.link, &viewer, &h.id.public(), &go()).unwrap();
+        let (host_app, host_tunnel, _) = h.sessions.recv_timeout(SOON).unwrap();
+        carry(&app, &host_app, 1000);
+        until("the path", || !direct || host_tunnel.direct().is_some());
+        *h.link.lock().unwrap() = then;
+        h.agent.look();
+        let since = Instant::now();
+        until("both ends are over", || tunnel.is_over() && host_tunnel.is_over());
+        assert!(since.elapsed() < Duration::from_secs(5), "{direct} {:?}", since.elapsed());
+        assert_eq!((&host_app).read(&mut [0; 9]).unwrap_or(0), 0);
+    }
+}
+
+/// A paired computer gone bad, which rings and rings, and keeps its connection to the server.
+#[test]
+fn one_viewer_leaves_places_for_the_others() {
+    struct Deaf;
+    impl OnCall for Deaf {
+        fn answer(&self, _: &[u8]) {}
+        fn data(&self, _: &[u8]) {}
+        fn end(&self, _: Option<End>) {}
+    }
+    let server = Server::start(|t| t);
+    let (bad, good) = (Identity::generate(), Identity::generate());
+    let h = host(&server.link, &[&bad, &good]);
+    let line = Line::open(&server.link, None).unwrap();
+    assert_eq!(line.server, Some([127, 0, 0, 1].into()));
+    let pair = Pair::viewer(&bad, &h.id.public()).unwrap();
+    let at = pair.box_at(&server.link.origin());
+    for _ in 0..11 {
+        line.ring(&at, &pair.seal_ring(&at, &random16()), Arc::new(Deaf));
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (app, _tunnel) = call(&server.link, &good, &h.id.public(), &go()).unwrap();
+    let theirs = h.sessions.iter().find(|s| s.2 == good.public()).unwrap();
+    carry(&app, &theirs.0, 1000);
+    line.close();
 }
 
 #[test]

@@ -83,13 +83,15 @@ public final class AwayHost: @unchecked Sendable {
     /// The link's key is wrong: that only changes when somebody changes the server.
     private static let keyWait: TimeInterval = 300
     private static let maxTunnels = 4, maxNotAwake = 2
+    /// Of one viewer, so that others always find a place.
+    private static let maxEach = 3
 
     private let queue = DispatchQueue(label: "glide.away.host", qos: .userInteractive)
     private let own: Curve25519.KeyAgreement.PrivateKey
     private let hooks: Hooks, factory: CloudWebSocketFactory
     private var reach = AwayReach.off
     private var doorman: AwayDoorman
-    private var tunnels: [AwayCarrier] = []
+    private var tunnels: [(viewer: Data, link: AwayLink, carrier: AwayCarrier)] = []
 
     private var link: AwayLink?
     private var line: AwayLine?
@@ -98,7 +100,6 @@ public final class AwayHost: @unchecked Sendable {
     private var pairs: [Data: AwayPair?] = [:]
     /// Where this host waits: one box for each paired viewer.
     private var boxes: [Data: (viewer: Data, pair: AwayPair)] = [:]
-    private var near = false
     private var wait: TimeInterval = 1
     private var since = 0.0
     /// Not before this time.
@@ -115,7 +116,7 @@ public final class AwayHost: @unchecked Sendable {
 
     private static func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
 
-    /// Something that the hooks say may have changed: asks now. Sessions that run go on.
+    /// Something that the hooks say may have changed: asks now. Calls through a server that isn't used any more end.
     public func check() { queue.async { self.look() } }
     /// Sessions that run go on.
     public func stop() {
@@ -142,7 +143,7 @@ public final class AwayHost: @unchecked Sendable {
 
     private func hangUp() {
         line?.onGone = nil
-        line?.close()
+        line?.closeAfterTheRest()
         line = nil
         link = nil
     }
@@ -150,7 +151,15 @@ public final class AwayHost: @unchecked Sendable {
     /// Looks at everything that may have changed, and connects if that is due.
     private func look() {
         guard !stopped else { return }
-        let new = hooks.link(), keys = new == nil ? [] : hooks.viewers()
+        let new = hooks.link()
+        // Also those that run directly between the two.
+        tunnels.removeAll(where: \.carrier.isOver)
+        for t in tunnels where t.link != new {
+            hooks.log("away: \(t.link.name) isn't used any more; the connection from there ends")
+            t.carrier.end()  // now, while the way through the server is there to say goodbye
+        }
+        tunnels.removeAll { $0.link != new }
+        let keys = new == nil ? [] : hooks.viewers()
         if new != link || keys.isEmpty {
             if link != nil || new != nil && nextTry > 0 { (wait, nextTry) = (1, 0) }
             hangUp()
@@ -185,11 +194,6 @@ public final class AwayHost: @unchecked Sendable {
         self.link = link
         if case .failed = reach {} else { nowIs(.connecting) }
         since = Self.now()
-        near = false
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let near = link.isNear
-            self?.queue.async { [weak self] in if let self, self.link == link { self.near = near } }
-        }
         let l = AwayLine.open(link, queue: queue, factory: factory) { [weak self] r in
             guard let self, !self.stopped, self.link == link else { return }
             switch r {
@@ -200,7 +204,7 @@ public final class AwayHost: @unchecked Sendable {
                 l.wait(in: Array(self.boxes.keys))
             }
         }
-        l.onRing = { [weak self, weak l] call, box, sealed in if let l { self?.ring(l, call, box, sealed) } }
+        l.onRing = { [weak self, weak l] call, box, sealed in if let l { self?.ring(link, l, call, box, sealed) } }
         l.onGone = { [weak self] in
             // Before the welcome, `open` says more.
             if let self, self.reach == .ready { self.failed(.network("the connection ended")) }
@@ -222,15 +226,20 @@ public final class AwayHost: @unchecked Sendable {
         checkIn(min(nextTry - now, Self.every))
     }
 
-    private func ring(_ line: AwayLine, _ call: UInt32, _ box: Data, _ sealed: Data) {
-        guard let (viewer, pair) = boxes[box], let nV = doorman.ring(Self.now(), viewer: viewer, pair, box: box, sealed) else { return }
+    private func ring(_ link: AwayLink, _ line: AwayLine, _ call: UInt32, _ box: Data, _ sealed: Data) {
+        guard let (viewer, pair) = boxes[box], let nV = doorman.ring(Self.now(), viewer: viewer, pair, box: box, sealed) else { return line.refuse(call) }
         func say(_ s: AwayPair.Status, _ nH: Data = Data()) { line.answer(call, pair.sealAnswer(box: box, viewer: nV, s, host: nH)) }
-        tunnels.removeAll(where: \.isOver)
-        guard tunnels.count < Self.maxTunnels, tunnels.filter({ !$0.isAwake }).count < Self.maxNotAwake else { return say(.busy) }
-        guard hooks.viewers().contains(viewer) else { return say(.notNow) }
+        func no(_ s: AwayPair.Status) { say(s); line.refuse(call) }
+        tunnels.removeAll(where: \.carrier.isOver)
+        // Who calls again has given up the call that still waits.
+        for t in tunnels where t.viewer == viewer && !t.carrier.isAwake { t.carrier.close() }
+        tunnels.removeAll { $0.viewer == viewer && !$0.carrier.isAwake }
+        guard tunnels.count < Self.maxTunnels, tunnels.filter({ !$0.carrier.isAwake }).count < Self.maxNotAwake,
+              tunnels.filter({ $0.viewer == viewer }).count < Self.maxEach else { return no(.busy) }
+        guard hooks.viewers().contains(viewer), hooks.link() == link else { return no(.notNow) }
         let nH = AwayPair.random()
-        let c = AwayCarrier(line: line, call: call, viewer: false, keys: pair.tunnel(viewer: nV, host: nH), near: near)
-        tunnels.append(c)
+        let c = AwayCarrier(line: line, call: call, viewer: false, keys: pair.tunnel(viewer: nV, host: nH))
+        tunnels.append((viewer, link, c))
         line.take(call) { c.hear($0) }
         say(.yes, nH)
         hooks.session(c, viewer)

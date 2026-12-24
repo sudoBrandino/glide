@@ -65,8 +65,6 @@ pub struct Carrier {
     asked: Mutex<Option<Asked>>,
     /// Asks for this computer's addresses again.
     look_again: Arc<StopFlag>,
-    /// The meeting point is on this computer or in this network, and so may its STUN server be.
-    near: bool,
     shuttle: OnceLock<UdpSocket>,
     app_port: AtomicU16,
     done: Arc<StopFlag>,
@@ -98,6 +96,16 @@ pub fn is_private(ip: IpAddr) -> bool {
         }
         IpAddr::V6(ip) => ip.is_loopback() || ip.segments()[0] & 0xfe00 == 0xfc00 || ip.segments()[0] & 0xffc0 == 0xfe80,
     }
+}
+
+/// Whether to ask a STUN server that the meeting point named. The rules of the tunnel, and only a meeting point
+/// that is itself nearby may name one there. `server`: the address of the connection to it, if that is known.
+fn may_ask(stun: &SocketAddr, server: Option<IpAddr>) -> bool {
+    let here = |ip: IpAddr| ip.to_canonical().is_loopback();
+    if here(stun.ip()) {
+        return stun.port() >= 1024 && server.is_some_and(here);
+    }
+    may_send(stun) && (!is_private(stun.ip()) || server.is_some_and(is_private))
 }
 
 /// This computer's own address for connections to the internet. Nothing is sent.
@@ -145,7 +153,7 @@ impl Drop for Quiet {
 impl Carrier {
     /// Starts a call that both sides agreed to. Returns the connection for the app's session, too.
     /// The caller tells the line where the call's messages go (`Line::take`).
-    pub fn start(line: Arc<Line>, call: u32, viewer: bool, keys: &TunnelKeys, near: bool) -> io::Result<(TcpStream, Arc<Carrier>)> {
+    pub fn start(line: Arc<Line>, call: u32, viewer: bool, keys: &TunnelKeys) -> io::Result<(TcpStream, Arc<Carrier>)> {
         let (app, ours) = local_pair()?;
         let w = &line.welcome;
         let setup = Setup { viewer, relays: w.relays, relay_kbps: w.relay_kbps };
@@ -161,7 +169,6 @@ impl Carrier {
             udp: OnceLock::new(),
             asked: Mutex::new(None),
             look_again: StopFlag::new(),
-            near,
             shuttle: OnceLock::new(),
             app_port: AtomicU16::new(0),
             done: StopFlag::new(),
@@ -201,6 +208,11 @@ impl Carrier {
 
     pub fn is_over(&self) -> bool {
         self.done.is_stopped()
+    }
+
+    /// Waits this long. False = the call is over.
+    pub fn wait_for_the_end(&self, d: Duration) -> bool {
+        self.done.sleep(d)
     }
 
     /// Where the session sends its UDP video to, as if the other side were there.
@@ -476,7 +488,7 @@ impl Carrier {
         for name in &self.line.welcome.stun {
             let all = resolve(name);
             for v6 in [false, true] {
-                let fits = |a: &&SocketAddr| a.is_ipv6() == v6 && (self.near || !is_private(a.ip()) && may_send(a));
+                let fits = |a: &&SocketAddr| a.is_ipv6() == v6 && may_ask(a, self.line.server);
                 if let Some(a) = all.iter().find(fits) {
                     let id = super::keys::random16();
                     servers.push((*a, id[..12].try_into().expect("12 of 16")));
@@ -546,5 +558,16 @@ mod tests {
         let p = |s: &str| is_private(s.parse().unwrap());
         assert!(["10.1.2.3", "192.168.0.1", "172.31.0.1", "100.64.0.1", "127.0.0.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1"].iter().all(|a| p(a)));
         assert!(!["9.9.9.9", "172.32.0.1", "100.128.0.1", "2606:4700::1"].iter().any(|a| p(a)));
+    }
+
+    #[test]
+    fn stun_servers() {
+        let ask = |stun: &str, server: &str| may_ask(&stun.parse().unwrap(), server.parse().ok());
+        for server in ["9.9.9.9", "192.168.0.9", "127.0.0.1", "2606:4700::1", "unknown"] {
+            assert!(ask("9.9.9.9:3478", server) && ask("[2606:4700::1]:3478", server), "{server}");
+            assert!(!["9.9.9.9:53", "224.0.0.1:3478", "169.254.1.1:3478", "[fe80::1]:3478", "[::ffff:127.0.0.1]:80"].iter().any(|a| ask(a, server)), "{server}");
+            assert_eq!(ask("192.168.0.1:3478", server), ["192.168.0.9", "127.0.0.1"].contains(&server), "{server}");
+            assert_eq!(ask("127.0.0.1:3478", server) && ask("[::1]:3478", server), server == "127.0.0.1", "{server}");
+        }
     }
 }

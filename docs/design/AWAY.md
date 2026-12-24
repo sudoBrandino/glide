@@ -100,7 +100,12 @@ somebody typed is never replaced by one from the other side.
 **Nobody becomes reachable unnoticed.** When a computer takes a link from the other side, it says so on its own screen: a notice
 that stays until somebody has seen it, with the server's name, who it came from, and a button to turn it off. Settings
 shows the same for as long as it is on. **Off is a choice that stays**: the computer then answers "off", and no viewer can turn it
-on again, only a person at the settings (or whoever can edit the config file).
+on again, only a person at the settings (or whoever can edit the config file). Turning it off, or changing the server, also ends
+every session that came about through the server, at once and also when it runs directly.
+
+**A server lasts as long as the computer that gave it.** The host stores the giver's key with the link. When that computer is removed, on
+the settings page, on the command line or by editing the file, the host leaves its server and says so. It checks when a computer is
+removed, at every start and every few seconds. A link that a person typed there stays.
 
 ## The server
 
@@ -112,6 +117,7 @@ Limits, all in the config, with these defaults:
 | Limit | Default |
 |---|---|
 | Connections in all / per address | 2000 / 32 |
+| Connections that haven't shown a key yet, in all / per address | 256 / 8 |
 | New connections per address, each minute | 60 |
 | Boxes per connection | 64 |
 | Rings per connection / per address, each minute | 12 / 30 |
@@ -121,9 +127,14 @@ Limits, all in the config, with these defaults:
 | Relayed per access key and day | 100 GB |
 | Longest relayed call | 24 h |
 | Relaying at all | on (`relay = false`: introductions only) |
+| STUN answers each second, in all / per address | 50,000 / 20 |
+
+With IPv6 an address is a `/64`. Connections and attempts are also counted per `/48`, which gets four times as much. Connections without a key have
+places of their own: when those are full, the oldest goes, so a crowd that connects and says nothing keeps nobody out.
 
 A slow receiver never makes the server collect data: each connection has a queue of 512 KiB, and what doesn't
-fit is dropped, as a router would. The tunnel repairs it.
+fit is dropped, as a router would. Each message counts with 64 bytes more than it has, for what keeping it takes. The tunnel repairs what was
+dropped. Whoever rings on and on after "too many" is disconnected. The Compose file gives the server 512 MB at most.
 
 **Not an open relay.** The server connects to nobody. It passes bytes only between two connections that both
 showed the access key, after one of them rang a box the other one waits in.
@@ -155,8 +166,8 @@ could change that, so this list is what to assume about a server run by someone 
 | Someone who has the link but isn't paired | Use the server's capacity within its limits | Reach, see or find a computer: no box number, no pair secret. Never reaches Glide's own handshake |
 | Whoever runs the server, or took it over | Everything in the list above; block or delay; replay or invent rings | Read, change or start a session, or put itself in between: ring, answer and tunnel are sealed with the pair secret, and inside runs Glide's handshake with pinned keys. Rings can't be used against others, see below |
 | Network in between (Wi-Fi, provider) | See that a meeting point is used, sizes and times, block it | The same as today: read or change nothing |
-| A paired computer that was taken over | What it can do today. As a host: name another server **for itself**. As a viewer: give a server to a host that has none | Send your viewers to its server for *other* computers: a link from a host counts only for that host |
-| A removed (unpaired) viewer | Still compute its old box number | Ring it: the host stopped waiting there |
+| A paired computer that was taken over | What it can do today. As a host: name another server **for itself**. As a viewer: give a server to a host that has none, until it is removed there | Send your viewers to its server for *other* computers: a link from a host counts only for that host |
+| A removed (unpaired) viewer | Still compute its old box number, and use the server as anybody with its link can | Ring the host: it stopped waiting there. Keep it at a server of its own: the host leaves that one, too. A new key for the server locks it out there ([how](../../meet/README.md#lock-somebody-out)) |
 | A program on the computer itself | What it can do today | The loopback sockets inside the app accept only the app's own ends, as for Glide Cloud |
 
 ### Same key, second use
@@ -188,19 +199,21 @@ Could someone who runs a server use the hosts connected to it to flood somebody 
 - A ring names no address. The only thing it can cause is one answer, back to the server.
 - The host sends UDP to an address only after a packet arrived that needs this call's keys. Those depend on a random number the host has just made,
   so an old ring gets nowhere.
-- Addresses come from the paired computer, inside the tunnel. Until one has answered, it gets at most 36 packets of 62 bytes in 10 s, never on a
-  port under 1024 and never in the ranges listed there.
+- Addresses come from the paired computer, inside the tunnel. Until one has answered, it gets at most 36 packets of 62 bytes in 10 s and then one
+  every 5 s, never on a port under 1024 and never in the ranges listed there. Addresses are tried again after a direct path was lost.
 - An answer counts only with the 64 random bits of the question. A paired computer gone bad can forge the source of its packets, but it can't make
   somebody else's address look as if it had answered, so the session is never sent there.
 - The server names the STUN servers. A host asks at most 4, three small questions each, and only during a real call, on public addresses.
-- Rings are limited per viewer and in total, and at most 2 tunnels wait for their first packet.
+- Rings are limited per viewer and in total, and at most 2 tunnels wait for their first packet, one for each viewer. A viewer has at most 3 of the 4
+  tunnels, so another one always finds a place.
+- A link from another computer must be `https`, so it can't point a computer at a program of its own.
 
 ### What gets better, what gets worse
 
 - **Better than an open port:** the host listens on nothing new. A stranger can't even start Glide's handshake
   through this path, because rings from anyone but a paired viewer don't open.
 - **Worse than not having it:** a paired viewer that is stolen can now reach the host from anywhere, not only from
-  home. *Remove* on the host ends that at once, as always. The settings page says so.
+  home. *Remove* on the host ends that at once, as always, and the host leaves a server that this viewer gave it. The settings page says so.
 - **New code that reads bytes from the network** in the apps: server messages, STUN answers, tunnel packets.
   Nothing in a tunnel packet is looked at before its tag is checked. All three parsers are small, bounded and
   fuzzed.

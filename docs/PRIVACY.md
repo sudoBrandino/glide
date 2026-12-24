@@ -55,7 +55,8 @@ run none. Without a link, nothing in this section happens.
 
 You enter the link on one computer. Computers paired with it take it over the next time they are connected. A computer that is now
 reachable through a server it got this way says so, with the server's name and the computer it came from, until you have
-seen it, and has a button to turn it off. Off stays off until you turn it on there yourself.
+seen it, and has a button to turn it off. Off stays off until you turn it on there yourself. If you remove the computer that a server came from, that server
+isn't used any more, and Glide tells you.
 
 | What | Sent to | When | How to stop it |
 |---|---|---|---|

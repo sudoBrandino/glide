@@ -3,7 +3,7 @@
 
 use super::socket::{self, Conn};
 use crate::away::link::Link;
-use crate::away::settings::{self as away, Away};
+use crate::away::settings::{self as away, Away, News};
 use crate::host::trust::{config_dir, HostConfig, CONFIG_FILE};
 use crate::host_main::typed_answer;
 use crate::ipc::{AgentStatus, Msg, Role, VERSION};
@@ -170,8 +170,8 @@ fn status() -> Result<(), String> {
     }
     say!("Paired computers: {}", config()?.paired_viewers.len());
     let a = away::load(&away_file()?)?;
-    if a.unseen {
-        say!("\n{}", news(&a));
+    if let Some(n) = news(&a) {
+        say!("\n{n}");
     }
     Ok(())
 }
@@ -180,21 +180,35 @@ fn away_file() -> Result<std::path::PathBuf, String> {
     away::path().ok_or("$HOME is not set".into())
 }
 
-/// Another computer gave this one a server, and nobody here has seen that yet.
-fn news(a: &Away) -> String {
-    format!(
+/// Another computer gave this one a server, or was removed with it, and nobody here has seen that yet.
+fn news(a: &Away) -> Option<String> {
+    if let Some(from) = &a.gone {
+        return Some(format!(
+            "New: this computer can't be reached from anywhere any more. It used the server of “{from}”, which was removed.\nWith a server of your own: glide host anywhere LINK"
+        ));
+    }
+    a.unseen.then(|| format!(
         "New: “{}” gave this computer its server, {}. Your paired computers can now reach this one\nover the internet, and nobody else can. To turn that off: glide host anywhere off",
         a.from.as_deref().unwrap_or("A paired computer"),
         a.link().map(|l| l.name()).unwrap_or_default()
-    )
+    ))
 }
 
 /// On the desktop, until somebody closes it. `glide host` says it too, for a desktop without notices.
-pub fn tell_about_server(server: &str, from: &str) {
+pub fn tell_about_server(news: &News) {
     let plain = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    let text = format!("“{}” gave it the server {}. Only paired computers can connect. To turn it off: glide host anywhere off", plain(from), plain(server));
+    let (title, text) = match news {
+        News::Given { server, from } => (
+            "This computer can now be reached from anywhere",
+            format!("“{}” gave it the server {}. Only paired computers can connect. To turn it off: glide host anywhere off", plain(from), plain(server)),
+        ),
+        News::Gone { server, from } => (
+            "This computer can no longer be reached from anywhere",
+            format!("It used the server {} of “{}”, which was removed. With a server of your own: glide host anywhere LINK", plain(server), plain(from)),
+        ),
+    };
     let shown = Command::new("notify-send")
-        .args(["--app-name=Glide", "--urgency=critical", "--", "This computer can now be reached from anywhere", &text])
+        .args(["--app-name=Glide", "--urgency=critical", "--", title, &text])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -207,11 +221,11 @@ pub fn tell_about_server(server: &str, from: &str) {
 fn anywhere() -> Result<(), String> {
     let path = away_file()?;
     let a = away::load(&path)?;
+    if let Some(n) = news(&a) {
+        say!("{n}");
+        return away::seen(&path);
+    }
     match a.link() {
-        _ if a.unseen => {
-            say!("{}", news(&a));
-            away::seen(&path)?;
-        }
         Some(l) => {
             let from = a.from.map(|f| format!(", which “{f}” gave to this computer")).unwrap_or_default();
             say!("Paired computers reach each other from anywhere through {}{from}.\nTurn it off with: glide host anywhere off", l.name());

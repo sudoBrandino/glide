@@ -112,7 +112,7 @@ pub fn call(link: &Link, own: &Identity, host: &[u8; 32], cancel: &AtomicBool) -
             Err(_) => {}
         }
     };
-    let (app, carrier) = Carrier::start(line.clone(), call, true, &pair.tunnel(&n_v, &n_h), super::is_near(link)).map_err(|e| NoCall::Failed(e.to_string()))?;
+    let (app, carrier) = Carrier::start(line.clone(), call, true, &pair.tunnel(&n_v, &n_h)).map_err(|e| NoCall::Failed(e.to_string()))?;
     line.take(call, carrier.clone());
     unless.1 = true;
     Ok((app, carrier))

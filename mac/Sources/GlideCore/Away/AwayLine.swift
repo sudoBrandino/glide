@@ -181,6 +181,9 @@ public final class AwayLine: @unchecked Sendable {
         if calls.removeValue(forKey: call) != nil { say(AwayWire.end(call, reason: 3)) }
     }
 
+    /// Ends a call that wasn't taken, so that it doesn't keep a place at the server.
+    func refuse(_ call: UInt32) { say(AwayWire.end(call, reason: 3)) }
+
     /// Queues a tunnel packet, or drops it.
     func packet(_ call: UInt32, _ packet: Data) {
         guard !isGone, outBytes + packet.count <= Self.maxQueue else { return }

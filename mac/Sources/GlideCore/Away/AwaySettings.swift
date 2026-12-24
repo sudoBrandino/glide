@@ -11,18 +11,24 @@ public struct AwaySettings: Codable, Equatable, Sendable, ConfigKeys, CustomDebu
     public var server: String?
     /// The computer that the link came from. nil = typed here.
     public var from: String?
+    /// That computer's key, 64 hex digits: its server is used only while it is paired.
+    public var fromKey: String?
+    /// The computer whose server was given up because it was removed, until somebody here has seen that.
+    public var gone: String?
     /// Turned off by a person: no other computer can turn it on again.
     public var off = false
     /// Taken from another computer, and nobody here has seen that yet.
     public var unseen = false
 
-    enum CodingKeys: String, CodingKey, CaseIterable { case server, from, off, unseen }
+    enum CodingKeys: String, CodingKey, CaseIterable { case server, from, fromKey, gone, off, unseen }
 
     public init() {}
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         server = try c.decodeIfPresent(String.self, forKey: .server)
         from = try c.decodeIfPresent(String.self, forKey: .from)
+        fromKey = try c.decodeIfPresent(String.self, forKey: .fromKey)
+        gone = try c.decodeIfPresent(String.self, forKey: .gone)
         off = try c.decodeIfPresent(Bool.self, forKey: .off) ?? false
         unseen = try c.decodeIfPresent(Bool.self, forKey: .unseen) ?? false
     }
@@ -32,6 +38,11 @@ public struct AwaySettings: Codable, Equatable, Sendable, ConfigKeys, CustomDebu
     /// What this computer offers, as the viewer, to a host that has none: only a server that a person
     /// chose here, not one that another computer gave to it.
     public var offers: AwayLink? { from == nil ? link : nil }
+    /// Whether a viewer's connection from away that began while the file said `was` has to end: turned off
+    /// here, or the server was changed.
+    public func ends(_ was: AwaySettings) -> Bool { off || was.server != nil && server != was.server }
+    /// Another computer gave the server, and isn't paired any more.
+    fileprivate func giverIsGone(_ paired: (Data) -> Bool) -> Bool { from != nil && !(fromKey.flatMap { Data(hex: $0) }.map(paired) ?? false) }
 
     /// Without the link, which holds the access key.
     public var debugDescription: String { "AwaySettings(\(link?.name ?? "none"), from \(from ?? "here"), off \(off), unseen \(unseen))" }
@@ -72,23 +83,38 @@ public struct AwaySettings: Codable, Equatable, Sendable, ConfigKeys, CustomDebu
 
     /// A person gave a link here.
     public static func set(_ url: URL, _ link: AwayLink) throws {
-        try change(url) { ($0.server, $0.from, $0.off, $0.unseen) = (link.text, nil, false, false); return true }
+        try change(url) { $0 = AwaySettings(); $0.server = link.text; return true }
     }
     /// A person turned it off here. That stays until a person gives a link again.
     public static func turnOff(_ url: URL) throws {
-        try change(url) { ($0.server, $0.from, $0.off, $0.unseen) = (nil, nil, true, false); return true }
+        try change(url) { $0 = AwaySettings(); $0.off = true; return true }
     }
     /// The notice was seen.
     public static func seen(_ url: URL) throws {
-        try change(url) { defer { $0.unseen = false }; return $0.unseen }
+        try change(url) { defer { ($0.unseen, $0.gone) = (false, nil) }; return $0.unseen || $0.gone != nil }
     }
     /// A paired viewer offers its server: taken only if there is none and nobody turned this off.
-    public static func take(_ url: URL, _ link: AwayLink, from: String) throws -> Bool {
+    public static func take(_ url: URL, _ link: AwayLink, from: String, key: Data) throws -> Bool {
         try change(url) {
             guard !$0.off, $0.server == nil else { return false }
-            ($0.server, $0.from, $0.unseen) = (link.text, PairedViewer.displayName(from), true)
+            ($0.server, $0.from, $0.fromKey) = (link.text, PairedViewer.displayName(from), key.hex)
+            ($0.unseen, $0.gone) = (true, nil)
             return true
         }
+    }
+    /// Gives up a server whose giver isn't paired any more. Returns the server's name and whose it was, if so.
+    public static func checkGiver(_ url: URL, paired: (Data) -> Bool) throws -> (server: String, from: String)? {
+        guard try load(url).giverIsGone(paired) else { return nil }
+        var was: (String, String)?
+        try change(url) {
+            guard $0.giverIsGone(paired), let from = $0.from else { return false }
+            was = ($0.server.flatMap { AwayLink($0) }?.name ?? "", from)
+            let off = $0.off
+            $0 = AwaySettings()
+            ($0.off, $0.gone) = (off, from)
+            return true
+        }
+        return was
     }
 }
 
@@ -97,29 +123,48 @@ public struct AwayHandover {
     public let file: URL
     /// Connections are limited to Tailscale on purpose: only a person here may set a server.
     public let closed: Bool
+    /// Whether a viewer with this key is paired: a server counts only as long as its giver is.
+    public let paired: (Data) -> Bool
     /// For the log.
     public let log: (String) -> Void
 
-    public init(file: URL, closed: Bool, log: @escaping (String) -> Void) { (self.file, self.closed, self.log) = (file, closed, log) }
+    public init(file: URL, closed: Bool, paired: @escaping (Data) -> Bool, log: @escaping (String) -> Void) {
+        (self.file, self.closed, self.paired, self.log) = (file, closed, paired, log)
+    }
+
+    /// `AwaySettings.current`, without a server whose giver is gone.
+    private var now: AwaySettings {
+        var a = AwaySettings.current(file)
+        if a.giverIsGone(paired) { a.server = nil }
+        return a
+    }
+    /// Gives up a server whose giver isn't paired any more. Returns whether that was so.
+    public func check() -> Bool {
+        // A file that can't be read isn't used either.
+        guard let (server, from) = try? AwaySettings.checkGiver(file, paired: paired) else { return false }
+        log("away: “\(from)” isn't paired any more, so its server \(server) isn't used any more")
+        return true
+    }
 
     /// The server that this host waits at. While `closed`, one that another computer gave doesn't count,
     /// also when that was before.
     public var link: AwayLink? {
-        let a = AwaySettings.current(file)
+        let a = now
         return closed ? a.offers : a.link
     }
     /// What this host tells its viewers.
     public var says: AwayServer {
         if let link { return .at(link.text) }
-        return closed || AwaySettings.current(file).off ? .off : .none
+        return closed || now.off ? .off : .none
     }
     /// The viewer said this. Returns whether its server is used from now on.
     @discardableResult
-    public func heard(_ m: AwayServer, viewer: String) -> Bool {
-        guard case let .at(text) = m, !closed, let link = AwayLink(text) else { return false }
+    public func heard(_ m: AwayServer, viewer: String, key: Data) -> Bool {
+        guard case let .at(text) = m, !closed, paired(key), let link = AwayLink(fromOther: text) else { return false }
+        _ = check()
         let viewer = PairedViewer.displayName(viewer)
         do {
-            guard try AwaySettings.take(file, link, from: viewer) else { return false }
+            guard try AwaySettings.take(file, link, from: viewer, key: key) else { return false }
             log("away: paired computers can now reach this one from anywhere through \(link.name), given by “\(viewer)”")
             return true
         } catch {
@@ -148,7 +193,7 @@ public struct AwayRests {
     /// itself. nil = there is none, or this computer's user turned it off.
     public static func server(own: AwaySettings, learned: String?) -> (link: AwayLink, learned: Bool)? {
         if own.off { return nil }
-        if let l = learned.flatMap({ AwayLink($0) }) { return (l, true) }
+        if let l = learned.flatMap({ AwayLink(fromOther: $0) }) { return (l, true) }
         return own.offers.map { ($0, false) }
     }
 
@@ -176,9 +221,9 @@ public struct AwayRests {
 
     /// The host said where it can be reached from anywhere. What to remember in its pin (nil = nothing), and
     /// what to answer: this computer's own server, if a person set one here and the host has none.
-    public static func heard(_ m: AwayServer, own: AwaySettings, mayOffer: Bool) -> (learned: AwayLink?, reply: AwayServer?)? {
+    public static func heard(_ m: AwayServer, own: AwaySettings, mayOffer: Bool) -> (learned: AwayLink?, reply: AwayServer?) {
         switch m {
-        case let .at(l): return AwayLink(l).map { ($0, nil) }
+        case let .at(l): return (AwayLink(fromOther: l), nil)
         case .off: return (nil, nil)
         case .none:
             // It takes this one, so it is known from now on.

@@ -28,10 +28,3 @@ mod sim;
 mod tests;
 #[cfg(test)]
 mod tunnel_tests;
-
-/// Whether a server is on this computer or in this network, so that its STUN server may be, too.
-fn is_near(link: &link::Link) -> bool {
-    use std::net::ToSocketAddrs;
-    let found: Vec<_> = (link.host().trim_matches(['[', ']']), link.port()).to_socket_addrs().map(Iterator::collect).unwrap_or_default();
-    !found.is_empty() && found.iter().all(|a| carrier::is_private(a.ip()))
-}

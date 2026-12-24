@@ -353,7 +353,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         warningItem.isHidden = warnings.isEmpty
         loginWarningItem.isHidden = !Hosting.shared.wontStartAtLogin
         awayItem.isHidden = s.awayNotice == nil
-        if let n = s.awayNotice { awayItem.title = "⚠︎ Reachable from Anywhere through \(n.server), Set Up by “\(n.from)”…" }
+        if let n = s.awayNotice { awayItem.title = n.short }
 
         if let n = s.note {
             let t = DateFormatter.localizedString(from: n.at, dateStyle: .none, timeStyle: .short)

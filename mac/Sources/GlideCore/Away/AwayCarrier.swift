@@ -19,8 +19,6 @@ public final class AwayCarrier: @unchecked Sendable {
     private let call: UInt32
     /// The connection to the server is for this call only.
     private let viewer: Bool
-    /// The meeting point is on this computer or in this network, and so may its STUN server be.
-    private let near: Bool
     private let tunnel: AwayTunnel
     private let timer: DispatchSourceTimer
     private var timerAt = Us.max
@@ -45,8 +43,8 @@ public final class AwayCarrier: @unchecked Sendable {
     private var whenOver: [() -> Void] = []
 
     /// A call that both sides agreed to.
-    init(line: AwayLine, call: UInt32, viewer: Bool, keys: AwayPair.TunnelKeys, near: Bool) {
-        (queue, self.line, self.call, self.viewer, self.near) = (line.queue, line, call, viewer, near)
+    init(line: AwayLine, call: UInt32, viewer: Bool, keys: AwayPair.TunnelKeys) {
+        (queue, self.line, self.call, self.viewer) = (line.queue, line, call, viewer)
         tunnel = AwayTunnel(Self.now(), viewer: viewer, relays: line.welcome.relays, relayKbps: line.welcome.relayKbps, keys: keys)
         timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
         // Strong: a carrier lives until its call is over.
@@ -76,6 +74,14 @@ public final class AwayCarrier: @unchecked Sendable {
     /// Ends the call at once.
     public func close() { queue.async { self.end() } }
 
+    /// Asks `off` every second whether the call has to end, until it is over.
+    public func end(when off: @escaping () -> Bool, every: TimeInterval = 1) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + every) { [weak self] in
+            guard let self, !self.queue.sync(execute: { self.done }) else { return }
+            if off() { return self.close() }
+            self.end(when: off, every: every)
+        }
+    }
     /// `f` runs on the carrier's queue when the call is over; at once if it is already.
     public func onOver(_ f: @escaping () -> Void) { queue.async { if self.done { f() } else { self.whenOver.append(f) } } }
 
@@ -249,12 +255,12 @@ public final class AwayCarrier: @unchecked Sendable {
 
         search += 1
         questions = []
-        let this = search, names = line.welcome.stun, near = near
+        let this = search, names = line.welcome.stun
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var servers: [AwayAddress] = []
             for name in names {
                 guard let colon = name.lastIndex(of: ":"), let port = UInt16(name[name.index(after: colon)...]) else { continue }
-                let all = AwayAddress.resolve(String(name[..<colon]), port: port).filter { near || !$0.isPrivate && $0.maySend }
+                let all = AwayAddress.resolve(String(name[..<colon]), port: port).filter(\.mayAsk)
                 servers += [false, true].compactMap { v6 in all.first { $0.isIPv6 == v6 } }
             }
             let found = servers

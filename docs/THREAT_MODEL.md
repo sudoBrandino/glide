@@ -161,9 +161,9 @@ model is in [design/AWAY.md](design/AWAY.md#threat-model)). Off until somebody s
   pairing over this path.
 - **The server is untrusted.** It can refuse, delay, or see what is listed under [What the server learns](design/AWAY.md#what-the-server-learns). It can't
   read, change or start a session, or use hosts to flood somebody else.
-- **What gets worse:** a stolen paired viewer can now reach the host from anywhere. *Remove* on the host ends that at once.
+- **What gets worse:** a stolen paired viewer can now reach the host from anywhere. *Remove* on the host ends that at once, and the host leaves a server that this viewer had given it.
 - **Handing the link over** (PROTOCOL.md §3.9). A paired viewer can give a host that has no server its own. The host then says so on its screen until
-  somebody has seen it, with a button to turn it off, and no viewer can turn it on again. A host limited to Tailscale or to one address takes none from
+  somebody has seen it, with a button to turn it off, and no viewer can turn it on again. Turning it off ends every session that came this way. A host limited to Tailscale or to one address takes none from
   others. A host's link counts only for that host, so a compromised host can't send your viewers elsewhere for other
   computers.
 - **Managed computers** don't use one.

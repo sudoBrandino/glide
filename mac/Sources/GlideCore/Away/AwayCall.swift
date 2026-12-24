@@ -93,16 +93,8 @@ public final class AwayCall: @unchecked Sendable {
 
     private func start(_ line: AwayLine, _ call: UInt32, _ keys: AwayPair.TunnelKeys) {
         guard done != nil else { return }
-        // Looking the server's name up can take a moment; nothing here waits for it but the STUN questions.
-        let link = link
-        DispatchQueue.global(qos: .userInitiated).async {
-            let near = link.isNear
-            self.queue.async {
-                guard self.done != nil else { return }
-                let c = AwayCarrier(line: line, call: call, viewer: true, keys: keys, near: near)
-                line.take(call) { c.hear($0) }
-                self.finish(.success(c))
-            }
-        }
+        let c = AwayCarrier(line: line, call: call, viewer: true, keys: keys)
+        line.take(call) { c.hear($0) }
+        finish(.success(c))
     }
 }

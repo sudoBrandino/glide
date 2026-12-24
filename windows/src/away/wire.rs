@@ -355,8 +355,14 @@ pub fn may_send(a: &SocketAddr) -> bool {
             IpAddr::V6(ip) => {
                 let s = ip.segments();
                 let documentation = s[0] == 0x2001 && s[1] == 0xdb8;
-                let v4_inside = s[..5] == [0; 5] && s[5] == 0xffff || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
-                !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || s[0] & 0xffc0 == 0xfe80 || documentation || v4_inside)
+                // ::/96 has the unspecified address and loopback, too.
+                let v4_inside = s[..5] == [0; 5] && matches!(s[5], 0 | 0xffff)
+                    || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]
+                    || s[..3] == [0x64, 0xff9b, 1]
+                    || s[0] == 0x2002
+                    || s[..2] == [0x2001, 0];
+                let here = matches!(s[0] & 0xffc0, 0xfe80 | 0xfec0);
+                !(ip.is_multicast() || here || documentation || v4_inside)
             }
         }
 }

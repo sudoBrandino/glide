@@ -199,6 +199,8 @@ final class HostNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked
     static let revealAction = "reveal"
     /// Another computer gave this Mac a server (HostAway.swift).
     static let serverCategory = "glide.away.given"
+    /// That server isn't used any more.
+    static let serverGoneCategory = "glide.away.gone"
     static let turnOffAction = "turn-off"
     private var ready = false
 
@@ -218,7 +220,7 @@ final class HostNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked
     }
 
     /// The menu says the same until somebody has seen it.
-    func givenServer(_ text: String) {
+    func server(_ n: HostAway.Notice) {
         guard available else { return }
         DispatchQueue.main.async { [self] in
             setUp()
@@ -226,9 +228,9 @@ final class HostNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked
             c.requestAuthorization(options: [.alert, .sound]) { granted, _ in
                 guard granted else { return }
                 let content = UNMutableNotificationContent()
-                content.title = "This Mac can be reached from anywhere"
-                content.body = text
-                content.categoryIdentifier = Self.serverCategory
+                content.title = n.title
+                content.body = n.text
+                content.categoryIdentifier = n.server == nil ? Self.serverGoneCategory : Self.serverCategory
                 c.add(UNNotificationRequest(identifier: Self.serverCategory, content: content, trigger: nil))
             }
         }
@@ -264,7 +266,7 @@ final class HostNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        if response.notification.request.content.categoryIdentifier == Self.serverCategory {
+        if [Self.serverCategory, Self.serverGoneCategory].contains(response.notification.request.content.categoryIdentifier) {
             DispatchQueue.main.async {
                 switch response.actionIdentifier {
                 case Self.turnOffAction: HostAway.shared.turnOff()

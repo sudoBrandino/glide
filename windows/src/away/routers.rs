@@ -330,12 +330,11 @@ fn numbers() {
             lines.lock().unwrap().push((i, format!("{pair:<26}{mbit:>8.1}{direct:>12}{share:>12} %{:>9} ms", c.standstill / MS)));
         }
         let pair = format!("{v:?}, {h:?}");
-        let mut stood = [0; 2];
-        for who in 0..2 {
+        let stood = [0, 1].map(|who| {
             let mut c = going_on(v, h, BAD, &pair);
             forget(&mut c, who);
-            stood[who] = c.standstill / MS;
-        }
+            c.standstill / MS
+        });
         let mut c = going_on(v, h, BAD, &pair);
         let at = c.now;
         move_away(&mut c);

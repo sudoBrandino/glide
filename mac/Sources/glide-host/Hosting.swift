@@ -323,7 +323,7 @@ final class Hosting {
         if !testMode { managed.prepare(identity: id) }
         managed.applyInitialPolicy(to: server)
         pairing.onOpen = { [weak server] in server?.kickDialer() }
-        pairing.onRemove = { [weak server] gone in server?.endSessions(of: gone.compactMap(\.keyData)) }
+        pairing.onRemove = { [weak server] gone in server?.endSessions(of: gone.compactMap(\.keyData)); HostAway.shared.changed() }
         statusMenu?.downloadDir = settings.files.downloadDir
         log("files: transfer \(settings.files.enabled ? "on" : "off"), receiving \(settings.files.receive ? "on" : "off") into \(settings.files.downloadDir.path)")
         log("pairing: \(TrustStore.shared.list.count) paired viewer(s)\(TrustStore.shared.list.isEmpty ? " — Glide → Settings → This Computer → Pair New Viewer… (or glide-host --pair) adds one" : "")")
@@ -424,6 +424,7 @@ final class Hosting {
     // MARK: Actions shared by the menu and Settings
 
     func removeViewer(_ v: PairedViewer, via: String) {
+        defer { HostAway.shared.changed() }  // its server goes with it
         let gone: [PairedViewer]
         do { gone = try TrustStore.shared.remove(matching: v.key) } catch {
             // Fails closed: removed from memory and disconnected anyway; only the file is stale.

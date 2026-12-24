@@ -348,7 +348,7 @@ fn clamp_fps(fps: u8) -> u32 {
 /// Runs the session until the viewer leaves or `stop` is set (also by whoever finds the viewer no
 /// longer authorized).
 pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
-    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, grant, audit, away, .. } = a;
+    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, viewer_key, grant, audit, away, .. } = a;
     let perms = grant.as_ref().map(|g| g.permissions);
     // Managed session: records what was transferred.
     let audit = audit.zip(grant.map(|g| g.session_id));
@@ -382,7 +382,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     if let Some(h) = &handover {
         let _ = tx.send_plaintext(&HostMsg::AwayServer(h.says()).encode());
     }
-    let handover = handover.map(|h| (h, viewer_name.clone()));
+    let handover = handover.map(|h| (h, viewer_name.clone(), viewer_key));
     log(&format!(
         "session {id}: streaming to “{viewer_name}”: {} {ew}x{eh} (display {nw}x{nh}, scale {}), up to {fps} fps",
         codec.name(),
@@ -532,7 +532,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     sound: Arc<AudioSwitch>,
     files: Option<Arc<SessionFiles>>,
     perms: Option<crate::cloud::Permissions>,
-    mut handover: Option<(crate::away::settings::Handover, String)>,
+    mut handover: Option<(crate::away::settings::Handover, String, [u8; 32])>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut r = &stream;
@@ -615,8 +615,8 @@ fn receive<I: InputSink, C: ClipboardTask>(
             }
             // The first one counts.
             Ok(Action::AwayServer(m)) => {
-                if let Some((h, viewer)) = handover.take() {
-                    h.heard(&m, &viewer);
+                if let Some((h, viewer, key)) = handover.take() {
+                    h.heard(&m, &viewer, &key);
                 }
             }
             Ok(Action::RequestKeyframe) => control.request_keyframe(),
@@ -2606,7 +2606,7 @@ pub(crate) mod tests {
         let dir = crate::cloud::store::temp_dir("session-handover");
         let path = dir.join(settings::FILE);
         let at = |h: &str| AwayServer::At(Link::parse(&format!("https://{h}/#{}", "A".repeat(26))).unwrap().to_string());
-        let handover = Some(settings::Handover { path: path.clone(), closed: false, tell: |_, _| {} });
+        let handover = Some(settings::Handover { path: path.clone(), closed: false, paired: Arc::new(|k| *k == [3; 32]), tell: |_| {} });
         let desk = Fake::default();
         let mut v = Viewer::handing(&desk, CAP_H264_420, None, None, handover.clone());
         v.config();

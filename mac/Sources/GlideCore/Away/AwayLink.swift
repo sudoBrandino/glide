@@ -41,6 +41,13 @@ public struct AwayLink: Equatable, Sendable, CustomStringConvertible, CustomDebu
         (self.tls, self.host, self.port, self.key) = (tls, host, port, key)
     }
 
+    /// A link that another computer sent (PROTOCOL.md §3.9): never one to this computer without TLS, which would
+    /// have this one ask its own programs.
+    public init?(fromOther text: String) {
+        self.init(text)
+        if !tls { return nil }
+    }
+
     /// `HOST:PORT`, what the box numbers are made for.
     public var origin: String { "\(host):\(port)" }
     /// The server's name for people: without the usual port and without the key.

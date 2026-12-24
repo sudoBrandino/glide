@@ -987,6 +987,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             showBusy(SessionCardText.connecting(label), detail: "from anywhere")
             let gen = generation
             carrier = c
+            // Turned off here, or another server: also this connection ends.
+            let was = AwaySettings.current(Self.awayFile)
+            c.end(when: { AwaySettings.current(Self.awayFile).ends(was) })
             arm(gen, seconds: 10, what: "connecting")
             c.connect(sessionQueue: net) { [weak self] conn in
                 DispatchQueue.main.async {
@@ -1035,8 +1038,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     /// The computer said where it can be reached from anywhere (PROTOCOL.md §3.9).
     private func heardAwayServer(_ m: AwayServer) {
-        guard cloud == nil, !ManagedViewer.shared.isManaged, let key = currentPin(),
-              let r = AwayRests.heard(m, own: .current(Self.awayFile), mayOffer: true) else { return }
+        guard cloud == nil, !ManagedViewer.shared.isManaged, let key = currentPin() else { return }
+        let r = AwayRests.heard(m, own: .current(Self.awayFile), mayOffer: true)
         let to = target, link = r.learned?.text
         if (try? ViewerStore.load())?.pinnedHosts[to.pinKey]?.away != link {
             ViewerStore.update { $0.setAway(to, key: key, link) }

@@ -35,12 +35,20 @@ import Testing
         }
     }
 
-    private func call(directly: Bool) throws {
+    /// Through the server, so the goodbye has to get out before the host's connection to it closes.
+    @Test func turningItOffEndsTheCallOnBothSides() throws {
+        AwayUdp.onlyLoopback = true
+        defer { AwayUdp.onlyLoopback = false }
+        try call(directly: false, turnOff: true)
+    }
+
+    private func call(directly: Bool, turnOff: Bool = false) throws {
         let meeting = SmallMeeting(), link = try #require(AwayLink("https://meet.example.org/#" + String(repeating: "A", count: 26)))
         let factory: CloudWebSocketFactory = { _ in SmallMeeting.Socket(meeting) }
         let host = Curve25519.KeyAgreement.PrivateKey(), viewer = Curve25519.KeyAgreement.PrivateKey()
         let hosts = Ends(), viewers = Ends(), ready = DispatchSemaphore(value: 0)
-        let agent = AwayHost(own: host, hooks: .init(link: { link }, viewers: { [viewer.publicKey.rawRepresentation] }, session: { c, _ in hosts.add(c) },
+        let off = Flag()
+        let agent = AwayHost(own: host, hooks: .init(link: { off.isSet ? nil : link }, viewers: { [viewer.publicKey.rawRepresentation] }, session: { c, _ in hosts.add(c) },
                                                      changed: { if $0 == .ready { ready.signal() } }, log: { _ in }), factory: factory)
         defer { agent.stop() }
         try #require(ready.wait(timeout: .now() + 10) == .success, "the host waits")
@@ -78,6 +86,12 @@ import Testing
         }
         let over = DispatchSemaphore(value: 0)
         for c in [v, h] { c.onOver { over.signal() } }
+        if turnOff {
+            off.set()
+            agent.check()
+            for _ in 0..<2 { #expect(over.wait(timeout: .now() + 3) == .success, "over on both sides") }
+            return
+        }
         here.finish()
         #expect(here.read() == nil, "the end arrives")
         for _ in 0..<2 { #expect(over.wait(timeout: .now() + 10) == .success, "over on both sides") }
@@ -153,6 +167,13 @@ private final class Ends: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return all.removeFirst()
     }
+}
+
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = false
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return on }
+    func set() { lock.lock(); on = true; lock.unlock() }
 }
 
 private func within(_ seconds: Double, _ f: () -> Bool) -> Bool {
