@@ -36,6 +36,46 @@ const SAME_USE: Tick = 5000;
 /// More sessions than a PC ever has at its screen. A broker that names more is broken.
 const SESSIONS: usize = 16;
 
+/// In `notes`, beside those of `Again::saved`.
+const LEFT_OVER: u32 = 4;
+/// So long after a try to keep the notes comes the next one. In ms.
+const KEEP_AGAIN: Tick = 1000;
+
+/// The notes as they were last kept.
+pub struct Kept {
+    notes: BTreeMap<Session, u32>,
+    next: Tick,
+    failing: bool,
+}
+
+impl Kept {
+    pub fn new(notes: BTreeMap<Session, u32>) -> Kept {
+        Kept { notes, next: 0, failing: false }
+    }
+
+    /// When to call `keep`, if something is new.
+    pub fn due(&self, notes: &BTreeMap<Session, u32>) -> Option<Tick> {
+        (*notes != self.notes).then_some(self.next)
+    }
+
+    /// Keeps them, unless they are the same or the last try has only just failed. What it returns belongs in the event log.
+    pub fn keep(&mut self, notes: BTreeMap<Session, u32>, now: Tick, write: impl FnOnce(&BTreeMap<Session, u32>) -> Result<(), String>) -> Option<String> {
+        if self.due(&notes).is_none_or(|t| now < t) {
+            return None;
+        }
+        match write(&notes) {
+            Ok(()) => {
+                *self = Kept::new(notes);
+                None
+            }
+            Err(e) => {
+                self.next = now + KEEP_AGAIN;
+                (!std::mem::replace(&mut self.failing, true)).then_some(e)
+            }
+        }
+    }
+}
+
 /// Removals that wait for the disk. A broker that sends more is broken.
 const REMOVALS: usize = 64;
 
@@ -211,9 +251,11 @@ pub struct Service {
 }
 
 impl Service {
-    /// `again`: what `Again::saved` had when the service last ran.
-    pub fn new(list: List, again: Again) -> Self {
-        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new(), at_the_screen: None, helper: None, to_helper: vec![], pressed: BTreeMap::new(), left_over: BTreeSet::new(), ending: None, asked: 0, again, guesses: Guesses::default(), log: vec![] }
+    /// `kept`: what `notes` had when the service last ran.
+    pub fn new(list: List, kept: &BTreeMap<Session, u32>, now: Tick) -> Self {
+        let again = Again::new(kept, now);
+        let left_over = kept.iter().filter(|(_, n)| *n & LEFT_OVER != 0).map(|(s, _)| *s).collect();
+        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new(), at_the_screen: None, helper: None, to_helper: vec![], pressed: BTreeMap::new(), left_over, ending: None, asked: 0, again, guesses: Guesses::default(), log: vec![] }
     }
 
     /// The sessions to look at now and every `LOOK_EVERY`: those with a viewer. Without one, nothing
@@ -360,16 +402,11 @@ impl Service {
             ToService::ShowSignIn { session, watch } => {
                 if let Some(w) = self.watched.get_mut(&session).filter(|w| w.watch == watch) {
                     w.wish = Some(Wish::SignIn);
-                    self.again.input(session);
                 }
                 vec![]
             }
             ToService::Input { session, watch, prompt, at, input } => {
                 let Some(w) = self.watched.get_mut(&session).filter(|w| w.watch == watch && !w.dropping) else { return vec![] };
-                self.again.input(session);
-                if let Some(u) = &mut w.used {
-                    u.input = true;
-                }
                 // Until Windows has the field ready, the first letters of a password would get lost, and Enter behind
                 // them would cost an attempt.
                 let field_comes = matches!(w.wish, Some(Wish::Attention(..))) || w.attention.is_some_and(|t| now.saturating_sub(t) < FIELD_COMES);
@@ -383,11 +420,19 @@ impl Service {
                     w.dropping = true;
                     return vec![FromService::Dropped { session, watch, wait: 0 }];
                 }
-                if input == Input::SecureAttention {
-                    w.wish = Some(Wish::Attention(prompt, at));
-                } else if let Err(wait) = self.guesses.input(session, &input, now) {
+                // Ctrl+Alt+Del tries no password.
+                let wait = if input == Input::SecureAttention { Ok(()) } else { self.guesses.input(session, &input, now) };
+                if let Err(wait) = wait {
                     w.dropping = true;
                     return vec![FromService::Dropped { session, watch, wait }];
+                }
+                // Here and not before: only for a session that the service has seen open for this viewer.
+                self.again.input(session, &input, now);
+                if let Some(u) = &mut w.used {
+                    u.input = true;
+                }
+                if input == Input::SecureAttention {
+                    w.wish = Some(Wish::Attention(prompt, at));
                 } else {
                     if let Some(h) = self.helper.as_mut().filter(|_| matches!(input, Input::KeyPress { .. })) {
                         h.field.typed = true;
@@ -551,9 +596,15 @@ impl Service {
         self.again.disconnected(now);
     }
 
-    /// What has to be kept for the next `new`, until the PC restarts.
-    pub fn again(&self) -> BTreeMap<Session, u32> {
-        self.again.saved()
+    /// What has to be kept for the next `new`, until the PC restarts: what to lock again, and where letters can still be in
+    /// a field.
+    pub fn notes(&self) -> BTreeMap<Session, u32> {
+        let mut notes = self.again.saved();
+        let helper = self.helper.as_ref().filter(|h| h.field.dirty()).map(|h| h.session);
+        for s in self.left_over.iter().copied().chain(helper) {
+            *notes.entry(s).or_default() |= LEFT_OVER;
+        }
+        notes
     }
 
     /// The service stops: what is left for the event log.
@@ -732,7 +783,7 @@ impl Service {
         if how.is_some() {
             self.pressed.insert(session, now);
             w.attention = (wish != Wish::SignIn).then_some(now);
-            self.again.pressed(session);
+            self.again.pressed(session, now);
         } else if wish != Wish::SignIn {
             w.dropping = true;
             says.push(FromService::Dropped { session, watch: w.watch, wait: 0 });
@@ -756,9 +807,12 @@ pub(crate) mod tests {
     use super::super::watch::{tests::desktop, Programs};
     use super::*;
 
+    fn list() -> List {
+        List::with(vec![entry(1, KIM), entry(2, LEE)])
+    }
     fn with(viewer: u8) -> (Service, Tick) {
         let t = 100_000;
-        let mut s = Service::new(List::with(vec![entry(1, KIM), entry(2, LEE)]), Again::default());
+        let mut s = Service::new(list(), &BTreeMap::new(), t);
         s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([viewer; 32]) }, t - 1000);
         (s, t)
     }
@@ -1449,7 +1503,7 @@ pub(crate) mod tests {
         look(&mut s, &field(), t);
         s.lock_state(1, seen(true), t);
         s.from_broker(ToService::Input { session: 1, watch: 6, prompt: 9, at: t, input: Input::KeyPress { usage: 4, modifiers: 0 } }, t);
-        assert_eq!(s.again().len(), 1);
+        assert_eq!(s.notes().len(), 1);
         s.lock_state(1, seen(false), t + 500);
         let gone = t + GONE + 1;
         s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: None }, t + 600);
@@ -1469,16 +1523,83 @@ pub(crate) mod tests {
         assert_eq!(result(look(&mut s, &open, gone + 4100)), None, "once");
         s.lock_state(1, seen(true), gone + 4200);
         assert_eq!(result(look(&mut s, &locked(), gone + 4200)), Some(true));
-        assert!(s.again().is_empty() && has(&s.take_log(), "is locked again"));
+        assert!(s.notes().is_empty() && has(&s.take_log(), "is locked again"));
+    }
+
+    /// Whoever has taken over the broker can send it anything. That must not lock the person at the PC out.
+    #[test]
+    fn only_input_that_goes_out_leads_to_a_lock() {
+        let enter = Input::KeyPress { usage: 0x28, modifiers: 0 };
+        let seen = |locked| Seen { at_the_screen: true, locked: Some(locked) };
+        // A session that doesn't exist, and one that isn't at the screen.
+        for (other, exists) in [(999, false), (2, true)] {
+            let (mut s, t) = with(1);
+            for n in 0..10 {
+                let t = t + n * 1000;
+                s.from_broker(ToService::Viewer { session: other, watch: 9, viewer: Some([1; 32]) }, t);
+                s.from_broker(ToService::ShowSignIn { session: other, watch: 9 }, t);
+                for input in [enter, Input::SecureAttention, Input::KeyPress { usage: 4, modifiers: 0 }, Input::Click { x: 1, y: 1, button: super::super::wire::Button::Left }] {
+                    for prompt in [0, 9] {
+                        s.from_broker(ToService::DropSeen { session: other, watch: 9 }, t);
+                        assert_eq!(s.from_broker(ToService::Input { session: other, watch: 9, prompt, at: t, input }, t), [FromService::Dropped { session: other, watch: 9, wait: 0 }]);
+                    }
+                }
+                // The person at the PC works in session 1.
+                s.lock_state(1, seen(false), t);
+                if exists {
+                    s.lock_state(other, Seen { at_the_screen: false, locked: Some(true) }, t);
+                }
+                s.lock_state(1, seen(false), t + 500);
+                assert_eq!((s.lock_now(t + 500), s.notes()), (vec![], BTreeMap::new()), "{other}");
+            }
+        }
+        // The same for the session at the screen: the wish alone changes nothing. When the key is really pressed, it counts.
+        let (mut s, t) = with(1);
+        s.from_broker(ToService::ShowSignIn { session: 1, watch: 6 }, t);
+        s.from_broker(ToService::Input { session: 1, watch: 6, prompt: 9, at: t, input: enter }, t);
+        assert!(s.notes().is_empty());
+        look(&mut s, &locked(), t);
+        s.helper_started(1, t);
+        saw(&mut s, View::Elsewhere { for_ms: 0 }, t);
+        s.from_broker(ToService::ShowSignIn { session: 1, watch: 6 }, t);
+        let mut says = look(&mut s, &locked(), t);
+        assert_eq!(s.past_the_clock(1, &locked(), &mut says, t), Some(PastClock::AnyKey));
+        assert_eq!(s.notes().len(), 1);
     }
 
     #[test]
-    fn the_wish_for_the_sign_in_field_counts_as_input() {
+    fn letters_in_a_field_survive_a_restart_of_the_service() {
         let (mut s, t) = with(1);
-        s.from_broker(ToService::ShowSignIn { session: 1, watch: 5 }, t);
-        assert!(s.again().is_empty(), "from the connection before");
-        s.from_broker(ToService::ShowSignIn { session: 1, watch: 6 }, t);
-        assert_eq!(s.again().len(), 1);
+        helper_at_the_field(&mut s, 6, t);
+        says_clean(&mut s, true, t);
+        assert!(s.notes().is_empty());
+        press(&mut s, 6, t);
+        assert_eq!(s.notes(), [(1, 1 | LEFT_OVER)].into(), "before the helper gets the letter");
+        // The service crashes, or it stops and the helper couldn't clear the field.
+        let kept = s.notes();
+        let mut s = Service::new(list(), &kept, t);
+        assert_eq!((s.notes(), s.left_over()), (kept, vec![1]));
+        helper_at_the_field(&mut s, 7, t);
+        assert_eq!(says_clean(&mut s, false, t), Before::LeftOver);
+        let (ToHelper::End(n), _) = s.helper_ends() else { panic!() };
+        s.last_word(n, true);
+        assert_eq!(s.notes().get(&1).map_or(0, |b| b & LEFT_OVER), 0);
+    }
+
+    #[test]
+    fn notes_that_couldnt_be_kept_are_tried_again() {
+        let mut k = Kept::new(BTreeMap::new());
+        let (none, one) = (BTreeMap::new(), BTreeMap::from([(1, 1)]));
+        assert_eq!((k.due(&none), k.due(&one)), (None, Some(0)));
+        let no = |_: &BTreeMap<Session, u32>| Err("full".to_string());
+        assert_eq!(k.keep(one.clone(), 5000, no), Some("full".into()));
+        assert_eq!(k.due(&one), Some(5000 + KEEP_AGAIN));
+        assert_eq!(k.keep(one.clone(), 5000 + KEEP_AGAIN - 1, |_| panic!("too soon")), None);
+        assert_eq!(k.keep(one.clone(), 5000 + KEEP_AGAIN, no), None, "one line for all of them");
+        assert_eq!(k.keep(one.clone(), 5000 + 2 * KEEP_AGAIN, |n| if *n == one { Ok(()) } else { Err("other notes".into()) }), None);
+        assert_eq!((k.due(&one), k.due(&none)), (None, Some(0)));
+        assert_eq!(k.keep(one.clone(), 9000, |_| panic!("the same")), None);
+        assert_eq!(k.keep(none, 9000, no), Some("full".into()), "a new trouble");
     }
 
     #[test]

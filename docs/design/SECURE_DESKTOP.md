@@ -366,12 +366,11 @@ leaves. But the lock screen of the streamed session is itself a door to other ac
   selected. Windows' own limits on wrong passwords apply, and the event log shows that the Mac typed at
   the lock screen. Whoever wants to exclude this can hide the account choice with the Windows policy
   *Hide entry points for Fast User Switching* *(effect on the lock screen: real PC)*.
-- **After a successful sign-in to another account,** the session at the screen changes. The service
-  ends the helper and the Mac gets screen 4 without access. If any input from a Mac was sent since that
-  lock screen appeared, the service also locks the new session at once. The Mac never sees or controls
-  it (R3). Someone at the PC who signs in just after a Mac typed there has to sign in a second
-  time, unless no Mac was connected for 30 seconds before. The second time they get in, also while the Mac is
-  still connected to its own session.
+- **After a successful sign-in to another account,** the session at the screen changes. The service ends the helper
+  and the Mac gets screen 4 without access. If a Mac has pressed a key or clicked since that lock screen appeared, the
+  service also locks the new session at once. The Mac never sees or controls it (R3). Someone at the PC who signs in
+  just after a Mac typed there has to sign in a second time, with the same exception as for the own session
+  ([Consent](#consent)). The second time they get in, also while the Mac is still connected to its own session.
 
 What else the lock screen offers:
 
@@ -452,18 +451,30 @@ Glide removes the services, key and list.
 
 **After a remote unlock, the PC always locks again** when the session ends, so it isn't left open in an
 empty room. No setting. The privileged side does this, not the ordinary Glide:
-- The service notes "must lock again" when Windows reports an unlock and **any** input from a Mac was
-  sent since that lock screen appeared. All that input passes through the service, so it knows. It can't
-  know who typed the password: Windows doesn't tell a service whether input came from the keyboard.
-  Someone at the PC who unlocks just after a Mac moved the pointer there therefore finds the PC locked
-  again once that Mac leaves. The exception: if no Mac was connected for the 30 seconds before the
-  unlock, someone at the PC did it, and there is no note. The note survives a restart of the service,
-  but not of the PC. It is cleared when the session is locked.
-- `ShowSignIn` counts as input, always: with Windows Hello, or in an account without a password, the key at the
-  clock may be enough to sign in. That input came is kept as well, not only the unlock, so a service that is
+- The service notes "must lock again" when Windows reports an unlock and a Mac has pressed a key or clicked since
+  that lock screen appeared. Every such input passes through the service, so it knows. It can't know who typed the
+  password: Windows doesn't tell a service whether input came from the keyboard. Someone at the PC who unlocks just
+  after a Mac typed there therefore finds the PC locked again once that Mac leaves. Moving the pointer and the wheel
+  can't unlock anything and don't count.
+- **The exception:** if no Mac was connected for the 30 seconds before the unlock, someone at the PC did it, and there
+  is no note. Letters in the field unlock nothing by themselves. But Windows can take minutes over a right password,
+  for example when it asks a server. So after Enter, Space, a digit (the last one of a PIN sends it off), a click or
+  the key at the clock, an unlock in the next five minutes counts, whether or not the Mac is still there. If it
+  isn't, the PC is locked again at once. That can hit somebody at the PC too, once.
+- The note survives a restart of the service, but not of the PC. It is cleared when the session is locked.
+- **Only input that really goes out counts:** the service has seen this session's lock screen open for this Mac, and
+  passes the input on to the helper. What the broker asks for otherwise leaves no mark, whatever session it names.
+  Whoever takes over the broker could lock the person at the PC out again and again with that.
+- The key at the clock counts, always, when the service presses it: with Windows Hello, or in an account without a
+  password, it may be enough to sign in. That input came is kept as well, not only the unlock, so a service that is
   restarted in between knows it.
+- *Idea for later:* leave out the lock when somebody at the PC has clearly unlocked it themselves: the Mac's last key,
+  click or wish for the sign-in field is some minutes old, none of its letters are in the field, and the helper has
+  seen several separate key presses at the PC since.
 - The note is a value under the service's own registry entry, in a key that Windows forgets when the PC restarts.
-  Only administrators and SYSTEM can write there.
+  Only administrators and SYSTEM can write there. Beside it the service keeps where letters that a Mac typed can
+  still be in a field ([Special cases](#special-cases)), before the helper gets the first one. If saving fails, it
+  tries again every second.
 - It counts as ended when there was no sign of life for 30 seconds, whatever the reason: the Mac
   disconnected, or Glide was closed, ended or crashed. Only an answer to a recent challenge counts, so a
   program on the PC can neither fake signs of life nor save them up.
@@ -570,16 +581,14 @@ Glide.
   rules `security_keys` has: only `true` allows, an organization setting caps it, a request can never
   raise it, and `control: false` turns it off.
 - **View only:** the inner connection isn't opened at all (R8).
-- **Record:** the service writes to the Windows event log which Mac opened which kind of screen, when,
-  for how long, and whether it sent input. The user's programs can't change those entries. Never what
-  the screen showed or what was typed. It also records each unlock after input from a Mac, and whether locking
-  again worked. The
-  service has a log of its own, *Glide Secure*, that only SYSTEM can write to: in the common log *Application*, any
-  program of the user can add lines under any name, and enough of them push the real ones out. Administrators can
-  clear it, as every log. The installer creates it with its access list in one step, before the service first starts.
-  In stage 4 the agent also reports `session.secure_screen` to
-  the cloud. It runs as the user, so malware could hold that report back; the event log is the one to
-  rely on.
+- **Record:** the service writes to the Windows event log which Mac opened which kind of screen, when, for how long,
+  and whether it sent input. The user's programs can't change those entries. Never what the screen showed or what was
+  typed. It also records each unlock after input from a Mac, and whether locking again worked. The service has a log
+  of its own, *Glide Secure*, that only SYSTEM can write to: in the common log *Application*, any program of the user
+  can add lines under any name, and enough of them push the real ones out. Administrators can read it and clear it,
+  nobody else: it says who was there and when. The installer creates it with its access list in one step, before the
+  service first starts. In stage 4 the agent also reports `session.secure_screen` to the cloud. It runs as the user,
+  so malware could hold that report back; the event log is the one to rely on.
 
 ## Special cases
 
@@ -606,17 +615,21 @@ Glide.
   malware can draw over them. The picture would have to come from the helper too.
 
 - **Guessing.** Windows' own limit on wrong passwords locks the account for everybody, also at the PC, and many PCs
-  have none. So the service slows down the Mac: three tries are free, then it takes no keys or clicks from there for
-  5 seconds, and for twice as long after each further try, at most 15 minutes. Each pause is in the event log, but
+  have none. So the service slows down the Mac: three tries are free, then it takes no keys or clicks from there for 5
+  seconds, then for 10 and 20, and from the sixth try on for 15 minutes each time. Each pause is in the event log, but
   not when Windows just takes long to unlock: it is written at the next input or after 30 seconds. The person at the
-  PC never waits. A try is Enter, a click, or Space on a button after something was typed: what Windows makes of it,
-  a service can't see. The count belongs to the Windows session and is in the service, so connecting again doesn't
-  help, and neither does another broker or helper. It ends with the service itself, which only an administrator can
-  restart. An unlock ends the pause and takes its own try off the count, and once in 15 minutes two slips before it
-  as well. Not all: it can be the unlock of another account than the one that was tried, again and again. One more
-  is forgotten every 15 minutes. A PIN is sent off without Enter, so it isn't counted; the PC's security chip limits
-  those tries itself. A prompt that asks for a password counts as well, but nothing there says that it was right
-  (2.7).
+  PC never waits. A try is Enter, a click, or Space on a button after something was typed: what Windows makes of it, a
+  service can't see. The count belongs to the Windows session and is in the service, so connecting again doesn't help,
+  and neither does another broker or helper. It ends with the service itself, which only an administrator can restart.
+  An unlock ends the pause and takes its own try off the count, and once in 15 minutes two slips before it as well.
+  Not all: it can be the unlock of another account than the one that was tried, again and again. One more is forgotten
+  every 15 minutes. A PIN is sent off without Enter, so it isn't counted; the PC's security chip limits those tries
+  itself. **Why the jump to 15 minutes:** new Windows 11 PCs lock an account for ten minutes after ten wrong
+  passwords, and count from the start again ten minutes after the last one
+  ([Microsoft](https://learn.microsoft.com/windows/security/identity-protection/account-lockout-policy)). So a Mac
+  never gets further than six in a row, or eight with the right password of another account in between, and the person
+  at the PC isn't locked out. A prompt that asks for a password counts as well, but nothing there says that it was
+  right (2.7).
 - **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
   the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
   desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper also sends
@@ -649,6 +662,8 @@ Glide.
   as somebody goes on typing. If no other viewer comes, there is no helper that could clear the field later, and the
   letters stay with the person who is there. When they stay for this reason, or because Windows didn't take the keys,
   the event log says so.
+
+  The service keeps what it remembers with its notes for locking again, so a restart doesn't lose it.
 
   *Known limit:* while the viewer keeps moving the pointer, Windows' time of the last input is nearly always the
   viewer's own, so single keys that somebody presses at the PC can be missed. So can those from right before the
@@ -900,6 +915,17 @@ stays behind the build switch that keeps the feature out of releases.
 | 2.9 | THREAT_MODEL.md, user guide, text for the release notes | all |
 
 2.3, 2.4, 2.5 and 2.6 don't depend on each other. Stage 3 needs all of them.
+
+Left for the later parts by the security review of 2.3:
+- **2.5:** a Mac that gets no picture because somebody may be typing at the PC, or because the field isn't clean yet,
+  has to say so. Now it only looks as if nothing happened.
+- **2.6:** an upgrade that deletes the service's registry entry deletes the notes under it: a PC that was unlocked from
+  away would stay open, and letters in a field would be forgotten. Either the notes go to a key of their own that
+  only administrators and SYSTEM can write, or the old version locks before it is removed.
+- **2.6:** the installer gives the event log a larger maximum size. With Windows' own, somebody with an allowed Mac can
+  push old lines out by connecting again and again.
+- **2.7:** the helper remembers letters in one program only. Half a password at a prompt is forgotten when the PC is
+  locked in between, and the clock of that lock screen must not count as "the field has gone" for it.
 
 **Getting past the clock** belongs to 2.2. The password field appears after any key press, and that press
 holds no secret. The clock is on the normal desktop, so the helper doesn't serve it. The Mac asks with

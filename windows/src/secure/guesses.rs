@@ -10,8 +10,10 @@ use std::collections::BTreeMap;
 /// it off the count too, but only once in `FORGET`. Otherwise it takes off its own try and no more: it can be the
 /// unlock of another account than the one tried, again and again.
 const FREE: u32 = 3;
-/// The first pause. Each further try doubles it, up to the longest one. In ms.
-const FIRST: Tick = 5000;
+/// The first pauses, in ms, and the one after each further try. New Windows 11 PCs lock an account for everybody after ten
+/// wrong passwords, and forget them ten minutes after the last one. So no more than six in a row come from away (eight, if
+/// somebody unlocks with another account's password in between), and whoever sits at the PC has the others left.
+const PAUSES: [Tick; 3] = [5000, 10_000, 20_000];
 const LONGEST: Tick = 900_000;
 /// If the PC is still locked after so long, Windows has said no. Until then the event log doesn't count a try as a wrong
 /// one, unless the next input shows it earlier. In ms.
@@ -76,7 +78,7 @@ impl Guesses {
         e.tries = e.tries.saturating_add(1);
         e.since = now;
         if let Some(n) = e.tries.checked_sub(FREE) {
-            let pause = FIRST.saturating_mul(1 << n.min(20)).min(LONGEST);
+            let pause = PAUSES.get(n as usize).copied().unwrap_or(LONGEST);
             e.until = now + pause;
             e.news = Some((e.tries, (pause / 1000) as u16));
         }
@@ -159,7 +161,7 @@ mod tests {
         let mut g = locked();
         let mut now = T;
         let pauses: Vec<u16> = (0..12).map(|_| { let p = guess(&mut g, now); now += p as Tick * 1000; p }).collect();
-        assert_eq!(pauses, [0, 0, 5, 10, 20, 40, 80, 160, 320, 640, 900, 900]);
+        assert_eq!(pauses, [0, 0, 5, 10, 20, 900, 900, 900, 900, 900, 900, 900]);
         assert_eq!(g.take_news()[..2], [(1, 3, 5), (1, 4, 10)]);
         assert_eq!(g.take_news(), []);
         // It ends to the millisecond, and says how long it still takes.
@@ -175,6 +177,23 @@ mod tests {
         assert_eq!(g.input(1, &Input::Pointer { x: 1, y: 1 }, T), Ok(()));
         assert_eq!(g.input(1, &Input::Wheel { x: 1, y: 1, dy: 1 }, T), Ok(()));
         assert_eq!(g.input(2, &key(4), T), Ok(()), "another session");
+    }
+
+    /// Windows' default on a new Windows 11 PC: ten wrong ones, each within ten minutes of the one before.
+    const WINDOWS: (u32, Tick) = (10, 600_000);
+
+    #[test]
+    fn windows_never_locks_the_account_for_whoever_sits_there() {
+        let mut g = locked();
+        let (mut now, mut last, mut count, mut most) = (T, T, 0, 0);
+        for _ in 0..500 {
+            count = if now - last >= WINDOWS.1 { 1 } else { count + 1 };
+            last = now;
+            most = most.max(count);
+            now += guess(&mut g, now) as Tick * 1000;
+        }
+        assert_eq!(most, 6);
+        assert!(most + 4 <= WINDOWS.0);
     }
 
     #[test]
@@ -222,15 +241,20 @@ mod tests {
         for wrong in 1..=4 {
             let mut g = locked();
             let mut now = T;
+            let (mut last, mut count) = (T, 0);
             for n in 0..40 {
                 g.look(1, Some(true), now);
+                // Nor does it lock the other account.
+                count = if now - last >= WINDOWS.1 { 1 } else { count + 1 };
+                assert!(count + 2 <= WINDOWS.0, "{wrong}: {count}");
+                last = now;
                 now += guess(&mut g, now) as Tick * 1000;
                 if n % wrong == wrong - 1 {
                     guess(&mut g, now);
                     g.look(1, Some(false), now);
                 }
             }
-            assert!(now - T > 4 * 3_600_000, "{wrong}: {} min", (now - T) / 60_000);
+            assert!(now - T > 3 * 3_600_000, "{wrong}: {} min", (now - T) / 60_000);
         }
         // Two slips and the right one, once an hour, don't cost anything.
         let mut g = locked();

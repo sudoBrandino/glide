@@ -2631,10 +2631,11 @@ broker closes the inner connection.
   everything until the broker passes `DropSeen` on. More input may already be on its way to them.
 - After `SecureAttention`, the service drops keys, clicks and the wheel in the same way until Windows has had half a
   second to show the field. It leaves out pointer moves without a message.
-- After three tries without an unlock, the service drops keys and clicks for 5 seconds, and for twice as long after
-  each further try, at most 15 minutes. A try is Enter, a click, or Space on a button after something was typed. The
-  count belongs to the Windows session, not to the connection. The viewer hears how many seconds are left, sends
-  nothing but pointer moves until then, and tells the person that the PC's own keyboard works.
+- After three tries without an unlock, the service drops keys and clicks for 5 seconds, then for 10 and 20, and
+  for 15 minutes after the sixth and each further one. A try is Enter, a click, or Space on a button after
+  something was typed. The count belongs to the Windows session, not to the connection. The viewer hears how
+  many seconds are left, sends nothing but pointer moves until then, and tells the person that the PC's own
+  keyboard works.
 - After it dropped an input, the broker sends `InputDropped` with a new `drop` number and drops every other
   input until `DropSeen` with that number arrives. The viewer sends `DropSeen` only after the quiet pause,
   never at once. So the rest of a password, a Tab or an Enter can't arrive behind a missing letter. The
@@ -2665,7 +2666,7 @@ it comes from the viewer, the agent or the broker.
 
 There is no answer: the next `Screen` shows whether it worked. That can also be the desktop, because Windows Hello or
 an account without a password may sign in on a key press alone. Then the desktop rule above applies, with its quiet
-pause. For locking the PC again, `ShowSignIn` counts as input from the viewer.
+pause. For locking the PC again, the key press counts as input from the viewer.
 
 **When the screen closes,** the broker sends `Screen {0, 0, 3, 0}`. For a `KeyHeld` after it, the viewer
 sends a normal release of that key in the normal session (§3). It never sends a press. `KeyHeld` can also come

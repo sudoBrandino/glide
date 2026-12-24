@@ -44,10 +44,10 @@ $user = [pscredential]::new('glidetest', $password)
 $userSid = (Get-LocalUser glidetest).SID.Value
 
 # As the MSI will set them up.
-# The service's own event log: only SYSTEM writes there, administrators may clear it, everyone at the PC may read it.
+# The service's own event log: only SYSTEM writes there, only administrators may read it and clear it.
 $log = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Glide Secure'
 New-Item $log -Force | Out-Null
-Set-ItemProperty $log CustomSD 'O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)(A;;0x1;;;IU)'
+Set-ItemProperty $log CustomSD 'O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)'
 New-Item "$log\GlideSecure" -Force | Out-Null
 sc.exe create GlideSecure binPath= "`"$program\glide-secure.exe`" --service" start= demand | Out-Null
 sc.exe sidtype GlideSecure unrestricted | Out-Null
@@ -223,6 +223,14 @@ try {
     }
     # The log that says who used the lock screen: nobody but SYSTEM adds a line to it.
     foreach ($as in 'user', 'admin') { Check "false lines in the event log as $as" ((Probe $as 'log')[0] -eq 'the service: refused 0x80070005') (Probe $as 'log') }
+    # Nor does a standard user read who was there and when.
+    $o = "$work\log.txt"
+    $p = Start-Process cmd.exe -ArgumentList "/c wevtutil.exe qe `"Glide Secure`" /c:1 > $o 2>&1" -Credential $user -WorkingDirectory $work -PassThru
+    $null = $p.WaitForExit(20000)
+    $r = @(Get-Content $o | Where-Object { $_ }); Remove-Item $o
+    Check "a user can't read the event log" ($r -match 'Access is denied') $r
+    wevtutil.exe qe 'Glide Secure' /c:1 | Out-Null
+    Check 'an administrator can' ($LASTEXITCODE -eq 0)
     Check 'both still run' (Test-Up)
 
     # ---- pipes: who gets in ----

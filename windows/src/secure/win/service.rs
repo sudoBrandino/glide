@@ -4,12 +4,12 @@
 use super::io::{Access, Conn, Stop};
 use super::start::{lock, past_the_clock, Helper};
 use super::{files, log, record, scm, tick, wts, Result, BROKER_SID, PIPE_B, SERVICE};
-use crate::secure::again::{Again, Do};
+use crate::secure::again::Do;
 use crate::secure::helper::View;
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::hands::Left;
 use crate::secure::pipe_h::{FromHelper, ToHelper};
-use crate::secure::service::{Restart, Service, LOOK_EVERY};
+use crate::secure::service::{Kept, Restart, Service, LOOK_EVERY};
 use crate::secure::wire::Input;
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -132,11 +132,17 @@ fn prepare(folder: &Path) -> Result<List> {
 pub fn run() -> Result<()> {
     let folder = files::folder()?;
     let list = prepare(&folder)?;
-    let mut kept = wts::kept_notes().unwrap_or_else(|e| {
+    let kept = wts::kept_notes().unwrap_or_else(|e| {
         log(SERVICE, &format!("What has to be locked again couldn't be read: {e}"));
         BTreeMap::new()
     });
-    let mut service = Service::new(list, Again::new(&kept, tick()));
+    let mut service = Service::new(list, &kept, tick());
+    let mut kept = Kept::new(kept);
+    let keep = |kept: &mut Kept, service: &Service| {
+        if let Some(e) = kept.keep(service.notes(), tick(), |n| wts::keep_notes(n).map_err(|e| e.to_string())) {
+            log(SERVICE, &format!("What has to be locked again couldn't be kept: {e}"));
+        }
+    };
     let disk = Arc::new(Disk(Mutex::new(Some(folder))));
     // SYSTEM is the owner explicitly: otherwise it would be the administrators. The broker checks it.
     let access = Access::new(&format!("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;{:#x};;;{BROKER_SID})", super::PIPE_CLIENT))?;
@@ -173,7 +179,8 @@ pub fn run() -> Result<()> {
         // Without a broker nobody waits for the answer, but a session that has gone needs no lock.
         let ask = broker || look.is_some();
         let who = ask.then_some(next_who);
-        let told = scm::wait(look.into_iter().chain(save).chain(who).min(), || !inbox.is_empty());
+        let note = kept.due(&service.notes()).map(|t| Instant::now() + Duration::from_millis(t.saturating_sub(tick())));
+        let told = scm::wait(look.into_iter().chain(save).chain(who).chain(note).min(), || !inbox.is_empty());
         if told.stop {
             // The last chance for a removal that isn't in the file yet.
             if let Some(list) = service.last_write() {
@@ -190,12 +197,14 @@ pub fn run() -> Result<()> {
                 for e in inbox.take() {
                     match e {
                         Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
+                        Event::Helper(m, Some(FromHelper::Clean { n, clean })) if ending == Some(m) => service.last_word(n, clean),
                         Event::Helper(n, None) if ending == Some(n) => ending = None,
                         _ => {}
                     }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            keep(&mut kept, &service);
             service.last_log().iter().for_each(|l| record(SERVICE, l));
             pipe.close();
             return Ok(());
@@ -317,13 +326,7 @@ pub fn run() -> Result<()> {
             next_look = Instant::now() + LOOK_EVERY;
         }
         // Before the helper gets the input that this is about.
-        let notes = service.again();
-        if notes != kept {
-            if let Err(e) = wts::keep_notes(&notes) {
-                log(SERVICE, &format!("What has to be locked again couldn't be kept: {e}"));
-            }
-            kept = notes;
-        }
+        keep(&mut kept, &service);
         service.take_log().iter().for_each(|l| record(SERVICE, l));
         let need = service.needs_helper();
         if service.helper_hangs(tick()) {

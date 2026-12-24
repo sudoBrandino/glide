@@ -2,15 +2,18 @@
 //! screen where a viewer had typed (docs/design/SECURE_DESKTOP.md, "Lasting access" and "The lock screen and
 //! other accounts"). Without Windows calls.
 //!
-//! Windows doesn't tell a service who typed the password. So **any** input from a viewer since the lock screen
-//! appeared counts, also the wish for the sign-in field: Windows Hello can sign in on that alone.
+//! Windows doesn't tell a service who typed the password. So any key and any click of a viewer that reached the lock
+//! screen counts, and so does the key at the clock: Windows Hello can sign in on that alone.
 
 use super::broker::Session;
 use super::pipe_b::Tick;
+use super::wire::Input;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Without a sign of life for this long, the viewer counts as gone. In ms.
 pub const GONE: Tick = 30_000;
+/// So long after a viewer sent something off, Windows can still unlock on it, for example when it asks a server. In ms.
+const SLOW: Tick = 300_000;
 /// So long after one try comes the next, for the first tries. In ms.
 const TRY_AGAIN: Tick = 1000;
 /// After so many tries, disconnecting the session is allowed too, and the viewer hears that it doesn't work.
@@ -44,6 +47,9 @@ struct Entry {
     locked: Option<bool>,
     /// Input from a viewer since this lock screen appeared.
     touched: bool,
+    /// When a viewer last did something there that can unlock by itself: Enter, Space, a digit, a click or the key at the
+    /// clock.
+    sent: Option<Tick>,
     /// Unlocked after that: it has to be locked when the viewer goes.
     note: bool,
     due: Option<Due>,
@@ -59,6 +65,14 @@ struct Due {
 impl Entry {
     fn gone(&self, now: Tick) -> bool {
         self.alive.is_none_or(|t| now.saturating_sub(t) > GONE)
+    }
+    /// Whether an unlock now can be a viewer's. One that is connected can have done it at any time. After it has gone, only
+    /// what was sent off is still on its way: letters in the field unlock nothing.
+    fn counts(&self, now: Tick) -> bool {
+        self.touched && (!self.gone(now) || self.sent.is_some_and(|t| now.saturating_sub(t) <= SLOW))
+    }
+    fn forget(&mut self) {
+        (self.touched, self.sent) = (false, None);
     }
     fn due(&mut self, now: Tick) {
         self.due.get_or_insert(Due { since: now, next: now, tries: 0 });
@@ -92,9 +106,9 @@ const TOUCHED: u32 = 1;
 const NOTE: u32 = 2;
 
 impl Again {
-    /// From `saved`. A viewer may have been connected until just now.
+    /// From `saved`. A viewer may have been connected until just now, and may have sent something off.
     pub fn new(saved: &BTreeMap<Session, u32>, now: Tick) -> Again {
-        let entry = |v: &u32| Entry { alive: Some(now), touched: v & TOUCHED != 0, note: v & NOTE != 0, ..Entry::default() };
+        let entry = |v: &u32| Entry { alive: Some(now), touched: v & TOUCHED != 0, sent: (v & TOUCHED != 0).then_some(now), note: v & NOTE != 0, ..Entry::default() };
         Again { sessions: saved.iter().map(|(s, v)| (*s, entry(v))).filter(|(_, e)| e.matters()).collect(), ..Again::default() }
     }
 
@@ -109,18 +123,29 @@ impl Again {
         self.sessions.entry(session).or_default().alive = Some(now);
     }
 
-    /// Input from a viewer, or its wish for the sign-in field.
-    pub fn input(&mut self, session: Session) {
+    /// Input from a viewer that goes to the window it is meant for. Only then: otherwise a broker that somebody has taken
+    /// over could have a session locked that no viewer has touched.
+    pub fn input(&mut self, session: Session, input: &Input, now: Tick) {
+        let sends = match *input {
+            // Neither can unlock anything.
+            Input::Pointer { .. } | Input::Wheel { .. } => return,
+            // Enter, Space, and digits: the last one of a PIN sends it off.
+            Input::KeyPress { usage, .. } => matches!(usage, 0x28 | 0x58 | 0x2C | 0x1E..=0x27 | 0x59..=0x62),
+            Input::Click { .. } | Input::SecureAttention => true,
+        };
         let e = self.sessions.entry(session).or_default();
         // What comes after the unlock was meant for the lock screen before.
-        e.touched |= e.locked != Some(false);
+        if e.locked != Some(false) {
+            e.touched = true;
+            e.sent = if sends { Some(now) } else { e.sent };
+        }
     }
 
     /// The service is about to press the key that brings up the sign-in field, for a viewer, and has just seen that the
     /// session is locked. Windows Hello can sign in on that alone, and then nothing was typed.
-    pub fn pressed(&mut self, session: Session) {
+    pub fn pressed(&mut self, session: Session, now: Tick) {
         let e = self.sessions.entry(session).or_default();
-        (e.touched, e.locked) = (true, Some(true));
+        (e.touched, e.sent, e.locked) = (true, Some(now), Some(true));
     }
 
     /// The service has to go on looking, also without a viewer. Asked before each wait.
@@ -148,24 +173,30 @@ impl Again {
                     self.news.push((session, News::Locked));
                     // Whoever signs in here now did it after that.
                     if seen.at_the_screen {
-                        self.sessions.values_mut().for_each(|e| e.touched = false);
+                        self.sessions.values_mut().for_each(Entry::forget);
+                        here.forget();
                     }
                 }
                 here.note = false;
                 // Another lock screen, or nobody was connected for so long that nothing typed there counts any more.
-                here.touched &= here.locked != Some(false) && !here.gone(now);
+                if here.locked == Some(false) || !here.counts(now) {
+                    here.forget();
+                }
             }
             Some(false) => {
-                if std::mem::take(&mut here.touched) && !here.gone(now) {
+                if here.counts(now) {
                     here.note = true;
                     self.news.push((session, News::Unlocked));
                 }
+                here.forget();
                 if seen.at_the_screen && here.due.is_none() {
                     // The lock screen before belonged to another session, and a viewer had typed there.
                     let mut typed = false;
                     for e in self.sessions.values_mut().filter(|e| e.touched && e.locked != Some(false)) {
-                        typed |= !e.gone(now);
-                        e.touched = !e.gone(now);
+                        typed |= e.counts(now);
+                        if !e.counts(now) {
+                            e.forget();
+                        }
                     }
                     if typed || self.swapped.is_some() {
                         here.due(now);
@@ -230,9 +261,13 @@ impl Again {
 
 #[cfg(test)]
 mod tests {
+    use super::super::wire::Button;
     use super::*;
 
     const T: Tick = 1_000_000;
+
+    const LETTER: Input = Input::KeyPress { usage: 4, modifiers: 0 };
+    const ENTER: Input = Input::KeyPress { usage: 0x28, modifiers: 0 };
 
     /// The PC on a clock that the test moves. Session 1 is the one with the viewer.
     struct Pc {
@@ -284,9 +319,12 @@ mod tests {
             self.locked.insert(s, Some(locked));
             self.pass(250);
         }
+        fn input(&mut self, i: Input) {
+            self.a.input(1, &i, self.now);
+        }
         fn unlocked_from_afar() -> Pc {
             let mut pc = Pc::new();
-            pc.a.input(1);
+            pc.input(LETTER);
             pc.pass(500);
             pc.set(1, false);
             pc
@@ -323,7 +361,7 @@ mod tests {
         assert_eq!(pc.done, []);
         // Typed, but gone for longer than 30 seconds.
         let mut pc = Pc::new();
-        pc.a.input(1);
+        pc.input(LETTER);
         pc.viewer = false;
         pc.pass(31_000);
         assert!(pc.a.sessions(Some(1)).is_empty(), "a PC that stays locked isn't looked at for ever");
@@ -332,12 +370,65 @@ mod tests {
         assert_eq!(pc.done, []);
         // Gone for a moment only: it can't be told apart.
         let mut pc = Pc::new();
-        pc.a.input(1);
+        pc.input(LETTER);
         pc.viewer = false;
         pc.pass(20_000);
         pc.set(1, false);
         pc.pass(20_000);
         assert_eq!(pc.done.len(), 1);
+    }
+
+    /// Windows can take minutes for the right password, and the Mac needn't wait for that.
+    #[test]
+    fn a_slow_unlock_doesnt_leave_the_pc_open() {
+        let click = Input::Click { x: 1, y: 1, button: Button::Left };
+        for (what, sends) in [("Enter", ENTER), ("the other one", Input::KeyPress { usage: 0x58, modifiers: 0 }), ("Space", Input::KeyPress { usage: 0x2C, modifiers: 0 }), ("a digit", Input::KeyPress { usage: 0x27, modifiers: 0 }), ("one of the keypad", Input::KeyPress { usage: 0x59, modifiers: 0 }), ("click", click)].map(|(w, i)| (w, Some(i))).into_iter().chain([("the key at the clock", None)]) {
+            for (after, locks) in [(40_000, true), (SLOW - 1000, true), (SLOW + 1000, false)] {
+                for elsewhere in [false, true] {
+                    let mut pc = Pc::new();
+                    pc.input(LETTER);
+                    match sends {
+                        Some(i) => pc.input(i),
+                        None => pc.a.pressed(1, pc.now),
+                    }
+                    // Whatever comes behind it.
+                    pc.input(Input::Pointer { x: 1, y: 1 });
+                    pc.input(LETTER);
+                    pc.viewer = false;
+                    pc.pass(after);
+                    assert_eq!(pc.done, []);
+                    // This session, or another account at this lock screen.
+                    let s = if elsewhere { 2 } else { 1 };
+                    pc.screen = s;
+                    let at = pc.now;
+                    pc.set(s, false);
+                    assert_eq!(pc.done, if locks { vec![(at + 250, s, Do::Lock)] } else { vec![] }, "{what} {after} {elsewhere}: nobody is there, so at once");
+                    pc.pass(2 * SLOW);
+                    assert!(!pc.a.waiting() && pc.done.len() <= 1, "{what} {after} {elsewhere}");
+                }
+            }
+        }
+        // It belongs to this lock screen.
+        let mut pc = Pc::new();
+        pc.input(ENTER);
+        pc.set(1, false);
+        pc.set(1, true);
+        pc.viewer = false;
+        pc.pass(40_000);
+        pc.set(1, false);
+        pc.pass(40_000);
+        assert_eq!(pc.done, []);
+    }
+
+    #[test]
+    fn a_pointer_that_moves_unlocks_nothing() {
+        let mut pc = Pc::new();
+        pc.input(Input::Pointer { x: 1, y: 1 });
+        pc.input(Input::Wheel { x: 1, y: 1, dy: 1 });
+        pc.set(1, false);
+        pc.viewer = false;
+        pc.pass(100_000);
+        assert_eq!((pc.done, pc.a.take_news()), (vec![], vec![]));
     }
 
     #[test]
@@ -351,7 +442,7 @@ mod tests {
         assert_eq!(pc.done, []);
         // Input that comes late, when the PC is open already, says nothing about the next lock screen.
         let mut pc = Pc::unlocked_from_afar();
-        pc.a.input(1);
+        pc.input(LETTER);
         pc.set(1, true);
         pc.set(1, false);
         pc.viewer = false;
@@ -372,7 +463,7 @@ mod tests {
         assert_eq!(pc.done.len(), 1);
         // Between the typing and the unlock.
         let mut pc = Pc::new();
-        pc.a.input(1);
+        pc.input(LETTER);
         let saved = pc.a.saved();
         assert_eq!(saved, [(1, TOUCHED)].into());
         pc.a = Again::new(&saved, pc.now);
@@ -387,7 +478,7 @@ mod tests {
     #[test]
     fn another_account_at_that_lock_screen_is_locked_at_once() {
         let mut pc = Pc::new();
-        pc.a.input(1);
+        pc.input(LETTER);
         pc.pass(500);
         // The screen moves to a session where nobody is signed in yet, then somebody is.
         pc.screen = 2;
@@ -409,7 +500,7 @@ mod tests {
         for typed in [false, true] {
             let mut pc = Pc::new();
             if typed {
-                pc.a.input(1);
+                pc.input(LETTER);
                 pc.viewer = false;
                 pc.screen = 2;
                 pc.pass(31_000);
@@ -497,7 +588,7 @@ mod tests {
             pc.locked.insert(1, last);
             pc.pass(500);
             pc.locked.insert(1, Some(true));
-            pc.a.pressed(1);
+            pc.a.pressed(1, pc.now);
             pc.pass(500);
             pc.set(1, false);
             pc.viewer = false;
