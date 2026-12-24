@@ -22,9 +22,10 @@ problems privately, as described in [SECURITY.md](SECURITY.md), not in a public 
 ## Setup
 
 - **Host:** macOS 14 or later on Apple silicon, with Swift 6 from Xcode or the Command Line Tools.
-- **Viewer:** Rust stable. To cross-compile from macOS or Linux you also need MinGW-w64
+- **Viewer:** Rust. With rustup, `windows/rust-toolchain.toml` picks the version CI uses and its
+  Windows target; without it, use the current stable. To cross-compile from macOS or Linux you also need MinGW-w64
   (`brew install mingw-w64`, or `apt install gcc-mingw-w64-x86-64`) and the Rust target
-  (`rustup target add x86_64-pc-windows-gnu`).
+  `x86_64-pc-windows-gnu`.
 - **Vector checks:** Python 3 with the pinned dependencies:
   `pip install --require-hashes -r tools/requirements.txt`.
 

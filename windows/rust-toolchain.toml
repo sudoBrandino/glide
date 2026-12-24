@@ -1,0 +1,7 @@
+# The Rust version that CI, the releases and rustup in this folder use. Dependabot proposes each new
+# one as a pull request of its own, so its new lints can't fail anyone else's.
+[toolchain]
+channel = "1.101.0"
+profile = "minimal"
+components = ["clippy"]
+targets = ["x86_64-pc-windows-gnu"]

@@ -46,7 +46,7 @@ matching role (see *Run*).
 ## Build (on macOS, cross-compiling)
 
 ```sh
-export PATH="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/bin:$PATH"   # or ~/.cargo/bin
+export PATH="$HOME/.cargo/bin:$PATH"                          # rustup; rust-toolchain.toml picks the version
 cargo test                                                    # native unit tests, including the test vectors
 cargo build --release --target x86_64-pc-windows-gnu          # needs x86_64-w64-mingw32-gcc (Homebrew mingw-w64)
 scp target/x86_64-pc-windows-gnu/release/Glide.exe <pc>:glide/Glide.exe      # plus glide-client.exe / glide-host.exe for old shortcuts
