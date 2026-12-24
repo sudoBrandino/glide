@@ -71,11 +71,11 @@ if [[ -z "${GLIDE_BUILD_COMMIT:-}" ]]; then
 fi
 export GLIDE_BUILD_COMMIT
 
-# cargo on PATH, or the default rustup toolchain's (Homebrew's rustup doesn't link the proxies).
+# cargo on PATH, or rustup's for windows/ (Homebrew's rustup doesn't link the proxies).
 ensure_cargo() {
   command -v cargo >/dev/null && return
   command -v rustup >/dev/null || die "cargo not found (install Rust: https://rustup.rs)"
-  PATH="$(dirname "$(rustup which cargo)"):$PATH"
+  PATH="$(dirname "$(cd "$ROOT/windows" && rustup which cargo)"):$PATH"
   export PATH
 }
 
