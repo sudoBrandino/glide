@@ -23,6 +23,13 @@ function Check([string]$What, $Good, $Detail = '') {
     "$(if ($Good) { 'ok  ' } else { 'FAIL' }) $What$(if ($Detail) { ": $(@($Detail) -join ' | ')" })"
     if (-not $Good) { $problems.Add($What) }
 }
+# It has to be one that Glide made, and at most as large as Windows' own. GitHub's machines with Server 2025 have none at
+# all, which proves nothing. Server 2022 has one, so CI runs there too.
+$skipped = [Collections.Generic.List[string]]::new()
+function Check-Pointer([string]$What, $Lines) {
+    if ($Lines -match '^the pointer: 0 wide' -and [Environment]::OSVersion.Version.Build -gt 20348) { "SKIP ${What}: this machine has no pointer"; $skipped.Add($What) }
+    else { Check $What ($Lines -match '^the pointer: [1-9]\d? wide, another one') $Lines }
+}
 function Wait-For([scriptblock]$What, [int]$Seconds = 15) {
     $end = (Get-Date).AddSeconds($Seconds)
     while (-not (& $What)) { if ((Get-Date) -gt $end) { return $false }; Start-Sleep -Milliseconds 200 }
@@ -609,7 +616,7 @@ try {
     Check 'the Ctrl+Alt+Del screen shows a code' ($good -and $r -match "^Glide's window: \d{3}") ($r + (Peek-Probe $w))
     Check 'nobody is allowed yet' (-not (Get-Allowed).Count)
     # What any program can change for the whole session doesn't get to that screen.
-    Check 'nobody sees a pointer there' ($r -match "^the pointer: \d+ wide, another one") $r
+    Check-Pointer 'nobody sees a pointer there' $r
     Type-AtThePc '~'
     $null = Wait-For { (& $look 'after') -contains "no window of Glide's" }
     $c = Start-Probe admin 'change', '700', $answers
@@ -618,7 +625,7 @@ try {
     $null = Wait-For { (& $look 'compare-changed') -match "^Glide's window: \d{3}" }
     Start-Sleep 1
     $r = & $look 'compare-changed'
-    Check 'the pointer is still ours' ($r -match "^the pointer: \d{1,2} wide, another one") $r
+    Check-Pointer 'the pointer is still ours' $r
     Check 'and the picture is the same, dot for dot' ((Get-FileHash "$answers\compare.bmp").Hash -eq (Get-FileHash "$answers\compare-changed.bmp").Hash)
     [IO.File]::WriteAllText("$answers\end", '')
     $null = $c.Process.WaitForExit(5000)
@@ -763,7 +770,7 @@ try {
     Start-Sleep 1
     $r = Wait-Page 'Waiting' 'changed'
     Check 'the window has its own letters all the same' ((Get-FileHash "$answers\window-first.bmp").Hash -eq (Get-FileHash "$answers\window-changed.bmp").Hash)
-    Check 'and its own pointer' ($r -match '^the pointer: \d{1,2} wide, another one') $r
+    Check-Pointer 'and its own pointer' $r
     [IO.File]::WriteAllText("$answers\end", '')
     $null = $c.Process.WaitForExit(5000)
     # Enter does nothing until *Cancel* has the keys.
@@ -1105,4 +1112,4 @@ try {
 catch { $problems.Add("$_"); "$_"; $_.ScriptStackTrace }
 Show-Log
 if ($problems) { throw "$($problems.Count) problems: $($problems -join '; ')" }
-'everything held'
+"everything held$(if ($skipped) { ", not checked: $($skipped -join '; ')" })"
