@@ -2,7 +2,7 @@
 //! checked/enabled state for a given `MenuState`. `win::menu` turns this into a Win32 popup (and
 //! the window's system menu); keeping it pure makes the contents unit-testable on any OS.
 
-use crate::protocol::{Mode, DISPLAY_PREF_AUTOMATIC, DISPLAY_PREF_CRISP, DISPLAY_PREF_MANUAL, DISPLAY_PREF_RETINA, DISPLAY_PREF_SMOOTH};
+use crate::protocol::{HostType, Mode, DISPLAY_PREF_AUTOMATIC, DISPLAY_PREF_CRISP, DISPLAY_PREF_MANUAL, DISPLAY_PREF_RETINA, DISPLAY_PREF_SMOOTH};
 use crate::view_size::StreamResolution;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -264,6 +264,8 @@ pub fn display_pref_name(p: u8) -> &'static str {
 #[derive(Debug, Clone, Default)]
 pub struct MenuState {
     pub host_name: String,
+    /// What the host says it is (§3.8); None = it doesn't say (before 0.9.6).
+    pub host_type: Option<HostType>,
     pub connected: bool,
     /// Tray "Disconnect" / menu Disconnect: not connecting until Connect.
     pub paused: bool,
@@ -405,11 +407,11 @@ fn cmd(cmd: Cmd, label: &str, checked: bool, enabled: bool) -> Item {
     Item::Cmd { cmd, label: label.to_string(), checked, radio: false, enabled }
 }
 
-pub(crate) fn file_send_items(connected: bool, host_receives: bool) -> [Item; 2] {
-    let enabled = connected && host_receives;
+pub(crate) fn file_send_items(host: Option<HostType>, connected: bool, host_receives: bool) -> [Item; 2] {
+    let (enabled, the) = (connected && host_receives, HostType::the(host));
     [
-        cmd(Cmd::SendFiles, "Send &files to the Mac…", false, enabled),
-        cmd(Cmd::SendFolder, "Send f&older to the Mac…", false, enabled),
+        cmd(Cmd::SendFiles, &format!("Send &files to {the}…"), false, enabled),
+        cmd(Cmd::SendFolder, &format!("Send f&older to {the}…"), false, enabled),
     ]
 }
 
@@ -443,7 +445,8 @@ fn display_picker_items(s: &MenuState) -> Vec<Item> {
         return vec![Item::Info(if s.connected { "Not supported by this host".into() } else { "Not connected".into() })];
     };
     let mut v = vec![Item::Info(format!("Showing: {}", st.name(st.streamed))), Item::Separator];
-    v.push(radio(Cmd::ShowDefaultDisplay, "&Automatic (Mac's main display)", st.selected == 0, true));
+    let automatic = if HostType::is_mac(s.host_type) { "&Automatic (Mac's main display)" } else { "&Automatic (main display)" };
+    v.push(radio(Cmd::ShowDefaultDisplay, automatic, st.selected == 0, true));
     for (i, d) in st.displays.iter().enumerate().take(255) {
         let accel = if i < 9 { format!("&{}  ", i + 1) } else { String::new() };
         v.push(radio(Cmd::ShowDisplay(i as u8), &format!("{accel}{}", crate::displays::label(d, i + 1).replace('&', "&&")), st.selected != 0 && st.streamed == d.id, true));
@@ -460,11 +463,16 @@ fn display_picker(s: &MenuState) -> Item {
 }
 
 fn input_items(s: &MenuState) -> Vec<Item> {
-    vec![
-        cmd(Cmd::ToggleCtrlAsCmd, "&Ctrl as Command (Win as Control)", s.ctrl_as_cmd, true),
+    let mut v = Vec::new();
+    // Other computers get the keys as they are.
+    if HostType::is_mac(s.host_type) {
+        v.push(cmd(Cmd::ToggleCtrlAsCmd, "&Ctrl as Command (Win as Control)", s.ctrl_as_cmd, true));
+    }
+    v.extend([
         cmd(Cmd::ToggleNaturalScroll, "&Natural scrolling (reverse direction)", s.natural_scrolling, true),
         cmd(Cmd::ToggleRelativeMouse, "&Relative mouse (games, 3D)\tCtrl+Alt+Shift+G", s.relative_mouse == Some(true), s.relative_mouse.is_some()),
-    ]
+    ]);
+    v
 }
 
 /// The full context menu (connection bar / Ctrl+Alt+Shift+Space).
@@ -509,13 +517,15 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         Item::Separator,
         display_picker(s),
         Item::Sub { label: "&Picture".into(), enabled: true, items: picture },
-        Item::Sub { label: "Mac displa&y mode".into(), enabled: true, items: display },
-        Item::Sub { label: "Send to &Mac".into(), enabled: live, items: send },
     ];
+    if HostType::is_mac(s.host_type) {
+        v.push(Item::Sub { label: "Mac displa&y mode".into(), enabled: true, items: display });
+        v.push(Item::Sub { label: "Send to &Mac".into(), enabled: live, items: send });
+    }
     if s.files_on {
-        let mut files: Vec<Item> = file_send_items(live, s.file_transfer).into();
+        let mut files: Vec<Item> = file_send_items(s.host_type, live, s.file_transfer).into();
         files.extend([
-            cmd(Cmd::ReceiveFiles, "Recei&ve files copied on the Mac\tCtrl+Alt+Shift+V", false, live && s.file_pull),
+            cmd(Cmd::ReceiveFiles, &format!("Recei&ve files copied on {}\tCtrl+Alt+Shift+V", HostType::the(s.host_type)), false, live && s.file_pull),
             Item::Separator,
             cmd(Cmd::CancelFiles, "&Cancel file transfer\tCtrl+Alt+Shift+X", false, s.files_busy),
             cmd(Cmd::OpenReceived, "Open &received files folder", false, true),
@@ -886,10 +896,32 @@ mod tests {
         assert!(to_text(&m).contains("Relative mouse (games, 3D)    Ctrl+Alt+Shift+G"));
     }
 
+    /// What only a Mac has isn't offered for other computers, and nothing calls them a Mac.
+    #[test]
+    fn the_menu_fits_the_other_computer() {
+        let of = |host_type| {
+            let displays = Some(crate::displays::DisplayState::default());
+            let s = MenuState { host_type, connected: true, files_on: true, file_transfer: true, file_pull: true, displays, ..Default::default() };
+            (to_text(&build(&s)), to_text(&system_items(&s)))
+        };
+        // A host that doesn't say what it is keeps today's menu.
+        assert_eq!(of(None), of(Some(HostType::Mac)));
+        let (menu, _) = of(None);
+        for has in ["\nMac display mode ▸", "\nSend to Mac ▸", "Ctrl as Command", "Send files to the Mac…", "Automatic (Mac's main display)"] {
+            assert!(menu.contains(has), "{has}: {menu}");
+        }
+        for (host, the) in [(HostType::Windows, "the other PC"), (HostType::Linux, "the other computer"), (HostType::Unknown, "the other computer")] {
+            let (menu, system) = of(Some(host));
+            assert!(!menu.contains("Mac") && !menu.contains("Command") && !system.contains("Mac"), "{menu}{system}");
+            assert!(menu.contains(&format!("Send files to {the}…")) && menu.contains(&format!("Receive files copied on {the} ")), "{menu}");
+            assert!(menu.contains("Natural scrolling") && menu.contains("Automatic (main display)"), "{menu}");
+        }
+    }
+
     #[test]
     fn shared_send_items_require_a_connected_host_that_receives_files() {
         for (connected, host_receives, enabled) in [(false, false, false), (false, true, false), (true, false, false), (true, true, true)] {
-            let items = file_send_items(connected, host_receives);
+            let items = file_send_items(None, connected, host_receives);
             assert_eq!(state(&items, Cmd::SendFiles), (false, enabled));
             assert_eq!(state(&items, Cmd::SendFolder), (false, enabled));
         }

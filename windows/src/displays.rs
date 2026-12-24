@@ -236,14 +236,14 @@ pub fn changed_toast(state: &DisplayState, display_id: u32, reason: u8, requeste
     let pos = state.position(display_id).filter(|p| p.1 > 1).map(|(i, n)| format!(" ({i}/{n})")).unwrap_or_default();
     match reason {
         DISPLAY_REASON_SELECTED if restoring => format!("Showing “{name}” (remembered)"),
-        DISPLAY_REASON_SELECTED if requested == 0 => format!("Mac display: automatic — “{name}”"),
-        DISPLAY_REASON_SELECTED => format!("Mac display: “{name}”{pos}"),
-        DISPLAY_REASON_UNAVAILABLE => format!("That Mac display isn't available — still showing “{name}”"),
+        DISPLAY_REASON_SELECTED if requested == 0 => format!("Display: automatic — “{name}”"),
+        DISPLAY_REASON_SELECTED => format!("Display: “{name}”{pos}"),
+        DISPLAY_REASON_UNAVAILABLE => format!("That display isn't available — still showing “{name}”"),
         DISPLAY_REASON_FALLBACK => format!("“{}” went away — showing “{name}”", state.name(requested)),
         DISPLAY_REASON_RESTORED => format!("“{name}” is back"),
-        DISPLAY_REASON_HOST => format!("Mac display: “{name}” (chosen on the Mac)"),
-        DISPLAY_REASON_DEFAULT => format!("Mac display changed to “{name}”"),
-        _ => format!("Mac display: “{name}”"),
+        DISPLAY_REASON_HOST => format!("Display: “{name}” (chosen on that computer)"),
+        DISPLAY_REASON_DEFAULT => format!("Display changed to “{name}”"),
+        _ => format!("Display: “{name}”"),
     }
 }
 
@@ -443,16 +443,16 @@ mod tests {
         assert_eq!(label(&by(&list, 1), 1), "Built-in Retina Display — 1512×982 HiDPI @ 120 Hz · main");
         assert_eq!(label(&by(&list, 6), 4), "DELL U2723QE — 2560×1440 @ 59.94 Hz");
         let mut s = state(5, 5, &[1, 9, 5, 6]);
-        assert_eq!(changed_toast(&s, 5, DISPLAY_REASON_SELECTED, 5, false), "Mac display: “DELL U2723QE” (3/4)");
+        assert_eq!(changed_toast(&s, 5, DISPLAY_REASON_SELECTED, 5, false), "Display: “DELL U2723QE” (3/4)");
         assert_eq!(changed_toast(&s, 5, DISPLAY_REASON_SELECTED, 5, true), "Showing “DELL U2723QE” (remembered)");
-        assert_eq!(changed_toast(&s, 1, DISPLAY_REASON_SELECTED, 0, false), "Mac display: automatic — “Built-in Retina Display”");
+        assert_eq!(changed_toast(&s, 1, DISPLAY_REASON_SELECTED, 0, false), "Display: automatic — “Built-in Retina Display”");
         // fallback: the list no longer has the display that went away, the toast still names it
         s.apply_list(1, 5, vec![by(&list, 1), by(&list, 9)]);
         assert_eq!(changed_toast(&s, 1, DISPLAY_REASON_FALLBACK, 6, false), "“DELL U2723QE” went away — showing “Built-in Retina Display”");
         assert_eq!(changed_toast(&s, 9, DISPLAY_REASON_RESTORED, 9, false), "“Glide Virtual Display” is back");
-        assert_eq!(changed_toast(&s, 1, DISPLAY_REASON_UNAVAILABLE, 77, false), "That Mac display isn't available — still showing “Built-in Retina Display”");
-        assert_eq!(changed_toast(&s, 9, DISPLAY_REASON_HOST, 9, false), "Mac display: “Glide Virtual Display” (chosen on the Mac)");
-        assert_eq!(changed_toast(&s, 1, DISPLAY_REASON_DEFAULT, 0, false), "Mac display changed to “Built-in Retina Display”");
+        assert_eq!(changed_toast(&s, 1, DISPLAY_REASON_UNAVAILABLE, 77, false), "That display isn't available — still showing “Built-in Retina Display”");
+        assert_eq!(changed_toast(&s, 9, DISPLAY_REASON_HOST, 9, false), "Display: “Glide Virtual Display” (chosen on that computer)");
+        assert_eq!(changed_toast(&s, 1, DISPLAY_REASON_DEFAULT, 0, false), "Display changed to “Built-in Retina Display”");
         assert_eq!(s.name(12345), "display 12345");
     }
 
@@ -506,8 +506,8 @@ mod tests {
             s.displays[1].name = blank.into();
             s.names.insert(9, blank.into());
             assert_eq!(s.name(9), "Display 2");
-            assert_eq!(changed_toast(&s, 9, DISPLAY_REASON_SELECTED, 9, false), "Mac display: “Display 2” (2/2)");
-            assert_eq!(changed_toast(&s, 9, DISPLAY_REASON_HOST, 9, false), "Mac display: “Display 2” (chosen on the Mac)");
+            assert_eq!(changed_toast(&s, 9, DISPLAY_REASON_SELECTED, 9, false), "Display: “Display 2” (2/2)");
+            assert_eq!(changed_toast(&s, 9, DISPLAY_REASON_HOST, 9, false), "Display: “Display 2” (chosen on that computer)");
             assert_eq!(bar_label("mac", Some(&s)), "mac · Display 2 (2/2)");
             // gone from the list: its place is unknown, but the toast still has a name
             s.apply_list(1, 0, vec![by(&list, 1)]);
