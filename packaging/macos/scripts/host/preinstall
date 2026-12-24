@@ -6,8 +6,9 @@
 #
 # This has to happen now. macOS keeps one record for the login item and for the LaunchAgent (same
 # label), so once the LaunchAgent is there, turning off the one turns off the other. For the same
-# reason nothing happens when a LaunchAgent is there already: the record is that one's. An item the
-# user turned off in System Settings stays as it is.
+# reason nothing happens when a LaunchAgent is there already, or unless launchd runs the app's own
+# item now: macOS can still report the record of a LaunchAgent that was removed. An item the user
+# turned off in System Settings stays as it is.
 #
 # Only for users who are logged in now; launchd starts one job per label for the others too. It never
 # stops the installation. Output goes to /var/log/install.log.
@@ -20,13 +21,16 @@ set -u
 
 main() {
   [[ "${3:-/}" == "/" && ! -e "$AGENT" ]] || exit 0
-  local uid="" user="" home="" app="" status="" out=""
+  local uid="" user="" home="" app="" status="" out="" from=""
   for uid in $(gui_uids); do
     user="$(id -un "$uid" 2>/dev/null)" || continue
     home="$(home_of "$user")"
     [[ -n "$home" && -d "$home" ]] || continue
     # install.sh's LaunchAgent: postinstall removes it.
     [[ ! -e "$home/Library/LaunchAgents/$LABEL.plist" ]] || continue
+    # The app's own item has no plist as its path: "(submitted by smd…)".
+    from="$(launchctl print "gui/$uid/$LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*path = //p' | head -n 1)"
+    [[ -n "$from" && "$from" != *.plist ]] || continue
     for app in "$APP" "$home/Applications/Glide.app" "/Applications/Glide Host.app" "$home/Applications/Glide Host.app"; do
       [[ -x "$app/Contents/MacOS/glide-host" ]] || continue
       [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)" == "$LABEL" ]] || continue
