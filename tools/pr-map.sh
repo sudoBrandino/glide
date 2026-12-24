@@ -14,7 +14,8 @@ set -euo pipefail
 # --areas: true unless every path is outside the area. Markdown other than CHANGELOG.md (which the
 # version check reads), brand/, site/ and the issue and discussion forms are outside both. No paths
 # at all fails open (both true).
-#   mac  is skipped only when every path is Windows-only: windows/, packaging/windows/, install.ps1
+#   mac  is skipped only when every path is for Windows or Linux: windows/, packaging/{windows,linux}/,
+#        install.ps1
 #   rust (the Linux and Windows viewer jobs) is skipped only when every path is Mac-only: mac/,
 #        packaging/{macos,mdm,homebrew}/, install.sh
 areas() {
@@ -27,7 +28,7 @@ areas() {
       *.md|brand/*|site/*|.github/ISSUE_TEMPLATE/*|.github/DISCUSSION_TEMPLATE/*) continue ;;
     esac
     case "$p" in
-      windows/*|packaging/windows/*|install.ps1) ;;
+      windows/*|packaging/windows/*|packaging/linux/*|install.ps1) ;;
       *) mac=true ;;
     esac
     case "$p" in
