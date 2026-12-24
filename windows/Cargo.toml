@@ -61,6 +61,10 @@ unicode-bidi = { version = "0.3", default-features = false, features = ["hardcod
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2" # poll a UDP socket and a wake descriptor in headless builds
+# The connection to a meeting point (src/away/ws.rs). Windows has WinHTTP for it.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
 
 # The Linux host (`linux-desktop`): Wayland protocols in pure Rust, and the system's xkbcommon and
 # FFmpeg (libavcodec, libavutil, libswscale).
@@ -182,6 +186,9 @@ linux-desktop = [
 ]
 
 [dev-dependencies]
+
+[target.'cfg(unix)'.dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 
 # CI runs `cargo clippy --all-targets -- -D warnings` for the host and the Windows target.
 # Default lint set, minus a few style judgments that would mean churn without a fix.

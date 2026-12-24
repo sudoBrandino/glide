@@ -1,0 +1,220 @@
+//! Two computers and the real server (`meet/`) on this one, over real sockets.
+use super::host::{Agent, Hooks, Reach};
+use super::link::Link;
+use super::viewer::{call, NoCall};
+use super::{Carrier, NoLine};
+use crate::identity::Identity;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SOON: Duration = Duration::from_secs(20);
+
+fn server_program() -> &'static str {
+    static BUILT: OnceLock<String> = OnceLock::new();
+    BUILT.get_or_init(|| {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../meet");
+        let out = Command::new(env!("CARGO")).current_dir(dir).env("CARGO_TARGET_DIR", format!("{dir}/target")).args(["build", "--locked", "-j6", "--bin", "glide-meet"]).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        format!("{dir}/target/debug/glide-meet")
+    })
+}
+
+struct Server {
+    program: Child,
+    link: Link,
+    config: std::path::PathBuf,
+}
+
+impl Server {
+    fn start(change: impl Fn(String) -> String) -> Server {
+        let run = |args: &[&str]| String::from_utf8(Command::new(server_program()).args(args).output().unwrap().stdout).unwrap();
+        let text = run(&["init", "https://meet.example.org", "--behind-proxy"]).replace("127.0.0.1:8080", "127.0.0.1:0").replace("[::]:3478", "127.0.0.1:0");
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let config = std::env::temp_dir().join(format!("glide-away-test-{}-{n}.toml", std::process::id()));
+        std::fs::write(&config, change(text)).unwrap();
+        let link = run(&["link", "--config", config.to_str().unwrap()]);
+        let mut program = Command::new(server_program()).args(["run", "--config", config.to_str().unwrap()]).stdout(Stdio::piped()).spawn().unwrap();
+        let mut log = String::new();
+        BufReader::new(program.stdout.take().unwrap()).read_line(&mut log).unwrap();
+        let port = log.trim().rsplit(':').next().unwrap().to_string();
+        let link = Link::parse(&link.trim().replace("https://meet.example.org", &format!("http://127.0.0.1:{port}"))).unwrap();
+        Server { program, link, config }
+    }
+    fn stop(&mut self) {
+        let _ = self.program.kill();
+        let _ = self.program.wait();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = std::fs::remove_file(&self.config);
+    }
+}
+
+type Session = (TcpStream, Arc<Carrier>, [u8; 32]);
+
+struct Host {
+    id: Identity,
+    agent: Arc<Agent>,
+    paired: Arc<Mutex<Vec<[u8; 32]>>>,
+    sessions: mpsc::Receiver<Session>,
+}
+
+fn host(link: &Link, viewers: &[&Identity]) -> Host {
+    let id = Identity::generate();
+    let paired = Arc::new(Mutex::new(viewers.iter().map(|v| v.public()).collect::<Vec<_>>()));
+    let (tx, sessions) = mpsc::channel();
+    let (p, tx) = (paired.clone(), Mutex::new(tx));
+    let hooks = Hooks {
+        viewers: Box::new(move || p.lock().unwrap().clone()),
+        session: Box::new(move |s, c, k| drop(tx.lock().unwrap().send((s, c, k)))),
+        changed: Box::new(|| {}),
+    };
+    let agent = Agent::start(Arc::new(id.clone()), Some(link.clone()), hooks).unwrap();
+    until("the host waits", || agent.reach() == Reach::Ready);
+    Host { id, agent, paired, sessions }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.agent.stop();
+    }
+}
+
+fn until(what: &str, f: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(start.elapsed() < SOON, "{what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn go() -> AtomicBool {
+    AtomicBool::new(false)
+}
+
+/// Sends `n` bytes one way and checks them on the other side.
+fn carry(from: &TcpStream, to: &TcpStream, n: usize) {
+    let bytes = |at: usize| (at as u32).wrapping_mul(2_654_435_761).to_le_bytes()[3];
+    thread::scope(|s| {
+        s.spawn(move || {
+            let mut from = from;
+            let mut at = 0;
+            while at < n {
+                let part: Vec<u8> = (at..n.min(at + 100_000)).map(bytes).collect();
+                from.write_all(&part).unwrap();
+                at += part.len();
+            }
+        });
+        let mut to = to;
+        to.set_read_timeout(Some(SOON)).unwrap();
+        let mut got = vec![0; n];
+        to.read_exact(&mut got).unwrap();
+        assert!(got.iter().enumerate().all(|(i, b)| *b == bytes(i)));
+    });
+}
+
+/// Whether this computer has an address that two programs on it can reach each other by.
+fn has_a_network() -> bool {
+    let s = UdpSocket::bind("0.0.0.0:0").unwrap();
+    s.connect("192.0.2.1:9").is_ok()
+}
+
+#[test]
+fn a_session_from_away() {
+    let mut server = Server::start(|t| t);
+    let viewer = Identity::generate();
+    let h = host(&server.link, &[&viewer]);
+    let (app, tunnel) = call(&server.link, &viewer, &h.id.public(), &go()).unwrap();
+    let (host_app, host_tunnel, key) = h.sessions.recv_timeout(SOON).unwrap();
+    assert_eq!(key, viewer.public());
+    carry(&app, &host_app, 1_000_000);
+    if has_a_network() {
+        until("a direct path", || tunnel.direct().is_some() && host_tunnel.direct().is_some());
+        assert_ne!(tunnel.direct(), host_tunnel.direct());
+        // Video beside the tunnel. Somebody else's datagrams aren't passed on.
+        let sockets = [(); 3].map(|()| UdpSocket::bind("127.0.0.1:0").unwrap());
+        sockets.iter().for_each(|s| s.set_read_timeout(Some(Duration::from_millis(300))).unwrap());
+        let port = |s: &UdpSocket| s.local_addr().unwrap().port();
+        let [ours, theirs, stranger] = &sockets;
+        let (out, into) = (host_tunnel.video_address().unwrap(), tunnel.video_address().unwrap());
+        host_tunnel.set_video_port(port(ours));
+        tunnel.set_video_port(port(theirs));
+        let mut buf = [0; 2000];
+        let mut arrives = |from: &UdpSocket, via: SocketAddr, at: &UdpSocket, b: &[u8]| {
+            from.send_to(b, via).unwrap();
+            at.recv_from(&mut buf).ok().map(|(n, from)| (buf[..n].to_vec(), from))
+        };
+        let video = [&[0xc1][..], &[7; 1199]].concat();
+        assert_eq!(arrives(ours, out, theirs, &video), Some((video.clone(), into)));
+        assert_eq!(arrives(theirs, into, ours, &video[..40]), Some((video[..40].to_vec(), out)));
+        assert_eq!(arrives(stranger, out, theirs, &video), None);
+        assert_eq!(arrives(ours, out, theirs, &[0xc5; 40]), None);
+        // The server isn't needed any more.
+        server.stop();
+        carry(&host_app, &app, 5_000_000);
+        carry(&app, &host_app, 100_000);
+    }
+    drop(app);
+    let mut rest = Vec::new();
+    (&host_app).read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
+    drop(host_app);
+    until("both ends are over", || tunnel.is_over() && host_tunnel.is_over());
+}
+
+#[test]
+fn only_for_paired_viewers() {
+    let server = Server::start(|t| t + "connects_per_address = 6000\nrings_per_address = 6000\n");
+    let (viewer, stranger) = (Identity::generate(), Identity::generate());
+    let h = host(&server.link, &[&viewer]);
+    assert_eq!(call(&server.link, &stranger, &h.id.public(), &go()).err(), Some(NoCall::NotThere));
+    let wrong = Link::parse(&format!("http://127.0.0.1:{}/#{}", server.link.port(), "A".repeat(26))).unwrap();
+    assert_eq!(call(&wrong, &viewer, &h.id.public(), &go()).err(), Some(NoCall::Line(NoLine::Key)));
+    // Paired while the host waits, and removed again.
+    h.paired.lock().unwrap().push(stranger.public());
+    h.agent.look();
+    until("the new one gets through", || call(&server.link, &stranger, &h.id.public(), &go()).is_ok());
+    h.paired.lock().unwrap().retain(|k| *k == viewer.public());
+    h.agent.look();
+    until("and no more", || call(&server.link, &stranger, &h.id.public(), &go()).err() == Some(NoCall::NotThere));
+    h.agent.set_link(None);
+    until("it is off", || h.agent.reach() == Reach::Off);
+    assert_eq!(call(&server.link, &viewer, &h.id.public(), &go()).err(), Some(NoCall::NotThere));
+}
+
+#[test]
+fn a_server_that_only_introduces() {
+    if !has_a_network() {
+        return;
+    }
+    let server = Server::start(|t| t.replace("relay = true", "relay = false"));
+    let viewer = Identity::generate();
+    let h = host(&server.link, &[&viewer]);
+    let (app, tunnel) = call(&server.link, &viewer, &h.id.public(), &go()).unwrap();
+    let (host_app, ..) = h.sessions.recv_timeout(SOON).unwrap();
+    carry(&app, &host_app, 3_000_000);
+    assert!(tunnel.direct().is_some());
+}
+
+#[test]
+fn the_server_comes_and_goes() {
+    let mut server = Server::start(|t| t);
+    let viewer = Identity::generate();
+    let h = host(&server.link, &[&viewer]);
+    server.stop();
+    until("the host notices", || matches!(h.agent.reach(), Reach::Failed(NoLine::Network(_))));
+    assert!(matches!(call(&server.link, &viewer, &h.id.public(), &go()), Err(NoCall::Line(NoLine::Network(_)))));
+    let again = Server::start(|t| t);
+    h.agent.set_link(Some(again.link.clone()));
+    until("the host waits at another", || h.agent.reach() == Reach::Ready);
+    assert!(call(&again.link, &viewer, &h.id.public(), &go()).is_ok());
+}

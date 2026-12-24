@@ -65,10 +65,27 @@ pub(crate) fn ignore_icmp_resets(socket: &UdpSocket) -> io::Result<()> {
     Ok(())
 }
 
+/// Waits as short as 1 ms while it lives.
+pub(crate) struct ShortWaits(bool);
+impl ShortWaits {
+    pub fn new() -> Self {
+        Self(unsafe { timeBeginPeriod(1) } == 0)
+    }
+}
+impl Drop for ShortWaits {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 pub(crate) struct Wait {
     wake: Arc<Wake>,
     readable: Wake,
-    timer: bool,
+    _short: ShortWaits,
 }
 
 impl Wait {
@@ -79,8 +96,7 @@ impl Wait {
             if WSAEventSelect(SOCKET(socket.as_raw_socket() as usize), Some(readable.0), FD_READ as i32) != 0 {
                 return Err(io::Error::from_raw_os_error(WSAGetLastError().0));
             }
-            let timer = timeBeginPeriod(1) == 0;
-            Ok((Self { wake: wake.clone(), readable, timer }, wake))
+            Ok((Self { wake: wake.clone(), readable, _short: ShortWaits::new() }, wake))
         }
     }
 
@@ -99,15 +115,5 @@ impl Wait {
             }
         }
         Ok(())
-    }
-}
-
-impl Drop for Wait {
-    fn drop(&mut self) {
-        if self.timer {
-            unsafe {
-                timeEndPeriod(1);
-            }
-        }
     }
 }

@@ -67,13 +67,13 @@ fn load(args: &[&str]) -> Result<Config, String> {
 async fn serve(config: Config) -> Result<(), String> {
     let server = server::start(config).await?;
     for a in &server.addresses {
-        println!("listening on {a}");
+        glide_meet::log!("listening on {a}");
     }
     for a in &server.stun {
-        println!("answering STUN on {a} (UDP)");
+        glide_meet::log!("answering STUN on {a} (UDP)");
     }
     stop_signal().await;
-    println!("stopping");
+    glide_meet::log!("stopping");
     Ok(())
 }
 

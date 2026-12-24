@@ -344,7 +344,7 @@ fn clamp_fps(fps: u8) -> u32 {
 /// Runs the session until the viewer leaves or `stop` is set (also by whoever finds the viewer no
 /// longer authorized).
 pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
-    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, grant, audit, .. } = a;
+    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, grant, audit, away, .. } = a;
     let perms = grant.as_ref().map(|g| g.permissions);
     // Managed session: records what was transferred.
     let audit = audit.zip(grant.map(|g| g.session_id));
@@ -441,7 +441,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         displays_checked: None,
         announce: None,
         switch_failures: 0,
-        udp: SessionUdp::new(id, &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp),
+        udp: SessionUdp::new(id, &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp, away),
         await_keyframe: false,
         full_kbps: 0,
         path_kbps: None,
@@ -1450,6 +1450,7 @@ mod tests {
                 conn_id: 1,
                 grant,
                 audit,
+                away: None,
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2) = (desk.clone(), stop.clone());

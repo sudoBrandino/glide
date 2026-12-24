@@ -272,6 +272,10 @@ impl Tunnel {
             _ => 0,
         }
     }
+    /// A valid packet has arrived: the other side is there.
+    pub fn awake(&self) -> bool {
+        self.awake
+    }
     /// The other side has written everything, and all of it was read.
     pub fn ended(&self) -> bool {
         self.in_finish == Some(self.in_base)
@@ -323,9 +327,6 @@ impl Tunnel {
     /// A UDP video datagram goes out on the direct path.
     pub fn video_sent(&mut self, now: Us) {
         self.video = now;
-    }
-    pub fn rtt(&self) -> Option<Us> {
-        self.active_path().map(|p| p.flow.srtt())
     }
 
     fn path(&mut self, id: u32) -> Option<&mut Path> {

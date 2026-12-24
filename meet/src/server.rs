@@ -22,6 +22,15 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
 
+/// A line for the log. `println!` would end the program when nobody reads the log any more.
+#[macro_export]
+macro_rules! log {
+    ($($a:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($a)*);
+    }};
+}
+
 const HEAD: usize = 8 * 1024;
 const HANDSHAKE: Duration = Duration::from_secs(10);
 /// The apps say something every 25 s.
@@ -343,7 +352,7 @@ async fn look_after(shared: Arc<Shared>) {
         shared.hub.lock().unwrap().tick(now);
         if now >= reported + REPORT {
             let c = shared.hub.lock().unwrap().counts();
-            println!("{} connections, {} calls; in the last 10 minutes {} rings, {} MB carried", c.connections, c.calls, c.rings, c.bytes / 1_000_000);
+            log!("{} connections, {} calls; in the last 10 minutes {} rings, {} MB carried", c.connections, c.calls, c.rings, c.bytes / 1_000_000);
             reported = now;
         }
         if let (Some(tls), Some(cert), Some(key)) = (&shared.tls, &shared.config.certificate, &shared.config.private_key) {
@@ -353,10 +362,10 @@ async fn look_after(shared: Arc<Shared>) {
                     Ok(c) => {
                         *tls.write().unwrap() = c;
                         written = seen;
-                        println!("using the renewed certificate");
+                        log!("using the renewed certificate");
                     }
                     // Half written, perhaps: the old one stays, and this looks again.
-                    Err(e) => eprintln!("can't use the renewed certificate yet: {e}"),
+                    Err(e) => log!("can't use the renewed certificate yet: {e}"),
                 }
             }
         }

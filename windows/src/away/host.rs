@@ -1,0 +1,322 @@
+//! The host's side: waits at the meeting point for its paired viewers' calls (docs/AWAY_PROTOCOL.md §5).
+use super::carrier::Carrier;
+use super::keys::{random16, Box32, Pair, Random, Status};
+use super::line::{Line, NoLine, OnRing};
+use super::link::Link;
+use crate::identity::Identity;
+use crate::util::StopFlag;
+use std::collections::{HashMap, VecDeque};
+use std::net::TcpStream;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+type Key = [u8; 32];
+
+/// What the host does for the agent.
+pub struct Hooks {
+    /// The paired viewers' keys, while connections are accepted; empty otherwise.
+    pub viewers: Box<dyn Fn() -> Vec<Key> + Send + Sync>,
+    /// A viewer has called: run its session. On its own thread.
+    pub session: Box<dyn Fn(TcpStream, Arc<Carrier>, Key) + Send + Sync>,
+    /// `state` has changed.
+    pub changed: Box<dyn Fn() + Send + Sync>,
+}
+
+/// For the settings page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// No server.
+    #[default]
+    Off,
+    /// A server is set, but nobody is paired or connections are off.
+    NotNeeded,
+    Connecting,
+    /// Paired computers can call.
+    Ready,
+    /// Tries again by itself.
+    Failed(NoLine),
+}
+
+const LOOK: Duration = Duration::from_secs(5);
+const LONGEST_WAIT: Duration = Duration::from_secs(60);
+/// The link's key is wrong: that only changes when somebody changes the server.
+const KEY_WAIT: Duration = Duration::from_secs(300);
+const REMEMBERED: usize = 256;
+const RINGS_A_MINUTE: f64 = 60.0;
+const ANSWERS: f64 = 6.0;
+const ANSWER_EVERY: f64 = 5.0;
+const TUNNELS: usize = 4;
+const TUNNELS_NOT_AWAKE: usize = 2;
+
+/// So many at once, and then so many per second.
+struct Allowance {
+    left: f64,
+    at: Instant,
+}
+
+impl Allowance {
+    fn new(now: Instant, most: f64) -> Allowance {
+        Allowance { left: most, at: now }
+    }
+    fn take(&mut self, now: Instant, most: f64, per_second: f64) -> bool {
+        self.left = most.min(self.left + now.saturating_duration_since(self.at).as_secs_f64() * per_second);
+        self.at = now;
+        let ok = self.left >= 1.0;
+        self.left -= f64::from(u8::from(ok));
+        ok
+    }
+}
+
+/// Which rings are opened and answered: the server isn't trusted, and may repeat or invent them.
+struct Doorman {
+    opened: Allowance,
+    answers: HashMap<Key, Allowance>,
+    seen: VecDeque<Random>,
+}
+
+impl Doorman {
+    fn new(now: Instant) -> Doorman {
+        Doorman { opened: Allowance::new(now, RINGS_A_MINUTE), answers: HashMap::new(), seen: VecDeque::new() }
+    }
+
+    /// The ring's random number, if this ring gets an answer.
+    fn ring(&mut self, now: Instant, viewer: &Key, pair: &Pair, at: &Box32, sealed: &[u8]) -> Option<Random> {
+        if !self.opened.take(now, RINGS_A_MINUTE, RINGS_A_MINUTE / 60.0) {
+            return None;
+        }
+        let n_v = pair.open_ring(at, sealed)?;
+        if self.seen.contains(&n_v) {
+            return None;
+        }
+        if self.seen.len() == REMEMBERED {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(n_v);
+        self.answers.entry(*viewer).or_insert_with(|| Allowance::new(now, ANSWERS)).take(now, ANSWERS, 1.0 / ANSWER_EVERY).then_some(n_v)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    link: Option<Link>,
+    reach: Reach,
+}
+
+pub struct Agent {
+    identity: Arc<Identity>,
+    hooks: Hooks,
+    state: Mutex<State>,
+    doorman: Mutex<Doorman>,
+    tunnels: Mutex<Vec<Weak<Carrier>>>,
+    /// Nudged when there is something to look at.
+    stop: Arc<StopFlag>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The boxes where this host waits: one for each paired viewer.
+type Boxes = HashMap<Box32, (Key, Arc<Pair>)>;
+
+impl Agent {
+    pub fn start(identity: Arc<Identity>, link: Option<Link>, hooks: Hooks) -> std::io::Result<Arc<Agent>> {
+        let a = Arc::new(Agent {
+            identity,
+            hooks,
+            state: Mutex::new(State { link, reach: Reach::Off }),
+            doorman: Mutex::new(Doorman::new(Instant::now())),
+            tunnels: Mutex::default(),
+            stop: StopFlag::new(),
+        });
+        let me = a.clone();
+        thread::Builder::new().name("glide-away-host".into()).spawn(move || me.run())?;
+        Ok(a)
+    }
+
+    pub fn reach(&self) -> Reach {
+        lock(&self.state).reach.clone()
+    }
+
+    /// Another server, or none. Sessions that run go on.
+    pub fn set_link(&self, link: Option<Link>) {
+        lock(&self.state).link = link;
+        self.stop.nudge();
+    }
+
+    /// The paired viewers may have changed, or whether connections are accepted.
+    pub fn look(&self) {
+        self.stop.nudge();
+    }
+
+    pub fn stop(&self) {
+        self.stop.stop();
+    }
+
+    fn now_is(&self, r: Reach) {
+        let new = {
+            let mut s = lock(&self.state);
+            std::mem::replace(&mut s.reach, r.clone()) != r
+        };
+        if new {
+            (self.hooks.changed)();
+        }
+    }
+
+    /// The pair secrets are kept: each costs a key agreement.
+    fn boxes(&self, link: &Link, viewers: &[Key], known: &mut HashMap<Key, Option<Arc<Pair>>>) -> Boxes {
+        known.retain(|k, _| viewers.contains(k));
+        let one = |k: &Key| {
+            let pair = known.entry(*k).or_insert_with(|| Pair::host(&self.identity, k).map(Arc::new)).clone()?;
+            Some((pair.box_at(&link.origin()), (*k, pair)))
+        };
+        viewers.iter().take(super::wire::MAX_BOXES).filter_map(one).collect()
+    }
+
+    fn run(self: Arc<Self>) {
+        let mut known = HashMap::new();
+        let mut wait = Duration::from_secs(1);
+        while !self.stop.is_stopped() {
+            let link = lock(&self.state).link.clone();
+            let viewers = if link.is_some() { (self.hooks.viewers)() } else { Vec::new() };
+            let Some(link) = link.filter(|_| !viewers.is_empty()) else {
+                self.now_is(if lock(&self.state).link.is_some() { Reach::NotNeeded } else { Reach::Off });
+                wait = Duration::from_secs(1);
+                self.stop.nap(LOOK);
+                continue;
+            };
+            if !matches!(self.reach(), Reach::Failed(_)) {
+                self.now_is(Reach::Connecting);
+            }
+            let near = super::is_near(&link);
+            let boxes: Arc<Mutex<Boxes>> = Arc::new(Mutex::new(self.boxes(&link, &viewers, &mut known)));
+            let on_ring: OnRing = {
+                let (me, boxes) = (Arc::downgrade(&self), boxes.clone());
+                Box::new(move |line, call, at, sealed| {
+                    let found = lock(&boxes).get(at).cloned();
+                    if let (Some(me), Some((key, pair))) = (me.upgrade(), found) {
+                        me.ring(line, call, at, sealed, key, &pair, near);
+                    }
+                })
+            };
+            let since = Instant::now();
+            let failed = match Line::open(&link, Some(on_ring)) {
+                Ok(line) => {
+                    line.wait_in(&lock(&boxes).keys().copied().collect::<Vec<_>>());
+                    crate::host::log(&format!("away: waiting for paired computers at {}", link.name()));
+                    self.now_is(Reach::Ready);
+                    self.watch(&line, &link, viewers, &boxes, &mut known);
+                    line.close();
+                    NoLine::Network("the connection ended".into())
+                }
+                Err(e) => e,
+            };
+            if self.stop.is_stopped() || lock(&self.state).link.as_ref() != Some(&link) {
+                wait = Duration::from_secs(1);
+                continue;
+            }
+            if since.elapsed() > 2 * LONGEST_WAIT {
+                wait = Duration::from_secs(1);
+            }
+            let pause = if failed == NoLine::Key { KEY_WAIT } else { wait };
+            if self.reach() != Reach::Failed(failed.clone()) {
+                crate::host::log(&format!("away: {}: {failed}; trying again", link.name()));
+            }
+            self.now_is(Reach::Failed(failed));
+            wait = (wait * 2).min(LONGEST_WAIT);
+            // Not all computers at the same moment after the server was restarted.
+            let spread = 0.8 + 0.4 * f64::from(random16()[0]) / 255.0;
+            self.stop.nap(pause.mul_f64(spread));
+        }
+        self.now_is(Reach::Off);
+    }
+
+    /// Returns when the connection has ended or isn't wanted any more.
+    fn watch(&self, line: &Arc<Line>, link: &Link, mut viewers: Vec<Key>, boxes: &Mutex<Boxes>, known: &mut HashMap<Key, Option<Arc<Pair>>>) {
+        let mut looked = Instant::now();
+        while !line.gone().is_stopped() && !self.stop.is_stopped() {
+            // `nap` ends early for `look` and `set_link`; the short step is for a connection that ended.
+            self.stop.nap(Duration::from_millis(500));
+            if lock(&self.state).link.as_ref() != Some(link) {
+                return;
+            }
+            if looked.elapsed() < LOOK / 2 {
+                continue;
+            }
+            looked = Instant::now();
+            let now = (self.hooks.viewers)();
+            if now.is_empty() {
+                return;
+            }
+            if now != viewers {
+                viewers = now;
+                let new = self.boxes(link, &viewers, known);
+                line.wait_in(&new.keys().copied().collect::<Vec<_>>());
+                *lock(boxes) = new;
+            }
+        }
+    }
+
+    fn ring(self: &Arc<Self>, line: &Arc<Line>, call: u32, at: &Box32, sealed: &[u8], viewer: Key, pair: &Pair, near: bool) {
+        let Some(n_v) = lock(&self.doorman).ring(Instant::now(), &viewer, pair, at, sealed) else { return };
+        let say = |s: Status, n_h: &Random| line.answer(call, &pair.seal_answer(at, &n_v, s, n_h));
+        let mut tunnels = lock(&self.tunnels);
+        tunnels.retain(|t| t.upgrade().is_some_and(|t| !t.is_over()));
+        let asleep = tunnels.iter().filter(|t| t.upgrade().is_some_and(|t| !t.awake())).count();
+        if tunnels.len() >= TUNNELS || asleep >= TUNNELS_NOT_AWAKE {
+            return say(Status::Busy, &[0; 16]);
+        }
+        if !(self.hooks.viewers)().contains(&viewer) {
+            return say(Status::NotNow, &[0; 16]);
+        }
+        let n_h = random16();
+        let started = Carrier::start(line.clone(), call, false, &pair.tunnel(&n_v, &n_h), near).and_then(|(app, carrier)| {
+            let (me, c) = (self.clone(), carrier.clone());
+            thread::Builder::new().name("glide-away-session".into()).spawn(move || (me.hooks.session)(app, c, viewer)).inspect_err(|_| carrier.close())?;
+            Ok(carrier)
+        });
+        match started {
+            Ok(carrier) => {
+                tunnels.push(Arc::downgrade(&carrier));
+                line.take(call, carrier);
+                say(Status::Yes, &n_h);
+            }
+            Err(e) => {
+                crate::host::log(&format!("away: a paired computer called, but its connection couldn't start: {e}"));
+                say(Status::Busy, &[0; 16]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rings_are_rationed() {
+        let (host, viewer, other) = (Identity::generate(), Identity::generate(), Identity::generate());
+        let (hv, ho) = (Pair::host(&host, &viewer.public()).unwrap(), Pair::host(&host, &other.public()).unwrap());
+        let v = Pair::viewer(&viewer, &host.public()).unwrap();
+        let o = Pair::viewer(&other, &host.public()).unwrap();
+        let at = v.box_at("a:443");
+        let t = Instant::now();
+        let mut d = Doorman::new(t);
+        let first = v.seal_ring(&at, &[1; 16]);
+        assert_eq!(d.ring(t, &viewer.public(), &hv, &at, &first), Some([1; 16]));
+        assert_eq!(d.ring(t, &viewer.public(), &hv, &at, &first), None, "a repeated ring");
+        assert_eq!(d.ring(t, &viewer.public(), &hv, &at, &v.seal_ring(&at, &[1; 16])), None, "sealed again");
+        let mut ring = |t, n: u8| d.ring(t, &viewer.public(), &hv, &at, &v.seal_ring(&at, &[n; 16])).is_some();
+        assert_eq!((2..20).filter(|n| ring(t, *n)).count(), 5);
+        assert!(ring(t + Duration::from_secs(6), 30) && !ring(t + Duration::from_secs(6), 31));
+        // Another viewer has its own share, until the server has sent too many in all.
+        let at = o.box_at("a:443");
+        let mut ring = |n: u8| d.ring(t + Duration::from_secs(6), &other.public(), &ho, &at, &o.seal_ring(&at, &[n; 16])).is_some();
+        assert!(ring(100));
+        assert!((101..200).filter(|n| ring(*n)).count() < 6);
+        let t = t + Duration::from_secs(7);
+        assert_eq!(d.ring(t, &viewer.public(), &hv, &at, &first), None);
+        assert!(d.opened.left < 3.0);
+    }
+}
