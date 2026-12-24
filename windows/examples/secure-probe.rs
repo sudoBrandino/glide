@@ -32,19 +32,21 @@ mod probe {
     use glide::secure::store::List;
     use glide::secure::win::io::{find, who, Access, Conn, Handle, Stop};
     use glide::secure::watch::PastClock;
+    use glide::secure::win::line::measured;
     use glide::secure::win::start::past_the_clock;
-    use glide::secure::win::{BROKER_SID, PIPE_A, PIPE_CLIENT, SYSTEM_SID};
+    use glide::secure::win::{no_reports, BROKER_SID, PIPE_A, PIPE_CLIENT, SYSTEM_SID};
     use glide::secure::wire::{Access as May, Input, ToBroker, ToViewer, MOD_SHIFT};
     use glide::secure::SECURE;
     use std::io::Write;
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
-    use windows::core::PCWSTR;
+    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{SetHandleInformation, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT};
     use windows::Win32::Security::*;
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Memory::{VirtualProtectEx, VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_MAPPED, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
     use windows::Win32::System::Threading::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use x25519_dalek::StaticSecret;
 
     pub static OUT: OnceLock<std::fs::File> = OnceLock::new();
@@ -82,8 +84,11 @@ mod probe {
             ["list", file] => say(format!("{:?}", List::decode(&std::fs::read(file).unwrap()))),
             ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap(), None),
             // Writes the pictures to FOLDER, asks for the sign-in field when a file `ask` is there, and types what is
-            // in a file `type`, where ^ is Ctrl+Alt+Del. `type-wrong`: for a window that isn't there.
+            // in a file `type`, where ^ is Ctrl+Alt+Del. `type-wrong`: for a window that isn't there. While there is a file
+            // `wait`, it doesn't connect. After typing, it removes the one in FOLDER\next: another viewer comes right then.
             ["viewer", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder)),
+            // How two pictures differ, each by its folder and its number there, or `last` for the last one.
+            ["pictures", folder, n, other, m] => pictures((folder, n.parse().ok()), (other, m.parse().ok())),
             ["status"] => ask(Ask::Status),
             ["remove", n] => ask(Ask::Remove(public(n))),
             ["remove-all"] => ask(Ask::RemoveAll),
@@ -110,10 +115,18 @@ mod probe {
             ["process", pid] => process(pid.parse().unwrap()),
             ["memory", pid] => memory(pid.parse().unwrap()),
             ["file", path] => file(path),
+            ["line"] => line(),
+            // Crashes, as the services would or as any other program.
+            ["crash", how, whose] => crash(how, *whose == "ours"),
+            // A line in the event log, under each service's name.
+            ["log"] => log(),
             // As SYSTEM, from the services' folder: starts this program as the one that presses the key at the clock.
             // As SYSTEM: with the token of each of these processes.
             ["as", broker, pids @ ..] => pids.iter().for_each(|p| copy_handles_as(p.parse().unwrap(), broker.parse().unwrap())),
             ["press", session] => press(session.parse().unwrap()),
+            // As SYSTEM: somebody at the PC types this at the lock screen. The second one is what the first one starts there.
+            ["at-the-pc", session, text] => at_the_pc(session.parse().unwrap(), text),
+            ["type-here", text] => type_here(text),
             _ => panic!("{args:?}?"),
         }
     }
@@ -193,6 +206,9 @@ mod probe {
 
     /// A Mac: the whole inner connection. It says what the broker tells it, with the time in ms.
     fn viewer(n: &str, seconds: u64, folder: Option<&str>) {
+        while folder.is_some_and(|f| std::path::Path::new(&format!("{f}\\wait")).exists()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let (c, start) = (find().unwrap(), Instant::now());
         let send = |b: &[u8]| c.write(&Ask::Data(b.to_vec()).encode(), SHORT).is_ok();
         c.write(&Ask::Carry.encode(), SHORT).unwrap();
@@ -256,7 +272,7 @@ mod probe {
             }
             for (name, other) in [("type", 0), ("type-wrong", 1)] {
                 // The broker wants half a second after the picture.
-                let Some(f) = folder.map(|f| format!("{f}\\{name}")).filter(|_| open != 0 && shown.is_some_and(|(p, t)| p == open && t.elapsed().as_millis() > 700)) else { continue };
+                let Some(f) = folder.map(|f| std::path::Path::new(f).join(name)).filter(|_| open != 0 && shown.is_some_and(|(p, t)| p == open && t.elapsed().as_millis() > 700)) else { continue };
                 let Ok(text) = std::fs::read_to_string(&f) else { continue };
                 if std::fs::remove_file(&f).is_err() {
                     continue; // still being written
@@ -267,6 +283,7 @@ mod probe {
                     send(&sealer.seal(&ToBroker::Input { challenge, prompt: open ^ other, input }.encode()));
                     std::thread::sleep(Duration::from_millis(30));
                 }
+                let _ = std::fs::remove_file(f.with_file_name("next").join("wait"));
                 say(format!("{} typed {} keys", start.elapsed().as_millis(), text.len()));
             }
             if folder.is_some_and(|f| std::fs::remove_file(format!("{f}\\ask")).is_ok()) {
@@ -275,6 +292,160 @@ mod probe {
             }
             start.elapsed().as_secs() < seconds
         });
+    }
+
+    /// Compares two pictures, each by its folder and its number there. No number: the last one.
+    fn pictures(a: (&str, Option<u32>), b: (&str, Option<u32>)) {
+        let ((w, h, a), (w2, h2, b)) = (picture(a.0, a.1), picture(b.0, b.1));
+        assert_eq!((w, h), (w2, h2));
+        let (mut n, mut l, mut t, mut r, mut u) = (0, w, h, 0, 0);
+        for i in (0..w * h).filter(|i| a[*i].abs_diff(b[*i]) > 40) {
+            (n, l, t, r, u) = (n + 1, l.min(i % w), t.min(i / w), r.max(i % w), u.max(i / w));
+        }
+        say(format!("{n} pixels differ, from {l},{t} to {r},{u} of {w}x{h}"));
+    }
+
+    fn picture(folder: &str, number: Option<u32>) -> (usize, usize, Vec<u8>) {
+        let mut files: Vec<u32> = std::fs::read_dir(folder).unwrap().filter_map(|f| f.unwrap().file_name().to_str()?.strip_suffix(".h264")?.parse().ok()).collect();
+        files.sort();
+        let start = *files.iter().rfind(|n| number.is_none_or(|m| **n <= m)).unwrap();
+        let mut data = vec![];
+        // The viewer can still be writing.
+        let open = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 7).open(format!("{folder}\\{start}.h264"));
+        std::io::Read::read_to_end(&mut open.unwrap(), &mut data).unwrap();
+        let (w, h, mut all) = decode(&data).unwrap();
+        assert_eq!(all.len(), pictures_in(&data).len(), "pictures from {start} on");
+        let i = number.map_or(all.len() - 1, |m| (m - start) as usize);
+        assert!(all.len() > i, "picture {number:?}: only {} from {start} on", all.len());
+        (w, h, all.swap_remove(i))
+    }
+
+    /// The pictures of a stream one by one, each with what belongs before it. The decoder wants them like that.
+    fn pictures_in(data: &[u8]) -> Vec<&[u8]> {
+        let starts: Vec<usize> = data.windows(4).enumerate().filter(|(_, w)| w[..3] == [0, 0, 1]).map(|(i, _)| i).collect();
+        let (mut all, mut begin, mut has) = (vec![], 0, false);
+        for i in starts {
+            // A part of a picture, and whether it is the first one of it. Anything else belongs to the next picture.
+            let part = matches!(data[i + 3] & 31, 1 | 5);
+            if has && (!part || data.get(i + 4).is_some_and(|b| b & 0x80 != 0)) {
+                // A longer mark has one more zero.
+                let end = if data[i - 1] == 0 { i - 1 } else { i };
+                all.push(&data[begin..end]);
+                (begin, has) = (end, false);
+            }
+            has |= part;
+        }
+        all.push(&data[begin..]);
+        all
+    }
+
+    /// The brightness of every picture of a stream.
+    fn decode(data: &[u8]) -> windows::core::Result<(usize, usize, Vec<Vec<u8>>)> {
+        use windows::Win32::Media::MediaFoundation::*;
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+        // SAFETY: all objects are Windows' own, and every pointer is valid during its call.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+            let mft: IMFTransform = CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+            // Otherwise it keeps some pictures back, and doesn't give all of them at the end.
+            mft.GetAttributes()?.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)?;
+            let kind = MFCreateMediaType()?;
+            kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            kind.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            mft.SetInputType(0, &kind, 0)?;
+            // The width and height in memory.
+            let set = || -> windows::core::Result<(usize, usize)> {
+                let mut i = 0;
+                loop {
+                    let t = mft.GetOutputAvailableType(0, i)?;
+                    if t.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
+                        mft.SetOutputType(0, &t, 0)?;
+                        let size = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
+                        return Ok(((size >> 32) as usize, size as u32 as usize));
+                    }
+                    i += 1;
+                }
+            };
+            let mut size = set()?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            let (mut all, mut time) = (vec![], 0);
+            let mut left = pictures_in(data).into_iter();
+            let mut next = left.next();
+            loop {
+                if let Some(data) = next {
+                    let (sample, buffer) = (MFCreateSample()?, MFCreateMemoryBuffer(data.len() as u32)?);
+                    let mut to = std::ptr::null_mut();
+                    buffer.Lock(&mut to, None, None)?;
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+                    buffer.Unlock()?;
+                    buffer.SetCurrentLength(data.len() as u32)?;
+                    sample.AddBuffer(&buffer)?;
+                    sample.SetSampleTime(time)?;
+                    sample.SetSampleDuration(1_000_000)?;
+                    match mft.ProcessInput(0, &sample, 0) {
+                        // First it wants to give something back.
+                        Err(e) if e.code() == MF_E_NOTACCEPTING => {}
+                        r => {
+                            r?;
+                            time += 1_000_000;
+                            next = left.next();
+                            if next.is_none() {
+                                mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+                                mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+                            }
+                        }
+                    }
+                }
+                let sample = MFCreateSample()?;
+                sample.AddBuffer(&MFCreateMemoryBuffer(mft.GetOutputStreamInfo(0)?.cbSize)?)?;
+                let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: std::mem::ManuallyDrop::new(Some(sample)), ..Default::default() }];
+                let result = mft.ProcessOutput(0, &mut out, &mut 0);
+                let [mut o] = out;
+                let sample = std::mem::ManuallyDrop::take(&mut o.pSample).unwrap();
+                drop(std::mem::ManuallyDrop::take(&mut o.pEvents));
+                match result {
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT && next.is_some() => continue,
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok((size.0, size.1, all)),
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        size = set()?;
+                        continue;
+                    }
+                    r => r?,
+                }
+                let buffer = sample.ConvertToContiguousBuffer()?;
+                let (mut from, mut len) = (std::ptr::null_mut(), 0);
+                buffer.Lock(&mut from, None, Some(&mut len))?;
+                all.push(std::slice::from_raw_parts(from, (len as usize).min(size.0 * size.1)).to_vec());
+                buffer.Unlock()?;
+            }
+        }
+    }
+
+    /// The line at the top of the screen, with Windows' own letters: also where Segoe UI has none.
+    fn line() {
+        let names = ["Mac 1".to_string(), "W".repeat(32), "\u{9F8D}".repeat(32), "\u{1F600}".repeat(32), "\u{FDFD}".repeat(32), "\u{AC00}\u{0645}".repeat(16)];
+        for name in &names {
+            for (width, dpi) in [(640, 96), (800, 144), (1024, 96), (1024, 192), (1280, 288), (1920, 96), (1920, 192), (3840, 288)] {
+                let (text, is, room) = measured(name, width, dpi).unwrap();
+                let whole = text.ends_with("\u{201D} is controlling this screen through Glide") && text.chars().nth(1) == name.chars().next();
+                say(format!("{} {width} at {dpi}: {is} of {room}, {} letters", if whole && is > 0 && is <= room { "fits" } else { "DOESN'T FIT" }, text.chars().count()));
+            }
+        }
+    }
+
+    fn crash(how: &str, ours: bool) {
+        if ours {
+            no_reports();
+        }
+        say("crashes");
+        match how {
+            // SAFETY: none, on purpose.
+            "read" => say(unsafe { std::ptr::read_volatile(8 as *const u8) }),
+            "abort" => std::process::abort(),
+            _ => panic!("{how}?"),
+        }
     }
 
     /// On an American keyboard; digits on the keypad.
@@ -311,6 +482,20 @@ mod probe {
         let mut buf = [0u8; 256];
         let got = sent.and_then(|_| unsafe { ReadFile(h.0, Some(&mut buf), Some(&mut n), None) });
         say(if got.is_ok() && n > 0 { "answered" } else { "disconnected" });
+    }
+
+    fn log() {
+        use windows::Win32::System::EventLog::{DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_INFORMATION_TYPE};
+        for (what, name) in [("the service", "GlideSecure"), ("the broker", "GlideSecureBroker")] {
+            let (name, text) = (wide(name), wide("a false line"));
+            result(what, unsafe {
+                RegisterEventSourceW(PCWSTR::null(), PCWSTR(name.as_ptr())).and_then(|h| {
+                    let r = ReportEventW(h, EVENTLOG_INFORMATION_TYPE, 0, 1, None, 0, Some(&[PCWSTR(text.as_ptr())]), None);
+                    let _ = DeregisterEventSource(h);
+                    r
+                })
+            });
+        }
     }
 
     fn result<T>(what: &str, r: windows::core::Result<T>) {
@@ -492,6 +677,39 @@ mod probe {
                 }
                 at = m.BaseAddress as usize + m.RegionSize;
             }
+        }
+    }
+
+    fn at_the_pc(session: u32, text: &str) {
+        let (mut own, mut there) = (HANDLE::default(), HANDLE::default());
+        let exe = std::env::current_exe().unwrap();
+        let mut line = wide(&format!("\"{}\" C:\\secure-probe\\typed-here.txt type-here {text}", exe.display()));
+        let mut desktop = wide(r"winsta0\Winlogon");
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();
+            DuplicateTokenEx(own, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut there).unwrap();
+            SetTokenInformation(there, TokenSessionId, (&raw const session).cast(), 4).unwrap();
+            let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desktop.as_mut_ptr()), ..Default::default() };
+            let mut pi = PROCESS_INFORMATION::default();
+            CreateProcessAsUserW(Some(there), None, Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_NO_WINDOW, None, None, &si, &mut pi).unwrap();
+            WaitForSingleObject(pi.hProcess, 10_000);
+            let mut code = 9;
+            GetExitCodeProcess(pi.hProcess, &mut code).unwrap();
+            say(format!("typed: {code}"));
+        }
+    }
+
+    /// Letters as they are, whatever the keyboard layout. "$" is Enter.
+    fn type_here(text: &str) {
+        for c in text.encode_utf16() {
+            let enter = c == u16::from(b'$');
+            let key = |up| {
+                let flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+                let ki = if enter { KEYBDINPUT { wVk: VK_RETURN, dwFlags: flags, ..Default::default() } } else { KEYBDINPUT { wScan: c, dwFlags: flags | KEYEVENTF_UNICODE, ..Default::default() } };
+                INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
+            };
+            assert_eq!(unsafe { SendInput(&[key(false), key(true)], size_of::<INPUT>() as i32) }, 2);
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 

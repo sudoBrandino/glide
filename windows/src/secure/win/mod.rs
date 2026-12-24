@@ -10,7 +10,8 @@ mod helper;
 pub mod io;
 mod key;
 mod lib;
-mod line;
+/// Public for the test program, which measures what it says.
+pub mod line;
 mod program;
 mod scm;
 pub mod service;
@@ -58,17 +59,48 @@ fn tick() -> crate::secure::pipe_b::Tick {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
 }
 
-/// A line in Windows' event log (Application), under the service's name. Never a code, a key or what
-/// someone typed.
+/// A line in Windows' event log, under the service's name: something went wrong. Never a code, a key or what someone
+/// typed. Which log it is stands in the registry: for the broker the common one (Application), for the service one of
+/// its own, where Windows lets nobody else write. Without that entry it is the common one too.
 pub fn log(service: &str, text: &str) {
-    use windows::Win32::System::EventLog::{DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_WARNING_TYPE};
+    write_log(service, text, windows::Win32::System::EventLog::EVENTLOG_WARNING_TYPE);
+}
+
+/// The same for what an allowed computer did.
+fn record(service: &str, text: &str) {
+    write_log(service, text, windows::Win32::System::EventLog::EVENTLOG_INFORMATION_TYPE);
+}
+
+fn write_log(service: &str, text: &str, kind: windows::Win32::System::EventLog::REPORT_EVENT_TYPE) {
+    use windows::Win32::System::EventLog::{DeregisterEventSource, RegisterEventSourceW, ReportEventW};
     let (name, text) = (wide(service), wide(text));
     // SAFETY: both strings end with 0 and outlive the calls; the handle is closed after its use.
     unsafe {
         if let Ok(h) = RegisterEventSourceW(PCWSTR::null(), PCWSTR(name.as_ptr())) {
-            let _ = ReportEventW(h, EVENTLOG_WARNING_TYPE, 0, 1, None, 0, Some(&[PCWSTR(text.as_ptr())]), None);
+            let _ = ReportEventW(h, kind, 0, 1, None, 0, Some(&[PCWSTR(text.as_ptr())]), None);
             let _ = DeregisterEventSource(h);
         }
+    }
+}
+
+/// What someone types mustn't get into a report about a crash, which Windows can send to Microsoft or keep in a folder.
+/// `wipe` clears the heap; what is in use at that moment is there all the same.
+pub fn no_reports() {
+    use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX};
+    use windows::Win32::System::ErrorReporting::{WerSetFlags, WER_FAULT_REPORTING_FLAG_NOHEAP};
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    unsafe extern "system" fn end(_: *const EXCEPTION_POINTERS) -> i32 {
+        // Before Windows asks anybody to look at it. The service manager starts it again.
+        // SAFETY: no pointers.
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0xC000_0005) };
+        1
+    }
+    // SAFETY: no pointers but the function, which is always there.
+    unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        SetUnhandledExceptionFilter(Some(end));
+        // For the ends that don't come by there. The installer keeps the program out of the reports altogether.
+        let _ = WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP);
     }
 }
 
@@ -79,6 +111,7 @@ pub fn main() -> std::process::ExitCode {
     if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_err() {
         return 3.into();
     }
+    no_reports();
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     // A handle from the service, which passes its number.
     let handle = |n: &str| n.parse::<usize>().ok().filter(|n| *n != 0).map(|n| windows::Win32::Foundation::HANDLE(n as *mut _));
@@ -90,6 +123,7 @@ pub fn main() -> std::process::ExitCode {
             _ => return 2.into(),
         },
         ["--key"] => key::run(),
+        ["--lock"] => key::lock(),
         _ => return 2.into(),
     };
     if started.is_ok() { 0 } else { 1 }.into()

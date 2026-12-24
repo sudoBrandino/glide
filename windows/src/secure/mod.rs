@@ -8,20 +8,25 @@
 //!
 //! Everything but `win` is free of I/O, clocks and Windows calls.
 
+pub mod again;
 pub mod broker;
 pub mod front;
+pub mod guesses;
 pub mod hands;
 pub mod helper;
+pub mod line;
 pub mod outer;
 pub mod pipe_a;
 pub mod pipe_b;
 pub mod pipe_h;
 pub mod picture;
+pub mod redraw;
 pub mod service;
 pub mod store;
 pub mod watch;
 #[cfg(windows)]
 pub mod win;
+pub mod wipe;
 pub mod wire;
 #[cfg(test)]
 mod vectors;

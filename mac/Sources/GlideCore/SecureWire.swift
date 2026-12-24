@@ -58,7 +58,23 @@ public struct SecureScreen: Equatable, Sendable {
 
 /// Broker → viewer.
 public enum SecureFromBroker: Equatable, Sendable {
-    public enum Dropped: UInt8, Sendable { case tooOld = 0, tooEarly, otherPrompt }
+    public enum Dropped: Equatable, Sendable {
+        case tooOld, tooEarly, otherPrompt
+        /// Too many tries without an unlock: the next one counts in so many seconds.
+        case wait(UInt16)
+        /// A reason that a newer PC has. What it means is unknown here, but the input is lost all the same.
+        case other(UInt8)
+
+        public var reason: UInt8 {
+            switch self {
+            case .tooOld: return 0
+            case .tooEarly: return 1
+            case .otherPrompt: return 2
+            case .wait: return 3
+            case let .other(reason): return reason
+            }
+        }
+    }
 
     case authResult(UInt8)
     case pairReveal(Data)
@@ -80,7 +96,8 @@ public enum SecureFromBroker: Equatable, Sendable {
         case let .screen(s): w.u8(0x21); w.u64(s.prompt); w.u8(s.kind.rawValue); w.u8(s.access.rawValue); w.u8(s.why.rawValue)
         case let .screenVideo(width, height): w.u8(0x22); w.u16(width); w.u16(height)
         case let .frame(prompt, id, keyframe, data): w.u8(0x23); w.u64(prompt); w.u32(id); w.u8(keyframe ? 1 : 0); w.bytes(data)
-        case let .inputDropped(drop, why): w.u8(0x24); w.u32(drop); w.u8(why.rawValue)
+        case let .inputDropped(drop, why): w.u8(0x24); w.u32(drop); w.u8(why.reason)
+            if case let .wait(seconds) = why { w.u16(seconds) }
         case let .keyHeld(usage): w.u8(0x25); w.u16(usage)
         case let .lockResult(locked): w.u8(0x26); w.u8(locked ? 0 : 1)
         }
@@ -111,8 +128,14 @@ public enum SecureFromBroker: Equatable, Sendable {
             m = .frame(prompt: prompt, id: id, keyframe: keyframe, data: data)
         case 0x24:
             let drop = try r.u32()
-            guard let why = Dropped(rawValue: try r.u8()) else { throw WireError.malformed("unknown reason") }
-            m = .inputDropped(drop: drop, why: why)
+            switch try r.u8() {
+            case 0: m = .inputDropped(drop: drop, why: .tooOld)
+            case 1: m = .inputDropped(drop: drop, why: .tooEarly)
+            case 2: m = .inputDropped(drop: drop, why: .otherPrompt)
+            case 3: m = .inputDropped(drop: drop, why: .wait(try r.u16()))
+            // More can follow it, for those who know it.
+            case let reason: return .inputDropped(drop: drop, why: .other(reason))
+            }
         case 0x25: m = .keyHeld(try r.u16())
         case 0x26: m = .lockResult(locked: !(try r.flag()))
         case let t: throw WireError.unknownMessage(t)

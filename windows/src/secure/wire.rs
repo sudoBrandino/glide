@@ -119,11 +119,26 @@ impl Screen {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub enum Dropped {
-    TooOld = 0,
-    TooEarly = 1,
-    OtherPrompt = 2,
+    TooOld,
+    TooEarly,
+    OtherPrompt,
+    /// Too many tries without an unlock: the next one counts in so many seconds.
+    Wait(u16),
+    /// A reason that a newer PC has. What it means is unknown here, but the input is lost all the same.
+    Other(u8),
+}
+
+impl Dropped {
+    pub fn reason(self) -> u8 {
+        match self {
+            Dropped::TooOld => 0,
+            Dropped::TooEarly => 1,
+            Dropped::OtherPrompt => 2,
+            Dropped::Wait(_) => 3,
+            Dropped::Other(reason) => reason,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,7 +393,10 @@ impl ToViewer {
             ToViewer::InputDropped { drop, why } => {
                 v.push(INPUT_DROPPED);
                 v.extend(drop.to_le_bytes());
-                v.push(*why as u8);
+                v.push(why.reason());
+                if let Dropped::Wait(seconds) = why {
+                    v.extend(seconds.to_le_bytes());
+                }
             }
             ToViewer::KeyHeld(usage) => {
                 v.push(KEY_HELD);
@@ -440,7 +458,9 @@ impl ToViewer {
                     0 => Dropped::TooOld,
                     1 => Dropped::TooEarly,
                     2 => Dropped::OtherPrompt,
-                    _ => return Err(Malformed("unknown reason")),
+                    3 => Dropped::Wait(f.u16()?),
+                    // More can follow it, for those who know it.
+                    reason => return Ok(ToViewer::InputDropped { drop, why: Dropped::Other(reason) }),
                 };
                 ToViewer::InputDropped { drop, why }
             }
@@ -490,6 +510,7 @@ mod tests {
             ToViewer::ScreenVideo { width: 1920, height: 1080 },
             ToViewer::Frame { prompt: 77, frame_id: 1, keyframe: true, data: vec![0, 0, 0, 1, 0x67] },
             ToViewer::InputDropped { drop: 1, why: Dropped::OtherPrompt },
+            ToViewer::InputDropped { drop: 2, why: Dropped::Wait(900) },
             ToViewer::KeyHeld(0xE2),
             ToViewer::LockResult { locked: true },
         ]
@@ -515,6 +536,16 @@ mod tests {
                 }
                 assert!(ToViewer::decode(&[&b[..], &[0]].concat()).is_err(), "{m:?} with a byte too many");
             }
+        }
+    }
+
+    /// The connection mustn't end because the PC is newer than the viewer.
+    #[test]
+    fn a_new_reason_for_dropped_input() {
+        for reason in 4..=u8::MAX {
+            let m = ToViewer::InputDropped { drop: 7, why: Dropped::Other(reason) };
+            assert_eq!(ToViewer::decode(&m.encode()).as_ref(), Ok(&m));
+            assert_eq!(ToViewer::decode(&[&m.encode()[..], b"more"].concat()), Ok(m));
         }
     }
 
