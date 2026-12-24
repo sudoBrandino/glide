@@ -191,7 +191,9 @@ try {
     $mine, $its = (Get-Places admin), (Get-Places there)
     Check 'each account has one, and not the same' ($mine.Count -eq 1 -and $its.Count -eq 1 -and $mine[0] -ne $its[0]) "$mine", "$its"
     $r = Probe user 'status'
-    Check "the right account in somebody else's session" (-not ($r -match 'list') -and $r[0] -eq 'end: disconnected') $r
+    # The pipe opens for the account, and then the broker sees the session. The program can notice that when it
+    # looks who owns the pipe, or later.
+    Check "the right account in somebody else's session" ("$(Get-Places user)" -eq "$its" -and -not ($r -match 'list') -and "$r" -match 'end: disconnected|no pipe for this account') $r
     $r = Probe there 'open', "$pipeA$($its[0])"
     Check 'a user at pipe A: a client and no more' ($r[0] -eq 'client: allowed' -and @($r -match '^(change access|take): refused 0x80070005').Count -eq 2) $r
     # The right to create an instance is part of what `generic` got, but Windows gives that to every client
