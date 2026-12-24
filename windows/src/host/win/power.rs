@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_MACHINE_LOCKED
 use windows::Win32::Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Power::SYSTEM_POWER_CAPABILITIES;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 use windows::Win32::System::Shutdown::*;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -95,7 +95,7 @@ pub fn lock() -> Result<(), Error> {
 /// For the privacy screen, which has to be sure: the third time, this user's session is disconnected
 /// from the screen, as Windows does when users are switched. That leads to the sign-in screen, too.
 pub fn try_lock(again: u32) -> Result<(), Error> {
-    if again >= 2 && lock_allowed() {
+    if again >= 2 && lock_allowed() && !signs_in_by_itself() {
         desktop::disconnect()
     } else {
         lock()
@@ -104,7 +104,23 @@ pub fn try_lock(again: u32) -> Result<(), Error> {
 
 /// Nobody gets to this user's desktop at the screen without signing in.
 pub fn locked() -> bool {
-    desktop::locked() || desktop::disconnected()
+    desktop::locked() || desktop::disconnected() && !signs_in_by_itself()
+}
+
+/// Windows is set to sign a user in without asking (netplwiz, Autologon). It does so whenever nobody's
+/// session is on the screen, so taking this one off it leads back to the open desktop.
+fn signs_in_by_itself() -> bool {
+    let (mut text, mut len) = ([0u16; 8], 16u32);
+    // SAFETY: the buffer holds the 16 bytes that `len` says; a longer text is refused.
+    let r = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"), w!("AutoAdminLogon"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut len))
+    };
+    r == ERROR_SUCCESS && is_on(&String::from_utf16_lossy(&text))
+}
+
+/// Anything but a zero.
+fn is_on(value: &str) -> bool {
+    !matches!(value.split('\0').next().unwrap_or_default().trim(), "" | "0")
 }
 
 /// A policy can turn locking off ("Remove Lock Computer").
@@ -178,4 +194,15 @@ fn may_wake() -> Option<Vec<String>> {
     let exe = std::path::Path::new(&String::from_utf16(dir.get(..n)?).ok()?).join("powercfg.exe");
     let out = Command::new(exe).args(["/devicequery", "wake_armed"]).creation_flags(0x0800_0000).output().ok()?; // CREATE_NO_WINDOW
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pc_that_signs_in_by_itself() {
+        assert!(is_on("1\0\0\0") && is_on("1"));
+        assert!(!is_on("0\0") && !is_on("\0") && !is_on(""));
+    }
 }
