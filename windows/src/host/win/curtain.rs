@@ -260,7 +260,7 @@ fn show(tell: mpsc::Sender<Event>, ready: mpsc::Sender<Result<isize, String>>) {
                 since = Instant::now();
                 match hooks() {
                     Ok(h) => drop(std::mem::replace(&mut set, h)),
-                    Err(e) => tell(Event::Broken(format!("this PC's keyboard and mouse can't be ignored any more: {}", hr(&e)))),
+                    Err(e) => self::tell(Event::Broken(format!("this PC's keyboard and mouse can't be ignored any more: {}", hr(&e)))),
                 }
             }
             let _ = TranslateMessage(&m);
