@@ -304,9 +304,8 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let heard = post.clone();
     let files = Files::start(&o.store.config, move |n| heard.send(News::File(n)));
 
-    // Turned off, they aren't even opened.
-    let wanted = o.store.config.controllers.then(joysticks::source);
-    let sticks = wanted.and_then(|s| s.inspect_err(|e| crate::viewer_log!("no game controllers: {e}")).ok());
+    let sticks = joysticks::source().inspect_err(|e| crate::viewer_log!("no game controllers: {e}")).ok();
+    let play = o.store.config.controllers;
     let top = window.refresh().unwrap_or(60).clamp(30, 240) as u8;
     let pace = pace(top, choice.kind);
     if let ClientMsg::ClientHello { codec_caps: caps, mode, max_fps, view_w, view_h, .. } = &mut connector.hello {
@@ -329,7 +328,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let (tx, rx) = RenderQueue::channel();
     let pads = sticks.map(|(wake, source)| {
         let (to, note) = (shared.clone(), tx.clone());
-        Arc::new(pads::start(true, wake, source, move |m| to.send(m), move |t| note.send(RenderCmd::Toast(t.into()))))
+        Arc::new(pads::start(play, wake, source, move |m| to.send(m), move |t| note.send(RenderCmd::Toast(t.into()))))
     });
     let desk = Arc::new(Desk {
         pads: pads.clone(),
@@ -574,7 +573,7 @@ impl View {
     /// that the window is alive, too.
     fn look_at_pads(&mut self) {
         let Some(p) = &self.pads else { return };
-        let on = self.focused && !self.taken();
+        let on = self.focused && self.keyboard.captured && !self.taken();
         if self.playing.is_none_or(|(was, told)| was != on || told.elapsed() >= pads::FOCUS_EVERY) {
             self.playing = Some((on, Instant::now()));
             p.focus(on);

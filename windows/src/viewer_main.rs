@@ -676,6 +676,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             caps |= protocol::CAP_INPUT_EXT;
             // What its screen shows, where the stream or the input ends (§3.7).
             caps |= protocol::CAP_HOST_STATE;
+            // Controllers (§11), touch and pen (§3.10). Controllers can be turned on during a session, so this
+            // doesn't depend on the setting.
+            caps |= protocol::CAP_GAMEPADS | protocol::CAP_POINTER_INPUT;
         }
         // Security keys (§7): the GUI viewer, with config `security_keys` on, once a kind is
         // implemented (none yet: the bit stays clear). Managed sessions also filter it by grant.

@@ -2,7 +2,7 @@
 //! desktop gives the person at the computer access to controllers, but not to keyboards; a device that
 //! can't be opened isn't looked at.
 
-use super::pads::{Id, News, Source, Waker};
+use super::pads::{Id, News, Source, Waker, Want};
 use crate::host::uinput::PHYS;
 use crate::pads::{button, PadKind, PadState};
 use std::collections::{BTreeMap, HashSet};
@@ -340,7 +340,7 @@ pub struct Joysticks {
     /// Named by the kernel, and still to be looked at.
     fresh: HashSet<OsString>,
     next: Id,
-    watched: bool,
+    was: Want,
 }
 
 fn descriptor(fd: i32) -> std::io::Result<File> {
@@ -375,8 +375,7 @@ pub fn source() -> std::io::Result<(Waker, impl FnOnce() -> Joysticks + Send + '
 impl Joysticks {
     fn new(wake: Arc<File>) -> Joysticks {
         let changes = changes().inspect_err(|e| crate::viewer_log!("controllers plugged in later won't be found: {e}")).ok();
-        let fresh = std::fs::read_dir(DIR).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
-        Joysticks { wake, changes, sticks: BTreeMap::new(), fresh, next: 0, watched: false }
+        Joysticks { wake, changes, sticks: BTreeMap::new(), fresh: HashSet::new(), next: 0, was: Want::Nothing }
     }
 
     /// Opens what is new.
@@ -415,12 +414,21 @@ fn names(mut b: &[u8]) -> Vec<OsString> {
 }
 
 impl Source for Joysticks {
-    fn wait(&mut self, limit: Duration, watched: bool, news: &mut Vec<News>) {
-        self.meet(news);
-        if watched && !self.watched {
+    fn wait(&mut self, limit: Duration, want: Want, news: &mut Vec<News>) {
+        let was = std::mem::replace(&mut self.was, want);
+        if want == Want::Nothing {
+            self.fresh.clear();
+            news.extend(std::mem::take(&mut self.sticks).into_keys().map(|id| News::Gone { id }));
+        } else {
+            if was == Want::Nothing {
+                self.fresh = std::fs::read_dir(DIR).into_iter().flatten().flatten().map(|e| e.file_name()).collect();
+            }
+            self.meet(news);
+        }
+        let watched = want == Want::States;
+        if watched && was != Want::States {
             self.sticks.values_mut().for_each(|s| s.behind = true);
         }
-        self.watched = watched;
         let caught_up = !watched || self.sticks.values().all(|s| !s.behind);
         // States that nobody wants aren't even read; that a controller is gone is said in any case.
         let fd = |f: &File, on: bool| libc::pollfd { fd: f.as_raw_fd(), events: if on { libc::POLLIN } else { 0 }, revents: 0 };
@@ -452,7 +460,9 @@ impl Source for Joysticks {
         });
         if ready.next().is_some_and(|r| r != 0) {
             self.hear_of_changes();
-            self.meet(news);
+            if want != Want::Nothing {
+                self.meet(news);
+            }
         }
     }
 
@@ -535,10 +545,10 @@ mod tests {
         let (wake, make) = source().unwrap();
         let mut j = make();
         let mut news = vec![];
-        for watched in [false, true] {
+        for want in [Want::Nothing, Want::Presence, Want::States, Want::Nothing] {
             wake();
             let t = std::time::Instant::now();
-            j.wait(Duration::from_secs(20), watched, &mut news);
+            j.wait(Duration::from_secs(20), want, &mut news);
             assert!(t.elapsed() < Duration::from_secs(10));
         }
     }

@@ -93,7 +93,7 @@ impl Drop for Plugged {
     }
 }
 
-struct Owned(HANDLE);
+pub(crate) struct Owned(pub HANDLE);
 
 // SAFETY: a handle is a number that any thread may use.
 unsafe impl Send for Owned {}
@@ -115,7 +115,7 @@ struct Link {
 
 impl Link {
     fn open() -> Result<Link, String> {
-        let path = find().ok_or("Windows needs the ViGEmBus driver for them, and it isn't installed")?;
+        let path = interfaces(&INTERFACE).into_iter().next().ok_or("Windows needs the ViGEmBus driver for them, and it isn't installed")?;
         // SAFETY: the path ends with 0.
         let bus = unsafe { CreateFileW(PCWSTR(path.as_ptr()), GENERIC_READ.0 | GENERIC_WRITE.0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, None) };
         let link = Link { bus: Owned(bus.map_err(|e| format!("ViGEmBus: {}", e.message()))?), end: event()? };
@@ -161,27 +161,26 @@ impl Link {
     }
 }
 
-fn event() -> Result<Owned, String> {
+pub(crate) fn event() -> Result<Owned, String> {
     // SAFETY: no pointers but null ones.
     unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map(Owned).map_err(|e| e.message())
 }
 
-/// The driver's device, ending with 0.
-fn find() -> Option<Vec<u16>> {
+/// The devices of a kind that are there: paths that end with 0.
+pub(crate) fn interfaces(kind: &GUID) -> Vec<Vec<u16>> {
     let mut len = 0;
     // SAFETY: Windows writes the length, and then no more than the list's.
     let list = unsafe {
-        if CM_Get_Device_Interface_List_SizeW(&mut len, &INTERFACE, None, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
-            return None;
+        if CM_Get_Device_Interface_List_SizeW(&mut len, kind, None, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
+            return vec![];
         }
         let mut list = vec![0u16; len as usize];
-        if CM_Get_Device_Interface_ListW(&INTERFACE, None, &mut list, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
-            return None;
+        if CM_Get_Device_Interface_ListW(kind, None, &mut list, CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS {
+            return vec![];
         }
         list
     };
-    let first = list.split(|c| *c == 0).next().filter(|p| !p.is_empty())?;
-    Some(first.iter().copied().chain([0]).collect())
+    list.split(|c| *c == 0).filter(|p| !p.is_empty()).map(|p| p.iter().copied().chain([0]).collect()).collect()
 }
 
 /// Every request starts with its own length.

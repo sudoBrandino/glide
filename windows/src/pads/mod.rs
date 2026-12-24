@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 mod proto;
+pub mod sony;
 
 pub use proto::*;
 

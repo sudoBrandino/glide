@@ -24,11 +24,27 @@ pub enum News {
     Gone { id: Id },
 }
 
+/// What matters now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    /// Turned off: no controller is even opened.
+    Nothing,
+    /// What comes and goes.
+    Presence,
+    /// Also what is pressed.
+    States,
+}
+
 /// How a system hands out its controllers.
 pub trait Source {
-    /// Waits for news up to `limit`, or until the waker is used. `watched`: states matter now, not only
-    /// what comes and goes.
-    fn wait(&mut self, limit: Duration, watched: bool, news: &mut Vec<News>);
+    /// Waits for news up to `limit`, or until the waker is used. When states are wanted for the first time (again),
+    /// it gives those of all controllers without waiting.
+    fn wait(&mut self, limit: Duration, want: Want, news: &mut Vec<News>);
+    /// This user's own windows have what is pressed on this computer: no lock screen, no admin prompt. For systems
+    /// where the window isn't told. Asked before anything is sent.
+    fn ours(&self) -> bool {
+        true
+    }
     /// The strong and the weak motor, until this is called again.
     fn motors(&mut self, id: Id, strong: u16, weak: u16);
 }
@@ -266,9 +282,12 @@ impl Pads {
         self.devices.values().filter_map(due).min()
     }
 
-    /// The states of the controllers matter now.
-    fn watching(&self) -> bool {
-        self.active && self.on && !self.devices.is_empty() && self.caps.is_some()
+    fn want(&self) -> Want {
+        match self.on {
+            false => Want::Nothing,
+            true if self.active && self.caps.is_some() => Want::States,
+            true => Want::Presence,
+        }
     }
 }
 
@@ -345,12 +364,9 @@ pub fn start<S: Source>(on: bool, wake: Waker, source: impl FnOnce() -> S + Send
                 (std::mem::take(&mut i.0), i.1)
             };
             let (now, mut out) = (Instant::now(), vec![]);
-            if over {
-                pads.forget_all(&mut out);
-            }
             // What was pressed while nobody looked was pressed before the window had the keyboard.
-            if !pads.active && todo.iter().any(|c| matches!(c, Cmd::Focus(true))) {
-                source.wait(Duration::ZERO, true, &mut news);
+            if pads.on && !pads.active && todo.iter().any(|c| matches!(c, Cmd::Focus(true))) {
+                source.wait(Duration::ZERO, Want::States, &mut news);
                 news.drain(..).for_each(|n| pads.news(n, now, &mut out));
             }
             for c in todo {
@@ -364,16 +380,19 @@ pub fn start<S: Source>(on: bool, wake: Waker, source: impl FnOnce() -> S + Send
                     Cmd::HostType(t) => pads.host = t,
                     Cmd::Focus(on) => {
                         said = now;
-                        pads.focus(on, now, &mut out);
+                        pads.focus(on && source.ours(), now, &mut out);
                     }
                     Cmd::On(on) => pads.turn(on, &mut out),
                 }
             }
-            if pads.active && now.saturating_duration_since(said) >= EXPIRE_AFTER {
+            if pads.active && (now.saturating_duration_since(said) >= EXPIRE_AFTER || !source.ours()) {
                 pads.focus(false, now, &mut out);
             }
             news.drain(..).for_each(|n| pads.news(n, now, &mut out));
             pads.tick(now, &mut out);
+            if over {
+                pads.turn(false, &mut out);
+            }
             for o in out {
                 match o {
                     Out::Send(m) => send(m),
@@ -385,7 +404,7 @@ pub fn start<S: Source>(on: bool, wake: Waker, source: impl FnOnce() -> S + Send
                 return;
             }
             let limit = pads.due_in(now).unwrap_or(FOCUS_EVERY).min(FOCUS_EVERY);
-            source.wait(limit, pads.watching(), &mut news);
+            source.wait(limit, pads.want(), &mut news);
         }
     });
     if let Err(e) = spawned {
@@ -442,6 +461,7 @@ impl Drop for Running {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use crate::pads::{button::*, PAD_FAILED};
 
     struct Rig {
@@ -622,16 +642,21 @@ mod tests {
     #[test]
     fn a_window_that_hangs_lets_go() {
         use std::sync::mpsc;
-        struct Fake(mpsc::Receiver<News>);
+        struct Fake(mpsc::Receiver<News>, Arc<AtomicBool>);
         impl Source for Fake {
-            fn wait(&mut self, limit: Duration, _: bool, news: &mut Vec<News>) {
+            fn wait(&mut self, limit: Duration, _: Want, news: &mut Vec<News>) {
                 news.extend(self.0.recv_timeout(limit.min(Duration::from_millis(5))).ok());
             }
             fn motors(&mut self, _: Id, _: u16, _: u16) {}
+            fn ours(&self) -> bool {
+                !self.1.load(Ordering::Relaxed)
+            }
         }
+        let locked = Arc::new(AtomicBool::new(false));
+        let screen = locked.clone();
         let (feed, rx) = mpsc::channel();
         let (tx, sent) = mpsc::channel();
-        let r = start(true, Box::new(|| {}), || Fake(rx), move |m| drop(tx.send(m)), |_| {});
+        let r = start(true, Box::new(|| {}), move || Fake(rx, screen), move |m| drop(tx.send(m)), |_| {});
         let next = || sent.recv_timeout(Duration::from_secs(5)).unwrap();
         r.connected();
         r.host(CAPS);
@@ -648,7 +673,20 @@ mod tests {
         while next() != ClientMsg::ReleaseAll {
             assert!(Instant::now() < end);
         }
+        // The computer is locked, and the window doesn't know: what is held is let go of, and nothing else goes out.
+        let press = |buttons| feed.send(News::State { id: 3, state: PadState { buttons, ..Default::default() } }).unwrap();
+        press(0);
+        r.focus(true);
+        assert_eq!(Out::Send(next()), at(0, 0, 0));
+        press(EAST);
+        assert_eq!(Out::Send(next()), at(0, EAST, 0));
+        locked.store(true, Ordering::Relaxed);
+        while next() != ClientMsg::ReleaseAll {}
+        press(SOUTH);
+        r.focus(true);
+        assert!(sent.recv_timeout(Duration::from_millis(200)).is_err(), "nothing from a locked computer");
         drop(r);
+        assert_eq!(Out::Send(next()), detach(0));
         assert!(sent.recv_timeout(Duration::from_secs(5)).is_err(), "nothing more, and the thread ends");
     }
 }

@@ -16,7 +16,7 @@ use super::decoder::Decoder;
 use super::prompt::{Kind, Mark, Middle, Prompt};
 use super::render::{FrameStatsEvent, Readback, Renderer};
 use super::scanout::ScanoutClock;
-use super::{connbar as cbar, menu, placement, prompt, seckey, tray, usb};
+use super::{connbar as cbar, menu, placement, prompt, seckey, touch, tray, usb};
 use crate::menu_model::{self, Cmd};
 use crate::config::{self, Store};
 use crate::displays::{self, DisplayState};
@@ -28,6 +28,7 @@ use crate::held_picture::{HeldPicture, NOT_LIVE};
 use crate::hud;
 use crate::net::{Auth, Connection, PairPrompt, PairingUi, Sender};
 use crate::peers;
+use crate::pointer::Phase;
 use crate::protocol::{self, ClientMsg, HostMsg, HostType, Mode, VideoConfig};
 use crate::render_queue::{DecoderRetry, RenderQueue, RenderReceiver, SharpRetry};
 use crate::ui::session::{Bar, Part};
@@ -39,6 +40,8 @@ use crate::viewer::session::{
     ManagedRun, Platform, RenderCmd, Session, Shared, SkSetup, Sound, Start, FINISH_LIMIT,
 };
 pub use crate::viewer::session::{Connector, Target};
+use crate::viewer::pads;
+use crate::viewer::pointer::{Do, Pointers};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -123,6 +126,10 @@ const LOCK_TIMER: usize = 0x40;
 /// While focused: notice the secure desktop (Ctrl+Alt+Del, UAC) taking the keyboard mid-chord.
 const DESKTOP_TIMER: usize = 0x41;
 const DESKTOP_TICK_MS: u32 = 500;
+/// What is due for fingers and the pen.
+const TOUCH_TIMER: usize = 0x42;
+/// How far two fingers move for one notch of the protocol, in logical units. As a touchpad on Linux.
+const TOUCH_NOTCH: f64 = 48.0;
 /// A DESKTOP_TIMER gap this long: the UI thread stalled past `LowLevelHooksTimeout` (≤ 1 s).
 const UI_STALL: Duration = Duration::from_millis(1000);
 
@@ -143,6 +150,7 @@ struct UiCtx {
     store: Mutex<Store>,
     /// Audio output (None with --no-audio).
     audio: Option<Arc<Audio>>,
+    pads: Option<pads::Running>,
     /// The viewer window; 0 until it exists.
     hwnd: AtomicIsize,
 }
@@ -212,6 +220,9 @@ struct UiState {
     balloon_shows_files: bool,
     last_latency_report: Option<Instant>,
     last_latency_log: Option<Instant>,
+    touch: Pointers,
+    /// Where they last had the mouse, in the window's pixels.
+    touched: Option<(i32, i32)>,
     /// Holds a new view size back until the window has kept it a moment and no resize drag is on.
     view_debounce: view_size::Debounce,
 }
@@ -329,6 +340,7 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
                 }
             }
             Live::NaturalScrolling(on) => ui().natural_scrolling.store(on, Ordering::Relaxed),
+            Live::Controllers(on) => ui().pads.iter().for_each(|p| p.turn(on)),
             Live::AudioMuted(muted) => {
                 if let Some(a) = ui().audio.as_ref().filter(|a| a.muted() != muted) {
                     a.set_muted(muted);
@@ -1472,6 +1484,9 @@ impl LatencyTest {
 // ------------------------------------------------------------------ input
 
 fn release_all(hwnd: HWND) {
+    let mut todo = vec![];
+    STATE.with(|s| s.borrow_mut().touch.release(&mut todo));
+    act_touched(hwnd, todo);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.keys.reset();
@@ -1480,8 +1495,86 @@ fn release_all(hwnd: HWND) {
     unsafe {
         let _ = ReleaseCapture();
     }
-    let _ = hwnd;
     send(ClientMsg::ReleaseAll);
+}
+
+// ------------------------------------------------------------------ controllers, touch, pen (§11, §3.10)
+
+/// Controllers play on the other computer while the window has the keyboard. Their thread wants to hear again and
+/// again that the window is alive, too.
+fn look_at_pads() {
+    if let Some(p) = &ui().pads {
+        p.host_type(host_type());
+        // A lock screen can take the keyboard without a word to the window; see also `Source::ours`.
+        // SAFETY: no arguments.
+        let in_front = unsafe { GetForegroundWindow() }.0 as isize == ui().hwnd.load(Ordering::Relaxed);
+        p.focus(in_front && STATE.with(|s| s.borrow().focused && !s.borrow().kb_released) && !MENU_OPEN.load(Ordering::Relaxed));
+    }
+}
+
+/// `WM_POINTER…`. False: Windows makes mouse messages of it.
+fn on_pointer(hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
+    let Some(input) = touch::read(hwnd, msg, wparam) else { return false };
+    let scale = touch::scale(hwnd);
+    let first = match &input {
+        touch::Input::Fingers(f) => f.iter().find(|f| f.phase == Phase::Down).map(|f| f.at),
+        touch::Input::Pen(p) => p.last().filter(|(p, _)| p.in_range()).map(|(_, at)| *at),
+    };
+    // Something of Glide's own is there; the bar comes when its place is touched.
+    let here = first.is_some_and(|(x, y)| {
+        let held = STATE.with(|s| s.borrow().buttons_down != 0);
+        !connected() || MENU_OPEN.load(Ordering::Relaxed) || cbar::on_mouse_move(hwnd, (x * scale) as i32, (y * scale) as i32, held)
+    });
+    let (vx, vy, vw, vh) = video_rect(hwnd);
+    let place = |(x, y): (f64, f64)| {
+        let part = |v: f64, from: i32, len: i32| if len > 0 { ((v * scale - f64::from(from)) / f64::from(len)).clamp(0.0, 1.0) as f32 } else { 0.5 };
+        (part(x, vx, vw), part(y, vy, vh))
+    };
+    let (now, caps, mut todo) = (Instant::now(), ui().shared.input_caps.load(Ordering::Relaxed), vec![]);
+    STATE.with(|s| {
+        let t = &mut s.borrow_mut().touch;
+        t.set_host(caps);
+        match input {
+            touch::Input::Fingers(f) => t.touch(&f, here, place, now, &mut todo),
+            touch::Input::Pen(p) => p.into_iter().for_each(|(p, at)| t.pen(p, at, here, place, now, &mut todo)),
+        }
+    });
+    act_touched(hwnd, todo);
+    set_touch_timer(hwnd);
+    true
+}
+
+fn set_touch_timer(hwnd: HWND) {
+    if let Some(d) = STATE.with(|s| s.borrow().touch.due_in(Instant::now())) {
+        unsafe {
+            SetTimer(Some(hwnd), TOUCH_TIMER, d.as_millis().clamp(10, 1000) as u32, None);
+        }
+    }
+}
+
+fn act_touched(hwnd: HWND, todo: Vec<Do>) {
+    let scale = touch::scale(hwnd);
+    for d in todo {
+        // Nowhere: a button of the bar that was let go of isn't clicked.
+        let (x, y) = STATE.with(|s| s.borrow().touched).unwrap_or((-1, -1));
+        let at = |x: i32, y: i32| LPARAM(((x as u16 as u32) | (y as u16 as u32) << 16) as isize);
+        match d {
+            Do::Send(m) => send(m),
+            Do::Point(p) => {
+                let p = p.map(|(x, y)| ((x * scale) as i32, (y * scale) as i32));
+                STATE.with(|s| s.borrow_mut().touched = p);
+                if let Some((x, y)) = p {
+                    mouse_move(hwnd, at(x, y));
+                }
+            }
+            Do::Button(b, down) => button(hwnd, at(x, y), b, down),
+            // The page goes with the fingers, whatever the setting for wheels says.
+            Do::Drag(x, y) => {
+                let (dx, dy) = ((-x / TOUCH_NOTCH) as f32, (y / TOUCH_NOTCH) as f32);
+                send(if host_has(protocol::INPUT_CAPS_SCROLL) { ClientMsg::Scroll { flags: protocol::SCROLL_PRECISE, dx, dy } } else { ClientMsg::MouseWheel { dx, dy } });
+            }
+        }
+    }
 }
 
 /// Translate one key event (from the LL hook or WM_KEY*). Returns true if consumed.
@@ -1603,15 +1696,16 @@ fn check_input_desktop(hwnd: HWND) {
     if !held || !connected() {
         return;
     }
-    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
-        Ok(d) => unsafe {
-            let _ = CloseDesktop(d);
-        },
-        Err(_) => {
-            crate::viewer_log!("input: secure desktop has the keyboard; releasing held keys");
-            release_all(hwnd);
-        }
+    if !input_desktop_is_ours() {
+        crate::viewer_log!("input: secure desktop has the keyboard; releasing held keys");
+        release_all(hwnd);
     }
+}
+
+/// Not the lock screen's, not an admin prompt's: those Windows doesn't let us open.
+pub(super) fn input_desktop_is_ours() -> bool {
+    // SAFETY: opened and closed here.
+    unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS).map(|d| CloseDesktop(d)).is_ok() }
 }
 
 // ------------------------------------------------------------------ relative mouse (§3.6)
@@ -1755,6 +1849,7 @@ fn set_focus_state(hwnd: HWND, active: bool) {
         return;
     }
     STATE.with(|s| s.borrow_mut().focused = active);
+    look_at_pads();
     if active {
         if !STATE.with(|s| s.borrow().kb_released) {
             install_hook();
@@ -2273,6 +2368,7 @@ fn do_action(hwnd: HWND, a: Action) {
                 sync_locks(true); // Caps Lock may have changed while Windows had the keyboard
                 toast(format!("Keyboard captured — shortcuts go to {}", HostType::the(host_type())));
             }
+            look_at_pads();
             update_title(hwnd);
         }
         Action::RequestKeyframe => {
@@ -2926,6 +3022,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED if on_pointer(hwnd, msg, wparam) => LRESULT(0),
+        WM_TIMER if wparam.0 == TOUCH_TIMER => {
+            let _ = KillTimer(Some(hwnd), TOUCH_TIMER);
+            let mut todo = vec![];
+            STATE.with(|s| s.borrow_mut().touch.tick(Instant::now(), &mut todo));
+            act_touched(hwnd, todo);
+            set_touch_timer(hwnd);
+            LRESULT(0)
+        }
         WM_APP_INPUTCAPS => {
             STATE.with(|s| s.borrow_mut().sent_locks = None);
             sync_locks(true);
@@ -3162,10 +3267,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SYSCOMMAND if (wparam.0 & 0xFFF0) as u32 == SC_KEYMENU && lparam.0 != 0x20 => LRESULT(0),
         WM_ENTERMENULOOP => {
             MENU_OPEN.store(true, Ordering::Relaxed);
+            look_at_pads();
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_EXITMENULOOP => {
             MENU_OPEN.store(false, Ordering::Relaxed);
+            look_at_pads();
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SYSCOMMAND if Cmd::from_id((wparam.0 & 0xFFF0) as u32).is_some() => {
@@ -3183,6 +3290,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == TITLE_TIMER => {
             update_title(hwnd);
+            look_at_pads();
             use crate::ipc::SessionState;
             super::session_link::report(if connected() {
                 SessionState::Connected
@@ -3538,6 +3646,7 @@ impl Platform for Win {
     fn connected(&self, conn: &Connection, sk: SkSetup) -> Arc<dyn Extras> {
         let usb = usb::connected(conn.sender.clone(), sk.usb, sk.host_label.clone(), conn.host_key.to_vec(), self.hwnd, ui().shared.at_work());
         let seckey = seckey::connected(conn.sender.clone(), sk.usable, sk.host_label, self.hwnd, ui().shared.at_work());
+        ui().pads.iter().for_each(|p| p.connected());
         Arc::new(WinExtras { sender: conn.sender.clone(), usb, seckey })
     }
 
@@ -3586,6 +3695,7 @@ impl Extras for WinExtras {
             HostMsg::Clipboard(c) => clipboard::incoming(c, protocol::ClipboardPrivacy::Ordinary),
             HostMsg::ClipboardWithPrivacy(c, privacy) => clipboard::incoming(c, privacy),
             HostMsg::File(m) => files::incoming(m),
+            HostMsg::Pad(m) => ui().pads.iter().for_each(|p| p.host(m)),
             // Ignored unless this connection negotiated them (bit 17, §7.7).
             HostMsg::Sk(m) => {
                 if let Some(l) = &self.seckey {
@@ -3604,9 +3714,11 @@ impl Extras for WinExtras {
 
     fn ready(&self) {
         files::connected(self.sender.clone());
+        ui().pads.iter().for_each(|p| p.ready());
     }
 
     fn ended(&self, deliberate: bool) {
+        ui().pads.iter().for_each(|p| p.disconnected());
         clipboard::disable();
         files::disconnected();
         seckey::disconnected();
@@ -3703,7 +3815,12 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         }
         p
     });
+    let pads = super::pads::source().inspect_err(|e| crate::viewer_log!("no game controllers: {e}")).ok().map(|(wake, source)| {
+        let (to, note) = (shared.clone(), render_tx.clone());
+        pads::start(opts.store.config.controllers, wake, source, move |m| to.send(m), move |t| note.send(RenderCmd::Toast(t.into())))
+    });
     let _ = UI.set(UiCtx {
+        pads,
         ctrl_as_cmd: AtomicBool::new(opts.ctrl_as_cmd),
         natural_scrolling: AtomicBool::new(opts.store.config.natural_scrolling),
         render_tx: render_tx.clone(),
@@ -3840,6 +3957,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     menu::init_dark_mode();
     menu::refresh_system_menu(hwnd, &menu_model::system_items(&menu_state(false)));
     super::ui_window::dark_title(hwnd);
+    touch::no_circles(hwnd);
     // Devices Glide shared with usbipd-win and Glide's rule not in effect: say so now, not only
     // when a session starts.
     usb::check_shared(hwnd, true);
@@ -3947,6 +4065,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
 
     // User closed the window: stop everything (the session thread notices `quit`).
     shared.quit();
+    ui().pads.iter().for_each(|p| p.stop());
     render_tx.send(RenderCmd::Quit);
     if let Some(a) = &audio {
         a.shutdown();

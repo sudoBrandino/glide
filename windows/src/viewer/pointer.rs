@@ -104,6 +104,7 @@ impl Pointers {
                     out.push(self.all(Phase::Cancelled));
                 }
             }
+            Some((To::Here, Gesture::Drag)) => out.extend([Do::Point(None), Do::Button(0, false)]),
             Some((_, Gesture::Drag)) => out.extend([Do::Button(0, false), Do::Point(None)]),
             Some(_) => out.push(Do::Point(None)),
             None => {}
@@ -155,12 +156,16 @@ impl Pointers {
             };
             let Some((to, _)) = self.to else { continue };
             let d = &mut self.fingers[i];
-            let before = d.at;
+            let (before, pressed) = (d.at, d.pressure);
             // Not every system says where a finger was lifted.
             if !phase.ends() {
                 (d.at, d.pressure, (d.x, d.y)) = (f.at, f.pressure, place(f.at));
             }
             let d = *d;
+            // Some systems name every finger when one moves.
+            if phase == Phase::Moved && (before, pressed) == (d.at, d.pressure) {
+                continue;
+            }
             if phase.ends() {
                 self.fingers.remove(i);
             }
@@ -364,7 +369,7 @@ mod tests {
     fn fingers_for_a_host_that_takes_them() {
         let mut r = rig(INPUT_CAPS_TOUCH);
         assert_eq!(r.touch(&[(70, Down, (50.0, 25.0)), (71, Down, (0.0, 100.0))]), [sent(&[(0, Down, 0.5, 0.25), (1, Down, 0.0, 1.0)])]);
-        assert_eq!(r.touch(&[(71, Moved, (25.0, 100.0))]), [sent(&[(1, Moved, 0.25, 1.0)])]);
+        assert_eq!(r.touch(&[(70, Moved, (50.0, 25.0)), (71, Moved, (25.0, 100.0))]), [sent(&[(1, Moved, 0.25, 1.0)])]);
         // Lifted where it was, whatever is said about the position; its number is free again.
         assert_eq!(r.touch(&[(70, Up, (0.0, 0.0))]), [sent(&[(0, Up, 0.5, 0.25)])]);
         assert_eq!(r.touch(&[(72, Down, (75.0, 75.0))]), [sent(&[(0, Down, 0.75, 0.75)])]);
