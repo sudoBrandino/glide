@@ -744,7 +744,7 @@ fn fuzz_usb() {
 #[test]
 fn fuzz_secure_screens() {
     use crate::secure::broker::tests::fuzz_broker;
-    use crate::secure::wire::{ToBroker, ToViewer};
+    use crate::secure::wire::{Dropped, ToBroker, ToViewer};
     let doc = json(include_str!("../../docs/secure-vectors.json"));
     let list = |k: &str| -> Vec<Vec<u8>> { doc["messages"][k].as_array().unwrap().iter().map(|m| unhex(m["bytes"].as_str().unwrap())).collect() };
     let (to_broker, to_viewer) = (list("to_broker"), list("to_viewer"));
@@ -762,7 +762,9 @@ fn fuzz_secure_screens() {
         guard("secure::ToViewer::decode", &m, || {
             if let Ok(x) = ToViewer::decode(&m) {
                 accepted += 1;
-                assert_eq!(x.encode(), m);
+                // Only behind a reason that nobody knows yet, anything can follow.
+                let new = matches!(x, ToViewer::InputDropped { why: Dropped::Other(4..), .. });
+                assert_eq!(x.encode(), if new { &m[..6] } else { &m[..] });
             }
         });
     }

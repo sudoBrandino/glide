@@ -2,6 +2,7 @@
 //! "Parts"). Both are this program and run as SYSTEM, so this is no boundary. The messages have the form of
 //! those on pipe B, and what the helper says about a window's program, the service looks up itself.
 
+use super::hands::Left;
 use super::helper::{Program, View};
 use super::pipe_b::{Put, Take, Tick, SIZE};
 use super::wire::{Input, Malformed, Why};
@@ -18,6 +19,23 @@ pub enum FromHelper {
     Dropped,
     /// This key was still down when the secure screen closed.
     KeyHeld(u16),
+    /// Something that a viewer typed is still in the field, for this reason. For the event log.
+    Left(Left),
+    /// To the last `Clear` or `End`, which had this number: whether the field has nothing any more that a viewer typed
+    /// before it. Again when it becomes true later.
+    Clean { n: u32, clean: bool },
+}
+
+/// What is in the field when a viewer comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Before {
+    /// Nothing of a viewer's: Windows has made it anew.
+    Nothing = 0,
+    /// What this helper has typed itself, and knows.
+    Known = 1,
+    /// Something that an earlier helper couldn't clear, or nobody knows.
+    LeftOver = 2,
 }
 
 /// A text, or its start if it is longer.
@@ -52,6 +70,13 @@ pub enum ToHelper {
     DropSeen,
     /// What the viewer is called, for the line at the top of the screen. Comes before `Show`.
     Viewer(Text),
+    /// Another viewer comes: what the one before typed and didn't send must not stay in the field. The answer is `Clean`
+    /// with the same number, once the field has been drawn without it. That can take as long as it wants.
+    Clear { n: u32, before: Before },
+    /// The same with `Known`, and then it ends.
+    End(u32),
+    /// The service presses a key now, to bring up the password field. That isn't somebody at the PC.
+    Pressing,
 }
 
 impl FromHelper {
@@ -70,6 +95,8 @@ impl FromHelper {
             FromHelper::Stopped(why) => Put::new(3).bytes(&why.0),
             FromHelper::Dropped => Put::new(4),
             FromHelper::KeyHeld(usage) => Put::new(5).u16(usage),
+            FromHelper::Left(why) => Put::new(6).bytes(&[why as u8]),
+            FromHelper::Clean { n, clean } => Put::new(7).u32(n).bytes(&[clean as u8]),
         }
         .0
     }
@@ -111,6 +138,19 @@ impl FromHelper {
             3 => FromHelper::Stopped(Text(t.bytes())),
             4 => FromHelper::Dropped,
             5 => FromHelper::KeyHeld(t.u16()),
+            6 => FromHelper::Left(match t.u8() {
+                1 => Left::SomebodyIsThere,
+                2 => Left::DidntWork,
+                _ => return Err(Malformed("reason")),
+            }),
+            7 => FromHelper::Clean {
+                n: t.u32(),
+                clean: match t.u8() {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Malformed("answer")),
+                },
+            },
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -126,6 +166,9 @@ impl ToHelper {
             ToHelper::Input { prompt, at, ref input } => Put::new(3).u64(prompt).u64(at).input(input),
             ToHelper::DropSeen => Put::new(4),
             ToHelper::Viewer(name) => Put::new(5).bytes(&name.0),
+            ToHelper::Clear { n, before } => Put::new(6).u32(n).bytes(&[before as u8]),
+            ToHelper::End(n) => Put::new(7).u32(n),
+            ToHelper::Pressing => Put::new(8),
         }
         .0
     }
@@ -138,6 +181,17 @@ impl ToHelper {
             3 => ToHelper::Input { prompt: t.u64(), at: t.u64(), input: t.input()? },
             4 => ToHelper::DropSeen,
             5 => ToHelper::Viewer(Text(t.bytes())),
+            6 => ToHelper::Clear {
+                n: t.u32(),
+                before: match t.u8() {
+                    0 => Before::Nothing,
+                    1 => Before::Known,
+                    2 => Before::LeftOver,
+                    _ => return Err(Malformed("before")),
+                },
+            },
+            7 => ToHelper::End(t.u32()),
+            8 => ToHelper::Pressing,
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -159,12 +213,12 @@ mod tests {
             View::Open { program: Program::Lock, pid: 99, prompt: u64::MAX },
             View::Open { program: Program::Prompt, pid: 99, prompt: 1 },
         ];
-        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Text::new("no room")), FromHelper::Dropped, FromHelper::KeyHeld(0x28)]) {
+        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Text::new("no room")), FromHelper::Dropped, FromHelper::KeyHeld(0x28), FromHelper::Left(Left::SomebodyIsThere), FromHelper::Left(Left::DidntWork), FromHelper::Clean { n: 7, clean: true }, FromHelper::Clean { n: u32::MAX, clean: false }]) {
             assert_eq!(FromHelper::decode(&m.encode()), Ok(m));
         }
         assert_eq!(Text::new("no room").to_string(), "no room");
         assert_eq!(Text::new(&"é".repeat(300)).to_string(), "é".repeat(100));
-        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken, ToHelper::DropSeen, ToHelper::Viewer(Text::new("Studio Mac")), ToHelper::Input { prompt: 9, at: 7, input: Input::KeyPress { usage: 4, modifiers: 8 } }] {
+        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken, ToHelper::DropSeen, ToHelper::Clear { n: 1, before: Before::Nothing }, ToHelper::Clear { n: u32::MAX, before: Before::Known }, ToHelper::Clear { n: 3, before: Before::LeftOver }, ToHelper::End(4), ToHelper::Pressing, ToHelper::Viewer(Text::new("Studio Mac")), ToHelper::Input { prompt: 9, at: 7, input: Input::KeyPress { usage: 4, modifiers: 8 } }] {
             assert_eq!(ToHelper::decode(&m.encode()), Ok(m));
         }
         for m in [
@@ -196,7 +250,7 @@ mod tests {
                 *b = if x & 0x300 == 0 { (x >> 32) as u8 } else { (x >> 32) as u8 & 3 & (x >> 40) as u8 };
             }
             m[10 + (x >> 50) as usize % 13..].fill(0);
-            m[0] &= 7;
+            m[0] &= 15;
             if let Ok(msg) = FromHelper::decode(&m) {
                 assert_eq!(msg.encode(), m);
                 from += 1;

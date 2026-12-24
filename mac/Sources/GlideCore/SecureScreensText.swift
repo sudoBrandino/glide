@@ -96,6 +96,10 @@ public struct SecureScreensText: Equatable, Sendable {
     /// One line over the picture of a secure screen; the most important one.
     public static func notice(_ s: SecureScreens, pc: String) -> String? {
         if s.isTooSlow { return "The connection is too slow for this screen. Answer it at \(pc)." }
+        if let left = s.waitLeft {
+            let time = left > 90 ? "\((left + 59) / 60) minutes" : left == 1 ? "1 second" : "\(left) seconds"
+            return "Too many tries. You can type here again in \(time), and at \(pc) right away."
+        }
         if s.inputLost { return "Something you typed didn't arrive. Clear the field and type it again." }
         if s.gate.heldBack { return "Wait a second, then type." }
         if s.couldNotLock { return "\(pc) couldn't be locked again." }
