@@ -621,7 +621,9 @@ Glide.
   seconds, then for 10 and 20, and from the sixth try on for 15 minutes each time. Each pause is in the event log, but
   not when Windows just takes long to unlock: it is written at the next input or after 30 seconds. The person at the
   PC never waits. A try is Enter, a click, or Space on a button after something was typed: what Windows makes of it, a
-  service can't see. The count belongs to the Windows session and is in the service, so connecting again doesn't help,
+  service can't see. Enter with an empty field is one too, because the lock screen sends it off and Windows counts a
+  wrong password *(VM)*. Only the Enter right after a try is free: it closes the message. A click without a letter
+  before it isn't counted, because it can be anywhere (see the points before a release). The count belongs to the Windows session and is in the service, so connecting again doesn't help,
   and neither does another broker or helper. It ends with the service itself, which only an administrator can restart.
   An unlock ends the pause and takes its own try off the count, and once in 15 minutes two slips before it as well.
   Not all: it can be the unlock of another account than the one that was tried, again and again. One more is forgotten
@@ -952,6 +954,9 @@ Left for the later parts by the security review of 2.3:
 - **Before a release:** an allowed Mac that has the PC locked again and again on purpose ([Consent](#consent)).
   Refusing it for 15 minutes after two such locks in a row covers only a Mac that has gone when the PC is unlocked. One
   that stays until then looks just like somebody with a bad connection, who must not be refused.
+- **Before a release:** clicks on the arrow of an empty field. Windows counts each as a wrong password, and the service
+  can't tell them from a click anywhere else. So a Mac that is allowed to unlock can still lock the account for ten
+  minutes on purpose. To see that, the service has to ask Windows for its own count.
 - **Before a release:** a Mac that connects while a screen saver with a password runs. The screen is unknown then, so
   the Mac sees and does nothing until somebody at the PC ends it.
 

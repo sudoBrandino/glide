@@ -30,6 +30,8 @@ const FORGET: Tick = LONGEST;
 struct Entry {
     /// Something was typed since the last try.
     typed: bool,
+    /// Nothing came since the last try. The next Enter then closes the message about a wrong password.
+    message: bool,
     /// The keys may go to a button now, where Space presses it.
     moved: bool,
     tries: u32,
@@ -70,6 +72,7 @@ impl Guesses {
         if now < e.until {
             return Err((e.until - now).div_ceil(1000).try_into().unwrap_or(u16::MAX));
         }
+        let message = std::mem::take(&mut e.message);
         let sent = match *input {
             Input::KeyPress { usage: 0x28 | 0x58, .. } | Input::Click { .. } => true,
             Input::KeyPress { usage: 0x2C, .. } => e.moved,
@@ -84,10 +87,13 @@ impl Guesses {
             e.typed |= matches!(input, Input::KeyPress { usage, .. } if !matches!(usage, 0x29..=0x2B | 0x3A..=0x52));
             return Ok(());
         }
-        if !std::mem::take(&mut e.typed) {
+        // The lock screen sends off an empty field too, and Windows counts it as a wrong password. A click can be anywhere,
+        // and at a prompt Enter is the answer to a question.
+        let empty = !message && e.locked == Some(true) && !matches!(input, Input::Click { .. });
+        if !std::mem::take(&mut e.typed) && !empty {
             return Ok(());
         }
-        e.moved = false;
+        (e.moved, e.message) = (false, true);
         e.forget(now);
         e.tries = e.tries.saturating_add(1);
         e.since = now;
@@ -119,7 +125,7 @@ impl Guesses {
             if e.tries > off && e.forgiven.is_none_or(|t| now.saturating_sub(t) >= FORGET) {
                 (off, e.forgiven) = (FREE, Some(now));
             }
-            (e.tries, e.open, e.typed, e.moved, e.news) = (e.tries.saturating_sub(off), 0, false, false, None);
+            (e.tries, e.open, e.typed, e.moved, e.message, e.news) = (e.tries.saturating_sub(off), 0, false, false, false, None);
             e.until = if e.firm { e.until } else { 0 };
         }
         e.locked = locked.or(e.locked);
@@ -289,11 +295,20 @@ mod tests {
             ("a short way to it", vec![key(4), alt, key(0x2C)], 1),
             ("Space in the password", vec![key(4), key(0x2C), key(4), ENTER], 1),
             ("Enter after a Space only", vec![key(0x2C), ENTER], 1),
-            ("nothing typed", vec![ENTER, CLICK, key(0x2B), key(0x2C), ENTER, key(0x29), ENTER], 0),
             ("the message in between", vec![key(4), ENTER, ENTER, key(4), ENTER], 2),
+            ("an empty field", vec![ENTER], 1),
+            ("again and again, with the message in between", vec![ENTER; 4], 2),
+            ("Space on the arrow of an empty one", vec![key(0x2B), key(0x2C)], 1),
+            ("Enter when the message is closed already", vec![key(4), ENTER, CLICK, ENTER], 2),
+            ("clicks without a letter", vec![CLICK, CLICK, CLICK, key(0x29), CLICK], 0),
         ] {
             assert_eq!(tries(&inputs), n, "{what}");
         }
+        // At a prompt.
+        let mut g = locked();
+        g.look(1, Some(false), T);
+        [ENTER, key(0x2B), key(0x2C), ENTER, ENTER].iter().for_each(|i| g.input(1, i, T).unwrap());
+        assert_eq!(g.sessions[&1].tries, 0);
     }
 
     #[test]
