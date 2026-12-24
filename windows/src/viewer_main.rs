@@ -674,6 +674,8 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         // Input extensions (§3.6): the GUI viewer.
         if args.bench.is_none() {
             caps |= protocol::CAP_INPUT_EXT;
+            // What its screen shows, where the stream or the input ends (§3.7).
+            caps |= protocol::CAP_HOST_STATE;
         }
         // Security keys (§7): the GUI viewer, with config `security_keys` on, once a kind is
         // implemented (none yet: the bit stays clear). Managed sessions also filter it by grant.

@@ -185,8 +185,9 @@ When this PC is controlled:
 
 When it controls another computer:
 
-- **Works:** picture, keyboard, mouse and cursor, sound, clipboard, files, choosing the display, full screen and
-  reconnecting by itself.
+- **Works:** picture, keyboard, mouse and cursor, sound, clipboard, files, choosing the display, full screen,
+  reconnecting by itself, and saying so while the other computer shows its lock screen or a prompt that can't be
+  answered from here.
 - **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
   Without that, the processor does it, and Glide asks for at most 1920 pixels across and 60 frames a second.
 - **Not yet:** a list of your computers and a settings window, sharp text mode, pasting files copied on the

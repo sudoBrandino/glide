@@ -116,6 +116,8 @@ const PLACEMENT_TIMER: usize = 4;
 const TEST_ACTION_TIMER: usize = 5;
 /// The host's InputCaps arrived (§3.6): send the lock-key state.
 const WM_APP_INPUTCAPS: u32 = WM_APP + 0x40;
+/// What the host's screen shows changed (§3.7).
+const WM_APP_HOST_SCREEN: u32 = WM_APP + 0x41;
 /// A lock key changed: read and send the new state once Windows has applied it.
 const LOCK_TIMER: usize = 0x40;
 /// While focused: notice the secure desktop (Ctrl+Alt+Del, UAC) taking the keyboard mid-chord.
@@ -1626,10 +1628,7 @@ fn set_relative(hwnd: HWND, on: bool) {
             return;
         }
         STATE.with(|s| s.borrow_mut().relative = true);
-        confine_cursor(hwnd);
-        unsafe {
-            SetCursor(None);
-        }
+        lock_pointer(hwnd);
         toast("Relative mouse on (games, 3D) — Ctrl+Alt+Shift+G to exit");
     } else {
         STATE.with(|s| s.borrow_mut().relative = false);
@@ -1648,6 +1647,45 @@ fn relative() -> bool {
     STATE.with(|s| s.borrow().relative)
 }
 
+/// The relative mouse has the pointer. A host's screen that takes no input (§3.7) gives it back for as
+/// long as it lasts.
+fn pointer_locked() -> bool {
+    relative() && host_takes_input()
+}
+
+fn host_takes_input() -> bool {
+    ui().shared.host_screen.lock().unwrap().input
+}
+
+fn lock_pointer(hwnd: HWND) {
+    if pointer_locked() {
+        confine_cursor(hwnd);
+        unsafe {
+            SetCursor(None);
+        }
+    }
+}
+
+/// The host shows another screen or its desktop again (§3.7). The session shows the card and holds
+/// the input back.
+fn host_screen_changed(hwnd: HWND) {
+    if relative() && !host_takes_input() {
+        unsafe {
+            let _ = ClipCursor(None);
+        }
+    } else if STATE.with(|s| s.borrow().focused) && !MENU_OPEN.load(Ordering::Relaxed) {
+        lock_pointer(hwnd);
+    }
+    if !pointer_locked() {
+        apply_cursor_if_inside(hwnd);
+    }
+    STATE.with(|s| s.borrow_mut().last_move = None); // where it has been meanwhile wasn't sent
+    let screen = *ui().shared.host_screen.lock().unwrap();
+    if let Some(note) = screen.note(host_type(), super::managed::keyboard_control()) {
+        toast(note);
+    }
+}
+
 /// Keep the hidden cursor in a small box at the window center (never on the connection bar or
 /// outside the window), while raw input keeps reporting motion.
 fn confine_cursor(hwnd: HWND) {
@@ -1661,7 +1699,7 @@ fn confine_cursor(hwnd: HWND) {
 }
 
 fn on_raw_input(lparam: LPARAM) {
-    if !relative() || !connected() {
+    if !pointer_locked() || !connected() {
         return;
     }
     let mut ri = RAWINPUT::default();
@@ -1801,7 +1839,7 @@ fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
 
 /// WM_MOUSEMOVE: the connection bar sees it first; over the tab nothing goes to the Mac.
 fn mouse_move(hwnd: HWND, lparam: LPARAM) {
-    if relative() {
+    if pointer_locked() {
         return; // motion goes as raw deltas (WM_INPUT)
     }
     if MENU_OPEN.load(Ordering::Relaxed) {
@@ -1843,7 +1881,7 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
     // Connection bar: a press on the tab is ours (left opens the menu); so is its release.
     let (x, y) = lparam_xy(lparam);
     let nothing_held = STATE.with(|s| s.borrow().buttons_down == 0);
-    let rel = relative();
+    let rel = pointer_locked();
     if down {
         // A press of a button whose swallowed release never arrived (released outside the
         // window without capture): forget it, so this press's release isn't swallowed instead.
@@ -1916,7 +1954,7 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
 
 fn current_cursor(hwnd: HWND) -> Option<HCURSOR> {
     let ctx = ui();
-    if !connected() {
+    if !connected() || !host_takes_input() {
         return unsafe { LoadCursorW(None, IDC_ARROW).ok() };
     }
     let (id, img, visible) = {
@@ -2842,7 +2880,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 STATE.with(|s| s.borrow_mut().placement_hold = false);
             }
             SetTimer(Some(hwnd), PLACEMENT_TIMER, 1000, None);
-            if relative() {
+            if pointer_locked() {
                 confine_cursor(hwnd);
             }
             LRESULT(0)
@@ -2860,7 +2898,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // The shell can reposition windows during dock/undock or an RDP switch.
                 STATE.with(|s| s.borrow_mut().placement_hold = msg == WM_DISPLAYCHANGE);
             }
-            if relative() {
+            if pointer_locked() {
                 confine_cursor(hwnd);
             }
             schedule_view_check(hwnd);
@@ -2883,7 +2921,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             check_input_desktop(hwnd);
             // Windows resets the cursor clip (Ctrl+Alt+Del, UAC, another app's ClipCursor): put
             // it back, or the hidden cursor wanders out of the window.
-            if relative() && STATE.with(|s| s.borrow().focused) && !MENU_OPEN.load(Ordering::Relaxed) {
+            if pointer_locked() && STATE.with(|s| s.borrow().focused) && !MENU_OPEN.load(Ordering::Relaxed) {
                 confine_cursor(hwnd);
             }
             LRESULT(0)
@@ -2891,6 +2929,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_INPUTCAPS => {
             STATE.with(|s| s.borrow_mut().sent_locks = None);
             sync_locks(true);
+            LRESULT(0)
+        }
+        WM_APP_HOST_SCREEN => {
+            host_screen_changed(hwnd);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == PLACEMENT_TIMER => {
@@ -3075,7 +3117,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = ScreenToClient(hwnd, &mut pt);
                 let (x, y, w, h) = video_rect(hwnd);
                 let inside = pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h;
-                if relative() {
+                if pointer_locked() {
                     SetCursor(None);
                 } else if inside && !cbar::hit(hwnd, pt.x, pt.y) {
                     SetCursor(current_cursor(hwnd));
@@ -3462,6 +3504,7 @@ impl Platform for Win {
             Event::Cursor => WM_APP_CURSOR,
             Event::InputCaps => WM_APP_INPUTCAPS,
             Event::Displays => WM_APP_DISPLAYS,
+            Event::HostScreen => WM_APP_HOST_SCREEN,
             // Read when it is needed.
             Event::HostType => return,
             Event::PairingNotSaved(text) => {
