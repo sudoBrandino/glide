@@ -8,7 +8,7 @@ use super::lib::library;
 use super::line::Line;
 use super::program::{identify, Found};
 use super::{tick, Result};
-use crate::secure::hands::{Do, Hands as Rules, Left, Now};
+use crate::secure::hands::{Do, Hands as Rules, Now};
 use crate::secure::helper::{picture_size, Display, Helper, Look, Program, View, Window};
 use crate::secure::pipe_b::{Tick, SIZE};
 use crate::secure::pipe_h::{FromHelper, Text, ToHelper};
@@ -301,12 +301,12 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
             if clearing {
                 clear_once(&helper, view, &mut hands, &mut rules);
                 clearing = rules.more_to_clear();
+                if let Some(why) = rules.left(at, false) {
+                    say(FromHelper::Left(why))?;
+                }
             }
             let now = Now { at, prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
             hands.send(&rules.rest(&now), &Display::default());
-        }
-        if let Some(why) = rules.take_left() {
-            say(FromHelper::Left(why))?;
         }
         // How long it has been elsewhere changes all the time, and isn't news.
         let news = |v: &View| std::mem::discriminant(v) != std::mem::discriminant(&view) || (*v != view && !matches!(view, View::Elsewhere { .. }));
@@ -366,7 +366,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 ToHelper::End => {
                     let stays = clear(&mut eyes, &mut helper, &mut hands, &mut rules);
                     hands.release();
-                    if let Some(why) = rules.take_left().or(stays.then_some(Left::DidntWork)) {
+                    if let Some(why) = rules.left(tick(), true).filter(|_| stays) {
                         say(FromHelper::Left(why))?;
                     }
                     return Ok(());

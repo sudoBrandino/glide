@@ -24,9 +24,9 @@ const HOME: u16 = 0x4A;
 const END: u16 = 0x4D;
 /// More than the lock screen has places for the keyboard. Server 2025 has six.
 const STOPS: usize = 16;
-/// So often the field is tried, one look after the other, before the letters stay in it.
-const TRIES: u8 = 20;
-/// Whoever pressed something at the PC so shortly before the first letter may have begun a password. In ms.
+/// So often the field is tried, one look after the other. After that only once in so many looks.
+const TRIES: u32 = 20;
+/// So long after they last pressed something, somebody at the PC may still be typing a password. In ms.
 const THEIRS: Tick = 60_000;
 /// Windows' clock for the last input may be so much later than the end of the call that sent it. In ms.
 const OURS: u32 = 40;
@@ -137,10 +137,10 @@ pub struct Hands {
     /// The next `clear` goes round all buttons.
     round: bool,
     /// So often `clear` has tried it, and whether the last one gave keys for that.
-    tries: u8,
+    tries: u32,
     asked: bool,
     left: Option<Left>,
-    /// When somebody at the PC last pressed something, if the letters in the field can be theirs.
+    /// When somebody at the PC last pressed something that no Enter from away has sent off.
     here: Option<Tick>,
     /// The last input: on the helper's clock, and as Windows writes the time a process began.
     last: Option<(Tick, u64)>,
@@ -188,9 +188,6 @@ impl Hands {
                 self.round = false;
                 if text(usage) {
                     self.moved = self.moved && self.typed == now.program || !plain;
-                    if self.typed.is_none() {
-                        self.here = self.here.filter(|t| now.at.saturating_sub(*t) < THEIRS);
-                    }
                     self.typed = now.program;
                 } else if ENTER.contains(&usage) && plain && !self.moved {
                     // It takes everything in the field, whoever typed it.
@@ -224,9 +221,14 @@ impl Hands {
         Do::Send(events)
     }
 
-    /// Somebody at the PC pressed a key or a button on this desktop.
+    /// Somebody at the PC pressed a key or a button on this desktop. It can have taken the focus elsewhere.
     pub fn pressed_here(&mut self, at: Tick) {
         self.here = Some(at);
+        self.moved |= self.typed.is_some();
+    }
+
+    fn somebody(&self, at: Tick) -> bool {
+        self.here.is_some_and(|t| at.saturating_sub(t) < THEIRS)
     }
 
     /// The viewer goes, or another one comes. What it typed last must not stay for whoever is next: half a password in
@@ -238,34 +240,32 @@ impl Hands {
     /// round all buttons and does the same at each. In a list of accounts these keys may choose another one, and then
     /// the field goes with what is in it.
     ///
-    /// Nothing happens if somebody at the PC pressed anything since shortly before the first letter: the letters in the
-    /// field can be theirs.
+    /// Nothing happens while somebody uses the PC's own keyboard: the letters in the field can be theirs.
     ///
     /// `cleared` has to follow, and then the next call after a new look, as long as there is `more_to_clear`.
     pub fn clear(&mut self, now: &Now, down: impl Fn(u16) -> bool) -> Vec<Event> {
         let mut events = vec![];
         self.asked = false;
-        if self.typed.is_some() && self.here.is_some() {
-            self.leave(Some(Left::SomebodyIsThere));
-        } else if self.typed.is_some() && self.typed == now.program {
-            self.tries += 1;
-            if self.tries > TRIES {
-                self.leave(Some(Left::DidntWork));
-            } else {
-                self.asked = true;
-                events.extend(MODIFIERS.filter(|m| down(*m)).flat_map(|m| keys(&[(m, false)])));
-                if self.round {
-                    events.extend((0..STOPS).flat_map(|_| [keys(&[(0xE1, true), (TAB, true), (TAB, false), (0xE1, false)]), keys(EMPTY)]).flatten());
-                } else {
-                    events.extend(keys(EMPTY));
-                    if self.moved {
-                        events.extend(keys(&[(ESCAPE, true), (ESCAPE, false)]));
-                    }
-                }
+        if self.typed.is_some() && self.typed == now.program {
+            if !self.somebody(now.at) {
+                self.tries = self.tries.saturating_add(1);
+                // It goes on, but not at every look.
+                self.asked = self.tries <= TRIES || self.tries.is_multiple_of(TRIES);
             }
         } else if now.program.is_some() {
             // It has ended, and the field with it.
-            self.leave(None);
+            self.empty();
+        }
+        if self.asked {
+            events.extend(MODIFIERS.filter(|m| down(*m)).flat_map(|m| keys(&[(m, false)])));
+            if self.round {
+                events.extend((0..STOPS).flat_map(|_| [keys(&[(0xE1, true), (TAB, true), (TAB, false), (0xE1, false)]), keys(EMPTY)]).flatten());
+            } else {
+                events.extend(keys(EMPTY));
+                if self.moved {
+                    events.extend(keys(&[(ESCAPE, true), (ESCAPE, false)]));
+                }
+            }
         }
         events.extend(self.caps_back(now));
         events
@@ -277,7 +277,7 @@ impl Hands {
             return;
         }
         if !self.moved || self.round {
-            self.leave(None);
+            self.empty();
         } else {
             // A prompt gets Escape again until it has gone.
             self.round = lock;
@@ -288,14 +288,22 @@ impl Hands {
         self.typed.is_some()
     }
 
-    /// Why something that was typed is still in the field. Once.
-    pub fn take_left(&mut self) -> Option<Left> {
-        self.left.take()
+    /// After `clear`: why something is still in the field, if that is worth a line in the event log. Each reason once.
+    /// `ends`: there will be no further try.
+    pub fn left(&mut self, at: Tick, ends: bool) -> Option<Left> {
+        self.typed?;
+        let why = if self.somebody(at) {
+            Left::SomebodyIsThere
+        } else if ends || self.tries >= TRIES {
+            Left::DidntWork
+        } else {
+            return None;
+        };
+        (self.left.replace(why) != Some(why)).then_some(why)
     }
 
-    fn leave(&mut self, why: Option<Left>) {
-        self.left = why.or(self.left);
-        (self.typed, self.moved, self.round, self.tries) = (None, false, false, 0);
+    fn empty(&mut self) {
+        (self.typed, self.moved, self.round, self.tries, self.left) = (None, false, false, 0, None);
     }
 
     /// The input is over, but the desktop is still there: puts Caps Lock back.
@@ -528,7 +536,7 @@ mod tests {
         };
         let mut h = typed(&[A]);
         assert_eq!(clear(&mut h, &now(T)), cleared());
-        assert_eq!((h.more_to_clear(), clear(&mut h, &now(T)), h.take_left()), (false, vec![], None), "once");
+        assert_eq!((h.more_to_clear(), clear(&mut h, &now(T)), h.left(T, true)), (false, vec![], None), "once");
         for (what, inputs, program, more) in [
             ("nothing was typed", vec![click, key(TAB)], Some((70, 1)), false),
             ("Enter took it", vec![A, ENTER_KEY], Some((70, 1)), false),
@@ -585,46 +593,56 @@ mod tests {
         }
     }
 
-    /// Whatever has the focus, no button is pressed, and it comes to an end by itself.
+    /// Whatever has the focus, no button is pressed, and it doesn't wait for the focus to be anywhere.
     #[test]
     fn clearing_presses_nothing_and_ends() {
         let click = Input::Click { x: 1, y: 2, button: Button::Left };
         let tab = Input::KeyPress { usage: TAB, modifiers: 0 };
         let allowed = [END, HOME, BACKSPACE, TAB, ESCAPE, 0xE1].map(|u| hid_to_key(u).unwrap());
-        for (inputs, lock, taken, looks, left) in [
-            (vec![A], true, true, 1, None),
-            (vec![A], false, true, 1, None),
-            (vec![A, click], true, true, 2, None),
-            (vec![A, tab, A], true, true, 2, None),
+        // How many of 100 looks try it, and whether that is the end of it.
+        for (inputs, lock, taken, tries, done) in [
+            (vec![A], true, true, 1, true),
+            (vec![A], false, true, 1, true),
+            (vec![A, click], true, true, 2, true),
+            (vec![A, tab, A], true, true, 2, true),
             // A prompt that Escape doesn't close, for example another page of it. It never gets the round.
-            (vec![A, tab, A], false, true, TRIES as usize + 1, Some(Left::DidntWork)),
+            (vec![A, tab, A], false, true, TRIES + 4, false),
             // Windows takes nothing.
-            (vec![A], true, false, TRIES as usize + 1, Some(Left::DidntWork)),
+            (vec![A], true, false, TRIES + 4, false),
         ] {
+            let what = format!("{inputs:?} {lock} {taken}");
             let mut h = hands();
             inputs.iter().for_each(|i| drop(send(&mut h, *i, now(T))));
-            let mut n = 0;
-            while h.more_to_clear() {
+            let (mut tried, mut left) = (0, vec![]);
+            for _ in 0..100 {
                 let events = h.clear(&now(T), |_| false);
                 assert!(events.iter().all(|e| matches!(e, Event::Key(k, _) if allowed.contains(k))), "{events:?}");
-                let back = events.iter().any(|e| matches!(e, Event::Key(k, _) if *k == hid_to_key(TAB).unwrap()));
-                assert!(lock || !back, "only Escape for a prompt");
+                assert!(lock || !events.contains(&Event::Key(hid_to_key(TAB).unwrap(), true)), "only Escape for a prompt");
+                tried += u32::from(!events.is_empty());
                 h.cleared(taken, lock);
-                n += 1;
+                left.extend(h.left(T, false));
             }
-            assert_eq!((n, h.take_left(), h.take_left()), (looks, left, None), "{inputs:?} {lock} {taken}");
+            assert_eq!((tried, !h.more_to_clear()), (tries, done), "{what}");
+            assert_eq!(left, if done { vec![] } else { vec![Left::DidntWork] }, "{what}");
+            // The prompt goes at last.
+            h.clear(&Now { program: Some((71, 1)), ..now(T) }, |_| false);
+            assert_eq!((h.more_to_clear(), h.left(T, true)), (false, None), "{what}");
         }
     }
 
     #[test]
     fn letters_of_somebody_at_the_pc_stay() {
-        let enter_here = |h: &mut Hands| h.pressed_here(T);
+        let clear = |h: &mut Hands, at| {
+            let events = h.clear(&now(at), |_| false);
+            h.cleared(true, true);
+            events
+        };
         // Before the viewer's first letter, between, after the last one, and between two steps.
         for when in 0..4 {
             let mut h = hands();
             for n in 0..3 {
                 if when == n {
-                    enter_here(&mut h);
+                    h.pressed_here(T);
                 }
                 if n < 2 {
                     send(&mut h, A, now(T));
@@ -632,29 +650,32 @@ mod tests {
             }
             if when == 3 {
                 send(&mut h, Input::KeyPress { usage: TAB, modifiers: 0 }, now(T));
-                h.clear(&now(T), |_| false);
-                h.cleared(true, true);
-                enter_here(&mut h);
+                assert_ne!(clear(&mut h, T), []);
+                h.pressed_here(T);
             }
-            assert_eq!(h.clear(&now(T), |_| false), [], "{when}");
-            assert_eq!((h.more_to_clear(), h.take_left()), (false, Some(Left::SomebodyIsThere)), "{when}");
+            // The next viewer has to wait. As long as somebody goes on, and a minute more.
+            assert_eq!((clear(&mut h, T), h.more_to_clear()), (vec![], true), "{when}");
+            assert_eq!((h.left(T, false), h.left(T, true)), (Some(Left::SomebodyIsThere), None), "{when}: once");
+            h.pressed_here(T + THEIRS);
+            assert_eq!((clear(&mut h, T + 2 * THEIRS - 1), h.more_to_clear()), (vec![], true), "{when}");
+            // Then nobody is typing any more. They may have left the field, so it goes round.
+            assert_ne!(clear(&mut h, T + 2 * THEIRS), [], "{when}");
+            assert!(h.round || when == 3);
+            clear(&mut h, T + 2 * THEIRS);
+            assert_eq!((h.more_to_clear(), h.left(T + 2 * THEIRS, true)), (false, None), "{when}");
         }
         // Caps Lock comes back all the same.
         let mut h = hands();
         send(&mut h, A, Now { caps: true, ..now(T) });
-        h.pressed_here(T);
-        assert_eq!(h.clear(&now(T + SETTLE), |_| false), press(HID_CAPSLOCK));
-        // Long before, or sent off with an Enter: those letters are gone.
-        let mut h = hands();
-        h.pressed_here(T - THEIRS);
-        send(&mut h, A, now(T));
-        assert_ne!(h.clear(&now(T), |_| false), []);
+        h.pressed_here(T + SETTLE);
+        assert_eq!(clear(&mut h, T + SETTLE), press(HID_CAPSLOCK));
+        // Sent off with the viewer's Enter: those letters are gone.
         let mut h = hands();
         h.pressed_here(T);
         for i in [A, ENTER_KEY, A] {
             send(&mut h, i, now(T));
         }
-        assert_ne!(h.clear(&now(T), |_| false), []);
+        assert_eq!((clear(&mut h, T), h.more_to_clear()), (keys(EMPTY), false));
     }
 
     #[test]
