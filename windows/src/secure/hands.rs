@@ -834,6 +834,15 @@ mod tests {
             (0..20).any(|s| !h.clear(&now(start + s * 1000), |_| false).is_empty())
         }).collect();
         assert_eq!(sent, [false, false, false, true, true]);
+        // Windows counts the helper's own keys as well. The one that sends them needs two looks for it and is done then: its
+        // last word is that nothing is left. Until that minute is over, none has sent any, whatever the viewer before did.
+        let mut h = hands();
+        h.left_over(last_input(T + THEIRS, T as u32));
+        for more in [true, false] {
+            assert_ne!(h.clear(&now(T + THEIRS), |_| false), []);
+            h.cleared(true, true);
+            assert_eq!(h.more_to_clear(), more);
+        }
         // Windows has only the lower half of the clock.
         let day = u64::from(u32::MAX);
         for (now, input, last) in [(5000, 4000, 4000), (day + 1001, u32::MAX, day), (day + 1001, 900, day + 901), (5000, 5003, 5000), (5000, 0, 0)] {
