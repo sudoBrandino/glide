@@ -196,6 +196,7 @@ pub fn run() -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            service.last_log().iter().for_each(|l| record(SERVICE, l));
             pipe.close();
             return Ok(());
         }

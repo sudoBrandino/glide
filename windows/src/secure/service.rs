@@ -528,12 +528,12 @@ impl Service {
 
     /// The sessions to ask about for `lock_state`, also without a viewer: until each is locked again.
     pub fn to_lock(&self, at_the_screen: Option<Session>) -> BTreeSet<Session> {
-        self.again.sessions(at_the_screen).into_iter().chain(self.watched.keys().copied()).collect()
+        self.again.sessions(at_the_screen).into_iter().chain(self.watched.keys().copied()).chain(self.guesses.waiting()).collect()
     }
 
     /// There is something to look at every `LOOK_EVERY`.
     pub fn looks(&self) -> bool {
-        !self.watched.is_empty() || self.again.waiting()
+        !self.watched.is_empty() || self.again.waiting() || self.guesses.waiting().next().is_some()
     }
 
     /// Somebody is signed in to this session, and Windows said whether it is locked.
@@ -554,6 +554,12 @@ impl Service {
     /// What has to be kept for the next `new`, until the PC restarts.
     pub fn again(&self) -> BTreeMap<Session, u32> {
         self.again.saved()
+    }
+
+    /// The service stops: what is left for the event log.
+    pub fn last_log(&mut self) -> Vec<String> {
+        self.guesses.signed_in(|_| false);
+        self.take_log()
     }
 
     /// Lines for Windows' event log.
@@ -1550,11 +1556,38 @@ pub(crate) mod tests {
         s.helper_started(1, t);
         saw(&mut s, LOCK, t);
         again(&mut s, 7);
+        assert_eq!(waits(&mut s), None, "one line for each pause");
         // Someone unlocks the PC.
         s.from_broker(ToService::DropSeen { session: 1, watch: 7 }, t);
         s.lock_state(1, seen(false), t);
         s.take_to_helper();
         assert_eq!((give(&mut s, 7, 4), s.take_to_helper().len()), (vec![], 1));
+    }
+
+    /// A viewer that sends its third one and goes at once.
+    #[test]
+    fn who_leaves_after_wrong_passwords_is_in_the_log() {
+        for (locked, stops) in [(true, false), (false, false), (true, true)] {
+            let (mut s, t, _) = before_the_field();
+            let seen = Seen { at_the_screen: true, locked: Some(locked) };
+            s.lock_state(1, seen, t);
+            for _ in 0..3 {
+                for usage in [4, 0x28] {
+                    s.from_broker(ToService::Input { session: 1, watch: 6, prompt: 9, at: t, input: Input::KeyPress { usage, modifiers: 0 } }, t);
+                }
+            }
+            s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: None }, t);
+            s.broker_gone();
+            assert!(s.looks() && s.to_lock(None).contains(&1), "{locked}");
+            let waits = |l: Vec<String>| l.iter().filter(|l| l.contains("has to wait")).count();
+            assert_eq!(waits(s.take_log()), 0);
+            if stops {
+                assert_eq!(waits(s.last_log()), 1);
+            } else {
+                s.lock_state(1, seen, t + 30_000);
+                assert_eq!(waits(s.take_log()), 1, "{locked}");
+            }
+        }
     }
 
     #[test]

@@ -86,21 +86,32 @@ impl Guesses {
     /// Whether Windows says that this session is locked.
     pub fn look(&mut self, session: Session, locked: Option<bool>, now: Tick) {
         let Some(e) = self.sessions.get_mut(&session) else { return };
+        // Too late for an answer to that try: whoever unlocked it now, the line belongs in the log.
+        if now.saturating_sub(e.since) >= ANSWER {
+            self.news.extend(e.news.take().map(|(n, pause)| (session, n, pause)));
+        }
         if locked == Some(false) && e.locked == Some(true) {
             let mut off = 1;
             if e.tries > off && e.forgiven.is_none_or(|t| now.saturating_sub(t) >= FORGET) {
                 (off, e.forgiven) = (FREE, Some(now));
             }
             (e.tries, e.until, e.typed, e.moved, e.news) = (e.tries.saturating_sub(off), 0, false, false, None);
-        } else if now.saturating_sub(e.since) >= ANSWER {
-            self.news.extend(e.news.take().map(|(n, pause)| (session, n, pause)));
         }
         e.locked = locked.or(e.locked);
     }
 
     /// Only these sessions still have somebody signed in.
     pub fn signed_in(&mut self, there: impl Fn(Session) -> bool) {
+        for (s, e) in self.sessions.iter_mut().filter(|(s, _)| !there(**s)) {
+            self.news.extend(e.news.take().map(|(n, pause)| (*s, n, pause)));
+        }
         self.sessions.retain(|s, _| there(*s));
+    }
+
+    /// Sessions with a line for the log that waits for Windows' answer. The service has to go on looking at them, also
+    /// when the viewer has gone.
+    pub fn waiting(&self) -> impl Iterator<Item = Session> + '_ {
+        self.sessions.iter().filter(|(_, e)| e.news.is_some()).map(|(s, _)| *s)
     }
 
     /// Session, tries, and the pause in seconds.
@@ -270,6 +281,39 @@ mod tests {
             g.look(1, Some(true), T + 2 * ANSWER);
             assert_eq!(g.take_news(), [], "{asks}");
         }
+    }
+
+    #[test]
+    fn no_line_is_lost() {
+        let third = || {
+            let mut g = locked();
+            for _ in 0..2 {
+                guess(&mut g, T);
+            }
+            g.input(1, &key(4), T).unwrap();
+            g.input(1, &ENTER, T).unwrap();
+            assert_eq!(g.waiting().collect::<Vec<_>>(), [1]);
+            g
+        };
+        // Signed out, or the service stops.
+        let mut g = third();
+        g.signed_in(|_| false);
+        assert_eq!((g.take_news(), g.waiting().count()), (vec![(1, 3, 5)], 0));
+        // Nobody looked for a while, for example because the PC slept, and then somebody else has unlocked it.
+        let mut g = third();
+        g.look(1, Some(false), T + ANSWER);
+        assert_eq!((g.take_news(), g.waiting().count()), (vec![(1, 3, 5)], 0));
+        // At a prompt nothing is locked, and nothing says that the password was right.
+        let mut g = third();
+        g.look(1, Some(false), T);
+        g.input(1, &key(4), T).unwrap();
+        for _ in 0..FREE {
+            g.input(1, &key(4), T).ok();
+            g.input(1, &ENTER, T).ok();
+        }
+        g.take_news();
+        g.look(1, Some(false), T + ANSWER);
+        assert_eq!((g.take_news().len(), g.waiting().count()), (1, 0));
     }
 
     #[test]
