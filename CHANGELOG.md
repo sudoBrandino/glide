@@ -81,13 +81,16 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - When a PC you control shows an administrator prompt or its lock screen, the other computer now says
   which of the two it is. In 0.9.5 it only said that the PC is showing a protected screen. Needs this
   version on the PC only.
-- The logs no longer name the files you send or receive, only how many and how large they are. Earlier
-  versions wrote the names to the logs on your own computers, although the privacy policy said they
-  didn't. Nothing was uploaded. To remove the old names, quit Glide and delete
-  `~/Library/Logs/glide-host.log` and `glide-host.log.1` on the Mac, and `*.log` and `*.log.1` in
-  `%LOCALAPPDATA%\Glide` on the PC.
-- The PC's log no longer says which key was still held down when a session ended.
-- Uninstalling with `--purge` (Homebrew: `--zap`, Windows: `-Purge`) also removes all logs.
+- The logs no longer name the files you send or receive, only how many and how large they are. A PC's log
+  no longer says which keys were still held down when a session ended. Earlier versions wrote both to the
+  logs on your own computers, and for file names the privacy policy said they didn't. Nothing was uploaded.
+  - To remove what is there, quit Glide and delete `~/Library/Logs/glide-host.log` and `glide-host.log.1`
+    on the Mac, and `*.log` and `*.log.1` in `%LOCALAPPDATA%\Glide` on the PC.
+  - Removing Glide together with its data (`--purge`, Homebrew `--zap`, Windows `-Purge`) left the older
+    log file behind. Now it goes too.
+- Mac, controlling another computer: invisible characters and reversed text in that computer's name, or in
+  the names of its displays, no longer appear in the window's title, the menus and the saved list, and a
+  very long name is cut.
 
 ## [0.9.5] - 2026-12-23
 

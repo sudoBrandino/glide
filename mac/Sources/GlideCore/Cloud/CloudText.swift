@@ -81,6 +81,9 @@ public enum CloudText {
     /// A cloud-supplied id or reason for the local log (one line, no controls, capped).
     public static func loggable(_ s: String, max: Int = 80) -> String { clean(s, max: max) }
 
+    /// A computer's or display's name as another computer sent it, or as an older version saved it.
+    public static func deviceName(_ s: String) -> String { clean(s, max: 128) }
+
     /// `clean`, or `fallback` when nothing is left.
     public static func name(_ s: String, fallback: String, max: Int = maxName) -> String {
         let t = clean(s, max: max)
