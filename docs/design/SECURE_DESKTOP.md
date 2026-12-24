@@ -597,8 +597,9 @@ Glide.
 - **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
   the last Enter: End, Shift+Home and Backspace, in the window that got the keys and only while that is in front on
   the secure desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper
-  sends Escape, which says no to a prompt but leaves the lock screen's field as it is, and after a new look it goes
-  round all buttons with Shift+Tab and does the same at each. Otherwise the next person at the PC could finish it, or look at it with the eye beside the field. Caps
+  also sends Escape, which says no to a prompt but leaves the lock screen's field as it is, and after a new look it goes
+  round all buttons with Shift+Tab and does the same at each. While something else is open above the field, it
+  waits, and the next viewer gets no picture and no input until this is done. Otherwise the next person at the PC could finish it, or look at it with the eye beside the field. Caps
   Lock comes back at the same time. The service gives the helper half a second for this before it ends it. If the
   helper hangs or crashes, the letters stay in the field, as they do when someone walks away from the keyboard, until
   Windows goes back to its clock.

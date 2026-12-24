@@ -35,8 +35,10 @@ const SAY: Duration = Duration::from_millis(200);
 const PICTURE: Duration = Duration::from_millis(100);
 /// The service has this long to take a message.
 const PATIENCE: Duration = Duration::from_secs(2);
-/// So long after Escape, what it closes is gone. Shorter than the service waits for the end of this program.
-const ESCAPED: Duration = Duration::from_millis(150);
+/// So long after Escape, what it closes is gone.
+const ESCAPED: Duration = Duration::from_millis(100);
+/// How long the field is tried. With the last pause and look less than the service waits for the end of this program.
+const CLEARING: Duration = Duration::from_millis(250);
 
 type EachWindow = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
 
@@ -275,6 +277,8 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
     // What the service said last: the window whose pictures it wants, whether it wants a whole one now, what the viewer is
     // called, and whether the broker still reads the picture in the memory.
     let (mut show, mut fresh, mut name, mut reading) = (0, false, String::new(), false);
+    // What the viewer before has typed is still there: the next one sees nothing and types nothing until it has gone.
+    let mut clearing = false;
     loop {
         let at = tick();
         let look = eyes.look();
@@ -290,7 +294,12 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
         }
         rules.menu(&look, at).into_iter().for_each(|w| hands.close(w));
         if look.winlogon == Some(true) {
-            let now = Now { at, prompt: helper.prompt().map(|p| p.0), hits: true, line: true, caps: hands.caps() };
+            let now = Now { at, prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
+            // Something was open above the field when the viewer changed, and may have gone now.
+            if clearing {
+                hands.send(&rules.clear(&now, |k| hands.down(k)), &Display::default());
+                clearing = rules.more_to_clear();
+            }
             hands.send(&rules.rest(&now), &Display::default());
         }
         // How long it has been elsewhere changes all the time, and isn't news.
@@ -306,7 +315,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
             _ => line.hide(),
         }
         let due = fresh || last_picture.is_none_or(|t| t.elapsed() >= PICTURE);
-        if let Some((prompt, display)) = helper.prompt().filter(|(n, _)| *n == show && due && !reading && line.names(&name)) {
+        if let Some((prompt, display)) = helper.prompt().filter(|(n, _)| *n == show && due && !reading && !clearing && line.names(&name)) {
             last_picture = Some(Instant::now());
             let size = picture_size(display.width, display.height);
             if canvas.as_ref().is_none_or(|c| c.size != size) {
@@ -343,7 +352,10 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 ToHelper::Viewer(n) => name = n.to_string(),
                 ToHelper::Taken => reading = false,
                 ToHelper::DropSeen => rules.seen(),
-                ToHelper::Clear => clear(&mut eyes, &mut helper, &hands, &mut rules),
+                ToHelper::Clear => {
+                    clear(&mut eyes, &mut helper, &hands, &mut rules);
+                    clearing = rules.more_to_clear();
+                }
                 ToHelper::End => {
                     clear(&mut eyes, &mut helper, &hands, &mut rules);
                     hands.release();
@@ -352,7 +364,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 ToHelper::Input { prompt, at, input } => {
                     // The viewer can have changed since the line was drawn, and another window can have come above it.
                     let named = line.names(&name) && line.raise();
-                    if !give(&mut eyes, &mut helper, &mut hands, &mut rules, named, prompt, at, input) {
+                    if clearing || !give(&mut eyes, &mut helper, &mut hands, &mut rules, named, prompt, at, input) {
                         say(FromHelper::Dropped)?;
                     }
                 }
@@ -371,7 +383,7 @@ fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut 
         _ => (0, None),
     };
     let display = helper.prompt().map(|p| p.1).unwrap_or_default();
-    let now = Now { at: tick(), prompt: front, hits: front.is_some() && hands.hits(&input, &display, pid), line, caps: hands.caps() };
+    let now = Now { at: tick(), prompt: front, program: helper.process(), hits: front.is_some() && hands.hits(&input, &display, pid), line, caps: hands.caps() };
     match rules.input(prompt, at, input, &now, clock(), |k| hands.down(k)) {
         Do::Nothing => true,
         Do::Drop => false,
@@ -386,21 +398,22 @@ fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut 
     }
 }
 
-/// Takes back what a viewer typed and didn't send, if its window is still in front on this desktop.
+/// Takes back what a viewer typed and didn't send, if its window is still in front on this desktop. Something can be open
+/// above it for a moment, so this tries for a while.
 fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &Hands, rules: &mut Rules) {
-    let mut now = || {
+    let began = Instant::now();
+    loop {
         let look = eyes.look();
-        let prompt = if let View::Open { prompt, .. } = helper.look(&look, tick()) { Some(prompt) } else { None };
+        helper.look(&look, tick());
         // Otherwise input would go nowhere: Windows gives none to a desktop from a program on another.
-        (look.winlogon == Some(true)).then(|| Now { at: tick(), prompt, hits: true, line: true, caps: hands.caps() })
-    };
-    let Some(first) = now() else { return };
-    hands.send(&rules.clear(&first, |k| hands.down(k)), &Display::default());
-    if rules.more_to_clear() {
-        std::thread::sleep(ESCAPED);
-        if let Some(then) = now() {
-            hands.send(&rules.clear_all(&then), &Display::default());
+        if look.winlogon == Some(true) {
+            let now = Now { at: tick(), prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
+            hands.send(&rules.clear(&now, |k| hands.down(k)), &Display::default());
         }
+        if !rules.more_to_clear() || began.elapsed() > CLEARING {
+            return;
+        }
+        std::thread::sleep(ESCAPED);
     }
 }
 

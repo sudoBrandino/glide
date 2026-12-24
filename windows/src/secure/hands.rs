@@ -3,6 +3,7 @@
 
 use super::helper::{Look, Program};
 use super::pipe_b::Tick;
+use super::helper::Process;
 use super::wire::{Button, Input, MOD_ALT, MOD_ALTGR, MOD_CTRL, MOD_SHIFT};
 use crate::hid::HID_CAPSLOCK;
 use crate::host::input::{hid_to_key, KeyCode};
@@ -41,6 +42,8 @@ pub struct Now {
     pub at: Tick,
     /// The number of the window that would get it. None: no window that may have any.
     pub prompt: Option<u64>,
+    /// The program that it belongs to. None also means that Glide doesn't know.
+    pub program: Option<Process>,
     /// For a click or the wheel: the window under that point belongs to the same program.
     pub hits: bool,
     /// The line on the screen names this viewer: whoever sits at the PC can see who types.
@@ -68,12 +71,13 @@ pub struct Hands {
     caps: bool,
     /// The last time that it was pressed here, and the state it has since.
     pressed: Option<(Tick, bool)>,
-    /// The window with text in it that no Enter has sent off yet; 0: none. And whether something else may have the
-    /// focus there since: then an Enter can have done anything.
-    typed: u64,
+    /// The program with text in a field that no Enter has sent off yet. Not the window's number: that is a new one after
+    /// something was open above it. And whether something else may have the focus there since: then an Enter can have
+    /// done anything.
+    typed: Option<Process>,
     moved: bool,
-    /// The window that `clear_all` is for.
-    everywhere: u64,
+    /// The next `clear` goes round all buttons.
+    round: bool,
     /// The last input: on the helper's clock, and as Windows writes the time a process began.
     last: Option<(Tick, u64)>,
 }
@@ -117,10 +121,12 @@ impl Hands {
                 let Some(key) = key(usage) else { return Do::Nothing };
                 // Alt with a letter can be the short way to a button.
                 let plain = modifiers & (MOD_ALT | MOD_CTRL) == 0;
+                self.round = false;
                 if text(usage) {
-                    (self.typed, self.moved) = (prompt, self.moved && self.typed == prompt || !plain);
+                    self.moved = self.moved && self.typed == now.program || !plain;
+                    self.typed = now.program;
                 } else if ENTER.contains(&usage) && plain && !self.moved {
-                    self.typed = 0;
+                    self.typed = None;
                 } else if !ENTER.contains(&usage) {
                     // Enter on the eye beside the field only shows what is in it.
                     self.moved |= !matches!(usage, HOME | END) || !plain;
@@ -139,7 +145,7 @@ impl Hands {
             }
             Input::Pointer { x, y } => events.push(Event::Move(x, y)),
             Input::Click { x, y, button } => {
-                self.moved = true;
+                (self.moved, self.round) = (true, false);
                 events.extend(self.caps_back(now));
                 events.extend([Event::Move(x, y), Event::Button(button, true), Event::Button(button, false)]);
             }
@@ -151,43 +157,40 @@ impl Hands {
     }
 
     /// The viewer goes, or another one comes. What it typed last must not stay for whoever is next: half a password in
-    /// the field, or all of it with an eye beside it that shows it. Only in the window that got it, while that is in
+    /// the field, or all of it with an eye beside it that shows it. Only in the program that got it, while that is in
     /// front. By keys that are the same on every keyboard layout, unlike Ctrl+A.
     ///
-    /// If something else may have the focus, this is only Escape, which says no to a prompt and closes what is open over
-    /// the lock screen. `clear_all` has to follow after a new look.
+    /// If something else may have the focus, the field can be anywhere among the buttons. Then there is Escape as well,
+    /// which says no to a prompt and closes what is open over the lock screen. The next call goes round all buttons and
+    /// does the same at each. There these keys do nothing. In a list of accounts they may choose another one, and then
+    /// the field goes with what is in it.
+    ///
+    /// To be called again after a new look, as long as there is `more_to_clear`.
     pub fn clear(&mut self, now: &Now, down: impl Fn(u16) -> bool) -> Vec<Event> {
-        let typed = std::mem::take(&mut self.typed);
         let mut events = vec![];
-        if typed != 0 && now.prompt == Some(typed) {
-            let key = |usage, down| hid_to_key(usage).map(|k| Event::Key(k, down));
-            events.extend(MODIFIERS.filter(|m| down(*m)).filter_map(|m| key(m, false)));
-            if self.moved {
-                events.extend([key(ESCAPE, true), key(ESCAPE, false)].into_iter().flatten());
-                self.everywhere = typed;
+        if self.typed.is_some() && self.typed == now.program {
+            events.extend(MODIFIERS.filter(|m| down(*m)).flat_map(|m| keys(&[(m, false)])));
+            if self.round {
+                events.extend((0..STOPS).flat_map(|_| [keys(&[(0xE1, true), (TAB, true), (TAB, false), (0xE1, false)]), keys(EMPTY)]).flatten());
             } else {
-                events.extend(empty());
+                events.extend(keys(EMPTY));
             }
+            if self.moved && !self.round {
+                events.extend(keys(&[(ESCAPE, true), (ESCAPE, false)]));
+                self.round = true;
+            } else {
+                self.typed = None;
+            }
+        } else if now.program.is_some() {
+            // It has ended, and the field with it.
+            self.typed = None;
         }
-        self.moved = false;
         events.extend(self.caps_back(now));
         events
     }
 
-    /// Whether `clear_all` has to follow.
     pub fn more_to_clear(&self) -> bool {
-        self.everywhere != 0
-    }
-
-    /// The field can be anywhere among the buttons: goes round all of them, and empties each. On a button these keys do
-    /// nothing. In a list of accounts they may choose another one, and then the field goes with what is in it.
-    pub fn clear_all(&mut self, now: &Now) -> Vec<Event> {
-        let typed = std::mem::take(&mut self.everywhere);
-        if typed == 0 || now.prompt != Some(typed) {
-            return vec![];
-        }
-        let back = || [(0xE1, true), (TAB, true), (TAB, false), (0xE1, false)].into_iter().filter_map(|(u, down)| Some(Event::Key(hid_to_key(u)?, down)));
-        (0..STOPS).flat_map(|_| back().chain(empty())).collect()
+        self.typed.is_some()
     }
 
     /// The input is over, but the desktop is still there: puts Caps Lock back.
@@ -230,8 +233,10 @@ impl Hands {
 }
 
 /// Empties the field that has the focus.
-fn empty() -> impl Iterator<Item = Event> {
-    [(END, true), (END, false), (0xE1, true), (HOME, true), (HOME, false), (0xE1, false), (BACKSPACE, true), (BACKSPACE, false)].into_iter().filter_map(|(u, down)| Some(Event::Key(hid_to_key(u)?, down)))
+const EMPTY: &[(u16, bool)] = &[(END, true), (END, false), (0xE1, true), (HOME, true), (HOME, false), (0xE1, false), (BACKSPACE, true), (BACKSPACE, false)];
+
+fn keys(all: &[(u16, bool)]) -> Vec<Event> {
+    all.iter().filter_map(|(usage, down)| Some(Event::Key(hid_to_key(*usage)?, *down))).collect()
 }
 
 /// Whether this key writes into a field, or takes something out of it. Everything else can lead away from it.
@@ -281,7 +286,7 @@ mod tests {
         h
     }
     fn now(at: Tick) -> Now {
-        Now { at, prompt: Some(7), hits: true, line: true, caps: false }
+        Now { at, prompt: Some(7), program: Some((70, 1)), hits: true, line: true, caps: false }
     }
     fn press(usage: u16) -> Vec<Event> {
         let k = hid_to_key(usage).unwrap();
@@ -413,14 +418,18 @@ mod tests {
         };
         let mut h = typed(&[A]);
         assert_eq!(h.clear(&now(T), up), cleared());
-        assert_eq!(h.clear(&now(T), up), [], "once");
-        for (what, inputs, prompt) in [
-            ("nothing was typed", vec![click, key(TAB)], Some(7)),
-            ("Enter took it", vec![A, ENTER_KEY], Some(7)),
-            ("another window", vec![A], Some(8)),
-            ("the desktop, or no window", vec![A], None),
+        assert_eq!((h.more_to_clear(), h.clear(&now(T), up)), (false, vec![]), "once");
+        for (what, inputs, program, more) in [
+            ("nothing was typed", vec![click, key(TAB)], Some((70, 1)), false),
+            ("Enter took it", vec![A, ENTER_KEY], Some((70, 1)), false),
+            ("another program", vec![A], Some((71, 1)), false),
+            ("one with the same number, later", vec![A], Some((70, 2)), false),
+            ("the desktop, or something above it", vec![A], None, true),
         ] {
-            assert_eq!(typed(&inputs).clear(&Now { prompt, ..now(T) }, up), [], "{what}");
+            let mut h = typed(&inputs);
+            assert_eq!((h.clear(&Now { program, ..now(T) }, up), h.more_to_clear()), (vec![], more), "{what}");
+            // Its window has another number after that.
+            assert_eq!(h.clear(&Now { prompt: Some(8), ..now(T) }, up), if more { cleared() } else { vec![] }, "{what}");
         }
         // The focus can be elsewhere: on the eye, on another field, on another account.
         for (what, inputs, away) in [
@@ -438,28 +447,31 @@ mod tests {
             ("after an Enter in the field", vec![key(TAB), A, ENTER_KEY, A], false),
         ] {
             let mut h = typed(&inputs);
-            assert_eq!(h.clear(&now(T), up), if away { press(ESCAPE) } else { cleared() }, "{what}");
-            assert_eq!(h.more_to_clear(), away);
+            assert_eq!(h.clear(&now(T), up), if away { [cleared(), press(ESCAPE)].concat() } else { cleared() }, "{what}");
+            assert_eq!(h.more_to_clear(), away, "{what}");
             let round = if away { [vec![shift(true)], press(TAB), vec![shift(false)], cleared()].concat().repeat(STOPS) } else { vec![] };
-            assert_eq!(h.clear_all(&now(T)), round, "{what}");
-            assert_eq!((h.clear_all(&now(T)), h.clear(&now(T), up)), (vec![], vec![]), "once");
+            assert_eq!((h.clear(&now(T), up), h.more_to_clear()), (round, false), "{what}");
         }
         // Escape was enough: the prompt has gone.
-        for prompt in [Some(8), None] {
-            let mut h = typed(&[A, click]);
-            h.clear(&now(T), up);
-            assert_eq!(h.clear_all(&Now { prompt, ..now(T) }), []);
-        }
+        let mut h = typed(&[A, click]);
+        h.clear(&now(T), up);
+        assert_eq!(h.clear(&Now { program: None, ..now(T) }, up), []);
+        assert_eq!((h.clear(&Now { program: Some((71, 1)), ..now(T) }, up), h.more_to_clear()), (vec![], false));
+        // Another viewer types before the round: its letters have to be cleared from the start again.
+        let mut h = typed(&[A, click]);
+        h.clear(&now(T), up);
+        send(&mut h, A, now(T));
+        assert_eq!(h.clear(&now(T), up), [cleared(), press(ESCAPE)].concat());
         // Also after the service has taken the window away, after a drop, and with a key held at the PC.
         let mut h = typed(&[A]);
         h.open(0);
         assert_eq!(send(&mut h, A, now(T)), Do::Drop);
         assert_eq!(h.clear(&now(T), |u| u == 0xE1), [vec![shift(false)], cleared()].concat());
         // Caps Lock comes back too, wherever the field is.
-        for (prompt, first) in [(Some(7), cleared()), (Some(8), vec![])] {
+        for (program, first) in [(Some((70, 1)), cleared()), (Some((71, 1)), vec![])] {
             let mut h = hands();
             send(&mut h, A, Now { caps: true, ..now(T) });
-            assert_eq!(h.clear(&Now { prompt, ..now(T + SETTLE) }, up), [first, press(HID_CAPSLOCK)].concat());
+            assert_eq!(h.clear(&Now { program, ..now(T + SETTLE) }, up), [first, press(HID_CAPSLOCK)].concat());
         }
     }
 

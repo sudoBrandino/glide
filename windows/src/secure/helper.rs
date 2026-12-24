@@ -20,6 +20,9 @@ pub struct Window {
     pub began: u64,
 }
 
+/// A process: its number, and when it began.
+pub type Process = (u32, u64);
+
 /// The display that a window is on, in the desktop's pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Display {
@@ -113,6 +116,11 @@ impl<R: FnMut() -> u64> Helper<R> {
             }
         };
         View::Open { program: shown.2, pid: shown.0.pid, prompt }
+    }
+
+    /// The program that the window in front belongs to.
+    pub fn process(&self) -> Option<Process> {
+        self.shown.map(|((w, _, _), _)| (w.pid, w.began))
     }
 
     /// The number of the window in front, and its display.
