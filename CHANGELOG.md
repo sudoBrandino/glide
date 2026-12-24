@@ -42,6 +42,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
   the window says so after 3 seconds. Before, the picture just stood still for up to 15 seconds.
 - Linux computer being controlled: scrolling with a touchpad follows that computer's touchpad settings. On
   Omarchy, pages in Chrome moved almost four times as far as on a Mac; now it's one and a half times.
+- Linux computer being controlled: a key held down while the viewer disconnects no longer stays pressed. Before,
+  a program there could go on typing the letter.
 - Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
 - Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
   message is no longer cut off. Both follow when you change the window's width.

@@ -91,7 +91,8 @@ impl Injector {
     }
 
     fn release(&mut self, r: Release) {
-        // The desktop drops what a lost connection's devices held, so there is nothing to retry.
+        // Nothing to retry if this fails: the devices went with the connection. (Hyprland then releases
+        // held buttons itself, but keys only with `release_pressed_on_close`, which is off by default.)
         self.with(|d| match r {
             Release::Key(u) => d.key(u, false),
             Release::Button(b) => d.button(b, false),
