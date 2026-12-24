@@ -2,12 +2,15 @@
 //! is sent and applied, echo suppression and the privacy rules. The platform reads and writes the
 //! clipboard, and names each state of it with a marker that changes when the content does.
 
+use super::files::SessionFiles;
 use super::log;
 use crate::clipboard::{content_hash, data_hash, png_refusal, EchoGuard, LocalClip};
 use crate::net::Sender;
 use crate::protocol::{
     ClipboardData, ClipboardPrivacy, HostMsg, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_PRIVACY, CLIP_CAPS_TEXT, CLIP_FORMAT_PNG,
 };
+use std::path::PathBuf;
+use std::sync::Arc;
 
 /// host.json `"clipboard": {"enabled": true, "syncConcealed": false}`, as on the Mac.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +64,10 @@ pub struct ClipSync {
     /// Of what `incoming` returned, for `applied`: its hash, whether it is an image, its size.
     incoming: Option<(u64, bool, usize)>,
     on_transfer: Option<OnTransfer>,
+    /// Negotiated: copied files are announced (§6.7).
+    files: Option<Arc<SessionFiles>>,
+    /// The viewer was told about files that are still on the clipboard.
+    announced: bool,
 }
 
 /// Told about content that was sent or applied, for the audit of managed sessions
@@ -70,11 +77,15 @@ pub type OnTransfer = Box<dyn Fn(bool, bool, usize) + Send>;
 impl ClipSync {
     /// `privacy`: the viewer has CAP_CLIPBOARD_PRIVACY.
     pub fn new(tx: Sender, privacy: bool, sync_concealed: bool, to_viewer: bool) -> ClipSync {
-        ClipSync { tx, guard: EchoGuard::default(), seq: 0, privacy, sync_concealed, to_viewer, wayland: false, sent_secret: false, incoming: None, on_transfer: None }
+        ClipSync { tx, guard: EchoGuard::default(), seq: 0, privacy, sync_concealed, to_viewer, wayland: false, sent_secret: false, incoming: None, on_transfer: None, files: None, announced: false }
     }
 
     pub fn on_transfer(&mut self, f: OnTransfer) {
         self.on_transfer = Some(f);
+    }
+
+    pub fn with_files(&mut self, files: Arc<SessionFiles>) {
+        self.files = Some(files).filter(|f| self.to_viewer && f.announces());
     }
 
     fn transferred(&self, to_host: bool, image: bool, bytes: usize) {
@@ -96,6 +107,42 @@ impl ClipSync {
         self.guard.baseline(marker);
         let formats = CLIP_CAPS_TEXT | CLIP_CAPS_PNG | if self.privacy { CLIP_CAPS_PRIVACY } else { 0 };
         let _ = self.tx.send_plaintext(&HostMsg::ClipboardCaps { formats, max_bytes: CLIPBOARD_MAX_BYTES as u32 }.encode());
+        if let Some(f) = &self.files {
+            f.begin(true);
+        }
+    }
+
+    /// The clipboard changed, to copied files, marked as a secret or not. True = read their paths
+    /// and call `files`. False also where `changed` should be asked instead: this viewer can't paste
+    /// them.
+    pub fn changed_to_files(&mut self, marker: u64, concealed: bool) -> bool {
+        if self.files.is_none() || !self.guard.changed(marker) {
+            return false;
+        }
+        if concealed && !self.sync_concealed {
+            log("clipboard: files marked as a secret, not announced");
+            self.withdraw();
+            return false;
+        }
+        true
+    }
+
+    /// The clipboard holds these files (none = they couldn't be read) at `marker`.
+    pub fn files(&mut self, paths: Vec<PathBuf>, marker: u64) {
+        self.guard.baseline(marker);
+        let Some(f) = self.files.as_ref().filter(|_| !paths.is_empty()) else { return self.withdraw() };
+        f.announce(paths);
+        self.announced = true;
+        // The viewer's clipboard has them now: the content before them would be a new copy.
+        self.guard.forget();
+    }
+
+    fn withdraw(&mut self) {
+        if std::mem::take(&mut self.announced) {
+            if let Some(f) = &self.files {
+                f.withdraw();
+            }
+        }
     }
 
     /// The clipboard changed, to content marked as a secret or not. True = read it and call
@@ -104,6 +151,7 @@ impl ClipSync {
         if !self.guard.changed(marker) || !self.to_viewer {
             return false;
         }
+        self.withdraw();
         if concealed && !(self.sync_concealed && self.privacy) {
             log("clipboard: content marked as a secret, not sent");
             return false;
@@ -129,7 +177,11 @@ impl ClipSync {
 
     /// The clipboard is empty.
     pub fn emptied(&mut self, marker: u64) {
-        if !self.guard.changed(marker) || !self.to_viewer || !self.privacy {
+        if !self.guard.changed(marker) || !self.to_viewer {
+            return;
+        }
+        self.withdraw();
+        if !self.privacy {
             return;
         }
         if std::mem::take(&mut self.sent_secret) || !self.wayland {
@@ -177,6 +229,7 @@ impl ClipSync {
     /// The clipboard now holds what `incoming` returned, at `marker`.
     pub fn applied(&mut self, marker: u64) {
         self.sent_secret = false;
+        self.withdraw();
         let hash = match self.incoming.take() {
             Some((hash, image, bytes)) => {
                 self.transferred(true, image, bytes);
@@ -242,6 +295,30 @@ pub(crate) mod tests {
             }
             v
         }
+    }
+
+    struct NoDesk;
+
+    impl crate::host::files::FileDesk for NoDesk {
+        fn download_dir(&self, _: Option<&str>) -> PathBuf {
+            std::env::temp_dir()
+        }
+        fn copied(&self) -> Result<crate::host::files::OnClipboard, String> {
+            Ok(Default::default())
+        }
+        fn locked(&self) -> bool {
+            false
+        }
+    }
+
+    /// Lets the viewer of `c`, not started yet, paste copied files.
+    pub(crate) fn with_files(c: &mut ClipSync) -> crate::host::files::Ending {
+        use crate::host::files::*;
+        let caps = crate::protocol::CAP_CLIPBOARD | crate::protocol::CAP_FILES | crate::protocol::CAP_FILE_CLIP;
+        let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None };
+        let f = SessionFiles::start(Arc::new(NoDesk), &FileOptions::default(), ClipOptions::default(), &c.tx, info).unwrap();
+        c.with_files(f.clone());
+        Ending(Some(f))
     }
 
     fn text(s: &str) -> LocalClip {
@@ -387,6 +464,79 @@ pub(crate) mod tests {
         assert!(!c.changed(2, false));
         c.emptied(3);
         assert_eq!(p.got(), []);
+    }
+
+    #[test]
+    fn a_clipboard_kept_to_itself_gives_no_files() {
+        use crate::host::files::*;
+        use crate::protocol::{FileMsg, FILE_CAPS_RECEIVE};
+        let (c, mut p) = Peer::sync(true, false, true);
+        let caps = crate::protocol::CAP_CLIPBOARD | crate::protocol::CAP_FILES | crate::protocol::CAP_FILE_CLIP;
+        let start = |receive| {
+            let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None };
+            let clip = ClipOptions { enabled: false, ..ClipOptions::default() };
+            SessionFiles::start(Arc::new(NoDesk), &FileOptions { receive, ..FileOptions::default() }, clip, &c.tx, info)
+        };
+        assert!(start(false).is_none(), "nothing left to do");
+        let f = start(true).unwrap();
+        let _end = Ending(Some(f.clone()));
+        assert!(!f.announces());
+        f.begin(false);
+        f.on_message(FileMsg::Pull); // it asks anyway
+        assert!(matches!(
+            &p.got()[..],
+            [HostMsg::File(FileMsg::Caps { flags: FILE_CAPS_RECEIVE, .. }), HostMsg::File(FileMsg::PullResult { status: crate::files::status::DECLINED, .. })]
+        ));
+    }
+
+    #[test]
+    fn copied_files_are_announced_until_something_replaces_them() {
+        use crate::protocol::FileMsg;
+        let clip = |clip, items| HostMsg::File(FileMsg::Clip { clip, items });
+        let (mut c, mut p) = Peer::new(true, false, true);
+        let _files = with_files(&mut c);
+        c.start(1);
+        assert!(matches!(&p.got()[..], [HostMsg::ClipboardCaps { .. }, HostMsg::File(FileMsg::Caps { flags: 7, .. })]));
+        assert!(!c.changed_to_files(1, false), "copied before the session");
+        assert!(c.changed(2, false));
+        c.local(text("hi"), false, 2);
+        p.got();
+        assert!(c.changed_to_files(3, false));
+        c.files(vec!["a".into(), "b".into()], 4);
+        assert!(!c.changed_to_files(4, false), "reading them changed the marker");
+        assert_eq!(p.got(), [clip(1, 2)]);
+        // The same text as before the files is a new copy.
+        assert!(c.changed(5, false));
+        c.local(text("hi"), false, 5);
+        assert_eq!(p.got(), [clip(2, 0), HostMsg::Clipboard(ClipboardData { seq: 2, ..data("hi") })]);
+
+        let announce = |c: &mut ClipSync, m| {
+            assert!(c.changed_to_files(m, false));
+            c.files(vec!["a".into()], m);
+        };
+        // Replaced by files that can't be read, a secret, secret files, nothing, or the viewer's copy.
+        announce(&mut c, 10);
+        assert!(c.changed_to_files(11, false));
+        c.files(vec![], 11);
+        assert_eq!(p.got(), [clip(3, 1), clip(4, 0)]);
+        announce(&mut c, 12);
+        assert!(!c.changed(13, true));
+        assert_eq!(p.got(), [clip(5, 1), clip(6, 0)]);
+        announce(&mut c, 14);
+        assert!(!c.changed_to_files(15, true));
+        assert_eq!(p.got(), [clip(7, 1), clip(8, 0)]);
+        announce(&mut c, 16);
+        c.emptied(17);
+        assert_eq!(p.got()[..2], [clip(9, 1), clip(10, 0)]);
+        announce(&mut c, 18);
+        assert!(c.incoming(data("new"), ClipboardPrivacy::Ordinary, 18).is_some());
+        c.applied(100);
+        assert_eq!(p.got(), [clip(11, 1), clip(12, 0)]);
+
+        // Not negotiated: the platform goes on as if they weren't files.
+        let (mut c, _p) = Peer::sync(true, false, true);
+        assert!(!c.changed_to_files(2, false));
+        assert!(c.changed(2, false));
     }
 
     #[test]

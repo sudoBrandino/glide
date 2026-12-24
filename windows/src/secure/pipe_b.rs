@@ -13,6 +13,9 @@ use super::wire::{Access, Kind, Malformed, Screen, Why};
 pub const VERSION: u32 = 1;
 pub const SIZE: usize = 256;
 
+/// Milliseconds since the PC started, on the clock that both services see.
+pub type Tick = u64;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToService {
     Hello { version: u32 },
@@ -27,9 +30,13 @@ pub enum ToService {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FromService {
     Hello { version: u32 },
+    /// This account is signed in to the session now; None = nobody any more. After `Hello` all of them,
+    /// then every change.
+    SignedIn { session: Session, account: Option<String> },
     /// Which screen it shows. It counts only for the `Viewer` message with this `watch`: the answer to
-    /// an earlier one can still be on its way when the viewer changes.
-    Screen { session: Session, watch: u32, screen: Screen },
+    /// an earlier one can still be on its way when the viewer changes. `at` is from before the service
+    /// looked, so however long that and the way here took, the broker knows how old it is.
+    Screen { session: Session, watch: u32, at: Tick, screen: Screen },
     /// Key or list changed: read them again.
     ListChanged,
     Removed { ticket: u32, was: Was },
@@ -60,6 +67,13 @@ impl Put {
     fn u32(self, n: u32) -> Put {
         self.bytes(&n.to_le_bytes())
     }
+    fn u64(self, n: u64) -> Put {
+        self.bytes(&n.to_le_bytes())
+    }
+    fn account(self, a: &str) -> Put {
+        let a = if is_sid(a) { a } else { "" };
+        self.bytes(&[a.len() as u8]).bytes(a.as_bytes())
+    }
     fn key(self, k: &Option<Key>) -> Put {
         self.bytes(&[k.is_some() as u8]).bytes(&k.unwrap_or_default())
     }
@@ -78,6 +92,9 @@ impl Take<'_> {
     }
     fn u32(&mut self) -> u32 {
         u32::from_le_bytes(self.bytes())
+    }
+    fn u64(&mut self) -> u64 {
+        u64::from_le_bytes(self.bytes())
     }
     fn flag(&mut self) -> Result<bool, Malformed> {
         match self.u8() {
@@ -118,10 +135,7 @@ impl ToService {
             ToService::Hello { version } => Put::new(1).u32(*version),
             ToService::Viewer { session, watch, viewer } => Put::new(2).u32(*session).u32(*watch).key(viewer),
             ToService::Alive { session, watch } => Put::new(3).u32(*session).u32(*watch),
-            ToService::Remove { ticket, account, viewer } => {
-                let a = if is_sid(account) { account.as_str() } else { "" };
-                Put::new(4).u32(*ticket).key(viewer).bytes(&[a.len() as u8]).bytes(a.as_bytes())
-            }
+            ToService::Remove { ticket, account, viewer } => Put::new(4).u32(*ticket).key(viewer).account(account),
         }
         .0
     }
@@ -144,8 +158,12 @@ impl FromService {
     pub fn encode(&self) -> [u8; SIZE] {
         match self {
             FromService::Hello { version } => Put::new(1).u32(*version),
-            FromService::Screen { session, watch, screen: s } => {
-                Put::new(3).u32(*session).u32(*watch).bytes(&s.prompt.to_le_bytes()).bytes(&[s.kind as u8, s.access as u8, s.why as u8])
+            FromService::SignedIn { session, account } => {
+                let m = Put::new(2).u32(*session).bytes(&[account.is_some() as u8]);
+                if let Some(a) = account { m.account(a) } else { m }
+            }
+            FromService::Screen { session, watch, at, screen: s } => {
+                Put::new(3).u32(*session).u32(*watch).u64(*at).u64(s.prompt).bytes(&[s.kind as u8, s.access as u8, s.why as u8])
             }
             FromService::ListChanged => Put::new(4),
             FromService::Removed { ticket, was } => Put::new(5).u32(*ticket).bytes(&[*was as u8]),
@@ -157,8 +175,12 @@ impl FromService {
         let mut t = Take(&m[1..]);
         let msg = match m[0] {
             1 => FromService::Hello { version: t.u32() },
+            2 => {
+                let session = t.u32();
+                FromService::SignedIn { session, account: if t.flag()? { Some(t.account()?) } else { None } }
+            }
             3 => {
-                let (session, watch, prompt) = (t.u32(), t.u32(), u64::from_le_bytes(t.bytes()));
+                let (session, watch, at, prompt) = (t.u32(), t.u32(), t.u64(), t.u64());
                 let kind = match t.u8() {
                     0 => Kind::Desktop,
                     1 => Kind::Prompt,
@@ -185,7 +207,7 @@ impl FromService {
                 if !screen.is_valid() {
                     return Err(Malformed("impossible screen"));
                 }
-                FromService::Screen { session, watch, screen }
+                FromService::Screen { session, watch, at, screen }
             }
             4 => FromService::ListChanged,
             5 => {
@@ -220,15 +242,17 @@ mod tests {
             ToService::Viewer { session: 3, watch: 6, viewer: None },
             ToService::Alive { session: u32::MAX, watch: 6 },
             ToService::Remove { ticket: 9, account: KIM.into(), viewer: Some([1; 32]) },
-            ToService::Remove { ticket: 9, account: longest, viewer: None },
+            ToService::Remove { ticket: 9, account: longest.clone(), viewer: None },
         ] {
             assert_eq!(ToService::decode(&m.encode()), Ok(m));
         }
         for m in [
             FromService::Hello { version: 1 },
-            FromService::Screen { session: 1, watch: 6, screen: Screen::DESKTOP },
-            FromService::Screen { session: 1, watch: 6, screen: Screen::open(Kind::Lock, 77) },
-            FromService::Screen { session: 1, watch: 6, screen: Screen::closed(Kind::Prompt, Why::Policy) },
+            FromService::SignedIn { session: 3, account: Some(longest) },
+            FromService::SignedIn { session: 3, account: None },
+            FromService::Screen { session: 1, watch: 6, at: 5, screen: Screen::DESKTOP },
+            FromService::Screen { session: 1, watch: 6, at: u64::MAX, screen: Screen::open(Kind::Lock, 77) },
+            FromService::Screen { session: 1, watch: 6, at: 0, screen: Screen::closed(Kind::Prompt, Why::Policy) },
             FromService::ListChanged,
             FromService::Removed { ticket: 4, was: Was::NotSaved },
         ] {

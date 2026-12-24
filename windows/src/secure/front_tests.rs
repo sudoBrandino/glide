@@ -24,13 +24,31 @@ struct Pc {
     closed: Vec<Pipe>,
     service: Vec<ToService>,
     read_list: usize,
+    /// Who each place is open for, or that it was shut.
+    places: Vec<(usize, Option<String>)>,
 }
 
+/// The service's clock now.
+const TICK: Tick = 1_000_000;
+
 impl Pc {
+    /// Kim is signed in to session 1.
     fn new() -> Pc {
-        let mut pc = Pc { f: Front::new(secret(100), list()), now: Instant::now(), read: HashMap::new(), closed: vec![], service: vec![], read_list: 0 };
-        pc.did(|f, _| f.service(true));
+        // Room for what happened before, also on a PC that has just started.
+        let now = Instant::now() + Duration::from_secs(3600);
+        let mut pc = Pc { f: Front::new(secret(100), list(), 3), now, read: HashMap::new(), closed: vec![], service: vec![], read_list: 0, places: vec![] };
+        pc.signed_in(1, Some(KIM));
+        assert_eq!(pc.opened(), [(0, Some(KIM.into()))]);
         pc
+    }
+    fn hears(&mut self, m: FromService) {
+        self.did(|f, now| f.from_service(m, now, TICK));
+    }
+    fn signed_in(&mut self, session: Session, account: Option<&str>) {
+        self.hears(FromService::SignedIn { session, account: account.map(String::from) });
+    }
+    fn opened(&mut self) -> Vec<(usize, Option<String>)> {
+        std::mem::take(&mut self.places)
     }
     fn did(&mut self, what: impl FnOnce(&mut Front, Instant) -> Vec<Act>) {
         for a in what(&mut self.f, self.now) {
@@ -44,11 +62,13 @@ impl Pc {
                 Act::Close(p) => self.closed.push(p),
                 Act::Service(m) => self.service.push(m),
                 Act::ReadList => self.read_list += 1,
+                Act::Open { place, account } => self.places.push((place, Some(account))),
+                Act::Shut(place) => self.places.push((place, None)),
             }
         }
     }
     fn program(&mut self, pipe: Pipe, first: Ask) {
-        assert!(self.f.connected(pipe, 1, KIM, self.now));
+        assert!(self.f.connected(pipe, 0, 1, KIM, self.now));
         self.say(pipe, first);
     }
     fn say(&mut self, pipe: Pipe, ask: Ask) {
@@ -96,8 +116,8 @@ fn a_viewer_runs_over_the_pipe_and_hears_the_services_screen() {
     let viewer = handshake::identity_public(&secret(1));
     assert_eq!(pc.service, [ToService::Viewer { session: 1, watch: 1, viewer: Some(viewer) }]);
     assert_eq!(pc.screens(5, &mut o), [Kind::Other], "unknown until the service has looked");
-    pc.did(|f, now| f.from_service(FromService::Screen { session: 1, watch: 1, screen: Screen::DESKTOP }, now));
-    pc.did(|f, now| f.from_service(FromService::Screen { session: 2, watch: 1, screen: Screen::closed(Kind::Lock, Why::None) }, now));
+    pc.hears(FromService::Screen { session: 1, watch: 1, at: TICK, screen: Screen::DESKTOP });
+    pc.hears(FromService::Screen { session: 2, watch: 1, at: TICK, screen: Screen::closed(Kind::Lock, Why::None) });
     assert_eq!(pc.screens(5, &mut o), [Kind::Desktop]);
     pc.did(|f, _| f.gone(5));
     assert_eq!(pc.service.last(), Some(&ToService::Viewer { session: 1, watch: 2, viewer: None }));
@@ -107,14 +127,14 @@ fn a_viewer_runs_over_the_pipe_and_hears_the_services_screen() {
 #[test]
 fn an_answer_for_the_viewer_before_doesnt_count() {
     let mut pc = Pc::new();
-    let desktop = |watch| FromService::Screen { session: 1, watch, screen: Screen::DESKTOP };
+    let desktop = |watch| FromService::Screen { session: 1, watch, at: TICK, screen: Screen::DESKTOP };
     let mut o = pc.viewer(5, 1);
-    pc.did(|f, now| f.from_service(desktop(1), now));
+    pc.hears(desktop(1));
     assert_eq!(pc.screens(5, &mut o), [Kind::Other, Kind::Desktop]);
     let mut o = pc.viewer(6, 1);
-    pc.did(|f, now| f.from_service(desktop(1), now));
+    pc.hears(desktop(1));
     assert_eq!(pc.screens(6, &mut o), [Kind::Other]);
-    pc.did(|f, now| f.from_service(desktop(2), now));
+    pc.hears(desktop(2));
     assert_eq!(pc.screens(6, &mut o), [Kind::Desktop]);
 }
 
@@ -123,7 +143,7 @@ fn whoever_leaves_the_list_is_disconnected() {
     let mut pc = Pc::new();
     pc.viewer(5, 1);
     pc.heard(5);
-    pc.did(|f, now| f.from_service(FromService::ListChanged, now));
+    pc.hears(FromService::ListChanged);
     assert_eq!(pc.read_list, 1);
     pc.did(|f, now| f.list(list(), now));
     assert!(pc.closed.is_empty());
@@ -136,24 +156,93 @@ fn whoever_leaves_the_list_is_disconnected() {
 fn without_the_service_nothing_runs() {
     let mut pc = Pc::new();
     let mut o = pc.viewer(5, 1);
-    pc.did(|f, now| f.from_service(FromService::Screen { session: 1, watch: 1, screen: Screen::DESKTOP }, now));
+    pc.hears(FromService::Screen { session: 1, watch: 1, at: TICK, screen: Screen::DESKTOP });
     pc.screens(5, &mut o);
     pc.program(6, Ask::RemoveAll);
     pc.service.clear();
-    pc.did(|f, _| f.service(false));
+    pc.did(|f, _| f.service_gone());
     assert_eq!(pc.heard(5), [Answer::Closed(End::Unavailable)]);
     assert_eq!(pc.heard(6), [Answer::Refused]);
     assert!(pc.service.is_empty(), "nobody is there to hear it");
-    pc.program(7, Ask::Carry);
-    assert_eq!(pc.heard(7), [Answer::Closed(End::Unavailable)]);
-    pc.program(8, Ask::RemoveAll);
-    assert_eq!(pc.heard(8), [Answer::Refused]);
-    pc.program(9, Ask::Status);
-    assert!(matches!(&pc.heard(9)[..], [Answer::List { .. }]), "the list is only read");
-    // The old service's word about the screen is gone with it.
-    pc.did(|f, _| f.service(true));
+    assert_eq!(pc.opened(), [(0, None)]);
+    assert!(!pc.f.connected(7, 0, 1, KIM, pc.now), "it came a moment too late");
+    // The next service says it again. The place is only free when everyone is gone.
+    pc.signed_in(1, Some(KIM));
+    assert_eq!(pc.opened(), [(1, Some(KIM.into()))]);
+    pc.did(|f, _| f.shut(0));
+    assert_eq!(pc.opened(), []);
+    assert!(!pc.f.connected(8, 0, 1, KIM, pc.now));
+    assert!(pc.f.connected(9, 1, 1, KIM, pc.now));
+}
+
+/// The old service's word about the screen is gone with it.
+#[test]
+fn a_new_service_has_to_look_again() {
+    let mut pc = Pc::new();
+    pc.viewer(5, 1);
+    pc.hears(FromService::Screen { session: 1, watch: 1, at: TICK, screen: Screen::DESKTOP });
+    pc.did(|f, _| f.service_gone());
+    pc.did(|f, _| f.shut(0));
+    pc.signed_in(1, Some(KIM));
     let mut o = pc.viewer(10, 1);
     assert_eq!(pc.screens(10, &mut o), [Kind::Other]);
+}
+
+#[test]
+fn every_session_has_a_place_of_its_own() {
+    let mut pc = Pc::new();
+    pc.signed_in(2, Some(LEE));
+    pc.signed_in(1, Some(KIM));
+    assert_eq!(pc.opened(), [(1, Some(LEE.into()))], "once each");
+    for (place, session, account) in [(1, 1, KIM), (0, 2, LEE), (0, 1, LEE), (0, 2, KIM), (1, 2, KIM), (2, 1, KIM), (9, 1, KIM)] {
+        assert!(!pc.f.connected(50, place, session, account, pc.now), "{place} {session}");
+    }
+    assert!(pc.f.connected(50, 1, 2, LEE, pc.now));
+    // Lee fills the places of the own session, and Kim's programs still get in.
+    assert_eq!((51..90).filter(|p| pc.f.connected(*p, 1, 2, LEE, pc.now)).count(), PER_SESSION - 1);
+    pc.program(100, Ask::Status);
+    assert!(matches!(&pc.heard(100)[..], [Answer::List { .. }]));
+    // More sessions than places: the next one gets the first that is free.
+    pc.signed_in(3, Some(KIM));
+    pc.signed_in(4, Some(LEE));
+    assert_eq!(pc.opened(), [(2, Some(KIM.into()))]);
+    pc.closed.clear();
+    pc.signed_in(2, None);
+    assert_eq!((pc.opened(), pc.closed.len()), (vec![(1, None)], PER_SESSION), "signed out: everyone goes");
+    pc.did(|f, _| f.shut(1));
+    assert_eq!(pc.opened(), [(1, Some(LEE.into()))]);
+    assert!(pc.f.connected(60, 1, 4, LEE, pc.now));
+}
+
+/// Windows can give a session's number to somebody else.
+#[test]
+fn another_account_in_the_same_session_starts_anew() {
+    let mut pc = Pc::new();
+    pc.viewer(5, 1);
+    pc.heard(5);
+    pc.signed_in(1, Some(LEE));
+    assert_eq!(pc.heard(5), [Answer::Closed(End::Unavailable)]);
+    assert_eq!(pc.opened(), [(0, None), (1, Some(LEE.into()))]);
+    assert!(!pc.f.connected(6, 1, 1, KIM, pc.now));
+    pc.did(|f, _| f.shut(1));
+    assert!(pc.f.connected(6, 1, 1, LEE, pc.now), "only a place that is closing becomes free");
+}
+
+/// Its age counts from before the look, wherever the time was lost.
+#[test]
+fn a_report_that_was_long_on_its_way_doesnt_count() {
+    for (ago, kind) in [(0, Kind::Desktop), (2000, Kind::Desktop), (2001, Kind::Other), (TICK, Kind::Other)] {
+        let mut pc = Pc::new();
+        let mut o = pc.viewer(5, 1);
+        pc.screens(5, &mut o);
+        pc.hears(FromService::Screen { session: 1, watch: 1, at: TICK - 100, screen: Screen::closed(Kind::Lock, Why::None) });
+        pc.hears(FromService::Screen { session: 1, watch: 1, at: TICK - ago, screen: Screen::DESKTOP });
+        assert_eq!(pc.screens(5, &mut o), [Kind::Lock, kind], "{ago} ms");
+        // And it goes on ageing.
+        pc.now += Duration::from_millis(2001);
+        pc.did(|f, now| f.tick(now));
+        assert_eq!(pc.screens(5, &mut o).last().copied().unwrap_or(kind), Kind::Other);
+    }
 }
 
 #[test]
@@ -171,7 +260,7 @@ fn a_program_sees_and_removes_its_own_accounts_viewers_only() {
     assert_eq!(pc.heard(4), [Answer::Removed(false)]);
     // Each answer goes to the one that asked.
     for (ticket, was) in [(2, Was::NotSaved), (1, Was::Removed), (9, Was::Removed)] {
-        pc.did(|f, now| f.from_service(FromService::Removed { ticket, was }, now));
+        pc.hears(FromService::Removed { ticket, was });
     }
     assert_eq!((pc.heard(2), pc.heard(3)), (vec![Answer::Removed(true)], vec![Answer::Refused]));
     assert_eq!(pc.closed, [1, 4, 3, 2]);
@@ -201,19 +290,17 @@ fn only_what_fits_the_connection_is_taken() {
 fn connections_are_few_and_say_what_they_want() {
     let mut pc = Pc::new();
     for pipe in 0..PER_SESSION as u64 {
-        assert!(pc.f.connected(pipe, 1, KIM, pc.now));
+        assert!(pc.f.connected(pipe, 0, 1, KIM, pc.now));
     }
-    assert!(!pc.f.connected(50, 1, LEE, pc.now), "the session counts, not the account");
-    let more = (100..200).filter(|p| pc.f.connected(*p, *p as u32, KIM, pc.now)).count();
-    assert_eq!(more, IN_ALL - PER_SESSION);
-    assert!(!pc.f.connected(100, 100, KIM, pc.now));
+    assert!(!pc.f.connected(50, 0, 1, KIM, pc.now));
     pc.now += FIRST_MESSAGE - Duration::from_millis(1);
     pc.did(|f, now| f.tick(now));
     assert!(pc.closed.is_empty());
     pc.now += Duration::from_millis(1);
     pc.did(|f, now| f.tick(now));
-    assert_eq!((pc.closed.len(), pc.heard(0)), (IN_ALL, vec![Answer::Refused]));
-    assert!(pc.f.connected(50, 1, LEE, pc.now), "their places are free again");
+    assert_eq!((pc.closed.len(), pc.heard(0)), (PER_SESSION, vec![Answer::Refused]));
+    assert!(pc.f.connected(50, 0, 1, KIM, pc.now), "their places are free again");
+    assert!(!pc.f.connected(50, 0, 1, KIM, pc.now), "one number, one program");
 }
 
 /// Random programs, bytes and service messages: nothing panics, no program gets an answer after its
@@ -233,7 +320,7 @@ fn random_programs_and_messages() {
             let pipe = rnd(next + 1);
             match rnd(10) {
                 0..=2 => {
-                    pc.f.connected(next, rnd(3) as u32, KIM, pc.now);
+                    pc.f.connected(next, rnd(4) as usize, rnd(3) as u32, KIM, pc.now);
                     next += 1;
                 }
                 3 => pc.say(pipe, Ask::Carry),
@@ -245,18 +332,21 @@ fn random_programs_and_messages() {
                     b[at] ^= rnd(4) as u8;
                     pc.did(|f, now| f.bytes(pipe, &b, now));
                 }
-                7 => pc.did(|f, now| f.from_service(FromService::Removed { ticket: pipe as u32, was: Was::Removed }, now)),
-                8 => match rnd(4) {
-                    0 => pc.did(|f, _| f.service(false)),
+                7 => pc.hears(FromService::Removed { ticket: pipe as u32, was: Was::Removed }),
+                8 => match rnd(6) {
+                    0 => pc.did(|f, _| f.service_gone()),
                     1 => pc.did(|f, _| f.gone(pipe)),
-                    _ => pc.did(|f, _| f.service(true)),
+                    2 | 3 => pc.did(|f, _| f.shut(pipe as usize % 4)),
+                    n => pc.signed_in(rnd(3) as u32, [Some(KIM), Some(LEE), Some(KIM), None][(n as usize + pipe as usize) % 4]),
                 },
                 _ => {
                     pc.now += Duration::from_millis(rnd(1500));
                     pc.did(|f, now| f.tick(now));
                 }
             }
-            assert!(pc.f.programs.len() <= IN_ALL);
+            for (session, n) in (0..3).map(|s| (s, pc.f.programs.values().filter(|p| p.session == s).count())) {
+                assert!(n <= PER_SESSION && (n == 0 || pc.f.signed_in.get(&session).is_some_and(|a| a == KIM)), "{session}: {n}");
+            }
         }
         for m in &pc.service {
             assert!(matches!(m, ToService::Remove { account, .. } if account == KIM) || matches!(m, ToService::Viewer { viewer: None, .. }), "{m:?}");

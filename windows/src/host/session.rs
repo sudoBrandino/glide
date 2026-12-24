@@ -24,6 +24,7 @@ use super::audio::{AudioOut, AudioSwitch};
 use super::auth::Authed;
 use super::clipboard::{ClipOptions, ClipSync};
 use super::displays::SessionDisplays;
+use super::files::{Ending, FileDesk, FileOptions, SessionFiles, SessionInfo};
 use super::input::PxRect;
 use super::log;
 use super::screen::{Screen, ScreenState};
@@ -46,6 +47,7 @@ pub struct SessionOpts {
     pub clipboard: ClipOptions,
     /// Send what this computer plays.
     pub audio: bool,
+    pub files: FileOptions,
 }
 
 /// The display being streamed.
@@ -177,6 +179,10 @@ pub trait Platform {
     /// Starts clipboard sync (`ClipSync::start`), or says why this desktop has none. None = this
     /// platform's host has none yet.
     fn clipboard(&self, sync: ClipSync) -> Result<Option<Self::Clipboard>, String>;
+    /// File transfer; None = this platform's host has none yet.
+    fn files(&self) -> Option<Arc<dyn FileDesk>> {
+        None
+    }
     /// As `clipboard`, for sound.
     fn sound(&self, out: AudioOut) -> Result<Option<Self::Sound>, String>;
 }
@@ -339,7 +345,13 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         codec.name(),
         out.scale
     ));
-    let clipboard = opts.clipboard.enabled.then(|| start_clipboard(platform, id, &tx, hello.codec_caps, perms, audit, opts.clipboard)).flatten();
+    let info = SessionInfo { id, viewer: viewer_name, caps: hello.codec_caps, perms, audit: audit.clone() };
+    let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info));
+    let _files = Ending(files.clone());
+    let clipboard = opts.clipboard.enabled.then(|| start_clipboard(platform, id, &tx, hello.codec_caps, perms, audit, opts.clipboard, files.as_ref())).flatten();
+    if let Some(f) = &files {
+        f.begin(false); // unless clipboard sync did
+    }
     let sound_switch = Arc::new(AudioSwitch::default());
     let _sound = start_sound(platform, id, &tx, hello.codec_caps, perms, opts.audio, &sound_switch);
     let read_half = match stream.try_clone() {
@@ -397,7 +409,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     };
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, sound_switch, perms))
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, sound_switch, files, perms))
     };
     // Last, so that it is dropped first: before the pipeline, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
@@ -409,7 +421,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
 }
 
 /// None = the viewer or the managed session has no clipboard sync, or the desktop can't.
-fn start_clipboard<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<(Arc<AuditQueue>, String)>, o: ClipOptions) -> Option<P::Clipboard> {
+fn start_clipboard<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<(Arc<AuditQueue>, String)>, o: ClipOptions, files: Option<&Arc<SessionFiles>>) -> Option<P::Clipboard> {
     use crate::cloud::Direction;
     let dir = perms.map_or(Direction::Both, |p| p.effective().clipboard);
     if caps & CAP_CLIPBOARD == 0 || dir == Direction::Off {
@@ -418,6 +430,9 @@ fn start_clipboard<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, p
     let mut sync = ClipSync::new(tx.clone(), caps & CAP_CLIPBOARD_PRIVACY != 0, o.sync_concealed, dir.to_viewer());
     if let Some((queue, session)) = audit {
         sync.on_transfer(Box::new(move |to_host, image, bytes| queue.clipboard(&session, to_host, image, bytes)));
+    }
+    if let Some(f) = files {
+        sync.with_files(f.clone());
     }
     platform.clipboard(sync).map_err(|e| log(&format!("session {id}: no clipboard sync: {e}"))).ok().flatten()
 }
@@ -451,6 +466,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     input: Arc<Mutex<I>>,
     clipboard: Option<C>,
     sound: Arc<AudioSwitch>,
+    files: Option<Arc<SessionFiles>>,
     perms: Option<crate::cloud::Permissions>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -500,6 +516,14 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 None => {
                     if ignored.insert("clipboard") {
                         log(&format!("session {id}: ignoring Clipboard (not negotiated)"));
+                    }
+                }
+            },
+            Ok(Action::File(m)) => match &files {
+                Some(f) => f.on_message(m),
+                None => {
+                    if ignored.insert("files") {
+                        log(&format!("session {id}: ignoring file transfer (not negotiated)"));
                     }
                 }
             },
@@ -915,6 +939,12 @@ mod tests {
         copied: Vec<String>,
         /// On this computer, when the session starts.
         copied_here: Option<String>,
+        /// The same for files, and what a `FilePull` finds.
+        files_here: Vec<std::path::PathBuf>,
+        /// They are marked as a secret.
+        secret_here: bool,
+        /// None = a platform without file transfer.
+        downloads: Option<std::path::PathBuf>,
         cursor_scale: f32,
         cursor_stopped: bool,
     }
@@ -984,11 +1014,31 @@ mod tests {
                     sync.local(crate::clipboard::LocalClip::Text(t), false, 2);
                 }
             }
+            let files = self.desk().files_here.clone();
+            if !files.is_empty() && sync.changed_to_files(3, false) {
+                sync.files(files, 3);
+            }
             Ok(Some(FakeClipboard(self.clone(), Mutex::new(sync))))
+        }
+        fn files(&self) -> Option<Arc<dyn FileDesk>> {
+            self.desk().downloads.is_some().then(|| Arc::new(self.clone()) as _)
         }
         fn sound(&self, mut out: AudioOut) -> Result<Option<()>, String> {
             out.push(1000, 48000, 2, &[0.5; 960]);
             Ok(Some(()))
+        }
+    }
+
+    impl FileDesk for Fake {
+        fn download_dir(&self, _: Option<&str>) -> std::path::PathBuf {
+            self.desk().downloads.clone().unwrap()
+        }
+        fn copied(&self) -> Result<crate::host::files::OnClipboard, String> {
+            let d = self.desk();
+            Ok(crate::host::files::OnClipboard { paths: d.files_here.clone(), concealed: d.secret_here })
+        }
+        fn locked(&self) -> bool {
+            self.screen().locked()
         }
     }
 
@@ -1114,7 +1164,7 @@ mod tests {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2) = (desk.clone(), stop.clone());
-            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true }, stop2));
+            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default() }, stop2));
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
         }
 
@@ -1404,15 +1454,8 @@ mod tests {
             let desk = Fake::default();
             desk.desk().copied_here = Some("here".into());
             let queue = Arc::new(AuditQueue::default());
-            let grant = crate::cloud::grants::Grant {
-                session_id: "ses_1".into(),
-                viewer_key: [3; 32],
-                viewer_name: "test".into(),
-                user: crate::cloud::api::User { id: "usr_1".into(), email: "ada@example.com".into(), name: "Ada".into(), groups: None },
-                permissions: Permissions { control, clipboard, ..Permissions::default() },
-                expires: Instant::now() + Duration::from_secs(60),
-            };
-            let mut v = Viewer::with(&desk, CAP_H264_420 | CAP_CLIPBOARD, Some(grant), Some(queue.clone()));
+            let perms = Permissions { control, clipboard, ..Permissions::default() };
+            let mut v = Viewer::with(&desk, CAP_H264_420 | CAP_CLIPBOARD, Some(grant(perms)), Some(queue.clone()));
             v.config();
             v.send(ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("viewer".into()), png: None }));
             v.send(ClientMsg::Ping { client_time_us: 1 });
@@ -1440,6 +1483,246 @@ mod tests {
                 .collect();
             assert_eq!(events.iter().map(|(d, n)| (d.as_str(), *n)).collect::<Vec<_>>(), want, "control {control}, {clipboard:?}");
         }
+    }
+
+    fn grant(permissions: crate::cloud::Permissions) -> crate::cloud::grants::Grant {
+        crate::cloud::grants::Grant {
+            session_id: "ses_1".into(),
+            viewer_key: [3; 32],
+            viewer_name: "test".into(),
+            user: crate::cloud::api::User { id: "usr_1".into(), email: "ada@example.com".into(), name: "Ada".into(), groups: None },
+            permissions,
+            expires: Instant::now() + Duration::from_secs(60),
+        }
+    }
+
+    /// The real viewer's file transfer, on a session with a desk that has `there/note.txt` copied.
+    struct Files {
+        dir: std::path::PathBuf,
+        desk: Fake,
+        v: Viewer,
+        service: crate::files::Service,
+        paste: crate::paste::Paste,
+        notices: mpsc::Receiver<crate::files::Notice>,
+        flags: Option<u32>,
+        ended: Arc<AtomicBool>,
+        reader: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Files {
+        fn new(name: &str, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<Arc<AuditQueue>>) -> Files {
+            use crate::files::*;
+            use crate::protocol::FileMsg;
+            let dir = std::env::temp_dir().join(format!("glide-session-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            for d in ["here/folder", "there"] {
+                std::fs::create_dir_all(dir.join(d)).unwrap();
+            }
+            std::fs::write(dir.join("there/note.txt"), "from the host").unwrap();
+            std::fs::write(dir.join("here/folder/a.txt"), "from the viewer").unwrap();
+            let desk = Fake::default();
+            desk.desk().downloads = Some(dir.join("there/in"));
+            desk.desk().files_here = vec![dir.join("there/note.txt")];
+            let mut v = Viewer::with(&desk, CAP_H264_420 | caps, perms.map(grant), audit);
+            let (tx, notices) = mpsc::channel();
+            let service = Service::start(
+                ServiceConfig { download_dir: dir.join("here/in"), limits: Limits::default(), receive: true, mark: |_, _| Ok(()), host_role: false },
+                move |n| drop(tx.send(n)),
+            );
+            let paste = crate::paste::Paste::new(Limits::default(), true, |_| {});
+            let sealer = std::mem::replace(&mut v.sealer, Sealer::new(&[0; 32]));
+            let out = Sender::with_writer(Box::new(v.s.try_clone().unwrap()), None, sealer);
+            let send: SendFn = Arc::new(move |m: &FileMsg, _| out.send_plaintext(&m.encode()));
+            service.connected(send.clone(), None);
+            paste.connected(send, None);
+            Files { dir, desk, v, service, paste, notices, flags: None, ended: Arc::default(), reader: None }
+        }
+
+        /// Reads messages up to the first frame, then goes on in the background.
+        fn begin(&mut self) -> &mut Files {
+            use crate::protocol::FileMsg;
+            let handle = |service: &crate::files::Service, paste: &crate::paste::Paste, m: FileMsg| match m {
+                m if crate::paste::Paste::wants(&m) => paste.on_message(m),
+                m => service.on_message(m),
+            };
+            loop {
+                match self.v.recv() {
+                    HostMsg::File(m) => {
+                        if let FileMsg::Caps { flags, .. } = m {
+                            assert_eq!(self.flags.replace(flags), None, "once");
+                            self.paste.set_caps(flags);
+                        }
+                        assert!(self.flags.is_some(), "FileCaps comes first");
+                        handle(&self.service, &self.paste, m);
+                    }
+                    HostMsg::VideoFrame { .. } => break,
+                    _ => {}
+                }
+            }
+            let opener = std::mem::replace(&mut self.v.opener, Opener::new(&[0; 32]));
+            let (mut s, mut opener, service, paste, ended) = (self.v.s.try_clone().unwrap(), opener, self.service.clone(), self.paste.clone(), self.ended.clone());
+            self.reader = Some(thread::spawn(move || {
+                while let Ok(pt) = opener.read_record(&mut s, &mut Vec::new()) {
+                    if let HostMsg::File(m) = HostMsg::decode(pt).unwrap() {
+                        handle(&service, &paste, m);
+                    }
+                }
+                assert!(ended.load(Ordering::SeqCst), "the session goes on");
+            }));
+            self
+        }
+
+        fn notice(&self, what: impl Fn(&crate::files::Notice) -> bool) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !what(&self.notices.recv_timeout(end - Instant::now()).expect("a notice")) {}
+        }
+
+        fn end(&mut self) {
+            self.ended.store(true, Ordering::SeqCst);
+            self.v.stop.store(true, Ordering::SeqCst);
+            self.v.join();
+            self.reader.take().unwrap().join().unwrap();
+        }
+    }
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            self.service.stop();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn files_go_both_ways_and_are_recorded() {
+        use crate::files::Notice;
+        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
+        let queue = Arc::new(AuditQueue::default());
+        let all = crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, ..Default::default() };
+        let mut f = Files::new("both", CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP, Some(all), Some(queue.clone()));
+        f.begin();
+        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_CLIP));
+
+        // Dropped on the viewer's window.
+        f.service.send_paths(vec![f.dir.join("here/folder")]);
+        f.notice(|n| matches!(n, Notice::Sent { files: 1, bytes: 15 }));
+        assert_eq!(std::fs::read(f.dir.join("there/in/folder/a.txt")).unwrap(), b"from the viewer");
+
+        // Asked for.
+        f.service.pull().unwrap();
+        f.notice(|n| matches!(n, Notice::Received { files: 1, .. }));
+        assert_eq!(std::fs::read(f.dir.join("here/in/note.txt")).unwrap(), b"from the host");
+
+        // Pasted.
+        let end = Instant::now() + Duration::from_secs(5);
+        while f.paste.current().is_none() {
+            assert!(Instant::now() < end, "not announced");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (gen, clip) = f.paste.current().unwrap();
+        let w = crate::paste::ThreadWaiter::new();
+        let l = f.paste.listing(gen, clip, &w).unwrap();
+        let mut buf = [0; 99];
+        assert_eq!(f.paste.reader(&l, 0).unwrap().read(&mut buf, &w), Ok(13));
+        assert_eq!(&buf[..13], b"from the host");
+
+        f.end();
+        let events: Vec<_> = crate::cloud::audit::tests::take(&queue)
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .map(|e| (e["type"].as_str().unwrap().to_string(), e["detail"]["bytes"].as_u64().unwrap(), e["detail"]["names"][0].as_str().unwrap().to_string()))
+            .collect();
+        let (sent, received) = (("session.file_sent".to_string(), 13, "note.txt".to_string()), ("session.file_received".to_string(), 15, "folder".to_string()));
+        assert_eq!(events, [received, sent.clone(), sent]);
+    }
+
+    #[test]
+    fn files_follow_what_both_sides_and_the_session_allow() {
+        use crate::cloud::{Direction, Permissions};
+        use crate::files::Notice;
+        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
+        let all = CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP;
+        let p = |control, clipboard, files| Some(Permissions { control, clipboard, files, ..Default::default() });
+        use Direction::*;
+        for (name, caps, perms, want) in [
+            ("older viewer", CAP_CLIPBOARD | CAP_FILES, None, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND)),
+            ("no clipboard", CAP_FILES | CAP_FILE_CLIP, None, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND)),
+            ("no files", CAP_CLIPBOARD | CAP_FILE_CLIP, None, None),
+            ("off", all, p(true, Both, Off), None),
+            ("to host", all, p(true, Both, ToHost), Some(FILE_CAPS_RECEIVE)),
+            ("to viewer", all, p(true, Both, ToViewer), Some(FILE_CAPS_SEND | FILE_CAPS_CLIP)),
+            ("clipboard to host", all, p(true, ToHost, ToViewer), Some(FILE_CAPS_SEND)),
+            ("view only", all, p(false, Both, Both), Some(FILE_CAPS_SEND | FILE_CAPS_CLIP)),
+            ("view only, to host", all, p(false, Both, ToHost), None),
+        ] {
+            let mut f = Files::new(&name.replace(' ', "-"), caps, perms, None);
+            f.begin();
+            assert_eq!(f.flags, want, "{name}");
+            // A viewer that sends anyway, whatever it was told.
+            if want.is_some_and(|w| w & FILE_CAPS_RECEIVE == 0) {
+                f.service.set_peer_caps(FILE_CAPS_RECEIVE, crate::files::Limits::default());
+                f.service.send_paths(vec![f.dir.join("here/folder")]);
+                assert!(f.notices.recv_timeout(Duration::from_millis(200)).is_err(), "{name}");
+                assert!(!f.dir.join("there/in").exists(), "{name}");
+            }
+            if want.is_some_and(|w| w & FILE_CAPS_SEND == 0) {
+                f.service.set_peer_caps(FILE_CAPS_SEND, crate::files::Limits::default());
+                f.service.pull().unwrap();
+                assert!(f.notices.recv_timeout(Duration::from_millis(200)).is_err(), "{name}");
+            }
+            f.end();
+        }
+        // Copied, but marked as a secret.
+        let mut f = Files::new("secret", CAP_FILES, None, None);
+        f.desk.desk().secret_here = true;
+        f.begin();
+        f.service.pull().unwrap();
+        f.notice(|n| matches!(n, Notice::Info(m) if m.contains("marked as private")));
+        assert!(!f.dir.join("here/in").exists());
+        f.end();
+        // What was copied is gone.
+        let mut f = Files::new("nothing", CAP_FILES, None, None);
+        std::fs::remove_file(f.dir.join("there/note.txt")).unwrap();
+        f.begin();
+        f.service.pull().unwrap();
+        f.notice(|n| matches!(n, Notice::Info(m) if m.starts_with("No files")));
+        f.end();
+    }
+
+    #[test]
+    fn a_locked_computer_keeps_the_files_copied_before() {
+        use crate::files::Notice;
+        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP};
+        for (name, screen) in [("lock", Screen::Lock), ("clock", Screen::LockClock), ("other", Screen::OtherSession)] {
+            let mut f = Files::new(name, CAP_FILES, None, None);
+            f.desk.desk().screen = Some(screen);
+            f.begin();
+            f.service.pull().unwrap();
+            f.notice(|n| matches!(n, Notice::Info(m) if m.contains("The other computer is locked")));
+            assert!(!f.dir.join("here/in").exists(), "{name}");
+            // It still takes files.
+            f.service.send_paths(vec![f.dir.join("here/folder")]);
+            f.notice(|n| matches!(n, Notice::Sent { files: 1, .. }));
+            // An administrator prompt doesn't lock it.
+            f.desk.desk().screen = Some(Screen::AdminPrompt);
+            f.service.pull().unwrap();
+            f.notice(|n| matches!(n, Notice::Received { files: 1, .. }));
+            f.end();
+        }
+        // Announced in this session, before the lock: still there to paste.
+        let mut f = Files::new("announced", CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP, None, None);
+        f.begin();
+        let end = Instant::now() + Duration::from_secs(5);
+        while f.paste.current().is_none() {
+            assert!(Instant::now() < end, "not announced");
+            thread::sleep(Duration::from_millis(5));
+        }
+        f.desk.desk().screen = Some(Screen::Lock);
+        let (gen, clip) = f.paste.current().unwrap();
+        let w = crate::paste::ThreadWaiter::new();
+        let l = f.paste.listing(gen, clip, &w).unwrap();
+        let mut buf = [0; 99];
+        assert_eq!(f.paste.reader(&l, 0).unwrap().read(&mut buf, &w), Ok(13));
+        f.end();
     }
 
     /// Secure screens (PROTOCOL.md §10) are in no release: a viewer that offers them (bit 23) gets

@@ -14,7 +14,7 @@ import Foundation
 /// (F full screen, K keyboard, D reconnect, H stats, R refresh, Space menu, → and ← displays, G relative mouse, A sound); Q disconnects, like ⌘Q quits.
 public enum ViewerShortcut: String, CaseIterable, Sendable {
     case disconnect, toggleFullScreen, releaseKeyboard, reconnect, stats, refreshPicture, openMenu
-    case nextDisplay, previousDisplay, relativeMouse, mute
+    case nextDisplay, previousDisplay, relativeMouse, mute, getFiles, cancelFiles
 
     /// The character the key types on the current layout (menus show it; see `ShortcutBindings`).
     public var character: String {
@@ -28,13 +28,15 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .openMenu: return " "
         case .relativeMouse: return "g"
         case .mute: return "a"
+        case .getFiles: return "v"
+        case .cancelFiles: return "x"
         // NSRightArrowFunctionKey, NSLeftArrowFunctionKey.
         case .nextDisplay: return "\u{F703}"
         case .previousDisplay: return "\u{F702}"
         }
     }
 
-    /// The key's position on an ANSI (US) layout: kVK_ANSI_Q, _F, _K, _D, _H, _R, kVK_Space, kVK_RightArrow, _LeftArrow, kVK_ANSI_G, _A.
+    /// The key's position on an ANSI (US) layout: kVK_ANSI_Q, _F, _K, _D, _H, _R, kVK_Space, kVK_RightArrow, _LeftArrow, kVK_ANSI_G, _A, _V, _X.
     public var ansiKeyCode: UInt16 {
         switch self {
         case .disconnect: return 0x0C
@@ -48,6 +50,8 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .previousDisplay: return 0x7B
         case .relativeMouse: return 0x05
         case .mute: return 0x00
+        case .getFiles: return 0x09
+        case .cancelFiles: return 0x07
         }
     }
 
@@ -72,6 +76,8 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .previousDisplay: return "Previous display"
         case .relativeMouse: return "Relative mouse"
         case .mute: return "Mute sound"
+        case .getFiles: return "Get copied files"
+        case .cancelFiles: return "Cancel file transfer"
         }
     }
 
@@ -89,6 +95,8 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         case .previousDisplay: return "Show the PC's next display to the left"
         case .relativeMouse: return "For games and 3D apps: hide this Mac's pointer and send only its movement"
         case .mute: return "Mute the PC's sound on this Mac, or turn it on again"
+        case .getFiles: return "Save the files copied on the PC to this Mac's download folder"
+        case .cancelFiles: return "Stop the file transfers of this session"
         }
     }
 }

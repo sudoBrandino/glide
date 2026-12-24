@@ -1,18 +1,21 @@
 //! Handles, access lists and named pipes.
 
 use super::{is, wide, Result};
+use crate::secure::pipe_a::PLACES;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{Error, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT, SE_OBJECT_TYPE};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
+};
 use windows::Win32::Security::{
-    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, RevertToSelf, TokenSessionId, TokenUser, ACL, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, RevertToSelf, TokenSessionId, TokenUser, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WRITE_DAC,
 };
 use windows::Win32::System::Pipes::*;
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentThread, OpenThreadToken, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE};
@@ -138,6 +141,73 @@ impl std::fmt::Display for Stop {
     }
 }
 
+/// Keeps the name of a pipe, and says who can open it. It is an instance that nobody can connect to.
+pub struct Name(Handle);
+
+impl Name {
+    /// Fails if someone else has the name already.
+    pub fn take(name: &str, access: &Access) -> Result<Name> {
+        let h = instance(name, access, INSTANCES, FILE_FLAG_FIRST_PIPE_INSTANCE.0 | WRITE_DAC.0)?;
+        // A new instance waits for a client, and one that was disconnected doesn't.
+        // SAFETY: a valid handle.
+        unsafe { DisconnectNamedPipe(h.0) }.map_err(|e| format!("{name}: {e}"))?;
+        Ok(Name(h))
+    }
+
+    /// The list counts for all instances of the pipe, for whoever connects from now on.
+    pub fn allow(&self, access: &Access) -> Result<()> {
+        let (_, acl) = access.parts()?;
+        // SAFETY: the list points into `access`.
+        super::ok(unsafe { SetSecurityInfo(self.0 .0, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, None, None, Some(acl), None) }).map_err(|e| format!("access to a pipe: {e}"))
+    }
+}
+
+/// Windows' limit. The real one is the front's, and nobody else can create an instance.
+pub const INSTANCES: u32 = 255;
+
+fn instance(name: &str, access: &Access, instances: u32, flags: u32) -> Result<Handle> {
+    let open = PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0 | flags;
+    let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    let (wname, sa) = (wide(name), access.attributes());
+    // SAFETY: the name ends with 0; name and access list outlive the call.
+    let h = unsafe { CreateNamedPipeW(PCWSTR(wname.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(open), mode, instances, BUFFER, BUFFER, 0, Some(&sa)) };
+    if h.is_invalid() {
+        let e = Error::from_thread();
+        let taken = if flags & FILE_FLAG_FIRST_PIPE_INSTANCE.0 != 0 && is(&e, ERROR_ACCESS_DENIED) { " Another program has this name." } else { "" };
+        return Err(format!("can't create {name}: {e}{taken}"));
+    }
+    Ok(Handle(h))
+}
+
+fn connect(name: &str) -> windows::core::Result<Handle> {
+    // The other side may only learn who we are, not act as us.
+    let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+    let wname = wide(name);
+    // SAFETY: the name ends with 0 and outlives the call.
+    unsafe { CreateFileW(PCWSTR(wname.as_ptr()), super::PIPE_CLIENT, FILE_SHARE_NONE, None, OPEN_EXISTING, flags, None) }.map(Handle)
+}
+
+/// For a program that wants to talk to the broker: connects to the one pipe that lets its account in.
+/// Names can be anybody's while the broker isn't there, so only a pipe that its account owns counts.
+pub fn find() -> Result<Conn> {
+    let start = Instant::now();
+    loop {
+        let mut busy = false;
+        for place in 1..=PLACES {
+            match connect(&format!("{}{place}", super::PIPE_A)) {
+                Ok(h) if owner(&h, SE_KERNEL_OBJECT).is_ok_and(|o| o == super::BROKER_SID) => return Conn::new(h),
+                Ok(_) => {}
+                Err(e) => busy |= is(&e, ERROR_PIPE_BUSY),
+            }
+        }
+        // Another program of this account has just connected, and the next instance isn't there yet.
+        if !busy || start.elapsed() >= BUSY {
+            return Err("the broker has no pipe for this account".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// One end of a pipe. One thread may read while another writes.
 pub struct Conn {
     h: Handle,
@@ -154,27 +224,16 @@ impl Conn {
     /// A new instance of a pipe that only this process serves. `first`: it fails if someone else has
     /// the name already.
     pub fn serve(name: &str, access: &Access, instances: u32, first: bool) -> Result<Conn> {
-        let open = PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0 | if first { FILE_FLAG_FIRST_PIPE_INSTANCE.0 } else { 0 };
-        let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-        let (wname, sa) = (wide(name), access.attributes());
-        // SAFETY: the name ends with 0; name and access list outlive the call.
-        let h = unsafe { CreateNamedPipeW(PCWSTR(wname.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(open), mode, instances, BUFFER, BUFFER, 0, Some(&sa)) };
-        if h.is_invalid() {
-            return Err(format!("can't create {name}: {}", Error::from_thread()));
-        }
-        Conn::new(Handle(h))
+        Conn::new(instance(name, access, instances, if first { FILE_FLAG_FIRST_PIPE_INSTANCE.0 } else { 0 })?)
     }
 
     /// Connects to a pipe that this account must own: anyone can create one with the name while the real
-    /// one isn't there. The other side may only learn who we are, not act as us.
+    /// one isn't there.
     pub fn open(name: &str, by: &str) -> Result<Conn> {
-        let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
-        let wname = wide(name);
         let start = Instant::now();
         let h = loop {
-            // SAFETY: the name ends with 0 and outlives the call.
-            match unsafe { CreateFileW(PCWSTR(wname.as_ptr()), super::PIPE_CLIENT, FILE_SHARE_NONE, None, OPEN_EXISTING, flags, None) } {
-                Ok(h) => break Handle(h),
+            match connect(name) {
+                Ok(h) => break h,
                 // Somebody else has just connected, and the next instance isn't there yet.
                 Err(e) if is(&e, ERROR_PIPE_BUSY) && start.elapsed() < BUSY => std::thread::sleep(Duration::from_millis(10)),
                 Err(e) => return Err(format!("{name}: {e}")),
@@ -243,12 +302,13 @@ impl Conn {
         Ok(())
     }
 
-    /// All of it. `wait` is for each part that the other side takes.
+    /// All of it, in this time.
     pub fn write(&self, mut bytes: &[u8], wait: Duration) -> std::result::Result<(), Stop> {
         let _one = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let until = Instant::now() + wait;
         while !bytes.is_empty() {
             // SAFETY: as in `read`.
-            let n = self.run(Some(wait), true, |ov| unsafe { WriteFile(self.h.0, Some(bytes), None, Some(ov)) }.map(|_| false))?;
+            let n = self.run(Some(until.saturating_duration_since(Instant::now())), true, |ov| unsafe { WriteFile(self.h.0, Some(bytes), None, Some(ov)) }.map(|_| false))?;
             if n == 0 {
                 return Err(Stop::Gone("nothing written".into()));
             }

@@ -112,6 +112,8 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
 - **Mac → PC, into any folder:** copy files or folders in Finder (Cmd+C), then press **Ctrl+V** in
   Windows Explorer. Their contents are sent only when you paste. Needs clipboard sync on, and
   Glide 0.9.4 or later on both computers.
+- **A Mac that controls a PC** sends and gets files too, by drag, from the Controls menu or with ⌃⌥⇧V: see
+  [WINDOWS_HOST.md](WINDOWS_HOST.md#file-transfer).
 - Progress shows as a line at the bottom of the viewer; **Ctrl+Alt+Shift+X** (or the tray menu, or
   the Mac menu's *Cancel File Transfer*) cancels.
 - Safety: received names are sanitized (no `..`, absolute paths, drive letters, device names,

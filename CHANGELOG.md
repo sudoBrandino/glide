@@ -16,6 +16,17 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- Mac, controlling a PC: send files and folders by dropping them on the session, and get the files copied on
+  the PC with ⌃⌥⇧V. Both are also under **Controls → Files**. They land in the *Glide* folder in
+  Downloads. A Windows PC that controls another PC can do this too, and can paste the other PC's
+  copied files into any folder. Needs this version on both computers.
+
+### Changed
+
+- Mac, controlling a PC: ⌃⌥⇧V and ⌃⌥⇧X are session shortcuts now and are no longer sent to the PC.
+
 ### Security
 
 - PC, controlling a Mac: while the Mac is locked, Ctrl+Alt+Shift+V no longer gets the files that were copied

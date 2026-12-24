@@ -73,7 +73,7 @@ impl Pc {
         while self.now < end {
             self.now = (self.now + ms(100)).min(end);
             if let Some((s, _)) = self.b.screens.get(&7).copied().filter(|_| !self.hangs) {
-                self.b.screen(7, s, self.now);
+                self.b.screen(7, s, self.now, self.now);
             }
             self.b.tick(self.now);
         }
@@ -166,7 +166,7 @@ impl Pc {
     }
 
     fn screen(&mut self, s: Screen) {
-        self.b.screen(7, s, self.now);
+        self.b.screen(7, s, self.now, self.now);
         self.collect();
     }
 
@@ -248,7 +248,7 @@ fn a_screen_that_nobody_checked_is_never_the_desktop() {
     let mut v = pc.connect(1, 7, KIM, false).unwrap();
     assert_eq!(pc.read(&mut v)[0], ToViewer::Screen(Screen::closed(Kind::Other, Why::None)));
     // Another session's desktop says nothing about this one, and an impossible report opens nothing.
-    pc.b.screen(8, Screen::DESKTOP, pc.now);
+    pc.b.screen(8, Screen::DESKTOP, pc.now, pc.now);
     pc.screen(Screen { prompt: 0, kind: Kind::Prompt, access: Access::Control, why: Why::None });
     assert_eq!(pc.news(&mut v), []);
 }
@@ -366,6 +366,13 @@ fn handshakes_are_limited_per_session() {
     assert!(pc.connect(1, 8, LEE, false).is_some(), "another account isn't affected");
     pc.now += MINUTE;
     assert!(pc.connect(1, 7, KIM, false).is_some());
+    // Every session with a place gets its own, whatever the others do.
+    let mut pc = Pc::new();
+    for s in (0..crate::secure::pipe_a::PLACES as u32).flat_map(|s| [s; HANDSHAKES_PER_SESSION]) {
+        let c = pc.open(s, KIM);
+        assert!(pc.b.links.contains_key(&c), "session {s}");
+        pc.out();
+    }
     // And in all.
     let mut pc = Pc::new();
     let opened = (0..20u32).flat_map(|s| [s; 9]).filter(|s| pc.open(*s, KIM).0 > 0 && !pc.out().iter().any(|o| matches!(o, Out::Close(_, End::Busy)))).count();

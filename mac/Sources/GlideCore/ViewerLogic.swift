@@ -156,14 +156,16 @@ public struct ScrollAccumulator {
 /// The viewer's ClientHello (PROTOCOL.md §3): HEVC 4:2:0 and H.264, the features the viewer has, fast mode.
 public enum ViewerHello {
     /// `clipboard`: whether clipboard sync is on, and with it the privacy marks (PROTOCOL.md §5).
-    public static func caps(clipboard: Bool) -> CodecCaps {
+    /// `files`: whether file transfer is on (§6).
+    public static func caps(clipboard: Bool, files: Bool) -> CodecCaps {
         var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState]
         if clipboard { c.formUnion([.clipboard, .clipboardPrivacy]) }
+        if files { c.insert(.files) }
         return c
     }
 
-    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool) -> ClientMessage {
-        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
+    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool, files: Bool) -> ClientMessage {
+        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard, files: files), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
                mode: .fast, maxFps: UInt8(clamping: max(maxFps, 1)), name: name)
     }
 }

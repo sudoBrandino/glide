@@ -16,6 +16,7 @@ use crate::clipboard::{prepare_incoming, prepare_with_privacy, privacy_marker, u
 use crate::net::Sender;
 use crate::protocol::{ClientMsg, ClipboardData, ClipboardPrivacy, CLIP_CAPS_PRIVACY, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_TEXT};
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
@@ -37,6 +38,7 @@ pub(crate) const SETTLE_MS: u32 = 100;
 
 pub(crate) const CF_UNICODETEXT: u32 = 13;
 const CF_DIB: u32 = 8;
+pub(crate) const CF_HDROP: u32 = 15;
 /// Don't copy clipboard blobs bigger than this (8K RGBA DIB ~ 133 MB).
 const MAX_READ_BYTES: usize = 160 << 20;
 
@@ -112,6 +114,19 @@ impl Formats {
             }
         }
         None
+    }
+
+    pub(crate) unsafe fn has_files(&self) -> bool {
+        IsClipboardFormatAvailable(CF_HDROP).is_ok()
+    }
+
+    /// The files the open clipboard holds; None = something else is on it.
+    pub(crate) unsafe fn files(&self) -> Option<Vec<PathBuf>> {
+        if !self.has_files() {
+            return None;
+        }
+        let h = GetClipboardData(CF_HDROP).ok()?;
+        Some(super::files::dropped(windows::Win32::UI::Shell::HDROP(h.0)))
     }
 
     /// Replaces what the open clipboard holds, and closes it. Returns whether every format was set,
@@ -518,7 +533,7 @@ pub(super) unsafe fn global_from(bytes: &[u8]) -> Option<HGLOBAL> {
 }
 
 /// Copy `bytes` into a movable HGLOBAL and hand it to the clipboard (which then owns it).
-unsafe fn set_global(fmt: u32, bytes: &[u8]) -> bool {
+pub(crate) unsafe fn set_global(fmt: u32, bytes: &[u8]) -> bool {
     let Some(hg) = global_from(bytes) else { return false };
     if SetClipboardData(fmt, Some(HANDLE(hg.0))).is_err() {
         let _ = GlobalFree(Some(hg));

@@ -110,11 +110,17 @@ impl List {
         self.0.iter().filter(move |e| e.account == account)
     }
 
-    /// Takes a viewer, or every one, off the list of this account. It returns whether any was on it.
-    pub fn remove(&mut self, account: &str, viewer: Option<&Key>) -> bool {
-        let before = self.0.len();
-        self.0.retain(|e| e.account != account || viewer.is_some_and(|v| *v != e.viewer));
-        self.0.len() < before
+    /// Takes a viewer, or every one, off the list of this account. It returns those that were on it.
+    pub fn remove(&mut self, account: &str, viewer: Option<&Key>) -> Vec<Key> {
+        let mut gone = vec![];
+        self.0.retain(|e| {
+            let stays = e.account != account || viewer.is_some_and(|v| *v != e.viewer);
+            if !stays {
+                gone.push(e.viewer);
+            }
+            stays
+        });
+        gone
     }
 
     pub fn used(&mut self, account: &str, viewer: &Key, now: u64) -> bool {
@@ -214,11 +220,11 @@ pub(crate) mod tests {
     #[test]
     fn removing_touches_one_account_only() {
         let mut l = List::with(vec![entry(1, KIM), entry(1, LEE), entry(2, KIM)]);
-        assert!(!l.remove(LEE, Some(&[2; 32])));
-        assert!(l.remove(KIM, Some(&[1; 32])));
+        assert_eq!(l.remove(LEE, Some(&[2; 32])), [[0; 32]; 0]);
+        assert_eq!(l.remove(KIM, Some(&[1; 32])), [[1; 32]]);
         assert_eq!(l, List::with(vec![entry(1, LEE), entry(2, KIM)]));
-        assert!(l.remove(KIM, None));
-        assert!(!l.remove(KIM, None));
+        assert!(!l.remove(KIM, None).is_empty());
+        assert!(l.remove(KIM, None).is_empty());
         assert_eq!(l, List::with(vec![entry(1, LEE)]));
     }
 

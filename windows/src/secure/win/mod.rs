@@ -18,7 +18,8 @@ pub const BROKER: &str = "GlideSecureBroker";
 /// in CI).
 pub const SYSTEM_SID: &str = "S-1-5-18";
 pub const BROKER_SID: &str = "S-1-5-80-3393030058-3183954665-2114228310-3795664430-1133536673";
-/// For the user's programs, and for the broker.
+/// For the user's programs: with a number from 1 to `pipe_a::PLACES` behind it, one for each session. `io::find`
+/// knows which. And for the broker.
 pub const PIPE_A: &str = r"\\.\pipe\GlideSecureBroker";
 pub const PIPE_B: &str = r"\\.\pipe\GlideSecureService";
 
@@ -38,6 +39,12 @@ fn is(e: &Error, code: WIN32_ERROR) -> bool {
 
 fn ok(e: WIN32_ERROR) -> windows::core::Result<()> {
     if e == ERROR_SUCCESS { Ok(()) } else { Err(e.into()) }
+}
+
+/// For the age of what the service saw: both services have this clock, and it goes on while the PC sleeps.
+fn tick() -> crate::secure::pipe_b::Tick {
+    // SAFETY: no arguments.
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
 }
 
 /// A line in Windows' event log (Application), under the service's name. Never a code, a key or what

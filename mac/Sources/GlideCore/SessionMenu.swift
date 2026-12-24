@@ -48,6 +48,7 @@ public enum SessionCommand: Hashable, Sendable {
     case frameRate(FrameRateLimit)
     case sendShortcut(PCShortcut)
     case toggleStats, toggleMute, toggleClipboard, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
+    case sendFiles, getFiles, cancelFiles, showReceivedFiles
     case refreshPicture, reconnect, disconnect
     case showComputers, showSettings
 
@@ -70,6 +71,8 @@ public enum SessionCommand: Hashable, Sendable {
         case .nextDisplay: return .nextDisplay
         case .previousDisplay: return .previousDisplay
         case .toggleRelativeMouse: return .relativeMouse
+        case .getFiles: return .getFiles
+        case .cancelFiles: return .cancelFiles
         default: return nil
         }
     }
@@ -84,7 +87,7 @@ public indirect enum SessionMenuItem: Equatable, Sendable {
 
 /// The submenus, which the Connection menu in the menu bar shows too.
 public enum SessionSubmenu: String, CaseIterable, Sendable {
-    case display, resolution, frameRate, sendToPC, input
+    case display, resolution, frameRate, sendToPC, files, input
 
     public var title: String {
         switch self {
@@ -92,6 +95,7 @@ public enum SessionSubmenu: String, CaseIterable, Sendable {
         case .resolution: return "Stream Resolution"
         case .frameRate: return "Frame Rate"
         case .sendToPC: return "Send to PC"
+        case .files: return "Files"
         case .input: return "Input"
         }
     }
@@ -116,6 +120,8 @@ public struct SessionMenuState: Equatable, Sendable {
     public var muted: Bool?
     /// Whether clipboard sync is on; nil when this session has none (an older Glide, or not allowed).
     public var clipboard: Bool?
+    /// What file transfer can do; nil when this session has none (an older Glide, turned off or not allowed).
+    public var files: ViewerFiles.State?
     public var barPinned = false
     public var mapsModifiers = true
     /// Whether it is on; nil when the other computer doesn't take relative motion (an older Glide).
@@ -125,8 +131,8 @@ public struct SessionMenuState: Equatable, Sendable {
 
     public init(computer: String, streaming: Bool) { self.computer = computer; self.streaming = streaming }
 
-    /// "GAMING-PC · DELL U2723QE (2/3)" in the connection bar.
-    public var barTitle: String { displays?.barLabel.map { "\(computer) · \($0)" } ?? computer }
+    /// "GAMING-PC · DELL U2723QE (2/3) · Sending 3 files, 45%" in the connection bar.
+    public var barTitle: String { [computer, displays?.barLabel, files?.progress].compactMap { $0 }.joined(separator: " · ") }
 
     /// What the other computer probably is, until it says so (hosts before 0.9.6 never do): its saved
     /// platform, else (typed on the command line) a PC on anything but a Mac host's own port.
@@ -146,7 +152,7 @@ public enum SessionMenu {
             .info(s.streaming ? "Connected to \(s.computer)" : "Not connected to \(s.computer)"),
             .separator,
         ]
-        for m in [SessionSubmenu.display, .resolution, .frameRate, .sendToPC] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
+        for m in [SessionSubmenu.display, .resolution, .frameRate, .sendToPC, .files] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
         out.append(.separator)
         if let m = s.muted { out.append(.command(.toggleMute, "Mute Sound", checked: m, enabled: s.streaming)) }
         if let c = s.clipboard { out.append(.command(.toggleClipboard, "Clipboard Sync", checked: c)) }
@@ -185,6 +191,15 @@ public enum SessionMenu {
         case .sendToPC:
             guard s.control, s.hostType == .windows else { return nil }
             return PCShortcut.allCases.map { .command(.sendShortcut($0), $0.title, enabled: s.streaming && s.inputReachesScreen) }
+        case .files:
+            guard let f = s.files else { return nil }
+            let pc = s.hostType == .windows ? "the PC" : "the Other Computer"
+            var out: [SessionMenuItem] = f.progress.map { [.info($0), .separator] } ?? []
+            if f.sends { out.append(.command(.sendFiles, "Send Files to \(pc)…", enabled: s.streaming)) }
+            if f.gets { out.append(.command(.getFiles, "Get Files Copied on \(pc)", enabled: s.streaming)) }
+            out.append(.command(.cancelFiles, "Cancel File Transfer", enabled: f.busy))
+            if f.gets { out += [.separator, .command(.showReceivedFiles, "Show Received Files")] }
+            return out
         case .input:
             guard s.control else { return nil }
             let relative = s.relativeMouse.map {
