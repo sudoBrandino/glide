@@ -134,10 +134,11 @@ PC with an NVIDIA GPU. It works well there and has had little testing elsewhere.
 | **Control a Mac from Windows** | Works | Mac: Apple silicon, macOS 14 or later<br>PC: Windows 10 or 11 (x64) and a GPU that decodes HEVC, with Microsoft's HEVC Video Extensions |
 | **Full-color sharp text** | Works | A recent NVIDIA or Intel GPU in the PC. On other GPUs Glide sends the fast video only |
 | **Mac without a monitor** | Works, new | Passes its self-test on real hardware; still being checked in everyday sessions |
-| **Control a PC from a Mac** | Preview | Picture, keyboard, mouse and pointer only. Not yet tested in a live session on real hardware. [Details](docs/WINDOWS_HOST.md) |
+| **Control a PC from a Mac** | Preview | Picture, sound, keyboard, mouse, clipboard and files. No full-color sharp text yet. Tested on one Mac and one PC. [Details](docs/WINDOWS_HOST.md) |
+| **Control a Linux PC** | Early preview | [Omarchy](https://omarchy.org) only, and you build the package yourself. So far tried only in a virtual machine. [Details](docs/LINUX_HOST.md) |
 | **Away from home** | With [Tailscale](docs/TAILSCALE.md) | Glide finds your Tailscale devices by itself. It has no relay of its own for personal use |
 
-Not supported: Intel Macs, Linux, phones and tablets, and more than one viewer at a time.
+Not supported: Intel Macs, Linux as the computer you sit at, phones and tablets, and more than one viewer at a time.
 
 The [roadmap](docs/ROADMAP.md) lists every feature and what's next, and the
 [changelog](CHANGELOG.md) says what changed in each release.
@@ -235,7 +236,7 @@ somewhere else, and Glide lists your Tailscale devices if it's installed.
 The Mac listens on port 7420, TCP and UDP. Video uses UDP and falls back to TCP if UDP is blocked. If
 only the Mac can reach the PC, the Mac can
 [open the connection instead](docs/USER_GUIDE.md#network-model). A PC you control from a Mac listens
-on port 7421, the same way.
+on port 7421: TCP only in 0.9.7, and video over UDP too from 0.9.8 on.
 
 </details>
 
@@ -247,7 +248,7 @@ on port 7421, the same way.
 | [User guide](docs/USER_GUIDE.md): features, settings, troubleshooting | [Protocol](docs/PROTOCOL.md) and [threat model](docs/THREAT_MODEL.md) |
 | [Tailscale](docs/TAILSCALE.md) | [Latency](docs/LATENCY.md): measurements and method |
 | [Displays](docs/DISPLAY_MANAGEMENT.md) and the [virtual display](docs/VIRTUAL_DISPLAY.md) | [Building from source](docs/BUILDING.md) |
-| [Control a PC from a Mac](docs/WINDOWS_HOST.md) (preview) | [Windows app reference](windows/README.md) |
+| Control [a PC from a Mac](docs/WINDOWS_HOST.md) or [a Linux PC](docs/LINUX_HOST.md) (previews) | [Windows app reference](windows/README.md) |
 | [Security keys](docs/SECURITY_KEYS.md) (experimental) | [Roadmap](docs/ROADMAP.md) |
 | [For organizations](docs/DEPLOYMENT.md): MDM, Intune, Group Policy | [Brand guide](brand/BRAND_GUIDE.md) |
 
@@ -260,6 +261,7 @@ author doesn't have. Start with [CONTRIBUTING.md](CONTRIBUTING.md); everyone tak
 - **Something's broken?** [Open an issue](https://github.com/sudoBrandino/glide/issues/new/choose).
 - **A question or an idea?** [Start a discussion](https://github.com/sudoBrandino/glide/discussions).
 - **A security problem?** Report it [privately](SECURITY.md), not in an issue.
+- **News?** Follow [@getglidedev on X](https://x.com/getglidedev).
 
 ## Signing and privacy
 
