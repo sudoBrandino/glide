@@ -495,6 +495,16 @@ the host then sends a base-layer patch (rects, or a full update) re-applying eve
 changed since the request. Applying frames in arrival order is therefore always correct: the
 canvas ends up matching the host once the patch arrives.
 
+A viewer whose decoders run side by side doesn't have to make the base layer wait for a sharp frame
+before it. It may show a later base frame first, as long as the sharp frame, once decoded, doesn't
+cover it: the later rects go back on top (from the newest base picture, which has them all), and a
+sharp frame older than a whole base picture on screen is dropped. While the canvas holds no sharp
+pixels, a base frame with rects may also be shown whole. Both end in the same picture as arrival order.
+
+Both layers MUST be converted to RGB in exactly the same way, whatever color description (VUI) their
+streams carry: BT.709 matrix, limited range, 4:2:0 chroma sited on the even columns, between two rows.
+A viewer whose sharp-layer decoder keeps failing sends `SetMode` with mode 0 and goes on without it.
+
 Rects are clamped to the frame, already padded by the host for codec bleed; the viewer applies
 them as-is. Hosts MUST align rect edges to multiples of 16 encoded pixels (so 4:2:0 chroma never
 straddles a rect edge). A base-layer frame without bit3 is a full update (used for keyframes,

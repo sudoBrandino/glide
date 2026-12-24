@@ -110,6 +110,26 @@ public enum PointerMath {
         return CGRect(x: bounds.minX + (bounds.width - w) / 2, y: bounds.minY + (bounds.height - h) / 2, width: w, height: h)
     }
 
+    /// Where to draw a video of `content` pixels in `bounds` (points) on a screen with `scale` pixels per
+    /// point, on whole pixels, and how many of them a video pixel gets each way. A video that nearly
+    /// fills the view, once or as a whole multiple, is drawn exactly so, with a thin black border: that
+    /// beats text blurred by a 1.01x resize (as in the Windows viewer). A multiple is smoothed by macOS, but
+    /// evenly. `times` 0: resized to fit.
+    public static func videoRect(content: CGSize, in bounds: CGRect, scale: CGFloat) -> (rect: CGRect, times: Int) {
+        let bw = (bounds.width * scale).rounded(), bh = (bounds.height * scale).rounded()
+        guard content.width > 0, content.height > 0, bw >= 1, bh >= 1, scale > 0 else { return (bounds, 0) }
+        var times = Int(min(bw / content.width, bh / content.height))
+        var w = content.width * CGFloat(times), h = content.height * CGFloat(times)
+        if times == 0 || bw - w > (bw / 16).rounded(.down) || bh - h > (bh / 16).rounded(.down) {
+            times = 0
+            let k = min(bw / content.width, bh / content.height)
+            w = min((content.width * k).rounded(), bw)
+            h = min((content.height * k).rounded(), bh)
+        }
+        let x = ((bw - w) / 2).rounded(.down), y = ((bh - h) / 2).rounded(.down)
+        return (CGRect(x: bounds.minX + x / scale, y: bounds.minY + y / scale, width: w / scale, height: h / scale), times)
+    }
+
     /// `p` (view points, y down) over the drawn video `rect` (view points), on a screen with
     /// `scale` physical pixels per point: the center of the physical pixel under the pointer,
     /// `(px + 0.5) / rect_width_px`, clamped to 0...1 over letterbox bars.
@@ -153,22 +173,25 @@ public struct ScrollAccumulator {
     public mutating func reset() { rest = (0, 0) }
 }
 
-/// The viewer's ClientHello (PROTOCOL.md §3): HEVC 4:2:0 and H.264, the features the viewer has, fast mode.
+/// The viewer's ClientHello (PROTOCOL.md §3): HEVC 4:2:0 and H.264, the features the viewer has, fast mode
+/// (hybrid where the viewer can show it).
 public enum ViewerHello {
     /// `clipboard`: whether clipboard sync is on. It can go on later in the session, so the rest of it is
     /// asked for either way (PROTOCOL.md §5). `files`: whether file transfer is on (§6), and with it
     /// pasting files copied here on the other computer (§6.8). `udp`: whether the video may come over UDP (§9).
-    public static func caps(clipboard: Bool, files: Bool, udp: Bool) -> CodecCaps {
+    /// `sharp`: this computer decodes and shows the 4:4:4 layer, so hybrid mode is asked for (§3.1).
+    public static func caps(clipboard: Bool, files: Bool, udp: Bool, sharp: Bool = false) -> CodecCaps {
         var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState, .clipboardPrivacy, .clipboardSwitch]
         if clipboard { c.insert(.clipboard) }
         if files { c.formUnion([.files, .viewerFileClip]) }
         if udp { c.insert(.udpVideo) }
+        if sharp { c.insert(.hevc444) }
         return c
     }
 
-    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool, files: Bool, udp: Bool) -> ClientMessage {
-        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard, files: files, udp: udp), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
-               mode: .fast, maxFps: UInt8(clamping: max(maxFps, 1)), name: name)
+    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool, files: Bool, udp: Bool, sharp: Bool = false) -> ClientMessage {
+        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard, files: files, udp: udp, sharp: sharp), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
+               mode: sharp ? .hybrid : .fast, maxFps: UInt8(clamping: max(maxFps, 1)), name: name)
     }
 }
 

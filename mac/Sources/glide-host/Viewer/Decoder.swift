@@ -20,6 +20,20 @@ final class VideoDecoder: @unchecked Sendable {
     private var sessionEpoch: Int?
     private var awaitingKeyframe = true
 
+    private let chroma: Chroma
+    private let hardwareOnly: Bool
+
+    /// `chroma`: what the stream carries, and so the kind of picture that comes out (8 bits, limited
+    /// range). `hardwareOnly`: fail rather than let the processor decode.
+    init(chroma: Chroma = .yuv420, hardwareOnly: Bool = false) {
+        self.chroma = chroma
+        self.hardwareOnly = hardwareOnly
+    }
+
+    static func pixelFormat(_ c: Chroma) -> OSType {
+        c == .yuv444 ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    }
+
     private func retireOutput(_ epoch: Int? = nil) { output.retire(epoch) }
 
     /// A decoded frame and how long it took to decode in µs (called on a VideoToolbox output thread).
@@ -40,11 +54,20 @@ final class VideoDecoder: @unchecked Sendable {
     private let slots = DispatchSemaphore(value: VideoDecoder.maxQueuedFrames)
 
     func decode(_ annexB: Data, _ arrival: FrameArrival) {
+        decode(annexB, wanted: nil) { [weak self] pb, took in
+            if let pb { self?.onFrame?(pb, took, arrival) }
+        }
+    }
+
+    /// `done` is called once: with the picture and how long it took to decode in µs, or with nil when
+    /// there is none (`onError` has the reason, unless the frame was no longer `wanted` when its turn
+    /// came, or belonged to an earlier stream). On any thread.
+    func decode(_ annexB: Data, wanted: (() -> Bool)?, done: @escaping (CVPixelBuffer?, UInt64) -> Void) {
         let slots = self.slots
         slots.wait()
         decodeQueue.async { [weak self] in
             defer { slots.signal() }
-            self?.decodeOnQueue(annexB, arrival)
+            guard let self, wanted?() ?? true, self.decodeOnQueue(annexB, done) else { return done(nil, 0) }
         }
     }
 
@@ -83,10 +106,11 @@ final class VideoDecoder: @unchecked Sendable {
         self.codec = codec
     }
 
-    private func decodeOnQueue(_ annexB: Data, _ arrival: FrameArrival) {
-        guard !invalidated else { return }
-        annexB.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count >= 3 else { return }
+    /// True: VideoToolbox has the frame, and calls `done`.
+    private func decodeOnQueue(_ annexB: Data, _ done: @escaping (CVPixelBuffer?, UInt64) -> Void) -> Bool {
+        guard !invalidated else { return false }
+        return annexB.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self), raw.count >= 3 else { return false }
             let isHEVC = codec == .hevc
             var paramRanges: [Range<Int>] = []
             var sliceRanges: [Range<Int>] = []
@@ -110,16 +134,16 @@ final class VideoDecoder: @unchecked Sendable {
             if session != nil && sessionEpoch != output.current {
                 resetOnQueue(codec: codec)
             }
-            guard !awaitingKeyframe || keyframe else { onError?("awaiting keyframe"); return }
+            guard !awaitingKeyframe || keyframe else { onError?("awaiting keyframe"); return false }
             if !paramRanges.isEmpty, !updateFormat(base: base, paramRanges: paramRanges) {
                 // The old session must not decode slices meant for the new parameter sets.
                 resetOnQueue(codec: codec)
-                return
+                return false
             }
-            guard !sliceRanges.isEmpty, totalAvccBytes > 0 else { return }
-            guard let session, let format else { onError?("frame before parameter sets"); return }
+            guard !sliceRanges.isEmpty, totalAvccBytes > 0 else { return false }
+            guard let session, let format else { onError?("frame before parameter sets"); return false }
 
-            guard let mem = malloc(totalAvccBytes) else { return }
+            guard let mem = malloc(totalAvccBytes) else { return false }
             let dst = mem.assumingMemoryBound(to: UInt8.self)
             var off = 0
             for r in sliceRanges {
@@ -134,29 +158,31 @@ final class VideoDecoder: @unchecked Sendable {
             var st = CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: mem, blockLength: totalAvccBytes,
                                                         blockAllocator: kCFAllocatorMalloc, customBlockSource: nil,
                                                         offsetToData: 0, dataLength: totalAvccBytes, flags: 0, blockBufferOut: &block)
-            guard st == noErr, let block else { free(mem); onError?("CMBlockBuffer \(st)"); return }
+            guard st == noErr, let block else { free(mem); onError?("CMBlockBuffer \(st)"); return false }
             var sb: CMSampleBuffer?
             var size = totalAvccBytes
             st = CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1,
                                            sampleTimingEntryCount: 0, sampleTimingArray: nil,
                                            sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sb)
-            guard st == noErr, let sb else { onError?("CMSampleBuffer \(st)"); return }
+            guard st == noErr, let sb else { onError?("CMSampleBuffer \(st)"); return false }
             awaitingKeyframe = false
-            guard let frameEpoch = sessionEpoch else { return }
-            let handler = onFrame, errHandler = onError
+            guard let frameEpoch = sessionEpoch else { return false }
+            let errHandler = onError
             let submitted = hostTimeMicros()
             st = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sb, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil) { status, _, img, _, _ in
                 guard status == noErr, let img else {
                     self.retireOutput(frameEpoch)
                     errHandler?("decode status \(status)")
+                    done(nil, 0)
                     return
                 }
                 // Checked under the epoch lock, delivered outside it: the handler enqueues into the
                 // display layer and must not hold up retireOutput on other threads.
                 let took = hostTimeMicros() &- submitted
-                self.output.deliver(frameEpoch) { handler?(img, took, arrival) }
+                if !self.output.deliver(frameEpoch, { done(img, took) }) { done(nil, 0) }
             }
-            if st != noErr { retireOutput(frameEpoch); onError?("decode submit \(st)") }
+            if st != noErr { retireOutput(frameEpoch); onError?("decode submit \(st)"); return false }
+            return true
         }
     }
 
@@ -184,9 +210,11 @@ final class VideoDecoder: @unchecked Sendable {
         format = fd
         let decoderSpec: [CFString: Any] = [
             kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true,
+            kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: hardwareOnly,
         ]
         let attrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey: Self.pixelFormat(chroma),
+            kCVPixelBufferMetalCompatibilityKey: true,
             kCVPixelBufferIOSurfacePropertiesKey: [String: Any](),
         ]
         var s: VTDecompressionSession?

@@ -33,12 +33,12 @@ struct HostCursorShape {
     let bgra: Data
 }
 
-/// Shows decoded frames (AVSampleBufferDisplayLayer, letterboxed, aspect kept) and turns mouse
-/// events into normalized host coordinates. y grows downward (flipped).
+/// Shows decoded frames (AVSampleBufferDisplayLayer, on whole pixels: `PointerMath.videoRect`) and
+/// turns mouse events into normalized host coordinates. y grows downward (flipped).
 final class VideoView: NSView {
     weak var input: VideoViewInput?
     /// Encoded video size (pixels); zero until the first VideoConfig.
-    var videoSize = CGSize.zero { didSet { updateCursorImage() } }
+    var videoSize = CGSize.zero { didSet { placeVideo() } }
     /// Forward mouse events (connected and streaming).
     var active = false { didSet { updateCursorImage() } }
 
@@ -54,20 +54,12 @@ final class VideoView: NSView {
         return NSCursor(image: img, hotSpot: .zero)
     }()
 
-    private struct FormatKey: Equatable {
-        let width: Int
-        let height: Int
-        let pixelFormat: OSType
-    }
-
     private let sampleLayer: AVSampleBufferDisplayLayer = {
         let l = AVSampleBufferDisplayLayer()
         l.videoGravity = .resizeAspect
-        l.backgroundColor = NSColor.black.cgColor
         return l
     }()
     private let formatLock = NSLock()
-    private var cachedFormatKey: FormatKey?
     private var cachedFormat: CMVideoFormatDescription?
     private var streamHasFrame = false
     private var lastFrame: CVPixelBuffer?
@@ -79,12 +71,11 @@ final class VideoView: NSView {
     private var dimmed = false
     /// Frames don't lift the scrim (`setDimmed(_:hold:)`).
     private var holdDim = false
-    /// Darkens a kept frame behind the session's status card (a sublayer: drawn over the video).
+    /// Darkens a kept frame behind the session's status card (above the video).
     private let scrim: CALayer = {
         let l = CALayer()
         l.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
         l.opacity = 0
-        l.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         return l
     }()
 
@@ -99,28 +90,39 @@ final class VideoView: NSView {
         registerForDraggedTypes([.fileURL])
         wantsLayer = true
         layerContentsRedrawPolicy = .never
-        scrim.frame = sampleLayer.bounds
-        sampleLayer.addSublayer(scrim)
+        layer?.addSublayer(sampleLayer)
+        layer?.addSublayer(scrim)
+        placeVideo()
         NotificationCenter.default.addObserver(self, selector: #selector(layerFailed), name: .AVSampleBufferDisplayLayerFailedToDecode, object: sampleLayer)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    override func makeBackingLayer() -> CALayer { sampleLayer }
+    override func makeBackingLayer() -> CALayer {
+        let l = CALayer()
+        l.backgroundColor = NSColor.black.cgColor
+        return l
+    }
+
+    /// The video on its pixels in the view as it is now, and the pointer drawn to match.
+    private func placeVideo() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        sampleLayer.frame = videoRect
+        scrim.frame = bounds
+        CATransaction.commit()
+        updateCursorImage()
+    }
 
     // MARK: Video
 
-    /// The cached format description for `pb` (call with `formatLock` held).
+    /// The format description for `pb`, kept while it fits (call with `formatLock` held). Its size
+    /// and kind aren't enough: a sample with a description that differs in any tag isn't made at all.
     private func formatDescription(for pb: CVPixelBuffer) -> CMVideoFormatDescription? {
-        let key = FormatKey(width: CVPixelBufferGetWidth(pb),
-                            height: CVPixelBufferGetHeight(pb),
-                            pixelFormat: CVPixelBufferGetPixelFormatType(pb))
-        if cachedFormatKey == key, let fd = cachedFormat { return fd }
+        if let fd = cachedFormat, CMVideoFormatDescriptionMatchesImageBuffer(fd, imageBuffer: pb) { return fd }
         var fd: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fd) == noErr,
-              let fd else { return nil }
-        cachedFormatKey = key
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fd) == noErr else { return nil }
         cachedFormat = fd
         return fd
     }
@@ -128,7 +130,6 @@ final class VideoView: NSView {
     /// Resets per-stream format cache / first-frame state before a new connection starts.
     func beginStream() {
         formatLock.lock()
-        cachedFormatKey = nil
         cachedFormat = nil
         streamHasFrame = false
         formatLock.unlock()
@@ -237,7 +238,7 @@ final class VideoView: NSView {
     }
 
     /// The rectangle the video occupies (view points).
-    var videoRect: CGRect { PointerMath.fitRect(content: videoSize, in: bounds) }
+    var videoRect: CGRect { PointerMath.videoRect(content: videoSize, in: bounds, scale: window?.backingScaleFactor ?? 2).rect }
 
     // MARK: Mouse
 
@@ -370,16 +371,12 @@ final class VideoView: NSView {
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        updateCursorImage()
+        placeVideo()
     }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        scrim.frame = sampleLayer.bounds
-        CATransaction.commit()
-        updateCursorImage()
+        placeVideo()
     }
 
     /// Points per host pixel: the video is drawn at `videoRect` (points) for `videoSize` pixels.

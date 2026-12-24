@@ -69,7 +69,7 @@ lock screen.
 | File transfer (§6), both ways | yes | yes |
 | Files copied on the PC, pasted on the viewer (§6.7) | yes | not yet: they're fetched into the download folder |
 | Files copied on the viewer, pasted on the PC (§6.8) | yes | yes |
-| Hybrid 4:4:4 sharp layer | not yet | not yet |
+| Hybrid mode (§3.1): full-color sharp text once the picture settles | not yet | yes, where the Mac decodes HEVC 4:4:4 in hardware |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
 Capabilities the programs don't implement are simply not advertised (`codec_caps` bits, `InputCaps`,
