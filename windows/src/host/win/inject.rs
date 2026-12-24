@@ -19,6 +19,7 @@
 use crate::host::input::{
     back_inside, consumer_vk, describe, hid_to_key, to_absolute, to_pixel, Held, KeyCode, Leftover, LockKeys, PxRect, Release, WheelAccumulator,
 };
+use super::desktop::locked;
 use crate::host::log;
 use crate::host::session::{InputSink, OutputInfo};
 use crate::host::stream::InputEvent;
@@ -168,7 +169,9 @@ fn press_locks(locks: &mut LockKeys) {
     if !locks.busy() || window.is_invalid() || !gets_through(false) {
         return;
     }
-    for usage in locks.step(lock_state(), window.0 as isize, Instant::now()) {
+    let (now, window, t) = (lock_state(), window.0 as isize, Instant::now());
+    let press = if locked() { locks.step_locked(now, window, t) } else { locks.step(now, window, t) };
+    for usage in press {
         let Some(code) = hid_to_key(usage) else { continue };
         // SAFETY: a slice of initialized INPUTs and their size.
         if (unsafe { SendInput(&[key_input(code, true), key_input(code, false)], std::mem::size_of::<INPUT>() as i32) }) == 0 {

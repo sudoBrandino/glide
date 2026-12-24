@@ -118,7 +118,7 @@ fn wts() -> Result<Wts, Error> {
 
 /// Whether this session is locked. If Windows doesn't say, it counts as not locked: a viewer must not
 /// lose its input at the desktop over a question that failed.
-fn locked() -> bool {
+pub(super) fn locked() -> bool {
     let Ok(wts) = wts() else { return false };
     let (mut p, mut len) = (PWSTR::null(), 0u32);
     // SAFETY: no handle means this PC; valid out pointers. The buffer holds `len` bytes and is read
