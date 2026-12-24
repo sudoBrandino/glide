@@ -6,7 +6,7 @@
 use super::desktop::locked;
 use crate::host::input::Front;
 use crate::host::log;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::Error;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::StationsAndDesktops::{
@@ -15,12 +15,17 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_F24};
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 const SAVER: &str = "Screen-saver";
 const NORMAL: &str = "Default";
 /// A screen saver that ends does so within a few hundredths of a second. One that has only just
 /// started has no window yet, and Windows loses the key: it gets another after this time.
 const TAKES: Duration = Duration::from_secs(1);
+/// So long after a window is in front, Windows has forgotten the keys from before.
+const FORGETS: Duration = Duration::from_millis(30);
+/// Maybe there is no window that could come to the front.
+const NO_WINDOW: Duration = Duration::from_millis(300);
 
 /// Who has the input now.
 pub fn front() -> Front {
@@ -32,6 +37,21 @@ pub fn front() -> Front {
         Ok(NORMAL) => Front::Desktop,
         _ => Front::Other,
     }
+}
+
+/// `front`, for whoever is about to press keys after a screen saver. When one ends, no window is in
+/// front for a moment. Windows takes a key then, but forgets it as soon as a window is there *(CI: 8
+/// to 47 ms, up to 5 of them after the window)*. So this waits until that is over.
+pub fn settled() -> Front {
+    if front() == Front::Desktop {
+        let start = Instant::now();
+        // SAFETY: no arguments.
+        while unsafe { GetForegroundWindow() }.is_invalid() && start.elapsed() < NO_WINDOW {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(FORGETS);
+    }
+    front()
 }
 
 /// Ends the screen saver that is running, for a viewer that used the mouse or keyboard. Returns at
@@ -133,7 +153,6 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Instant;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VIRTUAL_KEY, VK_F13};
@@ -326,9 +345,10 @@ mod tests {
             key(F14, true),
         ];
         for ev in uses {
-            // Held since before.
+            // Held since before. Right after a saver this waits until Windows no longer forgets it.
             inj.handle(&key(F13, true));
-            assert!(down(VK_F13));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(down(VK_F13), "it stays down");
             start(BLANK, false);
             // A viewer that connects, or lets go, leaves it running.
             inj.handle(&InputEvent::Locks(0));

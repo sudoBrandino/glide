@@ -341,7 +341,7 @@ impl Injector {
     /// Whether input gets past the screen saver, if there was one. Once the desktop is back, what
     /// the viewer let go of meanwhile is released first.
     fn past_saver(&mut self) -> bool {
-        if self.saver.closed() && self.saver.look(saver::front()) {
+        if self.saver.closed() && self.saver.look(saver::settled()) {
             self.retry_releases();
         }
         !self.saver.closed()
