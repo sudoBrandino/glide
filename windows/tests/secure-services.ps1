@@ -91,7 +91,8 @@ function Suspend-It([int]$Id) {
     $h
 }
 function Resume-It($Handle) { if ([Win.Nt]::NtResumeProcess($Handle) -ne 0) { throw "can't resume it" } }
-function Get-ServicePid([string]$Name) { (Get-CimInstance Win32_Service -Filter "Name='$Name'").ProcessId }
+# Not from WMI: that asks the service itself, which takes minutes while a service hangs.
+function Get-ServicePid([string]$Name) { [int][regex]::Match((sc.exe queryex $Name) -join "`n", 'PID\s+: (\d+)').Groups[1].Value }
 
 try {
     "runner: $(whoami), session $((Get-Process -Id $PID).SessionId)"; query.exe session
@@ -307,6 +308,7 @@ try {
     $h = Suspend-It (Get-ServicePid GlideSecureBroker)
     $before = Get-ServicePid GlideSecure
     taskkill.exe /f /pid $before | Out-Null
+    Check 'the service was killed while a broker holds on' ($before -and $LASTEXITCODE -eq 0) $before
     # A new process that stays: one that can't have the name ends at once.
     $back = Wait-For { (Get-ServicePid GlideSecure) -notin 0, $before -and [IO.Directory]::GetFiles('\\.\pipe\') -contains $pipeB }
     $new = Get-ServicePid GlideSecure
