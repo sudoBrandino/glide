@@ -171,7 +171,7 @@ impl Pc {
     }
 
     fn frame(&mut self, prompt: u64, keyframe: bool) {
-        self.b.frame(7, prompt, (1920, 1080), keyframe, vec![0, 0, 0, 1, 0x65]);
+        self.b.frame(7, prompt, (1920, 1080), keyframe, vec![0, 0, 0, 1, 0x65], self.now);
         self.collect();
     }
 
@@ -669,8 +669,8 @@ fn a_new_prompt_starts_with_a_whole_picture() {
     let frames: Vec<_> = m.iter().filter_map(|m| if let ToViewer::Frame { prompt, keyframe, .. } = m { Some((*prompt, *keyframe)) } else { None }).collect();
     assert_eq!(frames, [(6, true), (6, false)]);
     // A new size also starts with a whole one, after its configuration.
-    pc.b.frame(7, 6, (1280, 720), false, vec![1]);
-    pc.b.frame(7, 6, (1280, 720), true, vec![1]);
+    pc.b.frame(7, 6, (1280, 720), false, vec![1], pc.now);
+    pc.b.frame(7, 6, (1280, 720), true, vec![1], pc.now);
     pc.collect();
     assert!(matches!(pc.news(&mut v)[..], [ToViewer::ScreenVideo { width: 1280, height: 720 }, ToViewer::Frame { keyframe: true, .. }]));
 }

@@ -163,6 +163,7 @@ private final class TestBroker {
     func raw(_ plain: Data) { out += seal!.seal(plain) }
     func reveal() { say(.pairReveal(hs!.nonce)) }
     func take() -> [SecureToBroker] { defer { got = [] }; return got }
+    func forget(_ m: SecureToBroker) { got.removeAll { $0 == m } }
 }
 
 /// A viewer, the PC's broker and the relay between them, on a clock that the test moves.
@@ -183,6 +184,10 @@ private final class Rig {
     var limit = SecurePairingLimit()
     var saved: Data?
     var down = false
+    /// The broker says nothing any more.
+    var hangs = false
+    private static let life = Data(repeating: 1, count: 16)
+    private var lifeAt: TimeInterval = 0
 
     init(stored: Bool = true, limit: SecurePairingLimit = .init(), canSave: Bool = true) {
         var save: ((Data) -> Bool)?
@@ -224,9 +229,18 @@ private final class Rig {
         while now < end - 1e-9 {
             now = min(now + 0.1, end)
             date += 0.1
+            if s.screen.map({ $0.prompt != 0 }) ?? false, now - lifeAt >= 1 - 1e-9 { alive() }
             s.tick(now, down: down)
             pump()
         }
+    }
+
+    /// The broker's challenge, every second at a secure screen. The answer isn't kept for `take`.
+    private func alive() {
+        guard !hangs, broker?.finished == true else { return }
+        lifeAt = now
+        say(.challenge(Self.life))
+        broker?.forget(.alive(Self.life))
     }
 
     func say(_ m: SecureFromBroker...) {
@@ -262,6 +276,7 @@ private final class Rig {
             .frame(prompt: p, id: 1, keyframe: true, data: Data([0, 0, 0, 1, 0x67])))
         s.shown(prompt: p, id: 1, now: now)
         pump()
+        alive()
     }
 
     /// Presses and releases a key. Whether each went to the normal session.
@@ -448,6 +463,43 @@ private func secureSessionTests() {
           "secure: DropSeen after the pause, then input again")
     r.say(.inputDropped(drop: 2, why: .tooOld))
     check(r.s.isTooSlow, "secure: two in a row: too slow")
+
+    // The PC's part for secure screens goes quiet: the Mac still has the last screen.
+    r = .atPrompt(5)
+    r.pass(0.5)
+    r.hangs = true
+    r.pass(1)
+    r.type(4)
+    check(r.arrived().count == 1 && !r.s.inputLost, "secure: a challenge that is late by a moment is fine")
+    r.pass(1.5)
+    check(r.s.moved(to: at(0.1, 0.1), now: r.now) == false && r.arrived().isEmpty && !r.s.inputLost, "secure: no pointer to a screen that went quiet, and no words about it")
+    _ = r.s.key(0xE1, down: true, now: r.now); _ = r.s.key(0xE1, down: false, now: r.now)
+    check(!r.s.inputLost, "secure: Shift alone loses nothing")
+    check(r.type(5) == [false, false] && r.arrived().isEmpty && r.s.inputLost, "secure: a key to it isn't sent, and the Mac says so")
+    r.hangs = false
+    r.pass(0.5)
+    r.type(6)
+    check(r.arrived().isEmpty, "secure: nothing behind that missing letter")
+    r.pass(1.1)
+    check(r.broker!.take().isEmpty && r.s.inputLost, "secure: the PC dropped nothing, so no DropSeen")
+    r.type(7)
+    check(r.arrived() == [.keyPress(usage: 7, modifiers: [])] && !r.s.inputLost, "secure: after the pause it goes on")
+    // Half a password before the gap, the rest in it: nothing of the rest goes out later, however long it takes.
+    r = .atPrompt(5)
+    for u: UInt16 in [4, 5] { r.type(u) }
+    check(r.arrived().count == 2, "secure: typed before the gap")
+    r.hangs = true
+    r.pass(2.2)
+    for u: UInt16 in [6, 7, 0x28] { r.type(u); r.pass(0.2) }
+    r.hangs = false
+    r.pass(20)
+    check(r.arrived().isEmpty && r.s.inputLost, "secure: nothing typed in a gap is sent after it, and the Mac still says so")
+
+    r.hangs = true
+    r.pass(2.2)
+    let spot = at(0.5, 0.5)
+    _ = r.s.button(0, down: true, at: spot, now: r.now); _ = r.s.button(0, down: false, at: spot, now: r.now); r.pump()
+    check(r.arrived().isEmpty && r.s.inputLost, "secure: a click neither")
 
     // No access, other screens.
     r = .atDesktop()

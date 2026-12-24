@@ -277,7 +277,7 @@ impl ToBroker {
 }
 
 impl Input {
-    fn encode(&self) -> (u8, [u8; 8]) {
+    pub(super) fn encode(&self) -> (u8, [u8; 8]) {
         let mut b = [0u8; 8];
         let mut xy = |x: u16, y: u16| {
             b[..2].copy_from_slice(&x.to_le_bytes());
@@ -308,7 +308,7 @@ impl Input {
         (kind, b)
     }
 
-    fn decode(kind: u8, body: [u8; 8]) -> Result<Input, Malformed> {
+    pub(super) fn decode(kind: u8, body: [u8; 8]) -> Result<Input, Malformed> {
         let mut f = Fields(&body);
         let input = match kind {
             0 => {

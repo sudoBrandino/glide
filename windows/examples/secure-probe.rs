@@ -34,7 +34,7 @@ mod probe {
     use glide::secure::watch::PastClock;
     use glide::secure::win::start::past_the_clock;
     use glide::secure::win::{BROKER_SID, PIPE_A, PIPE_CLIENT, SYSTEM_SID};
-    use glide::secure::wire::{ToBroker, ToViewer};
+    use glide::secure::wire::{Access as May, Input, ToBroker, ToViewer, MOD_SHIFT};
     use glide::secure::SECURE;
     use std::io::Write;
     use std::sync::OnceLock;
@@ -81,7 +81,8 @@ mod probe {
             // Reads a list as the services do.
             ["list", file] => say(format!("{:?}", List::decode(&std::fs::read(file).unwrap()))),
             ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap(), None),
-            // Writes the pictures to FOLDER, and asks for the sign-in field when a file `ask` is there.
+            // Writes the pictures to FOLDER, asks for the sign-in field when a file `ask` is there, and types what is
+            // in a file `type`, where ^ is Ctrl+Alt+Del. `type-wrong`: for a window that isn't there.
             ["viewer", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder)),
             ["status"] => ask(Ask::Status),
             ["remove", n] => ask(Ask::Remove(public(n))),
@@ -199,6 +200,8 @@ mod probe {
         send(&hs.as_mut().unwrap().first_flight());
         let mut keys: Option<(Opener, Sealer)> = None;
         let (mut data, mut stream) = (vec![], None::<std::fs::File>);
+        // The latest challenge, and the window whose picture came, with the time.
+        let (mut challenge, mut open, mut shown) = ([0; 16], 0, None::<(u64, Instant)>);
         answers(&c, Duration::from_secs(8), |a| {
             let Answer::Data(d) = a else {
                 say(format!("{} {a:?}", start.elapsed().as_millis()));
@@ -223,10 +226,24 @@ mod probe {
                 let mut m: Vec<u8> = data.drain(..4 + len).skip(4).collect();
                 opener.open_in_place(&mut m).unwrap();
                 match ToViewer::decode(&m).unwrap() {
-                    ToViewer::Challenge(ch) => drop(send(&sealer.seal(&ToBroker::Alive(ch).encode()))),
-                    ToViewer::Screen(s) => say(format!("{} screen {:?} {:?} {:?}", start.elapsed().as_millis(), s.kind, s.access, s.why)),
+                    ToViewer::Challenge(ch) => {
+                        challenge = ch;
+                        send(&sealer.seal(&ToBroker::Alive(ch).encode()));
+                    }
+                    ToViewer::InputDropped { drop, why } => {
+                        say(format!("{} dropped {why:?}", start.elapsed().as_millis()));
+                        send(&sealer.seal(&ToBroker::DropSeen(drop).encode()));
+                    }
+                    ToViewer::Screen(s) => {
+                        open = if s.access == May::Control { s.prompt } else { 0 };
+                        say(format!("{} screen {:?} {:?} {:?}", start.elapsed().as_millis(), s.kind, s.access, s.why));
+                    }
                     ToViewer::Frame { prompt, frame_id, keyframe, data } => {
                         say(format!("{} frame {frame_id} of {prompt:x}: {} bytes{}", start.elapsed().as_millis(), data.len(), if keyframe { ", whole" } else { "" }));
+                        if shown.is_none_or(|(p, _)| p != prompt) {
+                            shown = Some((prompt, Instant::now()));
+                            send(&sealer.seal(&ToBroker::Shown { prompt, frame_id }.encode()));
+                        }
                         if let (true, Some(f)) = (keyframe, folder) {
                             stream = Some(std::fs::File::create(format!("{f}\\{frame_id}.h264")).unwrap());
                         }
@@ -237,12 +254,42 @@ mod probe {
                     m => say(format!("{} {m:?}", start.elapsed().as_millis())),
                 }
             }
+            for (name, other) in [("type", 0), ("type-wrong", 1)] {
+                // The broker wants half a second after the picture.
+                let Some(f) = folder.map(|f| format!("{f}\\{name}")).filter(|_| open != 0 && shown.is_some_and(|(p, t)| p == open && t.elapsed().as_millis() > 700)) else { continue };
+                let Ok(text) = std::fs::read_to_string(&f) else { continue };
+                if std::fs::remove_file(&f).is_err() {
+                    continue; // still being written
+                }
+                for c in text.chars() {
+                    let (usage, modifiers) = usage(c);
+                    let input = if c == '^' { Input::SecureAttention } else { Input::KeyPress { usage, modifiers } };
+                    send(&sealer.seal(&ToBroker::Input { challenge, prompt: open ^ other, input }.encode()));
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                say(format!("{} typed {} keys", start.elapsed().as_millis(), text.len()));
+            }
             if folder.is_some_and(|f| std::fs::remove_file(format!("{f}\\ask")).is_ok()) {
                 say(format!("{} asks for the sign-in field", start.elapsed().as_millis()));
                 send(&sealer.seal(&ToBroker::ShowSignIn.encode()));
             }
             start.elapsed().as_secs() < seconds
         });
+    }
+
+    /// On an American keyboard; digits on the keypad.
+    fn usage(c: char) -> (u16, u8) {
+        let n = c as u16;
+        match c {
+            'a'..='z' => (n - 'a' as u16 + 4, 0),
+            'A'..='Z' => (n - 'A' as u16 + 4, MOD_SHIFT),
+            '1'..='9' => (n - '1' as u16 + 0x59, 0),
+            '0' => (0x62, 0),
+            '\n' => (0x28, 0),
+            '\t' => (0x2B, 0),
+            '^' => (0, 0), // not a key: see above
+            _ => panic!("no key for {c:?}"),
+        }
     }
 
     fn create(name: &str, rights: u32, flags: u32) -> windows::core::Result<Handle> {

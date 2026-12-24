@@ -122,6 +122,10 @@ Add-Type -Namespace Win -Name Nt -MemberDefinition @'
 [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
 [DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);
 [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr process);
+[DllImport("user32.dll")] static extern short GetKeyState(int key);
+[DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, IntPtr extra);
+public static bool CapsLock() { return (GetKeyState(0x14) & 1) != 0; }
+public static void PressCapsLock() { keybd_event(0x14, 0x3A, 0, IntPtr.Zero); keybd_event(0x14, 0x3A, 2, IntPtr.Zero); }
 '@
 [Diagnostics.Process]::EnterDebugMode()
 function Suspend-It([int]$Id) {
@@ -465,7 +469,7 @@ try {
     Check 'it is ended when it takes too long' ($ms -ge 1400 -and $ms -le 4000 -and -not $left.Count -and $k -notcontains 'still there') "$ms ms, left: $($left.Count)"
     Remove-Item "$program\secure-probe.exe"
 
-    # ---- the lock screen, last: nobody can unlock it here ----
+    # ---- the lock screen, last: the tests before it need the desktop ----
 
     Stop-Both
     $no = & $line $two $admin 2
@@ -477,13 +481,20 @@ try {
     $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     $null = Wait-For { (Peek-Probe $v) -match 'Desktop' }
     Check 'the helper confirmed the desktop, and is gone' (Wait-For { -not (Get-Helper).Count } 3)
-    $shown = { @((Peek-Probe $v) -match ' screen ')[-1] -match 'screen Lock See None' }
+    $shown = { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Lock Control None' }
+    # GitHub's machines sign in by themselves with a password from their image, which is changed below. On Server 2022
+    # Windows does that at the lock screen too, right after Ctrl+Alt+Del, and never shows the password field then.
+    Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' AutoAdminLogon '0'
+    # For the end: a password that the test knows, and Caps Lock on.
+    Set-LocalUser -Name $env:USERNAME -Password $password
+    if (-not [Win.Nt]::CapsLock()) { [Win.Nt]::PressCapsLock() }
+    Check 'Caps Lock is on' (Wait-For { [Win.Nt]::CapsLock() } 3)
     rundll32.exe user32.dll,LockWorkStation
     $good = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
     $r = Peek-Probe $v
     $screens = @($r -match ' screen ' -replace '^\d+ ')
     # Server has its clock on the sign-in screen itself, so there is a picture of it at once.
-    Check 'locking is noticed at once, and then the lock screen is shown, without input' ($good -and ($screens -join ', ') -match 'screen Desktop Control None, screen Lock None None, screen Lock See None$') $r
+    Check 'locking is noticed at once, and then the lock screen is shown' ($good -and ($screens -join ', ') -match 'screen Desktop Control None, screen Lock None None, screen Lock Control None$') $r
     $first = [IO.File]::Open("$work\pics\1.h264", 'Open', 'Read', 'ReadWrite'); $b = [byte[]]::new(64); $null = $first.Read($b, 0, 64); $first.Dispose()
     Check 'the first picture is a whole one, with everything a decoder needs' ("$b" -match '^0 0 0 1 (9 \d+ 0 0 0 1 )?(39|103) ' -and @($r -match 'frame')[0] -match 'frame 1 of .* whole$') "$b"
     $h = (Get-Helper)[0]
@@ -503,7 +514,7 @@ try {
     $r = @(Get-Content $out)
     Check "copying handles from the broker: the service may, the helper mustn't" (($r -match '^copy handles').Count -eq 2 -and $r[0] -eq 'copy handles: allowed' -and $r[1] -like 'copy handles: refused*') $r
     $null = Suspend-It $h.Id
-    Check 'a helper that hangs: what it saw soon counts no more' (Wait-For { @((Peek-Probe $v) -match ' screen ')[-1] -match 'screen Lock None None' } 4) (Peek-Probe $v)
+    Check 'a helper that hangs: what it saw soon counts no more' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Lock None None' } 4) (Peek-Probe $v)
     Check 'and another one takes its place' (Wait-For { (& $shown) -and (Get-Helper).Count -eq 1 -and (Get-Helper)[0].Id -ne $h.Id }) (Peek-Probe $v)
     $h = (Get-Helper)[0]
     taskkill.exe /f /pid $h.Id | Out-Null
@@ -511,13 +522,37 @@ try {
     # The sign-in screen covers everything, but a second viewer without permission must not get it.
     $v2 = Start-Probe admin 'viewer', '2', '6', "$work\pics"
     $r = Read-Probe $v2
-    Check 'a viewer that is not allowed to see the lock screen' (($r -match 'screen Lock None NotAllowed') -and -not ($r -match 'See|frame')) $r
+    Check 'a viewer that is not allowed to see the lock screen' (($r -match 'screen Lock None NotAllowed') -and -not ($r -match 'Lock Control|frame')) $r
     $null = $v.Process.WaitForExit(5000)
     $r = Peek-Probe $v
     $locked = ($r | Select-String 'screen Lock' | Select-Object -First 1)
     Check 'the desktop never came back' ($locked -and -not (@($r | Select-Object -Skip $locked.LineNumber) -match 'Desktop')) $r
     if (-not $v.Process.HasExited) { $v.Process.Kill() }
     Check 'without a viewer there is no helper' (Wait-For { -not (Get-Helper).Count } 5)
+
+    # ---- a viewer types the password, while Caps Lock is on here ----
+
+    $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
+    Check 'a new viewer gets the lock screen' (Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }) (Peek-Probe $v)
+    # Meant for another window: nothing of it arrives, and what comes after the answer counts again.
+    [IO.File]::WriteAllText("$work\pics\type-wrong", "abc`n")
+    Check 'input for another window is dropped' (Wait-For { (Peek-Probe $v) -match 'dropped OtherPrompt' }) (Peek-Probe $v)
+    $null = Wait-For { (Peek-Probe $v) -match 'typed 4 keys' }
+    # These machines want Ctrl+Alt+Del before the password field.
+    [IO.File]::WriteAllText("$work\pics\type", '^')
+    Check 'Ctrl+Alt+Del is dropped while Windows lets no service send it' (Wait-For { @((Peek-Probe $v) -match 'dropped OtherPrompt').Count -eq 2 }) (Peek-Probe $v)
+    Set-ItemProperty $uac SoftwareSASGeneration 1
+    $before = @((Peek-Probe $v) -match ' frame ').Count
+    [IO.File]::WriteAllText("$work\pics\type", '^')
+    Check 'and brings up the password field when Windows does' (Wait-For { @((Peek-Probe $v) -match ' frame ').Count -gt $before }) (Peek-Probe $v)
+    Start-Sleep 3
+    Check 'the PC is still locked' (& $shown) (Peek-Probe $v)
+    [IO.File]::WriteAllText("$work\pics\type", "$secret`n")
+    $good = Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' } 20
+    Check 'the password unlocks the PC, with capital letters and digits' $good ((Peek-Probe $v) -notmatch ' frame ')
+    Check 'then there is no helper any more' (Wait-For { -not (Get-Helper).Count } 5)
+    Check 'and Caps Lock is on, as before' ([Win.Nt]::CapsLock())
+    if (-not $v.Process.HasExited) { $v.Process.Kill() }
 }
 catch { $problems.Add("$_"); "$_"; $_.ScriptStackTrace }
 Show-Log
