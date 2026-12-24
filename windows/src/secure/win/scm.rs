@@ -4,7 +4,7 @@ use super::{is, log, wide, Result, BROKER, SERVICE as MAIN};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NOT_ACTIVE, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
+use windows::Win32::Foundation::{ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_REQUEST_TIMEOUT, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
 use windows::Win32::System::RemoteDesktop::WTSSESSION_NOTIFICATION;
 use windows::Win32::System::Services::*;
 use windows::Win32::UI::WindowsAndMessaging::WTS_SESSION_LOCK;
@@ -122,11 +122,14 @@ pub fn wait(until: Option<Instant>, mut ready: impl FnMut() -> bool) -> Told {
 
 // ---- on and off ----
 
-/// Both services have this long to stop. The helper needs up to 1.5 s of it.
+/// Both services together have this long to stop. The helper needs up to 1.5 s of it.
 const STOPS: Duration = Duration::from_secs(10);
 
 /// Closed when dropped.
 struct Open(SC_HANDLE);
+
+// SAFETY: Windows lets every thread use such a handle.
+unsafe impl Send for Open {}
 
 impl Drop for Open {
     fn drop(&mut self) {
@@ -187,25 +190,36 @@ pub fn turn_on() -> Result<()> {
     Ok(())
 }
 
-/// Again as the installer left them. It returns once both have stopped.
-pub fn turn_off() -> Result<()> {
+/// Again as the installer left them. It returns once both have stopped, or gives up and says which one still runs.
+pub fn turn_off() -> Result<Option<&'static str>> {
     let both = both()?;
+    // Both first: whatever happens then, neither of them starts with Windows again.
     for s in &both {
         change(s, SERVICE_DISABLED)?;
     }
+    // On a thread of its own: Windows waits up to 30 s for a service that doesn't answer. The broker needs the other one,
+    // so it has to go first.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || both.iter().rev().all(|s| tx.send(stop(s)).is_ok()));
     let until = Instant::now() + STOPS;
-    both.iter().rev().try_for_each(|s| stop(s, until))
+    for name in [BROKER, MAIN] {
+        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(end) => end.map_err(|e| format!("{name}: {e}"))?,
+            Err(_) => return Ok(Some(name)),
+        }
+    }
+    Ok(None)
 }
 
-fn stop(s: &Open, until: Instant) -> Result<()> {
+/// Until it has stopped, however long that takes.
+fn stop(s: &Open) -> Result<()> {
     loop {
         let mut status = SERVICE_STATUS::default();
         // SAFETY: a valid handle and out pointer.
         match unsafe { ControlService(s.0, SERVICE_CONTROL_STOP, &mut status) } {
             Err(e) if is(&e, ERROR_SERVICE_NOT_ACTIVE) => return Ok(()),
-            // It is starting or stopping, or the one that needs it hasn't stopped yet.
-            Err(e) if !is(&e, ERROR_SERVICE_CANNOT_ACCEPT_CTRL) && !is(&e, ERROR_DEPENDENT_SERVICES_RUNNING) => return Err(format!("services: {e}")),
-            _ if Instant::now() >= until => return Err("services: they don't stop".into()),
+            // It is starting or stopping, the one that needs it hasn't stopped yet, or it doesn't answer.
+            Err(e) if ![ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_SERVICE_REQUEST_TIMEOUT].iter().any(|c| is(&e, *c)) => return Err(format!("services: {e}")),
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }

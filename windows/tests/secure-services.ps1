@@ -786,6 +786,21 @@ try {
     Press '|$'
     Check 'Cancel ends it' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
     Check 'and the services are off again' (Wait-For { (Get-Services) -eq 'Stopped Disabled, Stopped Disabled' }) (Get-Services)
+    # A service that hangs keeps nobody waiting: set-up says which one it is.
+    foreach ($hangs in @(@('GlideSecureBroker', 8), @('GlideSecure', 7))) {
+        Set-Off
+        $w = Start-SetUp
+        $null = Wait-Page 'Waiting' 'waiting'
+        $h = Suspend-It (Get-ServicePid $hangs[0])
+        Press '|$'
+        $t = [Diagnostics.Stopwatch]::StartNew()
+        $gone = $w.WaitForExit(25000)
+        Check "set-up gives up when $($hangs[0]) hangs, and says so" ($gone -and $w.ExitCode -eq $hangs[1] -and (Get-Screen) -eq 'Default') "$($w.ExitCode) after $($t.ElapsedMilliseconds) ms, $(Get-Screen)"
+        $off = @('GlideSecure', 'GlideSecureBroker' | Where-Object { (Get-ItemPropertyValue "HKLM:\SYSTEM\CurrentControlSet\Services\$_" Start) -eq 4 })
+        Check 'and neither of them starts with Windows' ($off.Count -eq 2) $off
+        Resume-It $h
+    }
+    Set-Off
     $policy = 'HKLM:\SOFTWARE\Policies\Glide'
     New-Item $policy -Force | Out-Null
     Set-ItemProperty $policy SecureScreens 0

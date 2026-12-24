@@ -425,8 +425,9 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
   - Limits: no screen reader and no on-screen keyboard runs on that desktop, and the window has colours of its own instead of
     a contrast theme.
 - **It turns both services on,** if they are off as the installer leaves them, and off again if nobody was allowed or only
-  one of them started. Set-up ends only when both have stopped: the broker needs the service, so Windows doesn't stop the
-  service before the broker has gone. If a policy forbids the feature, they stay off.
+  one of them started. Set-up ends when both have stopped: the broker needs the service, so Windows doesn't stop the
+  service before the broker has gone. After ten seconds it gives up, and Glide's settings name the service that still runs
+  and say to restart the PC. Neither of them starts with Windows then. If a policy forbids the feature, they stay off.
 - **The user types the 6-digit code that the Mac shows.** The window never shows a code itself. The
   broker works out its own code and the service compares the two. With malware between Mac and PC, the
   codes differ and nothing is allowed.

@@ -8,7 +8,7 @@ use super::io::{security, Access, Conn};
 use super::letters::{Font, Letters, Weight};
 use super::lib::library;
 use super::line::shown_name;
-use super::{failed, files, scm, start, wide, wts, Result, PIPE_C, SYSTEM_SID};
+use super::{failed, files, scm, start, wide, wts, Result, BROKER, PIPE_C, SYSTEM_SID};
 use crate::secure::letters::readable;
 use crate::secure::pages::{Over, Page, Pages, Part, Tick};
 use crate::secure::pipe_b::SIZE;
@@ -94,6 +94,9 @@ const ADMINISTRATORS: &str = "S-1-5-32-544";
 pub const ALLOWED: u8 = 0;
 pub const NOT_ALLOWED: u8 = 5;
 pub const BUSY: u8 = 6;
+/// Nobody was allowed, and this service didn't stop. It doesn't start with Windows any more.
+pub const SERVICE_RUNS: u8 = 7;
+pub const BROKER_RUNS: u8 = 8;
 /// Windows' own prompt for an administrator has just closed when this starts, and the screen can still be there.
 const SWITCH: Duration = Duration::from_secs(10);
 /// The services may have been started just now.
@@ -179,8 +182,11 @@ pub fn run() -> Result<u8> {
     let allowed = if turn_on { scm::turn_on() } else { Ok(()) }.and_then(|()| on_own_desktop(user));
     // Also when only one of them could be turned on.
     if turn_on && !matches!(allowed, Ok(true)) {
-        let off = scm::turn_off();
-        return allowed.and(off).map(|()| NOT_ALLOWED);
+        return match scm::turn_off()? {
+            None => allowed.map(|_| NOT_ALLOWED),
+            Some(BROKER) => Ok(BROKER_RUNS),
+            Some(_) => Ok(SERVICE_RUNS),
+        };
     }
     allowed.map(|yes| if yes { ALLOWED } else { NOT_ALLOWED })
 }
