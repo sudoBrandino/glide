@@ -23,6 +23,7 @@ const SHOWN: u8 = 0x31;
 const INPUT: u8 = 0x32;
 const DROP_SEEN: u8 = 0x33;
 const NEED_KEYFRAME: u8 = 0x34;
+const SHOW_SIGN_IN: u8 = 0x35;
 
 pub type Challenge = [u8; 16];
 
@@ -58,7 +59,7 @@ pub enum Access {
     Control = 3,
 }
 
-/// Why there is no access. For the viewer's text only.
+/// Why there is no access. For the viewer's text, except `Clock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Why {
@@ -67,6 +68,19 @@ pub enum Why {
     Policy = 2,
     OtherWindow = 3,
     AccessibilityMenu = 4,
+    /// The lock screen shows its clock. The viewer may ask for the sign-in field.
+    Clock = 5,
+    /// The same, but only Ctrl+Alt+Del at the PC gets past it.
+    ClockNeedsPc = 6,
+}
+
+impl Why {
+    pub fn from_u8(b: u8) -> Option<Why> {
+        [Why::None, Why::NotAllowed, Why::Policy, Why::OtherWindow, Why::AccessibilityMenu, Why::Clock, Why::ClockNeedsPc].into_iter().find(|w| *w as u8 == b)
+    }
+    pub fn is_clock(self) -> bool {
+        matches!(self, Why::Clock | Why::ClockNeedsPc)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +106,9 @@ impl Screen {
 
     /// The combinations that §10.4 allows.
     pub fn is_valid(&self) -> bool {
+        if self.why.is_clock() && (self.kind, self.access) != (Kind::Lock, Access::None) {
+            return false;
+        }
         match (self.kind, self.access) {
             (Kind::Desktop, a) => a == Access::Control && self.prompt == 0,
             (Kind::OtherSession, a) => a == Access::None && self.prompt == 0,
@@ -156,6 +173,8 @@ pub enum ToBroker {
     Input { challenge: Challenge, prompt: u64, input: Input },
     DropSeen(u32),
     NeedKeyframe(u64),
+    /// Bring up the sign-in field, instead of the clock.
+    ShowSignIn,
 }
 
 /// The keys that a `KeyPress` may name (Keyboard page). Print Screen, the lock keys, Menu and the
@@ -231,6 +250,7 @@ impl ToBroker {
                 v.push(NEED_KEYFRAME);
                 v.extend(p.to_le_bytes());
             }
+            ToBroker::ShowSignIn => v.push(SHOW_SIGN_IN),
         }
         v
     }
@@ -248,6 +268,7 @@ impl ToBroker {
             }
             DROP_SEEN => ToBroker::DropSeen(f.u32()?),
             NEED_KEYFRAME => ToBroker::NeedKeyframe(f.u64()?),
+            SHOW_SIGN_IN => ToBroker::ShowSignIn,
             _ => return Err(Malformed("unknown type")),
         };
         f.end()?;
@@ -391,14 +412,7 @@ impl ToViewer {
                     3 => Access::Control,
                     _ => return Err(Malformed("unknown access")),
                 };
-                let why = match f.u8()? {
-                    0 => Why::None,
-                    1 => Why::NotAllowed,
-                    2 => Why::Policy,
-                    3 => Why::OtherWindow,
-                    4 => Why::AccessibilityMenu,
-                    _ => return Err(Malformed("unknown reason")),
-                };
+                let why = Why::from_u8(f.u8()?).ok_or(Malformed("unknown reason"))?;
                 let s = Screen { prompt, kind, access, why };
                 if !s.is_valid() {
                     return Err(Malformed("screen and access don't fit"));
@@ -461,6 +475,7 @@ mod tests {
             input(Input::SecureAttention),
             ToBroker::DropSeen(3),
             ToBroker::NeedKeyframe(4),
+            ToBroker::ShowSignIn,
         ]
     }
 

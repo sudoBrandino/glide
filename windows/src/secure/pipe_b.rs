@@ -195,14 +195,7 @@ impl FromService {
                     3 => Access::Control,
                     _ => return Err(Malformed("unknown access")),
                 };
-                let why = match t.u8() {
-                    0 => Why::None,
-                    1 => Why::NotAllowed,
-                    2 => Why::Policy,
-                    3 => Why::OtherWindow,
-                    4 => Why::AccessibilityMenu,
-                    _ => return Err(Malformed("unknown reason")),
-                };
+                let why = Why::from_u8(t.u8()).ok_or(Malformed("unknown reason"))?;
                 let screen = Screen { prompt, kind, access, why };
                 if !screen.is_valid() {
                     return Err(Malformed("impossible screen"));

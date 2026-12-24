@@ -121,6 +121,8 @@ public final class SecureScreens {
     static let waits: [TimeInterval] = [0, 1, 2, 5]
     static let laterWaits: TimeInterval = 10
     static let lasted: TimeInterval = 60
+    /// The PC takes `ShowSignIn` only this often.
+    static let signInAgain: TimeInterval = 2
 
     private let identity: Curve25519.KeyAgreement.PrivateKey
     private let name: String
@@ -161,6 +163,7 @@ public final class SecureScreens {
     public var isTooSlow: Bool { tooOld >= 2 }
     /// Some input didn't arrive: clear the field and type it again.
     public private(set) var inputLost = false
+    private var signInAsked: TimeInterval?
     /// The latest `LockResult` said that the PC couldn't be locked.
     public private(set) var couldNotLock = false
 
@@ -303,11 +306,14 @@ public final class SecureScreens {
 
     /// Whether to send this in the normal session. Input for a secure screen is sent here.
     public func key(_ usage: UInt16, down: Bool, capsLetter: Bool = false, now: TimeInterval) -> Bool {
-        route(now) { $0.key(usage, down: down, capsLetter: capsLetter, now: now) }
+        // Not a key that is still held from before the clock.
+        if down, !(0xE0 ... 0xE7).contains(usage), !gate.isDown(usage) { showSignIn(now: now) }
+        return route(now) { $0.key(usage, down: down, capsLetter: capsLetter, now: now) }
     }
 
     public func button(_ b: UInt8, down: Bool, at p: SecureInputGate.Point, now: TimeInterval) -> Bool {
-        route(now) { $0.button(b, down: down, at: p, now: now) }
+        if down { showSignIn(now: now) }
+        return route(now) { $0.button(b, down: down, at: p, now: now) }
     }
 
     public func moved(to p: SecureInputGate.Point, now: TimeInterval) -> Bool {
@@ -321,6 +327,15 @@ public final class SecureScreens {
     public func secureAttention(now: TimeInterval) {
         guard screen?.kind == .lock else { return }
         _ = route(now) { $0.secureAttention(now) }
+    }
+
+    /// The PC shows the clock of its lock screen, and the person wants the sign-in field: any new key press
+    /// or click does this. The key itself never goes out: there is no input without a picture.
+    public func showSignIn(now: TimeInterval) {
+        guard storedKey != nil, !continued, link?.isRunning == true, screen?.why == .clock,
+              signInAsked.map({ now - $0 >= Self.signInAgain }) ?? true else { return }
+        signInAsked = now
+        send(.showSignIn)
     }
 
     /// The window lost the keyboard and the mouse.
@@ -462,6 +477,7 @@ public final class SecureScreens {
             if now - runningSince >= Self.lasted { attempts = 0 }
         }
         (screen, challenge, hasVideo, hasKeyframe, drawn, dropped, inputLost, tooOld) = (nil, nil, false, false, false, nil, false, 0)
+        signInAsked = nil
         switch end {
         case .otherKey: halted = .otherKey
         case .refused(1): halted = .unknownHere

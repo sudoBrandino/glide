@@ -36,6 +36,7 @@ private func name(_ m: SecureToBroker) -> (String, [String: Any]) {
     case .input(_, _, .secureAttention): return ("SecureAttention", [:])
     case let .dropSeen(n): return ("DropSeen", ["drop": n])
     case let .needKeyframe(p): return ("NeedKeyframe", ["prompt": String(p)])
+    case .showSignIn: return ("ShowSignIn", [:])
     }
 }
 
@@ -457,6 +458,35 @@ private func secureSessionTests() {
         check(r.type(4) == [false, false] && r.arrived().isEmpty && !r.s.isNormalOpen, "secure: nothing goes out at screen \(k), access \(a)")
     }
 
+    // The clock of the lock screen.
+    r = .atDesktop()
+    let clock = SecureScreen(prompt: 0, kind: .lock, access: .none, why: .clock)
+    _ = r.s.key(7, down: true, now: r.now); r.pump(); r.down = true
+    r.say(.screen(clock))
+    _ = r.broker!.take()
+    for _ in 0 ..< 5 { r.pass(0.5); _ = r.s.key(7, down: true, now: r.now); r.pump() }
+    check(!r.broker!.take().contains(.showSignIn), "secure: a key held since before the clock doesn't ask for the sign-in field")
+    _ = r.s.key(7, down: false, now: r.now); r.down = false
+    _ = r.take(); r.pass(3)
+    check(!r.broker!.take().contains(.showSignIn), "secure: nobody asks for the sign-in field by itself")
+    _ = r.s.key(0xE1, down: true, now: r.now); _ = r.s.key(0xE1, down: false, now: r.now); r.pump()
+    check(!r.broker!.take().contains(.showSignIn), "secure: Shift alone doesn't")
+    for u: UInt16 in [4, 5, 6, 0x28] { check(r.type(u) == [false, false], "secure: nothing typed at the clock goes to the normal session") }
+    check(r.broker!.take() == [.showSignIn], "secure: a key asks for it, once, and nothing typed there is sent")
+    r.pass(2.1)
+    _ = r.broker!.take()
+    check(!r.s.button(0, down: true, at: .init(x: 0.5, y: 0.5, viewX: 9, viewY: 9), now: r.now), "secure: a click at the clock isn't sent")
+    _ = r.s.button(0, down: false, at: .init(x: 0.5, y: 0.5, viewX: 9, viewY: 9), now: r.now); r.pump()
+    check(r.broker!.take() == [.showSignIn], "secure: a click asks again")
+    r.prompt(6, .lock)
+    r.type(4)
+    check(r.arrived().isEmpty, "secure: the rest of a password typed at the clock waits for the pause")
+    for s in [SecureScreen(prompt: 0, kind: .lock, access: .none, why: .clockNeedsPC), SecureScreen(prompt: 0, kind: .lock, access: .none), .desktop] {
+        r.say(.screen(s)); r.pass(2.1); _ = r.broker!.take()
+        r.type(4)
+        check(!r.broker!.take().contains(.showSignIn), "secure: \(s) isn't a clock to ask at")
+    }
+
     // Ctrl+Alt+Del.
     r = .atPrompt(5)
     r.s.secureAttention(now: r.now); r.pump()
@@ -657,5 +687,5 @@ private func securePhaseTests(_ phases: [String: [[String: Any]]], _ messages: [
             n += 1
         }
     }
-    check(wrong.isEmpty && n == 85, "secure vectors: every message in every phase \(wrong)")
+    check(wrong.isEmpty && n == 95, "secure vectors: every message in every phase \(wrong)")
 }

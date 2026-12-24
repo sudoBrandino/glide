@@ -2389,7 +2389,7 @@ right.
 | handshake | msg1, msg3 |
 | pairing, until it has sent `AuthResult` | nothing |
 | pairing, after `AuthResult 0` | one `PairConfirm` |
-| running: an allowed viewer, or after `PairConfirm 1` | `Alive`, `Shown`, `Input`, `DropSeen`, `NeedKeyframe` |
+| running: an allowed viewer, or after `PairConfirm 1` | `Alive`, `Shown`, `Input`, `DropSeen`, `NeedKeyframe`, `ShowSignIn` |
 
 | the viewer is in phase | and accepts |
 |----|----|
@@ -2483,7 +2483,8 @@ Broker → viewer:
 | `0x26` | LockResult | `u8 state` — 0 the PC was locked again, 1 it couldn't be locked |
 
 `Screen.reason`, only for the viewer's text: 0 none, 1 this viewer isn't allowed to, 2 forbidden by policy,
-3 another program has a window there, 4 the accessibility menu has to be closed at the PC. With `access` 0,
+3 another program has a window there, 4 the accessibility menu has to be closed at the PC, 5 and 6 the PC shows
+the clock of its lock screen (below). 5 and 6 come only with `screen` 2 and `access` 0. With `access` 0,
 and with `screen` 0, `prompt` is 0. `screen` 0 always has `access` 3, and `screen` 4 always 0. Every other
 value or combination ends the connection. The rule in §3.7 that reads unknown values as 3 doesn't apply here.
 
@@ -2500,10 +2501,31 @@ Viewer → broker:
 | `0x32` | Input | 16 bytes challenge, `u64 prompt`, `u8 kind`, 8 bytes body (below) |
 | `0x33` | DropSeen | `u32 drop` |
 | `0x34` | NeedKeyframe | `u64 prompt` |
+| `0x35` | ShowSignIn | — bring up the sign-in field, instead of the clock |
 
 **What the picture shows:** the one display that has the prompt or the sign-in field. Other displays aren't
 sent, and the pointer can't reach them. If the window moves to another display, or its display changes size
 or rotation, the prompt number changes.
+
+**The clock.** A locked PC first shows a clock, and the sign-in field only after a key press. Windows draws the
+clock on the normal desktop, where the user's programs can draw too, so there is no picture of it and no input
+for it. The PC shows the clock when Windows says that the session is locked and the helper sees that the desktop
+with the input isn't `Winlogon`. Names of programs say nothing here, because any program can have them. If either
+is unknown, `reason` is 0. A policy that forbids the lock screen comes before the clock (`reason` 2), and so does a
+viewer that may not use the lock screen (1). Otherwise `reason` says what is possible:
+
+- 5: the viewer may send `ShowSignIn`.
+- 6: Windows wants Ctrl+Alt+Del first, and the PC's settings don't let a service send it. Someone has to press
+  it at the PC.
+
+`ShowSignIn` has no content, so it can say nothing but this. It is never sent by itself, only after the person
+pressed a key or a button in the viewer, or chose it there. The press must be a new one: a key that was already
+down, or its auto-repeat, doesn't count. **That key press is used up:** the viewer sends neither the key nor
+anything typed after it, until the sign-in field is drawn and the quiet pause (§10.5) is over.
+
+While the PC is unlocked, a program there can draw a clock and a sign-in field of its own. So the viewer's text
+for `reason` 5 names the mark that no program on the PC can draw: type the password only while the viewer shows its
+lock frame around the picture.
 
 `Input.prompt` is the number of the picture that is on the viewer's screen, which isn't always the number in
 the latest `Screen`.
@@ -2615,6 +2637,18 @@ sends no input until it has drawn one with the new number. It drops a `Frame` wh
 the latest `Screen`. Before the keyframe that starts a number it draws nothing and sends no `Shown`: another
 frame could show parts of the prompt before. The broker ignores a `Shown` for a frame that it didn't send
 with that number. The helper throws a picture away if the prompt number changed while it copied it.
+
+**`ShowSignIn`** counts only if the latest `Screen` that the broker sent has `reason` 5, and at most once in 2
+seconds. Otherwise the broker ignores it: the screen may have changed while it was on its way. The service then
+checks for itself, right before it acts, that this session is at the PC's screen, is locked and shows the clock,
+that this viewer may use its lock screen, and that no policy forbids it. It has its own limit of once in 2 seconds
+for each session, because a new inner connection starts the broker's again, and it never does it twice at once. It
+does one fixed thing: the key press that Windows expects there, or Ctrl+Alt+Del where Windows wants that. No part of
+it comes from the viewer, the agent or the broker.
+
+There is no answer: the next `Screen` shows whether it worked. That can also be the desktop, because Windows Hello or
+an account without a password may sign in on a key press alone. Then the desktop rule above applies, with its quiet
+pause. For locking the PC again, `ShowSignIn` counts as input from the viewer.
 
 **When the screen closes,** the broker sends `Screen {0, 0, 3, 0}`. For a `KeyHeld` after it, the viewer
 sends a normal release of that key in the normal session (§3). It never sends a press.
