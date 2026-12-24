@@ -106,7 +106,7 @@ impl Files {
     /// Shows where received files are, in the file manager.
     pub fn open_folder(&self) -> Result<(), String> {
         let dir = self.service.download_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Can’t open the folder: {e}"))?;
+        crate::files::create_download_dir(&dir).map_err(|e| format!("Can’t open the folder: {e}"))?;
         let quiet = std::process::Stdio::null;
         let mut open = std::process::Command::new("xdg-open");
         let child = open.arg(&dir).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn();

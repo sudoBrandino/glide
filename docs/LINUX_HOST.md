@@ -128,8 +128,8 @@ computer can be pasted on the other; **Clipboard sync** in the menu turns that o
 **Files and folders:** drag them from a file manager onto the window, or copy them and choose **Files → Send
 files copied here** in the menu. The other computer saves them. Hyprland and Sway don't pass on drags from
 programs that run under Xwayland: copy there instead. To get files, copy them there and press
-Ctrl+Alt+Shift+V here. They land in the folder `Glide` in your Downloads folder, and Glide never opens them or
-makes them executable. Nothing is overwritten. In `~/.config/glide/config.json`, `"file_transfer": false` turns
+Ctrl+Alt+Shift+V here. They land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
+never opens them or makes them executable. Nothing is overwritten. In `~/.config/glide/config.json`, `"file_transfer": false` turns
 all of this off, `"file_receive": false` only lets you send, and `"download_dir"` names another folder.
 
 **If Glide says HOST KEY CHANGED,** the other computer isn't the one you paired. If you reinstalled Glide
