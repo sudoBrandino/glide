@@ -333,9 +333,9 @@ impl<A: Allowed> Broker<A> {
 
     /// The helper dropped input because another window would have got it. It drops everything
     /// until `Out::DropSeen`.
-    pub fn helper_dropped(&mut self, session: Session) {
+    pub fn helper_dropped(&mut self, session: Session, wait: u16) {
         if let Some(conn) = self.running(session) {
-            self.drop_input(conn, Dropped::OtherPrompt);
+            self.drop_input(conn, if wait == 0 { Dropped::OtherPrompt } else { Dropped::Wait(wait) });
         }
     }
 

@@ -296,7 +296,7 @@ impl Shape {
                     y: (n as u32 / w) as i32,
                     low: c.map(|c| (c - TOLERANCE).max(0) as u8),
                     high: c.map(|c| (c + behind + TOLERANCE).min(255) as u8),
-                    light: (p[3] >= 200).then(|| (c.iter().sum::<i32>() / 3) as u8),
+                    light: (p[3] >= 200).then_some((c.iter().sum::<i32>() / 3) as u8),
                 }
             })
             .collect();

@@ -78,12 +78,14 @@ pub mod seckey;
 /// Unreleased (docs/PROTOCOL.md §10): see the module's notes.
 #[cfg(any(test, feature = "secure-screens"))]
 pub mod secure;
-#[cfg(any(windows, test))]
-#[cfg_attr(not(windows), allow(dead_code))] // what the window reads
+#[cfg(any(windows, test, all(target_os = "linux", feature = "linux-desktop")))]
+#[cfg_attr(not(windows), allow(dead_code))] // what the Windows window reads
 pub mod viewer;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, all(target_os = "linux", feature = "linux-desktop")))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod held_picture;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, all(target_os = "linux", feature = "linux-desktop")))]
+#[cfg_attr(target_os = "linux", allow(dead_code))] // the sharp layer's part
 mod render_queue;
 pub mod session_log;
 pub mod settings;

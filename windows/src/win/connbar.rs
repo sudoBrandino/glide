@@ -110,7 +110,7 @@ pub fn on_mouse_move(hwnd: HWND, x: i32, y: i32, buttons_down: bool) -> bool {
     let hit = with(|u| {
         u.bar.pointer(Some((x, y)), cw, t, sc, Instant::now());
         let hit = u.bar.hit((x, y), t);
-        u.look.hover = hit.then(|| Bar::part_at(u.look.fullscreen, t.w, x - t.x, sc));
+        u.look.hover = hit.then(|| u.look.part_at(t.w, x - t.x, sc));
         hit
     })
     .unwrap_or(false);
@@ -219,7 +219,7 @@ pub fn set_fullscreen(hwnd: HWND, on: bool) {
 pub fn press(hwnd: HWND, x: i32) -> Part {
     let (t, sc) = (tab(hwnd), scale(hwnd));
     let part = with(|u| {
-        let part = Bar::part_at(u.look.fullscreen, t.w, x - t.x, sc);
+        let part = u.look.part_at(t.w, x - t.x, sc);
         (u.look.hover, u.look.down) = (Some(part), Some(part));
         part
     });
@@ -232,7 +232,7 @@ pub fn lift(hwnd: HWND, x: i32, y: i32) -> Option<Part> {
     let (t, sc) = (tab(hwnd), scale(hwnd));
     let part = with(|u| {
         let down = u.look.down.take()?;
-        (u.bar.hit((x, y), t) && Bar::part_at(u.look.fullscreen, t.w, x - t.x, sc) == down).then_some(down)
+        (u.bar.hit((x, y), t) && u.look.part_at(t.w, x - t.x, sc) == down).then_some(down)
     });
     sync(hwnd);
     part.flatten()

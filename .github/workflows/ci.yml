@@ -489,6 +489,10 @@ jobs:
       - name: Protected desktop is noticed, and capture and input recover
         timeout-minutes: 6
         run: cargo test --locked --lib a_protected_desktop_is_noticed_and_input_recovers -- --ignored --nocapture
+      # Start real screen savers, so they are ignored elsewhere.
+      - name: A screen saver ends when the viewer uses the mouse or keyboard
+        timeout-minutes: 6
+        run: cargo test --locked --lib host::win::saver::tests::a_screen_saver -- --ignored --nocapture --test-threads=1 --skip with_a_password
       # Puts windows in front and needs an administrator, so it is ignored elsewhere.
       - name: A key let go while an elevated window is in front doesn't stay held
         timeout-minutes: 6
@@ -505,6 +509,10 @@ jobs:
           # 101 = Rust panic; negative = NTSTATUS crash (0xC0000005 access violation etc.)
           if ($p.ExitCode -eq 101 -or $p.ExitCode -lt 0) { Write-Error "--probe crashed"; exit 1 }
           Get-Content probe.json -Raw | ConvertFrom-Json | Out-Null
+      # Leaves the machine locked: nothing that needs its screen can come after this.
+      - name: A screen saver with a password locks the PC
+        timeout-minutes: 6
+        run: cargo test --locked --lib a_screen_saver_with_a_password_locks -- --ignored --nocapture
 
   # The MinGW exes, the ones releases ship: they take no library they are linked to from their own
   # folder (#129).

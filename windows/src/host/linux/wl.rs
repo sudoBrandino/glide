@@ -327,7 +327,7 @@ impl ShmBuffer {
             if libc::ftruncate(fd.as_raw_fd(), size as libc::off_t) != 0 {
                 return Err(err("ftruncate"));
             }
-            let p = libc::mmap(std::ptr::null_mut(), size as usize, libc::PROT_READ, libc::MAP_SHARED, fd.as_raw_fd(), 0);
+            let p = libc::mmap(std::ptr::null_mut(), size as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), 0);
             if p == libc::MAP_FAILED {
                 return Err(err("mmap"));
             }
@@ -345,9 +345,15 @@ impl ShmBuffer {
     /// The pixels. Only while the desktop isn't writing to the buffer (no capture into it is
     /// pending), or a frame could show parts of two pictures.
     pub fn pixels(&self) -> &[u8] {
-        // SAFETY: mapped for reading for `len` bytes until drop. The desktop's writes are other
-        // processes' and end before `ready`.
+        // SAFETY: mapped for `len` bytes until drop. The desktop's writes are other processes' and
+        // end before `ready`.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// To draw. Only while the desktop isn't reading from it (after its `release`), for the same reason.
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as in `pixels`, and borrowed for as long as the result is used.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
 

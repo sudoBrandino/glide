@@ -1,7 +1,11 @@
 post_install() {
   cat <<'END'
-Glide is installed and off: nobody can connect. To let your other computers control this one, run
-this as yourself, not as root:
+To control another computer:
+
+  glide connect ADDRESS
+
+Nobody can connect to this one. To let your other computers control it, run this as yourself, not as
+root:
 
   glide host on
 END

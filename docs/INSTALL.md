@@ -16,7 +16,8 @@ side: `Glide.exe` on the PC does both (**This computer → Allow this computer t
 and on the Mac the same **Glide.app** opens to your list of computers (in Terminal:
 `glide-viewer`, which Homebrew links). See [WINDOWS_HOST.md](WINDOWS_HOST.md).
 
-To control a Linux PC that runs Omarchy or Hyprland on Arch (preview, built from source), see
+To use Glide on a Linux PC that runs Omarchy or Hyprland on Arch, in either direction (preview, built
+from source), see
 [LINUX_HOST.md](LINUX_HOST.md).
 
 **Since 0.8 the Mac has one app, Glide.app**, for both directions. Letting other computers

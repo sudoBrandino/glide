@@ -61,7 +61,7 @@ lock screen.
 | Cursor shape and position | yes | yes |
 | Ping / Pong | yes | yes |
 | `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
-| Video over UDP on direct connections (§9), TCP as the fallback | yes | yes |
+| Video over UDP on direct connections (§9), TCP as the fallback; from 0.9.8 on | yes | yes |
 | Choosing the display to stream (§3.5) | yes | yes |
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
 | Sound (§3.2) | yes (WASAPI) | yes |
@@ -87,6 +87,11 @@ other can't handle.
   host reports it as the lock screen, shown but without input, so that nobody starts to type a
   password there: the user's programs could read its first keys. It also drops presses that arrive
   while such a screen is up, so this holds for older viewers too. Unlocking needs someone at the PC.
+- **Screen savers** run on a desktop of their own, where Windows refuses the host's input. When a viewer that
+  may control the PC uses the mouse or keyboard, the host ends the saver with a key of its own, and tries again
+  if it is still there. Nothing from the viewer goes to the saver, and nothing reaches the PC until the normal
+  desktop is back. If the saver asks for a password, Windows locks the PC. A saver that ignores the key stays,
+  and the viewer isn't told why.
 - **Administrator prompts on the normal desktop** (the secure desktop turned off in Windows) can be
   seen but not answered, and Glide doesn't point that out.
 - **Elevated windows:** Windows blocks input to windows running as administrator. The host
@@ -159,7 +164,8 @@ calls** is on for it. The Mac viewer uses 7421 when a target has no port. The fi
 rules are **Glide** (`Glide.exe`, TCP 7421) and, only while reverse connect is used, **Glide
 (reverse connect)** (`Glide.exe`, TCP 7420).
 
-The picture travels over UDP, from the PC's port 7421 to a port the Mac picks for the session. A lost
+With Glide 0.9.8 or later on both computers, the picture travels over UDP, from the PC's port 7421 to a
+port the Mac picks for the session; older versions use TCP. A lost
 packet then costs at most one frame instead of holding up everything behind it. No firewall rule is
 needed for that on the PC: it sends first, and Windows Firewall lets the answers in. Where UDP doesn't
 get through, the picture uses the TCP connection, as before; Glide tries UDP again now and then. The
