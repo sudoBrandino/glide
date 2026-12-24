@@ -217,7 +217,7 @@ pub fn run() -> Result<()> {
         // Before the next question to Windows, which can take its time: a locked screen mustn't wait for it.
         send(&pipe, &mut say);
         if broker && Instant::now() >= next_who {
-            say.extend(service.signed_in(wts::signed_in(), tick()));
+            say.extend(service.signed_in(wts::signed_in(), wts::at_the_screen(), tick()));
             next_who = Instant::now() + if service.unanswered() { ASK_AGAIN } else { ASK_WHO };
         }
         send(&pipe, &mut say);

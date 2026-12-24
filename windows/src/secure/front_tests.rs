@@ -218,6 +218,33 @@ fn every_session_has_a_place_of_its_own() {
     assert!(pc.f.connected(60, 1, 4, LEE, pc.now));
 }
 
+/// Only the session at the screen has something to show, so it doesn't wait behind the others.
+#[test]
+fn the_session_at_the_screen_gets_a_place_first() {
+    let mut pc = Pc::new();
+    pc.signed_in(2, Some(LEE));
+    pc.signed_in(3, Some(LEE));
+    pc.signed_in(4, Some(KIM));
+    pc.viewer(5, 1);
+    pc.heard(5);
+    pc.opened();
+    // All three places are taken. One other session goes, not more, and only when its last program is gone.
+    pc.hears(FromService::AtTheScreen { session: 4 });
+    pc.hears(FromService::AtTheScreen { session: 4 });
+    assert_eq!(pc.opened(), [(2, None)]);
+    pc.did(|f, _| f.shut(2));
+    assert_eq!(pc.opened(), [(2, Some(KIM.into()))]);
+    assert_eq!(pc.heard(5), [], "the others notice nothing");
+    // The one that had to go gets the next free place.
+    pc.signed_in(2, None);
+    pc.did(|f, _| f.shut(1));
+    assert_eq!(pc.opened(), [(1, None), (1, Some(LEE.into()))]);
+    assert!(pc.f.connected(60, 1, 3, LEE, pc.now));
+    // It has one already: nothing to do.
+    pc.hears(FromService::AtTheScreen { session: 1 });
+    assert_eq!(pc.opened(), []);
+}
+
 /// Windows can give a session's number to somebody else.
 #[test]
 fn another_account_in_the_same_session_starts_anew() {

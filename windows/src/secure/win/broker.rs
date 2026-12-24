@@ -24,6 +24,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const WAITING: usize = 256;
 /// A program has this long to read its last answer.
 const GRACE: Duration = Duration::from_secs(1);
+/// After its last answer was given out, everything that still waits for a program has this long.
+const LAST: Duration = Duration::from_secs(3);
 /// How soon it tries again to read a list that couldn't be read.
 const READ_AGAIN: Duration = Duration::from_secs(1);
 
@@ -49,6 +51,8 @@ struct Program {
     conn: Arc<Conn>,
     /// None in it: that was the last answer.
     write: SyncSender<Option<Vec<u8>>>,
+    /// Then the connection ends, whatever it hasn't read yet: its place can be another account's next.
+    until: Option<Instant>,
 }
 
 fn thread(name: &str, f: impl FnOnce() + Send + 'static) -> Result<()> {
@@ -283,6 +287,7 @@ pub fn run() -> Result<()> {
         });
         if now >= next_tick {
             acts.extend(front.tick(now));
+            programs.values().filter(|p| p.until.is_some_and(|t| now >= t)).for_each(|p| p.conn.close());
             if lists.again.is_some_and(|t| now >= t) {
                 acts.extend(front.list(lists.read(), now));
             }
@@ -317,8 +322,11 @@ fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Pro
                 }
             }
             Act::Close(pipe) => {
-                if programs.get(&pipe).is_some_and(|p| p.write.try_send(None).is_err()) {
-                    programs[&pipe].conn.close();
+                if let Some(p) = programs.get_mut(&pipe) {
+                    p.until = Some(Instant::now() + LAST);
+                    if p.write.try_send(None).is_err() {
+                        p.conn.close();
+                    }
                 }
             }
             Act::Service(m) => {
@@ -360,7 +368,7 @@ fn start(conn: Arc<Conn>, place: usize, session: Session, pipe: Pipe, tell: &Syn
         conn.close();
         return Err(e);
     }
-    Ok(Program { place, session, conn, write })
+    Ok(Program { place, session, conn, write, until: None })
 }
 
 fn writer(c: &Conn, queue: &Receiver<Option<Vec<u8>>>) {

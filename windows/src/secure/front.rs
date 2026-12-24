@@ -83,6 +83,8 @@ pub struct Front {
     watches: BTreeMap<Session, u32>,
     /// Who is signed in, from the service. Without the service nobody is, so nothing runs.
     signed_in: BTreeMap<Session, String>,
+    /// The session at the PC's screen, from the service too.
+    at_the_screen: Option<Session>,
     places: Vec<Place>,
     numbers: u32,
 }
@@ -90,7 +92,7 @@ pub struct Front {
 impl Front {
     pub fn new(identity: StaticSecret, list: List, places: usize) -> Front {
         let places = (0..places).map(|_| Place::Free).collect();
-        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), places, numbers: 0 }
+        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), at_the_screen: None, places, numbers: 0 }
     }
 
     /// A program connected at this place. Session and account come from its token. False: it doesn't belong
@@ -170,6 +172,7 @@ impl Front {
         for (session, _) in std::mem::take(&mut self.signed_in) {
             self.leave(session, &mut acts);
         }
+        self.at_the_screen = None;
         // What the old service said about the screens doesn't count any more.
         self.broker.forget_screens();
         self.pass_on(&mut acts);
@@ -199,16 +202,31 @@ impl Front {
         }
     }
 
-    /// Gives everyone who is signed in a place, if there is one.
+    /// Gives everyone who is signed in a place, if there is one. The session at the screen comes first, also
+    /// when that costs another its place: nothing can be shown there anyway.
     fn settle(&mut self, acts: &mut Vec<Act>) {
-        for (session, account) in &self.signed_in {
-            if self.places.iter().any(|p| matches!(p, Place::For(s, _) if s == session)) {
+        let here = self.at_the_screen;
+        let mut waiting: Vec<Session> = self.signed_in.keys().copied().filter(|s| self.place(*s).is_none()).collect();
+        waiting.sort_by_key(|s| (Some(*s) != here, *s));
+        for session in waiting {
+            let account = self.signed_in[&session].clone();
+            if let Some(i) = self.places.iter().position(|p| matches!(p, Place::Free)) {
+                self.places[i] = Place::For(session, account.clone());
+                acts.push(Act::Open { place: i, account });
                 continue;
             }
-            let Some((i, p)) = self.places.iter_mut().enumerate().find(|(_, p)| matches!(p, Place::Free)) else { return };
-            *p = Place::For(*session, account.clone());
-            acts.push(Act::Open { place: i, account: account.clone() });
+            // One that is about to be free is enough.
+            if Some(session) == here && !self.places.iter().any(|p| matches!(p, Place::Closing)) {
+                if let Some(other) = self.places.iter().filter_map(|p| if let Place::For(s, _) = p { Some(*s) } else { None }).max() {
+                    self.leave(other, acts);
+                }
+            }
+            return;
         }
+    }
+
+    fn place(&self, session: Session) -> Option<usize> {
+        self.places.iter().position(|p| matches!(p, Place::For(s, _) if *s == session))
     }
 
     /// `tick` is the same moment as `now`, on the clock that the service uses.
@@ -223,6 +241,10 @@ impl Front {
                     self.signed_in.extend(account.map(|a| (session, a)));
                     self.settle(&mut acts);
                 }
+            }
+            FromService::AtTheScreen { session } => {
+                self.at_the_screen = Some(session);
+                self.settle(&mut acts);
             }
             FromService::Screen { session, watch, at, screen } if self.watches.get(&session) == Some(&watch) => {
                 // From before this PC's clock began, as a program sees it: older than anything that counts.

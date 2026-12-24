@@ -102,6 +102,12 @@ fn account(token: Result<Handle, Error>, session: u32) -> Option<String> {
     who(&token.ok()?).ok().filter(|(_, s)| *s == session).map(|(sid, _)| sid)
 }
 
+/// The session at the PC's screen. None: none at the moment.
+pub fn at_the_screen() -> Option<u32> {
+    // SAFETY: no arguments.
+    Some(unsafe { WTSGetActiveConsoleSessionId() }).filter(|s| *s != u32::MAX)
+}
+
 /// Everyone who is signed in, at the screen or not. None: Windows didn't say, about all or about this session.
 pub fn signed_in() -> Option<BTreeMap<u32, Option<String>>> {
     let wts = wts()?;
@@ -125,9 +131,7 @@ pub fn signed_in() -> Option<BTreeMap<u32, Option<String>>> {
 
 /// `named`: the program and process that the helper sees in front.
 pub fn facts(session: u32, named: Option<(Program, u32)>) -> Facts {
-    // SAFETY: no arguments.
-    let console = unsafe { WTSGetActiveConsoleSessionId() };
-    let nothing = Facts { at_the_screen: (console != u32::MAX).then_some(console), active: false, remote: true, account: None, locked: None, programs: None, confirmed: None, clock: None };
+    let nothing = Facts { at_the_screen: at_the_screen(), active: false, remote: true, account: None, locked: None, programs: None, confirmed: None, clock: None };
     // Another session is at the screen: nothing else is asked about this one.
     if nothing.at_the_screen != Some(session) {
         return nothing;

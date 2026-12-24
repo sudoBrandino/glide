@@ -38,6 +38,9 @@ pub enum FromService {
     /// This account is signed in to the session now; None = nobody any more. After `Hello` all of them,
     /// then every change.
     SignedIn { session: Session, account: Option<String> },
+    /// The session at the PC's screen: only that one can have a prompt or a lock screen to show, so it gets a pipe
+    /// first.
+    AtTheScreen { session: Session },
     /// Which screen it shows. It counts only for the `Viewer` message with this `watch`: the answer to
     /// an earlier one can still be on its way when the viewer changes. `at` is from before the service
     /// looked, so however long that and the way here took, the broker knows how old it is.
@@ -190,6 +193,7 @@ impl FromService {
             FromService::ListChanged => Put::new(4),
             FromService::Removed { ticket, was } => Put::new(5).u32(*ticket).bytes(&[*was as u8]),
             FromService::Memory { session, handle } => Put::new(6).u32(*session).u64(*handle),
+            FromService::AtTheScreen { session } => Put::new(8).u32(*session),
             FromService::Picture { session, watch, prompt, width, height } => Put::new(7).u32(*session).u32(*watch).u64(*prompt).size(*width, *height),
         }
         .0
@@ -238,6 +242,7 @@ impl FromService {
                 FromService::Removed { ticket, was }
             }
             6 => FromService::Memory { session: t.u32(), handle: t.u64() },
+            8 => FromService::AtTheScreen { session: t.u32() },
             7 => {
                 let (session, watch, prompt) = (t.u32(), t.u32(), t.u64());
                 let (width, height) = t.size()?;
@@ -275,6 +280,7 @@ mod tests {
             FromService::Hello { version: 1 },
             FromService::SignedIn { session: 3, account: Some(longest) },
             FromService::SignedIn { session: 3, account: None },
+            FromService::AtTheScreen { session: 3 },
             FromService::Screen { session: 1, watch: 6, at: 5, screen: Screen::DESKTOP },
             FromService::Screen { session: 1, watch: 6, at: u64::MAX, screen: Screen::open(Kind::Lock, 77) },
             FromService::Screen { session: 1, watch: 6, at: 0, screen: Screen::closed(Kind::Prompt, Why::Policy) },
