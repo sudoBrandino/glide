@@ -2478,7 +2478,7 @@ Broker → viewer:
 | `0x21` | Screen | `u64 prompt`, `u8 screen` (0–4, meaning as in §3.7), `u8 access` (0, 1 or 3, bits as in §3.7), `u8 reason` |
 | `0x22` | ScreenVideo | `u16 width`, `u16 height` — even, at most 3840 × 2160 (a larger display is scaled down). H.264 4:2:0, BT.709 limited. The next `Frame` is a keyframe |
 | `0x23` | Frame | `u64 prompt`, `u32 frame_id`, `u8 flags` (bit0 keyframe), then Annex-B bytes. The first one of every prompt number is a keyframe |
-| `0x24` | InputDropped | `u32 drop`, `u8 reason` — 0 too old, 1 too early, 2 another prompt |
+| `0x24` | InputDropped | `u32 drop`, `u8 reason` — 0 too old, 1 too early, 2 another prompt, 3 too many tries without an unlock; then `u16 seconds` follows |
 | `0x25` | KeyHeld | `u16 hid_usage` — this key was still down when the screen closed |
 | `0x26` | LockResult | `u8 state` — 0 the PC was locked again, 1 it couldn't be locked |
 
@@ -2631,6 +2631,10 @@ broker closes the inner connection.
   everything until the broker passes `DropSeen` on. More input may already be on its way to them.
 - After `SecureAttention`, the service drops keys, clicks and the wheel in the same way until Windows has had half a
   second to show the field. It leaves out pointer moves without a message.
+- After three tries without an unlock, the service drops keys and clicks for 5 seconds, and for twice as long after
+  each further try, at most 15 minutes. A try is Enter, a click, or Space on a button after something was typed. The
+  count belongs to the Windows session, not to the connection. The viewer hears how many seconds are left, sends
+  nothing but pointer moves until then, and tells the person that the PC's own keyboard works.
 - After it dropped an input, the broker sends `InputDropped` with a new `drop` number and drops every other
   input until `DropSeen` with that number arrives. The viewer sends `DropSeen` only after the quiet pause,
   never at once. So the rest of a password, a Tab or an Enter can't arrive behind a missing letter. The

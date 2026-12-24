@@ -129,6 +129,7 @@ def messages():
         ("Frame", {"prompt": str(p), "frame_id": 2, "keyframe": False, "data": "0000000141"},
          frame(p, 2, 0, bytes.fromhex("0000000141"))),
         ("InputDropped", {"drop": 9, "reason": 2}, b"\x24" + struct.pack("<IB", 9, 2)),
+        ("InputDropped", {"drop": 10, "reason": 3, "seconds": 900}, b"\x24" + struct.pack("<IBH", 10, 3, 900)),
         ("KeyHeld", {"usage": 0xE2}, b"\x25" + struct.pack("<H", 0xE2)),
         ("LockResult", {"state": 0}, b"\x26\x00"),
         ("LockResult", {"state": 1}, b"\x26\x01"),

@@ -119,11 +119,23 @@ impl Screen {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub enum Dropped {
-    TooOld = 0,
-    TooEarly = 1,
-    OtherPrompt = 2,
+    TooOld,
+    TooEarly,
+    OtherPrompt,
+    /// Too many tries without an unlock: the next one counts in so many seconds.
+    Wait(u16),
+}
+
+impl Dropped {
+    pub fn reason(self) -> u8 {
+        match self {
+            Dropped::TooOld => 0,
+            Dropped::TooEarly => 1,
+            Dropped::OtherPrompt => 2,
+            Dropped::Wait(_) => 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,7 +390,10 @@ impl ToViewer {
             ToViewer::InputDropped { drop, why } => {
                 v.push(INPUT_DROPPED);
                 v.extend(drop.to_le_bytes());
-                v.push(*why as u8);
+                v.push(why.reason());
+                if let Dropped::Wait(seconds) = why {
+                    v.extend(seconds.to_le_bytes());
+                }
             }
             ToViewer::KeyHeld(usage) => {
                 v.push(KEY_HELD);
@@ -440,6 +455,7 @@ impl ToViewer {
                     0 => Dropped::TooOld,
                     1 => Dropped::TooEarly,
                     2 => Dropped::OtherPrompt,
+                    3 => Dropped::Wait(f.u16()?),
                     _ => return Err(Malformed("unknown reason")),
                 };
                 ToViewer::InputDropped { drop, why }
@@ -490,6 +506,7 @@ mod tests {
             ToViewer::ScreenVideo { width: 1920, height: 1080 },
             ToViewer::Frame { prompt: 77, frame_id: 1, keyframe: true, data: vec![0, 0, 0, 1, 0x67] },
             ToViewer::InputDropped { drop: 1, why: Dropped::OtherPrompt },
+            ToViewer::InputDropped { drop: 2, why: Dropped::Wait(900) },
             ToViewer::KeyHeld(0xE2),
             ToViewer::LockResult { locked: true },
         ]

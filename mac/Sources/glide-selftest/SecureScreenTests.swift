@@ -48,7 +48,8 @@ private func name(_ m: SecureFromBroker) -> (String, [String: Any]) {
     case let .screen(s): return ("Screen", ["prompt": String(s.prompt), "screen": s.kind.rawValue, "access": s.access.rawValue, "reason": s.why.rawValue])
     case let .screenVideo(w, h): return ("ScreenVideo", ["width": w, "height": h])
     case let .frame(p, id, k, d): return ("Frame", ["prompt": String(p), "frame_id": id, "keyframe": k, "data": d.hex])
-    case let .inputDropped(n, why): return ("InputDropped", ["drop": n, "reason": why.rawValue])
+    case let .inputDropped(n, .wait(s)): return ("InputDropped", ["drop": n, "reason": 3, "seconds": s])
+    case let .inputDropped(n, why): return ("InputDropped", ["drop": n, "reason": why.reason])
     case let .keyHeld(u): return ("KeyHeld", ["usage": u])
     case let .lockResult(locked): return ("LockResult", ["state": locked ? 0 : 1])
     }
@@ -464,6 +465,23 @@ private func secureSessionTests() {
     r.say(.inputDropped(drop: 2, why: .tooOld))
     check(r.s.isTooSlow, "secure: two in a row: too slow")
 
+    // Too many tries: nothing goes out until the PC takes it again, and the Mac counts down.
+    r = .atPrompt(5)
+    r.type(4)
+    r.say(.inputDropped(drop: 1, why: .wait(120)))
+    _ = r.broker!.take()
+    check(SecureScreensText.notice(r.s, pc: "PC") == "Too many tries. You can type here again in 2 minutes, and at PC right away.", "secure: says how long to wait")
+    r.pass(60)
+    check(r.s.waitLeft == 60 && SecureScreensText.notice(r.s, pc: "PC")!.contains("in 60 seconds"), "secure: counts down")
+    _ = r.broker!.take()
+    r.type(5)
+    r.pass(1)
+    check(r.arrived().isEmpty, "secure: no key goes out while the PC doesn't take any")
+    r.pass(60)
+    check(r.s.waitLeft == nil && SecureScreensText.notice(r.s, pc: "PC")!.contains("type it again"), "secure: then type it again")
+    r.type(6)
+    check(r.arrived() == [.keyPress(usage: 6, modifiers: [])] && SecureScreensText.notice(r.s, pc: "PC") == nil, "secure: and it goes on")
+
     // The PC's part for secure screens goes quiet: the Mac still has the last screen.
     r = .atPrompt(5)
     r.pass(0.5)
@@ -739,5 +757,5 @@ private func securePhaseTests(_ phases: [String: [[String: Any]]], _ messages: [
             n += 1
         }
     }
-    check(wrong.isEmpty && n == 95, "secure vectors: every message in every phase \(wrong)")
+    check(wrong.isEmpty && n == 100, "secure vectors: every message in every phase \(wrong)")
 }

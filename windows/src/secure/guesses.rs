@@ -1,0 +1,239 @@
+//! Slows down whoever tries passwords from away (docs/design/SECURE_DESKTOP.md, "Guessing"). Only input from a viewer
+//! waits; the PC's own keyboard and mouse never do. Without Windows calls.
+
+use super::broker::Session;
+use super::pipe_b::Tick;
+use super::wire::{Input, MOD_ALT, MOD_CTRL};
+use std::collections::BTreeMap;
+
+/// The first one with a pause. Whoever knows the password mistypes it now and then, so an unlock takes the ones before
+/// it off the count too, but only once in `FORGET`. Otherwise it takes off its own try and no more: it can be the
+/// unlock of another account than the one tried, again and again.
+const FREE: u32 = 3;
+/// The first pause. Each further try doubles it, up to the longest one. In ms.
+const FIRST: Tick = 5000;
+const LONGEST: Tick = 900_000;
+/// One try is forgotten in this time. In ms.
+const FORGET: Tick = LONGEST;
+
+#[derive(Debug, Default)]
+struct Entry {
+    /// Something was typed since the last try.
+    typed: bool,
+    /// The keys may go to a button now, where Space presses it.
+    moved: bool,
+    tries: u32,
+    /// The last one, or when one was forgotten.
+    since: Tick,
+    until: Tick,
+    /// When an unlock last took off more than its own try.
+    forgiven: Option<Tick>,
+    locked: Option<bool>,
+}
+
+#[derive(Debug, Default)]
+pub struct Guesses {
+    sessions: BTreeMap<Session, Entry>,
+    news: Vec<(Session, u32, u16)>,
+}
+
+impl Guesses {
+    /// Input from a viewer that would go to the helper. `Err`: not before so many seconds.
+    pub fn input(&mut self, session: Session, input: &Input, now: Tick) -> Result<(), u16> {
+        let e = self.sessions.entry(session).or_default();
+        // Neither can try anything.
+        if matches!(input, Input::Pointer { .. } | Input::Wheel { .. }) {
+            return Ok(());
+        }
+        if now < e.until {
+            return Err((e.until - now).div_ceil(1000).try_into().unwrap_or(u16::MAX));
+        }
+        let sent = match *input {
+            Input::KeyPress { usage: 0x28 | 0x58, .. } | Input::Click { .. } => true,
+            Input::KeyPress { usage: 0x2C, .. } => e.moved,
+            // Tab, and what can be the short way to a button.
+            Input::KeyPress { usage, modifiers } => {
+                e.moved |= usage == 0x2B || modifiers & (MOD_ALT | MOD_CTRL) != 0;
+                false
+            }
+            _ => false,
+        };
+        if !sent {
+            e.typed |= matches!(input, Input::KeyPress { usage, .. } if !matches!(usage, 0x29..=0x2B | 0x3A..=0x52));
+            return Ok(());
+        }
+        if !std::mem::take(&mut e.typed) {
+            return Ok(());
+        }
+        e.moved = false;
+        e.forget(now);
+        e.tries = e.tries.saturating_add(1);
+        e.since = now;
+        if let Some(n) = e.tries.checked_sub(FREE) {
+            let pause = FIRST.saturating_mul(1 << n.min(20)).min(LONGEST);
+            e.until = now + pause;
+            self.news.push((session, e.tries, (pause / 1000) as u16));
+        }
+        Ok(())
+    }
+
+    /// Whether Windows says that this session is locked.
+    pub fn look(&mut self, session: Session, locked: Option<bool>, now: Tick) {
+        let Some(e) = self.sessions.get_mut(&session) else { return };
+        if locked == Some(false) && e.locked == Some(true) {
+            let mut off = 1;
+            if e.tries > off && e.forgiven.is_none_or(|t| now.saturating_sub(t) >= FORGET) {
+                (off, e.forgiven) = (FREE, Some(now));
+            }
+            (e.tries, e.until, e.typed, e.moved) = (e.tries.saturating_sub(off), 0, false, false);
+        }
+        e.locked = locked.or(e.locked);
+    }
+
+    /// Only these sessions still have somebody signed in.
+    pub fn signed_in(&mut self, there: impl Fn(Session) -> bool) {
+        self.sessions.retain(|s, _| there(*s));
+    }
+
+    /// Session, tries, and the pause in seconds.
+    pub fn take_news(&mut self) -> Vec<(Session, u32, u16)> {
+        std::mem::take(&mut self.news)
+    }
+}
+
+impl Entry {
+    fn forget(&mut self, now: Tick) {
+        let n = now.saturating_sub(self.since) / FORGET;
+        self.tries = self.tries.saturating_sub(n.try_into().unwrap_or(u32::MAX));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::wire::Button;
+    use super::*;
+
+    const T: Tick = 1_000_000;
+    const ENTER: Input = key(0x28);
+    const CLICK: Input = Input::Click { x: 1, y: 1, button: Button::Left };
+
+    const fn key(usage: u16) -> Input {
+        Input::KeyPress { usage, modifiers: 0 }
+    }
+
+    fn locked() -> Guesses {
+        let mut g = Guesses::default();
+        g.input(1, &Input::Pointer { x: 1, y: 1 }, T).unwrap();
+        g.look(1, Some(true), T);
+        g
+    }
+
+    /// One password with Enter. The pause after it, in seconds.
+    fn guess(g: &mut Guesses, now: Tick) -> u16 {
+        g.input(1, &key(4), now).unwrap();
+        g.input(1, &ENTER, now).unwrap();
+        g.input(1, &key(4), now).err().unwrap_or(0)
+    }
+
+    #[test]
+    fn the_pause_grows() {
+        let mut g = locked();
+        let mut now = T;
+        let pauses: Vec<u16> = (0..12).map(|_| { let p = guess(&mut g, now); now += p as Tick * 1000; p }).collect();
+        assert_eq!(pauses, [0, 0, 5, 10, 20, 40, 80, 160, 320, 640, 900, 900]);
+        assert_eq!(g.take_news()[..2], [(1, 3, 5), (1, 4, 10)]);
+        assert_eq!(g.take_news(), []);
+        // It ends to the millisecond, and says how long it still takes.
+        let mut g = locked();
+        while guess(&mut g, T) == 0 {}
+        for (at, left) in [(T + 1, Err(5)), (T + 4001, Err(1)), (T + 4999, Err(1)), (T + 5000, Ok(()))] {
+            assert_eq!(g.input(1, &ENTER, at), left);
+        }
+        // Whatever could try something waits, and nothing else does.
+        for i in [key(4), key(0x2B), CLICK, ENTER] {
+            assert!(g.input(1, &i, T).is_err());
+        }
+        assert_eq!(g.input(1, &Input::Pointer { x: 1, y: 1 }, T), Ok(()));
+        assert_eq!(g.input(1, &Input::Wheel { x: 1, y: 1, dy: 1 }, T), Ok(()));
+        assert_eq!(g.input(2, &key(4), T), Ok(()), "another session");
+    }
+
+    #[test]
+    fn what_counts_as_a_try() {
+        let tries = |inputs: &[Input]| {
+            let mut g = locked();
+            inputs.iter().for_each(|i| _ = g.input(1, i, T));
+            g.sessions[&1].tries
+        };
+        let alt = Input::KeyPress { usage: 5, modifiers: MOD_ALT };
+        for (what, inputs, n) in [
+            ("Enter", vec![key(4), ENTER], 1),
+            ("the other Enter", vec![key(4), key(0x58)], 1),
+            ("digits from the block", vec![key(0x59), ENTER], 1),
+            ("a click on the arrow", vec![key(4), CLICK], 1),
+            ("Space on the arrow", vec![key(4), key(0x2B), key(0x2C)], 1),
+            ("a short way to it", vec![key(4), alt, key(0x2C)], 1),
+            ("Space in the password", vec![key(4), key(0x2C), key(4), ENTER], 1),
+            ("Enter after a Space only", vec![key(0x2C), ENTER], 1),
+            ("nothing typed", vec![ENTER, CLICK, key(0x2B), key(0x2C), ENTER, key(0x29), ENTER], 0),
+            ("the message in between", vec![key(4), ENTER, ENTER, key(4), ENTER], 2),
+        ] {
+            assert_eq!(tries(&inputs), n, "{what}");
+        }
+    }
+
+    #[test]
+    fn an_unlock_ends_the_pause() {
+        let mut g = locked();
+        while guess(&mut g, T) == 0 {}
+        g.look(1, None, T);
+        g.look(1, Some(true), T);
+        assert!(g.input(1, &key(4), T).is_err());
+        g.look(1, Some(false), T);
+        assert_eq!(g.sessions[&1].tries, 0);
+        assert_eq!(guess(&mut g, T), 0);
+        // Not once a look, only when it was locked before.
+        g.look(1, Some(false), T + FORGET);
+        assert_eq!(g.sessions[&1].tries, 1);
+    }
+
+    #[test]
+    fn the_own_password_in_between_doesnt_help_with_another_account() {
+        // Wrong ones for another account and then the own one, again and again. The time that 40 wrong ones take.
+        for wrong in 1..=4 {
+            let mut g = locked();
+            let mut now = T;
+            for n in 0..40 {
+                g.look(1, Some(true), now);
+                now += guess(&mut g, now) as Tick * 1000;
+                if n % wrong == wrong - 1 {
+                    guess(&mut g, now);
+                    g.look(1, Some(false), now);
+                }
+            }
+            assert!(now - T > 4 * 3_600_000, "{wrong}: {} min", (now - T) / 60_000);
+        }
+        // Two slips and the right one, once an hour, don't cost anything.
+        let mut g = locked();
+        for hour in 0..50 {
+            let now = T + hour * 3_600_000;
+            g.look(1, Some(true), now);
+            assert_eq!((guess(&mut g, now), guess(&mut g, now)), (0, 0), "{hour}");
+            guess(&mut g, now);
+            g.look(1, Some(false), now);
+        }
+    }
+
+    #[test]
+    fn time_forgets_and_sessions_end() {
+        let mut g = locked();
+        while guess(&mut g, T) == 0 {}
+        assert_eq!(guess(&mut g, T + 5000), 10);
+        // Two are forgotten, and this one comes on top.
+        assert_eq!(guess(&mut g, T + 5000 + 2 * FORGET), 5);
+        assert_eq!(guess(&mut g, T + 100 * FORGET), 0);
+        assert_eq!(g.sessions[&1].tries, 1);
+        g.signed_in(|s| s != 1);
+        assert!(g.sessions.is_empty());
+    }
+}

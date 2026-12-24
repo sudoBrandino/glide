@@ -695,16 +695,36 @@ try {
     $policies = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System'
     New-Item $policies -Force | Out-Null
     Set-ItemProperty $policies DisableLockWorkstation 1
-    $v = Start-Probe admin 'viewer', '1', '110', "$work\pics"
+    $v = Start-Probe admin 'viewer', '1', '150', "$work\pics"
     Check 'where locking is turned off, the lock screen stays closed' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Lock None Policy' }) (Peek-Probe $v)
     Remove-ItemProperty $policies DisableLockWorkstation
     Check 'and without that policy it opens' (Wait-For $shown) (Peek-Probe $v)
 
-    # ---- locking fails: the session is disconnected ----
+    # ---- wrong passwords: the viewer has to wait, longer each time ----
 
     [IO.File]::WriteAllText("$work\pics\type", '^')
     $null = Wait-For { (Peek-Probe $v) -match 'typed 1 keys' }
     Start-Sleep 3
+    # The second Enter closes Windows' message about the first.
+    foreach ($n in 1..3) {
+        [IO.File]::WriteAllText("$work\pics\type", "wrong`n")
+        $null = Wait-For { @((Peek-Probe $v) -match 'typed 6 keys').Count -eq $n }
+        if ($n -lt 3) {
+            Start-Sleep 3
+            [IO.File]::WriteAllText("$work\pics\type", "`n")
+            $null = Wait-For { @((Peek-Probe $v) -match 'typed 1 keys').Count -eq 1 + $n }
+            Start-Sleep 1
+        }
+    }
+    [IO.File]::WriteAllText("$work\pics\type", "`n")
+    Check 'after three wrong passwords nothing more is taken for some seconds' (Wait-For { (Peek-Probe $v) -match 'dropped Wait\([1-5]\)' } 4) (Peek-Probe $v)
+    Check 'the event log says so' (((Get-Log) -join ' ') -match 'has sent 3 passwords to session \d+ through Glide without unlocking it') (Get-Log)
+    Start-Sleep 6
+    [IO.File]::WriteAllText("$work\pics\type", "`n")
+    Start-Sleep 2
+
+    # ---- locking fails: the session is disconnected ----
+
     [IO.File]::WriteAllText("$work\pics\type", "$secret`n")
     Check 'unlocked once more' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' } 20) ((Peek-Probe $v) -notmatch ' frame ')
     Set-ItemProperty $policies DisableLockWorkstation 1

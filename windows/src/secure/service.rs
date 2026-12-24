@@ -5,6 +5,7 @@
 //! It also decides when the helper runs in the user's session, and which window's pictures may leave it.
 
 use super::again::{Again, Do, News, Seen, GONE};
+use super::guesses::Guesses;
 use super::broker::{display_name, Allowed, Key, Session};
 use super::hands::LATE;
 use super::helper::View;
@@ -205,13 +206,14 @@ pub struct Service {
     /// The number of the last question to any helper.
     asked: u32,
     again: Again,
+    guesses: Guesses,
     log: Vec<String>,
 }
 
 impl Service {
     /// `again`: what `Again::saved` had when the service last ran.
     pub fn new(list: List, again: Again) -> Self {
-        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new(), at_the_screen: None, helper: None, to_helper: vec![], pressed: BTreeMap::new(), left_over: BTreeSet::new(), ending: None, asked: 0, again, log: vec![] }
+        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new(), at_the_screen: None, helper: None, to_helper: vec![], pressed: BTreeMap::new(), left_over: BTreeSet::new(), ending: None, asked: 0, again, guesses: Guesses::default(), log: vec![] }
     }
 
     /// The sessions to look at now and every `LOOK_EVERY`: those with a viewer. Without one, nothing
@@ -287,6 +289,7 @@ impl Service {
             self.pressed.retain(|s, _| now.contains_key(s));
             self.left_over.retain(|s| now.contains_key(s));
             self.again.signed_in(|s| now.contains_key(&s));
+            self.guesses.signed_in(|s| now.contains_key(&s));
         }
         let now = now.unwrap_or_else(|| before.keys().map(|s| (*s, None)).collect());
         for (session, account) in now {
@@ -378,10 +381,13 @@ impl Service {
                 let late = input == Input::SecureAttention && now.saturating_sub(at) > LATE;
                 if !open || field_comes || late {
                     w.dropping = true;
-                    return vec![FromService::Dropped { session, watch }];
+                    return vec![FromService::Dropped { session, watch, wait: 0 }];
                 }
                 if input == Input::SecureAttention {
                     w.wish = Some(Wish::Attention(prompt, at));
+                } else if let Err(wait) = self.guesses.input(session, &input, now) {
+                    w.dropping = true;
+                    return vec![FromService::Dropped { session, watch, wait }];
                 } else {
                     if let Some(h) = self.helper.as_mut().filter(|_| matches!(input, Input::KeyPress { .. })) {
                         h.field.typed = true;
@@ -533,6 +539,7 @@ impl Service {
     /// Somebody is signed in to this session, and Windows said whether it is locked.
     pub fn lock_state(&mut self, session: Session, seen: Seen, now: Tick) {
         self.again.look(session, seen, now);
+        self.guesses.look(session, seen.locked, now);
     }
 
     /// What has to be done for that now.
@@ -558,6 +565,9 @@ impl Service {
                 News::Locked => format!("Session {session} is locked again."),
                 News::Failed => format!("Session {session} couldn't be locked. Glide keeps trying."),
             });
+        }
+        for (session, tries, pause) in self.guesses.take_news() {
+            self.log.push(format!("A computer has sent {tries} passwords to session {session} through Glide without unlocking it. It has to wait for {pause} seconds now. The PC's own keyboard doesn't."));
         }
         std::mem::take(&mut self.log)
     }
@@ -598,7 +608,7 @@ impl Service {
         }
         let Some(w) = self.watched.get_mut(&h.session).filter(|w| h.open && !w.dropping) else { return vec![] };
         w.dropping = true;
-        vec![FromService::Dropped { session: h.session, watch: w.watch }]
+        vec![FromService::Dropped { session: h.session, watch: w.watch, wait: 0 }]
     }
 
     /// The same for one that isn't needed any more. The caller tells it to end with the message that this returns, and
@@ -681,7 +691,7 @@ impl Service {
                 if let Some(w) = self.watched.get_mut(&session) {
                     w.dropping = true;
                 }
-                self.for_viewer(session, |watch| FromService::Dropped { session, watch })
+                self.for_viewer(session, |watch| FromService::Dropped { session, watch, wait: 0 })
             }
             FromHelper::KeyHeld(usage) => {
                 let session = h.session;
@@ -719,7 +729,7 @@ impl Service {
             self.again.pressed(session);
         } else if wish != Wish::SignIn {
             w.dropping = true;
-            says.push(FromService::Dropped { session, watch: w.watch });
+            says.push(FromService::Dropped { session, watch: w.watch, wait: 0 });
         }
         how
     }
@@ -1388,7 +1398,7 @@ pub(crate) mod tests {
         let input = Input::KeyPress { usage: 4, modifiers: 0 };
         let give = |s: &mut Service, watch, prompt| s.from_broker(ToService::Input { session: 1, watch, prompt, at: t, input }, t);
         let seen = |s: &mut Service, watch| drop(s.from_broker(ToService::DropSeen { session: 1, watch }, t));
-        let dropped = |watch| vec![FromService::Dropped { session: 1, watch }];
+        let dropped = |watch| vec![FromService::Dropped { session: 1, watch, wait: 0 }];
         assert_eq!(give(&mut s, 6, 9), dropped(6), "no helper");
         seen(&mut s, 6);
         look(&mut s, &field(), t);
@@ -1487,7 +1497,7 @@ pub(crate) mod tests {
             let mut says = look(&mut s, &f, t);
             let how = s.past_the_clock(1, &f, &mut says, t);
             assert_eq!(how, good.then_some(PastClock::Attention), "{what}");
-            assert_eq!(says[1..], if good { vec![] } else { vec![FromService::Dropped { session: 1, watch: 6 }] }, "{what}");
+            assert_eq!(says[1..], if good { vec![] } else { vec![FromService::Dropped { session: 1, watch: 6, wait: 0 }] }, "{what}");
             assert!(!s.take_to_helper().iter().any(|m| matches!(m, ToHelper::Input { .. })), "the helper never gets it");
         }
     }
@@ -1504,9 +1514,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_the_viewer_waits_after_wrong_passwords() {
+        let (mut s, t, f) = before_the_field();
+        let seen = |locked| Seen { at_the_screen: true, locked: Some(locked) };
+        let give = |s: &mut Service, watch, usage| s.from_broker(ToService::Input { session: 1, watch, prompt: 9, at: t, input: Input::KeyPress { usage, modifiers: 0 } }, t);
+        s.lock_state(1, seen(true), t);
+        for n in 0..3 {
+            assert_eq!((give(&mut s, 6, 4), give(&mut s, 6, 0x28), s.take_to_helper().len()), (vec![], vec![], 2), "{n}");
+            s.lock_state(1, seen(true), t);
+        }
+        assert_eq!(s.take_log().last().unwrap(), "A computer has sent 3 passwords to session 1 through Glide without unlocking it. It has to wait for 5 seconds now. The PC's own keyboard doesn't.");
+        let dropped = |watch| vec![FromService::Dropped { session: 1, watch, wait: 5 }];
+        assert_eq!(give(&mut s, 6, 4), dropped(6));
+        assert_eq!((give(&mut s, 6, 0x28), s.take_to_helper()), (vec![], vec![]), "nothing behind it");
+        // Another connection, or the same Mac again, doesn't get around it.
+        s.from_broker(ToService::Viewer { session: 1, watch: 7, viewer: Some([1; 32]) }, t);
+        look(&mut s, &f, t);
+        assert_eq!(give(&mut s, 7, 4), dropped(7));
+        // Someone unlocks the PC.
+        s.from_broker(ToService::DropSeen { session: 1, watch: 7 }, t);
+        s.lock_state(1, seen(false), t);
+        s.take_to_helper();
+        assert_eq!((give(&mut s, 7, 4), s.take_to_helper().len()), (vec![], 1));
+    }
+
+    #[test]
     fn nothing_overtakes_ctrl_alt_del() {
         let give = |s: &mut Service, input, t| s.from_broker(ToService::Input { session: 1, watch: 6, prompt: 9, at: t, input }, t);
-        let dropped = [FromService::Dropped { session: 1, watch: 6 }];
+        let dropped = [FromService::Dropped { session: 1, watch: 6, wait: 0 }];
         let (key, point) = (Input::KeyPress { usage: 4, modifiers: 0 }, Input::Pointer { x: 1, y: 2 });
         // While it waits for the look, and until the field is there.
         for sent in [None, Some(0), Some(FIELD_COMES - 1), Some(FIELD_COMES)] {
@@ -1541,7 +1576,7 @@ pub(crate) mod tests {
         let (mut s, t, _) = before_the_field();
         let give = |s: &mut Service| s.from_broker(ToService::Input { session: 1, watch: 6, prompt: 9, at: t, input: Input::KeyPress { usage: 4, modifiers: 0 } }, t);
         assert_eq!(give(&mut s), []);
-        assert_eq!(s.helper_gone(), [FromService::Dropped { session: 1, watch: 6 }]);
+        assert_eq!(s.helper_gone(), [FromService::Dropped { session: 1, watch: 6, wait: 0 }]);
         assert_eq!((s.helper_gone(), s.take_to_helper()), (vec![], vec![]), "once");
         s.helper_started(1, t);
         saw(&mut s, LOCK, t);
@@ -1552,7 +1587,7 @@ pub(crate) mod tests {
         let (mut s, t, f) = before_the_field();
         look(&mut s, &f, t + VIEW_AGE + 1);
         assert_eq!(s.take_to_helper().last(), Some(&ToHelper::Show(0)));
-        assert_eq!(s.helper_gone(), [FromService::Dropped { session: 1, watch: 6 }]);
+        assert_eq!(s.helper_gone(), [FromService::Dropped { session: 1, watch: 6, wait: 0 }]);
         // A window that closed while the helper was well: that one says itself what it dropped.
         let (mut s, t, _) = before_the_field();
         saw(&mut s, View::Elsewhere { for_ms: 0 }, t + 1);
