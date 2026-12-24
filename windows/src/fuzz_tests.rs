@@ -794,7 +794,7 @@ fn fuzz_secure_pipes() {
     let (sid, key): (&str, Key) = ("S-1-5-21-1-2-3-1001", [1; 32]);
     let list = List::with(vec![entry(1, sid), entry(2, sid)]);
     let asks: Vec<Vec<u8>> = [Ask::Carry, Ask::Data(vec![7; 40]), Ask::Status, Ask::Remove(key), Ask::RemoveAll].iter().map(Ask::encode).collect();
-    let answers = [Answer::Data(vec![7; 40]), Answer::Closed(End::Busy), Answer::List { window: true, viewers: list.of(sid).cloned().collect() }, Answer::Removed(true), Answer::Refused];
+    let answers = [Answer::Data(vec![7; 40]), Answer::Closed(End::Busy), Answer::List { window: true, viewers: list.of(sid).cloned().collect() }, Answer::Removed(true), Answer::Refused, Answer::Carrying];
     let answers: Vec<Vec<u8>> = answers.iter().map(Answer::encode).collect();
     let to = [
         ToService::Hello { version: 1 },

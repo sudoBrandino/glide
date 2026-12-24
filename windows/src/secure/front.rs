@@ -143,6 +143,7 @@ impl Front {
             (Use::Carry, Ask::Data(d)) => self.broker.data(Conn(pipe), &d, now),
             (Use::New, Ask::Carry) => {
                 p.used_for = Use::Carry;
+                acts.push(Act::Write(pipe, Answer::Carrying.encode()));
                 self.broker.open(Conn(pipe), p.session, &p.account, now);
             }
             (Use::New, Ask::Status) => {

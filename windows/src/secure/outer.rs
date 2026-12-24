@@ -15,7 +15,7 @@ pub const VERSION: u8 = 1;
 pub const MAX_DATA: usize = 65536;
 /// What the agent holds for the broker at most. A viewer sends small messages and waits for
 /// answers, so more than this means that something is wrong.
-const MAX_WAITING: usize = 256 * 1024;
+pub const MAX_WAITING: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outer {
@@ -122,11 +122,13 @@ impl Relay {
         }
     }
 
-    fn is(&self, c: Conn) -> bool {
+    /// Whether this is the current connection.
+    pub fn is(&self, c: Conn) -> bool {
         self.current.as_ref().is_some_and(|(cur, _)| *cur == c)
     }
 
-    fn end(&mut self, why: End) -> Vec<Do> {
+    /// Ends the current connection from here.
+    pub fn end(&mut self, why: End) -> Vec<Do> {
         match self.current.take() {
             Some((c, _)) => vec![Do::Disconnect, Do::Viewer(Outer::Close(c, why as u8))],
             None => vec![],

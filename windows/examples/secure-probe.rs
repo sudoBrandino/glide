@@ -29,14 +29,17 @@ fn main() {
 mod probe {
     use glide::crypto::{Opener, Sealer};
     use glide::handshake::{identity_public, ViewerHandshake, HOST_PREAMBLE_LEN, VIEWER_FLAG_PAIR_REQUEST};
-    use glide::secure::pipe_a::{Answer, Ask, Reader, PLACES};
+    use glide::secure::agent::Carrier;
+    use glide::secure::outer::Outer;
+    use glide::secure::pipe_a::{Answer, Ask, PLACES};
     use glide::secure::letters::readable;
     use glide::secure::picture::MEMORY;
-    use glide::secure::broker::Permissions;
+    use glide::secure::broker::{self, End, Permissions};
     use glide::secure::pipe_b::ToService;
     use glide::secure::pipe_c::{self, FromWindow, ToWindow};
     use glide::secure::store::List;
-    use glide::secure::win::io::{find, who, Access, Conn, Handle, Stop};
+    use glide::secure::win::agent;
+    use glide::secure::win::io::{who, Access, Conn, Handle, Stop};
     use glide::secure::watch::PastClock;
     use glide::secure::settings::State;
     use glide::secure::win::line::measured;
@@ -46,7 +49,8 @@ mod probe {
     use glide::secure::wire::{Access as May, Input, ToBroker, ToViewer, MOD_SHIFT};
     use glide::secure::SECURE;
     use std::io::Write;
-    use std::sync::OnceLock;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{SetHandleInformation, ERROR_PIPE_BUSY, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT};
@@ -130,6 +134,13 @@ mod probe {
             // How two pictures differ, each by its folder and its number there, or `last` for the last one.
             ["pictures", folder, n, other, m] => pictures((folder, n.parse().ok()), (other, m.parse().ok())),
             ["status"] => ask(Ask::Status),
+            ["offered", seconds] => offered(Duration::from_secs(seconds.parse().unwrap())),
+            // As SYSTEM: any of these, in this session and as the user who is signed in there.
+            ["in", session, rest @ ..] => {
+                let _ = std::fs::remove_file(THERE);
+                in_session(session.parse().unwrap(), &rest.join(" "), true);
+                say(std::fs::read_to_string(THERE).unwrap().trim().trim_end_matches("done").trim());
+            }
             // What Glide's settings show, and their *Remove*.
             ["settings"] => match settings::state() {
                 Ok(State::On { set_up, viewers }) => {
@@ -193,19 +204,9 @@ mod probe {
         }
     }
 
-    fn answers(c: &Conn, wait: Duration, mut on: impl FnMut(Answer) -> bool) {
-        let (mut r, mut buf, account) = (Reader::default(), vec![0; 65536], me());
-        loop {
-            match c.read(&mut buf, Some(wait)) {
-                Ok(n) => r.push(&buf[..n]),
-                Err(e) => return say(format!("end: {}", if e == Stop::TimedOut { "nothing more" } else { "disconnected" })),
-            }
-            while let Some(a) = r.answer(&account).expect("a valid answer") {
-                if !on(a) {
-                    return;
-                }
-            }
-        }
+    /// A pipe that lets this account in, whoever's session it is for.
+    fn find() -> Option<Conn> {
+        (1..=PLACES).find_map(|n| Conn::open(&format!("{PIPE_A}{n}"), BROKER_SID).ok())
     }
 
     /// The name of the one pipe that lets this account in.
@@ -245,7 +246,7 @@ mod probe {
         let (start, mut n, mut failed, mut longest) = (Instant::now(), 0, 0, Duration::ZERO);
         while start.elapsed() < time {
             let began = Instant::now();
-            let answered = find().is_ok_and(|c| c.write(&Ask::Status.encode(), SHORT).is_ok() && c.read(&mut [0; 4096], Some(SHORT)).is_ok());
+            let answered = agent::ask(&Ask::Status).is_ok();
             (n, failed, longest) = (n + 1, failed + !answered as u32, longest.max(began.elapsed()));
             // Its four places are free again when the broker has seen it go.
             std::thread::sleep(Duration::from_millis(50));
@@ -254,26 +255,37 @@ mod probe {
     }
 
     fn ask(a: Ask) {
-        let c = find().unwrap();
-        // It can be cut off before that.
-        let _ = c.write(&a.encode(), SHORT);
-        answers(&c, SHORT, |a| {
-            say(match a {
-                Answer::List { window, viewers } => format!("list{}: {}", if window { ", set-up is open" } else { "" }, viewers.iter().map(|v| format!("{} {}", v.name, hex(&v.viewer))).collect::<Vec<_>>().join(", ")),
-                a => format!("{a:?}"),
-            });
-            true
+        say(match agent::ask(&a).map(|(_, a)| a) {
+            Ok(Answer::List { window, viewers }) => format!("list{}: {}", if window { ", set-up is open" } else { "" }, viewers.iter().map(|v| format!("{} {}", v.name, hex(&v.viewer))).collect::<Vec<_>>().join(", ")),
+            Ok(a) => format!("{a:?}"),
+            Err(e) => e,
         });
     }
 
-    /// A Mac: the whole inner connection. It says what the broker tells it, with the time in ms.
+    /// What the ordinary Glide carries between the broker and a viewer.
+    fn carrier() -> (Carrier, Receiver<Outer>) {
+        let (tell, heard) = channel();
+        let tell = Mutex::new(tell);
+        (Carrier::start(Arc::new(agent::Here), move |m| tell.lock().unwrap().send(m.clone()).is_ok()), heard)
+    }
+
+    /// What the viewer hears of the broker itself, with the time in ms.
+    fn offered(time: Duration) {
+        let ((_c, heard), start) = (carrier(), Instant::now());
+        while let Ok(m) = heard.recv_timeout(time.saturating_sub(start.elapsed())) {
+            say(format!("{} {m:?}", start.elapsed().as_millis()));
+        }
+    }
+
+    /// A Mac: the whole inner connection, through the ordinary Glide's part. It says what the broker tells it, with the time in ms.
     fn viewer(n: &str, seconds: u64, folder: Option<&str>, pairs: bool) {
         while folder.is_some_and(|f| std::path::Path::new(&format!("{f}\\wait")).exists()) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let (c, start) = (find().unwrap(), Instant::now());
-        let send = |b: &[u8]| c.write(&Ask::Data(b.to_vec()).encode(), SHORT).is_ok();
-        c.write(&Ask::Carry.encode(), SHORT).unwrap();
+        const C: broker::Conn = broker::Conn(1);
+        let ((c, heard), start) = (carrier(), Instant::now());
+        let send = |b: &[u8]| c.from_viewer(&Outer::Data(C, b.to_vec()).encode());
+        c.from_viewer(&Outer::Open(C).encode());
         let mut hs = Some(ViewerHandshake::with_suite(&SECURE, secret(n), &format!("Mac {n}"), None, None));
         send(&hs.as_mut().unwrap().first_flight());
         let mut keys: Option<(Opener, Sealer)> = None;
@@ -282,12 +294,20 @@ mod probe {
         let (mut data, mut stream) = (vec![], None::<std::fs::File>);
         // The latest challenge, and the window whose picture came, with the time.
         let (mut challenge, mut open, mut shown) = ([0; 16], 0, None::<(u64, Instant)>);
-        answers(&c, Duration::from_secs(8), |a| {
-            let Answer::Data(d) = a else {
-                say(format!("{} {a:?}", start.elapsed().as_millis()));
-                return true;
-            };
-            data.extend(d);
+        // The caps come through the same way.
+        let mut last = Instant::now();
+        loop {
+            match heard.recv_timeout(Duration::from_secs(8).saturating_sub(last.elapsed())) {
+                Ok(Outer::Data(C, d)) => data.extend(d),
+                Ok(Outer::Close(C, why)) => {
+                    let why = [End::Done, End::Unavailable, End::Busy, End::Protocol, End::Versions].into_iter().find(|e| *e as u8 == why);
+                    say(format!("{} Closed({:?})", start.elapsed().as_millis(), why.expect("a known reason")));
+                    return say("end: disconnected");
+                }
+                Ok(_) => continue,
+                Err(_) => return say("end: nothing more"),
+            }
+            last = Instant::now();
             if hs.is_some() && data.len() > HOST_PREAMBLE_LEN + 2 {
                 let len = u16::from_le_bytes([data[HOST_PREAMBLE_LEN], data[HOST_PREAMBLE_LEN + 1]]) as usize;
                 let rest = data.split_off(HOST_PREAMBLE_LEN + 2 + len);
@@ -302,7 +322,7 @@ mod probe {
                 keys = Some((Opener::new(e.recv_key()), Sealer::new(e.send_key())));
                 send(&m3);
             }
-            let Some((opener, sealer)) = &mut keys else { return true };
+            let Some((opener, sealer)) = &mut keys else { continue };
             while data.len() >= 4 && data.len() >= 4 + u32::from_le_bytes(data[..4].try_into().unwrap()) as usize {
                 let len = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
                 let mut m: Vec<u8> = data.drain(..4 + len).skip(4).collect();
@@ -369,8 +389,10 @@ mod probe {
                 say(format!("{} asks for the sign-in field", start.elapsed().as_millis()));
                 send(&sealer.seal(&ToBroker::ShowSignIn.encode()));
             }
-            start.elapsed().as_secs() < seconds
-        });
+            if start.elapsed().as_secs() >= seconds {
+                return;
+            }
+        }
     }
 
     /// It allows the lock screen, and no administrator prompts.
@@ -679,7 +701,7 @@ mod probe {
     /// ends of all of them.
     fn crowd(n: usize) {
         let connect = |_| {
-            (0..100).find_map(|_| find().ok().or_else(|| {
+            (0..100).find_map(|_| find().or_else(|| {
                 std::thread::sleep(Duration::from_millis(5));
                 None
             }))
@@ -804,21 +826,30 @@ mod probe {
     const THERE: &str = r"C:\secure-probe\there.txt";
 
     fn at_the_pc(session: u32, what: &str) {
+        say(format!("typed: {}", in_session(session, what, false)));
+    }
+
+    /// As the user of this session, or as SYSTEM on Windows' protected desktop there. What it ended with.
+    fn in_session(session: u32, what: &str, as_user: bool) -> u32 {
         let (mut own, mut there) = (HANDLE::default(), HANDLE::default());
         let exe = std::env::current_exe().unwrap();
         let mut line = wide(&format!("\"{}\" {THERE} {what}", exe.display()));
-        let mut desktop = wide(r"winsta0\Winlogon");
+        let mut desktop = wide(if as_user { r"winsta0\default" } else { r"winsta0\Winlogon" });
         unsafe {
-            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();
-            DuplicateTokenEx(own, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut there).unwrap();
-            SetTokenInformation(there, TokenSessionId, (&raw const session).cast(), 4).unwrap();
+            if as_user {
+                windows::Win32::System::RemoteDesktop::WTSQueryUserToken(session, &mut there).unwrap();
+            } else {
+                OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();
+                DuplicateTokenEx(own, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut there).unwrap();
+                SetTokenInformation(there, TokenSessionId, (&raw const session).cast(), 4).unwrap();
+            }
             let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desktop.as_mut_ptr()), ..Default::default() };
             let mut pi = PROCESS_INFORMATION::default();
             CreateProcessAsUserW(Some(there), None, Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_NO_WINDOW, None, None, &si, &mut pi).unwrap();
             WaitForSingleObject(pi.hProcess, 10_000);
             let mut code = 9;
             GetExitCodeProcess(pi.hProcess, &mut code).unwrap();
-            say(format!("typed: {code}"));
+            code
         }
     }
 

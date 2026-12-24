@@ -145,6 +145,11 @@ impl Platform for Windows {
         Some(Arc::new(super::pads::Bus))
     }
 
+    #[cfg(any(test, feature = "secure-screens"))]
+    fn broker(&self) -> Option<Arc<dyn crate::secure::agent::Broker>> {
+        Some(Arc::new(crate::secure::win::agent::Here))
+    }
+
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<super::sound::Sound>, String> {
         super::sound::Sound::start(out).map(Some)
     }

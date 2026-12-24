@@ -49,6 +49,10 @@ New-LocalUser glidetest -Password $password | Out-Null
 Add-LocalGroupMember -Group Users -Member glidetest
 Add-LocalGroupMember -Group 'Remote Desktop Users' -Member glidetest
 $user = [pscredential]::new('glidetest', $password)
+# Somebody else, who comes later.
+New-LocalUser glideother -Password $password | Out-Null
+Add-LocalGroupMember -Group Users -Member glideother
+Add-LocalGroupMember -Group 'Remote Desktop Users' -Member glideother
 $userSid = (Get-LocalUser glidetest).SID.Value
 
 # As the MSI will set them up.
@@ -75,20 +79,22 @@ foreach ($s in 'GlideSecure', 'GlideSecureBroker') {
 }
 
 # Signs the test user in, in a session of its own beside the one at the screen: by Remote Desktop from this PC
-# to itself.
-function Start-Session {
+# to itself. Once more, if it is signed in and Windows allows two sessions.
+function Start-Session([string]$Name = 'glidetest') {
+    $had = (Get-UserSessions $Name).Count
     $t = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
     Set-ItemProperty $t fDenyTSConnections 0
     Set-ItemProperty "$t\WinStations\RDP-Tcp" UserAuthentication 0
     # This PC's own certificate is one that nobody vouches for, and nobody is here to answer the question.
     New-Item 'HKCU:\Software\Microsoft\Terminal Server Client' -Force | Out-Null
     Set-ItemProperty 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0 -Type DWord
-    cmdkey.exe /generic:TERMSRV/127.0.0.2 /user:"$env:COMPUTERNAME\glidetest" /pass:$secret | Out-Null
+    cmdkey.exe /generic:TERMSRV/127.0.0.2 /user:"$env:COMPUTERNAME\$Name" /pass:$secret | Out-Null
     Start-Process mstsc.exe -ArgumentList '/v:127.0.0.2', '/w:800', '/h:600'
-    if (-not (Wait-For { Get-UserSession } 90)) { query.exe session; throw 'no second session' }
+    if (-not (Wait-For { (Get-UserSessions $Name).Count -gt $had } 90)) { query.exe session; throw "no session for $Name" }
     cmdkey.exe /delete:TERMSRV/127.0.0.2 | Out-Null
 }
-function Get-UserSession { $m = [regex]::Match((query.exe session) -join "`n", 'glidetest\s+(\d+)\s+Active'); if ($m.Success) { [int]$m.Groups[1].Value } }
+function Get-UserSessions([string]$Name = 'glidetest') { , @([regex]::Matches((query.exe session) -join "`n", "$Name\s+(\d+)\s+Active") | ForEach-Object { [int]$_.Groups[1].Value }) }
+function Get-UserSession { (Get-UserSessions)[0] }
 
 # In the test user's session. Right after a sign-in Windows sometimes drops the request to start a task (2 of 80 times): its
 # result stays 0x41303, "has not run". That says nothing about Glide, so it mustn't look like an answer of the probe.
@@ -295,7 +301,7 @@ try {
     $r = Probe user 'status'
     # The pipe opens for the account, and then the broker sees the session. The program can notice that when it
     # looks who owns the pipe, or later.
-    Check "the right account in somebody else's session" ("$(Get-Places user)" -eq "$its" -and -not ($r -match 'list') -and "$r" -match 'end: disconnected|no pipe for this account') $r
+    Check "the right account in somebody else's session" ("$(Get-Places user)" -eq "$its" -and "$r" -eq 'the broker has no pipe for this account') $r
     $r = Probe there 'open', "$pipeA$($its[0])"
     Check 'a user at pipe A: a client and no more' ($r[0] -eq 'client: allowed' -and @($r -match '^(change access|take): refused 0x80070005').Count -eq 2) $r
     # The right to create an instance is part of what `generic` got, but Windows gives that to every client
@@ -550,6 +556,48 @@ try {
     Start-Session
     Check 'signing in again opens one' (Wait-For { (Probe there 'status')[0] -like 'list:*' })
 
+    # ---- one account in two sessions ----
+
+    # Each has a pipe of its own, and Windows lets the account open both. The broker ends the wrong ones.
+    $server = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+    Set-ItemProperty $server fSingleSessionPerUser 0
+    Start-Session
+    $twice = Get-UserSessions
+    $good = Wait-For { (Get-Places user).Count -eq 2 }
+    $places = Get-Places user
+    Check 'signed in twice: two pipes' ($good -and $twice.Count -eq 2) "sessions $twice", "places $places"
+    foreach ($s in $twice) {
+        $r = Probe-System "in $s status"
+        Check "a program in session $s finds its own" ($r[0] -eq "list: Mac 2 $two") $r
+        $r = Probe-System "in $s viewer 2 2"
+        Check 'and a viewer there too' ($r -match 'screen OtherSession') $r
+    }
+
+    # ---- somebody else gets a place that is free again ----
+
+    # The one before never stops trying, from the session at the screen: that is another one, so nobody ever answers it.
+    $again = Start-Probe user 'again', '45'
+    $twice | ForEach-Object { logoff.exe $_ }
+    Check 'both sign out' (Wait-For { -not (Get-Places user).Count } 30)
+    Start-Session glideother
+    $s = (Get-UserSessions glideother)[0]
+    $good = Wait-For { (Probe-System "in $s status")[0] -like 'list:*' } 30
+    $r = Probe-System "in $s status"
+    Check 'somebody else signs in and sees an empty list' ($good -and "$($r[0])".Trim() -eq 'list:') $r
+    $new = @(Probe-System "in $s places" | Where-Object { $_ -match 'allowed' } | ForEach-Object { [int]($_ -replace ':.*') })
+    Check 'at a place that is free again' ($new.Count -eq 1 -and $places -contains $new[0]) "$new", "before: $places"
+    Check "the one before doesn't get in there" (-not (Get-Places user).Count) (Probe user 'places')
+    $r = Probe-System "in $s viewer 2 2"
+    Check 'and its computer is not allowed there' ($r -match 'AuthResult\(1\)' -and -not ($r -match 'screen')) $r
+    $r = Read-Probe $again 60
+    $m = [regex]::Match("$r", 'asked (\d+), failed (\d+)')
+    Check 'nor was it ever answered meanwhile' ($m.Success -and [int]$m.Groups[1].Value -gt 3 -and $m.Groups[1].Value -eq $m.Groups[2].Value) $r
+    logoff.exe $s
+    $null = Wait-For { -not (Get-UserSessions glideother).Count } 30
+    Set-ItemProperty $server fSingleSessionPerUser 1
+    Start-Session
+    Check 'and the first one signs in again' (Wait-For { (Probe there 'status')[0] -like 'list:*' })
+
     # ---- the program that presses a key at the clock ----
 
     # These machines draw the clock on the sign-in screen, where nobody has to press anything. So the probe calls
@@ -602,10 +650,14 @@ try {
     $p = Start-Pairing
     Check 'without the window at the PC nobody can ask' (-not ((Peek-Probe $p) -match '^code') -and (Peek-Probe $p) -match 'AuthResult') (Peek-Probe $p)
     if (-not $p.Process.HasExited) { $p.Process.Kill() }
+    $o = Start-Probe admin 'offered', '14'
+    $null = Wait-For { (Peek-Probe $o) -match 'window: false' }
     $w = Start-Probe admin 'window', '200', $answers
     Check 'the window opens set-up, for the account that Windows names' (Wait-For { (Peek-Probe $w) -contains "ready for $(whoami)" }) (Peek-Probe $w)
     Check 'the program of this account hears that' ((Probe admin 'status')[0] -eq 'list, set-up is open: ') (Probe admin 'status')
     Check "the other account's doesn't" ((Probe there 'status')[0] -eq 'list: ') (Probe there 'status')
+    $r = Read-Probe $o
+    Check 'a viewer hears of the broker, and when set-up opens' ($r.Count -eq 2 -and $r[0] -match 'Caps.*window: false' -and $r[1] -match 'Caps.*window: true') $r
     $r = Probe admin 'window', '3', $answers
     Check 'a second window gets nothing' ($r[0] -like 'no set-up:*') $r
 

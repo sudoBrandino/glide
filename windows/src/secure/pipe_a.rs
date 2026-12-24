@@ -26,6 +26,7 @@ const DATA: u8 = 0x02;
 const STATUS: u8 = 0x10;
 const REMOVE: u8 = 0x11;
 const REMOVE_ALL: u8 = 0x12;
+const CARRYING: u8 = 0x81;
 const CLOSED: u8 = 0x83;
 const LIST: u8 = 0x90;
 const REMOVED: u8 = 0x91;
@@ -44,6 +45,9 @@ pub enum Ask {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
+    /// The first answer to `Carry`, before any data. Until it is there, the pipe can be the one of another session
+    /// of the same account.
+    Carrying,
     Data(Vec<u8>),
     /// The inner connection ended.
     Closed(End),
@@ -108,6 +112,7 @@ pub const OTHER_VERSION: Malformed = Malformed("another version");
 impl Answer {
     pub fn encode(&self) -> Vec<u8> {
         match self {
+            Answer::Carrying => frame(CARRYING, &[]),
             Answer::Data(d) => frame(DATA | 0x80, d),
             Answer::Closed(end) => frame(CLOSED, &[*end as u8]),
             Answer::Removed(yes) => frame(REMOVED, &[*yes as u8]),
@@ -134,7 +139,7 @@ impl Answer {
             0x82 => Some(MAX_DATA),
             LIST => Some(MAX_ANSWER),
             CLOSED | REMOVED => Some(1),
-            REFUSED => Some(0),
+            REFUSED | CARRYING => Some(0),
             _ => None,
         }
     }
@@ -155,6 +160,7 @@ impl Answer {
             })),
             (REMOVED, [b]) => Ok(Answer::Removed(flag(*b)?)),
             (REFUSED, []) => Ok(Answer::Refused),
+            (CARRYING, []) => Ok(Answer::Carrying),
             (LIST, [w, a, b, rest @ ..]) => {
                 let n = u16::from_le_bytes([*a, *b]) as usize;
                 if n > MAX_VIEWERS || rest.len() != n * ENTRY {
@@ -309,6 +315,7 @@ mod tests {
             (Answer::Closed(End::Busy), None),
             (Answer::Removed(true), None),
             (Answer::Refused, None),
+            (Answer::Carrying, None),
             (Answer::List { window: true, viewers: vec![entry(1, KIM), entry(2, KIM)] }, None),
             (Answer::List { window: false, viewers: vec![long] }, Some(Answer::List { window: false, viewers: vec![cut] })),
             (Answer::List { window: false, viewers: (0..MAX_VIEWERS as u8).map(|n| entry(n, KIM)).collect() }, None),
