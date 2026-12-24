@@ -74,8 +74,19 @@ class Desktop:
         name = "org.gnome.Mutter.RemoteDesktop"
         path = self.call(name, "/org/gnome/Mutter/RemoteDesktop", name, "CreateSession")[0]
         self.call(name, path, f"{name}.Session", "Start")
-        for down in (True, False):
-            self.call(name, path, f"{name}.Session", "NotifyKeyboardKeycode", GLib.Variant("(ub)", (42, down)))
+        self.press = lambda key: [self.call(name, path, f"{name}.Session", "NotifyKeyboardKeycode", GLib.Variant("(ub)", (key, down))) for down in (True, False)]
+        self.press(42)  # Shift
+
+    def eval(self, js):
+        ok, r = self.call("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell", "Eval", GLib.Variant("(s)", (js,)))
+        assert ok, r
+        return r
+
+    def allow(self):
+        """Answers GNOME's question whether the viewer may take over shortcuts, once it is there."""
+        if self.eval("Main.modalCount") != "0":
+            self.press(28)  # Enter: Allow
+            time.sleep(0.5)
 
     def start(self, name, *cmd, env=None, **kw):
         log = open(f"{self.dir}/{name}.log", "ab")
@@ -111,9 +122,7 @@ class Desktop:
     def sharing(self, on):
         """What GNOME does when it locks or goes blank: it ends all remote control and allows none.
         (Its lock screen itself needs a login manager.)"""
-        ok, why = self.call("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell", "Eval",
-                            GLib.Variant("(s)", (f"global.backend.get_remote_access_controller().{'uninhibit' if on else 'inhibit'}_remote_access()",)))
-        assert ok, why
+        self.eval(f"global.backend.get_remote_access_controller().{'uninhibit' if on else 'inhibit'}_remote_access()")
         if on:
             self.keyboard()  # it went too
 
@@ -239,17 +248,17 @@ class Tests:
         mock = self.d.start("mock", sys.executable, "-u", f"{HERE}/mock_host.py", "--bind", "127.0.0.1", "--port", str(self.mock_port), "--no-audio", "--pair", "60", "--pair-confirm", "yes",
                             "--latency-pattern", "--key-file", f"{self.d.dir}/mock.key", "--paired-file", f"{self.d.dir}/mock.paired", "--clip-text", "marked", "--clip-concealed")
         wait("the mock host", lambda: "listening" in self.d.log("mock"))
-        if self.d.get("OverviewActive"):
-            self.overview(False)
         v = self.d.start("viewer", self.glide, "connect", f"127.0.0.1:{self.mock_port}", env={"GLIDE_PAIR_CONFIRM": "yes", "GLIDE_CONFIG_DIR": f"{self.d.dir}/viewer"})
-        wait("the marked text", lambda: self.d.copied() == "marked", 20)
-        self.overview(True)
-        time.sleep(0.5)
-        self.end(mock)
         try:
+            wait("the clipboard sent", lambda: "Clipboard -> client" in self.d.log("mock"), 20)
+            wait("the marked text", lambda: self.d.allow() or self.d.copied() == "marked", 20)
+            self.overview(True)
+            time.sleep(0.5)
+            self.end(mock)
             wait("the marked text gone", lambda: self.d.copied() is None)
             assert v.poll() is None, "the viewer ended by itself"
         finally:
+            self.end(mock)
             v.terminate()
             self.overview(False)
 
