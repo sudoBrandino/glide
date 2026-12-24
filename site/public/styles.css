@@ -95,6 +95,9 @@ nav a { text-decoration: none; padding-block: 8px; }
 .codes svg { width: 100%; }
 .codes text { font: 700 50px var(--glide-font-display); letter-spacing: -0.01em; fill: var(--ink); text-anchor: middle; font-variant-numeric: tabular-nums; }
 
+.app { margin-top: clamp(32px, 4vw, 56px); }
+.app img { display: block; width: 100%; height: auto; }
+.app figcaption { margin-top: 14px; }
 .setup ol { list-style: none; counter-reset: step; padding: 0; margin-top: clamp(32px, 4vw, 56px); }
 .setup li { counter-increment: step; display: grid; grid-template-columns: 1.4em minmax(0, 8em) minmax(0, 1.2fr) minmax(0, 1fr); gap: 12px clamp(20px, 3vw, 48px); padding-block: 30px; border-top: 2px solid var(--glide-border); align-items: baseline; }
 .setup li::before { content: counter(step); font: 700 24px/1.25 var(--glide-font-display); color: var(--blue); }

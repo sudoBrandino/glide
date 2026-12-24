@@ -400,6 +400,8 @@ private final class TestBar {
         s.keyboardReleased = true
         #expect(s.lines == ["Glide · GAMING-PC", "120 fps   decode 1.2 ms   rtt 0.8 ms", "24.3 Mbps TCP   2560×1440 HEVC 4:2:0",
                             "asked for 2560×1440, up to 120 fps", "keyboard released (⌃⌥⇧K)"])
+        s.udp = true
+        #expect(s.lines[2] == "24.3 Mbps UDP   2560×1440 HEVC 4:2:0")
     }
 }
 

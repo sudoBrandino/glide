@@ -43,6 +43,7 @@ public enum UdpPathMessage: Equatable, Sendable {
     /// 0xB3 C→H: the viewer stopped expecting UDP video (`epoch` 0 if none).
     case close(epoch: UInt16, reason: UInt8)
 
+    public static let offerType: UInt8 = 0xB0, videoPathType: UInt8 = 0xB2
     public static let accept: UInt8 = 0, decline: UInt8 = 1
     public static let pathTCP: UInt8 = 0, pathUDP: UInt8 = 1
     /// UdpClose reasons: nothing received for 3 s, no resync point for 2 s, a protocol error.

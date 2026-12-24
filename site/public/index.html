@@ -106,6 +106,13 @@
 
   <section class="setup wrap" id="setup" aria-labelledby="setup-title">
     <h2 id="setup-title">Set up in a few&nbsp;minutes</h2>
+    <figure class="app">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="/app-windows-dark.webp">
+        <img src="/app-windows-light.webp" width="1470" height="994" loading="lazy" alt="Glide on Windows, with a list of computers: three saved Macs, two office computers and one found on Tailscale. Each has a button, Connect or Pair, and a dot shows which are online.">
+      </picture>
+      <figcaption class="note">Glide on Windows, with sample computers.</figcaption>
+    </figure>
     <ol>
       <li>
         <h3>On the Mac</h3>
@@ -119,7 +126,7 @@
       </li>
       <li>
         <h3>On both</h3>
-        <p>On the Mac click <b>Pair New Viewer…</b>, and on the PC click <b>Connect</b>. If the six digits match, confirm on both screens.</p>
+        <p>On the Mac click <b>Pair New Viewer…</b>, and on the PC click <b>Pair</b>. If the six digits match, confirm on both screens.</p>
       </li>
     </ol>
     <div class="more">
@@ -148,8 +155,9 @@
       <div><dt>Control a Mac from Windows</dt><dd><b>Works.</b> The Mac needs Apple silicon and macOS 14 or later. The PC needs 64-bit Windows 10 or 11, a GPU that decodes HEVC, and Microsoft’s HEVC Video Extensions.</dd></div>
       <div><dt>Sharp text in full color</dt><dd><b>Works</b> with a recent NVIDIA or Intel GPU in the PC.</dd></div>
       <div><dt>A Mac without a monitor</dt><dd><b>Works, and is new.</b> It passes its self-test on real hardware and is still being checked in everyday use.</dd></div>
-      <div><dt>Control a PC from a Mac</dt><dd><b>Preview.</b> Picture, keyboard, mouse and pointer only. It hasn’t been tested in a live session on real hardware yet.</dd></div>
-      <div><dt>Not supported</dt><dd>Intel Macs, Linux, phones and tablets, or more than one viewer at a time.</dd></div>
+      <div><dt>Control a PC from a Mac</dt><dd><b>Preview.</b> Picture, sound, keyboard, mouse, clipboard and files. No full-color sharp text yet. Tested on one Mac and one PC.</dd></div>
+      <div><dt>Control a Linux PC</dt><dd><b>Early preview.</b> Omarchy only, and <a href="https://github.com/sudoBrandino/glide/blob/main/docs/LINUX_HOST.md">you build the package yourself</a>. So far tried only in a virtual machine.</dd></div>
+      <div><dt>Not supported</dt><dd>Intel Macs, Linux as the computer you sit at, phones and tablets, or more than one viewer at a time.</dd></div>
     </dl>
   </section>
 </main>
