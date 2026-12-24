@@ -27,6 +27,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Mac, controlling a PC: ⌃⌥⇧V and ⌃⌥⇧X are session shortcuts now and are no longer sent to the PC.
 
+### Security
+
+- PC, controlling a Mac: while the Mac is locked, Ctrl+Alt+Shift+V no longer gets the files that were copied
+  on it before the lock. Unlock the Mac first.
+
 ## [0.9.6] - 2026-12-24
 
 The Windows app has a new look, in every window. Controlling a PC from a Mac now has sound, a shared
