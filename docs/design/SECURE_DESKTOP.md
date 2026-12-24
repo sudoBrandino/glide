@@ -595,8 +595,9 @@ Glide.
   malware can draw over them. The picture would have to come from the helper too.
 
 - **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
-  the last Enter: Ctrl+A and Backspace, in the window that got the keys and only while that is in front on the secure
-  desktop. Otherwise the next person at the PC could finish it, or look at it with the eye beside the field. Caps
+  the last Enter: End, Shift+Home and Backspace, in the window that got the keys and only while that is in front on
+  the secure desktop. If a Tab or a click came after the letters, something else may have the focus: then Escape
+  follows, which takes the lock screen back to its start and says no to a prompt. Otherwise the next person at the PC could finish it, or look at it with the eye beside the field. Caps
   Lock comes back at the same time. The service gives the helper half a second for this before it ends it. If the
   helper hangs or crashes, the letters stay in the field, as they do when someone walks away from the keyboard, until
   Windows goes back to its clock.

@@ -77,6 +77,8 @@ struct Running {
     saw: Option<(Tick, View)>,
     /// The window whose pictures it may send; 0: none. None: it has to be told, whatever it is.
     showing: Option<u64>,
+    /// By its last word it had a window open. If it goes now, the input for that window may be lost.
+    open: bool,
     /// The broker still reads the picture of this window; 0: it reads none.
     reading: u64,
 }
@@ -400,6 +402,10 @@ impl Service {
         let says = self.report(session, screen, seen_at).into_iter().collect();
         // Behind the report: the broker has to know the number before a picture with it comes.
         let show = if screen.access == Access::None { 0 } else { screen.prompt };
+        // Without a recent word from the helper, nobody has said yet what became of the input for the last window.
+        if let Some(h) = self.helper.as_mut().filter(|h| h.session == session && (show != 0 || saw.is_some())) {
+            h.open = show != 0;
+        }
         if let Some(h) = self.helper.as_mut().filter(|h| h.session == session && h.showing != Some(show)) {
             h.showing = Some(show);
             if let Some(name) = name.filter(|_| show != 0) {
@@ -416,14 +422,14 @@ impl Service {
     }
 
     pub fn helper_started(&mut self, session: Session, now: Tick) {
-        self.helper = Some(Running { session, heard: now, saw: None, showing: None, reading: 0 });
+        self.helper = Some(Running { session, heard: now, saw: None, showing: None, open: false, reading: 0 });
         self.to_helper.clear();
     }
 
     /// It has ended, or it is about to. What was on its way to a window is lost, and the viewer has to hear that.
     pub fn helper_gone(&mut self) -> Vec<FromService> {
         self.to_helper.clear();
-        let Some(h) = self.helper.take().filter(|h| h.showing.is_some_and(|n| n != 0)) else { return vec![] };
+        let Some(h) = self.helper.take().filter(|h| h.open) else { return vec![] };
         let Some(w) = self.watched.get_mut(&h.session).filter(|w| !w.dropping) else { return vec![] };
         w.dropping = true;
         vec![FromService::Dropped { session: h.session, watch: w.watch }]
@@ -1123,6 +1129,16 @@ pub(crate) mod tests {
         look(&mut s, &field(), t);
         assert_eq!(give(&mut s), [], "nothing behind a missing letter");
         assert!(!s.take_to_helper().iter().any(|m| matches!(m, ToHelper::Input { .. })));
+        // One that hangs: its window has closed long before the service gives it up.
+        let (mut s, t, f) = before_the_field();
+        look(&mut s, &f, t + VIEW_AGE + 1);
+        assert_eq!(s.take_to_helper().last(), Some(&ToHelper::Show(0)));
+        assert_eq!(s.helper_gone(), [FromService::Dropped { session: 1, watch: 6 }]);
+        // A window that closed while the helper was well: that one says itself what it dropped.
+        let (mut s, t, _) = before_the_field();
+        saw(&mut s, View::Elsewhere { for_ms: 0 }, t + 1);
+        look(&mut s, &desktop(1, KIM), t + 1);
+        assert_eq!(s.helper_gone(), []);
         // The viewer knows of an earlier drop already, nobody is there any more, or no window was open.
         let (mut s, _, _) = before_the_field();
         s.from_helper(FromHelper::Dropped, t);

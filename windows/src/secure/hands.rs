@@ -17,7 +17,11 @@ const MENU: Tick = 2000;
 /// USB usages of the modifiers. The Windows keys are never pressed here, only released.
 const MODIFIERS: std::ops::RangeInclusive<u16> = 0xE0..=0xE7;
 const ENTER: [u16; 2] = [0x28, 0x58];
+const ESCAPE: u16 = 0x29;
 const BACKSPACE: u16 = 0x2A;
+const TAB: u16 = 0x2B;
+const HOME: u16 = 0x4A;
+const END: u16 = 0x4D;
 
 /// One event for Windows. All those of one input go out in one call, so nothing gets between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,8 +66,10 @@ pub struct Hands {
     caps: bool,
     /// The last time that it was pressed here, and the state it has since.
     pressed: Option<(Tick, bool)>,
-    /// The window with keys in it that no Enter has followed yet; 0: none.
+    /// The window with text in it that no Enter has followed yet; 0: none. And whether something else may have the focus
+    /// there since.
     typed: u64,
+    moved: bool,
     /// The last input: on the helper's clock, and as Windows writes the time a process began.
     last: Option<(Tick, u64)>,
 }
@@ -105,7 +111,13 @@ impl Hands {
         match input {
             Input::KeyPress { usage, modifiers } => {
                 let Some(key) = key(usage) else { return Do::Nothing };
-                self.typed = if ENTER.contains(&usage) { 0 } else { prompt };
+                if ENTER.contains(&usage) {
+                    self.typed = 0;
+                } else if text(usage) {
+                    (self.typed, self.moved) = (prompt, self.moved && self.typed == prompt);
+                } else {
+                    self.moved |= !matches!(usage, HOME | END);
+                }
                 if ENTER.contains(&usage) {
                     // It can be the last one that this desktop gets.
                     events.extend(self.caps_back(now));
@@ -120,6 +132,7 @@ impl Hands {
             }
             Input::Pointer { x, y } => events.push(Event::Move(x, y)),
             Input::Click { x, y, button } => {
+                self.moved = true;
                 events.extend(self.caps_back(now));
                 events.extend([Event::Move(x, y), Event::Button(button, true), Event::Button(button, false)]);
             }
@@ -132,15 +145,20 @@ impl Hands {
 
     /// The viewer goes, or another one comes. What it typed last must not stay for whoever is next: half a password in
     /// the field, or all of it with an eye beside it that shows it. Only in the window that got it, while that is in
-    /// front.
+    /// front. By keys that are the same on every keyboard layout, unlike Ctrl+A. If something else may have the focus,
+    /// Escape follows: it takes the lock screen back to its start and says no to a prompt.
     pub fn clear(&mut self, now: &Now, down: impl Fn(u16) -> bool) -> Vec<Event> {
         let typed = std::mem::take(&mut self.typed);
         let mut events = vec![];
         if typed != 0 && now.prompt == Some(typed) {
             let key = |usage, down| hid_to_key(usage).map(|k| Event::Key(k, down));
             events.extend(MODIFIERS.filter(|m| down(*m)).filter_map(|m| key(m, false)));
-            events.extend([key(0xE0, true), key(0x04, true), key(0x04, false), key(0xE0, false), key(BACKSPACE, true), key(BACKSPACE, false)].into_iter().flatten());
+            events.extend([key(END, true), key(END, false), key(0xE1, true), key(HOME, true), key(HOME, false), key(0xE1, false), key(BACKSPACE, true), key(BACKSPACE, false)].into_iter().flatten());
+            if self.moved {
+                events.extend([key(ESCAPE, true), key(ESCAPE, false)].into_iter().flatten());
+            }
         }
+        self.moved = false;
         events.extend(self.caps_back(now));
         events
     }
@@ -182,6 +200,11 @@ impl Hands {
         }
         all
     }
+}
+
+/// Whether this key writes into a field, or takes something out of it. Everything else can lead away from it.
+fn text(usage: u16) -> bool {
+    !matches!(usage, ESCAPE | TAB | 0x3A..=0x52 | 0x58 | 0x65..=0x84) || usage == 0x4C
 }
 
 /// Windows took only these events of a list: what ends the keys and buttons that are down after them.
@@ -346,8 +369,10 @@ mod tests {
 
     #[test]
     fn what_was_typed_is_cleared_in_its_own_window() {
-        let ctrl = |down| Event::Key(hid_to_key(0xE0).unwrap(), down);
-        let cleared = || [vec![ctrl(true)], press(0x04), vec![ctrl(false)], press(BACKSPACE)].concat();
+        let shift = |down| Event::Key(hid_to_key(0xE1).unwrap(), down);
+        let cleared = || [press(END), vec![shift(true)], press(HOME), vec![shift(false)], press(BACKSPACE)].concat();
+        let key = |usage| Input::KeyPress { usage, modifiers: 0 };
+        let click = Input::Click { x: 1, y: 2, button: Button::Left };
         let up = |_| false;
         let typed = |inputs: &[Input]| {
             let mut h = hands();
@@ -358,19 +383,30 @@ mod tests {
         assert_eq!(h.clear(&now(T), up), cleared());
         assert_eq!(h.clear(&now(T), up), [], "once");
         for (what, inputs, prompt) in [
-            ("nothing was typed", vec![Input::Click { x: 1, y: 2, button: Button::Left }], Some(7)),
+            ("nothing was typed", vec![click, key(TAB)], Some(7)),
             ("Enter took it", vec![A, ENTER_KEY], Some(7)),
             ("another window", vec![A], Some(8)),
             ("the desktop, or no window", vec![A], None),
         ] {
             assert_eq!(typed(&inputs).clear(&Now { prompt, ..now(T) }, up), [], "{what}");
         }
+        // The focus can be elsewhere: on the eye, on another field, on another account.
+        for (what, inputs, away) in [
+            ("Tab", vec![A, key(TAB)], true),
+            ("a click", vec![A, click], true),
+            ("an arrow", vec![A, key(0x51)], true),
+            ("and typed on there", vec![A, key(TAB), A], true),
+            ("in the field", vec![A, key(HOME), A, key(END), key(BACKSPACE), key(0x4C)], false),
+            ("before it was typed", vec![key(TAB), click, A], false),
+            ("for the last password", vec![A, key(TAB), A, ENTER_KEY, A], false),
+        ] {
+            assert_eq!(typed(&inputs).clear(&now(T), up), if away { [cleared(), press(ESCAPE)].concat() } else { cleared() }, "{what}");
+        }
         // Also after the service has taken the window away, after a drop, and with a key held at the PC.
         let mut h = typed(&[A]);
         h.open(0);
         assert_eq!(send(&mut h, A, now(T)), Do::Drop);
-        let shift = Event::Key(hid_to_key(0xE1).unwrap(), false);
-        assert_eq!(h.clear(&now(T), |u| u == 0xE1), [vec![shift], cleared()].concat());
+        assert_eq!(h.clear(&now(T), |u| u == 0xE1), [vec![shift(false)], cleared()].concat());
         // Caps Lock comes back too, wherever the field is.
         for (prompt, first) in [(Some(7), cleared()), (Some(8), vec![])] {
             let mut h = hands();

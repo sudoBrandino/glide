@@ -124,7 +124,8 @@ Add-Type -Namespace Win -Name Nt -MemberDefinition @'
 [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr process);
 [DllImport("user32.dll")] static extern short GetKeyState(int key);
 [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, IntPtr extra);
-public static bool CapsLock() { return (GetKeyState(0x14) & 1) != 0; }
+// A new thread: an old one can still have the state from before the keys on another desktop.
+public static bool CapsLock() { bool on = false; var t = new System.Threading.Thread(() => on = (GetKeyState(0x14) & 1) != 0); t.Start(); t.Join(); return on; }
 public static void PressCapsLock() { keybd_event(0x14, 0x3A, 0, IntPtr.Zero); keybd_event(0x14, 0x3A, 2, IntPtr.Zero); }
 '@
 [Diagnostics.Process]::EnterDebugMode()
@@ -575,15 +576,16 @@ try {
     # were left, the password below would be wrong.
     [IO.File]::WriteAllText("$work\pics\type", 'abc')
     $null = Wait-For { (Peek-Probe $v) -match 'typed 3 keys' }
-    Check 'Caps Lock is off while someone types from away' (-not [Win.Nt]::CapsLock())
+    Check 'Caps Lock is off while someone types from away' (Wait-For { -not [Win.Nt]::CapsLock() } 3)
     Start-Sleep 1
     $v.Process.Kill()
     Check 'the helper goes with the viewer' (Wait-For { -not (Get-Helper).Count } 5)
     Check 'and Caps Lock is back' ([Win.Nt]::CapsLock())
     $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     $null = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
-    [IO.File]::WriteAllText("$work\pics\type", 'def')
-    $null = Wait-For { (Peek-Probe $v) -match 'typed 3 keys' }
+    # This one has also left the field, to the eye beside it.
+    [IO.File]::WriteAllText("$work\pics\type", "def`t")
+    $null = Wait-For { (Peek-Probe $v) -match 'typed 4 keys' }
     $h = (Get-Helper)[0].Id
     $before = $v
     $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
