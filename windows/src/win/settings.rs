@@ -276,6 +276,10 @@ impl Window {
                     super::tray::open_in_editor(p);
                 }
             }
+            Action::Licenses => match crate::licenses::file(std::env::current_exe().ok().as_deref(), &std::env::temp_dir()) {
+                Ok(f) => super::tray::open_in_editor(&f),
+                Err(e) => self.view.borrow_mut().say(format!("The licenses can’t be shown: {e}"), true),
+            },
             Action::Unpair(key) => {
                 self.view.borrow_mut().draft.values.paired.retain(|k| *k != key);
                 self.save();

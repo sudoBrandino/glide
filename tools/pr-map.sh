@@ -15,7 +15,8 @@ set -euo pipefail
 # version check reads), brand/, site/, the issue and discussion forms and ios/ (ios.yml checks it) are
 # outside both. No paths at all fails open (both true).
 #   mac  is skipped only when every path is for Windows or Linux or the server's: windows/, packaging/{windows,linux}/,
-#        install.ps1, meet/ (the Mac doesn't build it; the viewer's tests run it, so it counts as rust)
+#        install.ps1, meet/ (the Mac doesn't build it; the viewer's tests run it, so it counts as rust),
+#        and THIRD_PARTY_NOTICES.txt, which changes with the Rust crates
 #   rust (the Linux and Windows viewer jobs) is skipped only when every path is Mac-only: mac/,
 #        packaging/{macos,mdm,homebrew}/, install.sh
 areas() {
@@ -28,7 +29,7 @@ areas() {
       *.md|brand/*|site/*|ios/*|.github/workflows/ios.yml|.github/ISSUE_TEMPLATE/*|.github/DISCUSSION_TEMPLATE/*) continue ;;
     esac
     case "$p" in
-      windows/*|packaging/windows/*|packaging/linux/*|install.ps1|meet/*) ;;
+      windows/*|packaging/windows/*|packaging/linux/*|install.ps1|meet/*|THIRD_PARTY_NOTICES.txt) ;;
       *) mac=true ;;
     esac
     case "$p" in

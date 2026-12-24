@@ -1122,7 +1122,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             $readme = Join-Path $target 'README.txt'
             if ((Test-Path -LiteralPath $readme) -and ((Get-Content -LiteralPath $readme -TotalCount 1) -like 'Glide*')) {
                 Remove-Item -LiteralPath $readme -Force
-                Remove-Item -LiteralPath (Join-Path $target 'LICENSE.txt') -Force -ErrorAction SilentlyContinue
+                foreach ($f in 'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt') { Remove-Item -LiteralPath (Join-Path $target $f) -Force -ErrorAction SilentlyContinue }
             }
             if (-not (Get-ChildItem -LiteralPath $target -Force)) { Remove-Item -LiteralPath $target -Force }
             Ok "removed $exe"

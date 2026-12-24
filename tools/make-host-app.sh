@@ -92,6 +92,8 @@ install -m 0755 "$ROOT/install.sh" "$OUT/Contents/Resources/glide-setup"
 # The all-users uninstaller for .pkg (MDM) installs: sudo ".../Contents/Resources/glide-uninstall".
 install -m 0755 "$ROOT/packaging/macos/uninstall.sh" "$OUT/Contents/Resources/glide-uninstall"
 install -m 0644 "$ROOT/mac/Resources/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
+# Glide's license and those of what its packages contain (About Glide links to it).
+install -m 0644 "$ROOT/THIRD_PARTY_NOTICES.txt" "$OUT/Contents/Resources/THIRD_PARTY_NOTICES.txt"
 # The login item (registered with SMAppService while "Allow this computer to be controlled" is on).
 # Same label as the install script's LaunchAgent, so launchd never runs both. KeepAlive: restart
 # after a crash, and after "Restart Glide" / a Screen Recording grant (the app just exits).

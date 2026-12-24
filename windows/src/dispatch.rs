@@ -27,6 +27,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             println!("{}", crate::version::banner());
             ExitCode::SUCCESS
         }
+        Ok(Role::Licenses) => {
+            crate::licenses::print();
+            ExitCode::SUCCESS
+        }
         Ok(Role::Session(a) | Role::Viewer(a)) => crate::viewer_main::main(a),
         Ok(Role::HostAgent(a)) => crate::host_main::main(a),
         Ok(Role::PrivacyGuard) => {

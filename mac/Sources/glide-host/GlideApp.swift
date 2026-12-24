@@ -524,11 +524,19 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     }
 
     @objc private func showAbout(_ sender: Any?) {
-        NSApp.orderFrontStandardAboutPanel(options: [
+        var about: [NSApplication.AboutPanelOptionKey: Any] = [
             .applicationName: "Glide",
             .applicationVersion: GlideVersion.display,
             .version: "protocol v\(GlideVersion.protocolVersion)",
-        ])
+        ]
+        if let licenses = Bundle.main.url(forResource: "THIRD_PARTY_NOTICES", withExtension: "txt") {
+            let center = NSMutableParagraphStyle()
+            center.alignment = .center
+            about[.credits] = NSAttributedString(string: "Licenses", attributes: [
+                .link: licenses, .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize), .paragraphStyle: center,
+            ])
+        }
+        NSApp.orderFrontStandardAboutPanel(options: about)
         NSApp.activate(ignoringOtherApps: true)
     }
 

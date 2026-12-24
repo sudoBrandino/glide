@@ -68,6 +68,7 @@ pub mod identity;
 pub mod input;
 pub mod ipc;
 pub mod latency;
+pub mod licenses;
 pub mod lock;
 pub mod menu_model;
 pub mod net;

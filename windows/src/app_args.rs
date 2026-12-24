@@ -58,6 +58,7 @@ pub enum Role {
     /// Ask the running app whether any host or viewer session is live.
     Sessions,
     Version,
+    Licenses,
     Help,
 }
 
@@ -67,7 +68,7 @@ pub const USAGE: &str = "usage: glide connect ADDRESS [options]
        glide host [on | off | pair | paired | unpair NAME|KEY]
        glide --host-agent [options]
        glide --viewer --bench [options]
-       glide --version
+       glide --version | --licenses
 
   connect ADDRESS   see and control another computer, in a window. Its address is a name or an IP
                     address, with :PORT unless that is 7420 (a Mac's)
@@ -94,6 +95,7 @@ pub const USAGE: &str = "usage: Glide.exe [--background] [--this-computer] [--pa
   --session ID     connect to the saved computer ID in a window of its own (the app does this
                    when you double-click a computer)
   --version        print the version
+  --licenses       print Glide's license, and those of what it contains
 
 Glide runs once per Windows user: a second launch brings the open window forward.";
 
@@ -134,6 +136,7 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
             // Older relaunches (the setup dialog's restart): just open Glide.
             "--after-setup" | "--setup" => {}
             "--version" | "-V" => return Ok(Role::Version),
+            "--licenses" => return Ok(Role::Licenses),
             "--help" | "-h" | "/?" => return Ok(Role::Help),
             SESSION_FLAG | VIEWER_FLAG | HOST_AGENT_FLAG | SESSIONS_FLAG => return Err(format!("{a} must come first")),
             other => return Err(format!("unknown option {other}")),
@@ -259,6 +262,7 @@ mod tests {
         assert!(role(&v(&["--sessions", "--background"])).is_err());
         assert!(role(&v(&["--background", "--sessions"])).is_err());
         assert_eq!(role(&v(&["--version"])).unwrap(), Role::Version);
+        assert_eq!(role(&v(&["--licenses"])).unwrap(), Role::Licenses);
         assert_eq!(role(&v(&["--help"])).unwrap(), Role::Help);
         assert!(role(&v(&["--nope"])).is_err());
         assert!(role(&v(&["--background", "--session", "c1"])).is_err(), "a role flag must come first");

@@ -92,7 +92,7 @@ jobs:
               all="$(diff_rc)"
               changelog="$(diff_rc CHANGELOG.md)"
               not_windows="$(diff_rc . "${neither[@]}" ':!windows/' \
-                ':!packaging/windows/' ':!packaging/linux/' ':!install.ps1' ':!meet/')"
+                ':!packaging/windows/' ':!packaging/linux/' ':!install.ps1' ':!meet/' ':!THIRD_PARTY_NOTICES.txt')"
               not_mac="$(diff_rc . "${neither[@]}" ':!mac/' ':!packaging/macos/' \
                 ':!packaging/mdm/' ':!packaging/homebrew/' ':!install.sh')"
               msix_diff="$(diff_rc packaging/windows/msix/ packaging/windows/build-msix.ps1 \
@@ -177,6 +177,10 @@ jobs:
           python3 tools/glide_streams.py --selftest
           python3 tools/glide_udp.py --selftest
           python3 tools/mock_host.py --selftest                               # Python reference self-checks
+      - name: Licenses of what the packages contain (THIRD_PARTY_NOTICES.txt)
+        # Fails for a new or updated crate until the file is made again. Downloads the crates of
+        # Cargo.lock; compiles nothing.
+        run: python3 tools/third_party.py --check
       - name: Installers and packaging (shellcheck, parse the PowerShell, well-formed XML)
         run: |
           shellcheck -x -s bash install.sh tools/install-host.sh tools/test-install.sh tools/test-login-item.sh \

@@ -186,10 +186,11 @@ Write-Host "makepri:  $MakePri"
 $Msix = Join-Path $OutDir "Glide_$Arch.msix"
 $Work = Join-Path ([IO.Path]::GetTempPath()) ("glide-msix-" + [Guid]::NewGuid().ToString('N'))
 try {
-    # The package's files: Glide.exe, the filled manifest, the logos (then resources.pri).
+    # The package's files: Glide.exe, the licenses, the filled manifest, the logos (then resources.pri).
     $Stage = Join-Path $Work 'stage'
     New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'Assets') | Out-Null
     Copy-Item -LiteralPath $GlideExe -Destination (Join-Path $Stage 'Glide.exe')
+    Copy-Item -LiteralPath (Join-Path $Root 'THIRD_PARTY_NOTICES.txt') -Destination $Stage
     foreach ($a in $Assets) { Copy-Item -LiteralPath $a.FullName -Destination (Join-Path $Stage "Assets\$($a.Name)") }
 
     $fill = [ordered]@{
@@ -231,7 +232,7 @@ try {
         if (@(Get-ChildItem -LiteralPath $Verify -Recurse -File -Filter $f).Count) { $problems += "has $f" }
     }
     if (Test-Path -LiteralPath (Join-Path $Verify 'AppxSignature.p7x')) { $problems += 'is signed (AppxSignature.p7x)' }
-    foreach ($f in 'resources.pri', 'AppxManifest.xml', 'AppxBlockMap.xml', 'Assets\StoreLogo.scale-100.png', 'Assets\Square44x44Logo.targetsize-256_altform-unplated.png') {
+    foreach ($f in 'THIRD_PARTY_NOTICES.txt', 'resources.pri', 'AppxManifest.xml', 'AppxBlockMap.xml', 'Assets\StoreLogo.scale-100.png', 'Assets\Square44x44Logo.targetsize-256_altform-unplated.png') {
         if (-not (Test-Path -LiteralPath (Join-Path $Verify $f))) { $problems += "no $f" }
     }
     if (Test-Path -LiteralPath (Join-Path $Verify 'AppxManifest.xml')) {
