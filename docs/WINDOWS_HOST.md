@@ -447,6 +447,21 @@ ordinary keys, and media keys stay with the Mac.
 | Identity key | `%APPDATA%\Glide\host-identity.dpapi` (DPAPI, current user) | `~/Library/Application Support/Glide/viewer-key` (64 hex chars, mode 0600) |
 | Pins | `host.json` `pairedViewers` | `viewer.json` `pinnedHosts` |
 
+## When a computer's address changes
+
+Routers now and then give a computer a new address. Every viewer (Mac, Windows, Linux) finds a paired
+computer again by itself. After a session it keeps, with the pin, the names that computer has on your
+network: its own name (`studio.local`) and what your router's DNS calls its address (`studio.lan`). If the
+saved address doesn't answer, or another computer has it now, the viewer tries those names. Only the
+pinned key decides that it is the same computer; if none of them leads to it, you see what the saved
+address said, as before. The new address is tried first the next time.
+
+Only for a saved private address (such as `192.168.1.20`) of a computer you have paired with. Tailscale
+addresses don't change, and a name you saved is looked up each time anyway. It can't work when the network
+has no name for the computer: `.local` names don't cross into another subnet, and not every router's DNS
+knows its computers. A computer with letters outside A to Z in its name has no `.local` name here. The
+first session after this update is what fills in the names. Glide announces nothing and scans nothing.
+
 ## Saved connections
 
 `viewer.json` keeps a list of saved connections:
