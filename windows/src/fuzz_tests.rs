@@ -779,6 +779,80 @@ fn fuzz_secure_screens() {
     }
 }
 
+/// The two pipes between the parts of secure screens on the PC. Pipe A is open to every program of the user.
+#[test]
+fn fuzz_secure_pipes() {
+    use crate::secure::broker::{End, Key};
+    use crate::secure::front::{Act, Front};
+    use crate::secure::pipe_a::{Answer, Ask, Reader};
+    use crate::secure::pipe_b::{FromService, ToService, Was, SIZE};
+    use crate::secure::store::{tests::entry, List};
+    use crate::secure::wire::{Kind, Screen, Why};
+    let (sid, key): (&str, Key) = ("S-1-5-21-1-2-3-1001", [1; 32]);
+    let list = List::with(vec![entry(1, sid), entry(2, sid)]);
+    let asks: Vec<Vec<u8>> = [Ask::Carry, Ask::Data(vec![7; 40]), Ask::Status, Ask::Remove(key), Ask::RemoveAll].iter().map(Ask::encode).collect();
+    let answers = [Answer::Data(vec![7; 40]), Answer::Closed(End::Busy), Answer::List { window: true, viewers: list.of(sid).cloned().collect() }, Answer::Removed(true), Answer::Refused];
+    let answers: Vec<Vec<u8>> = answers.iter().map(Answer::encode).collect();
+    let to = [
+        ToService::Hello { version: 1 },
+        ToService::Viewer { session: 1, watch: 2, viewer: Some(key) },
+        ToService::Alive { session: 1, watch: 2 },
+        ToService::Remove { ticket: 3, account: sid.into(), viewer: Some(key) },
+    ];
+    let from = [FromService::Screen { session: 1, watch: 2, screen: Screen::closed(Kind::Lock, Why::Policy) }, FromService::Removed { ticket: 3, was: Was::NotSaved }];
+    let fixed: Vec<Vec<u8>> = to.iter().map(|m| m.encode().to_vec()).chain(from.iter().map(|m| m.encode().to_vec())).collect();
+    let all: Vec<Vec<u8>> = asks.iter().chain(&answers).chain(&fixed).cloned().collect();
+    let (mut rng, _seed) = fuzz_rng(11);
+    let (mut asked, mut answered, mut passed) = (0, 0, 0);
+    let now = std::time::Instant::now();
+    for i in 0..iters() {
+        let m = mutate(&all[rng.below(all.len())], &mut rng, &all);
+        guard("secure::pipe_a", &m, || {
+            let (mut a, mut b) = (Reader::default(), Reader::default());
+            a.push(&m);
+            b.push(&m);
+            let mut at = 0;
+            while let Ok(Some(x)) = a.ask() {
+                let bytes = x.encode();
+                assert_eq!(bytes, m[at..at + bytes.len()], "one encoding");
+                at += bytes.len();
+                asked += 1;
+            }
+            while let Ok(Some(_)) = b.answer(sid) {
+                answered += 1;
+            }
+        });
+        let mut block = [0; SIZE];
+        let n = m.len().min(SIZE);
+        block[..n].copy_from_slice(&m[..n]);
+        guard("secure::pipe_b", &m, || {
+            if let Ok(x) = ToService::decode(&block) {
+                assert_eq!(x.encode(), block);
+                passed += 1;
+            }
+            if let Ok(x) = FromService::decode(&block) {
+                assert_eq!(x.encode(), block);
+                passed += 1;
+            }
+        });
+        guard("secure::store::List", &m, || drop(List::decode(&m)));
+        // The broker's process: whatever a program sends, it may only ask for its own account.
+        if i % 10 == 0 {
+            guard("secure::front", &m, || {
+                let mut f = Front::new(x25519_dalek::StaticSecret::from([9; 32]), list.clone());
+                f.service(true);
+                assert!(f.connected(1, 1, sid, now));
+                for part in [&asks[i / 10 % asks.len()], &m] {
+                    for act in f.bytes(1, part, now) {
+                        assert!(!matches!(&act, Act::Service(m) if !matches!(m, ToService::Remove { account, .. } if account == sid)), "{act:?}");
+                    }
+                }
+            });
+        }
+    }
+    assert!(asked > iters() / 50 && answered > iters() / 50 && passed > iters() / 50, "mostly rejected before the interesting parts: {asked}, {answered}, {passed}");
+}
+
 #[test]
 fn mutator_is_deterministic() {
     let corpus = message_corpus();

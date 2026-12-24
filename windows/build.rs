@@ -19,6 +19,9 @@ const BINS: [(&str, &str); 3] = [
     ("glide-host", "Glide remote desktop host"),
 ];
 
+/// Not in releases yet (`secure-screens`).
+const SECURE: (&str, &str) = ("glide-secure", "Glide service for the lock screen and administrator prompts");
+
 fn main() {
     for f in FILES {
         println!("cargo:rerun-if-changed=res/{f}");
@@ -37,7 +40,8 @@ fn main() {
     let rc = std::fs::read_to_string("res/glide.rc").expect("read res/glide.rc");
     assert!(rc.contains(INCLUDE), "res/glide.rc must {INCLUDE}");
     let env = std::env::var("CARGO_CFG_TARGET_ENV");
-    for (bin, desc) in BINS {
+    let secure = std::env::var_os("CARGO_FEATURE_SECURE_SCREENS").map(|_| SECURE);
+    for (bin, desc) in BINS.into_iter().chain(secure) {
         let rc_path = write_bin_rc(&out_dir, &rc, bin, desc);
         match env.as_deref() {
             Ok("gnu") => windres(&out_dir, &rc_path, bin),

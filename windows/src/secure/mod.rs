@@ -6,10 +6,18 @@
 //! caps bit 23: the viewer opens the normal session on the broker's word, and the service that
 //! checks the screen itself doesn't exist yet. `not_in_release` below and CI check that.
 //!
-//! Everything here is free of I/O, clocks and Windows calls.
+//! Everything but `win` is free of I/O, clocks and Windows calls.
 
 pub mod broker;
+pub mod front;
 pub mod outer;
+pub mod pipe_a;
+pub mod pipe_b;
+pub mod service;
+pub mod store;
+pub mod watch;
+#[cfg(windows)]
+pub mod win;
 pub mod wire;
 #[cfg(test)]
 mod vectors;

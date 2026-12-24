@@ -26,6 +26,17 @@ path = "src/bin/glide-client.rs"
 name = "glide-host"
 path = "src/bin/glide-host.rs"
 
+# The services for administrator prompts and the lock screen. Not in releases yet.
+[[bin]]
+name = "glide-secure"
+path = "src/bin/glide-secure.rs"
+required-features = ["secure-screens"]
+
+# For tests/secure-services.ps1.
+[[example]]
+name = "secure-probe"
+required-features = ["secure-screens"]
+
 [dependencies]
 zeroize = "1.9"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
@@ -122,6 +133,7 @@ features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Devices_DeviceAndDriverInstallation",  # cfgmgr32: USB interface classes (win::usb)
     "Win32_System_Services",                # the usbipd service's process (win::usb)
+    "Win32_System_EventLog",                # what the services report (secure::win)
     "Win32_System_Environment",
     "Win32_System_Diagnostics_Debug",     # the exes' load configuration (`system32_imports!`)
     # The app's per-user named pipe to its host agent and sessions (win::pipe).
