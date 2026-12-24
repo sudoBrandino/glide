@@ -1,8 +1,7 @@
 //! The viewer: Win32 window + message loop (input, cursor, fullscreen) on the UI thread,
-//! a render thread that owns D3D11 / the MF decoders / the swap chain, and a session thread
-//! that (re)connects or (re)listens, runs one connection at a time (with its own receive
-//! thread from `net`) and survives disconnects. Frames go network → render thread over a
-//! bounded video queue and are presented as soon as they decode.
+//! a render thread that owns D3D11 / the MF decoders / the swap chain, and the session thread
+//! (`viewer::session`), which reaches this window through `Win`. Frames go network → render thread
+//! over a bounded video queue and are presented as soon as they decode.
 //!
 //! UX layer: local hotkeys (`hotkeys`), a stats HUD and toasts drawn by the renderer, persisted
 //! preferences / per-monitor window placement (`config::Store`), the pairing dialog (`prompt`,
@@ -11,7 +10,7 @@
 use super::clipboard;
 use super::files;
 use super::audio::Audio;
-use super::cursor::{create_cursor, destroy_cursor, scale_image, CursorImage};
+use super::cursor::{create_cursor, destroy_cursor, scale_image};
 use super::d3d::Gpu;
 use super::decoder::Decoder;
 use super::prompt::{Kind, Mark, Middle, Prompt};
@@ -27,21 +26,24 @@ use crate::input::{self, KeyCtx, KeyOutcome, KeyRouter, MediaKey, WheelState};
 use crate::blockcode;
 use crate::held_picture::{HeldPicture, NOT_LIVE};
 use crate::hud;
-use crate::identity::Identity;
-use crate::latency::Tracker;
-use crate::net::{Auth, ClockSync, Closed, ConnectError, Connection, NetEvent, PairPrompt, PairingUi, Sender};
+use crate::net::{Auth, Connection, PairPrompt, PairingUi, Sender};
 use crate::peers;
-use crate::protocol::{self, ClientMsg, HostMsg, HostType, Mode, VideoConfig, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
+use crate::protocol::{self, ClientMsg, HostMsg, HostType, Mode, VideoConfig};
 use crate::render_queue::{DecoderRetry, RenderQueue, RenderReceiver, SharpRetry};
 use crate::ui::session::{Bar, Part};
-use crate::session_log::{self, Arrival, Decoded, LocalClose, SessionLog, SessionStats};
+use crate::session_log::{Decoded, LocalClose};
 use crate::util::{letterbox, now_us, present_rect};
 use crate::view_size;
+use crate::viewer::session::{
+    hello_for, hello_name, run_connection, session_thread, set_status, short_error, sk_usable, start_input_thread, usb_usable, Event, Extras,
+    ManagedRun, Platform, RenderCmd, Session, Shared, SkSetup, Sound, Start,
+};
+pub use crate::viewer::session::{Connector, Target};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -86,32 +88,6 @@ pub struct Options {
     pub session: Option<String>,
 }
 
-/// How the viewer reaches the host. The session thread retries forever.
-pub enum Target {
-    /// Reverse connect: listen on 0.0.0.0:port and accept the host's connection.
-    Listen(u16),
-    /// Dial `host[:port]`, retrying every 2 s.
-    Connect(String),
-    /// Dial `addr` and listen on 0.0.0.0:`port`, one connection at a time (`both_round`).
-    Both { addr: String, port: u16 },
-}
-
-pub struct Connector {
-    pub target: Target,
-    /// This viewer's static key (identity.dpapi).
-    pub identity: Identity,
-    /// Pin-store key of the target (`config::pin_target`).
-    pub pin_target: String,
-    /// Pin-store key tried when `pin_target` has none (`config::pin_fallback`).
-    pub pin_fallback: Option<String>,
-    pub hello: ClientMsg,
-    /// Prefer Tailscale addresses before LAN when resolving dial targets.
-    pub prefer_tailscale: bool,
-    /// `--incoming`: the Mac dialed this PC, the app handed the socket over and the handshake
-    /// already succeeded (`win::reverse`); the first round runs this connection.
-    pub incoming: Option<(Connection, std::net::IpAddr)>,
-}
-
 const WM_APP_CURSOR: u32 = WM_APP + 1;
 const WM_APP_CLOSED: u32 = WM_APP + 2;
 const WM_APP_CONNECTED: u32 = WM_APP + 4;
@@ -148,192 +124,6 @@ const DESKTOP_TICK_MS: u32 = 500;
 /// A DESKTOP_TIMER gap this long: the UI thread stalled past `LowLevelHooksTimeout` (≤ 1 s).
 const UI_STALL: Duration = Duration::from_millis(1000);
 
-enum RenderCmd {
-    Frame { frame_id: u32, arrival: Arrival, data: Vec<u8>, keyframe: bool, sharp: bool, rects: Option<Vec<protocol::Rect>> },
-    /// `restart`: the stream restarts within the connection, so the last picture may stay up until
-    /// the new stream's first frame (`HeldPicture`). False for a connection's first config.
-    Config { cfg: VideoConfig, restart: bool },
-    /// Another display is streamed now: a picture held from before isn't what the host shows.
-    DropHeldPicture,
-    SharpConfig(VideoConfig),
-    /// Status overlay text (None = connected, no overlay). Some dims the canvas.
-    Status(Option<String>),
-    /// Stats HUD lines (None = hidden).
-    Hud(Option<Vec<String>>),
-    /// Brief hotkey feedback, fades out by itself.
-    Toast(String),
-    /// Connection bar (None = hidden).
-    Bar(Option<Bar>),
-    Resize(u32, u32),
-    Redraw,
-    Quit,
-}
-
-/// Largest cursor side accepted from the host (the Mac host never sends more, §3).
-const CURSOR_MAX_SIDE: u16 = 256;
-/// Cursor cache bounds: far above any real session, low enough that a hostile host can't
-/// exhaust memory with an endless stream of new shape ids.
-const CURSOR_CACHE_SHAPES: usize = 1024;
-const CURSOR_CACHE_BYTES: usize = 64 << 20;
-
-#[derive(Default)]
-struct CursorState {
-    shapes: HashMap<u32, CursorImage>,
-    current: Option<u32>,
-    visible: bool,
-}
-
-#[derive(Default)]
-struct Stats {
-    udp_video: AtomicBool,
-    decoded: AtomicU64,
-    presented: AtomicU64,
-    bytes: AtomicU64,
-    decode_us_total: AtomicU64,
-    decode_errors: AtomicU64,
-    sharp: AtomicU64,
-    rect_frames: AtomicU64,
-    /// 1 if the most recent canvas update came from the sharp (4:4:4) layer.
-    showing_sharp: AtomicU64,
-    /// For the log's summary lines.
-    session: SessionStats,
-}
-
-struct Shared {
-    host_name: Mutex<String>,
-    /// Current stream mode (`Mode as u8`); changed by Ctrl+Alt+Shift+M, used for (re)connects.
-    mode: AtomicU8,
-    has444: bool,
-    /// Ask the host to pair again even though a key is pinned (it said it doesn't know us).
-    repair: AtomicBool,
-    /// Ctrl+Alt+Shift+D: the current connection was dropped on purpose; reconnect immediately.
-    reconnect: AtomicBool,
-    /// Why this PC closed the current connection (`close_connection`), for the log.
-    local_close: Mutex<Option<LocalClose>>,
-    /// Tray "Disconnect" (or started at sign-in): stay disconnected (and stop listening) until
-    /// "Connect".
-    paused: AtomicBool,
-    /// Started paused: the inbound pairing window opens on the first Connect instead of at startup.
-    open_pairing_on_connect: AtomicBool,
-    /// The Mac's saved name or address, for the paused status line until a connection names it.
-    connect_label: String,
-    /// Interrupts a pending accept (quit or pause).
-    abort_accept: AtomicBool,
-    /// Listen or both mode: inbound peers are untrusted until authenticated.
-    listening: bool,
-    /// Set by the session thread when trust on first use pinned the host's IP, or the pin moved
-    /// to the paired Mac's new address: the text for the "Connected" toast.
-    just_pinned: Mutex<Option<String>>,
-    /// Listen or both mode, nothing paired: while open, a Mac that connects to this PC may start
-    /// pairing (`net::pairing_gate`). Opens at startup, with Set up…, and from the tray.
-    inbound_pairing: Mutex<peers::PairingWindow>,
-    /// Set by the session thread when this connection paired (toast on connect).
-    just_paired: Mutex<Option<String>>,
-    /// Pin-store key of the target (`config::pin_target`).
-    pin_target: String,
-    /// Pin-store key tried when `pin_target` has none (`config::pin_fallback`).
-    pin_fallback: Option<String>,
-    /// Zero-sized until the first connection.
-    config: Mutex<VideoConfig>,
-    /// Current connection's writer; None while disconnected.
-    sender: Mutex<Option<Sender>>,
-    clock: Mutex<Option<Arc<Mutex<ClockSync>>>>,
-    /// Status text shown in the window while not connected.
-    status: Mutex<Option<String>>,
-    quit: AtomicBool,
-    /// (w, h, max_fps): the view size to ask the host for (`view_size::request`: the window's
-    /// client area, physical pixels, within Stream resolution) and the window's monitor refresh
-    /// rate. What the next ClientHello carries. UI-thread owned.
-    view: Mutex<(u16, u16, u8)>,
-    /// Last view size the host was told (ClientHello or ViewSize).
-    sent_view: Mutex<(u16, u16)>,
-    /// GLIDE_VIEW override: report a fixed view size and never send ViewSize.
-    view_override: Option<(u16, u16)>,
-    decoder_desc: Mutex<String>,
-    cursor: Mutex<CursorState>,
-    stats: Stats,
-    hwnd: AtomicIsize,
-    /// Mac display preference/mode from the host (DisplayInfo, §3.3); None until received.
-    display_info: Mutex<Option<menu_model::DisplayInfo>>,
-    /// The Mac's displays (DisplayList, §3.5); None until received (old hosts never send it).
-    displays: Mutex<Option<DisplayState>>,
-    /// This connection already tried to re-select the remembered display.
-    display_restore_done: AtomicBool,
-    /// The display id re-selected from memory, until the host answers (toast "remembered").
-    display_restoring: Mutex<Option<u32>>,
-    /// Audio output (None with --no-audio).
-    audio: Option<Audio>,
-    /// Per-frame latency breakdown (docs/LATENCY.md). Written by the receive and render
-    /// threads, summarized by the UI thread.
-    latency: Mutex<Tracker>,
-    /// Mirror of the UI thread's `hud_on`: per-frame latency tracking (and the host's per-frame
-    /// FrameTiming) runs only while the HUD or the latency test shows it.
-    hud_on: AtomicBool,
-    /// Latency test mode: read the host's block-code test pattern back from the canvas.
-    latency_test: AtomicBool,
-    /// What the current connection was last told with `LatencyEnable` (false for a new one).
-    /// Locked before `sender` (see `sync_latency_enable`).
-    latency_enabled: Mutex<bool>,
-    /// Present path facts for latency reports (set by the render thread).
-    present_info: Mutex<String>,
-    /// Clock-sync facts for latency reports (kept after a disconnect).
-    clock_info: Mutex<String>,
-    /// The connected host's InputCaps flags (§3.6); 0 while disconnected or for older hosts.
-    input_caps: AtomicU32,
-    /// What the connected host says it is (§3.8); None while disconnected or for hosts before 0.9.6.
-    host_type: Mutex<Option<protocol::HostType>>,
-    /// Wakes `sleep_or_quit` (session thread) on quit, pause/resume and managed-session progress.
-    /// Wake-up generation for `sleep_or_quit` (bumped by every `wake_session`).
-    session_wake: (Mutex<u64>, Condvar),
-}
-
-impl Shared {
-    /// Per-frame latency tracking is wanted: the HUD is visible or the latency test runs.
-    fn latency_active(&self) -> bool {
-        self.hud_on.load(Ordering::Relaxed) || self.latency_test.load(Ordering::Relaxed)
-    }
-
-    /// Wake the session thread out of `sleep_or_quit`. Call after changing what it waits on.
-    fn wake_session(&self) {
-        *self.session_wake.0.lock().unwrap() += 1;
-        self.session_wake.1.notify_all();
-    }
-
-    /// Tell the connected host to start/stop per-frame FrameTiming (§3.4) to match
-    /// `latency_active()`. Without it the host sends a second record per video frame for
-    /// nothing. Starting also resets the tracker so stale half-records don't linger; stopping
-    /// sends an all-unknown LatencyReport so the host stops showing the last breakdown.
-    /// Queued on the input thread (`send`): the UI thread never writes to the socket, and the
-    /// messages stay in order with everything else this viewer sends.
-    fn sync_latency_enable(&self) {
-        let mut enabled = self.latency_enabled.lock().unwrap();
-        let want = self.latency_active();
-        if *enabled == want || self.sender.lock().unwrap().is_none() {
-            return;
-        }
-        if want {
-            self.latency.lock().unwrap().reset();
-        }
-        send(ClientMsg::LatencyEnable { flags: want as u8 });
-        if !want {
-            let u = protocol::TIMING_UNKNOWN;
-            send(ClientMsg::LatencyReport(protocol::LatencyReport {
-                samples: 0,
-                flags: 0,
-                host_us: u,
-                network_us: u,
-                queue_us: u,
-                decode_us: u,
-                render_us: u,
-                scanout_us: u,
-                total_us: u,
-                ground_truth_us: u,
-            }));
-        }
-        *enabled = want;
-    }
-}
-
 /// Wake the session thread (managed-session progress from `managed.rs`).
 pub(super) fn wake_session() {
     if let Some(ctx) = UI.get() {
@@ -349,6 +139,10 @@ struct UiCtx {
     render_tx: Arc<RenderQueue<RenderCmd>>,
     shared: Arc<Shared>,
     store: Mutex<Store>,
+    /// Audio output (None with --no-audio).
+    audio: Option<Arc<Audio>>,
+    /// The viewer window; 0 until it exists.
+    hwnd: AtomicIsize,
 }
 
 static UI: OnceLock<UiCtx> = OnceLock::new();
@@ -503,7 +297,7 @@ pub(super) fn settings_running() -> (crate::settings::Running, bool) {
     };
     let sh = &ui.shared;
     let pins = std::iter::once(sh.pin_target.clone()).chain(sh.pin_fallback.clone()).collect();
-    (crate::settings::Running { pins, audio: sh.audio.is_some() }, sh.has444)
+    (crate::settings::Running { pins, audio: ui.audio.is_some() }, sh.has444)
 }
 
 /// Settings window (OK / Apply): the config is already saved; switch what applies at once.
@@ -534,7 +328,7 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
             }
             Live::NaturalScrolling(on) => ui().natural_scrolling.store(on, Ordering::Relaxed),
             Live::AudioMuted(muted) => {
-                if let Some(a) = ui().shared.audio.as_ref().filter(|a| a.muted() != muted) {
+                if let Some(a) = ui().audio.as_ref().filter(|a| a.muted() != muted) {
                     a.set_muted(muted);
                     send(ClientMsg::AudioEnable { enabled: !muted });
                     update_title(hwnd);
@@ -563,127 +357,13 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
     }
 }
 
-/// Messages from the UI thread go through this queue to the "glide-input" thread, so neither the
-/// UI thread nor the low-level keyboard hook running on it ever blocks on a full socket (behind a
-/// file upload, or a link that silently dropped). A hook that stalls freezes the keyboard of the
-/// whole PC, and Windows silently removes it after `LowLevelHooksTimeout`. One queue keeps
-/// everything in order.
-static INPUT_TX: OnceLock<mpsc::Sender<InputCmd>> = OnceLock::new();
-
-enum InputCmd {
-    /// Send to the current connection.
-    Msg(ClientMsg),
-    /// After the input queued before it: send `ReleaseAll` on `sender`, shut it down, and
-    /// signal `ack`. See `close_connection`.
-    Close { sender: Sender, ack: Option<mpsc::Sender<()>> },
-}
-
-/// Most queued commands handled (and their input merged) in one go.
-const INPUT_BATCH_MAX: usize = 4096;
-/// A write blocked this long means the link is stalled: closing doesn't queue a ReleaseAll behind it.
-const STALL_SHUTDOWN: Duration = Duration::from_millis(250);
-
 fn send(msg: ClientMsg) {
-    if let Some(tx) = INPUT_TX.get() {
-        let _ = tx.send(InputCmd::Msg(msg));
-        return;
-    }
-    let s = ui().shared.sender.lock().unwrap().clone();
-    if let Some(s) = s {
-        let _ = s.send(&msg);
-    }
+    ui().shared.send(msg);
 }
 
-/// Release everything on the Mac and close the connection `s` (Reconnect, Disconnect, Forget
-/// host, exit) without the UI thread, and the keyboard hook on it, ever waiting on the network:
-/// the ReleaseAll and the shutdown go through the input queue, behind the input already queued.
-/// If a write is already stuck (a stalled link), the socket is shut down at once instead: nothing
-/// would get through, and the host releases everything when the connection drops anyway.
-/// With `wait`, waits up to that long for the queue to get there (only at exit, when the hook is
-/// gone), then shuts down regardless. `why` goes into the log.
+/// `Shared::close_connection`.
 fn close_connection(s: Sender, why: LocalClose, wait: Option<Duration>) {
-    ui().shared.local_close.lock().unwrap().get_or_insert(why);
-    let tx = INPUT_TX.get().filter(|_| !s.write_stalled(STALL_SHUTDOWN));
-    let Some(tx) = tx else {
-        s.shutdown();
-        return;
-    };
-    let (ack_tx, ack_rx) = mpsc::channel();
-    if tx.send(InputCmd::Close { sender: s.clone(), ack: Some(ack_tx) }).is_err() {
-        s.shutdown();
-        return;
-    }
-    if let Some(w) = wait {
-        let _ = ack_rx.recv_timeout(w);
-        s.shutdown();
-    }
-}
-
-fn start_input_thread(shared: Arc<Shared>) {
-    let (tx, rx) = mpsc::channel::<InputCmd>();
-    if INPUT_TX.set(tx).is_err() {
-        return;
-    }
-    let _ = std::thread::Builder::new().name("glide-input".into()).spawn(move || {
-        unsafe {
-            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        }
-        while let Ok(first) = rx.recv() {
-            // Everything queued meanwhile (while the previous write was blocked) goes out merged.
-            let mut batch = vec![first];
-            while batch.len() < INPUT_BATCH_MAX {
-                match rx.try_recv() {
-                    Ok(c) => batch.push(c),
-                    Err(_) => break,
-                }
-            }
-            if !run_input_batch(&shared, batch) {
-                // The connection failed (e.g. a write timed out on a stalled link): input queued for
-                // it is stale; never replay it on the next connection. Closes still run.
-                let stale: Vec<InputCmd> = rx.try_iter().filter(|c| matches!(c, InputCmd::Close { .. })).collect();
-                run_input_batch(&shared, stale);
-            }
-        }
-    });
-}
-
-/// Send one batch from the input queue in order, with runs of motion merged (`input::coalesce`).
-/// Returns false if a send failed (the rest of the batch's input is dropped).
-fn run_input_batch(shared: &Shared, batch: Vec<InputCmd>) -> bool {
-    let mut ok = true;
-    let mut pending: Vec<ClientMsg> = Vec::new();
-    let flush = |pending: &mut Vec<ClientMsg>, ok: &mut bool| {
-        if pending.is_empty() {
-            return;
-        }
-        let msgs = input::coalesce(pending.drain(..));
-        if !*ok {
-            return;
-        }
-        let Some(s) = shared.sender.lock().unwrap().clone() else { return };
-        for m in &msgs {
-            if s.send(m).is_err() {
-                *ok = false;
-                return;
-            }
-        }
-    };
-    for c in batch {
-        match c {
-            InputCmd::Msg(m) => pending.push(m),
-            InputCmd::Close { sender, ack } => {
-                flush(&mut pending, &mut ok);
-                let _ = sender.send(&ClientMsg::ReleaseAll);
-                sender.shutdown();
-                if let Some(a) = ack {
-                    let _ = a.send(());
-                }
-            }
-        }
-    }
-    flush(&mut pending, &mut ok);
-    ok
+    ui().shared.close_connection(s, why, wait);
 }
 
 fn host_has(flag: u32) -> bool {
@@ -2003,7 +1683,7 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         if let Some(ctx) = UI.get() {
-            let ours = ctx.shared.hwnd.load(Ordering::Relaxed);
+            let ours = ctx.hwnd.load(Ordering::Relaxed);
             let fg = GetForegroundWindow();
             // While a Glide menu is open, keys navigate the menu (not the Mac).
             // View-only managed session: keys stay with Windows (hotkeys still reach the window).
@@ -2751,7 +2431,7 @@ fn menu_state(popup: bool) -> menu_model::MenuState {
             stream_resolution: ui().store.lock().unwrap().config.stream_resolution(),
             has444: sh.has444,
             display: *sh.display_info.lock().unwrap(),
-            audio_muted: sh.audio.as_ref().map(|a| a.muted()),
+            audio_muted: ui().audio.as_ref().map(|a| a.muted()),
             clipboard_on: clipboard::is_active(),
             hud: s.hud_on,
             fullscreen: s.fullscreen_saved.is_some(),
@@ -2934,17 +2614,6 @@ fn resume(sh: &Shared) {
     }
 }
 
-/// The status line while paused: whom Connect reaches, and how.
-fn paused_status(target: &Target, shared: &Shared, ever_connected: bool) -> String {
-    match target {
-        Target::Listen(port) => crate::signin::paused_status(crate::signin::PausedTarget::Listen(*port)),
-        Target::Connect(_) | Target::Both { .. } => {
-            let name = if ever_connected { shared.host_name.lock().unwrap().clone() } else { shared.connect_label.clone() };
-            crate::signin::paused_status(crate::signin::PausedTarget::Mac(&name))
-        }
-    }
-}
-
 /// Save the window's normal rect, maximized and fullscreen state for its current monitor.
 fn remember_placement(hwnd: HWND) {
     if STATE.with(|s| s.borrow().placement_hold) {
@@ -2996,9 +2665,6 @@ struct PairRequest {
     cancel: Arc<AtomicBool>,
     reply: mpsc::Sender<bool>,
 }
-
-/// The session thread's pairing UI, so an org policy change can dismiss an open pairing dialog.
-static GUI_PAIRING: Mutex<Option<Arc<GuiPairing>>> = Mutex::new(None);
 
 /// `PairingUi` for the GUI: the dialog runs modally on the UI thread (WM_APP_PAIR); the
 /// session thread blocks in `confirm` until it is answered or dismissed.
@@ -3156,17 +2822,6 @@ fn manage_connections(hwnd: HWND) {
     allow_inbound_pairing(false);
 }
 
-/// A session started: stamp the active saved connection's "last used" (Connections window, tray
-/// order). Only when this viewer's target *is* that connection: a host given on the command line
-/// overrides it for this run, and must not make another entry look recently used.
-fn record_last_use(pin_target: &str) {
-    let mut store = ui().store.lock().unwrap();
-    let c = &store.config;
-    if crate::connections::active(c).map(|s| s.pin_key(c.listen_port)).as_deref() == Some(pin_target) {
-        store.update(|c| crate::connections::touch_active(c, std::time::SystemTime::now()));
-    }
-}
-
 /// Tray "Allow the Mac to pair" (and Set up…): (re)open this PC's inbound pairing window, so a
 /// Mac that connects to this PC may start pairing for the next `INBOUND_PAIRING_WINDOW`.
 fn allow_inbound_pairing(announce: bool) {
@@ -3193,7 +2848,7 @@ fn inbound_pairing_minutes() -> Option<u64> {
 /// Mute/unmute: stops local playback and tells the host to stop/start sending (AudioEnable).
 /// Persisted in the config (`audio_muted`).
 fn toggle_mute(hwnd: HWND) {
-    let Some(a) = &ui().shared.audio else {
+    let Some(a) = &ui().audio else {
         toast("Audio is off (--no-audio or config \"audio\": false)");
         return;
     };
@@ -3206,7 +2861,7 @@ fn toggle_mute(hwnd: HWND) {
 }
 
 fn audio_hud() -> Option<hud::AudioHud> {
-    let a = ui().shared.audio.as_ref()?;
+    let a = ui().audio.as_ref()?;
     let st = a.status();
     let muted = a.muted();
     Some(hud::AudioHud {
@@ -3355,7 +3010,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let allow_pairing = inbound_pairing_minutes();
             let st = tray::MenuState {
                 host_type: host_type(),
-                audio: ui().shared.audio.as_ref().map(|a| a.muted()),
+                audio: ui().audio.as_ref().map(|a| a.muted()),
                 paused: ui().shared.paused.load(Ordering::Relaxed),
                 connected: connected(),
                 hud_on: STATE.with(|s| s.borrow().hud_on),
@@ -3754,377 +3409,6 @@ fn post(hwnd_raw: isize, m: u32) {
     }
 }
 
-fn set_status(shared: &Shared, tx: &RenderQueue<RenderCmd>, hwnd_raw: isize, text: Option<String>) {
-    let changed = {
-        let mut st = shared.status.lock().unwrap();
-        let c = *st != text;
-        *st = text.clone();
-        c
-    };
-    if changed {
-        if let Some(t) = &text {
-            crate::viewer_log!("status: {t}");
-        }
-        tx.send(RenderCmd::Status(text));
-        post(hwnd_raw, WM_APP_CLOSED); // refresh title
-    }
-}
-
-/// Sleep up to `d`. Returns true if quit was requested, false once `d` has passed or anything
-/// else called `wake_session` (pause/resume, managed-session progress): callers re-check their
-/// state either way. Blocks on `session_wake` instead of polling.
-fn sleep_or_quit(shared: &Shared, d: Duration) -> bool {
-    let end = Instant::now() + d;
-    let mut g = shared.session_wake.0.lock().unwrap();
-    let gen = *g;
-    loop {
-        // Checked under the lock: a notifier stores first, then bumps the generation under the
-        // lock, so a change made after this check still ends the wait below.
-        if shared.quit.load(Ordering::Relaxed) {
-            return true;
-        }
-        if *g != gen {
-            return false;
-        }
-        let left = end.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return false;
-        }
-        g = shared.session_wake.1.wait_timeout(g, left).unwrap().0;
-    }
-}
-
-/// Connect/listen forever; run one connection at a time; survive disconnects and auth failures.
-/// Both mode: TCP connect timeout for each dial (then the listener gets its turn).
-const BOTH_DIAL_TIMEOUT: Duration = Duration::from_millis(1500);
-/// Both mode: how long to wait for the Mac to dial in after a dial attempt found nobody.
-const BOTH_ACCEPT_WAIT: Duration = Duration::from_secs(2);
-/// How long a connection refused by admission control stays mentioned in the status line.
-const REFUSAL_SHOWN: Duration = Duration::from_secs(60);
-
-/// What one round of the session loop produced.
-enum Attempt {
-    /// A connection authenticated (`inbound`: the Mac dialed this PC).
-    Connected { conn: Connection, inbound: bool },
-    /// The Mac (or something) dialed in and the handshake failed: keep listening.
-    InboundFailed(ConnectError),
-    /// Dialing the Mac got as far as a handshake (or a name lookup) and failed.
-    DialFailed(ConnectError),
-    /// Both mode: nobody answered at the address and nobody dialed in.
-    NoAnswer(ConnectError),
-    /// Interrupted (pause): go round again.
-    Again,
-    Quit,
-}
-
-fn session_thread(mut connector: Connector, shared: Arc<Shared>, tx: Arc<RenderQueue<RenderCmd>>, hwnd_raw: isize) {
-    let mut incoming = connector.incoming.take();
-    let mut listener: Option<std::net::TcpListener> = None;
-    // Both mode: why the listener isn't up (shown in the status line); retried every round.
-    let mut listen_problem: Option<String> = None;
-    // Prefix shown in front of the waiting text (e.g. last error).
-    let mut note: Option<String> = None;
-    let mut ever_connected = false;
-    // Listen mode: per-IP backoff after failed handshakes.
-    let mut backoff = peers::Backoff::default();
-    let pairing: Arc<GuiPairing> = Arc::new(GuiPairing { hwnd: hwnd_raw, cancel: Mutex::new(None) });
-    *GUI_PAIRING.lock().unwrap() = Some(pairing.clone());
-    // The last connection admission control dropped, and when: stays in the status line for a
-    // while (both mode rewrites the status every round).
-    let last_refused: std::cell::RefCell<Option<(String, Instant)>> = std::cell::RefCell::new(None);
-    // Cached Tailscale status for Tailscale-first dial resolution (refreshed periodically).
-    let mut ts_cache: Option<(Instant, Option<crate::tailscale::Status>)> = None;
-    // A substituted Tailscale address that connected but failed before authenticating: dial the
-    // saved address only, for the rest of this session thread (net::try_substitutes).
-    let mut skip_substitute = false;
-    loop {
-        if shared.quit.load(Ordering::Relaxed) {
-            return;
-        }
-        // Managed mode (Glide Cloud): a relayed session runs once, never redialed.
-        if let Some(ms) = super::managed::take_pending() {
-            listener = None;
-            shared.paused.store(false, Ordering::Relaxed);
-            if run_managed(ms, &connector, &shared, &tx, hwnd_raw, &pairing) {
-                return;
-            }
-            note = None;
-            continue;
-        }
-        if let Some(line) = super::managed::status() {
-            // A request in progress ("Waiting for Studio to approve…") or how the last one ended.
-            listener = None;
-            set_status(&shared, &tx, hwnd_raw, Some(line));
-            if sleep_or_quit(&shared, Duration::from_millis(200)) {
-                return;
-            }
-            continue;
-        }
-        if !super::managed::lan_allowed() {
-            // LAN mode off (org setting or DisableLANMode): neither listen nor dial.
-            listener = None;
-            set_status(&shared, &tx, hwnd_raw, Some(super::managed::idle_line()));
-            if sleep_or_quit(&shared, Duration::from_millis(500)) {
-                return;
-            }
-            continue;
-        }
-        if shared.paused.load(Ordering::Relaxed) {
-            // Tray "Disconnect": stop listening too, so the host can't reconnect until "Connect".
-            listener = None;
-            note = None;
-            set_status(&shared, &tx, hwnd_raw, Some(paused_status(&connector.target, &shared, ever_connected)));
-            if sleep_or_quit(&shared, Duration::from_millis(200)) {
-                return;
-            }
-            continue;
-        }
-        shared.abort_accept.store(false, Ordering::Relaxed);
-        let host = shared.host_name.lock().unwrap().clone();
-        let waiting = match &connector.target {
-            Target::Listen(port) => {
-                if ever_connected {
-                    format!("Waiting for {host} to reconnect…")
-                } else {
-                    format!("Waiting for host on port {port}…")
-                }
-            }
-            Target::Connect(addr) => {
-                if ever_connected {
-                    format!("Reconnecting to {host}…")
-                } else {
-                    format!("Connecting to {addr}…")
-                }
-            }
-            Target::Both { addr, .. } => {
-                let label = if ever_connected { host.clone() } else { addr.clone() };
-                match &listen_problem {
-                    Some(p) => format!("Connecting to {label}… ({p})"),
-                    None => format!("Connecting to {label}… (the Mac can also connect to this PC)"),
-                }
-            }
-        };
-        let text = match &note {
-            Some(n) if n.ends_with('…') => n.clone(), // already a complete status line
-            Some(n) => format!("{n} — {waiting}"),
-            None => waiting.clone(),
-        };
-        let text = match last_refused.borrow().as_ref() {
-            Some((line, at)) if at.elapsed() < REFUSAL_SHOWN => format!("{line} — {text}"),
-            _ => text,
-        };
-        set_status(&shared, &tx, hwnd_raw, Some(text));
-
-        // Trust state for this attempt: the pinned host key (if paired) and our identity.
-        let may_pair = super::managed::local_pairing_allowed();
-        let auth = Auth {
-            identity: connector.identity.clone(),
-            name: hello_name(&connector.hello),
-            target: shared.pin_target.clone(),
-            pinned: ui().store.lock().unwrap().config.pinned_key_or(&shared.pin_target, shared.pin_fallback.as_deref()),
-            request_pairing: shared.repair.load(Ordering::Relaxed) && may_pair,
-            pairing: pairing.clone(),
-            inbound_pairing: {
-                let sh = shared.clone();
-                Arc::new(move || super::managed::local_pairing_allowed() && sh.inbound_pairing.lock().unwrap().is_open(Instant::now()))
-            },
-        };
-        if auth.pinned.is_none() && !may_pair {
-            // Not paired with this Mac, and the organization turned local pairing off.
-            listener = None;
-            set_status(&shared, &tx, hwnd_raw, Some(format!("Not paired with {host}, and your organization turned off pairing with new computers.")));
-            if sleep_or_quit(&shared, Duration::from_secs(1)) {
-                return;
-            }
-            continue;
-        }
-        let hello = hello_for(&connector.hello, &shared);
-        // Admission control dropped a connection (wrong address, backing off): say so, instead of
-        // leaving the user to wonder why the Mac can't connect.
-        let refused = |line: String| {
-            set_status(&shared, &tx, hwnd_raw, Some(format!("{line} — {waiting}")));
-            *last_refused.borrow_mut() = Some((line, Instant::now()));
-        };
-        let attempt = match (incoming.take(), &connector.target) {
-            (Some((conn, ip)), _) => inbound_connected(conn, ip, &shared),
-            (None, Target::Listen(port)) => {
-                if listener.is_none() {
-                    match crate::net::bind_listener(*port) {
-                        Ok(l) => {
-                            crate::viewer_log!("listening on port {port}");
-                            listener = Some(l);
-                        }
-                        Err(e) => {
-                            note = Some(format!("Cannot listen on port {port}: {e}"));
-                            if sleep_or_quit(&shared, Duration::from_secs(2)) {
-                                return;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                accept_round(listener.as_ref().unwrap(), &auth, &hello, &shared, &mut backoff, None, &refused)
-            }
-            (None, Target::Connect(addr)) => {
-                let ts = cached_tailscale(&mut ts_cache, connector.prefer_tailscale);
-                match dial(addr, Duration::from_secs(5), &auth, &hello, ts, connector.prefer_tailscale, &mut skip_substitute) {
-                    Ok(conn) => Attempt::Connected { conn, inbound: false },
-                    Err(e) => Attempt::DialFailed(e),
-                }
-            }
-            (None, Target::Both { addr, port }) => {
-                if listener.is_none() {
-                    match crate::net::bind_listener(*port) {
-                        Ok(l) => {
-                            crate::viewer_log!("listening on port {port} (the Mac may connect too)");
-                            listener = Some(l);
-                            listen_problem = None;
-                        }
-                        Err(e) => {
-                            if listen_problem.is_none() {
-                                crate::viewer_log!("cannot listen on port {port}: {e}; dialing only");
-                            }
-                            listen_problem = Some(format!("port {port} is in use, so the Mac can't connect to this PC"));
-                        }
-                    }
-                }
-                let ts = cached_tailscale(&mut ts_cache, connector.prefer_tailscale);
-                both_round(addr, listener.as_ref(), &auth, &hello, &shared, &mut backoff, &refused, ts, connector.prefer_tailscale, &mut skip_substitute)
-            }
-        };
-        let (conn, inbound) = match attempt {
-            Attempt::Quit => return,
-            Attempt::Again => continue,
-            Attempt::Connected { conn, inbound } => (conn, inbound),
-            Attempt::InboundFailed(e) | Attempt::DialFailed(e) | Attempt::NoAnswer(e) if e.is_unknown_viewer() => {
-                // The host no longer knows our key: ask to pair (same pinned host key) next time.
-                crate::viewer_log!("connection attempt failed: {e}");
-                shared.repair.store(true, Ordering::Relaxed);
-                note = Some(e.user_message(&host));
-                if sleep_or_quit(&shared, Duration::from_secs(2)) {
-                    return;
-                }
-                continue;
-            }
-            Attempt::InboundFailed(e) if matches!(connector.target, Target::Both { .. }) && matches!(e, ConnectError::HostIsV1 | ConnectError::ClosedBeforeHandshake | ConnectError::Io(_)) => {
-                // Both mode: usually a connection the Mac made while this PC was busy dialing,
-                // already given up by the Mac (closed before its preamble). Not worth a message.
-                crate::viewer_log!("inbound connection dropped: {e}");
-                continue;
-            }
-            Attempt::InboundFailed(e) => {
-                // Inbound peers are untrusted until their key checks out: keep listening.
-                crate::viewer_log!("connection attempt failed: {e}");
-                let label = match &connector.target {
-                    Target::Listen(port) if !ever_connected => format!("the host on port {port}"),
-                    _ => host.clone(),
-                };
-                let msg = e.user_message(&label);
-                note = match &e {
-                    ConnectError::HostKeyChanged { .. }
-                    | ConnectError::Rejected(_)
-                    | ConnectError::PairingCancelled
-                    | ConnectError::PairingFailed(_)
-                    | ConnectError::HostPairingClosed
-                    | ConnectError::InboundPairingClosed { .. } => Some(msg),
-                    _ if matches!(connector.target, Target::Both { .. }) => Some(format!("A connection attempt failed ({})", short_error(&msg))),
-                    _ => Some(format!("A connection attempt failed ({}) — still waiting for {label}…", short_error(&msg))),
-                };
-                if sleep_or_quit(&shared, Duration::from_millis(200)) {
-                    return;
-                }
-                continue;
-            }
-            Attempt::DialFailed(e) => {
-                crate::viewer_log!("connection attempt failed: {e}");
-                let label = match &connector.target {
-                    Target::Connect(addr) | Target::Both { addr, .. } if !ever_connected => addr.clone(),
-                    _ => host.clone(),
-                };
-                let msg = e.user_message(&label);
-                let rate_limited = matches!(e, ConnectError::Refused { status: crate::handshake::ST_RATE_LIMITED, .. });
-                // While rate-limited, keep showing why we got there (e.g. "not paired yet").
-                if !(rate_limited && note.is_some()) {
-                    note = Some(msg);
-                }
-                let retry = if matches!(e, ConnectError::Refused { .. }) { Duration::from_secs(5) } else { Duration::from_secs(2) };
-                if sleep_or_quit(&shared, retry) {
-                    return;
-                }
-                continue;
-            }
-            Attempt::NoAnswer(e) => {
-                // Both mode: the round already waited for the Mac to dial in; go again at once.
-                crate::viewer_log!("no connection yet: {e}");
-                note = Some(format!("No answer from {} ({})", if ever_connected { host.clone() } else { connector.target.addr().unwrap_or_default() }, short_error(&e.to_string())));
-                continue;
-            }
-        };
-        if inbound {
-            crate::viewer_log!("the Mac connected to this PC");
-        }
-        {
-            // A pin found under the listen-mode fallback key moves to the address key, so the
-            // pairing survives switching modes (and "Forget host" finds it).
-            let mut st = ui().store.lock().unwrap();
-            let fallback = shared.pin_fallback.clone();
-            if let Some(fb) = fallback.as_deref() {
-                if !conn.paired && !st.config.pinned_hosts.contains_key(&shared.pin_target) {
-                    if let Some(p) = st.config.pinned_hosts.get(fb).cloned().filter(|p| p.key_bytes() == Some(conn.host_key)) {
-                        let target = shared.pin_target.clone();
-                        st.update(|c| {
-                            c.pinned_hosts.insert(target, p);
-                        });
-                    }
-                }
-            }
-        }
-        if conn.paired && !super::managed::local_pairing_allowed() {
-            // The organization turned pairing off while the codes were being compared.
-            crate::viewer_log!("pairing was turned off by your organization while pairing; not pinning");
-            drop(conn);
-            note = Some("Your organization turned off pairing with new computers.".into());
-            if sleep_or_quit(&shared, Duration::from_secs(1)) {
-                return;
-            }
-            continue;
-        }
-        if conn.paired {
-            let saved = ui().store.lock().unwrap().pin_host(&shared.pin_target, &conn.host_key, &conn.host_name);
-            if let Err(e) = saved {
-                crate::viewer_log!("warning: could not save the pairing: {e}");
-                let notice = format!("Glide connected for this session, but could not save the pairing. You may need to pair again next time.\n\n{e}");
-                let _ = super::uimsg::post(hwnd_raw, WM_APP_CONFIG_WARNING, notice);
-            } else {
-                *shared.just_paired.lock().unwrap() = Some(crate::handshake::fingerprint(&conn.host_key));
-            }
-            shared.repair.store(false, Ordering::Relaxed);
-            // Like the Mac's window, one successful pairing closes this PC's inbound window.
-            shared.inbound_pairing.lock().unwrap().close(Instant::now());
-        }
-        record_last_use(&shared.pin_target);
-        ever_connected = true;
-        *last_refused.borrow_mut() = None;
-        let sk = SkSetup { usable: sk_usable(&connector.hello, None), usb: usb_usable(&hello, None), host_label: sk_host_label(&shared) };
-        let reason = run_connection(conn, &shared, &tx, hwnd_raw, sk);
-        match reason {
-            None => return, // quitting
-            Some(_) => {
-                if shared.reconnect.swap(false, Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
-                    note = None; // on purpose: reconnect right away (or pause)
-                    continue;
-                }
-                note = Some("Connection lost".into());
-                if let Target::Connect(_) = connector.target {
-                    if sleep_or_quit(&shared, Duration::from_secs(2)) {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Make the session thread drop what it is doing (a LAN connection, dialing, listening) so a
 /// managed session can start (`managed::start`).
 pub(super) fn begin_managed() {
@@ -4140,26 +3424,20 @@ pub(super) fn begin_managed() {
 /// Runs one managed (relayed) session on the bridge's loopback stream: the handshake with the host
 /// key Glide Cloud named pinned for `relay:<session_id>` (memory only, no pairing), the session's
 /// permissions enforced on both directions, then the normal session. Returns true on quit.
-fn run_managed(
-    ms: crate::cloud::viewer::ManagedSession,
-    connector: &Connector,
-    shared: &Arc<Shared>,
-    tx: &Arc<RenderQueue<RenderCmd>>,
-    hwnd_raw: isize,
-    pairing: &Arc<GuiPairing>,
-) -> bool {
+fn run_managed(ms: crate::cloud::viewer::ManagedSession, s: &Session) -> bool {
+    let (connector, shared) = (&s.connector, &s.shared);
     let crate::cloud::viewer::ManagedSession { stream, session_id, host_key, host_name, permissions, bridge } = ms;
-    set_status(shared, tx, hwnd_raw, Some(format!("Connecting to {host_name} through Glide Cloud…")));
+    set_status(s, Some(format!("Connecting to {host_name} through Glide Cloud…")));
     let auth = Auth {
         identity: connector.identity.clone(),
         name: hello_name(&connector.hello),
         target: crate::cloud::relay_target(&session_id),
         pinned: Some(host_key),
         request_pairing: false,
-        pairing: pairing.clone(),
+        pairing: s.platform.pairing(),
         inbound_pairing: Arc::new(|| false),
     };
-    let hello = match hello_for(&connector.hello, shared) {
+    let hello = match hello_for(s) {
         ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name } => {
             // Clipboard privacy (bit 16) is dropped with clipboard (bit 8) in filter_caps.
             // Security keys stay off in Glide Cloud sessions until the `session.security_key`
@@ -4189,8 +3467,8 @@ fn run_managed(
     crate::viewer_log!("managed session {session_id} with {host_name}: {}", permissions_line(permissions));
     super::managed::set_active(Some(super::managed::Active { session_id: session_id.clone(), host_name: host_name.clone(), permissions }));
     // The dialog names the computer as Glide Cloud does, not as the host calls itself.
-    let sk = SkSetup { usable: sk_usable(&hello, Some(&permissions)), usb: usb_usable(&hello, Some(&permissions)), host_label: host_name.clone() };
-    let reason = run_connection(conn, shared, tx, hwnd_raw, sk);
+    let sk = SkSetup { usable: sk_usable(s, &hello, Some(&permissions)), usb: usb_usable(s, &hello, Some(&permissions)), host_label: host_name.clone() };
+    let reason = run_connection(s, conn, sk);
     // `active` stays set until `managed::ended` below takes it: a quit meanwhile still finds the
     // session and reports its end (managed::shutdown).
     bridge.close();
@@ -4222,147 +3500,125 @@ fn permissions_line(p: crate::cloud::Permissions) -> String {
     format!("control {}, clipboard {}, files {}, audio {}", p.control, p.clipboard.name(), p.files.name(), p.audio)
 }
 
-impl Target {
-    /// The Mac's address, if the viewer dials.
-    fn addr(&self) -> Option<String> {
-        match self {
-            Target::Connect(a) | Target::Both { addr: a, .. } => Some(a.clone()),
-            Target::Listen(_) => None,
-        }
-    }
+/// The session's way to this window and to Windows.
+struct Win {
+    hwnd: isize,
+    pairing: Arc<GuiPairing>,
 }
 
-/// Lazily refresh Tailscale status at most once every 30 s while disconnected (on this session
-/// thread, never the UI thread). None while LAN mode is off: a tailnet address is direct too.
-fn cached_tailscale(cache: &mut Option<(Instant, Option<crate::tailscale::Status>)>, prefer_tailscale: bool) -> Option<&crate::tailscale::Status> {
-    if !prefer_tailscale || !super::managed::lan_allowed() {
-        *cache = None;
-        return None;
-    }
-    let stale = cache.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(30));
-    if stale {
-        let st = crate::tailscale::probe_timeout(Duration::from_millis(800)).status().cloned();
-        *cache = Some((Instant::now(), st));
-    }
-    cache.as_ref().and_then(|(_, st)| st.as_ref())
-}
-
-/// TCP connect (within `timeout`, the peer's Tailscale address first when enabled, then the
-/// saved address) + handshake (`net::dial_candidates`).
-fn dial(
-    addr: &str,
-    timeout: Duration,
-    auth: &Auth,
-    hello: &ClientMsg,
-    ts: Option<&crate::tailscale::Status>,
-    prefer_tailscale: bool,
-    skip_substitute: &mut bool,
-) -> Result<Connection, ConnectError> {
-    let res = crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, prefer_tailscale);
-    crate::net::dial_candidates(&res.candidates, timeout, skip_substitute, |s| Connection::from_stream(s, auth, hello))
-}
-
-/// Accept one admitted peer (listen mode: wait forever; both mode: up to `wait`). `refused`
-/// shows connections dropped by admission control in the status line.
-fn accept_round(
-    listener: &std::net::TcpListener,
-    auth: &Auth,
-    hello: &ClientMsg,
-    shared: &Shared,
-    backoff: &mut peers::Backoff,
-    wait: Option<Duration>,
-    refused: &dyn Fn(String),
-) -> Attempt {
-    let allowed = || ui().store.lock().unwrap().config.allowed_peers.clone();
-    match peers::accept_admitted_within(listener, auth, hello, &shared.abort_accept, &allowed, backoff, crate::net::HANDSHAKE_TIMEOUT, wait, refused) {
-        Ok(Some((conn, ip))) => inbound_connected(conn, ip, shared),
-        Ok(None) if shared.quit.load(Ordering::Relaxed) => Attempt::Quit,
-        Ok(None) => Attempt::Again, // paused, or `wait` ran out
-        Err(e) => Attempt::InboundFailed(e),
-    }
-}
-
-/// A Mac that dialed this PC authenticated (here, or in the app's hand-off, `Connector::incoming`).
-fn inbound_connected(conn: Connection, ip: std::net::IpAddr, shared: &Shared) -> Attempt {
-    // Trust on first use: pin the first host IP that authenticates; if the paired Mac (its pinned
-    // key checked out) came from a new address, the pin follows it.
-    let mut change = peers::PinChange::Unchanged;
-    ui().store.lock().unwrap().update(|c| change = peers::pin_after_session(&mut c.allowed_peers, ip));
-    let note = match change {
-        peers::PinChange::Unchanged => None,
-        peers::PinChange::Pinned => {
-            crate::viewer_log!("pinned host {ip} (config allowed_peers); other IPs are now refused");
-            Some(format!("pinned host {ip}"))
-        }
-        peers::PinChange::Moved { from } => {
-            crate::viewer_log!("the paired Mac now connects from {ip} (was {from}); allowed_peers updated");
-            Some(format!("the Mac's address changed to {ip}"))
-        }
-    };
-    if note.is_some() {
-        *shared.just_pinned.lock().unwrap() = note;
-    }
-    Attempt::Connected { conn, inbound: true }
-}
-
-/// One round of both mode, holding at most one connection: take a Mac that dialed in while we
-/// were busy (it waits in the kernel backlog), else dial the Mac briefly, else give the Mac a
-/// couple of seconds to dial in. Whichever direction the network allows connects.
-fn both_round(
-    addr: &str,
-    listener: Option<&std::net::TcpListener>,
-    auth: &Auth,
-    hello: &ClientMsg,
-    shared: &Shared,
-    backoff: &mut peers::Backoff,
-    refused: &dyn Fn(String),
-    ts: Option<&crate::tailscale::Status>,
-    prefer_tailscale: bool,
-    skip_substitute: &mut bool,
-) -> Attempt {
-    if let Some(l) = listener {
-        match accept_round(l, auth, hello, shared, backoff, Some(Duration::ZERO), refused) {
-            Attempt::Again if !shared.paused.load(Ordering::Relaxed) => {}
-            other => return other,
-        }
-    }
-    let res = crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, prefer_tailscale);
-    let mut handshake = |s| Connection::from_stream(s, auth, hello);
-    match crate::net::try_substitutes(&res.candidates, BOTH_DIAL_TIMEOUT, skip_substitute, &mut handshake) {
-        Some(Ok(conn)) => return Attempt::Connected { conn, inbound: false },
-        Some(Err(e)) => return Attempt::DialFailed(e),
-        None => {}
-    }
-    let target = res.candidates.last().map(String::as_str).unwrap_or(addr);
-    let no_answer = match crate::net::tcp_connect(target, BOTH_DIAL_TIMEOUT) {
-        Ok(stream) => {
-            return match Connection::from_stream(stream, auth, hello) {
-                Ok(conn) => Attempt::Connected { conn, inbound: false },
-                Err(e) => Attempt::DialFailed(e),
+impl Platform for Win {
+    fn post(&self, e: Event) {
+        let m = match e {
+            Event::Title => WM_APP_CLOSED,
+            Event::Connected => WM_APP_CONNECTED,
+            Event::Disconnected => WM_APP_DISCONNECTED,
+            Event::Cursor => WM_APP_CURSOR,
+            Event::InputCaps => WM_APP_INPUTCAPS,
+            Event::Displays => WM_APP_DISPLAYS,
+            Event::PairingNotSaved(text) => {
+                let _ = super::uimsg::post(self.hwnd, WM_APP_CONFIG_WARNING, text);
+                return;
             }
-        }
-        Err(e @ ConnectError::Resolve(_)) => return Attempt::DialFailed(e),
-        Err(e) => e,
-    };
-    match listener {
-        Some(l) => match accept_round(l, auth, hello, shared, backoff, Some(BOTH_ACCEPT_WAIT), refused) {
-            Attempt::Again if !shared.paused.load(Ordering::Relaxed) => Attempt::NoAnswer(no_answer),
-            other => other,
-        },
-        None => {
-            if sleep_or_quit(shared, BOTH_ACCEPT_WAIT) {
-                return Attempt::Quit;
-            }
-            Attempt::NoAnswer(no_answer)
-        }
+        };
+        post(self.hwnd, m);
+    }
+
+    fn store(&self) -> &Mutex<Store> {
+        &ui().store
+    }
+
+    fn pairing(&self) -> Arc<dyn PairingUi> {
+        self.pairing.clone()
+    }
+
+    fn keyboard_caps(&self) -> u32 {
+        keyboard_caps(HWND(self.hwnd as *mut _))
+    }
+
+    fn clipboard_on(&self) -> bool {
+        clipboard::is_active()
+    }
+
+    fn sound(&self) -> Option<Arc<dyn Sound>> {
+        ui().audio.clone().map(|a| a as Arc<dyn Sound>)
+    }
+
+    fn connected(&self, conn: &Connection, sk: SkSetup) -> Arc<dyn Extras> {
+        let usb = usb::connected(conn.sender.clone(), sk.usb, sk.host_label.clone(), conn.host_key.to_vec(), self.hwnd);
+        let seckey = seckey::connected(conn.sender.clone(), sk.usable, sk.host_label, self.hwnd);
+        Arc::new(WinExtras { sender: conn.sender.clone(), usb, seckey })
+    }
+
+    /// The DisableUSBRedirection policy turns it off whatever Settings say.
+    fn usb_allowed(&self) -> bool {
+        !usb::policy().disabled
+    }
+
+    fn lan_allowed(&self) -> bool {
+        super::managed::lan_allowed()
+    }
+
+    fn pairing_allowed(&self) -> bool {
+        super::managed::local_pairing_allowed()
+    }
+
+    fn idle_line(&self) -> String {
+        super::managed::idle_line()
+    }
+
+    fn take_managed(&self) -> Option<ManagedRun> {
+        let ms = super::managed::take_pending()?;
+        Some(Box::new(move |s| run_managed(ms, s)))
+    }
+
+    fn managed_status(&self) -> Option<String> {
+        super::managed::status()
+    }
+
+    fn managed_active(&self) -> bool {
+        super::managed::active().is_some()
     }
 }
 
-/// The viewer name sent in msg3 (= ClientHello's client_name).
-fn hello_name(hello: &ClientMsg) -> String {
-    match hello {
-        ClientMsg::ClientHello { client_name, .. } => client_name.clone(),
-        _ => "glide-viewer".into(),
+/// Clipboard, files, security keys and USB devices of one connection.
+struct WinExtras {
+    sender: Sender,
+    usb: Option<Arc<usb::Link>>,
+    seckey: Option<Arc<seckey::Link>>,
+}
+
+impl Extras for WinExtras {
+    fn incoming(&self, m: HostMsg) {
+        match m {
+            HostMsg::ClipboardCaps { formats, max_bytes } => clipboard::enable(self.sender.clone(), formats, max_bytes),
+            HostMsg::Clipboard(c) => clipboard::incoming(c, protocol::ClipboardPrivacy::Ordinary),
+            HostMsg::ClipboardWithPrivacy(c, privacy) => clipboard::incoming(c, privacy),
+            HostMsg::File(m) => files::incoming(m),
+            // Ignored unless this connection negotiated them (bit 17, §7.7).
+            HostMsg::Sk(m) => {
+                if let Some(l) = &self.seckey {
+                    l.incoming(m);
+                }
+            }
+            // Ignored unless this connection negotiated them (bit 18, §8.6).
+            HostMsg::Usb(m) => {
+                if let Some(l) = &self.usb {
+                    l.incoming(m);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn ready(&self) {
+        files::connected(self.sender.clone());
+    }
+
+    fn ended(&self, deliberate: bool) {
+        clipboard::disable();
+        files::disconnected();
+        seckey::disconnected();
+        usb::disconnected(deliberate);
     }
 }
 
@@ -4404,455 +3660,6 @@ pub fn incoming_hello(template: &ClientMsg, clipboard: bool) -> ClientMsg {
     }
 }
 
-/// ClientHello with the current view size and monitor refresh (the window may have changed).
-fn hello_for(template: &ClientMsg, shared: &Shared) -> ClientMsg {
-    match template {
-        ClientMsg::ClientHello { version, codec_caps, client_name, .. } => {
-            let (w, h, fps) = *shared.view.lock().unwrap();
-            *shared.sent_view.lock().unwrap() = (w, h);
-            // Clipboard sync is advertised only while the user switch is on (menu → Clipboard sync).
-            let codec_caps = crate::clipboard::viewer_caps(*codec_caps, clipboard::is_active());
-            // USB redirection (bit 18) as Settings has it now, not as it was at launch. A Glide
-            // Cloud session drops the bit again (`run_managed`).
-            // The DisableUSBRedirection policy turns it off whatever Settings say.
-            let usb_on = ui().store.lock().unwrap().config.usb_redirection && !usb::policy().disabled;
-            let codec_caps = crate::usb::viewer_caps(codec_caps, usb_on, None);
-            ClientMsg::ClientHello {
-                version: *version,
-                codec_caps: codec_caps | keyboard_caps(HWND(shared.hwnd.load(Ordering::Relaxed) as *mut _)),
-                view_w: w,
-                view_h: h,
-                // The mode may have been changed with Ctrl+Alt+Shift+M since startup.
-                mode: shared.mode.load(Ordering::Relaxed),
-                max_fps: fps,
-                client_name: client_name.clone(),
-            }
-        }
-        other => other.clone(),
-    }
-}
-
-fn short_error(e: &str) -> String {
-    let e = e.split(" (os error").next().unwrap_or(e);
-    if e.chars().count() > 80 { e.chars().take(80).collect::<String>() + "…" } else { e.to_string() }
-}
-
-/// Security-key forwarding and USB redirection for one connection (`win::seckey`, `win::usb`).
-struct SkSetup {
-    /// Kinds this connection may use (`sk_usable`).
-    usable: u32,
-    /// USB redirection may run (`usb_usable`).
-    usb: bool,
-    /// The host as this viewer knows it (`sk_host_label`, or Glide Cloud's name).
-    host_label: String,
-}
-
-/// The security-key kinds a connection may use (PROTOCOL.md §7.2, §7.7): none unless its
-/// ClientHello carried bit 17; then what config `security_keys` and the session's permissions
-/// (`perms`, None for a LAN session) allow, of what is implemented.
-fn sk_usable(hello: &ClientMsg, perms: Option<&crate::cloud::Permissions>) -> u32 {
-    match hello {
-        ClientMsg::ClientHello { codec_caps, .. } if codec_caps & protocol::CAP_SECURITY_KEYS != 0 => {
-            crate::seckey::usable_kinds(ui().store.lock().unwrap().config.security_keys, perms)
-        }
-        _ => 0,
-    }
-}
-
-/// USB redirection may run in a connection (PROTOCOL.md §8.6): its ClientHello carried bit 18
-/// (config `usb_redirection` on) and it isn't a Glide Cloud session (`perms`).
-fn usb_usable(hello: &ClientMsg, perms: Option<&crate::cloud::Permissions>) -> bool {
-    match hello {
-        ClientMsg::ClientHello { codec_caps, .. } => {
-            let usb_on = ui().store.lock().unwrap().config.usb_redirection && !usb::policy().disabled;
-            codec_caps & protocol::CAP_USB != 0 && crate::usb::usable(usb_on, perms)
-        }
-        _ => false,
-    }
-}
-
-/// The host as this viewer recorded it, for the security-key dialog's "Requested by" and the
-/// menu: the saved connection's name or the address dialed, else (listen mode) the name saved at
-/// pairing. Never what the host calls itself in this session.
-fn sk_host_label(shared: &Shared) -> String {
-    let label = shared.connect_label.trim();
-    if !label.is_empty() && !label.starts_with("listen:") {
-        return label.to_string();
-    }
-    let st = ui().store.lock().unwrap();
-    st.config
-        .pin_entry(&shared.pin_target, shared.pin_fallback.as_deref())
-        .map(|(_, p)| p.name.clone())
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| "the connected Mac".into())
-}
-
-/// Run one authenticated connection until it closes. Returns the close reason, or None on quit.
-fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQueue<RenderCmd>>, hwnd_raw: isize, sk: SkSetup) -> Option<String> {
-    shared.stats.udp_video.store(false, Ordering::Relaxed);
-    let cfg = conn.config;
-    crate::viewer_log!(
-        "connected to {} ({}x{} {} {}, scale {})",
-        conn.host_name,
-        cfg.width,
-        cfg.height,
-        cfg.codec.name(),
-        cfg.chroma_name(),
-        cfg.scale
-    );
-    *shared.host_name.lock().unwrap() = conn.host_name.clone();
-    *shared.config.lock().unwrap() = cfg;
-    *shared.display_info.lock().unwrap() = None; // until this host sends DisplayInfo
-    *shared.displays.lock().unwrap() = None; // until this host sends DisplayList (§3.5)
-    shared.display_restore_done.store(false, Ordering::Relaxed);
-    *shared.display_restoring.lock().unwrap() = None;
-    shared.input_caps.store(0, Ordering::Relaxed); // until this host sends InputCaps
-    *shared.host_type.lock().unwrap() = None; // until this host sends HostType (§3.8)
-    *shared.clock.lock().unwrap() = Some(conn.clock.clone());
-    {
-        // Fresh cursor state for the new host session.
-        let mut c = shared.cursor.lock().unwrap();
-        c.shapes.clear();
-        c.current = None;
-        c.visible = true;
-    }
-    // New configuration: resets the base decoder and canvas (sharp layer follows via SharpLayerConfig).
-    // Frames carry this connection's generation: a late callback from the last one is ignored.
-    let generation = tx.reset_keyframe_requests();
-    tx.send(RenderCmd::Config { cfg, restart: false });
-    shared.latency.lock().unwrap().reset();
-    *shared.local_close.lock().unwrap() = None;
-    let mut log = SessionLog::new(&shared.stats.session, now_us(), log_counters(shared));
-
-    enum SessionEvent {
-        RequestKeyframe,
-        Closed(Closed),
-    }
-    let (ended_tx, ended_rx) = mpsc::channel::<SessionEvent>();
-    // Security keys (§7): off until the host offers them and the user switches them on.
-    // USB devices (§8): nothing attached until the user picks one.
-    let usb_link = usb::connected(conn.sender.clone(), sk.usb, sk.host_label.clone(), conn.host_key.to_vec(), hwnd_raw);
-    let sk_link = seckey::connected(conn.sender.clone(), sk.usable, sk.host_label, hwnd_raw);
-    {
-        let shared = shared.clone();
-        let tx = tx.clone();
-        let sender = conn.sender.clone();
-        let sk_link = sk_link.clone();
-        let usb_link = usb_link.clone();
-        let clock = conn.clock.clone();
-        conn.spawn_receiver(move |ev| match ev {
-            NetEvent::VideoPath(on) => {
-                shared.stats.udp_video.store(on, Ordering::Relaxed);
-                shared.stats.session.video_path(on, now_us());
-            }
-            NetEvent::UdpLoss { abandoned, resyncs } => shared.stats.session.udp_lost(abandoned, resyncs),
-            NetEvent::Msg(HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data }) => {
-                let received = now_us();
-                if shared.latency_active() {
-                    shared.latency.lock().unwrap().on_recv(frame_id, flags, received);
-                }
-                shared.stats.session.received();
-                // A refresh repeats an earlier capture: its age isn't a delay.
-                let captured = if flags & FRAME_FLAG_REFRESH == 0 { clock.lock().unwrap().host_to_client_us(capture_time_us) } else { None };
-                let arrival = Arrival { captured, received };
-                shared.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                let bytes = data.capacity() + rects.as_ref().map_or(0, |r| r.capacity() * std::mem::size_of::<protocol::Rect>());
-                let keyframe = flags & FRAME_FLAG_KEYFRAME != 0;
-                let sharp = flags & FRAME_FLAG_SHARP != 0;
-                let frame = RenderCmd::Frame { frame_id, arrival, data, keyframe, sharp, rects };
-                let sent = tx.send_frame_at(generation, frame, bytes, keyframe && !sharp, Instant::now());
-                if let Some(n) = sent.overflow {
-                    shared.stats.session.overflows.fetch_add(1, Ordering::Relaxed);
-                    // Once per episode: later deltas are dropped quietly until a keyframe.
-                    let next = if sent.request_keyframe {
-                        "requesting a keyframe"
-                    } else if keyframe && !sharp {
-                        "resuming at this keyframe"
-                    } else {
-                        "keyframe request deferred (cooldown)"
-                    };
-                    crate::viewer_log!("video queue overflow #{n}: dropped the decode backlog; {next}");
-                }
-                if sent.request_keyframe {
-                    // Keep TCP writes off the UDP receive thread.
-                    let _ = ended_tx.send(SessionEvent::RequestKeyframe);
-                }
-            }
-            NetEvent::Msg(HostMsg::SharpLayerConfig(c)) => {
-                tx.send(RenderCmd::SharpConfig(c));
-            }
-            NetEvent::Msg(HostMsg::FrameTiming(ft)) => {
-                if shared.latency_active() {
-                    shared.latency.lock().unwrap().on_timing(ft, now_us());
-                }
-            }
-            NetEvent::Msg(HostMsg::VideoConfig(c)) | NetEvent::Msg(HostMsg::ServerHello { config: c, .. }) => {
-                *shared.config.lock().unwrap() = c;
-                shared.stats.session.restarts.fetch_add(1, Ordering::Relaxed);
-                tx.send(RenderCmd::Config { cfg: c, restart: true });
-            }
-            NetEvent::Msg(HostMsg::CursorShape { shape_id, w, h, hot_x, hot_y, bgra }) => {
-                // Untrusted: hosts send at most 256x256 (PROTOCOL.md §3); keep the cache bounded.
-                if w > CURSOR_MAX_SIDE || h > CURSOR_MAX_SIDE {
-                    return;
-                }
-                let mut c = shared.cursor.lock().unwrap();
-                if !c.shapes.contains_key(&shape_id)
-                    && (c.shapes.len() >= CURSOR_CACHE_SHAPES
-                        || c.shapes.values().map(|s| s.bgra.len()).sum::<usize>() + bgra.len() > CURSOR_CACHE_BYTES)
-                {
-                    c.shapes.clear();
-                }
-                c.shapes.insert(
-                    shape_id,
-                    CursorImage { w: w as u32, h: h as u32, hot_x: hot_x as u32, hot_y: hot_y as u32, bgra },
-                );
-                c.current = Some(shape_id);
-                drop(c);
-                post(hwnd_raw, WM_APP_CURSOR);
-            }
-            NetEvent::Msg(HostMsg::CursorShapeRef { shape_id }) => {
-                let mut c = shared.cursor.lock().unwrap();
-                if c.shapes.contains_key(&shape_id) {
-                    c.current = Some(shape_id);
-                }
-                drop(c);
-                post(hwnd_raw, WM_APP_CURSOR);
-            }
-            NetEvent::Msg(HostMsg::AudioConfig(c)) => {
-                if let Some(a) = &shared.audio {
-                    a.on_config(&c);
-                }
-            }
-            NetEvent::Msg(HostMsg::AudioFrame { seq, capture_time_us, data }) => {
-                if let Some(a) = &shared.audio {
-                    a.on_frame(seq, capture_time_us, &data);
-                }
-            }
-            NetEvent::Msg(HostMsg::CursorPos { visible, .. }) => {
-                let mut c = shared.cursor.lock().unwrap();
-                if c.visible != visible {
-                    c.visible = visible;
-                    drop(c);
-                    post(hwnd_raw, WM_APP_CURSOR);
-                }
-            }
-            NetEvent::Msg(HostMsg::HostType(t)) => {
-                crate::viewer_log!("host type: {t:?}");
-                *shared.host_type.lock().unwrap() = Some(t);
-            }
-            NetEvent::Msg(HostMsg::InputCaps { flags }) => {
-                crate::viewer_log!("host input extensions: {flags:#x}");
-                shared.input_caps.store(flags, Ordering::Relaxed);
-                post(hwnd_raw, WM_APP_INPUTCAPS);
-            }
-            NetEvent::Msg(HostMsg::ClipboardCaps { formats, max_bytes }) => clipboard::enable(sender.clone(), formats, max_bytes),
-            NetEvent::Msg(HostMsg::DisplayInfo { preference, mode_w, mode_h, hidpi }) => {
-                let d = menu_model::DisplayInfo { preference, mode_w, mode_h, hidpi };
-                crate::viewer_log!("mac display: {} ({})", d.describe(), menu_model::display_pref_name(preference));
-                *shared.display_info.lock().unwrap() = Some(d);
-            }
-            NetEvent::Msg(HostMsg::DisplayList { streamed, selected, displays }) => {
-                let (st, switched) = {
-                    let mut g = shared.displays.lock().unwrap();
-                    let st = g.get_or_insert_with(DisplayState::default);
-                    let switched = st.apply_list(streamed, selected, displays);
-                    (st.clone(), switched)
-                };
-                // After a switch this follows the VideoConfig, before the first new frame (§3.5).
-                if switched {
-                    tx.send(RenderCmd::DropHeldPicture);
-                }
-                crate::viewer_log!(
-                    "mac displays: {} (streaming {}{})",
-                    st.displays.iter().enumerate().map(|(i, d)| format!("{} {}", d.id, displays::label(d, i + 1))).collect::<Vec<_>>().join("; "),
-                    st.streamed,
-                    if st.selected != 0 { ", selected" } else { "" }
-                );
-                // First list of this connection: re-select the display chosen last time (by identity;
-                // ids change across reconnects). Nothing is sent if it isn't connected to the Mac now.
-                if !shared.display_restore_done.swap(true, Ordering::Relaxed) {
-                    let remembered = ui().store.lock().unwrap().config.last_display.get(&shared.pin_target).cloned();
-                    match displays::restore_choice(remembered.as_ref(), &st) {
-                        Some(id) => {
-                            crate::viewer_log!("display: re-selecting remembered “{}” (now id {id})", st.name(id));
-                            *shared.display_restoring.lock().unwrap() = Some(id);
-                            let _ = sender.send(&ClientMsg::SelectDisplay { display_id: id });
-                        }
-                        None if remembered.is_some() && st.selected == 0 => {
-                            crate::viewer_log!("display: remembered “{}” isn't connected to the Mac; showing the default", displays::display_name(&remembered.unwrap().name, None))
-                        }
-                        None => {}
-                    }
-                }
-                post(hwnd_raw, WM_APP_DISPLAYS);
-            }
-            NetEvent::Msg(HostMsg::DisplayChanged { display_id, reason, requested }) => {
-                // `display_id` is what's streamed now (§3.5); the list before it normally says so already.
-                let st = {
-                    let mut g = shared.displays.lock().unwrap();
-                    if g.as_mut().is_some_and(|st| st.stream(display_id)) {
-                        tx.send(RenderCmd::DropHeldPicture);
-                    }
-                    g.clone().unwrap_or_default()
-                };
-                let restoring = {
-                    let mut r = shared.display_restoring.lock().unwrap();
-                    let was = *r == Some(requested) && reason == protocol::DISPLAY_REASON_SELECTED;
-                    if *r == Some(requested) {
-                        *r = None;
-                    }
-                    was
-                };
-                // Only the viewer's own choices are remembered (not hot-plug fallbacks or the Mac menu).
-                if let Some(m) = displays::remember_after(&st, display_id, reason, requested) {
-                    let key = shared.pin_target.clone();
-                    ui().store.lock().unwrap().update(|c| match m {
-                        Some(i) => {
-                            c.last_display.insert(key, i);
-                        }
-                        None => {
-                            c.last_display.remove(&key);
-                        }
-                    });
-                }
-                let t = displays::changed_toast(&st, display_id, reason, requested, restoring);
-                crate::viewer_log!("display: {t} (id {display_id}, reason {reason}, requested {requested})");
-                tx.send(RenderCmd::Toast(t));
-                post(hwnd_raw, WM_APP_DISPLAYS);
-            }
-            NetEvent::Msg(HostMsg::Clipboard(c)) => clipboard::incoming(c, protocol::ClipboardPrivacy::Ordinary),
-            NetEvent::Msg(HostMsg::ClipboardWithPrivacy(c, privacy)) => clipboard::incoming(c, privacy),
-            NetEvent::Msg(HostMsg::File(m)) => files::incoming(m),
-            // Ignored unless this connection negotiated them (bit 17, §7.7).
-            NetEvent::Msg(HostMsg::Sk(m)) => {
-                if let Some(l) = &sk_link {
-                    l.incoming(m);
-                }
-            }
-            // Ignored unless this connection negotiated them (bit 18, §8.6).
-            NetEvent::Msg(HostMsg::Usb(m)) => {
-                if let Some(l) = &usb_link {
-                    l.incoming(m);
-                }
-            }
-            NetEvent::Msg(_) => {}
-            NetEvent::Closed(reason) => {
-                let _ = ended_tx.send(SessionEvent::Closed(reason));
-            }
-        });
-    }
-    let _pinger = conn.spawn_pinger(crate::net::PING_INTERVAL);
-    if let Some(a) = &shared.audio {
-        a.on_connected(conn.clock.clone());
-        if a.muted() {
-            // Mute persists across reconnects; audio is on by default host-side.
-            let _ = conn.sender.send(&ClientMsg::AudioEnable { enabled: false });
-        }
-    }
-    {
-        // Published together with "this connection has not been sent LatencyEnable yet" (same
-        // lock order as `sync_latency_enable`), so a HUD toggle racing the connect can't skip it.
-        let mut enabled = shared.latency_enabled.lock().unwrap();
-        *shared.sender.lock().unwrap() = Some(conn.sender.clone());
-        *enabled = false;
-    }
-    // Per-frame host timestamps for the latency breakdown (§3.4), only while the HUD or the
-    // latency test shows them; older hosts ignore this.
-    shared.sync_latency_enable();
-    // LAN mode may have been turned off while this connection was dialing or authenticating; the
-    // policy callback found no sender to close then. Checked after publishing the sender, so a
-    // change from now on finds it instead (managed sessions are exempt: `active` is set first).
-    if super::managed::active().is_none() && !super::managed::lan_allowed() {
-        crate::viewer_log!("LAN mode was turned off by your organization while connecting; closing");
-        close_connection(conn.sender.clone(), LocalClose::Policy, None);
-    }
-    files::connected(conn.sender.clone());
-    set_status(shared, tx, hwnd_raw, None);
-    post(hwnd_raw, WM_APP_CONNECTED);
-
-    let request_keyframe = || {
-        shared.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
-        let _ = conn.sender.send(&ClientMsg::RequestKeyframe);
-    };
-    // Some(how the connection ended), or None on quit.
-    let end = loop {
-        if log.due(now_us()) {
-            let state = log_now(shared, &conn);
-            crate::viewer_log!("{}", log.period(&shared.stats.session, now_us(), log_counters(shared), &state));
-        }
-        match ended_rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(SessionEvent::Closed(r)) => break Some(r),
-            Ok(SessionEvent::RequestKeyframe) => request_keyframe(),
-            Err(mpsc::RecvTimeoutError::Disconnected) => break Some(Closed::Error("the receive thread ended".into())),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if shared.quit.load(Ordering::Relaxed) {
-                    break None;
-                }
-                // A held keyframe request: the renderer's after a decoder rebuild, or an overflow
-                // request held back by the cooldown on a stream that went static.
-                if tx.poll_keyframe_request_at(Instant::now()) {
-                    crate::viewer_log!("video queue: sending the held keyframe request");
-                    request_keyframe();
-                }
-                // Closed on this side (Reconnect, Disconnect, Forget host) or a write timed out:
-                // don't wait for the receive thread, which on Windows can stay blocked in recv()
-                // on a dead link until TCP gives up. It stays silent once `conn.stop()` ran.
-                if conn.sender.is_closed() {
-                    // A queued keyframe request may come first: wait for the reason itself.
-                    let r = crate::util::recv_within(&ended_rx, Duration::from_millis(200), |ev| match ev {
-                        SessionEvent::Closed(r) => Some(r),
-                        SessionEvent::RequestKeyframe => None,
-                    });
-                    break Some(r.unwrap_or_else(|| conn.sender.closed()));
-                }
-            }
-        }
-    };
-    *shared.sender.lock().unwrap() = None;
-    *shared.clock.lock().unwrap() = None;
-    let quit = end.is_none();
-    let local = shared.local_close.lock().unwrap().take().or(quit.then_some(LocalClose::Window));
-    let end = session_log::End::new(end.unwrap_or(Closed::Local), local);
-    let state = log_now(shared, &conn);
-    crate::viewer_log!("session ended after {}: {end}", log.lasted(now_us()));
-    crate::viewer_log!("{}", log.total(&shared.stats.session, now_us(), log_counters(shared), &state));
-    clipboard::disable();
-    files::disconnected();
-    seckey::disconnected();
-    drop(sk_link);
-    // Disconnect, Reconnect, Forget and quit are the user's: the devices don't come back.
-    usb::disconnected(shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) || shared.reconnect.load(Ordering::Relaxed));
-    drop(usb_link);
-    if let Some(a) = &shared.audio {
-        a.on_disconnected();
-    }
-    conn.stop();
-    post(hwnd_raw, WM_APP_DISCONNECTED);
-    (!quit).then(|| end.to_string())
-}
-
-/// The running totals behind the session log's summary lines.
-fn log_counters(shared: &Shared) -> session_log::Counters {
-    let st = &shared.stats;
-    session_log::Counters {
-        presented: st.presented.load(Ordering::Relaxed),
-        bytes: st.bytes.load(Ordering::Relaxed),
-        decode_errors: st.decode_errors.load(Ordering::Relaxed),
-        audio: shared.audio.as_ref().map(|a| a.log_state().0).unwrap_or_default(),
-    }
-}
-
-/// The states in a summary line.
-fn log_now(shared: &Shared, conn: &Connection) -> session_log::Now {
-    let c = *shared.config.lock().unwrap();
-    session_log::Now {
-        video: format!("{}x{} {} {}", c.width, c.height, c.codec.name(), c.chroma_name()),
-        rtt_ms: conn.clock.lock().unwrap().last_rtt_ms,
-        audio: shared.audio.as_ref().map(|a| a.log_state().1).unwrap_or_default(),
-    }
-}
-
 pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     let _ = VIEWER_FINGERPRINT.set(connector.identity.fingerprint());
     unsafe {
@@ -4864,71 +3671,21 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             crate::viewer_log!("warning: OleInitialize: {e}");
         }
     }
-    let initial_status = match &connector.target {
-        Target::Listen(port) if opts.start_paused => crate::signin::paused_status(crate::signin::PausedTarget::Listen(*port)),
-        Target::Connect(_) | Target::Both { .. } if opts.start_paused => {
-            crate::signin::paused_status(crate::signin::PausedTarget::Mac(&opts.connect_label))
-        }
-        Target::Listen(port) => format!("Waiting for host on port {port}…"),
-        Target::Connect(addr) | Target::Both { addr, .. } => format!("Connecting to {addr}…"),
-    };
-    let shared = Arc::new(Shared {
-        host_name: Mutex::new(opts.host_label.clone()),
-        mode: AtomicU8::new(opts.mode as u8),
-        has444: opts.has444,
-        repair: AtomicBool::new(false),
-        reconnect: AtomicBool::new(false),
-        local_close: Mutex::new(None),
-        paused: AtomicBool::new(opts.start_paused),
-        open_pairing_on_connect: AtomicBool::new(opts.start_paused),
-        connect_label: opts.connect_label.clone(),
-        abort_accept: AtomicBool::new(false),
-        listening: matches!(connector.target, Target::Listen(_) | Target::Both { .. }),
-        just_pinned: Mutex::new(None),
-        // Started paused: nobody can connect yet, so the window opens on the first Connect.
-        inbound_pairing: Mutex::new({
-            let mut w = peers::PairingWindow::opened_at(Instant::now());
-            if opts.start_paused {
-                w.close(Instant::now());
-            }
-            w
-        }),
-        just_paired: Mutex::new(None),
-        pin_target: connector.pin_target.clone(),
-        pin_fallback: connector.pin_fallback.clone(),
-        config: Mutex::new(VideoConfig { width: 0, height: 0, codec: protocol::Codec::Hevc, chroma: 0, color: 0, scale: 1.0 }),
-        sender: Mutex::new(None),
-        clock: Mutex::new(None),
-        status: Mutex::new(Some(initial_status.clone())),
-        quit: AtomicBool::new(false),
-        view: Mutex::new(match &connector.hello {
-            ClientMsg::ClientHello { view_w, view_h, max_fps, .. } => (*view_w, *view_h, *max_fps),
-            _ => (0, 0, 60),
-        }),
-        sent_view: Mutex::new((0, 0)),
-        view_override: std::env::var("GLIDE_VIEW").ok().and_then(|v| {
-            let (w, h) = v.split_once('x')?;
-            Some((w.parse().ok()?, h.parse().ok()?))
-        }),
-        decoder_desc: Mutex::new(String::new()),
-        cursor: Mutex::new(CursorState { visible: true, ..Default::default() }),
-        stats: Stats::default(),
-        hwnd: AtomicIsize::new(0),
-        audio: opts.audio.then(Audio::start),
-        latency: Mutex::new(Tracker::new(true)),
-        hud_on: AtomicBool::new(false),
-        latency_test: AtomicBool::new(false),
-        latency_enabled: Mutex::new(false),
-        present_info: Mutex::new("null".into()),
-        clock_info: Mutex::new("null".into()),
-        display_info: Mutex::new(None),
-        displays: Mutex::new(None),
-        display_restore_done: AtomicBool::new(false),
-        display_restoring: Mutex::new(None),
-        input_caps: AtomicU32::new(0),
-        host_type: Mutex::new(None),
-        session_wake: (Mutex::new(0), Condvar::new()),
-    });
+    let shared = Arc::new(Shared::new(
+        &connector,
+        Start {
+            host_label: opts.host_label.clone(),
+            connect_label: opts.connect_label.clone(),
+            mode: opts.mode,
+            has444: opts.has444,
+            paused: opts.start_paused,
+            view_override: std::env::var("GLIDE_VIEW").ok().and_then(|v| {
+                let (w, h) = v.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            }),
+        },
+    ));
+    let audio = opts.audio.then(|| Arc::new(Audio::start()));
     let (render_tx, render_rx) = RenderQueue::channel();
     let latency_test = opts.latency_test || std::env::var("GLIDE_LATENCY_TEST").is_ok_and(|v| v == "1");
     // The latency test lives in the HUD.
@@ -4960,8 +3717,13 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         render_tx: render_tx.clone(),
         shared: shared.clone(),
         store: Mutex::new(opts.store),
+        audio: audio.clone(),
+        hwnd: AtomicIsize::new(0),
     });
-    start_input_thread(shared.clone());
+    start_input_thread(shared.clone(), || unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    });
     if latency_test {
         set_latency_test(true);
     }
@@ -5029,7 +3791,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             }
         };
         let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), dpi);
-        let title: Vec<u16> = format!("Glide — {}", initial_status.lines().next().unwrap_or_default()).encode_utf16().chain(std::iter::once(0)).collect();
+        let title: Vec<u16> = format!("Glide — {}", shared.status.lock().unwrap().as_deref().unwrap_or_default().lines().next().unwrap_or_default()).encode_utf16().chain(std::iter::once(0)).collect();
         // Restore the remembered placement (last monitor) if any, else centered on the cursor monitor.
         let (x, y, w, h) = match &restore {
             Some(p) => (p.rect.l, p.rect.t, p.rect.w(), p.rect.h()),
@@ -5057,7 +3819,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         .map_err(|e| format!("CreateWindowExW: {e}"))?
     };
     let hwnd_raw = hwnd.0 as isize;
-    shared.hwnd.store(hwnd_raw, Ordering::Relaxed);
+    ui().hwnd.store(hwnd_raw, Ordering::Relaxed);
     track_normal_rect(hwnd);
     let show = match &restore {
         Some(p) if p.fullscreen => {
@@ -5079,7 +3841,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         crate::viewer_log!("restored window on monitor {} (fullscreen={}, maximized={})", p.monitor, p.fullscreen, p.maximized);
     }
     if opts_audio_muted {
-        if let Some(a) = &shared.audio {
+        if let Some(a) = &audio {
             a.set_muted(true); // run_connection tells the host (AudioEnable false) on connect
         }
     }
@@ -5102,15 +3864,15 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     if let Some(m) = files::init(hwnd, &ui().store.lock().unwrap().config.clone()) {
         toast(m);
     }
+    let pairing = Arc::new(GuiPairing { hwnd: hwnd_raw, cancel: Mutex::new(None) });
     if let Some(a) = super::managed::agent() {
+        let pairing = pairing.clone();
         // Sign-in, settings or the host list changed: refresh the title (and the status line). LAN
         // mode turned off: stop listening / dialing now, and end a LAN session.
         a.set_on_change(Box::new(move || {
             if !super::managed::local_pairing_allowed() {
                 // Pairing turned off (or LAN mode): a code comparison in progress ends now.
-                if let Some(p) = GUI_PAIRING.lock().unwrap().as_ref() {
-                    p.dismiss();
-                }
+                pairing.dismiss();
             }
             if !super::managed::lan_allowed() {
                 let sh = &ui().shared;
@@ -5145,11 +3907,11 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
 
     // --- session thread (connect/listen, reconnect forever)
     {
-        let shared = shared.clone();
-        let tx = render_tx.clone();
+        let platform = Arc::new(Win { hwnd: hwnd_raw, pairing });
+        let session = Session { connector, shared: shared.clone(), tx: render_tx.clone(), platform };
         std::thread::Builder::new()
             .name("glide-session".into())
-            .spawn(move || session_thread(connector, shared, tx, hwnd_raw))
+            .spawn(move || session_thread(session))
             .map_err(|e| e.to_string())?;
     }
 
@@ -5199,7 +3961,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         close_connection(s, LocalClose::Window, Some(Duration::from_millis(500)));
     }
     render_tx.send(RenderCmd::Quit);
-    if let Some(a) = &shared.audio {
+    if let Some(a) = &audio {
         a.shutdown();
     }
     let _ = rt.join();

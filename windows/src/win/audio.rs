@@ -269,6 +269,27 @@ impl Audio {
     }
 }
 
+impl crate::viewer::session::Sound for Audio {
+    fn on_connected(&self, clock: Arc<Mutex<ClockSync>>) {
+        Audio::on_connected(self, clock);
+    }
+    fn on_config(&self, c: &AudioConfig) {
+        Audio::on_config(self, c);
+    }
+    fn on_frame(&self, seq: u32, capture_time_us: u64, data: &[u8]) {
+        Audio::on_frame(self, seq, capture_time_us, data);
+    }
+    fn on_disconnected(&self) {
+        Audio::on_disconnected(self);
+    }
+    fn muted(&self) -> bool {
+        Audio::muted(self)
+    }
+    fn log_state(&self) -> (AudioTotals, AudioState) {
+        Audio::log_state(self)
+    }
+}
+
 // ------------------------------------------------------------------ device
 
 fn pwstr_to_string(p: PWSTR) -> String {
