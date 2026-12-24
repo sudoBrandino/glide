@@ -221,7 +221,7 @@ impl InputGate {
                 self.end_contacts();
                 return self.open;
             }
-            _ => return true,
+            _ => return self.open || !m.is_mouse_move(),
         };
         if !self.open {
             if down { self.stale.insert(what) } else { self.stale.remove(&what) };

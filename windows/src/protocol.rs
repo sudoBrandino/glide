@@ -1024,6 +1024,10 @@ pub enum ClientMsg {
     Pen(PenState),
     /// Game controllers (§11): `PadAttach`, `PadState`, `PadDetach`.
     Pad(PadMsg),
+    /// Every display at once (§13): opens or closes a stream, or says which one is in use.
+    Stream(crate::streams::Msg<'static>),
+    /// §13: a message about an extra stream.
+    OnStream(u8, Box<ClientMsg>),
 }
 
 /// One Mac display from DisplayList (§3.5). `id` is volatile (this connection only).
@@ -1298,6 +1302,20 @@ fn write_video_config(w: &mut Writer, c: &VideoConfig) {
 }
 
 impl ClientMsg {
+    /// Itself on the main stream (0), else in that stream's envelope (§13).
+    pub fn on(self, stream: u8) -> ClientMsg {
+        if stream == 0 { self } else { ClientMsg::OnStream(stream, Box::new(self)) }
+    }
+
+    /// A pointer position, on whichever display.
+    pub fn is_mouse_move(&self) -> bool {
+        match self {
+            ClientMsg::MouseMove { .. } => true,
+            ClientMsg::OnStream(_, m) => m.is_mouse_move(),
+            _ => false,
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         match self {
             ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name } => Writer::new(MSG_CLIENT_HELLO)
@@ -1357,6 +1375,8 @@ impl ClientMsg {
             ClientMsg::Touch(contacts) => pointer::encode_touch(contacts),
             ClientMsg::Pen(p) => pointer::encode_pen(p),
             ClientMsg::Pad(m) => m.encode(),
+            ClientMsg::Stream(m) => m.encode(),
+            ClientMsg::OnStream(stream, m) => crate::streams::wrap(*stream, &m.encode()),
         }
     }
 

@@ -483,8 +483,11 @@ pub fn apply(c: &mut Config, before: &Settings, after: &Settings) {
         }
         if !c.last_display.contains_key(&new) {
             if let Some(d) = c.last_display.remove(&old) {
-                c.last_display.insert(new, d);
+                c.last_display.insert(new.clone(), d);
             }
+        }
+        if let Some(on) = c.all_displays.remove(&old) {
+            c.all_displays.entry(new).or_insert(on);
         }
         c.listen_port = after.listen_port;
     }

@@ -198,6 +198,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::Pad(PadMsg::Caps { .. } | PadMsg::Rumble { .. } | PadMsg::Result { .. }) => Action::Ignore("a controller message that only hosts send"),
         ClientMsg::Pad(m) => Action::Pad(m),
         ClientMsg::Usb(_) => Action::Ignore("USB redirection (this host offers none, PROTOCOL.md §8.6)"),
+        ClientMsg::Stream(_) | ClientMsg::OnStream(..) => Action::Ignore("a stream's message (read above)"),
     })
 }
 

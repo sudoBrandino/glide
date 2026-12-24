@@ -152,6 +152,8 @@ pub struct Config {
     /// The Mac display last chosen in the display picker, per target (`pin_target`), by stable
     /// identity (PROTOCOL.md §3.5). Absent = the host's default display.
     pub last_display: BTreeMap<String, crate::displays::DisplayIdentity>,
+    /// Targets (`pin_target`) that are shown with every display at once (§13). Absent = one.
+    pub all_displays: BTreeMap<String, bool>,
     /// Saved connections (Connections window, `--connection`; see `connections`). The active
     /// one is mirrored into `host` / `accept_incoming`.
     pub connections: Vec<crate::connections::SavedConnection>,
@@ -228,6 +230,7 @@ impl Default for Config {
             last_monitor: None,
             windows: BTreeMap::new(),
             last_display: BTreeMap::new(),
+            all_displays: BTreeMap::new(),
             connections: Vec::new(),
             active_connection: None,
             prefer_tailscale: true,
@@ -426,6 +429,7 @@ pub fn parse(text: &str) -> Loaded {
     field!(last_monitor);
     field!(windows);
     field!(last_display);
+    field!(all_displays);
     field!(connections);
     field!(active_connection);
     field!(prefer_tailscale);
@@ -837,7 +841,7 @@ fn merge_config(before: &Config, after: &Config, disk: &Config) -> io::Result<Co
     let mut before = object(before);
     let mut after = object(after);
     let mut disk = object(disk);
-    for key in ["pinned_hosts", "windows", "last_display"] {
+    for key in ["pinned_hosts", "windows", "last_display", "all_displays"] {
         let prior = before.remove(key).expect("config map");
         let updated = after.remove(key).expect("config map");
         let current = disk.get_mut(key).and_then(Value::as_object_mut).expect("config map");
