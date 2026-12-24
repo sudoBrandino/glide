@@ -1068,8 +1068,11 @@ sending what the viewer would only throw away, and turning sync on takes no new 
 sets the bit whether sync is on or off there, and bit 8 only if sync is on. To such a viewer the host
 sends `ClipboardCaps` even without bit 8, and sets bit 3 of `formats`: "this session's sync starts as
 your bit 8 says, and I follow `ClipboardSwitch`". Wherever this section, §6.7 and §6.8 ask for bit 8
-in a negotiation, bit 24 does as well. The host never sets bit 3 for a viewer without bit 24, and the
-viewer never sends `0x52` without bit 3.
+in a negotiation, bit 24 does as well: the viewer sets bits 16, 20 and 22 by what it can do, also while
+its sync is off, and the host answers them as if it were on. Otherwise sync turned on later would have
+no privacy marks. If they weren't negotiated, no marked content is sent after a switch either (step 4
+above). The host never sets bit 3 for a viewer without bit 24, and the viewer never sends `0x52`
+without bit 3.
 
 So a viewer whose sync is off gets nothing from the first moment, whatever the host's version. An
 older host sees no bit 8 and has no clipboard sync in that session: turning it on takes a new
@@ -1090,12 +1093,17 @@ new `ClientHello` carries the current choice.
 
 The viewer does the same on its side when the user turns sync off, before it sends the message.
 It drops what was already on its way, as it always did, without applying it. Text and images that were
-synced earlier stay on both clipboards, as at the end of a session.
+synced earlier stay on both clipboards, but not concealed ones: see "Secrets don't outlive the sync".
 
 **On** sends nothing by itself, as with connecting: only what is copied from then on. Both sides keep
 following their own clipboard's change marker while sync is off, so that what was copied meanwhile
 isn't taken for a new copy, and forget the content hash (guard 2 below) when it goes on, so that
 copying the same thing again is sent.
+
+Off and soon On again: what the host sent before it read Off can reach a viewer that is on again, which
+then applies it. That is accepted, because the user wants sync at both moments. A list or a fetch for a
+clip from before Off gets `status` 11 or a `FileCancel` with reason 11, and the user sees the usual
+message that the files are no longer there.
 
 **What it doesn't change.** Transfers the user starts (§6.4, and `FilePull`) go on: they are file
 transfer, not clipboard sync. The message grants nothing. The host's own switch, a view-only viewer's
@@ -1106,6 +1114,15 @@ A view-only viewer may send the message: it only concerns what that viewer gets.
 
 Reference bytes: off `52 00`, on `52 01`; `ClipboardCaps{text, PNG, privacy, switch, 16 MiB}` =
 `51 0f000000 00000001`.
+
+### Secrets don't outlive the sync
+
+A concealed item is removed from the receiver's clipboard by the sender's clear. After sync has gone off,
+or the session has ended, no clear can arrive any more. So at that moment each side empties its own
+clipboard if it still holds a concealed item that this session last wrote there (the check of a clear:
+the OS change marker is unchanged). This holds however the session ends, a lost connection included, and
+when Glide quits; only a crash can leave the item. Ordinary content stays. The rule needs no
+negotiation: each side applies it to its own clipboard.
 
 ### Sender rules
 
