@@ -236,7 +236,7 @@ somewhere else, and Glide lists your Tailscale devices if it's installed.
 The Mac listens on port 7420, TCP and UDP. Video uses UDP and falls back to TCP if UDP is blocked. If
 only the Mac can reach the PC, the Mac can
 [open the connection instead](docs/USER_GUIDE.md#network-model). A PC you control from a Mac listens
-on port 7421, the same way.
+on port 7421: TCP only in 0.9.7, and video over UDP too from 0.9.8 on.
 
 </details>
 
