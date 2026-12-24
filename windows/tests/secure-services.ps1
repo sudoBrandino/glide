@@ -673,20 +673,22 @@ try {
     $w = Start-SetUp
     $r = Wait-Page 'Waiting for the other computer' 'waiting'
     Check 'the set-up window is on a desktop of its own' ($r -contains 'on the screen: true' -and $r -match 'Allow another computer') $r
-    Check 'and names the account' ($r -match "for the account $([regex]::Escape((whoami))) on") $r
+    Check 'and names the account' ($r -contains 'Static: Account on this PC:' -and $r -contains "Static: $(whoami)") $r
     Check 'it has turned the services on' ((Get-Services) -eq 'Running Automatic, Running Automatic') (Get-Services)
+    Start-Sleep 1
+    $r = Wait-Page 'Waiting' 'first'
     [IO.File]::WriteAllText("$work\desktop.txt", ($r -match '^desktop ' -replace '^desktop ')[0])
     $null, $k, $null = Press-Key
     Remove-Item "$work\desktop.txt"
     Check "an administrator's ordinary programs can't open that desktop" ($k -contains "the set-up window's desktop: refused 0x80070005") $k
     $second = Start-SetUp
     Check 'a second window ends at once' ($second.WaitForExit(15000) -and $second.ExitCode -eq 6) $second.ExitCode
-    Check 'and leaves the first one alone' ((Wait-Page 'Waiting' 'waiting') -contains 'on the screen: true')
+    Check 'and leaves the first one alone' ((Wait-Page 'Waiting' 'waiting') -contains 'on the screen: true' -and (Get-Services) -eq 'Running Automatic, Running Automatic') (Get-Services)
 
     $p = Start-Pairing
     $code = Get-Code $p
-    $r = Wait-Page 'What may .Mac 6. do' 'asks'
-    Check 'it names the computer that asks, and nothing is chosen' ($r -match 'What may .Mac 6. do' -and -not ($r -match 'ticked') -and $r -contains 'Button off: Continue') $r
+    $r = Wait-Page 'What may this computer do' 'asks'
+    Check 'it names the computer that asks, and nothing is chosen' ($r -contains 'Static: Mac 6' -and -not ($r -match 'ticked') -and $r -contains 'Button off: Continue') $r
     # Space on the first box, past the second one to the field, and Enter.
     Press "_||$(($code + 1) % 1000000 | ForEach-Object ToString '000000')"
     $r = Wait-Page '^Button: Continue' 'typed'
@@ -700,7 +702,7 @@ try {
     Remove-Item "$answers\no" -ErrorAction SilentlyContinue
 
     $p = Start-Pairing
-    $r = Wait-Page 'What may .Mac 6. do' 'asks'
+    $r = Wait-Page 'What may this computer do' 'asks'
     Check 'nothing is left of the last attempt' (-not ($r -match 'ticked') -and $r -contains 'Edit: ' -and $r -contains 'Button off: Continue') $r
     Press "_||$((Get-Code $p).ToString('000000'))`$"
     $r = Wait-Page 'Press Ctrl\+Alt\+Del' 'compare'
@@ -717,12 +719,13 @@ try {
     Press '~$_'
     Check 'Esc, Enter and Space do nothing there' ((Wait-Page 'Press Ctrl' 'compare') -match 'Press Ctrl')
     New-Item "$answers\yes" | Out-Null
-    $r = Wait-Page 'is allowed' 'done'
-    Check 'it says who is allowed what' ($r -match '.Mac 6. is allowed' -and $r -contains 'Static: It can use the lock screen of this PC.') $r
+    $r = Wait-Page 'This computer is allowed' 'done'
+    Check 'it says who is allowed what' ($r -contains 'Static: Mac 6' -and $r -contains 'Static: It can use the lock screen of this PC.') $r
     Check 'and that is what the file says' ((Get-Allowed).Count -eq 1 -and (Get-Allowed)[0].lock -and -not (Get-Allowed)[0].prompts) (Get-Allowed | ConvertTo-Json -Compress)
     Press '$'
     Check 'then the window goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 0) $w.ExitCode
     Check "and the user's desktop is back" ((Get-Screen) -eq 'Default') (Get-Screen)
+    Check 'nothing keeps the next window away' (-not (Test-Path "$program\set-up.lock"))
     Check 'the services stay on' ((Get-Services) -eq 'Running Automatic, Running Automatic') (Get-Services)
     if (-not $p.Process.HasExited) { $p.Process.Kill() }
 
@@ -746,11 +749,24 @@ try {
     Get-CimInstance Win32_Process -Filter "Name='glide-secure.exe'" | Where-Object CommandLine -like '*--setup-window' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
     Check "without its window the user's desktop is back too" ($w.WaitForExit(10000) -and $w.ExitCode -eq 1 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
 
-    # Nobody was allowed: everything is as before.
+    # Nobody was allowed: everything is as before. Meanwhile a program has changed letters and pointer for everybody.
     Set-Off
+    Remove-Item "$answers\end"
+    $c = Start-Probe admin 'change', '700', $answers
+    $null = Wait-For { (Peek-Probe $c) -contains 'changed' }
     $w = Start-SetUp
-    $null = Wait-Page 'Waiting' 'waiting'
-    Press '|_'
+    $r = Wait-Page 'Waiting' 'changed'
+    # It can still have been drawing.
+    Start-Sleep 1
+    $r = Wait-Page 'Waiting' 'changed'
+    Check 'the window has its own letters all the same' ((Get-FileHash "$answers\window-first.bmp").Hash -eq (Get-FileHash "$answers\window-changed.bmp").Hash)
+    Check 'and its own pointer' ($r -match '^the pointer: \d{1,2} wide, another one') $r
+    [IO.File]::WriteAllText("$answers\end", '')
+    $null = $c.Process.WaitForExit(5000)
+    # Enter does nothing until *Cancel* has the keys.
+    Press '$'
+    Check 'Enter alone ends nothing' ((Wait-Page 'Waiting' 'waiting') -contains 'on the screen: true')
+    Press '|$'
     Check 'Cancel ends it' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
     Check 'and the services are off again' (Wait-For { (Get-Services) -eq 'Stopped Disabled, Stopped Disabled' }) (Get-Services)
     $policy = 'HKLM:\SOFTWARE\Policies\Glide'

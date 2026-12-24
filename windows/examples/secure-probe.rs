@@ -97,6 +97,7 @@ mod probe {
             // The real one: what is on it, and a picture of its desktop in FILE.
             ["set-up", file] => on_set_up(|w| {
                 controls(w);
+                pointer();
                 screenshot(file);
             }),
             // Keys for it, as from the PC's own keyboard: "_" is Space, "|" is Tab.
@@ -792,7 +793,6 @@ mod probe {
     fn look_here(file: &str) {
         use windows::core::w;
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Gdi::{GetObjectW, BITMAP};
         use windows::Win32::UI::WindowsAndMessaging::*;
         unsafe {
             let mut r = RECT::default();
@@ -803,6 +803,15 @@ mod probe {
                 }
                 None => say("no window of Glide's"),
             }
+        }
+        pointer();
+        screenshot(file);
+    }
+
+    fn pointer() {
+        use windows::Win32::Graphics::Gdi::{GetObjectW, BITMAP};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
             let (mut i, mut icon, mut b) = (CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() }, ICONINFO::default(), BITMAP::default());
             GetCursorInfo(&mut i).unwrap();
             if GetIconInfo(HICON(i.hCursor.0), &mut icon).is_ok() {
@@ -810,7 +819,6 @@ mod probe {
             }
             say(format!("the pointer: {} wide, {}", b.bmWidth, if i.hCursor == LoadCursorW(None, IDC_ARROW).unwrap() { "Windows' arrow" } else { "another one" }));
         }
-        screenshot(file);
     }
 
     /// Of the desktop that this thread is on.
@@ -863,6 +871,9 @@ mod probe {
                 AddFontResourceW(PCWSTR(f.as_ptr()));
             }
             SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).unwrap();
+        }
+    }
+
     fn desktop_name(d: HDESK) -> String {
         let (mut b, mut n) = ([0u16; 64], 0);
         match unsafe { GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(b.as_mut_ptr().cast()), 128, Some(&mut n)) } {
@@ -924,7 +935,8 @@ mod probe {
                 let n = GetClassNameW(c, &mut class) as usize;
                 let len = SendMessageW(c, WM_GETTEXT, Some(WPARAM(text.len())), Some(LPARAM(text.as_mut_ptr() as isize))).0 as usize;
                 let (class, text) = (String::from_utf16_lossy(&class[..n]), String::from_utf16_lossy(&text[..len]));
-                let ticked = SendMessageW(c, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1;
+                // The window draws them itself, and keeps there what it draws.
+                let ticked = GetWindowLongPtrW(c, GWLP_USERDATA) == 1;
                 let off = !IsWindowEnabled(c).as_bool();
                 say(format!("{class}{}{}: {text}", if class == "Button" && ticked { " ticked" } else { "" }, if off { " off" } else { "" }));
             }

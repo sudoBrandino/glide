@@ -39,6 +39,12 @@ pub struct Pages {
     n: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tick {
+    Lock,
+    Prompts,
+}
+
 /// One of the two boxes to tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
@@ -47,18 +53,28 @@ pub struct Choice {
     pub on: bool,
 }
 
+/// One paragraph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// Glide's own words.
+    Own(String),
+    /// A name that came from elsewhere, with what it is. It gets a place of its own: any program can decide how letters look
+    /// that Glide's font doesn't have, and then it could change the words beside it.
+    Name(&'static str, String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Page {
     /// Another one for each computer that asks: what is ticked and typed belongs to it.
     pub attempt: u32,
-    pub title: String,
+    pub title: &'static str,
     /// What went wrong before.
     pub notice: Option<&'static str>,
-    pub text: Vec<String>,
+    pub text: Vec<Part>,
     /// The lock screen, then administrator prompts.
     pub choices: Option<[Choice; 2]>,
     /// The line above the field for the code. None: no field.
-    pub code: Option<String>,
+    pub code: Option<&'static str>,
     /// Whether *Continue* can be clicked. None: it isn't there.
     pub go_on: Option<bool>,
     pub close: &'static str,
@@ -119,9 +135,13 @@ impl Pages {
     }
 
     /// The person ticks a box, or takes the tick away.
-    pub fn choose(&mut self, may: Permissions) {
+    pub fn tick(&mut self, what: Tick) {
         if matches!(self.step, Step::Asks { .. }) {
-            self.may = may;
+            let box_ = match what {
+                Tick::Lock => &mut self.may.lock,
+                Tick::Prompts => &mut self.may.prompts,
+            };
+            *box_ = !*box_;
         }
     }
 
@@ -154,19 +174,21 @@ impl Pages {
     }
 
     pub fn page(&self) -> Page {
-        let page = |title: String, text: Vec<String>| Page { attempt: self.n, title, notice: None, text, choices: None, code: None, go_on: None, close: if self.over() { "Close" } else { "Cancel" } };
-        let account = format!("This is for the account {} on this PC.", self.account);
+        let own = |t: &str| Part::Own(t.into());
+        let page = |title, text| Page { attempt: self.n, title, notice: None, text, choices: None, code: None, go_on: None, close: if self.over() { "Close" } else { "Cancel" } };
+        let account = Part::Name("Account on this PC:", self.account.clone());
+        let computer = |name: &String| Part::Name("Computer:", name.clone());
         match &self.step {
-            Step::Opening => page("Administrator prompts and lock screen".into(), vec!["One moment\u{2026}".into()]),
+            Step::Opening => page("Administrator prompts and lock screen", vec![own("One moment\u{2026}")]),
             Step::Waiting(failed) => Page {
                 notice: failed.map(failure),
                 ..page(
-                    "Allow another computer".into(),
+                    "Allow another computer",
                     vec![
-                        "Another computer can use this PC's lock screen and answer its administrator prompts through Glide, if you allow it here.".into(),
+                        own("Another computer can use this PC's lock screen and answer its administrator prompts through Glide, if you allow it here."),
+                        own("On the other computer, connect to this PC with Glide and choose \u{201C}Administrator prompts and lock screen\u{2026}\u{201D} there. It shows a code, which you type here."),
                         account,
-                        "On the other computer, connect to this PC with Glide and choose \u{201C}Administrator prompts and lock screen\u{2026}\u{201D} there. It shows a code, which you type here.".into(),
-                        "Waiting for the other computer\u{2026}".into(),
+                        own("Waiting for the other computer\u{2026}"),
                     ],
                 )
             },
@@ -174,35 +196,35 @@ impl Pages {
                 let sent = matches!(self.step, Step::Sent { .. });
                 Page {
                     choices: Some([Choice { label: LOCK, means: LOCK_MEANS, on: self.may.lock }, Choice { label: PROMPTS, means: PROMPTS_MEANS, on: self.may.prompts }]),
-                    code: Some("Type the code that the other computer is showing:".into()),
+                    code: Some("Type the code that the other computer is showing:"),
                     go_on: Some(!sent && self.ready().is_some()),
-                    ..page(format!("What may \u{201C}{name}\u{201D} do?"), vec![account, "Any computer can call itself that. If none is showing you a code right now, click Cancel.".into()])
+                    ..page("What may this computer do?", vec![computer(name), account, own("Any computer can call itself that. If yours isn't showing a code right now, click Cancel.")])
                 }
             }
             Step::Compares { name } => page(
-                "Now check it from the other side".into(),
+                "Now check it from the other side",
                 vec![
-                    "1.  Press Ctrl+Alt+Del on this PC's keyboard.".into(),
-                    format!("2.  At the top of that screen, Glide shows \u{201C}{name}\u{201D} and a code. Compare it with the one on the other computer."),
-                    "3.  Answer on the other computer whether they are the same.".into(),
-                    "4.  Press Esc here to come back.".into(),
-                    "No code at the top of that screen? Then something is wrong: answer that it doesn't match.".into(),
+                    computer(name),
+                    own("1.  Press Ctrl+Alt+Del on this PC's keyboard. Glide shows a code there."),
+                    own("2.  Compare it with the code on the other computer, and answer there whether they are the same."),
+                    own("3.  Press Esc here to come back."),
+                    own("If Glide shows no code there, something is wrong. Then answer that they differ."),
                 ],
             ),
             Step::Done { name } => page(
-                format!("\u{201C}{name}\u{201D} is allowed"),
+                "This computer is allowed",
                 vec![
-                    match (self.given.lock, self.given.prompts) {
+                    computer(name),
+                    account,
+                    own(match (self.given.lock, self.given.prompts) {
                         (true, true) => "It can use the lock screen and answer administrator prompts on this PC.",
                         (true, false) => "It can use the lock screen of this PC.",
                         _ => "It can answer administrator prompts on this PC.",
-                    }
-                    .into(),
-                    account,
-                    "You can take that back at any time in Glide's settings on this PC.".into(),
+                    }),
+                    own("You can take that back at any time in Glide's settings on this PC."),
                 ],
             ),
-            Step::Over(why) => page(if *why == Over::Closed(Closed::Policy) { "Turned off on this PC" } else { "Nothing was allowed" }.into(), vec![over(*why).into()]),
+            Step::Over(why) => page(if *why == Over::Closed(Closed::Policy) { "Turned off on this PC" } else { "Nothing was allowed" }, vec![own(over(*why))]),
         }
     }
 }
@@ -241,6 +263,8 @@ mod tests {
     const NONE: Permissions = Permissions { prompts: false, lock: false };
     const LOCK_ONLY: Permissions = Permissions { prompts: false, lock: true };
 
+    const ENDS: [Closed; 9] = [Closed::NotAtThePc, Closed::Policy, Closed::Busy, Closed::NoBroker, Closed::Version, Closed::TooManyFailures, Closed::Contested, Closed::TimedOut, Closed::Covered];
+
     fn asked(n: u32) -> ToWindow {
         ToWindow::Asks { n, name: Text::new("Studio Mac") }
     }
@@ -255,39 +279,46 @@ mod tests {
         p.told(asked(n), |name| name.to_uppercase());
     }
 
+    fn says(p: &Pages, part: Part) -> bool {
+        p.page().text.contains(&part)
+    }
+
     #[test]
     fn from_the_question_to_the_end() {
         let mut p = open();
-        assert!(p.page().text.iter().any(|t| t.contains("PC\\Kim")));
+        let (kim, mac) = (Part::Name("Account on this PC:", "PC\\Kim".into()), Part::Name("Computer:", "STUDIO MAC".into()));
+        assert!(says(&p, kim.clone()));
         assert_eq!((p.page().go_on, p.page().code), (None, None));
         asks(&mut p, 4);
-        let page = p.page();
-        assert_eq!(page.title, "What may \u{201C}STUDIO MAC\u{201D} do?", "as the line shows it later");
-        assert!(page.choices.unwrap().iter().all(|c| !c.on), "both are off");
-        assert_eq!((page.go_on, p.go_on()), (Some(false), None));
+        assert!(says(&p, mac.clone()) && says(&p, kim), "the name as the line shows it later");
+        assert!(p.page().choices.unwrap().iter().all(|c| !c.on), "both are off");
+        assert_eq!((p.page().go_on, p.go_on()), (Some(false), None));
         p.type_code("123 456");
         assert_eq!(p.go_on(), None, "nothing chosen");
-        p.choose(LOCK_ONLY);
-        assert_eq!(p.page().go_on, Some(true));
+        p.tick(Tick::Prompts);
+        assert_eq!(p.page().choices.unwrap().map(|c| c.on), [false, true]);
+        p.tick(Tick::Prompts);
+        p.tick(Tick::Lock);
+        assert_eq!((p.page().choices.unwrap().map(|c| c.on), p.page().go_on), ([true, false], Some(true)));
         assert_eq!(p.go_on(), Some(FromWindow::Typed { n: 4, code: 123_456, may: LOCK_ONLY }));
         // Once, and what is ticked now doesn't change it any more.
-        p.choose(Permissions { prompts: true, lock: true });
-        assert_eq!((p.go_on(), p.page().go_on), (None, Some(false)));
+        p.tick(Tick::Prompts);
+        assert_eq!((p.go_on(), p.page().go_on, p.may), (None, Some(false), LOCK_ONLY));
         p.told(ToWindow::Compare { n: 4 }, |_| unreachable!());
-        assert!(p.page().text[1].contains("STUDIO MAC") && !p.page().text.concat().contains("123"));
+        assert!(says(&p, mac.clone()) && !format!("{:?}", p.page()).contains("123"));
         assert_eq!(p.page().close, "Cancel");
         p.told(ToWindow::Done { n: 4 }, |_| unreachable!());
-        assert_eq!((p.page().title, p.page().text.remove(0)), ("\u{201C}STUDIO MAC\u{201D} is allowed".into(), "It can use the lock screen of this PC.".into()));
+        assert!(p.allowed() && says(&p, mac) && says(&p, Part::Own("It can use the lock screen of this PC.".into())));
         // The service hangs up after that, which is no failure.
         p.stop(Over::NoService);
-        assert!(p.over() && p.page().title.ends_with("allowed") && p.page().close == "Close");
+        assert!(p.over() && p.allowed() && p.page().close == "Close");
     }
 
     #[test]
     fn only_six_digits_are_a_code() {
         let mut p = open();
         asks(&mut p, 1);
-        p.choose(LOCK_ONLY);
+        p.tick(Tick::Lock);
         for (text, code) in [("", None), ("12345", None), ("1234567", None), ("+12345", None), ("12a456", None), ("\u{0661}23456", None), ("000 007", Some(7)), (" 999999 ", Some(999_999))] {
             p.type_code(text);
             assert_eq!(p.ready(), code, "{text:?}");
@@ -299,21 +330,63 @@ mod tests {
     fn nothing_chosen_or_typed_counts_for_the_next_one() {
         let mut p = open();
         asks(&mut p, 1);
-        p.choose(Permissions { prompts: true, lock: true });
+        p.tick(Tick::Lock);
+        p.tick(Tick::Prompts);
         p.type_code("123456");
         p.told(ToWindow::Failed { n: 1, why: Failure::NotTyped }, |_| unreachable!());
         assert!(p.page().notice.is_some());
         // Nobody asks: there is nothing to choose for.
-        p.choose(LOCK_ONLY);
+        p.tick(Tick::Lock);
         p.type_code("123456");
         assert_eq!(p.go_on(), None);
         asks(&mut p, 2);
         assert_eq!((p.go_on(), p.page().notice, p.may, p.code), (None, None, NONE, String::new()));
     }
 
+    /// Everything that it says itself is there in Glide's own letters.
+    #[test]
+    fn our_letters_are_enough() {
+        use super::super::letters::{REGULAR, STRONG};
+        use skrifa::{FontRef, MetadataProvider};
+        let mut all = String::new();
+        let mut add = |p: &Pages| {
+            let page = p.page();
+            for t in &page.text {
+                all += match t {
+                    Part::Own(t) => t,
+                    Part::Name(label, _) => label,
+                };
+            }
+            page.choices.iter().flatten().for_each(|c| all += &format!("{}{}", c.label, c.means));
+            all += &format!("{}{}{}{}", page.title, page.close, page.notice.unwrap_or_default(), page.code.unwrap_or_default());
+        };
+        let mut p = Pages::default();
+        add(&p);
+        p = open();
+        for why in [Failure::WrongCode, Failure::NotTyped, Failure::NotConfirmed, Failure::NotSaved] {
+            asks(&mut p, 1);
+            add(&p);
+            p.told(ToWindow::Failed { n: 1, why }, |_| unreachable!());
+            add(&p);
+        }
+        for m in [ToWindow::Compare { n: 1 }, ToWindow::Done { n: 1 }] {
+            p.told(m, |_| unreachable!());
+            add(&p);
+        }
+        ENDS.map(Over::Closed).into_iter().chain([Over::NoService]).for_each(|why| {
+            let mut p = open();
+            p.stop(why);
+            add(&p);
+        });
+        for font in [REGULAR, STRONG] {
+            let map = FontRef::new(font).unwrap().charmap();
+            assert_eq!(all.chars().filter(|c| map.map(*c).is_none()).collect::<String>(), "");
+        }
+    }
+
     #[test]
     fn after_the_end_nothing_changes() {
-        for why in [Closed::NotAtThePc, Closed::Policy, Closed::Busy, Closed::NoBroker, Closed::Version, Closed::TooManyFailures, Closed::Contested, Closed::TimedOut, Closed::Covered] {
+        for why in ENDS {
             let mut p = open();
             asks(&mut p, 1);
             p.told(ToWindow::Closed(why), |_| unreachable!());

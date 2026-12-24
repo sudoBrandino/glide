@@ -5,15 +5,18 @@
 //! user's desktop afterwards, also when the second one has crashed. That one has the window.
 
 use super::io::{security, Access, Conn};
+use super::letters::{Font, Letters, Weight};
 use super::lib::library;
 use super::line::shown_name;
-use super::{start, wide, wts, Result, PIPE_C, SYSTEM_SID};
-use crate::secure::broker::Permissions;
-use crate::secure::pages::{Over, Page, Pages};
+use super::{failed, files, scm, start, wide, wts, Result, PIPE_C, SYSTEM_SID};
+use crate::secure::pages::{Over, Page, Pages, Part, Tick};
 use crate::secure::pipe_b::SIZE;
 use crate::secure::pipe_c::{Closed, FromWindow, ToWindow, VERSION};
+use crate::secure::pointer;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::os::windows::fs::OpenOptionsExt;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,11 +25,12 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::Authorization::SE_WINDOW_OBJECT;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::{GetCurrentThreadId, GetExitCodeProcess, WaitForSingleObject, INFINITE};
-use windows::Win32::UI::Controls::EM_LIMITTEXT;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 library!(User32, "user32.dll", {
@@ -44,6 +48,9 @@ library!(User32, "user32.dll", {
     SetWindowPos: fn(HWND, HWND, i32, i32, i32, i32, SET_WINDOW_POS_FLAGS) -> BOOL,
     SetForegroundWindow: fn(HWND) -> BOOL,
     SetFocus: fn(HWND) -> HWND,
+    GetFocus: fn() -> HWND,
+    GetWindowLongPtrW: fn(HWND, WINDOW_LONG_PTR_INDEX) -> isize,
+    SetWindowLongPtrW: fn(HWND, WINDOW_LONG_PTR_INDEX, isize) -> isize,
     EnableWindow: fn(HWND, BOOL) -> BOOL,
     GetWindowTextW: fn(HWND, *mut u16, i32) -> i32,
     SendMessageW: fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
@@ -55,7 +62,8 @@ library!(User32, "user32.dll", {
     SetTimer: fn(HWND, usize, u32, *const c_void) -> usize,
     GetSystemMetrics: fn(SYSTEM_METRICS_INDEX) -> i32,
     GetDpiForSystem: fn() -> u32,
-    LoadCursorW: fn(HINSTANCE, PCWSTR) -> HCURSOR,
+    CreateCursor: fn(HINSTANCE, i32, i32, i32, i32, *const c_void, *const c_void) -> HCURSOR,
+    SetCursor: fn(HCURSOR) -> HCURSOR,
     BeginPaint: fn(HWND, *mut PAINTSTRUCT) -> HDC,
     EndPaint: fn(HWND, *const PAINTSTRUCT) -> BOOL,
     InvalidateRect: fn(HWND, *const RECT, BOOL) -> BOOL,
@@ -63,17 +71,18 @@ library!(User32, "user32.dll", {
     ReleaseDC: fn(HWND, HDC) -> i32,
     FillRect: fn(HDC, *const RECT, HBRUSH) -> i32,
     DrawTextW: fn(HDC, *const u16, i32, *mut RECT, DRAW_TEXT_FORMAT) -> i32,
-    GetSysColor: fn(SYS_COLOR_INDEX) -> u32,
-    GetSysColorBrush: fn(SYS_COLOR_INDEX) -> HBRUSH,
 });
 
 library!(Gdi32, "gdi32.dll", {
-    CreateFontIndirectW: fn(*const LOGFONTW) -> HFONT,
     CreateSolidBrush: fn(COLORREF) -> HBRUSH,
     SelectObject: fn(HDC, HGDIOBJ) -> HGDIOBJ,
     DeleteObject: fn(HGDIOBJ) -> BOOL,
     SetTextColor: fn(HDC, COLORREF) -> COLORREF,
     SetBkColor: fn(HDC, COLORREF) -> COLORREF,
+    SetBkMode: fn(HDC, i32) -> i32,
+    CreatePen: fn(PEN_STYLE, i32, COLORREF) -> HPEN,
+    RoundRect: fn(HDC, i32, i32, i32, i32, i32, i32) -> BOOL,
+    Polyline: fn(HDC, *const POINT, i32) -> BOOL,
 });
 
 /// Administrators own the desktop, and only they and SYSTEM get in. In the token of an administrator's ordinary programs
@@ -93,10 +102,6 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const LOOK: u32 = 100;
 /// When nothing more can come, the window closes by itself after so long: nobody can use the PC from away meanwhile.
 const LINGER: Duration = Duration::from_secs(300);
-
-fn failed(what: &str) -> String {
-    format!("{what}: {}", windows::core::Error::from_thread())
-}
 
 // ---- the desktop ----
 
@@ -165,17 +170,32 @@ fn give_back(user: User32, own: HDESK) {
 /// The first process.
 pub fn run() -> Result<u8> {
     let user = User32::load()?;
+    // Another desktop would cover the one of the window that is open, and end what goes on there. And only one of them may
+    // turn the services on and off.
+    let Some(_alone) = alone()? else { return Ok(BUSY) };
     // Whoever manages the PC has the last word: then nothing is turned on.
-    let turned_on = wts::policy().allows() && super::scm::turn_on()?;
-    // Another desktop would cover the one of the window that is open, and end what goes on there.
-    if matches!(Conn::open_if_free(PIPE_C, SYSTEM_SID), Ok(None)) {
-        return Ok(BUSY);
-    }
-    let allowed = on_own_desktop(user);
-    if turned_on && !matches!(allowed, Ok(true)) {
-        super::scm::turn_off()?;
+    let turn_on = wts::policy().allows() && scm::are_off()?;
+    let allowed = if turn_on { scm::turn_on() } else { Ok(()) }.and_then(|()| on_own_desktop(user));
+    // Also when only one of them could be turned on.
+    if turn_on && !matches!(allowed, Ok(true)) {
+        let off = scm::turn_off();
+        return allowed.and(off).map(|()| NOT_ALLOWED);
     }
     allowed.map(|yes| if yes { ALLOWED } else { NOT_ALLOWED })
+}
+
+/// Until this is dropped, no other one gets it. None: another one has it. Only administrators can write in the program's
+/// folder, so nobody else can keep it.
+fn alone() -> Result<Option<File>> {
+    let file = files::program()?.with_file_name("set-up.lock");
+    let mut how = OpenOptions::new();
+    // Windows deletes it, whatever ends this program.
+    how.create(true).truncate(true).write(true).access_mode(GENERIC_WRITE.0 | DELETE.0).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
+    match how.open(&file) {
+        Ok(f) => Ok(Some(f)),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
 }
 
 fn on_own_desktop(user: User32) -> Result<bool> {
@@ -252,9 +272,21 @@ const USE_LOCK: u32 = 10;
 const USE_PROMPTS: u32 = 11;
 const CODE: u32 = 20;
 const TEXT: u32 = 30;
+/// Two clicks in a short time come as one of each.
+const CLICKED: u32 = BN_CLICKED;
+const AGAIN: u32 = BN_DOUBLECLICKED;
 
+/// Colours of its own: any program of the user can change Windows' ones for all others, also to white on white.
 /// Behind the card: the colour of the line on the secure screen.
 const BACK: COLORREF = COLORREF(0x0050_2A10);
+const CARD: COLORREF = COLORREF(0x00FF_FFFF);
+const INK: COLORREF = COLORREF(0x002B_1F1A);
+const ACCENT: COLORREF = COLORREF(0x00A6_5400);
+const PRESSED: COLORREF = COLORREF(0x007D_3C00);
+/// Around a box, a button and the field.
+const FRAME: COLORREF = COLORREF(0x008C_8078);
+const PALE: COLORREF = COLORREF(0x00F0_EBE8);
+const OFF: COLORREF = COLORREF(0x0080_746E);
 
 /// What the window's procedure has to know. Windows calls it in the middle of other calls, so it changes nothing.
 #[derive(Clone, Copy)]
@@ -262,7 +294,82 @@ struct Canvas {
     user: User32,
     gdi: Gdi32,
     back: HBRUSH,
+    paper: HBRUSH,
+    pointer: HCURSOR,
     card: RECT,
+    /// Around the field for the code.
+    field: RECT,
+    dpi: i32,
+}
+
+impl Canvas {
+    fn px(&self, n: i32) -> i32 {
+        (n * self.dpi / 96).max(1)
+    }
+
+    /// A box with round corners.
+    unsafe fn shape(&self, dc: HDC, r: RECT, inside: COLORREF, line: COLORREF, width: i32) {
+        unsafe {
+            let (brush, pen) = ((self.gdi.CreateSolidBrush)(inside), (self.gdi.CreatePen)(PS_INSIDEFRAME, self.px(width), line));
+            let old = [(self.gdi.SelectObject)(dc, brush.into()), (self.gdi.SelectObject)(dc, pen.into())];
+            let round = self.px(8);
+            let _ = (self.gdi.RoundRect)(dc, r.left, r.top, r.right, r.bottom, round, round);
+            for (old, new) in old.into_iter().zip([HGDIOBJ::from(brush), pen.into()]) {
+                (self.gdi.SelectObject)(dc, old);
+                let _ = (self.gdi.DeleteObject)(new);
+            }
+        }
+    }
+
+    /// A button or a box to tick. Windows would draw them with letters and colours that aren't ours.
+    unsafe fn button(&self, d: &DRAWITEMSTRUCT) {
+        let is = |s: windows::Win32::UI::Controls::ODS_FLAGS| d.itemState.0 & s.0 != 0;
+        let (dc, r, px) = (d.hDC, d.rcItem, |n| self.px(n));
+        let smaller = |r: RECT, n| RECT { left: r.left + n, top: r.top + n, right: r.right - n, bottom: r.bottom - n };
+        let mut text = [0u16; 64];
+        unsafe {
+            (self.user.FillRect)(dc, &r, self.paper);
+            if is(ODS_FOCUS) {
+                self.shape(dc, r, CARD, INK, 2);
+            }
+            let (mut at, color, how);
+            if [USE_LOCK, USE_PROMPTS].contains(&d.CtlID) {
+                let (left, size) = (r.left + px(ROUND), px(BOX));
+                let top = (r.top + r.bottom - size) / 2;
+                let square = RECT { left, top, right: left + size, bottom: top + size };
+                if (self.user.GetWindowLongPtrW)(d.hwndItem, GWLP_USERDATA) != 0 {
+                    self.shape(dc, square, ACCENT, ACCENT, 1);
+                    let pen = (self.gdi.CreatePen)(PS_SOLID, px(2), CARD);
+                    let old = (self.gdi.SelectObject)(dc, pen.into());
+                    let tick = [(4, 9), (8, 13), (14, 5)].map(|(x, y)| POINT { x: left + px(x), y: top + px(y) });
+                    let _ = (self.gdi.Polyline)(dc, tick.as_ptr(), 3);
+                    (self.gdi.SelectObject)(dc, old);
+                    let _ = (self.gdi.DeleteObject)(pen.into());
+                } else {
+                    self.shape(dc, square, if is(ODS_SELECTED) { PALE } else { CARD }, FRAME, 2);
+                }
+                (at, color, how) = (RECT { left: square.right + px(BESIDE), ..r }, INK, DT_LEFT);
+            } else {
+                let main = d.CtlID == CONTINUE;
+                let (inside, line, ink) = match (is(ODS_DISABLED), is(ODS_SELECTED)) {
+                    (true, _) => (PALE, PALE, OFF),
+                    (_, true) if main => (PRESSED, PRESSED, CARD),
+                    _ if main => (ACCENT, ACCENT, CARD),
+                    (_, true) => (PALE, FRAME, INK),
+                    _ => (CARD, FRAME, INK),
+                };
+                self.shape(dc, smaller(r, px(ROUND)), inside, line, 1);
+                (at, color, how) = (r, ink, DT_CENTER);
+            }
+            let font = HFONT((self.user.SendMessageW)(d.hwndItem, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut c_void);
+            let old = (self.gdi.SelectObject)(dc, font.into());
+            (self.gdi.SetBkMode)(dc, TRANSPARENT.0 as i32);
+            (self.gdi.SetTextColor)(dc, color);
+            let n = (self.user.GetWindowTextW)(d.hwndItem, text.as_mut_ptr(), text.len() as i32);
+            (self.user.DrawTextW)(dc, text.as_ptr(), n, &mut at, how | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            (self.gdi.SelectObject)(dc, old);
+        }
+    }
 }
 
 /// What it was told, for the loop.
@@ -283,20 +390,40 @@ unsafe extern "system" fn procedure(window: HWND, m: u32, wp: WPARAM, lp: LPARAM
     // SAFETY: Windows passes a valid window, and what the message says that it passes.
     unsafe {
         match m {
-            WM_COMMAND => push(Event::Command(wp.0 as u32 & 0xFFFF, wp.0 as u32 >> 16)),
+            WM_COMMAND => {
+                let (id, what) = (wp.0 as u32 & 0xFFFF, wp.0 as u32 >> 16);
+                if id == CODE && [EN_SETFOCUS, EN_KILLFOCUS].contains(&what) {
+                    // The frame around it.
+                    let _ = (c.user.InvalidateRect)(window, &c.field, false.into());
+                }
+                push(Event::Command(id, what));
+            }
             WM_CLOSE => push(Event::Command(CLOSE, 0)),
             WM_PAINT => {
                 let mut p = PAINTSTRUCT::default();
                 let dc = (c.user.BeginPaint)(window, &mut p);
                 (c.user.FillRect)(dc, &p.rcPaint, c.back);
-                (c.user.FillRect)(dc, &c.card, (c.user.GetSysColorBrush)(COLOR_WINDOW));
+                (c.user.FillRect)(dc, &c.card, c.paper);
+                if c.field.right > c.field.left {
+                    let focus = (c.user.GetWindowLongPtrW)((c.user.GetFocus)(), GWLP_ID) == CODE as isize;
+                    c.shape(dc, c.field, CARD, if focus { INK } else { FRAME }, 2);
+                }
                 let _ = (c.user.EndPaint)(window, &p);
             }
-            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT => {
                 let dc = HDC(wp.0 as *mut c_void);
-                (c.gdi.SetTextColor)(dc, COLORREF((c.user.GetSysColor)(COLOR_WINDOWTEXT)));
-                (c.gdi.SetBkColor)(dc, COLORREF((c.user.GetSysColor)(COLOR_WINDOW)));
-                return LRESULT((c.user.GetSysColorBrush)(COLOR_WINDOW).0 as isize);
+                (c.gdi.SetTextColor)(dc, INK);
+                (c.gdi.SetBkColor)(dc, CARD);
+                return LRESULT(c.paper.0 as isize);
+            }
+            WM_DRAWITEM => {
+                c.button(&*(lp.0 as *const DRAWITEMSTRUCT));
+                return LRESULT(1);
+            }
+            // The controls ask this window first.
+            WM_SETCURSOR => {
+                (c.user.SetCursor)(c.pointer);
+                return LRESULT(1);
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
                 push(Event::Layout);
@@ -319,18 +446,28 @@ struct Item {
 }
 
 /// Size and weight of the letters: title, what matters, everything else, the code.
-const FONTS: [(i32, i32); 4] = [(22, 600), (15, 600), (15, 400), (30, 600)];
+const FONTS: [(i32, Weight); 4] = [(22, Weight::Strong), (15, Weight::Strong), (15, Weight::Regular), (30, Weight::Strong)];
 const TITLE: usize = 0;
 const STRONG: usize = 1;
 const PLAIN: usize = 2;
 const DIGITS: usize = 3;
+/// For a name that ours don't have all letters for.
+const OTHER: usize = 4;
+/// Lines that a name can have.
+const LINES: i32 = 3;
+/// Around a button or a box to tick, for the frame that says that it has the keys.
+const ROUND: i32 = 4;
+/// The box to tick, and what is between it and its text.
+const BOX: i32 = 18;
+const BESIDE: i32 = 10;
 
 struct Ui {
     user: User32,
     gdi: Gdi32,
     window: HWND,
     module: HINSTANCE,
-    fonts: Vec<HFONT>,
+    letters: Letters,
+    fonts: Vec<Font>,
     controls: Vec<(u32, HWND)>,
     /// What the controls were made for.
     drawn: Option<Page>,
@@ -345,8 +482,13 @@ impl Ui {
         // SAFETY: all names end with 0, the class outlives the call, and `procedure` has the right form.
         unsafe {
             let module: HINSTANCE = GetModuleHandleW(None).map_err(|e| format!("this program: {e}"))?.into();
-            CANVAS.set(Some(Canvas { user, gdi, back: (gdi.CreateSolidBrush)(BACK), card: RECT::default() }));
-            let class = WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: module, lpszClassName: w!("GlideSetup"), hCursor: (user.LoadCursorW)(HINSTANCE::default(), IDC_ARROW), ..Default::default() };
+            let (size, stays, white) = pointer::arrow((user.GetSystemMetrics)(SM_CXCURSOR));
+            let pointer = (user.CreateCursor)(module, 0, 0, size, size, stays.as_ptr().cast(), white.as_ptr().cast());
+            if pointer.is_invalid() {
+                return Err(failed("a pointer"));
+            }
+            CANVAS.set(Some(Canvas { user, gdi, back: (gdi.CreateSolidBrush)(BACK), paper: (gdi.CreateSolidBrush)(CARD), pointer, card: RECT::default(), field: RECT::default(), dpi: 96 }));
+            let class = WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: module, lpszClassName: w!("GlideSetup"), hCursor: pointer, ..Default::default() };
             if (user.RegisterClassW)(&class) == 0 {
                 return Err(failed("the window"));
             }
@@ -354,7 +496,7 @@ impl Ui {
             if window.is_invalid() {
                 return Err(failed("the window"));
             }
-            Ok(Ui { user, gdi, window, module, fonts: vec![], controls: vec![], drawn: None, width: (user.GetSystemMetrics)(SM_CXSCREEN), dpi: (user.GetDpiForSystem)() })
+            Ok(Ui { user, gdi, window, module, letters: Letters::load()?, fonts: vec![], controls: vec![], drawn: None, width: (user.GetSystemMetrics)(SM_CXSCREEN), dpi: (user.GetDpiForSystem)() })
         }
     }
 
@@ -367,6 +509,15 @@ impl Ui {
         let same = self.drawn.as_ref().is_some_and(|d| d.attempt == page.attempt && d.title == page.title && d.notice == page.notice && d.text == page.text && d.choices.is_some() == page.choices.is_some());
         if !same {
             self.lay_out(&page)?;
+        }
+        for (c, h) in page.choices.iter().flatten().zip([USE_LOCK, USE_PROMPTS].map(|id| self.control(id))) {
+            let Some(h) = h else { continue };
+            // SAFETY: this thread made the control, and nothing else uses that number of it.
+            unsafe {
+                if (self.user.SetWindowLongPtrW)(h, GWLP_USERDATA, c.on as isize) != c.on as isize {
+                    let _ = (self.user.InvalidateRect)(h, std::ptr::null(), false.into());
+                }
+            }
         }
         if let (Some(yes), Some(h)) = (page.go_on, self.control(CONTINUE)) {
             // SAFETY: this thread made the control.
@@ -383,7 +534,6 @@ impl Ui {
             for (_, h) in self.controls.drain(..) {
                 let _ = (user.DestroyWindow)(h);
             }
-            self.forget_fonts();
             // What was on its way from the controls before.
             EVENTS.with_borrow_mut(Vec::clear);
             let metric = |m| (user.GetSystemMetrics)(m);
@@ -392,12 +542,12 @@ impl Ui {
             self.width = width;
             // Smaller where it wouldn't fit.
             let mut dpi = self.dpi as i32;
-            let (items, size) = loop {
-                self.forget_fonts();
-                self.fonts = FONTS.iter().map(|(size, weight)| self.font(size * dpi / 96, *weight)).collect();
-                let (items, size) = self.items(page, dpi, width);
+            let (items, field, size) = loop {
+                self.fonts = FONTS.iter().map(|(size, weight)| self.letters.font(size * dpi / 96, *weight)).collect::<Result<_>>()?;
+                self.fonts.push(self.letters.any(FONTS[STRONG].0 * dpi / 96, Weight::Strong));
+                let (items, field, size) = self.items(page, dpi, width);
                 if size.cy <= height || dpi < 60 {
-                    break (items, size);
+                    break (items, field, size);
                 }
                 dpi = dpi * 9 / 10;
             };
@@ -405,6 +555,8 @@ impl Ui {
             let (x, y) = ((width - size.cx) / 2 - left, ((height - size.cy) / 2).max(0) - top);
             let mut c = CANVAS.get().expect("set in `new`");
             c.card = RECT { left: x, top: y, right: x + size.cx, bottom: y + size.cy };
+            c.field = RECT { left: x + field.left, top: y + field.top, right: x + field.right, bottom: y + field.bottom };
+            c.dpi = dpi;
             CANVAS.set(Some(c));
             (user.SetWindowPos)(self.window, HWND_TOP, left, top, metric(SM_CXVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN), SWP_SHOWWINDOW).ok().map_err(|e| format!("the window: {e}"))?;
             for i in items {
@@ -413,7 +565,7 @@ impl Ui {
                 if h.is_invalid() {
                     return Err(failed("a control"));
                 }
-                (user.SendMessageW)(h, WM_SETFONT, WPARAM(self.fonts[i.font].0 as usize), LPARAM(1));
+                (user.SendMessageW)(h, WM_SETFONT, WPARAM(self.fonts[i.font].font.0 as usize), LPARAM(1));
                 self.controls.push((i.id, h));
             }
             if let Some(h) = self.control(CODE) {
@@ -428,25 +580,11 @@ impl Ui {
         Ok(())
     }
 
-    unsafe fn forget_fonts(&mut self) {
-        for f in self.fonts.drain(..) {
-            let _ = unsafe { (self.gdi.DeleteObject)(f.into()) };
-        }
-    }
-
-    unsafe fn font(&self, height: i32, weight: i32) -> HFONT {
-        let mut f = LOGFONTW { lfHeight: -height.max(1), lfWeight: weight, lfCharSet: DEFAULT_CHARSET, lfQuality: CLEARTYPE_QUALITY, ..Default::default() };
-        for (to, c) in f.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
-            *to = c;
-        }
-        unsafe { (self.gdi.CreateFontIndirectW)(&f) }
-    }
-
     /// How high and wide this text is, in lines of at most `width`.
     unsafe fn measure(&self, text: &[u16], font: usize, width: i32) -> SIZE {
         unsafe {
             let dc = (self.user.GetDC)(self.window);
-            let old = (self.gdi.SelectObject)(dc, self.fonts[font].into());
+            let old = (self.gdi.SelectObject)(dc, self.fonts[font].font.into());
             let mut r = RECT { left: 0, top: 0, right: width, bottom: 0 };
             (self.user.DrawTextW)(dc, text.as_ptr(), -1, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
             (self.gdi.SelectObject)(dc, old);
@@ -455,65 +593,69 @@ impl Ui {
         }
     }
 
-    /// The controls from top to bottom, which is also the order of the Tab key, and the size of the card.
-    unsafe fn items(&self, page: &Page, dpi: i32, screen: i32) -> (Vec<Item>, SIZE) {
+    /// The controls from top to bottom, which is also the order of the Tab key, the frame of the field, and the size of the card.
+    unsafe fn items(&self, page: &Page, dpi: i32, screen: i32) -> (Vec<Item>, RECT, SIZE) {
         let px = |n: i32| n * dpi / 96;
         let card = px(600).min(screen);
         let (edge, mut y, mut items) = (px(32), px(28), vec![]);
         let inside = card - 2 * edge;
-        let mut add = |class, text: &str, style: u32, id, font, indent: i32, least: i32, y: &mut i32| {
-            let text = wide(text);
-            let size = unsafe { self.measure(&text, font, inside - indent) };
-            let at = RECT { left: edge + indent, top: *y, right: card - edge, bottom: *y + size.cy.max(least) };
-            *y = at.bottom;
-            items.push(Item { class, text, style, id, font, at });
-        };
         // SS_NOPREFIX: a name can have an "&" in it. SS_EDITCONTROL: lines break where `measure` breaks them.
         let label = 0x80 | 0x2000;
-        add(w!("Static"), &page.title, label, TEXT, TITLE, 0, 0, &mut y);
+        let line = unsafe { self.measure(&wide("0"), STRONG, inside) }.cy;
+        let words = |text: &str, font, indent: i32, y: &mut i32| {
+            let text = wide(text);
+            let mut high = unsafe { self.measure(&text, font, inside - indent) }.cy;
+            if font == OTHER {
+                // Whatever such letters say about themselves, they get a place among ours, and it is cut off there.
+                high = high.clamp(line, LINES * line);
+            }
+            let at = RECT { left: edge + indent, top: *y, right: card - edge, bottom: *y + high };
+            *y = at.bottom;
+            Item { class: w!("Static"), text, style: label, id: TEXT, font, at }
+        };
+        let button = |text: &str, id, font, at| Item { class: w!("Button"), text: wide(text), style: BS_OWNERDRAW as u32 | WS_TABSTOP.0, id, font, at };
+        items.push(words(page.title, TITLE, 0, &mut y));
         if let Some(n) = page.notice {
             y += px(12);
-            add(w!("Static"), n, label, TEXT, STRONG, 0, 0, &mut y);
+            items.push(words(n, STRONG, 0, &mut y));
         }
         for t in &page.text {
             y += px(12);
-            add(w!("Static"), t, label, TEXT, PLAIN, 0, 0, &mut y);
-        }
-        for (c, id) in page.choices.iter().flatten().zip([USE_LOCK, USE_PROMPTS]) {
-            y += px(18);
-            add(w!("Button"), c.label, BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0, id, STRONG, 0, px(22), &mut y);
-            add(w!("Static"), c.means, label, TEXT, PLAIN, px(22), 0, &mut y);
-        }
-        if let Some(t) = &page.code {
-            y += px(20);
-            add(w!("Static"), t, label, TEXT, STRONG, 0, 0, &mut y);
-            y += px(8);
-            add(w!("Edit"), "", ES_CENTER as u32 | ES_AUTOHSCROLL as u32 | WS_BORDER.0 | WS_TABSTOP.0, CODE, DIGITS, 0, px(46), &mut y);
-        }
-        y += px(28);
-        let (mut right, bottom) = (card - edge, y + px(34));
-        for i in &mut items {
-            if i.id == CODE {
-                (i.text, i.at.right) = (vec![0], i.at.left + px(190));
+            match t {
+                Part::Own(t) => items.push(words(t, PLAIN, 0, &mut y)),
+                Part::Name(what, name) => {
+                    items.push(words(what, PLAIN, 0, &mut y));
+                    y += px(2);
+                    items.push(words(name, if self.letters.has(&self.fonts[STRONG], name) { STRONG } else { OTHER }, 0, &mut y));
+                }
             }
         }
+        for (c, id) in page.choices.iter().flatten().zip([USE_LOCK, USE_PROMPTS]) {
+            y += px(14);
+            let at = RECT { left: edge - px(ROUND), top: y, right: card - edge, bottom: y + line.max(px(BOX)) + 2 * px(ROUND) };
+            items.push(button(c.label, id, STRONG, at));
+            y = at.bottom;
+            items.push(words(c.means, PLAIN, px(BOX + BESIDE), &mut y));
+        }
+        let mut field = RECT::default();
+        if let Some(t) = page.code {
+            y += px(20);
+            items.push(words(t, STRONG, 0, &mut y));
+            y += px(8);
+            let high = unsafe { self.measure(&wide("0"), DIGITS, inside) }.cy;
+            field = RECT { left: edge, top: y, right: edge + px(190), bottom: y + high + 2 * px(6) };
+            let at = RECT { left: field.left + px(8), top: field.top + px(6), right: field.right - px(8), bottom: field.bottom - px(6) };
+            items.push(Item { class: w!("Edit"), text: vec![0], style: ES_CENTER as u32 | ES_AUTOHSCROLL as u32 | WS_TABSTOP.0, id: CODE, font: DIGITS, at });
+            y = field.bottom;
+        }
+        y += px(24);
         // *Continue* comes first for the Tab key, and is left of the other one.
-        let mut buttons = vec![(page.close, CLOSE, BS_PUSHBUTTON)];
+        let (right, wide, bottom) = (card - edge + px(ROUND), px(118), y + px(42));
         if page.go_on.is_some() {
-            buttons.push(("Continue", CONTINUE, BS_DEFPUSHBUTTON));
+            items.push(button("Continue", CONTINUE, STRONG, RECT { left: right - 2 * wide, top: y, right: right - wide, bottom }));
         }
-        let mut row = vec![];
-        for (text, id, style) in buttons {
-            row.push(Item { class: w!("Button"), text: wide(text), style: style as u32 | WS_TABSTOP.0, id, font: PLAIN, at: RECT { left: right - px(110), top: y, right, bottom } });
-            right -= px(122);
-        }
-        items.extend(row.into_iter().rev());
-        (items, SIZE { cx: card, cy: bottom + px(24) })
-    }
-
-    fn ticked(&self, id: u32) -> bool {
-        // SAFETY: this thread made the control.
-        self.control(id).is_some_and(|h| unsafe { (self.user.SendMessageW)(h, BM_GETCHECK, WPARAM(0), LPARAM(0)) }.0 == 1)
+        items.push(button(page.close, CLOSE, STRONG, RECT { left: right - wide, top: y, right, bottom }));
+        (items, field, SIZE { cx: card, cy: bottom + px(20) })
     }
 
     fn typed(&self) -> String {
@@ -604,7 +746,13 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
             if matches!(m.message, WM_KEYDOWN | WM_KEYUP) && m.wParam.0 == VK_ESCAPE.0 as usize {
                 continue;
             }
-            if !(user.IsDialogMessageW)(ui.window, &m).as_bool() {
+            // Windows would take it for *Continue* on every button. Kept down, it mustn't answer the next page too.
+            if m.message == WM_KEYDOWN && m.wParam.0 == VK_RETURN.0 as usize {
+                if m.lParam.0 & (1 << 30) == 0 {
+                    let close = ui.control(CLOSE) == Some((user.GetFocus)());
+                    EVENTS.with_borrow_mut(|v| v.push(Event::Command(if close { CLOSE } else { CONTINUE }, 0)));
+                }
+            } else if !(user.IsDialogMessageW)(ui.window, &m).as_bool() {
                 let _ = (user.TranslateMessage)(&m);
                 (user.DispatchMessageW)(&m);
             }
@@ -612,15 +760,15 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
         let mut say = vec![];
         for e in EVENTS.with_borrow_mut(std::mem::take) {
             match e {
-                Event::Command(CLOSE, _) => return Ok(()),
-                Event::Command(CONTINUE, _) => say.extend(pages.go_on()),
-                Event::Command(USE_LOCK | USE_PROMPTS, BN_CLICKED) => pages.choose(Permissions { lock: ui.ticked(USE_LOCK), prompts: ui.ticked(USE_PROMPTS) }),
+                Event::Command(CLOSE, CLICKED | AGAIN) => return Ok(()),
+                Event::Command(CONTINUE, CLICKED | AGAIN) => say.extend(pages.go_on()),
+                Event::Command(USE_LOCK, CLICKED | AGAIN) => pages.tick(Tick::Lock),
+                Event::Command(USE_PROMPTS, CLICKED | AGAIN) => pages.tick(Tick::Prompts),
                 Event::Command(CODE, EN_CHANGE) => pages.type_code(&ui.typed()),
-                // With what was ticked and typed so far gone, so that both say the same.
+                // The new field is empty.
                 Event::Layout => {
                     ui.drawn = None;
                     pages.type_code("");
-                    pages.choose(Permissions::default());
                 }
                 _ => {}
             }

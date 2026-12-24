@@ -419,8 +419,12 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
     on the screen again, also after a crash. While the Ctrl+Alt+Del screen is up, it waits with that.
   - Esc doesn't close the window, because Esc is the way back from the Ctrl+Alt+Del screen, and somebody can press it twice.
   - When set-up is over, the window closes by itself after five minutes. Until then the PC can't be used from away.
-- **It turns both services on,** if they are off as the installer leaves them, and off again if nobody was allowed. If a
-  policy forbids the feature, they stay off.
+  - One at a time: while it is open, a file beside the program is locked, which only administrators can write. A second one
+    ends before it changes anything.
+  - Limits: no screen reader and no on-screen keyboard runs on that desktop, and the window has colours of its own instead of
+    a contrast theme.
+- **It turns both services on,** if they are off as the installer leaves them, and off again if nobody was allowed or only
+  one of them started. If a policy forbids the feature, they stay off.
 - **The user types the 6-digit code that the Mac shows.** The window never shows a code itself. The
   broker works out its own code and the service compares the two. With malware between Mac and PC, the
   codes differ and nothing is allowed.
@@ -435,13 +439,19 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
   starts set-up and an administrator types their password, the window runs as the administrator; the
   permission still goes to the standard user's account.
 
-It shows the Mac's name, the account and the two choices:
+It shows the Mac's name, the account and the two choices, both off:
 
-> **Let "Studio Mac" answer administrator prompts for the account *Kim* on this PC?**
-> Whoever uses that Mac can then install software and change anything on this PC. That makes them an
-> administrator of this PC.
+> **What may this computer do?**
+> Computer: *Studio Mac*
+> Account on this PC: *Kim*
 >
-> Type the code that the Mac is showing: `___ ___`
+> ☐ **Use the lock screen**
+> ☐ **Answer administrator prompts**
+>
+> Type the code that the other computer is showing: `___ ___`
+
+Below the second one it says that whoever uses that computer can then install software and change anything on this PC. A name
+never stands in a sentence: with the right name, a sentence could say something else.
 
 **Last step: the Mac checks the PC.** The typed code proves the Mac to the PC, not the other way round.
 Malware in the middle could tell the Mac that all went well, become the broker that the Mac trusts, and
@@ -461,6 +471,8 @@ The user's programs can't draw there, but they can change what everything in the
   pointer)*. So during the comparison everything around the
   code is covered by a window that shows no pointer. Clicks do nothing there; Esc leads back.
 - **Colours** can be the same for letters and background. Glide uses its own.
+
+The same holds for the set-up window: its own letters, colours and pointer, and buttons that it draws itself.
 
 A policy that blocks fonts from outside `C:\Windows\Fonts` also blocks Glide's. Then the helper stops, and the event log says
 why.

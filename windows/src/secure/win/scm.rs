@@ -160,13 +160,17 @@ fn disabled(s: &Open) -> Result<bool> {
     }
 }
 
-/// The installer leaves both services off. True: they were, and now they start with Windows. They run in any case.
-pub fn turn_on() -> Result<bool> {
+/// As the installer leaves them.
+pub fn are_off() -> Result<bool> {
+    let [a, b] = both()?;
+    Ok(disabled(&a)? || disabled(&b)?)
+}
+
+/// From now on they start with Windows, if they were off. They run in any case.
+pub fn turn_on() -> Result<()> {
     let both = both()?;
-    let mut were_off = false;
     for s in &both {
         if disabled(s)? {
-            were_off = true;
             change(s, SERVICE_AUTO_START)?;
         }
     }
@@ -177,10 +181,10 @@ pub fn turn_on() -> Result<bool> {
             _ => {}
         }
     }
-    Ok(were_off)
+    Ok(())
 }
 
-/// As the installer left them.
+/// Again as the installer left them.
 pub fn turn_off() -> Result<()> {
     let both = both()?;
     for s in both.iter().rev() {
