@@ -1032,9 +1032,13 @@ mod tests {
                 // What the test program prints first isn't the answer.
                 let mut c = role(own_program().unwrap(), "second");
                 let mut second = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-                assert!(second.stdout.take().unwrap().bytes().any(|b| b.unwrap() == READY), "it watches");
+                let out = std::io::BufReader::new(second.stdout.take().unwrap());
+                assert!(out.bytes().any(|b| b.unwrap() == READY), "it watches");
                 second.stdin.as_mut().unwrap().write_all(&[BEATS, GOING]).unwrap();
                 std::thread::sleep(Duration::from_secs(60));
+                // Only if it did not end this process.
+                let _ = second.kill();
+                let _ = second.wait();
                 return;
             }
             Err(_) => {}
