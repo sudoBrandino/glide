@@ -1,9 +1,12 @@
 // Runs for the paths listed in wrangler.jsonc; every other request is a static file.
 //   /download/windows and /download/mac  redirect to the file in the latest GitHub release
-//   /release.json                        the latest version number
+//   /release.json                        the latest version number, and whether its Mac file is for Apple silicon only
 //   /clip.mp4                            the demo clip, with the byte ranges Safari needs
 const LATEST = 'https://github.com/sudoBrandino/glide/releases/latest';
-const FILES = { windows: 'windows-x64.zip', mac: 'macos-arm64.dmg' };
+const FILES = { windows: 'windows-x64.zip', mac: 'macos-universal.dmg' };
+// Releases before the one for all Macs.
+const APPLE_SILICON = 'macos-arm64.dmg';
+const file = (version, name) => `https://github.com/sudoBrandino/glide/releases/download/v${version}/Glide-${version}-${name}`;
 
 // GitHub answers "latest" with a redirect to the release's tag. No token or API quota needed.
 export async function latestVersion(fetcher = fetch) {
@@ -15,13 +18,23 @@ export async function latestVersion(fetcher = fetch) {
   }
 }
 
+// Whether that release has a Mac file for Apple silicon only: GitHub answers 404 for a file it doesn't have.
+export async function onlyAppleSilicon(version, fetcher = fetch) {
+  const status = async (name) => (await fetcher(file(version, name), { method: 'HEAD', redirect: 'manual', headers: { 'User-Agent': 'getglide.dev' }, signal: AbortSignal.timeout(5000) })).status;
+  try {
+    return (await status(FILES.mac)) === 404 && (await status(APPLE_SILICON)) !== 404;
+  } catch {
+    return false;
+  }
+}
+
 // Without a version, a download goes to the release page, where the same files are listed.
-export function respond(pathname, version) {
+export function respond(pathname, version, appleSilicon = false) {
   const headers = { 'Cache-Control': `public, max-age=${version ? 300 : 30}`, 'X-Content-Type-Options': 'nosniff' };
-  if (pathname === '/release.json') return Response.json({ version }, { headers });
-  const file = Object.hasOwn(FILES, pathname.slice(10)) && pathname.startsWith('/download/') ? FILES[pathname.slice(10)] : null;
-  if (!file) return null;
-  const to = version ? `https://github.com/sudoBrandino/glide/releases/download/v${version}/Glide-${version}-${file}` : LATEST;
+  if (pathname === '/release.json') return Response.json({ version, appleSilicon }, { headers });
+  const name = Object.hasOwn(FILES, pathname.slice(10)) && pathname.startsWith('/download/') ? FILES[pathname.slice(10)] : null;
+  if (!name) return null;
+  const to = version ? file(version, appleSilicon && name === FILES.mac ? APPLE_SILICON : name) : LATEST;
   return new Response(null, { status: 302, headers: { ...headers, Location: to } });
 }
 
@@ -59,9 +72,13 @@ export default {
 
     const key = new Request(`${origin}/release.json`);
     const cached = await caches.default.match(key);
-    if (cached) return respond(pathname, (await cached.json()).version);
+    if (cached) {
+      const { version, appleSilicon } = await cached.json();
+      return respond(pathname, version, appleSilicon);
+    }
     const version = await latestVersion();
-    ctx.waitUntil(caches.default.put(key, respond('/release.json', version)));
-    return respond(pathname, version);
+    const appleSilicon = version !== null && (await onlyAppleSilicon(version));
+    ctx.waitUntil(caches.default.put(key, respond('/release.json', version, appleSilicon)));
+    return respond(pathname, version, appleSilicon);
   },
 };

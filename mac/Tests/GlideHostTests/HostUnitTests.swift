@@ -166,6 +166,35 @@ import Testing
         #expect(key)  // the first frame is forced to a keyframe
     }
 
+    /// Every Mac can be controlled: without graphics hardware for it, the processor encodes H.264.
+    @Test func everyMacEncodesH264() async throws {
+        let enc = try VideoEncoder(.init(width: 1280, height: 720, codec: .h264, chroma: .yuv420, fps: 30, bitrate: 4_000_000))
+        defer { enc.invalidate() }
+        let calls = Calls()
+        for i in 1...10 {
+            enc.encode(Self.pixelBuffer(1280, 720), pts: CMTime(value: CMTimeValue(i), timescale: 30)) { r, _, _ in calls.add(r) }
+            // No picture waits for the next one.
+            for _ in 0..<1500 where calls.snapshot.count < i { try await Task.sleep(nanoseconds: 10_000_000) }
+            #expect(calls.snapshot.count == i)
+        }
+        guard case .frame(_, true)? = calls.snapshot.first else { Issue.record("expected a keyframe, got \(calls.snapshot)"); return }
+    }
+
+    @Test func hostSendsWhatTheMacEncodes() {
+        let all: CodecCaps = [.hevc420, .hevc444, .h264], intel = MacVideo.Encodes(hevc: true, hevc444: false), none = MacVideo.Encodes(hevc: false, hevc444: false)
+        #expect(MacVideo.choose(caps: all, encodes: .init()) == MacVideo.Choice(codec: .hevc, sharp: true))
+        #expect(MacVideo.choose(caps: all, encodes: intel) == MacVideo.Choice(codec: .hevc, sharp: false), "Fast mode")
+        #expect(MacVideo.choose(caps: all, encodes: none) == MacVideo.Choice(codec: .h264, sharp: false))
+        #expect(MacVideo.choose(caps: [.hevc420, .h264], encodes: .init()) == MacVideo.Choice(codec: .hevc, sharp: false))
+        #expect(MacVideo.choose(caps: [.h264], encodes: .init()) == MacVideo.Choice(codec: .h264, sharp: false))
+        #expect(MacVideo.choose(caps: [.clipboard], encodes: .init()) == MacVideo.Choice(codec: .hevc, sharp: false), "a viewer that names no codec")
+        // What it finds out agrees with what the encoders do.
+        #expect(MacVideo.encodes.hevc || !MacVideo.encodes.hevc444)
+        #if !arch(arm64)
+        #expect(MacVideo.encodes.hevc == MacVideo.tries(.yuv420))
+        #endif
+    }
+
     @Test func onceFlag() {
         let f = OnceFlag()
         #expect(f.claim())

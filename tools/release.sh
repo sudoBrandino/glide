@@ -33,7 +33,7 @@
 # Options (environment):
 #   GLIDE_RELEASE_OUT=DIR     output folder (default: dist/release/<version>)
 #   GLIDE_SKIP_TESTS=1        skip glide-selftest and cargo test before packaging
-#   GLIDE_HOST_ARCHS="arm64 x86_64"  universal host binary (default: arm64 only; see docs/INSTALL.md)
+#   GLIDE_HOST_ARCHS=arm64    only for these processors (default: "arm64 x86_64", one universal app)
 #   GLIDE_SIGN_ID, GLIDE_BUNDLE_ID, GLIDE_HARDENED_RUNTIME,
 #   GLIDE_SIGN_KEYCHAIN: see tools/mac-sign.sh and tools/build-env.sh (.dev/build.env is read)
 #   GLIDE_PROVISIONING_PROFILE  optional Developer ID provisioning profile: embedded in Glide.app with
@@ -151,21 +151,18 @@ cmd_host() {
   [[ "$(uname -s)" == Darwin ]] || die "the host app can only be built on macOS"
   check_release_identity GLIDE_BUNDLE_ID "$GLIDE_BUNDLE_ID" "$DEFAULT_BUNDLE_ID"
   mkdir -p "$OUT"
+  export GLIDE_HOST_ARCHS="${GLIDE_HOST_ARCHS:-arm64 x86_64}"
   local stage; stage="$(mktemp -d)"
   say "mac: $MAC_APP (sign id: $GLIDE_SIGN_ID, bundle id: $GLIDE_BUNDLE_ID)"
   GLIDE_APP_OUT="$stage/$MAC_APP" "$ROOT/tools/make-host-app.sh"
   if [[ "${GLIDE_SKIP_TESTS:-0}" != 1 ]]; then
     local selftest=""
-    if [[ -z "${GLIDE_HOST_ARCHS:-}" ]]; then
-      selftest="$ROOT/mac/.build/release/glide-selftest"
+    local host_arch; host_arch="$(uname -m)"
+    if [[ " $GLIDE_HOST_ARCHS " == *" $host_arch "* && -x "$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest" ]]; then
+      selftest="$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest"
     else
-      local host_arch; host_arch="$(uname -m)"
-      if [[ " $GLIDE_HOST_ARCHS " == *" $host_arch "* && -x "$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest" ]]; then
-        selftest="$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest"
-      else
-        (cd "$ROOT/mac" && swift build -c release --build-system native >/dev/null)
-        selftest="$ROOT/mac/.build/release/glide-selftest"
-      fi
+      (cd "$ROOT/mac" && swift build -c release --build-system native >/dev/null)
+      selftest="$ROOT/mac/.build/release/glide-selftest"
     fi
     say "host: selftest"
     local log; log="$(mktemp)"
@@ -439,7 +436,7 @@ cmd_notes() {
     for z in "$OUT"/"$MAC_PREFIX"-*.dmg "$OUT"/"$MAC_PREFIX"-*.zip "$OUT"/"$MAC_PREFIX"-*.pkg; do
       [[ -e "$z" ]] || continue
       desc="macOS 14+ on Apple silicon"
-      [[ "$z" == *-universal.* ]] && desc="macOS 14+, universal (Apple silicon; Intel untested, see the install guide)"
+      [[ "$z" == *-universal.* ]] && desc="macOS 14+, Apple silicon and Intel"
       case "$(basename "$z")" in
         *.dmg) echo "| \`$(basename "$z")\` | **Mac, start here:** open it, drag Glide to Applications, open it. One app to control other computers and, if you turn it on, to be controlled. Replaces Glide Host and Glide Viewer. $desc |" ;;
         *.zip) echo "| \`$(basename "$z")\` | Glide.app as a zip (install script, Homebrew), $desc$([[ $notarized == 1 ]] || echo ". Not notarized") |" ;;

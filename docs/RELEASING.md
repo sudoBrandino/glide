@@ -13,7 +13,7 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 |---|---|---|
 | `check` | Ubuntu | tag = `VERSION`, tag on `main`, changelog entry, test vectors |
 | `windows-build` | Ubuntu | `Glide.exe`, `glide-client.exe`, `glide-host.exe` (cargo test, MinGW cross-build) |
-| `mac` | macOS, `release` environment | `Glide-X.Y.Z-macos-arm64.{zip,dmg,pkg}` (one app, `Glide.app`; up to 0.7 these were `Glide-Host-*` and `Glide-Viewer-*`): the app signed with the Developer ID Application certificate (hardened runtime, secure timestamp), the pkg signed with the Developer ID Installer certificate, app, DMG and pkg notarized and stapled |
+| `mac` | macOS, `release` environment | `Glide-X.Y.Z-macos-universal.{zip,dmg,pkg}` (one app, `Glide.app`, for Apple silicon and Intel; up to 0.7 these were `Glide-Host-*` and `Glide-Viewer-*`): the app signed with the Developer ID Application certificate (hardened runtime, secure timestamp), the pkg signed with the Developer ID Installer certificate, app, DMG and pkg notarized and stapled |
 | `windows` | Windows, `release` environment | `Glide-X.Y.Z-windows-x64.zip` with the three exes and `Glide-X.Y.Z-windows-x64.msi`, signed when a Windows signer is set up (none is today) |
 | `windows-files` | Windows | nothing: unpacks the finished zip and MSI and checks that nothing unreleased is in them (`windows/tests/release-files.ps1`; `windows-msix` does the same for its package). `publish` waits for it |
 | `windows-msix` | Windows | `Glide_x64.msix` for the Microsoft Store, unsigned, as the separate workflow artifact `release-windows-msix`; not part of the GitHub Release ([Microsoft Store](#microsoft-store-msix)) |
@@ -358,10 +358,10 @@ its notice lists, and check that the notice is there):
 ```sh
 shasum -a 256 -c SHA256SUMS
 spctl -a -vv -t exec Glide.app                 # accepted, source=Notarized Developer ID
-xcrun stapler validate Glide-X.Y.Z-macos-arm64.dmg
-pkgutil --check-signature Glide-X.Y.Z-macos-arm64.pkg
-spctl -a -vv -t install Glide-X.Y.Z-macos-arm64.pkg
-gh attestation verify Glide-X.Y.Z-macos-arm64.pkg --repo sudoBrandino/glide
+xcrun stapler validate Glide-X.Y.Z-macos-universal.dmg
+pkgutil --check-signature Glide-X.Y.Z-macos-universal.pkg
+spctl -a -vv -t install Glide-X.Y.Z-macos-universal.pkg
+gh attestation verify Glide-X.Y.Z-macos-universal.pkg --repo sudoBrandino/glide
 ```
 
 ```powershell

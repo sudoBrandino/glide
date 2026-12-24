@@ -488,6 +488,14 @@ private func viewerAnnexBTests() {
           && AnnexB.nalRanges(Data()).isEmpty, "annex-b: empty NALs skipped, short input")
     // A slice with a nonzero startIndex: ranges are relative to the slice.
     let padded = Data([9, 9, 9] + au)
+    // The first bytes of windows/assets/hevc_rext_444_8.h265 and hevc_main_420_8.h265.
+    let vps: [UInt8] = [0, 0, 0, 1, 0x40, 1, 0x0C, 1]
+    let full: [UInt8] = [0, 0, 0, 1, 0x42, 1, 1, 4, 8, 0, 0, 3]
+    let main: [UInt8] = [0, 0, 0, 1, 0x42, 1, 1, 1, 0x60, 0, 0, 3]
+    let before: [UInt8] = [9]
+    let sliced: Data = Data(before + vps + main).dropFirst()
+    let profiles: [UInt8?] = [AnnexB.hevcProfile(Data(vps + full)), AnnexB.hevcProfile(sliced), AnnexB.hevcProfile(Data(vps))]
+    check(profiles == [4, 1, nil], "annex-b: the profile tells HEVC 4:4:4 from 4:2:0")
     check(AnnexB.nalRanges(padded.dropFirst(3)) == AnnexB.nalRanges(Data(au)), "annex-b: Data slice scanned from its start")
     var rng = SystemRandomNumberGenerator()
     var same = true

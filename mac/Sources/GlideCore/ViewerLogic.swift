@@ -153,22 +153,23 @@ public struct ScrollAccumulator {
     public mutating func reset() { rest = (0, 0) }
 }
 
-/// The viewer's ClientHello (PROTOCOL.md §3): HEVC 4:2:0 and H.264, the features the viewer has, fast mode.
+/// The viewer's ClientHello (PROTOCOL.md §3): H.264, HEVC 4:2:0 if this Mac decodes it, the features the viewer has, fast mode.
 public enum ViewerHello {
     /// `clipboard`: whether clipboard sync is on. It can go on later in the session, so the rest of it is
     /// asked for either way (PROTOCOL.md §5). `files`: whether file transfer is on (§6), and with it
     /// pasting files copied here on the other computer (§6.8). `udp`: whether the video may come over UDP (§9).
-    public static func caps(clipboard: Bool, files: Bool, udp: Bool) -> CodecCaps {
-        var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState, .clipboardPrivacy, .clipboardSwitch,
+    public static func caps(clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true) -> CodecCaps {
+        var c: CodecCaps = [.h264, .audioPCM, .inputExt, .displays, .hostState, .clipboardPrivacy, .clipboardSwitch,
                             .gamepads, .pointerInput]
+        if hevc { c.insert(.hevc420) }
         if clipboard { c.insert(.clipboard) }
         if files { c.formUnion([.files, .viewerFileClip]) }
         if udp { c.insert(.udpVideo) }
         return c
     }
 
-    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool, files: Bool, udp: Bool) -> ClientMessage {
-        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard, files: files, udp: udp), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
+    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true) -> ClientMessage {
+        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard, files: files, udp: udp, hevc: hevc), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
                mode: .fast, maxFps: UInt8(clamping: max(maxFps, 1)), name: name)
     }
 }
