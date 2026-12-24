@@ -198,6 +198,11 @@ impl Clipboard {
         Look(self.shared.clone(), l.0)
     }
 
+    /// Has the board look again at where it is (`Board::wait` returns).
+    pub fn look_again(&self) {
+        self.wake.wake();
+    }
+
     /// Ends the sync. The thread stays for as long as the clipboard holds what the other computer copied.
     pub fn end(&self) {
         self.shared.ended.store(true, Ordering::SeqCst);

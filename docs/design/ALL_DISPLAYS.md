@@ -83,6 +83,9 @@ the end of the session, and across a reconnect; choosing the display in the menu
 **Choosing a display** while all are shown (menu, shortcuts) brings its window to the front. It doesn't
 switch anything.
 
+**The clipboard on a viewer with GNOME** belongs to the window that has the keyboard, and each window has its own
+connection to the desktop. So Glide listens on all of them, and what is copied goes over once.
+
 ## Security
 
 `StreamData` hides one message in another. So there is a short list of what may be inside, and the decoder

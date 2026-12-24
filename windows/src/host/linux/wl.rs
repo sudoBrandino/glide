@@ -93,29 +93,68 @@ pub fn wait_fd(fd: BorrowedFd, timeout: Duration, wake: &Wake) -> Result<(), Str
 /// Sends what is queued, waits up to `timeout` for events and dispatches them. Returns after the
 /// first batch, when `wake` was signalled, or at the timeout. Err = the desktop is gone.
 pub fn wait<S>(q: &mut EventQueue<S>, state: &mut S, timeout: Duration, wake: Option<&Wake>) -> Result<(), String> {
-    let gone = |e: &dyn std::fmt::Display| format!("the Wayland connection ended: {e}");
-    if q.dispatch_pending(state).map_err(|e| gone(&e))? > 0 {
-        return q.flush().map_err(|e| gone(&e));
+    wait_all(&mut [(q, state)], timeout, wake)
+}
+
+/// The same for several connections: returns when one of them has something.
+pub fn wait_all<S>(all: &mut [(&mut EventQueue<S>, &mut S)], timeout: Duration, wake: Option<&Wake>) -> Result<(), String> {
+    let mut some = false;
+    for (q, state) in all.iter_mut() {
+        some |= settled(q, state)?;
     }
-    q.flush().map_err(|e| gone(&e))?;
-    let Some(guard) = q.prepare_read() else {
-        return q.dispatch_pending(state).map(|_| ()).map_err(|e| gone(&e));
-    };
-    let mut fds = vec![pollfd(guard.connection_fd())];
+    if some {
+        return Ok(());
+    }
+    read_all(&mut all.iter().map(|(q, _)| &**q), timeout, wake)?;
+    all.iter_mut().try_for_each(|(q, state)| q.dispatch_pending(state).map(|_| ()).map_err(gone))
+}
+
+/// `wait_all` where all of them change the same state.
+pub fn wait_shared<S>(all: &mut [&mut EventQueue<S>], state: &mut S, timeout: Duration, wake: Option<&Wake>) -> Result<(), String> {
+    let mut some = false;
+    for q in all.iter_mut() {
+        some |= settled(q, state)?;
+    }
+    if some {
+        return Ok(());
+    }
+    read_all(&mut all.iter().map(|q| &**q), timeout, wake)?;
+    all.iter_mut().try_for_each(|q| q.dispatch_pending(state).map(|_| ()).map_err(gone))
+}
+
+fn gone(e: impl std::fmt::Display) -> String {
+    format!("the Wayland connection ended: {e}")
+}
+
+/// Dispatches what has come already and sends what is queued. True = there was something.
+fn settled<S>(q: &mut EventQueue<S>, state: &mut S) -> Result<bool, String> {
+    let some = q.dispatch_pending(state).map_err(gone)? > 0;
+    q.flush().map_err(gone)?;
+    Ok(some)
+}
+
+/// Waits until one of them can be read, and reads what there is.
+fn read_all<'a, S: 'a>(all: &mut dyn Iterator<Item = &'a EventQueue<S>>, timeout: Duration, wake: Option<&Wake>) -> Result<(), String> {
+    let guards: Option<Vec<_>> = all.map(|q| q.prepare_read()).collect();
+    let Some(guards) = guards else { return Ok(()) };
+    let mut fds: Vec<_> = guards.iter().map(|g| pollfd(g.connection_fd())).collect();
     fds.extend(wake.map(|w| pollfd(w.0.as_fd())));
     poll(&mut fds, timeout)?;
-    if fds[0].revents != 0 {
+    for (guard, fd) in guards.into_iter().zip(&fds) {
+        if fd.revents == 0 {
+            continue;
+        }
         match guard.read() {
             Ok(_) => {}
             // Another reader took the events.
             Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(gone(&e)),
+            Err(e) => return Err(gone(e)),
         }
     }
-    if let Some(w) = wake.filter(|_| fds[1].revents != 0) {
+    if let Some(w) = wake.filter(|_| fds.last().is_some_and(|f| f.revents != 0)) {
         w.clear();
     }
-    q.dispatch_pending(state).map(|_| ()).map_err(|e| gone(&e))
+    Ok(())
 }
 
 /// Dispatches what the desktop has sent so far, without waiting for more.
@@ -192,6 +231,13 @@ impl Output {
             (px, l) if px > 0 && l > 0 => px as f32 / l as f32,
             _ => self.int_scale.max(1) as f32,
         }
+    }
+
+    /// Where it is on the desktop, in logical units.
+    pub fn place(&self) -> crate::streams::Rect {
+        let scale = self.scale();
+        let (w, h) = self.pixels();
+        crate::streams::Rect { x: self.logical_pos.0, y: self.logical_pos.1, w: (w as f32 / scale).round() as i32, h: (h as f32 / scale).round() as i32 }
     }
 
     pub fn info(&self) -> OutputInfo {

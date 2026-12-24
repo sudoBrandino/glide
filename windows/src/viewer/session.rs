@@ -558,6 +558,25 @@ impl Shared {
         r
     }
 
+    /// *Show all displays*, for this session and the next ones with this computer.
+    pub(crate) fn show_all_displays(&self, on: bool, store: &Mutex<Store>) {
+        store.lock().unwrap().update(|c| {
+            if on {
+                c.all_displays.insert(self.pin_target.clone(), true);
+            } else {
+                c.all_displays.remove(&self.pin_target);
+            }
+        });
+        self.panes(|p| p.turn(on));
+    }
+
+    /// For the menu: whether every display is shown (None = that isn't possible), and which of them have a
+    /// window.
+    pub(crate) fn all_displays(&self) -> (Option<bool>, Vec<u32>) {
+        let p = self.panes.lock().unwrap();
+        (p.possible().then(|| p.on()), p.places().iter().map(|(pane, _)| p.display_of(pane)).collect())
+    }
+
     /// The host's screen has a card of its own now (§3.7).
     fn screen_card(&self) -> Option<String> {
         let screen = *self.host_screen.lock().unwrap();
@@ -988,6 +1007,8 @@ pub(crate) fn session_thread(mut s: Session) {
     let mut elsewhere = super::elsewhere::Elsewhere::default();
     // `Platform::left` was told since the user last asked for a connection.
     let mut left = false;
+    let all = s.platform.store().lock().unwrap().config.all_displays.get(&shared.pin_target) == Some(&true);
+    shared.panes(|p| p.turn(all));
     loop {
         if shared.quit.load(Ordering::Relaxed) {
             return;
@@ -1907,11 +1928,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                         shared.panes(|p| p.on_picture(stream));
                     }
                     NetEvent::Msg(HostMsg::SharpLayerConfig(c)) => side.tx.send(RenderCmd::SharpConfig(c)),
-                    NetEvent::Msg(HostMsg::CursorPos { visible, .. }) => {
-                        if shared.cursor.lock().unwrap().show(visible) {
-                            platform.post(Event::Cursor);
-                        }
-                    }
+                    NetEvent::Msg(HostMsg::CursorPos { visible, .. }) if shared.cursor.lock().unwrap().show(visible) => platform.post(Event::Cursor),
                     _ => {}
                 }
             }
