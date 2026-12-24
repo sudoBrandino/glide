@@ -433,6 +433,20 @@ final class SettingsModel: ObservableObject {
             : "Saved. Keyboards and mice from the PC are no longer presented."
     }
 
+    /// host.json `power` (PROTOCOL.md §12.5). Applies at once: a connected viewer gets a new PowerCaps.
+    func setPower(_ on: Bool) {
+        guard let c = save("the setting", { $0.power = on ? nil : SwitchSettings(enabled: false) }) else { return }
+        actions.sharingChanged(c)
+        notice = on ? "Saved. A connected device can lock, sleep, restart and shut down this Mac." : "Saved. The power commands are off, also for the connected device."
+    }
+
+    /// host.json `privacyScreen`. Applies at once: if this Mac's screens are black, it locks first.
+    func setPrivacyScreen(_ on: Bool) {
+        guard let c = save("the setting", { $0.privacyScreen = on ? nil : SwitchSettings(enabled: false) }) else { return }
+        actions.sharingChanged(c)
+        notice = on ? "Saved. A connected device can hide this Mac’s screen." : "Saved. Nobody can hide this Mac’s screen."
+    }
+
     /// Settings → Sharing: whether this build can present USB devices (read when the tab draws).
     var usbStatus: String {
         if usbManagedOff { return "Turned off by your organization" }
@@ -963,6 +977,14 @@ struct SettingsView: View {
                 toggle("Send this Mac's sound to the viewer", m.config.audio?.isEnabled ?? true) { m.setAudio($0) }
             } header: {
                 Text("Clipboard and sound")
+            }
+            Section {
+                toggle("Lock, sleep, restart and shut down", m.config.power?.isEnabled ?? true) { m.setPower($0) }
+                toggle("Hide this Mac’s screen", m.config.privacyScreen?.isEnabled ?? true) { m.setPrivacyScreen($0) }
+            } header: {
+                Text("What a connected device may do")
+            } footer: {
+                note("The first restart, shutdown or sign-out makes macOS ask at this Mac whether Glide may do that. While the screen is hidden, Esc or a double-click here takes it back and locks this Mac. Applies at once.")
             }
             Section {
                 toggle("Allow file transfer", files.enabled) { m.setFiles($0) }

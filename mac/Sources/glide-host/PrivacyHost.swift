@@ -1,0 +1,437 @@
+import AppKit
+import GlideCore
+import ScreenCaptureKit
+
+// The privacy screen on the Mac (docs/PROTOCOL.md §12.4): a black window on every display that captures
+// leave out, and an event tap that drops what this Mac's own keyboard and mouse do. When it starts and
+// ends is decided in GlideCore/PrivacyScreen.swift.
+
+/// The one privacy screen of this Mac, for all sessions. Everything runs on its own queue.
+final class PrivacyHost {
+    static let shared = PrivacyHost(curtain: MacCurtain(), startGuard: startGuard)
+
+    private let queue = DispatchQueue(label: "glide.privacy", qos: .userInteractive)
+    private var machine: PrivacyMachine
+    private var timer: DispatchSourceTimer?
+    /// Told when the screens are what they were before.
+    private var waiting: [DispatchSemaphore] = []
+
+    init(curtain: PrivacyCurtain, startGuard: @escaping () -> (() -> Void)?) {
+        machine = PrivacyMachine(curtain: curtain, startGuard: startGuard, log: { log($0) })
+    }
+
+    func turnOn(viewer: Data) { run { m, _ in m.turnOn(viewer: viewer) } }
+    func turnOff() { run { m, _ in m.turnOff() } }
+    /// Its owner doesn't allow it any more. What was hidden is locked before it shows.
+    func forbid() { run { m, now in m.forbid(now: now) } }
+    func began(viewer: Data, session: Int, tell: @escaping PrivacyMachine.Tell) {
+        run { m, now in m.began(viewer: viewer, session: session, now: now, tell: tell) }
+    }
+    func ended(session: Int) { run { m, now in m.ended(session: session, now: now) } }
+
+    /// Before a session of `viewer` captures anything or takes input. If the screens are black for somebody
+    /// else, or this viewer can't switch that off (`able`), the Mac is locked first. If it can't be, the
+    /// session starts all the same: the desktop is in plain sight then, and every viewer was let in by the
+    /// Mac's owner. Blocks for a bounded time, and only while the screens are black.
+    func claim(viewer: Data, able: Bool) {
+        wait { m, now in m.claim(viewer: viewer, able: able, now: now) }
+    }
+
+    /// Glide quits, or the Mac goes to sleep: nobody finds an unlocked desktop. Bounded, like `claim`.
+    func finish() {
+        wait { m, now in
+            m.finish(now: now)
+            return m.isOff
+        }
+    }
+
+    private func wait(_ done: @escaping (inout PrivacyMachine, TimeInterval) -> Bool) {
+        let over = DispatchSemaphore(value: 0)
+        run { [self] m, now in
+            if done(&m, now) { over.signal() } else { waiting.append(over) }
+        }
+        _ = over.wait(timeout: .now() + PrivacyMachine.lockLimit + 1)
+    }
+
+    private func run(_ f: @escaping (inout PrivacyMachine, TimeInterval) -> Void) {
+        queue.async { [self] in
+            f(&machine, ProcessInfo.processInfo.systemUptime)
+            step()
+        }
+    }
+
+    private func step() {
+        machine.tick(now: ProcessInfo.processInfo.systemUptime)
+        if machine.isOff {
+            timer?.cancel()
+            timer = nil
+            waiting.forEach { $0.signal() }
+            waiting = []
+        } else if timer == nil {
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + PrivacyMachine.tick, repeating: PrivacyMachine.tick)
+            t.setEventHandler { [weak self] in self?.step() }
+            t.resume()
+            timer = t
+        }
+    }
+
+    /// The second process (`Glide --privacy-guard`), which locks the Mac if this one dies.
+    private static func startGuard() -> (() -> Void)? {
+        guard let me = Bundle.main.executableURL else { return nil }
+        let p = Process(), pipe = Pipe()
+        p.executableURL = me
+        p.arguments = [PrivacyGuard.argument]
+        p.standardInput = pipe
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        let end = pipe.fileHandleForWriting
+        // Another program that Glide starts must not keep it open.
+        _ = fcntl(end.fileDescriptor, F_SETFD, FD_CLOEXEC)
+        do { try p.run() } catch {
+            log("privacy screen: nothing would lock this Mac if Glide crashed (\(error.localizedDescription))")
+            return nil
+        }
+        return { PrivacyGuard.release(end) }
+    }
+
+    /// That second process. Quitting signals mean the host, which then ends this one.
+    static func guardMain() -> Never {
+        _ = setsid()  // launchd ends what is left of a job's process group
+        for s in [SIGTERM, SIGINT, SIGHUP, SIGQUIT] { signal(s, SIG_IGN) }
+        if !PrivacyGuard.wait(FileHandle.standardInput) {
+            for _ in 0..<5 where !ScreenLock.isLocked {
+                _ = LockNow.lock()
+                Thread.sleep(forTimeInterval: 1)
+            }
+        }
+        exit(0)
+    }
+}
+
+/// Black windows, the capture that doesn't see them, and the ignored keyboard and mouse.
+private final class MacCurtain: PrivacyCurtain {
+    private let screens = BlackScreens()
+    private var input: LocalInput?
+    private var cover_: Int?
+
+    func cover() -> String? {
+        let text = LockNow.protection.contains(.locks) ? "Press Esc or double-click to take it back. You’ll need to sign in." : "Press Esc or double-click to take it back."
+        // Not visible yet. The capture leaves out the whole app, which it only finds with a window.
+        guard onMain({ self.screens.open(text) }) else { return undo("the black windows didn't open") }
+        let turn = CaptureCover.begin()
+        cover_ = turn
+        if let why = CaptureCover.apply(within: 5) { return undo("the viewer would see the black: \(why)") }
+        let i = LocalInput()
+        guard i.start() else { return undo("this Mac's keyboard and mouse can't be ignored") }
+        input = i
+        // Pictures taken before the change are still on their way.
+        Thread.sleep(forTimeInterval: 0.1)
+        guard onMain({ self.screens.show() }) else { return undo("a display can't be covered") }
+        CaptureCover.refresh()
+        return nil
+    }
+
+    private func undo(_ why: String) -> String {
+        uncover()
+        return why
+    }
+
+    func uncover() {
+        input?.stop()
+        input = nil
+        let turn = cover_
+        cover_ = nil
+        // Not waited for: the main thread may be the one that waits for this.
+        DispatchQueue.main.async { [screens] in
+            screens.close()
+            guard let turn else { return }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { CaptureCover.end(turn) }
+        }
+    }
+
+    func event() -> PrivacyEvent? {
+        guard let input else { return .broken("this Mac's keyboard and mouse aren't ignored any more") }
+        if input.takenBack { return .takenBack }
+        if !input.works { return .broken("macOS doesn't let Glide ignore the keyboard and mouse any more") }
+        return screens.isBroken ? .broken("a display isn't covered") : nil
+    }
+
+    func lock() -> String? { LockNow.lock() }
+    var isLocked: Bool { ScreenLock.isLocked }
+
+    /// False also if the main thread is busy for too long; what it does then later is undone by `uncover`.
+    private func onMain(_ f: @escaping () -> Bool) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        let result = Locked(false)
+        DispatchQueue.main.async {
+            result.value = f()
+            done.signal()
+        }
+        return done.wait(timeout: .now() + 3) == .success && result.value
+    }
+}
+
+private final class Locked<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: T
+    init(_ v: T) { stored = v }
+    var value: T {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+}
+
+/// One black window per display, above everything. Main thread, except `isBroken`.
+private final class BlackScreens: NSObject {
+    private var windows: [NSWindow] = []
+    private var text = ""
+    private var visible = false
+    private var timer: Timer?
+    private var observer: NSObjectProtocol?
+    private let broken = Locked(false)
+    var isBroken: Bool { broken.value }
+
+    func open(_ text: String) -> Bool {
+        close()
+        self.text = text
+        broken.value = false
+        observer = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in _ = self?.place() }
+        return place()
+    }
+
+    func show() -> Bool {
+        guard !windows.isEmpty else { return false }
+        visible = true
+        for w in windows { w.alphaValue = 1 }
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, !self.place() else { return }
+            self.broken.value = true
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        return place()
+    }
+
+    func close() {
+        timer?.invalidate()
+        timer = nil
+        if let o = observer { NotificationCenter.default.removeObserver(o) }
+        observer = nil
+        visible = false
+        for w in windows { drop(w) }
+        windows = []
+    }
+
+    private func drop(_ w: NSWindow) {
+        let id = CGWindowID(max(0, w.windowNumber))
+        w.orderOut(nil)
+        CaptureCover.forget(id)
+        w.close()
+    }
+
+    /// A window for every display there is now. False if one of them isn't covered.
+    private func place() -> Bool {
+        let frames = NSScreen.screens.map(\.frame)
+        // New ones first: a display that changed is never without.
+        for f in frames where !windows.contains(where: { $0.frame == f && $0.isVisible }) { windows.append(window(f)) }
+        for w in windows where !frames.contains(w.frame) || !w.isVisible { drop(w) }
+        windows.removeAll { !$0.isVisible }
+        return !frames.isEmpty && frames.allSatisfy { f in windows.contains { $0.frame == f } }
+    }
+
+    private func window(_ frame: NSRect) -> NSWindow {
+        let w = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        // Before anything can see it.
+        CaptureCover.leaveOut(CGWindowID(max(0, w.windowNumber)))
+        w.isReleasedWhenClosed = false
+        w.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        w.backgroundColor = .black
+        w.isOpaque = true
+        w.hasShadow = false
+        w.animationBehavior = .none
+        w.canHide = false
+        w.hidesOnDeactivate = false
+        // The viewer's clicks go through it; this Mac's own don't get that far.
+        w.ignoresMouseEvents = true
+        w.sharingType = .none
+        w.alphaValue = visible ? 1 : 0
+        let title = NSTextField(labelWithString: "In use from another computer")
+        title.font = .systemFont(ofSize: 24, weight: .medium)
+        title.textColor = NSColor(white: 0.75, alpha: 1)
+        let how = NSTextField(labelWithString: text)
+        how.font = .systemFont(ofSize: 15)
+        how.textColor = NSColor(white: 0.55, alpha: 1)
+        let stack = NSStackView(views: [title, how])
+        stack.orientation = .vertical
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let view = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([stack.centerXAnchor.constraint(equalTo: view.centerXAnchor), stack.centerYAnchor.constraint(equalTo: view.centerYAnchor)])
+        w.contentView = view
+        w.setFrame(frame, display: true)
+        w.orderFrontRegardless()
+        return w
+    }
+}
+
+/// Keeps the black windows out of what the viewer gets. Glide's other windows stay in it.
+enum CaptureCover {
+    private static let lock = NSLock()
+    /// Counts the privacy screens. A late end of an older one changes nothing.
+    private static var turn = 0
+    private static var on = false
+    private static var windows: Set<CGWindowID> = []
+    private static let pipelines = NSHashTable<VideoPipeline>.weakObjects()
+
+    static func register(_ p: VideoPipeline) { lock.withLock { pipelines.add(p) } }
+    private static var running: [VideoPipeline] { lock.withLock { pipelines.allObjects } }
+
+    static func leaveOut(_ id: CGWindowID) { lock.withLock { _ = windows.insert(id) } }
+    static func forget(_ id: CGWindowID) { lock.withLock { _ = windows.remove(id) } }
+
+    static func begin() -> Int {
+        lock.withLock {
+            turn += 1
+            on = true
+            return turn
+        }
+    }
+
+    static func end(_ t: Int) {
+        let mine = lock.withLock { () -> Bool in
+            guard t == turn else { return false }
+            on = false
+            return true
+        }
+        guard mine else { return }
+        for p in running { Task { try? await p.coverChanged() } }
+    }
+
+    /// Changes the captures that run now. Says why not all of them could be.
+    static func apply(within limit: TimeInterval) -> String? {
+        let done = DispatchSemaphore(value: 0)
+        let problem = Locked<String?>(nil)
+        let all = running
+        Task {
+            for p in all {
+                do { try await p.coverChanged() } catch { problem.value = error.localizedDescription }
+            }
+            done.signal()
+        }
+        return done.wait(timeout: .now() + limit) == .success ? problem.value : "the capture didn't answer"
+    }
+
+    /// A still picture from before the change may have the black in it.
+    static func refresh() { for p in running { p.requestKeyframe() } }
+
+    static func filter(_ display: SCDisplay, _ content: SCShareableContent) throws -> SCContentFilter {
+        let (on, black) = lock.withLock { (on, windows) }
+        guard on else { return SCContentFilter(display: display, excludingWindows: []) }
+        let me = getpid()
+        guard let glide = content.applications.first(where: { $0.processID == me }) else {
+            throw NSError(domain: "Glide", code: 2, userInfo: [NSLocalizedDescriptionKey: "macOS doesn't list Glide's windows"])
+        }
+        let others = content.windows.filter { $0.owningApplication?.processID == me && !black.contains($0.windowID) }
+        let f = SCContentFilter(display: display, excludingApplications: [glide], exceptingWindows: others)
+        if #available(macOS 14.2, *) { f.includeMenuBar = true }
+        return f
+    }
+}
+
+/// Drops what this Mac's own keyboard and mouse do, except the way out.
+private final class LocalInput {
+    private let lock = NSLock()
+    private var filter = LocalInputFilter(doubleClick: NSEvent.doubleClickInterval,
+                                          held: CGEventSource.flagsState(.hidSystemState).rawValue)
+    private var out = false
+    private var tap: CFMachPort?
+    private var loop: CFRunLoop?
+
+    var takenBack: Bool { lock.withLock { out } }
+
+    /// macOS turns a tap off when it was slow, or for good without the permission.
+    var works: Bool {
+        guard let tap = lock.withLock({ tap }) else { return false }
+        if !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true) }
+        return CGEvent.tapIsEnabled(tap: tap)
+    }
+
+    func start() -> Bool {
+        let ready = DispatchSemaphore(value: 0)
+        let t = Thread { [self] in
+            let me = Unmanaged.passUnretained(self).toOpaque()
+            let made = [CGEventTapLocation.cghidEventTap, .cgSessionEventTap].lazy.compactMap {
+                CGEvent.tapCreate(tap: $0, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: ~0, callback: localInput, userInfo: me)
+            }.first
+            guard let made, let source = CFMachPortCreateRunLoopSource(nil, made, 0) else {
+                ready.signal()
+                return
+            }
+            lock.withLock { tap = made; loop = CFRunLoopGetCurrent() }
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+            ready.signal()
+            CFRunLoopRun()  // `self` lives until `stop`
+        }
+        t.name = "glide.local-input"
+        t.qualityOfService = .userInteractive
+        t.start()
+        ready.wait()
+        return lock.withLock { tap != nil }
+    }
+
+    func stop() {
+        let (t, l) = lock.withLock { () -> (CFMachPort?, CFRunLoop?) in
+            defer { tap = nil; loop = nil }
+            return (tap, loop)
+        }
+        if let t {
+            CGEvent.tapEnable(tap: t, enable: false)
+            CFMachPortInvalidate(t)
+        }
+        if let l {
+            // As a block: the loop may not have begun yet.
+            CFRunLoopPerformBlock(l, CFRunLoopMode.commonModes.rawValue) { CFRunLoopStop(CFRunLoopGetCurrent()) }
+            CFRunLoopWakeUp(l)
+        }
+    }
+
+    /// Whether the event goes on to the Mac.
+    fileprivate func passes(_ type: CGEventType, _ e: CGEvent) -> Bool {
+        let kind: LocalInputFilter.Kind
+        switch type {
+        case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            if let t = lock.withLock({ tap }) { CGEvent.tapEnable(tap: t, enable: true) }
+            return true
+        case .keyDown:
+            let code = e.getIntegerValueField(.keyboardEventKeycode)
+            kind = e.getIntegerValueField(.keyboardEventAutorepeat) != 0 ? .keyRepeat : .keyDown(code: code)
+        case .keyUp: kind = .keyUp(code: e.getIntegerValueField(.keyboardEventKeycode))
+        case .flagsChanged: kind = .modifiers(e.flags.rawValue)
+        case .leftMouseDown: kind = .buttonDown(0)
+        case .leftMouseUp: kind = .buttonUp(0)
+        case .rightMouseDown: kind = .buttonDown(1)
+        case .rightMouseUp: kind = .buttonUp(1)
+        case .otherMouseDown: kind = .buttonDown(e.getIntegerValueField(.mouseEventButtonNumber))
+        case .otherMouseUp: kind = .buttonUp(e.getIntegerValueField(.mouseEventButtonNumber))
+        default: kind = .other
+        }
+        let sender = e.getIntegerValueField(.eventSourceUnixProcessID), now = ProcessInfo.processInfo.systemUptime
+        return lock.withLock {
+            switch filter.see(kind, sender: sender, at: now) {
+            case .pass: return true
+            case .drop: return false
+            case .takenBack:
+                out = true
+                return false
+            }
+        }
+    }
+}
+
+private func localInput(_: CGEventTapProxy, _ type: CGEventType, _ event: CGEvent, _ me: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
+    guard let me else { return Unmanaged.passUnretained(event) }
+    return Unmanaged<LocalInput>.fromOpaque(me).takeUnretainedValue().passes(type, event) ? Unmanaged.passUnretained(event) : nil
+}

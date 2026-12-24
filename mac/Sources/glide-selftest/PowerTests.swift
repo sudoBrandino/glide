@@ -244,11 +244,18 @@ private func privacyMachineTests() {
 
 private func localInputTests() {
     var f = LocalInputFilter(doubleClick: 0.5)
-    check(f.see(.keyDown(code: 53), sender: 77, at: 0) == .pass && f.see(.leftDown, sender: 77, at: 0) == .pass && f.see(.leftDown, sender: 77, at: 0.1) == .pass,
+    check(f.see(.keyDown(code: 53), sender: 77, at: 0) == .pass && f.see(.buttonDown(0), sender: 77, at: 0) == .pass && f.see(.buttonDown(0), sender: 77, at: 0.1) == .pass,
           "local input: the viewer's never counts")
     check(f.see(.keyDown(code: 0), sender: 0, at: 1) == .drop && f.see(.other, sender: 0, at: 1) == .drop, "local input: ignored")
     check(f.see(.keyDown(code: 53), sender: 0, at: 1) == .takenBack, "local input: Esc takes it back")
-    check(f.see(.leftDown, sender: 0, at: 2) == .drop && f.see(.leftDown, sender: 0, at: 3) == .drop && f.see(.leftDown, sender: 0, at: 3.4) == .takenBack, "local input: so does a double-click")
+    check(f.see(.buttonDown(0), sender: 0, at: 2) == .drop && f.see(.buttonDown(0), sender: 0, at: 3) == .drop && f.see(.buttonDown(0), sender: 0, at: 3.4) == .takenBack, "local input: so does a double-click")
+    let shift: UInt64 = 0x2_0000, command: UInt64 = 0x10_0000
+    f = LocalInputFilter(doubleClick: 0.5, held: shift | 0x100)
+    check(f.see(.keyUp(code: 7), sender: 0, at: 0) == .pass && f.see(.buttonUp(1), sender: 0, at: 0) == .pass, "local input: what was held before comes up")
+    check(f.see(.keyDown(code: 7), sender: 0, at: 1) == .drop && f.see(.keyUp(code: 7), sender: 0, at: 1) == .drop
+          && f.see(.buttonDown(1), sender: 0, at: 1) == .drop && f.see(.buttonUp(1), sender: 0, at: 1) == .drop, "local input: a dropped press has no release")
+    check(f.see(.modifiers(shift | command), sender: 0, at: 2) == .drop && f.see(.modifiers(shift), sender: 0, at: 2) == .drop
+          && f.see(.modifiers(0), sender: 0, at: 2) == .pass && f.see(.modifiers(shift), sender: 0, at: 2) == .drop, "local input: modifiers only come up")
     let pipe = Pipe()
     PrivacyGuard.release(pipe.fileHandleForWriting)
     check(PrivacyGuard.wait(pipe.fileHandleForReading), "privacy guard: told that it is over")

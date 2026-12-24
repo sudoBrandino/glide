@@ -186,15 +186,30 @@ public struct PrivacyMachine {
 
 /// What happens to the Mac's own keyboard and mouse while its screens are black.
 public struct LocalInputFilter: Sendable {
-    public enum Kind: Equatable, Sendable { case keyDown(code: Int64), leftDown, other }
+    public enum Kind: Equatable, Sendable {
+        case keyDown(code: Int64), keyRepeat, keyUp(code: Int64), buttonDown(Int64), buttonUp(Int64)
+        /// The modifier keys that are down now, as in an event's flags.
+        case modifiers(UInt64)
+        case other
+    }
     public enum Verdict: Equatable, Sendable { case pass, drop, takenBack }
 
     static let escape: Int64 = 53
+    /// Shift, Control, Option, Command, Fn.
+    static let modifierBits: UInt64 = 0x009E_0000
     /// Seconds between the two clicks.
     let doubleClick: TimeInterval
     private var lastClick: TimeInterval?
+    /// Dropped presses: their release is dropped, too. What was held since before must come up for the
+    /// programs that saw it go down.
+    private var keys: Set<Int64> = [], buttons: Set<Int64> = []
+    private var held: UInt64
 
-    public init(doubleClick: TimeInterval) { self.doubleClick = doubleClick }
+    /// `held`: the flags of the modifier keys that are down now.
+    public init(doubleClick: TimeInterval, held: UInt64 = 0) {
+        self.doubleClick = doubleClick
+        self.held = held & Self.modifierBits
+    }
 
     /// `sender`: the process that made the event; 0 = a keyboard or mouse. Only those are ignored, so the
     /// viewer's input and that of the Mac's own programs still work, and never count as the way out.
@@ -202,11 +217,23 @@ public struct LocalInputFilter: Sendable {
         guard sender == 0 else { return .pass }
         switch kind {
         case .keyDown(code: Self.escape): return .takenBack
-        case .leftDown:
+        case let .keyDown(code):
+            keys.insert(code)
+            return .drop
+        case let .keyUp(code): return keys.remove(code) == nil ? .pass : .drop
+        case let .buttonDown(b):
+            buttons.insert(b)
+            guard b == 0 else { return .drop }
             defer { lastClick = now }
             if let l = lastClick, now - l <= doubleClick { return .takenBack }
             return .drop
-        default: return .drop
+        case let .buttonUp(b): return buttons.remove(b) == nil ? .pass : .drop
+        case let .modifiers(flags):
+            let down = flags & Self.modifierBits
+            guard down != held, down & ~held == 0 else { return .drop }
+            held = down
+            return .pass
+        case .keyRepeat, .other: return .drop
         }
     }
 }

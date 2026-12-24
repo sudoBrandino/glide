@@ -113,6 +113,11 @@ final class Session: @unchecked Sendable {
     private var usb: SessionUSB?
     /// host.json `usb` as this session sees it (Settings changes it live, also before ClientHello).
     private var usbSetting: USBSettings?
+    /// Power commands and the privacy screen (PROTOCOL.md §12), when the viewer set caps bit 25 and has
+    /// control. Session queue only.
+    private var power: SessionPower?
+    /// host.json `power` and `privacyScreen` as this session sees them (Settings changes them live).
+    private var powerSetting: (commands: Bool, hiding: Bool)
     private let displayLock = NSLock()
     /// The display the viewer was last told it sees; nil until the first capture.
     private var announcedDisplay: CGDirectDisplayID?
@@ -204,6 +209,7 @@ final class Session: @unchecked Sendable {
         self.injector = InputInjector()
         self.securityKeysSetting = settings.securityKeysEnabled
         self.usbSetting = settings.usb
+        self.powerSetting = (settings.powerEnabled, settings.privacyScreenEnabled)
     }
 
     var peer: String { "\(channel.connection.endpoint)" }
@@ -575,6 +581,7 @@ final class Session: @unchecked Sendable {
         ActiveDisplay.clearSelection(owner: id)
         cursor.stop()
         securityKeys?.stop(); securityKeys = nil  // every channel closes, the agent socket goes (§7.4)
+        power?.stop(); power = nil  // if the screens are black, the Mac locks unless this viewer is back soon (§12.4)
         usb?.stop(); usb = nil  // every device detaches with the session (§8.3), the controller goes
         udp?.stop(); udp = nil  // the path ends with the session: keys and conn_id forgotten (§9.7)
         let (p, clip, f) = stateLock.withLock { () -> (VideoPipeline?, ClipboardSync?, SessionFiles?) in
@@ -681,6 +688,9 @@ final class Session: @unchecked Sendable {
             }
             onAuthenticated?(self)
             if ended || phase == .rejected { return }  // rejected by the server (paused, busy)
+            // The unlocked desktop behind a black screen is only for the viewer who hid it (§12.4).
+            let hides = caps.contains(.power) && permissions?.control ?? true
+            PrivacyHost.shared.claim(viewer: viewerKey ?? Data(), able: hides && powerSetting.hiding)
             HostStatus.shared.sessionAuthed(id: id, name: name, endpoint: channel.connection.endpoint, viewW: viewW, viewH: viewH)
             if let g = grant { HostStatus.shared.managedSession(id: id, grant: g) }
             Power.wakeDisplay()
@@ -735,6 +745,10 @@ final class Session: @unchecked Sendable {
             }
             if caps.contains(.usb) {
                 usb = SessionUSB(sessionId: id, queue: channel.queue, settings: usbSetting, permissions: perms) { [weak self] m in self?.send(.usb(m)) }
+            }
+            if hides {
+                power = SessionPower(id: id, viewer: viewerKey ?? Data(), relayed: relaySessionId != nil, commands: powerSetting.commands, hiding: powerSetting.hiding,
+                                     send: { [weak self] m in self?.send(m) }, endSession: { [weak self] in self?.end() })
             }
             // Size the virtual display for this viewer (pixels and refresh rate; max_fps is the viewer
             // monitor's refresh), or switch the Mac's display mode if the policy says so, then capture once.
@@ -824,6 +838,8 @@ final class Session: @unchecked Sendable {
             if on == 0 { files?.copied?.revoke() }
         case let .file(m): files?.handle(m)  // nil unless negotiated in this authenticated session
         case let .securityKey(m): securityKeys?.receive(m)  // nil unless the viewer set caps bit 17 (§7.7)
+        case let .powerCommand(a): power?.command(a)  // nil unless the viewer set caps bit 25 (§12)
+        case let .privacySwitch(on): if on <= 1 { power?.hide(on == 1) }
         case let .usb(m): usb?.receive(m)  // nil unless the viewer set caps bit 18 (§8.1)
         case let .udp(.answer(st, port)):
             if case let .late(reply) = udpLateAnswers.answer(status: st) {
@@ -889,6 +905,15 @@ final class Session: @unchecked Sendable {
             guard let self, !self.ended else { return }
             self.usbSetting = s
             self.usb?.settingsChanged(s)
+        }
+    }
+
+    /// Settings → Sharing changed the power commands or the privacy screen: a new PowerCaps (§12.1).
+    func powerSettingChanged(commands: Bool, hiding: Bool) {
+        channel.queue.async { [weak self] in
+            guard let self, !self.ended else { return }
+            self.powerSetting = (commands, hiding)
+            self.power?.allow(commands: commands, hiding: hiding)
         }
     }
 
@@ -1002,6 +1027,8 @@ final class Session: @unchecked Sendable {
                 if caps.contains(.securityKeys) { self.channel.queue.async { [weak self] in self?.offerSecurityKeys(first: true) } }
                 // Only to viewers with caps bit 18 (PROTOCOL.md §8.1), after SkCaps; none without a controller.
                 if caps.contains(.usb) { self.channel.queue.async { [weak self] in self?.usb?.start() } }
+                // Only to viewers with caps bit 25 and control (PROTOCOL.md §12.1), after ServerHello.
+                if caps.contains(.power) { self.channel.queue.async { [weak self] in self?.power?.start() } }
                 // Only to viewers with caps bit 19 (PROTOCOL.md §9.1), after the other caps.
                 if caps.contains(.udpVideo) { self.channel.queue.async { [weak self] in self?.offerUdp() } }
                 if self.audioOff { self.send(.audioConfig(.off)) }

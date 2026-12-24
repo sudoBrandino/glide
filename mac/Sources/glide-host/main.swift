@@ -24,6 +24,9 @@ struct HostSettings {
     var securityKeysEnabled = false
     /// host.json `usb` (PROTOCOL.md §8): nil or off = no UsbCaps. Applies to running sessions too.
     var usb: USBSettings?
+    /// host.json `power` and `privacyScreen` (PROTOCOL.md §12.5). They apply to running sessions too.
+    var powerEnabled = true
+    var privacyScreenEnabled = true
     /// host.json `udp.enabled` and not `GLIDE_UDP=0` (PROTOCOL.md §9.9): offer the UDP video path.
     var udpEnabled = true
     /// Prefer Tailscale addresses when dialing out and displaying addresses (`tailscale.preferTailscale`).
@@ -39,6 +42,8 @@ struct HostSettings {
         files = HostFileConfig(c.files)
         securityKeysEnabled = c.offersSecurityKeys
         usb = c.usb
+        powerEnabled = c.power?.isEnabled ?? true
+        privacyScreenEnabled = c.privacyScreen?.isEnabled ?? true
         udpEnabled = c.offersUdpVideo(env: ProcessInfo.processInfo.environment)
     }
 
@@ -154,6 +159,9 @@ func usage() -> Never {
     """)
     exit(2)
 }
+
+// The second process of the privacy screen (PrivacyHost.swift), before this one becomes an app.
+if CommandLine.arguments.dropFirst().first == PrivacyGuard.argument { PrivacyHost.guardMain() }
 
 // Started through a link outside the app (Homebrew's glide-host and glide-viewer in
 // /opt/homebrew/bin): Bundle.main would be the link's folder (no bundle id, and the one-Glide check

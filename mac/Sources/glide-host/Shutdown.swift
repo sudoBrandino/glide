@@ -4,7 +4,8 @@ import Foundation
 /// Restart, Cmd-Q / logout / shutdown (`applicationShouldTerminate`), SIGTERM / SIGINT / SIGHUP /
 /// SIGQUIT (launchd, install.sh, the pkg and Homebrew stop the host with SIGTERM), the instance
 /// `quit` / `handoff` commands, relaunching, and finishing an install that moved this host:
-/// 0. let go of every key and mouse button sessions hold (at most `inputReleaseTimeout`; from the
+/// 0. if a viewer made the screens black (PrivacyHost.swift), lock this Mac, then show them (at most 6 s),
+///    and let go of every key and mouse button sessions hold (at most `inputReleaseTimeout`; from the
 ///    calling thread, before the hop to the main thread, so a caller on an input queue can't wait
 ///    on itself), so nothing stays pressed on this Mac after the host is gone,
 /// 1. remove the control socket (a new copy can start right away), and take passwords that sessions
@@ -27,6 +28,7 @@ enum HostShutdown {
         var endManaged: () -> Void
         var releaseInput: () -> Void = {}
         var removeSecrets: () -> Void = { ClipboardSync.removeSecrets() }
+        var showScreens: () -> Void = {}
     }
 
     static let real = Steps(
@@ -38,12 +40,14 @@ enum HostShutdown {
             if !InputInjector.releaseEverywhere(timeout: inputReleaseTimeout) {
                 log("exit: releasing held input timed out after \(inputReleaseTimeout) s")
             }
-        })
+        },
+        showScreens: { PrivacyHost.shared.finish() })
 
     private static let lock = NSLock()
     private static var stepsValue = real
     private static var backstopArmed = false
     private static var inputReleased = false
+    private static var screensShown = false
     /// Tests swap these (never the real socket / displays / cloud); the installer role (no
     /// socket, displays or cloud of its own) keeps only the backstop.
     static var steps: Steps {
@@ -60,6 +64,7 @@ enum HostShutdown {
     /// `main.sync` never runs (a wedged main queue) still exits.
     static func prepare(reason: String) {
         armBackstopOnce()
+        showScreensOnce()
         releaseInputOnce()
         guard Thread.isMainThread else { DispatchQueue.main.sync { prepare(reason: reason) }; return }
         guard !done else { return }
@@ -88,6 +93,12 @@ enum HostShutdown {
     private static func armBackstopOnce() {
         lock.lock(); let first = !backstopArmed; backstopArmed = true; let arm = stepsValue.armBackstop; lock.unlock()
         if first { arm() }
+    }
+
+    /// Ends the privacy screen once per process, from the calling thread.
+    private static func showScreensOnce() {
+        lock.lock(); let first = !screensShown; screensShown = true; let show = stepsValue.showScreens; lock.unlock()
+        if first { show() }
     }
 
     /// Releases held input once per process, from the calling thread.
@@ -134,7 +145,7 @@ enum HostShutdown {
     private static var signalSources: [DispatchSourceSignal] = []
 
     /// Tests only.
-    static func reset() { done = false; deferredSignal = nil; lock.lock(); backstopArmed = false; inputReleased = false; lock.unlock() }
+    static func reset() { done = false; deferredSignal = nil; lock.lock(); backstopArmed = false; inputReleased = false; screensShown = false; lock.unlock() }
 }
 
 /// `HostShutdown.prepare`, then exit.

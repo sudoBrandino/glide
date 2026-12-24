@@ -17,7 +17,7 @@ use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPA
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_HEADER};
+use windows::Win32::UI::Input::{GetRawInputData, GetRawInputDeviceInfoW, RegisterRawInputDevices, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_DEVICENAME, RID_HEADER};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -178,12 +178,24 @@ impl Drop for Touch {
     }
 }
 
-/// `WM_INPUT` from a device. What a viewer sends has none.
+/// `WM_INPUT` from hardware. What programs send, such as a viewer's touches, has no device or a virtual one.
 unsafe fn from_a_device(lp: LPARAM) -> bool {
     let mut h = RAWINPUTHEADER::default();
     let mut len = size_of::<RAWINPUTHEADER>() as u32;
     let got = GetRawInputData(HRAWINPUT(lp.0 as _), RID_HEADER, Some((&raw mut h).cast()), &mut len, size_of::<RAWINPUTHEADER>() as u32);
-    got == size_of::<RAWINPUTHEADER>() as u32 && !h.hDevice.is_invalid()
+    if got != size_of::<RAWINPUTHEADER>() as u32 || h.hDevice.is_invalid() {
+        return false;
+    }
+    let mut name = [0u16; 512];
+    let mut len = name.len() as u32;
+    let n = GetRawInputDeviceInfoW(Some(h.hDevice), RIDI_DEVICENAME, Some(name.as_mut_ptr().cast()), &mut len);
+    // Unknown counts as hardware: the way out must work.
+    n == 0 || n == u32::MAX || real(&String::from_utf16_lossy(&name[..(n as usize).min(name.len())]))
+}
+
+/// Windows names the devices that programs make up `\\?\VIRTUAL_DIGITIZER…`.
+fn real(name: &str) -> bool {
+    !name.to_ascii_uppercase().contains("VIRTUAL_DIGITIZER")
 }
 
 struct Window(HWND);
@@ -448,6 +460,12 @@ mod tests {
     fn the_black_says_how_to_get_out() {
         assert_eq!(words(false, true), "In use from another computer.\nPress Esc to take it back; you'll need to sign in.");
         assert_eq!(words(true, false), "In use from another computer.\nPress Esc or touch the screen to take it back.");
+    }
+
+    #[test]
+    fn a_touch_that_a_program_makes_isnt_the_way_out() {
+        assert!(!real("\\\\?\\VIRTUAL_DIGITIZER\0"));
+        assert!(real("\\\\?\\HID#VID_1234&PID_5678&Col01#7&1#{4d1e55b2-f16f-11cf-88cb-001111000030}"));
     }
 
     #[test]
