@@ -32,6 +32,14 @@ mkdir -p ~/Desktop/drop
 run 60 osascript -e "with timeout of 50 seconds" -e "tell application \"Finder\" to duplicate (POSIX file \"$F/hello.txt\" as alias) to (POSIX file \"$HOME/Desktop/drop\" as alias)" -e "end timeout"
 run 60 osascript -e "with timeout of 50 seconds" -e "tell application \"Finder\" to duplicate (POSIX file \"$F/Ordner ü\" as alias) to (POSIX file \"$HOME/Desktop/drop\" as alias)" -e "end timeout"
 ls -laR ~/Desktop/drop | head -20
+say "the mark that a file was downloaded"
+run 5 xattr -l "$F/marked.txt"; run 5 cp "$F/marked.txt" out/; xattr -l out/marked.txt; run 5 ls "$F" | grep marked
+run 60 osascript -e "with timeout of 50 seconds" -e "tell application \"Finder\" to duplicate (POSIX file \"$F/marked.txt\" as alias) to (POSIX file \"$HOME/Desktop/drop\" as alias)" -e "end timeout"
+xattr -l ~/Desktop/drop/marked.txt; ls -la ~/Desktop/drop
+mkdir "$D/q"; run 20 mount_nfs -o "$O,proto=ticotsord,quarantine" "<$D/s>:/" "$D/q"; mount | grep -F "$D/q"
+run 5 cp "$D/q/1/hello.txt" out/quarantined.txt; xattr -l out/quarantined.txt
+run 60 osascript -e "with timeout of 50 seconds" -e "tell application \"Finder\" to duplicate (POSIX file \"$D/q/1/Ordner ü\" as alias) to (POSIX file \"$HOME/Desktop/drop\" as alias) with replacing" -e "end timeout"
+xattr -lr ~/Desktop/drop; run 20 umount "$D/q"
 say "another program with a window reads"
 mkdir -p Reader.app/Contents/MacOS; cp reader Reader.app/Contents/MacOS/Reader
 /usr/libexec/PlistBuddy -c 'Add :CFBundleIdentifier string dev.example.reader' -c 'Add :CFBundleExecutable string Reader' -c 'Add :CFBundlePackageType string APPL' Reader.app/Contents/Info.plist > /dev/null

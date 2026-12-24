@@ -3,6 +3,30 @@ import Foundation
 struct FileFailure: Error { var s: Int, t: String; init(_ s: Int, _ t: String) { self.s = s; self.t = t } }
 enum FileStatus { static let io = 1 }
 
+/// The "downloaded" mark in a file next to the file (AppleDouble): how macOS keeps extended attributes where
+/// the file system has none.
+func companion(_ attributes: [(String, Data)]) -> Data {
+    var head = XdrWriter(), entries = Data(), values = Data()
+    let sizes = attributes.map { (11 + $0.0.utf8.count + 1 + 3) & ~3 }, start = 120 + sizes.reduce(0, +)
+    for ((name, value), size) in zip(attributes, sizes) {
+        var e = XdrWriter()
+        e.u32(UInt32(start + values.count)); e.u32(UInt32(value.count))
+        var d = e.data + [0, 0, UInt8(name.utf8.count + 1)] + Data(name.utf8)
+        d.append(Data(count: size - d.count))
+        entries.append(d); values.append(value)
+    }
+    let total = UInt32(start + values.count)
+    head.u32(0x0005_1607); head.u32(0x0002_0000); head.fixed(Data("Mac OS X        ".utf8))
+    var d = head.data + [0, 2]
+    var w = XdrWriter()
+    w.u32(9); w.u32(50); w.u32(total - 50); w.u32(2); w.u32(total); w.u32(0)
+    d += w.data + Data(count: 34)
+    var a = XdrWriter()
+    a.u32(0x4154_5452); a.u32(0); a.u32(total); a.u32(UInt32(start)); a.u32(UInt32(values.count)); a.u32(0); a.u32(0); a.u32(0)
+    return d + a.data + [0, 0, 0, UInt8(attributes.count)] + entries + values
+}
+let mark = companion([("com.apple.quarantine", Data("0081;00000000;Glide;".utf8))])
+
 /// What the trial serves. Contents are a pattern, and some are slow or fail.
 final class Trial: NfsFiles, @unchecked Sendable {
     struct F { var node: NfsNode, parent: UInt64, how = "" }
@@ -19,7 +43,7 @@ final class Trial: NfsFiles, @unchecked Sendable {
     }
     init() {
         let clip = add(1, "1")
-        add(clip, "hello.txt", 6); add(clip, "empty", 0); add(clip, "big.bin", 300 << 20); add(clip, "slow.bin", 2 << 20, "slow")
+        add(clip, "hello.txt", 6); add(clip, "empty", 0); add(clip, "marked.txt", 6); add(clip, "._marked.txt", UInt64(mark.count)); add(clip, "big.bin", 300 << 20); add(clip, "slow.bin", 2 << 20, "slow")
         add(clip, "late.bin", 1000, "late"); add(clip, "fails.bin", 3 << 20, "fails"); add(clip, "never.bin", 1000, "never")
         add(clip, "later.bin", 1000, "jukebox")
         let f = add(clip, "Ordner ü")
@@ -47,6 +71,7 @@ final class Trial: NfsFiles, @unchecked Sendable {
             case "jukebox" where Date().timeIntervalSince(begun) < 200 && !asked(id): return done(.failure(.tryLater))
             default: break
             }
+            if f.node.name.hasPrefix("._") { return done(.success(mark.dropFirst(Int(offset)).prefix(count))) }
             done(.success(f.node.size == 6 ? Data("hello\n".utf8) : f.node.name == "big.bin" ? Data(count: count) : Self.pattern(offset, count)))
         }
     }
