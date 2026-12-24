@@ -9,7 +9,7 @@ use super::wl::{monotonic_us, wait, wait_until, Setup};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
 use crate::host::input::{describe, Held, Release};
 use crate::host::log;
-use crate::host::session::{InputSink, OutputInfo};
+use crate::host::session::{InputSink, OutputInfo, VIEWER_SILENT};
 use crate::host::stream::InputEvent;
 use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
@@ -32,6 +32,8 @@ const NOTCH: f64 = 15.0;
 /// momentum from what came in the last 200 ms before the end (Chrome; GTK 150). The viewer's has
 /// been in what it sent, so the end has to come later than that.
 const SCROLL_OVER: Duration = Duration::from_millis(250);
+/// Shift, Ctrl, Alt and Super, left and right (HID usages).
+const MODIFIERS: std::ops::RangeInclusive<u16> = 0xE0..=0xE7;
 /// A lost connection is tried again at most this often.
 const RETRY: Duration = Duration::from_secs(1);
 
@@ -176,6 +178,18 @@ impl InputSink for Injector {
 
     fn retry_due(&mut self) {
         self.end_scroll();
+    }
+
+    /// Programs repeat a held key until they are told that it was released. If the viewer comes back
+    /// with the key still held, its own repeat presses it again. Mouse buttons and the keys that type
+    /// nothing stay as they are: they do no harm meanwhile, and a drag would end in the wrong place.
+    fn viewer_silent(&mut self) {
+        let types = |r: &Release| matches!(r, Release::Key(usage) if !MODIFIERS.contains(usage));
+        let keys: Vec<Release> = self.held.all().into_iter().filter(types).collect();
+        if !keys.is_empty() {
+            log(&format!("input: nothing from the viewer for {} s; releasing {}", VIEWER_SILENT.as_secs(), describe(&keys)));
+            keys.into_iter().for_each(|r| self.release(r));
+        }
     }
 
     fn finish(&mut self) {
@@ -426,6 +440,44 @@ mod tests {
         assert_eq!(s.over_in(t + ms(900)), Some(ms(0)));
     }
 
+    fn without_desktop() -> Injector {
+        Injector {
+            held: Held::default(),
+            devices: None,
+            last_try: Some(Instant::now()),
+            last_error: None,
+            active: Arc::new(Activity(Default::default())),
+            display: String::new(),
+        }
+    }
+
+    /// Ctrl+Backspace and a mouse button held while the viewer falls silent.
+    #[test]
+    fn a_silent_viewers_keys_stop_typing() {
+        const BACKSPACE: u16 = 0x2A;
+        const CTRL: u16 = 0xE0;
+        let key = |usage, down| InputEvent::Key { usage, down };
+        let rest = [Release::Button(0), Release::Key(CTRL)];
+        let mut i = without_desktop();
+        i.handle(&InputEvent::MouseButton { button: 0, down: true });
+        i.handle(&key(CTRL, true));
+        i.handle(&key(BACKSPACE, true));
+        i.viewer_silent();
+        assert_eq!(i.held.all(), rest);
+
+        // Let go meanwhile: nothing left to release.
+        assert!(!i.held.key(BACKSPACE, false));
+        i.handle(&key(BACKSPACE, false));
+        assert_eq!(i.held.all(), rest);
+
+        // Still held: the viewer's repeat is a new press.
+        i.handle(&key(BACKSPACE, true));
+        assert!(i.held.holds(Release::Key(BACKSPACE)));
+
+        i.finish();
+        assert!(i.held.is_empty());
+    }
+
     /// PRIVACY.md promises that this host's log doesn't say what was typed or copied. Runs
     /// `log_samples` in a process of its own and reads everything it logged.
     #[test]
@@ -437,6 +489,7 @@ mod tests {
         let log = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
         assert!(out.status.success(), "{log}");
         for line in [
+            "input: nothing from the viewer for 2 s; releasing 1 key\n",
             "input: releasing left button, 2 keys\n",
             "clipboard: content marked as a secret, not sent\n",
             "clipboard: text too large",
@@ -451,15 +504,11 @@ mod tests {
     #[test]
     #[ignore = "the_log_doesnt_say_what_was_typed_or_copied runs it"]
     fn log_samples() {
-        // Without a desktop: a session that ends while keys are held.
-        let mut i = Injector {
-            held: Held::default(),
-            devices: None,
-            last_try: Some(Instant::now()),
-            last_error: None,
-            active: Arc::new(Activity(Default::default())),
-            display: String::new(),
-        };
+        // A session whose viewer falls silent, and that ends, while keys are held.
+        let mut i = without_desktop();
+        i.held.key(0x07, true);
+        i.held.key(0xE1, true);
+        i.viewer_silent();
         i.held.key(0x07, true);
         i.held.key(0xE1, true);
         i.held.button(0, true);
