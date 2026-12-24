@@ -18,7 +18,8 @@ const COMPARING_TIME: Duration = Duration::from_secs(120);
 const SAVING_TIME: Duration = Duration::from_secs(5);
 const MINUTE: Duration = Duration::from_secs(60);
 const HANDSHAKES_PER_SESSION: usize = 10;
-const HANDSHAKES_IN_ALL: usize = 60;
+/// Every session that has a place can use up its own: none takes them from another.
+const HANDSHAKES_IN_ALL: usize = super::pipe_a::PLACES * HANDSHAKES_PER_SESSION;
 const FAILED_PAIRINGS: u32 = 3;
 const CHALLENGE_BUSY: Duration = Duration::from_secs(1);
 const CHALLENGE_IDLE: Duration = Duration::from_secs(5);

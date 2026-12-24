@@ -366,6 +366,13 @@ fn handshakes_are_limited_per_session() {
     assert!(pc.connect(1, 8, LEE, false).is_some(), "another account isn't affected");
     pc.now += MINUTE;
     assert!(pc.connect(1, 7, KIM, false).is_some());
+    // Every session with a place gets its own, whatever the others do.
+    let mut pc = Pc::new();
+    for s in (0..crate::secure::pipe_a::PLACES as u32).flat_map(|s| [s; HANDSHAKES_PER_SESSION]) {
+        let c = pc.open(s, KIM);
+        assert!(pc.b.links.contains_key(&c), "session {s}");
+        pc.out();
+    }
     // And in all.
     let mut pc = Pc::new();
     let opened = (0..20u32).flat_map(|s| [s; 9]).filter(|s| pc.open(*s, KIM).0 > 0 && !pc.out().iter().any(|o| matches!(o, Out::Close(_, End::Busy)))).count();

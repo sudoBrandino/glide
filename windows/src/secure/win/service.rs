@@ -185,6 +185,8 @@ pub fn run() -> Result<()> {
                 }
             }
         }
+        // Before the next question to Windows, which can take its time: a locked screen mustn't wait for it.
+        send(&pipe, &mut say);
         if broker && Instant::now() >= next_who {
             // Without an answer from Windows, nothing changes.
             say.extend(wts::signed_in().map(|now| service.signed_in(now)).into_iter().flatten());
