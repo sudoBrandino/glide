@@ -354,7 +354,7 @@ What else the lock screen offers:
 | Network | use it only if `LogonUI.exe` draws it |
 | Accessibility: Magnifier, Narrator, on-screen keyboard | open the menu with a click, but nothing in it. They are programs of their own: picture and input stop while one has a window there. Someone who needs them at the PC keeps them, and the Mac waits |
 | "I forgot my PIN" | the link itself, but nothing in the window it opens, if that is another program |
-| Lock picture (clock) before the password field | seen in a VM with Windows Server 2025: it is on the *normal* desktop, and `LockApp.exe` runs. The user's programs can open that desktop, so the ordinary Glide takes it for the desktop. `Winlogon` is up for up to a second while Windows locks, and again from the password field on. The broker must not report the desktop then: a locked session never counts as one. How the Mac gets past the clock is for stage 2 to settle. *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
+| Lock picture (clock) before the password field | seen in a VM with Windows Server 2025: it is on the *normal* desktop, and `LockApp.exe` runs. The user's programs can open that desktop, so the ordinary Glide takes it for the desktop. `Winlogon` is up for up to a second while Windows locks, and again from the password field on. The broker must not report the desktop then: a locked session never counts as one. The Mac gets past it with `ShowSignIn` ([Getting past the clock](#stage-2-in-parts)). *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
 
 Rule for all of them: a window that isn't `LogonUI.exe`'s gets neither picture nor input.
 
@@ -783,7 +783,7 @@ stays behind the build switch that keeps the feature out of releases.
 | Part | Contents | Needs |
 |---|---|---|
 | 2.1 | `glide-secure.exe` with service and broker: pipes and who may use them, key and list, session and lock state, machine policy, version check | |
-| 2.2 | Helper for the lock screen: picture, input, prompt numbers, window checks for `LogonUI.exe` | 2.1 |
+| 2.2 | Helper for the lock screen, in two PRs. First: which window is there, the picture, prompt numbers, the way past the clock. Then: input | 2.1 |
 | 2.3 | Lock again, sign-in to another account, event log | 2.2 |
 | 2.4 | Set-up window, typed code, comparison on the Ctrl+Alt+Del screen, *Remove* | 2.2 |
 | 2.5 | Agent passes the bytes on; the Mac uses its side of stage 1: blocking, lock frame, set-up, *Forget* | 2.1 |
@@ -800,17 +800,21 @@ holds no secret. The clock is on the normal desktop, so the helper doesn't serve
 `ShowSignIn` ([PROTOCOL.md §10.4](../PROTOCOL.md)), which has no content. The service then runs a small program
 with the user's own rights that presses one fixed key, only while the session is locked. That is how it already
 locks.
-- The key is one that does nothing on a desktop, in case someone unlocks the PC in that moment. Which one
-  Windows accepts at the clock is tested first.
+- The key is F24: it does nothing on a desktop, in case someone unlocks the PC in that moment. Windows takes it at
+  the clock, and the password field is there within a second. Moving the pointer isn't enough. After about 30
+  seconds without input the clock comes back *(VM with Windows Server 2025)*.
 - **What it could be misused for:** nothing that the user's programs can't do already. They can press a key at the
   clock too. The agent can hold the message back, but not make one or change it.
 - Where Windows wants Ctrl+Alt+Del at that point, the service sends that instead, under the conditions in
-  [Special cases](#special-cases). If it may not, the Mac says so before anyone tries (`reason` 6).
+  [Special cases](#special-cases). If it may not, the Mac says so before anyone tries (`reason` 6). *(Both cases:
+  VM.)*
 - The key press alone may already sign in: Windows Hello, or an account without a password. So it counts as input
-  from the Mac, and the PC locks again when that Mac leaves. Both cases are tested.
+  from the Mac, and the PC locks again when that Mac leaves. In the VM an account without a password didn't
+  sign in by itself: a *Sign in* button came up. *(Windows Hello: real PC.)*
 - The program starts by its full path in Glide's protected folder, with the user's normal token and not an
   administrator's. It inherits no handles, runs once at a time and only for a short time. The service doesn't
-  believe its result, but asks Windows again. A program of the user can stop it or slow it down, no more.
+  believe its result, but asks Windows again. A program of the user can stop it or slow it down, no more. Seen in
+  the VM for an administrator's account: the full path, the limited token, and nothing left running.
 
 *(CI and the VM first, Windows 11: real PC.)*
 

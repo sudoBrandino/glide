@@ -10,9 +10,10 @@ pub mod io;
 mod key;
 mod lib;
 mod program;
-mod start;
 mod scm;
 pub mod service;
+/// Public for the test program, which takes the place of the one that presses the key.
+pub mod start;
 mod wts;
 
 use windows::core::{Error, PCWSTR};

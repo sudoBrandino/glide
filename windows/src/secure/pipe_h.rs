@@ -134,4 +134,31 @@ mod tests {
         }
         assert!(ToHelper::decode(&[2; SIZE]).is_err() && ToHelper::decode(&[0; SIZE]).is_err());
     }
+
+    /// Random bytes are refused, or they are exactly what the message that they stand for looks like.
+    #[test]
+    fn random_bytes() {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let (mut from, mut to) = (0, 0);
+        for _ in 0..200_000 {
+            let mut m = [0u8; SIZE];
+            // Mostly zeros, small types: otherwise nearly everything is refused for what is behind the message.
+            for b in &mut m[..23] {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = if x & 0x300 == 0 { (x >> 32) as u8 } else { (x >> 32) as u8 & 3 & (x >> 40) as u8 };
+            }
+            m[10 + (x >> 50) as usize % 13..].fill(0);
+            if let Ok(msg) = FromHelper::decode(&m) {
+                assert_eq!(msg.encode(), m);
+                from += 1;
+            }
+            if let Ok(msg) = ToHelper::decode(&m) {
+                assert_eq!(msg.encode(), m);
+                to += 1;
+            }
+        }
+        assert!(from > 100 && to > 100, "{from} {to}");
+    }
 }

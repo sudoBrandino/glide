@@ -442,6 +442,29 @@ try {
     Start-Session
     Check 'signing in again opens one' (Wait-For { (Probe there 'status')[0] -like 'list:*' })
 
+    # ---- the program that presses a key at the clock ----
+
+    # These machines draw the clock on the sign-in screen, where nobody has to press anything. So the probe calls
+    # what the service calls, as SYSTEM and from its folder, and is started in the place of that program.
+    Copy-Item "$work\secure-probe.exe" $program
+    Remove-Item "$work\key.txt" -ErrorAction SilentlyContinue
+    $out = "$work\press.txt"
+    $a = New-ScheduledTaskAction -Execute "$program\secure-probe.exe" -Argument "$out press $((Get-Process -Id $PID).SessionId)"
+    Register-ScheduledTask glidepress -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
+    Start-ScheduledTask glidepress
+    $null = Wait-For { (Test-Path $out) -and (Get-Content $out) -contains 'done' }
+    $left = @(Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object Path -like "$program\*")
+    Unregister-ScheduledTask glidepress -Confirm:$false
+    $r = @(Get-Content $out)
+    $k = @(Get-Content "$work\key.txt" -ErrorAction SilentlyContinue)
+    Check 'the program for the key starts by its full path' ($r -contains 'press: allowed' -and $k -contains "path $program\secure-probe.exe") ($r + $k)
+    Check 'as the user at the screen, without the rights of an administrator' ($k -contains "account $admin" -and $k -contains 'elevated 0, administrator 0, level 0x2000')
+    Check 'it is handed no handles down' ($r -contains 'a handle to hand down: true' -and $k -contains 'handed down: false')
+    Check 'it starts nothing itself' ($k -contains 'starts another program: false')
+    $ms = [int][regex]::Match($r -join "`n", 'ms (\d+)').Groups[1].Value
+    Check 'it is ended when it takes too long' ($ms -ge 1400 -and $ms -le 4000 -and -not $left.Count -and $k -notcontains 'still there') "$ms ms, left: $($left.Count)"
+    Remove-Item "$program\secure-probe.exe"
+
     # ---- the lock screen, last: nobody can unlock it here ----
 
     Stop-Both

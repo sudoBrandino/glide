@@ -162,6 +162,11 @@ impl Service {
     pub fn signed_in(&mut self, now: Option<BTreeMap<Session, Option<String>>>, at_the_screen: Option<Session>, at: Tick) -> Vec<FromService> {
         let before = std::mem::take(&mut self.signed_in);
         let since = std::mem::take(&mut self.unanswered);
+        // Forgotten only when Windows itself says that nobody is signed in there any more.
+        if let Some(now) = &now {
+            self.unconfirmed.retain(|s| now.contains_key(s));
+            self.pressed.retain(|s, _| now.contains_key(s));
+        }
         let now = now.unwrap_or_else(|| before.keys().map(|s| (*s, None)).collect());
         for (session, account) in now {
             let account = account.or_else(|| {
@@ -175,8 +180,6 @@ impl Service {
         let here = at_the_screen.filter(|_| self.at_the_screen != at_the_screen).map(|session| FromService::AtTheScreen { session });
         self.at_the_screen = at_the_screen;
         let now = &self.signed_in;
-        self.unconfirmed.retain(|s| now.contains_key(s));
-        self.pressed.retain(|s, _| now.contains_key(s));
         let gone = before.iter().filter(|(s, a)| now.get(s) != Some(a)).map(|(s, _)| FromService::SignedIn { session: *s, account: None });
         let new = now.iter().filter(|(s, a)| before.get(s) != Some(a)).map(|(s, a)| FromService::SignedIn { session: *s, account: Some(a.clone()) });
         here.into_iter().chain(gone).chain(new).collect()
@@ -431,6 +434,22 @@ pub(crate) mod tests {
         saw(&mut s, View::Elsewhere { for_ms: 0 }, t);
         assert_eq!(s.look(1, &f, Policy::default(), (t, t), 1), says(Kind::Desktop));
         assert_eq!(s.notice(2, Notice::Locked, t), [], "a session without a viewer");
+    }
+
+    /// Someone who counts as gone because Windows gave no answer comes back to the same screen.
+    #[test]
+    fn only_windows_can_say_that_a_secure_screen_is_forgotten() {
+        let here = || Some(BTreeMap::from([(1, Some(KIM.to_string()))]));
+        for (now, after) in [(None, Kind::Other), (Some(BTreeMap::from([(1, None)])), Kind::Other), (Some(BTreeMap::new()), Kind::Desktop)] {
+            let (mut s, t) = with(1);
+            s.signed_in(here(), Some(1), t);
+            look(&mut s, &Facts { locked: Some(true), ..desktop(1, KIM) }, t);
+            s.signed_in(now.clone(), Some(1), t);
+            s.signed_in(now, Some(1), t + NO_ANSWER);
+            assert!(s.signed_in.is_empty());
+            s.signed_in(here(), Some(1), t + NO_ANSWER);
+            assert_eq!(look(&mut s, &desktop(1, KIM), t), says(after));
+        }
     }
 
     /// The report carries the time from before the look, and one that took too long says nothing.

@@ -9,6 +9,9 @@ fn main() {}
 #[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--key"] {
+        return probe::key();
+    }
     let (out, rest) = args.split_first().expect("OUT COMMAND");
     probe::OUT.set(std::fs::File::create(out).unwrap()).unwrap();
     std::panic::set_hook(Box::new(|p| {
@@ -28,6 +31,8 @@ mod probe {
     use glide::secure::pipe_b::ToService;
     use glide::secure::store::List;
     use glide::secure::win::io::{find, who, Access, Conn, Handle, Stop};
+    use glide::secure::watch::PastClock;
+    use glide::secure::win::start::past_the_clock;
     use glide::secure::win::{BROKER_SID, PIPE_A, PIPE_CLIENT, SYSTEM_SID};
     use glide::secure::wire::{ToBroker, ToViewer};
     use glide::secure::SECURE;
@@ -35,7 +40,7 @@ mod probe {
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE};
+    use windows::Win32::Foundation::{SetHandleInformation, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT};
     use windows::Win32::Security::*;
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Memory::{VirtualProtectEx, VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_MAPPED, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
@@ -104,6 +109,8 @@ mod probe {
             ["process", pid] => process(pid.parse().unwrap()),
             ["memory", pid] => memory(pid.parse().unwrap()),
             ["file", path] => file(path),
+            // As SYSTEM, from the services' folder: starts this program as the one that presses the key at the clock.
+            ["press", session] => press(session.parse().unwrap()),
             _ => panic!("{args:?}?"),
         }
     }
@@ -415,6 +422,57 @@ mod probe {
                 at = m.BaseAddress as usize + m.RegionSize;
             }
         }
+    }
+
+    const KEY: &str = r"C:\secure-probe\key.txt";
+    const MARK: &str = r"C:\secure-probe\mark.txt";
+
+    fn press(session: u32) {
+        let mark = std::fs::File::create(MARK).unwrap();
+        let handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&mark));
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }.unwrap();
+        // To know that the search finds one.
+        say(format!("a handle to hand down: {}", marked()));
+        let start = Instant::now();
+        result("press", past_the_clock(session, PastClock::AnyKey).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e)));
+        say(format!("ms {}", start.elapsed().as_millis()));
+    }
+
+    /// Has this process a handle to the file MARK?
+    fn marked() -> bool {
+        (4..0x4000).step_by(4).map(|n| HANDLE(n as *mut _)).any(|h| {
+            let mut name = [0u16; 260];
+            let n = unsafe { if GetFileType(h) == FILE_TYPE_DISK { GetFinalPathNameByHandleW(h, &mut name, GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } else { 0 } };
+            String::from_utf16_lossy(&name[..(n as usize).min(260)]).ends_with(MARK)
+        })
+    }
+
+    /// In the place of the program that presses the key: what was it given? It stays until it is ended.
+    pub fn key() {
+        // Before it opens anything itself.
+        let marked = marked();
+        OUT.set(std::fs::File::create(KEY).unwrap()).unwrap();
+        say(format!("path {}", std::env::current_exe().unwrap().display()));
+        say(format!("handed down: {marked}"));
+        token(std::process::id());
+        unsafe {
+            let mut t = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).unwrap();
+            let (t, mut elevated, mut buf, mut n) = (Handle(t), TOKEN_ELEVATION::default(), [0u64; 16], 0);
+            GetTokenInformation(t.0, TokenElevation, Some((&raw mut elevated).cast()), 4, &mut n).unwrap();
+            GetTokenInformation(t.0, TokenIntegrityLevel, Some(buf.as_mut_ptr().cast()), 128, &mut n).unwrap();
+            let label = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let level = *GetSidSubAuthority(label, *GetSidSubAuthorityCount(label) as u32 - 1);
+            let (mut sid, mut len, mut admin) = ([0u64; 9], 72, windows::core::BOOL(1));
+            let sid = PSID(sid.as_mut_ptr().cast());
+            CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut len).unwrap();
+            CheckTokenMembership(None, sid, &mut admin).unwrap();
+            say(format!("elevated {}, administrator {}, level {level:#x}", elevated.TokenIsElevated, admin.0));
+        }
+        say(format!("starts another program: {}", std::process::Command::new(r"C:\Windows\System32\whoami.exe").status().is_ok()));
+        say("done");
+        std::thread::sleep(Duration::from_secs(60));
+        say("still there");
     }
 
     fn file(path: &str) {

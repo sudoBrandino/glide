@@ -364,10 +364,13 @@ fn random_programs_and_messages() {
                     pc.did(|f, now| f.bytes(pipe, &b, now));
                 }
                 7 => pc.hears(FromService::Removed { ticket: pipe as u32, was: Was::Removed }),
-                8 => match rnd(6) {
+                8 => match rnd(9) {
                     0 => pc.did(|f, _| f.service_gone()),
                     1 => pc.did(|f, _| f.gone(pipe)),
                     2 | 3 => pc.did(|f, _| f.shut(pipe as usize % 4)),
+                    6 => pc.hears(FromService::AtTheScreen { session: rnd(4) as u32 }),
+                    7 => pc.hears(FromService::Memory { session: rnd(3) as u32, handle: rnd(3) as _ }),
+                    8 => pc.hears(FromService::Picture { session: rnd(3) as u32, watch: rnd(20) as u32, prompt: rnd(3), width: 1366, height: 768 }),
                     n => pc.signed_in(rnd(3) as u32, [Some(KIM), Some(LEE), Some(KIM), None][(n as usize + pipe as usize) % 4]),
                 },
                 _ => {
@@ -380,7 +383,7 @@ fn random_programs_and_messages() {
             }
         }
         for m in &pc.service {
-            assert!(matches!(m, ToService::Remove { account, .. } if account == KIM) || matches!(m, ToService::Viewer { viewer: None, .. }), "{m:?}");
+            assert!(matches!(m, ToService::Remove { account, .. } if account == KIM) || matches!(m, ToService::Viewer { viewer: None, .. } | ToService::Taken { .. }), "{m:?}");
         }
     }
 }
