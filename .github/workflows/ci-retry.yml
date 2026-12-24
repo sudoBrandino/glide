@@ -4,7 +4,9 @@ name: CI runner retry
 # 15 minutes is cancelled ("The job was not acquired by Runner of type hosted even after multiple
 # attempts") before it runs a single step, and `CI OK` then fails. That is not a test result, so
 # this reruns the run's failed jobs, at most twice per run, and only when every non-passing job
-# is one that never got a runner. A real failure, a step that ran, or a job timeout is left alone.
+# is one that never got a runner, or one whose Mac died: the runner stopped reporting in the middle of a
+# step, and GitHub gave up on it or the job's time limit passed. A real failure, or a time limit
+# reached on a machine that still answers (its steps all have an end), is left alone.
 # It never checks out or runs code from the triggering run; it reads job metadata and calls the
 # rerun API. Release is retried only for pull-request dry runs, never for a tag release.
 on:
@@ -17,16 +19,16 @@ permissions:
 
 jobs:
   retry:
-    # Load-bearing: `conclusion == 'failure'`. A run cancelled by concurrency (superseded by a
-    # newer push) also has a queued job with no runner and no steps, but concludes `cancelled`.
+    # A run is `cancelled` when it was superseded by a newer push, but also when a job reached its
+    # time limit. The script tells them apart.
     if: >-
-      github.event.workflow_run.conclusion == 'failure' &&
+      (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') &&
       github.event.workflow_run.run_attempt < 3 &&
       (github.event.workflow_run.name != 'Release' || github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Rerun jobs that never got a runner
+      - name: Rerun jobs that never got a runner or lost it
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -34,19 +36,34 @@ jobs:
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
           EVENT: ${{ github.event.workflow_run.event }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           # Fork-controlled for pull requests: only ever passed as a query parameter.
           BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
           gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
             | jq -s '{jobs: [.[].jobs[]]}' > jobs.json
-          # Never acquired: cancelled with no runner and no steps. `CI OK` only reports the others.
-          unacquired=$(jq '[.jobs[] | select(.conclusion == "cancelled" and (.runner_name // "") == "" and ((.steps // []) | length) == 0)] | length' jobs.json)
-          other=$(jq '[.jobs[] | select(.name != "CI OK")
-                               | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")
-                               | select(.conclusion != "cancelled" or (.runner_name // "") != "" or ((.steps // []) | length) > 0)] | length' jobs.json)
-          echo "run $RUN_ID attempt $ATTEMPT: $unacquired never acquired a runner, $other failed otherwise"
-          if [ "$unacquired" -eq 0 ] || [ "$other" -ne 0 ]; then
+          # Every job that didn't pass is one of these. `CI OK` only reports the others.
+          # - unacquired: cancelled with no runner and no steps. In a cancelled run that is any job
+          #   that was still queued, so there it doesn't count.
+          # - lost: a Mac that stopped reporting, which leaves a step without an end. GitHub calls the
+          #   job failed when it notices, or cancelled at the time limit (30 minutes or more; a job
+          #   cancelled earlier was cancelled by somebody or by a newer push).
+          read -r unacquired lost other < <(jq -r --arg run "$CONCLUSION" '
+            def ran: (.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601);
+            def kind:
+              if .conclusion == "cancelled" and (.runner_name // "") == "" and ((.steps // []) | length) == 0
+              then (if $run == "failure" then "unacquired" else "other" end)
+              elif (.runner_name // "") != "" and any(.labels[]; startswith("macos"))
+                and any((.steps // [])[]; .status != "completed")
+                and (.conclusion == "failure" or (.conclusion == "cancelled" and ran >= 1800))
+              then "lost" else "other" end;
+            [.jobs[] | select(.name != "CI OK")
+                     | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")
+                     | kind] as $k
+            | [("unacquired", "lost", "other") as $n | [$k[] | select(. == $n)] | length] | join(" ")' jobs.json)
+          echo "run $RUN_ID attempt $ATTEMPT ($CONCLUSION): $unacquired never acquired a runner, $lost lost it, $other failed otherwise"
+          if [ $((unacquired + lost)) -eq 0 ] || [ "$other" -ne 0 ]; then
             exit 0
           fi
           # Rerunning a superseded run would join its concurrency group and, on pull requests,
