@@ -134,11 +134,17 @@ public enum PointerMath {
     /// `scale` physical pixels per point: the center of the physical pixel under the pointer,
     /// `(px + 0.5) / rect_width_px`, clamped to 0...1 over letterbox bars.
     public static func normalize(_ p: CGPoint, in rect: CGRect, scale: CGFloat) -> (x: Float, y: Float) {
-        func axis(_ v: CGFloat, _ origin: CGFloat, _ size: CGFloat) -> Float {
+        let n = position(p, in: rect, scale: scale)
+        return (Float(min(max(n.x, 0), 1)), Float(min(max(n.y, 0), 1)))
+    }
+
+    /// The same without the clamp: a drag may be outside the picture (PROTOCOL.md §13).
+    public static func position(_ p: CGPoint, in rect: CGRect, scale: CGFloat) -> (x: Double, y: Double) {
+        func axis(_ v: CGFloat, _ origin: CGFloat, _ size: CGFloat) -> Double {
             let sizePx = (size * scale).rounded()
             guard sizePx >= 1 else { return 0.5 }
             let px = ((v - origin) * scale).rounded(.down)
-            return Float(min(max((px + 0.5) / sizePx, 0), 1))
+            return Double((px + 0.5) / sizePx)
         }
         return (axis(p.x, rect.minX, rect.width), axis(p.y, rect.minY, rect.height))
     }
@@ -182,7 +188,7 @@ public enum ViewerHello {
     /// `sharp`: this computer decodes and shows the 4:4:4 layer, so hybrid mode is asked for (§3.1). It lies
     /// on HEVC 4:2:0, so not without `hevc`.
     public static func caps(clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false) -> CodecCaps {
-        var c: CodecCaps = [.h264, .audioPCM, .inputExt, .displays, .hostState, .clipboardPrivacy, .clipboardSwitch,
+        var c: CodecCaps = [.h264, .audioPCM, .inputExt, .displays, .streams, .hostState, .clipboardPrivacy, .clipboardSwitch,
                             .gamepads, .pointerInput]
         if hevc { c.insert(.hevc420) }
         if clipboard { c.insert(.clipboard) }

@@ -38,6 +38,20 @@ func videoBacklogTests() {
     check(still.take(keyframe: true) && !still.needsKeyframe && still.take(keyframe: false), "with the keyframe it goes on")
     check(!still.done() && !still.done(), "and nothing more is asked for")
 
+    let shared = VideoBacklog(patience: 2)
+    shared.mayWait = false
+    let free = timed { for i in 0 ..< 16 { ok = shared.take(keyframe: i == 0) && ok } }
+    ok = ok && !shared.take(keyframe: false) && !shared.take(keyframe: true)
+    check(ok && free < 0.5, "with several displays a slow one holds nobody up, and leaves its own out from 16 on (\(free) s)")
+    for _ in 0 ..< 15 { ok = !shared.done() && ok }
+    check(ok && shared.done() && shared.take(keyframe: true), "and goes on with a keyframe once it has caught up")
+
+    let second = VideoBacklog(patience: 5)
+    for i in 0 ..< 8 { _ = second.take(keyframe: i == 0) }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { second.mayWait = false }
+    let opened = timed { ok = second.take(keyframe: false) }
+    check(ok && opened < 2, "a second display that opens ends the wait")
+
     let early = VideoBacklog(most: 4, steady: 4, patience: 0.01)
     for i in 0 ..< 5 { _ = early.take(keyframe: i == 0) }
     ok = !early.done() && early.take(keyframe: true) && early.take(keyframe: false) == false

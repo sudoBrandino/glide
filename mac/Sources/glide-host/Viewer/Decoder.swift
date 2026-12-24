@@ -50,6 +50,11 @@ final class VideoDecoder: @unchecked Sendable {
     }
 
     private let backlog = VideoBacklog()
+    /// See `VideoBacklog.mayWait`.
+    var mayWait: Bool {
+        get { backlog.mayWait }
+        set { backlog.mayWait = newValue }
+    }
 
     /// Pictures were left out because the decoder stood still. `onError` has said so already, but the
     /// keyframe hasn't come.

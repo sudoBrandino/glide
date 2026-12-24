@@ -207,21 +207,23 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     public var controllers: Bool
     /// The display last chosen on a computer with several. Keyed by `ViewerTarget.pinKey`.
     public var lastDisplays: [String: DisplayIdentity]
+    /// Computers shown with every display at once (PROTOCOL.md §13). The same keys; absent = one display.
+    public var allDisplays: [String: Bool]
 
     public init(connections: [SavedConnection] = [], pinnedHosts: [String: PinnedHostEntry] = [:], remapModifiers: Bool = true,
                 startFullScreen: Bool = false, preferTailscale: Bool = true, streamResolution: StreamResolution = .display,
                 maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false, muteSound: Bool = false,
                 clipboard: Bool = true, clipboardSecrets: Bool = false, files: Bool = true, udpVideo: Bool = true,
                 controllers: Bool = true,
-                lastDisplays: [String: DisplayIdentity] = [:]) {
+                lastDisplays: [String: DisplayIdentity] = [:], allDisplays: [String: Bool] = [:]) {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
         self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
         self.streamResolution = streamResolution; self.maxFrameRate = maxFrameRate; self.pinConnectionBar = pinConnectionBar
-        self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.files = files; self.udpVideo = udpVideo; self.controllers = controllers; self.lastDisplays = lastDisplays
+        self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.files = files; self.udpVideo = udpVideo; self.controllers = controllers; self.lastDisplays = lastDisplays; self.allDisplays = allDisplays
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, controllers, lastDisplays
+        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, controllers, lastDisplays, allDisplays
     }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
@@ -248,6 +250,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
             d.name = CloudText.deviceName(d.name)
             return d
         }
+        allDisplays = try c.decodeIfPresent([String: Bool].self, forKey: .allDisplays) ?? [:]
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -267,6 +270,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         try c.encode(udpVideo, forKey: .udpVideo)
         try c.encode(controllers, forKey: .controllers)
         try c.encode(lastDisplays, forKey: .lastDisplays)
+        try c.encode(allDisplays, forKey: .allDisplays)
     }
 
     public static func timestamp(_ d: Date) -> String { ISO8601DateFormatter().string(from: d) }
@@ -310,6 +314,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     @discardableResult
     public mutating func forget(_ t: ViewerTarget) -> Bool {
         lastDisplays[t.pinKey] = nil
+        allDisplays[t.pinKey] = nil
         return pinnedHosts.removeValue(forKey: t.pinKey) != nil
     }
 
@@ -318,9 +323,10 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     @discardableResult
     public mutating func forgetRemovedDisplays() -> Bool {
         let known = Set(pinnedHosts.keys).union(connections.compactMap { $0.target?.pinKey })
-        let kept = lastDisplays.filter { known.contains($0.key) }
-        defer { lastDisplays = kept }
-        return kept.count != lastDisplays.count
+        let before = lastDisplays.count + allDisplays.count
+        lastDisplays = lastDisplays.filter { known.contains($0.key) }
+        allDisplays = allDisplays.filter { known.contains($0.key) }
+        return lastDisplays.count + allDisplays.count != before
     }
 
     /// The saved connection with this name (case-insensitive).

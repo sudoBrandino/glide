@@ -8,6 +8,12 @@ import GlideCore
 protocol VideoViewInput: AnyObject {
     /// Pointer moved: normalized over the drawn video (PROTOCOL.md §3).
     func pointerMoved(x: Float, y: Float)
+    /// A button is held and the pointer is at `p` (view points, y down), maybe outside the picture. True:
+    /// it was over another display's picture, and is dealt with (§13).
+    func pointerDragged(to p: NSPoint) -> Bool
+    /// The session has several windows and the keyboard is with one of them: the pointer goes from one
+    /// to the next without a click, and a click in another one counts at once.
+    var sharesPointer: Bool { get }
     /// Relative motion while `pointerLocked`, in counts of the mouse (y down).
     func pointerMovedBy(dx: Double, dy: Double)
     func mouseButton(_ button: UInt8, down: Bool)
@@ -87,7 +93,7 @@ final class VideoView: NSView {
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { input?.sharesPointer ?? false }
 
     var displayLayer: AVSampleBufferDisplayLayer { sampleLayer }
 
@@ -251,7 +257,7 @@ final class VideoView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for t in trackingAreas { removeTrackingArea(t) }
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect, .cursorUpdate, .mouseEnteredAndExited],
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInActiveApp, .inVisibleRect, .cursorUpdate, .mouseEnteredAndExited],
                                        owner: self, userInfo: nil))
     }
 
@@ -328,7 +334,17 @@ final class VideoView: NSView {
         return input?.pen(s, onControls: onControls && !dragging) ?? false
     }
 
-    private func pointer(_ e: NSEvent) {
+    /// This window shows the other computer's pointer and moves it.
+    private var takesPointer: Bool { window?.isKeyWindow == true || input?.sharesPointer == true }
+
+    /// A key window hears of the pointer wherever it is; with several, it belongs to the one under it.
+    private var isUnderPointer: Bool {
+        guard input?.sharesPointer == true, let window else { return true }
+        return NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) == window.windowNumber
+    }
+
+    /// `releasing`: a button goes up, which ends a drag where the pointer is.
+    private func pointer(_ e: NSEvent, releasing: Bool = false) {
         if pointerLocked {
             guard active else { return }
             // Without this Mac's acceleration: the PC applies its own. Events without that
@@ -341,8 +357,10 @@ final class VideoView: NSView {
         let p = convert(e.locationInWindow, from: nil)
         // A drag that began on the picture goes on over the controls.
         let dragging = NSEvent.pressedMouseButtons != 0
+        guard dragging || releasing || takesPointer && isUnderPointer else { return }
         let onControls = input?.pointerSeen(at: p, dragging: dragging) ?? false
         guard active, videoSize.width > 0, dragging || !onControls else { return }
+        if dragging || releasing, input?.pointerDragged(to: p) == true { return }
         let n = PointerMath.normalize(p, in: videoRect, scale: window?.backingScaleFactor ?? 2)
         input?.pointerMoved(x: n.x, y: n.y)
     }
@@ -360,7 +378,7 @@ final class VideoView: NSView {
         if b == 0, pen(e, touches: down) { return }
         // The driver made a click of a barrel button. While the pen counts as near, it would pull the pointer back.
         if b != 0, e.subtype == .tabletPoint { input?.penLeft() }
-        pointer(e)
+        pointer(e, releasing: !down)
         input?.mouseButton(b, down: down)
     }
 
@@ -472,9 +490,9 @@ final class VideoView: NSView {
         }
         cursor = c
         window?.invalidateCursorRects(for: self)
-        if let w = window, w.isKeyWindow {
+        if let w = window, takesPointer {
             let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
-            if bounds.contains(p), input?.isOverControls(p) != true { c.set() }
+            if bounds.contains(p), isUnderPointer, input?.isOverControls(p) != true { c.set() }
         }
     }
 
@@ -483,6 +501,7 @@ final class VideoView: NSView {
     }
 
     override func cursorUpdate(with event: NSEvent) {
+        guard takesPointer else { return super.cursorUpdate(with: event) }
         if input?.isOverControls(convert(event.locationInWindow, from: nil)) == true { NSCursor.arrow.set() } else { cursor.set() }
     }
 
