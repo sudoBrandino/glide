@@ -611,24 +611,46 @@ try {
 
     # ---- somebody at the PC types their own password when the viewer's connection ends ----
 
-    # Their letters stay, so that they can finish it. The viewer's first letter happens to be the right one: if
-    # anything were missing or cleared, the PC would stay locked.
+    # The next viewer could look at them with the eye beside the field. So it gets nothing until nobody has pressed a key
+    # at the PC for a minute, and then the field is empty: otherwise its password would be wrong.
     rundll32.exe user32.dll,LockWorkStation
-    $null = Wait-For $shown
     if (-not $v.Process.HasExited) { $v.Process.Kill() }
-    $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
-    $null = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
-    $before = @((Peek-Probe $v) -match ' frame ').Count
-    [IO.File]::WriteAllText("$work\pics\type", '^')
-    $null = Wait-For { @((Peek-Probe $v) -match ' frame ').Count -gt $before }
-    Start-Sleep 2
+    function Open-Field([string]$Seconds) {
+        $p = Start-Probe admin 'viewer', '1', $Seconds, "$work\pics"
+        $null = Wait-For { ((Peek-Probe $p) -match ' screen ' | Select-Object -Last 1) -match 'screen Lock Control None' -and (Peek-Probe $p) -match 'frame' }
+        $n = @((Peek-Probe $p) -match ' frame ').Count
+        [IO.File]::WriteAllText("$work\pics\type", '^')
+        $null = Wait-For { @((Peek-Probe $p) -match ' frame ').Count -gt $n }
+        Start-Sleep 2
+        $p
+    }
+    $before = Open-Field 60
+    [IO.File]::WriteAllText("$work\pics\type", 'abc')
+    $null = Wait-For { (Peek-Probe $before) -match 'typed 3 keys' }
+    Start-Sleep 1
+    Type-AtThePc 'xy'
+    $quiet = [Diagnostics.Stopwatch]::StartNew()
+    $v = Start-Probe admin 'viewer', '1', '110', "$work\pics"
+    $null = Wait-For $shown
+    $good = Wait-For { (Peek-Probe $v) -match 'frame' } 80
+    $s = $quiet.Elapsed.TotalSeconds
+    Check 'the next viewer sees nothing while somebody may be typing at the PC, and a minute later it does' ($good -and $s -gt 50) "$([int]$s) s"
+    if (-not $before.Process.HasExited) { $before.Process.Kill() }
+    [IO.File]::WriteAllText("$work\pics\type", "$secret`n")
+    Check 'and the field is empty then' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' } 20) ((Peek-Probe $v) -notmatch ' frame ')
+
+    # When no other viewer comes, their letters stay, so that they can finish it. The viewer's first letter happens to be
+    # the right one: if anything were missing or cleared, the PC would stay locked.
+    rundll32.exe user32.dll,LockWorkStation
+    if (-not $v.Process.HasExited) { $v.Process.Kill() }
+    $v = Open-Field 60
     [IO.File]::WriteAllText("$work\pics\type", $secret.Substring(0, 1))
     $null = Wait-For { (Peek-Probe $v) -match 'typed 1 keys' -and @((Peek-Probe $v) -match 'typed 1 keys').Count -eq 2 }
     Start-Sleep 1
     Type-AtThePc $secret.Substring(1, 4)
     $v.Process.Kill()
     Check 'the helper goes while somebody types at the PC' (Wait-For { -not (Get-Helper).Count } 5)
-    Check 'it leaves the field alone, and says so' (Wait-For { (Get-Log) -match 'may still be in the field: somebody' } 5) (Get-Log)
+    Check 'it leaves the field alone, and the event log says so, as the time before' (Wait-For { @((Get-Log) -match 'may still be in the field: somebody').Count -eq 2 } 5) (Get-Log)
     Type-AtThePc "$($secret.Substring(5))`$"
     $v = Start-Probe admin 'viewer', '1', '20', "$work\pics"
     Check 'and they finish their password' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' }) (Peek-Probe $v)
