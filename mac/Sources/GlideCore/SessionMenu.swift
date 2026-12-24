@@ -47,7 +47,7 @@ public enum SessionCommand: Hashable, Sendable {
     case resolution(StreamResolution)
     case frameRate(FrameRateLimit)
     case sendShortcut(PCShortcut)
-    case toggleStats, toggleMute, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
+    case toggleStats, toggleMute, toggleClipboard, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
     case refreshPicture, reconnect, disconnect
     case showComputers, showSettings
 
@@ -108,6 +108,8 @@ public struct SessionMenuState: Equatable, Sendable {
     public var statsShown = false
     /// Whether the sound is muted; nil when the other computer sends none (an older Glide).
     public var muted: Bool?
+    /// Whether clipboard sync is on; nil when this session has none (an older Glide, or not allowed).
+    public var clipboard: Bool?
     public var barPinned = false
     public var mapsModifiers = true
     /// Whether it is on; nil when the other computer doesn't take relative motion (an older Glide).
@@ -141,6 +143,7 @@ public enum SessionMenu {
         for m in [SessionSubmenu.display, .resolution, .frameRate, .sendToPC] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
         out.append(.separator)
         if let m = s.muted { out.append(.command(.toggleMute, "Mute Sound", checked: m, enabled: s.streaming)) }
+        if let c = s.clipboard { out.append(.command(.toggleClipboard, "Clipboard Sync", checked: c)) }
         out.append(.command(.toggleStats, "Stats Overlay", checked: s.statsShown))
         out.append(.command(.toggleFullScreen, s.fullScreen ? "Exit Full Screen" : "Enter Full Screen"))
         if s.control {

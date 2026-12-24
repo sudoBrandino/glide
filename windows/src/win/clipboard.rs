@@ -1,6 +1,7 @@
 //! Windows clipboard I/O for clipboard sync (docs/PROTOCOL.md §5).
 //!
-//! - UI thread: `AddClipboardFormatListener` on the viewer window; on `WM_CLIPBOARDUPDATE` read
+//! - UI thread: `AddClipboardFormatListener` on the viewer window; on `WM_CLIPBOARDUPDATE`, and
+//!   once the program that copied is done (`SETTLE_MS`), read
 //!   CF_UNICODETEXT, else the registered "PNG" format, else CF_DIB (raw bytes only, quick), and
 //!   apply received clipboards with `OpenClipboard`/`SetClipboardData` (CF_UNICODETEXT, "PNG",
 //!   CF_DIB). `EchoGuard` (sequence number + content hash) lives here, UI-thread only.
@@ -29,8 +30,12 @@ pub const WM_APP_CLIPBOARD: u32 = WM_APP + 0x50;
 const READ_TIMER: usize = 0x50;
 const APPLY_TIMER: usize = 0x51;
 const MAX_TRIES: u32 = 65;
+/// How long the clipboard must be left alone before Glide reads what a program copied. Many programs
+/// copy in two steps, promising the content and then handing it over. Whoever asks for it in between
+/// makes the program wait for itself: it hangs for a second and reports that copying failed.
+pub(crate) const SETTLE_MS: u32 = 100;
 
-const CF_UNICODETEXT: u32 = 13;
+pub(crate) const CF_UNICODETEXT: u32 = 13;
 const CF_DIB: u32 = 8;
 /// Don't copy clipboard blobs bigger than this (8K RGBA DIB ~ 133 MB).
 const MAX_READ_BYTES: usize = 160 << 20;
@@ -48,14 +53,116 @@ enum Job {
     Incoming(ClipboardData, ClipboardPrivacy, u32, u64),
 }
 
+/// The registered clipboard formats, and what the viewer and the host (`host::win::clipboard`) do
+/// with an open clipboard.
+pub(crate) struct Formats {
+    png: u32,
+    /// (name, registered id) of the clipboard privacy markers.
+    privacy: Vec<(&'static str, u32)>,
+}
+
+impl Formats {
+    pub(crate) fn register() -> Formats {
+        Formats {
+            png: unsafe { RegisterClipboardFormatW(w!("PNG")) },
+            privacy: PRIVACY_FORMATS
+                .iter()
+                .map(|&n| {
+                    let wide: Vec<u16> = n.encode_utf16().chain(std::iter::once(0)).collect();
+                    (n, unsafe { RegisterClipboardFormatW(windows::core::PCWSTR(wide.as_ptr())) })
+                })
+                .collect(),
+        }
+    }
+
+    /// The marker that makes the open clipboard's content private, if any (`clipboard::privacy_marker`).
+    pub(crate) unsafe fn private(&self) -> Option<&'static str> {
+        let present: Vec<(&str, Option<u32>)> = self
+            .privacy
+            .iter()
+            .filter(|&&(_, id)| id != 0 && IsClipboardFormatAvailable(id).is_ok())
+            .map(|&(name, id)| (name, read_global(id, 64).filter(|b| b.len() >= 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))))
+            .collect();
+        privacy_marker(&present)
+    }
+
+    /// What the open clipboard holds, of the kinds in `formats` (CLIP_CAPS_*): text (if not empty)
+    /// before an image.
+    pub(crate) unsafe fn content(&self, formats: u32, max_bytes: usize) -> Option<LocalClip> {
+        if formats & CLIP_CAPS_TEXT != 0 {
+            if let Some(b) = read_global(CF_UNICODETEXT, 4 * max_bytes + 8) {
+                let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let text = utf16_to_wire(&units);
+                if !text.is_empty() {
+                    return Some(LocalClip::Text(text));
+                }
+            }
+        }
+        if formats & CLIP_CAPS_PNG != 0 {
+            if self.png != 0 {
+                if let Some(b) = read_global(self.png, MAX_READ_BYTES) {
+                    let n = crate::clipboard::png_trim(&b).len();
+                    let mut b = b;
+                    b.truncate(n);
+                    return Some(LocalClip::Png(b));
+                }
+            }
+            if let Some(b) = read_global(CF_DIB, MAX_READ_BYTES) {
+                return Some(LocalClip::Dib(b));
+            }
+        }
+        None
+    }
+
+    /// Replaces what the open clipboard holds, and closes it. Returns whether every format was set,
+    /// and the marker of the clipboard as it is now. Err = not written.
+    pub(crate) unsafe fn write_and_close(&self, hwnd: HWND, p: &Prepared) -> Result<(bool, u64), &'static str> {
+        // A concealed item needs every exclusion format: if one failed to register, leave the
+        // clipboard as it is instead of emptying it for nothing.
+        if p.privacy == ClipboardPrivacy::Concealed && self.privacy.iter().any(|&(_, fmt)| fmt == 0) {
+            let _ = CloseClipboard();
+            return Err("a privacy clipboard format isn't registered");
+        }
+        let mut ok = EmptyClipboard().is_ok();
+        // Install the history/cloud exclusions while locked, before publishing any secret.
+        if p.privacy == ClipboardPrivacy::Concealed && ok {
+            ok = self.privacy.iter().all(|&(_, fmt)| set_global(fmt, &0u32.to_le_bytes()));
+        }
+        if !ok {
+            let _ = CloseClipboard();
+            return Err("the clipboard refused it");
+        }
+        if let Some(t) = &p.text_utf16 {
+            ok &= set_global(CF_UNICODETEXT, std::slice::from_raw_parts(t.as_ptr() as *const u8, t.len() * 2));
+        }
+        if let Some(png) = &p.png {
+            if self.png != 0 {
+                ok &= set_global(self.png, png);
+            }
+        }
+        if let Some(dib) = &p.dib {
+            ok &= set_global(CF_DIB, dib);
+        }
+        // The marker is read after CloseClipboard (closing a clipboard that was written bumps the
+        // sequence number; a marker read before it would never match, so a later guarded clear
+        // (`owns`) of a synced secret would never apply). Read first, then check we are still the
+        // owner: another app that wrote meanwhile would have emptied the clipboard and taken
+        // ownership, and its write must not be taken for ours; then the pre-close marker is kept,
+        // which matches nothing.
+        let inside = GetClipboardSequenceNumber() as u64;
+        let _ = CloseClipboard();
+        let after = GetClipboardSequenceNumber() as u64;
+        let still_ours = GetClipboardOwner().ok() == Some(hwnd);
+        Ok((ok, if still_ours { after } else { inside }))
+    }
+}
+
 struct Clip {
     peer: Mutex<Option<Peer>>,
     pending: Mutex<Option<Prepared>>,
     jobs: Mutex<mpsc::Sender<Job>>,
     hwnd: AtomicIsize,
-    png_format: u32,
-    /// (name, registered id) of the clipboard privacy markers.
-    privacy_formats: Vec<(&'static str, u32)>,
+    formats: Formats,
     seq: AtomicU32,
     generation: AtomicU32,
     /// Counts what arrives from the host (contents and "files copied"), so that the newest wins.
@@ -124,20 +231,12 @@ thread_local! {
 /// UI thread, once, after the window exists.
 pub fn init(hwnd: HWND) {
     let (tx, rx) = mpsc::channel::<Job>();
-    let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
     let clip = Clip {
         peer: Mutex::new(None),
         pending: Mutex::new(None),
         jobs: Mutex::new(tx),
         hwnd: AtomicIsize::new(hwnd.0 as isize),
-        png_format,
-        privacy_formats: PRIVACY_FORMATS
-            .iter()
-            .map(|&n| {
-                let wide: Vec<u16> = n.encode_utf16().chain(std::iter::once(0)).collect();
-                (n, unsafe { RegisterClipboardFormatW(windows::core::PCWSTR(wide.as_ptr())) })
-            })
-            .collect(),
+        formats: Formats::register(),
         seq: AtomicU32::new(0),
         generation: AtomicU32::new(0),
         order: AtomicU64::new(0),
@@ -239,7 +338,10 @@ pub fn on_clipboard_update(hwnd: HWND) {
         return;
     }
     UI.with(|u| u.borrow_mut().read_tries = 0);
-    read_and_send(hwnd);
+    // SAFETY: this thread's window; a timer that is already running starts again.
+    if unsafe { SetTimer(Some(hwnd), READ_TIMER, SETTLE_MS, None) } == 0 {
+        read_and_send(hwnd);
+    }
 }
 
 fn retry(hwnd: HWND, timer: usize, tries: u32, what: &str) {
@@ -320,22 +422,11 @@ unsafe fn read_global(fmt: u32, limit: usize) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// Privacy marker on the open clipboard, if any (pure decision in `clipboard::privacy_marker`).
-unsafe fn open_clipboard_privacy_marker(c: &Clip) -> Option<&'static str> {
-    let present: Vec<(&str, Option<u32>)> = c
-        .privacy_formats
-        .iter()
-        .filter(|&&(_, id)| id != 0 && IsClipboardFormatAvailable(id).is_ok())
-        .map(|&(name, id)| (name, read_global(id, 64).filter(|b| b.len() >= 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))))
-        .collect();
-    privacy_marker(&present)
-}
-
 /// Text (if non-empty) wins; else PNG, else DIB (§5 sender rules). Err = not sent, with the reason
 /// (never the content). Clipboard must be open.
 unsafe fn read_open_clipboard(c: &Clip, formats: u32, sync_secrets: bool, max_bytes: usize) -> Result<Option<(LocalClip, ClipboardPrivacy)>, String> {
     let mut privacy = ClipboardPrivacy::Ordinary;
-    if let Some(m) = open_clipboard_privacy_marker(c) {
+    if let Some(m) = c.formats.private() {
         if !sync_secrets || formats & CLIP_CAPS_PRIVACY == 0 {
             return Err(format!("local content is marked private ({m}), not sent"));
         }
@@ -344,33 +435,7 @@ unsafe fn read_open_clipboard(c: &Clip, formats: u32, sync_secrets: bool, max_by
     if formats & CLIP_CAPS_PRIVACY != 0 && CountClipboardFormats() == 0 {
         return Ok(Some((LocalClip::Clear, ClipboardPrivacy::Clear)));
     }
-    Ok(read_content(c.png_format, formats, max_bytes).map(|clip| (clip, privacy)))
-}
-
-unsafe fn read_content(png_format: u32, formats: u32, max_bytes: usize) -> Option<LocalClip> {
-    if formats & CLIP_CAPS_TEXT != 0 {
-        if let Some(b) = read_global(CF_UNICODETEXT, 4 * max_bytes + 8) {
-            let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            let text = utf16_to_wire(&units);
-            if !text.is_empty() {
-                return Some(LocalClip::Text(text));
-            }
-        }
-    }
-    if formats & CLIP_CAPS_PNG != 0 {
-        if png_format != 0 {
-            if let Some(b) = read_global(png_format, MAX_READ_BYTES) {
-                let n = crate::clipboard::png_trim(&b).len();
-                let mut b = b;
-                b.truncate(n);
-                return Some(LocalClip::Png(b));
-            }
-        }
-        if let Some(b) = read_global(CF_DIB, MAX_READ_BYTES) {
-            return Some(LocalClip::Dib(b));
-        }
-    }
-    None
+    Ok(c.formats.content(formats, max_bytes).map(|clip| (clip, privacy)))
 }
 
 /// UI thread: WM_APP_CLIPBOARD.
@@ -421,48 +486,10 @@ fn apply_pending(hwnd: HWND) {
         eprintln!("clipboard <- host: same content as the local clipboard (seq {}), kept as is", p.seq);
         return;
     }
-    // A concealed item needs every exclusion format: if one failed to register, leave the
-    // clipboard as it is instead of emptying it for nothing.
-    if p.privacy == ClipboardPrivacy::Concealed && c.privacy_formats.iter().any(|&(_, fmt)| fmt == 0) {
-        unsafe {
-            let _ = CloseClipboard();
-        }
-        eprintln!("clipboard <- host: concealed item (seq {}) not applied: a privacy clipboard format isn't registered", p.seq);
-        return;
-    }
-    let mut ok = unsafe { EmptyClipboard() }.is_ok();
-    unsafe {
-        // Install the history/cloud exclusions while locked, before publishing any secret.
-        if p.privacy == ClipboardPrivacy::Concealed && ok {
-            ok = c.privacy_formats.iter().all(|&(_, fmt)| set_global(fmt, &0u32.to_le_bytes()));
-        }
-        if !ok {
-            let _ = CloseClipboard();
-            return;
-        }
-        if let Some(t) = &p.text_utf16 {
-            ok &= set_global(CF_UNICODETEXT, std::slice::from_raw_parts(t.as_ptr() as *const u8, t.len() * 2));
-        }
-        if let Some(png) = &p.png {
-            if c.png_format != 0 {
-                ok &= set_global(c.png_format, png);
-            }
-        }
-        if let Some(dib) = &p.dib {
-            ok &= set_global(CF_DIB, dib);
-        }
-    }
-    // The marker is read after CloseClipboard (closing a clipboard that was written bumps the
-    // sequence number; a marker read before it would never match, so a later guarded clear
-    // (`owns`) of a synced secret would never apply). Read first, then check we are still the
-    // owner: another app that wrote meanwhile would have emptied the clipboard and taken
-    // ownership, and its write must not be taken for ours; then the pre-close marker is kept,
-    // which matches nothing.
-    let inside = unsafe { GetClipboardSequenceNumber() } as u64;
-    unsafe { let _ = CloseClipboard(); }
-    let after = unsafe { GetClipboardSequenceNumber() } as u64;
-    let still_ours = unsafe { GetClipboardOwner() }.ok() == Some(hwnd);
-    let marker = if still_ours { after } else { inside };
+    let (ok, marker) = match unsafe { c.formats.write_and_close(hwnd, &p) } {
+        Ok(r) => r,
+        Err(why) => return eprintln!("clipboard <- host: seq {} not applied: {why}", p.seq),
+    };
     UI.with(|u| u.borrow_mut().guard.did_apply(p.hash, marker));
     let what = match (&p.text_utf16, &p.png) {
         (Some(t), _) => format!("text, {} UTF-16 units", t.len().saturating_sub(1)),
@@ -631,7 +658,7 @@ pub fn selftest() -> Result<(), String> {
         let other = mk()?; // "another app"
         init(hwnd);
         let c = CLIP.get().ok_or("init failed")?;
-        check(c.png_format != 0, "registered \"PNG\" clipboard format");
+        check(c.formats.png != 0, "registered \"PNG\" clipboard format");
         pump(100);
 
         // 1. Text from the host: CRLF on the clipboard, LF when read back, own write not echoed.

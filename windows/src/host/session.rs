@@ -29,6 +29,7 @@ use super::log;
 use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
+use crate::cloud::audit::AuditQueue;
 use crate::net::Sender;
 use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
 use crate::util::now_us;
@@ -304,8 +305,10 @@ fn clamp_fps(fps: u8) -> u32 {
 /// Runs the session until the viewer leaves or `stop` is set (also by whoever finds the viewer no
 /// longer authorized).
 pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
-    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, grant, .. } = a;
-    let perms = grant.map(|g| g.permissions);
+    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, grant, audit, .. } = a;
+    let perms = grant.as_ref().map(|g| g.permissions);
+    // Managed session: records what was transferred.
+    let audit = audit.zip(grant.map(|g| g.session_id));
     let tx = match sender(&stream, sealer) {
         Ok(t) => t,
         Err(e) => return log(&format!("session {id}: {e}")),
@@ -336,7 +339,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         codec.name(),
         out.scale
     ));
-    let clipboard = opts.clipboard.enabled.then(|| start_clipboard(platform, id, &tx, hello.codec_caps, perms, opts.clipboard)).flatten();
+    let clipboard = opts.clipboard.enabled.then(|| start_clipboard(platform, id, &tx, hello.codec_caps, perms, audit, opts.clipboard)).flatten();
     let sound_switch = Arc::new(AudioSwitch::default());
     let _sound = start_sound(platform, id, &tx, hello.codec_caps, perms, opts.audio, &sound_switch);
     let read_half = match stream.try_clone() {
@@ -405,13 +408,16 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
 }
 
 /// None = the viewer or the managed session has no clipboard sync, or the desktop can't.
-fn start_clipboard<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, perms: Option<crate::cloud::Permissions>, o: ClipOptions) -> Option<P::Clipboard> {
+fn start_clipboard<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<(Arc<AuditQueue>, String)>, o: ClipOptions) -> Option<P::Clipboard> {
     use crate::cloud::Direction;
     let dir = perms.map_or(Direction::Both, |p| p.effective().clipboard);
     if caps & CAP_CLIPBOARD == 0 || dir == Direction::Off {
         return None;
     }
-    let sync = ClipSync::new(tx.clone(), caps & CAP_CLIPBOARD_PRIVACY != 0, o.sync_concealed, dir.to_viewer());
+    let mut sync = ClipSync::new(tx.clone(), caps & CAP_CLIPBOARD_PRIVACY != 0, o.sync_concealed, dir.to_viewer());
+    if let Some((queue, session)) = audit {
+        sync.on_transfer(Box::new(move |to_host, image, bytes| queue.clipboard(&session, to_host, image, bytes)));
+    }
     platform.clipboard(sync).map_err(|e| log(&format!("session {id}: no clipboard sync: {e}"))).ok().flatten()
 }
 
@@ -901,6 +907,8 @@ mod tests {
         finished: bool,
         input_caps: u32,
         copied: Vec<String>,
+        /// On this computer, when the session starts.
+        copied_here: Option<String>,
         cursor_scale: f32,
         cursor_stopped: bool,
     }
@@ -965,7 +973,12 @@ mod tests {
         }
         fn clipboard(&self, mut sync: ClipSync) -> Result<Option<FakeClipboard>, String> {
             sync.start(1);
-            Ok(Some(FakeClipboard(self.clone())))
+            if let Some(t) = self.desk().copied_here.clone() {
+                if sync.changed(2, false) {
+                    sync.local(crate::clipboard::LocalClip::Text(t), false, 2);
+                }
+            }
+            Ok(Some(FakeClipboard(self.clone(), Mutex::new(sync))))
         }
         fn sound(&self, mut out: AudioOut) -> Result<Option<()>, String> {
             out.push(1000, 48000, 2, &[0.5; 960]);
@@ -1032,11 +1045,15 @@ mod tests {
         }
     }
 
-    struct FakeClipboard(Fake);
+    struct FakeClipboard(Fake, Mutex<ClipSync>);
 
     impl ClipboardTask for FakeClipboard {
-        fn apply(&self, d: ClipboardData, _: ClipboardPrivacy) {
-            self.0.desk().copied.extend(d.text);
+        fn apply(&self, d: ClipboardData, privacy: ClipboardPrivacy) {
+            let mut sync = self.1.lock().unwrap();
+            if let Some(crate::host::clipboard::Apply::Set { text, .. }) = sync.incoming(d, privacy, 3) {
+                sync.applied(4);
+                self.0.desk().copied.extend(text);
+            }
         }
     }
 
@@ -1065,6 +1082,10 @@ mod tests {
 
     impl Viewer {
         fn new(desk: &Fake, caps: u32) -> Viewer {
+            Viewer::with(desk, caps, None, None)
+        }
+
+        fn with(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>) -> Viewer {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1082,7 +1103,8 @@ mod tests {
                 hello,
                 paired_now: false,
                 conn_id: 1,
-                grant: None,
+                grant,
+                audit,
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2) = (desk.clone(), stop.clone());
@@ -1358,6 +1380,60 @@ mod tests {
         assert_eq!(desk.desk().recovered, 0);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
+    }
+
+    /// A managed session: only what its permissions allow, and a record of what was transferred.
+    #[test]
+    fn managed_clipboards_follow_the_permissions_and_are_recorded() {
+        use crate::cloud::{Direction, Permissions};
+        let (to_host, to_viewer) = (("to_host", 6), ("to_viewer", 4));
+        for (control, clipboard, want) in [
+            (true, Direction::Both, vec![to_viewer, to_host]),
+            (true, Direction::ToHost, vec![to_host]),
+            (true, Direction::ToViewer, vec![to_viewer]),
+            (true, Direction::Off, vec![]),
+            // View only: nothing toward the host, whatever the clipboard permission says.
+            (false, Direction::Both, vec![to_viewer]),
+        ] {
+            let desk = Fake::default();
+            desk.desk().copied_here = Some("here".into());
+            let queue = Arc::new(AuditQueue::default());
+            let grant = crate::cloud::grants::Grant {
+                session_id: "ses_1".into(),
+                viewer_key: [3; 32],
+                viewer_name: "test".into(),
+                user: crate::cloud::api::User { id: "usr_1".into(), email: "ada@example.com".into(), name: "Ada".into(), groups: None },
+                permissions: Permissions { control, clipboard, ..Permissions::default() },
+                expires: Instant::now() + Duration::from_secs(60),
+            };
+            let mut v = Viewer::with(&desk, CAP_H264_420 | CAP_CLIPBOARD, Some(grant), Some(queue.clone()));
+            v.config();
+            v.send(ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("viewer".into()), png: None }));
+            v.send(ClientMsg::Ping { client_time_us: 1 });
+            let mut got = vec![];
+            loop {
+                match v.recv() {
+                    HostMsg::Clipboard(d) => got.extend(d.text),
+                    HostMsg::Pong { .. } => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(got, if clipboard.to_viewer() { vec!["here"] } else { vec![] }, "control {control}, {clipboard:?}");
+            let copied = desk.desk().copied.clone();
+            assert_eq!(copied, if control && clipboard.to_host() { vec!["viewer"] } else { vec![] }, "control {control}, {clipboard:?}");
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+            let events = crate::cloud::audit::tests::take(&queue);
+            let events: Vec<_> = events
+                .iter()
+                .map(|e| serde_json::to_value(e).unwrap())
+                .map(|e| {
+                    assert_eq!((&e["session_id"], &e["type"], &e["detail"]["kind"]), (&"ses_1".into(), &"session.clipboard".into(), &"text".into()));
+                    (e["detail"]["direction"].as_str().unwrap().to_string(), e["detail"]["bytes"].as_u64().unwrap())
+                })
+                .collect();
+            assert_eq!(events.iter().map(|(d, n)| (d.as_str(), *n)).collect::<Vec<_>>(), want, "control {control}, {clipboard:?}");
+        }
     }
 
     /// Secure screens (PROTOCOL.md §10) are in no release: a viewer that offers them (bit 23) gets
