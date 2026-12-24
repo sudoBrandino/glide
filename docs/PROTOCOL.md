@@ -3202,9 +3202,9 @@ they are: one of each per session. Why it is built this way:
 [design/ALL_DISPLAYS.md](design/ALL_DISPLAYS.md).
 
 **Capability.** ClientHello `codec_caps` bit **29** = `STREAMS`, which needs bit 13 too. A host that can do
-it answers with `StreamCaps` after `ServerHello`. A viewer sends the messages below only after that, and a
-host drops them from a viewer without the bit. Without the bit, or with a host that doesn't answer, nothing
-in a session changes. `0xE8`–`0xEF` are reserved for this section; `0xEE` and `0xEF` are unused.
+it answers with `StreamCaps` after `ServerHello` and before the first `DisplayList`. A viewer sends the
+messages below only after that, and a host drops them from a viewer without the bit. Without the bit, or with
+a host that doesn't answer, nothing in a session changes. `0xE8`–`0xEF` are reserved for this section; `0xEE` and `0xEF` are unused.
 
 | dir | type | name | payload |
 |----|----|----|----|

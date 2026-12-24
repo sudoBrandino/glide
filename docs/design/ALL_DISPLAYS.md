@@ -1,6 +1,6 @@
 # Every display at once
 
-Status: being built. The wire format is [PROTOCOL.md](../PROTOCOL.md) §13. ◻ = needs a real computer.
+Status: built; not yet used with real computers and several monitors. The wire format is [PROTOCOL.md](../PROTOCOL.md) §13.
 
 **For the user.** *Show all displays* in the menu (only with two or more). Each display of the other
 computer opens in its own window; in full screen, each goes to a monitor of its own. The pointer moves from
@@ -26,8 +26,9 @@ feature knows nothing else. So its window can be closed only by pausing it (`Str
 and nobody needs it.
 
 **The host decides what to give up, and measures it.** Encoders limit sessions (NVIDIA's consumer cards) and
-pixels per second, and neither can be asked reliably. So there is only a generous ceiling (§13, *Limits*). Below it, every stream starts
-at full rate, and when the display in use comes up short, the others step down (§13, *When it gets tight*).
+pixels per second, and neither can be asked reliably. So there is only a generous ceiling (§13, *Limits*).
+Below it, every stream starts at full rate, and when the display in use comes up short, the others step down
+(§13, *When it gets tight*).
 Its shortage shows in three places: pictures that wait for the network, an encoder that takes longer than a
 frame lasts, a UDP rate well below its ceiling. A stream whose encoder can't start is refused with reason 4
 and the viewer says so in that window; the others go on. If the last encoder is a processor one, the same
@@ -45,7 +46,8 @@ costs nothing. If a decoder can't start, that window falls back like the main on
 
 **The pointer** goes to the window under it, so that moving between windows just works. During a drag, the
 window where it began keeps getting the pointer. Windows and macOS say which window is under it. Wayland
-doesn't, so the viewer there computes it from the other computer's own arrangement (*crossing rule*).
+doesn't, so the viewer there computes it from the other computer's own arrangement (*crossing rule*). So do
+the others where no window of the session is under the pointer.
 
 **Full screen** is for all windows together: they take the viewer's monitors in the arrangement that comes
 closest (*arranging rule*). Displays without a monitor keep a window. Leaving full screen in one leaves it
@@ -67,6 +69,12 @@ and the fuzz tests cover the envelope.
 
 A viewer can ask for many captures at once. The host has limits for their number, their pixels per second
 and what waits for each (§13, *Limits*), and refuses the rest.
+
+## Sound while the main window is closed
+
+On a Mac, sound comes from the same ScreenCaptureKit stream as the main picture. While that window is closed,
+the host keeps a tiny capture (2×2 pixels, one frame per second) that is never encoded, only for the sound.
+On Windows and Linux, sound has a source of its own.
 
 ## Not in the first version
 

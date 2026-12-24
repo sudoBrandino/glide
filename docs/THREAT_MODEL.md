@@ -472,7 +472,9 @@ anyway. A paired viewer that may control the host gains nothing by them that it 
 
 - **Host** (from any peer): handshake messages (≤ 1 KiB each), records (≤ 64 KiB until
   authenticated, ≤ 32 MiB after), input events (non-finite or absurd coordinates and wheel
-  deltas are dropped; at most 10 fingers, one pen and 16 controllers, whose messages have fixed sizes), clipboard (≤ 16 MiB, PNG header checked before decoding, ≤ 64 Mpx), file
+  deltas are dropped; at most 10 fingers, one pen and 16 controllers, whose messages have fixed sizes),
+  extra displays (a limit on their number and pixels per second; a wrapped message is taken only from a
+  short list, PROTOCOL.md §13), clipboard (≤ 16 MiB, PNG header checked before decoding, ≤ 64 Mpx), file
   offers (names per §6.3, ≤ 8 GiB and 10 000 files by default, never overwriting, quarantined).
   With USB redirection: USB/IP replies (each matched to a pending request, IN data at
   most the request's length) and the descriptors a redirected device returns (device,
