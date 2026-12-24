@@ -93,9 +93,9 @@ Without the feature `linux-desktop` the crate builds on any Linux, with no scree
 - **Testing the viewer without a Mac:** `tools/mock_host.py` streams files from
   `tools/make_streams.sh` (see `windows/README.md`).
 - **CI** (`.github/workflows/ci.yml`) runs on every push and pull request:
-  - the Mac release build and selftest;
-  - `cargo test` on Linux plus the MinGW cross-build, uploaded as an artifact;
-  - a native MSVC build and test run on Windows, with a `--probe` smoke test;
+  - the Mac release build, selftest, unit tests and installer checks;
+  - `cargo test` and clippy on Linux, and next to them the MinGW cross-build, uploaded as an artifact;
+  - on Windows, the tests in one job and a native MSVC build with a `--probe` smoke test in another;
   - the vector regeneration check.
 
 See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for the checks to run before you send a pull request.
