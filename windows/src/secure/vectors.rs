@@ -109,7 +109,8 @@ fn to_viewer(m: &ToViewer) -> (&'static str, Value) {
         ToViewer::Frame { prompt, frame_id, keyframe, data } => {
             ("Frame", json!({ "prompt": prompt.to_string(), "frame_id": frame_id, "keyframe": keyframe, "data": hex(data) }))
         }
-        ToViewer::InputDropped { drop, why } => ("InputDropped", json!({ "drop": drop, "reason": *why as u8 })),
+        ToViewer::InputDropped { drop, why: Dropped::Wait(s) } => ("InputDropped", json!({ "drop": drop, "reason": 3, "seconds": s })),
+        ToViewer::InputDropped { drop, why } => ("InputDropped", json!({ "drop": drop, "reason": why.reason() })),
         ToViewer::KeyHeld(usage) => ("KeyHeld", json!({ "usage": usage })),
         ToViewer::LockResult { locked } => ("LockResult", json!({ "state": !locked as u8 })),
     }

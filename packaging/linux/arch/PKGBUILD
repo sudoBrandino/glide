@@ -10,7 +10,7 @@
 pkgname=glide-remote-desktop
 pkgver=0.9.7 # tools/version.sh sets it
 pkgrel=1
-pkgdesc='Remote desktop: let your other computers control this one'
+pkgdesc='Remote desktop: control your other computers, and let them control this one'
 arch=(x86_64)
 url='https://github.com/sudoBrandino/glide'
 license=(MIT)
@@ -28,7 +28,9 @@ depends=(
 makedepends=(cargo clang git)
 optdepends=(
   'hyprland: the desktop whose screen Glide can show'
-  'tailscale: reach this computer away from home'
+  'tailscale: reach your computers away from home'
+  'xdg-utils: open the folder with received files from the menu'
+  'wireplumber: sound, and the volume keys while you control another computer'
 )
 conflicts=(glide)
 install=$pkgname.install

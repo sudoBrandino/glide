@@ -37,7 +37,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         Ok(Role::App(l)) => crate::win::glide_app::main(l),
         #[cfg(not(windows))]
         Ok(Role::App(_) | Role::Sessions | Role::UsbSetup(_)) => {
-            eprintln!("Glide: the app is only available on Windows (try --viewer --bench, or --host-agent --test-mode)");
+            eprintln!("Glide has no window with your computers on this system yet.\n\n{}", app_args::USAGE);
             ExitCode::from(1)
         }
         #[cfg(windows)]

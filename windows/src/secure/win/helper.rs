@@ -9,23 +9,26 @@ use super::line::Line;
 use super::program::{identify, Found};
 use super::{tick, Result};
 use crate::secure::hands::{Do, Hands as Rules, Now};
-use crate::secure::helper::{picture_size, Display, Helper, Look, View, Window};
+use crate::secure::helper::{is_winlogon, picture_size, Display, Helper, Look, Program, View, Window};
 use crate::secure::pipe_b::{Tick, SIZE};
-use crate::secure::pipe_h::{FromHelper, Text, ToHelper};
+use crate::secure::pipe_h::{Before, FromHelper, Text, ToHelper};
 use crate::secure::picture::MEMORY;
+use crate::secure::redraw::{Need, Redraw};
 use crate::secure::wire::Input;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Memory::{MapViewOfFile, FILE_MAP_WRITE};
 use windows::Win32::System::StationsAndDesktops::{DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME, USER_OBJECT_INFORMATION_INDEX};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::WindowsAndMessaging::{SEND_MESSAGE_TIMEOUT_FLAGS, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL};
 
 /// How often it looks. The service hears of a change at once, and otherwise every `SAY`.
 const LOOK: Duration = Duration::from_millis(50);
@@ -34,6 +37,13 @@ const SAY: Duration = Duration::from_millis(200);
 const PICTURE: Duration = Duration::from_millis(100);
 /// The service has this long to take a message.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// So long after Escape, what it closes is gone.
+const ESCAPED: Duration = Duration::from_millis(100);
+/// At the end the field is tried for so long. With the last pause and look less than the service waits for this program.
+const CLEARING: Duration = Duration::from_millis(250);
+
+/// The program with the field has so long to answer, in ms. Less than the service waits for news.
+const ANSWER: u32 = 150;
 
 type EachWindow = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
 
@@ -45,6 +55,7 @@ library!(User32, "user32.dll", {
     IsWindowVisible: fn(HWND) -> BOOL,
     GetWindowRect: fn(HWND, *mut RECT) -> BOOL,
     GetWindowThreadProcessId: fn(HWND, *mut u32) -> u32,
+    SendMessageTimeoutW: fn(HWND, u32, WPARAM, LPARAM, SEND_MESSAGE_TIMEOUT_FLAGS, u32, *mut usize) -> LRESULT,
     GetForegroundWindow: fn() -> HWND,
     MonitorFromWindow: fn(HWND, MONITOR_FROM_FLAGS) -> HMONITOR,
     GetMonitorInfoW: fn(HMONITOR, *mut MONITORINFO) -> BOOL,
@@ -64,22 +75,6 @@ library!(Gdi32, "gdi32.dll", {
     StretchBlt: fn(HDC, i32, i32, i32, i32, HDC, i32, i32, i32, i32, ROP_CODE) -> BOOL,
     GdiFlush: fn() -> BOOL,
 });
-
-/// What the service said last.
-#[derive(Default)]
-struct Orders {
-    /// The window whose pictures it wants, and that it wants a whole one now.
-    show: u64,
-    fresh: bool,
-    /// What the viewer is called.
-    name: String,
-    /// The memory holds a picture that the broker still reads.
-    reading: bool,
-}
-
-fn lock(o: &Mutex<Orders>) -> MutexGuard<'_, Orders> {
-    o.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 struct Eyes {
     user: User32,
@@ -134,7 +129,21 @@ impl Eyes {
             known.ok().ok()?;
         }
         let len = name.iter().position(|c| *c == 0)?;
-        Some(String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Winlogon"))
+        is_winlogon(&String::from_utf16_lossy(&name[..len]))
+    }
+
+    /// Whether the program behind this window takes messages now. The message has no contents and does nothing.
+    fn answers(&self, w: Window) -> bool {
+        let window = HWND(w.id as *mut c_void);
+        let still = || {
+            let mut pid = 0;
+            // SAFETY: a valid out pointer, and any window handle may be passed.
+            unsafe { (self.user.GetWindowThreadProcessId)(window, &mut pid) != 0 && pid == w.pid }
+        };
+        let mut said = 0;
+        // The message's own result is 0 also when it was taken. What counts is what the call returns.
+        // SAFETY: as above, and it waits no longer than `ANSWER`.
+        still() && unsafe { (self.user.SendMessageTimeoutW)(window, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, ANSWER, &mut said) }.0 != 0 && still()
     }
 
     /// All that can be seen on this desktop.
@@ -199,6 +208,14 @@ impl Canvas {
         }
     }
 
+    /// The same canvas again, unless the size has changed.
+    fn of(canvas: &mut Option<Canvas>, gdi: Gdi32, size: (u16, u16)) -> Result<&mut Canvas> {
+        if canvas.as_ref().is_none_or(|c| c.size != size) {
+            *canvas = Some(Canvas::new(gdi, size)?);
+        }
+        Ok(canvas.as_mut().expect("made above"))
+    }
+
     fn copy(&mut self, user: &User32, d: &Display) -> bool {
         let (w, h) = (i32::from(self.size.0), i32::from(self.size.1));
         // Layered windows too, as in any screenshot.
@@ -255,29 +272,22 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
     if shared.is_null() {
         return Err(format!("memory: {}", windows::core::Error::from_thread()));
     }
-    let orders = Arc::new(Mutex::new(Orders::default()));
-    // Little waits here. If this program can't keep up, the service notices that at the pipe.
-    let (tell, input) = sync_channel(64);
+    // In the order they came: what one viewer may see and do must not mix with the next one's. Little waits here. If this
+    // program can't keep up, the service notices that at the pipe.
+    // Boxed: a message that was taken out leaves its bytes in the channel, and there are passwords among them. The memory
+    // of a box is wiped when it is freed.
+    let (tell, orders) = sync_channel::<Box<ToHelper>>(64);
     {
-        let (conn, orders) = (conn.clone(), orders.clone());
+        let conn = conn.clone();
         std::thread::Builder::new()
             .name("orders".into())
             .spawn(move || {
-                let mut buf = [0u8; SIZE];
-                while conn.read_exact(&mut buf, None).is_ok() {
-                    match ToHelper::decode(&buf) {
-                        Ok(ToHelper::Show(n)) => {
-                            let mut o = lock(&orders);
-                            (o.show, o.fresh) = (n, true);
-                        }
-                        Ok(ToHelper::Viewer(name)) => lock(&orders).name = name.to_string(),
-                        Ok(ToHelper::Taken) => lock(&orders).reading = false,
-                        Ok(m @ (ToHelper::Input { .. } | ToHelper::DropSeen)) => {
-                            if tell.send(m).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                let mut buf = Zeroizing::new([0u8; SIZE]);
+                while conn.read_exact(&mut *buf, None).is_ok() {
+                    let m = ToHelper::decode(&buf);
+                    buf.zeroize();
+                    if m.is_err() || m.is_ok_and(|m| tell.send(Box::new(m)).is_err()) {
+                        break;
                     }
                 }
                 // Without the service there is nothing to do here, and nobody who would stop it.
@@ -294,6 +304,12 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
     let mut helper = Helper::new(random);
     let (mut hands, mut rules, mut line) = (Hands::new()?, Rules::default(), Line::new()?);
     let (mut said, mut canvas, mut last_picture) = (None::<(View, Instant)>, None::<Canvas>, None::<Instant>);
+    // What the service said last: the window whose pictures it wants, whether it wants a whole one now, what the viewer is
+    // called, and whether the broker still reads the picture in the memory.
+    let (mut show, mut fresh, mut name, mut reading) = (0, false, String::new(), false);
+    // What the viewer before has typed may still be there: the next one sees nothing and types nothing until it has gone,
+    // from the screen too. And the number of the service's question about that, and when the field may be tried again.
+    let (mut clearing, mut asked, mut redraw, mut again) = (false, 0, Redraw::default(), 0);
     loop {
         let at = tick();
         let look = eyes.look();
@@ -301,16 +317,60 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
         match view {
             // Before the service hears that the desktop is back: then it ends this program.
             View::Elsewhere { .. } => {
-                for usage in hands.take_held() {
+                if let Some(usage) = hands.take_held() {
                     say(FromHelper::KeyHeld(usage))?;
                 }
             }
             _ => hands.release(),
         }
         rules.menu(&look, at).into_iter().for_each(|w| hands.close(w));
-        rules.open(lock(&orders).show);
+        if hands.at_the_pc(look.winlogon == Some(true)) {
+            rules.pressed_here(at);
+        }
+        if clearing && rules.more_to_clear() {
+            redraw.start();
+            // Something can be open above the field. Then this goes on until it has gone.
+            if look.winlogon == Some(true) && at >= again {
+                clear_once(&helper, view, &mut hands, &mut rules);
+                again = tick() + ESCAPED.as_millis() as Tick;
+                if let Some(why) = rules.left(at, false) {
+                    say(FromHelper::Left(why))?;
+                }
+            }
+        } else if clearing {
+            match (helper.prompt(), look.front) {
+                (Some((prompt, display)), Some((front, _))) => match redraw.needs(prompt, tick()) {
+                    Need::Nothing => {}
+                    Need::Answer => {
+                        let yes = eyes.answers(front);
+                        let look = eyes.look();
+                        helper.look(&look, tick());
+                        if hands.at_the_pc(look.winlogon == Some(true)) {
+                            rules.pressed_here(tick());
+                        }
+                        if redraw.answered(yes, helper.prompt().map(|p| p.0), tick()) && !rules.more_to_clear() {
+                            clearing = false;
+                            rules.empty();
+                            // Before the first picture.
+                            say(FromHelper::Clean { n: asked, clean: true })?;
+                        }
+                    }
+                    Need::Picture => {
+                        let c = Canvas::of(&mut canvas, gdi, picture_size(display.width, display.height))?;
+                        let copied = c.copy(&user, &display);
+                        helper.look(&eyes.look(), tick());
+                        if copied && helper.prompt() == Some((prompt, display)) {
+                            redraw.picture(c.bytes(), tick());
+                        } else {
+                            redraw.start();
+                        }
+                    }
+                },
+                _ => redraw.start(),
+            }
+        }
         if look.winlogon == Some(true) {
-            let now = Now { at, prompt: helper.prompt().map(|p| p.0), hits: true, line: true, caps: hands.caps() };
+            let now = Now { at, prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
             hands.send(&rules.rest(&now), &Display::default());
         }
         // How long it has been elsewhere changes all the time, and isn't news.
@@ -319,7 +379,6 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
             say(FromHelper::Saw { at, view })?;
             said = Some((view, Instant::now()));
         }
-        let (show, fresh, reading, name) = { let o = lock(&orders); (o.show, o.fresh, o.reading, o.name.clone()) };
         // Whoever sits at the PC sees who else does, before that one gets a picture or can type.
         line.answer();
         match (helper.prompt(), look.front) {
@@ -327,13 +386,10 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
             _ => line.hide(),
         }
         let due = fresh || last_picture.is_none_or(|t| t.elapsed() >= PICTURE);
-        if let Some((prompt, display)) = helper.prompt().filter(|(n, _)| *n == show && due && !reading && line.names(&name)) {
+        if let Some((prompt, display)) = helper.prompt().filter(|(n, _)| *n == show && due && !reading && !clearing && line.names(&name)) {
             last_picture = Some(Instant::now());
             let size = picture_size(display.width, display.height);
-            if canvas.as_ref().is_none_or(|c| c.size != size) {
-                canvas = Some(Canvas::new(gdi, size)?);
-            }
-            let c = canvas.as_mut().expect("made above");
+            let c = Canvas::of(&mut canvas, gdi, size)?;
             let copied = c.copy(&user, &display);
             // Only a picture of this window and no other: it was the same before and after.
             helper.look(&eyes.look(), tick());
@@ -344,33 +400,55 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 let old = unsafe { std::slice::from_raw_parts_mut(shared, new.len()) };
                 if fresh || *old != *new {
                     old.copy_from_slice(new);
-                    let mut o = lock(&orders);
-                    o.reading = true;
-                    // Another order can have come meanwhile. Then the next picture is a whole one too.
-                    o.fresh &= o.show != show;
-                    drop(o);
+                    (reading, fresh) = (true, false);
                     say(FromHelper::Picture { prompt, width: size.0, height: size.1 })?;
                 }
             }
         }
         // Input doesn't wait for the next look: it gets one of its own.
-        let mut next = match input.recv_timeout(LOOK) {
+        let mut next = match orders.recv_timeout(LOOK) {
             Ok(m) => Some(m),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Err("the service has gone".into()),
         };
         while let Some(m) = next {
-            match m {
+            match *m {
+                ToHelper::Show(n) => {
+                    (show, fresh) = (n, true);
+                    rules.open(n);
+                }
+                ToHelper::Viewer(n) => name = n.to_string(),
+                ToHelper::Taken => reading = false,
+                ToHelper::DropSeen => rules.seen(),
+                ToHelper::Pressing => hands.coming(),
+                ToHelper::Clear { n, before } => {
+                    match before {
+                        Before::Nothing => rules.empty(),
+                        Before::Known => {}
+                        Before::LeftOver => rules.left_over(hands.last_input()),
+                    }
+                    // Also with nothing to clear: an Enter takes the letters from the field, but not at once from the screen.
+                    (clearing, asked, again) = (true, n, 0);
+                    redraw.start();
+                }
+                // Without waiting until the field was drawn again: the next helper does that before its first picture.
+                ToHelper::End(n) => {
+                    let stays = clear(&mut eyes, &mut helper, &mut hands, &mut rules);
+                    hands.release();
+                    if let Some(why) = rules.left(tick(), true).filter(|_| stays) {
+                        say(FromHelper::Left(why))?;
+                    }
+                    return say(FromHelper::Clean { n, clean: !stays });
+                }
                 ToHelper::Input { prompt, at, input } => {
-                    // The viewer can have changed since the line was drawn.
-                    let named = { let o = lock(&orders); rules.open(o.show); line.names(&o.name) };
-                    if !give(&mut eyes, &mut helper, &mut hands, &mut rules, named, prompt, at, input) {
+                    // The viewer can have changed since the line was drawn, and another window can have come above it.
+                    let named = line.names(&name) && line.raise();
+                    if clearing || !give(&mut eyes, &mut helper, &mut hands, &mut rules, named, prompt, at, input) {
                         say(FromHelper::Dropped)?;
                     }
                 }
-                _ => rules.seen(),
             }
-            next = input.try_recv().ok();
+            next = orders.try_recv().ok();
         }
     }
 }
@@ -378,13 +456,17 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
 /// Looks again, and gives the input to the window in front, if it is the one that it was meant for. False: the
 /// viewer has to hear that it was dropped.
 fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules, line: bool, prompt: u64, at: Tick, input: Input) -> bool {
-    let view = helper.look(&eyes.look(), tick());
+    let look = eyes.look();
+    let view = helper.look(&look, tick());
+    if hands.at_the_pc(look.winlogon == Some(true)) {
+        rules.pressed_here(tick());
+    }
     let (pid, front) = match view {
         View::Open { pid, prompt, .. } => (pid, Some(prompt)),
         _ => (0, None),
     };
     let display = helper.prompt().map(|p| p.1).unwrap_or_default();
-    let now = Now { at: tick(), prompt: front, hits: front.is_some() && hands.hits(&input, &display, pid), line, caps: hands.caps() };
+    let now = Now { at: tick(), prompt: front, program: helper.process(), hits: front.is_some() && hands.hits(&input, &display, pid), line, caps: hands.caps() };
     match rules.input(prompt, at, input, &now, clock(), |k| hands.down(k)) {
         Do::Nothing => true,
         Do::Drop => false,
@@ -397,6 +479,36 @@ fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut 
             taken
         }
     }
+}
+
+/// Takes back what a viewer typed and didn't send, if its window is still in front on this desktop. Something can be open
+/// above it for a moment, so this tries for a while. True: it is still there, and perhaps the desktop too.
+fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules) -> bool {
+    let began = Instant::now();
+    loop {
+        let look = eyes.look();
+        let view = helper.look(&look, tick());
+        let here = look.winlogon == Some(true);
+        if hands.at_the_pc(here) {
+            rules.pressed_here(tick());
+        }
+        // Otherwise input would go nowhere: Windows gives none to a desktop from a program on another.
+        if here {
+            clear_once(helper, view, hands, rules);
+        }
+        if !rules.more_to_clear() || began.elapsed() > CLEARING {
+            return look.winlogon != Some(false) && rules.more_to_clear();
+        }
+        std::thread::sleep(ESCAPED);
+    }
+}
+
+/// Right after a look, and the question whether somebody at the PC pressed something.
+fn clear_once<R: FnMut() -> u64>(helper: &Helper<R>, view: View, hands: &mut Hands, rules: &mut Rules) {
+    let now = Now { at: tick(), prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
+    let events = rules.clear(&now, |k| hands.down(k));
+    let taken = hands.send(&events, &Display::default());
+    rules.cleared(taken, matches!(view, View::Open { program: Program::Lock, .. }));
 }
 
 fn random() -> u64 {

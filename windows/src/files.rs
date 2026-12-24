@@ -341,6 +341,8 @@ const STALE_PART_AGE: Duration = Duration::from_secs(10 * 60);
 fn part_options() -> fs::OpenOptions {
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -352,10 +354,24 @@ fn part_options() -> fs::OpenOptions {
     o
 }
 
+/// Creates folders for received files: on Linux closed to the computer's other users.
+fn folder_builder() -> fs::DirBuilder {
+    #[allow(unused_mut)] // only changed on Unix
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b
+}
+
+/// Creates the folder for received files, if it isn't there yet.
+pub fn create_download_dir(dir: &Path) -> io::Result<()> {
+    folder_builder().recursive(true).create(dir)
+}
+
 /// `root`'s staging folder, created if needed. Must be a real folder (not a link or junction).
 fn ensure_staging(root: &Path) -> io::Result<PathBuf> {
     let d = root.join(STAGING_DIR);
-    match fs::create_dir(&d) {
+    match folder_builder().create(&d) {
         Ok(()) => {
             #[cfg(windows)]
             hide(&d);
@@ -700,7 +716,7 @@ fn sync_files(files: Vec<File>) -> io::Result<()> {
 
 impl Incoming {
     pub fn new(id: u32, root: &Path, entries: Vec<FileEntry>, rel: Vec<Vec<String>>, mark: MarkFn) -> io::Result<Incoming> {
-        fs::create_dir_all(root)?;
+        create_download_dir(root)?;
         let total = entries.iter().map(|e| e.size).sum();
         let top_last = rel.iter().enumerate().filter(|(_, r)| r.len() > 1).map(|(i, r)| (r[0].clone(), i)).collect();
         Ok(Incoming {
@@ -749,7 +765,7 @@ impl Incoming {
                 let cand = with_suffix(&incomplete, n, true);
                 let p = self.root.join(&cand);
                 if fs::symlink_metadata(&p).is_err() {
-                    match fs::create_dir(&p) {
+                    match folder_builder().create(&p) {
                         Ok(()) => break cand,
                         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                         Err(e) => return Err(e),
@@ -770,7 +786,7 @@ impl Incoming {
         let mut d = self.root.join(&self.tops[top]);
         for c in &comps[1..comps.len() - 1] {
             d.push(inert_dir_name(c));
-            match fs::create_dir(&d) {
+            match folder_builder().create(&d) {
                 Ok(()) => {
                     if let Err(e) = (self.mark)(&d, true) {
                         eprintln!("files: cannot mark a folder as downloaded: {}", e.kind());
@@ -1107,8 +1123,12 @@ fn open_source_nofollow(p: &Path) -> io::Result<File> {
         // name surrogates: they open as files and their data reads as usual.)
         fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(p)?
     };
-    #[cfg(not(windows))]
-    let file = File::open(p)?;
+    // A pipe that took its place would keep a plain open waiting for a writer.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p)?
+    };
     let m = file.metadata()?;
     // On Windows `is_symlink` covers symlinks, junctions and mount points (name surrogates).
     if m.file_type().is_symlink() || !m.is_file() {
@@ -1116,9 +1136,7 @@ fn open_source_nofollow(p: &Path) -> io::Result<File> {
     }
     #[cfg(unix)]
     {
-        // No O_NOFOLLOW without libc: the path must not be a link now, and must still be the
-        // very file the handle has open (a link swapped in before the open, then swapped back,
-        // shows as another inode).
+        // The path must still be the very file the handle has open.
         use std::os::unix::fs::MetadataExt;
         let l = fs::symlink_metadata(p)?;
         if l.file_type().is_symlink() || !l.is_file() || l.dev() != m.dev() || l.ino() != m.ino() {
@@ -1303,6 +1321,18 @@ pub struct Progress {
     /// Bytes confirmed (outgoing: acknowledged by the peer; incoming: written).
     pub done: u64,
     pub total: u64,
+}
+
+/// One status line for the running transfers, e.g.
+/// "Receiving 3 files from the Mac — 45% · 12 MB of 27 MB · Ctrl+Alt+Shift+X cancels". `host`: "the Mac".
+pub fn progress_line(p: &[Progress], host: &str) -> Option<String> {
+    let line = |p: &Progress| {
+        let pct = p.done.saturating_mul(100).checked_div(p.total).unwrap_or(100).min(100);
+        let (what, way) = if p.incoming { ("Receiving", "from") } else { ("Sending", "to") };
+        format!("{what} {} {way} {host} — {pct}% · {} of {}", count_files(p.files), human_bytes(p.done), human_bytes(p.total))
+    };
+    let parts: Vec<String> = p.iter().map(line).collect();
+    (!parts.is_empty()).then(|| format!("{} · Ctrl+Alt+Shift+X cancels", parts.join(" | ")))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2560,11 +2590,19 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink("/etc/passwd", src.join("passwd-link")).unwrap();
         std::os::unix::fs::symlink("/etc", src.join("etc-link")).unwrap();
         std::os::unix::fs::symlink(src.join("a.txt"), d.join("top-link")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(src.join("socket")).unwrap();
+        let pipe = std::ffi::CString::new(src.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a path that ends in a zero.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
         let c = collect(&[src.clone(), d.join("top-link")], &Limits::default()).unwrap();
         let rels: Vec<&str> = c.files.iter().map(|f| f.entry.path.as_str()).collect();
         assert_eq!(rels, vec!["Folder/a.txt", "Folder/sub/deeper/b.txt"]);
         assert_eq!(c.total, 3);
-        assert_eq!(c.skipped.len(), 3, "{:?}", c.skipped);
+        assert_eq!(c.skipped.len(), 5, "{:?}", c.skipped);
+        // Put in a file's place after that: refused, and without waiting for somebody to write to the pipe.
+        for special in ["pipe", "socket", "passwd-link", "etc-link", "sub"] {
+            assert!(open_source_nofollow(&src.join(special)).is_err(), "{special}");
+        }
         // Limits
         assert_eq!(collect(std::slice::from_ref(&src), &Limits { max_total_bytes: 2, max_files: 10 }).err().unwrap().0, status::TOO_LARGE);
         assert_eq!(collect(&[src], &Limits { max_total_bytes: 100, max_files: 1 }).err().unwrap().0, status::TOO_LARGE);
@@ -2691,6 +2729,11 @@ pub(crate) mod tests {
         assert_eq!(what, Transferred { files: 4, bytes: big.len() as u64 + 5 + 3, names, partial: false }, "the transfer's own top-level names");
         let n = wait_for(&arx, |n| matches!(n, Notice::Sent { .. }));
         assert_eq!(n, Notice::Sent { files: 4, bytes: big.len() as u64 + 5 + 3 });
+        #[cfg(unix)]
+        for (path, want) in [("", 0o700), ("Album", 0o700), ("Album/nested", 0o700), ("Album/nested/small.txt", 0o600), ("single.txt", 0o600)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(b_dir.join(path)).unwrap().permissions().mode() & 0o777, want, "{path:?} is for this user only");
+        }
         // mtime preserved
         let src_m = fs::metadata(src.join("Album/big.bin")).unwrap().modified().unwrap();
         let dst_m = fs::metadata(b_dir.join("Album/big.bin")).unwrap().modified().unwrap();

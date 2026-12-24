@@ -4,6 +4,11 @@
 
 glide::system32_imports!();
 
+/// The person's password for this PC passes through here.
+#[cfg(windows)]
+#[global_allocator]
+static MEMORY: glide::secure::wipe::Wiping<std::alloc::System> = glide::secure::wipe::Wiping(std::alloc::System);
+
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     glide::secure::win::main()

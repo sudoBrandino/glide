@@ -777,8 +777,8 @@ fn nothing_arrives_behind_a_lost_key() {
 #[test]
 fn the_helpers_drop_reaches_the_viewer_and_back() {
     let (mut pc, mut v) = Pc::at_prompt(5);
-    pc.b.helper_dropped(7);
-    pc.b.helper_dropped(7);
+    pc.b.helper_dropped(7, 0);
+    pc.b.helper_dropped(7, 0);
     pc.collect();
     pc.input(&mut v, 5, YES);
     assert_eq!(pc.arrived(), []);

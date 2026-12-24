@@ -124,6 +124,13 @@ impl Drop for Scaler {
     }
 }
 
+fn set_rate(c: &mut ff::AVCodecContext, kbps: u32) {
+    c.bit_rate = kbps as i64 * 1000;
+    c.rc_max_rate = c.bit_rate;
+    // A tenth of a second: a keyframe can't take the connection for long.
+    c.rc_buffer_size = (c.bit_rate / 10).min(c_int::MAX as i64) as c_int;
+}
+
 pub struct Encoder {
     pub name: String,
     codec: Codec,
@@ -175,10 +182,7 @@ impl Encoder {
             c.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_NV12;
             c.time_base = ff::AVRational { num: 1, den: p.fps as c_int };
             c.framerate = ff::AVRational { num: p.fps as c_int, den: 1 };
-            c.bit_rate = p.kbps as i64 * 1000;
-            c.rc_max_rate = c.bit_rate;
-            // A tenth of a second: a keyframe can't take the connection for long.
-            c.rc_buffer_size = (c.bit_rate / 10).min(c_int::MAX as i64) as c_int;
+            set_rate(c, p.kbps);
             // Keyframes only when asked for (`sc_threshold`: x264 would add some when the picture changes a lot).
             c.gop_size = c_int::MAX;
             c.max_b_frames = 0;
@@ -195,6 +199,17 @@ impl Encoder {
             }
         }
         Ok(e)
+    }
+
+    /// Changes the bitrate from the next picture on, without a keyframe. False = this encoder can't.
+    pub fn set_bitrate(&mut self, kbps: u32) -> bool {
+        // FFmpeg passes a change on to x264 with the next picture, but not to OpenH264.
+        let can = self.name == "libx264";
+        if can {
+            // SAFETY: a valid context, not in use by a call now.
+            set_rate(unsafe { &mut *self.ctx }, kbps);
+        }
+        can
     }
 
     /// Encodes one captured picture; returns what came out.
@@ -273,6 +288,40 @@ mod tests {
             assert_eq!((out[0].keyframe, out[0].capture_us, out[0].request_gen), (key, 100 + i, i));
             assert_eq!(has_parameter_sets(&out[0].data, Codec::H264), key);
         }
+    }
+
+    /// The stream follows a new bitrate without a keyframe, down and up again.
+    #[test]
+    fn the_bitrate_changes_while_encoding() {
+        let p = EncodeParams { width: 320, height: 180, codec: Codec::H264, kbps: 8000, fps: 60 };
+        let mut e = Encoder::new(wl_shm::Format::Xrgb8888, (320, 180), &p).unwrap();
+        let mut seed = 1u32;
+        let mut second = |e: &mut Encoder, first: bool| {
+            let mut bytes = 0;
+            for i in 0..60 {
+                // Noise: it takes every bit it can get.
+                let px: Vec<u8> = (0..320 * 180 * 4)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (seed >> 24) as u8
+                    })
+                    .collect();
+                for f in e.encode(&px, 320 * 4, first && i == 0, 0, 0).unwrap() {
+                    assert_eq!(f.keyframe, first && i == 0, "picture {i}");
+                    bytes += f.data.len();
+                }
+            }
+            bytes * 8 / 1000
+        };
+        let before = second(&mut e, true);
+        if !e.set_bitrate(2000) {
+            assert_ne!(e.name, "libx264");
+            return;
+        }
+        let low = second(&mut e, false);
+        assert!(e.set_bitrate(8000));
+        let after = second(&mut e, false);
+        assert!((6000..10_000).contains(&before) && (1400..3000).contains(&low) && (6000..10_000).contains(&after), "{before}, {low}, {after} kbps");
     }
 
     /// No keyframe that nobody asked for, also when the whole picture changes (another window).

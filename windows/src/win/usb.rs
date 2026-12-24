@@ -49,6 +49,7 @@ use crate::usb::proto::*;
 use crate::usb::reconnect::{Reconnect, Remembered};
 use crate::usb::setup::{Bind, SetupArgs};
 use crate::usb::usbipd::{self, Import, StateDevice};
+use crate::viewer::session::AtWork;
 
 /// Posted to the viewer window with a `Vec<Notice>` (`uimsg`).
 pub const WM_APP_USB: u32 = WM_APP + 0xA0;
@@ -253,7 +254,7 @@ fn current() -> Option<Arc<Link>> {
 /// A connection started. `usable`: the ClientHello carried bit 18 (`usb::viewer_caps`) and this
 /// session may use USB (not a Glide Cloud session); None, and nothing runs, otherwise.
 /// `host_label`: the viewer's own record of the host. `host_key`: its key (the reconnect window).
-pub fn connected(sender: Sender, usable: bool, host_label: String, host_key: Vec<u8>, hwnd: isize) -> Option<Arc<Link>> {
+pub fn connected(sender: Sender, usable: bool, host_label: String, host_key: Vec<u8>, hwnd: isize, at_work: AtWork) -> Option<Arc<Link>> {
     if !usable {
         return None;
     }
@@ -275,7 +276,10 @@ pub fn connected(sender: Sender, usable: bool, host_label: String, host_key: Vec
         listed: Mutex::new(Vec::new()),
     });
     let l = link.clone();
-    if let Err(e) = std::thread::Builder::new().name("glide-usb".into()).spawn(move || run(l, rx, sender)) {
+    if let Err(e) = std::thread::Builder::new().name("glide-usb".into()).spawn(move || {
+        run(l, rx, sender);
+        drop(at_work); // the devices are back with Windows
+    }) {
         crate::viewer_log!("usb: can't start the session thread: {e}");
         return None;
     }

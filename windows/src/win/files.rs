@@ -439,31 +439,12 @@ pub fn enabled() -> bool {
     ctx().is_some()
 }
 
-/// One status line while transfers run (shown as a toast), e.g.
-/// "Receiving 3 files from the Mac — 45% · 12 MB of 27 MB · Ctrl+Alt+Shift+X cancels".
+/// One status line while transfers run (shown as a toast).
 pub fn progress_line() -> Option<String> {
     let c = ctx()?;
     let mut p = c.service.progress();
     p.extend(c.paste.progress());
-    if p.is_empty() {
-        return None;
-    }
-    let parts: Vec<String> = p
-        .iter()
-        .map(|p| {
-            let pct = p.done.saturating_mul(100).checked_div(p.total).unwrap_or(100).min(100);
-            format!(
-                "{} {} {} {} — {pct}% · {} of {}",
-                if p.incoming { "Receiving" } else { "Sending" },
-                count_files(p.files),
-                if p.incoming { "from" } else { "to" },
-                the_host(),
-                human_bytes(p.done),
-                human_bytes(p.total)
-            )
-        })
-        .collect();
-    Some(format!("{} · Ctrl+Alt+Shift+X cancels", parts.join(" | ")))
+    files::progress_line(&p, the_host())
 }
 
 /// What the UI should show for one notice: (toast text, optional balloon (title, body)), and the

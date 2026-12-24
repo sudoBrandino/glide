@@ -334,7 +334,95 @@ fn bench_policy_with(m: Option<&crate::cloud::managed::ManagedConfig>, cfg_dir: 
 }
 
 fn client_name() -> String {
+    // Shells on Linux don't pass HOSTNAME on to programs.
+    #[cfg(target_os = "linux")]
+    if let Some(n) = std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
+        return n;
+    }
     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "glide-client".into())
+}
+
+/// What the arguments and the config file say about the clipboard. The file is read again when it has
+/// changed, so a session under way follows it. A setting that can't be understood means: don't share.
+#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+fn clipboard_sharing(path: Option<std::path::PathBuf>, c: &config::Config, mut on: Option<bool>, secrets: bool) -> impl FnMut(bool) -> crate::linux::viewer::ClipboardSharing {
+    /// The file may be in the middle of being written: that long it stays as it was.
+    const TRIES: u32 = 3;
+    let sharing = move |on: Option<bool>, c_on: bool, c_secrets: bool| crate::linux::viewer::ClipboardSharing { on: on.unwrap_or(c_on), secrets: secrets || c_secrets };
+    // Inode and size too: two changes can be within the clock's resolution.
+    let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| (m.modified().ok(), std::os::unix::fs::MetadataExt::ino(&m), m.len()));
+    // Only these two: something wrong elsewhere in the file changes nothing about them.
+    let read = |p: &std::path::Path| {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+        let v = v.as_object()?;
+        Some((v.get("clipboard").map_or(Some(true), |b| b.as_bool()).unwrap_or(false), v.get("clipboard_sync_secrets").and_then(|b| b.as_bool()).unwrap_or(false)))
+    };
+    let (c_on, c_secrets) = match path.as_deref().filter(|p| p.try_exists().unwrap_or(true)) {
+        Some(p) => read(p).unwrap_or((false, false)),
+        None => (c.clipboard, c.clipboard_sync_secrets),
+    };
+    let mut now = sharing(on, c_on, c_secrets);
+    let mut seen = path.as_deref().and_then(stamp);
+    let mut tries = 0;
+    move |switched| {
+        // The switch in the menu, which is in the file, has the last word.
+        if switched && on.take().is_some() {
+            seen = None;
+        }
+        let Some(p) = path.as_deref() else { return now };
+        let Some(s) = stamp(p).filter(|s| Some(*s) != seen) else { return now };
+        match read(p) {
+            Some((c_on, c_secrets)) => now = sharing(on, c_on, c_secrets),
+            None if tries + 1 < TRIES => {
+                tries += 1;
+                return now;
+            }
+            None => {
+                crate::viewer_log!("the settings can't be read any more: clipboard sync is off");
+                now = sharing(on, false, false);
+            }
+        }
+        (seen, tries) = (Some(s), 0);
+        now
+    }
+}
+
+/// Shows the other computer in a window (Linux).
+#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+fn linux_window(
+    store: Store,
+    identity: crate::identity::Identity,
+    (target, pin_target, pin_fallback): (TargetSpec, String, Option<String>),
+    prefer_tailscale: bool,
+    ctrl_as_cmd: bool,
+    hello: ClientMsg,
+    (clipboard_arg, secrets_arg): (Option<bool>, bool),
+) -> ExitCode {
+    use crate::linux::viewer;
+    let (TargetSpec::Connect(host) | TargetSpec::Both { host, .. }) = target else {
+        eprintln!("say which computer to connect to: glide connect ADDRESS");
+        return ExitCode::from(2);
+    };
+    let (lan_allowed, pairing_allowed) = bench_policy(store.dir.as_deref());
+    let caps = if let ClientMsg::ClientHello { codec_caps, .. } = &hello { *codec_caps } else { 0 };
+    let o = viewer::Options {
+        label: host.clone(),
+        ctrl_as_cmd,
+        udp_video: caps & protocol::CAP_UDP_VIDEO != 0,
+        clipboard: Box::new(clipboard_sharing(store.path(), &store.config, clipboard_arg, secrets_arg)),
+        audio: caps & protocol::CAP_AUDIO_PCM != 0,
+        store,
+        lan_allowed,
+        pairing_allowed,
+    };
+    let connector = viewer::Connector { target: viewer::Target::Connect(host), identity, pin_target, pin_fallback, hello, prefer_tailscale, incoming: None };
+    let mut held = viewer::Held::default();
+    let ended = viewer::run(connector, o, &mut held);
+    if let Err(e) = &ended {
+        eprintln!("{e}");
+    }
+    held.wait(|| eprintln!("What you copied on the other computer can still be pasted. Glide ends when you copy something else (or press Ctrl+C)."));
+    if ended.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
 /// The viewer's `main`, with its arguments (`Glide.exe --viewer ARGS…` / `--session ID ARGS…`).
@@ -696,9 +784,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 }
             };
         }
-        #[cfg(not(windows))]
+        #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+        return linux_window(store, identity, (target, pin_target, pin_fallback), prefer_tailscale, ctrl_as_cmd, hello, (args.clipboard, args.clipboard_sync_secrets));
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
         {
-            eprintln!("the viewer window is only available on Windows (use --bench here)");
+            eprintln!("this build has no viewer window (use --bench here)");
             return ExitCode::from(1);
         }
     }
@@ -784,7 +874,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             crate::bench::run(conn, secs, &mut dec, &mut sharp)
         };
         #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
-        let line = match (crate::linux::decode::Decoder::new(), crate::linux::decode::Decoder::new()) {
+        let new = || crate::linux::decode::Decoder::new(crate::linux::decode::Kind::Processor);
+        #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+        let line = match (new(), new()) {
             (Ok(mut d), Ok(mut s)) => crate::bench::run(conn, secs, &mut d, &mut s),
             (Err(e), _) | (_, Err(e)) => {
                 eprintln!("error: {e}");
@@ -806,6 +898,41 @@ mod tests {
 
     fn p(v: &[&str]) -> Result<Args, String> {
         parse_args_from(v.iter().map(|s| s.to_string()))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    #[test]
+    fn a_session_follows_the_clipboard_setting() {
+        use crate::linux::viewer::ClipboardSharing;
+        let d = std::env::temp_dir().join(format!("glide-sharing-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("config.json");
+        let sharing = |on, secrets| ClipboardSharing { on, secrets };
+        let c = config::Config { clipboard: true, ..Default::default() };
+        let mut now = clipboard_sharing(Some(f.clone()), &c, None, false);
+        let mut never = clipboard_sharing(Some(f.clone()), &c, Some(false), false);
+        assert_eq!((now(false), never(false)), (sharing(true, false), sharing(false, false)), "no file yet");
+        let write = |c: config::Config| std::fs::write(&f, config::to_json(&c)).unwrap();
+        write(config::Config { clipboard: false, ..c.clone() });
+        assert_eq!(now(false), sharing(false, false));
+        write(c.clone());
+        assert_eq!(now(false), sharing(true, false));
+        std::fs::write(&f, "{\"clip").unwrap();
+        assert_eq!([now(false), now(false), now(false), now(false)].map(|s| s.on), [true, true, false, false], "half written: as before, but not for ever");
+        std::fs::write(&f, r#"{"version":99,"clipboard":false,"host":5}"#).unwrap();
+        assert_eq!(now(false), sharing(false, false), "other mistakes don't matter");
+        std::fs::write(&f, r#"{"clipboard":"no","clipboard_sync_secrets":"no"}"#).unwrap();
+        assert_eq!(now(false), sharing(false, false));
+        write(config::Config { clipboard_sync_secrets: true, ..c.clone() });
+        assert_eq!((now(false), never(false)), (sharing(true, true), sharing(false, true)), "--no-clipboard stays");
+        std::fs::write(&f, r#"{"clipboard":"no"}"#).unwrap();
+        assert_eq!(clipboard_sharing(Some(f.clone()), &c, None, false)(false), sharing(false, false), "from the start too");
+        write(config::Config { clipboard_sync_secrets: true, ..c.clone() });
+        assert_eq!(now(false), sharing(true, true));
+        assert_eq!(never(true), sharing(true, true), "until the switch in the window is used");
+        assert_eq!(never(false), sharing(true, true));
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(now(false), sharing(true, true));
     }
 
     /// `--bench` uses the shared cache check: cached org settings count only from a usable
