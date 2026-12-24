@@ -12,6 +12,7 @@ mod displays;
 mod encode;
 pub(crate) mod files;
 mod gnome;
+mod gnome_clipboard;
 mod hyprland;
 mod inject;
 mod kde;
@@ -185,7 +186,11 @@ impl Platform for Linux {
     }
 
     fn clipboard(&self, sync: crate::host::clipboard::ClipSync) -> Result<Option<clipboard::Clipboard>, String> {
-        clipboard::Clipboard::start(sync).map(Some)
+        match self.way {
+            Ok(Way::Gnome) => clipboard::Clipboard::start_on(sync, Box::new(|| Ok(Box::new(gnome_clipboard::Shell::new()?)))),
+            _ => clipboard::Clipboard::start(sync),
+        }
+        .map(Some)
     }
 
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<sound::Sound>, String> {

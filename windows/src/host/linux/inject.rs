@@ -474,6 +474,7 @@ mod tests {
     fn without_desktop() -> Injector {
         Injector {
             held: Held::default(),
+            connect_to: Box::new(|_| Err(String::new())),
             devices: None,
             last_try: Some(Instant::now()),
             last_error: None,

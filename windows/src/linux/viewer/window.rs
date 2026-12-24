@@ -5,6 +5,7 @@ use super::picture::{lay, pixels, steps, Kept, Layer, Stage, LAYERS, MENU, QUEST
 use crate::connbar::Rect;
 use crate::host::linux::clipboard;
 use crate::host::linux::wl::{self, ShmBuffer, Wake};
+use crate::linux::frame::{Frame, Look, Parts};
 use crate::ui::session::Picture;
 use crate::viewer::session::CursorImage;
 use std::io::PipeReader;
@@ -167,7 +168,12 @@ struct State {
     /// It has told the scale.
     scaled: bool,
     asked: Option<(i32, i32)>,
+    /// The most the desktop has room for (0 = it didn't say).
+    room: (i32, i32),
     full_screen: bool,
+    /// The title bar and edges, where the desktop draws none.
+    frame: Option<Frame>,
+    compositor: wl_compositor::WlCompositor,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_shape: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
@@ -200,6 +206,8 @@ pub struct Window {
     question: Kept,
     /// Shown as long as the window.
     _black: ShmBuffer,
+    /// The desktop has a place for minimized windows.
+    minimizes: bool,
 }
 
 fn need<T>(what: &str, r: Result<T, BindError>) -> Result<T, String> {
@@ -258,11 +266,19 @@ impl Window {
         let toplevel = xdg.get_toplevel(&qh, ());
         toplevel.set_app_id(APP_ID.into());
         toplevel.set_title(title.into());
-        toplevel.set_min_size(320, 200);
         let decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
-        if let Some(d) = &decorations {
-            d.get_toplevel_decoration(&toplevel, &qh, ()).set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-        }
+        let frame = match &decorations {
+            Some(d) => {
+                d.get_toplevel_decoration(&toplevel, &qh, ()).set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+                None
+            }
+            None => {
+                let parts = Parts { compositor: &compositor, sub: &sub, viewporter: &viewporter, shm: &shm, window: &surface, xdg: &xdg, toplevel: &toplevel, seat: &seat };
+                Some(Frame::new(parts, crate::ui::theme::DARK, title, &qh)?)
+            }
+        };
+        toplevel.set_min_size(320, 200 + frame.as_ref().map_or(0, |f| f.height(SCALE_ONE)));
+        let minimizes = frame.is_some() || globals.contents().with_list(|l| l.iter().any(|g| g.interface.starts_with("org_kde_")));
         let fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
         if let Some(f) = &fractional {
             f.get_fractional_scale(&surface, &qh, ());
@@ -284,7 +300,10 @@ impl Window {
             shown: false,
             scaled: fractional.is_none(),
             asked: None,
+            room: (0, 0),
             full_screen: false,
+            frame,
+            compositor,
             keyboard: None,
             pointer: None,
             pointer_shape: None,
@@ -311,7 +330,7 @@ impl Window {
         if let Ok(m) = globals.bind::<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, ()) {
             m.create_inhibitor(&surface, &qh, ());
         }
-        Ok(Window { q, st, shm, presentation, toplevel, surface, seat, inhibit, inhibitor: None, cursor_surface, cursor_view, cursor_pictures: [None, None], menu: [None, None], question: [None, None], _black: black })
+        Ok(Window { q, st, shm, presentation, toplevel, surface, seat, inhibit, inhibitor: None, cursor_surface, cursor_view, cursor_pictures: [None, None], menu: [None, None], question: [None, None], _black: black, minimizes })
     }
 
     pub fn stage(&self) -> Arc<Mutex<Stage>> {
@@ -364,8 +383,21 @@ impl Window {
         self.st.outputs.iter().find(|(o, _)| o == on).map(|(_, mhz)| (mhz + 500) / 1000).and_then(|hz| u32::try_from(hz).ok()).filter(|&hz| hz > 0)
     }
 
-    pub fn set_title(&self, title: &str) {
+    pub fn set_title(&mut self, title: &str) {
         self.toplevel.set_title(title.into());
+        if let Some(f) = &mut self.st.frame {
+            f.set_text(title);
+            f.refresh(&self.surface, &self.q.handle());
+        }
+    }
+
+    /// The window can be minimized, and has buttons for it while it isn't full screen.
+    pub fn minimizes(&self) -> bool {
+        self.minimizes
+    }
+
+    pub fn minimize(&self) {
+        self.toplevel.set_minimized();
     }
 
     pub fn toggle_full_screen(&self) {
@@ -428,8 +460,11 @@ fn bind_outputs(globals: &GlobalList, qh: &QueueHandle<State>) -> Vec<(wl_output
 }
 
 impl State {
-    fn resize(&mut self, size: (i32, i32), scale: u32) {
+    fn resize(&mut self, size: (i32, i32), scale: u32, qh: &QueueHandle<Self>) {
         let mut s = self.stage.lock().unwrap();
+        if let Some(Err(e)) = self.frame.as_mut().map(|f| f.arrange(size, scale, &self.compositor, qh)) {
+            crate::viewer_log!("no title bar: {e}");
+        }
         if (s.size, s.scale) != (size, scale) {
             self.events.push(Event::Resized);
         }
@@ -487,9 +522,13 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
         match ev {
             xdg_toplevel::Event::Configure { width, height, states } => {
                 s.asked = (width > 0 && height > 0).then_some((width, height));
-                let full = xdg_toplevel::State::Fullscreen as u32;
-                s.full_screen = states.chunks_exact(4).any(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) == full);
+                let look = Look::from_states(&states);
+                s.full_screen = look.full_screen;
+                if let Some(f) = &mut s.frame {
+                    f.set_look(look);
+                }
             }
+            xdg_toplevel::Event::ConfigureBounds { width, height } => s.room = (width, height),
             xdg_toplevel::Event::Close => s.events.push(Event::Close),
             _ => {}
         }
@@ -497,25 +536,30 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
 }
 
 impl Dispatch<xdg_surface::XdgSurface, ()> for State {
-    fn event(s: &mut Self, x: &xdg_surface::XdgSurface, ev: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(s: &mut Self, x: &xdg_surface::XdgSurface, ev: xdg_surface::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         if let xdg_surface::Event::Configure { serial } = ev {
             x.ack_configure(serial);
-            s.shown = true;
+            let first = !std::mem::replace(&mut s.shown, true);
             let (size, scale) = {
                 let stage = s.stage.lock().unwrap();
-                (s.asked.unwrap_or(stage.size), stage.scale)
+                (stage.size, stage.scale)
             };
-            s.resize(size, scale);
+            // The desktop counts the title bar in.
+            let title = s.frame.as_ref().map_or(0, |f| f.height(scale));
+            let within = |size: i32, room: i32| if first && room > 0 { size.min(room) } else { size };
+            let own = (within(size.0, s.room.0), within(size.1, s.room.1 - title));
+            let size = s.asked.map_or(own, |(w, h)| (w, (h - title).max(1)));
+            s.resize(size, scale, qh);
         }
     }
 }
 
 impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for State {
-    fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, ev: wp_fractional_scale_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(s: &mut Self, _: &wp_fractional_scale_v1::WpFractionalScaleV1, ev: wp_fractional_scale_v1::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = ev {
             s.scaled = true;
             let size = s.stage.lock().unwrap().size;
-            s.resize(size, scale.max(1));
+            s.resize(size, scale.max(1), qh);
             // The pointer's picture was made for the old scale.
             s.look_lost = true;
         }
@@ -577,13 +621,26 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 }
 
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
-    fn event(s: &mut Self, _: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(s: &mut Self, _: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         use wl_pointer::{Axis, AxisSource, ButtonState, Event as E};
         // Wayland's down is positive, the protocol's up.
         let add = |to: &mut (i32, i32), axis: Axis, v: i32| match axis {
             Axis::HorizontalScroll => to.0 += v,
             _ => to.1 -= v,
         };
+        if let Some(f) = &mut s.frame {
+            if on_frame(f, s.pointer_shape.as_ref(), &ev) {
+                let close = match ev {
+                    E::Button { serial, time, button, state: WEnum::Value(state) } => f.button(serial, button, state == ButtonState::Pressed, time),
+                    _ => false,
+                };
+                if close {
+                    s.events.push(Event::Close);
+                }
+                let window = s.stage.lock().unwrap().window.clone();
+                return f.refresh(&window, qh);
+            }
+        }
         match ev {
             E::Enter { serial, surface_x, surface_y, .. } => {
                 (s.entered, s.look_lost) = (Some(serial), true);
@@ -626,6 +683,28 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             _ => {}
         }
     }
+}
+
+/// Whether a pointer event belongs to the frame, which hears where the pointer is. From entering one
+/// of its surfaces to leaving it, all do.
+fn on_frame(f: &mut Frame, look: Option<&wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>, ev: &wl_pointer::Event) -> bool {
+    use wl_pointer::Event as E;
+    match ev {
+        E::Enter { serial, surface, surface_x, surface_y } => {
+            let shape = f.enter(surface, *surface_x, *surface_y);
+            if let (Some(shape), Some(look)) = (shape, look) {
+                look.set_shape(*serial, shape);
+            }
+            return shape.is_some();
+        }
+        E::Leave { .. } if f.has_pointer() => {
+            f.leave();
+            return true;
+        }
+        E::Motion { surface_x, surface_y, .. } if f.has_pointer() => f.moved(*surface_x, *surface_y),
+        _ => {}
+    }
+    f.has_pointer()
 }
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for State {

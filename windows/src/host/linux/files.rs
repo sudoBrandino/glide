@@ -1,7 +1,7 @@
 //! The Linux half of the host's file transfer (`host::files`): the files copied in a file manager, and
 //! where received ones go.
 
-use super::{clipboard, hyprland};
+use super::{clipboard, gnome_clipboard, hyprland, lock};
 use crate::host::files::{FileDesk, OnClipboard};
 use crate::host::log;
 use std::ffi::OsString;
@@ -24,20 +24,25 @@ impl FileDesk for Desk {
     }
 
     fn copied(&self) -> Result<OnClipboard, String> {
-        clipboard::copied_files()
+        clipboard::copied_files().or_else(|e| match gnome_clipboard::Shell::new() {
+            Ok(gnome) => clipboard::copied_files_on(&gnome),
+            Err(_) => Err(e),
+        })
     }
 
     fn locked(&self) -> bool {
-        locked(super::screen().locked(), hyprland::is_here(), || hyprland::locked().or_else(hyprland::locked))
+        let ask = || hyprland::locked().or_else(lock::locked_now);
+        locked(super::screen().locked(), hyprland::is_here() || lock::can_tell(), || ask().or_else(ask))
     }
 }
 
-/// Hyprland can always tell, so its silence is no reason to give files away. Other desktops can't.
-fn locked(screen: bool, hyprland: bool, answer: impl FnOnce() -> Option<bool>) -> bool {
+/// Hyprland, GNOME and KDE can always tell, so their silence is no reason to give files away. Other
+/// desktops can't.
+fn locked(screen: bool, can_tell: bool, answer: impl FnOnce() -> Option<bool>) -> bool {
     screen
-        || hyprland
+        || can_tell
             && answer().unwrap_or_else(|| {
-                log("files: Hyprland doesn't say whether the screen is locked, so it counts as locked");
+                log("files: the desktop doesn't say whether the screen is locked, so it counts as locked");
                 true
             })
 }

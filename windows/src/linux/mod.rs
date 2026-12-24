@@ -3,6 +3,8 @@
 
 #[cfg(feature = "linux-desktop")]
 pub mod decode;
+#[cfg(feature = "linux-desktop")]
+pub mod frame;
 pub mod host_command;
 pub mod socket;
 #[cfg(feature = "linux-desktop")]

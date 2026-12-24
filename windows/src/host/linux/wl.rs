@@ -80,6 +80,16 @@ fn pollfd(fd: BorrowedFd) -> libc::pollfd {
     libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }
 }
 
+/// Waits up to `timeout` until `fd` has something to read or `wake` was signalled.
+pub fn wait_fd(fd: BorrowedFd, timeout: Duration, wake: &Wake) -> Result<(), String> {
+    let mut fds = [pollfd(fd), pollfd(wake.0.as_fd())];
+    poll(&mut fds, timeout)?;
+    if fds[1].revents != 0 {
+        wake.clear();
+    }
+    Ok(())
+}
+
 /// Sends what is queued, waits up to `timeout` for events and dispatches them. Returns after the
 /// first batch, when `wake` was signalled, or at the timeout. Err = the desktop is gone.
 pub fn wait<S>(q: &mut EventQueue<S>, state: &mut S, timeout: Duration, wake: Option<&Wake>) -> Result<(), String> {

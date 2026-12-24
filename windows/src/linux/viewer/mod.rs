@@ -41,6 +41,7 @@ use menu::OpenMenu;
 use keys::{Key, Keyboard, Outcome};
 use pace::{Level, Pace, Totals};
 use picture::Screen;
+pub use picture::{steps, SCALE_ONE};
 use sound::Sound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -546,6 +547,7 @@ impl View {
         let on = self.held == 0 && self.bar.point(self.pointer.filter(|_| !self.taken()), width, tab, now);
         self.look |= std::mem::replace(&mut self.on_bar, on) != on;
         self.bar.look.fullscreen = window.full_screen();
+        self.bar.look.frameless = !window.minimizes();
         if let Some(b) = self.bar.change(now) {
             self.tx.send(RenderCmd::Bar(b));
         }
@@ -1051,6 +1053,7 @@ impl View {
                 self.ours &= !bit(button);
                 match self.bar.lift().filter(|_| button == 0) {
                     Some(Part::Fullscreen) => self.act(window, Action::ToggleFullscreen),
+                    Some(Part::Minimize) => window.minimize(),
                     Some(Part::Close) => self.closing = true,
                     _ => {}
                 }

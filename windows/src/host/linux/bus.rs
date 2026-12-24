@@ -3,8 +3,9 @@
 use dbus::arg::{AppendAll, PropMap, ReadAll, RefArg, Variant};
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use dbus::blocking::SyncConnection;
-use dbus::channel::Sender;
+use dbus::channel::{BusType, Channel, Sender};
 use dbus::{Message, Path};
+use std::os::fd::BorrowedFd;
 use std::time::Duration;
 
 /// The desktop answers at once, or it hangs.
@@ -19,7 +20,10 @@ fn text(e: dbus::Error) -> String {
 
 impl Bus {
     pub fn session() -> Result<Bus, String> {
-        SyncConnection::new_session().map(Bus).map_err(|e| format!("no session bus: {}", text(e)))
+        let mut c = Channel::get_private(BusType::Session).map_err(|e| format!("no session bus: {}", text(e)))?;
+        // For `socket`.
+        c.set_watch_enabled(true);
+        Ok(Bus(c.into()))
     }
 
     pub fn system() -> Result<Bus, String> {
@@ -58,6 +62,12 @@ impl Bus {
     pub fn read(&self) -> Result<(), String> {
         while self.0.process(Duration::ZERO).map_err(text)? {}
         Ok(())
+    }
+
+    /// The connection to the session's bus, to wait for something to `read`.
+    pub fn socket(&self) -> BorrowedFd<'_> {
+        // SAFETY: it stays open as long as `self`.
+        unsafe { BorrowedFd::borrow_raw(self.0.channel().watch().fd) }
     }
 
     /// `read` until `done` has something, for at most `limit`.

@@ -20,9 +20,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{wl_seat, wl_shm};
 
-const REMOTE: &str = "org.gnome.Mutter.RemoteDesktop";
-const REMOTE_PATH: &str = "/org/gnome/Mutter/RemoteDesktop";
-const REMOTE_SESSION: &str = "org.gnome.Mutter.RemoteDesktop.Session";
+pub const REMOTE: &str = "org.gnome.Mutter.RemoteDesktop";
+pub const REMOTE_PATH: &str = "/org/gnome/Mutter/RemoteDesktop";
+pub const REMOTE_SESSION: &str = "org.gnome.Mutter.RemoteDesktop.Session";
 const CAST: &str = "org.gnome.Mutter.ScreenCast";
 const CAST_PATH: &str = "/org/gnome/Mutter/ScreenCast";
 const CAST_SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
@@ -170,7 +170,7 @@ impl Link {
         if !has.contains(wl_seat::Capability::Pointer) {
             s.tell("NotifyPointerMotionRelative", (0.0f64, 0.0f64))?;
         }
-        Ok(Box::new(Input { session: s, failed: None, scroll: Scroll::default() }))
+        Ok(Box::new(Input { session: s, failed: None, scroll: Scroll::default(), at_top: true }))
     }
 }
 
@@ -238,6 +238,8 @@ struct Input {
     session: Arc<Session>,
     failed: Option<String>,
     scroll: Scroll,
+    /// The pointer is at the display's top edge, or may be.
+    at_top: bool,
 }
 
 impl Input {
@@ -260,7 +262,12 @@ impl Devices for Input {
         let at = |v: f32, size: f64| (v.clamp(0.0, 1.0) as f64 * size).min(size - 0.01).max(0.0);
         let (w, h) = self.session.size;
         let stream = self.session.stream.to_string();
-        self.tell("NotifyPointerMotionAbsolute", (stream, at(x, w), at(y, h)));
+        // GNOME holds a pointer that leaves the top edge at its corner, once (the overview opens
+        // there). A jump from there would end at the edge.
+        let held = std::mem::replace(&mut self.at_top, at(y, h) < 1.0);
+        for _ in 0..1 + u8::from(held) {
+            self.tell("NotifyPointerMotionAbsolute", (stream.as_str(), at(x, w), at(y, h)));
+        }
     }
 
     fn button(&mut self, b: u8, down: bool) {

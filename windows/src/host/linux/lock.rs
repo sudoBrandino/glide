@@ -85,6 +85,11 @@ pub fn locked_now() -> Option<bool> {
     Lock { saver: Some(saver), ..Lock::default() }.locked()
 }
 
+/// GNOME or KDE runs here, which can tell.
+pub fn can_tell() -> bool {
+    Bus::session().is_ok_and(|bus| [GNOME, KDE].iter().any(|s| bus.has(s.0)))
+}
+
 fn watch(Saver(name, path): Saver) -> Result<(Bus, Arc<AtomicBool>), String> {
     let bus = Bus::session()?;
     let on = Arc::new(AtomicBool::new(false));

@@ -14,4 +14,5 @@ pub mod session;
 pub mod settings;
 pub mod surface;
 pub mod theme;
+pub mod title;
 pub mod widgets;
