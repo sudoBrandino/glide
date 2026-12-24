@@ -16,12 +16,6 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
-## [0.9.8] - 2026-12-24
-
-Controlling a PC from a Mac gets a steadier picture, because it now travels over UDP, and files copied in Finder
-can be pasted into any folder on the PC. A Linux computer that runs Omarchy can now control your other computers
-too, as a preview. Protocol version 2 is unchanged.
-
 ### Added
 
 - Reach your own computers from anywhere, without Tailscale and without opening a port on your router. You need a small
@@ -30,6 +24,15 @@ too, as a preview. Protocol version 2 is unchanged.
   where the routers allow it, and through the server otherwise, which can't read or change anything. Off until you set
   a link. A computer that gets one from another says so and can turn it off. Needs this version on both computers.
   [What the server learns](docs/PRIVACY.md#meeting-point-only-if-you-set-one).
+
+## [0.9.8] - 2026-12-24
+
+Controlling a PC from a Mac gets a steadier picture, because it now travels over UDP, and files copied in Finder
+can be pasted into any folder on the PC. A Linux computer that runs Omarchy can now control your other computers
+too, as a preview. Protocol version 2 is unchanged.
+
+### Added
+
 - Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
   names and contents only when something there pastes them. Needs this version on both computers.
 - Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
