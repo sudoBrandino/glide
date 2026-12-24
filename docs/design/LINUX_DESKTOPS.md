@@ -92,6 +92,11 @@ Xorg” when you sign in."
   the picture's delay, from the first moment. None of the search that Hyprland needs.
 - **Displays:** names, sizes and scales come over Wayland as on Hyprland. The main display is the one the
   desktop says is.
+- **Every display at once** ([ALL_DISPLAYS.md](ALL_DISPLAYS.md)): one PipeWire stream for each. On GNOME they all
+  belong to the one session that also has the mouse and keyboard, because a pointer position there is one on a
+  stream. The first display starts the session, and the end of the last one ends it ✔. On KDE each stream stands
+  for itself ◻. The cursor's position comes beside the main picture and is drawn into the others, as on Hyprland.
+  With the portal there is one display, the one that somebody chose at the computer.
 - **Sound:** as it is. Ubuntu and Fedora use PipeWire too.
 
 ## Locked, asleep, restarted

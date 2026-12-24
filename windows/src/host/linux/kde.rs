@@ -81,19 +81,20 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn new(display: Option<&str>, cursor: Arc<CursorFeed>) -> Result<Capture, String> {
-        let Setup { conn, globals, output } = Setup::new(display)?;
+    /// `cursor`: hears of the cursor. None = KWin draws it into the picture.
+    pub fn new(display: Option<&str>, cursor: Option<Arc<CursorFeed>>) -> Result<Capture, String> {
+        let Setup { conn, globals, output, .. } = Setup::new(display)?;
         let mut q = conn.new_event_queue::<State>();
         let qh = q.handle();
         let manager: ZkdeScreencastUnstableV1 = globals.bind(&qh, 1..=4, ()).map_err(|e| format!("KDE doesn't share the screen with Glide ({e})"))?;
-        let stream = manager.stream_output(&output.proxy, Pointer::Metadata as u32, &qh, ());
+        let stream = manager.stream_output(&output.proxy, if cursor.is_some() { Pointer::Metadata } else { Pointer::Embedded } as u32, &qh, ());
         let mut state = State::default();
         wait_until(&mut q, &mut state, START, "screen sharing", |s| s.node.is_some() || s.ended.is_some())?;
         let node = match (state.ended.take(), state.node) {
             (None, Some(n)) => n,
             (e, _) => return Err(e.unwrap_or_default()),
         };
-        let cast = Cast::start(node, None, cursor)?;
+        let cast = Cast::start(node, None, cursor.unwrap_or_default())?;
         Ok(Capture { cast, q, state, stream, conn, output })
     }
 }
@@ -157,9 +158,17 @@ impl Input {
         Ok(i)
     }
 
-    fn output(&self) -> Option<Output> {
+    /// The display of that name. The main one goes on on another if it is gone.
+    fn output(&self, display: &str) -> Option<Output> {
         let d = &self.desktop.1;
-        d.outputs.iter().find(|o| o.name == self.display && o.is_on()).or_else(|| d.main()).cloned()
+        d.outputs.iter().find(|o| o.name == display && o.is_on()).or_else(|| d.main().filter(|_| display == self.display)).cloned()
+    }
+
+    fn point(&self, display: &str, x: f32, y: f32) {
+        if let Some(o) = self.output(display) {
+            let (x, y) = place(&o, x, y);
+            self.fake.pointer_motion_absolute(x, y);
+        }
     }
 }
 
@@ -197,10 +206,11 @@ impl Devices for Input {
     }
 
     fn motion(&mut self, x: f32, y: f32) {
-        if let Some(o) = self.output() {
-            let (x, y) = place(&o, x, y);
-            self.fake.pointer_motion_absolute(x, y);
-        }
+        self.point(&self.display, x, y);
+    }
+
+    fn motion_on(&mut self, display: &str, _fresh: bool, x: f32, y: f32) {
+        self.point(display, x, y);
     }
 
     fn button(&mut self, b: u8, down: bool) {
@@ -218,7 +228,7 @@ impl Devices for Input {
     }
 
     fn touch(&mut self, frame: &[Contact]) {
-        let Some(o) = self.output() else { return };
+        let Some(o) = self.output(&self.display) else { return };
         for c in frame {
             let Some(n) = self.fingers.number(c) else { continue };
             let (x, y) = place(&o, c.x, c.y);

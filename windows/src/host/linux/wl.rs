@@ -227,6 +227,12 @@ impl Desktop {
     pub fn open() -> Result<(Connection, GlobalList, EventQueue<Desktop>, Desktop), String> {
         let conn = connect()?;
         let (globals, mut q) = registry_queue_init::<Desktop>(&conn).map_err(|e| format!("no Wayland desktop: {e}"))?;
+        let d = Desktop::read(&globals, &mut q)?;
+        Ok((conn, globals, q, d))
+    }
+
+    /// The displays there are now, with new objects for them.
+    pub fn read(globals: &GlobalList, q: &mut EventQueue<Desktop>) -> Result<Desktop, String> {
         let qh = q.handle();
         let xdg: Option<ZxdgOutputManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
         let mut d = Desktop::default();
@@ -244,7 +250,7 @@ impl Desktop {
             first => first.cloned(),
         };
         d.changed = false;
-        Ok((conn, globals, q, d))
+        Ok(d)
     }
 
     /// The display to stream without a choice.
@@ -308,15 +314,17 @@ pub struct Setup {
     pub conn: Connection,
     pub globals: GlobalList,
     pub output: Output,
+    /// Hears of the displays that come and go (`Desktop::read`).
+    pub q: EventQueue<Desktop>,
 }
 
 impl Setup {
     /// For the display of that name, or the main one if that is None or gone.
     pub fn new(display: Option<&str>) -> Result<Setup, String> {
-        let (conn, globals, _, d) = Desktop::open()?;
+        let (conn, globals, q, d) = Desktop::open()?;
         let named = d.outputs.iter().find(|o| o.is_on() && display == Some(&o.name));
         let output = named.or_else(|| d.main()).ok_or("the desktop has no display")?.clone();
-        Ok(Setup { conn, globals, output })
+        Ok(Setup { conn, globals, output, q })
     }
 
     /// What the desktop has: a computer without a keyboard or mouse has no such object to ask for, and

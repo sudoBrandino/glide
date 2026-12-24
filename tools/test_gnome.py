@@ -69,7 +69,7 @@ def wait(what, check, limit=10.0):
 
 
 class Desktop:
-    """GNOME Shell with one virtual display, in a session of its own."""
+    """GNOME Shell with two virtual displays, in a session of its own."""
 
     def __init__(self, dir):
         self.dir, self.all, self.awake, self.shares, self.casts = dir, [], {}, True, []
@@ -95,7 +95,7 @@ class Desktop:
         self.start("pipewire", "pipewire")
         wait("PipeWire", lambda: os.path.exists(f"{run}/pipewire-0"))
         self.start("wireplumber", "wireplumber")
-        self.start("gnome-shell", "gnome-shell", "--headless", "--unsafe-mode", "--virtual-monitor", "1280x720@60", "--wayland-display", "wayland-glide", "--no-x11")
+        self.start("gnome-shell", "gnome-shell", "--headless", "--unsafe-mode", "--virtual-monitor", "1280x720@60", "--virtual-monitor", "1024x768@60", "--wayland-display", "wayland-glide", "--no-x11")
         flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
         self.bus = Gio.DBusConnection.new_for_address_sync(self.env["DBUS_SESSION_BUS_ADDRESS"], flags, None, None)
         threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
@@ -595,6 +595,31 @@ class Tests:
         finally:
             self.end(mock)
             self.end(v)
+
+    def pointer(self):
+        x, y = self.d.eval("global.get_pointer().slice(0, 2)").strip("[]").split(",")
+        return int(x), int(y)
+
+    def test_every_display_at_once(self):
+        """A picture of each, the pointer on each, and one that goes on without the main one."""
+        steps = ("open:2 wait:3 on:2,0.5,0.5 wait:1 on:0,0.5,0.5 wait:1 on:2,-0.25,0.5 wait:1 on:2,0.25,0.5 wait:1 "
+                 "close:0 wait:1 frames on:2,0.5,0.5 wait:2 frames open:0 wait:2 frames close:2 wait:1 on:0,0.25,0.25 wait:1")
+        got = lambda kind: [r for r in map(json.loads, (l for l in out().splitlines() if l.startswith("{"))) if r["got"] == kind]
+        seen, (p, out) = [], self.connected(steps, 5, "--streams")
+        while p.poll() is None:
+            if not seen or seen[-1] != self.pointer():
+                seen.append(self.pointer())
+            time.sleep(0.05)
+        assert [d.split(": ")[1].split(",")[0] for d in got("DisplayList")[0]["displays"]] == ["1280x720 at 0", "1024x768 at 1280"], out()
+        want = [(1792, 384), (640, 360), (1280, 384), (1536, 384), (1792, 384), (320, 180)]
+        near = lambda a, b: abs(a[0] - b[0]) <= 1 and abs(a[1] - b[1]) <= 1
+        rest = iter(seen)
+        assert all(any(near(s, w) for s in rest) for w in want), (seen, out())
+        assert [(s["stream"], s["open"]) for s in got("StreamState")] == [(2, True), (0, False), (0, True), (2, False)], out()
+        assert got("StreamConfig")[0] | {"t": 0, "scale": 0} == {"t": 0, "got": "StreamConfig", "stream": 2, "w": 1024, "h": 768, "scale": 0}, out()
+        a, b, c = got("frames")
+        assert a["main"] == b["main"] < c["main"], "the main one was closed, then opened again"
+        assert 1 < a["streams"]["2"] < b["streams"]["2"], "the other one goes on"
 
     def test_clipboard_both_ways(self):
         self.d.copy("before")

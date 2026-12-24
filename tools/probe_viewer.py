@@ -11,6 +11,8 @@ Steps, separated by spaces (_ stands for a space in texts):
   tap:X,Y  finger-down:X,Y[,FINGER]  finger-move:…  finger-up:…  pen:FLAGS,X,Y,PRESSURE
   display:N (of the last list, 0 = automatic)
   screen:W,H,SCALE (this viewer's screen, in pixels and percent)  mode:N (display mode, 0 automatic ... 4 don't change)
+  with --streams: open:N (display N of the last list as stream N; 0 = the main one again)  close:N  on:N,X,Y (the pointer, on stream N)
+    frames (how many each stream has had)
   with --files: send:PATH  pull (the files copied there)  paste (those it announced last)
 
 --files takes part in file transfers. What arrives is checked and reported, not saved. --wav FILE writes the received sound. Pairing shows the code and asks whether it matches; --yes answers
@@ -21,6 +23,7 @@ import argparse, hashlib, json, os, socket, struct, sys, threading, time, wave
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glide_noise as gn  # noqa: E402
 import glide_pads as pads  # noqa: E402
+import glide_streams as gs  # noqa: E402
 import mock_host as mh  # noqa: E402
 from cryptography.hazmat.primitives import serialization as ser  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey  # noqa: E402
@@ -110,19 +113,21 @@ def main():
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--no-privacy", action="store_true", help="like a viewer older than clipboard privacy")
     ap.add_argument("--files", action="store_true", help="also transfer files")
+    ap.add_argument("--streams", action="store_true", help="can show several displays at once")
     ap.add_argument("--wav", help="write the received sound here")
     ap.add_argument("--cursor", action="store_true", help="also print what the host says about the cursor")
     ap.add_argument("--video", help="write the received H.264 here")
     a = ap.parse_args()
     v = Viewer(a.host, load_key(a.key))
     v.handshake(a.pair, a.yes, "probe viewer")
-    caps = CAP_H264 | CAP_AUDIO_PCM | CAP_HOST_STATE | mh.CAP_CLIPBOARD | (0 if a.no_privacy else mh.CAP_CLIPBOARD_PRIVACY) | mh.CAP_DISPLAYS | mh.CAP_INPUT_EXT | pads.CAP_POINTER_INPUT | (mh.CAP_FILES | mh.CAP_FILE_CLIP if a.files else 0)
+    caps = CAP_H264 | CAP_AUDIO_PCM | CAP_HOST_STATE | mh.CAP_CLIPBOARD | (0 if a.no_privacy else mh.CAP_CLIPBOARD_PRIVACY) | mh.CAP_DISPLAYS | mh.CAP_INPUT_EXT | pads.CAP_POINTER_INPUT | (mh.CAP_FILES | mh.CAP_FILE_CLIP if a.files else 0) | (gs.CAP_STREAMS if a.streams else 0)
     v.send(b"\x01" + struct.pack("<HIHHBB", gn.VERSION, caps, 1920, 1080, 0, 60) + gn.pstr("probe viewer"))
     v.sock.settimeout(0.2)
     t0, stop = time.monotonic(), threading.Event()
     say = lambda what, **kw: print(json.dumps({"t": round(time.monotonic() - t0, 3), "got": what, **kw}, ensure_ascii=False), flush=True)
     seen = {"video": 0, "keyframes": 0, "audio": 0, "audio_lost": 0, "audio_samples": 0, "audio_max_frame": 0}
-    displays = []
+    displays, can_open = [], threading.Event()
+    streams = {}  # frames of each extra stream
     # 0 = automatic; one that isn't connected has only its id.
     place = lambda i: displays.index(i) + 1 if i in displays else i and f"id {i}"
     shapes, video = {}, open(a.video, "wb") if a.video else None
@@ -227,6 +232,20 @@ def main():
             say("CursorShape", id=i, new=t == 0x42, w=w, h=h, hot=[hx, hy], sha256=sha, frames=seen["video"])
         elif t == 0x44:
             say("InputCaps", flags=struct.unpack_from("<I", m, 1)[0])
+        elif t == gs.MSG_CAPS:
+            say("StreamCaps", max_streams=gs.decode(m, True)[1]["max_streams"])
+            can_open.set()
+        elif t == gs.MSG_STATE:
+            f = gs.decode(m, True)[1]
+            say("StreamState", stream=f["stream"], open=bool(f["open"]), display=place(f["display_id"]), reason=f["reason"], frames=seen["video"])
+        elif t == gs.MSG_DATA:
+            gs.decode(m, True)
+            s, inner = m[1], m[2:]
+            if inner[0] == VIDEO_FRAME:
+                streams[s] = streams.get(s, 0) + 1
+            elif inner[0] == 0x03:
+                w, h, _, _, _, scale = struct.unpack("<HHBBBf", inner[1:12])
+                say("StreamConfig", stream=s, w=w, h=h, scale=round(scale, 3))
         elif t == 0x46:
             say("HostState", screen=m[1], access=m[2], frames=seen["video"])
         elif t == 0x47:
@@ -334,6 +353,17 @@ def main():
             v.send(bytes([0x15]) + struct.pack("<5H", w, h, w, h, scale))
         elif k == "mode":
             v.send(bytes([0x16, int(arg)]))
+        elif k == "open":
+            can_open.wait(5)
+            v.send(gs.open_(int(arg), displays[int(arg) - 1] if int(arg) else 0, 1280, 720))
+        elif k == "close":
+            v.send(gs.close(int(arg)))
+        elif k == "on":
+            n, x, y = arg.split(",")
+            m = bytes([0x10]) + struct.pack("<ff", float(x), float(y))
+            v.send(gs.data(int(n), m) if int(n) else m)
+        elif k == "frames":
+            say("frames", main=seen["video"], streams=streams)
         elif k == "move":
             v.send(bytes([0x10]) + struct.pack("<ff", *map(float, arg.split(","))))
         elif k in ("button", "press", "release"):
@@ -362,6 +392,8 @@ def main():
     if sound["gaps"]:
         g = sorted(sound["gaps"])
         seen["audio_gap_us"] = {"min": g[0], "p50": g[len(g) // 2], "max": g[-1]}
+    if a.streams:
+        seen["streams"] = streams
     say("summary", **seen)
 
 

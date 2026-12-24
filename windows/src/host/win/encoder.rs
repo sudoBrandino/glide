@@ -238,6 +238,11 @@ pub fn available(codec: Codec) -> bool {
     yes
 }
 
+/// Whether a graphics card here has an encoder.
+pub fn in_graphics_card() -> bool {
+    crate::win::d3d::mf_startup().is_ok() && !enumerate(Codec::H264, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true, None).is_empty()
+}
+
 /// Encoder candidates in the order to try: hardware on the capture adapter (or unknown), then
 /// software; names in `avoid` (failed at runtime earlier) last. Hardware encoders known to be on
 /// another adapter, and ones leaked at an earlier shutdown, are dropped.

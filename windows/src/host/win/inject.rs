@@ -52,6 +52,8 @@ pub struct Injector {
     pointers: Pointers,
     /// The captured output in virtual-desktop pixels.
     pub output: PxRect,
+    /// The pointer was last moved on this display, which is sent next to that one.
+    other: Option<PxRect>,
     failures: u32,
     last_failure_log: Option<Instant>,
     last_retry: Option<Instant>,
@@ -310,6 +312,7 @@ impl Injector {
             wheel_y: WheelAccumulator::default(),
             pointers: Pointers::new(output),
             output,
+            other: None,
             failures: 0,
             last_failure_log: None,
             last_retry: None,
@@ -458,7 +461,7 @@ impl Injector {
                 self.pointed(r);
             }
             InputEvent::MouseMove { x, y } => {
-                let (px, py) = to_pixel(x, y, self.output);
+                let (px, py) = to_pixel(x, y, self.other.unwrap_or(self.output));
                 let (ax, ay) = to_absolute(px, py, virtual_desktop());
                 self.send(&[mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
             }
@@ -521,12 +524,12 @@ impl Injector {
         }
     }
 
-    /// Relative motion can leave the streamed display for one the viewer doesn't see.
+    /// Relative motion can leave the display for one the viewer doesn't see.
     fn keep_pointer_inside(&self) {
         let mut p = Default::default();
         unsafe {
             if GetCursorPos(&mut p).is_ok() {
-                if let Some((x, y)) = back_inside(p.x, p.y, self.output) {
+                if let Some((x, y)) = back_inside(p.x, p.y, self.other.unwrap_or(self.output)) {
                     // Not SendInput, which programs would take for more motion.
                     let _ = SetCursorPos(x, y);
                 }
@@ -572,7 +575,14 @@ impl Injector {
 
 impl InputSink for Injector {
     fn handle(&mut self, ev: &InputEvent) {
+        if matches!(ev, InputEvent::MouseMove { .. }) {
+            self.other = None;
+        }
         Injector::handle(self, ev);
+    }
+    fn move_on(&mut self, out: &OutputInfo, _: bool, x: f32, y: f32) {
+        self.other = Some(out.rect);
+        Injector::handle(self, &InputEvent::MouseMove { x, y });
     }
     fn caps(&self) -> u32 {
         INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER

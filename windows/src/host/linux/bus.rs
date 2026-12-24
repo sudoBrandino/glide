@@ -104,7 +104,8 @@ impl Bus {
             if left.is_zero() {
                 return Err(format!("the desktop didn't answer ({what})"));
             }
-            self.0.process(left).map_err(text)?;
+            // In small steps: another thread may read what this one waits for.
+            self.0.process(left.min(Duration::from_millis(50))).map_err(text)?;
         }
     }
 }

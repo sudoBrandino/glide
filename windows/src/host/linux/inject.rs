@@ -20,7 +20,7 @@ use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use wayland_client::globals::GlobalListContents;
+use wayland_client::globals::{GlobalList, GlobalListContents};
 use wayland_client::protocol::{wl_callback, wl_keyboard, wl_pointer, wl_registry, wl_seat};
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle, WEnum};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
@@ -150,6 +150,8 @@ pub trait Devices: Send {
     fn key(&mut self, usage: u16, down: bool);
     /// A place on the streamed display, 0 to 1.
     fn motion(&mut self, x: f32, y: f32);
+    /// The same on another display. `fresh`: it may have been unplugged since the last time.
+    fn motion_on(&mut self, _display: &str, _fresh: bool, _x: f32, _y: f32) {}
     fn button(&mut self, b: u8, down: bool);
     /// Notches as on the wire. With a fraction it is a touchpad's.
     fn wheel(&mut self, dx: f32, dy: f32);
@@ -354,6 +356,11 @@ impl InputSink for Injector {
         own
     }
 
+    fn move_on(&mut self, out: &OutputInfo, fresh: bool, x: f32, y: f32) {
+        self.active.note();
+        self.with(|d| d.motion_on(&out.name, fresh, x, y));
+    }
+
     fn set_output(&mut self, out: &OutputInfo) {
         // The pointer is bound to a display object of its connection: connect again.
         self.close();
@@ -458,6 +465,13 @@ pub struct Virtual {
     state: State,
     keyboard: ZwpVirtualKeyboardV1,
     pointer: ZwlrVirtualPointerV1,
+    /// Pointers for the displays sent next to the main one, by name. On this connection, so that a
+    /// button comes after the motion before it. None = the desktop has no such display.
+    others: Vec<(String, Option<ZwlrVirtualPointerV1>)>,
+    pointers: ZwlrVirtualPointerManagerV1,
+    seat: wl_seat::WlSeat,
+    globals: GlobalList,
+    desktop: EventQueue<Desktop>,
     xkb: Xkb,
     /// Modifier state the desktop was last told.
     mods: (u32, u32, u32, u32),
@@ -496,7 +510,7 @@ impl Virtual {
             .flatten()
             .ok_or("the desktop's keyboard layout can't be read")?;
         let pointer = pointers.create_virtual_pointer_with_output(Some(&seat), Some(&s.output.proxy), &qh, ());
-        let mut d = Virtual { conn: s.conn, q, state, keyboard, pointer, xkb: Xkb(xkb::State::new(&keymap)), mods: (0, 0, 0, 0), scroll: Scroll::default() };
+        let mut d = Virtual { conn: s.conn, q, state, keyboard, pointer, others: vec![], pointers, seat, globals: s.globals, desktop: s.q, xkb: Xkb(xkb::State::new(&keymap)), mods: (0, 0, 0, 0), scroll: Scroll::default() };
         d.flush()?;
         Ok(d)
     }
@@ -524,11 +538,28 @@ impl Devices for Virtual {
     }
 
     fn motion(&mut self, x: f32, y: f32) {
-        // Finer than a pixel on any display; the pointer is bound to the streamed one.
-        const EXTENT: u32 = 1 << 20;
-        let at = |v: f32| ((v.clamp(0.0, 1.0) as f64) * (EXTENT - 1) as f64).round() as u32;
-        self.pointer.motion_absolute(Self::time(), at(x), at(y), EXTENT, EXTENT);
-        self.pointer.frame();
+        moved(&self.pointer, x, y);
+    }
+
+    fn motion_on(&mut self, display: &str, fresh: bool, x: f32, y: f32) {
+        if fresh {
+            self.others.retain(|(n, p)| {
+                let keep = n != display;
+                if let (false, Some(p)) = (keep, p) {
+                    p.destroy();
+                }
+                keep
+            });
+        }
+        if !self.others.iter().any(|(n, _)| n == display) {
+            let outputs = Desktop::read(&self.globals, &mut self.desktop).map(|d| d.outputs).unwrap_or_default();
+            let output = outputs.iter().find(|o| o.is_on() && o.name == display);
+            let pointer = output.map(|o| self.pointers.create_virtual_pointer_with_output(Some(&self.seat), Some(&o.proxy), &self.q.handle(), ()));
+            self.others.push((display.into(), pointer));
+        }
+        if let Some(p) = self.others.iter().find(|(n, _)| n == display).and_then(|(_, p)| p.as_ref()) {
+            moved(p, x, y);
+        }
     }
 
     fn button(&mut self, b: u8, down: bool) {
@@ -584,6 +615,14 @@ impl Devices for Virtual {
     }
 }
 
+fn moved(pointer: &ZwlrVirtualPointerV1, x: f32, y: f32) {
+    // Finer than a pixel on any display; the pointer is bound to one of them.
+    const EXTENT: u32 = 1 << 20;
+    let at = |v: f32| ((v.clamp(0.0, 1.0) as f64) * (EXTENT - 1) as f64).round() as u32;
+    pointer.motion_absolute(Virtual::time(), at(x), at(y), EXTENT, EXTENT);
+    pointer.frame();
+}
+
 /// The system's default layout (xkbcommon's, or what XKB_DEFAULT_LAYOUT says), as the desktop would send
 /// it: a file with a terminated text.
 fn usual_keymap() -> Result<(OwnedFd, u32), String> {
@@ -611,6 +650,7 @@ fn seat_version(seat: &wl_seat::WlSeat) -> u32 {
 impl Drop for Virtual {
     fn drop(&mut self) {
         self.pointer.destroy();
+        self.others.iter().filter_map(|(_, p)| p.as_ref()).for_each(|p| p.destroy());
         self.keyboard.destroy();
         // A desktop throws away what it hasn't read yet when the connection closes: without its
         // answer, the last releases and the end of scrolling would be lost.

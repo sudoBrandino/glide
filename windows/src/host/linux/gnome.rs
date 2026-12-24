@@ -1,8 +1,8 @@
 //! GNOME: Mutter's own screen sharing and input (`org.gnome.Mutter.ScreenCast` and `RemoteDesktop`),
 //! which GNOME Remote Desktop uses too. Every program of the user may use them, without a question.
 //!
-//! One Mutter session carries the picture and the input. It ends when GNOME locks the screen, and
-//! none can begin until it is unlocked.
+//! One Mutter session carries the input and the picture of every display that is shown. It ends when
+//! GNOME locks the screen, and none can begin until it is unlocked.
 
 use super::bus::{missing, options, Bus};
 use super::cast::{Cast, CursorFeed};
@@ -17,7 +17,7 @@ use crate::host::session::OutputInfo;
 use dbus::arg::PropMap;
 use dbus::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{wl_seat, wl_shm};
 
@@ -30,6 +30,8 @@ const CAST_SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
 const CAST_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
 /// No cursor at all.
 const CURSOR_HIDDEN: u32 = 0;
+/// The cursor is in the picture.
+const CURSOR_EMBEDDED: u32 = 1;
 /// The stream tells where the cursor is and what it looks like, beside the picture.
 const CURSOR_METADATA: u32 = 2;
 const DISPLAYS: &str = "org.gnome.Mutter.DisplayConfig";
@@ -95,19 +97,25 @@ struct Session {
     bus: Bus,
     path: Path<'static>,
     cast: Path<'static>,
-    stream: Path<'static>,
-    /// The display in the units of the stream's positions.
-    size: (f64, f64),
+    /// The displays it shows now.
+    streams: Mutex<Vec<Shown>>,
     ended: Arc<AtomicBool>,
     /// The displays were changed. The stream can stand still then, without an end (GNOME 50.1, after turning
     /// a display).
     moved: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+struct Shown {
+    display: String,
+    path: Path<'static>,
+    /// The display in the units of the stream's positions.
+    size: (f64, f64),
+}
+
 impl Session {
-    /// Returns the session and the PipeWire node with the picture of display `name`.
-    fn start(name: &str) -> Result<(Session, u32), String> {
-        stop::check()?;
+    /// It starts with the first `record`.
+    fn new() -> Result<Session, String> {
         let bus = Bus::session()?;
         let (path,): (Path,) = bus.call(REMOTE, REMOTE_PATH, REMOTE, "CreateSession", ())?;
         let ended = Arc::new(AtomicBool::new(false));
@@ -118,13 +126,30 @@ impl Session {
         bus.on(DISPLAYS, Some(DISPLAYS_PATH), DISPLAYS, "MonitorsChanged", move |(): (), _| m.store(true, Ordering::SeqCst))?;
         let id: String = bus.get(REMOTE, &path, REMOTE_SESSION, "SessionId")?;
         let (cast,): (Path,) = bus.call(CAST, CAST_PATH, CAST, "CreateSession", (options([("remote-desktop-session-id", Box::new(id))]),))?;
-        let (stream, node) = record(&bus, &cast, name, CURSOR_METADATA)?;
-        let about: PropMap = bus.get(CAST, &stream, CAST_STREAM, "Parameters")?;
+        Ok(Session { bus, path, cast, streams: Mutex::default(), ended, moved })
+    }
+
+    fn streams(&self) -> MutexGuard<'_, Vec<Shown>> {
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns the PipeWire node with the picture of a display, and its stream.
+    fn record(&self, display: &str, cursor: u32) -> Result<(u32, Path<'static>), String> {
+        stop::check()?;
+        let (path, node) = record(&self.bus, &self.cast, display, cursor)?;
+        let about: PropMap = self.bus.get(CAST, &path, CAST_STREAM, "Parameters")?;
         let size = dbus::arg::prop_cast::<(i32, i32)>(&about, "size").copied();
-        bus.call::<()>(REMOTE, &path, REMOTE_SESSION, "Start", ())?;
-        let node = bus.wait_for(START, "screen sharing", || node.get().copied())?;
         let (w, h) = size.or_else(|| size_in(&about)).ok_or("GNOME doesn't say how large the display is")?;
-        Ok((Session { bus, path, cast, stream, size: (w as f64, h as f64), ended, moved }, node))
+        if self.streams().is_empty() {
+            self.bus.call::<()>(REMOTE, &self.path, REMOTE_SESSION, "Start", ())?;
+        } else {
+            self.bus.call::<()>(CAST, &path, CAST_STREAM, "Start", ())?;
+        }
+        let node = self.bus.wait_for(START, "screen sharing", || node.get().copied()).inspect_err(|_| {
+            let _ = self.bus.call::<()>(CAST, &path, CAST_STREAM, "Stop", ());
+        })?;
+        self.streams().push(Shown { display: display.into(), path: path.clone(), size: (w as f64, h as f64) });
+        Ok((node, path))
     }
 
     fn check(&self) -> Result<(), String> {
@@ -250,13 +275,13 @@ pub fn shares(bus: &Bus) -> Option<bool> {
     Some(made.map(|(p,)| bus.call::<()>(REMOTE, &p, REMOTE_SESSION, "Stop", ())).is_ok())
 }
 
-/// The session that runs now: the pipeline starts it, the input uses it.
+/// The session that runs now: the first picture starts it, the others and the input use it.
 #[derive(Default)]
 pub struct Link(Mutex<Option<Arc<Session>>>, Mutex<Option<Guard>>);
 
 impl Link {
-    fn set(&self, s: Option<Arc<Session>>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = s;
+    fn now(&self) -> MutexGuard<'_, Option<Arc<Session>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Notices that somebody stopped the sharing since the last picture.
@@ -287,9 +312,24 @@ impl Link {
         if g.as_ref().is_some_and(Guard::runs) { Ok(()) } else { Err("GNOME ended the screen sharing".into()) }
     }
 
-    /// For the `Injector`. An empty error = not yet.
-    pub fn devices(&self) -> Result<Box<dyn Devices>, String> {
-        let s = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone().ok_or("")?;
+    fn record(self: &Arc<Self>, display: &str, cursor: u32) -> Result<(Recording, u32), String> {
+        let mut now = self.now();
+        let session = match now.take().filter(|s| s.check().is_ok()) {
+            Some(s) => s,
+            None => Arc::new(Session::new()?),
+        };
+        let r = session.record(display, cursor);
+        if !session.streams().is_empty() {
+            *now = Some(session.clone());
+        }
+        let (node, stream) = r?;
+        drop(now);
+        Ok((Recording { session, stream, link: self.clone() }, node))
+    }
+
+    /// For the `Injector`, whose main display is `display`. An empty error = not yet.
+    pub fn devices(self: &Arc<Self>, display: &str) -> Result<Box<dyn Devices>, String> {
+        let s = self.now().clone().ok_or("")?;
         // A computer without a keyboard or mouse gets one with the first event, too late for programs to
         // see that event. So make it one that means nothing; nobody can see it.
         let has = Setup::new(None)?.seat_has()?;
@@ -300,7 +340,27 @@ impl Link {
         if !has.contains(wl_seat::Capability::Pointer) {
             s.tell("NotifyPointerMotionRelative", (0.0f64, 0.0f64))?;
         }
-        Ok(Box::new(Input { session: s, failed: None, scroll: Scroll::default(), at_top: true, fingers: Fingers::default(), touched: false }))
+        Ok(Box::new(Input { session: s, link: self.clone(), display: display.into(), failed: None, scroll: Scroll::default(), at_top: true, fingers: Fingers::default(), touched: false }))
+    }
+}
+
+/// A display's part of a session. The last one ends it.
+struct Recording {
+    session: Arc<Session>,
+    stream: Path<'static>,
+    link: Arc<Link>,
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        let mut now = self.link.now();
+        let mut all = self.session.streams();
+        all.retain(|s| s.path != self.stream);
+        if !all.is_empty() {
+            let _ = self.session.bus.call::<()>(CAST, &self.stream, CAST_STREAM, "Stop", ());
+        } else if now.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.session)) {
+            *now = None;
+        }
     }
 }
 
@@ -309,8 +369,7 @@ pub struct Capture {
     cast: Cast,
     /// None = the first picture is here.
     waits: Option<First>,
-    session: Arc<Session>,
-    link: Arc<Link>,
+    recording: Recording,
     output: Output,
 }
 
@@ -324,27 +383,27 @@ struct First {
 }
 
 impl Capture {
-    pub fn new(display: Option<&str>, link: Arc<Link>, cursor: Arc<CursorFeed>, lock: &super::lock::Lock, active: &Activity) -> Result<Capture, String> {
+    /// `cursor`: hears of the cursor. None = GNOME draws it into the picture.
+    pub fn new(display: Option<&str>, link: &Arc<Link>, cursor: Option<Arc<CursorFeed>>, lock: &super::lock::Lock, active: &Activity) -> Result<Capture, String> {
         link.check(lock)?;
         if active.is_recent() {
             lock.wake();
         }
         link.guard()?;
         let output = Setup::new(display)?.output;
-        let (session, node) = Session::start(&output.name)?;
+        let (recording, node) = link.record(&output.name, if cursor.is_some() { CURSOR_METADATA } else { CURSOR_EMBEDDED })?;
         // Between the two somebody can have ended only the first.
         link.check(lock)?;
-        let session = Arc::new(session);
-        let cast = Cast::start(node, None, cursor)?;
-        link.set(Some(session.clone()));
-        Ok(Capture { cast, waits: Some(First { since: Instant::now(), asked: false, other: None }), session, link, output })
+        let waits = cursor.is_some().then(|| First { since: Instant::now(), asked: false, other: None });
+        let cast = Cast::start(node, None, cursor.unwrap_or_default())?;
+        Ok(Capture { cast, waits, recording, output })
     }
 
     /// While there was no picture yet.
     fn first(&mut self, w: &mut First) -> Option<u64> {
         if !w.asked && w.since.elapsed() >= FIRST {
             w.asked = true;
-            let other = Extra::start(&self.session, &self.output.name, CURSOR_HIDDEN);
+            let other = Extra::start(&self.recording.session, &self.output.name, CURSOR_HIDDEN);
             w.other = other.inspect_err(|e| crate::host::log(&format!("no first picture of {}: {e}", self.output.name))).ok();
         }
         match w.other.as_mut()?.cast.acquire(Duration::ZERO) {
@@ -374,7 +433,7 @@ impl Source for Capture {
     }
 
     fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, String> {
-        self.session.check()?;
+        self.recording.session.check()?;
         let Some(mut w) = self.waits.take() else { return self.cast.acquire(timeout) };
         let us = self.cast.acquire(timeout.min(Duration::from_millis(20)))?.or_else(|| self.first(&mut w));
         if us.is_none() {
@@ -385,12 +444,6 @@ impl Source for Capture {
 
     fn front(&self) -> Option<(&[u8], usize)> {
         self.cast.front().map(|p| (&p.pixels[..], p.stride()))
-    }
-}
-
-impl Drop for Capture {
-    fn drop(&mut self) {
-        self.link.set(None);
     }
 }
 
@@ -409,9 +462,12 @@ fn within(v: f32, size: f64) -> f64 {
 
 struct Input {
     session: Arc<Session>,
+    link: Arc<Link>,
+    /// The main one.
+    display: String,
     failed: Option<String>,
     scroll: Scroll,
-    /// The pointer is at the display's top edge, or may be.
+    /// The pointer is at a display's top edge, or may be.
     at_top: bool,
     fingers: Fingers,
     touched: bool,
@@ -421,6 +477,26 @@ impl Input {
     fn tell(&mut self, method: &str, args: impl dbus::arg::AppendAll) {
         if let Err(e) = self.session.tell(method, args) {
             self.failed = Some(e);
+        }
+    }
+
+    /// A place on the stream of a display. None = it has none.
+    fn place(&mut self, display: &str, x: f32, y: f32) -> Option<(Path<'static>, f64, f64)> {
+        let stream = self.session.streams().iter().rfind(|s| s.display == display).cloned();
+        if stream.is_none() && self.link.now().as_ref().is_some_and(|s| !Arc::ptr_eq(s, &self.session)) {
+            // It is in a newer session: that one is taken then.
+            self.failed = Some(String::new());
+        }
+        stream.map(|s| (s.path, within(x, s.size.0), within(y, s.size.1)))
+    }
+
+    fn point(&mut self, display: &str, x: f32, y: f32) {
+        let Some((stream, x, y)) = self.place(display, x, y) else { return };
+        // GNOME holds a pointer that leaves the top edge at its corner, once (the overview opens
+        // there). A jump from there would end at the edge.
+        let held = std::mem::replace(&mut self.at_top, y < 1.0);
+        for _ in 0..1 + u8::from(held) {
+            self.tell("NotifyPointerMotionAbsolute", (&*stream, x, y));
         }
     }
 }
@@ -433,14 +509,11 @@ impl Devices for Input {
     }
 
     fn motion(&mut self, x: f32, y: f32) {
-        let (w, h) = self.session.size;
-        let stream = self.session.stream.to_string();
-        // GNOME holds a pointer that leaves the top edge at its corner, once (the overview opens
-        // there). A jump from there would end at the edge.
-        let held = std::mem::replace(&mut self.at_top, within(y, h) < 1.0);
-        for _ in 0..1 + u8::from(held) {
-            self.tell("NotifyPointerMotionAbsolute", (stream.as_str(), within(x, w), within(y, h)));
-        }
+        self.point(&self.display.clone(), x, y);
+    }
+
+    fn motion_on(&mut self, display: &str, _fresh: bool, x: f32, y: f32) {
+        self.point(display, x, y);
     }
 
     fn button(&mut self, b: u8, down: bool) {
@@ -477,16 +550,13 @@ impl Devices for Input {
             self.tell("NotifyTouchUp", (0u32,));
             std::thread::sleep(TOUCH_READY);
         }
-        let stream = self.session.stream.to_string();
-        let (w, h) = self.session.size;
+        let display = self.display.clone();
         for c in frame {
             let Some(n) = self.fingers.number(c) else { continue };
-            let place = (stream.as_str(), n, within(c.x, w), within(c.y, h));
-            match c.phase {
-                Phase::Down => self.tell("NotifyTouchDown", place),
-                Phase::Moved => self.tell("NotifyTouchMotion", place),
-                // GNOME has no other way to end one.
-                Phase::Up | Phase::Cancelled => self.tell("NotifyTouchUp", (n,)),
+            if c.phase.ends() {
+                self.tell("NotifyTouchUp", (n,)); // GNOME has no other way to end one
+            } else if let Some((stream, x, y)) = self.place(&display, c.x, c.y) {
+                self.tell(if c.phase == Phase::Down { "NotifyTouchDown" } else { "NotifyTouchMotion" }, (&*stream, n, x, y));
             }
         }
     }

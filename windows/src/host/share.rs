@@ -103,8 +103,9 @@ impl Share {
     }
 
     /// How the latest picture of `stream` fared: `short` = it had to wait for the network or the
-    /// encoder. Counts only for the stream in use, and only while there are others.
-    pub fn note(&self, stream: u8, short: bool, now: Instant) {
+    /// encoder, None = there is no new one. Counts only for the stream in use, and only while there
+    /// are others.
+    pub fn note(&self, stream: u8, short: Option<bool>, now: Instant) {
         let mut s = self.state();
         if s.streams.len() < 2 {
             s.tight = Tight::new(now);
@@ -139,9 +140,9 @@ impl Tight {
         Tight { step: 0, window: now, seen: 0, short: 0, calm: now, wait: CALM, eased: None }
     }
 
-    fn note(&mut self, short: bool, now: Instant) {
-        self.seen += 1;
-        self.short += u32::from(short);
+    fn note(&mut self, short: Option<bool>, now: Instant) {
+        self.seen += u32::from(short.is_some());
+        self.short += u32::from(short == Some(true));
         if now.saturating_duration_since(self.window) < WINDOW {
             return;
         }
@@ -183,7 +184,7 @@ mod tests {
         assert_eq!(s.limit(0, 144), Limit { fps: 144, step: 0 });
         let t = Instant::now();
         for i in 0..1000 {
-            s.note(0, true, t + Duration::from_millis(i * 16));
+            s.note(0, Some(true), t + Duration::from_millis(i * 16));
         }
         assert_eq!(s.limit(0, 144), Limit { fps: 144, step: 0 });
     }
@@ -220,7 +221,7 @@ mod tests {
     fn run(s: &Share, t: &mut Instant, secs: u64, short: impl Fn(u64) -> bool) {
         for i in 0..secs * 60 {
             *t += Duration::from_micros(16_667);
-            s.note(0, short(i), *t);
+            s.note(0, Some(short(i)), *t);
         }
     }
 
@@ -240,10 +241,14 @@ mod tests {
         assert_eq!(s.limit(1, 60).kbps(8_000), 2_000);
         assert_eq!(s.limit(1, 60).kbps(1_000), 1_000, "the viewer asked for less");
         // What the others report changes nothing.
-        s.note(1, true, t);
+        s.note(1, Some(true), t);
         run(&s, &mut t, 6, |_| false);
         assert_eq!(s.limit(1, 60).step, 2);
-        run(&s, &mut t, 11, |_| false);
+        // Nothing new on the display in use: that is calm too.
+        for _ in 0..220 {
+            t += Duration::from_millis(50);
+            s.note(0, None, t);
+        }
         assert_eq!(s.limit(1, 60).step, 0);
     }
 

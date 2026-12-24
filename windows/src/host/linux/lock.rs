@@ -106,6 +106,11 @@ impl Lock {
         self.saver == Some(GNOME)
     }
 
+    /// Another look at the same lock, for another thread.
+    pub fn again(&self) -> Lock {
+        Lock { saver: self.saver, any: self.any, ..Lock::default() }
+    }
+
     /// The screen saver is on. That isn't the lock yet: GNOME also shows it, without a password, when
     /// its lock is turned off. None = it can't be told.
     fn saver_on(&self) -> Option<bool> {

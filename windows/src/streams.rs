@@ -7,10 +7,10 @@ use crate::udp::wire;
 
 /// The viewer can show several displays at once. Means nothing without `CAP_DISPLAYS`.
 pub const CAP_STREAMS: u32 = 1 << 29;
-const CAPS: u8 = 0xE8;
+pub const CAPS: u8 = 0xE8;
 const OPEN: u8 = 0xE9;
 const CLOSE: u8 = 0xEA;
-const STATE: u8 = 0xEB;
+pub const STATE: u8 = 0xEB;
 pub const DATA: u8 = 0xEC;
 const FOCUS: u8 = 0xED;
 const VERSION: u8 = 1;
@@ -233,6 +233,11 @@ pub(crate) mod tests {
     fn hex(v: &Value) -> Vec<u8> {
         let s = v.as_str().unwrap();
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// What a viewer sends about a further display: one of each message that may be in an envelope.
+    pub fn samples() -> Vec<Vec<u8>> {
+        list(&vectors()["messages"]).iter().filter(|m| from(m) == From::Viewer).filter_map(|m| m["fields"].get("inner").map(hex)).collect()
     }
 
     fn from(v: &Value) -> From {

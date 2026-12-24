@@ -179,7 +179,7 @@ pub struct Capture {
 
 impl Capture {
     pub fn new(display: Option<&str>, cursor: Arc<CursorMode>, active: Arc<Activity>) -> Result<Capture, String> {
-        let Setup { conn, globals, output } = Setup::new(display)?;
+        let Setup { conn, globals, output, .. } = Setup::new(display)?;
         let mut q = conn.new_event_queue::<State>();
         let qh = q.handle();
         let need = |e: wayland_client::globals::BindError| format!("this desktop has no screen capture for programs ({e})");
