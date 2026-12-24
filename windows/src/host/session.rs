@@ -1037,6 +1037,9 @@ mod tests {
             let d = self.desk();
             Ok(crate::host::files::OnClipboard { paths: d.files_here.clone(), concealed: d.secret_here })
         }
+        fn locked(&self) -> bool {
+            self.screen().locked()
+        }
     }
 
     /// Capture of the desk, and the display asked for.
@@ -1682,6 +1685,43 @@ mod tests {
         f.begin();
         f.service.pull().unwrap();
         f.notice(|n| matches!(n, Notice::Info(m) if m.starts_with("No files")));
+        f.end();
+    }
+
+    #[test]
+    fn a_locked_computer_keeps_the_files_copied_before() {
+        use crate::files::Notice;
+        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP};
+        for (name, screen) in [("lock", Screen::Lock), ("clock", Screen::LockClock), ("other", Screen::OtherSession)] {
+            let mut f = Files::new(name, CAP_FILES, None, None);
+            f.desk.desk().screen = Some(screen);
+            f.begin();
+            f.service.pull().unwrap();
+            f.notice(|n| matches!(n, Notice::Info(m) if m.contains("The other computer is locked")));
+            assert!(!f.dir.join("here/in").exists(), "{name}");
+            // It still takes files.
+            f.service.send_paths(vec![f.dir.join("here/folder")]);
+            f.notice(|n| matches!(n, Notice::Sent { files: 1, .. }));
+            // An administrator prompt doesn't lock it.
+            f.desk.desk().screen = Some(Screen::AdminPrompt);
+            f.service.pull().unwrap();
+            f.notice(|n| matches!(n, Notice::Received { files: 1, .. }));
+            f.end();
+        }
+        // Announced in this session, before the lock: still there to paste.
+        let mut f = Files::new("announced", CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP, None, None);
+        f.begin();
+        let end = Instant::now() + Duration::from_secs(5);
+        while f.paste.current().is_none() {
+            assert!(Instant::now() < end, "not announced");
+            thread::sleep(Duration::from_millis(5));
+        }
+        f.desk.desk().screen = Some(Screen::Lock);
+        let (gen, clip) = f.paste.current().unwrap();
+        let w = crate::paste::ThreadWaiter::new();
+        let l = f.paste.listing(gen, clip, &w).unwrap();
+        let mut buf = [0; 99];
+        assert_eq!(f.paste.reader(&l, 0).unwrap().read(&mut buf, &w), Ok(13));
         f.end();
     }
 

@@ -306,6 +306,9 @@ pub(crate) mod tests {
         fn copied(&self) -> Result<crate::host::files::OnClipboard, String> {
             Ok(Default::default())
         }
+        fn locked(&self) -> bool {
+            false
+        }
     }
 
     /// Lets the viewer of `c`, not started yet, paste copied files.

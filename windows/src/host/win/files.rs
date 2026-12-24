@@ -1,5 +1,6 @@
 //! The Windows half of the host's file transfer (`host::files`).
 
+use super::desktop;
 use crate::host::files::{FileDesk, OnClipboard};
 use crate::win::clipboard::Formats;
 use crate::win::files::{default_download_dir, expand_env};
@@ -33,5 +34,9 @@ impl FileDesk for Desk {
             let _ = CloseClipboard();
             Ok(on)
         }
+    }
+
+    fn locked(&self) -> bool {
+        desktop::locked() || desktop::screen().locked()
     }
 }
