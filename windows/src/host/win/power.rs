@@ -11,11 +11,11 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::OnceLock;
 use windows::core::{s, w, Error, PCWSTR};
-use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_MACHINE_LOCKED, ERROR_SHUTDOWN_IN_PROGRESS, ERROR_SUCCESS, HANDLE, WIN32_ERROR};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_MACHINE_LOCKED, ERROR_SHUTDOWN_IN_PROGRESS, ERROR_SUCCESS, HANDLE, WIN32_ERROR};
 use windows::Win32::Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Power::SYSTEM_POWER_CAPABILITIES;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
 use windows::Win32::System::Shutdown::*;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -108,29 +108,38 @@ pub fn locked() -> bool {
 }
 
 /// Windows is set to sign a user in without asking (netplwiz, Autologon). It does so whenever nobody's
-/// session is on the screen, so taking this one off it leads back to the open desktop.
+/// session is on the screen, so taking this one off it leads back to the open desktop. The same rule as
+/// `automatic_sign_in` in secure/win/wts.rs, which isn't in every build.
 fn signs_in_by_itself() -> bool {
-    let (mut text, mut len) = ([0u16; 8], 16u32);
-    // SAFETY: the buffer holds the 16 bytes that `len` says; a longer text is refused.
-    let r = unsafe {
-        RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"), w!("AutoAdminLogon"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut len))
-    };
-    r == ERROR_SUCCESS && is_on(&String::from_utf16_lossy(&text))
+    [w!("AutoAdminLogon"), w!("ForceAutoLogon")].into_iter().any(|name| {
+        let (mut text, mut len) = ([0u16; 8], 16u32);
+        let flags = REG_ROUTINE_FLAGS(RRF_RT_REG_SZ.0 | RRF_SUBKEY_WOW6464KEY.0);
+        // SAFETY: the buffer holds the 16 bytes that `len` says; a longer text is refused.
+        let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"), name, flags, None, Some(text.as_mut_ptr().cast()), Some(&mut len)) };
+        is_on(r, &text)
+    })
 }
 
-/// Anything but a zero.
-fn is_on(value: &str) -> bool {
-    !matches!(value.split('\0').next().unwrap_or_default().trim(), "" | "0")
+/// What can't be read counts as yes.
+fn is_on(r: WIN32_ERROR, text: &[u16]) -> bool {
+    match r {
+        ERROR_SUCCESS => !matches!(String::from_utf16_lossy(text).split('\0').next().unwrap_or_default().trim(), "" | "0"),
+        e => e != ERROR_FILE_NOT_FOUND,
+    }
 }
 
-/// A policy can turn locking off ("Remove Lock Computer").
+/// A policy can turn locking off ("Remove Lock Computer"), for this user or for everybody. What can't be
+/// read counts as one that does.
 pub fn lock_allowed() -> bool {
-    let (mut v, mut len) = (0u32, 4u32);
-    // SAFETY: `v` holds the 4 bytes that `len` says; other types are refused.
-    let r = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Windows\CurrentVersion\Policies\System"), w!("DisableLockWorkstation"), RRF_RT_REG_DWORD, None, Some((&raw mut v).cast()), Some(&mut len))
-    };
-    !(r == ERROR_SUCCESS && v != 0)
+    [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE].into_iter().all(|root| {
+        let (mut v, mut len) = (0u32, 4u32);
+        let flags = REG_ROUTINE_FLAGS(RRF_RT_REG_DWORD.0 | RRF_SUBKEY_WOW6464KEY.0);
+        // SAFETY: `v` holds the 4 bytes that `len` says; other types are refused.
+        let r = unsafe {
+            RegGetValueW(root, w!(r"Software\Microsoft\Windows\CurrentVersion\Policies\System"), w!("DisableLockWorkstation"), flags, None, Some((&raw mut v).cast()), Some(&mut len))
+        };
+        r == ERROR_FILE_NOT_FOUND || r == ERROR_SUCCESS && v == 0
+    })
 }
 
 /// Turns on this process's right to shut the PC down, which normal users have and which is off until
@@ -199,10 +208,14 @@ fn may_wake() -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_UNSUPPORTED_TYPE};
 
     #[test]
     fn a_pc_that_signs_in_by_itself() {
-        assert!(is_on("1\0\0\0") && is_on("1"));
-        assert!(!is_on("0\0") && !is_on("\0") && !is_on(""));
+        let on = |r, s: &str| is_on(r, &s.encode_utf16().collect::<Vec<_>>());
+        assert!(on(ERROR_SUCCESS, "1\0\0") && on(ERROR_SUCCESS, "1"));
+        assert!(!on(ERROR_SUCCESS, "0\0") && !on(ERROR_SUCCESS, "\0") && !on(ERROR_SUCCESS, ""));
+        assert!(!on(ERROR_FILE_NOT_FOUND, "\0"));
+        assert!(on(ERROR_MORE_DATA, "\0") && on(ERROR_UNSUPPORTED_TYPE, "\0"), "unclear counts as yes");
     }
 }
