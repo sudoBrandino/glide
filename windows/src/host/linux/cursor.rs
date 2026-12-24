@@ -62,6 +62,8 @@ const LOOK_LIMIT: Duration = Duration::from_secs(1);
 const MARGIN: f64 = 24.0;
 /// Pixels around the pointer's position in which the cursor's hotspot is expected.
 const NEAR: i32 = 3;
+/// The same for the longer search. The whole capture would take many times as long.
+const NEAR_SEARCH: i32 = 24;
 
 struct Shared {
     output: Mutex<OutputInfo>,
@@ -286,16 +288,16 @@ impl Finder {
     }
 
     /// Where the cursor's hotspot is in the capture.
-    fn expected(&self) -> Area {
+    fn expected(&self, near: i32) -> Area {
         let px = |v: i32, from: i32| ((v - from) as f64 * self.scale).round() as i32;
         let ((l, t, r, b), (x, y, ..)) = (self.path, self.region);
-        Area { left: px(l, x) - NEAR, top: px(t, y) - NEAR, right: px(r, x) + NEAR, bottom: px(b, y) + NEAR }
+        Area { left: px(l, x) - near, top: px(t, y) - near, right: px(r, x) + near, bottom: px(b, y) + near }
     }
 
     /// A capture is done. None = it failed.
     fn seen(&mut self, shot: Option<Shot>, known: &mut Known, themes: &mut Themes) {
         match (self.look, shot) {
-            (Look::With, Some(s)) => match themes.find(&self.made, &s, self.expected()) {
+            (Look::With, Some(s)) => match themes.find(&self.made, &s, self.expected(NEAR)) {
                 Some(img) => {
                     known.is(img, true);
                     self.unknown = false;
@@ -316,7 +318,8 @@ impl Finder {
                 self.look = Look::Nothing;
             }
             _ => {
-                if let Some(img) = self.with.take().and_then(|w| themes.search(&self.made, &w)) {
+                let at = self.expected(NEAR_SEARCH);
+                if let Some(img) = self.with.take().and_then(|w| themes.search(&self.made, &w, at)) {
                     known.is(img, true);
                     self.unknown = false;
                     self.look = Look::Nothing;

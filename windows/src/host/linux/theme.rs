@@ -26,6 +26,10 @@ const MAX_INDEX: u64 = 64 << 10;
 /// quarters of it at 96x96. A look at a file's list entry counts as a few.
 const MAX_PIXELS: usize = 8 << 20;
 const ENTRY: usize = 16;
+/// Pixels compared in one search, so that a theme made of nearly invisible pictures, which fit almost
+/// anywhere, can't keep the computer busy. The largest cursors of Adwaita and Breeze on a white window
+/// need a third of it for each way they may have been made.
+const MAX_COMPARED: usize = 384 << 20;
 
 /// A small capture, as B, G, R.
 #[derive(Clone, PartialEq)]
@@ -108,14 +112,19 @@ impl Themes {
 
     /// The cursor in `shot` whose hotspot is in `at`, as one of `made`. None = not sure.
     pub fn find(&mut self, made: &[Made], shot: &Shot, at: Area) -> Option<CursorImage> {
-        made.iter().find_map(|m| self.set(m).find(shot, at))
+        self.find_within(made, shot, at, &mut MAX_COMPARED.clone())
     }
 
-    /// The same, but anywhere in `shot` and in all installed themes: one that was set while the
-    /// desktop runs isn't in our environment. Takes much longer.
-    pub fn search(&mut self, made: &[Made], shot: &Shot) -> Option<CursorImage> {
-        let everywhere = Area { left: 0, top: 0, right: shot.w - 1, bottom: shot.h - 1 };
-        if let Some(i) = self.find(made, shot, everywhere) {
+    /// `left`: how many pixels may still be compared.
+    fn find_within(&mut self, made: &[Made], shot: &Shot, at: Area, left: &mut usize) -> Option<CursorImage> {
+        made.iter().find_map(|m| self.set(m).find(shot, at, left))
+    }
+
+    /// The same, but in all installed themes: one that was set while the desktop runs isn't in our
+    /// environment. Takes much longer.
+    pub fn search(&mut self, made: &[Made], shot: &Shot, at: Area) -> Option<CursorImage> {
+        let mut left = MAX_COMPARED;
+        if let Some(i) = self.find_within(made, shot, at, &mut left) {
             return Some(i);
         }
         let others: Vec<_> = self.dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().map(|t| t.path().join("cursors")).collect();
@@ -123,7 +132,7 @@ impl Themes {
         for m in &new {
             self.set(m).load(&others, m);
         }
-        self.find(&new, shot, everywhere)
+        self.find_within(&new, shot, at, &mut left)
     }
 
     /// The cursors of the theme in use, read from its files the first time.
@@ -197,8 +206,12 @@ impl Set {
         whole
     }
 
-    fn find(&self, shot: &Shot, at: Area) -> Option<CursorImage> {
-        let mut found: Vec<(f32, &Shape)> = self.shapes.iter().filter_map(|s| Some((s.on(shot, at)?, s))).collect();
+    /// None = not sure, also when `left` wasn't enough to look everywhere.
+    fn find(&self, shot: &Shot, at: Area, left: &mut usize) -> Option<CursorImage> {
+        let mut found: Vec<(f32, &Shape)> = self.shapes.iter().filter_map(|s| Some((s.on(shot, at, left)?, s))).collect();
+        if *left == 0 {
+            return None;
+        }
         // An arrow is also part of the same arrow with a badge: the one that explains most is right.
         found.sort_by(|a, b| b.0.total_cmp(&a.0));
         let (score, best) = *found.first()?;
@@ -301,11 +314,14 @@ impl Shape {
     }
 
     /// How much of `shot` this cursor explains, where it fits best. None = it isn't there.
-    fn on(&self, shot: &Shot, at: Area) -> Option<f32> {
+    fn on(&self, shot: &Shot, at: Area, left: &mut usize) -> Option<f32> {
         let mut best = None;
         for y in at.top.max(0)..=at.bottom.min(shot.h - 1) {
             for x in at.left.max(0)..=at.right.min(shot.w - 1) {
-                if let Some(s) = self.at(shot, x - self.hot.0, y - self.hot.1) {
+                if *left == 0 {
+                    return None;
+                }
+                if let Some(s) = self.at(shot, (x - self.hot.0, y - self.hot.1), left) {
                     best = Some(s.max(best.unwrap_or(0.0)));
                 }
             }
@@ -313,13 +329,15 @@ impl Shape {
         best
     }
 
-    fn at(&self, shot: &Shot, left: i32, top: i32) -> Option<f32> {
+    fn at(&self, shot: &Shot, (left, top): (i32, i32), work: &mut usize) -> Option<f32> {
         let seen = |t: &Test| {
             let (x, y) = (left + t.x, top + t.y);
             (x >= 0 && y >= 0 && x < shot.w && y < shot.h).then(|| shot.bgr[(y * shot.w + x) as usize])
         };
         let fits = |t: &Test, c: [u8; 3]| (0..3).all(|i| (t.low[i]..=t.high[i]).contains(&c[i]));
-        if !self.tests.iter().all(|t| seen(t).is_none_or(|c| fits(t, c))) {
+        let wrong = self.tests.iter().position(|t| !seen(t).is_none_or(|c| fits(t, c)));
+        *work = work.saturating_sub(wrong.map_or(self.tests.len(), |n| n + 1));
+        if wrong.is_some() {
             return None;
         }
         let (mut score, mut lights) = (0.0, Vec::new());
@@ -396,6 +414,10 @@ mod tests {
         Made { size: (side, side), drawn }
     }
 
+    fn anywhere(t: &mut Themes, m: Made, shot: &Shot) -> Option<CursorImage> {
+        t.search(&[m], shot, Area { left: 0, top: 0, right: shot.w - 1, bottom: shot.h - 1 })
+    }
+
     fn arrow() -> Stored {
         stored(&["##......", "#o#.....", "#oo#....", "#ooo#...", "#oooo#..", "#ooooo#.", "#oo#:...", "##:'...."], (0, 0))
     }
@@ -470,7 +492,7 @@ mod tests {
         let (_d, mut t) = themes("find");
         for (n, (cursor, hot)) in [(arrow(), (0, 0)), (copy(), (0, 0)), (beam(), (4, 4)), (other(), (4, 4))].into_iter().enumerate() {
             for at in [(20, 20), (5, 31), (33, 9)] {
-                let img = t.search(&[made(8, 1.0)], &screen(Some(&cursor), at, (48, 48), n as u32)).unwrap_or_else(|| panic!("cursor {n} at {at:?}"));
+                let img = anywhere(&mut t, made(8, 1.0), &screen(Some(&cursor), at, (48, 48), n as u32)).unwrap_or_else(|| panic!("cursor {n} at {at:?}"));
                 assert_eq!((img.w, img.h, (img.hot_x, img.hot_y)), (8, 8, hot));
                 assert_eq!(img.bgra, straight(&cursor.px), "cursor {n}");
             }
@@ -492,15 +514,15 @@ mod tests {
     #[test]
     fn says_nothing_when_it_isnt_sure() {
         let (_d, mut t) = themes("unsure");
-        assert!(t.search(&[made(8, 1.0)], &screen(None, (0, 0), (48, 48), 1)).is_none(), "no cursor");
+        assert!(anywhere(&mut t, made(8, 1.0), &screen(None, (0, 0), (48, 48), 1)).is_none(), "no cursor");
         for c in [0, 128, 255] {
-            assert!(t.search(&[made(8, 1.0)], &Shot { w: 48, h: 48, bgr: vec![[c; 3]; 48 * 48] }).is_none(), "an even background of {c}");
+            assert!(anywhere(&mut t, made(8, 1.0), &Shot { w: 48, h: 48, bgr: vec![[c; 3]; 48 * 48] }).is_none(), "an even background of {c}");
         }
-        assert!(t.search(&[made(8, 1.0)], &screen(Some(&arrow()), (42, 20), (48, 48), 1)).is_none(), "the edge hides where the badge would be");
+        assert!(anywhere(&mut t, made(8, 1.0), &screen(Some(&arrow()), (42, 20), (48, 48), 1)).is_none(), "the edge hides where the badge would be");
         let mut unknown = arrow();
         unknown.px[(3 * 8 + 1) * 4..][..3].copy_from_slice(&[0, 0, 255]);
-        assert!(t.search(&[made(8, 1.0)], &screen(Some(&unknown), (20, 20), (48, 48), 1)).is_none(), "not in any theme");
-        assert!(t.search(&[made(16, 1.0)], &screen(Some(&arrow()), (20, 20), (48, 48), 1)).is_none(), "no picture of that size");
+        assert!(anywhere(&mut t, made(8, 1.0), &screen(Some(&unknown), (20, 20), (48, 48), 1)).is_none(), "not in any theme");
+        assert!(anywhere(&mut t, made(16, 1.0), &screen(Some(&arrow()), (20, 20), (48, 48), 1)).is_none(), "no picture of that size");
     }
 
     /// At 150% the desktop shrinks the picture made for 200%.
@@ -514,7 +536,7 @@ mod tests {
         };
         std::fs::write(_d.0.join("Main/cursors/default"), file(&[arrow(), big(&arrow())])).unwrap();
         let drawn = Stored { w: 24, h: 24, hot: (0, 0), px: resize(&big(&arrow()), 24, 24) };
-        let img = t.search(&[made(32, 0.75)], &screen(Some(&drawn), (30, 30), (72, 72), 3)).unwrap();
+        let img = anywhere(&mut t, made(32, 0.75), &screen(Some(&drawn), (30, 30), (72, 72), 3)).unwrap();
         assert_eq!((img.w, img.h), (24, 24));
     }
 
@@ -565,7 +587,22 @@ mod tests {
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
             assert!(open(p).is_none());
         }
-        assert!(t.search(&[m], &screen(Some(&copy()), (20, 20), (48, 48), 1)).is_some(), "the rest still works");
+        assert!(anywhere(&mut t, m, &screen(Some(&copy()), (20, 20), (48, 48), 1)).is_some(), "the rest still works");
+    }
+
+    /// Nearly invisible pictures fit everywhere, so every pixel is compared at every place.
+    #[test]
+    fn a_theme_that_fits_everywhere_ends_the_search() {
+        let (dir, mut t) = themes("faint");
+        let faint = |n: usize| Stored { w: 8, h: 8, hot: (0, 0), px: (0..64).flat_map(|p| [0, 0, 0, if p == n { 2 } else { 1 }]).collect() };
+        std::fs::write(dir.0.join("Main/cursors/faint"), file(&(0..64).map(faint).collect::<Vec<_>>())).unwrap();
+        let (m, shot) = (made(8, 1.0), screen(Some(&arrow()), (20, 20), (48, 48), 1));
+        let everywhere = Area { left: 0, top: 0, right: 47, bottom: 47 };
+        let mut left = MAX_COMPARED;
+        assert!(t.find_within(&[m], &shot, everywhere, &mut left).is_some(), "enough for this one");
+        let needed = MAX_COMPARED - left;
+        assert!(needed > 64 * 48 * 48 * 60);
+        assert!(t.find_within(&[m], &shot, everywhere, &mut (needed / 2)).is_none(), "not everything was looked at: not sure");
     }
 
     #[test]

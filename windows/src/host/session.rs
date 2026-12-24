@@ -390,6 +390,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         displays_checked: None,
         announce: None,
         switch_failures: 0,
+        picks: 0,
     };
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
@@ -567,6 +568,8 @@ struct Video<P: Platform> {
     announce: Option<u32>,
     /// Failed starts since the viewer picked a display.
     switch_failures: u32,
+    /// How often the viewer picked a display.
+    picks: u32,
 }
 
 impl<P: Platform> Video<P> {
@@ -673,7 +676,10 @@ impl<P: Platform> Video<P> {
         }
         self.displays_checked = Some(now);
         for id in picked {
-            log(&format!("session {}: the viewer picked display {id}", self.id));
+            self.picks += 1;
+            if self.picks <= 20 || self.picks.is_power_of_two() {
+                log(&format!("session {}: the viewer picked display {id}", self.id));
+            }
             msgs.extend(d.select(id));
             self.switch_failures = 0;
             self.capture_retry = None;

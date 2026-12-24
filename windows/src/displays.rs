@@ -135,6 +135,11 @@ pub fn display_name(name: &str, position: Option<usize>) -> String {
     }
 }
 
+/// A name in the config file that people choose themselves: joined emoji stay whole, as in `display_name`.
+pub fn de_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(crate::cloud::api::truncate_display(&crate::tailscale::clean_display(&String::deserialize(d)?), 128))
+}
+
 /// Menu label: `DELL U2723QE — 2560×1440 @ 59.94 Hz · main`. `position` = 1-based place in the
 /// list (names a display without one).
 pub fn label(d: &MacDisplay, position: usize) -> String {
