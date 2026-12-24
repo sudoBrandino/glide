@@ -245,9 +245,11 @@ impl Budget {
     }
 }
 
-/// How many connections programs may have open: of one session, and in all.
+/// How many connections the programs of one session may have open.
 pub const PER_SESSION: usize = 4;
-pub const IN_ALL: usize = 32;
+/// How many sessions can have programs connected at the same time: each has a pipe of its own, and their
+/// names are numbered.
+pub const PLACES: usize = 16;
 /// A program that connects has to say what it wants within this time.
 pub const FIRST_MESSAGE: Duration = Duration::from_secs(5);
 

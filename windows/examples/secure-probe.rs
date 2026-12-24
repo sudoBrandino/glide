@@ -23,10 +23,10 @@ fn main() {
 mod probe {
     use glide::crypto::{Opener, Sealer};
     use glide::handshake::{identity_public, ViewerHandshake, HOST_PREAMBLE_LEN};
-    use glide::secure::pipe_a::{Answer, Ask, Reader};
+    use glide::secure::pipe_a::{Answer, Ask, Reader, PLACES};
     use glide::secure::pipe_b::ToService;
     use glide::secure::store::List;
-    use glide::secure::win::io::{who, Access, Conn, Handle, Stop};
+    use glide::secure::win::io::{find, who, Access, Conn, Handle, Stop};
     use glide::secure::win::{BROKER_SID, PIPE_A, PIPE_CLIENT, SYSTEM_SID};
     use glide::secure::wire::{ToBroker, ToViewer};
     use glide::secure::SECURE;
@@ -79,6 +79,17 @@ mod probe {
             ["remove-all"] => ask(Ask::RemoveAll),
             ["anonymous"] => anonymous(),
             ["open", pipe] => open(pipe),
+            // The broker's pipe for this account, by the name that another PC would use for this one.
+            ["open-own", pc] => open(&own().replacen(r"\\.\", &format!(r"\\{pc}\"), 1)),
+            ["places"] => places(),
+            // All names of the broker's pipes, before it has them.
+            ["take-all", seconds] => {
+                let all: Vec<_> = (1..=PLACES).map(|n| Conn::serve(&format!("{PIPE_A}{n}"), &Access::new("D:(A;;GA;;;WD)").unwrap(), 255, true).unwrap()).collect();
+                say(format!("created {}", all.len()));
+                std::thread::sleep(Duration::from_secs(seconds.parse().unwrap()));
+            }
+            ["flood", seconds] => flood(Duration::from_secs(seconds.parse().unwrap())),
+            ["again", seconds] => again(Duration::from_secs(seconds.parse().unwrap())),
             // Another instance of a pipe, or the pipe before the service has it. Holds it.
             ["serve", pipe, seconds] => serve(pipe, seconds.parse().unwrap(), "D:(A;;GA;;;WD)"),
             ["serve", pipe, seconds, access] => serve(pipe, seconds.parse().unwrap(), access),
@@ -107,9 +118,55 @@ mod probe {
         }
     }
 
+    /// The name of the one pipe that lets this account in.
+    fn own() -> String {
+        let name = (1..=PLACES).map(|n| format!("{PIPE_A}{n}")).find(|n| Conn::open(n, BROKER_SID).is_ok()).expect("a pipe of the broker's");
+        // The next one may come.
+        std::thread::sleep(Duration::from_millis(200));
+        name
+    }
+
+    fn places() {
+        for n in 1..=PLACES {
+            result(&n.to_string(), create(&format!("{PIPE_A}{n}"), PIPE_CLIENT, 0));
+        }
+    }
+
+    /// Connects everywhere without a pause, and never says anything.
+    fn flood(time: Duration) {
+        let connect = move || {
+            let (start, mut n) = (Instant::now(), 0);
+            while start.elapsed() < time {
+                for place in 1..=PLACES {
+                    let name = wide(&format!("{PIPE_A}{place}"));
+                    let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), PIPE_CLIENT, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) };
+                    n += h.map(Handle).is_ok() as u32;
+                }
+            }
+            n
+        };
+        say("flooding");
+        let all: Vec<_> = (0..4).map(|_| std::thread::spawn(connect)).collect();
+        say(format!("got in: {}", all.into_iter().map(|t| t.join().unwrap()).sum::<u32>()));
+    }
+
+    /// A program that needs the broker now, one time after the other.
+    fn again(time: Duration) {
+        let (start, mut n, mut failed, mut longest) = (Instant::now(), 0, 0, Duration::ZERO);
+        while start.elapsed() < time {
+            let began = Instant::now();
+            let answered = find().is_ok_and(|c| c.write(&Ask::Status.encode(), SHORT).is_ok() && c.read(&mut [0; 4096], Some(SHORT)).is_ok());
+            (n, failed, longest) = (n + 1, failed + !answered as u32, longest.max(began.elapsed()));
+            // Its four places are free again when the broker has seen it go.
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        say(format!("asked {n}, failed {failed}, longest {} ms", longest.as_millis()));
+    }
+
     fn ask(a: Ask) {
-        let c = Conn::open(PIPE_A, BROKER_SID).unwrap();
-        c.write(&a.encode(), SHORT).unwrap();
+        let c = find().unwrap();
+        // It can be cut off before that.
+        let _ = c.write(&a.encode(), SHORT);
         answers(&c, SHORT, |a| {
             say(match a {
                 Answer::List { viewers, .. } => format!("list: {}", viewers.iter().map(|v| format!("{} {}", v.name, hex(&v.viewer))).collect::<Vec<_>>().join(", ")),
@@ -121,7 +178,7 @@ mod probe {
 
     /// A Mac: the whole inner connection. It says what the broker tells it, with the time in ms.
     fn viewer(n: &str, seconds: u64) {
-        let (c, start) = (Conn::open(PIPE_A, BROKER_SID).unwrap(), Instant::now());
+        let (c, start) = (find().unwrap(), Instant::now());
         let send = |b: &[u8]| c.write(&Ask::Data(b.to_vec()).encode(), SHORT).is_ok();
         c.write(&Ask::Carry.encode(), SHORT).unwrap();
         let mut hs = Some(ViewerHandshake::with_suite(&SECURE, secret(n), &format!("Mac {n}"), None, None));
@@ -174,7 +231,7 @@ mod probe {
 
     /// Lets the broker see nothing of who it is.
     fn anonymous() {
-        let h = create(PIPE_A, PIPE_CLIENT, SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0).unwrap();
+        let h = create(&own(), PIPE_CLIENT, SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0).unwrap();
         let mut n = 0;
         let sent = unsafe { WriteFile(h.0, Some(&Ask::Status.encode()), Some(&mut n), None) };
         let mut buf = [0u8; 256];
@@ -243,7 +300,7 @@ mod probe {
     /// ends of all of them.
     fn crowd(n: usize) {
         let connect = |_| {
-            (0..100).find_map(|_| Conn::open(PIPE_A, BROKER_SID).ok().or_else(|| {
+            (0..100).find_map(|_| find().ok().or_else(|| {
                 std::thread::sleep(Duration::from_millis(5));
                 None
             }))
@@ -259,17 +316,25 @@ mod probe {
         std::thread::sleep(Duration::from_secs(8));
     }
 
-    /// Keeps its end of a connection, whatever the broker does with the other one.
+    /// Keeps its ends of two connections, whatever the broker does with the others. In one of them a read
+    /// waits all the time.
     fn hold(seconds: u64) {
-        let c = Conn::open(PIPE_A, BROKER_SID).unwrap();
-        c.write(&Ask::Carry.encode(), SHORT).unwrap();
+        let (quiet, reads) = (find().unwrap(), std::sync::Arc::new(find().unwrap()));
+        reads.write(&Ask::Carry.encode(), SHORT).unwrap();
+        let c = reads.clone();
+        std::thread::spawn(move || {
+            let end = c.read(&mut [0; 64], None);
+            say(format!("the read ended: {}", end.is_err()));
+        });
+        std::thread::sleep(Duration::from_millis(200));
         say("holding");
         std::thread::sleep(Duration::from_secs(seconds));
+        drop((quiet, reads));
     }
 
     /// As much as it can.
     fn junk() {
-        let c = Conn::open(PIPE_A, BROKER_SID).unwrap();
+        let c = find().unwrap();
         c.write(&Ask::Carry.encode(), SHORT).unwrap();
         let (block, mut sent) = (Ask::Data(vec![7; 60_000]).encode(), 0);
         while sent < 100 << 20 && c.write(&block, SHORT).is_ok() {

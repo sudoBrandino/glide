@@ -2,7 +2,7 @@
 //! but messages of one fixed size from it.
 
 use super::io::{Access, Conn, Stop};
-use super::{files, log, scm, wts, Result, BROKER_SID, PIPE_B, SERVICE};
+use super::{files, log, scm, tick, wts, Result, BROKER_SID, PIPE_B, SERVICE};
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::service::{Service, LOOK_EVERY};
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
@@ -13,12 +13,18 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroize;
 
-/// The broker has this long for its first message, and to take what the service writes.
+/// The broker has this long for its first message, and to take all that the service has to say at once.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Messages that wait for the service. The broker waits when there are more.
 const WAITING: usize = 16;
-/// How soon it tries again to write the list, if nobody asks before.
-const SAVE_AGAIN: Duration = Duration::from_secs(10);
+/// How soon it tries again to write the list: each time after twice as long, up to the second.
+const SAVE_AGAIN: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(10));
+/// At least so long between two looks, whatever the broker says.
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+/// How often it asks who is signed in. Windows' notices come on top.
+const ASK_WHO: Duration = Duration::from_secs(5);
+/// And how soon again when Windows gave no answer.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
 
 /// The folder that the list is kept in. One write at a time, and none after `save_last`: an older list that
 /// was still waiting for its turn would bring a viewer back.
@@ -130,12 +136,14 @@ pub fn run() -> Result<()> {
         std::thread::Builder::new().name("disk".into()).spawn(write).map_err(|e| format!("thread: {e}"))?;
     }
 
-    let (mut next_look, mut next_save) = (Instant::now(), Instant::now());
-    let mut broker = false;
+    let (mut next_look, mut last_look) = (Instant::now(), None::<Instant>);
+    let (mut next_save, mut save_again) = (Instant::now(), SAVE_AGAIN.0);
+    let (mut broker, mut next_who) = (false, Instant::now());
     loop {
         let look = (!service.sessions().is_empty()).then_some(next_look);
         let save = service.unsaved().then_some(next_save);
-        let told = scm::wait(look.into_iter().chain(save).min(), || !inbox.is_empty());
+        let who = broker.then_some(next_who);
+        let told = scm::wait(look.into_iter().chain(save).chain(who).min(), || !inbox.is_empty());
         if told.stop {
             // The last chance for a removal that isn't in the file yet.
             if let Some(list) = service.last_write() {
@@ -144,12 +152,11 @@ pub fn run() -> Result<()> {
             pipe.close();
             return Ok(());
         }
-        let mut say = vec![];
-        let mut look = Instant::now() >= next_look;
+        let (mut say, mut soon) = (vec![], false);
         // First what Windows says: the screen isn't the desktop from here on.
         for (session, notice) in told.notices {
-            say.extend(service.notice(session, notice));
-            look = true;
+            say.extend(service.notice(session, notice, tick()));
+            (soon, next_who) = (true, Instant::now());
         }
         for e in inbox.take() {
             match e {
@@ -158,6 +165,7 @@ pub fn run() -> Result<()> {
                     service.broker_gone();
                     say.clear();
                     say.push(FromService::Hello { version: VERSION });
+                    next_who = Instant::now();
                 }
                 Event::Gone => {
                     broker = false;
@@ -165,15 +173,13 @@ pub fn run() -> Result<()> {
                     say.clear();
                 }
                 Event::Message(m) => {
-                    look |= matches!(m, ToService::Viewer { .. });
-                    if matches!(m, ToService::Remove { .. }) {
-                        next_save = Instant::now();
-                    }
-                    say.extend(service.from_broker(m, Instant::now()));
+                    soon |= matches!(m, ToService::Viewer { .. });
+                    say.extend(service.from_broker(m, tick()));
                 }
                 Event::Written(ok) => {
                     let news = service.written(ok);
-                    next_save = Instant::now() + if ok { Duration::ZERO } else { SAVE_AGAIN };
+                    // A broker that asks for more removals doesn't make it faster.
+                    (next_save, save_again) = if ok { (Instant::now(), SAVE_AGAIN.0) } else { (Instant::now() + save_again, (save_again * 2).min(SAVE_AGAIN.1)) };
                     // A new broker reads the file anyway, and hears "hello" first.
                     if broker {
                         say.extend(news);
@@ -181,14 +187,25 @@ pub fn run() -> Result<()> {
                 }
             }
         }
+        // Before the next question to Windows, which can take its time: a locked screen mustn't wait for it.
         send(&pipe, &mut say);
-        if look {
-            let policy = wts::policy();
+        if broker && Instant::now() >= next_who {
+            say.extend(service.signed_in(wts::signed_in(), tick()));
+            next_who = Instant::now() + if service.unanswered() { ASK_AGAIN } else { ASK_WHO };
+        }
+        send(&pipe, &mut say);
+        if soon {
+            next_look = last_look.map_or(Instant::now(), |t| next_look.min(t + LOOK_AGAIN));
+        }
+        if Instant::now() >= next_look {
             let seconds = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             for session in service.sessions() {
-                say.extend(service.look(session, &wts::facts(session), policy, Instant::now(), seconds));
+                let began = tick();
+                let (facts, policy) = (wts::facts(session), wts::policy());
+                say.extend(service.look(session, &facts, policy, (began, tick()), seconds));
             }
             send(&pipe, &mut say);
+            last_look = Some(Instant::now());
             next_look = Instant::now() + LOOK_EVERY;
         }
         if Instant::now() >= next_save {
@@ -202,11 +219,9 @@ pub fn run() -> Result<()> {
 
 /// A broker that doesn't take a message is as good as gone: it would go on with an old screen.
 fn send(pipe: &Conn, say: &mut Vec<FromService>) {
-    for m in say.drain(..) {
-        if pipe.write(&m.encode(), PATIENCE).is_err() {
-            pipe.next_client();
-            return;
-        }
+    let all: Vec<u8> = say.drain(..).flat_map(|m| m.encode()).collect();
+    if pipe.write(&all, PATIENCE).is_err() {
+        pipe.next_client();
     }
 }
 

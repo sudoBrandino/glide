@@ -799,7 +799,11 @@ fn fuzz_secure_pipes() {
         ToService::Alive { session: 1, watch: 2 },
         ToService::Remove { ticket: 3, account: sid.into(), viewer: Some(key) },
     ];
-    let from = [FromService::Screen { session: 1, watch: 2, screen: Screen::closed(Kind::Lock, Why::Policy) }, FromService::Removed { ticket: 3, was: Was::NotSaved }];
+    let from = [
+        FromService::SignedIn { session: 1, account: Some(sid.into()) },
+        FromService::Screen { session: 1, watch: 2, at: 5, screen: Screen::closed(Kind::Lock, Why::Policy) },
+        FromService::Removed { ticket: 3, was: Was::NotSaved },
+    ];
     let fixed: Vec<Vec<u8>> = to.iter().map(|m| m.encode().to_vec()).chain(from.iter().map(|m| m.encode().to_vec())).collect();
     let all: Vec<Vec<u8>> = asks.iter().chain(&answers).chain(&fixed).cloned().collect();
     let (mut rng, _seed) = fuzz_rng(11);
@@ -839,9 +843,9 @@ fn fuzz_secure_pipes() {
         // The broker's process: whatever a program sends, it may only ask for its own account.
         if i % 10 == 0 {
             guard("secure::front", &m, || {
-                let mut f = Front::new(x25519_dalek::StaticSecret::from([9; 32]), list.clone());
-                f.service(true);
-                assert!(f.connected(1, 1, sid, now));
+                let mut f = Front::new(x25519_dalek::StaticSecret::from([9; 32]), list.clone(), 1);
+                f.from_service(FromService::SignedIn { session: 1, account: Some(sid.into()) }, now, 0);
+                assert!(f.connected(1, 0, 1, sid, now));
                 for part in [&asks[i / 10 % asks.len()], &m] {
                     for act in f.bytes(1, part, now) {
                         assert!(!matches!(&act, Act::Service(m) if !matches!(m, ToService::Remove { account, .. } if account == sid)), "{act:?}");
