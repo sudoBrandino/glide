@@ -61,7 +61,7 @@ lock screen.
 | Cursor shape and position | yes | yes |
 | Ping / Pong | yes | yes |
 | `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
-| Video over UDP on direct connections (§9), TCP as the fallback | yes | yes |
+| Video over UDP on direct connections (§9), TCP as the fallback; from 0.9.8 on | yes | yes |
 | Choosing the display to stream (§3.5) | yes | yes |
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
 | Sound (§3.2) | yes (WASAPI) | yes |
@@ -159,7 +159,8 @@ calls** is on for it. The Mac viewer uses 7421 when a target has no port. The fi
 rules are **Glide** (`Glide.exe`, TCP 7421) and, only while reverse connect is used, **Glide
 (reverse connect)** (`Glide.exe`, TCP 7420).
 
-The picture travels over UDP, from the PC's port 7421 to a port the Mac picks for the session. A lost
+With Glide 0.9.8 or later on both computers, the picture travels over UDP, from the PC's port 7421 to a
+port the Mac picks for the session; older versions use TCP. A lost
 packet then costs at most one frame instead of holding up everything behind it. No firewall rule is
 needed for that on the PC: it sends first, and Windows Firewall lets the answers in. Where UDP doesn't
 get through, the picture uses the TCP connection, as before; Glide tries UDP again now and then. The
