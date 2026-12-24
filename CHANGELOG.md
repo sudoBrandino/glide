@@ -16,6 +16,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- When your router gives a paired computer a new address, Glide finds it again by the name it has on your
+  network, on Mac, Windows and Linux. The pairing decides that it is the right one. Nothing to set up:
+  connect once with this version. [How it works](docs/WINDOWS_HOST.md#when-a-computers-address-changes).
+
 ### Fixed
 
 - Mac: after you turned "Allow this computer to be controlled" off, quit Glide, and turned it on again, macOS
@@ -32,9 +38,6 @@ too, as a preview. Protocol version 2 is unchanged.
 
 ### Added
 
-- When your router gives a paired computer a new address, Glide finds it again by the name it has on your
-  network, on Mac, Windows and Linux. The pairing decides that it is the right one. Nothing to set up:
-  connect once with this version. [How it works](docs/WINDOWS_HOST.md#when-a-computers-address-changes).
 - Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
   names and contents only when something there pastes them. Needs this version on both computers.
 - Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
