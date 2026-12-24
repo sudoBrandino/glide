@@ -1005,12 +1005,17 @@ start_host() {
 }
 
 # Running now says nothing about the next login: macOS starts the LaunchAgent only while its own
-# record of it is on. It notices a new plist a moment later.
+# record of it is on. It notices a new plist a moment later. Until it has seen a first install at all
+# (notFound), a slow Mac takes 10 seconds and more: worth the wait, or a good install gets a warning.
 check_start_at_login() {
-  local state="" i=""
-  for i in $(seq 1 25); do
+  local state="" start="$SECONDS"
+  while :; do
     state="$(login_state "$APP")"
-    case "$state" in ""|enabled|requiresApproval) break ;; esac
+    case "$state" in
+      ""|enabled|requiresApproval) break ;;
+      notRegistered) (( SECONDS - start < 5 )) || break ;;
+      *) (( SECONDS - start < 30 )) || break ;;
+    esac
     sleep 0.2
   done
   case "$state" in
