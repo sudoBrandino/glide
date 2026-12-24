@@ -104,6 +104,34 @@ check "the same version again" install_app "$V2"
 check "  macOS starts Glide at login" starts_at_login "$PLIST"
 check "  the LaunchAgent was not written again" test "$(file_id "$PLIST")" == "$before"
 
+echo "== after brew upgrade (it removes the LaunchAgent and replaces the app; then glide-setup)"
+brew_upgrade() { # brew_upgrade APP
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  rm -rf "$PLIST" "$APP"; ditto "$1" "$APP"
+  sleep 3
+  show "LaunchAgent gone" "$APP" "$PLIST"
+  install_app "$APP"
+}
+check "the same version" brew_upgrade "$V2"
+show "after it" "$APP" "$PLIST"
+check "  macOS starts Glide at login" starts_at_login "$PLIST"
+check "  no warning about the next login" no_warning
+check "another version" brew_upgrade "$V1"
+show "after it" "$APP" "$PLIST"
+check "  macOS starts Glide at login" starts_at_login "$PLIST"
+check "  no warning about the next login" no_warning
+
+echo "== uninstalled, then the same version again"
+/bin/bash "$INSTALLER" --yes --force --uninstall >/dev/null 2>&1 || true
+sleep 3
+check "install" install_app "$V1"
+show "after it" "$APP" "$PLIST"
+if [[ "$("$T/legacy" "$PLIST")" == 0 ]]; then
+  check "  says that Glide won't start at login" grep -q "macOS won't start it at your next login" "$T/out"
+fi
+check "the next version" install_app "$V2"
+check "  macOS starts Glide at login" starts_at_login "$PLIST"
+
 echo "== turned off by an earlier installer (0.5.0 to 0.9.6)"
 "$APP/Contents/MacOS/glide-host" --login-item unregister || true
 show "after --login-item unregister" "$APP" "$PLIST"

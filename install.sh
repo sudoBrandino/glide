@@ -654,11 +654,12 @@ install_files() {
   # A login item (the setup window's Start at Login) and this script's LaunchAgent would be two
   # launchd jobs with the same label: the LaunchAgent takes over. Other copies lose theirs too, so
   # only one host starts at login. This has to come before the plist is written: afterwards it would
-  # turn off the LaunchAgent (login_item_unregister). While launchd runs the job from this script's
-  # plist, or nothing under the label, a plist that is there is what macOS reports: left alone. So is
-  # an item the user turned off in System Settings.
+  # turn off the LaunchAgent (login_item_unregister). And only while launchd runs the app's own item
+  # (it then has no plist as its path: "(submitted by smd…)"). Otherwise what macOS reports is about
+  # this script's LaunchAgent, also after its plist is gone (`brew upgrade` removes it): turned off,
+  # it would stay off for the same build. An item the user turned off in System Settings stays too.
   from="$(agent_path "$LABEL")"
-  if [[ ! -f "$PLIST" || ( -n "$from" && "$from" != "$PLIST" ) ]]; then own_item=1; fi
+  if [[ -n "$from" && "$from" != *.plist ]]; then own_item=1; fi
   for a in "$APP" "$REPLACED_APP" "$SYS_APPS/$APP_NAME" "$HOME/Applications/$APP_NAME" \
            "$SYS_APPS/$LEGACY_APP_NAME" "$HOME/Applications/$LEGACY_APP_NAME"; do
     [[ -n "$a" ]] || continue

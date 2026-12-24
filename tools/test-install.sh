@@ -45,6 +45,10 @@ cat > "$T/bin/launchctl" <<SHIM
 #!/bin/bash
 echo "launchctl \$*" >> "$T/launchctl.log"
 for id in $REAL_IDS; do [[ "\$*" == *"\$id"* ]] && { echo "REAL launchctl \$*" >> "$T/real.log"; exit 1; }; done
+# While this file is there, launchd runs the app's own login item (Start at Login) under the label.
+if [[ -e "$T/own-item" && "\$2" == */$LABEL ]]; then
+  case "\$1" in print) echo "	path = (submitted by smd.1)"; exit 0 ;; bootout) rm "$T/own-item"; exit 0 ;; esac
+fi
 case "\$1" in print|bootout) exec /bin/launchctl "\$@" ;; esac
 # Pretends to load the job (nothing is loaded or started), only where a test asks for it.
 [[ "\$1" == bootstrap && "\${GLIDE_TEST_BOOTSTRAP:-}" == 1 ]] && exit 0
@@ -199,6 +203,7 @@ case "\$*" in
 esac
 STUB
 chmod 0755 "$SYSAPP/Contents/MacOS/glide-host"
+touch "$T/own-item"
 check "an app in /Applications is updated there" run --yes --no-start --app "$SRC"
 check "  replaced in /Applications" cmp -s "$SYSAPP/Contents/MacOS/glide-host" "$SRC/Contents/MacOS/Glide"
 check "  no second copy in ~/Applications" test ! -e "$APP"
@@ -245,6 +250,11 @@ check "  the login item is never unregistered next to the LaunchAgent" bash -c '
 before="$(file_id "$PLIST")"
 check "the same update again" start_run
 check "  an unchanged LaunchAgent is not written again" test "$(file_id "$PLIST")" == "$before"
+rm -f "$PLIST"   # as brew upgrade does; macOS still reports the item as on
+check "the same build after its LaunchAgent was removed" start_run
+check "  the login item is not unregistered: that would turn the new LaunchAgent off" bash -c '! grep -qE "unregister|--login-item off" "$0"' "$T/calls.log"
+check "  starts at login afterwards" test "$(cat "$STATE")" == enabled
+before="$(file_id "$PLIST")"
 echo "# another build" >> "$STUBSRC/Contents/MacOS/Glide"
 codesign --force --sign - --identifier "$LABEL" "$STUBSRC" 2>/dev/null
 check "another build with the same LaunchAgent" start_run
