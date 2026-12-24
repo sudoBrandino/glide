@@ -3,6 +3,7 @@
 
 use super::{clipboard, hyprland};
 use crate::host::files::{FileDesk, OnClipboard};
+use crate::host::log;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -27,13 +28,18 @@ impl FileDesk for Desk {
     }
 
     fn locked(&self) -> bool {
-        locked(super::screen().locked(), hyprland::is_here(), hyprland::locked)
+        locked(super::screen().locked(), hyprland::is_here(), || hyprland::locked().or_else(hyprland::locked))
     }
 }
 
 /// Hyprland can always tell, so its silence is no reason to give files away. Other desktops can't.
 fn locked(screen: bool, hyprland: bool, answer: impl FnOnce() -> Option<bool>) -> bool {
-    screen || hyprland && answer() != Some(false)
+    screen
+        || hyprland
+            && answer().unwrap_or_else(|| {
+                log("files: Hyprland doesn't say whether the screen is locked, so it counts as locked");
+                true
+            })
 }
 
 fn home() -> PathBuf {
