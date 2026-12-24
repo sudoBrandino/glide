@@ -308,7 +308,7 @@ import Testing
         let rep = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64, bitsPerSample: 8, samplesPerPixel: 4,
                                                 hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
         mac.pasteboard.clearContents()
-        mac.pasteboard.setData(try #require(rep.tiffRepresentation), forType: .tiff)
+        mac.pasteboard.setData(rep.tiffRepresentation, forType: .tiff)
         mac.sync.look()
         #expect(mac.sync.turn(on: false) && mac.sync.turn(on: true), "off and soon on again")
         try await Self.settle()
@@ -371,6 +371,7 @@ import Testing
         host.announce([file])
         host.handle(.clipList(clip: 1))
         host.handle(.clipFetch(id: 0xC000_0001, clip: 1, first: 0))
+        host.listingSent(1)
         host.revoke()
         host.handle(.clipList(clip: 1))
         host.queue.sync {}
