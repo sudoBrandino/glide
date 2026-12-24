@@ -505,7 +505,10 @@ try {
     Register-ScheduledTask glidepress -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
     Start-ScheduledTask glidepress
     $null = Wait-For { (Test-Path $out) -and (Get-Content $out) -contains 'done' }
-    $left = @(Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object Path -like "$program\*")
+    # The probe itself is one of them, and ends a moment after its last line.
+    $still = { @(Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object Path -like "$program\*") }
+    $null = Wait-For { -not (& $still).Count } 3
+    $left = @(& $still)
     Unregister-ScheduledTask glidepress -Confirm:$false
     $r = @(Get-Content $out)
     $k = @(Get-Content "$work\key.txt" -ErrorAction SilentlyContinue)
