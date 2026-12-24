@@ -9,9 +9,9 @@ Each release lists the wire protocol version it speaks (`docs/PROTOCOL.md`). The
 viewer must speak the same protocol version.
 
 <!--
-Add entries under [Unreleased] as part of each pull request, in the matching subsection
-(Added, Changed, Deprecated, Removed, Fixed, Security). Write for testers and users: say what
-changed for them, not how. Delete empty subsections when the release is cut.
+Pull requests don't edit this file: each one puts its entry into a file of its own in changelog.d/
+(changelog.d/README.md), and `tools/release.sh fold` collects them under [Unreleased] before a release.
+Write for testers and users: say what changed for them, not how.
 -->
 
 ## [Unreleased]

@@ -600,12 +600,17 @@ pub(crate) mod tests {
             self.records().into_iter().map(|r| HostMsg::decode(r).unwrap()).collect()
         }
 
+        /// What has arrived completely. A large record is written in pieces: the start of one stays for the next look.
         pub(crate) fn records(&mut self) -> Vec<Vec<u8>> {
-            let b = std::mem::take(&mut *self.wire.0.lock().unwrap());
-            let mut r = &b[..];
+            let mut wire = self.wire.0.lock().unwrap();
             let mut v = vec![];
-            while !r.is_empty() {
-                v.push(self.opener.read_record(&mut r, &mut Vec::new()).unwrap().to_vec());
+            while let Some(len) = wire.first_chunk::<4>() {
+                let end = 4 + u32::from_le_bytes(*len) as usize;
+                if wire.len() < end {
+                    break;
+                }
+                let record: Vec<u8> = wire.drain(..end).collect();
+                v.push(self.opener.read_record(&mut &record[..], &mut Vec::new()).unwrap());
             }
             v
         }
@@ -643,6 +648,21 @@ pub(crate) mod tests {
     }
     fn set(s: &str, concealed: bool) -> Option<Apply> {
         Some(Apply::Set { text: Some(s.into()), png: None, concealed })
+    }
+
+    #[test]
+    fn half_a_record_waits_for_the_rest() {
+        let (tx, mut p) = Peer::link();
+        for pt in [&b"first"[..], &[7; 100_000], b"last"] {
+            tx.send_plaintext(pt).unwrap();
+        }
+        let all = std::mem::take(&mut *p.wire.0.lock().unwrap());
+        let mut got = vec![];
+        for piece in all.chunks(30_001) {
+            p.wire.0.lock().unwrap().extend_from_slice(piece);
+            got.extend(p.records());
+        }
+        assert!(got == [b"first".to_vec(), vec![7; 100_000], b"last".to_vec()]);
     }
 
     #[test]
