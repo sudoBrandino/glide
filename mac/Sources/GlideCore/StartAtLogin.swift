@@ -7,6 +7,11 @@ import Foundation
 ///
 /// Glide only shows this. Writing the plist again doesn't reliably turn the item on while the
 /// program is the same (seen on macOS 27); installing the next version does.
+///
+/// The app's own login item can be refused too ("Operation not permitted"): the switch went off,
+/// which deleted the install script's LaunchAgent and turned its record off, and until macOS has
+/// cleaned up that record it won't replace it (seen on macOS 26, for one to a few minutes). Glide
+/// tries that again by itself (`triesAgain`).
 public enum StartAtLogin {
     /// macOS's own record of a login item.
     public enum Record: Equatable, Sendable {
@@ -36,8 +41,9 @@ public enum StartAtLogin {
         /// register its own login item next to it.
         case managed
 
-        /// Something is set up to start Glide at login, and macOS won't.
-        public var isStopped: Bool { self == .needsApproval || self == .notStarting }
+        /// macOS starts Glide at the next login. Worth a warning when it doesn't while this Mac may
+        /// be controlled: after a restart nobody could reach it.
+        public var startsGlide: Bool { self == .on || self == .onViaScript || self == .managed }
     }
 
     /// `systemAgent`, `scriptAgent`: nil when that plist isn't there. A LaunchAgent wins over the
@@ -56,6 +62,13 @@ public enum StartAtLogin {
         case .turnedOffByUser: return .needsApproval
         case .off, .unknown: return .off
         }
+    }
+
+    /// Register the app's own login item again? Only after macOS refused it (`refused`): an item that
+    /// is off for another reason, or that the user turned off, stays off. Not while Glide is in use:
+    /// launchd starts the login item at once, and it takes over from the Glide that is open.
+    public static func triesAgain(allowed: Bool, refused: Bool, item: Item, inUse: Bool) -> Bool {
+        allowed && refused && item == .off && !inUse
     }
 
     /// What macOS says, for the log: people who can't reach their Mac after a restart send that.

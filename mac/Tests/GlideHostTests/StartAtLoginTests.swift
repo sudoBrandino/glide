@@ -23,9 +23,21 @@ import Testing
         #expect(StartAtLogin.item(systemAgent: nil, scriptAgent: nil, own: .unknown) == .off)
     }
 
-    @Test func onlyWhatMacOSStopsIsAWarning() {
-        #expect(StartAtLogin.Item.notStarting.isStopped && StartAtLogin.Item.needsApproval.isStopped)
-        for i in [StartAtLogin.Item.on, .onViaScript, .managed, .off] { #expect(!i.isStopped) }
+    /// "Can be controlled, but Glide won't start when you log in": also when nothing is set up.
+    @Test func everythingThatDoesNotStartGlideIsWarnedAbout() {
+        for i in [StartAtLogin.Item.on, .onViaScript, .managed] { #expect(i.startsGlide) }
+        for i in [StartAtLogin.Item.off, .needsApproval, .notStarting] { #expect(!i.startsGlide) }
+    }
+
+    @Test func onlyWhatMacOSRefusedIsTriedAgain() {
+        #expect(StartAtLogin.triesAgain(allowed: true, refused: true, item: .off, inUse: false))
+        #expect(!StartAtLogin.triesAgain(allowed: false, refused: true, item: .off, inUse: false))
+        #expect(!StartAtLogin.triesAgain(allowed: true, refused: false, item: .off, inUse: false))
+        #expect(!StartAtLogin.triesAgain(allowed: true, refused: true, item: .off, inUse: true))
+        // Turned off in System Settings: never overruled.
+        for i in [StartAtLogin.Item.needsApproval, .notStarting, .on, .onViaScript, .managed] {
+            #expect(!StartAtLogin.triesAgain(allowed: true, refused: true, item: i, inUse: false))
+        }
     }
 
     @Test func theLogSaysWhatMacOSSays() {
