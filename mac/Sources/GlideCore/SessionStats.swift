@@ -57,6 +57,13 @@ public struct SessionStats: Equatable, Sendable {
     public var view: (w: Int, h: Int) = (0, 0)
     public var maxFps = 0
     public var keyboardReleased = false
+    /// nil = the other computer sends no sound.
+    public var sound: Sound?
+
+    public enum Sound: Equatable, Sendable {
+        case muted, quiet
+        case playing(bufferMs: Double, dropouts: Int)
+    }
 
     public init(computer: String) { self.computer = computer }
 
@@ -70,6 +77,12 @@ public struct SessionStats: Equatable, Sendable {
         let codec = v.codec == .hevc ? "HEVC" : "H.264", chroma = v.chroma == .yuv444 ? "4:4:4" : "4:2:0"
         out.append(String(format: "%.1f Mbps", rates.mbps) + " TCP   \(v.width)×\(v.height) \(codec) \(chroma)")
         out.append("asked for \(view.w)×\(view.h), up to \(maxFps) fps")
+        switch sound {
+        case nil: break
+        case .muted: out.append("sound muted (\(ShortcutBindings.label(.mute)))")
+        case .quiet: out.append("sound: nothing playing")
+        case let .playing(ms, dropouts): out.append(String(format: "sound %.0f ms buffer   dropouts %d", ms, dropouts))
+        }
         if keyboardReleased { out.append("keyboard released (\(ShortcutBindings.label(.releaseKeyboard)))") }
         return out
     }

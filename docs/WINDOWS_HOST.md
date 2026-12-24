@@ -61,7 +61,8 @@ First cut. It is built and unit-tested in CI. It has not yet had a live session 
 | `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
 | Choosing the display to stream (§3.5) | yes | yes |
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
-| Hybrid 4:4:4 sharp layer, audio, clipboard, file transfer | not yet | not yet |
+| Sound (§3.2) | yes (WASAPI) | yes |
+| Hybrid 4:4:4 sharp layer, clipboard, file transfer | not yet | not yet |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
 Capabilities the programs don't implement are simply not advertised (`codec_caps` bits, `InputCaps`,
@@ -216,6 +217,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
+| Mute Sound | See [Sound](#sound). Only with a computer that sends sound |
 | Stats Overlay | Frame rate, decode time, delay, bandwidth, picture size and codec, top left |
 | Enter / Exit Full Screen, Release Keyboard | As the shortcuts below |
 | Input → Relative Mouse (Games, 3D) | See [Relative mouse](#relative-mouse). Only with a PC that takes it |
@@ -252,6 +254,7 @@ Accessibility permission, and in full screen.
 | ⌃⌥⇧D | Reconnect |
 | ⌃⌥⇧H | Show or hide the stats overlay |
 | ⌃⌥⇧R | Refresh the picture |
+| ⌃⌥⇧A | Mute the PC's [sound](#sound) on this Mac, or turn it on again |
 | ⌃⌥⇧→, ⌃⌥⇧← | The PC's next or previous display |
 | ⌃⌥⇧G | Turn the [relative mouse](#relative-mouse) on or off |
 | ⌃⌥⇧Space | The [Controls menu](#session-controls) at the pointer |
@@ -260,7 +263,7 @@ Accessibility permission, and in full screen.
   [modifier mapping](#keyboard-mapping). Mapped, that chord would have reached the PC as
   Windows+Alt+Shift, which Windows doesn't use; unmapped, as Ctrl+Alt+Shift, the chord the Windows
   viewer reserves for its own hotkeys. The letters follow the Windows viewer where the action is
-  the same (F, K, D, H, R, G, Space, → and ←). ⌘⌥⇧ is not reserved: it arrives as Ctrl+Alt+Shift, which Windows
+  the same (F, K, D, H, R, A, G, Space, → and ←). ⌘⌥⇧ is not reserved: it arrives as Ctrl+Alt+Shift, which Windows
   apps use.
 - The letter is the key labelled with it on your keyboard layout (on AZERTY, ⌃⌥⇧Q is the key
   marked Q), the same key the menus show. On a layout without Latin letters, the US positions apply.
@@ -271,6 +274,23 @@ Accessibility permission, and in full screen.
 - The Connection and View menus and Settings list them, and a hint appears for a few seconds
   when a session starts streaming. Entering full screen shows how to reach the controls.
 - With VoiceOver on, ⌃⌥ is the VoiceOver modifier, so VoiceOver may take these first.
+
+### Sound
+
+What the PC plays, you hear on the Mac, through the output chosen there. If you plug in headphones on
+either computer, the sound follows. Nothing has to be set up.
+
+- **Mute Sound** in the Controls menu, or ⌃⌥⇧A, stops it. The PC then sends no sound at all. The Mac
+  remembers that for the next session.
+- The Mac's volume keys set the volume on the Mac. The PC keeps playing through its own speakers, at its
+  own volume.
+- The PC needs a sound output, even if nobody listens there: speakers, headphones, or a monitor with
+  sound. A program that takes the output for itself ("exclusive mode") can't be heard on the Mac.
+- If the PC controls the Mac at the same time as the Mac controls the PC, the PC also sends back the Mac's
+  own sound, and you hear it as an echo. Mute one of the two sessions.
+- To never send this PC's sound to anyone, set `"audio": {"enabled": false}` in its `host.json`.
+
+This needs Glide 0.9.6 or later on both computers.
 
 ### Relative mouse
 
@@ -287,8 +307,8 @@ menu gives the pointer back while it is open.
 - **Keypad:** it types digits, as on the Mac: Glide turns the PC's Num Lock on when you connect.
   **Clear** switches the PC's keypad between digits and arrows until the session ends.
 - When the session ends, the PC gets its own Caps Lock and Num Lock back, except for one that somebody
-  switched at the PC meanwhile. If the PC is locked by then, or a program running as administrator is in front, that happens
-  afterwards.
+  switched at the PC meanwhile. If the PC is locked by then, or a program running as administrator is
+  in front, that happens afterwards.
 - **Play/pause, next and previous** go to the PC while the session has the keyboard. This needs the
   Accessibility permission, like ⌘Tab. The volume and brightness keys stay with the Mac.
 

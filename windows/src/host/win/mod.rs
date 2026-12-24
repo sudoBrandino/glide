@@ -19,6 +19,7 @@ pub mod displays;
 pub mod encoder;
 pub mod inject;
 pub mod session;
+pub mod sound;
 pub mod tonemap;
 
 /// Per-monitor DPI awareness (v2), so every coordinate and size is in physical pixels.

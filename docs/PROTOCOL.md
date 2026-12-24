@@ -532,7 +532,19 @@ Rules:
 - `AudioEnable(0)`: the host stops sending `AudioFrame`s until `AudioEnable(1)`. Muting is the
   viewer's job; the host never changes the Mac's own volume.
 
-Viewer playback (non-normative, what `windows/` does): WASAPI shared-mode, event-driven render
+**Hosts other than a Mac.** A Windows or Linux host sends what its default output plays, converted to
+48 kHz stereo, and follows when another output becomes the default. Unlike a Mac host's, that includes
+what a Glide viewer on that computer plays. If two such computers control each other, each would send back
+what the other plays, and it echoes. A host that can leave out what its own viewer plays SHOULD do so.
+While nothing plays, it may send nothing.
+
+A host may send `AudioConfig` as soon as it captures: before there is any sound, and also while the
+viewer has sound off. The viewer then knows that there is something to mute. For the viewer, a new
+stream after `AudioEnable(1)` still starts with the next `AudioConfig`; it drops `AudioFrame`s that
+arrive before that.
+
+Viewer playback (non-normative; the Windows viewer, and the Mac viewer with the same jitter buffer in
+front of macOS's default output): WASAPI shared-mode, event-driven render
 keeping ~16 ms queued in the device (one 10 ms engine period + slack); a jitter buffer that primes to a **30 ms** target, holds that level
 by resampling only when it drifts out of a ±8 ms dead band (bit-exact output otherwise): ±0.2 %
 just outside the band, rising to ±1.5 % at 40 ms or more off. It raises the target by 10 ms per

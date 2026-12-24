@@ -167,19 +167,24 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     public var maxFrameRate: FrameRateLimit
     /// Keep the connection bar of a full-screen session on screen.
     public var pinConnectionBar: Bool
+    /// Sessions start without the other computer's sound: it was muted in the last one.
+    public var muteSound: Bool
     /// The display last chosen on a computer with several. Keyed by `ViewerTarget.pinKey`.
     public var lastDisplays: [String: DisplayIdentity]
 
     public init(connections: [SavedConnection] = [], pinnedHosts: [String: PinnedHostEntry] = [:], remapModifiers: Bool = true,
                 startFullScreen: Bool = false, preferTailscale: Bool = true, streamResolution: StreamResolution = .display,
-                maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false, lastDisplays: [String: DisplayIdentity] = [:]) {
+                maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false, muteSound: Bool = false,
+                lastDisplays: [String: DisplayIdentity] = [:]) {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
         self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
         self.streamResolution = streamResolution; self.maxFrameRate = maxFrameRate; self.pinConnectionBar = pinConnectionBar
-        self.lastDisplays = lastDisplays
+        self.muteSound = muteSound; self.lastDisplays = lastDisplays
     }
 
-    enum CodingKeys: String, CodingKey, CaseIterable { case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, lastDisplays }
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, lastDisplays
+    }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
     /// write over a file it can't fully understand (it may hold pins).
@@ -194,6 +199,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         streamResolution = try c.decodeIfPresent(String.self, forKey: .streamResolution).flatMap(StreamResolution.init) ?? .display
         maxFrameRate = try c.decodeIfPresent(Int.self, forKey: .maxFrameRate).flatMap(FrameRateLimit.init) ?? .display
         pinConnectionBar = try c.decodeIfPresent(Bool.self, forKey: .pinConnectionBar) ?? false
+        muteSound = try c.decodeIfPresent(Bool.self, forKey: .muteSound) ?? false
         lastDisplays = try c.decodeIfPresent([String: DisplayIdentity].self, forKey: .lastDisplays) ?? [:]
     }
 
@@ -207,6 +213,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         try c.encode(streamResolution, forKey: .streamResolution)
         try c.encode(maxFrameRate, forKey: .maxFrameRate)
         try c.encode(pinConnectionBar, forKey: .pinConnectionBar)
+        try c.encode(muteSound, forKey: .muteSound)
         try c.encode(lastDisplays, forKey: .lastDisplays)
     }
 

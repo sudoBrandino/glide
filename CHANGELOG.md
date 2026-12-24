@@ -28,6 +28,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
   with ⌃⌥⇧→ and ⌃⌥⇧←. Before, it was always the main one. The Mac remembers your choice for each
   computer. If the monitor is unplugged, you get the main one until it's back. Needs this version on
   both computers.
+- Mac, controlling a PC: you hear what the PC plays, and it follows when you plug in headphones on either
+  computer. **Controls → Mute Sound** or ⌃⌥⇧A turns it off; the Mac remembers that. Needs this version
+  on both computers.
 - Mac, controlling a PC: a relative mouse for games and 3D programs, under **Controls → Input** or with
   ⌃⌥⇧G. The view keeps turning instead of stopping at the edge of the picture. Needs this version on
   both computers.
@@ -37,8 +40,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Changed
 
-- Mac, controlling a PC: ⌃⌥⇧→, ⌃⌥⇧← and ⌃⌥⇧G are session shortcuts now and are no longer sent to the
-  PC.
+- Mac, controlling a PC: ⌃⌥⇧→, ⌃⌥⇧←, ⌃⌥⇧G and ⌃⌥⇧A are session shortcuts now and are no longer sent
+  to the PC.
 - Windows: the computer list is a new, modern window with Glide's own look. It follows Windows'
   dark or light mode, contrast themes and "Animation effects", and stays sharp at every scale.
   - Each computer has its own button: **Connect**, **Pair**, or **Cancel** while it is connecting.

@@ -107,6 +107,11 @@ impl AudioOut {
         }
     }
 
+    /// Tells the viewer the format before anything plays, so that it can offer to mute this computer.
+    pub fn announce(&mut self, sample_rate: u32, channels: u8) {
+        let _ = self.tell(sample_rate, channels, (sample_rate / 100) as usize);
+    }
+
     /// AudioConfig, if the viewer doesn't know the format yet.
     fn tell(&mut self, sample_rate: u32, channels: u8, max: usize) -> Result<(), mpsc::TrySendError<Vec<u8>>> {
         if self.told != Some((sample_rate, channels)) {
@@ -219,6 +224,19 @@ mod tests {
         let m = p.take(2);
         assert_eq!(config(&m[0]), (44100, 1, 441));
         assert_eq!(frame(&m[1], 1), (2, 9, 4), "what was muted has no number");
+    }
+
+    #[test]
+    fn the_format_can_come_before_any_sound() {
+        let (mut a, s, mut p) = Peer::new();
+        s.set(false);
+        a.announce(48000, 2);
+        assert_eq!(config(&p.take(1)[0]), (48000, 2, 480), "also while muted");
+        a.push(0, 48000, 2, &[0.0; 4]);
+        s.set(true);
+        a.push(5, 48000, 2, &[0.0; 4]);
+        let m = p.take(2);
+        assert_eq!((config(&m[0]), frame(&m[1], 2)), ((48000, 2, 480), (0, 5, 2)));
     }
 
     #[test]
