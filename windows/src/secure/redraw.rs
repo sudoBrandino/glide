@@ -90,6 +90,47 @@ impl Redraw {
     }
 }
 
+/// A wait that is so long gets a line in the event log. In ms.
+const LONG: Tick = 10_000;
+
+/// How long the next viewer waits for the redraw. In seconds, for the event log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slow {
+    /// It still does.
+    Waiting(u32),
+    /// The field is clean now.
+    Took(u32),
+}
+
+/// Measures that wait. Whatever keeps the field from being cleared isn't part of it.
+#[derive(Debug, Default)]
+pub struct Waits {
+    since: Option<Tick>,
+    told: bool,
+}
+
+impl Waits {
+    /// There is nothing to wait for, or something else has to happen first.
+    pub fn stop(&mut self) {
+        *self = Waits::default();
+    }
+
+    /// To be asked at every look while it goes on. A line once.
+    pub fn goes_on(&mut self, now: Tick) -> Option<Slow> {
+        let ms = now.saturating_sub(*self.since.get_or_insert(now));
+        let tell = ms >= LONG && !self.told;
+        self.told |= tell;
+        tell.then_some(Slow::Waiting((ms / 1000) as u32))
+    }
+
+    /// The field is clean.
+    pub fn over(&mut self, now: Tick) -> Option<Slow> {
+        let ms = self.since.map_or(0, |t| now.saturating_sub(t));
+        self.stop();
+        (ms >= LONG).then_some(Slow::Took((ms / 1000) as u32))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +156,18 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn a_long_wait_is_reported() {
+        let mut w = Waits::default();
+        assert_eq!((w.goes_on(T), w.goes_on(T + LONG - 1), w.over(T + LONG - 1)), (None, None, None), "not long");
+        assert_eq!((w.goes_on(T), w.goes_on(T + LONG), w.goes_on(T + 2 * LONG)), (None, Some(Slow::Waiting(10)), None), "once");
+        assert_eq!((w.over(T + 34_567), w.over(T + 50_000)), (Some(Slow::Took(34)), None));
+        // Somebody at the PC types in between: it starts anew.
+        w.goes_on(T);
+        w.stop();
+        assert_eq!((w.goes_on(T + LONG), w.over(T + LONG + 1)), (None, None));
     }
 
     #[test]

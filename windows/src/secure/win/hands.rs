@@ -110,9 +110,16 @@ impl Hands {
         let (left, top) = (metric(SM_XVIRTUALSCREEN), metric(SM_YVIRTUALSCREEN));
         let all = PxRect { left, top, right: left + metric(SM_CXVIRTUALSCREEN), bottom: top + metric(SM_CYVIRTUALSCREEN) };
         let events: Vec<INPUT> = events.iter().map(|e| event(e, d, all)).collect();
+        let began = tick() as u32;
         // SAFETY: a list of complete events, its length, and the size of one.
         let taken = unsafe { (self.user.SendInput)(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) as usize };
-        self.pc.sent(tick() as u32);
+        if taken > 0 {
+            let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            let at = tick() as u32;
+            // SAFETY: a valid out pointer with its size.
+            let known = unsafe { (self.user.GetLastInputInfo)(&mut last) }.as_bool();
+            self.pc.sent(began, at, if known { last.dwTime } else { at });
+        }
         taken
     }
 
