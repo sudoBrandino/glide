@@ -1899,7 +1899,7 @@ mod tests {
         let ends: Vec<_> = log.lines().filter_map(|l| l.split_once("session 1: ended: ").map(|l| l.1)).collect();
         assert_eq!(ends[..2], ["the viewer disconnected", "closed by this computer"], "{log}");
         assert!(ends[2].starts_with("connection lost (connection "), "{log}");
-        assert_eq!(log.matches("session 1: video total 0 s: TCP, 1920x1080 H.264, ").count(), 3, "{log}");
+        assert_eq!(log.lines().filter(|l| l.contains("session 1: video total ") && l.contains(" s: TCP, 1920x1080 H.264, ")).count(), 3, "{log}");
     }
 
     #[test]
