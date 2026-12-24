@@ -268,6 +268,8 @@ pub struct PointerPos {
 pub struct AcquireResult {
     /// True when `Duplicator::frame` was updated with new desktop pixels.
     pub updated: bool,
+    /// Then: how many earlier updates Windows had put into the same image.
+    pub merged: u32,
     /// New cursor shape reported by DXGI on this frame, if any.
     pub pointer_shape: Option<CursorImage>,
     /// New cursor position/visibility reported by DXGI on this frame, if any.
@@ -405,7 +407,7 @@ impl Duplicator {
             match self.dup.AcquireNextFrame(timeout_ms, &mut info, &mut res) {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    return Ok(AcquireResult { updated: false, pointer_shape: None, pointer_pos: None });
+                    return Ok(AcquireResult { updated: false, merged: 0, pointer_shape: None, pointer_pos: None });
                 }
                 Err(e) => return Err(e),
             }
@@ -440,7 +442,7 @@ impl Duplicator {
                 if info.AccumulatedFrames > 0 {
                     self.need_full = true; // an image update we didn't apply: never patch on top of it
                 }
-                return Ok(AcquireResult { updated: false, pointer_shape, pointer_pos });
+                return Ok(AcquireResult { updated: false, merged: 0, pointer_shape, pointer_pos });
             }
         };
         let src: ID3D11Texture2D = res.cast()?;
@@ -523,7 +525,7 @@ impl Duplicator {
             }
             self.need_full = false;
         }
-        Ok(AcquireResult { updated: true, pointer_shape, pointer_pos })
+        Ok(AcquireResult { updated: true, merged: info.AccumulatedFrames - 1, pointer_shape, pointer_pos })
     }
 
     /// Every `COLOR_RECHECK`: HDR turned on or off without ending the duplication → an error, so
