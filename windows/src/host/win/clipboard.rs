@@ -474,7 +474,7 @@ pub(crate) mod tests {
             let until = Instant::now() + Duration::from_secs(5);
             while !f() {
                 assert!(Instant::now() < until, "{what}");
-                std::thread::sleep(Duration::from_millis(5));
+                pause(5); // Windows tells the clipboard's last owner, `app`, and waits 5 s for it
             }
         };
         paste.on_message(FileMsg::Clip { clip: 1, items: 2 });
