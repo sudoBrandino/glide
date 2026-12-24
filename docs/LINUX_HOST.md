@@ -7,15 +7,20 @@ not on a real graphics card. Using Linux to control *another* computer isn't pos
 
 ## Install
 
-No release contains Glide for Linux yet, so you build the package on the PC. Rust and clang are
-downloaded if they are missing.
+The releases have no finished package for Linux yet, so you build it on the PC from the latest release's
+source. Rust and clang are downloaded if they are missing.
 
 ```sh
 sudo pacman -S --needed git base-devel
 git clone https://github.com/sudoBrandino/glide.git
-cd glide/packaging/linux/arch
+cd glide
+git checkout "$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-*' origin/main)"
+cd packaging/linux/arch
 makepkg -si
 ```
+
+The `git checkout` line picks the latest release. To try unfinished work on purpose, use
+`git checkout main && git pull` instead of it: nobody has tested that state as a whole.
 
 The package is called `glide-remote-desktop`. Arch's own `glide` package is something else (a media
 player). Both have a program named `glide`, so pacman offers to remove that one first.
@@ -62,7 +67,11 @@ Settings, keys and pairings are in `~/.config/glide`, readable only by you. The 
 ## Update
 
 ```sh
-cd glide && git pull && cd packaging/linux/arch && makepkg -si
+cd glide
+git fetch --tags
+git checkout "$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-*' origin/main)"
+cd packaging/linux/arch
+makepkg -si
 ```
 
 A host that is running keeps the old version until you log in again or run

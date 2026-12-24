@@ -164,7 +164,7 @@ fn signin(app: bool) -> Managed {
         return Managed { on: ui.checked, enabled: ui.enabled, note: ui.note.to_string() };
     }
     let startup = super::setup::autostart_state();
-    let note = startup.and_then(crate::packaged::startup_note).unwrap_or("While this PC can be controlled, Glide always opens at sign-in.");
+    let note = startup.and_then(crate::packaged::startup_note).unwrap_or("While this PC can be controlled, Glide always starts at sign-in. This opens its window too.");
     Managed { on: super::setup::autostart_on(startup), enabled: super::setup::autostart_user_managed(startup), note: note.into() }
 }
 

@@ -24,8 +24,14 @@ public enum SecureWire {
 public struct SecureScreen: Equatable, Sendable {
     public enum Kind: UInt8, Sendable { case desktop = 0, prompt, lock, other, otherSession }
     public enum Access: UInt8, Sendable { case none = 0, see = 1, control = 3 }
-    /// Why there is no access. For the text only.
-    public enum Why: UInt8, Sendable { case none = 0, notAllowed, policy, otherWindow, accessibilityMenu }
+    /// Why there is no access. For the text, except `clock`.
+    public enum Why: UInt8, Sendable {
+        case none = 0, notAllowed, policy, otherWindow, accessibilityMenu
+        /// The lock screen shows its clock. The viewer may ask for the sign-in field.
+        case clock
+        /// The same, but only Ctrl+Alt+Del at the PC gets past it.
+        case clockNeedsPC
+    }
 
     /// The PC's number for the window in front; 0 without access and for the desktop.
     public var prompt: UInt64
@@ -41,6 +47,7 @@ public struct SecureScreen: Equatable, Sendable {
 
     /// The combinations that §10.4 allows.
     public var isValid: Bool {
+        if why == .clock || why == .clockNeedsPC, kind != .lock || access != .none { return false }
         switch kind {
         case .desktop: return access == .control && prompt == 0
         case .otherSession: return access == .none && prompt == 0
@@ -175,6 +182,8 @@ public enum SecureToBroker: Equatable, Sendable {
     case input(challenge: Data, prompt: UInt64, SecureInput)
     case dropSeen(UInt32)
     case needKeyframe(prompt: UInt64)
+    /// Bring up the sign-in field, instead of the clock.
+    case showSignIn
 
     public var encoded: Data {
         var w = ByteWriter()
@@ -185,6 +194,7 @@ public enum SecureToBroker: Equatable, Sendable {
         case let .input(challenge, prompt, input): w.u8(0x32); w.bytes(challenge); w.u64(prompt); input.write(&w)
         case let .dropSeen(n): w.u8(0x33); w.u32(n)
         case let .needKeyframe(prompt): w.u8(0x34); w.u64(prompt)
+        case .showSignIn: w.u8(0x35)
         }
         return w.data
     }
@@ -199,6 +209,7 @@ public enum SecureToBroker: Equatable, Sendable {
         case 0x32: m = .input(challenge: try r.bytes(16), prompt: try r.u64(), try SecureInput.read(&r))
         case 0x33: m = .dropSeen(try r.u32())
         case 0x34: m = .needKeyframe(prompt: try r.u64())
+        case 0x35: m = .showSignIn
         case let t: throw WireError.unknownMessage(t)
         }
         guard r.remaining == 0 else { throw WireError.malformed("too long") }

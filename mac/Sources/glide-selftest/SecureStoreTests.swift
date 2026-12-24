@@ -62,7 +62,7 @@ func secureTextTests() {
         check(T.card(s, pc: "desk") == nil, "secure text: nothing for \(s)")
     }
     for k in [SecureScreen.Kind.prompt, .lock, .other, .otherSession] {
-        for w in [SecureScreen.Why.none, .notAllowed, .policy, .otherWindow, .accessibilityMenu] {
+        for w in [SecureScreen.Why.none, .notAllowed, .policy, .otherWindow, .accessibilityMenu, .clock, .clockNeedsPC] {
             let c = T.card(.screen(SecureScreen(prompt: 0, kind: k, access: .none, why: w)), pc: "desk")
             check(c != nil && !c!.title.isEmpty && !c!.detail.isEmpty && !c!.canContinue, "secure text: \(k) without access, \(w)")
         }

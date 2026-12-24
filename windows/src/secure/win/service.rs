@@ -2,11 +2,14 @@
 //! but messages of one fixed size from it.
 
 use super::io::{Access, Conn, Stop};
+use super::start::{past_the_clock, Helper};
 use super::{files, log, scm, tick, wts, Result, BROKER_SID, PIPE_B, SERVICE};
+use crate::secure::helper::View;
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
-use crate::secure::service::{Service, LOOK_EVERY};
+use crate::secure::pipe_h::FromHelper;
+use crate::secure::service::{Restart, Service, LOOK_EVERY};
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -25,6 +28,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(50);
 const ASK_WHO: Duration = Duration::from_secs(5);
 /// And how soon again when Windows gave no answer.
 const ASK_AGAIN: Duration = Duration::from_secs(1);
+/// So many different reasons why the helper stopped go to the event log, each of them once.
+const REASONS: usize = 16;
 
 /// The folder that the list is kept in. One write at a time, and none after `save_last`: an older list that
 /// was still waiting for its turn would bring a viewer back.
@@ -58,6 +63,8 @@ enum Event {
     Gone,
     /// The list was written, or couldn't be.
     Written(bool),
+    /// From the helper with this number. None: it is gone.
+    Helper(u32, Option<FromHelper>),
 }
 
 /// Between the threads that read the pipe and write the list, and the service.
@@ -139,6 +146,13 @@ pub fn run() -> Result<()> {
     let (mut next_look, mut last_look) = (Instant::now(), None::<Instant>);
     let (mut next_save, mut save_again) = (Instant::now(), SAVE_AGAIN.0);
     let (mut broker, mut next_who) = (false, Instant::now());
+    let (mut helper, mut helpers, mut restart, mut said) = (None::<Helper>, 0u32, Restart::default(), BTreeSet::new());
+    let mut stopped = |why: String| {
+        if said.len() < REASONS && !said.contains(&why) {
+            log(SERVICE, &format!("The helper {why}"));
+            said.insert(why);
+        }
+    };
     loop {
         let look = (!service.sessions().is_empty()).then_some(next_look);
         let save = service.unsaved().then_some(next_save);
@@ -163,6 +177,9 @@ pub fn run() -> Result<()> {
                 Event::Connected => {
                     broker = true;
                     service.broker_gone();
+                    // Its pictures go to one process of the broker.
+                    helper = None;
+                    service.helper_gone();
                     say.clear();
                     say.push(FromService::Hello { version: VERSION });
                     next_who = Instant::now();
@@ -174,7 +191,25 @@ pub fn run() -> Result<()> {
                 }
                 Event::Message(m) => {
                     soon |= matches!(m, ToService::Viewer { .. });
+                    soon |= matches!(m, ToService::ShowSignIn { .. });
                     say.extend(service.from_broker(m, tick()));
+                }
+                // One that was replaced can still have said something.
+                Event::Helper(n, _) if n != helpers || helper.is_none() => {}
+                Event::Helper(_, Some(FromHelper::Stopped(why))) => stopped(format!("stopped: {why}")),
+                Event::Helper(_, None) => {
+                    helper = None;
+                    service.helper_gone();
+                    restart.failed(tick());
+                    soon = true;
+                }
+                Event::Helper(_, Some(m)) => {
+                    let before = helper.as_ref().and_then(|h| service.view(h.session));
+                    say.extend(service.from_helper(m, tick()));
+                    let now = helper.as_ref().and_then(|h| service.view(h.session));
+                    // For how long it has been elsewhere is no news.
+                    let same = before == now || matches!((before, now), (Some(View::Elsewhere { .. }), Some(View::Elsewhere { .. })));
+                    soon |= !same;
                 }
                 Event::Written(ok) => {
                     let news = service.written(ok);
@@ -190,7 +225,7 @@ pub fn run() -> Result<()> {
         // Before the next question to Windows, which can take its time: a locked screen mustn't wait for it.
         send(&pipe, &mut say);
         if broker && Instant::now() >= next_who {
-            say.extend(service.signed_in(wts::signed_in(), tick()));
+            say.extend(service.signed_in(wts::signed_in(), wts::at_the_screen(), tick()));
             next_who = Instant::now() + if service.unanswered() { ASK_AGAIN } else { ASK_WHO };
         }
         send(&pipe, &mut say);
@@ -201,12 +236,60 @@ pub fn run() -> Result<()> {
             let seconds = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             for session in service.sessions() {
                 let began = tick();
-                let (facts, policy) = (wts::facts(session), wts::policy());
-                say.extend(service.look(session, &facts, policy, (began, tick()), seconds));
+                let named = service.view(session).and_then(|v| if let View::Open { program, pid, .. } = v { Some((program, pid)) } else { None });
+                let (facts, policy) = (wts::facts(session, named), wts::policy());
+                let mut says = service.look(session, &facts, policy, (began, tick()), seconds);
+                if let Some(how) = service.past_the_clock(session, &facts, &mut says, tick()) {
+                    // Aside: it waits for the program that it starts.
+                    let press = move || {
+                        if let Err(e) = past_the_clock(session, how) {
+                            log(SERVICE, &format!("The sign-in field couldn't be brought up: {e}"));
+                        }
+                    };
+                    std::thread::Builder::new().name("clock".into()).spawn(press).map_err(|e| format!("thread: {e}"))?;
+                }
+                say.extend(says);
             }
             send(&pipe, &mut say);
             last_look = Some(Instant::now());
             next_look = Instant::now() + LOOK_EVERY;
+        }
+        let need = service.needs_helper();
+        if service.helper_hangs(tick()) {
+            stopped("didn't answer".into());
+            helper = None;
+            service.helper_gone();
+            restart.failed(tick());
+        } else if let Some(h) = helper.as_ref().filter(|h| need != Some(h.session)) {
+            if service.view(h.session).is_some() {
+                restart.done();
+            }
+            helper = None;
+            service.helper_gone();
+        }
+        if let (Some(session), None, true) = (need, &helper, restart.may(tick())) {
+            restart.began(tick());
+            helpers = helpers.wrapping_add(1);
+            let (n, inbox) = (helpers, inbox.clone());
+            match Helper::start(session, move |m| inbox.push(Event::Helper(n, m))).and_then(|h| Ok((h.share()?, h))) {
+                Ok((handle, h)) => {
+                    service.helper_started(session, tick());
+                    say.push(FromService::Memory { session, handle });
+                    send(&pipe, &mut say);
+                    helper = Some(h);
+                }
+                // Until one starts, the screen is unknown.
+                Err(e) => {
+                    stopped(format!("couldn't be started: {e}"));
+                    restart.failed(tick());
+                }
+            }
+        }
+        let orders = service.take_to_helper();
+        if helper.as_ref().is_some_and(|h| !orders.into_iter().all(|m| h.tell(m))) {
+            helper = None;
+            service.helper_gone();
+            restart.failed(tick());
         }
         if Instant::now() >= next_save {
             // There is room: this is the only write.

@@ -133,7 +133,7 @@ main() {
   done
   [[ "$(id -u)" == 0 ]] || { echo "run this with sudo (it changes every user's setup)" >&2; exit 1; }
 
-  local uid="" l="" user="" home="" f="" id="" app="" live="" ans=""
+  local uid="" l="" user="" home="" f="" id="" app="" live="" ans="" from="" agent=0
   if [[ $force != 1 ]]; then
     for uid in $(gui_uids); do
       user="$(id -un "$uid" 2>/dev/null)" || continue
@@ -155,6 +155,7 @@ main() {
       fi
     fi
   fi
+  [[ ! -e "/Library/LaunchAgents/${HOST_IDS[0]}.plist" ]] || agent=1
   # The system-wide agent goes first: while it exists, hosts before 0.5 refuse to turn their
   # login item off (below). Its job is stopped with the others.
   for f in /Library/LaunchAgents/*.glide.host.plist; do
@@ -165,7 +166,14 @@ main() {
   # the app's login item share the label).
   for uid in $(gui_uids); do
     user="$(id -un "$uid" 2>/dev/null)" || continue
+    # The login item that macOS reports is the app's own when launchd runs it as that (then the job
+    # has no plist as its path), or when there is no LaunchAgent and nothing runs. Otherwise it is
+    # the LaunchAgent's record (same label): turned off, it would stay off when the same version is
+    # installed again.
+    from="$(launchctl print "gui/$uid/${HOST_IDS[0]}" 2>/dev/null | sed -n 's/^[[:space:]]*path = //p' | head -n 1)"
     for app in "${APP_NAMES[@]}"; do
+      [[ "$from" != *.plist ]] || break
+      [[ -n "$from" || ( $agent == 0 && ! -e "$(home_of "$user")/Library/LaunchAgents/${HOST_IDS[0]}.plist" ) ]] || break
       [[ -x "$APPS_DIR/$app/Contents/MacOS/glide-host" ]] || continue
       is_glide "$APPS_DIR/$app" "${HOST_IDS[@]}" || continue
       launchctl asuser "$uid" sudo -u "$user" "$APPS_DIR/$app/Contents/MacOS/glide-host" \

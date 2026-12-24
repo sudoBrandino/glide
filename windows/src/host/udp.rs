@@ -327,10 +327,31 @@ mod tests {
             assert_eq!(s.step(vec![FromViewer::Answer(5000), FromViewer::Close { epoch: 0, reason: 1 }]), []);
         }
         let mut s = session(true, true, TEST);
-        let port = s.route.unwrap().0.port();
-        let o = s.step(vec![]);
-        assert!(matches!(&told(&o)[..], [Control::Offer(o)] if o.acceptable() && o.port == port), "the TCP port");
+        offered(&mut s);
         assert_eq!(s.step(vec![]), [], "once");
+    }
+
+    /// The port in the offer.
+    fn offered(s: &mut SessionUdp) -> u16 {
+        let t = s.step(vec![]);
+        let [Control::Offer(o)] = &told(&t)[..] else { panic!("{t:?}") };
+        assert!(o.acceptable());
+        o.port
+    }
+
+    #[test]
+    fn it_takes_the_tcp_port_or_another_one() {
+        // Any other program can have a UDP socket on the number that TCP was given here, so try a few.
+        let same = (0..20).any(|_| {
+            let mut s = session(true, true, TEST);
+            offered(&mut s) == s.route.unwrap().0.port()
+        });
+        assert!(same, "the TCP port");
+
+        let mut s = session(true, true, TEST);
+        let local = s.route.unwrap().0;
+        let _taken = std::net::UdpSocket::bind(local); // if this fails, someone else has it
+        assert_ne!(offered(&mut s), local.port(), "taken");
     }
 
     #[test]

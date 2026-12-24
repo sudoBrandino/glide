@@ -1,18 +1,9 @@
 //! Host cursor shapes → Win32 HCURSOR (CreateIconIndirect from straight-alpha BGRA),
 //! optionally rescaled to the view scale.
 
+pub use crate::viewer::session::CursorImage;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-
-#[derive(Clone)]
-pub struct CursorImage {
-    pub w: u32,
-    pub h: u32,
-    pub hot_x: u32,
-    pub hot_y: u32,
-    /// BGRA, straight alpha, top-down.
-    pub bgra: Vec<u8>,
-}
 
 /// Resample (bilinear, in premultiplied space) to `scale`; returns a new straight-alpha image.
 pub fn scale_image(img: &CursorImage, scale: f32) -> CursorImage {

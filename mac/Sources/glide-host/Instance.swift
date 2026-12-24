@@ -219,17 +219,7 @@ enum Instance {
 
     // MARK: Start at login
 
-    enum LoginItem: Equatable {
-        case on
-        /// The install script's LaunchAgent (~/Library/LaunchAgents) starts this app.
-        case onViaScript
-        case needsApproval
-        case off
-        /// An organization's installer put a system-wide LaunchAgent in /Library/LaunchAgents
-        /// (same label): it starts Glide at login for every user, and the app must not
-        /// register its own login item next to it.
-        case managed
-    }
+    typealias LoginItem = StartAtLogin.Item
 
     /// `/Library/LaunchAgents/<bundle id>.plist`, installed by the organization's .pkg.
     /// `$GLIDE_SYSTEM_AGENTS_DIR` overrides the folder (tests).
@@ -251,17 +241,21 @@ enum Instance {
 
     static var hasScriptAgent: Bool { FileManager.default.fileExists(atPath: scriptAgentURL.path) }
 
-    /// What starts Glide Host at login. The install script's LaunchAgent wins over the app's own
-    /// registration: macOS can report the login item as enabled because of that very plist (same
-    /// label), and it is what launchd actually loads.
-    static var loginItem: LoginItem {
-        if hasSystemAgent { return .managed }
-        if hasScriptAgent { return .onViaScript }
-        switch loginService.status {
+    private static func record(_ s: SMAppService.Status) -> StartAtLogin.Record {
+        switch s {
         case .enabled: return .on
-        case .requiresApproval: return .needsApproval
-        default: return .off
+        case .requiresApproval: return .turnedOffByUser
+        case .notRegistered: return .off
+        case .notFound: return .unknown
+        @unknown default: return .unknown
         }
+    }
+
+    /// What starts Glide at login, and whether macOS will.
+    static var loginItem: LoginItem {
+        StartAtLogin.item(systemAgent: hasSystemAgent ? record(SMAppService.statusForLegacyPlist(at: systemAgentURL)) : nil,
+                          scriptAgent: hasScriptAgent ? record(SMAppService.statusForLegacyPlist(at: scriptAgentURL)) : nil,
+                          own: record(loginService.status))
     }
 
     /// The app's own registration (SMAppService) as macOS reports it, whatever else starts the

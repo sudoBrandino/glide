@@ -201,8 +201,9 @@ cmd_host() {
 # The installer package for MDM (docs/DEPLOYMENT.md), from the (notarized, stapled) zip: Glide.app
 # in /Applications for all users, the system-wide LaunchAgent (packaging/macos/
 # dev.brandino.glide.host.plist: "Allow this computer to be controlled" is on, and locked, for every
-# user) and a postinstall that starts it for whoever is logged in, removes per-user agents and the
-# apps Glide.app replaces (packaging/macos/scripts/host/postinstall). Signed with
+# user), a preinstall that turns off a login item of an earlier copy, and a postinstall that starts
+# Glide for whoever is logged in, removes per-user agents and the apps Glide.app replaces
+# (packaging/macos/scripts/host/). Signed with
 # GLIDE_INSTALLER_SIGN_ID ("Developer ID Installer: …") when set.
 cmd_pkg() {
   [[ "$(uname -s)" == Darwin ]] || die "pkg needs macOS (pkgbuild, productbuild)"
@@ -238,16 +239,16 @@ build_pkg() {
   xattr -cr "$root"
   codesign --verify --strict "$app" || die "$MAC_APP lost its signature without xattrs"
   # The packaging files name the public bundle id; a custom one (GLIDE_RELEASE_CUSTOM_ID) is
-  # substituted so the agent label, the postinstall and the app agree.
+  # substituted so the agent label, the scripts and the app agree.
   label="$id"
   mkdir -p "$root/Library/LaunchAgents" "$stage/scripts"
   sed "s/dev\.brandino\.glide\.host/$label/g" "$ROOT/packaging/macos/dev.brandino.glide.host.plist" \
     > "$root/Library/LaunchAgents/$label.plist"
   chmod 0644 "$root/Library/LaunchAgents/$label.plist"
   plutil -lint -s "$root/Library/LaunchAgents/$label.plist" || die "bad LaunchAgent plist"
-  sed "s/^LABEL=\"dev\.brandino\.glide\.host\"$/LABEL=\"$label\"/" "$ROOT/packaging/macos/scripts/host/postinstall" \
-    > "$stage/scripts/postinstall"
-  chmod 0755 "$stage/scripts/postinstall"
+  sed "s/^LABEL=\"dev\.brandino\.glide\.host\"$/LABEL=\"$label\"/" "$ROOT/packaging/macos/scripts/host/common.sh" \
+    > "$stage/scripts/common.sh"
+  install -m 0755 "$ROOT/packaging/macos/scripts/host/preinstall" "$ROOT/packaging/macos/scripts/host/postinstall" "$stage/scripts/"
   scripts=(--scripts "$stage/scripts")
   # Never relocate: Installer would otherwise update a copy of the app it finds elsewhere (for
   # example ~/Applications) instead of installing to /Applications, where the LaunchAgent and
