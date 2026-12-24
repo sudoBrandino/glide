@@ -234,7 +234,9 @@ public enum HostScreenText {
         guard s.screen != .desktop, s.access.contains(.shown) else { return nil }
         if !s.access.contains(.input) { return viewOnly(s.screen, on: host) }
         guard s.screen == .lock else { return nil }
-        return "\(title(.lock, on: host))." + (control ? " Unlock it here as you would there." : "")
+        // A Windows PC's own lock screen takes no input from away: nothing invites a password there.
+        let here = control && (host == .mac || host == .linux)
+        return "\(title(.lock, on: host))." + (here ? " Unlock it here as you would there." : "")
     }
 }
 

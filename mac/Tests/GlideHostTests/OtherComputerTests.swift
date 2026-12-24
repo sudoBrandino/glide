@@ -109,6 +109,7 @@ import Testing
         let usable = HostScreenState(screen: .lock, access: [.shown, .input])
         #expect(HostScreenText.shown(usable, on: .linux, control: true) == "The computer is showing its lock or sign-in screen. Unlock it here as you would there.")
         #expect(HostScreenText.shown(usable, on: .linux, control: false) == "The computer is showing its lock or sign-in screen.")
+        #expect(HostScreenText.shown(usable, on: .windows, control: true) == "The PC is showing its lock or sign-in screen.")
         let seen = HostScreenState(screen: .lock, access: [.shown])
         #expect(HostScreenText.shown(seen, on: .windows, control: true) == HostScreenText.viewOnly(.lock, on: .windows))
         // The card says it, or there is nothing to say.
