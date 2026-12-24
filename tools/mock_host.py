@@ -46,6 +46,7 @@
   --latency-test mode can check its instrumentation against ground truth.
 - Input extensions (§3.6, client caps bit 12): sends InputCaps (0x44) and logs Scroll (0x17),
   MouseDelta (0x18) and KeyExtra (0x19). --input-vectors writes docs/input-vectors.json.
+- Touch, pen (§3.10) and game controllers (§11): announced to viewers that ask, logged (glide_pads.py).
 - Security keys (§7, caps bit 17): codec and policy reference only (the mock never offers SkCaps);
   --sk-vectors writes docs/sk-vectors.json and --selftest checks it.
 - USB redirection (§8, caps bit 18; the Windows viewer and the Mac host implement it): codec and USB/IP stream-check reference only
@@ -90,6 +91,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import glide_noise as gn  # noqa: E402
 import glide_udp as gu  # noqa: E402
+import glide_pads as gpads  # noqa: E402
 T0 = time.monotonic_ns()
 
 
@@ -473,6 +475,7 @@ def selftest():
     file_selftest(check)
     display_selftest(check)
     input_selftest(check)
+    gpads.selftest(check)
     sk_selftest(check)
     usb_selftest(check)
     udp_selftest(check)
@@ -3734,8 +3737,12 @@ class Session:
                 if self.args.file_evil:
                     threading.Thread(target=self.file_evil, daemon=True).start()
             if caps & CAP_INPUT_EXT:
-                self.send_msg(input_caps(INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER))
+                pointers = gpads.INPUT_CAPS_TOUCH | gpads.INPUT_CAPS_PEN if caps & gpads.CAP_POINTER_INPUT else 0
+                self.send_msg(input_caps(INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER | pointers))
                 log(f"{self.addr}: input extensions negotiated (sent InputCaps)")
+            if caps & gpads.CAP_GAMEPADS:
+                self.send_msg(gpads.pad_caps(gpads.PADS_OK, 4, gpads.PAD_RUMBLE))
+                log(f"{self.addr}: game controllers negotiated (sent PadCaps)")
             # DisplayInfo (§3.3): pretend the Mac runs 1920x1080 Retina under "automatic".
             self.display_pref = 0
             self.send_display_info()
@@ -4556,6 +4563,8 @@ class Session:
                     log(f"{self.addr}: ConsumerKey usage=0x{f['usage']:02X} {'down' if f['down'] else 'up'}")
                 else:
                     log(f"{self.addr}: KeyExtra kind {f['kind']} (unknown, ignored)")
+            elif t in (gpads.TOUCH, gpads.PEN) or 0xD8 <= t <= 0xDF:
+                self.on_pad(m)
             elif t == 0x15:
                 vw, vh = struct.unpack("<HH", m[1:5])
                 log(f"{self.addr}: ViewSize {vw}x{vh}")
@@ -4609,6 +4618,21 @@ class Session:
                     log(f"{self.addr}: {e}")
             else:
                 log(f"{self.addr}: {names.get(t, hex(t))} {m[1:].hex()}")
+
+    def on_pad(self, m):
+        """Touch, Pen (§3.10) and game controllers (§11): logged; south shakes the controller."""
+        try:
+            kind, f = gpads.decode(m)
+        except ValueError as e:
+            log(f"{self.addr}: malformed message {m[0]:#x} dropped: {e}")
+            return
+        if kind == "attach":
+            self.send_msg(gpads.pad_result(f["pad"], 0 if f["pad"] < 4 else 1))
+        elif kind == "state":
+            on = f["held"] & gpads.buttons("south")
+            self.send_msg(gpads.pad_rumble(f["pad"], 65535 if on else 0, 0))
+        if not self.args.quiet_input:
+            log(f"{self.addr}: {kind} {f}")
 
 
 def main():

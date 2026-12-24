@@ -773,6 +773,8 @@ final class Session: @unchecked Sendable {
         case let .scroll(precise, dx, dy): inputQueue.async { self.injector.scroll(precise: precise, dx: dx, dy: dy) }
         case let .mouseDelta(dx, dy): Power.wakeDisplay(); inputQueue.async { self.injector.mouseDelta(dx: dx, dy: dy) }
         case let .keyExtra(k): Power.wakeDisplay(); inputQueue.async { self.injector.keyExtra(k) }
+        case let .pen(p): Power.wakeDisplay(); inputQueue.async { self.injector.pen(p) }
+        case .touch, .pad: break  // never offered (§3.10, §11.5)
         case .requestKeyframe:
             // A base keyframe still on its way (queued here or being taken by the network stack)
             // answers this request; the pipeline checks the ones it is encoding.
@@ -997,7 +999,9 @@ final class Session: @unchecked Sendable {
                 if let f = self.files { self.send(.file(f.caps)) }
                 self.clipboard?.start()  // after FileCaps: it may announce copied files (§6.7)
                 // Only to viewers with caps bit 12 (PROTOCOL.md §3.6), after ServerHello.
-                if caps.contains(.inputExt) { self.send(.inputCaps(.all)) }
+                if caps.contains(.inputExt) { self.send(.inputCaps(.macHost(caps))) }
+                // Only to viewers with caps bit 26 (PROTOCOL.md §11.1): they say why a controller does nothing.
+                if caps.contains(.gamepads) { self.send(.pad(.macCaps)) }
                 // Only to viewers with caps bit 17 (PROTOCOL.md §7.2), after the other caps.
                 if caps.contains(.securityKeys) { self.channel.queue.async { [weak self] in self?.offerSecurityKeys(first: true) } }
                 // Only to viewers with caps bit 18 (PROTOCOL.md §8.1), after SkCaps; none without a controller.

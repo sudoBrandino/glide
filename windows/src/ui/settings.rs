@@ -516,6 +516,8 @@ impl Settings {
         card.switch("ctrl", "Ctrl works as Command on a Mac", "Ctrl+C, Ctrl+V and the other shortcuts you know from Windows then work there too. The Windows key is Control, and Alt is Option.", &mut v.ctrl_as_cmd, true);
         card.line();
         card.switch("natural", "Natural scrolling", "What is on the screen moves with your fingers.", &mut v.natural_scrolling, true);
+        card.line();
+        card.switch("controllers", "Use game controllers on the other computer", "While the window is in front, a controller connected here works in games there.", &mut v.controllers, true);
         card.end();
         if before != self.draft.values {
             out.push(Action::Save);

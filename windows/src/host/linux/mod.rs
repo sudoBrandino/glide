@@ -10,7 +10,7 @@ mod encode;
 pub(crate) mod files;
 mod hyprland;
 mod inject;
-mod seat;
+pub(crate) mod seat;
 mod sound;
 mod theme;
 pub(crate) mod wl;
@@ -106,6 +106,10 @@ impl Platform for Linux {
 
     fn files(&self) -> Option<Arc<dyn crate::host::files::FileDesk>> {
         Some(Arc::new(files::Desk))
+    }
+
+    fn pads(&self) -> Option<Arc<dyn crate::host::pads::PadDesk>> {
+        seat::can_tell().then(|| Arc::new(crate::host::uinput::Pads(seat::is_ours)) as _)
     }
 
     fn pipeline(&self, display: Option<u32>) -> Result<SoftwarePipeline, String> {

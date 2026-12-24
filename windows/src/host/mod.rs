@@ -20,6 +20,8 @@
 //! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
 //!   the viewer is told (§3.7);
 //! - `displays`: which display a session streams and what the viewer is told about it (§3.5);
+//! - `pads`: the viewer's game controllers (§11); `pointer`: its touchscreen and pen (§3.10); `uinput`: the
+//!   devices for both on Linux;
 //! - `hdr`: HDR desktops (scRGB) → SDR: SDR white level, capture format choice, and a reference
 //!   of the GPU tone-mapping math.
 //!
@@ -38,12 +40,16 @@ pub mod evdev;
 pub mod files;
 pub mod hdr;
 pub mod input;
+pub mod pads;
+pub mod pointer;
 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
 pub mod linux;
 pub mod screen;
 pub mod session;
 pub mod stream;
 pub mod trust;
+#[cfg(target_os = "linux")]
+pub mod uinput;
 pub mod udp;
 pub mod video;
 pub mod video_log;

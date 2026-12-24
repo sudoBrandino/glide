@@ -2,8 +2,9 @@
 //! (`u8 type ‖ payload`, PROTOCOL.md §2.1) so it applies at the transport choke points: what the
 //! viewer sends and what it accepts, what the host sends and what it accepts.
 //!
-//! - `control: false`: no input messages (0x10–0x14, 0x17–0x19) and nothing the viewer pushes:
-//!   clipboard and file data toward the host are refused too (`effective`).
+//! - `control: false`: no input messages (0x10–0x14, 0x17–0x19, 0x1B–0x1C), no game controllers
+//!   (0xD8–0xDD, except taking one away) and nothing the viewer pushes: clipboard and file data toward the
+//!   host are refused too (`effective`).
 //! - `clipboard` / `files`: the data's direction (`to_host` = viewer → host). File messages
 //!   (0x71–0x77) belong to a transfer whose id says who sends the data (PROTOCOL.md §6.2: the
 //!   host's ids have bit 31 set), so every message of a forbidden transfer is refused, whichever
@@ -98,6 +99,9 @@ impl Permissions {
         if !p.file_clip(Flow::FromViewer) {
             c &= !CAP_VIEWER_FILE_CLIP;
         }
+        if !p.control {
+            c &= !(CAP_GAMEPADS | CAP_POINTER_INPUT);
+        }
         if !p.audio {
             c &= !(CAP_AUDIO_PCM | CAP_AUDIO_OPUS);
         }
@@ -115,10 +119,13 @@ impl Permissions {
         let Some(&ty) = pt.first() else { return false };
         let viewer = flow == Flow::FromViewer;
         match ty {
-            MSG_MOUSE_MOVE | MSG_MOUSE_BUTTON | MSG_MOUSE_WHEEL | MSG_KEY | MSG_RELEASE_ALL | MSG_SCROLL | MSG_MOUSE_DELTA | MSG_KEY_EXTRA if viewer => {
+            MSG_MOUSE_MOVE | MSG_MOUSE_BUTTON | MSG_MOUSE_WHEEL | MSG_KEY | MSG_RELEASE_ALL | MSG_SCROLL | MSG_MOUSE_DELTA | MSG_KEY_EXTRA | MSG_TOUCH | MSG_PEN if viewer => {
                 // ReleaseAll lets nothing new happen; it is always fine.
                 p.control || ty == MSG_RELEASE_ALL
             }
+            MSG_PAD_DETACH => viewer,
+            MSG_PAD_ATTACH | MSG_PAD_STATE => viewer && p.control,
+            MSG_PAD_CAPS | MSG_PAD_RUMBLE | MSG_PAD_RESULT => !viewer && p.control,
             // View only: the viewer never asks the host to change its display mode (§6.7); the
             // host still scales to the viewer's size (ViewSize is fine).
             MSG_SET_DISPLAY_PREFERENCE if viewer => p.control,
@@ -239,6 +246,31 @@ mod tests {
             assert!(!full.allows(Flow::FromViewer, &m), "{ty:#x}");
             assert!(full.allows(Flow::FromHost, &m), "{ty:#x}");
         }
+    }
+
+    #[test]
+    fn controllers_touch_and_pen_need_control() {
+        use crate::pads::{PadKind, PadMsg};
+        use crate::pointer::{Contact, PenState, Phase};
+        let full = p(true, Direction::Off, Direction::Off, false);
+        let view = p(false, Direction::Both, Direction::Both, true);
+        let from_viewer = [
+            ClientMsg::Touch(vec![Contact { id: 0, phase: Phase::Down, x: 0.5, y: 0.5, pressure: 0 }]),
+            ClientMsg::Pen(PenState::GONE),
+            ClientMsg::Pad(PadMsg::Attach { pad: 0, kind: PadKind::Xbox, features: 0 }),
+            ClientMsg::Pad(PadMsg::State { pad: 0, state: Default::default() }),
+        ];
+        for m in from_viewer {
+            assert!(full.allows(Flow::FromViewer, &m.encode()) && !view.allows(Flow::FromViewer, &m.encode()), "{m:?}");
+        }
+        for m in [PadMsg::Caps { status: 0, max_pads: 4, features: 1 }, PadMsg::Rumble { pad: 0, strong: 1, weak: 1 }, PadMsg::Result { pad: 0, result: 0 }] {
+            let m = HostMsg::Pad(m).encode();
+            assert!(full.allows(Flow::FromHost, &m) && !view.allows(Flow::FromHost, &m), "{m:?}");
+            assert!(!full.allows(Flow::FromViewer, &m), "only a host says that: {m:?}");
+        }
+        assert!(view.allows(Flow::FromViewer, &ClientMsg::Pad(PadMsg::Detach { pad: 0 }).encode()), "it only ends something");
+        let caps = CAP_GAMEPADS | CAP_POINTER_INPUT | CAP_INPUT_EXT;
+        assert_eq!((full.filter_caps(caps), view.filter_caps(caps)), (caps, CAP_INPUT_EXT));
     }
 
     #[test]
