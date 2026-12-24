@@ -14,6 +14,7 @@ pub mod front;
 pub mod guesses;
 pub mod hands;
 pub mod helper;
+pub mod letters;
 pub mod line;
 pub mod outer;
 pub mod pipe_a;

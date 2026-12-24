@@ -186,9 +186,9 @@ try {
         }
     }
     $left = { param($Id) @(Get-ChildItem $dumps -Filter "*.$Id.dmp" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name): $($_.Length) bytes" }) }
-    $null = Wait-For { -not ($crashes | Where-Object { $_.Whose -eq 'any' -and -not (& $left $_.Id).Count }) } 60
+    $null = Wait-For { -not ($crashes | Where-Object { $_.Whose -eq 'any' -and -not @(& $left $_.Id).Count }) } 60
     foreach ($c in $crashes) {
-        $files = & $left $c.Id
+        $files = @(& $left $c.Id)
         Check "a crash ($($c.How)) of $(if ($c.Whose -eq 'any') { 'any program leaves its memory in a file' } else { 'one like the services leaves nothing' })" (($files.Count -gt 0) -eq ($c.Whose -eq 'any')) $files
     }
     Remove-Item "$wer\LocalDumps\secure-probe.exe"
@@ -596,6 +596,20 @@ try {
     $r = & $look 'compare'
     Check 'the Ctrl+Alt+Del screen shows a code' ($good -and $r -match "^Glide's window: \d{3}") ($r + (Peek-Probe $w))
     Check 'nobody is allowed yet' (-not (Get-Allowed).Count)
+    # What any program can change for the whole session doesn't get to that screen.
+    Check 'nobody sees a pointer there' ($r -match "^the pointer: \d+ wide, another one") $r
+    Type-AtThePc '~'
+    $null = Wait-For { (& $look 'after') -contains "no window of Glide's" }
+    $c = Start-Probe admin 'change', '700', $answers
+    Check 'a program changes letters and pointer for everybody' ((Wait-For { (Peek-Probe $c) -contains 'changed' }) -and (Peek-Probe $c) -match 'fonts: [1-9]\d* gone, 1 new' -and (Peek-Probe $c) -contains 'pointer: true') (Peek-Probe $c)
+    $null = Probe-System 'attention'
+    $null = Wait-For { (& $look 'compare-changed') -match "^Glide's window: \d{3}" }
+    Start-Sleep 1
+    $r = & $look 'compare-changed'
+    Check 'the pointer is still ours' ($r -match "^the pointer: \d{1,2} wide, another one") $r
+    Check 'and the picture is the same, dot for dot' ((Get-FileHash "$answers\compare.bmp").Hash -eq (Get-FileHash "$answers\compare-changed.bmp").Hash)
+    [IO.File]::WriteAllText("$answers\end", '')
+    $null = $c.Process.WaitForExit(5000)
     Type-AtThePc '~'
     $good = Wait-For { (& $look 'after') -contains "no window of Glide's" }
     Check 'after Esc it is gone' $good

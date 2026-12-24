@@ -9,6 +9,7 @@ mod hands;
 mod helper;
 pub mod io;
 mod key;
+mod letters;
 mod lib;
 /// Public for the test program, which measures what it says.
 pub mod line;
@@ -53,6 +54,11 @@ fn is(e: &Error, code: WIN32_ERROR) -> bool {
 
 fn ok(e: WIN32_ERROR) -> windows::core::Result<()> {
     if e == ERROR_SUCCESS { Ok(()) } else { Err(e.into()) }
+}
+
+/// With Windows' own reason.
+fn failed(what: &str) -> String {
+    format!("{what}: {}", Error::from_thread())
 }
 
 /// For the age of what the service saw: both services have this clock, and it goes on while the PC sleeps.

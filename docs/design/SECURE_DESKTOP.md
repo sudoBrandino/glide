@@ -439,8 +439,21 @@ later collect the password typed there. So the window asks the person to press *
 screen, where the user's programs can't draw, the helper shows "Glide: *Studio Mac*", and on a line of its
 own the code of the broker's connection: `973 429`. The person compares it with the Mac and confirms
 there. Only then does the Mac store the broker's key. Without the line or with another code, the answer
-is *Doesn't match*, and nothing is stored. This happens once per Mac. In CI the line shows over that
+is *Doesn't match*, and nothing is stored. This happens once per Mac. In CI the code shows over that
 screen. *(Windows 11: real PC.)*
+
+The user's programs can't draw there, but they can change what everything in the session draws with:
+- **Letters.** Every program can take Windows' own fonts away and add a "Segoe UI" that shows other digits. That is what
+  the protected desktop then draws with too *(CI, Server 2022 and 2025)*. So Glide brings its own letters. Windows finds a font only by its name, and
+  Glide gives it a random one each time. If Windows takes another font all the same, nothing is shown. Only a name with
+  letters that Glide's font doesn't have is drawn with Windows' own, and it is cut off at the edges of its place.
+- **The pointer** can be as large as the whole code, with another one on it *(CI, Server 2022; the machine with 2025 has no
+  pointer)*. So during the comparison everything around the
+  code is covered by a window that shows no pointer. Clicks do nothing there; Esc leads back.
+- **Colours** can be the same for letters and background. Glide uses its own.
+
+A policy that blocks fonts from outside `C:\Windows\Fonts` also blocks Glide's. Then the helper stops, and the event log says
+why.
 
 A copy of the set-up window on the normal desktop gains nothing: a code typed there allows nothing on
 the PC, and a false "Done" doesn't get past the last step. The Mac's name is its own claim; the code is

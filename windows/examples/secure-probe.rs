@@ -141,6 +141,9 @@ mod probe {
                 say(std::fs::read_to_string(THERE).unwrap().trim());
             }
             ["look-here", file] => look_here(file),
+            // What any program can change for the whole session, until there is a file `end` in FOLDER: other letters under the
+            // name of Windows' own, and a pointer as large as this in the middle of the screen.
+            ["change", size, folder] => change(size.parse().unwrap(), folder),
             _ => panic!("{args:?}?"),
         }
     }
@@ -493,12 +496,13 @@ mod probe {
         }
     }
 
-    /// The line at the top of the screen, with Windows' own letters: also where Segoe UI has none.
+    /// The line at the top of the screen, also with names that Glide has no letters for.
     fn line() {
         let names = ["Mac 1".to_string(), "W".repeat(32), "\u{9F8D}".repeat(32), "\u{1F600}".repeat(32), "\u{FDFD}".repeat(32), "\u{AC00}\u{0645}".repeat(16)];
         for name in &names {
             for (width, dpi) in [(640, 96), (800, 144), (1024, 96), (1024, 192), (1280, 288), (1920, 96), (1920, 192), (3840, 288)] {
-                let (text, is, room) = measured(name, width, dpi).unwrap();
+                let (said, is, room) = measured(name, width, dpi).unwrap();
+                let text = said.to_string();
                 let whole = text.ends_with("\u{201D} is controlling this screen through Glide") && text.chars().nth(1) == name.chars().next();
                 say(format!("{} {width} at {dpi}: {is} of {room}, {} letters", if whole && is > 0 && is <= room { "fits" } else { "DOESN'T FIT" }, text.chars().count()));
             }
@@ -776,6 +780,7 @@ mod probe {
     fn look_here(file: &str) {
         use windows::core::w;
         use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{GetObjectW, BITMAP};
         use windows::Win32::Graphics::Gdi::*;
         use windows::Win32::UI::WindowsAndMessaging::*;
         unsafe {
@@ -787,6 +792,12 @@ mod probe {
                 }
                 None => say("no window of Glide's"),
             }
+            let (mut i, mut icon, mut b) = (CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() }, ICONINFO::default(), BITMAP::default());
+            GetCursorInfo(&mut i).unwrap();
+            if GetIconInfo(HICON(i.hCursor.0), &mut icon).is_ok() {
+                GetObjectW(if icon.hbmColor.is_invalid() { icon.hbmMask } else { icon.hbmColor }.into(), size_of::<BITMAP>() as i32, Some((&raw mut b).cast()));
+            }
+            say(format!("the pointer: {} wide, {}", b.bmWidth, if i.hCursor == LoadCursorW(None, IDC_ARROW).unwrap() { "Windows' arrow" } else { "another one" }));
             let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
             let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
             let (screen, mut bits) = (GetDC(None), std::ptr::null_mut());
@@ -803,6 +814,35 @@ mod probe {
             bmp.extend(std::slice::from_raw_parts((&raw const info.bmiHeader).cast::<u8>(), 40));
             bmp.extend(std::slice::from_raw_parts(bits.cast::<u8>(), size));
             std::fs::write(file, bmp).unwrap();
+        }
+    }
+
+    fn change(size: i32, folder: &str) {
+        use glide::secure::letters::{rename, STRONG};
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let all: Vec<Vec<u16>> = ["segoeui", "segoeuib", "segoeuii", "segoeuiz", "segoeuil", "segoeuisl", "seguisb", "seguibl", "seguisli", "seguili", "seguibli", "seguisbi", "SegUIVar"].iter().map(|f| wide(&format!("{f}.ttf"))).collect();
+        unsafe {
+            let gone: Vec<_> = all.iter().filter(|f| RemoveFontResourceW(PCWSTR(f.as_ptr())).as_bool()).collect();
+            let file = format!("{folder}\\other.ttf");
+            std::fs::write(&file, rename(STRONG, "Segoe UI").unwrap()).unwrap();
+            let other = wide(&file);
+            say(format!("fonts: {} gone, {} new", gone.len(), AddFontResourceW(PCWSTR(other.as_ptr()))));
+            let color = CreateCompatibleBitmap(GetDC(None), size, size);
+            let mask = CreateBitmap(size, size, 1, 1, Some(vec![0u8; (size as usize).div_ceil(16) * 2 * size as usize].as_ptr().cast()));
+            let c = CreateIconIndirect(&ICONINFO { fIcon: false.into(), xHotspot: size as u32 / 2, yHotspot: size as u32 / 2, hbmMask: mask, hbmColor: color }).unwrap();
+            say(format!("pointer: {}", SetSystemCursor(HCURSOR(c.0), OCR_NORMAL).is_ok()));
+            SetCursorPos(GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 3).unwrap();
+            say("changed");
+            let start = Instant::now();
+            while !std::path::Path::new(&format!("{folder}\\end")).exists() && start.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = RemoveFontResourceW(PCWSTR(other.as_ptr()));
+            for f in gone {
+                AddFontResourceW(PCWSTR(f.as_ptr()));
+            }
+            SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).unwrap();
         }
     }
 
