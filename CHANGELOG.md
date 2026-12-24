@@ -16,6 +16,14 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Mac: after you turned "Allow this computer to be controlled" off, quit Glide, and turned it on again, macOS
+  could refuse to start Glide at the next login ("Operation not permitted"). Glide now tries again by itself
+  until macOS accepts it.
+- Mac: Glide also warns in its menu and main window when nothing is set up to start it at login although this
+  Mac may be controlled.
+
 ## [0.9.8] - 2026-12-24
 
 Controlling a PC from a Mac gets a steadier picture, because it now travels over UDP, and files copied in Finder
