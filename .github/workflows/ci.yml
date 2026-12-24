@@ -599,6 +599,16 @@ jobs:
           $exe = cargo test --locked --lib --no-run --message-format=json | ConvertFrom-Json |
             Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | Select-Object -Last 1 -ExpandProperty executable
           tests\repair-unelevated.ps1 -TestExe $exe
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # This machine has no graphics card and no HEVC add-on.
+      - name: A PC without HEVC gets a picture, and the right colors
+        timeout-minutes: 10
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r ../tools/requirements.txt
+          cargo build --locked --features test-hooks --bin Glide
+          python tests/any_pc.py target/debug/Glide.exe
       # Shows a protected desktop for a moment, so it is ignored elsewhere.
       - name: Protected desktop is noticed, and capture and input recover
         timeout-minutes: 6

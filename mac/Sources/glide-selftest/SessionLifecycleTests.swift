@@ -25,12 +25,17 @@ private func viewSizeTests() {
     check(ViewSizeLimits.clamp(2560, 1440)! == (2560, 1440), "view size: normal size unchanged")
     check(ViewSizeLimits.clamp(65535, 65535)! == (16384, 16384), "view size: u16 max clamps to 16384")
     // The original failure: maxWidth 1 (a 1-pixel-wide ViewSize) gave pw=1, ph=0, then 0x0 after `&= ~1`.
-    check(ViewSizeLimits.captureSize(pixelW: 2560, pixelH: 1440, maxWidth: 1) == (320, 180), "capture size: tiny max width -> 320 wide, never 0x0")
-    check(ViewSizeLimits.captureSize(pixelW: 5120, pixelH: 2880, maxWidth: 3840) == (3840, 2160), "capture size: downscaled, aspect kept")
-    check(ViewSizeLimits.captureSize(pixelW: 2560, pixelH: 1440, maxWidth: 3840) == (2560, 1440), "capture size: smaller display unchanged")
-    check(ViewSizeLimits.captureSize(pixelW: 2561, pixelH: 1441, maxWidth: 4000) == (2560, 1440), "capture size: rounded down to even")
-    check(ViewSizeLimits.captureSize(pixelW: 1, pixelH: 0, maxWidth: 3840) == (2, 2), "capture size: degenerate display -> 2x2")
-    check(ViewSizeLimits.captureSize(pixelW: 100_000, pixelH: 1, maxWidth: 3840) == (3840, 2), "capture size: extreme aspect keeps height >= 2")
+    check(ViewSizeLimits.captureSize(pixelW: 2560, pixelH: 1440, maxWidth: 1, codec: .hevc) == (320, 180), "capture size: tiny max width -> 320 wide, never 0x0")
+    check(ViewSizeLimits.captureSize(pixelW: 5120, pixelH: 2880, maxWidth: 3840, codec: .hevc) == (3840, 2160), "capture size: downscaled, aspect kept")
+    check(ViewSizeLimits.captureSize(pixelW: 2560, pixelH: 1440, maxWidth: 3840, codec: .hevc) == (2560, 1440), "capture size: smaller display unchanged")
+    check(ViewSizeLimits.captureSize(pixelW: 2561, pixelH: 1441, maxWidth: 4000, codec: .hevc) == (2560, 1440), "capture size: rounded down to even")
+    check(ViewSizeLimits.captureSize(pixelW: 1, pixelH: 0, maxWidth: 3840, codec: .hevc) == (2, 2), "capture size: degenerate display -> 2x2")
+    check(ViewSizeLimits.captureSize(pixelW: 100_000, pixelH: 1, maxWidth: 3840, codec: .hevc) == (3840, 2), "capture size: extreme aspect keeps height >= 2")
+    // The same numbers as in windows/src/host/video.rs.
+    for (size, want) in [((3840, 2160), (3840, 2160)), ((3840, 2400), (3840, 2400)), ((2160, 3840), (2160, 3840)), ((3840, 2560), (3744, 2496)), ((3000, 4000), (2648, 3530))] {
+        check(ViewSizeLimits.captureSize(pixelW: size.0, pixelH: size.1, maxWidth: 3840, codec: .h264) == want, "capture size: \(size) fits H.264 decoders")
+        check(ViewSizeLimits.captureSize(pixelW: size.0, pixelH: size.1, maxWidth: 3840, codec: .hevc) == size, "capture size: \(size) stays with HEVC")
+    }
 }
 
 private func logCoalescerTests() {

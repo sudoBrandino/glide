@@ -417,7 +417,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let opts = optionsLock.withLock { () -> Options in
             var o = optionsValue
             o.displayID = display.displayID
-            let size = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: nativeH, maxWidth: o.maxWidth)
+            let size = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: nativeH, maxWidth: o.maxWidth, codec: o.codec)
             let scope = (display.displayID, size.w, size.h)
             changedTarget = governorTarget.map { $0 != scope } ?? false
             governorTarget = scope
@@ -432,7 +432,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             return o
         }
         if changedTarget { queue.sync { governor = nil } }
-        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: nativeH, maxWidth: opts.effectiveMaxWidth)
+        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: nativeH, maxWidth: opts.effectiveMaxWidth, codec: opts.codec)
         let target = mode.map { CaptureTarget(displayID: display.displayID, pointWidth: $0.width, pointHeight: $0.height,
                                               pixelWidth: $0.pixelWidth, pixelHeight: $0.pixelHeight, captureWidth: pw, captureHeight: ph) }
         let hybrid = opts.mode == .hybrid
@@ -649,7 +649,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     func wantedTarget() -> CaptureTarget? {
         let id = ActiveDisplay.current()
         guard let m = ActiveDisplay.mode(of: id) else { return nil }
-        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: m.pixelWidth, pixelH: m.pixelHeight, maxWidth: options.effectiveMaxWidth)
+        let o = options
+        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: m.pixelWidth, pixelH: m.pixelHeight, maxWidth: o.effectiveMaxWidth, codec: o.codec)
         return CaptureTarget(displayID: id, pointWidth: m.width, pointHeight: m.height, pixelWidth: m.pixelWidth, pixelHeight: m.pixelHeight,
                              captureWidth: pw, captureHeight: ph)
     }

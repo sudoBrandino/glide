@@ -469,6 +469,9 @@ Rules:
 - A `VideoConfig` (or `ServerHello`) always precedes the first `VideoFrame` of a new
   configuration, and the next `VideoFrame` is a keyframe. Client must reset its decoder.
 - Keyframes carry VPS/SPS/PPS (HEVC) or SPS/PPS (H.264) in-band, Annex-B with 4-byte start codes.
+- An H.264 picture has at most 36864 blocks of 16x16 pixels (4096 x 2304 has exactly that many; level 5.2):
+  many decoders take no larger ones. The host scales a larger display down, in its shape. Hosts up to
+  Glide 0.9.8 may send larger ones.
 - No B-frames; decode order == display order. Client should display every frame immediately.
 - The host only sends frames when the screen changes; long gaps are normal.
 - `CursorShape` sizes are in **host pixels**; client may scale by its own view scale. `w` and `h`

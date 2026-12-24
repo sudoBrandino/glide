@@ -11,6 +11,7 @@ pub mod console;
 pub mod cursor;
 pub mod d3d;
 pub mod decoder;
+pub mod decoders;
 pub mod dpapi;
 pub mod files;
 pub mod firewall;

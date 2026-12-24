@@ -243,6 +243,8 @@ const CAPTURE_RETRY: Duration = Duration::from_millis(500);
 /// A bitrate for the UDP path that needs a new encoder waits until the last one is this old, and
 /// has to differ by a quarter.
 const BITRATE_REBUILD: Duration = Duration::from_secs(3);
+/// An encoder that fails again this soon is broken.
+const ENCODER_FAILS_AGAIN: Duration = Duration::from_secs(10);
 /// Encoder setup that failed is tried again after this long.
 const SETUP_RETRY: Duration = Duration::from_millis(1000);
 
@@ -380,7 +382,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         OutputInfo { name: String::new(), rect: PxRect { left: 0, top: 0, right: 1920, bottom: 1080 }, scale: 1.0 }
     });
     let (nw, nh) = (out.rect.width() as u32, out.rect.height() as u32);
-    let (ew, eh) = encode_size(nw, nh, view_w);
+    let (ew, eh) = encode_size(nw, nh, view_w, codec);
     let cfg = video_config(ew, eh, codec, out.scale);
     let hello_msg = HostMsg::ServerHello { version: PROTOCOL_VERSION, host_name: opts.host_name.clone(), config: cfg };
     if let Err(e) = tx.send_plaintext(&hello_msg.encode()) {
@@ -467,6 +469,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         full_kbps: 0,
         path_kbps: None,
         built: Instant::now(),
+        encoder_failed: None,
         picks: 0,
         stats: VideoLog::new(now_us()),
     };
@@ -719,6 +722,8 @@ struct Video<P: Platform> {
     path_kbps: Option<u32>,
     /// When the encoder was built.
     built: Instant,
+    /// When the encoder last failed at a picture.
+    encoder_failed: Option<Instant>,
     /// How often the viewer picked a display.
     picks: u32,
     stats: VideoLog,
@@ -764,6 +769,13 @@ impl<P: Platform> Video<P> {
             }
             Fault::Encoder(e) => {
                 self.error(e);
+                // One failure can be the driver starting again. Another one so soon is the encoder's
+                // own, and every PC has one for H.264.
+                let again = self.encoder_failed.replace(Instant::now()).is_some_and(|t| t.elapsed() < ENCODER_FAILS_AGAIN);
+                if again && self.codec == Codec::Hevc {
+                    log(&format!("session {}: the HEVC encoder keeps failing; using H.264", self.id));
+                    self.codec = Codec::H264;
+                }
                 self.configure_again();
                 self.control.request_keyframe();
             }
@@ -1070,11 +1082,11 @@ impl<P: Platform> Video<P> {
         let Some(p) = self.pipe.as_mut() else { return Ok(()) };
         let o = p.output();
         let nw = o.rect.width() as u32;
-        let (width, height) = encode_size(nw, o.rect.height() as u32, view_w);
         let bitrate = self.control.bitrate.load(Ordering::SeqCst);
-        let full = |codec| if bitrate == 0 { default_bitrate_kbps(width, height, fps, codec) } else { bitrate };
+        let size = |codec| encode_size(nw, o.rect.height() as u32, view_w, codec);
+        let full = |codec| if bitrate == 0 { default_bitrate_kbps(size(codec).0, size(codec).1, fps, codec) } else { bitrate };
         let limit = self.path_kbps.filter(|_| self.udp.on()).unwrap_or(u32::MAX);
-        let params = |codec| EncodeParams { width, height, codec, kbps: full(codec).min(limit), fps };
+        let params = |codec| EncodeParams { width: size(codec).0, height: size(codec).1, codec, kbps: full(codec).min(limit), fps };
         if self.params == Some(params(self.codec)) {
             return Ok(());
         }
@@ -1093,6 +1105,7 @@ impl<P: Platform> Video<P> {
             f => format!("{f:?}"),
         })?;
         self.params = Some(params(used));
+        let (width, height) = size(used);
         self.built = Instant::now();
         self.full_kbps = full(used);
         if let Some(bps) = self.udp.set_ceiling(self.full_bps()) {
@@ -1145,6 +1158,8 @@ mod tests {
     #[derive(Default)]
     struct Desk {
         hevc: bool,
+        /// Its encoder can be created.
+        hevc_starts: bool,
         /// Pictures the pipeline hasn't returned yet (capture times).
         pictures: Vec<u64>,
         /// Returned once by the next `acquire`.
@@ -1365,7 +1380,7 @@ mod tests {
         fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault> {
             self.0.desk().configured.push(*p);
             // HEVC may be announced, but no encoder starts.
-            if p.codec == Codec::H264 { Ok(()) } else { Err(Fault::Encoder("none".into())) }
+            if p.codec == Codec::H264 || self.0.desk().hevc_starts { Ok(()) } else { Err(Fault::Encoder("none".into())) }
         }
         fn set_bitrate(&mut self, kbps: u32) -> bool {
             let mut d = self.0.desk();
@@ -1584,6 +1599,22 @@ mod tests {
         desk.desk().hevc = true;
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_HEVC_420);
         assert_eq!(v.config().2, Codec::Hevc);
+        assert_eq!(v.config().2, Codec::H264);
+        assert!(v.frame().2);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn an_hevc_encoder_that_keeps_failing_gives_way_to_h264() {
+        let desk = Fake::default();
+        (desk.desk().hevc, desk.desk().hevc_starts) = (true, true);
+        let mut v = Viewer::new(&desk, CAP_HEVC_420 | CAP_H264_420);
+        assert_eq!(v.config().2, Codec::Hevc);
+        assert!(v.frame().2);
+        desk.desk().fault = Some(Fault::Encoder("driver reset".into()));
+        assert!(v.frame().2, "HEVC again, with a keyframe");
+        desk.desk().fault = Some(Fault::Encoder("driver reset".into()));
         assert_eq!(v.config().2, Codec::H264);
         assert!(v.frame().2);
         v.stop.store(true, Ordering::SeqCst);

@@ -293,8 +293,14 @@ nothing of Windows in it) runs these threads:
 `win/decoder.rs` drives the Media Foundation decoder MFTs:
 
 - HEVC comes from the HEVC Video Extension. H.264 is built in.
+- `win/decoders.rs` tries both with the embedded clips and remembers the result in `decoders.json` until
+  Windows, a driver, the extension or Glide changes. The viewer claims only what worked, so the host
+  picks a codec this PC decodes.
+- `decoding.rs` decides what comes next when a decoder fails during a session: once more, then the
+  processor (H.264), `fast` mode (the sharp layer), or a new connection that asks for H.264.
 - Decoding runs in hardware through D3D11 (`MFT_MESSAGE_SET_D3D_MANAGER`) in low-latency mode,
-  with a software fallback that copies through a staging texture.
+  or on the processor, whose pictures are uploaded into textures. Then the viewer asks for at most
+  1920 pixels in width and 60 fps, and `pace.rs` lowers that if the processor falls behind.
 - Output formats are NV12 or P010 for 4:2:0, and AYUV, Y410 or Y416 for 4:4:4.
 
 Decoded frames are copied into the viewer's own shader-readable texture.

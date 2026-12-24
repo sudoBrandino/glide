@@ -77,6 +77,9 @@ pub fn mode_help(m: Option<Mode>, has444: bool) -> String {
     s
 }
 
+/// Where Windows has no HEVC decoder but the graphics card is made for it.
+pub const ADDON_HELP: &str = "With Microsoft’s HEVC Video Extensions from the Microsoft Store, the picture is sharper at the same speed. Restart Glide after installing them.";
+
 /// One line about a Stream resolution choice, for under the list.
 pub fn stream_resolution_help(r: StreamResolution) -> &'static str {
     match r {

@@ -7,7 +7,6 @@ mod contacts;
 mod files;
 mod keys;
 mod menu;
-mod pace;
 mod pane;
 mod picture;
 mod sound;
@@ -43,7 +42,7 @@ use bar::TopBar;
 use files::Files;
 use menu::OpenMenu;
 use keys::{Key, Keyboard, Outcome};
-use pace::{Level, Pace, Totals};
+use crate::pace::{self, Level, Pace, Totals};
 use picture::Screen;
 use sound::Sound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -315,7 +314,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         (*caps, *mode, *max_fps) = (codec_caps(choice, o.udp_video, sound.is_some(), files.is_some(), sticks.is_some()), Mode::Fast as u8, pace.level().fps);
         (*view_w, *view_h) = asked_size(&window, o.store.config.stream_resolution(), choice.kind, &pace).unwrap_or((1920, 1080));
     }
-    let start = Start { host_label: o.label.clone(), connect_label: o.label.clone(), mode: Mode::Fast, has444: false, paused: false, view_override: None };
+    let start = Start { host_label: o.label.clone(), connect_label: o.label.clone(), mode: Mode::Fast, paused: false, view_override: None };
     let shared = Arc::new(Shared::new(&connector, start));
     let measuring = std::env::var_os("GLIDE_LATENCY").is_some();
     shared.hud_on.store(measuring || o.store.config.hud, Ordering::Relaxed);
