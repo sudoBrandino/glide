@@ -567,6 +567,13 @@ try {
     $null = Wait-For { -not (Get-UserSessions).Count } 30
     Set-ItemProperty $server fSingleSessionPerUser 0
     Set-LocalUser -Name $env:USERNAME -Password $password
+    # With a computer that is allowed for it.
+    Stop-Both
+    $before = [IO.File]::ReadAllText("$data\viewers.json")
+    $list = $before | ConvertFrom-Json
+    $list.viewers = @($list.viewers) + @(& $line $one $admin 1)
+    [IO.File]::WriteAllText("$data\viewers.json", ($list | ConvertTo-Json -Depth 4))
+    Start-Both
     $its = (Probe admin 'status')[0]
     Start-Session $env:USERNAME
     $twice = Get-UserSessions $env:USERNAME
@@ -583,6 +590,9 @@ try {
 
     # The one before never stops trying, from the session at the screen: that is another one, so nobody ever answers it.
     $twice | Where-Object { $_ -ne $here } | ForEach-Object { logoff.exe $_ }
+    Stop-Both
+    [IO.File]::WriteAllText("$data\viewers.json", $before)
+    Start-Both
     Check 'the second one signs out' (Wait-For { (Get-Places admin).Count -eq 1 -and (Get-UserSessions $env:USERNAME).Count -eq 1 } 30)
     $again = Start-Probe user 'again', '45'
     Start-Session glideother
@@ -590,7 +600,7 @@ try {
     $good = Wait-For { (Probe-System "in $s status")[0] -like 'list:*' } 30
     $r = Probe-System "in $s status"
     Check 'somebody else signs in and sees an empty list' ($good -and "$($r[0])".Trim() -eq 'list:') $r
-    $new = @(Probe-System "in $s places" | Where-Object { $_ -match 'allowed' } | ForEach-Object { [int]($_ -replace ':.*') })
+    $new = @((Probe-System "in $s places") | Where-Object { $_ -match 'allowed' } | ForEach-Object { [int]($_ -replace ':.*') })
     Check 'at a place that is free again' ($new.Count -eq 1 -and $places -contains $new[0]) "$new", "before: $places"
     Check "the one before doesn't get in there" (-not (Get-Places user).Count) (Probe user 'places')
     $r = Probe-System "in $s viewer 2 2"
