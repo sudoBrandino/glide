@@ -19,8 +19,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 ### Added
 
 - Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
-  `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard and choosing the display, in a window
-  with the same bar and menu as on Windows. So far it has run only against Glide's own test programs, not yet
+  `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard, files and choosing the display, in a
+  window with the same bar and menu as on Windows. So far it has run only against Glide's own test programs, not yet
   against a real Mac or PC.
   [How to use it, and what doesn't work yet](docs/LINUX_HOST.md#control-another-computer).
 - Preview: a Linux computer being controlled takes files and folders, and gives those copied in its file

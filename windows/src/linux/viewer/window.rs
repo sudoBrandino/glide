@@ -3,16 +3,20 @@
 use super::keys::Key;
 use super::picture::{lay, pixels, steps, Kept, Layer, Stage, LAYERS, MENU, QUESTION, SCALE_ONE};
 use crate::connbar::Rect;
+use crate::host::linux::clipboard;
 use crate::host::linux::wl::{self, ShmBuffer, Wake};
 use crate::ui::session::Picture;
 use crate::viewer::session::CursorImage;
+use std::io::PipeReader;
+use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, BindError, GlobalList, GlobalListContents};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::cursor_shape::v1::client::{wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1};
 use wayland_protocols::wp::fractional_scale::v1::client::{wp_fractional_scale_manager_v1, wp_fractional_scale_v1};
 use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_v1, zwp_idle_inhibitor_v1};
@@ -31,6 +35,12 @@ const FIRST_SIZE: (i32, i32) = (1280, 800);
 const OPEN_LIMIT: Duration = Duration::from_secs(5);
 /// How long a new window waits to hear its scale, which some desktops never tell.
 const SCALE_LIMIT: Duration = Duration::from_millis(300);
+
+/// What dragged files are offered as.
+const FILE_LIST: &str = "text/uri-list";
+/// The longest list, in bytes, and how long the app it comes from may take to hand it over.
+const LIST_LIMIT: usize = 4 << 20;
+const DROP_LIMIT: Duration = Duration::from_secs(5);
 
 /// What happened in the window. Pointer positions are in logical units.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +61,8 @@ pub enum Event {
     Wheel(i32, i32),
     /// A touchpad's, in logical units; right and up are positive.
     Swipe(f64, f64),
+    /// Files were dropped on it: `Window::take_drop`.
+    Dropped,
 }
 
 /// What the pointer looks like over the window.
@@ -114,7 +126,35 @@ struct Scroll {
     smooth: bool,
 }
 
+/// What is being dragged, or was dropped: whether it is a list of files.
+type Listed = AtomicBool;
+
+/// A list of files dropped on the window. Whoever dragged them is writing it.
+pub struct Dropped {
+    list: PipeReader,
+    offer: wl_data_offer::WlDataOffer,
+    conn: Connection,
+}
+
+impl Dropped {
+    /// The list. The app it comes from may take its time.
+    pub fn read(self) -> Result<Vec<u8>, String> {
+        let list = clipboard::read(self.list, LIST_LIMIT, DROP_LIMIT, &AtomicBool::new(false));
+        // For the app, that ends the drag.
+        if list.is_ok() && self.offer.version() >= 3 {
+            self.offer.finish();
+        }
+        self.offer.destroy();
+        let _ = self.conn.flush();
+        list.map_err(|e| format!("Can’t read what was dropped: {e}"))
+    }
+}
+
 struct State {
+    /// Something dragged is over the window.
+    dragged: Option<wl_data_offer::WlDataOffer>,
+    dropped: Option<Dropped>,
+    takes_files: bool,
     stage: Arc<Mutex<Stage>>,
     events: Vec<Event>,
     /// The desktop has given the window its first size.
@@ -225,7 +265,15 @@ impl Window {
         let cursor_surface = compositor.create_surface(&qh, ());
         let cursor_view = viewporter.get_viewport(&cursor_surface, &qh, ());
 
+        // Files can be dropped on it.
+        if let Ok(m) = globals.bind::<wl_data_device_manager::WlDataDeviceManager, _, _>(&qh, 1..=3, ()) {
+            m.get_data_device(&seat, &qh, ());
+        }
+
         let mut st = State {
+            dragged: None,
+            dropped: None,
+            takes_files: false,
             stage: Arc::new(Mutex::new(stage)),
             events: Vec::new(),
             shown: false,
@@ -280,6 +328,15 @@ impl Window {
     /// Shows a question above everything else, or takes it away.
     pub fn show_question(&mut self, p: Option<Picture>) -> Result<(), String> {
         lay(&self.st.stage, &self.shm, &self.q.handle(), QUESTION, p, &mut self.question)
+    }
+
+    /// Whether files can be dropped here now.
+    pub fn take_files(&mut self, on: bool) {
+        self.st.takes_files = on;
+    }
+
+    pub fn take_drop(&mut self) -> Option<Dropped> {
+        self.st.dropped.take()
     }
 
     pub fn show_menu(&mut self, p: Option<Picture>) -> Result<(), String> {
@@ -566,6 +623,53 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
     }
 }
 
+impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
+    fn event(s: &mut Self, _: &wl_data_device::WlDataDevice, ev: wl_data_device::Event, _: &(), conn: &Connection, _: &QueueHandle<Self>) {
+        use wl_data_device::Event as E;
+        match ev {
+            E::Enter { serial, id: Some(o), .. } => {
+                let files = s.takes_files && o.data::<Listed>().is_some_and(|l| l.load(Ordering::Relaxed));
+                o.accept(serial, files.then(|| FILE_LIST.into()));
+                if o.version() >= 3 {
+                    let copy = if files { wl_data_device_manager::DndAction::Copy } else { wl_data_device_manager::DndAction::None };
+                    o.set_actions(copy, copy);
+                }
+                if let Some(old) = s.dragged.replace(o) {
+                    old.destroy();
+                }
+                if !files {
+                    s.dragged.take().into_iter().for_each(|o| o.destroy());
+                }
+            }
+            E::Leave => s.dragged.take().into_iter().for_each(|o| o.destroy()),
+            E::Drop => {
+                let Some(offer) = s.dragged.take() else { return };
+                let Ok((list, to)) = std::io::pipe() else { return offer.destroy() };
+                offer.receive(FILE_LIST.into(), to.as_fd());
+                // `to` has to be closed here, or the list would never end.
+                let _ = conn.flush();
+                s.dropped = Some(Dropped { list, offer, conn: conn.clone() });
+                s.events.push(Event::Dropped);
+            }
+            // The clipboard is read elsewhere (`host::linux::clipboard`).
+            E::Selection { id: Some(o) } => o.destroy(),
+            _ => {}
+        }
+    }
+    event_created_child!(State, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, Listed::default()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, Listed> for State {
+    fn event(_: &mut Self, _: &wl_data_offer::WlDataOffer, ev: wl_data_offer::Event, listed: &Listed, _: &Connection, _: &QueueHandle<Self>) {
+        if matches!(ev, wl_data_offer::Event::Offer { mime_type } if mime_type == FILE_LIST) {
+            listed.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+delegate_noop!(State: wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(State: wl_compositor::WlCompositor);
 delegate_noop!(State: wl_subcompositor::WlSubcompositor);
 delegate_noop!(State: wl_subsurface::WlSubsurface);

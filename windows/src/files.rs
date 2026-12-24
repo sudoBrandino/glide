@@ -1307,6 +1307,18 @@ pub struct Progress {
     pub total: u64,
 }
 
+/// One status line for the running transfers, e.g.
+/// "Receiving 3 files from the Mac — 45% · 12 MB of 27 MB · Ctrl+Alt+Shift+X cancels". `host`: "the Mac".
+pub fn progress_line(p: &[Progress], host: &str) -> Option<String> {
+    let line = |p: &Progress| {
+        let pct = p.done.saturating_mul(100).checked_div(p.total).unwrap_or(100).min(100);
+        let (what, way) = if p.incoming { ("Receiving", "from") } else { ("Sending", "to") };
+        format!("{what} {} {way} {host} — {pct}% · {} of {}", count_files(p.files), human_bytes(p.done), human_bytes(p.total))
+    };
+    let parts: Vec<String> = p.iter().map(line).collect();
+    (!parts.is_empty()).then(|| format!("{} · Ctrl+Alt+Shift+X cancels", parts.join(" | ")))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Phase {
     Offered,

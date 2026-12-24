@@ -7,7 +7,7 @@ pub(crate) mod clipboard;
 mod cursor;
 mod displays;
 mod encode;
-mod files;
+pub(crate) mod files;
 mod hyprland;
 mod inject;
 mod seat;

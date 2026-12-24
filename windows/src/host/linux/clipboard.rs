@@ -428,7 +428,7 @@ pub fn copied_files() -> Result<OnClipboard, String> {
 }
 
 /// Reads until the end, `max` bytes, or `limit`.
-fn read(mut r: PipeReader, max: usize, limit: Duration, ended: &AtomicBool) -> Result<Vec<u8>, String> {
+pub fn read(mut r: PipeReader, max: usize, limit: Duration, ended: &AtomicBool) -> Result<Vec<u8>, String> {
     let end = Instant::now() + limit;
     let mut out = Vec::new();
     let mut buf = vec![0; 64 << 10];
