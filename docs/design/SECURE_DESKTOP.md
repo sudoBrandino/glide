@@ -52,7 +52,10 @@ threat model say so in those words.
 - **R2.** A paired computer that wasn't allowed gains nothing.
 - **R3.** Another account's session is never shown or controlled. With `HostState.screen` 4, `access`
   is always 0. A paired computer is trusted by this user, not by the other people on the PC.
-- **R4.** No network data is parsed as SYSTEM.
+- **R4.** No network data is parsed as SYSTEM. One exception: the helper draws the Mac's name in the line at the top.
+  The other computer chose that name, so it is cut to 32 characters without control and format characters before it
+  is saved, and an administrator has seen it in set-up. Drawing it with Windows' text functions is the only thing
+  that a SYSTEM process does with it.
 - **R5.** Everything privileged loads only from folders that only administrators can write.
 - **R6.** Anything unknown is refused: another program on the secure desktop, another session state, a
   version mismatch.
@@ -439,7 +442,8 @@ programs as an administrator, so it can do whatever an administrator can.
 **While it is used**, the helper shows a line at the top of the secure screen: "*Studio Mac* is
 controlling this screen through Glide". It is there from the first picture that the Mac gets, and while it isn't up,
 the helper gives no input to the window. Clicks go through it. The name is the one from the list of allowed Macs,
-so it comes from the service and not from the agent. *This computer* lists the allowed Macs and when each was last
+so it comes from the service and not from the agent. A long name is shortened with "…" until the whole sentence fits
+on the display, and before nothing recognisable is left of it, the letters get smaller. *This computer* lists the allowed Macs and when each was last
 used.
 
 **Turning it off** takes one click and no administrator: for one Mac, or altogether (R7). Uninstalling
@@ -572,7 +576,9 @@ Glide.
   software Secure Attention Sequence* allows services. By default it doesn't. Glide never changes that
   policy silently: where the lock screen asks for Ctrl+Alt+Del and the policy blocks it, the Mac says so
   and names the setting. The service calls it only while checks 1–3 pass and the Mac may use the lock
-  screen.
+  screen. Until half a second after it, keys and clicks are dropped, and the Mac hears that: Windows would lose the
+  first letters of a password while the field comes up, and Enter behind the rest would cost an attempt. A wish that
+  is older than a second counts no more.
 - **Standard Windows accounts.** The prompt asks for an administrator's password. It is typed on the
   Mac and passes through the inner connection.
 - **Administrator protection** (Windows 11) replaces the usual prompt and can ask for Windows Hello. A
@@ -587,6 +593,18 @@ Glide.
   the PC, don't sign out.
 - **Elevated windows on the normal desktop.** Controlling them is as powerful as answering prompts, and
   malware can draw over them. The picture would have to come from the helper too.
+
+- **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
+  the last Enter: Ctrl+A and Backspace, in the window that got the keys and only while that is in front on the secure
+  desktop. Otherwise the next person at the PC could finish it, or look at it with the eye beside the field. Caps
+  Lock comes back at the same time. The service gives the helper half a second for this before it ends it. If the
+  helper hangs or crashes, the letters stay in the field, as they do when someone walks away from the keyboard, until
+  Windows goes back to its clock.
+- **What is typed doesn't stay in memory.** The three programs wipe every block of memory that they free, and the
+  buffers of their pipes after each message. When one of them crashes, it ends itself before Windows can write a
+  report with its memory. The installer also puts `glide-secure.exe` on Windows' list of programs that are left out of
+  error reports, for the crashes that don't come by there. *(CI in stage 2.)* What is left: the paging file, and
+  someone who can read the memory of a SYSTEM process. An administrator can do that anyway.
 
 ## Alternatives
 
@@ -700,6 +718,10 @@ Each belongs to the stage that builds what it tests; nothing goes to the next st
   to the second account from the Mac: it must be locked at once and never shown.
 - Lock screen extras: power, network, on-screen keyboard, Magnifier, "I forgot my PIN".
 - Unlock by face, fingerprint or phone just after the Mac sent input.
+- The line on Windows 11: its colours in the copied picture, with Glide's 32 widest names, at 200 %, on several
+  displays.
+- Typing slowly with Caps Lock on, with other keyboard layouts, and with *show password* open: what is on the screen,
+  and what is left when the Mac goes in the middle.
 - Windows 11: whether disconnecting locks the PC, also with only `AutoAdminLogon` set, and which windows
   input methods (for example Japanese) keep on the secure screens.
 - The switch from the per-user install on a PC with years of settings.
@@ -771,12 +793,13 @@ program there, and the Mac then has neither picture nor input until that program
 
 **3. Keys must not stay held.**
 - The helper sends a key with its modifiers, press and release, in one call.
+- If Windows takes only a part of them, the helper releases what is down at once.
 - **Caps Lock** of the PC would turn a password around. The helper switches it off before a key and on again
-  before Enter or a click, or when the window goes. The ordinary Glide presses no lock key while the PC is locked.
+  before Enter or a click, or when the window or the Mac goes. The ordinary Glide presses no lock key while the PC is locked.
 - Before it accepts input for a new prompt number, it releases all modifiers. In CI a held Alt didn't
   reach the next prompt anyway, but that isn't documented.
-- If a key is still down as the screen closes, the helper names it to the broker, and the broker to the
-  Mac, through the inner connection. The Mac then sends the ordinary Glide a normal release for it. The
+- If the last key is still down as the screen closes, the helper names it to the broker, and the broker to the
+  Mac, through the inner connection. Not the keys before it. The Mac then sends the ordinary Glide a normal release for it. The
   ordinary Glide learns nothing about other keys, so nothing about a password. That a key is down now is
   something any program of the user can see.
 - The ordinary Glide repeats only releases, only for keys that this Mac pressed on the secure screen,
