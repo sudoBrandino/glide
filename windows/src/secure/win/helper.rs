@@ -134,7 +134,10 @@ impl Eyes {
     fn windows(&self) -> Vec<HWND> {
         let mut all: Vec<HWND> = vec![];
         // SAFETY: `collect` runs only during this call, and gets the list that lives longer.
-        let _ = unsafe { (self.user.EnumDesktopWindows)(HDESK::default(), collect, LPARAM(&raw mut all as isize)) };
+        if !unsafe { (self.user.EnumDesktopWindows)(HDESK::default(), collect, LPARAM(&raw mut all as isize)) }.as_bool() {
+            // Perhaps not all: a window that is missing could be another program's. With none, nobody knows the screen.
+            return vec![];
+        }
         all.retain(|w| {
             let mut r = RECT::default();
             // SAFETY: a valid out pointer. If the size can't be found out, the window counts.
