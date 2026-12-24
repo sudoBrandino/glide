@@ -3,6 +3,7 @@
 
 mod ask;
 mod bar;
+mod files;
 mod keys;
 mod menu;
 mod pace;
@@ -15,6 +16,7 @@ use super::decode::{self, Choice, Kind};
 use crate::config::Store;
 use crate::displays::{self, DisplayState};
 use crate::hotkeys::Action;
+use crate::files::Notice;
 use crate::hud;
 use crate::host::clipboard::ClipSync;
 use crate::host::linux::{clipboard::Clipboard, wl::Wake};
@@ -23,7 +25,7 @@ use crate::input::WheelState;
 use crate::menu_model::{self, Cmd, MenuState};
 use crate::net::{Connection, PairPrompt, PairingUi, Sender};
 use crate::protocol::{
-    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_H264_420, CAP_HEVC_420, CAP_INPUT_EXT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
+    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_H264_420, CAP_HEVC_420, CAP_INPUT_EXT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
 };
 use crate::render_queue::RenderQueue;
 use crate::session_log::LocalClose;
@@ -34,6 +36,7 @@ use crate::view_size::{self, Debounce, Poll, StreamResolution};
 use crate::viewer::session::{self, Extras, Platform, RenderCmd, Session, Shared, SkSetup, Start};
 use ask::{Question, Request};
 use bar::TopBar;
+use files::Files;
 use menu::OpenMenu;
 use keys::{Key, Keyboard, Outcome};
 use pace::{Level, Pace, Totals};
@@ -50,6 +53,8 @@ pub use session::{Connector, Target};
 const SWIPE_NOTCH: f64 = 48.0;
 /// The window's thread looks after requests that are due at least this often.
 const TICK: Duration = Duration::from_millis(100);
+/// How often to say how far the files are.
+const FILES_EVERY: Duration = Duration::from_millis(500);
 /// How often the numbers change, and how often the other computer is told the delays.
 const STATS_EVERY: Duration = Duration::from_millis(500);
 const REPORT_EVERY: Duration = Duration::from_secs(2);
@@ -85,6 +90,7 @@ enum News {
     PictureEnded(Result<(), String>),
     /// Whether the pairing codes match.
     Pair(Request),
+    File(Notice),
 }
 
 /// Sends news and wakes the window's thread for them.
@@ -110,8 +116,8 @@ fn resolution(asked: StreamResolution, kind: Kind) -> StreamResolution {
 }
 
 /// The clipboard's bit stands for what Glide can do; the session drops it while sync is off.
-fn codec_caps(c: Choice, udp: bool, audio: bool) -> u32 {
-    CAP_H264_420 | CAP_INPUT_EXT | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 }
+fn codec_caps(c: Choice, udp: bool, audio: bool, files: bool) -> u32 {
+    CAP_H264_420 | CAP_INPUT_EXT | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | if files { CAP_FILES } else { 0 }
 }
 
 /// The clipboards of the sessions so far. On Wayland, content copied on the other computer is on the
@@ -155,6 +161,7 @@ struct Desk {
     pairing: Arc<Asking>,
     sound: Option<Arc<Sound>>,
     clipboards: Arc<Mutex<Clipboards>>,
+    files: Option<Arc<Files>>,
     /// The way to decode takes HEVC in time.
     hevc: AtomicBool,
     lan_allowed: bool,
@@ -184,7 +191,10 @@ impl Platform for Desk {
         self.sound.clone().map(|s| s as _)
     }
     fn connected(&self, conn: &Connection, _: SkSetup) -> Arc<dyn Extras> {
-        Arc::new(Beside { sender: conn.sender.clone(), clipboards: self.clipboards.clone() })
+        if let Some(f) = &self.files {
+            f.connected(conn.sender.clone());
+        }
+        Arc::new(Beside { sender: conn.sender.clone(), clipboards: self.clipboards.clone(), files: self.files.clone() })
     }
     fn lan_allowed(&self) -> bool {
         self.lan_allowed
@@ -225,16 +235,25 @@ impl PairingUi for Asking {
     }
 }
 
-/// One connection's clipboard. Files, security keys and USB aren't here yet, and the host isn't told
+/// One connection's clipboard and files. Security keys and USB aren't here yet, and the host isn't told
 /// otherwise.
 struct Beside {
     sender: Sender,
     clipboards: Arc<Mutex<Clipboards>>,
+    files: Option<Arc<Files>>,
 }
 
 impl Extras for Beside {
     fn incoming(&self, m: HostMsg) {
-        let mut all = self.clipboards.lock().unwrap();
+        let mut all = match m {
+            HostMsg::File(m) => {
+                if let Some(f) = &self.files {
+                    f.incoming(m);
+                }
+                return;
+            }
+            _ => self.clipboards.lock().unwrap(),
+        };
         match m {
             // Only hosts that were told that it is on send this; it may have been turned off since.
             HostMsg::ClipboardCaps { formats, max_bytes } if all.current.is_none() => {
@@ -249,6 +268,9 @@ impl Extras for Beside {
     }
     fn ready(&self) {}
     fn ended(&self, _: bool) {
+        if let Some(f) = &self.files {
+            f.disconnected();
+        }
         self.clipboards.lock().unwrap().end();
     }
 }
@@ -266,10 +288,13 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let post = Post(tx, wake.clone());
     let sound = o.audio.then(|| Sound::start(o.store.config.audio_muted).inspect_err(|e| crate::viewer_log!("no sound: {e}")).ok()).flatten().map(Arc::new);
 
+    let heard = post.clone();
+    let files = Files::start(&o.store.config, move |n| heard.send(News::File(n)));
+
     let top = window.refresh().unwrap_or(60).clamp(30, 240) as u8;
     let pace = pace(top, choice.kind);
     if let ClientMsg::ClientHello { codec_caps: caps, mode, max_fps, view_w, view_h, .. } = &mut connector.hello {
-        (*caps, *mode, *max_fps) = (codec_caps(choice, o.udp_video, sound.is_some()), Mode::Fast as u8, pace.level().fps);
+        (*caps, *mode, *max_fps) = (codec_caps(choice, o.udp_video, sound.is_some(), files.is_some()), Mode::Fast as u8, pace.level().fps);
         (*view_w, *view_h) = asked_size(&window, o.store.config.stream_resolution(), choice.kind, &pace).unwrap_or((1920, 1080));
     }
     let start = Start { host_label: o.label.clone(), connect_label: o.label.clone(), mode: Mode::Fast, has444: false, paused: false, view_override: None };
@@ -291,6 +316,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         pairing: Arc::new(Asking { post: post.clone(), shared: shared.clone(), cancel: Mutex::default() }),
         sound: sound.clone(),
         clipboards: clipboards.clone(),
+        files: files.clone(),
         hevc: AtomicBool::new(choice.hevc),
         lan_allowed: o.lan_allowed,
         pairing_allowed: o.pairing_allowed,
@@ -299,6 +325,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let (tx, rx) = RenderQueue::channel();
     let busy = Arc::new(AtomicU64::new(0));
     let screen = Screen { stage: window.stage(), shm: window.shm.clone(), presentation: window.presentation.clone(), shared: shared.clone(), busy: busy.clone() };
+    let posted = post.clone();
     let paint = move || {
         let changed = post.clone();
         let r = picture::run(rx, choice.kind, screen, move |c| changed.send(News::Decoder(c)));
@@ -313,6 +340,8 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         shared: shared.clone(),
         tx: tx.clone(),
         desk,
+        post: posted,
+        asked_files: Instant::now(),
         sound,
         switch,
         asked_sharing: Instant::now(),
@@ -350,6 +379,9 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     // The user is done with it, whatever is left to do.
     drop(window);
     shared.finish_work(session::FINISH_LIMIT);
+    if let Some(f) = files {
+        f.finish();
+    }
     if shared.latency_active() {
         crate::viewer_log!("latency: {}", shared.latency.lock().unwrap().report_json());
     }
@@ -399,6 +431,9 @@ struct View {
     shared: Arc<Shared>,
     tx: Arc<RenderQueue<RenderCmd>>,
     desk: Arc<Desk>,
+    post: Post,
+    /// When the transfers were last looked at.
+    asked_files: Instant,
     sound: Option<Arc<Sound>>,
     switch: ClipboardSwitch,
     asked_sharing: Instant,
@@ -486,6 +521,7 @@ impl View {
             self.look_at_stats();
             self.check_pace(window);
             self.check_sharing(false);
+            self.look_at_files(window);
             self.look |= window.take_look_lost();
             if std::mem::take(&mut self.look) {
                 self.show_pointer(window)?;
@@ -588,12 +624,12 @@ impl View {
             _ => {}
         }
         m.on_event(e, corner, Instant::now());
-        Ok(!matches!(e, Event::Resized | Event::Locks { .. } | Event::Repeat { .. }))
+        Ok(!matches!(e, Event::Dropped | Event::Resized | Event::Locks { .. } | Event::Repeat { .. }))
     }
 
     fn menu_state(&self) -> MenuState {
         let sh = &self.shared;
-        MenuState {
+        let s = MenuState {
             host_name: sh.host_name.lock().unwrap().clone(),
             host_type: *sh.host_type.lock().unwrap(),
             connected: self.live(),
@@ -611,7 +647,39 @@ impl View {
             ctrl_as_cmd: self.keyboard.ctrl_as_cmd(),
             natural_scrolling: self.natural_scrolling,
             ..MenuState::default()
+        };
+        match &self.desk.files {
+            Some(f) => f.menu(s),
+            None => s,
         }
+    }
+
+    fn host_type(&self) -> Option<HostType> {
+        *self.shared.host_type.lock().unwrap()
+    }
+
+    /// Says how far the transfers are, and whether files can be dropped now.
+    fn look_at_files(&mut self, window: &mut Window) {
+        let Some(f) = &self.desk.files else { return };
+        window.take_files(!self.taken() && f.host_takes_files());
+        if self.asked_files.elapsed() < FILES_EVERY {
+            return;
+        }
+        self.asked_files = Instant::now();
+        if let Some(line) = f.progress(self.host_type()) {
+            self.note(&line);
+        }
+    }
+
+    /// Has another thread send files: the app they come from may take its time to name them.
+    fn send_files(&self, send: impl FnOnce(&Files) -> Result<(), String> + Send + 'static) {
+        let Some(f) = self.desk.files.clone() else { return };
+        let post = self.post.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = send(&f) {
+                post.send(News::File(Notice::Info(e)));
+            }
+        });
     }
 
     fn show_stats(&mut self, on: bool) {
@@ -681,6 +749,14 @@ impl View {
             Cmd::Disconnect => self.pause(true),
             Cmd::Connect => self.pause(false),
             Cmd::ToggleClipboard => self.switch_clipboard(window),
+            Cmd::SendFiles => self.send_files(Files::send_copied),
+            Cmd::ReceiveFiles => self.act(window, Action::PullFiles),
+            Cmd::CancelFiles => self.act(window, Action::CancelFiles),
+            Cmd::OpenReceived => {
+                if let Some(Err(e)) = self.desk.files.as_ref().map(|f| f.open_folder()) {
+                    self.note(&e);
+                }
+            }
             Cmd::PinBar => {
                 let on = !self.bar.pinned();
                 self.bar.pin(on, Instant::now());
@@ -927,7 +1003,7 @@ impl View {
         if let Some(q) = &mut self.question {
             let corner = window.stage().lock().unwrap().corner(picture::QUESTION);
             q.on_event(e, corner, Instant::now());
-            if !matches!(e, Event::Pointer(_) | Event::Resized | Event::Locks { .. } | Event::Repeat { .. }) {
+            if !matches!(e, Event::Pointer(_) | Event::Dropped | Event::Resized | Event::Locks { .. } | Event::Repeat { .. }) {
                 return Ok(());
             }
         }
@@ -936,6 +1012,11 @@ impl View {
         }
         match e {
             Event::Close => {}
+            Event::Dropped => {
+                if let Some(d) = window.take_drop() {
+                    self.send_files(|f| f.send_dropped(d.read()?));
+                }
+            }
             Event::Resized => {
                 self.observe_size(window);
                 self.look = true;
@@ -1041,7 +1122,11 @@ impl View {
                 self.shared.reconnect.store(true, Ordering::Relaxed);
                 self.shared.close_connection(s, LocalClose::Reconnect, None);
             }
-            // Files and sharper pictures come later.
+            Action::PullFiles | Action::CancelFiles => {
+                let Some(f) = &self.desk.files else { return self.note("File transfer is turned off in the settings") };
+                if a == Action::PullFiles { self.note(&f.pull(self.host_type())) } else { self.note(f.cancel()) }
+            }
+            // Sharper pictures come later.
             _ => self.note("This isn’t available on Linux yet"),
         }
     }
@@ -1058,6 +1143,12 @@ impl View {
             }
             News::PictureEnded(r) => return r.and(Err("the picture ended".into())),
             News::Pair(r) => self.ask_pairing(window, r),
+            News::File(n) => {
+                if let Some((text, log)) = files::told(n, self.host_type()) {
+                    crate::viewer_log!("files: {log}");
+                    self.note(&text);
+                }
+            }
         }
         Ok(())
     }
@@ -1144,8 +1235,8 @@ mod tests {
     fn what_the_processor_asks_for() {
         let card = Choice { kind: Kind::Vulkan, hevc: true };
         let none = Choice { kind: Kind::Processor, hevc: false };
-        assert_eq!(codec_caps(card, true, true), CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
-        assert_eq!(codec_caps(none, false, false), CAP_H264_420 | CAP_INPUT_EXT | CAP_CLIPBOARD | CAP_DISPLAYS);
+        assert_eq!(codec_caps(card, true, true, true), CAP_FILES | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
+        assert_eq!(codec_caps(none, false, false, false), CAP_H264_420 | CAP_INPUT_EXT | CAP_CLIPBOARD | CAP_DISPLAYS);
         assert_eq!(resolution(StreamResolution::Window, card.kind), StreamResolution::Window);
         for r in StreamResolution::ALL {
             assert_eq!(resolution(r, none.kind), StreamResolution::Max1920);

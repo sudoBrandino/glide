@@ -5,14 +5,17 @@
 //! viewer copied that is Glide, so the thread stays after the session for as long as the clipboard
 //! holds that content.
 
+use super::files::{listed, FILE_LISTS};
 use super::wl::{connect, wait, wait_until, Wake};
 use crate::clipboard::{png_trim, to_wire_text, LocalClip};
 use crate::host::clipboard::{Apply, ClipSync};
+use crate::host::files::OnClipboard;
 use crate::host::log;
 use crate::host::session::ClipboardTask;
 use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES};
 use std::io::{PipeReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -40,6 +43,8 @@ const RETRY: Duration = Duration::from_secs(1);
 const IDLE: Duration = Duration::from_secs(60);
 /// The app that content was copied in has to hand it over within this time.
 const READ_LIMIT: Duration = Duration::from_secs(5);
+/// The longest list of files, in bytes.
+const FILE_LIST_MAX: usize = CLIPBOARD_MAX_BYTES;
 /// An app that stops reading what it pastes is given up on after this long.
 const WRITE_STALL: Duration = Duration::from_secs(10);
 /// Pastes served at the same time.
@@ -356,17 +361,32 @@ impl Link {
         };
         let types = mimes(&offer);
         let concealed = types.iter().any(|t| t == SECRET);
-        if !sync.changed(marker, concealed) {
+        let list = FILE_LISTS.iter().find(|t| types.iter().any(|m| m == *t));
+        let announce = list.is_some() && sync.changed_to_files(marker, concealed);
+        if !announce && !sync.changed(marker, concealed) {
+            return Ok(());
+        }
+        let files = match list {
+            Some(l) => read_files(self.ask(&offer, l)?, &shared.ended),
+            None => Ok(Vec::new()),
+        };
+        let files = files.inspect_err(|e| log(&format!("clipboard: copied files not read: {e}")));
+        if announce && !files.as_ref().is_ok_and(|f| f.is_empty()) {
+            sync.files(files.unwrap_or_default(), marker);
+            return Ok(());
+        }
+        if files.is_ok_and(|f| !f.is_empty()) {
+            // File managers offer the paths as text too, which mean nothing on the other computer.
+            sync.unsent();
+            return Ok(());
+        }
+        if announce && !sync.not_files(concealed) {
             return Ok(());
         }
         let text = TEXT.iter().find(|t| types.iter().any(|m| m == *t)).copied();
         let png = types.iter().any(|t| t == PNG).then_some(PNG);
         for mime in text.into_iter().chain(png) {
-            let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-            offer.receive(mime.into(), w.as_fd());
-            self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))?;
-            drop(w);
-            let bytes = match read(r, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &shared.ended) {
+            let bytes = match self.receive(&offer, mime, &shared.ended)? {
                 Ok(b) => b,
                 Err(e) => {
                     log(&format!("clipboard: {mime} not sent: {e}"));
@@ -385,6 +405,40 @@ impl Link {
         sync.unsent();
         Ok(())
     }
+
+    /// Has the app that something was copied in hand it over.
+    fn ask(&self, offer: &ExtDataControlOfferV1, mime: &str) -> Result<PipeReader, String> {
+        let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+        offer.receive(mime.into(), w.as_fd());
+        self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))?;
+        Ok(r)
+    }
+
+    /// What it hands over, and one byte more than allowed if it is too much. The outer error: the
+    /// desktop is gone.
+    fn receive(&self, offer: &ExtDataControlOfferV1, mime: &str, ended: &AtomicBool) -> Result<Result<Vec<u8>, String>, String> {
+        Ok(read(self.ask(offer, mime)?, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, ended))
+    }
+}
+
+/// The files in a list that an app hands over, copied or dropped. A list that is too long is refused
+/// as a whole: cut off, its last path could name something else, such as the folder around it.
+pub fn read_files(r: PipeReader, ended: &AtomicBool) -> Result<Vec<PathBuf>, String> {
+    let list = read(r, FILE_LIST_MAX + 1, READ_LIMIT, ended)?;
+    if list.len() > FILE_LIST_MAX {
+        return Err("too many files at once".into());
+    }
+    Ok(listed(&list))
+}
+
+/// The files on the clipboard now.
+pub fn copied_files() -> Result<OnClipboard, String> {
+    let link = Link::new()?;
+    let Some(offer) = &link.state.offer else { return Ok(OnClipboard::default()) };
+    let types = mimes(offer);
+    let Some(list) = FILE_LISTS.iter().find(|t| types.iter().any(|m| m == *t)) else { return Ok(OnClipboard::default()) };
+    let paths = read_files(link.ask(offer, list)?, &AtomicBool::new(false))?;
+    Ok(OnClipboard { paths, concealed: types.iter().any(|t| t == SECRET) })
 }
 
 /// Reads until the end, `max` bytes, or `limit`.
@@ -452,6 +506,22 @@ mod tests {
         let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(own_marker(&v(&["text/plain", "application/x-glide-copy-7"])), Some(7 | OWN_MARKER));
         assert_eq!(own_marker(&v(&["text/plain", "application/x-glide-copy-x"])), None);
+    }
+
+    /// What copied and dropped files are both read with.
+    #[test]
+    fn a_list_of_files_that_is_too_long_is_refused_whole() {
+        let hand_over = |len: usize| {
+            let mut list = b"file:///a/b\r\nfile:///folder/".to_vec();
+            list.resize(len, b'x');
+            let (r, w) = std::io::pipe().unwrap();
+            paste(list.into(), w.into(), &Arc::new(AtomicUsize::new(0)));
+            read_files(r, &AtomicBool::new(false))
+        };
+        let all = hand_over(FILE_LIST_MAX).unwrap();
+        assert_eq!((all.len(), all[1].as_os_str().len()), (2, FILE_LIST_MAX - 20), "to the last byte");
+        assert_eq!(hand_over(FILE_LIST_MAX + 1), Err("too many files at once".into()));
+        assert_eq!(hand_over(FILE_LIST_MAX + 100_000), Err("too many files at once".into()));
     }
 
     #[test]

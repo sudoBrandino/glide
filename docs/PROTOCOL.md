@@ -1332,7 +1332,8 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
   (`0081;<hex time>;Glide;`) on every file and folder it creates, so Gatekeeper checks them on
   first open; Windows writes the Mark-of-the-Web stream `<file>:Zone.Identifier` with
   `[ZoneTransfer] ZoneId=3` (SmartScreen, Office Protected View). On file systems without
-  streams (FAT/exFAT) the mark is skipped and logged.
+  streams (FAT/exFAT) the mark is skipped and logged. Linux has no such mark; received files are
+  never made executable there.
 - Windows saves file types that Explorer acts on just by listing, selecting or previewing them
   (`.url`, `.lnk`, `.pif`, `.scf`, `.library-ms`, `.searchConnector-ms`, `.search-ms`,
   `.settingcontent-ms`, `.website`, `.appref-ms`, `.theme`, `.themepack`, `.deskthemepack`, `.msstyles`,
@@ -2610,7 +2611,7 @@ Broker → viewer:
 | `0x21` | Screen | `u64 prompt`, `u8 screen` (0–4, meaning as in §3.7), `u8 access` (0, 1 or 3, bits as in §3.7), `u8 reason` |
 | `0x22` | ScreenVideo | `u16 width`, `u16 height` — even, at most 3840 × 2160 (a larger display is scaled down). H.264 4:2:0, BT.709 limited. The next `Frame` is a keyframe |
 | `0x23` | Frame | `u64 prompt`, `u32 frame_id`, `u8 flags` (bit0 keyframe), then Annex-B bytes. The first one of every prompt number is a keyframe |
-| `0x24` | InputDropped | `u32 drop`, `u8 reason` — 0 too old, 1 too early, 2 another prompt |
+| `0x24` | InputDropped | `u32 drop`, `u8 reason` — 0 too old, 1 too early, 2 another prompt, 3 too many tries without an unlock; then `u16 seconds` follows. A viewer takes a reason that it doesn't know as well, ignores what follows it, and only says that input was lost |
 | `0x25` | KeyHeld | `u16 hid_usage` — this key was still down when the screen closed |
 | `0x26` | LockResult | `u8 state` — 0 the PC was locked again, 1 it couldn't be locked |
 
@@ -2761,6 +2762,13 @@ broker closes the inner connection.
   no `DropSeen` for it, because the broker dropped nothing. Pointer moves are left out without a message.
 - Service and helper have the same rule as the broker below: after the first input that they dropped, they drop
   everything until the broker passes `DropSeen` on. More input may already be on its way to them.
+- After `SecureAttention`, the service drops keys, clicks and the wheel in the same way until Windows has had half a
+  second to show the field. It leaves out pointer moves without a message.
+- After three tries without an unlock, the service drops keys and clicks for 5 seconds, then for 10 and 20, and
+  for 15 minutes after the sixth and each further one. A try is Enter, a click, or Space on a button after
+  something was typed. The count belongs to the Windows session, not to the connection. The viewer hears how
+  many seconds are left, sends nothing but pointer moves until then, and tells the person that the PC's own
+  keyboard works.
 - After it dropped an input, the broker sends `InputDropped` with a new `drop` number and drops every other
   input until `DropSeen` with that number arrives. The viewer sends `DropSeen` only after the quiet pause,
   never at once. So the rest of a password, a Tab or an Enter can't arrive behind a missing letter. The
@@ -2791,7 +2799,7 @@ it comes from the viewer, the agent or the broker.
 
 There is no answer: the next `Screen` shows whether it worked. That can also be the desktop, because Windows Hello or
 an account without a password may sign in on a key press alone. Then the desktop rule above applies, with its quiet
-pause. For locking the PC again, `ShowSignIn` counts as input from the viewer.
+pause. For locking the PC again, the key press counts as input from the viewer.
 
 **When the screen closes,** the broker sends `Screen {0, 0, 3, 0}`. For a `KeyHeld` after it, the viewer
 sends a normal release of that key in the normal session (§3). It never sends a press. `KeyHeld` can also come

@@ -341,7 +341,13 @@ func fuzzTests(vectorsDir docs: URL) {
     for i in 0..<(secure.isEmpty ? 0 : iters) {
         fuzzIteration = i
         let m = mutate(secure[rng.below(secure.count)], &rng, corpus: secure)
-        if let x = try? SecureFromBroker.decode(m) { secureOK += 1; if x.encoded != m { secureWrong += 1 } }
+        if let x = try? SecureFromBroker.decode(m) {
+            secureOK += 1
+            // Only behind a reason that nobody knows yet, anything can follow.
+            var new = false
+            if case .inputDropped(_, .other(4...)) = x { new = true }
+            if x.encoded != (new ? Data(m.prefix(6)) : m) { secureWrong += 1 }
+        }
         if let x = try? SecureToBroker.decode(m) { secureOK += 1; if x.encoded != m { secureWrong += 1 } }
     }
     check(secure.count > 100 && secureOK > 0 && secureWrong == 0, "fuzz: secure screens, \(secureOK) accepted, all encode to the same bytes")

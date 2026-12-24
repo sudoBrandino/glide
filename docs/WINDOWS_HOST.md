@@ -48,7 +48,9 @@ has its own pairing.
 
 ## Status
 
-First cut. It is built and unit-tested in CI. It has not yet had a live session on real hardware.
+Preview. Built and tested in CI. With 0.9.7, picture, sound, switching monitors, full screen, clipboard and
+files were also checked in live sessions between one Mac and one PC, but not administrator prompts or the
+lock screen.
 
 | Feature | Windows host | Mac viewer |
 |---|---|---|
@@ -59,7 +61,7 @@ First cut. It is built and unit-tested in CI. It has not yet had a live session 
 | Cursor shape and position | yes | yes |
 | Ping / Pong | yes | yes |
 | `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
-| Video over UDP on direct connections (§9), TCP as the fallback | yes | yes |
+| Video over UDP on direct connections (§9), TCP as the fallback; from 0.9.8 on | yes | yes |
 | Choosing the display to stream (§3.5) | yes | yes |
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
 | Sound (§3.2) | yes (WASAPI) | yes |
@@ -86,6 +88,11 @@ other can't handle.
   host reports it as the lock screen, shown but without input, so that nobody starts to type a
   password there: the user's programs could read its first keys. It also drops presses that arrive
   while such a screen is up, so this holds for older viewers too. Unlocking needs someone at the PC.
+- **Screen savers** run on a desktop of their own, where Windows refuses the host's input. When a viewer that
+  may control the PC uses the mouse or keyboard, the host ends the saver with a key of its own, and tries again
+  if it is still there. Nothing from the viewer goes to the saver, and nothing reaches the PC until the normal
+  desktop is back. If the saver asks for a password, Windows locks the PC. A saver that ignores the key stays,
+  and the viewer isn't told why.
 - **Administrator prompts on the normal desktop** (the secure desktop turned off in Windows) can be
   seen but not answered, and Glide doesn't point that out.
 - **Elevated windows:** Windows blocks input to windows running as administrator. The host
@@ -158,7 +165,8 @@ calls** is on for it. The Mac viewer uses 7421 when a target has no port. The fi
 rules are **Glide** (`Glide.exe`, TCP 7421) and, only while reverse connect is used, **Glide
 (reverse connect)** (`Glide.exe`, TCP 7420).
 
-The picture travels over UDP, from the PC's port 7421 to a port the Mac picks for the session. A lost
+With Glide 0.9.8 or later on both computers, the picture travels over UDP, from the PC's port 7421 to a
+port the Mac picks for the session; older versions use TCP. A lost
 packet then costs at most one frame instead of holding up everything behind it. No firewall rule is
 needed for that on the PC: it sends first, and Windows Firewall lets the answers in. Where UDP doesn't
 get through, the picture uses the TCP connection, as before; Glide tries UDP again now and then. The
@@ -226,7 +234,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 | Item | What it does |
 |---|---|
-| Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.6 or later on it |
+| Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.7 or later on it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
@@ -243,7 +251,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 The names and the order follow the Windows viewer's menu. The menu only lists what works with the
 computer you're connected to: a view-only managed session has nothing about input, and *Send to PC*
-needs a Windows PC. From Glide 0.9.6 on, the other computer says what it is; an older one is taken for
+needs a Windows PC. From Glide 0.9.7 on, the other computer says what it is; an older one is taken for
 a PC unless it was saved as a Mac or uses a Mac's port. The limits are for a slow or metered connection. They apply to every session, and are
 remembered. They work with a PC on Glide 0.9.4 or earlier too. The Connection and View menus in the
 menu bar have the same items.
@@ -307,7 +315,7 @@ either computer, the sound follows. Nothing has to be set up.
   own sound, and you hear it as an echo. Mute one of the two sessions.
 - To never send this PC's sound to anyone, set `"audio": {"enabled": false}` in its `host.json`.
 
-This needs Glide 0.9.6 or later on both computers.
+This needs Glide 0.9.7 or later on both computers.
 
 ### Clipboard
 
@@ -333,7 +341,7 @@ you connected stays where it is, and nothing over 16 MiB is sent.
 - In a session managed by Glide Cloud, the organization decides about each direction. Its audit log
   records the direction, the kind and the size, never the content.
 
-This needs Glide 0.9.6 or later on both computers. For files, see the next section.
+This needs Glide 0.9.7 or later on both computers. For files, see the next section.
 
 ### File transfer
 

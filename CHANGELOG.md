@@ -21,10 +21,15 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
   names and contents only when something there pastes them. Needs this version on both computers.
 - Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
-  `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard and choosing the display, in a window
-  with the same bar and menu as on Windows. So far it has run only against Glide's own test programs, not yet
-  against a real Mac or PC.
+  `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard, files and choosing the display, in a
+  window with the same bar and menu as on Windows. Tested with a Mac, not yet with a PC.
   [How to use it, and what doesn't work yet](docs/LINUX_HOST.md#control-another-computer).
+- Preview: a Linux computer being controlled takes files and folders, and gives those copied in its file
+  manager. Received ones go to `Glide` in the Downloads folder. While the computer is locked, nobody can fetch
+  them.
+  [More about files](docs/LINUX_HOST.md#files).
+- Preview: the picture of a Linux computer being controlled travels over UDP too, if the viewer can do that, and
+  its bitrate follows what the network can carry. The firewall needs no new rule.
 
 ### Changed
 
@@ -38,12 +43,15 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
-- Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold
-  up the installation.
 - Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
 - Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
   message is no longer cut off. Both follow when you change the window's width.
 - Windows viewer: the log says how a session went when you end it by closing the window, too.
+- Controlling a PC: a screen saver no longer gets in the way. Before, it ran on until somebody ended it at the
+  PC. Now it ends when you move the mouse, click or press a key. If it asks for a password, the PC is locked
+  then, as always.
+- Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold
+  up the installation.
 
 ### Security
 

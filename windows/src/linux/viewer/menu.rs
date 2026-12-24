@@ -21,7 +21,9 @@ fn offered(c: Cmd, card: bool) -> bool {
         C::PinBar | C::ToggleHud | C::RefreshPicture | C::Reconnect | C::Disconnect | C::Connect => true,
         C::ModeFast | C::ModeHybrid | C::ModeSharp | C::LatencyTest | C::ToggleRelativeMouse => false,
         C::Settings | C::SetUp | C::Connections | C::OpenMenu => false,
-        C::SendFiles | C::SendFolder | C::ReceiveFiles | C::CancelFiles | C::OpenReceived => false,
+        C::SendFiles | C::ReceiveFiles | C::CancelFiles | C::OpenReceived => true,
+        // Files and folders are copied the same way.
+        C::SendFolder => false,
         C::ToggleSecurityKeys | C::UsbDevice(_) | C::UsbInstall | C::UsbRepair | C::UsbStopSharing => false,
     }
 }
@@ -44,6 +46,10 @@ fn only(items: Vec<Item>, card: bool) -> Vec<Item> {
                     continue;
                 }
                 Item::Sub { label, enabled, items }
+            }
+            // Instead of a file dialog.
+            Item::Cmd { cmd: Cmd::SendFiles, label, checked, radio, enabled } => {
+                Item::Cmd { cmd: Cmd::SendFiles, label: label.replace("files to", "files copied here to").replace('…', ""), checked, radio, enabled }
             }
             i => i,
         };
@@ -148,9 +154,14 @@ mod tests {
         for has in ["Connected to Studio Mac", "Picture", "Stream resolution", "Match window", "Refresh picture", "Mac display mode", "Spotlight", "Ctrl as Command", "Clipboard sync", "Pin connection bar", "Stats overlay", "Disconnect"] {
             assert!(all.contains(has), "{has} is missing:\n{all}");
         }
-        for not in ["Stream mode", "4:4:4", "Settings", "Computers", "files", "USB", "Relative"] {
+        for not in ["Stream mode", "4:4:4", "Settings", "Computers", "Files", "USB", "Relative"] {
             assert!(!all.contains(not), "{not}:\n{all}");
         }
+        let files = to_text(&items(&MenuState { files_on: true, file_transfer: true, file_pull: true, ..state() }, true));
+        for has in ["Send files copied here to the Mac\n", "Receive files copied on the Mac", "Cancel file transfer", "Open received files folder"] {
+            assert!(files.contains(has), "{has} is missing:\n{files}");
+        }
+        assert!(!files.contains("older to"), "{files}");
         let slow = to_text(&items(&state(), false));
         assert!(!slow.contains("Stream resolution") && slow.contains("Refresh picture"), "{slow}");
         let pc = to_text(&items(&MenuState { host_type: Some(HostType::Windows), ..state() }, true));

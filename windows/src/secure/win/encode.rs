@@ -35,8 +35,9 @@ library!(Ole, "ole32.dll", {
 
 pub enum Work {
     Memory { session: Session, handle: u64 },
-    Encode(Picture),
-    Keyframe { session: Session, prompt: u64 },
+    /// true: as a whole one.
+    Encode(Picture, bool),
+    Keyframe { session: Session, watch: u32, prompt: u64 },
 }
 
 pub enum Done {
@@ -44,6 +45,8 @@ pub enum Done {
     Copied(Picture),
     /// true: it is a whole one.
     Encoded(Picture, bool, Vec<u8>),
+    /// Nothing comes of the last picture, or the last wish for a whole one, of this session.
+    Nothing(Session),
 }
 
 /// The helper's memory, for reading only.
@@ -69,22 +72,35 @@ impl Drop for Shared {
     }
 }
 
-/// Starts the thread that encodes. It never keeps whoever gives it work waiting: there is one picture on its way
+/// Starts the thread that encodes. For every `Encode` and every `Keyframe` it says `Encoded` or `Nothing` once: the
+/// session's next picture waits for that. It never keeps whoever gives it work waiting: there is one picture on its way
 /// at most, and wishes for whole ones are taken together. `done` returns false when nobody listens any more.
 pub fn start(done: impl Fn(Done) -> bool + Send + 'static, log: impl Fn(&str) + Send + 'static) -> Result<Sender<Work>> {
     let (give, work) = channel();
     let run = move || {
         let (mut state, mut said) = (State::default(), String::new());
         while let Ok(w) = state.next(&work) {
-            if let Some(Work::Encode(p)) = w {
+            let mut asked = match &w {
+                Some(Work::Encode(p, _)) => Some(p.session),
+                Some(Work::Keyframe { session, .. }) => Some(*session),
+                Some(Work::Memory { .. }) => None,
+                None => state.wanted,
+            };
+            if let Some(Work::Encode(p, _)) = w {
                 state.copy(p);
                 if !done(Done::Copied(p)) {
                     return;
                 }
+                // Another session's wish, for a stream that ends here.
+                if state.wanted.take().is_some_and(|s| !done(Done::Nothing(s))) {
+                    return;
+                }
             }
             match state.work(w) {
-                Ok(None) => {}
+                // Unless it comes a little later.
+                Ok(None) => asked = asked.filter(|s| state.wanted != Some(*s)),
                 Ok(Some((p, whole, data))) => {
+                    asked = None;
                     if !done(Done::Encoded(p, whole, data)) {
                         return;
                     }
@@ -99,6 +115,9 @@ pub fn start(done: impl Fn(Done) -> bool + Send + 'static, log: impl Fn(&str) + 
                     }
                 }
             }
+            if asked.is_some_and(|s| !done(Done::Nothing(s))) {
+                return;
+            }
         }
     };
     std::thread::Builder::new().name("encode".into()).spawn(run).map_err(|e| format!("thread: {e}"))?;
@@ -111,15 +130,15 @@ struct State {
     /// The latest picture. None: it couldn't be read.
     pixels: Option<Vec<u8>>,
     stream: Option<(Picture, Encoder)>,
-    /// Somebody wants a whole picture, and when the last one was made.
-    wanted: bool,
+    /// Who waits for a whole picture, and when the last one was made.
+    wanted: Option<Session>,
     last: Option<Instant>,
 }
 
 impl State {
     /// Waits for work. None: the time for a whole picture has come.
     fn next(&self, work: &Receiver<Work>) -> std::result::Result<Option<Work>, ()> {
-        let wait = if self.wanted { self.last.map_or(Duration::ZERO, |t| AGAIN.saturating_sub(t.elapsed())) } else { Duration::from_secs(3600) };
+        let wait = if self.wanted.is_some() { self.last.map_or(Duration::ZERO, |t| AGAIN.saturating_sub(t.elapsed())) } else { Duration::from_secs(3600) };
         match work.recv_timeout(wait) {
             Ok(w) => Ok(Some(w)),
             Err(RecvTimeoutError::Timeout) => Ok(None),
@@ -144,21 +163,23 @@ impl State {
                 self.memory = Some((session, Shared::new(handle)?));
                 return Ok(None);
             }
-            Some(Work::Keyframe { session, prompt }) => {
-                // The first picture of a window is a whole one anyway.
-                self.wanted |= self.stream.as_ref().is_some_and(|(p, _)| (p.session, p.prompt) == (session, prompt));
+            Some(Work::Keyframe { session, watch, prompt }) => {
+                // The first picture of a window, or for a connection, is a whole one anyway.
+                if self.stream.as_ref().is_some_and(|(p, _)| (p.session, p.watch, p.prompt) == (session, watch, prompt)) {
+                    self.wanted = Some(session);
+                }
                 return Ok(None);
             }
-            Some(Work::Encode(p)) => (p, self.wanted || self.stream.as_ref().is_none_or(|(old, _)| *old != p)),
+            Some(Work::Encode(p, whole)) => (p, whole || self.stream.as_ref().is_none_or(|(old, _)| *old != p)),
             None => {
-                self.wanted = false;
+                self.wanted = None;
                 let Some((p, _)) = self.stream else { return Ok(None) };
                 (p, true)
             }
         };
         let pixels = self.pixels.as_ref().ok_or("the picture can't be read")?;
         if whole {
-            (self.wanted, self.last) = (false, Some(Instant::now()));
+            self.last = Some(Instant::now());
             self.stream = Some((p, Encoder::new(p.size)?));
         }
         let (_, e) = self.stream.as_mut().expect("made above, or the same as before");

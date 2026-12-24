@@ -141,7 +141,7 @@ Next:
 - [x] **Glide Cloud managed mode:** SSO, policies, audit and relayed sessions without open ports
   ([ENTERPRISE.md](ENTERPRISE.md))
 - [x] **Reverse direction (preview):** a Mac viewer controlling a Windows host
-  ([WINDOWS_HOST.md](WINDOWS_HOST.md)); not yet tested on real hardware
+  ([WINDOWS_HOST.md](WINDOWS_HOST.md)); tested on one Mac and one PC
 - [ ] A self-hosted rendezvous or relay server for NAT traversal
 - [ ] **Security keys:** use a YubiKey plugged into the PC on the Mac (OTP works today; FIDO2, SSH/PIV and OpenPGP designs, blockers and plan in [SECURITY_KEYS.md](SECURITY_KEYS.md))
 - [ ] **USB redirection:** a USB device plugged into the PC (first a YubiKey) appears on the Mac as a real USB device, through usbipd-win on the PC and a virtual host controller on the Mac; needs Apple's `com.apple.developer.usb.host-controller-interface` entitlement. Design, protocol (PROTOCOL.md §8) and plan in [USB_REDIRECTION.md](USB_REDIRECTION.md)

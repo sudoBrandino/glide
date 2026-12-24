@@ -84,7 +84,7 @@ that part can't be tested here: the server has none. ◻
 3. **Sound and clipboard, UDP check, session bar and menu.**
 4. **Hardware decoding.** Needs a computer with a graphics card. It decides whether 4K is usable.
 5. **The app:** computer list, Settings, this computer, an entry in the launcher.
-6. **Then** sharp and hybrid mode, choosing displays, files, mouse capture.
+6. **Then** files, sharp and hybrid mode, mouse capture.
 
 ## Built so far
 
@@ -120,7 +120,9 @@ and on Sway without a screen, against `mock_host.py` and Glide's own Linux host:
 - Clipboard both ways: text and a 5.8 MB picture. What a password manager marks as secret isn't sent.
 
 All of this was seen on Omarchy, sound included (a pure tone without a gap); only the viewer's clipboard and UDP
-ran on Sway alone so far. Not yet: a real Mac or PC, a graphics card, a touchpad, two monitors.
+ran on Sway alone at first. On 2026-12-24 it also ran from Omarchy against a real Mac, over TCP: pairing, picture,
+keyboard, clipboard both ways, a file each way, sound and reconnecting. Not yet: a Windows PC, UDP with a Mac, a graphics card, a
+touchpad, two monitors.
 
 ## Open
 
@@ -131,6 +133,10 @@ ran on Sway alone so far. Not yet: a real Mac or PC, a graphics card, a touchpad
   step more, and waits twice as long each time that was too much (`linux/viewer/pace.rs`).
   Measured against Glide's own Linux host, with the viewer on one core that ten other programs shared for
   12 seconds: after 3 seconds it asked for 1280×720 at 30, and went back up when they had ended.
+- **Files** are sent by dropping them on the window or, instead of a file dialog, from the clipboard: a dialog
+  would need D-Bus and a portal, and every file manager can copy. Files copied on the other computer come with
+  Ctrl+Alt+Shift+V. They aren't put on this clipboard (PROTOCOL.md §6.7): on Wayland a pasted list names files
+  that exist already, so all of them would have to be fetched whenever any program looks at the clipboard.
 - **Clipboard sync** follows its switch in the menu, and the setting: the viewer looks at the config file
   once a second. A session that started with it off connects again to turn it on, if the switch was used.
   Turning it off counts at once, even if the setting can't be saved.

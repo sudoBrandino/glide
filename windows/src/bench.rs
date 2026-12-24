@@ -322,7 +322,7 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
         sharp_bytes as f64 / 1e6,
         refresh_frames,
         rect_frames,
-        json_opt((rect_frames > 0).then(|| rect_total as f64 / rect_frames as f64)),
+        json_opt((rect_frames > 0).then_some(rect_total as f64 / rect_frames as f64)),
         json_opt(percentile(&rect_area_frac, 50.0).map(|f| f * 100.0)),
         json_opt(percentile(&sharp_decode_ms, 50.0)),
         json_opt(sharp_decode_ms.iter().cloned().reduce(f64::max)),

@@ -6,8 +6,8 @@ up-to-date Arch Linux, Glide
 - lets your other computers control the PC ([how](#let-other-computers-in)), and
 - controls your other computers from it ([how](#control-another-computer)).
 
-Both have run only in a virtual machine and with Glide's own test programs so far: not yet with a real
-Mac or Windows PC on the other side, and not on a real graphics card.
+Both have run only in a virtual machine so far, with a real Mac on the other side: not yet with a Windows PC,
+and not on a real graphics card.
 
 ## Install
 
@@ -65,8 +65,31 @@ After that, the paired computer connects whenever you are logged in.
 | `glide host paired` | Lists the paired computers |
 | `glide host unpair NAME` | Removes one |
 
+From Glide 0.9.8 on, the picture travels over UDP, from this PC's port 7422, so a lost packet doesn't hold up
+the ones after it. That needs no firewall rule of its own: this PC sends first, and ufw lets the answers in.
+Where UDP doesn't get through, the picture uses the TCP connection. To keep everything on TCP, set
+`"udp": {"enabled": false}` in `~/.config/glide/host.json` and restart the host with
+`systemctl --user try-restart glide-host`.
+
 Settings, keys and pairings are in `~/.config/glide`, readable only by you. The log is
 `journalctl --user -u glide-host`; [what it contains and how to delete it](PRIVACY.md#linux-preview).
+
+### Files
+
+This needs Glide 0.9.8 or later on this PC. Files and folders go both ways, over the same encrypted
+connection as the picture:
+
+- **To this PC:** send them from the Mac or PC you sit at, as described for
+  [Windows](WINDOWS_HOST.md#file-transfer). They land in the folder `Glide` in this PC's Downloads folder.
+  Nothing is overwritten, every file is checked after it arrives, and Glide never opens one or makes it
+  executable. Linux has no mark for downloaded files, so nothing warns you when you open one.
+- **From this PC:** copy them in the file manager here, then paste them on a Windows PC, or press ⌃⌥⇧V on a Mac.
+- **While this PC is locked,** nobody can fetch the files copied here. A computer that was already connected when
+  you copied them can still paste them. On other desktops than Hyprland, Glide can't tell that the screen is
+  locked.
+- **To turn it off,** or to choose another folder, edit `~/.config/glide/host.json` and restart the host with
+  `systemctl --user try-restart glide-host`: `"files": {"enabled": false}`, `"files": {"receive": false}` to
+  send only, `"files": {"downloadDir": "~/Received"}`.
 
 ## Control another computer
 
@@ -95,10 +118,19 @@ the mouse to the middle of the window's upper edge for the bar with the menu, fu
 | Ctrl+Alt+Shift+A | Sound off or on |
 | Ctrl+Alt+Shift+H | Show frame rate, bandwidth and delays |
 | Ctrl+Alt+Shift+← or → | Show another of its displays |
+| Ctrl+Alt+Shift+V | Get the files copied on the other computer |
+| Ctrl+Alt+Shift+X | Cancel a file transfer |
 
 On a Mac, Ctrl acts as Command, so Ctrl+C copies as usual. The menu turns that off. What you copy on one
 computer can be pasted on the other; **Clipboard sync** in the menu turns that off, and
 `--no-clipboard` for one connection.
+
+**Files and folders:** drag them from a file manager onto the window, or copy them and choose **Files → Send
+files copied here** in the menu. The other computer saves them. Hyprland and Sway don't pass on drags from
+programs that run under Xwayland: copy there instead. To get files, copy them there and press
+Ctrl+Alt+Shift+V here. They land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
+never opens them or makes them executable. Nothing is overwritten. In `~/.config/glide/config.json`, `"file_transfer": false` turns
+all of this off, `"file_receive": false` only lets you send, and `"download_dir"` names another folder.
 
 **If Glide says HOST KEY CHANGED,** the other computer isn't the one you paired. If you reinstalled Glide
 there, `glide forget ADDRESS` lets you pair again. Otherwise somebody may be pretending to be it.
@@ -141,10 +173,10 @@ The firewall rules stay. `sudo ufw status numbered` lists them with the comment 
 
 When this PC is controlled:
 
-- **Works:** picture, keyboard, mouse and cursor, clipboard, the PC's sound, choosing which monitor the
+- **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound, choosing which monitor the
   other computer sees, and showing it that the PC is locked.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
-  text mode, file transfer, UDP video, GNOME, KDE and X11.
+  text mode, GNOME, KDE and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
   own (some games and design programs) and with a Hyprcursor-only theme: there it is part of the picture.
 - **After a restart** nobody can connect until someone has unlocked the disk and logged in at the PC.
@@ -153,11 +185,11 @@ When this PC is controlled:
 
 When it controls another computer:
 
-- **Works:** picture, keyboard, mouse and cursor, sound, clipboard, choosing the display, full screen and
+- **Works:** picture, keyboard, mouse and cursor, sound, clipboard, files, choosing the display, full screen and
   reconnecting by itself.
 - **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
   Without that, the processor does it, and Glide asks for at most 1920 pixels across and 60 frames a second.
-- **Not yet:** a list of your computers and a settings window, sharp text mode, file transfer, the relative
-  mouse for games, security keys and USB devices.
+- **Not yet:** a list of your computers and a settings window, sharp text mode, pasting files copied on the
+  other computer directly into a folder, the relative mouse for games, security keys and USB devices.
 - **After you close the window,** Glide keeps running as long as what you copied on the other computer is on
   the clipboard: on Wayland it would be gone otherwise. Ctrl+C in the terminal ends it.
