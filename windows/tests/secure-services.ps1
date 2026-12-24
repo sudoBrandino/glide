@@ -558,27 +558,33 @@ try {
 
     # ---- one account in two sessions ----
 
-    # Each has a pipe of its own, and Windows lets the account open both. The broker ends the wrong ones.
+    # Each has a pipe of its own, and Windows lets the account open both. The broker ends the wrong ones. Without the role for
+    # it, a server has two sessions at most. So it is the account at the screen that signs in once more, from away.
     $server = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
-    Set-ItemProperty $server fSingleSessionPerUser 0
-    Start-Session
-    $twice = Get-UserSessions
-    $good = Wait-For { (Get-Places user).Count -eq 2 }
+    $here = (Get-Process -Id $PID).SessionId
     $places = Get-Places user
-    Check 'signed in twice: two pipes' ($good -and $twice.Count -eq 2) "sessions $twice", "places $places"
+    logoff.exe (Get-UserSession)
+    $null = Wait-For { -not (Get-UserSessions).Count } 30
+    Set-ItemProperty $server fSingleSessionPerUser 0
+    Set-LocalUser -Name $env:USERNAME -Password $password
+    $its = (Probe admin 'status')[0]
+    Start-Session $env:USERNAME
+    $twice = Get-UserSessions $env:USERNAME
+    $good = Wait-For { (Get-Places admin).Count -eq 2 }
+    Check 'signed in twice: two pipes' ($good -and $twice.Count -eq 2 -and $twice -contains $here) "sessions $twice", "places $(Get-Places admin)"
     foreach ($s in $twice) {
         $r = Probe-System "in $s status"
-        Check "a program in session $s finds its own" ($r[0] -eq "list: Mac 2 $two") $r
-        $r = Probe-System "in $s viewer 2 2"
-        Check 'and a viewer there too' ($r -match 'screen OtherSession') $r
+        Check "a program in session $s finds its own" ($its -like 'list: Mac 1*' -and $r[0] -eq $its) ($r + $its)
+        $r = Probe-System "in $s viewer 1 2"
+        Check 'and a viewer there too' ($r -match $(if ($s -eq $here) { 'screen Desktop' } else { 'screen OtherSession' })) $r
     }
 
     # ---- somebody else gets a place that is free again ----
 
     # The one before never stops trying, from the session at the screen: that is another one, so nobody ever answers it.
+    $twice | Where-Object { $_ -ne $here } | ForEach-Object { logoff.exe $_ }
+    Check 'the second one signs out' (Wait-For { (Get-Places admin).Count -eq 1 -and (Get-UserSessions $env:USERNAME).Count -eq 1 } 30)
     $again = Start-Probe user 'again', '45'
-    $twice | ForEach-Object { logoff.exe $_ }
-    Check 'both sign out' (Wait-For { -not (Get-Places user).Count } 30)
     Start-Session glideother
     $s = (Get-UserSessions glideother)[0]
     $good = Wait-For { (Probe-System "in $s status")[0] -like 'list:*' } 30
