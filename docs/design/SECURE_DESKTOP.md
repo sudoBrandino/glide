@@ -595,14 +595,14 @@ Glide.
   malware can draw over them. The picture would have to come from the helper too.
 
 - **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
-  the last Enter: End, Shift+Home and Backspace, in the window that got the keys and only while that is in front on
-  the secure desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper
-  also sends Escape, which says no to a prompt but leaves the lock screen's field as it is, and after a new look it goes
-  round all buttons with Shift+Tab and does the same at each. While something else is open above the field, it
-  waits, and the next viewer gets no picture and no input until this is done. Otherwise the next person at the PC could finish it, or look at it with the eye beside the field. Caps
-  Lock comes back at the same time. The service gives the helper half a second for this before it ends it. If the
-  helper hangs or crashes, the letters stay in the field, as they do when someone walks away from the keyboard, until
-  Windows goes back to its clock.
+  the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
+  desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper also sends
+  Escape, which says no to a prompt but leaves the lock screen's field as it is. After a new look it goes round all
+  buttons with Shift+Tab and does the same at each. While something else is open above the field, it waits, and the
+  next viewer gets no picture and no input until this is done. Otherwise the next person at the PC could finish the
+  password, or look at it with the eye beside the field. Caps Lock comes back at the same time. The service gives the
+  helper half a second for this before it ends it. If the helper hangs or crashes, the letters stay in the field, as
+  they do when someone walks away from the keyboard, until Windows goes back to its clock.
 - **What is typed doesn't stay in memory.** The three programs wipe every block of memory that they free, and the
   buffers of their pipes after each message. When one of them crashes, it ends itself before Windows can write a
   report with its memory. The installer also puts `glide-secure.exe` on Windows' list of programs that are left out of
@@ -724,7 +724,8 @@ Each belongs to the stage that builds what it tests; nothing goes to the next st
 - The line on Windows 11: its colours in the copied picture, with Glide's 32 widest names, at 200 %, on several
   displays.
 - Typing slowly with Caps Lock on, with other keyboard layouts, and with *show password* open: what is on the screen,
-  and what is left when the Mac goes in the middle.
+  and what is left when the Mac goes in the middle. Also after a Tab, below an open flyout, and with a list of
+  accounts on the screen.
 - Windows 11: whether disconnecting locks the PC, also with only `AutoAdminLogon` set, and which windows
   input methods (for example Japanese) keep on the secure screens.
 - The switch from the per-user install on a PC with years of settings.
