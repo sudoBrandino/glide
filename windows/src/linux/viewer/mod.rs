@@ -682,7 +682,6 @@ impl View {
         });
     }
 
-
     fn show_stats(&mut self, on: bool) {
         self.stats = on;
         self.desk.store.lock().unwrap().update(|c| c.hud = on);
@@ -1015,7 +1014,7 @@ impl View {
             Event::Close => {}
             Event::Dropped => {
                 if let Some(d) = window.take_drop() {
-                    self.send_files(|f| f.send_listed(&d.read()?));
+                    self.send_files(|f| f.send_dropped(d.read()?));
                 }
             }
             Event::Resized => {

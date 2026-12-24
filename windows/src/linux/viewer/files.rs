@@ -9,7 +9,7 @@ use crate::host::linux::{clipboard, files::Desk};
 use crate::menu_model::MenuState;
 use crate::net::Sender;
 use crate::protocol::{FileMsg, HostType, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,9 +68,8 @@ impl Files {
         MenuState { files_on: true, file_transfer: self.host_takes_files(), file_pull: self.host_can(FILE_CAPS_SEND), files_busy: self.service.busy(), ..s }
     }
 
-    /// The list of files that came with a drop.
-    pub fn send_listed(&self, list: &[u8]) -> Result<(), String> {
-        let paths = crate::host::linux::files::listed(list);
+    /// The files that came with a drop.
+    pub fn send_dropped(&self, paths: Vec<PathBuf>) -> Result<(), String> {
         if paths.is_empty() {
             return Err("There are no files of this computer in that".into());
         }
@@ -170,7 +169,7 @@ mod tests {
         let on = Files::start(&Config::default(), |_| {}).unwrap();
         let s = on.menu(MenuState::default());
         assert!(s.files_on && !s.file_transfer && !s.file_pull && !s.files_busy, "nobody is connected");
-        assert!(on.send_listed(b"https://example.org/a.png\r\n").is_err());
+        assert!(on.send_dropped(Vec::new()).is_err());
         on.finish();
     }
 }

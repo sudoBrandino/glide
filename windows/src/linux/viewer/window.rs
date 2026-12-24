@@ -9,6 +9,7 @@ use crate::ui::session::Picture;
 use crate::viewer::session::CursorImage;
 use std::io::PipeReader;
 use std::os::fd::AsFd;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -38,9 +39,6 @@ const SCALE_LIMIT: Duration = Duration::from_millis(300);
 
 /// What dragged files are offered as.
 const FILE_LIST: &str = "text/uri-list";
-/// The longest list, in bytes, and how long the app it comes from may take to hand it over.
-const LIST_LIMIT: usize = 4 << 20;
-const DROP_LIMIT: Duration = Duration::from_secs(5);
 
 /// What happened in the window. Pointer positions are in logical units.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,8 +124,15 @@ struct Scroll {
     smooth: bool,
 }
 
-/// What is being dragged, or was dropped: whether it is a list of files.
-type Listed = AtomicBool;
+/// What is being dragged, or was dropped.
+#[derive(Default)]
+struct Offered {
+    /// It is a list of files.
+    files: AtomicBool,
+    /// The desktop and the app it comes from agreed that it can be dropped here. Only then an offer may
+    /// be finished; at any other time that is an error, which closes the window.
+    agreed: AtomicBool,
+}
 
 /// A list of files dropped on the window. Whoever dragged them is writing it.
 pub struct Dropped {
@@ -137,16 +142,16 @@ pub struct Dropped {
 }
 
 impl Dropped {
-    /// The list. The app it comes from may take its time.
-    pub fn read(self) -> Result<Vec<u8>, String> {
-        let list = clipboard::read(self.list, LIST_LIMIT, DROP_LIMIT, &AtomicBool::new(false));
+    /// The files. The app it comes from may take its time.
+    pub fn read(self) -> Result<Vec<PathBuf>, String> {
+        let files = clipboard::read_files(self.list, &AtomicBool::new(false));
         // For the app, that ends the drag.
-        if list.is_ok() && self.offer.version() >= 3 {
+        if files.is_ok() && self.offer.data::<Offered>().is_some_and(|o| o.agreed.load(Ordering::Relaxed)) {
             self.offer.finish();
         }
         self.offer.destroy();
         let _ = self.conn.flush();
-        list.map_err(|e| format!("Can’t read what was dropped: {e}"))
+        files.map_err(|e| format!("Can’t read what was dropped: {e}"))
     }
 }
 
@@ -628,7 +633,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
         use wl_data_device::Event as E;
         match ev {
             E::Enter { serial, id: Some(o), .. } => {
-                let files = s.takes_files && o.data::<Listed>().is_some_and(|l| l.load(Ordering::Relaxed));
+                let files = s.takes_files && o.data::<Offered>().is_some_and(|l| l.files.load(Ordering::Relaxed));
                 o.accept(serial, files.then(|| FILE_LIST.into()));
                 if o.version() >= 3 {
                     let copy = if files { wl_data_device_manager::DndAction::Copy } else { wl_data_device_manager::DndAction::None };
@@ -657,14 +662,20 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
         }
     }
     event_created_child!(State, wl_data_device::WlDataDevice, [
-        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, Listed::default()),
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, Offered::default()),
     ]);
 }
 
-impl Dispatch<wl_data_offer::WlDataOffer, Listed> for State {
-    fn event(_: &mut Self, _: &wl_data_offer::WlDataOffer, ev: wl_data_offer::Event, listed: &Listed, _: &Connection, _: &QueueHandle<Self>) {
-        if matches!(ev, wl_data_offer::Event::Offer { mime_type } if mime_type == FILE_LIST) {
-            listed.store(true, Ordering::Relaxed);
+impl Dispatch<wl_data_offer::WlDataOffer, Offered> for State {
+    fn event(_: &mut Self, _: &wl_data_offer::WlDataOffer, ev: wl_data_offer::Event, o: &Offered, _: &Connection, _: &QueueHandle<Self>) {
+        match ev {
+            wl_data_offer::Event::Offer { mime_type } if mime_type == FILE_LIST => o.files.store(true, Ordering::Relaxed),
+            // Older desktops send none.
+            wl_data_offer::Event::Action { dnd_action } => {
+                let agreed = matches!(dnd_action, WEnum::Value(a) if a == wl_data_device_manager::DndAction::Copy);
+                o.agreed.store(agreed, Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
 }
