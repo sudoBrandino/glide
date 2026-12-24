@@ -38,7 +38,7 @@ import Testing
         try autoreleasepool {
             // Nothing listens there: it opens its window and tries to connect.
             let s = ViewerSession(target: ViewerTarget(host: "127.0.0.1", port: 9), connectionID: nil, label: "PC", identity: .init(),
-                                  remap: false, forcePair: false, fullscreen: false, settings: ViewerConfig(), platform: "windows")
+                                  remap: false, forcePair: false, fullscreen: false, settings: ViewerConfig(), platform: "windows", kind: .windows)
             gone.session = s
             s.start()
             let video = try #require(s.window.contentView?.subviews.compactMap { $0 as? VideoView }.first)
