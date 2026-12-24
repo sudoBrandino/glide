@@ -666,7 +666,9 @@ Glide.
   because the helper hung or crashed after keys had gone to it, the service remembers that for the session. The next
   helper then starts as if it had typed into whatever is in front, and takes the last input in that session, as Windows
   says it, for somebody's at the PC: its viewer gets nothing until that is a minute ago and the field has been cleared.
-  So a connection that drops again and again doesn't start the minute anew. A prompt gets Escape then. This ends early
+  So a connection that drops again and again doesn't start the minute anew. Nor does the helper itself: Windows counts
+  its keys too, but it sends none while it waits, and once its keys for clearing are out, its last word is "clean".
+  Only a crash right in between costs another minute. A prompt gets Escape then. This ends early
   when the field itself has gone: neither of Windows' two programs runs in the unlocked session any more, the clock is
   back (it empties the field; seen on Server 2025), or nobody is signed in there. The clock is on the normal desktop,
   `Default`. Any other one, such as a screen saver's, says nothing about the field. Without a viewer the service looks
