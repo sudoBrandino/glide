@@ -178,6 +178,12 @@ check "turned off, as the .pkg of 0.5.0 to 0.9.6 can do" becomes "$AGENT" 0
 check "an update" pkg "$V3"
 show "after it" "$SYSAPP" "$AGENT"
 check "  macOS starts Glide at login again" starts_at_login "$AGENT"
+sudo /bin/bash "$ROOT/packaging/macos/uninstall.sh" --force >/dev/null || true
+sleep 3
+check "uninstalled (glide-uninstall): the package's LaunchAgent and app are gone" test ! -e "$AGENT" -a ! -e "$SYSAPP"
+check "the same version again" pkg "$V3"
+show "after it" "$SYSAPP" "$AGENT"
+check "  macOS starts Glide at login" starts_at_login "$AGENT"
 clear_all
 install_app "$V1" || true
 check "the .pkg over an install.sh install" pkg "$V2"
@@ -224,9 +230,8 @@ echo "== uninstalled, then the same version again"
 sleep 3
 check "install" install_app "$V1"
 show "after it" "$APP" "$PLIST"
-if [[ "$("$T/legacy" "$PLIST")" == 0 ]]; then
-  check "  says that Glide won't start at login" grep -q "macOS won't start it at your next login" "$T/out"
-fi
+check "  macOS starts Glide at login" starts_at_login "$PLIST"
+check "  no warning about the next login" no_warning
 check "the next version" install_app "$V2"
 check "  macOS starts Glide at login" starts_at_login "$PLIST"
 

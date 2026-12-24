@@ -1095,7 +1095,7 @@ uninstall() {
   managed_check
   LABEL="${OPT_LABEL:-$DEFAULT_LABEL}"
   check_sessions uninstall
-  local labels=() f="" l="" app="" cand=""
+  local labels=() f="" l="" app="" cand="" from="" own_item=0
   if [[ -n "$OPT_LABEL" ]]; then
     labels=("$OPT_LABEL")
   else
@@ -1114,6 +1114,12 @@ uninstall() {
     f="$HOME/Library/LaunchAgents/$l.plist"
     app="$(plutil -extract ProgramArguments.0 raw -o - "$f" 2>/dev/null || true)"
     [[ -n "$app" ]] && app="$(program_app "$app")"
+    # The login item that macOS reports is the app's own when launchd runs it as that (then the job
+    # has no plist as its path), or when this script's LaunchAgent isn't there and nothing runs.
+    # Otherwise it is the LaunchAgent's record (login_item_unregister): turned off, it would stay off
+    # when the same version is installed again.
+    from="$(agent_path "$l")" own_item=0
+    if [[ "$from" != *.plist && ( -n "$from" || ! -e "$f" ) ]]; then own_item=1; fi
     stop_agent "$l"
     rm -f "$f"
     ok "removed LaunchAgent $l"
@@ -1131,7 +1137,9 @@ uninstall() {
     if [[ -d "$app" ]]; then
       # The login item the app's setup window registers (stops that host too). Hosts before 0.3
       # don't know the flag; nothing to undo there.
-      "$app/Contents/MacOS/glide-host" --login-item off >/dev/null 2>&1 && ok "removed the login item"
+      if [[ $own_item == 1 ]]; then
+        "$app/Contents/MacOS/glide-host" --login-item off >/dev/null 2>&1 && ok "removed the login item"
+      fi
       if [[ "$app" == "$SELF_APP" ]] || { command -v brew >/dev/null && brew list --cask glide-host >/dev/null 2>&1; }; then
         info "the app was installed with Homebrew: remove it with  brew uninstall --cask glide-host"
       else
