@@ -1,6 +1,6 @@
 [package]
 name = "glide-client"
-version = "0.9.6"
+version = "0.9.7"
 edition = "2021"
 description = "Glide remote desktop viewer (Windows client)"
 license = "MIT"
@@ -139,6 +139,7 @@ features = [
     # The app's per-user named pipe to its host agent and sessions (win::pipe).
     "Win32_System_Pipes",
     "Win32_System_IO",
+    "Win32_System_JobObjects",              # the programs that the service starts (secure::win)
     "Win32_Security_Authorization",
     # Reverse connect: the app hands a Mac's accepted socket to the session it starts (win::reverse).
     "Win32_Networking_WinSock",

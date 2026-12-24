@@ -74,6 +74,17 @@ impl Access {
     }
 }
 
+/// Nobody opens this process but the service, to give it a handle, and that right is only the service's: with it,
+/// a program could take every handle out of here. Everyone else can at most see that the process runs.
+pub fn close_to_others() -> Result<()> {
+    use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE};
+    let see = (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE).0;
+    let access = Access::new(&format!("O:SYG:SYD:P(A;;{:#x};;;{})(A;;{see:#x};;;SY)(A;;{see:#x};;;BA)", PROCESS_DUP_HANDLE.0, super::SERVICE_SID))?;
+    let (_, acl) = access.parts()?;
+    // SAFETY: this process's own handle has every right; the list points into `access`.
+    super::ok(unsafe { SetSecurityInfo(GetCurrentProcess(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, None, None, Some(acl), None) }).map_err(|e| format!("access to this process: {e}"))
+}
+
 impl Drop for Access {
     fn drop(&mut self) {
         // SAFETY: allocated by Windows in `new`.
@@ -179,7 +190,7 @@ fn instance(name: &str, access: &Access, instances: u32, flags: u32) -> Result<H
     Ok(Handle(h))
 }
 
-fn connect(name: &str) -> windows::core::Result<Handle> {
+pub fn connect(name: &str) -> windows::core::Result<Handle> {
     // The other side may only learn who we are, not act as us.
     let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
     let wname = wide(name);
@@ -217,7 +228,8 @@ pub struct Conn {
 }
 
 impl Conn {
-    fn new(h: Handle) -> Result<Conn> {
+    /// For one end of a pipe that is open already.
+    pub fn new(h: Handle) -> Result<Conn> {
         Ok(Conn { h, end: event()?, write: Mutex::new(()) })
     }
 

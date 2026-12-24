@@ -92,6 +92,7 @@ fn to_broker(m: &ToBroker) -> (&'static str, Value) {
             }
         }
         ToBroker::DropSeen(drop) => ("DropSeen", json!({ "drop": drop })),
+        ToBroker::ShowSignIn => ("ShowSignIn", json!({})),
         ToBroker::NeedKeyframe(prompt) => ("NeedKeyframe", json!({ "prompt": prompt.to_string() })),
     }
 }

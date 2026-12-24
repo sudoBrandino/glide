@@ -1,0 +1,326 @@
+//! What the helper does with input from the viewer (docs/PROTOCOL.md §10.5): which of it counts, and what it becomes.
+//! Without Windows calls: `win::hands` asks Windows and sends the events.
+
+use super::helper::{Look, Program};
+use super::pipe_b::Tick;
+use super::wire::{Button, Input, MOD_ALT, MOD_ALTGR, MOD_CTRL, MOD_SHIFT};
+use crate::hid::HID_CAPSLOCK;
+use crate::host::input::{hid_to_key, KeyCode};
+
+/// Input that is this old when its turn comes is dropped. It waited behind something that hung. In ms.
+pub const LATE: Tick = 1000;
+/// Windows shows the new state of Caps Lock only a moment after the key was pressed. In ms.
+const SETTLE: Tick = 250;
+/// An accessibility menu that opens so soon after input was opened by it. In ms.
+const MENU: Tick = 2000;
+
+/// USB usages of the modifiers. The Windows keys are never pressed here, only released.
+const MODIFIERS: std::ops::RangeInclusive<u16> = 0xE0..=0xE7;
+const ENTER: [u16; 2] = [0x28, 0x58];
+
+/// One event for Windows. All those of one input go out in one call, so nothing gets between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Key(KeyCode, bool),
+    /// 0 to 65535 across the display.
+    Move(u16, u16),
+    Button(Button, bool),
+    Wheel(i16),
+}
+
+/// What Windows says right before the input would go out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Now {
+    pub at: Tick,
+    /// The number of the window that would get it. None: no window that may have any.
+    pub prompt: Option<u64>,
+    /// For a click or the wheel: the window under that point belongs to the same program.
+    pub hits: bool,
+    /// The line on the screen names this viewer: whoever sits at the PC can see who types.
+    pub line: bool,
+    pub caps: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Do {
+    /// Nothing. The viewer knows that input was dropped, or hears it soon.
+    Nothing,
+    /// Tell the viewer. Everything after it is dropped as well, until `seen`.
+    Drop,
+    Send(Vec<Event>),
+}
+
+#[derive(Debug, Default)]
+pub struct Hands {
+    /// The window that the service lets input go to; 0: none.
+    open: u64,
+    dropping: bool,
+    /// The window that has had input: before the first, all modifiers are released.
+    ready: u64,
+    /// This program switched Caps Lock off, and has to switch it on again.
+    caps: bool,
+    /// The last time that it was pressed here, and the state it has since.
+    pressed: Option<(Tick, bool)>,
+    /// The last input: on the helper's clock, and as Windows writes the time a process began.
+    last: Option<(Tick, u64)>,
+}
+
+impl Hands {
+    /// The service allows input to this window, and no other.
+    pub fn open(&mut self, prompt: u64) {
+        self.open = prompt;
+    }
+
+    /// Windows didn't take all of it.
+    pub fn failed(&mut self) {
+        self.dropping = true;
+    }
+
+    /// The viewer knows that input was dropped, or it is a new one.
+    pub fn seen(&mut self) {
+        self.dropping = false;
+    }
+
+    /// `at`: when the broker passed it on. `down`: whether this key is down now. `clock`: as in `last`.
+    pub fn input(&mut self, prompt: u64, at: Tick, input: Input, now: &Now, clock: u64, down: impl Fn(u16) -> bool) -> Do {
+        if self.dropping {
+            return Do::Nothing;
+        }
+        let right = prompt != 0 && prompt == self.open && now.prompt == Some(prompt);
+        let hits = now.hits || matches!(input, Input::KeyPress { .. } | Input::Pointer { .. });
+        // Ctrl+Alt+Del is the service's. If it comes here, something is wrong.
+        if !right || !now.line || !hits || now.at.saturating_sub(at) > LATE || input == Input::SecureAttention {
+            self.dropping = true;
+            return Do::Drop;
+        }
+        let mut events = vec![];
+        if self.ready != prompt {
+            // Someone may hold one from before: a held Alt turns a "y" into Alt+Y.
+            events.extend(MODIFIERS.filter(|m| down(*m)).filter_map(hid_to_key).map(|k| Event::Key(k, false)));
+            self.ready = prompt;
+        }
+        match input {
+            Input::KeyPress { usage, modifiers } => {
+                let Some(key) = key(usage) else { return Do::Nothing };
+                if ENTER.contains(&usage) {
+                    // It can be the last one that this desktop gets.
+                    events.extend(self.caps_back(now));
+                } else {
+                    // The viewer has worked its own Caps Lock into Shift.
+                    events.extend(self.caps_off(now));
+                }
+                let held: Vec<KeyCode> = [(MOD_CTRL, 0xE0), (MOD_SHIFT, 0xE1), (MOD_ALT, 0xE2), (MOD_ALTGR, 0xE6)].into_iter().filter(|(m, _)| modifiers & m != 0).filter_map(|(_, u)| hid_to_key(u)).collect();
+                events.extend(held.iter().map(|k| Event::Key(*k, true)));
+                events.extend([Event::Key(key, true), Event::Key(key, false)]);
+                events.extend(held.iter().rev().map(|k| Event::Key(*k, false)));
+            }
+            Input::Pointer { x, y } => events.push(Event::Move(x, y)),
+            Input::Click { x, y, button } => {
+                events.extend(self.caps_back(now));
+                events.extend([Event::Move(x, y), Event::Button(button, true), Event::Button(button, false)]);
+            }
+            Input::Wheel { x, y, dy } => events.extend([Event::Move(x, y), Event::Wheel(dy)]),
+            Input::SecureAttention => {}
+        }
+        self.last = Some((now.at, clock));
+        Do::Send(events)
+    }
+
+    /// The input is over, but the desktop is still there: puts Caps Lock back.
+    pub fn rest(&mut self, now: &Now) -> Vec<Event> {
+        if self.open != 0 && now.prompt == Some(self.open) && !self.dropping { vec![] } else { self.caps_back(now) }
+    }
+
+    fn caps_is_on(&self, now: &Now) -> bool {
+        self.pressed.filter(|(t, _)| now.at.saturating_sub(*t) < SETTLE).map_or(now.caps, |(_, on)| on)
+    }
+
+    fn press_caps(&mut self, now: &Now, on: bool) -> Vec<Event> {
+        self.pressed = Some((now.at, on));
+        hid_to_key(HID_CAPSLOCK).map(|k| [Event::Key(k, true), Event::Key(k, false)]).into_iter().flatten().collect()
+    }
+
+    fn caps_off(&mut self, now: &Now) -> Vec<Event> {
+        if !self.caps_is_on(now) {
+            return vec![];
+        }
+        self.caps = true;
+        self.press_caps(now, false)
+    }
+
+    fn caps_back(&mut self, now: &Now) -> Vec<Event> {
+        // On already: somebody at the PC did it.
+        if !std::mem::take(&mut self.caps) || self.caps_is_on(now) { vec![] } else { self.press_caps(now, true) }
+    }
+
+    /// The windows of an accessibility menu that the last input opened, to be closed: it keeps the picture and all
+    /// further input away. One that was there before is someone's at the PC. Once for each input.
+    pub fn menu(&mut self, look: &Look, at: Tick) -> Vec<u64> {
+        let Some((_, clock)) = self.last.filter(|(t, _)| at.saturating_sub(*t) <= MENU) else { return vec![] };
+        let all: Vec<u64> = look.windows.iter().filter(|(w, p)| *p == Some(Program::AccessibilityMenu) && w.began > clock).map(|(w, _)| w.id).collect();
+        if !all.is_empty() {
+            self.last = None;
+        }
+        all
+    }
+}
+
+/// The keypad's digits don't depend on Num Lock here: as keys of their own.
+fn key(usage: u16) -> Option<KeyCode> {
+    let vk = |vk| Some(KeyCode::Vk { vk, extended: false });
+    match usage {
+        0x59..=0x61 => vk(0x61 + usage - 0x59),
+        0x62 => vk(0x60),
+        0x63 => vk(0x6E),
+        _ => hid_to_key(usage),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::helper::Window;
+    use super::super::wire::key_allowed;
+    use super::*;
+
+    const T: Tick = 100_000;
+    const A: Input = Input::KeyPress { usage: 0x04, modifiers: 0 };
+    const ENTER_KEY: Input = Input::KeyPress { usage: 0x28, modifiers: 0 };
+
+    fn hands() -> Hands {
+        let mut h = Hands::default();
+        h.open(7);
+        h
+    }
+    fn now(at: Tick) -> Now {
+        Now { at, prompt: Some(7), hits: true, line: true, caps: false }
+    }
+    fn press(usage: u16) -> Vec<Event> {
+        let k = hid_to_key(usage).unwrap();
+        vec![Event::Key(k, true), Event::Key(k, false)]
+    }
+    fn send(h: &mut Hands, input: Input, now: Now) -> Do {
+        h.input(7, now.at, input, &now, 0, |_| false)
+    }
+
+    #[test]
+    fn only_the_window_that_the_viewer_saw_gets_it() {
+        for (what, prompt, open, n) in [
+            ("another number", 8, 7, now(T)),
+            ("another window is in front", 7, 7, Now { prompt: Some(8), ..now(T) }),
+            ("none is", 7, 7, Now { prompt: None, ..now(T) }),
+            ("the service doesn't allow it", 7, 0, now(T)),
+            ("no number", 0, 0, Now { prompt: Some(0), ..now(T) }),
+            ("too late", 7, 7, now(T + LATE + 1)),
+            ("nobody at the PC can see who types", 7, 7, Now { line: false, ..now(T) }),
+        ] {
+            let mut h = hands();
+            h.open(open);
+            assert_eq!(h.input(prompt, T, A, &n, 0, |_| false), Do::Drop, "{what}");
+            h.open(7);
+            assert_eq!(send(&mut h, A, now(T)), Do::Nothing, "{what}: nothing behind a missing letter");
+            h.seen();
+            assert_eq!(send(&mut h, A, now(T)), Do::Send(press(0x04)), "{what}");
+        }
+        assert_eq!(send(&mut hands(), Input::SecureAttention, now(T)), Do::Drop);
+    }
+
+    #[test]
+    fn nothing_goes_out_without_the_line_on_the_screen() {
+        let unnamed = Now { line: false, ..now(T) };
+        let at = |i| send(&mut hands(), i, unnamed);
+        for i in [A, Input::Pointer { x: 1, y: 2 }, Input::Click { x: 1, y: 2, button: Button::Left }, Input::Wheel { x: 1, y: 2, dy: 120 }] {
+            assert_eq!(at(i), Do::Drop, "{i:?}");
+        }
+    }
+
+    #[test]
+    fn a_click_needs_the_window_under_the_pointer() {
+        let miss = Now { hits: false, ..now(T) };
+        let click = Input::Click { x: 1, y: 2, button: Button::Right };
+        for i in [click, Input::Wheel { x: 1, y: 2, dy: -120 }] {
+            assert_eq!(send(&mut hands(), i, miss), Do::Drop);
+        }
+        assert_eq!(send(&mut hands(), Input::Pointer { x: 1, y: 2 }, miss), Do::Send(vec![Event::Move(1, 2)]));
+        assert_eq!(send(&mut hands(), click, now(T)), Do::Send(vec![Event::Move(1, 2), Event::Button(Button::Right, true), Event::Button(Button::Right, false)]));
+        assert_eq!(send(&mut hands(), Input::Wheel { x: 1, y: 2, dy: -120 }, now(T)), Do::Send(vec![Event::Move(1, 2), Event::Wheel(-120)]));
+    }
+
+    #[test]
+    fn a_key_goes_out_with_its_modifiers_and_nothing_stays_down() {
+        for usage in (0..=0xFF).filter(|u| key_allowed(*u)) {
+            for modifiers in 0..16 {
+                let Do::Send(all) = send(&mut hands(), Input::KeyPress { usage, modifiers }, now(T)) else { panic!("{usage:#x}") };
+                let mut down = vec![];
+                for e in &all {
+                    match e {
+                        Event::Key(k, true) => down.push(*k),
+                        Event::Key(k, false) => assert_eq!(down.pop(), Some(*k), "{usage:#x} {modifiers}"),
+                        e => panic!("{e:?}"),
+                    }
+                }
+                assert!(down.is_empty());
+                assert_eq!(all.len(), 2 + 2 * modifiers.count_ones() as usize);
+                for never in [0xE3, 0xE7, 0x46, 0x47, 0x53, 0x39, 0x65] {
+                    assert!(hid_to_key(never).is_none_or(|k| !all.contains(&Event::Key(k, true))), "{usage:#x}");
+                }
+            }
+        }
+        // Digits, whatever Num Lock says.
+        assert_eq!([0x59, 0x61, 0x62, 0x63].map(|u| key(u).unwrap()), [0x61, 0x69, 0x60, 0x6E].map(|vk| KeyCode::Vk { vk, extended: false }));
+    }
+
+    #[test]
+    fn modifiers_from_before_are_released_for_each_window() {
+        let mut h = hands();
+        let alt = |u| u == 0xE2 || u == 0xE3;
+        let up = |u| Event::Key(hid_to_key(u).unwrap(), false);
+        let first = [vec![up(0xE2), up(0xE3)], press(0x04)].concat();
+        assert_eq!(h.input(7, T, A, &now(T), 0, alt), Do::Send(first.clone()));
+        assert_eq!(h.input(7, T, A, &now(T), 0, alt), Do::Send(press(0x04)), "someone at the PC may press them again");
+        h.open(8);
+        assert_eq!(h.input(8, T, A, &Now { prompt: Some(8), ..now(T) }, 0, alt), Do::Send(first));
+    }
+
+    #[test]
+    fn caps_lock_is_off_while_typing_and_back_before_enter() {
+        let caps = || press(HID_CAPSLOCK);
+        let on = |t| Now { caps: true, ..now(t) };
+        let mut h = hands();
+        assert_eq!(send(&mut h, A, on(T)), Do::Send([caps(), press(0x04)].concat()));
+        // Windows still gives the old state, and later the new one.
+        assert_eq!(send(&mut h, A, on(T + SETTLE - 1)), Do::Send(press(0x04)));
+        assert_eq!(send(&mut h, A, now(T + SETTLE)), Do::Send(press(0x04)));
+        assert_eq!(send(&mut h, ENTER_KEY, now(T + SETTLE)), Do::Send([caps(), press(0x28)].concat()));
+        // A wrong password: again.
+        assert_eq!(send(&mut h, A, now(T + SETTLE + 1)), Do::Send([caps(), press(0x04)].concat()));
+        // The window goes: back once.
+        assert_eq!(h.rest(&now(T + 9000)), []);
+        assert_eq!(h.rest(&Now { prompt: None, ..now(T + 9000) }), caps());
+        assert_eq!(h.rest(&Now { prompt: None, ..now(T + 9999) }), []);
+        // Off all the time: never touched. Switched on at the PC meanwhile: it stays on.
+        let mut h = hands();
+        for i in [A, ENTER_KEY] {
+            assert_eq!(send(&mut h, i, now(T)).clone(), Do::Send(press(if i == A { 0x04 } else { 0x28 })));
+        }
+        send(&mut h, A, on(T));
+        assert_eq!(send(&mut h, ENTER_KEY, on(T + SETTLE)), Do::Send(press(0x28)));
+        // After a drop the person has to look again: until then the key is as it was.
+        send(&mut h, A, on(T + 5000));
+        h.input(9, T + 6000, A, &now(T + 6000), 0, |_| false);
+        assert_eq!(h.rest(&now(T + 6000)), caps());
+    }
+
+    #[test]
+    fn a_menu_that_the_viewer_opened_is_closed() {
+        let window = |id, began, p| (Window { id, pid: id as u32, began }, p);
+        let menu = Some(Program::AccessibilityMenu);
+        let look = |began| Look { winlogon: Some(true), windows: vec![window(1, 5, Some(Program::Lock)), window(2, began, menu), window(3, began, menu)], front: None };
+        let mut h = hands();
+        assert!(h.menu(&look(600), T).is_empty(), "no input at all");
+        h.input(7, T, A, &now(T), 500, |_| false);
+        assert!(h.menu(&look(400), T).is_empty(), "it was there before");
+        assert!(h.menu(&look(600), T + MENU + 1).is_empty(), "too long ago");
+        assert_eq!(h.menu(&look(600), T + MENU), [2, 3]);
+        assert!(h.menu(&look(600), T + MENU).is_empty(), "once");
+    }
+}

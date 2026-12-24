@@ -16,26 +16,19 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
-### Added
-
-- Mac, controlling a PC: send files and folders by dropping them on the session, and get the files copied on
-  the PC with ⌃⌥⇧V. Both are also under **Controls → Files**. They land in the *Glide* folder in
-  Downloads. A Windows PC that controls another PC can do this too, and can paste the other PC's
-  copied files into any folder. Needs this version on both computers.
-
 ### Changed
 
 - Mac, controlling a PC: the picture travels over UDP now, as it already does when a PC controls a Mac, so
   a lost packet no longer freezes it for a moment. That helps most over Wi-Fi and Tailscale. The bitrate
   follows what the network can carry, and where UDP doesn't get through, the picture uses TCP as before.
   Needs this version on both computers.
-- Mac, controlling a PC: ⌃⌥⇧V and ⌃⌥⇧X are session shortcuts now and are no longer sent to the PC.
 
-## [0.9.6] - 2026-12-24
+## [0.9.7] - 2026-12-24
 
 The Windows app has a new look, in every window. Controlling a PC from a Mac now has sound, a shared
-clipboard, a choice of the PC's monitors, and a mouse for games. Computers that run Omarchy can be
-controlled too, as a first preview. Protocol version 2 is unchanged.
+clipboard, files both ways, a choice of the PC's monitors, and a mouse for games. On the Mac, Glide starts
+at login again after an install or update. Computers that run Omarchy can be controlled too, as a first
+preview. Protocol version 2 is unchanged. (0.9.6 was not published; its changes are part of this version.)
 
 ### Added
 
@@ -61,6 +54,10 @@ controlled too, as a first preview. Protocol version 2 is unchanged.
 - Mac, controlling a PC: play/pause, next and previous on the keyboard control the PC while you use it.
   Volume and brightness stay with the Mac. Needs this version on both computers, and the
   Accessibility permission on the Mac.
+- Mac, controlling a PC: send files and folders by dropping them on the session, and get the files copied on
+  the PC with ⌃⌥⇧V. Both are also under **Controls → Files**. They land in the *Glide* folder in
+  Downloads. A Windows PC that controls another PC can do this too, and can paste the other PC's
+  copied files into any folder. Needs this version on both computers.
 
 ### Changed
 
@@ -98,9 +95,29 @@ controlled too, as a first preview. Protocol version 2 is unchanged.
   are. Before, Ctrl arrived as the Windows key unless you turned "Ctrl as Command" off. The Glide menu also
   leaves out what only a Mac has (*Mac display mode*, *Send to Mac*), and texts no longer say "the Mac".
   Needs this version on both computers.
+- Mac, controlling a PC: ⌃⌥⇧V and ⌃⌥⇧X are session shortcuts now and are no longer sent to the PC.
 
 ### Fixed
 
+- Mac: Glide ran after an install or update with `install.sh` or `glide-setup`, but often didn't start
+  again after the next restart or login, so the Mac couldn't be reached. The installer turned off its
+  own entry in macOS's login items. The installers of 0.5.0 to 0.9.5 can do this. Installing this
+  version puts it right: run the `install.sh` command from the [install guide](docs/INSTALL.md), or with
+  Homebrew `brew upgrade` and then `glide-setup` once. You don't have to pair again.
+- Mac: `install.sh` checks that macOS will start Glide at the next login, and says so if it won't. If you
+  turned Glide off in System Settings, the installer leaves that as it is.
+- Mac: when "Allow this computer to be controlled" is on but macOS won't start Glide at login, Glide now
+  says so in its menu, its main window and Settings. If you turned Glide off in System Settings, there is
+  a button to the right page. Until now it said that it starts at login.
+- Mac `.pkg`: for users who were logged in during the installation, the package could turn off its own
+  entry in macOS's login items in the same way. Glide then stopped right after the installation and didn't
+  start at login either. The packages of 0.5.0 to 0.9.5 can do this. Installing this version's package
+  over them puts it right.
+- Mac: uninstalling Glide and installing the same version again no longer leaves it off at login.
+- Windows viewer: closing the window right after pressing a key could hang for half a second, and the other
+  computer let go of the key only when the connection ended.
+- Windows: Settings and the installer said that with **Open Glide when I sign in** Glide waits in the
+  notification area. They now say what happens: its window opens.
 - Mac, controlling a PC: switching to full screen and back no longer stops the picture for a moment.
 - Mac, controlling a PC: Caps Lock on the PC no longer ends up the opposite of the Mac's, and the keypad
   types digits even if Num Lock was off on the PC. Needs this version on both computers.
@@ -128,6 +145,10 @@ controlled too, as a first preview. Protocol version 2 is unchanged.
 
 ### Security
 
+- Linux: a password that came from the other computer's password manager is removed from the clipboard
+  when the connection ends, if it is still there. Until now it stayed until something else was copied.
+- PC, controlling a Mac: while the Mac is locked, Ctrl+Alt+Shift+V no longer gets the files that were copied
+  on it before the lock. Unlock the Mac first.
 - Windows and Mac, controlling another computer: the names it gives itself and its monitors are cleaned of
   control characters before Glide shows them, and cut to 128 characters. That includes computer names that
   earlier versions saved, and those that come from Tailscale.
@@ -1440,8 +1461,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.6...HEAD
-[0.9.6]: https://github.com/sudoBrandino/glide/compare/v0.9.5...v0.9.6
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.7...HEAD
+[0.9.7]: https://github.com/sudoBrandino/glide/compare/v0.9.5...v0.9.7
 [0.9.5]: https://github.com/sudoBrandino/glide/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/sudoBrandino/glide/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/sudoBrandino/glide/compare/v0.9.2...v0.9.3

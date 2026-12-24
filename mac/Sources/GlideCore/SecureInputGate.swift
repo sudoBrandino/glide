@@ -108,6 +108,9 @@ public struct SecureInputGate: Sendable {
         pointerWaits = false
     }
 
+    /// Pressed here and not released yet. The next press of it is only an auto-repeat.
+    public func isDown(_ usage: UInt16) -> Bool { keys.contains(usage) }
+
     private static func isModifier(_ usage: UInt16) -> Bool { (0xE0 ... 0xE7).contains(usage) }
 
     private var modifiers: SecureInput.Modifiers? {

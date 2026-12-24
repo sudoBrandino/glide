@@ -3,10 +3,19 @@
 //! Windows. `GlideSecure` runs as SYSTEM, `GlideSecureBroker` as its own account without privileges.
 
 pub mod broker;
+mod encode;
 mod files;
+mod hands;
+mod helper;
 pub mod io;
+mod key;
+mod lib;
+mod line;
+mod program;
 mod scm;
 pub mod service;
+/// Public for the test program, which takes the place of the one that presses the key.
+pub mod start;
 mod wts;
 
 use windows::core::{Error, PCWSTR};
@@ -18,6 +27,8 @@ pub const BROKER: &str = "GlideSecureBroker";
 /// in CI).
 pub const SYSTEM_SID: &str = "S-1-5-18";
 pub const BROKER_SID: &str = "S-1-5-80-3393030058-3183954665-2114228310-3795664430-1133536673";
+/// Beside SYSTEM, only this service's own token has it. The helper's doesn't.
+pub const SERVICE_SID: &str = "S-1-5-80-3726564568-583041103-302910595-1673256545-865338083";
 /// For the user's programs: with a number from 1 to `pipe_a::PLACES` behind it, one for each session. `io::find`
 /// knows which. And for the broker.
 pub const PIPE_A: &str = r"\\.\pipe\GlideSecureBroker";
@@ -61,17 +72,24 @@ pub fn log(service: &str, text: &str) {
     }
 }
 
-/// `glide-secure.exe`: Windows starts it, once for each service.
+/// `glide-secure.exe`: Windows starts it, once for each service, and the service starts it in the user's session.
 pub fn main() -> std::process::ExitCode {
     use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
     // SAFETY: no pointers. Before anything else can load a library.
     if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_err() {
         return 3.into();
     }
-    let mut args = std::env::args_os().skip(1);
-    let started = match (args.next().as_deref().and_then(|a| a.to_str()), args.next()) {
-        (Some("--service"), None) => scm::start(SERVICE, service::run),
-        (Some("--broker"), None) => scm::start(BROKER, broker::run),
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    // A handle from the service, which passes its number.
+    let handle = |n: &str| n.parse::<usize>().ok().filter(|n| *n != 0).map(|n| windows::Win32::Foundation::HANDLE(n as *mut _));
+    let started = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--service"] => scm::start(SERVICE, service::run).map_err(|e| e.to_string()),
+        ["--broker"] => scm::start(BROKER, broker::run).map_err(|e| e.to_string()),
+        ["--helper", pipe, memory] => match (handle(pipe), handle(memory)) {
+            (Some(p), Some(m)) => helper::run(p, m),
+            _ => return 2.into(),
+        },
+        ["--key"] => key::run(),
         _ => return 2.into(),
     };
     if started.is_ok() { 0 } else { 1 }.into()

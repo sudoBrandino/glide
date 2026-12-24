@@ -138,6 +138,8 @@ struct State {
     changes: u64,
     /// Glide's content while it is on the clipboard.
     source: Option<ExtDataControlSourceV1>,
+    /// `source` is a secret of the viewer's.
+    secret: bool,
     pastes: Arc<AtomicUsize>,
     finished: bool,
 }
@@ -237,7 +239,8 @@ impl Link {
     }
 
     /// Runs until the session has ended and the clipboard holds nothing of it any more, or the
-    /// desktop is gone (Err).
+    /// desktop is gone (Err). A secret doesn't outlive the session, because the viewer can't clear it
+    /// any more: it goes with this connection to the desktop.
     fn run(&mut self, shared: &Shared, wake: &Wake, sync: &mut ClipSync) -> Result<(), String> {
         let mut seen = self.state.changes;
         loop {
@@ -245,7 +248,7 @@ impl Link {
             if self.state.finished {
                 return Err("the desktop ended the clipboard connection".into());
             }
-            if ended && self.state.source.is_none() {
+            if ended && (self.state.source.is_none() || self.state.secret) {
                 return Ok(());
             }
             if !ended {
@@ -287,6 +290,7 @@ impl Link {
                 types.into_iter().for_each(|t| source.offer(t));
                 self.device.set_selection(Some(&source));
                 self.state.source = Some(source);
+                self.state.secret = concealed;
                 sync.applied(n | OWN_MARKER);
             }
         }

@@ -260,7 +260,7 @@ identically:
 - **Dialing** (`--connect`, `connect` in `host.json`, or the setup window): it also keeps one
   outbound `NWConnection` to the PC and redials 2 s after it drops. The dialer stays idle while a
   session that came in through the listener is active, so there is one session at a time. The
-  viewer mirrors this (`windows/src/win/app.rs`, `both_round`): with the Mac's address it takes a
+  viewer mirrors this (`windows/src/viewer/session.rs`, `both_round`): with the Mac's address it takes a
   queued inbound connection first, else dials for 1.5 s, else waits 2 s for the Mac to dial in.
   Whichever direction the network allows connects.
 - Either way, the connection is handed to a new `Session`, and there is only one active session.
@@ -271,7 +271,8 @@ identically:
 
 ### Threads
 
-The viewer (`windows/src/win/app.rs`) runs these threads:
+The viewer (`windows/src/win/app.rs`; the session is in `windows/src/viewer/session.rs`, which has
+nothing of Windows in it) runs these threads:
 
 - **UI thread:** the Win32 window and message loop, raw keyboard and mouse input, a low-level
   keyboard hook that sends Win, Alt+Tab and similar keys to the host, the cursor, fullscreen,

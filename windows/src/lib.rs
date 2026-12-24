@@ -79,6 +79,9 @@ pub mod seckey;
 #[cfg(any(test, feature = "secure-screens"))]
 pub mod secure;
 #[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))] // what the window reads
+pub mod viewer;
+#[cfg(any(windows, test))]
 mod held_picture;
 #[cfg(any(windows, test))]
 mod render_queue;
