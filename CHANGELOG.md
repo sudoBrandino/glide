@@ -27,7 +27,7 @@ changed for them, not how. Delete empty subsections when the release is cut.
   on both computers.
 - Mac, controlling a PC: copy on one computer and paste on the other, text and images, both ways.
   Passwords from password managers aren't sent unless you turn that on in Settings → General.
-  **Controls → Clipboard Sync** turns all of it off. Needs this version on both computers.
+  **Controls → Clipboard Sync** turns it off. Needs this version on both computers.
 - Mac, controlling a PC: a relative mouse for games and 3D programs, under **Controls → Input** or with
   ⌃⌥⇧G. The view keeps turning instead of stopping at the edge of the picture. Needs this version on
   both computers.

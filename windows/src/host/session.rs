@@ -1343,7 +1343,14 @@ mod tests {
     fn managed_clipboards_follow_the_permissions_and_are_recorded() {
         use crate::cloud::{Direction, Permissions};
         let (to_host, to_viewer) = (("to_host", 6), ("to_viewer", 4));
-        for (clipboard, want) in [(Direction::Both, vec![to_viewer, to_host]), (Direction::ToHost, vec![to_host]), (Direction::ToViewer, vec![to_viewer]), (Direction::Off, vec![])] {
+        for (control, clipboard, want) in [
+            (true, Direction::Both, vec![to_viewer, to_host]),
+            (true, Direction::ToHost, vec![to_host]),
+            (true, Direction::ToViewer, vec![to_viewer]),
+            (true, Direction::Off, vec![]),
+            // View only: nothing toward the host, whatever the clipboard permission says.
+            (false, Direction::Both, vec![to_viewer]),
+        ] {
             let desk = Fake::default();
             desk.desk().copied_here = Some("here".into());
             let queue = Arc::new(AuditQueue::default());
@@ -1352,7 +1359,7 @@ mod tests {
                 viewer_key: [3; 32],
                 viewer_name: "test".into(),
                 user: crate::cloud::api::User { id: "usr_1".into(), email: "ada@example.com".into(), name: "Ada".into(), groups: None },
-                permissions: Permissions { control: true, clipboard, ..Permissions::default() },
+                permissions: Permissions { control, clipboard, ..Permissions::default() },
                 expires: Instant::now() + Duration::from_secs(60),
             };
             let mut v = Viewer::with(&desk, CAP_H264_420 | CAP_CLIPBOARD, Some(grant), Some(queue.clone()));
@@ -1367,9 +1374,9 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!(got, if clipboard.to_viewer() { vec!["here"] } else { vec![] }, "{clipboard:?}");
+            assert_eq!(got, if clipboard.to_viewer() { vec!["here"] } else { vec![] }, "control {control}, {clipboard:?}");
             let copied = desk.desk().copied.clone();
-            assert_eq!(copied, if clipboard.to_host() { vec!["viewer"] } else { vec![] }, "{clipboard:?}");
+            assert_eq!(copied, if control && clipboard.to_host() { vec!["viewer"] } else { vec![] }, "control {control}, {clipboard:?}");
             v.stop.store(true, Ordering::SeqCst);
             v.join();
             let events = crate::cloud::audit::tests::take(&queue);
@@ -1381,7 +1388,7 @@ mod tests {
                     (e["detail"]["direction"].as_str().unwrap().to_string(), e["detail"]["bytes"].as_u64().unwrap())
                 })
                 .collect();
-            assert_eq!(events.iter().map(|(d, n)| (d.as_str(), *n)).collect::<Vec<_>>(), want, "{clipboard:?}");
+            assert_eq!(events.iter().map(|(d, n)| (d.as_str(), *n)).collect::<Vec<_>>(), want, "control {control}, {clipboard:?}");
         }
     }
 
