@@ -465,11 +465,24 @@ func permissionTests() {
             && ManagedPermissions.hostMaySend(.file(.clip(clip: 1, items: 0)), p) && ManagedPermissions.hostMaySend(.file(listing(11)), p)
         let viewer = ManagedPermissions.hostAccepts(.file(.clipList(clip: 1)), p) == ok
             && ManagedPermissions.hostAccepts(.file(.clipFetch(id: 0xC000_0001, clip: 1, first: 0)), p) == ok
-        let wrongWay = ManagedPermissions.hostAccepts(.file(.clip(clip: 1, items: 0)), p) || ManagedPermissions.hostAccepts(.file(listing(11)), p)
+        // View only: none of the viewer's files, whatever the directions say.
+        let wrongWay = ManagedPermissions.hostAccepts(.file(.clip(clip: 1, items: 1)), p) || ManagedPermissions.hostAccepts(.file(listing(0)), p)
             || ManagedPermissions.hostMaySend(.file(.clipList(clip: 1)), p)
         let flag = ManagedPermissions.hostFileCapsFlags(p, receiveSetting: true, copiedFiles: true) & FileMessage.capsClip != 0
         check(host && viewer && !wrongWay && flag == ok && ManagedPermissions.viewerCaps([.fileClip], p).contains(.fileClip) == ok,
               "permissions: copied files with clipboard \(clipboard), files \(files)")
+    }
+    // The viewer's copied files (§6.8): control, and both allowed to go to the host.
+    for (control, clipboard, files, ok) in [(true, DataDirection.both, DataDirection.both, true), (true, .toHost, .toHost, true), (false, .both, .both, false),
+                                            (true, .toViewer, .both, false), (true, .both, .toViewer, false), (true, .off, .both, false), (true, .both, .off, false)] {
+        let p = CloudPermissions(control: control, clipboard: clipboard, files: files, audio: false)
+        let listing = { (st: UInt8) in FileMessage.clipListing(clip: 1, status: st, detail: "", totalBytes: 0, files: []) }
+        let gives = [FileMessage.clip(clip: 1, items: 1), listing(0)].allSatisfy { ManagedPermissions.viewerMaySend(.file($0), p) == ok && ManagedPermissions.hostAccepts(.file($0), p) == ok }
+        let asks = [FileMessage.clipList(clip: 1), .clipFetch(id: 0x4000_0001, clip: 1, first: 0)]
+            .allSatisfy { ManagedPermissions.viewerAccepts(.file($0), p) == ok && ManagedPermissions.hostMaySend(.file($0), p) == ok }
+        let nothing = [FileMessage.clip(clip: 1, items: 0), listing(11)].allSatisfy { ManagedPermissions.viewerMaySend(.file($0), p) }
+        check(gives && asks && nothing && ManagedPermissions.viewerCaps([.viewerFileClip], p).contains(.viewerFileClip) == ok,
+              "permissions: the viewer's copied files with control \(control), clipboard \(clipboard), files \(files)")
     }
     check(ManagedPermissions.hostFileCapsFlags(nil, receiveSetting: true, copiedFiles: true) == 7 && ManagedPermissions.hostFileCapsFlags(nil, receiveSetting: true) == 3,
           "copied files are announced only to a viewer that can paste them")

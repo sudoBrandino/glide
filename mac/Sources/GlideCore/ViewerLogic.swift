@@ -156,11 +156,12 @@ public struct ScrollAccumulator {
 /// The viewer's ClientHello (PROTOCOL.md §3): HEVC 4:2:0 and H.264, the features the viewer has, fast mode.
 public enum ViewerHello {
     /// `clipboard`: whether clipboard sync is on, and with it the privacy marks (PROTOCOL.md §5).
-    /// `files`: whether file transfer is on (§6). `udp`: whether the video may come over UDP (§9).
+    /// `files`: whether file transfer is on (§6). With both, files copied here can be pasted there (§6.8). `udp`: whether the video may come over UDP (§9).
     public static func caps(clipboard: Bool, files: Bool, udp: Bool) -> CodecCaps {
         var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState]
         if clipboard { c.formUnion([.clipboard, .clipboardPrivacy]) }
         if files { c.insert(.files) }
+        if clipboard && files { c.insert(.viewerFileClip) }
         if udp { c.insert(.udpVideo) }
         return c
     }

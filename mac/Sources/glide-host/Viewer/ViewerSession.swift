@@ -581,11 +581,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 ManagedViewer.shared.audit?.clipboard(sessionId: sid, toHost: toHost, image: image, bytes: bytes)
             }
         }
+        // Files copied here, to paste there (PROTOCOL.md §6.8).
+        s.onFiles = { [weak self] urls in if let urls { self?.files?.announce(urls) } else { self?.files?.withdraw() } }
+        s.takesFiles = { [weak self] in self?.files?.takesCopied == true }
+        s.mayAnnounceFiles = { [weak self] in self?.window.isKeyWindow == true && NSApp.isActive }
         clipSync = s
         s.start()
     }
 
     private func stopClipboard() {
+        if clipSync != nil { files?.revokeCopied() }
         clipSync?.stop()
         clipSync = nil
     }
@@ -613,6 +618,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 ManagedViewer.shared.audit?.files(sent: sent, sessionId: sid, count: t.files, bytes: t.bytes, names: t.names, partial: t.partial)
             }
         }
+        f.onLog = { viewerLog("files: \($0)") }
+        f.beforeListing = { [weak self] list in DispatchQueue.main.async { self?.clipSync?.look(); list() } }
         let name = label
         f.onNotice = { [weak self] n in
             switch n {
@@ -1801,6 +1808,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     fileprivate func windowBecameKey() {
         // Coming back to the session (a click on it, ⌘Tab) ends "keyboard released".
         if keyboardReleased && phase == .streaming { setKeyboardReleased(false) }
+        clipSync?.look()  // files copied in another app can be pasted there from now on
         // Modifiers already held when the window became key (⌘ still down after ⌘Tab, Shift
         // held while clicking in) produced no event here: send them now.
         if capturingKeys { keys.modifiersHeld() }

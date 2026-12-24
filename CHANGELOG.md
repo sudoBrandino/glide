@@ -18,6 +18,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
+- Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
+  names and contents only when something there pastes them. Needs this version on both computers.
 - Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
   `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard, files and choosing the display, in a
   window with the same bar and menu as on Windows. Tested with a Mac, not yet with a PC.

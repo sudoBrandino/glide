@@ -129,7 +129,7 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
         human_bytes(cfg.limits.max_total_bytes),
         cfg.limits.max_files
     );
-    let paste = Paste::new(cfg.limits, cfg.receive, on_paste_event);
+    let paste = Paste::new(paste::End::Viewer, cfg.limits, cfg.receive, on_paste_event);
     let service = Service::start(cfg, |n| {
         let Some(ctx) = CTX.get() else { return };
         if let Notice::Audit { session, sent, what } = n {
@@ -270,7 +270,7 @@ pub(super) fn shutdown() {
 /// Receive thread: a file message from the host.
 pub fn incoming(m: FileMsg) {
     let Some(c) = ctx() else { return };
-    if Paste::wants(&m) {
+    if c.paste.wants(&m) {
         if let FileMsg::Clip { items: 1.., .. } = m {
             if !super::clipboard::is_active() {
                 return; // like other clipboard contents while sync is off

@@ -1066,6 +1066,12 @@ mod tests {
         files_here: Vec<std::path::PathBuf>,
         /// They are marked as a secret.
         secret_here: bool,
+        /// This desk can promise files, and what it was given.
+        promises: bool,
+        promised: Option<crate::paste::Paste>,
+        /// How often the promise changed, and whether it was taken off at the end.
+        promise_changes: u32,
+        promise_stopped: bool,
         /// None = a platform without file transfer.
         downloads: Option<std::path::PathBuf>,
         cursor_scale: f32,
@@ -1162,6 +1168,22 @@ mod tests {
         }
         fn locked(&self) -> bool {
             self.screen().locked()
+        }
+        fn promise(&self, paste: crate::paste::Paste) -> Option<Result<Box<dyn crate::host::files::Promise>, String>> {
+            let mut d = self.desk();
+            d.promises.then(|| {
+                d.promised = Some(paste);
+                Ok(Box::new(self.clone()) as _)
+            })
+        }
+    }
+
+    impl crate::host::files::Promise for Fake {
+        fn changed(&self) {
+            self.desk().promise_changes += 1;
+        }
+        fn stop(&self) {
+            self.desk().promise_stopped = true;
         }
     }
 
@@ -1638,6 +1660,10 @@ mod tests {
         v: Viewer,
         service: crate::files::Service,
         paste: crate::paste::Paste,
+        send: crate::files::SendFn,
+        /// What the host asked for of the files copied on the viewer, whose side a test may set.
+        asked: Arc<Mutex<Vec<crate::protocol::FileMsg>>>,
+        copied: Arc<std::sync::OnceLock<crate::copied::Copied>>,
         notices: mpsc::Receiver<crate::files::Notice>,
         flags: Option<u32>,
         ended: Arc<AtomicBool>,
@@ -1646,6 +1672,10 @@ mod tests {
 
     impl Files {
         fn new(name: &str, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<Arc<AuditQueue>>) -> Files {
+            Files::with(name, caps, perms, audit, false)
+        }
+
+        fn with(name: &str, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<Arc<AuditQueue>>, promises: bool) -> Files {
             use crate::files::*;
             use crate::protocol::FileMsg;
             let dir = std::env::temp_dir().join(format!("glide-session-{name}-{}", std::process::id()));
@@ -1657,6 +1687,7 @@ mod tests {
             std::fs::write(dir.join("here/folder/a.txt"), "from the viewer").unwrap();
             let desk = Fake::default();
             desk.desk().downloads = Some(dir.join("there/in"));
+            desk.desk().promises = promises;
             desk.desk().files_here = vec![dir.join("there/note.txt")];
             let mut v = Viewer::with(&desk, CAP_H264_420 | caps, perms.map(grant), audit);
             let (tx, notices) = mpsc::channel();
@@ -1664,20 +1695,27 @@ mod tests {
                 ServiceConfig { download_dir: dir.join("here/in"), limits: Limits::default(), receive: true, mark: |_, _| Ok(()), host_role: false },
                 move |n| drop(tx.send(n)),
             );
-            let paste = crate::paste::Paste::new(Limits::default(), true, |_| {});
+            let paste = crate::paste::Paste::new(crate::paste::End::Viewer, Limits::default(), true, |_| {});
             let sealer = std::mem::replace(&mut v.sealer, Sealer::new(&unused_key()));
             let out = Sender::with_writer(Box::new(v.s.try_clone().unwrap()), None, sealer);
             let send: SendFn = Arc::new(move |m: &FileMsg, _| out.send_plaintext(&m.encode()));
             service.connected(send.clone(), None);
-            paste.connected(send, None);
-            Files { dir, desk, v, service, paste, notices, flags: None, ended: Arc::default(), reader: None }
+            paste.connected(send.clone(), None);
+            Files { dir, desk, v, service, paste, send, asked: Arc::default(), copied: Arc::default(), notices, flags: None, ended: Arc::default(), reader: None }
         }
 
         /// Reads messages up to the first frame, then goes on in the background.
         fn begin(&mut self) -> &mut Files {
             use crate::protocol::FileMsg;
-            let handle = |service: &crate::files::Service, paste: &crate::paste::Paste, m: FileMsg| match m {
-                m if crate::paste::Paste::wants(&m) => paste.on_message(m),
+            let (asked, copied) = (self.asked.clone(), self.copied.clone());
+            let handle = move |service: &crate::files::Service, paste: &crate::paste::Paste, m: FileMsg| match m {
+                m if paste.wants(&m) => paste.on_message(m),
+                m if matches!(m, FileMsg::ClipList { .. } | FileMsg::ClipFetch { .. }) || copied.get().is_some_and(|c| c.wants(&m)) => {
+                    asked.lock().unwrap().push(m.clone());
+                    if let Some(c) = copied.get() {
+                        c.on_message(m);
+                    }
+                }
                 m => service.on_message(m),
             };
             loop {
@@ -1768,6 +1806,134 @@ mod tests {
             .collect();
         let (sent, received) = (("session.file_sent".to_string(), 13, "note.txt".to_string()), ("session.file_received".to_string(), 15, "folder".to_string()));
         assert_eq!(events, [received, sent.clone(), sent]);
+    }
+
+    #[test]
+    fn files_copied_on_the_viewer_are_pasted_here() {
+        use crate::copied::Copied;
+        use crate::paste::{End, PasteError, ThreadWaiter};
+        use crate::protocol::{FileMsg, CAP_FILES, CAP_VIEWER_FILE_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_SEND, FILE_HOST_FETCH_ID_BIT};
+        let queue = Arc::new(AuditQueue::default());
+        let all = crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, ..Default::default() };
+        let mut f = Files::with("paste-here", CAP_CLIPBOARD | CAP_FILES | CAP_VIEWER_FILE_CLIP, Some(all), Some(queue.clone()), true);
+        let copied = Copied::start(End::Host, crate::files::Limits::default(), f.send.clone(), |_| {}).unwrap();
+        let _ = f.copied.set(copied.clone());
+        f.begin();
+        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_PASTE));
+        let paste = f.desk.desk().promised.clone().unwrap();
+
+        // Copying moves nothing, and nobody asks for the names.
+        copied.announce(vec![f.dir.join("here/folder")]);
+        f.desk.wait("the promise", |d| d.promise_changes == 1);
+        let (gen, clip) = paste.current().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(*f.asked.lock().unwrap(), []);
+
+        // A program here pastes.
+        let w = ThreadWaiter::new();
+        let l = paste.listing(gen, clip, &w).unwrap();
+        assert_eq!(l.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["folder", "folder\\a.txt"]);
+        assert_eq!(*f.asked.lock().unwrap(), [FileMsg::ClipList { clip }], "the names only");
+        let mut buf = [0; 99];
+        assert_eq!(paste.reader(&l, 1).unwrap().read(&mut buf, &w), Ok(15));
+        assert_eq!(&buf[..15], b"from the viewer");
+        let id = FILE_HOST_FETCH_ID_BIT | 1;
+        assert!(f.asked.lock().unwrap().contains(&FileMsg::ClipFetch { id, clip, first: 0 }));
+
+        // Something else is copied there.
+        copied.withdraw();
+        f.desk.wait("the promise is taken back", |d| d.promise_changes == 2);
+        assert_eq!(paste.current(), None);
+
+        // The session ends in the middle of a paste.
+        copied.announce(vec![f.dir.join("here/folder")]);
+        f.desk.wait("the promise", |d| d.promise_changes == 3);
+        let (gen, clip) = paste.current().unwrap();
+        let l = paste.listing(gen, clip, &w).unwrap();
+        f.end();
+        assert!(f.desk.desk().promise_stopped);
+        assert_eq!(paste.reader(&l, 1).unwrap().read(&mut buf, &w), Err(PasteError::Lost));
+        let events: Vec<_> = crate::cloud::audit::tests::take(&queue).iter().map(|e| serde_json::to_value(e).unwrap()).collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!((&events[0]["type"], &events[0]["detail"]["bytes"], &events[0]["detail"]["names"][0]), (&"session.file_received".into(), &15.into(), &"folder".into()));
+    }
+
+    /// Part of `files::tests::no_log_names_a_file`: the host's side of a whole session.
+    #[test]
+    #[ignore = "no_log_names_a_file runs it"]
+    fn telltale_session() {
+        use crate::copied::Copied;
+        use crate::files::{tests::TELLTALE, Limits, Notice};
+        use crate::paste::{End, ThreadWaiter};
+        use crate::protocol::{FileMsg, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP};
+        let mut f = Files::with(TELLTALE, CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP | CAP_VIEWER_FILE_CLIP, None, None, true);
+        let (here, there) = (f.dir.join(format!("here/{TELLTALE}.txt")), f.dir.join(format!("there/{TELLTALE}.txt")));
+        std::fs::write(&here, "from the viewer").unwrap();
+        std::fs::write(&there, "from the host").unwrap();
+        f.desk.desk().files_here = vec![there];
+        let copied = Copied::start(End::Host, Limits::default(), f.send.clone(), |_| {}).unwrap();
+        let _ = f.copied.set(copied.clone());
+        f.begin();
+        f.service.send_paths(vec![here.clone()]);
+        f.notice(|n| matches!(n, Notice::Sent { .. }));
+        f.service.pull().unwrap();
+        f.notice(|n| matches!(n, Notice::Received { .. }));
+        // One that arrives damaged.
+        let entry = crate::protocol::FileEntry { path: format!("{TELLTALE}.doc"), size: 1, mtime_ms: 0 };
+        for m in [
+            FileMsg::Offer { id: 99, total_bytes: 1, files: vec![entry] },
+            FileMsg::Chunk { id: 99, index: 0, offset: 0, data: vec![1] },
+            FileMsg::End { id: 99, index: 0, sha256: [0; 32] },
+        ] {
+            (f.send)(&m, false).unwrap();
+        }
+        // Pasted here, then changed there.
+        let paste = f.desk.desk().promised.clone().unwrap();
+        copied.announce(vec![here.clone()]);
+        f.desk.wait("the promise", |d| d.promise_changes == 1);
+        let (gen, clip) = paste.current().unwrap();
+        let w = ThreadWaiter::new();
+        let l = paste.listing(gen, clip, &w).unwrap();
+        let mut buf = [0; 99];
+        assert_eq!(paste.reader(&l, 0).unwrap().read(&mut buf, &w), Ok(15));
+        std::fs::write(&here, "something else now").unwrap();
+        assert!(paste.reader(&l, 0).unwrap().read(&mut buf, &w).is_err());
+        f.end();
+    }
+
+    #[test]
+    fn the_viewers_copied_files_follow_what_both_sides_and_the_session_allow() {
+        use crate::cloud::{Direction, Permissions};
+        use crate::protocol::{FileMsg, CAP_FILES, CAP_VIEWER_FILE_CLIP, FILE_CAPS_PASTE};
+        let all = CAP_CLIPBOARD | CAP_FILES | CAP_VIEWER_FILE_CLIP;
+        let p = |control, clipboard, files| Some(Permissions { control, clipboard, files, ..Default::default() });
+        use Direction::*;
+        for (name, caps, perms, desk, want) in [
+            ("yes", all, None, true, true),
+            ("this desk can't", all, None, false, false),
+            ("older viewer", CAP_CLIPBOARD | CAP_FILES, None, true, false),
+            ("no clipboard", CAP_FILES | CAP_VIEWER_FILE_CLIP, None, true, false),
+            ("to host", all, p(true, ToHost, ToHost), true, true),
+            ("clipboard to viewer", all, p(true, ToViewer, Both), true, false),
+            ("files to viewer", all, p(true, Both, ToViewer), true, false),
+            ("view only", all, p(false, Both, Both), true, false),
+        ] {
+            let mut f = Files::with(&format!("viewer-{}", name.replace([' ', '\''], "-")), caps, perms, None, desk);
+            f.begin();
+            assert_eq!(f.flags.unwrap() & FILE_CAPS_PASTE != 0, want, "{name}");
+            // A viewer that announces anyway, whatever it was told.
+            (f.send)(&FileMsg::Clip { clip: 1, items: 1 }, false).unwrap();
+            if want {
+                f.desk.wait(name, |d| d.promise_changes == 1);
+            } else {
+                thread::sleep(Duration::from_millis(100));
+                let promised = f.desk.desk().promised.clone();
+                assert_eq!(promised.and_then(|p| p.current()), None, "{name}");
+                assert_eq!(f.desk.desk().promise_changes, 0, "{name}");
+            }
+            assert_eq!(*f.asked.lock().unwrap(), [], "{name}");
+            f.end();
+        }
     }
 
     #[test]

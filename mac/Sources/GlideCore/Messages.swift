@@ -43,6 +43,9 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let fileClip = CodecCaps(rawValue: 1 << 20)
     /// The viewer understands HostState (§3.7).
     public static let hostState = CodecCaps(rawValue: 1 << 21)
+    /// The viewer announces files copied on its Mac, to paste on the host (§6.8). Means nothing
+    /// without `clipboard` and `files`.
+    public static let viewerFileClip = CodecCaps(rawValue: 1 << 22)
     /// USB redirection (§8): the viewer understands UsbCaps and the device-channel messages.
     public static let usb = CodecCaps(rawValue: 1 << 18)
 }
@@ -108,6 +111,8 @@ public enum FileMessage: Equatable, Sendable {
     public static let capsSend: UInt32 = 1 << 1
     /// The host announces copied files (§6.7).
     public static let capsClip: UInt32 = 1 << 2
+    /// The host can paste the viewer's copied files (§6.8).
+    public static let capsPaste: UInt32 = 1 << 3
     /// Largest FileChunk payload.
     public static let chunkMax = 256 * 1024
     /// A sender keeps at most this many chunk bytes unacknowledged (protocol maximum).
@@ -122,6 +127,9 @@ public enum FileMessage: Equatable, Sendable {
     /// Fetches of copied files (§6.7): the viewer picks ids with bits 31 and 30 set.
     public static let fetchIdBits: UInt32 = 0xC000_0000
     public static func isFetchId(_ id: UInt32) -> Bool { id > fetchIdBits }
+    /// The same the other way round (§6.8): the host picks ids with bit 30 set and bit 31 clear.
+    public static let hostFetchIdBit: UInt32 = 0x4000_0000
+    public static func isHostFetchId(_ id: UInt32) -> Bool { id > hostFetchIdBit && id < hostIdBit }
 
     private static func writeEntries(_ files: [FileEntry], _ w: inout ByteWriter) {
         w.u32(UInt32(files.count))

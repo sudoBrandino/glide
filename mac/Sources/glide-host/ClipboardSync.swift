@@ -39,9 +39,13 @@ final class ClipboardSync: @unchecked Sendable {
     /// Called after each transfer (managed sessions: the audit event; never the contents).
     /// `toHost`: to the computer being controlled, whichever end this is.
     var onTransfer: ((_ toHost: Bool, _ image: Bool, _ bytes: Int) -> Void)?
-    /// Set before `start` if the viewer can paste files copied here (§6.7): called on the main
-    /// thread with the files, and with nil once something else replaced them.
+    /// Set before `start` if the peer may be able to paste files copied here (§6.7, §6.8): called on
+    /// the main thread with the files, and with nil once something else replaced them.
     var onFiles: ((_ copied: [URL]?) -> Void)?
+    /// Whether the peer can paste them. Until then they are treated like any content that can't go.
+    var takesFiles: () -> Bool = { true }
+    /// Whether it may be told about them right now (`CopiedFilesGate`).
+    var mayAnnounceFiles: () -> Bool = { true }
 
     // Main-thread state.
     private var echo = ClipboardEchoGuard()
@@ -52,8 +56,7 @@ final class ClipboardSync: @unchecked Sendable {
     /// copy in progress: it counts as a clear only if the next poll still finds it empty.
     private var emptyMarker: Int?
     private var stopped = false
-    /// The viewer was told about copied files that are still on the pasteboard.
-    private var filesAnnounced = false
+    private var copiedFiles = CopiedFilesGate()
 
     init(peer: Peer, privacyNegotiated: Bool, syncConcealed: Bool = false, allowSend: Bool = true, allowReceive: Bool = true,
          pasteboard: NSPasteboard = .general, send: @escaping (ClipboardData) -> Void) {
@@ -120,29 +123,44 @@ final class ClipboardSync: @unchecked Sendable {
             stopped = true
             timer?.invalidate()
             timer = nil
+            // Sync was turned off: the computer controlled from here no longer has them to paste.
+            if case .host = peer { step(copiedFiles.replaced()) }
         }
     }
 
     // MARK: Local -> peer
 
+    /// Look at the pasteboard now rather than at the next poll. Main thread.
+    func look() { if timer != nil { poll() } }
+
+    private func step(_ s: CopiedFilesGate.Step) {
+        switch s {
+        case .none: break
+        case let .announce(urls):
+            echo.forget()  // the peer's clipboard has them now
+            log("-> \(peerName): \(urls.count) copied file(s) or folder(s) announced")
+            onFiles?(urls)
+        case .withdraw: onFiles?(nil)
+        }
+    }
+
     private func poll() {
         let pb = pasteboard
         let marker = pb.changeCount
-        guard !stopped, echo.changed(marker: marker) else { return }
+        guard !stopped else { return }
+        step(copiedFiles.look(marker: marker, keyboard: mayAnnounceFiles()))
+        guard echo.changed(marker: marker) else { return }
         let t0 = Date()
-        let content = ClipboardPasteboard.read(pb, syncConcealed: syncConcealed, files: onFiles != nil)
+        let content = ClipboardPasteboard.read(pb, syncConcealed: syncConcealed, files: onFiles != nil && takesFiles())
         if Date().timeIntervalSince(t0) > 0.5 {
             log(String(format: "reading the pasteboard took %.1f s (privacy alert or huge content?)", Date().timeIntervalSince(t0)))
         }
         guard pb.changeCount == marker else { return }
         if let urls = content?.fileURLs {
-            echo.forget()
-            filesAnnounced = true
-            log("-> \(peerName): \(urls.count) copied file(s) or folder(s) announced")
-            onFiles?(urls)
-            return
+            return step(copiedFiles.copied(urls, marker: marker, keyboard: mayAnnounceFiles()))
         }
-        if content != .clear || emptyMarker == marker { withdrawFiles() }
+        // One empty read may be a copy in progress (`emptyMarker`).
+        if content != .clear || emptyMarker == marker { step(copiedFiles.replaced()) }
         guard let content else { return }
         if case .clear = content {
             guard emptyMarker == marker else { emptyMarker = marker; echo.recheck(); return }
@@ -168,12 +186,6 @@ final class ClipboardSync: @unchecked Sendable {
                 DispatchQueue.main.async { deliver(result) }
             }
         } else { deliver(content.message(seq: seq, maxBytes: maxBytes)) }
-    }
-
-    private func withdrawFiles() {
-        guard filesAnnounced else { return }
-        filesAnnounced = false
-        onFiles?(nil)
     }
 
     private func nextSeq() -> UInt32 {
@@ -205,7 +217,7 @@ final class ClipboardSync: @unchecked Sendable {
                         return log("<- \(peerName): \(data.summary) not applied (can't mark it concealed)")
                     }
                     echo.didApply(hash: hash, marker: marker)
-                    withdrawFiles()
+                    step(copiedFiles.replaced())
                     log("<- \(peerName): \(data.summary)")
                     transferred(data, sent: false)
                 }

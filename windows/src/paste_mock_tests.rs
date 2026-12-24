@@ -109,7 +109,7 @@ fn mock(name: &str, files: &[(&str, usize)], args: &[&str], caps: u32) -> Mock {
     };
     let hello = ClientMsg::ClientHello { version: PROTOCOL_VERSION, codec_caps: caps, view_w: 640, view_h: 480, mode: 0, max_fps: 60, client_name: "test".into() };
     let mut conn = Connection::from_stream(stream, &auth, &hello).expect("connect");
-    let paste = Paste::new(Limits::default(), true, |_| {});
+    let paste = Paste::new(crate::paste::End::Viewer, Limits::default(), true, |_| {});
     let sender = conn.sender.clone();
     let send: SendFn = Arc::new(move |m: &FileMsg, _| sender.send_plaintext(&m.encode()));
     paste.connected(send, None);
@@ -129,7 +129,7 @@ fn mock(name: &str, files: &[(&str, usize)], args: &[&str], caps: u32) -> Mock {
             });
             match m {
                 FileMsg::Caps { flags, .. } => p.set_caps(flags),
-                m if Paste::wants(&m) => p.on_message(m),
+                m if p.wants(&m) => p.on_message(m),
                 _ => {}
             }
         }

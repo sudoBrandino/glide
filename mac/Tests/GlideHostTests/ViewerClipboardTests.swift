@@ -64,6 +64,10 @@ import Testing
         var sync: ClipboardSync!
         var sent: [ClipboardData] = []
         var transfers: [String] = []
+        /// What the other computer was told about copied files, and whether the session window has the keyboard.
+        var files: [String] = []
+        var keyboard = true
+        var takesFiles = true
 
         init(_ peer: ClipboardSync.Peer, privacy: Bool = true, secrets: Bool = false, send: Bool = true, receive: Bool = true) {
             pasteboard.clearContents()
@@ -73,7 +77,17 @@ import Testing
             sync.onTransfer = { [weak self] toHost, image, bytes in
                 MainActor.assumeIsolated { self?.transfers.append("\(toHost ? "to host" : "to viewer") \(image ? "image" : "text") \(bytes)") }
             }
+            sync.onFiles = { [weak self] urls in
+                MainActor.assumeIsolated { self?.files.append(urls.map { $0.map(\.lastPathComponent).joined(separator: " ") } ?? "gone") }
+            }
+            sync.takesFiles = { [weak self] in MainActor.assumeIsolated { self?.takesFiles == true } }
+            sync.mayAnnounceFiles = { [weak self] in MainActor.assumeIsolated { self?.keyboard == true } }
             sync.start()
+        }
+
+        func copyFiles(_ names: String...) {
+            pasteboard.clearContents()
+            pasteboard.writeObjects(names.map { URL(fileURLWithPath: "/tmp/" + $0) as NSURL })
         }
 
         func copy(_ s: String, concealed: Bool = false) {
@@ -172,5 +186,51 @@ import Testing
         #expect(try await Self.wait { receives.pasteboard.string(forType: .string) == "theirs" })
         try await Self.settle()
         #expect(receives.sent.isEmpty && sends.pasteboard.string(forType: .string) == "mine")
+    }
+
+    @Test @MainActor func copiedFilesAreAnnouncedWhileTheWindowHasTheKeyboard() async throws {
+        let mac = End(.host(formats: Self.all, maxBytes: 1000))
+        defer { mac.close() }
+        try await Self.settle()
+        mac.copyFiles("a.txt", "b.txt")
+        #expect(try await Self.wait { mac.files == ["a.txt b.txt"] })
+        mac.copy("text")
+        #expect(try await Self.wait { mac.sent.count == 1 })
+        #expect(mac.files == ["a.txt b.txt", "gone"])
+
+        // Another window is in front.
+        mac.keyboard = false
+        mac.copyFiles("secret.txt")
+        try await Self.settle()
+        #expect(mac.files.count == 2)
+        mac.keyboard = true
+        mac.sync.look()  // the window got the keyboard: before the next key goes out
+        #expect(mac.files.last == "secret.txt" && mac.files.count == 3)
+
+        // Copied while away, and replaced before the user came back.
+        mac.keyboard = false
+        mac.copyFiles("private.txt")
+        #expect(try await Self.wait { mac.files.last == "gone" })
+        mac.copy("other")
+        mac.keyboard = true
+        try await Self.settle()
+        #expect(mac.files == ["a.txt b.txt", "gone", "secret.txt", "gone"])
+        #expect(mac.sent.map(\.text) == ["text", "other"], "a path is never sent as text")
+    }
+
+    @Test @MainActor func copiedFilesAreWithdrawnWhenSyncEndsAndWhenThePCsContentArrives() async throws {
+        let mac = End(.host(formats: Self.all, maxBytes: 1000)), older = End(.host(formats: Self.all, maxBytes: 1000))
+        defer { mac.close(); older.close() }
+        older.takesFiles = false
+        try await Self.settle()
+        for e in [mac, older] { e.copyFiles("a.txt") }
+        #expect(try await Self.wait { mac.files == ["a.txt"] })
+        mac.sync.apply(ClipboardData(seq: 1, text: "from the PC"))
+        #expect(try await Self.wait { mac.files == ["a.txt", "gone"] })
+        mac.copyFiles("b.txt")
+        #expect(try await Self.wait { mac.files.last == "b.txt" })
+        mac.sync.stop()
+        #expect(try await Self.wait { mac.files.last == "gone" })
+        #expect(older.files.isEmpty && older.sent.isEmpty)
     }
 }

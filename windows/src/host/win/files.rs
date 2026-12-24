@@ -1,9 +1,11 @@
 //! The Windows half of the host's file transfer (`host::files`).
 
 use super::desktop;
-use crate::host::files::{FileDesk, OnClipboard};
+use crate::host::files::{FileDesk, OnClipboard, Promise};
+use crate::paste::Paste;
 use crate::win::clipboard::Formats;
 use crate::win::files::{default_download_dir, expand_env};
+use crate::win::paste::Placer;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
@@ -13,9 +15,22 @@ const OPEN_LIMIT: Duration = Duration::from_secs(2);
 
 pub struct Desk;
 
+impl Promise for Placer {
+    fn changed(&self) {
+        Placer::changed(self);
+    }
+    fn stop(&self) {
+        Placer::stop(self);
+    }
+}
+
 impl FileDesk for Desk {
     fn download_dir(&self, configured: Option<&str>) -> PathBuf {
         configured.map_or_else(default_download_dir, |d| PathBuf::from(expand_env(d)))
+    }
+
+    fn promise(&self, paste: Paste) -> Option<Result<Box<dyn Promise>, String>> {
+        Some(Placer::start(paste).map(|p| Box::new(p) as Box<dyn Promise>))
     }
 
     fn copied(&self) -> Result<OnClipboard, String> {
