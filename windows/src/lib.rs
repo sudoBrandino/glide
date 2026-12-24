@@ -52,6 +52,7 @@ pub mod crypto;
 pub mod decoding;
 pub mod dispatch;
 pub mod displays;
+pub mod drops;
 pub mod files;
 pub mod find_again;
 pub mod firewall;

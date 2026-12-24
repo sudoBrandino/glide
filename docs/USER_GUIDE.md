@@ -135,7 +135,8 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   *Files ▸ Send files to the Mac…* / *Send folder to the Mac…* (multi-select pickers). They land in
   `~/Downloads/Glide/` on the Mac, which posts a notification ("Received 3 files", click to show
   in Finder; the first time macOS asks to allow Glide's notifications) and lists them under
-  the menu bar's *Recent Transfers*.
+  the menu bar's *Recent Transfers*. Mails and attachments from Outlook, and files inside an open zip,
+  can be dragged in the same way.
 - **Mac → PC:** menu bar → *Send Files to Viewer…* (files and folders, multi-select), or copy
   files in Finder (Cmd+C) and press **Ctrl+Alt+Shift+V** in the viewer (Glide menu: *Files ▸
   Receive files copied on the Mac*). They land in

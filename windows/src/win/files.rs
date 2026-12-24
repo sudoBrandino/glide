@@ -1,7 +1,7 @@
 //! File transfer UI glue (docs/PROTOCOL.md §6; the logic is in `crate::files`):
 //!
-//! - PC → Mac: files/folders dropped from Explorer onto the viewer window (`DragAcceptFiles` /
-//!   WM_DROPFILES) are queued on the `files::Service`.
+//! - PC → Mac: files/folders dropped onto the viewer window (`win::drop`, or `DragAcceptFiles` /
+//!   WM_DROPFILES without it) are queued on the `files::Service`.
 //! - Mac → PC: Ctrl+Alt+Shift+V asks the host for the files copied in Finder (FilePull); the Mac
 //!   menu "Send Files to Viewer…" pushes offers directly. Files land in `<Downloads>\Glide`
 //!   (config `download_dir`), marked with Mark-of-the-Web, and are never opened: the completion
@@ -14,13 +14,14 @@
 //! Notices from the service threads are queued and handled on the UI thread (WM_APP_FILES).
 
 use crate::config::Config;
+use crate::drops::Folder;
 use crate::files::kept::{Who, PAUSED};
 use crate::files::{self, count_files, human_bytes, Limits, Notice, Service, ServiceConfig, Transferred};
 use crate::net::Sender;
 use crate::paste::{self, Paste};
 use crate::host::clipboard::CopiedFiles;
 use crate::viewer::copied::{CopiedHere, Hooks};
-use crate::protocol::{FileMsg, HostType, FILE_CAPS_SEND};
+use crate::protocol::{FileMsg, HostType, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -36,6 +37,7 @@ pub const WM_APP_FILES: u32 = WM_APP + 0x70;
 
 struct Ctx {
     service: Service,
+    limits: Limits,
     paste: Paste,
     /// Files copied here, for the other computer to paste.
     copied: CopiedHere,
@@ -138,10 +140,12 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
     let hooks = Hooks { limits: cfg.limits, locked: Box::new(|| crate::host::win::desktop::lock().is_locked("files")), settled: Box::new(super::clipboard::settled), notify: Box::new(on_notice) };
     let copied = CopiedHere::new(hooks, super::clipboard::is_active());
     let paste = Paste::new(paste::End::Viewer, cfg.limits, cfg.receive, on_paste_event);
+    let limits = cfg.limits;
     let service = Service::start(cfg, on_notice);
     paste.switch(super::clipboard::is_active());
     let _ = CTX.set(Ctx {
         service,
+        limits,
         paste: paste.clone(),
         copied,
         placer: OnceLock::new(),
@@ -165,6 +169,8 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
         }
     }
     unsafe { DragAcceptFiles(hwnd, true) };
+    super::drop::register(hwnd);
+    std::thread::spawn(Folder::clean);
     // The UIPI message filter is deliberately left strict: relaxing it for an elevated viewer
     // would let any lower-integrity process post WM_DROPFILES and make us send arbitrary files to
     // the Mac. Elevated, drops from a normal Explorer are blocked by Windows; say so.
@@ -227,11 +233,16 @@ fn ctx() -> Option<&'static Ctx> {
 /// Queue `paths`, unless a managed session doesn't allow files toward the host (the transport
 /// filter would refuse them anyway; this says why). Returns the refusal to show.
 fn send_checked(c: &Ctx, paths: Vec<PathBuf>) -> Option<String> {
-    if super::managed::active().is_some_and(|a| !a.permissions.effective().files.to_host()) {
-        return Some("Your organization doesn't allow sending files in this session".into());
+    let refused = refused();
+    if refused.is_none() {
+        c.service.send_paths(paths);
     }
-    c.service.send_paths(paths);
-    None
+    refused
+}
+
+fn refused() -> Option<String> {
+    let no = super::managed::active().is_some_and(|a| !a.permissions.effective().files.to_host());
+    no.then(|| "Your organization doesn't allow sending files in this session".into())
 }
 
 /// Session thread: a connection is up.
@@ -400,6 +411,44 @@ pub fn on_drop(hdrop: HDROP) -> Option<String> {
         DragFinish(hdrop);
         paths
     };
+    send_dropped(paths)
+}
+
+/// UI thread: paths dropped onto the window (`win::drop`).
+pub(super) fn on_paths(paths: Vec<PathBuf>) {
+    if let (Some(c), Some(said)) = (ctx(), send_dropped(paths)) {
+        c.notify(Notice::Info(said));
+    }
+}
+
+/// UI thread: files that aren't on the disk are dropped, and this much may be fetched. None: they can't be
+/// sent, and the user hears why. Else also the number for `on_fetched`.
+pub(super) fn may_fetch() -> Option<(u64, Limits)> {
+    let c = ctx()?;
+    let no = match c.service.peer_flags() {
+        None => Some("Not connected — files not sent".into()),
+        Some(f) if f & FILE_CAPS_RECEIVE == 0 => Some(format!("{} doesn't accept files", capital(the_host()))),
+        Some(_) => refused(),
+    };
+    let said = no.clone().unwrap_or_else(|| "Getting the files from that program…".into());
+    c.notify(Notice::Info(said));
+    no.is_none().then(|| (c.service.fetching(), c.limits))
+}
+
+/// Any thread: they were fetched, or not.
+pub(super) fn on_fetched(id: u64, got: super::drop::Fetched) {
+    let Some(c) = ctx() else { return };
+    crate::viewer_log!("files: a drop of files that aren't on the disk: {} item(s) fetched", got.as_ref().map_or(0, |g| g.0.len()));
+    // Again: getting them may have taken a while.
+    c.service.fetched(id, got.and_then(|g| refused().map_or(Ok(g), Err)));
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+fn send_dropped(paths: Vec<PathBuf>) -> Option<String> {
     let c = ctx()?;
     crate::viewer_log!("files: dropped {} item(s)", paths.len());
     if paths.is_empty() {

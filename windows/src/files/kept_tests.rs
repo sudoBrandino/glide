@@ -549,3 +549,54 @@ fn a_position_that_cannot_be() {
     assert!(matches!(og.next_msg().unwrap(), Some(FileMsg::End { index: 1, sha256, .. }) if sha256 == <[u8; 32]>::from(Sha256::digest(data(20, 0)))));
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Files from another program are only sent to the computer they were dropped for, and their folder goes.
+#[test]
+fn what_was_fetched_goes_to_the_right_computer() {
+    let r = Rig::new("fetched");
+    let fetch = |id: u64| {
+        let mut s = crate::drops::Store::new(Limits::default()).unwrap();
+        let mail = crate::drops::Virtual { index: 0, path: vec!["mail".into()], is_dir: false, size: None, mtime_ms: None };
+        s.written(&mail, |p| fs::write(p, "Hello").map_err(|e| e.to_string())).unwrap();
+        let (paths, folder) = s.finish();
+        let at = paths[0].clone();
+        r.viewer.fetched(id, Ok((paths, folder)));
+        at
+    };
+    let there = |n: u32| r.dir.join("host").join(if n == 1 { "mail".into() } else { format!("mail ({n})") }).exists();
+    let refused = |what: &str| r.says(what, |n| matches!(n, Notice::Failed(m) if m.starts_with("Not connected")));
+
+    let s = r.connect(Break::Never);
+    let at = fetch(r.viewer.fetching());
+    r.says("sent", |n| matches!(n, Notice::Sent { .. }));
+    eventually("it is there, and gone here", || there(1) && !at.exists());
+
+    // Cancelled while the program still writes.
+    let id = r.viewer.fetching();
+    assert!(r.viewer.busy() && r.viewer.cancel_all() && !r.viewer.busy());
+    assert!(!fetch(id).exists());
+
+    // The same computer is back meanwhile.
+    let id = r.viewer.fetching();
+    r.hang_up(s, true);
+    let s = r.connect(Break::Never);
+    fetch(id);
+    r.says("sent", |n| matches!(n, Notice::Sent { .. }));
+
+    // Another one is connected now.
+    let id = r.viewer.fetching();
+    r.hang_up(s, true);
+    let s = r.connect_as(Break::Never, CAPS, Who { key: [8; 32], user: None });
+    assert!(!fetch(id).exists());
+    refused("another computer");
+
+    // The user ended that session and started another.
+    let id = r.viewer.fetching();
+    r.hang_up(s, false);
+    let s = r.connect(Break::Never);
+    assert!(!fetch(id).exists());
+    refused("a new session");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(there(2) && !there(3));
+    r.hang_up(s, false);
+}

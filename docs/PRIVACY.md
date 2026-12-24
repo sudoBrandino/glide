@@ -127,6 +127,10 @@ While Glide has fitted a PC's screen (also a Linux PC's) to the one of the compu
 (`display-restore.json`) says how to put everything back: the monitors with their names and modes, and
 where windows were, without their titles. Glide deletes it when that is done.
 
+Files that you drag onto a session from a program that has no file for them (a mail, a picture in Photos, the inside
+of a zip) are first written to a folder in your user account's temporary folder that only Glide uses. It is
+deleted once they are sent, or at the next start if Glide ended before that.
+
 Glide makes no crash reports of its own. If it crashes, its log may get the error message and where in the
 program it happened, and macOS or Windows may keep a crash report and send it to Apple or Microsoft,
 as your system settings say. Notifications about files can name them; how long they stay in the

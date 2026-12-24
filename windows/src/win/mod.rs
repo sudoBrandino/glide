@@ -13,6 +13,7 @@ pub mod d3d;
 pub mod decoder;
 pub mod decoders;
 pub mod dpapi;
+pub mod drop;
 pub mod files;
 pub mod firewall;
 pub mod managed;

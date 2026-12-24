@@ -388,7 +388,8 @@ This needs Glide 0.9.7 or later on both computers. For files, see the next secti
 Files and folders go both ways over the session's encrypted connection.
 
 - **Mac → PC:** drag them from Finder onto the session, or choose **Files → Send Files to the PC…** in the
-  Controls menu. They land in `Downloads\Glide` on the PC.
+  Controls menu. They land in `Downloads\Glide` on the PC. Mails and attachments from Mail, and pictures from
+  Photos or a web page, can be dragged in the same way.
 - **Mac → PC, into any folder:** copy them in Finder (⌘C), click the session, and paste in the folder on the
   PC (⌘V or Ctrl+V in Explorer). See [Pasting Mac files on the PC](#pasting-mac-files-on-the-pc).
 - **PC → Mac:** copy them on the PC (Ctrl+C in Explorer), then press ⌃⌥⇧V in the session, or choose
