@@ -812,7 +812,7 @@ impl Service {
                 vec![]
             }
             // The caller writes them to the event log.
-            FromHelper::Stopped(_) | FromHelper::Left(_) => vec![],
+            FromHelper::Stopped(_) | FromHelper::Left(_) | FromHelper::Slow(_) => vec![],
             FromHelper::Clean { n, clean } => {
                 // The answer to an earlier question says nothing about the viewer that has come since.
                 if n == h.field.asked {

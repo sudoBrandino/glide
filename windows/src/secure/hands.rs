@@ -30,6 +30,8 @@ const TRIES: u32 = 20;
 const THEIRS: Tick = 60_000;
 /// Windows' clock for the last input may be so much later than the end of the call that sent it. In ms.
 const OURS: u32 = 40;
+/// A busy PC takes longer. Then only the first new time after Glide's own input counts as Glide's. In ms.
+const FIRST: u32 = 1_000;
 /// The service's own key for the clock comes at most so long after it said so. In ms.
 const SOON: u32 = 5_000;
 
@@ -83,17 +85,19 @@ pub struct AtThePc {
     pointer: (i32, i32),
     /// The end of the last call that sent input from here.
     sent: Option<u32>,
+    /// Windows hasn't shown a new time since then.
+    first: bool,
     /// Since when the service's own key is on its way.
     coming: Option<u32>,
 }
 
 impl AtThePc {
     pub fn new(input: u32, pointer: (i32, i32)) -> AtThePc {
-        AtThePc { input, pointer, sent: None, coming: None }
+        AtThePc { input, pointer, sent: None, first: false, coming: None }
     }
 
     pub fn sent(&mut self, at: u32) {
-        self.sent = Some(at);
+        (self.sent, self.first) = (Some(at), true);
     }
 
     /// The service is about to press a key itself, to bring up the password field.
@@ -104,9 +108,12 @@ impl AtThePc {
     /// To be asked at every look, and before input is sent. A mouse that only moves doesn't count: a bump of the table is
     /// enough for that.
     pub fn pressed(&mut self, input: u32, pointer: (i32, i32)) -> bool {
-        let changed = input != self.input && pointer == self.pointer;
+        let new = input != self.input;
+        let changed = new && pointer == self.pointer;
         (self.input, self.pointer) = (input, pointer);
-        if !changed || self.sent.is_some_and(|t| input.wrapping_sub(t) as i32 <= OURS as i32) {
+        let ours = if self.first { FIRST } else { OURS };
+        self.first &= !new;
+        if !changed || self.sent.is_some_and(|t| input.wrapping_sub(t) as i32 <= ours as i32) {
             return false;
         }
         let service = self.coming.take().is_some_and(|t| input.wrapping_sub(t) <= SOON);
@@ -861,7 +868,15 @@ mod tests {
         p.sent(2000);
         assert!(!p.pressed(1990, at) && !p.pressed(2000 + OURS, at), "from away");
         assert!(p.pressed(2001 + OURS, at), "a key here, later");
+        // On a busy PC the time comes late. That excuses one, and not forever.
+        p.sent(2200);
+        assert!(!p.pressed(2200 + 5 * OURS, at) && p.pressed(2216 + 5 * OURS, at), "from away, then a key here");
+        p.sent(2500);
+        assert!(!p.pressed(2501, (6, 5)) && !p.pressed(2502, at), "from away, with the pointer");
+        assert!(p.pressed(2503 + OURS, at), "a key here");
+        p.sent(2600);
         // The service's key for the clock: this one, and no other.
+        p.pressed(2601, at);
         p.coming(3000);
         assert!(!p.pressed(3100, at) && !p.pressed(3110, at) && p.pressed(3200, at));
         p.coming(4000);
@@ -870,6 +885,8 @@ mod tests {
         let mut p = AtThePc::new(u32::MAX - 100, at);
         p.sent(u32::MAX - 5);
         assert!(!p.pressed(10, at) && p.pressed(500, at));
+        p.sent(600);
+        assert!(p.pressed(601 + FIRST, at), "too late for Glide's");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! those on pipe B, and what the helper says about a window's program, the service looks up itself.
 
 use super::hands::Left;
+use super::redraw::Slow;
 use super::helper::{Program, View};
 use super::pipe_b::{Put, Take, Tick, SIZE};
 use super::pipe_c::CODES;
@@ -25,6 +26,8 @@ pub enum FromHelper {
     /// To the last `Clear` or `End`, which had this number: whether the field has nothing any more that a viewer typed
     /// before it. Again when it becomes true later.
     Clean { n: u32, clean: bool },
+    /// The next viewer waits long for the field to be drawn again. For the event log.
+    Slow(Slow),
 }
 
 /// What is in the field when a viewer comes.
@@ -101,6 +104,8 @@ impl FromHelper {
             FromHelper::KeyHeld(usage) => Put::new(5).u16(usage),
             FromHelper::Left(why) => Put::new(6).bytes(&[why as u8]),
             FromHelper::Clean { n, clean } => Put::new(7).u32(n).bytes(&[clean as u8]),
+            FromHelper::Slow(Slow::Waiting(s)) => Put::new(8).u32(s),
+            FromHelper::Slow(Slow::Took(s)) => Put::new(9).u32(s),
         }
         .0
     }
@@ -147,6 +152,8 @@ impl FromHelper {
                 2 => Left::DidntWork,
                 _ => return Err(Malformed("reason")),
             }),
+            8 => FromHelper::Slow(Slow::Waiting(t.u32())),
+            9 => FromHelper::Slow(Slow::Took(t.u32())),
             7 => FromHelper::Clean {
                 n: t.u32(),
                 clean: match t.u8() {
@@ -224,7 +231,7 @@ mod tests {
             View::Open { program: Program::Lock, pid: 99, prompt: u64::MAX },
             View::Open { program: Program::Prompt, pid: 99, prompt: 1 },
         ];
-        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Text::new("no room")), FromHelper::Dropped, FromHelper::KeyHeld(0x28), FromHelper::Left(Left::SomebodyIsThere), FromHelper::Left(Left::DidntWork), FromHelper::Clean { n: 7, clean: true }, FromHelper::Clean { n: u32::MAX, clean: false }]) {
+        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Text::new("no room")), FromHelper::Dropped, FromHelper::KeyHeld(0x28), FromHelper::Left(Left::SomebodyIsThere), FromHelper::Left(Left::DidntWork), FromHelper::Clean { n: 7, clean: true }, FromHelper::Clean { n: u32::MAX, clean: false }, FromHelper::Slow(Slow::Waiting(10)), FromHelper::Slow(Slow::Took(u32::MAX))]) {
             assert_eq!(FromHelper::decode(&m.encode()), Ok(m));
         }
         assert_eq!(Text::new("no room").to_string(), "no room");

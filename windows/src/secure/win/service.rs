@@ -8,6 +8,7 @@ use crate::secure::again::Do;
 use crate::secure::helper::View;
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::hands::Left;
+use crate::secure::redraw::Slow;
 use crate::secure::pipe_c::{self, FromWindow, ToWindow};
 use crate::secure::pipe_h::{FromHelper, ToHelper};
 use crate::secure::service::{Kept, Restart, Service, LOOK_EVERY};
@@ -276,6 +277,7 @@ pub fn run() -> Result<()> {
                 }
                 // Also from one that is ending.
                 Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
+                Event::Helper(_, Some(FromHelper::Slow(s))) => slow(s),
                 Event::Helper(n, m) if ending.as_ref().is_some_and(|e| e.n == n) => match m {
                     Some(FromHelper::Clean { n, clean }) => service.last_word(n, clean),
                     Some(_) => {}
@@ -443,6 +445,14 @@ fn still_there(why: Left) {
         Left::DidntWork => "Windows didn't let Glide clear it",
     };
     log(SERVICE, &format!("What a computer had typed through Glide without sending it may still be in the field: {why}."));
+}
+
+/// The next computer waits until Windows has drawn the empty password field.
+fn slow(s: Slow) {
+    log(SERVICE, &match s {
+        Slow::Waiting(s) => format!("A computer has been waiting for {s} s for Windows to draw the password field again. It sees the screen after that."),
+        Slow::Took(s) => format!("Windows took {s} s to draw the password field again. The waiting computer sees the screen now."),
+    });
 }
 
 /// Ends the helper. `last`: it is told, and has a moment to clear up. Aside, because the service has to go on looking.

@@ -697,6 +697,8 @@ Glide.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
   viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every look and right
   before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count.
+  A busy PC can set that time late, so the first new one within a second of Glide's own keys counts as Glide's. A key
+  from the PC is missed that way only if both fall between two looks, and the next one counts.
   The next viewer waits that long, because it could look at their password with the eye. It gets nothing for as long
   as somebody goes on typing. If no other viewer comes, there is no helper that could clear the field later, and the
   letters stay with the person who is there. When they stay for this reason, or because Windows didn't take the keys,
@@ -958,9 +960,6 @@ stays behind the build switch that keeps the feature out of releases.
 Left for the later parts by the security review of 2.3:
 - **2.5:** a Mac that gets no picture because somebody may be typing at the PC, or because the field isn't clean yet,
   has to say so. Now it only looks as if nothing happened.
-- **2.4 or later:** the event log gets a line when the wait for the empty field to be drawn takes more than ten seconds.
-  And the first new time from Windows after Glide's own keys counts as Glide's, so that a slow PC doesn't look like
-  somebody at the keyboard.
 - **2.6:** an upgrade that deletes the service's registry entry deletes the notes under it: a PC that was unlocked from
   away would stay open, and letters in a field would be forgotten. Either the notes go to a key of their own that
   only administrators and SYSTEM can write, or the old version locks before it is removed.
@@ -971,8 +970,8 @@ Left for the later parts by the security review of 2.3:
 - **Before a release:** an allowed Mac that has the PC locked again and again on purpose ([Consent](#consent)).
   Refusing it for 15 minutes after two such locks in a row covers only a Mac that has gone when the PC is unlocked. One
   that stays until then looks just like somebody with a bad connection, who must not be refused.
-- **Before a release:** clicks on the arrow of an empty field. Windows most likely counts each as a wrong password, as
-  it does with Enter, and the service can't tell them from a click anywhere else. The same goes for Space on the arrow
+- **Before a release:** clicks on the arrow of an empty field. Windows counts each as a wrong password, as
+  it does with Enter *(VM with Windows Server 2025)*, and the service can't tell them from a click anywhere else. The same goes for Space on the arrow
   right after a try. So a Mac that is allowed to unlock can still lock the account for ten minutes on purpose. To see
   that, the service has to ask Windows for its own count. For Microsoft and domain accounts that may not be there to
   read, so there has to be another way as well, such as only a few such clicks in ten minutes.
