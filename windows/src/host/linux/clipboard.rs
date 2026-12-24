@@ -360,18 +360,22 @@ impl Link {
         let types = mimes(&offer);
         let concealed = types.iter().any(|t| t == SECRET);
         let list = FILE_LISTS.iter().find(|t| types.iter().any(|m| m == *t));
-        let go = match list.filter(|_| sync.changed_to_files(marker, concealed)) {
-            Some(list) => match self.files(&offer, list, &shared.ended)? {
-                Ok(f) if f.is_empty() => sync.not_files(concealed),
-                f => {
-                    let f = f.inspect_err(|e| log(&format!("clipboard: copied files not announced: {e}")));
-                    sync.files(f.unwrap_or_default(), marker);
-                    return Ok(());
-                }
-            },
-            None => sync.changed(marker, concealed),
-        };
-        if !go {
+        let announce = list.is_some() && sync.changed_to_files(marker, concealed);
+        if !announce && !sync.changed(marker, concealed) {
+            return Ok(());
+        }
+        let files = list.map_or(Ok(Ok(Vec::new())), |l| self.files(&offer, l, &shared.ended))?;
+        let files = files.inspect_err(|e| log(&format!("clipboard: copied files not read: {e}")));
+        if announce && !files.as_ref().is_ok_and(|f| f.is_empty()) {
+            sync.files(files.unwrap_or_default(), marker);
+            return Ok(());
+        }
+        if files.is_ok_and(|f| !f.is_empty()) {
+            // File managers offer the paths as text too, which mean nothing on the other computer.
+            sync.unsent();
+            return Ok(());
+        }
+        if announce && !sync.not_files(concealed) {
             return Ok(());
         }
         let text = TEXT.iter().find(|t| types.iter().any(|m| m == *t)).copied();

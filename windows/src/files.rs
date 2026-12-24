@@ -1107,8 +1107,12 @@ fn open_source_nofollow(p: &Path) -> io::Result<File> {
         // name surrogates: they open as files and their data reads as usual.)
         fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(p)?
     };
-    #[cfg(not(windows))]
-    let file = File::open(p)?;
+    // A pipe that took its place would keep a plain open waiting for a writer.
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(p)?
+    };
     let m = file.metadata()?;
     // On Windows `is_symlink` covers symlinks, junctions and mount points (name surrogates).
     if m.file_type().is_symlink() || !m.is_file() {
@@ -1116,9 +1120,7 @@ fn open_source_nofollow(p: &Path) -> io::Result<File> {
     }
     #[cfg(unix)]
     {
-        // No O_NOFOLLOW without libc: the path must not be a link now, and must still be the
-        // very file the handle has open (a link swapped in before the open, then swapped back,
-        // shows as another inode).
+        // The path must still be the very file the handle has open.
         use std::os::unix::fs::MetadataExt;
         let l = fs::symlink_metadata(p)?;
         if l.file_type().is_symlink() || !l.is_file() || l.dev() != m.dev() || l.ino() != m.ino() {
@@ -2560,11 +2562,19 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink("/etc/passwd", src.join("passwd-link")).unwrap();
         std::os::unix::fs::symlink("/etc", src.join("etc-link")).unwrap();
         std::os::unix::fs::symlink(src.join("a.txt"), d.join("top-link")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(src.join("socket")).unwrap();
+        let pipe = std::ffi::CString::new(src.join("pipe").as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a path that ends in a zero.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
         let c = collect(&[src.clone(), d.join("top-link")], &Limits::default()).unwrap();
         let rels: Vec<&str> = c.files.iter().map(|f| f.entry.path.as_str()).collect();
         assert_eq!(rels, vec!["Folder/a.txt", "Folder/sub/deeper/b.txt"]);
         assert_eq!(c.total, 3);
-        assert_eq!(c.skipped.len(), 3, "{:?}", c.skipped);
+        assert_eq!(c.skipped.len(), 5, "{:?}", c.skipped);
+        // Put in a file's place after that: refused, and without waiting for somebody to write to the pipe.
+        for special in ["pipe", "socket", "passwd-link", "etc-link", "sub"] {
+            assert!(open_source_nofollow(&src.join(special)).is_err(), "{special}");
+        }
         // Limits
         assert_eq!(collect(std::slice::from_ref(&src), &Limits { max_total_bytes: 2, max_files: 10 }).err().unwrap().0, status::TOO_LARGE);
         assert_eq!(collect(&[src], &Limits { max_total_bytes: 100, max_files: 1 }).err().unwrap().0, status::TOO_LARGE);

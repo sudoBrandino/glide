@@ -1,7 +1,7 @@
 //! The Linux half of the host's file transfer (`host::files`): the files copied in a file manager, and
 //! where received ones go.
 
-use super::clipboard;
+use super::{clipboard, hyprland};
 use crate::host::files::{FileDesk, OnClipboard};
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -27,8 +27,13 @@ impl FileDesk for Desk {
     }
 
     fn locked(&self) -> bool {
-        super::screen().locked()
+        locked(super::screen().locked(), hyprland::is_here(), hyprland::locked)
     }
+}
+
+/// Hyprland can always tell, so its silence is no reason to give files away. Other desktops can't.
+fn locked(screen: bool, hyprland: bool, answer: impl FnOnce() -> Option<bool>) -> bool {
+    screen || hyprland && answer() != Some(false)
 }
 
 fn home() -> PathBuf {
@@ -95,7 +100,7 @@ mod tests {
     fn lists_of_file_managers() {
         let p = |l: &str| listed(l.as_bytes());
         // Dolphin and the standard, Nautilus' own, and a cut instead of a copy.
-        assert_eq!(p("file:///home/me/a%20b.txt\r\nfile:///home/me/%C3%A4\r\n"), [PathBuf::from("/home/me/a b.txt"), "/home/me/ä".into()]);
+        assert_eq!(p("file:///h/me/a%20b.txt\r\nfile:///h/me/%C3%A4\r\n"), [PathBuf::from("/h/me/a b.txt"), "/h/me/ä".into()]);
         assert_eq!(p("copy\nfile:///tmp/x\nfile://localhost/tmp/100%25"), [PathBuf::from("/tmp/x"), "/tmp/100%".into()]);
         assert_eq!(p("cut\nFILE:///tmp/x\0"), [PathBuf::from("/tmp/x")]);
         assert_eq!(listed(b"file:///tmp/%FF")[0].as_os_str().as_encoded_bytes(), b"/tmp/\xff", "a name that isn't UTF-8");
@@ -105,14 +110,27 @@ mod tests {
     }
 
     #[test]
+    fn no_files_while_hyprland_is_locked_or_silent() {
+        for (screen, hyprland, answer, want) in [
+            (true, false, None, true),
+            (false, false, None, false),
+            (false, true, Some(false), false),
+            (false, true, Some(true), true),
+            (false, true, None, true),
+        ] {
+            assert_eq!(locked(screen, hyprland, || answer), want, "{screen} {hyprland} {answer:?}");
+        }
+    }
+
+    #[test]
     fn received_files_go_to_the_downloads_folder() {
-        let home = Path::new("/home/me");
+        let home = Path::new("/h/me");
         let d = |s: &str| downloads(home, s);
-        assert_eq!(d(""), Path::new("/home/me/Downloads"));
-        assert_eq!(d("# made by xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\n"), Path::new("/home/me/Téléchargements"));
+        assert_eq!(d(""), Path::new("/h/me/Downloads"));
+        assert_eq!(d("# made by xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\n"), Path::new("/h/me/Téléchargements"));
         assert_eq!(d("XDG_DOWNLOAD_DIR=\"/data/in/\""), Path::new("/data/in"));
-        assert_eq!(d("XDG_DOWNLOAD_DIR=\"$HOME/\""), Path::new("/home/me/Downloads"), "none chosen");
-        assert_eq!(["~/In", "$HOME/In", "In", "/data/In", "~", "~other/In"].map(|s| in_home(home, s)), ["/home/me/In", "/home/me/In", "/home/me/In", "/data/In", "/home/me/", "/home/me/~other/In"].map(PathBuf::from));
+        assert_eq!(d("XDG_DOWNLOAD_DIR=\"$HOME/\""), Path::new("/h/me/Downloads"), "none chosen");
+        assert_eq!(["~/In", "$HOME/In", "In", "/data/In", "~", "~other/In"].map(|s| in_home(home, s)), ["/h/me/In", "/h/me/In", "/h/me/In", "/data/In", "/h/me/", "/h/me/~other/In"].map(PathBuf::from));
         assert!(Desk.download_dir(None).ends_with("Glide"));
         assert_eq!(Desk.download_dir(Some("/data/In")), Path::new("/data/In"));
     }

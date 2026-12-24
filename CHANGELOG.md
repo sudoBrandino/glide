@@ -24,7 +24,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
   against a real Mac or PC.
   [How to use it, and what doesn't work yet](docs/LINUX_HOST.md#control-another-computer).
 - Preview: a Linux computer being controlled takes files and folders, and gives those copied in its file
-  manager. Received ones go to `Glide` in the Downloads folder. While the computer is locked, it gives none.
+  manager. Received ones go to `Glide` in the Downloads folder. While the computer is locked, nobody can fetch
+  them.
   [More about files](docs/LINUX_HOST.md#files).
 
 ### Fixed
