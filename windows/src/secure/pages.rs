@@ -373,9 +373,16 @@ impl Watch {
 /// Windows waits at most a second until it repeats a key that is held, and less than that from then on.
 const REPEATS: Duration = Duration::from_millis(1200);
 
+/// The same if somebody has set Windows to filter keys, which can make both a lot longer. In ms, as in FILTERKEYS: until it
+/// takes a key, until it repeats that, and from then on; and until it takes the same key again.
+pub fn repeats(filter: Option<[u32; 4]>) -> Duration {
+    let Some([wait, delay, repeat, bounce]) = filter.map(|f| f.map(u64::from)) else { return REPEATS };
+    REPEATS.max(Duration::from_millis(wait + delay.max(repeat) + bounce + 200))
+}
+
 /// Space and Enter, when the window has come to the screen: somebody can still hold one that was meant for what was there
 /// before. Windows can't be asked. It takes all keys for released when another desktop comes, and the next repeat for a new
-/// key. So each of them counts only after it was let go, or hasn't come for longer than Windows waits.
+/// key. So each of them counts only after it was let go, or hasn't come for longer than Windows waits, see `repeats`.
 pub struct Held([Option<Instant>; 2]);
 
 impl Held {
@@ -389,8 +396,8 @@ impl Held {
     }
 
     /// Whether this key doesn't count: the first one or the second one, pressed or let go.
-    pub fn ignores(&mut self, key: usize, down: bool, now: Instant) -> bool {
-        let held = self.0[key].is_some_and(|t| now.duration_since(t) <= REPEATS);
+    pub fn ignores(&mut self, key: usize, down: bool, now: Instant, repeats: Duration) -> bool {
+        let held = self.0[key].is_some_and(|t| now.duration_since(t) <= repeats);
         self.0[key] = (held && down).then_some(now);
         held
     }
@@ -687,20 +694,26 @@ mod tests {
         let mut held = Held::new(start);
         // Windows repeats it: first after a second, then faster. The other key is none of that.
         for t in [1000, 1500, 1530, 2700] {
-            assert!(held.ignores(0, true, start + ms(t)), "{t}");
+            assert!(held.ignores(0, true, start + ms(t), REPEATS), "{t}");
         }
-        assert!(!held.ignores(1, true, start + ms(2700)));
+        assert!(!held.ignores(1, true, start + ms(2700), REPEATS));
         // Let go: that doesn't count either, but the next one does.
-        assert!(held.ignores(0, false, start + ms(2710)));
+        assert!(held.ignores(0, false, start + ms(2710), REPEATS));
         for down in [true, false] {
-            assert!(!held.ignores(0, down, start + ms(2720)));
+            assert!(!held.ignores(0, down, start + ms(2720), REPEATS));
         }
         // Nobody held one.
         held.away(start + ms(5000));
-        assert!(!held.ignores(0, true, start + ms(6201)));
+        assert!(!held.ignores(0, true, start + ms(6201), REPEATS));
         // Away again while it is held.
         held.away(start + ms(7000));
         held.away(start + ms(8000));
-        assert!(held.ignores(1, true, start + ms(9100)));
+        assert!(held.ignores(1, true, start + ms(9100), REPEATS));
+        // Windows filters keys, and repeats them after two seconds.
+        assert_eq!((repeats(None), repeats(Some([0, 300, 300, 0]))), (REPEATS, REPEATS));
+        let slow = repeats(Some([1000, 2000, 500, 0]));
+        held.away(start + ms(20_000));
+        assert!(held.ignores(0, true, start + ms(23_000), slow));
+        assert!(!held.ignores(0, true, start + ms(26_201), slow));
     }
 }

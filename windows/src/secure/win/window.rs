@@ -10,7 +10,7 @@ use super::lib::library;
 use super::line::shown_name;
 use super::{failed, files, log, scm, start, wide, wts, Result, BROKER, PIPE_C, SYSTEM_SID};
 use crate::secure::letters::readable;
-use crate::secure::pages::{Held, Leave, Look, Over, Page, Pages, Part, Tick, Watch};
+use crate::secure::pages::{repeats, Held, Leave, Look, Over, Page, Pages, Part, Tick, Watch};
 use crate::secure::pipe_b::SIZE;
 use crate::secure::pipe_c::{Closed, FromWindow, ToWindow, VERSION};
 use crate::secure::pointer;
@@ -27,6 +27,7 @@ use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::{GetCurrentThreadId, GetExitCodeProcess, WaitForSingleObject, INFINITE};
+use windows::Win32::UI::Accessibility::FILTERKEYS;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -60,6 +61,7 @@ library!(User32, "user32.dll", {
     IsDialogMessageW: fn(HWND, *const MSG) -> BOOL,
     SetTimer: fn(HWND, usize, u32, *const c_void) -> usize,
     GetSystemMetrics: fn(SYSTEM_METRICS_INDEX) -> i32,
+    SystemParametersInfoW: fn(SYSTEM_PARAMETERS_INFO_ACTION, u32, *mut c_void, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS) -> BOOL,
     GetDpiForSystem: fn() -> u32,
     CreateCursor: fn(HINSTANCE, i32, i32, i32, i32, *const c_void, *const c_void) -> HCURSOR,
     SetCursor: fn(HCURSOR) -> HCURSOR,
@@ -83,6 +85,16 @@ library!(Gdi32, "gdi32.dll", {
     RoundRect: fn(HDC, i32, i32, i32, i32, i32, i32) -> BOOL,
     Polyline: fn(HDC, *const POINT, i32) -> BOOL,
 });
+
+impl User32 {
+    /// How Windows filters keys now, for `repeats`, if somebody has turned that on.
+    fn filter(&self) -> Option<[u32; 4]> {
+        let mut f = FILTERKEYS { cbSize: size_of::<FILTERKEYS>() as u32, ..Default::default() };
+        // SAFETY: the structure has the size that is passed.
+        let known = unsafe { (self.SystemParametersInfoW)(SPI_GETFILTERKEYS, f.cbSize, (&raw mut f).cast(), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }.as_bool();
+        (known && f.dwFlags & FKF_FILTERKEYSON != 0).then_some([f.iWaitMSec, f.iDelayMSec, f.iRepeatMSec, f.iBounceMSec])
+    }
+}
 
 /// Administrators own the desktop, and only they and SYSTEM get in. In the token of an administrator's ordinary programs
 /// that group only forbids.
@@ -657,7 +669,7 @@ impl Ui {
         }
         let key = [VK_SPACE, VK_RETURN].iter().position(|k| m.wParam.0 == k.0 as usize);
         match (m.message, key) {
-            (WM_KEYDOWN | WM_KEYUP, Some(key)) => self.held.ignores(key, m.message == WM_KEYDOWN, Instant::now()),
+            (WM_KEYDOWN | WM_KEYUP, Some(key)) => self.held.ignores(key, m.message == WM_KEYDOWN, Instant::now(), repeats(self.user.filter())),
             _ => false,
         }
     }
