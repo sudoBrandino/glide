@@ -1,6 +1,6 @@
 //! The real server on this computer's loopback, with a WebSocket client that isn't Glide's.
 use futures_util::{SinkExt, StreamExt};
-use glide_meet::config::{template, Config};
+use glide_meet::config::{template, Config, Https};
 use glide_meet::server::{start, Server};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use tokio_tungstenite::{client_async, WebSocketStream};
 type Ws = WebSocketStream<TcpStream>;
 
 fn config(change: impl Fn(&str) -> String) -> Config {
-    let t = template("https://meet.example.org", true).replace("0.0.0.0:8080", "127.0.0.1:0").replace("[::]:3478", "127.0.0.1:0");
+    let t = template("https://meet.example.org", Https::Proxy).replace("127.0.0.1:8080", "127.0.0.1:0").replace("[::]:3478", "127.0.0.1:0");
     Config::parse(&change(&t)).unwrap()
 }
 
@@ -161,7 +161,7 @@ async fn tls() {
     };
     let first = renew();
     let (_s, to, access) = server(|t| {
-        t.replace("trusted_proxies = [\"127.0.0.1\", \"172.16.0.0/12\"]", &format!("certificate = {cert:?}\nprivate_key = {key:?}"))
+        t.replace("trusted_proxies = [\"127.0.0.1\"]", &format!("certificate = {cert:?}\nprivate_key = {key:?}"))
     })
     .await;
     let trusts = |c: &rustls::pki_types::CertificateDer<'static>| {

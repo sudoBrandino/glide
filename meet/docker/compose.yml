@@ -13,6 +13,7 @@ services:
       - ./config.toml:/etc/glide-meet/config.toml:ro
     ports:
       - "3478:3478/udp"
+    networks: [web]
 
   caddy:
     image: caddy:2
@@ -23,6 +24,16 @@ services:
       - "80:80"
     volumes:
       - caddy:/data
+    networks:
+      web:
+        # The meeting point trusts this one address (config.toml, trusted_proxies).
+        ipv4_address: 172.30.83.2
+
+networks:
+  web:
+    ipam:
+      config:
+        - subnet: 172.30.83.0/28
 
 volumes:
   caddy:

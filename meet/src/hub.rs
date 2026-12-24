@@ -291,12 +291,14 @@ impl Hub {
             if !self.relay && call.carried[side] + body.len() as u64 > INTRODUCTION {
                 return;
             }
+            // What is dropped here doesn't count towards the day.
+            if !call.speed[side].has(now, n) || !self.total.has(now, n) {
+                return;
+            }
             if !self.days[call.key].take(now, n) {
                 return self.hang_up(call_id, End::Limit, None);
             }
-            if !call.speed[side].has(now, n) || !self.total.take(now, n) {
-                return;
-            }
+            self.total.take(now, n);
             call.speed[side].take(now, n);
             call.carried[side] += body.len() as u64;
             self.seen.bytes += body.len() as u64;
@@ -490,6 +492,11 @@ mod tests {
         let mut w = world(|_| {}, false);
         let (mut h, v, _) = w.call();
         assert_eq!(count(&mut w, v.0, &mut h.1, 30), 5);
+        // Dropped bytes don't use up the day.
+        let mut w = world(|l| (l.call_mbit, l.gigabytes_per_key_and_day) = (8, 1), true);
+        let (mut h, v, _) = w.call();
+        assert_eq!(count(&mut w, v.0, &mut h.1, 200), 8);
+        assert!(w.hub.days[0].has(w.now, 1e9 - 8.0 * data.len() as f64));
         // The day's allowance is used up.
         let mut w = world(|l| l.gigabytes_per_key_and_day = 0, true);
         let (mut h, mut v, _) = w.call();

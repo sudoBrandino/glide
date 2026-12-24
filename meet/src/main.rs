@@ -1,13 +1,15 @@
-use glide_meet::{config, config::Config, server};
+use glide_meet::config::{self, Config, Https};
+use glide_meet::server;
 use std::process::ExitCode;
 
 const HELP: &str = "Glide's meeting point
 
-  glide-meet init https://meet.example.org [--behind-proxy]   print a new config file
-  glide-meet link [--config FILE]                            print the links for Glide's settings
-  glide-meet run [--config FILE]                             run the server
+  glide-meet init https://meet.example.org   print a new config file
+  glide-meet link [--config FILE]            print the links for Glide's settings
+  glide-meet run [--config FILE]             run the server
 
-FILE is /etc/glide-meet/config.toml if not given.";
+FILE is /etc/glide-meet/config.toml if not given. `init` takes --behind-proxy when a web proxy on this
+computer does HTTPS, or --docker for docker/compose.yml.";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,9 +25,13 @@ fn main() -> ExitCode {
 fn run(args: &[&str]) -> Result<(), String> {
     match args {
         ["init", rest @ ..] => {
-            let proxy = rest.contains(&"--behind-proxy");
-            let [url] = rest.iter().filter(|a| **a != "--behind-proxy").collect::<Vec<_>>()[..] else { return Err(HELP.into()) };
-            let text = config::template(url.trim_end_matches('/'), proxy);
+            let (url, https) = match rest {
+                [url] => (url, Https::Own),
+                [url, "--behind-proxy"] | ["--behind-proxy", url] => (url, Https::Proxy),
+                [url, "--docker"] | ["--docker", url] => (url, Https::Docker),
+                _ => return Err(HELP.into()),
+            };
+            let text = config::template(url.trim_end_matches('/'), https);
             Config::parse(&text)?;
             print!("{text}");
             Ok(())

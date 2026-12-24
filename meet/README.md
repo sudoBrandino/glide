@@ -14,7 +14,7 @@ your screen or your files: it can't read a session, change it or start one. What
 ```
 git clone https://github.com/sudoBrandino/glide && cd glide/meet/docker
 docker compose build meet
-docker compose run --rm --no-deps meet init https://meet.example.org --behind-proxy > config.toml
+docker compose run --rm --no-deps meet init https://meet.example.org --docker > config.toml
 echo GLIDE_MEET_HOST=meet.example.org > .env
 docker compose up -d
 docker compose exec meet /glide-meet link
@@ -48,7 +48,7 @@ proxy.
 | `url` | Where the apps reach the server. Goes into the links |
 | `listen` | Addresses and ports, for example `["[::]:443"]` (IPv4 and IPv6) |
 | `certificate`, `private_key` | PEM files. Leave out behind a proxy |
-| `trusted_proxies` | Addresses or ranges of your web proxies |
+| `trusted_proxies` | Addresses of your web proxies. Keep it to exactly those: they may connect without HTTPS, and what they say about who is calling is believed |
 | `keys` | Access keys. One link each, printed by `glide-meet link`. Remove one and restart to lock its users out |
 | `stun_listen` | UDP address that tells computers what they look like from outside |
 | `stun` | Other servers for that, up to 4, for example `["stun.example.net:3478"]` |

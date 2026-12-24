@@ -74,7 +74,7 @@ pub struct Net(IpAddr, u8);
 impl TryFrom<String> for Net {
     type Error = String;
     fn try_from(s: String) -> Result<Net, String> {
-        let bad = || format!("{s:?} is not an address or a range like 10.0.0.0/8");
+        let bad = || "not an address or a range like 10.0.0.0/8".to_string();
         let (ip, bits) = s.split_once('/').map_or((s.as_str(), None), |(ip, b)| (ip, Some(b)));
         let ip: IpAddr = ip.parse().map_err(|_| bad())?;
         let most = if ip.is_ipv4() { 32 } else { 128 };
@@ -96,11 +96,16 @@ impl Net {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
-        let mut c: Config = toml::from_str(text).map_err(|e| e.to_string())?;
+        let mut c: Config = toml::from_str(text).map_err(|e| {
+            // Never what the file says there, which `Display` would show: these errors go to logs, and the file has keys.
+            let line = e.span().map_or(1, |s| 1 + text[..s.start].matches('\n').count());
+            let what = e.message();
+            format!("line {line}: {}", what.split('"').next().unwrap_or(what).trim_end())
+        })?;
         let url = c.url.trim_end_matches('/');
         let place = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://127.0.0.1"));
         if place.is_none_or(|p| p.contains(['/', '#', '?', '@', ' '])) || url == "https://" {
-            return Err(format!("url must look like https://meet.example.org, not {:?}", c.url));
+            return Err("url must look like https://meet.example.org, with nothing behind the name but a port".into());
         }
         c.url = url.to_string();
         if c.listen.is_empty() {
@@ -173,17 +178,35 @@ pub fn new_key() -> String {
         .collect()
 }
 
+/// Who does HTTPS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Https {
+    Own,
+    /// A web proxy on the same computer.
+    Proxy,
+    /// The one in docker/compose.yml.
+    Docker,
+}
+
 /// A config file for `glide-meet init`.
-pub fn template(url: &str, proxy: bool) -> String {
+pub fn template(url: &str, https: Https) -> String {
     let key = new_key();
-    let place = if proxy {
-        "# A web proxy on this computer or in this Docker network does HTTPS and passes everything on.\n\
-         listen = [\"0.0.0.0:8080\"]\n\
-         trusted_proxies = [\"127.0.0.1\", \"172.16.0.0/12\"]\n"
-    } else {
-        "listen = [\"[::]:443\"]\n\
-         certificate = \"/etc/glide-meet/fullchain.pem\"\n\
-         private_key = \"/etc/glide-meet/privkey.pem\"\n"
+    let place = match https {
+        Https::Own => {
+            "listen = [\"[::]:443\"]\n\
+             certificate = \"/etc/glide-meet/fullchain.pem\"\n\
+             private_key = \"/etc/glide-meet/privkey.pem\"\n"
+        }
+        Https::Proxy => {
+            "# A web proxy on this computer does HTTPS and passes everything on.\n\
+             listen = [\"127.0.0.1:8080\"]\n\
+             trusted_proxies = [\"127.0.0.1\"]\n"
+        }
+        Https::Docker => {
+            "# The web proxy from docker/compose.yml does HTTPS. It alone has this address.\n\
+             listen = [\"0.0.0.0:8080\"]\n\
+             trusted_proxies = [\"172.30.83.2\"]\n"
+        }
     };
     format!(
         "# Glide's meeting point. What each line does: README.md.\n\
@@ -208,20 +231,25 @@ mod tests {
 
     #[test]
     fn the_template_works() {
-        for proxy in [false, true] {
-            let c = Config::parse(&template("https://meet.example.org", proxy)).unwrap();
+        for https in [Https::Own, Https::Proxy, Https::Docker] {
+            let c = Config::parse(&template("https://meet.example.org", https)).unwrap();
             assert_eq!(c.stun_servers(), ["meet.example.org:3478"]);
             let link = c.links().next().unwrap();
             assert!(link.starts_with("https://meet.example.org/#") && link.len() == 26 + 26, "{link}");
-            assert_eq!(c.certificate.is_some(), !proxy);
+            assert_eq!(c.certificate.is_some(), https == Https::Own);
+            assert!(!c.is_proxy([172, 17, 0, 1].into()) && !c.is_proxy([172, 30, 83, 1].into()));
         }
+        // The address in the compose file.
+        let c = Config::parse(&template("https://meet.example.org", Https::Docker)).unwrap();
+        let compose = include_str!("../docker/compose.yml");
+        assert!(compose.contains("ipv4_address: 172.30.83.2") && c.is_proxy([172, 30, 83, 2].into()));
         assert_ne!(new_key(), new_key());
         assert!((0..100).all(|_| good_key(&new_key())));
     }
 
     #[test]
     fn mistakes_are_found() {
-        let good = template("https://meet.example.org", false);
+        let good = template("https://meet.example.org", Https::Own);
         for (from, to) in [
             ("https://meet.example.org", "meet.example.org"),
             ("https://meet.example.org", "http://meet.example.org"),
@@ -236,6 +264,27 @@ mod tests {
             assert!(good.contains(from), "{from}");
             assert!(Config::parse(&good.replace(from, to)).is_err(), "{to}");
         }
+    }
+
+    /// Errors go to logs.
+    #[test]
+    fn errors_never_show_a_key() {
+        let good = template("https://meet.example.org", Https::Own);
+        let key = good.split("keys = [\"").nth(1).unwrap()[..26].to_string();
+        for (from, to) in [
+            (format!("[\"{key}\"]"), format!("\"{key}\"")),
+            (format!("[\"{key}\"]"), format!("[\"{key}\"")),
+            (format!("[\"{key}\"]"), format!("[{key}]")),
+            (format!("[\"{key}\"]"), format!("[\"{key}x\"]")),
+            ("relay = true".into(), format!("relay = \"{key}\"")),
+            ("meet.example.org".into(), format!("meet.example.org/#{key}")),
+        ] {
+            let e = Config::parse(&good.replace(&from, &to)).unwrap_err();
+            assert!(!e.contains(&key), "{e}");
+        }
+        let e = Config::parse(&good.replace("relay = true", "relay = 5")).unwrap_err();
+        let line = 1 + good.lines().position(|l| l.starts_with("relay")).unwrap();
+        assert!(e.starts_with(&format!("line {line}: invalid type")), "{e}");
     }
 
     #[test]
