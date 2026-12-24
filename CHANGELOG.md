@@ -31,6 +31,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Linux: a password that came from the other computer's password manager is removed from the clipboard
   when the connection ends, if it is still there. Until now it stayed until something else was copied.
+- PC, controlling a Mac: while the Mac is locked, Ctrl+Alt+Shift+V no longer gets the files that were copied
+  on it before the lock. Unlock the Mac first.
 
 ## [0.9.6] - 2026-12-24
 
