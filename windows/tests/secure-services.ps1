@@ -656,8 +656,8 @@ try {
 
     # ---- the set-up window itself, as the settings start it ----
 
-    # What the installer leaves: both services off, and nobody on the list.
-    function Set-Off { Stop-Both; Remove-Item "$data\viewers.json" -ErrorAction SilentlyContinue; foreach ($s in 'GlideSecureBroker', 'GlideSecure') { sc.exe config $s start= disabled | Out-Null } }
+    # What the installer leaves: both services off, and nobody on the list. The file has to stay SYSTEM's own.
+    function Set-Off { Stop-Both; [IO.File]::WriteAllText("$data\viewers.json", '{"version":1,"viewers":[]}'); foreach ($s in 'GlideSecureBroker', 'GlideSecure') { sc.exe config $s start= disabled | Out-Null } }
     function Get-Services { (Get-Service GlideSecure, GlideSecureBroker | ForEach-Object { "$($_.Status) $($_.StartType)" }) -join ', ' }
     function Start-SetUp { Start-Process "$program\glide-secure.exe" '--setup' -PassThru }
     # What is in the window, once this is there, and a picture of it.
@@ -678,8 +678,9 @@ try {
     Start-Sleep 1
     $r = Wait-Page 'Waiting' 'first'
     [IO.File]::WriteAllText("$work\desktop.txt", ($r -match '^desktop ' -replace '^desktop ')[0])
+    Copy-Item "$work\secure-probe.exe" $program
     $null, $k, $null = Press-Key
-    Remove-Item "$work\desktop.txt"
+    Remove-Item "$work\desktop.txt", "$program\secure-probe.exe"
     Check "an administrator's ordinary programs can't open that desktop" ($k -contains "the set-up window's desktop: refused 0x80070005") $k
     $second = Start-SetUp
     Check 'a second window ends at once' ($second.WaitForExit(15000) -and $second.ExitCode -eq 6) $second.ExitCode
