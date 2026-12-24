@@ -76,9 +76,15 @@ fn is_running() -> bool {
 
 /// A host runs that systemd didn't start: `glide --host-agent`, in a terminal or a script. Only asked
 /// while the service isn't running: a host that starts in this very moment would find the lock taken.
-fn runs_by_hand(dir: Option<&Path>) -> bool {
-    let lock = dir.map(|d| d.join("host-agent.lock")).filter(|l| l.exists());
-    lock.is_some_and(|l| matches!(socket::only_one(&l), Ok(None)))
+/// Err = that can't be found out, which must never be told as "nobody can control this computer".
+fn runs_by_hand(dir: Option<&Path>) -> Result<bool, String> {
+    let lock = dir.ok_or("$HOME is not set")?.join("host-agent.lock");
+    let unknown = |e: String| format!("Glide can't find out whether a host that was started by hand still runs: {e}");
+    match lock.try_exists() {
+        Ok(true) => socket::only_one(&lock).map(|free| free.is_none()).map_err(unknown),
+        Ok(false) => Ok(false),
+        Err(e) => Err(unknown(format!("{}: {e}", lock.display()))),
+    }
 }
 
 fn config() -> Result<HostConfig, String> {
@@ -113,15 +119,15 @@ fn on() -> Result<(), String> {
 fn off() -> Result<(), String> {
     systemctl(&["disable", "--now", SERVICE]).map_err(|e| format!("Glide couldn't be turned off: {e}"))?;
     let dir = config_dir();
-    if runs_by_hand(dir.as_deref()) {
+    if runs_by_hand(dir.as_deref())? {
         if let Ok(a) = Agent::wait(Duration::from_secs(4)) {
             let _ = a.conn.send(&Msg::Quit {});
             let until = Instant::now() + Duration::from_secs(8);
-            while runs_by_hand(dir.as_deref()) && Instant::now() < until {
+            while runs_by_hand(dir.as_deref())? && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
-        if runs_by_hand(dir.as_deref()) {
+        if runs_by_hand(dir.as_deref())? {
             return Err("Glide won't start at login any more, but a host that was started by hand (glide --host-agent) still runs,\nand paired computers can still control this one. End it where it was started.".into());
         }
     }
@@ -131,7 +137,7 @@ fn off() -> Result<(), String> {
 
 fn status() -> Result<(), String> {
     let (on, service) = (is_on(), is_running());
-    let by_hand = !service && runs_by_hand(config_dir().as_deref());
+    let by_hand = !service && runs_by_hand(config_dir().as_deref())?;
     let running = service || by_hand;
     say!(
         "{}",
@@ -398,12 +404,16 @@ mod tests {
     fn a_host_started_by_hand_is_noticed() {
         let d = std::env::temp_dir().join(format!("glide-by-hand-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        assert!(!runs_by_hand(None) && !runs_by_hand(Some(&d)));
+        assert!(runs_by_hand(None).is_err());
+        assert_eq!(runs_by_hand(Some(&d)), Ok(false));
         assert!(!d.join("host-agent.lock").exists(), "asking creates nothing");
         let held = socket::only_one(&d.join("host-agent.lock")).unwrap();
-        assert!(held.is_some() && runs_by_hand(Some(&d)));
+        assert!(held.is_some() && runs_by_hand(Some(&d)) == Ok(true));
         drop(held);
-        assert!(!runs_by_hand(Some(&d)), "the file stays, the host is gone");
+        assert_eq!(runs_by_hand(Some(&d)), Ok(false), "the file stays, the host is gone");
+        std::fs::remove_file(d.join("host-agent.lock")).unwrap();
+        std::fs::create_dir(d.join("host-agent.lock")).unwrap();
+        assert!(runs_by_hand(Some(&d)).is_err(), "unreadable: not taken for off");
         std::fs::remove_dir_all(&d).unwrap();
     }
 
