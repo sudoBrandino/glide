@@ -38,6 +38,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Windows and Linux viewer: when the other computer stops answering, for example because the network is gone,
+  the window says so after 3 seconds. Before, the picture just stood still for up to 15 seconds.
 - Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
 - Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
   message is no longer cut off. Both follow when you change the window's width.
