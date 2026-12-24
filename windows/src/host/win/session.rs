@@ -120,6 +120,10 @@ impl Platform for Windows {
         super::clipboard::Clipboard::start(sync).map(Some)
     }
 
+    fn lock(&self) -> crate::lock::Ask {
+        Box::new(super::desktop::lock)
+    }
+
     fn files(&self) -> Option<Arc<dyn crate::host::files::FileDesk>> {
         Some(Arc::new(super::files::Desk))
     }

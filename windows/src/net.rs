@@ -177,6 +177,19 @@ impl Sender {
         }
     }
 
+    /// Bulk messages wait until this is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> impl Drop {
+        struct Hold(Arc<AtomicUsize>);
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.urgent.fetch_add(1, Ordering::SeqCst);
+        Hold(self.urgent.clone())
+    }
+
     /// Close the connection. Never waits for a writer: later sends fail at once, and the socket
     /// is shut down so a blocked write (and the peer) see it.
     pub fn shutdown(&self) {

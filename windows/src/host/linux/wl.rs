@@ -107,6 +107,14 @@ pub fn wait<S>(q: &mut EventQueue<S>, state: &mut S, timeout: Duration, wake: Op
     q.dispatch_pending(state).map(|_| ()).map_err(|e| gone(&e))
 }
 
+/// Dispatches what the desktop has sent so far, without waiting for more.
+pub fn take_arrived<S>(q: &mut EventQueue<S>, state: &mut S) -> Result<(), String> {
+    while ready(q.as_fd(), libc::POLLIN, Duration::ZERO)? {
+        wait(q, state, Duration::ZERO, None)?;
+    }
+    q.dispatch_pending(state).map(|_| ()).map_err(|e| format!("the Wayland connection ended: {e}"))
+}
+
 /// `wait` until `done` says so, or an error after `limit`.
 pub fn wait_until<S>(q: &mut EventQueue<S>, state: &mut S, limit: Duration, what: &str, done: impl Fn(&S) -> bool) -> Result<(), String> {
     let end = Instant::now() + limit;

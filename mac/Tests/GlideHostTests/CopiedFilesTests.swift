@@ -17,6 +17,7 @@ import Testing
         private var audit: [FileTransferred] = []
         private var logged: [String] = []
         private var acks = true
+        private var lockedNow = false
 
         init(permissions: CloudPermissions? = nil, flags: UInt32 = FileMessage.capsReceive | FileMessage.capsPaste, maxFiles: UInt32 = 100) throws {
             dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-copied-\(UUID().uuidString)")
@@ -31,6 +32,7 @@ import Testing
             files.onNotice = { [weak self] n in self?.with { $0.notices.append(n) } }
             files.onAudit = { [weak self] _, t in self?.with { $0.audit.append(t) } }
             files.onLog = { [weak self] s in self?.with { $0.logged.append(s) } }
+            files.isLocked = { [weak self] in self?.with { $0.lockedNow } ?? true }
             files.handle(.caps(flags: flags, maxTotalBytes: 1 << 30, maxFiles: maxFiles))
         }
 
@@ -49,6 +51,9 @@ import Testing
         }
 
         func stopAnswering() { with { $0.acks = false } }
+        func answerAgain() { with { $0.acks = true } }
+        /// This Mac.
+        func locks(_ on: Bool) { with { $0.lockedNow = on } }
         func url(_ p: String) -> URL { dir.appendingPathComponent("private/" + p) }
         var sent: [FileMessage] { with { $0.got } }
         var told: [ViewerFiles.Notice] { with { $0.notices } }
@@ -153,6 +158,59 @@ import Testing
         r.files.cancelAll()
         r.ask(.clipFetch(id: Self.fetch(2), clip: 1, first: 0))
         #expect(try await r.wait { r.cancelled(Self.fetch(2)) == [FileStatus.cancelled] })
+    }
+
+    /// Privacy 6: a locked Mac gives no list and starts no fetch.
+    @Test func nothingIsPastedWhileThisMacIsLocked() async throws {
+        let r = try Rig()
+        r.files.announce([r.url("Album")])
+        r.locks(true)
+        #expect(try await r.list(1) == (FileStatus.declined, []))
+        r.locks(false)
+        #expect(try await r.list(1) == (0, ["Album/1.txt", "Album/2.txt"]), "the same copy, once it is unlocked")
+        r.locks(true)
+        #expect(try await r.list(1) == (FileStatus.declined, []), "listed before the lock, asked for again")
+        r.ask(.clipFetch(id: Self.fetch(1), clip: 1, first: 0))
+        #expect(try await r.wait { r.cancelled(Self.fetch(1)) == [FileStatus.declined] })
+        #expect(r.text(Self.fetch(1), 0).isEmpty && r.told.isEmpty && r.audited.isEmpty, "and nobody is bothered")
+        let details = r.sent.compactMap { m -> String? in
+            switch m {
+            case let .clipListing(_, FileStatus.declined, detail, _, _), let .cancel(_, _, detail): return detail
+            default: return nil
+            }
+        }
+        #expect(details == Array(repeating: "The other computer is locked", count: 3))
+
+        r.locks(false)
+        r.ask(.clipFetch(id: Self.fetch(2), clip: 1, first: 0))
+        #expect(try await r.wait { r.ends(Self.fetch(2)) == 2 })
+        #expect(r.cancelled(Self.fetch(2)).isEmpty)
+    }
+
+    /// Privacy 6: what was pasted before the lock arrives, all of it.
+    @Test func aPasteThatRunsWhenThisMacLocksGoesOn() async throws {
+        let r = try Rig(), id = Self.fetch(1)
+        r.stopAnswering()
+        r.files.announce([r.url("big.bin"), r.url("Album/2.txt")])
+        #expect(try await r.list(1) == (0, ["big.bin", "2.txt"]))
+        r.ask(.clipFetch(id: id, clip: 1, first: 0))
+        #expect(try await r.wait { r.files.state?.busy == true })
+        r.locks(true)
+        r.ask(.clipFetch(id: Self.fetch(2), clip: 1, first: 1))
+        #expect(try await r.wait { r.cancelled(Self.fetch(2)) == [FileStatus.declined] }, "a new one isn't started")
+        #expect(r.ends(id) == 0, "it waits in the first file")
+
+        let sent = r.sent.reduce(UInt64(0)) { if case let .chunk(i, _, _, d) = $1, i == id { return $0 + UInt64(d.count) }; return $0 }
+        r.answerAgain()
+        r.ask(.ack(id: id, bytes: sent))
+        #expect(try await r.wait { r.ends(id) == 2 }, "both files")
+        #expect(r.text(id, 0).utf8.count == 1_000_000 && r.text(id, 1) == "three" && r.cancelled(id).isEmpty)
+        r.ask(.done(id: id, files: 2))
+        #expect(try await r.wait { r.told.last == .sent(files: 2, bytes: 1_000_005) })
+
+        r.locks(false)
+        r.ask(.clipFetch(id: Self.fetch(3), clip: 1, first: 1))
+        #expect(try await r.wait { r.ends(Self.fetch(3)) == 1 }, "a new one, once it is unlocked")
     }
 
     /// Unlike a clipboard that merely changed, sync that was turned off ends everything.

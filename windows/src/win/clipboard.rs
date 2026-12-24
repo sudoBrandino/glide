@@ -15,6 +15,7 @@
 
 use crate::clipboard::{prepare_incoming, prepare_with_privacy, privacy_marker, utf16_to_wire, EchoGuard, LocalClip, Prepared, PRIVACY_FORMATS};
 use crate::cloud::Direction;
+use crate::lock::{Ask, Lock, Question, Sent, AGAIN, TRIES};
 use crate::net::Sender;
 use crate::protocol::{ClientMsg, ClipboardData, ClipboardPrivacy, CLIP_CAPS_PRIVACY, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_SWITCH, CLIP_CAPS_TEXT};
 use std::cell::{Cell, RefCell};
@@ -200,6 +201,10 @@ struct Clip {
     drop_secret: AtomicBool,
     /// Held while the host is told about the switch, so that it hears the newest state last.
     telling: Mutex<()>,
+    /// Whether this PC is locked: then nothing that is copied on it is sent, now or later (§5).
+    lock: Question,
+    /// What `guard` holds as sent wasn't, because this PC locked.
+    not_sent: AtomicBool,
 }
 
 static CLIP: OnceLock<Clip> = OnceLock::new();
@@ -303,6 +308,11 @@ struct UiClip {
     generation: u32,
     guard: EchoGuard,
     read_tries: u32,
+    /// This PC was locked when Windows reported the change that is read next.
+    noticed_locked: bool,
+    lock_tries: u32,
+    /// The log says that copies stay here; until one is sent again.
+    said_locked: bool,
     apply_tries: u32,
     secret_tries: u32,
 }
@@ -315,6 +325,10 @@ thread_local! {
 
 /// UI thread, once, after the window exists.
 pub fn init(hwnd: HWND) {
+    init_on(hwnd, Box::new(crate::host::win::desktop::lock));
+}
+
+fn init_on(hwnd: HWND, lock: Ask) {
     let (tx, rx) = mpsc::channel::<Job>();
     let clip = Clip {
         peer: Mutex::new(None),
@@ -328,6 +342,8 @@ pub fn init(hwnd: HWND) {
         files_order: AtomicU64::new(0),
         drop_secret: AtomicBool::new(false),
         telling: Mutex::new(()),
+        lock: Question::new(lock),
+        not_sent: AtomicBool::new(false),
     };
     if CLIP.set(clip).is_err() {
         return;
@@ -488,7 +504,11 @@ pub fn on_clipboard_update(hwnd: HWND) {
     if c.peer.lock().unwrap().is_none() {
         return;
     }
-    UI.with(|u| u.borrow_mut().read_tries = 0);
+    let locked = c.lock.now() == Lock::Locked;
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        (u.read_tries, u.lock_tries, u.noticed_locked) = (0, 0, locked);
+    });
     // SAFETY: this thread's window; a timer that is already running starts again.
     if unsafe { SetTimer(Some(hwnd), READ_TIMER, SETTLE_MS, None) } == 0 {
         read_and_send(hwnd);
@@ -514,6 +534,35 @@ fn unsent(c: &Clip, generation: u32) {
     let _ = c.jobs.lock().unwrap().send(Job::Unsent(generation));
 }
 
+/// UI thread, before anything on the clipboard is looked at. False = this PC is locked, so what is there
+/// stays here for good, or it doesn't say, and is asked again in a moment.
+fn may_read(hwnd: HWND, c: &Clip, generation: u32) -> bool {
+    let answer = if UI.with(|u| std::mem::take(&mut u.borrow_mut().noticed_locked)) { Lock::Locked } else { c.lock.now() };
+    let again = UI.with(|u| {
+        let mut u = u.borrow_mut();
+        match answer {
+            Lock::Open => u.said_locked = false,
+            Lock::Unknown(_) if u.lock_tries < TRIES => {
+                u.lock_tries += 1;
+                return true;
+            }
+            _ => {}
+        }
+        false
+    });
+    // SAFETY: this thread's window.
+    if again && unsafe { SetTimer(Some(hwnd), READ_TIMER, AGAIN.as_millis() as u32, None) } != 0 {
+        return false;
+    }
+    if answer != Lock::Open {
+        if !UI.with(|u| std::mem::replace(&mut u.borrow_mut().said_locked, true)) {
+            eprintln!("clipboard: this PC is locked, so what is copied on it isn't sent");
+        }
+        unsent(c, generation);
+    }
+    answer == Lock::Open
+}
+
 fn read_and_send(hwnd: HWND) {
     let Some(c) = CLIP.get() else { return };
     if !is_active() {
@@ -524,6 +573,9 @@ fn read_and_send(hwnd: HWND) {
         return;
     };
     if super::managed::active().is_some_and(|a| !a.permissions.effective().clipboard.to_host()) { return; }
+    if !may_read(hwnd, c, generation) {
+        return;
+    }
     if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
         let tries = UI.with(|u| {
             let mut u = u.borrow_mut();
@@ -553,6 +605,9 @@ fn read_and_send(hwnd: HWND) {
         }
     };
     let hash = if privacy == ClipboardPrivacy::Concealed { !clip.hash() } else { clip.hash() };
+    if c.not_sent.swap(false, Ordering::SeqCst) {
+        UI.with(|u| u.borrow_mut().guard.forget());
+    }
     if !UI.with(|u| {
         let mut u = u.borrow_mut();
         if u.generation != generation { *u = UiClip { generation, ..Default::default() }; }
@@ -746,17 +801,24 @@ fn worker(rx: mpsc::Receiver<Job>) {
                             _ => ClientMsg::ClipboardWithPrivacy(data, privacy),
                         };
                         let secret = privacy == ClipboardPrivacy::Concealed;
+                        let had_secret = has_secret.load(Ordering::SeqCst);
                         if secret {
                             has_secret.store(true, Ordering::SeqCst); // also if sending it breaks off
                         }
                         // Behind input, and not at all once sync is off.
-                        match s.send_bulk_plaintext_if(&msg.encode(), || c.generation.load(Ordering::SeqCst) == generation) {
-                            Ok(true) => {
+                        match c.lock.send(&s, &msg.encode(), || c.generation.load(Ordering::SeqCst) == generation) {
+                            Ok(Sent::Yes) => {
                                 has_secret.store(secret, Ordering::SeqCst);
                                 eprintln!("clipboard -> host: {what}");
                                 super::managed::audit(|q, sid| q.clipboard(sid, true, image, bytes));
                             }
-                            Ok(false) => {}
+                            Ok(Sent::Locked) => {
+                                eprintln!("clipboard: this PC locked before what was copied on it could be sent; it stays here");
+                                c.not_sent.store(true, Ordering::SeqCst);
+                                has_secret.store(had_secret, Ordering::SeqCst);
+                                clear_there(c, &s, &has_secret, generation);
+                            }
+                            Ok(Sent::Stopped) => {}
                             Err(e) => eprintln!("clipboard: send failed: {e}"),
                         }
                     }
@@ -1055,8 +1117,8 @@ mod tests {
             enable(tx, formats, CLIPBOARD_MAX_BYTES as u32);
             h
         };
-        let (app, hwnd) = (App::new(), window());
-        init(hwnd);
+        let (app, hwnd, pc) = (App::new(), window(), crate::lock::tests::Says::default());
+        init_on(hwnd, pc.ask());
         let mut h = connect(true, FORMATS);
         app.copy(&text("one"), Ordinary);
         assert_eq!(after_a_moment(&mut h), [copy("one")], "the host knows that sync is on");
@@ -1159,6 +1221,37 @@ mod tests {
             disable();
             set_active(hwnd, true);
         }
+
+        // This PC locks: nothing that is copied on it goes there, only the clear of a secret.
+        let mut h = connect(true, FORMATS);
+        app.copy(&text("hunter2"), Concealed);
+        assert_eq!(after_a_moment(&mut h), [secret("hunter2")]);
+        pc.set(Lock::Locked);
+        app.copy(&text("while locked"), Ordinary);
+        assert_eq!(after_a_moment(&mut h), [clear()]);
+        app.copy(&text("the last"), Ordinary);
+        assert_eq!(after_a_moment(&mut h), []);
+        incoming(text("from the host"), Ordinary);
+        wait(&app, "a locked PC still takes it", (Some(text("from the host")), false));
+        app.copy(&text("the last"), Ordinary);
+        pump(30);
+        pc.set(Lock::Open); // before Glide reads it
+        assert_eq!(after_a_moment(&mut h), []);
+        app.copy(&text("the last"), Ordinary);
+        assert_eq!(after_a_moment(&mut h), [copy("the last")]);
+        // It locks once it was read, and doesn't say for a moment.
+        let no_answer = Lock::Unknown("a test doesn't say");
+        for (what, answers, want) in [
+            ("on its way", [Lock::Open, Lock::Open, Lock::Locked], vec![]),
+            ("on its way", [no_answer, no_answer, Lock::Open], vec![copy("on its way")]),
+            ("never", [no_answer; 3], vec![]),
+        ] {
+            pc.next(&answers);
+            app.copy(&text(what), Ordinary);
+            assert_eq!(after_a_moment(&mut h), want, "{answers:?}");
+        }
+        pc.set(Lock::Open);
+        disable();
         set_sync_secrets(false);
 
         // Glide quits.
