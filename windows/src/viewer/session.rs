@@ -17,6 +17,7 @@ use crate::render_queue::RenderQueue;
 use crate::session_log::{self, Arrival, AudioState, AudioTotals, LocalClose, SessionLog, SessionStats};
 use crate::ui::session::Bar;
 use crate::util::now_us;
+use crate::viewer::host_screen::{HostScreen, InputGate};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
@@ -34,6 +35,9 @@ pub(crate) enum Event {
     InputCaps,
     /// The host said what it is (§3.8, `Shared::host_type`).
     HostType,
+    /// The host shows another screen, or its desktop again (§3.7, `Shared::host_screen`). Also right
+    /// after `Connected`, if it isn't the desktop.
+    HostScreen,
     /// DisplayList or DisplayChanged arrived (§3.5).
     Displays,
     /// Paired, but the pairing couldn't be saved: the text for the user.
@@ -307,6 +311,10 @@ pub(crate) struct Shared {
     pub(crate) input_caps: AtomicU32,
     /// What the connected host says it is (§3.8); None while disconnected or for hosts before 0.9.6.
     pub(crate) host_type: Mutex<Option<protocol::HostType>>,
+    /// What its screen shows (§3.7); the desktop while disconnected or for hosts that never say.
+    pub(crate) host_screen: Mutex<HostScreen>,
+    /// It takes no input now: counts from the moment it said so, before what is queued already.
+    input_closed: AtomicBool,
     /// Wakes `sleep_or_quit` (session thread) on quit, pause/resume and managed-session progress.
     /// Wake-up generation for `sleep_or_quit` (bumped by every `wake_session`).
     pub(crate) session_wake: (Mutex<u64>, Condvar),
@@ -392,6 +400,8 @@ impl Shared {
             display_restoring: Mutex::new(None),
             input_caps: AtomicU32::new(0),
             host_type: Mutex::new(None),
+            host_screen: Mutex::default(),
+            input_closed: AtomicBool::new(false),
             session_wake: (Mutex::new(0), Condvar::new()),
             at_work: AtWork::default(),
             input_tx: OnceLock::new(),
@@ -534,6 +544,26 @@ impl Shared {
         }
     }
 
+    /// The host said what its screen shows (§3.7), or (None) a new connection starts at the desktop.
+    fn set_host_screen(&self, now: Option<HostScreen>, tx: &RenderQueue<RenderCmd>) {
+        let queue = |c| self.input_tx.get().map(|q| q.send(c));
+        let mut screen = self.host_screen.lock().unwrap();
+        *screen = now.unwrap_or_default();
+        self.input_closed.store(!screen.input, Ordering::SeqCst);
+        queue(if now.is_some() { InputCmd::Gate { open: screen.input } } else { InputCmd::NewHost });
+        if now.is_some() {
+            tx.send(RenderCmd::Status(screen.card(*self.host_type.lock().unwrap())));
+        }
+    }
+
+    /// Its screen's card again, if it has one: the connection's own status was just taken away.
+    fn show_host_screen(&self, tx: &RenderQueue<RenderCmd>) {
+        let screen = self.host_screen.lock().unwrap();
+        if let Some(card) = screen.card(*self.host_type.lock().unwrap()) {
+            tx.send(RenderCmd::Status(Some(card)));
+        }
+    }
+
     /// Send `msg` to the current connection, if there is one.
     pub(crate) fn send(&self, msg: ClientMsg) {
         if let Some(tx) = self.input_tx.get() {
@@ -577,6 +607,10 @@ impl Shared {
 enum InputCmd {
     /// Send to the current connection.
     Msg(ClientMsg),
+    /// A new connection: nothing is held back or held down.
+    NewHost,
+    /// Whether the host's screen takes input (§3.7). Opens for what is queued after it.
+    Gate { open: bool },
     /// After the input queued before it: send `ReleaseAll` on `sender`, shut it down, and
     /// signal `ack`. See `close_connection`.
     Close { sender: Sender, ack: Option<mpsc::Sender<()>> },
@@ -595,6 +629,7 @@ pub(crate) fn start_input_thread(shared: Arc<Shared>, at_start: fn()) {
     }
     let _ = std::thread::Builder::new().name("glide-input".into()).spawn(move || {
         at_start();
+        let mut gate = InputGate::default();
         while let Ok(first) = rx.recv() {
             // Everything queued meanwhile (while the previous write was blocked) goes out merged.
             let mut batch = vec![first];
@@ -604,11 +639,11 @@ pub(crate) fn start_input_thread(shared: Arc<Shared>, at_start: fn()) {
                     Err(_) => break,
                 }
             }
-            if !run_input_batch(&shared, batch) {
+            if !run_input_batch(&shared, &mut gate, batch) {
                 // The connection failed (e.g. a write timed out on a stalled link): input queued for
-                // it is stale; never replay it on the next connection. Closes still run.
-                let stale: Vec<InputCmd> = rx.try_iter().filter(|c| matches!(c, InputCmd::Close { .. })).collect();
-                run_input_batch(&shared, stale);
+                // it is stale; never replay it on the next connection. The rest still runs.
+                let stale: Vec<InputCmd> = rx.try_iter().filter(|c| !matches!(c, InputCmd::Msg(_))).collect();
+                run_input_batch(&shared, &mut gate, stale);
             }
         }
     });
@@ -616,7 +651,7 @@ pub(crate) fn start_input_thread(shared: Arc<Shared>, at_start: fn()) {
 
 /// Send one batch from the input queue in order, with runs of motion merged (`input::coalesce`).
 /// Returns false if a send failed (the rest of the batch's input is dropped).
-fn run_input_batch(shared: &Shared, batch: Vec<InputCmd>) -> bool {
+fn run_input_batch(shared: &Shared, gate: &mut InputGate, batch: Vec<InputCmd>) -> bool {
     let mut ok = true;
     let mut pending: Vec<ClientMsg> = Vec::new();
     let flush = |pending: &mut Vec<ClientMsg>, ok: &mut bool| {
@@ -637,10 +672,21 @@ fn run_input_batch(shared: &Shared, batch: Vec<InputCmd>) -> bool {
     };
     for c in batch {
         match c {
-            InputCmd::Msg(m) => pending.push(m),
+            InputCmd::Msg(m) => {
+                if shared.input_closed.load(Ordering::SeqCst) {
+                    pending.extend(gate.set_open(false));
+                }
+                if gate.pass(&m) {
+                    pending.push(m);
+                }
+            }
+            InputCmd::NewHost => *gate = InputGate::default(),
+            InputCmd::Gate { open } => pending.extend(gate.set_open(open)),
             InputCmd::Close { sender, ack } => {
                 flush(&mut pending, &mut ok);
-                let _ = sender.send(&ClientMsg::ReleaseAll);
+                if gate.is_open() {
+                    let _ = sender.send(&ClientMsg::ReleaseAll);
+                }
                 sender.shutdown();
                 if let Some(a) = ack {
                     let _ = a.send(());
@@ -1298,6 +1344,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     *shared.display_restoring.lock().unwrap() = None;
     shared.input_caps.store(0, Ordering::Relaxed); // until this host sends InputCaps
     *shared.host_type.lock().unwrap() = None; // until this host sends HostType (§3.8)
+    shared.set_host_screen(None, tx);
     *shared.clock.lock().unwrap() = Some(conn.clock.clone());
     {
         // Fresh cursor state for the new host session.
@@ -1432,6 +1479,12 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 *shared.host_type.lock().unwrap() = Some(t);
                 platform.post(Event::HostType);
             }
+            NetEvent::Msg(HostMsg::HostState { screen, access }) => {
+                let now = HostScreen::from_wire(screen, access);
+                crate::viewer_log!("the host's screen: {screen}, shown {}, input {}", now.shown, now.input);
+                shared.set_host_screen(Some(now), &tx);
+                platform.post(Event::HostScreen);
+            }
             NetEvent::Msg(HostMsg::InputCaps { flags }) => {
                 crate::viewer_log!("host input extensions: {flags:#x}");
                 shared.input_caps.store(flags, Ordering::Relaxed);
@@ -1549,7 +1602,11 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     }
     extras.ready();
     set_status(s, None);
+    shared.show_host_screen(tx);
     s.platform.post(Event::Connected);
+    if *shared.host_screen.lock().unwrap() != HostScreen::DESKTOP {
+        s.platform.post(Event::HostScreen); // its words come after "Connected"
+    }
 
     let request_keyframe = || {
         shared.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
@@ -1603,6 +1660,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
         a.on_disconnected();
     }
     conn.stop();
+    shared.set_host_screen(None, tx);
     s.platform.post(Event::Disconnected);
     (!quit).then(|| end.to_string())
 }
@@ -1677,6 +1735,7 @@ mod tests {
                 Event::Cursor => "cursor",
                 Event::InputCaps => "input caps",
                 Event::HostType => "host type",
+                Event::HostScreen => "host screen",
                 Event::Displays => "displays",
                 Event::PairingNotSaved(_) => "pairing not saved",
             };
@@ -1722,6 +1781,8 @@ mod tests {
         viewer_id: Identity,
         session: Option<Session>,
         thread: Option<JoinHandle<()>>,
+        /// What the window is told to draw.
+        drawn: crate::render_queue::RenderReceiver<RenderCmd>,
         dir: std::path::PathBuf,
     }
 
@@ -1771,9 +1832,9 @@ mod tests {
             let start = Start { host_label: "Studio".into(), connect_label: "Studio".into(), mode: Mode::from_u8(0), has444: false, paused, view_override: None };
             let shared = Arc::new(Shared::new(&connector, start));
             start_input_thread(shared.clone(), || {});
-            let (tx, _) = RenderQueue::channel();
+            let (tx, drawn) = RenderQueue::channel();
             let session = Session { connector, shared: shared.clone(), tx, platform: desk.clone() };
-            Rig { desk, shared, host, host_id, viewer_id, session: Some(session), thread: None, dir }
+            Rig { desk, shared, host, host_id, viewer_id, session: Some(session), thread: None, drawn, dir }
         }
 
         fn start(&mut self) {
@@ -1792,6 +1853,13 @@ mod tests {
 
         fn status(&self) -> Option<String> {
             self.shared.status.lock().unwrap().clone()
+        }
+
+        /// The card the window ends up with, of all it was told until now.
+        fn card(&self) -> Option<String> {
+            let mut all = Vec::new();
+            self.drawn.recv_batch(&mut all, Some(Duration::from_millis(50)));
+            all.into_iter().filter_map(|c| if let RenderCmd::Status(t) = c { Some(t) } else { None }).next_back().expect("a status")
         }
 
         fn seen(&self) -> Vec<String> {
@@ -1914,6 +1982,74 @@ mod tests {
         let got = got.lock().unwrap();
         assert!(matches!(got[..], [ClientMsg::Key { .. }, ClientMsg::ReleaseAll]), "{got:?}");
         assert_eq!(r.seen()[2..], ["beside: ended, deliberate true", "disconnected"]);
+    }
+
+    /// §3.7: a message instead of a stopped picture, and nothing typed at it arrives, then or later.
+    #[test]
+    fn a_screen_that_takes_no_input_gets_none() {
+        fn next(s: &mut TcpStream, open: &mut Opener, buf: &mut Vec<u8>) -> ClientMsg {
+            loop {
+                let m = ClientMsg::decode(&open.read_record(s, buf).unwrap()).unwrap();
+                if !matches!(m, ClientMsg::Ping { .. } | ClientMsg::RequestKeyframe) {
+                    return m;
+                }
+            }
+        }
+        let key = |hid_usage, down| ClientMsg::Key { hid_usage, down };
+        let size = |n| ClientMsg::ViewSize { view_w: n, view_h: n };
+        let mut r = Rig::new(true, false);
+        r.start();
+        for round in 1..=2 {
+            let (s, _) = r.host.accept().unwrap();
+            serve_with(s, &r.cfg(true), |mut s, mut seal, mut open| {
+                let mut buf = Vec::new();
+                let screens = |r: &Rig| r.seen().iter().filter(|s| *s == "host screen").count();
+                r.until("connected", |r| r.seen().iter().filter(|s| *s == "connected").count() == round);
+                assert_eq!(r.card(), None);
+                // Also the second time: the first connection ended with the prompt still up.
+                r.shared.send(key(4, true));
+                assert_eq!(next(&mut s, &mut open, &mut buf), key(4, true));
+
+                let before = screens(&r);
+                send(&mut s, &mut seal, &[HostMsg::HostType(protocol::HostType::Windows), HostMsg::HostState { screen: protocol::HOST_SCREEN_ADMIN_PROMPT, access: 0 }]);
+                r.until("it hears of the prompt", |r| screens(r) > before);
+                assert!(r.card().unwrap().starts_with("The other PC is asking for an administrator's approval\n"));
+                assert_eq!(r.status(), None, "it is still connected");
+                for m in [key(4, true), key(5, true), key(5, false), ClientMsg::ReleaseAll, key(6, true), size(100)] {
+                    r.shared.send(m);
+                }
+                assert_eq!(next(&mut s, &mut open, &mut buf), ClientMsg::ReleaseAll);
+                assert_eq!(next(&mut s, &mut open, &mut buf), size(100), "all else goes on");
+                if round == 2 {
+                    let before = screens(&r);
+                    send(&mut s, &mut seal, &[HostMsg::HostState { screen: protocol::HOST_SCREEN_DESKTOP, access: 3 }]);
+                    r.until("the desktop is back", |r| screens(r) > before);
+                    assert_eq!(r.card(), None);
+                    // 6 was pressed at the stopped picture.
+                    for m in [key(6, true), key(6, false), key(6, true)] {
+                        r.shared.send(m);
+                    }
+                    r.shared.send(size(200));
+                    assert_eq!(next(&mut s, &mut open, &mut buf), key(6, true));
+                    assert_eq!(next(&mut s, &mut open, &mut buf), size(200));
+                }
+            });
+        }
+        r.quit();
+    }
+
+    /// It says so right after ServerHello, before the window knows that it is connected.
+    #[test]
+    fn a_session_that_starts_at_the_lock_screen_says_so() {
+        let mut r = Rig::new(true, false);
+        r.start();
+        let (s, _) = r.host.accept().unwrap();
+        serve_with(s, &r.cfg(true), |mut s, mut seal, _| {
+            send(&mut s, &mut seal, &[HostMsg::HostType(protocol::HostType::Linux), HostMsg::HostState { screen: protocol::HOST_SCREEN_LOCK, access: 0 }]);
+            r.until("connected, and then its screen", |r| r.seen().ends_with(&["connected".into(), "host screen".into()]) || r.seen().iter().rev().take_while(|s| *s != "connected").any(|s| s == "host screen"));
+            assert!(r.card().unwrap().starts_with("The other computer is showing its lock"));
+        });
+        r.quit();
     }
 
     #[test]

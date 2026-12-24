@@ -25,7 +25,7 @@ use crate::input::WheelState;
 use crate::menu_model::{self, Cmd, MenuState};
 use crate::net::{Connection, PairPrompt, PairingUi, Sender};
 use crate::protocol::{
-    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_H264_420, CAP_HEVC_420, CAP_INPUT_EXT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
+    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
 };
 use crate::render_queue::RenderQueue;
 use crate::session_log::LocalClose;
@@ -117,7 +117,7 @@ fn resolution(asked: StreamResolution, kind: Kind) -> StreamResolution {
 
 /// The clipboard's bit stands for what Glide can do; the session drops it while sync is off.
 fn codec_caps(c: Choice, udp: bool, audio: bool, files: bool) -> u32 {
-    CAP_H264_420 | CAP_INPUT_EXT | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | if files { CAP_FILES } else { 0 }
+    CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | if files { CAP_FILES } else { 0 }
 }
 
 /// The clipboards of the sessions so far. On Wayland, content copied on the other computer is on the
@@ -896,8 +896,8 @@ impl View {
     fn show_pointer(&self, window: &mut Window) -> Result<(), String> {
         let cursor = self.shared.cursor.lock().unwrap();
         let look = match cursor.current.and_then(|id| cursor.shapes.get(&id)) {
-            // While there is no connection it is this computer's own.
-            _ if !self.live() || self.taken() || self.on_bar => Pointer::Arrow,
+            // While there is no connection, or nothing to point at, it is this computer's own.
+            _ if !self.live() || self.taken() || self.on_bar || !self.shared.host_screen.lock().unwrap().input => Pointer::Arrow,
             _ if !cursor.visible => Pointer::Hidden,
             Some(c) => {
                 let stage = window.stage();
@@ -1175,6 +1175,16 @@ impl View {
             // Both may come before the connection counts as made.
             E::InputCaps | E::HostType => self.meet_host(),
             E::Displays => self.label_bar(),
+            // The session shows the card and holds the input back.
+            E::HostScreen => {
+                self.look = true;
+                // Where it has been meanwhile wasn't sent.
+                self.pointed = None;
+                let screen = *self.shared.host_screen.lock().unwrap();
+                if let Some(note) = screen.note(*self.shared.host_type.lock().unwrap(), true) {
+                    self.note(&note);
+                }
+            }
             E::PairingNotSaved(text) => {
                 eprintln!("{text}");
                 self.note("The pairing couldn’t be saved");
@@ -1235,8 +1245,8 @@ mod tests {
     fn what_the_processor_asks_for() {
         let card = Choice { kind: Kind::Vulkan, hevc: true };
         let none = Choice { kind: Kind::Processor, hevc: false };
-        assert_eq!(codec_caps(card, true, true, true), CAP_FILES | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
-        assert_eq!(codec_caps(none, false, false, false), CAP_H264_420 | CAP_INPUT_EXT | CAP_CLIPBOARD | CAP_DISPLAYS);
+        assert_eq!(codec_caps(card, true, true, true), CAP_FILES | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
+        assert_eq!(codec_caps(none, false, false, false), CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS);
         assert_eq!(resolution(StreamResolution::Window, card.kind), StreamResolution::Window);
         for r in StreamResolution::ALL {
             assert_eq!(resolution(r, none.kind), StreamResolution::Max1920);
