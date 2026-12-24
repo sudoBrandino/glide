@@ -125,11 +125,77 @@ async fn one_address_gets_only_so_many() {
     let _c = connect(to, &key, "3.3.3.3").await.unwrap();
     drop(a);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    for _ in 0..3 {
+    for _ in 0..2 {
         drop(connect(to, &key, "1.1.1.1").await.unwrap());
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert_eq!(connect(to, &key, "1.1.1.1").await.err(), Some(429), "too many in a minute");
+}
+
+/// Connects from another address of this computer, and says nothing.
+async fn silent(to: SocketAddr, from: [u8; 4]) -> TcpStream {
+    let s = tokio::net::TcpSocket::new_v4().unwrap();
+    s.bind((from, 0).into()).unwrap();
+    s.connect(to).await.unwrap()
+}
+/// Whether the server has closed it.
+async fn is_closed(s: &mut TcpStream) -> bool {
+    !matches!(timeout(Duration::from_millis(300), s.read(&mut [0; 9])).await, Err(_) | Ok(Ok(1..)))
+}
+
+/// Only systems where all of 127.0.0.0/8 is this computer can play several strangers.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_silent_crowd_keeps_nobody_out() {
+    let (_s, to, key) = server(|t| t.to_string() + "strangers = 20\nconnections = 3\n").await;
+    let mut crowd = Vec::new();
+    for i in 0..60u8 {
+        crowd.push(silent(to, [127, 0, 1, i / 6]).await);
+    }
+    let guest = connect(to, &key, "1.1.1.1").await.unwrap();
+    assert!(is_closed(&mut crowd[0]).await && is_closed(&mut crowd[39]).await, "the oldest go first");
+    assert!(!is_closed(&mut crowd[59]).await, "nobody needs its place");
+    // One address can't push the others out.
+    let mut first = silent(to, [127, 0, 2, 1]).await;
+    let mut many = Vec::new();
+    for _ in 0..30 {
+        many.push(silent(to, [127, 0, 2, 2]).await);
+    }
+    assert!(is_closed(&mut many[0]).await && !is_closed(&mut many[29]).await && !is_closed(&mut first).await);
+    // Those with a key have places of their own, and keep them.
+    let _more = (connect(to, &key, "2.2.2.2").await.unwrap(), connect(to, &key, "3.3.3.3").await.unwrap());
+    assert_eq!(connect(to, &key, "4.4.4.4").await.err(), Some(429));
+    drop(guest);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(connect(to, &key, "4.4.4.4").await.is_ok());
+}
+
+#[tokio::test]
+async fn one_ipv6_network_gets_only_so_many() {
+    let (_s, to, key) = server(|t| t.to_string() + "connections_per_address = 2\n").await;
+    let mut open = Vec::new();
+    for i in 0..8 {
+        open.push(connect(to, &key, &format!("2001:db8:1:{i}::1")).await.unwrap());
+    }
+    assert_eq!(connect(to, &key, "2001:db8:1:99::1").await.err(), Some(429));
+    assert!(connect(to, &key, "2001:db8:2::1").await.is_ok());
+}
+
+#[tokio::test]
+async fn ringing_on_and_on_ends_the_connection() {
+    let (_s, to, key) = server(str::to_string).await;
+    let mut ws = connect(to, &key, "1.1.1.1").await.unwrap();
+    bytes(&mut ws).await;
+    for i in 0..100u8 {
+        let _ = ws.send(Message::binary([&[2, i, 0, 0, 0][..], &[7; 32], b"ring"].concat())).await;
+    }
+    let close = loop {
+        match next(&mut ws).await.unwrap() {
+            Message::Close(Some(c)) => break c,
+            m => assert_eq!(m.into_data()[0], 5),
+        }
+    };
+    assert_eq!(u16::from(close.code), 1008);
 }
 
 #[tokio::test]

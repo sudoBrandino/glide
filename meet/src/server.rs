@@ -1,10 +1,11 @@
 //! The sockets around the hub: HTTPS or plain HTTP from a trusted proxy, one task per connection, and STUN.
 use crate::config::Config;
-use crate::hub::{outbox, Hub, Inbox, MAX_MESSAGE};
-use crate::limits::{owner, Bucket, Buckets};
+use crate::hub::{outbox, Hub, Inbox, Out, MAX_MESSAGE};
+use crate::limits::{network, owner, Answers, Buckets, NETWORK};
 use crate::stun;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
@@ -37,8 +39,8 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const SILENCE: Duration = Duration::from_secs(60);
 const SLOW_WRITE: Duration = Duration::from_secs(30);
 const REPORT: Duration = Duration::from_secs(600);
-/// Address questions answered per second, all together.
-const STUN_RATE: f64 = 2000.0;
+/// Connections of one address that haven't shown a key yet.
+const STRANGERS_PER_ADDRESS: usize = 8;
 
 struct Shared {
     config: Config,
@@ -47,39 +49,102 @@ struct Shared {
     tls: Option<RwLock<Arc<ServerConfig>>>,
 }
 
-/// Connections by address, from the first byte on.
+/// Everybody who is connected, from the first byte on.
 struct Doors {
-    open: HashMap<IpAddr, usize>,
+    /// Who hasn't shown a key yet, the oldest first. Dropping the sender ends the connection.
+    strangers: BTreeMap<u64, (Option<IpAddr>, oneshot::Sender<()>)>,
+    next: u64,
+    /// Who has: all, by address, and by network.
     all: usize,
+    open: HashMap<IpAddr, usize>,
+    networks: HashMap<IpAddr, usize>,
+    /// New ones.
     news: Buckets<IpAddr>,
+    networks_news: Buckets<IpAddr>,
 }
 
-/// A connection's place; given back when it is dropped.
+impl Doors {
+    fn new(now: Instant, each: u32) -> Doors {
+        Doors {
+            strangers: BTreeMap::new(),
+            next: 0,
+            all: 0,
+            open: HashMap::new(),
+            networks: HashMap::new(),
+            news: Buckets::new(now, each),
+            networks_news: Buckets::new(now, each.saturating_mul(NETWORK as u32)),
+        }
+    }
+
+    /// Lets the oldest of these strangers go if there are `most`. So a crowd that says nothing can't keep out
+    /// somebody who shows a key within a moment.
+    fn make_place(&mut self, most: usize, of: impl Fn(Option<IpAddr>) -> bool) {
+        let mut these = self.strangers.iter().filter(|(_, s)| of(s.0)).map(|(n, _)| *n);
+        let first = these.next();
+        if let Some(first) = first.filter(|_| 1 + these.count() >= most) {
+            self.strangers.remove(&first);
+        }
+    }
+
+    /// Whether this address may open one more connection now.
+    fn may_come(&mut self, ip: IpAddr) -> bool {
+        // The network first, so that a large one can't fill the list of addresses.
+        self.networks_news.take(Instant::now(), network(ip)) && self.news.take(Instant::now(), owner(ip))
+    }
+}
+
+/// A connection's place among those that haven't shown a key; given back when it is dropped.
+struct Stranger {
+    shared: Arc<Shared>,
+    number: u64,
+}
+
+impl Stranger {
+    /// `ip` is None for a proxy's connection, until it says whose it is. The receiver ends when somebody
+    /// else needs the place.
+    fn enter(shared: &Arc<Shared>, ip: Option<IpAddr>) -> Option<(Stranger, oneshot::Receiver<()>)> {
+        let mut d = shared.doors.lock().unwrap();
+        if let Some(ip) = ip {
+            if !d.may_come(ip) {
+                return None;
+            }
+            d.make_place(STRANGERS_PER_ADDRESS, |s| s.is_some_and(|s| owner(s) == owner(ip)));
+            d.make_place(STRANGERS_PER_ADDRESS * NETWORK, |s| s.is_some_and(|s| network(s) == network(ip)));
+        }
+        d.make_place(shared.config.limits.strangers, |_| true);
+        let (tx, gone) = oneshot::channel();
+        d.next += 1;
+        let number = d.next;
+        d.strangers.insert(number, (ip, tx));
+        Some((Stranger { shared: shared.clone(), number }, gone))
+    }
+}
+
+impl Drop for Stranger {
+    fn drop(&mut self) {
+        self.shared.doors.lock().unwrap().strangers.remove(&self.number);
+    }
+}
+
+/// The place of a connection that has shown a key.
 struct Place {
     shared: Arc<Shared>,
-    of: Option<IpAddr>,
+    of: IpAddr,
 }
 
 impl Place {
-    /// A place among all connections.
-    fn enter(shared: &Arc<Shared>) -> Option<Place> {
+    fn enter(shared: &Arc<Shared>, ip: IpAddr) -> Option<Place> {
+        let limits = &shared.config.limits;
         let mut d = shared.doors.lock().unwrap();
-        if d.all >= shared.config.limits.connections {
+        let most = limits.connections_per_address;
+        let full = |of: &HashMap<IpAddr, usize>, ip, most| of.get(&ip).is_some_and(|n| *n >= most);
+        if d.all >= limits.connections || full(&d.open, owner(ip), most) || full(&d.networks, network(ip), most * NETWORK) {
             return None;
         }
         d.all += 1;
-        Some(Place { shared: shared.clone(), of: None })
-    }
-    /// And one for its address.
-    fn from(&mut self, ip: IpAddr) -> bool {
-        let (ip, limits) = (owner(ip), &self.shared.config.limits);
-        let mut d = self.shared.doors.lock().unwrap();
-        if d.open.get(&ip).is_some_and(|n| *n >= limits.connections_per_address) || !d.news.take(Instant::now(), ip) {
-            return false;
-        }
-        *d.open.entry(ip).or_default() += 1;
-        self.of = Some(ip);
-        true
+        *d.open.entry(owner(ip)).or_default() += 1;
+        *d.networks.entry(network(ip)).or_default() += 1;
+        Some(Place { shared: shared.clone(), of: ip })
     }
 }
 
@@ -87,14 +152,16 @@ impl Drop for Place {
     fn drop(&mut self) {
         let mut d = self.shared.doors.lock().unwrap();
         d.all -= 1;
-        if let Some(ip) = self.of {
-            if let Some(n) = d.open.get_mut(&ip) {
+        let less = |of: &mut HashMap<IpAddr, usize>, ip| {
+            if let Some(n) = of.get_mut(&ip) {
                 *n -= 1;
                 if *n == 0 {
-                    d.open.remove(&ip);
+                    of.remove(&ip);
                 }
             }
-        }
+        };
+        less(&mut d.open, owner(self.of));
+        less(&mut d.networks, network(self.of));
     }
 }
 
@@ -119,7 +186,7 @@ pub async fn start(config: Config) -> Result<Server, String> {
         _ => None,
     };
     let hub = Hub::new(now, config.limits.clone(), config.relay, config.stun_servers(), config.keys.len());
-    let doors = Doors { open: HashMap::new(), all: 0, news: Buckets::new(now, config.limits.connects_per_address) };
+    let doors = Doors::new(now, config.limits.connects_per_address);
     let shared = Arc::new(Shared { hub: Mutex::new(hub), doors: Mutex::new(doors), tls, config });
     let mut s = Server { addresses: Vec::new(), stun: Vec::new(), tasks: Vec::new() };
     let cannot = |a: &SocketAddr, e: io::Error| format!("can't listen on {a}: {e}");
@@ -150,34 +217,60 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
         if shared.tls.is_none() && !proxy && !peer.is_loopback() {
             continue;
         }
-        let Some(mut place) = Place::enter(&shared) else { continue };
-        if !proxy && !place.from(peer) {
-            continue;
-        }
+        let Some((stranger, gone)) = Stranger::enter(&shared, (!proxy).then_some(peer)) else { continue };
         let shared = shared.clone();
         tokio::spawn(async move {
             let _ = stream.set_nodelay(true);
-            let _ = connection(stream, peer, proxy, place, &shared).await;
+            let _ = connection(stream, peer, proxy, (stranger, gone), &shared).await;
         });
     }
 }
 
-async fn connection(stream: TcpStream, peer: IpAddr, proxy: bool, place: Place, shared: &Arc<Shared>) -> io::Result<()> {
+async fn connection(stream: TcpStream, peer: IpAddr, proxy: bool, stranger: (Stranger, oneshot::Receiver<()>), shared: &Arc<Shared>) -> io::Result<()> {
     let tls = shared.tls.as_ref().filter(|_| !proxy).map(|t| t.read().unwrap().clone());
-    match tls {
-        Some(c) => {
-            let s = timeout(HANDSHAKE, TlsAcceptor::from(c).accept(stream)).await??;
-            http(s, peer, proxy, place, shared).await
-        }
-        None => http(stream, peer, proxy, place, shared).await,
-    }
+    let Some(c) = tls else { return http(async { Ok(stream) }, peer, proxy, stranger, shared).await };
+    http(async { timeout(HANDSHAKE, TlsAcceptor::from(c).accept(stream)).await? }, peer, proxy, stranger, shared).await
 }
 
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for T {}
 
-/// One request. Anything but the upgrade is answered and closed.
-async fn http<S: Stream>(mut s: S, peer: IpAddr, proxy: bool, mut place: Place, shared: &Arc<Shared>) -> io::Result<()> {
+/// Somebody with a key, who has got the answer to the upgrade.
+struct Guest<S> {
+    stream: S,
+    /// What came right behind the request.
+    rest: Vec<u8>,
+    ip: IpAddr,
+    key: usize,
+    place: Place,
+}
+
+/// One connection, from its first byte to its end.
+async fn http<S: Stream>(
+    stream: impl Future<Output = io::Result<S>>,
+    peer: IpAddr,
+    proxy: bool,
+    (stranger, gone): (Stranger, oneshot::Receiver<()>),
+    shared: &Arc<Shared>,
+) -> io::Result<()> {
+    let guest = tokio::select! {
+        g = async { greet(stream.await?, peer, proxy, shared).await } => g?,
+        _ = gone => return Ok(()),
+    };
+    drop(stranger);
+    let Some(Guest { stream, rest, ip, key, place }) = guest else { return Ok(()) };
+    let limits = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE)).read_buffer_size(16 * 1024);
+    let ws = WebSocketStream::from_partially_read(stream, rest, Role::Server, Some(limits)).await;
+    let (out, inbox) = outbox();
+    let id = shared.hub.lock().unwrap().join(Instant::now(), ip, key, out);
+    meet(ws, id, inbox, shared).await;
+    shared.hub.lock().unwrap().leave(id);
+    drop(place);
+    Ok(())
+}
+
+/// One request. Anything but the upgrade with a key is answered and closed: None.
+async fn greet<S: Stream>(mut s: S, peer: IpAddr, proxy: bool, shared: &Arc<Shared>) -> io::Result<Option<Guest<S>>> {
     let mut buf = Vec::with_capacity(1024);
     let (request, body) = timeout(HANDSHAKE, async {
         loop {
@@ -191,7 +284,7 @@ async fn http<S: Stream>(mut s: S, peer: IpAddr, proxy: bool, mut place: Place, 
     })
     .await??;
     let ip = if proxy { request.forwarded.unwrap_or(peer) } else { peer };
-    if proxy && !place.from(ip) {
+    if proxy && !shared.doors.lock().unwrap().may_come(ip) {
         return refuse(s, "429 Too Many Requests", "").await;
     }
     if request.method != "GET" || request.path != "/v1/meet" {
@@ -207,20 +300,19 @@ async fn http<S: Stream>(mut s: S, peer: IpAddr, proxy: bool, mut place: Place, 
     let Some(accept) = request.websocket.map(|k| derive_accept_key(k.as_bytes())) else {
         return refuse(s, "426 Upgrade Required", "").await;
     };
+    let Some(place) = Place::enter(shared, ip) else {
+        return refuse(s, "429 Too Many Requests", "").await;
+    };
     let head = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
-    s.write_all(head.as_bytes()).await?;
-    s.flush().await?;
-    let limits = WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE)).read_buffer_size(16 * 1024);
-    let ws = WebSocketStream::from_partially_read(s, buf.split_off(body), Role::Server, Some(limits)).await;
-    let (out, inbox) = outbox();
-    let id = shared.hub.lock().unwrap().join(Instant::now(), ip, key, out);
-    meet(ws, id, inbox, shared).await;
-    shared.hub.lock().unwrap().leave(id);
-    drop(place);
-    Ok(())
+    timeout(HANDSHAKE, async {
+        s.write_all(head.as_bytes()).await?;
+        s.flush().await
+    })
+    .await??;
+    Ok(Some(Guest { stream: s, rest: buf.split_off(body), ip, key, place }))
 }
 
-async fn refuse<S: Stream>(mut s: S, status: &str, text: &str) -> io::Result<()> {
+async fn refuse<S: Stream, T>(mut s: S, status: &str, text: &str) -> io::Result<Option<T>> {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{text}",
         text.len()
@@ -229,7 +321,8 @@ async fn refuse<S: Stream>(mut s: S, status: &str, text: &str) -> io::Result<()>
         s.write_all(head.as_bytes()).await?;
         s.shutdown().await
     })
-    .await?
+    .await??;
+    Ok(None)
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -299,44 +392,48 @@ async fn meet<S: Stream>(ws: WebSocketStream<S>, id: u64, mut inbox: Inbox, shar
         loop {
             let m = match timeout(SILENCE, from.next()).await {
                 Ok(Some(Ok(m))) => m,
-                Ok(Some(Err(WsError::Capacity(_) | WsError::Protocol(_) | WsError::Utf8(_)))) => return true,
-                _ => return false,
+                Ok(Some(Err(WsError::Capacity(_) | WsError::Protocol(_) | WsError::Utf8(_)))) => return Some(Out::Malformed),
+                _ => return None,
             };
-            let ok = match m {
-                Message::Binary(b) => shared.hub.lock().unwrap().message(Instant::now(), id, &b).is_ok(),
+            let done = match m {
+                Message::Binary(b) => shared.hub.lock().unwrap().message(Instant::now(), id, &b),
                 Message::Text(t) if t.as_str() == "ping" => {
                     let _ = pong.try_send(());
-                    true
+                    Ok(())
                 }
-                Message::Ping(_) | Message::Pong(_) => true,
-                Message::Close(_) => return false,
-                _ => false,
+                Message::Ping(_) | Message::Pong(_) => Ok(()),
+                Message::Close(_) => return None,
+                _ => Err(Out::Malformed),
             };
-            if !ok {
-                return true;
+            if let Err(why) = done {
+                return Some(why);
             }
         }
     };
-    let malformed = tokio::select! {
-        () = write => false,
-        m = read => m,
+    let why = tokio::select! {
+        () = write => None,
+        why = read => why,
     };
-    if malformed {
-        let why = CloseFrame { code: CloseCode::Protocol, reason: "malformed".into() };
+    if let Some(why) = why {
+        let (code, reason) = match why {
+            Out::Malformed => (CloseCode::Protocol, "malformed"),
+            Out::TooMany => (CloseCode::Policy, "too many rings"),
+        };
+        let why = CloseFrame { code, reason: reason.into() };
         let _ = timeout(Duration::from_secs(5), out.send(Message::Close(Some(why)))).await;
     }
 }
 
 async fn answer_stun(socket: UdpSocket) {
     let mut buf = [0u8; 600];
-    let mut rate = Bucket::new(Instant::now(), STUN_RATE, STUN_RATE);
+    let mut rate = Answers::new(Instant::now());
     loop {
         // An error here is an answer that couldn't be delivered; the next question is fine.
         let Ok((n, from)) = socket.recv_from(&mut buf).await else {
             tokio::time::sleep(Duration::from_millis(1)).await;
             continue;
         };
-        if let Some(a) = stun::answer(&buf[..n], from).filter(|_| rate.take(Instant::now(), 1.0)) {
+        if let Some(a) = stun::answer(&buf[..n], from).filter(|_| rate.take(Instant::now(), from.ip())) {
             let _ = socket.send_to(&a, from).await;
         }
     }

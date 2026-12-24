@@ -51,6 +51,48 @@ pub fn owner(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The network an address is in. A customer of an IPv6 provider often has a whole /48, which is 65,536 `owner`s.
+pub fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((v6.to_bits() >> 80 << 80).into()),
+        v4 => v4,
+    }
+}
+
+/// How many times one `owner`'s share a whole IPv6 network gets.
+pub const NETWORK: usize = 4;
+
+/// Answers per second, all together and to each address. Source addresses of UDP can be made up, so nothing is
+/// kept for one: addresses share a fixed number of counters, by a hash that nobody outside can work out.
+pub struct Answers {
+    hash: std::collections::hash_map::RandomState,
+    second: Instant,
+    all: u32,
+    each: Vec<u8>,
+}
+
+impl Answers {
+    pub const ALL: u32 = 50_000;
+    pub const EACH: u8 = 20;
+
+    pub fn new(now: Instant) -> Answers {
+        Answers { hash: Default::default(), second: now, all: 0, each: vec![0; 1 << 16] }
+    }
+    pub fn take(&mut self, now: Instant, to: IpAddr) -> bool {
+        if now >= self.second + Duration::from_secs(1) {
+            (self.second, self.all) = (now, 0);
+            self.each.fill(0);
+        }
+        let i = std::hash::BuildHasher::hash_one(&self.hash, owner(to)) as usize % self.each.len();
+        if self.all >= Self::ALL || self.each[i] >= Self::EACH {
+            return false;
+        }
+        self.all += 1;
+        self.each[i] += 1;
+        true
+    }
+}
+
 /// One bucket each, forgotten when it is full again.
 pub struct Buckets<K> {
     map: HashMap<K, Bucket>,
@@ -97,10 +139,29 @@ mod tests {
     }
 
     #[test]
+    fn answers() {
+        let t = Instant::now();
+        let mut a = Answers::new(t);
+        let ip = |n: u32| IpAddr::from(n.to_be_bytes());
+        assert_eq!((0..100).filter(|_| a.take(t, ip(1))).count(), 20);
+        // A flood from made-up addresses leaves most others their share.
+        let flood = (0..100_000).filter(|n| a.take(t, ip(1000 + n % 30_000))).count();
+        assert_eq!(flood, Answers::ALL as usize - 20);
+        let mut a = Answers::new(t);
+        assert_eq!((0..20_000).filter(|n| a.take(t, ip(1000 + n))).count(), 20_000);
+        assert!((0..1000).filter(|n| a.take(t, ip(*n))).count() > 990);
+        assert!((0..100).filter(|_| a.take(t + Duration::from_secs(1), ip(1))).count() == 20);
+    }
+
+    #[test]
     fn owners() {
         let o = |s: &str| owner(s.parse().unwrap()).to_string();
         assert_eq!(o("2001:db8:1:2::3"), o("2001:db8:1:2:9::"));
         assert_ne!(o("2001:db8:1:2::3"), o("2001:db8:1:3::3"));
         assert_eq!(o("::ffff:1.2.3.4"), "1.2.3.4");
+        let n = |s: &str| network(s.parse().unwrap()).to_string();
+        assert_eq!(n("2001:db8:1:2::3"), n("2001:db8:1:ffff::"));
+        assert_ne!(n("2001:db8:1:2::3"), n("2001:db8:2:2::3"));
+        assert_eq!(n("::ffff:1.2.3.4"), "1.2.3.4");
     }
 }

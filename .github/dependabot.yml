@@ -16,6 +16,15 @@ updates:
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]
+  # The meeting point's images, each pinned by digest.
+  - package-ecosystem: docker
+    directory: /meet
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker-compose
+    directory: /meet/docker
+    schedule:
+      interval: weekly
   # windows/rust-toolchain.toml
   - package-ecosystem: rust-toolchain
     directory: /windows

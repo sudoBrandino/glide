@@ -36,6 +36,8 @@ fn yes() -> bool {
 pub struct Limits {
     pub connections: usize,
     pub connections_per_address: usize,
+    /// At once, that haven't shown a key yet. The oldest makes place for a new one.
+    pub strangers: usize,
     /// New ones each minute.
     pub connects_per_address: u32,
     pub rings_per_connection: u32,
@@ -54,6 +56,7 @@ impl Default for Limits {
         Limits {
             connections: 2000,
             connections_per_address: 32,
+            strangers: 256,
             connects_per_address: 60,
             rings_per_connection: 12,
             rings_per_address: 30,
@@ -127,7 +130,7 @@ impl Config {
             return Err("stun takes at most 4 servers, each as host:port".into());
         }
         let l = &c.limits;
-        if l.connections == 0 || l.connections_per_address == 0 || l.call_mbit == 0 || l.total_mbit == 0 || l.call_mbit > 10_000 || l.total_mbit > 100_000 {
+        if l.connections == 0 || l.connections_per_address == 0 || l.strangers == 0 || l.call_mbit == 0 || l.total_mbit == 0 || l.call_mbit > 10_000 || l.total_mbit > 100_000 {
             return Err("a limit is 0 or far too large (to switch relaying off, set relay = false)".into());
         }
         Ok(c)
@@ -203,9 +206,9 @@ pub fn template(url: &str, https: Https) -> String {
              trusted_proxies = [\"127.0.0.1\"]\n"
         }
         Https::Docker => {
-            "# The web proxy from docker/compose.yml does HTTPS. It alone has this address.\n\
-             listen = [\"0.0.0.0:8080\"]\n\
-             trusted_proxies = [\"172.30.83.2\"]\n"
+            "# The web proxy from docker/compose.yml does HTTPS. It alone has these addresses.\n\
+             listen = [\"[::]:8080\"]\n\
+             trusted_proxies = [\"172.30.83.2\", \"fd47:6c69:6465:83::2\"]\n"
         }
     };
     format!(
@@ -239,10 +242,12 @@ mod tests {
             assert_eq!(c.certificate.is_some(), https == Https::Own);
             assert!(!c.is_proxy([172, 17, 0, 1].into()) && !c.is_proxy([172, 30, 83, 1].into()));
         }
-        // The address in the compose file.
+        // The addresses in the compose file.
         let c = Config::parse(&template("https://meet.example.org", Https::Docker)).unwrap();
         let compose = include_str!("../docker/compose.yml");
         assert!(compose.contains("ipv4_address: 172.30.83.2") && c.is_proxy([172, 30, 83, 2].into()));
+        assert!(compose.contains("ipv6_address: fd47:6c69:6465:83::2") && c.is_proxy("fd47:6c69:6465:83::2".parse().unwrap()));
+        assert!(!c.is_proxy("fd47:6c69:6465:83::1".parse().unwrap()));
         assert_ne!(new_key(), new_key());
         assert!((0..100).all(|_| good_key(&new_key())));
     }

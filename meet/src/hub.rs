@@ -13,6 +13,10 @@ pub const MAX_MESSAGE: usize = 16 * 1024;
 const MAX_SEALED: usize = 512;
 const MAX_PACKET: usize = 1200;
 const MAX_BOXES: usize = 64;
+/// What a waiting message takes besides its bytes, about.
+const EXTRA: usize = 64;
+/// So many refused rings a minute, then the connection is closed. Nobody honest comes near that.
+const REFUSALS: f64 = 30.0;
 /// `Data` that waits for a slow receiver; more is dropped, as a router would.
 const QUEUE: usize = 512 * 1024;
 /// What a call may carry each way on a server that doesn't relay: enough to swap addresses.
@@ -31,9 +35,15 @@ pub enum End {
     Limit = 4,
 }
 
-/// A message that breaks the protocol: the connection is closed.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Malformed;
+/// Why the connection is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Out {
+    /// A message that breaks the protocol.
+    Malformed,
+    /// It keeps ringing although it was told that these are too many.
+    TooMany,
+}
+use Out::Malformed;
 
 /// Messages on their way to one connection.
 #[derive(Clone)]
@@ -56,10 +66,11 @@ pub fn outbox() -> (Outbox, Inbox) {
 
 impl Outbox {
     fn send(&self, msg: Vec<u8>, most: usize) -> bool {
-        if self.waiting.load(Ordering::Relaxed) + msg.len() > most {
+        let size = msg.len() + EXTRA;
+        if self.waiting.load(Ordering::Relaxed) + size > most {
             return false;
         }
-        self.waiting.fetch_add(msg.len(), Ordering::Relaxed);
+        self.waiting.fetch_add(size, Ordering::Relaxed);
         self.to.send(msg).is_ok()
     }
     /// For everything but `Data`. Calls and rings are limited, so these never pile up on an honest receiver.
@@ -79,7 +90,7 @@ impl Inbox {
         self.taken(m)
     }
     fn taken(&self, m: Option<Vec<u8>>) -> Option<Vec<u8>> {
-        self.waiting.fetch_sub(m.as_ref().map_or(0, Vec::len), Ordering::Relaxed);
+        self.waiting.fetch_sub(m.as_ref().map_or(0, |m| m.len() + EXTRA), Ordering::Relaxed);
         m
     }
 }
@@ -92,12 +103,15 @@ struct Conn {
     /// By this connection's number for the call.
     calls: HashMap<u32, u64>,
     rings: Bucket,
+    refused: Bucket,
     next_call: u32,
 }
 
 struct Call {
     /// The viewer's connection and the host's, each with its number for the call.
     ends: [(u64, u32); 2],
+    /// Where it rang.
+    at: Box32,
     answered: bool,
     since: Instant,
     speed: [Bucket; 2],
@@ -158,7 +172,7 @@ impl Hub {
         }
         out.tell(hello);
         let n = f64::from(self.limits.rings_per_connection);
-        let conn = Conn { ip: owner(ip), key, out, boxes: Vec::new(), calls: HashMap::new(), rings: Bucket::new(now, n / 60.0, n), next_call: 0 };
+        let conn = Conn { ip: owner(ip), key, out, boxes: Vec::new(), calls: HashMap::new(), rings: Bucket::new(now, n / 60.0, n), refused: Bucket::new(now, REFUSALS / 60.0, REFUSALS), next_call: 0 };
         self.next += 1;
         self.conns.insert(self.next, conn);
         self.next
@@ -187,7 +201,7 @@ impl Hub {
         }
     }
 
-    pub fn message(&mut self, now: Instant, id: u64, msg: &[u8]) -> Result<(), Malformed> {
+    pub fn message(&mut self, now: Instant, id: u64, msg: &[u8]) -> Result<(), Out> {
         let (&kind, rest) = msg.split_first().ok_or(Malformed)?;
         if kind == 0x01 {
             return self.wait(id, rest);
@@ -201,7 +215,11 @@ impl Hub {
                     return Err(Malformed);
                 }
                 if let Err(why) = self.ring(now, id, number, at, sealed) {
-                    self.conns[&id].out.tell(end(number, why));
+                    let conn = self.conns.get_mut(&id).ok_or(Malformed)?;
+                    if why == End::TooMany && !conn.refused.take(now, 1.0) {
+                        return Err(Out::TooMany);
+                    }
+                    conn.out.tell(end(number, why));
                 }
                 Ok(())
             }
@@ -223,7 +241,7 @@ impl Hub {
         }
     }
 
-    fn wait(&mut self, id: u64, list: &[u8]) -> Result<(), Malformed> {
+    fn wait(&mut self, id: u64, list: &[u8]) -> Result<(), Out> {
         let (&n, list) = list.split_first().ok_or(Malformed)?;
         let (boxes, rest) = list.as_chunks::<32>();
         if usize::from(n) > MAX_BOXES || boxes.len() != usize::from(n) || !rest.is_empty() {
@@ -235,7 +253,11 @@ impl Hub {
                 self.boxes.remove(&old);
             }
         }
+        // Whoever called there isn't expected any more.
+        let mine = conn.calls.values().filter(|n| self.calls.get(n).is_some_and(|c| c.ends[1].0 == id && !boxes.contains(&c.at)));
+        let over: Vec<u64> = mine.copied().collect();
         self.boxes.extend(boxes.iter().map(|b| (*b, id)));
+        over.into_iter().for_each(|c| self.hang_up(c, End::Left, None));
         Ok(())
     }
 
@@ -266,7 +288,7 @@ impl Hub {
         host.out.tell([&[0x02][..], &theirs.to_le_bytes(), at, sealed].concat());
         self.conns.get_mut(&id).ok_or(End::Left)?.calls.insert(number, self.next);
         let speed = Bucket::mbit(now, self.limits.call_mbit);
-        let call = Call { ends: [(id, number), (host_id, theirs)], answered: false, since: now, speed: [speed.clone(), speed], carried: [0; 2], key };
+        let call = Call { ends: [(id, number), (host_id, theirs)], at: *at, answered: false, since: now, speed: [speed.clone(), speed], carried: [0; 2], key };
         self.calls.insert(self.next, call);
         Ok(())
     }
@@ -372,7 +394,7 @@ mod tests {
             assert_eq!(inbox.more().unwrap()[0], 0x10);
             (id, inbox)
         }
-        fn say(&mut self, id: u64, msg: &[&[u8]]) -> Result<(), Malformed> {
+        fn say(&mut self, id: u64, msg: &[&[u8]]) -> Result<(), Out> {
             self.hub.message(self.now, id, &msg.concat())
         }
         /// A host that waits in box 7, a viewer, and an answered call: the viewer's number is 1.
@@ -471,6 +493,50 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_says_no_or_stops_waiting_ends_the_call() {
+        let mut w = world(|l| l.rings_per_connection = 100, true);
+        let (mut h, mut v, n) = w.call();
+        // It waits for somebody else as well now: nothing happens to the call.
+        w.say(h.0, &[&[1, 2], &[7; 32], &[8; 32]]).unwrap();
+        w.say(v.0, &[&[4, 1, 0, 0, 0, 1, 0, 9]]).unwrap();
+        assert_eq!((h.1.more().unwrap()[0], v.1.more()), (4, None));
+        // The viewer isn't expected any more, answered or not.
+        w.say(v.0, &[&[2, 2, 0, 0, 0], &[7; 32], b"ring"]).unwrap();
+        let second = h.1.more().unwrap();
+        w.say(h.0, &[&[1, 1], &[8; 32]]).unwrap();
+        let mut over = [h.1.more().unwrap(), h.1.more().unwrap()];
+        let mut both = [[&[5][..], &n.to_le_bytes(), &[3]].concat(), [&[5][..], &second[1..5], &[3]].concat()];
+        over.sort();
+        both.sort();
+        assert_eq!(over, both);
+        assert_eq!((v.1.more().unwrap()[0], v.1.more().unwrap()[0], v.1.more()), (5, 5, None));
+        assert!(w.hub.calls.is_empty() && w.hub.conns.values().all(|c| c.calls.is_empty()));
+        // "No", and then the end: the place is free at once, though the viewer stays.
+        for i in 10..30 {
+            w.say(v.0, &[&[2, i, 0, 0, 0], &[8; 32], b"ring"]).unwrap();
+            let ring = h.1.more().unwrap();
+            w.say(h.0, &[&[3], &ring[1..5], b"no"]).unwrap();
+            w.say(h.0, &[&[5], &ring[1..5], &[3]]).unwrap();
+            assert_eq!((v.1.more().unwrap()[0], v.1.more().unwrap()), (3, vec![5, i, 0, 0, 0, 3]));
+        }
+        assert!(w.hub.calls.is_empty());
+    }
+
+    #[test]
+    fn small_messages_count_with_what_they_take() {
+        let mut w = world(|_| {}, true);
+        let (_h, mut v, _) = w.call();
+        let mut ring = |n: u32| w.hub.message(w.now, v.0, &[&[2][..], &n.to_le_bytes(), &[7; 32], b"ring"].concat());
+        let first = (10..1000).find(|n| ring(*n).is_err()).unwrap();
+        assert!(first < 60 && ring(5000) == Err(Out::TooMany), "{first}");
+        assert!(std::iter::from_fn(|| v.1.more()).count() < 60);
+        let (out, mut inbox) = outbox();
+        (0..100_000).for_each(|_| out.tell(vec![5; 6]));
+        assert_eq!(std::iter::from_fn(|| inbox.more()).count(), 2 * QUEUE / 70);
+        assert_eq!(inbox.waiting.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn speed_and_volume() {
         let data = [&[4, 1, 0, 0, 0][..], &[&[0xb0, 4][..], &[5; 1200]].concat().repeat(10)].concat();
         let count = |w: &mut World, v: u64, h: &mut Inbox, n: usize| {
@@ -487,7 +553,7 @@ mod tests {
         // Somebody who doesn't read gets no more than fits in the queue.
         let mut w = world(|l| (l.call_mbit, l.total_mbit) = (1000, 10_000), true);
         let (mut h, v, _) = w.call();
-        assert_eq!(count(&mut w, v.0, &mut h.1, 100), QUEUE / data.len());
+        assert_eq!(count(&mut w, v.0, &mut h.1, 100), QUEUE / (data.len() + EXTRA));
         // Introductions only.
         let mut w = world(|_| {}, false);
         let (mut h, v, _) = w.call();
