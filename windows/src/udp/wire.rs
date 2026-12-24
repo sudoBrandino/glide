@@ -3,9 +3,9 @@ use zeroize::Zeroize;
 
 pub const OFFER: u8 = 0xb0;
 pub const PATH: u8 = 0xb2;
-const ANSWER: u8 = 0xb1;
+pub const ANSWER: u8 = 0xb1;
 pub const MAX_RANGES: usize = 64;
-const CLOSE: u8 = 0xb3;
+pub const CLOSE: u8 = 0xb3;
 pub const INDEPENDENT: u8 = 8;
 pub const RESYNC: u8 = 2;
 pub const RETRANSMIT: u8 = 4;
@@ -28,6 +28,10 @@ impl Drop for Offer {
 }
 
 impl Offer {
+    pub fn encode(&self) -> Vec<u8> {
+        Writer::new(OFFER).u8(self.version).u16(self.port).u32(self.conn_id).u16(self.max_datagram).bytes(&self.h2c).bytes(&self.c2h).finish()
+    }
+
     pub fn acceptable(&self) -> bool {
         self.version == 1
             && self.port != 0
@@ -97,9 +101,7 @@ impl Control {
 
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            Self::Offer(o) => {
-                Writer::new(OFFER).u8(o.version).u16(o.port).u32(o.conn_id).u16(o.max_datagram).bytes(&o.h2c).bytes(&o.c2h).finish()
-            }
+            Self::Offer(o) => o.encode(),
             Self::Answer(port) => Writer::new(ANSWER).u8(u8::from(*port == 0)).u16(*port).finish(),
             Self::Close { epoch, reason } => Writer::new(CLOSE).u16(*epoch).u8(*reason).finish(),
             Self::Path(p) => Writer::new(PATH).u8(p.udp.into()).u16(p.epoch).u32(p.first_seq).finish(),

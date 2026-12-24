@@ -176,22 +176,25 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     public var clipboardSecrets: Bool
     /// Send files to the computers this Mac controls, and take files from them (PROTOCOL.md §6; default on).
     public var files: Bool
+    /// Take the video over UDP where a direct path works (PROTOCOL.md §9; default on). For
+    /// troubleshooting, like `GLIDE_UDP=0`: the video falls back to TCP on its own.
+    public var udpVideo: Bool
     /// The display last chosen on a computer with several. Keyed by `ViewerTarget.pinKey`.
     public var lastDisplays: [String: DisplayIdentity]
 
     public init(connections: [SavedConnection] = [], pinnedHosts: [String: PinnedHostEntry] = [:], remapModifiers: Bool = true,
                 startFullScreen: Bool = false, preferTailscale: Bool = true, streamResolution: StreamResolution = .display,
                 maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false, muteSound: Bool = false,
-                clipboard: Bool = true, clipboardSecrets: Bool = false, files: Bool = true,
+                clipboard: Bool = true, clipboardSecrets: Bool = false, files: Bool = true, udpVideo: Bool = true,
                 lastDisplays: [String: DisplayIdentity] = [:]) {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
         self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
         self.streamResolution = streamResolution; self.maxFrameRate = maxFrameRate; self.pinConnectionBar = pinConnectionBar
-        self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.files = files; self.lastDisplays = lastDisplays
+        self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.files = files; self.udpVideo = udpVideo; self.lastDisplays = lastDisplays
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, lastDisplays
+        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, lastDisplays
     }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
@@ -211,6 +214,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? true
         clipboardSecrets = try c.decodeIfPresent(Bool.self, forKey: .clipboardSecrets) ?? false
         files = try c.decodeIfPresent(Bool.self, forKey: .files) ?? true
+        udpVideo = try c.decodeIfPresent(Bool.self, forKey: .udpVideo) ?? true
         lastDisplays = (try c.decodeIfPresent([String: DisplayIdentity].self, forKey: .lastDisplays) ?? [:]).mapValues {
             var d = $0
             d.name = CloudText.deviceName(d.name)

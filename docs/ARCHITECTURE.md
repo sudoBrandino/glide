@@ -141,7 +141,9 @@ does the following:
   loss/delay rate controller. Once the path is up, `Session` sends the configs and `VideoPath(1)`
   on TCP and routes `VideoFrame`s to the pacer; `canSend` then watches the pacer's backlog instead
   of the TCP checks, and the controller's bitrate goes to the live encoder. On a §9.7 trigger the
-  video goes back to TCP and a new path is offered after 10, 30 and 90 s.
+  video goes back to TCP and a new path is offered after 10, 30 and 90 s. The Rust hosts do the same
+  with `windows/src/udp/{sender,rate}.rs` (the state machine), `udp/host.rs` (its socket and thread)
+  and `host/udp.rs` (the session's side).
 - **Display changes:** a display reconfiguration re-captures only if the captured display, its
   mode or the capture size changed (`GLIDE_RECAPTURE_ALWAYS=1` restores the old behavior).
 - **Idle frames:** the host sends nothing while the screen is idle. In fast mode, an idle timer
@@ -351,10 +353,10 @@ ciphertext, with per-direction keys and counters. The details are in PROTOCOL.md
   counter.
 - **Backpressure:** the host tracks bytes in flight per connection for backpressure.
 
-On direct connections the Windows viewer can receive video over encrypted UDP
+On direct connections both viewers can receive video over encrypted UDP
 ([PROTOCOL.md §9](PROTOCOL.md#9-udp-video-transport-v110)). TCP carries the offer, per-direction
 keys, path changes and video configs. Only video frames, probes and feedback move to UDP.
-The worker in `windows/src/udp/` rejects replays, reassembles frames in order, requests missing
+The receiver (`windows/src/udp/`, and `UdpVideoReceiver.swift` on the Mac) rejects replays, reassembles frames in order, requests missing
 fragments and reports lost base frames in feedback.
 Both paths feed the same video handler. If UDP fails, the host switches video back to TCP.
 

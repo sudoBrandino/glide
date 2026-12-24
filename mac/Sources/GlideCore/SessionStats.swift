@@ -53,6 +53,8 @@ public struct SessionStats: Equatable, Sendable {
     public var video: VideoConfig?
     public var rates = SessionRates()
     public var rttMs: Double?
+    /// The video comes over UDP.
+    public var udp = false
     /// The size and frame rate asked for.
     public var view: (w: Int, h: Int) = (0, 0)
     public var maxFps = 0
@@ -75,7 +77,7 @@ public struct SessionStats: Equatable, Sendable {
         guard let v = video else { return out + ["not connected"] }
         out.append(String(format: "%3.0f fps", rates.fps) + "   decode \(ms(rates.decodeMs))   rtt \(ms(rttMs))")
         let codec = v.codec == .hevc ? "HEVC" : "H.264", chroma = v.chroma == .yuv444 ? "4:4:4" : "4:2:0"
-        out.append(String(format: "%.1f Mbps", rates.mbps) + " TCP   \(v.width)×\(v.height) \(codec) \(chroma)")
+        out.append(String(format: "%.1f Mbps", rates.mbps) + " \(udp ? "UDP" : "TCP")   \(v.width)×\(v.height) \(codec) \(chroma)")
         out.append("asked for \(view.w)×\(view.h), up to \(maxFps) fps")
         switch sound {
         case nil: break

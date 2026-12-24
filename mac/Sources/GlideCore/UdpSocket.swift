@@ -184,7 +184,7 @@ public final class UdpSocket: @unchecked Sendable {
         self.queue = queue
         self.source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         ok = true
-        source.setEventHandler { [weak self] in self?.readAll() }
+        source.setEventHandler { [weak self] in self?.read() }
         let fdClosed = fdClosed
         source.setCancelHandler { Darwin.close(fd); fdClosed.signal() }
         queue.setSpecific(key: onQueueKey, value: true)
@@ -253,15 +253,18 @@ public final class UdpSocket: @unchecked Sendable {
         return true
     }
 
-    private func readAll() {
+    /// On `queue`: hands on what the socket holds. False = it may hold more.
+    @discardableResult
+    public func read(max: Int = 512) -> Bool {
+        guard !isClosed else { return true }
         var buf = [UInt8](repeating: 0, count: 2048)
-        for _ in 0..<512 {
+        for _ in 0..<max {
             var ss = sockaddr_storage()
             var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
             let n = withUnsafeMutablePointer(to: &ss) { sp in
                 sp.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buf, buf.count, 0, $0, &len) }
             }
-            if n < 0 { return }  // EAGAIN: drained (or an error the next event reports again)
+            if n < 0 { return true }  // EAGAIN: drained (or an error the next event reports again)
             let dg = Data(buf[0..<n])
             guard let (conn, _) = UdpDatagram.header(dg), let h = lock.withLock({ handlers[conn] }) else {
                 lock.withLock { droppedUnknown += 1 }
@@ -269,5 +272,6 @@ public final class UdpSocket: @unchecked Sendable {
             }
             h(dg, UdpPeer(raw: withUnsafeBytes(of: ss) { Data($0.prefix(Int(len))) }))
         }
+        return false
     }
 }

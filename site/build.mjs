@@ -13,6 +13,7 @@ mkdirSync(dist);
 cpSync(join(site, 'public'), dist, { recursive: true });
 copy('tokens.css', 'tokens.css');
 copy('social/og-card-1200x630.png', 'og-card.png');
+for (const look of ['light', 'dark']) copy(`readme/app-windows-${look}.webp`, `app-windows-${look}.webp`);
 for (const f of ['favicon.ico', 'favicon.svg', 'apple-touch-icon.png', 'android-chrome-192x192.png', 'android-chrome-512x512.png', 'site.webmanifest']) copy(`favicons/${f}`, f);
 
 const css = readFileSync(join(site, 'public', 'styles.css'), 'utf8');

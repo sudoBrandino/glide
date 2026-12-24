@@ -25,6 +25,9 @@ Cloudflare Workers" template), and otherwise stops after the tests. To deploy by
 Say only what the README and docs say, and call previews and unsigned builds what they are. When
 something changes there, change it here too.
 
+The picture of the Windows app comes from `brand/readme/`, in light and dark. It is a real
+screenshot with sample computers; replace it when the app looks different.
+
 The clip is a real recording; only the window frame around it is drawn, and its caption says so. To
 replace it, swap `clip.mp4` and `clip-poster.webp` (one of its frames) in `public/`, and update the
 caption and the video's `aria-label`. A video under another name also needs its path in
