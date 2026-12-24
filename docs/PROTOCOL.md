@@ -444,6 +444,7 @@ dimensions separately.
 | `0x44` | InputCaps | `u32 flags` — which §3.6 input messages the host accepts (only to clients with caps bit 12) |
 | `0x45` | — | reserved for §3.6 |
 | `0x46` | HostState | `u8 screen`, `u8 access` — the host shows a screen the viewer can't see or use, see §3.7 (only to clients with caps bit 21) |
+| `0x47` | HostType | `u8 type` — what kind of computer the host is, see §3.8 |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only to clients with caps bit 8) |
 | `0x51` | ClipboardCaps | `u32 formats`, `u32 max_bytes` — see §5 (only to clients with caps bit 8) |
 | `0x60` | AudioConfig | see §3.2 (only to clients with caps bit 9) |
@@ -917,6 +918,36 @@ HostState {lock screen, seen and controlled}  46 02 03
 HostState {desktop}                           46 00 03
 ```
 
+## 3.8 Host type (v1.14)
+
+What kind of computer the viewer controls, so that it can name it ("Send to PC", "Mac display mode")
+and offer what that system understands. The saved connection and the port only allow a guess.
+
+| type | name | payload |
+|----|----|----|
+| `0x47` (host → viewer) | HostType | `u8 type`: `1` Mac, `2` Windows, `3` Linux |
+
+Rules:
+- The host sends `HostType` to every viewer, once, as the first message after `ServerHello`. It has no
+  caps bit: older viewers ignore unknown host message types, as with `DisplayInfo` (§3.3).
+  Where another section sends something "right after `ServerHello`", it comes after this one.
+- Viewers treat `0` and every value they don't know as "a computer": they name it that way, and offer
+  nothing that is specific to one system. They ignore any bytes after the field.
+- A viewer that gets no `HostType` has an older host, and goes on with what it assumed before this
+  message existed.
+- The type is for wording and for choosing what to offer. What the host can do is still told by the
+  capability messages (`InputCaps`, `DisplayInfo`, `DisplayList`, `FileCaps`, …), never by its type.
+- It belongs to the connection: a new `ServerHello` starts without one. It is the host's own
+  statement, so a viewer bases no permission and no trust decision on it.
+
+Reference encodings (`docs/display-vectors.json`):
+
+```
+HostType {Mac}      47 01
+HostType {Windows}  47 02
+HostType {Linux}    47 03
+```
+
 ## 4. Test vectors
 
 - `docs/noise-vectors.json`: the official Noise_XX_25519_ChaChaPoly_SHA256 vectors (cacophony,
@@ -993,9 +1024,9 @@ A negotiated sender emits a clear when its system clipboard becomes empty (no fo
 A clipboard with only unsupported formats, private content that isn't sent, and a read failure
 do not mean clear. macOS confirms an empty pasteboard on the next poll before sending a clear,
 because another app's copy empties the pasteboard and then fills it at the same change count.
-On Wayland the clipboard also becomes empty when the app closes that the content was copied in, so
-a Linux host sends a clear only if the last item it sent that the viewer may still hold was
-concealed. Privacy metadata is excluded from the content byte limit.
+On Wayland the clipboard also becomes empty when the app that the content was copied in closes. A
+Linux host therefore sends a clear only if the last item it sent was concealed and the viewer may
+still hold it. Ordinary content stays on the viewer. Privacy metadata is excluded from the content byte limit.
 A concealed receiver publishes its privacy markers along with the content. macOS uses
 `org.nspasteboard.ConcealedType`. Windows installs the monitor exclusion plus DWORD zero for
 history and cloud upload while holding the clipboard lock, before adding text or image data.

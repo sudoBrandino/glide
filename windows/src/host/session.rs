@@ -30,7 +30,7 @@ use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use crate::net::Sender;
-use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
 use crate::util::now_us;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -162,6 +162,7 @@ pub trait Platform {
     }
     /// The display that would be streamed now without a choice. Quick: it runs before ServerHello.
     fn output(&self) -> Result<OutputInfo, String>;
+    const TYPE: HostType;
     /// The stream shows the lock screen, and input reaches it: the viewer can unlock.
     const LOCK_USABLE: bool = false;
     /// What the screen shows now. Asked every `SCREEN_EVERY`.
@@ -210,6 +211,9 @@ struct Control {
     fps: AtomicU32,
     /// SelectDisplay messages to answer.
     select: Mutex<Vec<u32>>,
+    /// The viewer can't use the screen this computer shows: nothing it presses or types is passed on.
+    /// Most such screens refuse input themselves, but at the clock of the lock screen Windows takes it.
+    no_input: AtomicBool,
 }
 
 /// SelectDisplay messages waiting for the video loop; a viewer sending more is flooding.
@@ -326,6 +330,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     if let Err(e) = tx.send_plaintext(&hello_msg.encode()) {
         return log(&format!("session {id}: ServerHello failed: {e}"));
     }
+    let _ = tx.send_plaintext(&HostMsg::HostType(P::TYPE).encode());
     log(&format!(
         "session {id}: streaming to “{viewer_name}”: {} {ew}x{eh} (display {nw}x{nh}, scale {}), up to {fps} fps",
         codec.name(),
@@ -347,6 +352,8 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         bitrate: AtomicU32::new(opts.bitrate_kbps.unwrap_or(0)),
         fps: AtomicU32::new(fps),
         select: Mutex::default(),
+        // Before the first message is read, in case the PC is locked now.
+        no_input: AtomicBool::new(!ScreenState::new(P::LOCK_USABLE).usable(platform.screen())),
     });
     let input = platform.input(&out);
     if hello.codec_caps & crate::protocol::CAP_INPUT_EXT != 0 && input.caps() != 0 {
@@ -459,7 +466,13 @@ fn receive<I: InputSink, C: ClipboardTask>(
             }
         };
         match dispatch_permitted(&pt, perms.as_ref()) {
-            Ok(Action::Input(ev)) => input.lock().unwrap_or_else(|e| e.into_inner()).handle(&ev),
+            Ok(Action::Input(ev)) => {
+                let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
+                // Read with `input` locked: `check_screen` sets it that way, before it releases what is held.
+                if ev.only_releases() || !control.no_input.load(Ordering::SeqCst) {
+                    input.handle(&ev);
+                }
+            }
             Ok(Action::Pong { client_time_us }) => {
                 let _ = tx.send_plaintext(&HostMsg::Pong { client_time_us, host_time_us: now_us() }.encode());
             }
@@ -616,6 +629,10 @@ impl<P: Platform> Video<P> {
         let msg = self.screen.observe(shows, now);
         if shows != before {
             log(&format!("session {}: this PC shows {}", self.id, shows.describe()));
+            {
+                let _input = input.lock().unwrap_or_else(|e| e.into_inner());
+                self.control.no_input.store(!self.screen.usable(shows), Ordering::SeqCst);
+            }
             if shows == Screen::Desktop {
                 self.capture_retry = None;
                 // Also when capture never stopped: what was held then is released now.
@@ -916,6 +933,7 @@ mod tests {
         type Cursor = FakeCursor;
         type Clipboard = FakeClipboard;
         type Sound = ();
+        const TYPE: HostType = HostType::Linux;
         fn hevc_available(&self) -> bool {
             self.desk().hevc
         }
@@ -1089,10 +1107,15 @@ mod tests {
         }
 
         fn config(&mut self) -> (u32, u32, Codec) {
-            match self.recv() {
-                HostMsg::ServerHello { config: c, .. } | HostMsg::VideoConfig(c) => (c.width as u32, c.height as u32, c.codec),
+            let c = match self.recv() {
+                HostMsg::ServerHello { config, .. } => {
+                    assert_eq!(self.recv(), HostMsg::HostType(HostType::Linux), "the first message after ServerHello");
+                    config
+                }
+                HostMsg::VideoConfig(c) => c,
                 m => panic!("expected a configuration, got {m:?}"),
-            }
+            };
+            (c.width as u32, c.height as u32, c.codec)
         }
 
         fn join(&mut self) {
@@ -1272,6 +1295,35 @@ mod tests {
         v.join();
     }
 
+    /// Windows would take input at the clock, so the host itself has to refuse it: this viewer doesn't
+    /// know `HostState`, and one that does may have sent a key before it heard.
+    #[test]
+    fn nothing_typed_at_the_lock_screen_arrives() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        v.frame();
+        let mut want = vec![InputEvent::ReleaseAll];
+        // As Windows locks: at first it isn't clear which screen that is. It can be unclear later too.
+        for (usage, s) in [(4, Screen::Protected), (5, Screen::LockClock), (6, Screen::Lock), (7, Screen::Protected), (8, Screen::LockClock)] {
+            desk.desk().screen = Some(s);
+            let n = desk.desk().retries;
+            desk.wait("two more looks at the screen", |d| d.retries >= n + 2);
+            v.send(ClientMsg::Key { hid_usage: usage, down: true });
+            v.send(ClientMsg::MouseButton { button: 0, down: true });
+            v.send(ClientMsg::Key { hid_usage: usage, down: false });
+            want.push(InputEvent::Key { usage, down: false });
+            desk.wait("the release", |d| d.input.last() == want.last());
+            assert_eq!(desk.desk().input, want, "{s:?}");
+        }
+        desk.desk().screen = None;
+        desk.wait("the desktop", |d| d.recovered == 1);
+        v.send(ClientMsg::Key { hid_usage: 4, down: true });
+        desk.wait("the next key", |d| d.input.last() == Some(&InputEvent::Key { usage: 4, down: true }));
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
     /// The viewer doesn't have to say anything, and needn't know `HostState`.
     #[test]
     fn a_screen_that_refuses_input_releases_what_is_held_once() {
@@ -1342,7 +1394,7 @@ mod tests {
         let desk = Fake::default();
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_CLIPBOARD);
         v.config();
-        assert!(matches!(v.recv(), HostMsg::ClipboardCaps { formats: 3, .. }), "right after ServerHello");
+        assert!(matches!(v.recv(), HostMsg::ClipboardCaps { formats: 3, .. }), "before the first frame");
         v.send(copy("hi"));
         desk.wait("copied text", |d| d.copied == ["hi"]);
         v.stop.store(true, Ordering::SeqCst);

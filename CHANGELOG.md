@@ -18,6 +18,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
+- Preview: Glide can share a Linux computer that runs [Omarchy](https://omarchy.org) (Arch with
+  Hyprland): picture, keyboard, mouse, clipboard and sound. You build and install it as a package, turn
+  it on with `glide host on`, and from then on it starts when you log in. So far it has run only in a
+  virtual machine with a test viewer, not yet with the Mac or Windows app.
+  [How to set it up, and what doesn't work yet](docs/LINUX_HOST.md).
 - Mac, controlling a PC with several monitors: choose which one you see, under **Controls → Display** or
   with ⌃⌥⇧→ and ⌃⌥⇧←. Before, it was always the main one. The Mac remembers your choice for each
   computer. If the monitor is unplugged, you get the main one until it's back. Needs this version on
@@ -64,11 +69,17 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Mac, controlling a PC: Caps Lock on the PC no longer ends up the opposite of the Mac's, and the keypad
   types digits even if Num Lock was off on the PC. Needs this version on both computers.
+- Mac, controlling another computer: Glide now knows whether that is Windows, a Mac or Linux and names it that
+  way. *Send to PC* is there only for a Windows PC. Needs this version on both computers; an older one is
+  still taken for a PC unless it was saved as a Mac or uses a Mac's port.
 - Windows: when an administrator prompt or the lock screen appears while you hold a key, the PC lets go of
   that key by itself, also if the other computer's message about it never arrives.
 - When a PC you control shows an administrator prompt or its lock screen, the other computer now says
   which of the two it is. In 0.9.5 it only said that the PC is showing a protected screen. Needs this
   version on the PC only.
+- When a PC you control is locked and shows the clock, nothing you type is sent there any more. Before,
+  the first keys of a password could still arrive on the PC's normal desktop. Needs this version on the
+  PC only.
 
 ## [0.9.5] - 2026-12-23
 

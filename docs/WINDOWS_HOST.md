@@ -76,8 +76,10 @@ other can't handle.
   sides from 0.9.5). The picture and input come back by themselves when the desktop does. Before
   Glide on the PC opens such a prompt itself (**Repair**, USB sharing) while the PC is being
   controlled, it says that someone has to be at the PC.
-- **The clock of the lock screen:** Windows draws it on the normal desktop, so the host treats it as
-  the desktop. The viewer hears about the lock screen when Windows asks for the password.
+- **The clock of the lock screen:** Windows draws it on the normal desktop, so the stream shows it. The
+  host reports it as the lock screen, shown but without input, so that nobody starts to type a
+  password there: the user's programs could read its first keys. It also drops presses that arrive
+  while such a screen is up, so this holds for older viewers too. Unlocking needs someone at the PC.
 - **Administrator prompts on the normal desktop** (the secure desktop turned off in Windows) can be
   seen but not answered, and Glide doesn't point that out.
 - **Elevated windows:** Windows blocks input to windows running as administrator. The host
@@ -224,7 +226,8 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 The names and the order follow the Windows viewer's menu. The menu only lists what works with the
 computer you're connected to: a view-only managed session has nothing about input, and *Send to PC*
-needs a PC. The limits are for a slow or metered connection. They apply to every session, and are
+needs a Windows PC. From Glide 0.9.6 on, the other computer says what it is; an older one is taken for
+a PC unless it was saved as a Mac or uses a Mac's port. The limits are for a slow or metered connection. They apply to every session, and are
 remembered. They work with a PC on Glide 0.9.4 or earlier too. The Connection and View menus in the
 menu bar have the same items.
 
