@@ -2,13 +2,18 @@
 //! suppression, DIB <-> PNG conversion, and building/preparing `ClipboardData`. Platform
 //! independent and unit-tested; `win::clipboard` does the actual clipboard I/O.
 
-use crate::protocol::{ClipboardData, ClipboardPrivacy, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_FILE_CLIP, CLIPBOARD_MAX_BYTES, CLIP_FORMAT_PNG, CLIP_FORMAT_TEXT};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_FILE_CLIP, CLIPBOARD_MAX_BYTES, CLIP_FORMAT_PNG, CLIP_FORMAT_TEXT};
 
-/// ClientHello caps with clipboard sync `on` as the user has it now: with it, the privacy flags
-/// (bit 14); without it, no clipboard and no files copied on the Mac either (§6.7).
+/// ClientHello caps with clipboard sync `on` as the user has it now, from what this viewer can do. One
+/// that can switch it during the session (`CAP_CLIPBOARD_SWITCH`) says the rest also while it is off
+/// (§5). Otherwise there is no clipboard then, and no files copied on the Mac either (§6.7).
 pub fn viewer_caps(caps: u32, on: bool) -> u32 {
-    if on && caps & CAP_CLIPBOARD != 0 {
+    if caps & CAP_CLIPBOARD == 0 {
+        caps & !(CAP_CLIPBOARD_SWITCH | CAP_FILE_CLIP)
+    } else if on {
         caps | CAP_CLIPBOARD_PRIVACY
+    } else if caps & CAP_CLIPBOARD_SWITCH != 0 {
+        caps & !CAP_CLIPBOARD | CAP_CLIPBOARD_PRIVACY
     } else {
         caps & !(CAP_CLIPBOARD | CAP_FILE_CLIP)
     }
@@ -574,6 +579,11 @@ mod tests {
         assert_eq!(viewer_caps(all, true), all | CAP_CLIPBOARD_PRIVACY);
         assert_eq!(viewer_caps(all, false), 1);
         assert_eq!(viewer_caps(CAP_FILE_CLIP | 1, true), 1, "copied files are part of clipboard sync");
+        // One that switches during the session.
+        let all = all | CAP_CLIPBOARD_SWITCH;
+        assert_eq!(viewer_caps(all, true), all | CAP_CLIPBOARD_PRIVACY);
+        assert_eq!(viewer_caps(all, false), CAP_CLIPBOARD_SWITCH | CAP_CLIPBOARD_PRIVACY | CAP_FILE_CLIP | 1);
+        assert_eq!(viewer_caps(CAP_CLIPBOARD_SWITCH | CAP_FILE_CLIP | 1, true), 1, "no clipboard at all");
     }
 
     #[test]

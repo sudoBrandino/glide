@@ -57,4 +57,16 @@ public enum StartAtLogin {
         case .off, .unknown: return .off
         }
     }
+
+    /// What macOS says, for the log: people who can't reach their Mac after a restart send that.
+    /// The parameters are those of `item`.
+    public static func summary(systemAgent: Record?, scriptAgent: Record?, own: Record) -> String {
+        let what = systemAgent != nil ? "the organization's LaunchAgent" : scriptAgent != nil ? "the install script's LaunchAgent" : "the app's own login item"
+        switch systemAgent ?? scriptAgent ?? own {
+        case .on: return "on (\(what))"
+        case .off: return "off in macOS's own record (\(what))"
+        case .turnedOffByUser: return "turned off in System Settings, or not allowed there yet (\(what))"
+        case .unknown: return "unknown, macOS doesn't say (\(what))"
+        }
+    }
 }

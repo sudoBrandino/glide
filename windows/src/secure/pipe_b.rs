@@ -57,10 +57,13 @@ pub enum FromService {
     Memory { session: Session, handle: u64 },
     /// A new picture is in it, and nobody writes there before `Taken`.
     Picture { session: Session, watch: u32, prompt: u64, width: u16, height: u16 },
-    /// Input didn't reach the window that it was for. Nothing counts until `DropSeen`.
-    Dropped { session: Session, watch: u32 },
+    /// Input didn't reach the window that it was for. Nothing counts until `DropSeen`. `wait` isn't 0: after too many
+    /// tries without an unlock, nothing counts for so many seconds either.
+    Dropped { session: Session, watch: u32, wait: u16 },
     /// A key that was pressed for this viewer was still down when the secure screen closed.
     KeyHeld { session: Session, watch: u32, usage: u16 },
+    /// Whether the PC could be locked again after a viewer had unlocked it.
+    LockResult { session: Session, watch: u32, locked: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,8 +233,9 @@ impl FromService {
             FromService::Memory { session, handle } => Put::new(6).u32(*session).u64(*handle),
             FromService::AtTheScreen { session } => Put::new(8).u32(*session),
             FromService::Picture { session, watch, prompt, width, height } => Put::new(7).u32(*session).u32(*watch).u64(*prompt).size(*width, *height),
-            FromService::Dropped { session, watch } => Put::new(9).u32(*session).u32(*watch),
+            FromService::Dropped { session, watch, wait } => Put::new(9).u32(*session).u32(*watch).u16(*wait),
             FromService::KeyHeld { session, watch, usage } => Put::new(10).u32(*session).u32(*watch).u16(*usage),
+            FromService::LockResult { session, watch, locked } => Put::new(11).u32(*session).u32(*watch).bytes(&[*locked as u8]),
         }
         .0
     }
@@ -280,8 +284,9 @@ impl FromService {
             }
             6 => FromService::Memory { session: t.u32(), handle: t.u64() },
             8 => FromService::AtTheScreen { session: t.u32() },
-            9 => FromService::Dropped { session: t.u32(), watch: t.u32() },
+            9 => FromService::Dropped { session: t.u32(), watch: t.u32(), wait: t.u16() },
             10 => FromService::KeyHeld { session: t.u32(), watch: t.u32(), usage: t.u16() },
+            11 => FromService::LockResult { session: t.u32(), watch: t.u32(), locked: t.flag()? },
             7 => {
                 let (session, watch, prompt) = (t.u32(), t.u32(), t.u64());
                 let (width, height) = t.size()?;
@@ -330,8 +335,10 @@ mod tests {
             FromService::Removed { ticket: 4, was: Was::NotSaved },
             FromService::Memory { session: 3, handle: 0x1234 },
             FromService::Picture { session: 3, watch: 6, prompt: 77, width: 3840, height: 2160 },
-            FromService::Dropped { session: 3, watch: 6 },
+            FromService::Dropped { session: 3, watch: 6, wait: 0 },
+            FromService::Dropped { session: 3, watch: 6, wait: 900 },
             FromService::KeyHeld { session: 3, watch: 6, usage: 0x28 },
+            FromService::LockResult { session: 3, watch: 6, locked: true },
         ] {
             assert_eq!(FromService::decode(&m.encode()), Ok(m));
         }

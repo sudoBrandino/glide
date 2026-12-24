@@ -18,6 +18,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
+- Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
+  names and contents only when something there pastes them. Needs this version on both computers.
 - Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
   `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard, files and choosing the display, in a
   window with the same bar and menu as on Windows. Tested with a Mac, not yet with a PC.
@@ -38,20 +40,30 @@ changed for them, not how. Delete empty subsections when the release is cut.
   a lost packet no longer freezes it for a moment. That helps most over Wi-Fi and Tailscale. The bitrate
   follows what the network can carry, and where UDP doesn't get through, the picture uses TCP as before.
   Needs this version on both computers.
+- Turning clipboard sync off or on during a session works at once on both computers, from a Mac or a PC.
+  Before, the computer you control kept sending what was copied there until the next connection, and
+  turning it on could mean connecting again. Needs this version on both computers.
 
 ### Fixed
 
 - Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
 - Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
   message is no longer cut off. Both follow when you change the window's width.
+- Windows viewer: the log says how a session went when you end it by closing the window, too.
+- Controlling a PC: a screen saver no longer gets in the way. Before, it ran on until somebody ended it at the
+  PC. Now it ends when you move the mouse, click or press a key. If it asks for a password, the PC is locked
+  then, as always.
 - Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold
   up the installation.
 
 ### Security
 
-- A Windows PC or Linux computer being controlled, with passwords included in clipboard sync: when something
-  that isn't sent takes the password's place there, for example an image that is too large, the password now
-  goes from the other computer's clipboard too. Before, it stayed until the next copy.
+- A password that clipboard sync brought from the other computer is taken off the clipboard when the
+  session ends, when you turn the sync off, and when Glide quits. Before, it stayed until something else was
+  copied.
+- With passwords included in clipboard sync: when something that isn't sent takes the password's place, for
+  example an image that is too large, the password now goes from the other computer's clipboard too. Before,
+  it stayed until the next copy.
 
 ## [0.9.7] - 2026-12-24
 

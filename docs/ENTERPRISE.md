@@ -417,7 +417,8 @@ So that the Mac and Windows apps behave the same and fail safe:
   messages belong to a transfer whose id says who sends the data (host ids have bit 31 set): every
   message of a forbidden transfer is refused whichever way it travels, except declines
   (`FileAnswer` with a nonzero status) and `FileCancel`. Pasting files copied on the host (PROTOCOL.md
-  §6.7) needs both `clipboard` and `files` toward the viewer; each side drops the capability and
+  §6.7) needs both `clipboard` and `files` toward the viewer. Pasting files copied on the viewer's
+  computer (§6.8) needs `control` and both toward the host. Each side drops the capability and
   refuses its messages otherwise, and pasted files are reported like other transfers. View only applies first: nothing the
   viewer would push, and no `FileCaps` / `ClipboardCaps` when nothing is left.
 - **Revocation.** After a `revoked` frame or `401 device_revoked` (a `401` on the hub upgrade is
@@ -537,8 +538,8 @@ for a session that device is part of (or none): `session.file_sent`, `session.fi
 `host_user`|`viewer_user`), `client.error` (`code`, `message`).
 
 **Files.** A sender reports what it sent, however the transfer ended and whether or not the other
-side confirmed it; that includes files a viewer pastes from a Mac host
-([PROTOCOL.md §6.7](PROTOCOL.md)). One event covers the files whose contents were sent completely,
+side confirmed it; that includes files copied on one computer and pasted on the other
+([PROTOCOL.md §6.7 and §6.8](PROTOCOL.md)). One event covers the files whose contents were sent completely,
 and one with `partial: true` a file that was cut short, where `bytes` is the part that was sent. A
 receiver reports the files that arrived completely, also when the rest of the transfer didn't.
 

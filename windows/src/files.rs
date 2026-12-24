@@ -220,7 +220,7 @@ pub fn id_is_hosts(id: u32) -> bool {
 
 /// Checks a received offer; returns the sanitized components of every file.
 pub fn validate_offer(id: u32, total: u64, files: &[FileEntry], limits: &Limits, from_host: bool) -> Result<Vec<Vec<String>>, Fail> {
-    if id == 0 || id_is_hosts(id) != from_host || crate::paste::id_is_fetch(id) {
+    if id == 0 || id_is_hosts(id) != from_host || crate::paste::End::Viewer.is_fetch(id) {
         return Err((status::PROTOCOL, "transfer id outside the sender's range".into()));
     }
     if files.is_empty() {
@@ -2790,6 +2790,11 @@ pub(crate) mod tests {
             "failed: ",
             "paste: the Mac listed",
             "paste: file 0 of clip 1 failed",
+            "files: received 1 file",
+            "files: the viewer saved 1 file",
+            "files: a transfer failed",
+            "files: pasted 1 file (15 bytes) copied on the viewer",
+            "files: a paste of files copied on the viewer failed",
         ] {
             assert!(log.contains(line), "nothing logged {line:?}:\n{log}");
         }

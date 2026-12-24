@@ -1,5 +1,5 @@
-//! Files copied on the Mac on the Windows clipboard (docs/PROTOCOL.md §6.7; the logic is in
-//! `crate::paste`): Ctrl+V in Explorer, or in any program that takes virtual files, asks a COM data
+//! Files copied on the Mac on the Windows clipboard, in the viewer (docs/PROTOCOL.md §6.7) and in the
+//! host (§6.8; the logic is in `crate::paste`): Ctrl+V in Explorer, or in any program that takes virtual files, asks a COM data
 //! object for a file group descriptor (names and sizes) and then for one stream per file.
 //!
 //! The data object lives on its own thread (`glide-paste`, a single-threaded apartment with a
@@ -510,12 +510,13 @@ impl Placer {
 
 fn run(paste: &Paste, event: &Event, quit: &AtomicBool) {
     if let Err(e) = unsafe { OleInitialize(None) } {
-        crate::viewer_log!("paste: OleInitialize failed: {e}; files copied on the Mac can't be pasted in Explorer");
+        paste.end().log(format_args!("OleInitialize failed: {e}; files copied on the Mac can't be pasted in Explorer"));
         return;
     }
     // Opens the clipboard to take our files off it: then the owner is a window of this thread.
     let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("Static"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.ok();
-    THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
+    let thread = unsafe { GetCurrentThreadId() };
+    THREAD.store(thread, Ordering::Relaxed);
     let mut placed: Option<(u64, u32)> = None;
     let (mut tries, mut retry) = (0, false);
     loop {
@@ -546,14 +547,15 @@ fn run(paste: &Paste, event: &Event, quit: &AtomicBool) {
         tries += 1;
         retry = !ok && tries < MAX_TRIES;
         if !ok && !retry {
-            crate::viewer_log!("paste: the clipboard stayed locked by another program, giving up");
+            paste.end().log(format_args!("the clipboard stayed locked by another program, giving up"));
             placed = want;
         }
         if quitting && !retry {
             break;
         }
     }
-    THREAD.store(0, Ordering::Relaxed);
+    // In a host the next session's thread may run already.
+    let _ = THREAD.compare_exchange(thread, 0, Ordering::Relaxed, Ordering::Relaxed);
     unsafe {
         if let Some(h) = hwnd {
             let _ = DestroyWindow(h);
@@ -567,7 +569,7 @@ fn place(paste: &Paste, gen: u64, clip: u32) -> bool {
     let started = Instant::now();
     match unsafe { OleSetClipboard(&files) } {
         Ok(()) => {
-            crate::viewer_log!("paste: files copied on the Mac are ready to paste (clip {clip}, {} ms)", started.elapsed().as_millis());
+            paste.end().log(format_args!("files copied on the other computer are ready to paste (clip {clip}, {} ms)", started.elapsed().as_millis()));
             true
         }
         Err(_) => false,

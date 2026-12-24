@@ -251,11 +251,23 @@ enum Instance {
         }
     }
 
+    /// macOS's records, as `StartAtLogin` takes them.
+    private static var loginRecords: (system: StartAtLogin.Record?, script: StartAtLogin.Record?, own: StartAtLogin.Record) {
+        (hasSystemAgent ? record(SMAppService.statusForLegacyPlist(at: systemAgentURL)) : nil,
+         hasScriptAgent ? record(SMAppService.statusForLegacyPlist(at: scriptAgentURL)) : nil,
+         record(loginService.status))
+    }
+
     /// What starts Glide at login, and whether macOS will.
     static var loginItem: LoginItem {
-        StartAtLogin.item(systemAgent: hasSystemAgent ? record(SMAppService.statusForLegacyPlist(at: systemAgentURL)) : nil,
-                          scriptAgent: hasScriptAgent ? record(SMAppService.statusForLegacyPlist(at: scriptAgentURL)) : nil,
-                          own: record(loginService.status))
+        let r = loginRecords
+        return StartAtLogin.item(systemAgent: r.system, scriptAgent: r.script, own: r.own)
+    }
+
+    /// The same, for the log.
+    static var loginItemSummary: String {
+        let r = loginRecords
+        return StartAtLogin.summary(systemAgent: r.system, scriptAgent: r.script, own: r.own)
     }
 
     /// The app's own registration (SMAppService) as macOS reports it, whatever else starts the

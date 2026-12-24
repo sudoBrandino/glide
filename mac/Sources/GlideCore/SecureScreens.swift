@@ -166,6 +166,10 @@ public final class SecureScreens {
     public var isTooSlow: Bool { tooOld >= 2 }
     /// Some input didn't arrive: clear the field and type it again.
     public private(set) var inputLost = false
+    /// Too many tries without an unlock: until then the PC takes no keys or clicks from here.
+    private var waitUntil: TimeInterval?
+    /// How long that still is, in seconds.
+    public private(set) var waitLeft: Int?
     private var signInAsked: TimeInterval?
     /// The latest `LockResult` said that the PC couldn't be locked.
     public private(set) var couldNotLock = false
@@ -229,7 +233,16 @@ public final class SecureScreens {
             connect(pairing: false, now)
         }
         update(now)
+        countDown(now)
         sayDropSeen(now)
+    }
+
+    private func countDown(_ now: TimeInterval) {
+        if let t = waitUntil, now >= t { waitUntil = nil }
+        let left = waitUntil.map { Int(($0 - now - 0.001).rounded(.up)) }
+        guard left != waitLeft else { return }
+        waitLeft = left
+        out.append(.changed)
     }
 
     /// Only after the pause, never at once: nothing may arrive behind a missing letter.
@@ -354,6 +367,9 @@ public final class SecureScreens {
         case .normal: return !blocked
         case let .secure(prompt, input):
             guard dropped == nil, screen?.prompt == prompt, screen?.access == .control else { return false }
+            if let waitUntil, now < waitUntil {
+                if case .pointer = input {} else { return false }
+            }
             guard let challenge, now - challenge.at <= Self.fresh else {
                 // The PC's part for this screen has gone quiet: the picture may be an old one. As if it had
                 // dropped this input, but it didn't get it, so there is no number to wait for.
@@ -443,7 +459,7 @@ public final class SecureScreens {
         case let .screen(s):
             if s.prompt != screen?.prompt || s.kind != screen?.kind {
                 if screen.map({ $0.prompt != 0 }) ?? false, s.prompt != screen?.prompt { out.append(.clearPicture) }
-                if s.prompt != screen?.prompt { (hasKeyframe, drawn, tooOld, inputLost) = (false, false, 0, false) }
+                if s.prompt != screen?.prompt { (hasKeyframe, drawn, tooOld, inputLost, waitUntil) = (false, false, 0, false, nil) }
                 if s.kind != .desktop { couldNotLock = false }
             }
             screen = s
@@ -463,7 +479,9 @@ public final class SecureScreens {
             dropped = drop
             tooOld = why == .tooOld ? tooOld + 1 : 0
             inputLost = true
+            if case let .wait(seconds) = why { waitUntil = now + TimeInterval(seconds) }
             gate.restart(now)
+            countDown(now)
             out.append(.changed)
         case let .keyHeld(usage): out.append(.release(usage))
         case let .lockResult(locked):
@@ -488,7 +506,7 @@ public final class SecureScreens {
             gapSince = now
             if now - runningSince >= Self.lasted { attempts = 0 }
         }
-        (screen, challenge, hasVideo, hasKeyframe, drawn, dropped, inputLost, tooOld) = (nil, nil, false, false, false, nil, false, 0)
+        (screen, challenge, hasVideo, hasKeyframe, drawn, dropped, inputLost, tooOld, waitUntil, waitLeft) = (nil, nil, false, false, false, nil, false, 0, nil, nil)
         signInAsked = nil
         switch end {
         case .otherKey: halted = .otherKey

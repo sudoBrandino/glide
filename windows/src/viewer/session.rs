@@ -1240,7 +1240,7 @@ pub(crate) fn hello_for(s: &Session) -> ClientMsg {
         ClientMsg::ClientHello { version, codec_caps, client_name, .. } => {
             let (w, h, fps) = *shared.view.lock().unwrap();
             *shared.sent_view.lock().unwrap() = (w, h);
-            // Clipboard sync is advertised only while the user switch is on (menu → Clipboard sync).
+            // Clipboard sync as the user has it now (menu → Clipboard sync).
             let codec_caps = crate::clipboard::viewer_caps(*codec_caps, s.platform.clipboard_on());
             // USB redirection (bit 18) as Settings has it now, not as it was at launch. A Glide
             // Cloud session drops the bit again (`take_managed`).

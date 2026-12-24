@@ -148,6 +148,11 @@ impl Sender {
 
     /// `send_bulk` for an already encoded message.
     pub fn send_bulk_plaintext(&self, pt: &[u8]) -> std::io::Result<()> {
+        self.send_bulk_plaintext_if(pt, || true).map(|_| ())
+    }
+
+    /// `send_bulk_plaintext`, unless `still` says no when its turn has come: Ok(false), and nothing was sent.
+    pub fn send_bulk_plaintext_if(&self, pt: &[u8], still: impl Fn() -> bool) -> std::io::Result<bool> {
         let mut spins = 0u32;
         loop {
             if self.is_closed() {
@@ -157,8 +162,11 @@ impl Sender {
                 let mut g = self.inner.lock().unwrap();
                 // Re-check under the lock: a normal send that arrived meanwhile goes first.
                 if self.urgent.load(Ordering::SeqCst) == 0 {
-                    return self.write_locked(&mut g, pt);
+                    return if still() { self.write_locked(&mut g, pt).map(|()| true) } else { Ok(false) };
                 }
+            }
+            if !still() {
+                return Ok(false);
             }
             spins += 1;
             if spins < 64 {
@@ -1833,6 +1841,25 @@ pub(crate) mod tests {
         let l = log.lock().unwrap();
         let first_bulk_after_input = l.iter().position(|e| !e.0).map(|i| l[i..].iter().any(|e| e.0));
         assert_eq!(first_bulk_after_input, Some(true));
+    }
+
+    #[test]
+    fn a_bulk_message_can_be_taken_back_while_it_waits() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let s = Sender::with_writer(Box::new(SlowLink::new(log.clone(), Arc::default(), 0)), None, Sealer::new(&[1; 32]));
+        assert!(s.send_bulk_plaintext_if(&[1], || true).unwrap());
+        assert!(!s.send_bulk_plaintext_if(&[1], || false).unwrap());
+        s.urgent.fetch_add(1, Ordering::SeqCst);
+        let wanted = Arc::new(AtomicBool::new(true));
+        let waiting = {
+            let (s, wanted) = (s.clone(), wanted.clone());
+            thread::spawn(move || s.send_bulk_plaintext_if(&[1; 8192], || wanted.load(Ordering::SeqCst)).unwrap())
+        };
+        thread::sleep(Duration::from_millis(20));
+        wanted.store(false, Ordering::SeqCst);
+        assert!(!waiting.join().unwrap());
+        s.urgent.fetch_sub(1, Ordering::SeqCst);
+        assert_eq!(log.lock().unwrap().len(), 1);
     }
 
     #[test]
