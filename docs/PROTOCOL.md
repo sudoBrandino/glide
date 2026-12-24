@@ -2911,9 +2911,9 @@ behind the black is unlocked, so only the viewer who hid it gets it back unlocke
 |----|----|
 | 0 | the viewer asked for it |
 | 1 | somebody at the computer took it back, and it is locked now |
-| 2 | it didn't work, or stopped working. It is locked now if it was hidden before |
+| 2 | it didn't work, or stopped working. If it was hidden before, the computer is locked now |
 | 3 | not allowed: turned off on the host, or by the session's permissions |
-| 4 | somebody at the computer took it back, and it could not be locked: they see the desktop |
+| 4 | it ended, whatever the cause, and the computer could not be locked: its screens show the desktop |
 | 5 | the computer was locked: by the viewer, by itself, or because another viewer connected |
 
 - **All displays or none.** The host covers every display, also one that is connected later. If it can't, it covers
@@ -2928,7 +2928,8 @@ behind the black is unlocked, so only the viewer who hid it gets it back unlocke
   works (`reason` 4).
 - **The end of the session does the same,** whatever ended it. The host first keeps the screen black for 10 seconds.
   If the same viewer is back by then, the new session has the privacy screen, and `PrivacyState {1, 0}` follows the
-  `PowerCaps`. Another viewer's session ends it at once.
+  `PowerCaps`. For any other session, also one of the same viewer without
+  caps bit 25 or without `control`, the host locks the computer first, and only then captures or takes input.
 - **`PrivacySwitch {0}` shows the desktop** without locking.
 - **A locked computer has no privacy screen:** the lock protects the desktop, and whoever signs in at the computer
   must not find a black screen. The host ends it when the computer gets locked, and doesn't start it while it is.
@@ -2944,7 +2945,7 @@ behind the black is unlocked, so only the viewer who hid it gets it back unlocke
 | host | how | limits |
 |----|----|----|
 | Mac | a black window above everything, left out of the capture. An event tap ignores the Mac's own keyboard and mouse | the pointer stays visible. While a password field has the keyboard, macOS hides key presses from Glide: they reach that field, and only the double-click is a way out |
-| Windows 10 (2004) and newer | a black window above everything, left out of the capture. Input hooks ignore the PC's own keyboard and mouse | Windows draws the Start menu, notifications and administrator prompts above every normal window: they can show (bit 2). While an app that runs as administrator is in front, Windows keeps the hooks from seeing the keys. Ctrl+Alt+Del always works |
+| Windows 10 (2004) and newer | a black window above everything, left out of the capture. Input hooks ignore the PC's own keyboard and mouse; using a touch screen or a pen takes it back, like Esc | Windows draws the Start menu, notifications and administrator prompts above every normal window: they can show (bit 2). While an app that runs as administrator is in front, Windows keeps the hooks from seeing the keys. Ctrl+Alt+Del always works |
 | Linux with `wlr-gamma-control` and `ext-idle-notify` (Hyprland, Sway) | black color tables in the graphics card, which captures don't contain | ignoring the keyboard and mouse needs rights Glide doesn't have: any use is the way out (bit 3). A black color table can't show text. Locking needs a screen locker, such as hyprlock or swaylock |
 
 Left out: older Windows, where the cover would also be black for the viewer; turning the monitor off through its cable,

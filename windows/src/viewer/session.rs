@@ -18,6 +18,7 @@ use crate::session_log::{self, Arrival, AudioState, AudioTotals, LocalClose, Ses
 use crate::ui::session::Bar;
 use crate::util::now_us;
 use crate::viewer::host_screen::{HostScreen, InputGate};
+use crate::viewer::power::{self, Ended, HostPower, Phase, Waker};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
@@ -313,6 +314,10 @@ pub(crate) struct Shared {
     pub(crate) host_type: Mutex<Option<protocol::HostType>>,
     /// What its screen shows (§3.7); the desktop while disconnected or for hosts that never say.
     pub(crate) host_screen: Mutex<HostScreen>,
+    /// What it can be told to do, and what was asked of it (§12).
+    pub(crate) power: Mutex<HostPower>,
+    /// Why the viewer went to `paused` by itself: a line above its status.
+    paused_because: Mutex<Option<String>>,
     /// It takes no input now: counts from the moment it said so, before what is queued already.
     input_closed: AtomicBool,
     /// Wakes `sleep_or_quit` (session thread) on quit, pause/resume and managed-session progress.
@@ -401,6 +406,8 @@ impl Shared {
             input_caps: AtomicU32::new(0),
             host_type: Mutex::new(None),
             host_screen: Mutex::default(),
+            power: Mutex::default(),
+            paused_because: Mutex::default(),
             input_closed: AtomicBool::new(false),
             session_wake: (Mutex::new(0), Condvar::new()),
             at_work: AtWork::default(),
@@ -734,7 +741,13 @@ fn record_last_use(store: &Mutex<Store>, pin_target: &str) {
 }
 
 pub(crate) fn set_status(s: &Session, text: Option<String>) {
-    let shared = &s.shared;
+    if put_status(&s.shared, &s.tx, text) {
+        s.platform.post(Event::Title);
+    }
+}
+
+/// True if it is another one.
+fn put_status(shared: &Shared, tx: &RenderQueue<RenderCmd>, text: Option<String>) -> bool {
     let changed = {
         let mut st = shared.status.lock().unwrap();
         let c = *st != text;
@@ -745,9 +758,9 @@ pub(crate) fn set_status(s: &Session, text: Option<String>) {
         if let Some(t) = &text {
             crate::viewer_log!("status: {t}");
         }
-        s.tx.send(RenderCmd::Status(text));
-        s.platform.post(Event::Title);
+        tx.send(RenderCmd::Status(text));
     }
+    changed
 }
 
 /// Sleep up to `d`. Returns true if quit was requested, false once `d` has passed or anything
@@ -796,6 +809,21 @@ enum Attempt {
     Quit,
 }
 
+impl Attempt {
+    /// Something answered: there is nothing to wake.
+    fn shows_it_is_awake(&self) -> bool {
+        match self {
+            Attempt::Connected { .. } | Attempt::InboundFailed(_) => true,
+            Attempt::DialFailed(e) | Attempt::NoAnswer(e) => match e {
+                ConnectError::Resolve(_) => false,
+                ConnectError::Io(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+                _ => true,
+            },
+            Attempt::Again | Attempt::Quit => false,
+        }
+    }
+}
+
 /// Connect/listen forever; run one connection at a time; survive disconnects and auth failures.
 pub(crate) fn session_thread(mut s: Session) {
     let mut incoming = s.connector.incoming.take();
@@ -817,6 +845,12 @@ pub(crate) fn session_thread(mut s: Session) {
     // A substituted Tailscale address that connected but failed before authenticating: dial the
     // saved address only, for the rest of this session thread (net::try_substitutes).
     let mut skip_substitute = false;
+    // The person wants this connection: a computer that doesn't answer is woken (§12.3). One that
+    // was lost is only tried again.
+    let mut wanted = true;
+    let mut waker: Option<Waker> = None;
+    // The host restarts because the person wanted that, and is waited for until then.
+    let mut back_by: Option<Instant> = None;
     loop {
         if shared.quit.load(Ordering::Relaxed) {
             return;
@@ -853,14 +887,25 @@ pub(crate) fn session_thread(mut s: Session) {
             // Tray "Disconnect": stop listening too, so the host can't reconnect until "Connect".
             listener = None;
             note = None;
-            set_status(s, Some(paused_status(&connector.target, shared, ever_connected)));
+            (wanted, waker, back_by) = (true, None, None);
+            let because = shared.paused_because.lock().unwrap().clone();
+            let status = paused_status(&connector.target, shared, ever_connected);
+            set_status(s, Some(because.map_or_else(|| status.clone(), |b| format!("{b}\n{status}"))));
             if sleep_or_quit(shared, Duration::from_millis(200)) {
                 return;
             }
             continue;
         }
         shared.abort_accept.store(false, Ordering::Relaxed);
+        *shared.paused_because.lock().unwrap() = None;
         let host = shared.host_name.lock().unwrap().clone();
+        if back_by.is_some_and(|t| Instant::now() >= t) {
+            stay_away(shared, Ended::Restarting, &host);
+            continue;
+        }
+        if std::mem::take(&mut wanted) {
+            waker = wake_when_silent(s, ever_connected);
+        }
         let waiting = match &connector.target {
             Target::Listen(port) => {
                 if ever_connected {
@@ -884,7 +929,11 @@ pub(crate) fn session_thread(mut s: Session) {
                 }
             }
         };
+        let label = if ever_connected { host.clone() } else { shared.connect_label.clone() };
         let text = match &note {
+            _ if back_by.is_some() => format!("{host} is restarting. Waiting for it to come back…"),
+            _ if waker.as_ref().is_some_and(|w| w.phase() == Phase::Waking) => waking_line(&label),
+            _ if waker.as_ref().is_some_and(|w| w.phase() == Phase::GaveUp) => gave_up_line(s, &label),
             Some(n) if n.ends_with('…') => n.clone(), // already a complete status line
             Some(n) => format!("{n} — {waiting}"),
             None => waiting.clone(),
@@ -973,6 +1022,9 @@ pub(crate) fn session_thread(mut s: Session) {
                 both_round(s, addr, listener.as_ref(), &auth, &hello, &mut backoff, &refused, ts, &mut skip_substitute)
             }
         };
+        if attempt.shows_it_is_awake() {
+            waker = None;
+        }
         let (conn, inbound) = match attempt {
             Attempt::Quit => return,
             Attempt::Again => continue,
@@ -1090,6 +1142,7 @@ pub(crate) fn session_thread(mut s: Session) {
         }
         record_last_use(s.platform.store(), &shared.pin_target);
         ever_connected = true;
+        back_by = None;
         *last_refused.borrow_mut() = None;
         let sk = SkSetup { usable: sk_usable(s, &connector.hello, None), usb: usb_usable(s, &hello, None), host_label: sk_host_label(s) };
         let reason = run_connection(s, conn, sk);
@@ -1100,6 +1153,15 @@ pub(crate) fn session_thread(mut s: Session) {
                     note = None; // on purpose: reconnect right away (or pause)
                     continue;
                 }
+                let ended = shared.power.lock().unwrap().ended(Instant::now());
+                match ended {
+                    Some(Ended::Restarting) => back_by = Some(Instant::now() + crate::power::RESTART_LIMIT),
+                    Some(e) => {
+                        stay_away(shared, e, &conn_name(shared));
+                        continue;
+                    }
+                    None => {}
+                }
                 note = Some("Connection lost".into());
                 if let Target::Connect(_) = connector.target {
                     if sleep_or_quit(shared, Duration::from_secs(2)) {
@@ -1109,6 +1171,46 @@ pub(crate) fn session_thread(mut s: Session) {
             }
         }
     }
+}
+
+fn conn_name(shared: &Shared) -> String {
+    shared.host_name.lock().unwrap().clone()
+}
+
+/// The computer is off or asleep because the person wanted that: no more attempts until they do.
+fn stay_away(shared: &Shared, e: Ended, host: &str) {
+    let line = e.line(host, shared.power.lock().unwrap().wakes());
+    crate::viewer_log!("staying disconnected: {e:?}");
+    *shared.paused_because.lock().unwrap() = Some(line);
+    shared.paused.store(true, Ordering::Relaxed);
+}
+
+fn waking_line(host: &str) -> String {
+    format!("Waking {host}…")
+}
+
+fn gave_up_line(s: &Session, host: &str) -> String {
+    let cards = power::saved_cards(&s.platform.store().lock().unwrap().config, &s.shared.pin_target);
+    format!("{host} doesn’t answer, and couldn’t be woken. {}", crate::power::wake_advice(&cards))
+}
+
+/// Something that wakes the computer once it hasn't answered for a moment. None: nothing is known to
+/// wake it with, or it isn't in a network of this computer.
+fn wake_when_silent(s: &Session, ever_connected: bool) -> Option<Waker> {
+    s.connector.target.addr()?;
+    let cards = power::saved_cards(&s.platform.store().lock().unwrap().config, &s.shared.pin_target);
+    if crate::power::wake_plan(&crate::power::networks(), &cards).is_empty() {
+        return None;
+    }
+    let label = if ever_connected { conn_name(&s.shared) } else { s.shared.connect_label.clone() };
+    let (shared, tx) = (s.shared.clone(), s.tx.clone());
+    let changed = move |p| {
+        if p == Phase::Waking && !shared.paused.load(Ordering::Relaxed) && shared.sender.lock().unwrap().is_none() {
+            put_status(&shared, &tx, Some(waking_line(&label)));
+        }
+    };
+    // The networks can change meanwhile: a laptop that has just woken up itself.
+    Some(Waker::start(Default::default(), move || crate::power::send_wake(&crate::power::wake_plan(&crate::power::networks(), &cards)), changed))
 }
 
 /// Lazily refresh Tailscale status at most once every 30 s while disconnected (on this session
@@ -1358,6 +1460,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     shared.input_caps.store(0, Ordering::Relaxed); // until this host sends InputCaps
     *shared.host_type.lock().unwrap() = None; // until this host sends HostType (§3.8)
     shared.set_host_screen(None, tx);
+    shared.power.lock().unwrap().connected(conn.host_key);
     *shared.clock.lock().unwrap() = Some(conn.clock.clone());
     {
         // Fresh cursor state for the new host session.
@@ -1502,6 +1605,30 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 crate::viewer_log!("host input extensions: {flags:#x}");
                 shared.input_caps.store(flags, Ordering::Relaxed);
                 platform.post(Event::InputCaps);
+            }
+            NetEvent::Msg(HostMsg::PowerCaps(c)) => {
+                crate::viewer_log!("power: actions {:#x}, privacy {:#x}, {} network card(s)", c.actions, c.privacy, c.cards.len());
+                // Glide Cloud's computers aren't in this network, and nothing is kept about them.
+                if !platform.managed_active() {
+                    platform.store().lock().unwrap().update(|g| power::save_cards(g, &shared.pin_target, &c.cards));
+                }
+                if let Some(m) = shared.power.lock().unwrap().offered(c) {
+                    let _ = sender.send(&m);
+                }
+            }
+            NetEvent::Msg(HostMsg::PowerResult { action, status }) => {
+                crate::viewer_log!("power: command {action}: status {status}");
+                let host = *shared.host_type.lock().unwrap();
+                if let Some(t) = shared.power.lock().unwrap().answered(action, status, host, Instant::now()) {
+                    tx.send(RenderCmd::Toast(t));
+                }
+            }
+            NetEvent::Msg(HostMsg::PrivacyState { on, reason }) => {
+                crate::viewer_log!("privacy screen: {} (reason {reason})", if on { "on" } else { "off" });
+                let host = *shared.host_type.lock().unwrap();
+                if let Some(t) = shared.power.lock().unwrap().privacy(on, reason, host) {
+                    tx.send(RenderCmd::Toast(t));
+                }
             }
             NetEvent::Msg(HostMsg::DisplayInfo { preference, mode_w, mode_h, hidpi }) => {
                 let d = menu_model::DisplayInfo { preference, mode_w, mode_h, hidpi };
@@ -1684,6 +1811,9 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     crate::viewer_log!("{}", log.total(&shared.stats.session, now_us(), log_counters(s), &state));
     // Disconnect, Reconnect, Forget and quit are the user's: the USB devices don't come back.
     extras.ended(shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) || shared.reconnect.load(Ordering::Relaxed));
+    if shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
+        shared.power.lock().unwrap().left();
+    }
     if let Some(a) = &sound {
         a.on_disconnected();
     }
@@ -1994,6 +2124,51 @@ mod tests {
             drop(std::io::copy(&mut s, &mut std::io::sink()));
         });
         r.quit();
+    }
+
+    /// One connection that ends after these messages.
+    fn cut_after(r: &Rig, msgs: &[HostMsg], arrived: impl Fn(&Rig) -> bool) {
+        let (s, _) = r.host.accept().unwrap();
+        serve_with(s, &r.cfg(true), |mut s, mut seal, _| {
+            send(&mut s, &mut seal, msgs);
+            r.until("the messages arrive", arrived);
+            s.shutdown(Shutdown::Write).unwrap();
+            drop(std::io::copy(&mut s, &mut std::io::sink()));
+        });
+    }
+
+    #[test]
+    fn after_a_power_command_it_waits_or_stays_away() {
+        use crate::power::*;
+        let card = Card { mac: [2, 0, 0, 0, 0, 1], kind: CARD_WIRED, wake: WAKE_ON, ip: [192, 0, 2, 50].into() };
+        let caps = |cards| HostMsg::PowerCaps(PowerCaps { actions: 0b11111, flags: UNLOCKS, privacy: PRIVACY_AVAILABLE, cards });
+        let ok = |a: Action| HostMsg::PowerResult { action: a.wire(), status: STATUS_OK };
+        let done = |r: &Rig, e| r.shared.power.lock().unwrap().ended(Instant::now()) == Some(e);
+        let mut r = Rig::new(true, false);
+        r.start();
+        cut_after(&r, &[caps(vec![card]), ok(Action::Restart)], |r| done(r, Ended::Restarting));
+        r.until("it waits", |r| r.status().is_some());
+        assert_eq!(r.status().unwrap(), "fake is restarting. Waiting for it to come back…");
+        assert_eq!(power::saved_cards(&r.desk.store.lock().unwrap().config, "mac"), [card]);
+        cut_after(&r, &[caps(vec![card]), ok(Action::Sleep)], |r| done(r, Ended::Asleep));
+        r.until("it stays away", |r| r.shared.paused.load(Ordering::Relaxed) && r.status().is_some());
+        r.until("it says why", |r| r.status().unwrap().starts_with("fake is asleep. Connecting wakes it.\n"));
+        // Connect.
+        r.shared.paused.store(false, Ordering::Relaxed);
+        r.shared.wake_session();
+        cut_after(&r, &[caps(Vec::new()), ok(Action::ShutDown)], |r| done(r, Ended::Off));
+        r.until("it is off", |r| r.status().is_some_and(|s| s.starts_with("fake is shut down.\n")));
+        assert!(r.desk.store.lock().unwrap().config.wake.is_empty(), "it can't be woken any more");
+        r.quit();
+    }
+
+    #[test]
+    fn an_answer_means_awake() {
+        let io = |k: std::io::ErrorKind| Attempt::DialFailed(ConnectError::Io(k.into()));
+        assert!(io(std::io::ErrorKind::ConnectionRefused).shows_it_is_awake());
+        assert!(!io(std::io::ErrorKind::TimedOut).shows_it_is_awake());
+        assert!(!io(std::io::ErrorKind::HostUnreachable).shows_it_is_awake());
+        assert!(!Attempt::Again.shows_it_is_awake());
     }
 
     #[test]

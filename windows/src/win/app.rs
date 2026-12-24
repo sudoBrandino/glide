@@ -2433,6 +2433,7 @@ fn menu_state(popup: bool) -> menu_model::MenuState {
             relative_mouse: (connected() && sh.input_caps.load(Ordering::Relaxed) & protocol::INPUT_CAPS_RELATIVE != 0).then_some(s.relative),
             security_keys: seckey::menu_item(),
             usb: usb::menu(popup),
+            power: sh.power.lock().unwrap().menu(),
         }
     })
 }
@@ -2533,6 +2534,20 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
         Cmd::UsbInstall => usb::install(hwnd),
         Cmd::UsbRepair => usb::repair(hwnd),
         Cmd::UsbStopSharing => usb::stop_sharing_cmd(hwnd),
+        c if connected() && (c == Cmd::TogglePrivacy || c.power().is_some()) => {
+            let sh = &ui().shared;
+            let host = sh.host_name.lock().unwrap().clone();
+            let (question, chosen) = sh.power.lock().unwrap().chosen(c, &host);
+            let yes = question.is_none_or(|q| {
+                let kind = if q.danger { Kind::Danger } else { Kind::Primary };
+                prompt::confirm(Some(hwnd), Mark::Attention, &q.title, &q.text, (q.yes, kind), "Cancel")
+            });
+            // The connection it was asked for may have been lost meanwhile.
+            let m = if yes && connected() { sh.power.lock().unwrap().confirmed(chosen) } else { None };
+            if let Some(m) = m {
+                send(m);
+            }
+        }
         Cmd::ToggleSecurityKeys => {
             // The indicator follows with the driver's `Notice::Changed`.
             if let Some(t) = seckey::toggle() {

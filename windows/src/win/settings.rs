@@ -294,6 +294,8 @@ impl Window {
                 }
                 Ok(())
             }),
+            Action::AllowPower(on) => self.host(|x| x.switch("power", on)),
+            Action::AllowPrivacy(on) => self.host(|x| x.switch("privacyScreen", on)),
             Action::Pairing(open) => super::glide_app::pairing(open),
             Action::Remove(key) => self.host(|x| x.remove(&key)),
             Action::CheckFirewall => self.host(|x| {

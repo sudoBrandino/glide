@@ -17,12 +17,17 @@ use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPA
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::{GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_HEADER};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-const TEXT: &str = "In use from another computer.\nPress Esc to take it back; you'll need to sign in.";
-/// Where a policy turned locking off.
-const TEXT_NO_LOCK: &str = "In use from another computer.\nPress Esc to take it back.";
+/// The text on the black. `touch`: this PC has a touch screen or a pen. `locks`: false where a policy
+/// turned locking off.
+fn words(touch: bool, locks: bool) -> String {
+    let how = if touch { "Press Esc or touch the screen" } else { "Press Esc" };
+    let then = if locks { "; you'll need to sign in" } else { "" };
+    format!("In use from another computer.\n{how} to take it back{then}.")
+}
 /// `WM_APP`: the window's thread ends.
 const END: u32 = WM_APP;
 /// Other programs' windows that want to be on top, too, come above for at most this long.
@@ -126,6 +131,7 @@ thread_local! {
 }
 
 static LOCKS: AtomicBool = AtomicBool::new(true);
+static TOUCH: AtomicBool = AtomicBool::new(false);
 
 /// All displays and [`MARGIN`]. A display that changes its size or place, as Glide's own fitted screen
 /// does when a viewer connects, is still under the window before this program hears of it.
@@ -145,6 +151,41 @@ impl Drop for Hook {
     }
 }
 
+/// Touch and pen don't pass the mouse hook, and Windows lets no other program hold them back: using
+/// them is a way out instead. Registered for screens that are plugged in later, too.
+struct Touch;
+
+impl Touch {
+    /// HID's page for digitizers, and on it a pen and a touch screen. A touchpad moves the pointer, so
+    /// the mouse hook has it.
+    const PAGE: u16 = 0x0D;
+    const KINDS: [u16; 2] = [0x02, 0x04];
+
+    fn register(flags: RAWINPUTDEVICE_FLAGS, to: HWND) -> Result<(), Error> {
+        let d = Self::KINDS.map(|k| RAWINPUTDEVICE { usUsagePage: Self::PAGE, usUsage: k, dwFlags: flags, hwndTarget: to });
+        // SAFETY: Windows copies the list.
+        unsafe { RegisterRawInputDevices(&d, size_of::<RAWINPUTDEVICE>() as u32) }
+    }
+
+    fn watch(hwnd: HWND) -> Result<Touch, Error> {
+        Self::register(RIDEV_INPUTSINK, hwnd).map(|()| Touch)
+    }
+}
+
+impl Drop for Touch {
+    fn drop(&mut self) {
+        let _ = Self::register(RIDEV_REMOVE, HWND::default());
+    }
+}
+
+/// `WM_INPUT` from a device. What a viewer sends has none.
+unsafe fn from_a_device(lp: LPARAM) -> bool {
+    let mut h = RAWINPUTHEADER::default();
+    let mut len = size_of::<RAWINPUTHEADER>() as u32;
+    let got = GetRawInputData(HRAWINPUT(lp.0 as _), RID_HEADER, Some((&raw mut h).cast()), &mut len, size_of::<RAWINPUTHEADER>() as u32);
+    got == size_of::<RAWINPUTHEADER>() as u32 && !h.hDevice.is_invalid()
+}
+
 struct Window(HWND);
 impl Drop for Window {
     fn drop(&mut self) {
@@ -156,6 +197,8 @@ impl Drop for Window {
 /// The thread: from the window's start to its end.
 fn show(tell: mpsc::Sender<Event>, ready: mpsc::Sender<Result<isize, String>>) {
     LOCKS.store(power::lock_allowed(), Ordering::SeqCst);
+    // SAFETY: a number only.
+    TOUCH.store(unsafe { GetSystemMetrics(SM_DIGITIZER) } != 0, Ordering::SeqCst);
     LOCAL.with(|l| *l.borrow_mut() = Some(Local { tell, keys: [false; 256], buttons: 0, click: None, told: false }));
     // SAFETY: this thread makes the window, uses it and runs its messages; the hooks' procedures
     // are functions of this program that stay as long as it runs.
@@ -169,6 +212,10 @@ fn show(tell: mpsc::Sender<Event>, ready: mpsc::Sender<Result<isize, String>>) {
         let _hooks = match hooks {
             Ok(h) => h,
             Err(e) => return drop(ready.send(Err(format!("this PC's keyboard and mouse can't be ignored: {}", hr(&e))))),
+        };
+        let _touch = match Touch::watch(window.0) {
+            Ok(t) => t,
+            Err(e) => return drop(ready.send(Err(format!("this PC's touch screen can't be watched: {}", hr(&e))))),
         };
         // Only now: until here nothing is seen of it.
         if let Err(e) = SetLayeredWindowAttributes(window.0, COLORREF(0), 255, LWA_ALPHA) {
@@ -270,6 +317,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        WM_INPUT => {
+            if from_a_device(lp) {
+                tell(Event::TakenBack);
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         // Another program's request, or Alt+F4: only this one ends it.
         WM_CLOSE => LRESULT(0),
         WM_DESTROY => {
@@ -289,7 +342,7 @@ unsafe extern "system" fn write_on(_: HMONITOR, _: HDC, r: *mut RECT, at: LPARAM
     let before = SelectObject(dc, font.into());
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, COLORREF(0x00A0_A0A0));
-    let mut text: Vec<u16> = if LOCKS.load(Ordering::SeqCst) { TEXT } else { TEXT_NO_LOCK }.encode_utf16().collect();
+    let mut text: Vec<u16> = words(TOUCH.load(Ordering::SeqCst), LOCKS.load(Ordering::SeqCst)).encode_utf16().collect();
     let mut size = r;
     let h = DrawTextW(dc, &mut text, &mut size, DT_CENTER | DT_CALCRECT);
     r.top += (r.bottom - r.top - h) / 2;
@@ -389,6 +442,12 @@ mod tests {
 
     fn local() -> Local {
         Local { tell: mpsc::channel().0, keys: [false; 256], buttons: 0, click: None, told: false }
+    }
+
+    #[test]
+    fn the_black_says_how_to_get_out() {
+        assert_eq!(words(false, true), "In use from another computer.\nPress Esc to take it back; you'll need to sign in.");
+        assert_eq!(words(true, false), "In use from another computer.\nPress Esc or touch the screen to take it back.");
     }
 
     #[test]

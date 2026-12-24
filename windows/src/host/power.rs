@@ -20,6 +20,34 @@ pub struct PowerOptions {
     pub privacy: bool,
 }
 
+/// What host.json says now. Asked again while a session runs: somebody at the computer who turns this
+/// off means the viewer that is connected, too.
+pub type Switches = Arc<dyn Fn() -> PowerOptions + Send + Sync>;
+
+/// Keeps the last answer while the file can't be read.
+pub fn switches(path: std::path::PathBuf, now: PowerOptions) -> Switches {
+    let last = std::sync::Mutex::new(now);
+    Arc::new(move || {
+        let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(c) = HostConfig::load(&path) {
+            *last = PowerOptions::from_config(&c);
+        }
+        *last
+    })
+}
+
+/// Saves one of the two (`"power"`, `"privacyScreen"`) and keeps the rest of the file.
+pub fn save_switch(store: &super::trust::TrustStore, key: &str, on: bool) -> Result<(), String> {
+    store.update(|c| {
+        let before = c.extra.get(key).cloned();
+        let mut v = before.clone().filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}));
+        v["enabled"] = on.into();
+        let changed = before.as_ref() != Some(&v);
+        c.extra.insert(key.into(), v);
+        ((), changed)
+    })
+}
+
 impl PowerOptions {
     pub fn from_config(c: &HostConfig) -> PowerOptions {
         let on = |key: &str| c.extra.get(key).and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(true);
@@ -41,6 +69,8 @@ pub trait PowerDesk: Send + Sync {
 
 /// After a command that was accepted, the next one has to wait.
 const PAUSE: Duration = Duration::from_secs(2);
+/// How often a session looks whether the computer's owner changed the switches.
+const LOOK: Duration = Duration::from_secs(1);
 /// For the answer to reach the viewer before the system stops the network.
 const FLUSH: Duration = Duration::from_millis(400);
 
@@ -58,30 +88,45 @@ pub struct SessionPower {
 impl SessionPower {
     /// None: the viewer doesn't know it, or may only watch.
     #[allow(clippy::too_many_arguments)]
-    pub fn start(id: u64, desk: Arc<dyn PowerDesk>, o: PowerOptions, caps: u32, perms: Option<Permissions>, unlocks: bool, viewer: [u8; 32], tx: Sender, stop: Arc<AtomicBool>) -> Option<SessionPower> {
+    pub fn start(id: u64, desk: Arc<dyn PowerDesk>, switches: Switches, caps: u32, perms: Option<Permissions>, unlocks: bool, viewer: [u8; 32], tx: Sender, stop: Arc<AtomicBool>) -> Option<SessionPower> {
         if caps & CAP_POWER == 0 || perms.is_some_and(|p| !p.control) {
             return None;
         }
         let (ask, asked) = mpsc::channel();
         let relayed = perms.is_some();
         let work = move || {
-            let mut w = Worker { id, desk, o, caps: PowerCaps::default(), tx, stop, accepted: None };
-            w.caps = offer(&*w.desk, o, unlocks, relayed);
-            w.send(&HostMsg::PowerCaps(w.caps.clone()));
-            let screen = w.caps.hides_screen().then(|| {
-                let p = privacy::host(|| w.desk.curtain());
-                let tx = w.tx.clone();
-                p.began(viewer, Arc::new(move |on, reason| drop(tx.send_plaintext(&HostMsg::PrivacyState { on, reason }.encode()))));
-                p
-            });
-            while let Ok(a) = asked.recv() {
-                match (a, screen) {
-                    (Ask::Command(a), _) => w.command(a),
-                    (Ask::Privacy(on), Some(p)) => {
+            let mut w = Worker { id, desk, o: switches(), caps: PowerCaps::default(), tx, stop, accepted: None };
+            let mut screen: Option<&'static privacy::Privacy> = None;
+            let mut first = true;
+            loop {
+                let next = if first { Err(mpsc::RecvTimeoutError::Timeout) } else { asked.recv_timeout(LOOK) };
+                if matches!(next, Err(mpsc::RecvTimeoutError::Disconnected)) {
+                    break;
+                }
+                let o = switches();
+                if std::mem::take(&mut first) || o != w.o {
+                    w.o = o;
+                    w.caps = offer(&*w.desk, o, unlocks, relayed);
+                    w.send(&HostMsg::PowerCaps(w.caps.clone()));
+                    match screen {
+                        None if w.caps.hides_screen() => {
+                            let p = privacy::host(|| w.desk.curtain());
+                            let tx = w.tx.clone();
+                            p.began(viewer, Arc::new(move |on, reason| drop(tx.send_plaintext(&HostMsg::PrivacyState { on, reason }.encode()))));
+                            screen = Some(p);
+                        }
+                        Some(p) if !o.privacy => p.forbid(),
+                        _ => {}
+                    }
+                }
+                match (next, screen.filter(|_| w.caps.hides_screen())) {
+                    (Ok(Ask::Command(a)), _) => w.command(a),
+                    (Ok(Ask::Privacy(on)), Some(p)) => {
                         log(&format!("session {id}: the viewer turns the privacy screen {}", if on { "on" } else { "off" }));
                         p.switch(viewer, on);
                     }
-                    (Ask::Privacy(_), None) => w.send(&HostMsg::PrivacyState { on: false, reason: if o.privacy { PRIVACY_FAILED } else { PRIVACY_NOT_ALLOWED } }),
+                    (Ok(Ask::Privacy(_)), None) => w.send(&HostMsg::PrivacyState { on: false, reason: if o.privacy { PRIVACY_FAILED } else { PRIVACY_NOT_ALLOWED } }),
+                    (Err(_), _) => {}
                 }
             }
             if let Some(p) = screen {
@@ -222,6 +267,24 @@ pub mod tests {
         assert_eq!(o(r#"{"power":{"enabled":false}}"#), PowerOptions { commands: false, privacy: true });
         assert_eq!(o(r#"{"privacyScreen":{"enabled":false}}"#), PowerOptions { commands: true, privacy: false });
         assert_eq!(o(r#"{"power":3,"privacyScreen":{}}"#), PowerOptions { commands: true, privacy: true });
+    }
+
+    #[test]
+    fn a_switch_is_saved_and_read_again() {
+        let dir = crate::cloud::store::temp_dir("power-switch");
+        let path = dir.join("host.json");
+        std::fs::write(&path, r#"{"port":7500,"power":{"later":1}}"#).unwrap();
+        let all = PowerOptions { commands: true, privacy: true };
+        let (store, read) = (crate::host::trust::TrustStore::new(Some(path.clone()), HostConfig::default()), switches(path.clone(), all));
+        assert_eq!(read(), all);
+        save_switch(&store, "power", false).unwrap();
+        save_switch(&store, "privacyScreen", true).unwrap();
+        assert_eq!(read(), PowerOptions { commands: false, privacy: true });
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"later\": 1") && text.contains("7500"), "{text}");
+        std::fs::write(&path, "{torn").unwrap();
+        assert_eq!(read(), PowerOptions { commands: false, privacy: true }, "off stays off");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

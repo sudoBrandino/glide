@@ -29,7 +29,7 @@ use super::displays::SessionDisplays;
 use super::files::{Ending, FileDesk, FileOptions, SessionFiles, SessionInfo};
 use super::input::PxRect;
 use super::log;
-use super::power::{PowerDesk, PowerOptions, SessionPower};
+use super::power::{PowerDesk, SessionPower, Switches};
 use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
 use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
@@ -54,7 +54,7 @@ pub struct SessionOpts {
     pub audio: bool,
     pub files: FileOptions,
     pub udp: UdpOptions,
-    pub power: PowerOptions,
+    pub power: Switches,
 }
 
 /// The display being streamed.
@@ -384,6 +384,9 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         codec.name(),
         out.scale
     ));
+    // Screens that are black for another viewer: that viewer's desktop is locked before this one sees it.
+    let able = hello.codec_caps & crate::protocol::CAP_POWER != 0 && perms.is_none_or(|p| p.control) && (opts.power)().privacy;
+    super::privacy::claim(viewer_key, able);
     let info = SessionInfo { id, viewer: viewer_name, caps: hello.codec_caps, perms, audit: audit.clone() };
     let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info));
     let _files = Ending(files.clone());
@@ -455,7 +458,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         picks: 0,
         stats: VideoLog::new(now_us()),
     };
-    let power = platform.power().and_then(|d| SessionPower::start(id, d, opts.power, hello.codec_caps, perms, P::LOCK_USABLE, viewer_key, tx.clone(), stop.clone()));
+    let power = platform.power().and_then(|d| SessionPower::start(id, d, opts.power.clone(), hello.codec_caps, perms, P::LOCK_USABLE, viewer_key, tx.clone(), stop.clone()));
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
         thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, clip_switch.flatten(), sound_switch, files, power, perms))
@@ -1478,7 +1481,7 @@ mod tests {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2) = (desk.clone(), stop.clone());
-            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() }, power: PowerOptions { commands: true, privacy: true } }, stop2));
+            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() }, power: Arc::new(|| crate::host::power::PowerOptions { commands: true, privacy: true }) }, stop2));
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
         }
 

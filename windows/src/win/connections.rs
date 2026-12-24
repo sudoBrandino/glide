@@ -373,6 +373,7 @@ impl Connections {
             Action::Unpair(id) => self.unpair(id),
             Action::Test { address, turn } => self.test(h, &address, turn),
             Action::Save { editing, draft } => self.save(editing, &draft),
+            Action::Wake(id) => self.wake(&id),
             Action::Cancel(id) => {
                 if let Some(side) = app_side() {
                     (side.cancel)(&id);
@@ -388,6 +389,13 @@ impl Connections {
             Action::Organization => self.organization(h),
             Action::Close => ui_window::close(h),
         }
+    }
+
+    fn wake(&self, id: &str) {
+        let c = snapshot();
+        let Some(s) = logic::get(&c, id) else { return };
+        let (title, text) = crate::viewer::power::wake_now(&s.name, crate::viewer::power::saved_cards(&c, &s.pin_key(c.listen_port)));
+        self.tell(&title, text);
     }
 
     fn tell(&self, title: &str, text: String) {

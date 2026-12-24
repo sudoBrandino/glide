@@ -25,7 +25,7 @@ use crate::input::WheelState;
 use crate::menu_model::{self, Cmd, MenuState};
 use crate::net::{Connection, PairPrompt, PairingUi, Sender};
 use crate::protocol::{
-    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
+    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_POWER, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
 };
 use crate::render_queue::RenderQueue;
 use crate::session_log::LocalClose;
@@ -33,6 +33,7 @@ use crate::util::now_us;
 use crate::ui::menu::Choice as Chosen;
 use crate::ui::session::Part;
 use crate::view_size::{self, Debounce, Poll, StreamResolution};
+use crate::viewer::power;
 use crate::viewer::session::{self, Extras, Platform, RenderCmd, Session, Shared, SkSetup, Start};
 use ask::{Question, Request};
 use bar::TopBar;
@@ -117,7 +118,7 @@ fn resolution(asked: StreamResolution, kind: Kind) -> StreamResolution {
 
 /// The clipboard's bit stands for what Glide can do; the session drops it while sync is off.
 fn codec_caps(c: Choice, udp: bool, audio: bool, files: bool) -> u32 {
-    CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | if files { CAP_FILES } else { 0 }
+    CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_POWER | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | if files { CAP_FILES } else { 0 }
 }
 
 /// The clipboards of the sessions so far. On Wayland, content copied on the other computer is on the
@@ -646,6 +647,7 @@ impl View {
             displays: sh.displays.lock().unwrap().clone(),
             ctrl_as_cmd: self.keyboard.ctrl_as_cmd(),
             natural_scrolling: self.natural_scrolling,
+            power: sh.power.lock().unwrap().menu(),
             ..MenuState::default()
         };
         match &self.desk.files {
@@ -788,9 +790,26 @@ impl View {
                     _ => self.show_display(0, &st),
                 }
             }
+            c if c == Cmd::TogglePrivacy || c.power().is_some() => {
+                if !self.live() {
+                    return;
+                }
+                let host = self.shared.host_name.lock().unwrap().clone();
+                let (question, chosen) = self.shared.power.lock().unwrap().chosen(c, &host);
+                match question {
+                    Some(q) => self.ask_in_window(window, Question::before(chosen, q, self.focused, Instant::now())),
+                    None => self.power(chosen),
+                }
+            }
             // The menu doesn't offer them.
             _ => {}
         }
+    }
+
+    /// Tells the other computer, once that is what the person wants.
+    fn power(&self, c: power::Chosen) {
+        let m = self.shared.power.lock().unwrap().confirmed(c);
+        self.send(m);
     }
 
     fn show_display(&self, id: u32, st: &DisplayState) {
@@ -858,12 +877,16 @@ impl View {
         self.note(if on { "Clipboard sync on" } else { "Clipboard sync off" });
     }
 
-    /// Asks in the window. This computer's keys and shortcuts are its own again meanwhile.
     fn ask_pairing(&mut self, window: &mut Window, r: Request) {
+        self.ask_in_window(window, Question::new(r, self.focused, Instant::now()));
+    }
+
+    /// Asks in the window. This computer's keys and shortcuts are its own again meanwhile.
+    fn ask_in_window(&mut self, window: &mut Window, q: Question) {
         let release = self.keyboard.on_focus(false);
         self.send(release);
         window.keep_shortcuts(false);
-        self.question = Some(Question::new(r, self.focused, Instant::now()));
+        self.question = Some(q);
         if self.close_menu(window).is_err() {
             crate::viewer_log!("the menu couldn't be closed");
         }
@@ -871,6 +894,9 @@ impl View {
     }
 
     fn look_at_question(&mut self, window: &mut Window) -> Result<(), String> {
+        // The connection it is about.
+        let stands = |c| self.live() && self.shared.power.lock().unwrap().stands(c);
+        let over = self.question.as_ref().is_some_and(|q| q.over(stands));
         let Some(q) = &mut self.question else { return Ok(()) };
         let (size, scale) = {
             let stage = window.stage();
@@ -878,20 +904,24 @@ impl View {
             (s.size, s.scale)
         };
         // The other computer may have ended it: that isn't the user's no.
-        let look = if q.over() { None } else { Some(q.look(size, scale, Instant::now())) };
+        let look = if over { None } else { Some(q.look(size, scale, Instant::now())) };
         if let Some(ask::Look { picture, answer: None }) = look {
             return if picture.is_some() { window.show_question(picture) } else { Ok(()) };
         }
-        self.question = None;
+        let command = self.question.take().and_then(|q| q.command());
         window.show_question(None)?;
+        let answer = look.and_then(|l| l.answer);
         // Asking again every few seconds would be no answer to a no.
-        if look.and_then(|l| l.answer) == Some(false) {
+        if answer == Some(false) && command.is_none() {
             return Err("Not paired.".into());
         }
         window.keep_shortcuts(self.keyboard.captured);
         let locks = self.keyboard.on_focus(self.focused);
         self.send(locks);
         self.look = true;
+        if let Some(c) = command.filter(|_| answer == Some(true)) {
+            self.power(c);
+        }
         Ok(())
     }
 
@@ -1247,8 +1277,8 @@ mod tests {
     fn what_the_processor_asks_for() {
         let card = Choice { kind: Kind::Vulkan, hevc: true };
         let none = Choice { kind: Kind::Processor, hevc: false };
-        assert_eq!(codec_caps(card, true, true, true), CAP_FILES | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
-        assert_eq!(codec_caps(none, false, false, false), CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS);
+        assert_eq!(codec_caps(card, true, true, true), CAP_FILES | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_POWER | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
+        assert_eq!(codec_caps(none, false, false, false), CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_POWER);
         assert_eq!(resolution(StreamResolution::Window, card.kind), StreamResolution::Window);
         for r in StreamResolution::ALL {
             assert_eq!(resolution(r, none.kind), StreamResolution::Max1920);

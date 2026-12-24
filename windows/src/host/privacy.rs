@@ -6,7 +6,7 @@
 //! doesn't show the desktop. A second process ([`watch`]) locks the computer if this one dies.
 
 use super::log;
-use crate::power::{PRIVACY_ASKED, PRIVACY_ENDED_LOCALLY, PRIVACY_FAILED, PRIVACY_LOCKED, PRIVACY_NOT_LOCKED};
+use crate::power::{PRIVACY_ASKED, PRIVACY_ENDED_LOCALLY, PRIVACY_FAILED, PRIVACY_LOCKED, PRIVACY_NOT_ALLOWED, PRIVACY_NOT_LOCKED};
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -113,6 +113,20 @@ impl Machine {
         }
     }
 
+    /// A session is about to start, with any viewer. False: it has to wait until this is over.
+    fn claim(&mut self, viewer: ViewerKey, able: bool, now: Instant) -> bool {
+        match self.state {
+            State::Off => true,
+            State::On { viewer: v, .. } if able && v == viewer => true,
+            State::On { .. } => {
+                log("privacy screen: another viewer connects; locking");
+                self.lock(PRIVACY_LOCKED, now);
+                false
+            }
+            State::Locking { .. } => false,
+        }
+    }
+
     fn ended(&mut self, now: Instant) {
         self.tell = None;
         if let State::On { alone, .. } = &mut self.state {
@@ -174,7 +188,7 @@ impl Machine {
                     self.show(reason);
                 } else if now >= until {
                     log("privacy screen: this computer isn't locked; showing the desktop anyway");
-                    self.show(if reason == PRIVACY_ENDED_LOCALLY { PRIVACY_NOT_LOCKED } else { reason });
+                    self.show(PRIVACY_NOT_LOCKED);
                 }
             }
         }
@@ -190,7 +204,7 @@ fn reason_text(reason: u8) -> &'static str {
         PRIVACY_ASKED => "the viewer asked for it",
         PRIVACY_ENDED_LOCALLY => "somebody at this computer took it back; locked",
         PRIVACY_FAILED => "it stopped working",
-        PRIVACY_NOT_LOCKED => "somebody at this computer took it back; not locked",
+        PRIVACY_NOT_LOCKED => "this computer could not be locked",
         PRIVACY_LOCKED => "locked",
         _ => "not allowed",
     }
@@ -199,8 +213,12 @@ fn reason_text(reason: u8) -> &'static str {
 enum Cmd {
     On(ViewerKey),
     Off,
+    /// Turned off in this computer's settings.
+    Forbid,
     Began(ViewerKey, Tell),
     Ended,
+    /// Answers when the session may start.
+    Claim(ViewerKey, bool, mpsc::Sender<()>),
     /// Lock and show now, without waiting for the viewer; answers when it is done.
     Finish(mpsc::Sender<()>),
 }
@@ -222,6 +240,16 @@ pub fn quit() {
     }
 }
 
+/// Before a session of `viewer` captures anything or takes input. If the screens are black for somebody
+/// else, or this viewer can't switch that off (`able`), the computer is locked first. If it can't be, the
+/// session starts all the same: the desktop is in plain sight then, and every viewer was let in by the
+/// computer's owner. Bounded.
+pub fn claim(viewer: ViewerKey, able: bool) {
+    if let Some(p) = HOST.get() {
+        p.claim(viewer, able);
+    }
+}
+
 impl Privacy {
     fn start(curtain: Box<dyn Curtain>, guard: fn() -> Option<Guard>) -> Privacy {
         let (tx, rx) = mpsc::channel();
@@ -234,8 +262,14 @@ impl Privacy {
                 match cmd {
                     Ok(Cmd::On(v)) => m.turn_on(v),
                     Ok(Cmd::Off) => m.turn_off(),
+                    Ok(Cmd::Forbid) => m.lock(PRIVACY_NOT_ALLOWED, now),
                     Ok(Cmd::Began(v, t)) => m.began(v, t, now),
                     Ok(Cmd::Ended) => m.ended(now),
+                    Ok(Cmd::Claim(v, able, done)) => {
+                        if !m.claim(v, able, now) {
+                            waiting.push(done);
+                        }
+                    }
                     Ok(Cmd::Finish(done)) => {
                         m.lock(PRIVACY_LOCKED, now);
                         waiting.push(done);
@@ -261,9 +295,18 @@ impl Privacy {
         self.send(if on { Cmd::On(viewer) } else { Cmd::Off });
     }
 
+    /// Its owner doesn't allow it any more. What was hidden is locked before it shows.
+    pub fn forbid(&self) {
+        self.send(Cmd::Forbid);
+    }
+
     /// A session began. If it is that of the viewer who made the screens black, they stay so.
     pub fn began(&self, viewer: ViewerKey, tell: Tell) {
         self.send(Cmd::Began(viewer, tell));
+    }
+
+    fn claim(&self, viewer: ViewerKey, able: bool) {
+        self.wait(|done| Cmd::Claim(viewer, able, done));
     }
 
     pub fn ended(&self) {
@@ -272,8 +315,12 @@ impl Privacy {
 
     /// Locks the computer if the screens are black, and returns when that is over.
     pub fn finish(&self) {
+        self.wait(Cmd::Finish);
+    }
+
+    fn wait(&self, c: impl FnOnce(mpsc::Sender<()>) -> Cmd) {
         let (tx, rx) = mpsc::channel();
-        self.send(Cmd::Finish(tx));
+        self.send(c(tx));
         let _ = rx.recv_timeout(LOCK_LIMIT + Duration::from_secs(1));
     }
 }
@@ -462,6 +509,37 @@ mod tests {
         m.tick(now);
         assert_eq!(desk.lock().unwrap().log, ["black", "lock", "shown"]);
         assert_eq!(*other.lock().unwrap(), [(false, PRIVACY_LOCKED)]);
+    }
+
+    #[test]
+    fn a_session_that_does_not_know_it_waits_for_the_lock() {
+        let desk = Arc::new(Mutex::new(Desk { locks: true, ..Default::default() }));
+        let p = Privacy::start(Box::new(Fake(desk.clone())), || None);
+        let log = || desk.lock().unwrap().log.clone();
+        p.claim([2; 32], false); // nothing is hidden: at once
+        p.switch([1; 32], true);
+        p.claim([1; 32], true);
+        assert_eq!(log(), ["black"], "its own viewer is back");
+        p.claim([1; 32], false);
+        assert_eq!(log(), ["black", "lock", "shown"], "an older version, or one that may only watch");
+        desk.lock().unwrap().locked = false;
+        p.switch([1; 32], true);
+        p.claim([2; 32], true);
+        assert_eq!(log()[3..], ["black", "lock", "shown"], "somebody else");
+    }
+
+    #[test]
+    fn never_says_locked_when_it_is_not() {
+        for event in [None, Some(Event::Broken("a new display".into()))] {
+            let (mut m, desk, t, now) = machine(false);
+            if event.is_none() {
+                m.lock(PRIVACY_LOCKED, now);
+            }
+            desk.lock().unwrap().event = event;
+            m.tick(now);
+            m.tick(now + LOCK_LIMIT);
+            assert_eq!(t.lock().unwrap()[1..], [(false, PRIVACY_NOT_LOCKED)]);
+        }
     }
 
     #[test]

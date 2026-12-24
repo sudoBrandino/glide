@@ -64,6 +64,9 @@ pub enum Action {
     Reset,
     /// Whether this computer can be controlled.
     Allow(bool),
+    /// Whether other computers may use the power commands here, and hide the screen.
+    AllowPower(bool),
+    AllowPrivacy(bool),
     /// Let a new computer pair for two minutes, or stop.
     Pairing(bool),
     /// End a paired computer's access (after asking): its key.
@@ -116,6 +119,9 @@ pub struct Host {
     pub address: Option<String>,
     pub key: Option<String>,
     pub paired: Vec<Paired>,
+    /// What a computer that controls this one may do besides.
+    pub power: bool,
+    pub privacy: bool,
     /// Seconds a new computer can still pair.
     pub pairing_left: Option<u64>,
     pub can_pair: bool,
@@ -430,6 +436,18 @@ impl Settings {
             w::text_in(ui.painter(), pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, &head, if open { Type::Strong } else { Type::Body }, if open { tone(&c, Tone::Good) } else { c.text }, room);
             22.0 + w::paragraph(ui, id("pairing-note"), pos2(r.left(), r.top() + 21.0), &h.pairing_note, Type::Caption, c.muted, room)
         });
+        card.end();
+
+        p.title("What they may do");
+        let mut card = Card::new(p);
+        let (mut power, mut privacy) = (h.power, h.privacy);
+        if card.switch("power", "Lock, sleep, restart and shut down", "From the menu of the computer that controls this one. It can also wake this one, if this computer’s settings allow it.", &mut power, true) {
+            out.push(Action::AllowPower(power));
+        }
+        card.line();
+        if card.switch("privacy", "Hide the screen", "This computer’s own screens go black while it is controlled. Esc takes it back at any time, and locks it.", &mut privacy, true) {
+            out.push(Action::AllowPrivacy(privacy));
+        }
         card.end();
 
         if let Some(f) = &h.firewall {
@@ -900,6 +918,8 @@ mod tests {
                     Paired { key: "b".into(), name: "Studio Mac".into(), day: "2026-11-02".into(), fingerprint: "41d7 e6b9 0a3c 88f2".into() },
                 ],
                 can_pair: true,
+                power: true,
+                privacy: true,
                 pairing_note: "Opens pairing for two minutes. Both screens show the same code.".into(),
                 firewall: Some(Firewall { text: "Windows Firewall lets Glide in on private networks.".into(), tone: Tone::Good, ..Default::default() }),
                 ..Default::default()

@@ -676,6 +676,8 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             caps |= protocol::CAP_INPUT_EXT;
             // What its screen shows, where the stream or the input ends (§3.7).
             caps |= protocol::CAP_HOST_STATE;
+            // Power commands, waking and the privacy screen (§12).
+            caps |= protocol::CAP_POWER;
         }
         // Security keys (§7): the GUI viewer, with config `security_keys` on, once a kind is
         // implemented (none yet: the bit stays clear). Managed sessions also filter it by grant.
