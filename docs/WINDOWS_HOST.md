@@ -369,7 +369,9 @@ a Mac.
 - When you copy files in Finder, the PC only learns how many there are. It gets the names and the contents
   when a program there pastes them.
 - The PC learns that only while the session window has the keyboard. Files you copy for something else, and
-  replace before you come back to the session, are never mentioned to it.
+  replace before you come back to the session, are never mentioned to it. Once it has learned of a copy, it
+  can get those files until you copy something else, also while another window is in front. A paste that
+  has begun can finish after that.
 - The session shows what is being sent, and ⌃⌥⇧X cancels it. After that the PC gets nothing more of those
   files until you copy something again.
 - It needs clipboard sync and file exchange on both computers. In a session managed by Glide Cloud, it needs
