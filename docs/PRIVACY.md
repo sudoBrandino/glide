@@ -24,11 +24,13 @@ is no Glide account.
 | Screen video, the sound the computer plays, cursor, clipboard (if on), files you transfer | the viewer you paired | while a session runs | end the session, or quit Glide |
 | Keyboard and mouse input, clipboard (if on), files you transfer, the viewer's screen size | the host you connect to | while a session runs | disconnect |
 | The handshake: public keys and the viewer's name. The 6-digit code you compare is worked out on each computer, not sent | the other computer | when you connect or pair | don't connect |
+| A lookup of the computer's address in DNS, to learn its name | your network's DNS (usually your router); for a `.local` name the computers in your local network | after connecting to a computer with a private address such as 192.168.1.20 | save the computer by its name or its Tailscale address |
+| A lookup of that name, and the start of a handshake (one-time keys, not the viewer's name) | the same, and the computer that answers to the name | when a paired computer doesn't answer at its saved private address, or another one does | as above, or remove the computer |
 | A plain TCP connection attempt, no data | the address you typed | when you press **Test** | don't press Test |
 
 Every session is encrypted end to end (Noise XX with ChaCha20-Poly1305) between the two computers.
-The computers involved are always ones you name: an address you type, a saved connection, or a
-peer you pick from your Tailscale tailnet. A host listens for connections (Mac TCP 7420, and UDP 7420 for video; Windows
+The computers involved are always ones you name: an address you type, a saved connection (also by the
+name it has on your network, if its address changed), or a peer you pick from your Tailscale tailnet. A host listens for connections (Mac TCP 7420, and UDP 7420 for video; Windows
 host 7421, the same way; the Windows viewer listens on 7420 only when you let the Mac connect to the PC). A
 direct session needs a key pinned by pairing, or a new pairing during a window you open and a code
 confirmed on both screens. (Managed mode adds sessions that the organization's Glide Cloud

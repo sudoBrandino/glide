@@ -1097,7 +1097,11 @@ pub(crate) fn session_thread(mut s: Session) {
         ever_connected = true;
         *last_refused.borrow_mut() = None;
         let sk = SkSetup { usable: sk_usable(s, &connector.hello, None), usb: usb_usable(s, &hello, None), host_label: sk_host_label(s) };
+        let place = if inbound { None } else { PlaceLookup::start(s, &conn) };
         let reason = run_connection(s, conn, sk);
+        if let Some(p) = place {
+            p.keep(s);
+        }
         match reason {
             None => return, // quitting
             Some(_) => {
@@ -1134,6 +1138,9 @@ fn cached_tailscale<'a>(s: &Session, cache: &'a mut Option<(Instant, Option<crat
 /// TCP connect (within `timeout`, the peer's Tailscale address first when enabled, then the
 /// saved address) + handshake (`net::dial_candidates`). A paired computer that isn't there is called
 /// through its meeting point too, if there is one.
+///
+/// Where the computer was found the last time comes before the saved address, its names on the
+/// network after it (`find_again`): only the saved address's own failure is reported.
 fn dial(
     s: &Session,
     addr: &str,
@@ -1143,28 +1150,107 @@ fn dial(
     ts: Option<&crate::tailscale::Status>,
     skip_substitute: &Arc<AtomicBool>,
     elsewhere: &mut super::elsewhere::Elsewhere,
-    reached: &Arc<AtomicBool>, // something took the connection at its address
+    answered: &Arc<AtomicBool>, // something took the connection at the saved address
 ) -> Result<Connection, ConnectError> {
     let shared = &s.shared;
-    let candidates = crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, s.connector.prefer_tailscale).candidates;
+    let place = Place::of(s);
+    let candidates = place.candidates(crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, s.connector.prefer_tailscale).candidates, auth);
     let home = {
-        let (auth, hello, skip_substitute) = (auth.clone(), hello.clone(), skip_substitute.clone());
-        let reached = reached.clone();
+        let (auth, hello, skip_substitute, answered) = (auth.clone(), hello.clone(), skip_substitute.clone(), answered.clone());
+        let addr = addr.to_string();
         move |turn: &crate::net::Turn| {
+            use crate::find_again::{try_names, worth_looking, NAME_TIMEOUT};
+            let mut handshake = |s| Connection::from_stream_in_turn(s, &auth, &hello, turn);
             let mut skip = skip_substitute.load(Ordering::Relaxed);
-            let r = crate::net::dial_candidates(&candidates, timeout, &mut skip, |s| {
-                reached.store(true, Ordering::Relaxed);
-                Connection::from_stream_in_turn(s, &auth, &hello, turn)
-            });
+            let before = crate::net::try_substitutes(&candidates, timeout, &mut skip, &mut handshake);
             // Not when the substitute only came too late.
-            if r.is_ok() || !turn.is_over() {
+            if !turn.is_over() {
                 skip_substitute.store(skip, Ordering::Relaxed);
             }
-            r
+            if let Some(r) = before {
+                return r;
+            }
+            let target = candidates.last().unwrap_or(&addr);
+            let saved = crate::net::tcp_connect(target, timeout).and_then(|s| {
+                answered.store(true, Ordering::Relaxed);
+                handshake(s)
+            });
+            match saved {
+                Err(e) if worth_looking(&e) && !turn.is_over() => try_names(target, &place.names, auth.pinned, timeout.min(NAME_TIMEOUT), &mut handshake).unwrap_or(Err(e)),
+                other => other,
+            }
         }
     };
     let given_up = || shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed);
     elsewhere.dial(s.platform.store(), s.platform.elsewhere_allowed(), shared.pin_fallback.as_deref(), auth, hello, given_up, home)
+}
+
+/// What the pin of the computer dialed says about where it may be (config `network_names`, `found_at`).
+#[derive(Default)]
+struct Place {
+    names: Vec<String>,
+    found_at: Option<String>,
+}
+
+impl Place {
+    fn of(s: &Session) -> Place {
+        let st = s.platform.store().lock().unwrap();
+        let pin = st.config.pinned_hosts.get(&s.shared.pin_target);
+        pin.map(|p| Place { names: p.network_names.clone(), found_at: p.found_at.clone() }).unwrap_or_default()
+    }
+
+    /// `candidates` with the last known place just before the saved address (the last one).
+    fn candidates(&self, mut candidates: Vec<String>, auth: &Auth) -> Vec<String> {
+        if let (Some(at), Some(_), Some(saved)) = (&self.found_at, auth.pinned, candidates.last()) {
+            if crate::find_again::applies(saved) && crate::find_again::applies(at) && at != saved {
+                candidates.insert(candidates.len() - 1, at.clone());
+            }
+        }
+        candidates
+    }
+}
+
+/// After connecting to a computer whose address can change: keep where it is now, and look up its name
+/// on the network meanwhile (a slow lookup must not hold up the session). The names are kept when the
+/// session ends (`PlaceLookup::keep`).
+struct PlaceLookup {
+    dns: std::sync::mpsc::Receiver<Option<String>>,
+    host_name: String,
+    key: [u8; 32],
+    found_at: Option<String>,
+}
+
+impl PlaceLookup {
+    fn start(s: &Session, conn: &Connection) -> Option<PlaceLookup> {
+        let target = &s.shared.pin_target;
+        let peer = conn.peer()?;
+        if !crate::find_again::applies(target) {
+            return None;
+        }
+        let before = Place::of(s);
+        let found_at = crate::find_again::found_at(target, Some(peer), before.found_at.as_deref());
+        // Its own name at once; what DNS said before stays until the lookup is done.
+        let mut names = before.names;
+        for n in crate::find_again::names(&conn.host_name, None) {
+            names.retain(|o| !o.ends_with(".local"));
+            names.push(n);
+        }
+        s.platform.store().lock().unwrap().remember_place(target, &conn.host_key, names, found_at.clone());
+        let ip = crate::peers::canonical(peer.ip());
+        let (tx, dns) = std::sync::mpsc::channel();
+        if crate::find_again::applies(&crate::tailscale::format_host_port(&ip.to_string(), peer.port())) {
+            let _ = std::thread::Builder::new().name("glide-name".into()).spawn(move || tx.send(crate::find_again::reverse_lookup(ip)));
+        }
+        Some(PlaceLookup { dns, host_name: conn.host_name.clone(), key: conn.host_key, found_at })
+    }
+
+    fn keep(self, s: &Session) {
+        // Nothing yet (or connected through Tailscale): what is known stays.
+        if let Ok(Some(dns)) = self.dns.try_recv() {
+            let names = crate::find_again::names(&self.host_name, Some(&dns));
+            s.platform.store().lock().unwrap().remember_place(&s.shared.pin_target, &self.key, names, self.found_at);
+        }
+    }
 }
 
 /// Accept one admitted peer (listen mode: wait forever; both mode: up to `wait`). `refused`
@@ -1233,11 +1319,11 @@ fn both_round(
             other => return other,
         }
     }
-    let reached = Arc::new(AtomicBool::new(false));
-    let no_answer = match dial(s, addr, BOTH_DIAL_TIMEOUT, auth, hello, ts, skip_substitute, elsewhere, &reached) {
+    let answered = Arc::new(AtomicBool::new(false));
+    let no_answer = match dial(s, addr, BOTH_DIAL_TIMEOUT, auth, hello, ts, skip_substitute, elsewhere, &answered) {
         Ok(conn) => return Attempt::Connected { conn, inbound: false },
         // Nobody there: the Mac may come to this PC.
-        Err(e @ ConnectError::Io(_)) if !reached.load(Ordering::Relaxed) => e,
+        Err(e @ ConnectError::Io(_)) if !answered.load(Ordering::Relaxed) => e,
         Err(e @ ConnectError::Away { .. }) => e,
         Err(e) => return Attempt::DialFailed(e),
     };
@@ -1849,13 +1935,18 @@ mod tests {
     impl Rig {
         fn new(paired: bool, paused: bool) -> Rig {
             let host = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = host.local_addr().unwrap().to_string();
-            let (host_id, viewer_id) = (Identity::generate(), Identity::generate());
+            let host_id = Identity::generate();
             let dir = crate::cloud::store::temp_dir("viewer-session");
-            let mut store = Store::open(Some(dir.clone())).0;
             if paired {
-                store.pin_host("mac", &host_id.public(), "fake").unwrap();
+                Store::open(Some(dir.clone())).0.pin_host("mac", &host_id.public(), "fake").unwrap();
             }
+            Rig::on(host, "mac", host_id, Identity::generate(), dir, paused)
+        }
+
+        /// A session with what listens on `host`, and what is saved in `dir`.
+        fn on(host: TcpListener, pin_target: &str, host_id: Identity, viewer_id: Identity, dir: std::path::PathBuf, paused: bool) -> Rig {
+            let addr = host.local_addr().unwrap().to_string();
+            let store = Store::open(Some(dir.clone())).0;
             let desk = Arc::new(Desk {
                 seen: Arc::default(),
                 store: Mutex::new(store),
@@ -1877,7 +1968,7 @@ mod tests {
             let connector = Connector {
                 target: Target::Connect(addr),
                 identity: viewer_id.clone(),
-                pin_target: "mac".into(),
+                pin_target: pin_target.into(),
                 pin_fallback: None,
                 hello,
                 prefer_tailscale: false,
@@ -1967,6 +2058,60 @@ mod tests {
         assert_eq!(r.shared.unsteady(9_000_000), None);
         *r.shared.clock.lock().unwrap() = None;
         assert_eq!(r.shared.unsteady(60_000_000), None);
+    }
+
+    /// The router gave the saved address to another computer: the names lead to the right one, and the
+    /// next start goes straight there.
+    #[test]
+    fn a_computer_that_moved_is_found_by_its_name() {
+        let other = TcpListener::bind("127.77.0.1:0").unwrap();
+        let saved = other.local_addr().unwrap().to_string();
+        let now = TcpListener::bind(("127.77.0.2", other.local_addr().unwrap().port())).unwrap();
+        let (host_id, viewer_id) = (Identity::generate(), Identity::generate());
+        let dir = crate::cloud::store::temp_dir("viewer-moved");
+        {
+            let mut store = Store::open(Some(dir.clone())).0;
+            store.pin_host(&saved, &host_id.public(), "fake").unwrap();
+            // An address in place of a name, so that the test needs no name server.
+            store.remember_place(&saved, &host_id.public(), vec!["127.77.0.2".into()], None);
+        }
+        let mut right = HostCfg::new(host_id.clone());
+        right.paired = vec![viewer_id.public()];
+        // Would pair with anybody, and must not get the chance.
+        let mut wrong = HostCfg::new(Identity::generate());
+        wrong.pairing_open = true;
+
+        let mut r = Rig::on(other, &saved, host_id.clone(), viewer_id.clone(), dir.clone(), false);
+        r.start();
+        let out = serve(r.host.accept().unwrap().0, &wrong);
+        assert!(!matches!(out, Outcome::Streaming { .. }), "{out:?}");
+        let out = serve_with(now.accept().unwrap().0, &right, |s, _, _| {
+            r.until("connected", |r| r.seen().iter().any(|e| e == "connected"));
+            let store = r.desk.store.lock().unwrap();
+            let pin = &store.config.pinned_hosts[&saved];
+            assert_eq!(pin.key_bytes(), Some(host_id.public()));
+            assert_eq!(pin.found_at.as_deref(), Some(now.local_addr().unwrap().to_string().as_str()));
+            assert_eq!(pin.network_names, ["127.77.0.2", "fake.local"]);
+            drop(store);
+            r.shared.quit();
+            drop(s);
+        });
+        assert!(matches!(out, Outcome::Streaming { paired_now: false, .. }), "{out:?}");
+        r.quit();
+
+        // The next start. The other computer still has the saved address and isn't asked.
+        let other = r.host.try_clone().unwrap();
+        other.set_nonblocking(true).unwrap();
+        let mut r = Rig::on(other, &saved, host_id, viewer_id, dir, false);
+        r.start();
+        let out = serve_with(now.accept().unwrap().0, &right, |s, _, _| {
+            r.until("connected", |r| r.seen().iter().any(|e| e == "connected"));
+            assert_eq!(r.host.accept().map(|_| ()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+            r.shared.quit();
+            drop(s);
+        });
+        assert!(matches!(out, Outcome::Streaming { paired_now: false, .. }), "{out:?}");
+        r.quit();
     }
 
     #[test]

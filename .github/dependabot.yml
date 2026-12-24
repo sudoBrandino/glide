@@ -16,6 +16,11 @@ updates:
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]
+  # windows/rust-toolchain.toml
+  - package-ecosystem: rust-toolchain
+    directory: /windows
+    schedule:
+      interval: weekly
   - package-ecosystem: github-actions
     directory: /
     schedule:

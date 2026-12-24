@@ -148,10 +148,14 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
     public var paired: String
     /// The link of the server through which it can be reached from anywhere, as it said itself.
     public var away: String?
+    /// Its names on the local network, for when its address changes (`FindAgain`).
+    public var networkNames: [String]?
+    /// Where it was found the last time when the saved address wasn't its own: tried first.
+    public var foundAt: String?
 
     public init(key: String, name: String, paired: String) { self.key = key; self.name = CloudText.deviceName(name); self.paired = paired }
 
-    enum CodingKeys: String, CodingKey { case key, name, paired, away }
+    enum CodingKeys: String, CodingKey { case key, name, paired, networkNames, foundAt, away }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -160,6 +164,8 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
         name = CloudText.deviceName(try c.decodeIfPresent(String.self, forKey: .name) ?? "")
         paired = try c.decodeIfPresent(String.self, forKey: .paired) ?? ""
         away = try c.decodeIfPresent(String.self, forKey: .away)
+        networkNames = try c.decodeIfPresent([String].self, forKey: .networkNames)
+        foundAt = try c.decodeIfPresent(String.self, forKey: .foundAt)
     }
 
     public var keyData: Data? {
@@ -282,6 +288,17 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         p.away = link
         pinnedHosts[t.pinKey] = p
         return true
+    }
+
+    /// Keeps where the computer pinned for `t` can be found (`FindAgain`). Only for `key`. `dns`: what the
+    /// network calls it; nil: not known (yet), what was known stays.
+    public mutating func rememberPlace(_ t: ViewerTarget, key: Data, hostName: String, dns: String?, peer: String?) {
+        guard var p = pinnedHosts[t.pinKey], p.keyData == key, FindAgain.applies(t.host) else { return }
+        let known = dns ?? p.networkNames?.first { !$0.hasSuffix(".local") }
+        let names = FindAgain.names(hostName: hostName, dns: known)
+        if !names.isEmpty { p.networkNames = names }
+        p.foundAt = FindAgain.foundAt(target: t, peer: peer, before: p.foundAt)
+        if p != pinnedHosts[t.pinKey] { pinnedHosts[t.pinKey] = p }
     }
 
     /// Removes the pin for `t`. Returns whether there was one.

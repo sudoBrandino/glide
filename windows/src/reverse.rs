@@ -229,7 +229,7 @@ mod tests {
 
     fn pin(c: &mut Config, id: &str) {
         let k = c.connections.iter().find(|s| s.id == id).unwrap().pin_key(c.listen_port);
-        c.pinned_hosts.insert(k, PinnedHost { key: KEY.into(), name: "Mac".into(), paired: String::new(), away: None });
+        c.pinned_hosts.insert(k, PinnedHost { key: KEY.into(), name: "Mac".into(), paired: String::new(), ..Default::default() });
     }
 
     fn computer(c: &mut Config, name: &str, addr: &str, reverse: bool) -> String {

@@ -18,12 +18,17 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
-- Reach your own computers from anywhere, without Tailscale and without opening a port on your router. You need a small
-  server of your own ([how to set it up](meet/README.md)); paste its link into **This computer → From anywhere** on one computer,
-  and the ones paired with it get it the next time they connect. At home nothing changes. Away, the computers connect directly
-  where the routers allow it, and through the server otherwise, which can't read or change anything. Off until you set
-  a link. A computer that gets one from another says so and can turn it off. Needs this version on both computers.
-  [What the server learns](docs/PRIVACY.md#meeting-point-only-if-you-set-one).
+- When your router gives a paired computer a new address, Glide finds it again by the name it has on your
+  network, on Mac, Windows and Linux. The pairing decides that it is the right one. Nothing to set up:
+  connect once with this version. [How it works](docs/WINDOWS_HOST.md#when-a-computers-address-changes).
+
+### Fixed
+
+- Mac: after you turned "Allow this computer to be controlled" off, quit Glide, and turned it on again, macOS
+  could refuse to start Glide at the next login ("Operation not permitted"). Glide now tries again by itself
+  until macOS accepts it.
+- Mac: Glide also warns in its menu and main window when nothing is set up to start it at login although this
+  Mac may be controlled.
 
 ## [0.9.8] - 2026-12-24
 

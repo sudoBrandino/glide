@@ -132,7 +132,9 @@ final class Hosting {
             // Registered, yet launchd doesn't run it (this copy was opened by hand): after an update
             // the registration can be refused, or belong to the replaced Glide Host.app (same bundle
             // id and plist name). Registering again makes it this app's (Instance.swift).
-            if Instance.launchdLabel == nil, !Instance.isLoaded(Instance.bundleID) { Instance.reviveLoginItemIfNeeded() }
+            if Instance.launchdLabel == nil, !Instance.isLoaded(Instance.bundleID), !Instance.reviveLoginItemIfNeeded() {
+                return loginItemWasRefused()
+            }
             return nil
         case .onViaScript, .managed: return nil
         case .notStarting: return Self.notStartingText
@@ -141,12 +143,49 @@ final class Hosting {
         case .off:
             do {
                 try Instance.enableLoginItem()
+                loginItemRefused = false
                 return Instance.loginItem == .needsApproval ? "Allow Glide in System Settings → General → Login Items, so it starts when you log in." : nil
             } catch {
-                log("login item: \(error.localizedDescription)")
-                return error.localizedDescription
+                // The same answer every minute goes into the log once.
+                if !loginItemRefused { log("login item: \(error.localizedDescription)") }
+                guard !(error is Instance.LoginItemRefused) else { return error.localizedDescription }
+                return loginItemWasRefused()
             }
         }
+    }
+
+    static let refusedText = "Glide won't start when you log in yet: macOS still has an old entry for it. Glide tries again by itself; until then, open Glide after you log in."
+
+    /// macOS refused to register the login item (see StartAtLogin); tried again every minute.
+    private var loginItemRefused = false
+    private var loginItemRetry: DispatchWorkItem?
+
+    private func loginItemWasRefused() -> String {
+        loginItemRefused = true
+        tryLoginItemAgainLater()
+        return Self.refusedText
+    }
+
+    private func tryLoginItemAgainLater() {
+        loginItemRetry?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, self.state.on, self.loginItemRefused else { return }
+            // Someone is connected, controls another computer from here, or is busy in Glide's windows.
+            let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+            let inUse = HostStatus.shared.snapshot.viewer != nil || Instance.viewerSessionsOpen.isSet
+                || Instance.installing.isSet || (NSApp.isActive && idle < 30)
+            if StartAtLogin.triesAgain(allowed: self.state.on, refused: self.loginItemRefused, item: Instance.loginItem, inUse: inUse) {
+                self.ensureLoginItem()
+                self.checkStartAtLogin()
+            } else if Instance.loginItem == .off {
+                self.tryLoginItemAgainLater()
+            } else {
+                self.loginItemRefused = false
+                self.checkStartAtLogin()
+            }
+        }
+        loginItemRetry = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: w)
     }
 
     static let notStartingText = "macOS won't start Glide when you log in, although it's set up to. Installing the next version of Glide puts that right; until then, open Glide after you log in."
@@ -177,7 +216,7 @@ final class Hosting {
             log("login item: start at login is \(now)")
             loggedStartAtLogin = now
         }
-        let wont = state.on && Instance.loginItem.isStopped
+        let wont = state.on && !Instance.loginItem.startsGlide
         guard wont != wontStartAtLogin else { return }
         wontStartAtLogin = wont
         actions.changed()

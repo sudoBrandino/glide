@@ -592,7 +592,7 @@ mod tests {
     }
 
     fn pin(c: &mut Config, target: &str, name: &str) {
-        c.pinned_hosts.insert(target.into(), PinnedHost { key: KEY.into(), name: name.into(), paired: "2026-01-01T00:00:00Z".into(), away: None });
+        c.pinned_hosts.insert(target.into(), PinnedHost { key: KEY.into(), name: name.into(), paired: "2026-01-01T00:00:00Z".into(), ..Default::default() });
     }
 
     #[test]
