@@ -160,6 +160,23 @@ else
 fi
 clear_all
 
+echo "== the .pkg's scripts wait only so long for what is in a user's home"
+# ends COMMAND...: with_timeout as root, the command as the user; prints what the command wrote.
+ends() {
+  local start=$SECONDS out=""
+  # shellcheck disable=SC2016 # expanded by the inner bash
+  out="$(sudo /bin/bash -c '. "$1/common.sh"; shift; x="$(with_timeout 2 "$@" 2>&1)"; echo "$x"' _ "$SCRIPTS" \
+    launchctl asuser "$(id -u)" sudo -u "$(id -un)" "$@")"
+  echo "     $((SECONDS - start)) s, wrote: $out"
+  (( SECONDS - start < 15 )) && [[ "$out" == started* ]]
+}
+printf '#!/bin/bash\ntrap "" TERM\necho started\nsleep 20\n' > "$T/stubborn"
+printf '#!/bin/bash\necho started\nperl -MPOSIX -e "fork and exit; POSIX::setsid(); sleep 20"\nsleep 20\n' > "$T/detached"
+chmod 755 "$T" "$T/stubborn" "$T/detached"
+check "a program that ignores being stopped" ends "$T/stubborn"
+check "a program that detaches a copy of itself" ends "$T/detached"
+check "a program that ends by itself" ends /bin/echo started
+
 echo "== the .pkg"
 check "a first install" pkg "$V1"
 show "after it" "$SYSAPP" "$AGENT"
