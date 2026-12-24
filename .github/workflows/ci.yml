@@ -314,7 +314,15 @@ jobs:
           persist-credentials: false
       - &mingw
         name: Install MinGW-w64
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+        # Usually 20 seconds, but now and then the download hangs for up to half an hour: give up on
+        # it early and start again. Only the download is ever cut short, not the installation.
+        run: |
+          fetch() {
+            sudo timeout -k 5 60 apt-get update -qq &&
+              sudo timeout -k 5 90 apt-get install -y -qq --download-only gcc-mingw-w64-x86-64
+          }
+          fetch || fetch || fetch
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
