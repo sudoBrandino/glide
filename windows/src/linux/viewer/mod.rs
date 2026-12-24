@@ -4,6 +4,7 @@
 mod ask;
 mod bar;
 mod files;
+mod focused_clipboard;
 mod keys;
 mod menu;
 mod pace;
@@ -19,7 +20,8 @@ use crate::hotkeys::Action;
 use crate::files::Notice;
 use crate::hud;
 use crate::host::clipboard::ClipSync;
-use crate::host::linux::{clipboard::Clipboard, wl::Wake};
+use crate::host::linux::clipboard::{self, Board, Clipboard};
+use crate::host::linux::wl::Wake;
 use crate::host::session::ClipboardTask;
 use crate::input::WheelState;
 use crate::menu_model::{self, Cmd, MenuState};
@@ -162,6 +164,8 @@ struct Desk {
     pairing: Arc<Asking>,
     sound: Option<Arc<Sound>>,
     clipboards: Arc<Mutex<Clipboards>>,
+    /// The window's connection to the desktop.
+    window: wayland_client::Connection,
     files: Option<Arc<Files>>,
     /// The way to decode takes HEVC in time.
     hevc: AtomicBool,
@@ -195,7 +199,7 @@ impl Platform for Desk {
         if let Some(f) = &self.files {
             f.connected(conn.sender.clone());
         }
-        Arc::new(Beside { sender: conn.sender.clone(), clipboards: self.clipboards.clone(), files: self.files.clone() })
+        Arc::new(Beside { sender: conn.sender.clone(), clipboards: self.clipboards.clone(), window: self.window.clone(), files: self.files.clone() })
     }
     fn lan_allowed(&self) -> bool {
         self.lan_allowed
@@ -241,7 +245,13 @@ impl PairingUi for Asking {
 struct Beside {
     sender: Sender,
     clipboards: Arc<Mutex<Clipboards>>,
+    window: wayland_client::Connection,
     files: Option<Arc<Files>>,
+}
+
+/// This computer's clipboard. Where only the window with the keyboard may see it, through the window.
+fn open_clipboard(window: &wayland_client::Connection) -> Result<Box<dyn Board>, String> {
+    clipboard::open().or_else(|_| Ok(Box::new(focused_clipboard::Focused::new(window)?)))
 }
 
 impl Extras for Beside {
@@ -260,7 +270,8 @@ impl Extras for Beside {
             HostMsg::ClipboardCaps { formats, max_bytes } if all.current.is_none() => {
                 let mut sync = ClipSync::of_viewer(self.sender.clone(), formats, max_bytes, all.sharing.secrets);
                 sync.set_sharing(all.sharing.on, all.sharing.secrets);
-                all.current = Clipboard::start(sync).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();
+                let window = self.window.clone();
+                all.current = Clipboard::start_on(sync, Box::new(move || open_clipboard(&window))).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();
             }
             HostMsg::Clipboard(d) => all.current.iter().for_each(|c| c.apply(d.clone(), ClipboardPrivacy::Ordinary)),
             HostMsg::ClipboardWithPrivacy(d, p) => all.current.iter().for_each(|c| c.apply(d.clone(), p)),
@@ -317,6 +328,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         pairing: Arc::new(Asking { post: post.clone(), shared: shared.clone(), cancel: Mutex::default() }),
         sound: sound.clone(),
         clipboards: clipboards.clone(),
+        window: window.stage().lock().unwrap().conn.clone(),
         files: files.clone(),
         hevc: AtomicBool::new(choice.hevc),
         lan_allowed: o.lan_allowed,
@@ -753,7 +765,10 @@ impl View {
             Cmd::Disconnect => self.pause(true),
             Cmd::Connect => self.pause(false),
             Cmd::ToggleClipboard => self.switch_clipboard(window),
-            Cmd::SendFiles => self.send_files(Files::send_copied),
+            Cmd::SendFiles => {
+                let window = self.desk.window.clone();
+                self.send_files(move |f| f.send_copied(&window));
+            }
             Cmd::ReceiveFiles => self.act(window, Action::PullFiles),
             Cmd::CancelFiles => self.act(window, Action::CancelFiles),
             Cmd::OpenReceived => {

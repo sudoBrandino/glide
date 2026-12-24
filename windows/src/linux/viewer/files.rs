@@ -78,8 +78,9 @@ impl Files {
     }
 
     /// The files copied on this computer. May take a while.
-    pub fn send_copied(&self) -> Result<(), String> {
-        let paths = clipboard::copied_files().map_err(|e| format!("Can’t read the clipboard: {e}"))?.paths;
+    pub fn send_copied(&self, window: &wayland_client::Connection) -> Result<(), String> {
+        let copied = super::open_clipboard(window).and_then(|b| clipboard::copied_files_on(b.as_ref()));
+        let paths = copied.map_err(|e| format!("Can’t read the clipboard: {e}"))?.paths;
         if paths.is_empty() {
             return Err("Copy files in this computer’s file manager first, or drag them onto this window".into());
         }

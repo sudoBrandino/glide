@@ -31,7 +31,7 @@ use wayland_protocols::ext::data_control::v1::client::{
 };
 
 /// Text, best first.
-const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+pub const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub const PNG: &str = "image/png";
 /// Password managers mark secrets with it (value `secret`), and clipboard histories skip those.
 /// The type alone counts, whatever its value: when in doubt, it is a secret.
@@ -56,7 +56,12 @@ pub trait Board: Send {
     fn wait(&mut self, wake: &Wake) -> Result<(), String>;
 }
 
-type Open = Box<dyn Fn() -> Result<Box<dyn Board>, String> + Send>;
+pub type Open = Box<dyn Fn() -> Result<Box<dyn Board>, String> + Send>;
+
+/// The clipboard on a desktop that shows it to every program.
+pub fn open() -> Result<Box<dyn Board>, String> {
+    Ok(Box::new(Link::new()?))
+}
 
 /// Names the clipboard's current content.
 fn marker(b: &dyn Board) -> u64 {
@@ -67,7 +72,7 @@ const START: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(1);
 const IDLE: Duration = Duration::from_secs(60);
 /// The app that content was copied in has to hand it over within this time.
-const READ_LIMIT: Duration = Duration::from_secs(5);
+pub const READ_LIMIT: Duration = Duration::from_secs(5);
 /// The longest list of files, in bytes.
 const FILE_LIST_MAX: usize = CLIPBOARD_MAX_BYTES;
 /// An app that stops reading what it pastes is given up on after this long.
@@ -103,7 +108,7 @@ pub struct Clipboard {
 
 impl Clipboard {
     pub fn start(sync: ClipSync) -> Result<Clipboard, String> {
-        Clipboard::start_on(sync, Box::new(|| Ok(Box::new(Link::new()?))))
+        Clipboard::start_on(sync, Box::new(open))
     }
 
     /// On the clipboard that `open` opens, again whenever the desktop is gone.
@@ -196,6 +201,7 @@ impl Drop for Clipboard {
 }
 
 /// What Glide hands out when an app pastes.
+#[derive(Default)]
 pub struct Copied {
     text: Option<Arc<[u8]>>,
     png: Option<Arc<[u8]>>,
@@ -483,7 +489,7 @@ pub fn read_files(r: PipeReader, ended: &AtomicBool) -> Result<Vec<PathBuf>, Str
 
 /// The files on the clipboard now.
 pub fn copied_files() -> Result<OnClipboard, String> {
-    copied_files_on(&Link::new()?)
+    copied_files_on(open()?.as_ref())
 }
 
 pub fn copied_files_on(board: &dyn Board) -> Result<OnClipboard, String> {
@@ -494,7 +500,7 @@ pub fn copied_files_on(board: &dyn Board) -> Result<OnClipboard, String> {
 }
 
 /// Reads until the end, `max` bytes, or `limit`.
-fn read(mut r: PipeReader, max: usize, limit: Duration, ended: &AtomicBool) -> Result<Vec<u8>, String> {
+pub fn read(mut r: PipeReader, max: usize, limit: Duration, ended: &AtomicBool) -> Result<Vec<u8>, String> {
     let end = Instant::now() + limit;
     let mut out = Vec::new();
     let mut buf = vec![0; 64 << 10];

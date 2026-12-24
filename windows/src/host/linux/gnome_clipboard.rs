@@ -5,21 +5,24 @@
 //! That goes for secrets too, so those are replaced before the session ends.
 
 use super::bus::{options, Bus};
-use super::clipboard::{paste, Board, Copied};
+use super::clipboard::{paste, read, Board, Copied, PNG, READ_LIMIT, TEXT};
 use super::gnome::{REMOTE, REMOTE_PATH, REMOTE_SESSION};
 use super::wl::{wait_fd, Wake};
 use dbus::arg::{PropMap, RefArg};
 use dbus::message::MatchRule;
 use dbus::Path;
+use crate::protocol::CLIPBOARD_MAX_BYTES;
+use std::cell::Cell;
 use std::io::PipeReader;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// What clears the clipboard: without any owner GNOME would put its copy back.
 const NOTHING: &str = "application/x-glide-nothing";
 const IDLE: Duration = Duration::from_secs(60);
+const RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Seen {
@@ -36,6 +39,8 @@ pub struct Shell {
     seen: Arc<Mutex<Seen>>,
     content: Option<Copied>,
     secret: bool,
+    /// `changes` when `types` was asked last: what `ask` reads has to be the same content.
+    described: Cell<u64>,
     pastes: Arc<AtomicUsize>,
 }
 
@@ -71,7 +76,7 @@ impl Shell {
         bus.call::<()>(REMOTE, &path, REMOTE_SESSION, "EnableClipboard", (options([]),))?;
         // Mutter reports the current content first; this answer comes after it.
         let _: String = bus.get(REMOTE, &path, REMOTE_SESSION, "SessionId")?;
-        Ok(Shell { bus: Arc::new(bus), path, seen, content: None, secret: false, pastes: Arc::default() })
+        Ok(Shell { bus: Arc::new(bus), path, seen, content: None, secret: false, described: Cell::new(0), pastes: Arc::default() })
     }
 
     fn call<R: dbus::arg::ReadAll>(&self, method: &str, args: impl dbus::arg::AppendAll) -> Result<R, String> {
@@ -113,13 +118,18 @@ impl Board for Shell {
     }
 
     fn types(&self) -> Option<Vec<String>> {
-        Some(lock(&self.seen).types.clone()).filter(|t| !t.is_empty() && !t.iter().any(|t| t == NOTHING))
+        let seen = lock(&self.seen);
+        self.described.set(seen.changes);
+        Some(seen.types.clone()).filter(|t| !t.is_empty() && !t.iter().any(|t| t == NOTHING))
     }
 
     fn ask(&self, mime: &str) -> Result<PipeReader, String> {
         match self.call::<(std::fs::File,)>("SelectionRead", (mime,)) {
-            Ok((f,)) => Ok(PipeReader::from(OwnedFd::from(f))),
-            // Something else was copied meanwhile, or nothing is there any more: an empty content.
+            // Mutter reports a change before it answers. What was copied since `types` can be a secret,
+            // so it isn't read as if it were what `types` said.
+            Ok((f,)) if self.changes() == self.described.get() => Ok(PipeReader::from(OwnedFd::from(f))),
+            // That, or nothing is there any more: an empty content.
+            Ok(_) => std::io::pipe().map(|(r, _)| r).map_err(|e| format!("pipe: {e}")),
             Err(_) if self.bus.0.channel().is_connected() => std::io::pipe().map(|(r, _)| r).map_err(|e| format!("pipe: {e}")),
             Err(e) => Err(e),
         }
@@ -155,10 +165,30 @@ impl Board for Shell {
 impl Drop for Shell {
     fn drop(&mut self) {
         // Only what is still there: `types` names it.
-        if self.secret && self.types().is_some_and(|t| super::clipboard::is_own(&t)) {
-            let _ = self.select(vec![NOTHING.into()]);
+        if self.secret && self.types().is_some_and(|t| super::clipboard::is_own(&t)) && self.select(vec![NOTHING.into()]).is_err() {
+            // GNOME has ended the session, because the screen went blank. It clears the clipboard when
+            // it locks, but not then.
+            if let Some(c) = self.content.take() {
+                let _ = std::thread::Builder::new().name("glide-clipboard-clear".into()).spawn(move || clear_later(c));
+            }
         }
         let _ = self.call::<()>("Stop", ());
+    }
+}
+
+/// Takes `secret` out of GNOME's copy of the clipboard as soon as GNOME lets Glide at it again.
+fn clear_later(secret: Copied) {
+    // Without a session bus the desktop is gone, and the clipboard with it.
+    while Bus::session().is_ok_and(|b| b.has(REMOTE)) {
+        if let Ok(s) = Shell::new() {
+            let mime = [TEXT[0], PNG].into_iter().find(|m| s.types().is_some_and(|t| t.iter().any(|t| t == m)));
+            let Some(mime) = mime else { return };
+            let there = s.ask(mime).and_then(|r| read(r, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &AtomicBool::new(false)));
+            if there.is_ok_and(|t| t != *secret.get(mime)) || s.select(vec![NOTHING.into()]).is_ok() {
+                return;
+            }
+        }
+        std::thread::sleep(RETRY);
     }
 }
 
