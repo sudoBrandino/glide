@@ -26,6 +26,14 @@ enum MacVideo {
         #endif
     }()
 
+    /// No graphics hardware for H.264 (a virtual machine).
+    static let processorEncodesH264: Bool = {
+        let enc = try? VideoEncoder(.init(width: 640, height: 368, codec: .h264, chroma: .yuv420, fps: 30, bitrate: 1_000_000))
+        guard let enc, !enc.hardware else { return false }
+        log("encoder: the processor encodes on this Mac, so the picture is at most \(CaptureSizeGovernor.processorWidth) px wide")
+        return true
+    }()
+
     /// Without it the viewer asks for H.264, which every Mac decodes.
     static let decodesHEVC = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)
 

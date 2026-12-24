@@ -138,7 +138,7 @@ PC with an NVIDIA GPU. It works well there and has had little testing elsewhere.
 | **Control a Linux PC** | Early preview | [Omarchy](https://omarchy.org) only, and you build the package yourself. So far tried only in a virtual machine. [Details](docs/LINUX_HOST.md) |
 | **Away from home** | With [Tailscale](docs/TAILSCALE.md) | Glide finds your Tailscale devices by itself. It has no relay of its own for personal use |
 
-Intel Macs are new in 0.9.9 and tested only on GitHub's test machines so far.
+Intel Macs are new in 0.9.9. No real one with a graphics encoder has been tried yet, only GitHub's virtual ones.
 [What they can do](docs/INSTALL.md#before-you-start).
 
 Not supported: Linux as the computer you sit at, phones and tablets, and more than one viewer at a time.
