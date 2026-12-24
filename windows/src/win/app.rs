@@ -3954,12 +3954,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     }
 
     // User closed the window: stop everything (the session thread notices `quit`).
-    shared.quit.store(true, Ordering::Relaxed);
-    shared.wake_session();
-    shared.abort_accept.store(true, Ordering::Relaxed);
-    if let Some(s) = shared.sender.lock().unwrap().take() {
-        close_connection(s, LocalClose::Window, Some(Duration::from_millis(500)));
-    }
+    shared.quit();
     render_tx.send(RenderCmd::Quit);
     if let Some(a) = &audio {
         a.shutdown();
