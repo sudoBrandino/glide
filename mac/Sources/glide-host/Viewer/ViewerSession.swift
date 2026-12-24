@@ -197,7 +197,7 @@ final class ViewerSession: NSObject, KeySink {
     /// The relative mouse is on (⌃⌥⇧G). `updatePointerLock` applies it.
     private var relativeMouse = false
     /// The pen of a graphics tablet (§3.10), and this Mac's game controllers (§11).
-    private var viewerPen = ViewerPen()
+    private var viewerPen = SessionPen<ViewerPanes.Pane>()
     private var penTimer: Timer?
     /// It touches on the PC.
     private var penDown = false
@@ -1688,6 +1688,8 @@ final class ViewerSession: NSObject, KeySink {
 
     /// A side window's picture is over. The last one stays, dimmed.
     private func finish(_ w: SessionWindow) {
+        penLeft(w)
+        if w.video.forgetHeldButtons() { releaseAll() }
         guard w !== main, let feed = w.feed else { return }
         feeds[feed.stream] = nil
         feed.end()
@@ -1735,6 +1737,7 @@ final class ViewerSession: NSObject, KeySink {
             }
             send(.stream(m))
         }
+        tellScreen()
     }
 
     /// Before the host is asked for it: whatever comes finds its window.
@@ -1976,7 +1979,7 @@ final class ViewerSession: NSObject, KeySink {
         dismissPairingAlert()
         if phase == .streaming { channel?.send(ClientMessage.releaseAll.encoded) }
         pads.restart(sending: nil)
-        viewerPen = ViewerPen()
+        viewerPen = SessionPen()
         penDown = false
         panes.lost()
         feeds = PictureFeeds()
@@ -2167,9 +2170,9 @@ final class ViewerSession: NSObject, KeySink {
     // MARK: Pen and game controllers (§3.10, §11)
 
     func pen(_ p: PenState, onControls: Bool, in w: SessionWindow) -> Bool {
-        guard phase == .streaming, w === main else { return false }
+        guard phase == .streaming, panes.stream(of: w.pane) != nil else { return false }
         let takes = pcInput.caps.contains(.pen) && inputGate.isOpen && !onControls && !menuOpen
-        let r = viewerPen.pen(p, takes: takes, at: ProcessInfo.processInfo.systemUptime)
+        let r = viewerPen.pen(p, in: w.pane, takes: takes, at: ProcessInfo.processInfo.systemUptime)
         sendPen(r.send)
         if viewerPen.held, penTimer == nil {
             let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] t in
@@ -2182,14 +2185,15 @@ final class ViewerSession: NSObject, KeySink {
         return !r.isMouse
     }
 
-    func penLeft(_ w: SessionWindow) { if w === main { sendPen(viewerPen.left()) } }
+    func penLeft(_ w: SessionWindow) { sendPen(viewerPen.left(w.pane)) }
 
-    private func sendPen(_ states: [PenState]) {
-        for p in states {
+    private func sendPen(_ states: [SessionPen<ViewerPanes.Pane>.Sent]) {
+        for (pane, p) in states {
             // Held-back modifiers apply to its touch as to a click.
             if p.touches != penDown { keys.mouseButton(0, down: p.touches) }
             penDown = p.touches
-            send(.pen(p))
+            // The host ends it with the stream.
+            if let stream = panes.stream(of: pane) { send(.pen(p), stream: stream) }
         }
     }
 
@@ -2378,8 +2382,9 @@ final class ViewerSession: NSObject, KeySink {
         }
     }
 
-    /// Only a host that said it's a PC or a Linux computer can fit its display to this one.
-    private var tellsScreen: Bool { hostSaysType.map { $0 != .mac } ?? false }
+    /// Only a host that said it's a PC or a Linux computer can fit its display to this one, and only while no
+    /// other display is shown (§13).
+    private var tellsScreen: Bool { panes.showsOne && hostSaysType.map { $0 != .mac } ?? false }
 
     private func tellScreen(anyway: Bool = false) {
         guard tellsScreen, let px = main.sentViewSize else { return }
@@ -2396,6 +2401,7 @@ final class ViewerSession: NSObject, KeySink {
     /// The user closes a window: that display's picture ends, and with the last one the session.
     func windowClosing(_ w: SessionWindow) {
         let name = displayName(w.pane) ?? label
+        penLeft(w)  // while its stream is still there to say so
         if !closing, panes.close(w.pane) {
             viewerLog("the window of “\(name)” was closed; the other displays go on")
             if case let .side(id) = w.pane { sides[id] = nil } else { mainClosed = true }

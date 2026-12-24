@@ -270,7 +270,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 | Item | What it does |
 |---|---|
-| Display | Which of the PC's displays you see: **Automatic (Main Display)**, one of them, or all at once. Only with a PC that has several, and Glide 0.9.7 or later on it (v1.x for all at once) |
+| Display | Which of the PC's displays you see: **Automatic (Main Display)**, one of them, or all at once. Only with a PC that has several, and Glide 0.9.7 or later on it (0.9.9 for all at once) |
 | Display Mode | How the other computer sets its own display for this session: see [A screen that fits yours](#a-screen-that-fits-yours). Only with one that can change it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |

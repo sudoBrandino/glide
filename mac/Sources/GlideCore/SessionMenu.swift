@@ -237,9 +237,13 @@ public enum SessionMenu {
             return out + [.separator, .command(.nextDisplay, "Next Display", enabled: s.streaming), .command(.previousDisplay, "Previous Display", enabled: s.streaming)]
         case .displayMode:
             guard s.control, let d = s.hostDisplay else { return nil }
-            let now = d.size.map { [SessionMenuItem.info("Now: \($0)"), .separator] } ?? []
-            return now + DisplayModePreference.allCases.map {
-                .command(.displayMode($0), HostDisplay.title($0, on: s.hostType), checked: $0 == d.preference, enabled: s.streaming)
+            // §13: a PC fits its screen to this one, or shows every display as it is.
+            let ownSize = s.hostType != .mac && s.allDisplays == true
+            var top = d.size.map { [SessionMenuItem.info("Now: \($0)")] } ?? []
+            if ownSize { top.append(.info("With all displays shown, each keeps its own")) }
+            if !top.isEmpty { top.append(.separator) }
+            return top + DisplayModePreference.allCases.map {
+                .command(.displayMode($0), HostDisplay.title($0, on: s.hostType), checked: $0 == d.preference, enabled: s.streaming && !ownSize)
             }
         case .resolution:
             return StreamResolution.allCases.map { .command(.resolution($0), $0.title, checked: $0 == s.resolution) }

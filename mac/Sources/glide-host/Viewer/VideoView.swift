@@ -327,6 +327,11 @@ final class VideoView: NSView {
     private func pen(_ e: NSEvent, touches: Bool) -> Bool {
         guard active, !pointerLocked, videoSize.width > 0, e.subtype == .tabletPoint else { return false }
         let p = convert(e.locationInWindow, from: nil), dragging = NSEvent.pressedMouseButtons != 0
+        // Lifted beside the window it still ends here.
+        guard dragging || touches || e.type == .leftMouseUp || isUnderPointer else {
+            input?.penLeft()
+            return false
+        }
         let onControls = input?.pointerSeen(at: p, dragging: dragging) ?? false
         let n = PointerMath.normalize(p, in: videoRect, scale: window?.backingScaleFactor ?? 2)
         let s = Self.penState(e, touches: touches, eraser: penIsEraser, x: n.x, y: n.y)
@@ -365,6 +370,15 @@ final class VideoView: NSView {
         input?.pointerMoved(x: n.x, y: n.y)
     }
 
+    /// Pressed here and not released yet.
+    private var heldButtons: Set<UInt8> = []
+
+    /// The picture goes away: whether a button was held on it. Its release won't come through here.
+    func forgetHeldButtons() -> Bool {
+        defer { heldButtons = [] }
+        return !heldButtons.isEmpty
+    }
+
     private func button(_ e: NSEvent, _ b: UInt8, _ down: Bool) {
         guard active else { return }
         if down, input?.clickToCapture() == true {
@@ -379,6 +393,7 @@ final class VideoView: NSView {
         // The driver made a click of a barrel button. While the pen counts as near, it would pull the pointer back.
         if b != 0, e.subtype == .tabletPoint { input?.penLeft() }
         pointer(e, releasing: !down)
+        if down { heldButtons.insert(b) } else { heldButtons.remove(b) }
         input?.mouseButton(b, down: down)
     }
 

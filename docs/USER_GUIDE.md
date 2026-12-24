@@ -94,11 +94,14 @@ Glide.exe --viewer --connection "Studio Mac"  :: use a saved connection (and mak
   `--list-connections` prints them.
 - The viewer keeps its window open across disconnects and reconnects on its own.
 
+See [`windows/README.md`](../windows/README.md) for every flag, `--probe`, `--bench` and the test
+hooks.
+
 ## Every display at once
 
 If the other computer has several displays, you can see them all. Open Glide's menu in the session window,
 then *Display*, then *Show all displays*. It works in every direction between Mac, Windows and Linux, and needs
-Glide v1.x on both computers. With only one display there, or an older Glide, the menu doesn't have it. Nor does it for a Linux desktop where
+Glide 0.9.9 or later on both computers. With only one display there, or an older Glide, the menu doesn't have it. Nor does it for a Linux desktop where
 somebody has to choose at the computer what is shown, since that is one display.
 
 - **Each display gets its own window.** You can move and resize them as you like. The pointer goes from one
@@ -110,13 +113,13 @@ somebody has to choose at the computer what is shown, since that is one display.
 - **If the network or the other computer gets busy,** the display you're working on stays smooth, and the others
   get fewer pictures per second.
 - **A display that is plugged in** gets a window, and one that is unplugged loses it.
+- **Touch, pen and controllers** work in every window. A finger or a pen stroke stays on the display where it began.
+- **Display mode:** A Windows or Linux computer can fit its screen to yours, but not while all its displays are
+  shown. Each display then keeps its own size, and the choice under *Display mode* counts again afterwards.
 - Glide remembers your choice for each computer. Turn *Show all displays* off to go back to one window.
 
 A display that can't be shown says so in its own window, and the others go on. Usually the graphics card has
 no room for another picture then. In a session through Glide Cloud, the choice isn't remembered.
-
-See [`windows/README.md`](../windows/README.md) for every flag, `--probe`, `--bench` and the test
-hooks.
 
 ## Game controllers, touch and pen
 

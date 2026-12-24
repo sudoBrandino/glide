@@ -415,6 +415,7 @@ final class SessionWindow: NSObject, VideoViewInput {
     func clickToCapture() -> Bool { owner?.clickToCapture() ?? false }
     func filesDragged(count: Int) -> Bool { owner?.filesDragged(count: count, over: self) ?? false }
     func filesDropped(_ urls: [URL]) { owner?.filesDropped(urls) }
+    func promisesDropped(_ from: [NSFilePromiseReceiver]) { owner?.promisesDropped(from) }
 }
 
 // Conformance in an extension: a global-actor protocol in the class declaration would make the

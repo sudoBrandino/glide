@@ -93,6 +93,11 @@ import Testing
         }
         #expect(item(.displayMode(.smooth), items)?.title == "Fits, Text at 150%")
         #expect(SessionMenu.submenu(.displayMode, state { $0.hostDisplay = smooth })?.first == .info("Now: 1920 × 1080"))
+        // Not while every display is shown; a Mac takes the choice for the one the main window shows.
+        for (host, all, can) in [(HostType.windows, true, false), (.windows, false, true), (.mac, true, true)] {
+            let m = SessionMenu.submenu(.displayMode, state { $0.hostType = host; $0.hostDisplay = smooth; $0.allDisplays = all }) ?? []
+            #expect(item(.displayMode(.crisp), m)?.enabled == can && m.contains(.info("With all displays shown, each keeps its own")) != can, "\(host) \(all)")
+        }
         // A Mac's keep their names, and a choice from a newer version checks nothing.
         let mac = SessionMenu.build(state { $0.hostType = .mac; $0.hostDisplay = HostDisplay(preference: 9, width: 0, height: 0, hidpi: true) })
         #expect(item(.displayMode(.retina), mac)?.title == "Retina (HiDPI 1:1)")
