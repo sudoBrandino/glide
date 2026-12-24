@@ -35,6 +35,8 @@ protocol (see [`windows/README.md`](windows/README.md)).
 ## Checks to run before a pull request
 
 CI runs all of these on every pull request. Run the ones that cover what you changed.
+Without a pull request, `gh workflow run ci.yml --ref <branch> -f without_mac=true` runs everything but the Mac job
+on a pushed branch; it doesn't count as `CI OK`.
 
 `tools/check.sh` does that for you: it works out what changed against `origin/main` (commits and
 uncommitted files) and runs the matching gates (version check, shellcheck, the vector checks,
