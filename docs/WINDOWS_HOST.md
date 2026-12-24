@@ -379,7 +379,7 @@ a Mac.
 - The PC's limits (`maxTotalBytes`, `maxFiles`) and the Mac's own hold for one copy. A pasted file is marked as
   downloaded from the internet, and one that changed on the Mac since you copied it isn't pasted.
 
-This needs Glide 0.9.7 or later on both computers.
+This needs Glide 0.9.7 or later on both computers. Pasting Mac files on the PC needs 0.9.8 or later.
 
 ### Relative mouse
 
