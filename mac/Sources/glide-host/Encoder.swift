@@ -1,6 +1,7 @@
 import CoreMedia
 import Foundation
 import GlideCore
+import os
 import VideoToolbox
 
 /// Hardware HEVC/H.264 encoder producing Annex-B access units.
@@ -70,7 +71,7 @@ final class VideoEncoder {
         }
         func set(_ k: CFString, _ v: CFTypeRef) {
             let r = VTSessionSetProperty(sess, key: k, value: v)
-            if r != noErr { log("encoder: property \(k) rejected (\(r))") }
+            if r != noErr { Self.rejected(k, r) }
         }
         set(kVTCompressionPropertyKey_ProfileLevel, profile)
         set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
@@ -95,12 +96,20 @@ final class VideoEncoder {
 
     func requestKeyframe() { forceKey = true }
 
+    /// An encoder that doesn't have a property never has it, and every new size or rate makes a new
+    /// encoder: once per property and reason is enough.
+    static func rejected(_ key: CFString, _ status: OSStatus) {
+        let line = "encoder: property \(key) rejected (\(status))"
+        if rejections.withLock({ $0.insert(line).inserted }) { log(line) }
+    }
+    private static let rejections = OSAllocatedUnfairLock(initialState: Set<String>())
+
     /// Sets a compression session property after creation (experiments / tuning).
     @discardableResult
     func setProperty(_ key: CFString, _ value: CFTypeRef) -> Bool {
         guard let session else { return false }
         let r = VTSessionSetProperty(session, key: key, value: value)
-        if r != noErr { log("encoder: property \(key) rejected (\(r))") }
+        if r != noErr { Self.rejected(key, r) }
         return r == noErr
     }
 
