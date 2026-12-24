@@ -132,14 +132,15 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
     /// When it was paired (ISO 8601 UTC).
     public var paired: String
 
-    public init(key: String, name: String, paired: String) { self.key = key; self.name = name; self.paired = paired }
+    public init(key: String, name: String, paired: String) { self.key = key; self.name = CloudText.deviceName(name); self.paired = paired }
 
     enum CodingKeys: String, CodingKey { case key, name, paired }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         key = try c.decode(String.self, forKey: .key)
-        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        // Versions up to 0.9.5 saved it as it came.
+        name = CloudText.deviceName(try c.decodeIfPresent(String.self, forKey: .name) ?? "")
         paired = try c.decodeIfPresent(String.self, forKey: .paired) ?? ""
     }
 
@@ -210,7 +211,11 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? true
         clipboardSecrets = try c.decodeIfPresent(Bool.self, forKey: .clipboardSecrets) ?? false
         files = try c.decodeIfPresent(Bool.self, forKey: .files) ?? true
-        lastDisplays = try c.decodeIfPresent([String: DisplayIdentity].self, forKey: .lastDisplays) ?? [:]
+        lastDisplays = (try c.decodeIfPresent([String: DisplayIdentity].self, forKey: .lastDisplays) ?? [:]).mapValues {
+            var d = $0
+            d.name = CloudText.deviceName(d.name)
+            return d
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -241,6 +246,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
 
     /// Updates the display name of the pin for `t` when it holds `key` (after ServerHello).
     public mutating func renamePin(_ t: ViewerTarget, key: Data, name: String) {
+        let name = CloudText.deviceName(name)
         guard var p = pinnedHosts[t.pinKey], p.keyData == key, p.name != name, !name.isEmpty else { return }
         p.name = name
         pinnedHosts[t.pinKey] = p

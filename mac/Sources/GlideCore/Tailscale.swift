@@ -508,7 +508,7 @@ public enum Tailscale {
         guard let raw = try? JSONDecoder().decode(RawStatus.self, from: data) else { return nil }
         let state = TailscaleBackendState(raw: raw.BackendState ?? "")
         let suffix = cleanDNSName(raw.CurrentTailnet?.MagicDNSSuffix ?? raw.MagicDNSSuffix)
-        let tailnetName = raw.CurrentTailnet?.Name.map(cleanDisplay).flatMap { $0.isEmpty ? nil : $0 }
+        let tailnetName = raw.CurrentTailnet?.Name.map(CloudText.deviceName).flatMap { $0.isEmpty ? nil : $0 }
         let selfNode = raw.SelfNode.map { convertNode($0, fallbackID: "self") }
         // MagicDNSEnabled defaults to true when a MagicDNS suffix is present and the field is
         // omitted (older tailscale CLI versions), false when explicitly false or no suffix exists.
@@ -543,7 +543,7 @@ public enum Tailscale {
         }
         return TailscaleNode(
             id: cleanDisplay(r.ID ?? fallbackID),
-            hostName: cleanDisplay(r.HostName ?? ""),
+            hostName: CloudText.deviceName(r.HostName ?? ""),
             dnsName: cleanDNSName(r.DNSName),
             os: TailscaleOS(raw: r.OS ?? ""),
             tailscaleIPs: ips,

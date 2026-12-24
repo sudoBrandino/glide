@@ -89,6 +89,8 @@ impl Surface {
             o.zoom_with_keyboard = false;
             // Windows' own default.
             o.input_options.max_double_click_delay = 0.5;
+            // A button works however long it is held.
+            o.input_options.max_click_duration = f64::INFINITY;
         });
         Surface { ctx, raster: Raster::default(), pixels: Vec::new(), shown: None, shapes: Vec::new(), started: Instant::now(), queued: Vec::new(), see_through: false, clock: None }
     }
@@ -105,6 +107,11 @@ impl Surface {
     /// Whether things may move (Windows: Settings → Accessibility → Visual effects).
     pub fn set_motion(&self, on: bool) {
         self.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("motion"), on));
+    }
+
+    /// How far apart two clicks may be (Windows: Settings → Mouse → Double-click speed).
+    pub fn set_double_click(&self, time: Duration) {
+        self.ctx.options_mut(|o| o.input_options.max_double_click_delay = time.as_secs_f64());
     }
 
     /// Describe every frame to a screen reader too.

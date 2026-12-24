@@ -11,7 +11,8 @@ use crate::host::input::{describe, Held, Release};
 use crate::host::log;
 use crate::host::session::{InputSink, OutputInfo};
 use crate::host::stream::InputEvent;
-use std::os::fd::{AsFd, OwnedFd};
+use std::io::Write;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wayland_client::globals::GlobalListContents;
@@ -36,11 +37,13 @@ pub struct Injector {
     last_try: Option<Instant>,
     last_error: Option<String>,
     active: Arc<Activity>,
+    /// The streamed display's name.
+    display: String,
 }
 
 impl Injector {
-    pub fn new(active: Arc<Activity>) -> Injector {
-        let mut i = Injector { held: Held::default(), devices: None, last_try: None, last_error: None, active };
+    pub fn new(active: Arc<Activity>, out: &OutputInfo) -> Injector {
+        let mut i = Injector { display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active };
         i.connect();
         i
     }
@@ -50,7 +53,7 @@ impl Injector {
             return;
         }
         self.last_try = Some(Instant::now());
-        match Devices::new() {
+        match Devices::new(&self.display) {
             Ok(d) => {
                 self.devices = Some(d);
                 self.last_error = None;
@@ -140,9 +143,10 @@ impl InputSink for Injector {
         }
     }
 
-    fn set_output(&mut self, _: &OutputInfo) {
+    fn set_output(&mut self, out: &OutputInfo) {
         // The pointer is bound to a display object of its connection: connect again.
         self.release_all();
+        self.display = out.name.clone();
         self.devices = None;
         self.last_try = None;
         self.connect();
@@ -202,26 +206,32 @@ struct Devices {
 }
 
 impl Devices {
-    fn new() -> Result<Devices, String> {
-        let s = Setup::new()?;
+    fn new(display: &str) -> Result<Devices, String> {
+        let s = Setup::new(Some(display))?;
         let mut q: EventQueue<State> = s.conn.new_event_queue();
         let qh = q.handle();
         let need = |e: wayland_client::globals::BindError| format!("this desktop doesn't take input from programs ({e})");
         let keyboards: ZwpVirtualKeyboardManagerV1 = s.globals.bind(&qh, 1..=1, ()).map_err(need)?;
         let pointers: ZwlrVirtualPointerManagerV1 = s.globals.bind(&qh, 2..=2, ()).map_err(need)?;
         let seat: wl_seat::WlSeat = s.globals.bind(&qh, 1..=7, ()).map_err(need)?;
-        // The desktop's own keymap arrives with a normal keyboard object, which isn't needed after.
-        let normal = seat.get_keyboard(&qh, ());
         let mut state = State::default();
-        wait_until(&mut q, &mut state, Duration::from_secs(2), "keyboard layout", |s| s.keymap.is_some())?;
-        if seat_version(&seat) >= 3 {
-            normal.release();
+        if s.seat_has()?.contains(wl_seat::Capability::Keyboard) {
+            // The desktop's own keymap arrives with a normal keyboard object, which isn't needed after.
+            let normal = seat.get_keyboard(&qh, ());
+            wait_until(&mut q, &mut state, Duration::from_secs(2), "keyboard layout", |s| s.keymap.is_some())?;
+            if seat_version(&seat) >= 3 {
+                normal.release();
+            }
+        } else {
+            // No keyboard at this computer, so there is no layout in use either.
+            state.keymap = Some(usual_keymap()?);
         }
         let (fd, size) = state.keymap.take().ok_or("no keyboard layout")?;
         let keyboard = keyboards.create_virtual_keyboard(&seat, &qh, ());
         keyboard.keymap(wl_keyboard::KeymapFormat::XkbV1 as u32, fd.as_fd(), size);
         let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
-        // SAFETY: the keymap file the desktop just sent, of the size it gave; mapped privately.
+        // SAFETY: the keymap file from the desktop or `usual_keymap`, of the size it gave; mapped
+        // privately.
         let keymap = unsafe { xkb::Keymap::new_from_fd(&ctx, fd, size as usize, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS) }
             .ok()
             .flatten()
@@ -295,6 +305,26 @@ impl Devices {
     }
 }
 
+/// The system's default layout (xkbcommon's, or what XKB_DEFAULT_LAYOUT says), as the desktop would send
+/// it: a file with a terminated text.
+fn usual_keymap() -> Result<(OwnedFd, u32), String> {
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_names(&ctx, "", "", "", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS).ok_or("there is no keyboard layout")?;
+    let text = std::ffi::CString::new(map.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)).map_err(|e| e.to_string())?;
+    let text = text.as_bytes_with_nul();
+    // SAFETY: a new descriptor that nothing else owns, checked before it is used.
+    let fd = unsafe {
+        let fd = libc::memfd_create(c"glide-keymap".as_ptr(), libc::MFD_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    let mut file = std::fs::File::from(fd);
+    file.write_all(text).map_err(|e| e.to_string())?;
+    Ok((file.into(), text.len() as u32))
+}
+
 fn seat_version(seat: &wl_seat::WlSeat) -> u32 {
     wayland_client::Proxy::version(seat)
 }
@@ -304,5 +334,72 @@ impl Drop for Devices {
         self.pointer.destroy();
         self.keyboard.destroy();
         let _ = self.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clipboard::LocalClip;
+    use crate::host::clipboard::ClipSync;
+    use crate::protocol::{ClipboardData, ClipboardPrivacy, ClientMsg, CLIPBOARD_MAX_BYTES};
+
+    const COPIED: &str = "divorce-papers";
+
+    /// PRIVACY.md promises that this host's log doesn't say what was typed or copied. Runs
+    /// `log_samples` in a process of its own and reads everything it logged.
+    #[test]
+    fn the_log_doesnt_say_what_was_typed_or_copied() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "host::linux::inject::tests::log_samples", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        assert!(out.status.success(), "{log}");
+        for line in [
+            "input: releasing left button, 2 keys\n",
+            "clipboard: content marked as a secret, not sent\n",
+            "clipboard: text too large",
+            "clipboard: ignoring ",
+            "dropped: ",
+        ] {
+            assert!(log.contains(line), "nothing logged {line:?}:\n{log}");
+        }
+        assert!(!log.contains(COPIED), "the log has what was copied:\n{log}");
+    }
+
+    #[test]
+    #[ignore = "the_log_doesnt_say_what_was_typed_or_copied runs it"]
+    fn log_samples() {
+        // Without a desktop: a session that ends while keys are held.
+        let mut i = Injector {
+            held: Held::default(),
+            devices: None,
+            last_try: Some(Instant::now()),
+            last_error: None,
+            active: Arc::new(Activity(Default::default())),
+            display: String::new(),
+        };
+        i.held.key(0x07, true);
+        i.held.key(0xE1, true);
+        i.held.button(0, true);
+        i.release_all();
+
+        let sealer = crate::crypto::Sealer::new(&crate::identity::Identity::generate().public());
+        let mut c = ClipSync::new(crate::net::Sender::with_writer(Box::new(std::io::sink()), None, sealer), true, false, true);
+        c.start(1);
+        let large = COPIED.repeat(CLIPBOARD_MAX_BYTES / COPIED.len() + 1);
+        assert!(!c.changed(2, true));
+        assert!(c.changed(3, false));
+        c.local(LocalClip::Text(large.clone()), false, 3);
+        let d = |text: &str| ClipboardData { seq: 1, text: Some(text.into()), png: None };
+        assert!(c.incoming(d(&large), ClipboardPrivacy::Ordinary, 3).is_none());
+        c.incoming(ClipboardData { seq: 2, text: None, png: Some(COPIED.into()) }, ClipboardPrivacy::Ordinary, 3);
+        assert!(c.incoming(d(COPIED), ClipboardPrivacy::Concealed, 3).is_some());
+
+        // As the session logs a message it can't read.
+        let mut m = ClientMsg::Clipboard(d(COPIED)).encode();
+        m.truncate(m.len() - 1);
+        eprintln!("dropped: {}", crate::host::stream::dispatch(&m).unwrap_err());
     }
 }

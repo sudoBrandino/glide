@@ -89,6 +89,15 @@ pub fn percentile(values: &[f64], p: f64) -> Option<f64> {
     Some(v[rank.clamp(1, v.len()) - 1])
 }
 
+/// Longest name another computer gives itself that is shown or saved, in characters.
+const SHOWN_NAME_MAX: usize = 128;
+
+/// The name another computer gives itself, for window titles, menus, the terminal, the log and the config
+/// file: nothing in it may do more there than be read, and it is no longer than `SHOWN_NAME_MAX`.
+pub fn shown_name(raw: &str) -> String {
+    crate::cloud::api::truncate_display(&crate::cloud::api::clean_display(raw), SHOWN_NAME_MAX)
+}
+
 pub fn json_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -207,6 +216,16 @@ impl StopFlag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_computers_name_is_only_text() {
+        assert_eq!(shown_name("Studio Zoë"), "Studio Zoë");
+        assert_eq!(shown_name("a\x1b]0;b\x07\u{9b}31m\u{202e}c\r\nd"), "a]0;b31mcd");
+        // Cut between characters, however many bytes they have.
+        let long = shown_name(&"語".repeat(60_000));
+        assert_eq!((long.chars().count(), long.chars().filter(|&c| c == '語').count()), (128, 127), "{long}");
+        assert_eq!(shown_name(&"x".repeat(128)), "x".repeat(128));
+    }
 
     #[test]
     fn stop_flag_wakes_immediately() {

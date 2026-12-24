@@ -50,6 +50,13 @@ pub enum InputEvent {
     ReleaseAll,
 }
 
+impl InputEvent {
+    /// Lets go of something and does nothing else.
+    pub fn only_releases(&self) -> bool {
+        matches!(self, InputEvent::ReleaseAll | InputEvent::Key { down: false, .. } | InputEvent::MouseButton { down: false, .. })
+    }
+}
+
 /// What the session should do with one viewer message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {

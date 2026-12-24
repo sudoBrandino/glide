@@ -546,7 +546,7 @@ fn convert_node(r: RawNode, fallback_id: &str) -> Node {
         .filter(|s| !s.is_empty() && !s.starts_with("0001-01-01"));
     Node {
         id: clean_display(r.id.as_deref().unwrap_or(fallback_id)),
-        host_name: clean_display(r.host_name.as_deref().unwrap_or("")),
+        host_name: crate::util::shown_name(r.host_name.as_deref().unwrap_or("")), // each computer names itself
         dns_name: clean_dns_name(r.dns_name.as_deref()),
         os: Os::parse(r.os.as_deref().unwrap_or("")),
         tailscale_ips: ips,
@@ -1179,7 +1179,7 @@ mod tests {
         assert!(st.ranked_peers(None, true, "").is_empty());
         assert!(parse_status_json("not json").is_none());
         // Control/bidi sanitization on peer names
-        let dirty = r#"{"BackendState":"Running","Self":{"ID":"1","HostName":"pc\u0007\u202Eevil","DNSName":"pc.ts.net.","OS":"windows","TailscaleIPs":["100.64.0.1"],"Online":true}}"#;
+        let dirty = r#"{"BackendState":"Running","Self":{"ID":"1","HostName":"pc\u0007\u202E\u200Bevil","DNSName":"pc.ts.net.","OS":"windows","TailscaleIPs":["100.64.0.1"],"Online":true}}"#;
         let st = parse_status_json(dirty).unwrap();
         assert_eq!(st.self_node.unwrap().host_name, "pcevil");
     }

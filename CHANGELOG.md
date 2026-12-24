@@ -18,6 +18,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
+- Preview: Glide can share a Linux computer that runs [Omarchy](https://omarchy.org) (Arch with
+  Hyprland): picture, keyboard, mouse, clipboard and sound. With several monitors, the other computer
+  chooses which one it sees, if it can do that for PCs. You build and install it as a package, turn
+  it on with `glide host on`, and from then on it starts when you log in. So far it has run only in a
+  virtual machine with a test viewer, not yet with the Mac or Windows app.
+  [How to set it up, and what doesn't work yet](docs/LINUX_HOST.md).
 - Mac, controlling a PC with several monitors: choose which one you see, under **Controls → Display** or
   with ⌃⌥⇧→ and ⌃⌥⇧←. Before, it was always the main one. The Mac remembers your choice for each
   computer. If the monitor is unplugged, you get the main one until it's back. Needs this version on
@@ -27,7 +33,7 @@ changed for them, not how. Delete empty subsections when the release is cut.
   on both computers.
 - Mac, controlling a PC: copy on one computer and paste on the other, text and images, both ways.
   Passwords from password managers aren't sent unless you turn that on in Settings → General.
-  **Controls → Clipboard Sync** turns all of it off. Needs this version on both computers.
+  **Controls → Clipboard Sync** turns it off. Needs this version on both computers.
 - Mac, controlling a PC: send files and folders by dropping them on the session, and get the files copied on
   the PC with ⌃⌥⇧V. Both are also under **Controls → Files**. They land in the *Glide* folder in
   Downloads. A Windows PC that controls another PC can do this too, and can paste the other PC's
@@ -71,6 +77,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
     same one, is gone. Every keyboard
     shortcut is the same and is still shown beside its entry.
   - The menus of the icon beside the clock match.
+- Windows, controlling a PC or a Linux computer: Ctrl+C, Ctrl+V and the other shortcuts now arrive as they
+  are. Before, Ctrl arrived as the Windows key unless you turned "Ctrl as Command" off. The Glide menu also
+  leaves out what only a Mac has (*Mac display mode*, *Send to Mac*), and texts no longer say "the Mac".
+  Needs this version on both computers.
 
 ### Fixed
 
@@ -85,13 +95,25 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - When a PC you control shows an administrator prompt or its lock screen, the other computer now says
   which of the two it is. In 0.9.5 it only said that the PC is showing a protected screen. Needs this
   version on the PC only.
-- The logs no longer name the files you send or receive, only how many and how large they are. Earlier
-  versions wrote the names to the logs on your own computers, although the privacy policy said they
-  didn't. Nothing was uploaded. To remove the old names, quit Glide and delete
-  `~/Library/Logs/glide-host.log` and `glide-host.log.1` on the Mac, and `*.log` and `*.log.1` in
-  `%LOCALAPPDATA%\Glide` on the PC.
-- The PC's log no longer says which key was still held down when a session ended.
-- Uninstalling with `--purge` (Homebrew: `--zap`, Windows: `-Purge`) also removes all logs.
+- Windows, controlling another computer: while Glide was connected, copying could hang the program you
+  copied in for a second and fail with a message about the clipboard. Glide now waits until the program
+  is done.
+- When a PC you control is locked and shows the clock, nothing you type is sent there any more. Before,
+  the first keys of a password could still arrive on the PC's normal desktop. Needs this version on the
+  PC only.
+- The logs no longer name the files you send or receive, only how many and how large they are. A PC's log
+  no longer says which keys were still held down when a session ended. Earlier versions wrote both to the
+  logs on your own computers, and for file names the privacy policy said they didn't. Nothing was uploaded.
+  - To remove what is there, quit Glide and delete `~/Library/Logs/glide-host.log` and `glide-host.log.1`
+    on the Mac, and `*.log` and `*.log.1` in `%LOCALAPPDATA%\Glide` on the PC.
+  - Removing Glide together with its data (`--purge`, Homebrew `--zap`, Windows `-Purge`) left the older
+    log file behind. Now it goes too.
+
+### Security
+
+- Windows and Mac, controlling another computer: the names it gives itself and its monitors are cleaned of
+  control characters before Glide shows them, and cut to 128 characters. That includes computer names that
+  earlier versions saved, and those that come from Tailscale.
 
 ## [0.9.5] - 2026-12-23
 
