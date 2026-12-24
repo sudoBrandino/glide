@@ -155,9 +155,16 @@ check "an update" pkg "$V2"
 show "after it" "$SYSAPP" "$AGENT"
 check "  macOS starts Glide at login" starts_at_login "$AGENT"
 check "  launchd runs it from the LaunchAgent" test "$(job_path)" == "$AGENT"
+check "the same version again" pkg "$V2"
+check "  macOS starts Glide at login" starts_at_login "$AGENT"
 check "an update whose scripts run right after its files are there" pkg "$V1" 0
 show "after it" "$SYSAPP" "$AGENT"
 check "  macOS starts Glide at login" starts_at_login "$AGENT"
+"$SYSAPP/Contents/MacOS/glide-host" --login-item unregister >/dev/null || true
+check "turned off, as the .pkg of 0.5.0 to 0.9.6 can do" becomes "$AGENT" 0
+check "an update" pkg "$V3"
+show "after it" "$SYSAPP" "$AGENT"
+check "  macOS starts Glide at login again" starts_at_login "$AGENT"
 clear_all
 install_app "$V1" || true
 check "the .pkg over an install.sh install" pkg "$V2"
