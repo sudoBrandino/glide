@@ -816,7 +816,8 @@ pub(crate) fn session_thread(mut s: Session) {
     let mut ts_cache: Option<(Instant, Option<crate::tailscale::Status>)> = None;
     // A substituted Tailscale address that connected but failed before authenticating: dial the
     // saved address only, for the rest of this session thread (net::try_substitutes).
-    let mut skip_substitute = false;
+    let skip_substitute = Arc::new(AtomicBool::new(false));
+    let mut elsewhere = super::elsewhere::Elsewhere::default();
     loop {
         if shared.quit.load(Ordering::Relaxed) {
             return;
@@ -948,7 +949,7 @@ pub(crate) fn session_thread(mut s: Session) {
             }
             (None, Target::Connect(addr)) => {
                 let ts = cached_tailscale(s, &mut ts_cache);
-                match dial(addr, Duration::from_secs(5), &auth, &hello, ts, connector.prefer_tailscale, &mut skip_substitute) {
+                match dial(s, addr, Duration::from_secs(5), &auth, &hello, ts, &skip_substitute, &mut elsewhere, &Arc::default()) {
                     Ok(conn) => Attempt::Connected { conn, inbound: false },
                     Err(e) => Attempt::DialFailed(e),
                 }
@@ -970,7 +971,7 @@ pub(crate) fn session_thread(mut s: Session) {
                     }
                 }
                 let ts = cached_tailscale(s, &mut ts_cache);
-                both_round(s, addr, listener.as_ref(), &auth, &hello, &mut backoff, &refused, ts, &mut skip_substitute)
+                both_round(s, addr, listener.as_ref(), &auth, &hello, &mut backoff, &refused, ts, &skip_substitute, &mut elsewhere)
             }
         };
         let (conn, inbound) = match attempt {
@@ -1127,18 +1128,39 @@ fn cached_tailscale<'a>(s: &Session, cache: &'a mut Option<(Instant, Option<crat
 }
 
 /// TCP connect (within `timeout`, the peer's Tailscale address first when enabled, then the
-/// saved address) + handshake (`net::dial_candidates`).
+/// saved address) + handshake (`net::dial_candidates`). A paired computer that isn't there is called
+/// through its meeting point too, if there is one.
 fn dial(
+    s: &Session,
     addr: &str,
     timeout: Duration,
     auth: &Auth,
     hello: &ClientMsg,
     ts: Option<&crate::tailscale::Status>,
-    prefer_tailscale: bool,
-    skip_substitute: &mut bool,
+    skip_substitute: &Arc<AtomicBool>,
+    elsewhere: &mut super::elsewhere::Elsewhere,
+    reached: &Arc<AtomicBool>, // something took the connection at its address
 ) -> Result<Connection, ConnectError> {
-    let res = crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, prefer_tailscale);
-    crate::net::dial_candidates(&res.candidates, timeout, skip_substitute, |s| Connection::from_stream(s, auth, hello))
+    let shared = &s.shared;
+    let candidates = crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, s.connector.prefer_tailscale).candidates;
+    let home = {
+        let (auth, hello, skip_substitute) = (auth.clone(), hello.clone(), skip_substitute.clone());
+        let reached = reached.clone();
+        move |turn: &crate::net::Turn| {
+            let mut skip = skip_substitute.load(Ordering::Relaxed);
+            let r = crate::net::dial_candidates(&candidates, timeout, &mut skip, |s| {
+                reached.store(true, Ordering::Relaxed);
+                Connection::from_stream_in_turn(s, &auth, &hello, turn)
+            });
+            // Not when the substitute only came too late.
+            if r.is_ok() || !turn.is_over() {
+                skip_substitute.store(skip, Ordering::Relaxed);
+            }
+            r
+        }
+    };
+    let given_up = || shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed);
+    elsewhere.dial(s.platform.store(), shared.pin_fallback.as_deref(), auth, hello, given_up, home)
 }
 
 /// Accept one admitted peer (listen mode: wait forever; both mode: up to `wait`). `refused`
@@ -1197,7 +1219,8 @@ fn both_round(
     backoff: &mut peers::Backoff,
     refused: &dyn Fn(String),
     ts: Option<&crate::tailscale::Status>,
-    skip_substitute: &mut bool,
+    skip_substitute: &Arc<AtomicBool>,
+    elsewhere: &mut super::elsewhere::Elsewhere,
 ) -> Attempt {
     let shared = &s.shared;
     if let Some(l) = listener {
@@ -1206,23 +1229,13 @@ fn both_round(
             other => return other,
         }
     }
-    let res = crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, s.connector.prefer_tailscale);
-    let mut handshake = |s| Connection::from_stream(s, auth, hello);
-    match crate::net::try_substitutes(&res.candidates, BOTH_DIAL_TIMEOUT, skip_substitute, &mut handshake) {
-        Some(Ok(conn)) => return Attempt::Connected { conn, inbound: false },
-        Some(Err(e)) => return Attempt::DialFailed(e),
-        None => {}
-    }
-    let target = res.candidates.last().map(String::as_str).unwrap_or(addr);
-    let no_answer = match crate::net::tcp_connect(target, BOTH_DIAL_TIMEOUT) {
-        Ok(stream) => {
-            return match Connection::from_stream(stream, auth, hello) {
-                Ok(conn) => Attempt::Connected { conn, inbound: false },
-                Err(e) => Attempt::DialFailed(e),
-            }
-        }
-        Err(e @ ConnectError::Resolve(_)) => return Attempt::DialFailed(e),
-        Err(e) => e,
+    let reached = Arc::new(AtomicBool::new(false));
+    let no_answer = match dial(s, addr, BOTH_DIAL_TIMEOUT, auth, hello, ts, skip_substitute, elsewhere, &reached) {
+        Ok(conn) => return Attempt::Connected { conn, inbound: false },
+        // Nobody there: the Mac may come to this PC.
+        Err(e @ ConnectError::Io(_)) if !reached.load(Ordering::Relaxed) => e,
+        Err(e @ ConnectError::Away(_)) => e,
+        Err(e) => return Attempt::DialFailed(e),
     };
     match listener {
         Some(l) => match accept_round(s, l, auth, hello, backoff, Some(BOTH_ACCEPT_WAIT), refused) {
@@ -1491,6 +1504,12 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 crate::viewer_log!("host type: {t:?}");
                 *shared.host_type.lock().unwrap() = Some(t);
                 platform.post(Event::HostType);
+            }
+            NetEvent::Msg(HostMsg::AwayServer(m)) => {
+                if let Some(own) = super::elsewhere::heard(platform.store(), &shared.pin_target, shared.pin_fallback.as_deref(), &m) {
+                    crate::viewer_log!("offering this computer's meeting point to the host");
+                    let _ = sender.send(&ClientMsg::AwayServer(own));
+                }
             }
             NetEvent::Msg(HostMsg::HostState { screen, access }) => {
                 let now = HostScreen::from_wire(screen, access);
@@ -2230,5 +2249,86 @@ mod tests {
         assert_eq!(caps().0, keyboard | protocol::CAP_USB);
         r.desk.store.lock().unwrap().config.usb_redirection = false;
         assert_eq!(caps().0, keyboard);
+    }
+
+    /// The first session is at home, and the host gets the viewer's meeting point there. Then the viewer
+    /// is somewhere else: the real host session, tunnel and server on this computer.
+    #[cfg(unix)]
+    #[test]
+    fn paired_at_home_and_then_reached_from_away() {
+        use crate::away::end_to_end::{has_a_network, Server};
+        use crate::away::host::{Agent, Hooks, Reach};
+        use crate::away::settings;
+        use crate::host::auth::{accept, accept_away, HostCtx, LocalConfirm, PairRequest};
+        use crate::host::session::tests::run_busy;
+        use crate::host::trust::{HostConfig, TrustStore};
+        struct Nobody;
+        impl LocalConfirm for Nobody {
+            fn confirm(&self, _: &PairRequest, _: Arc<AtomicBool>) -> bool {
+                false
+            }
+        }
+
+        let server = Server::start(|t| t);
+        let mut r = Rig::new(true, false);
+        if let ClientMsg::ClientHello { codec_caps, .. } = &mut r.session.as_mut().unwrap().connector.hello {
+            *codec_caps = protocol::CAP_H264_420 | protocol::CAP_UDP_VIDEO;
+        }
+        settings::set(&r.dir.join(settings::FILE), &server.link).unwrap();
+        let theirs = r.dir.join("host").join(settings::FILE);
+        let handover = settings::Handover { path: theirs.clone(), closed: false };
+        let ctx = Arc::new(HostCtx::new(r.host_id.clone(), TrustStore::new(None, HostConfig::default()), Arc::new(Nobody)));
+        ctx.trust.add("pc", &r.viewer_id.public()).unwrap();
+        r.start();
+
+        let (s, peer) = r.host.accept().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let session = {
+            let (a, h, stop) = (accept(s, peer.ip(), &ctx).unwrap(), handover.clone(), stop.clone());
+            thread::spawn(move || run_busy(a, Some(h), stop))
+        };
+        r.until("the host has it", |_| settings::current(&theirs).link().as_ref() == Some(&server.link));
+        let learned = |r: &Rig| r.desk.store.lock().unwrap().config.pinned_hosts["mac"].away.clone();
+        assert_eq!(learned(&r), Some(server.link.to_string()));
+        assert!(settings::current(&theirs).unseen);
+
+        // Nothing answers at the address any more.
+        r.host = TcpListener::bind("127.0.0.1:0").unwrap();
+        stop.store(true, Ordering::SeqCst);
+        session.join().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let hooks = Hooks {
+            link: Box::new({
+                let p = theirs.clone();
+                move || settings::current(&p).link()
+            }),
+            viewers: Box::new({
+                let ctx = ctx.clone();
+                move || ctx.trust.list().iter().filter_map(|v| v.key_bytes()).collect()
+            }),
+            session: Box::new({
+                let (ctx, stop) = (ctx.clone(), stop.clone());
+                move |s, tunnel, viewer| {
+                    let mut a = accept_away(s, &viewer, &ctx).unwrap();
+                    a.away = Some(tunnel);
+                    run_busy(a, Some(handover.clone()), stop.clone());
+                }
+            }),
+            changed: Box::new(|| {}),
+        };
+        let agent = Agent::start(Arc::new(r.host_id.clone()), hooks).unwrap();
+        r.until("the host waits", |_| agent.reach() == Reach::Ready);
+        let connected = |r: &Rig| r.seen().iter().filter(|s| *s == "connected").count();
+        let before = r.shared.stats.bytes.load(Ordering::Relaxed);
+        r.until("a session from away", |r| connected(r) == 2 && r.shared.stats.bytes.load(Ordering::Relaxed) > before);
+        if has_a_network() {
+            r.until("video over UDP", |r| r.shared.stats.udp_video.load(Ordering::Relaxed));
+            let before = r.shared.stats.bytes.load(Ordering::Relaxed);
+            r.until("pictures", |r| r.shared.stats.bytes.load(Ordering::Relaxed) > before + 90);
+        }
+        assert_eq!(learned(&r), Some(server.link.to_string()));
+        r.quit();
+        stop.store(true, Ordering::SeqCst);
+        agent.stop();
     }
 }

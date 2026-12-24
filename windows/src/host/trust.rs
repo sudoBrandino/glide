@@ -141,13 +141,7 @@ impl HostConfig {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
-        let tmp = write_new_private(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        let result = retry_sharing(|| std::fs::rename(&tmp, path));
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{}: {e}", path.display()));
-        }
-        Ok(())
+        replace_private(path, text.as_bytes())
     }
 
     pub fn is_paired(&self, key: &[u8; 32]) -> bool {
@@ -169,6 +163,17 @@ impl HostConfig {
         self.paired_viewers.retain(|v| !hit(v));
         removed
     }
+}
+
+/// `HostConfig::save` for any small file in the folder.
+pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let said = |e: std::io::Error| format!("{}: {e}", path.display());
+    let tmp = write_new_private(path, bytes).map_err(said)?;
+    if let Err(e) = retry_sharing(|| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(said(e));
+    }
+    Ok(())
 }
 
 /// Writes and syncs `bytes` to a new file next to `path` with a unique name (never shared with

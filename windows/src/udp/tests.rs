@@ -929,7 +929,7 @@ fn a_worker_that_dies_showing_udp_turns_the_overlay_back_to_tcp() {
     o.port = host.local_addr().unwrap().port();
     let sender = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&[7; 32]));
     let (tx, rx) = mpsc::channel();
-    let start = Path::start(host.local_addr().unwrap(), o, 0, sender, None, move |ev| {
+    let start = Path::start(host.local_addr().unwrap(), |_| {}, o, 0, sender, None, move |ev| {
         // A handler that panics on UDP takes the worker down with it.
         assert!(!matches!(ev, NetEvent::VideoPath(true)), "handler failure");
         tx.send(ev).unwrap();

@@ -375,6 +375,26 @@ def attempt(f, *a):
         return None
 
 
+def enc_handover(state, link=None):
+    """AwayServer (PROTOCOL.md §3.9), the same in both directions."""
+    out = bytes([0x48, state])
+    return out + struct.pack("<H", len(link.encode())) + link.encode() if state == 1 else out
+
+
+def dec_handover(m):
+    """(state, link), or None for one to ignore. Bytes behind the message are for later versions."""
+    if len(m) < 2 or m[0] != 0x48 or m[1] > 2:
+        return None
+    if m[1] != 1:
+        return m[1], None
+    if len(m) < 4 or len(m) < 4 + (n := struct.unpack_from("<H", m, 2)[0]) or n > 512:
+        return None
+    try:
+        return 1, m[4:4 + n].decode()
+    except UnicodeDecodeError:
+        return None
+
+
 def vectors():
     h_priv, v_priv = bytes(range(1, 33)), bytes(range(101, 133))
     h_pub, v_pub = public(h_priv), public(v_priv)
@@ -443,6 +463,9 @@ def vectors():
         "meet_bad": ["", "10", "1002000000000000", "10010100000000050000", "1001010000000001ff00", "10010100000000010100ff", "0141", "0101" + "00" * 31,
                      "0100" + "00", "02" + "00" * 36, "02" + "00" * 36 + "11" * 513, "0300000000", "0400000000", "04000000000000", "0400000000b104" + "00" * 1201,
                      "0400000000050000", "050000000003" + "00", "0500000000", "0600000000"],
+        "handover": [{"message": m.hex(), "is": (lambda x: x and {"state": x[0], "link": x[1]})(dec_handover(m))} for m in [
+            enc_handover(0), enc_handover(1, LINKS[0]), enc_handover(2), enc_handover(2) + b"\x07", enc_handover(1, "x" * 512),
+            enc_handover(1, "x" * 513), enc_handover(1, LINKS[0])[:-1], b"\x48\x01\x01", b"\x48\x01\x01\x00\xff", b"\x48", b"\x48\x03"]],
         "packets": [{"dir": d, "seq": s, "frames": f, "plain": (p := b"".join(map(enc_frame, f))).hex(), "packet": seal_packet(keys[d], s, p).hex()}
                     for d, s, f in zip(("v2h", "h2v") * 3, (0, 0, 1, 255, 1 << 33, (1 << 64) - 1), frames)],
         "frames_bad": [{"name": n, "plain": h, "frames": dec_frames(bytes.fromhex(h))} for n, h in bad_frames],

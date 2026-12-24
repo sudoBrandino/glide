@@ -152,8 +152,10 @@ pub(crate) struct Path {
 }
 
 impl Path {
+    /// Receives from `peer`, the host's socket. `bound` gets the port of this side's before the host does.
     pub fn start(
-        mut peer: SocketAddr,
+        peer: SocketAddr,
+        bound: impl FnOnce(u16),
         offer: Offer,
         last_epoch: u16,
         sender: Sender,
@@ -161,7 +163,6 @@ impl Path {
         handle: impl Fn(NetEvent) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let handle: Arc<dyn Fn(NetEvent) + Send + Sync> = Arc::new(handle);
-        peer.set_port(offer.port);
         let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, None)?;
         if let Err(e) = socket.set_recv_buffer_size(8 << 20) {
             crate::viewer_log!("UDP receive buffer: {e}, keeping the system default");
@@ -179,6 +180,7 @@ impl Path {
         }
         let (wait, wake) = Wait::new(&socket)?;
         let port = socket.local_addr()?.port();
+        bound(port);
         let (changes, rx) = mpsc::channel::<(Change, mpsc::Sender<(u16, bool)>)>();
         let active = Arc::new(AtomicBool::new(false));
         let orphaned = Arc::new(AtomicBool::new(false));

@@ -8,6 +8,7 @@ pub mod keys;
 mod line;
 pub mod link;
 mod ranges;
+pub mod settings;
 mod stun;
 mod tunnel;
 pub mod viewer;
@@ -18,7 +19,7 @@ pub use carrier::Carrier;
 pub use line::NoLine;
 
 #[cfg(all(test, unix))]
-mod end_to_end;
+pub(crate) mod end_to_end;
 #[cfg(test)]
 mod sim;
 #[cfg(test)]

@@ -53,6 +53,8 @@ pub struct SessionOpts {
     pub audio: bool,
     pub files: FileOptions,
     pub udp: UdpOptions,
+    /// Hands the meeting point over between paired computers (§3.9). None = says nothing about it.
+    pub handover: Option<crate::away::settings::Handover>,
 }
 
 /// The display being streamed.
@@ -373,6 +375,12 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         return log(&format!("session {id}: ServerHello failed: {e}"));
     }
     let _ = tx.send_plaintext(&HostMsg::HostType(P::TYPE).encode());
+    // Not in managed sessions: their viewers aren't paired.
+    let handover = opts.handover.clone().filter(|_| perms.is_none());
+    if let Some(h) = &handover {
+        let _ = tx.send_plaintext(&HostMsg::AwayServer(h.says()).encode());
+    }
+    let handover = handover.map(|h| (h, viewer_name.clone()));
     log(&format!(
         "session {id}: streaming to “{viewer_name}”: {} {ew}x{eh} (display {nw}x{nh}, scale {}), up to {fps} fps",
         codec.name(),
@@ -451,7 +459,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     };
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, clip_switch.flatten(), sound_switch, files, perms))
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, clip_switch.flatten(), sound_switch, files, perms, handover))
     };
     // Last, so that it is dropped first: before the pipeline, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
@@ -522,6 +530,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     sound: Arc<AudioSwitch>,
     files: Option<Arc<SessionFiles>>,
     perms: Option<crate::cloud::Permissions>,
+    mut handover: Option<(crate::away::settings::Handover, String)>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut r = &stream;
@@ -601,6 +610,12 @@ fn receive<I: InputSink, C: ClipboardTask>(
             Ok(Action::AudioEnable(on)) => {
                 log(&format!("session {id}: viewer {} sound", if on { "turned on" } else { "muted" }));
                 sound.set(on);
+            }
+            // The first one counts.
+            Ok(Action::AwayServer(m)) => {
+                if let Some((h, viewer)) = handover.take() {
+                    h.heard(&m, &viewer);
+                }
             }
             Ok(Action::RequestKeyframe) => control.request_keyframe(),
             Ok(Action::SelectDisplay(display)) => {
@@ -1094,7 +1109,7 @@ impl<P: Platform> Video<P> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::crypto::{Opener, Sealer};
     use crate::host::auth::Hello;
@@ -1431,6 +1446,10 @@ mod tests {
         }
 
         fn with(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>) -> Viewer {
+            Viewer::handing(desk, caps, grant, audit, None)
+        }
+
+        fn handing(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>, handover: Option<crate::away::settings::Handover>) -> Viewer {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1454,7 +1473,7 @@ mod tests {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2) = (desk.clone(), stop.clone());
-            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() } }, stop2));
+            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() }, handover }, stop2));
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
         }
 
@@ -1489,6 +1508,22 @@ mod tests {
         fn join(&mut self) {
             self.host.take().unwrap().join().unwrap();
         }
+    }
+
+    /// A session with a desktop where something moves all the time.
+    pub(crate) fn run_busy(a: Authed, handover: Option<crate::away::settings::Handover>, stop: Arc<AtomicBool>) {
+        let desk = Fake::default();
+        let (d, s) = (desk.clone(), stop.clone());
+        let moving = thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                d.desk().pictures = vec![now_us()];
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: false, files: FileOptions::default(), udp: UdpOptions::default(), handover };
+        run(&desk, a, &opts, stop.clone());
+        stop.store(true, Ordering::SeqCst);
+        moving.join().unwrap();
     }
 
     #[test]
@@ -2515,6 +2550,43 @@ mod tests {
         Udp(bool),
         Config(u16),
         Frame { keyframe: bool, us: u64 },
+    }
+
+    #[test]
+    fn the_meeting_point_is_handed_over_only_between_paired_computers() {
+        use crate::away::{link::Link, settings};
+        use crate::protocol::AwayServer;
+        let dir = crate::cloud::store::temp_dir("session-handover");
+        let path = dir.join(settings::FILE);
+        let at = |h: &str| AwayServer::At(Link::parse(&format!("https://{h}/#{}", "A".repeat(26))).unwrap().to_string());
+        let handover = Some(settings::Handover { path: path.clone(), closed: false });
+        let desk = Fake::default();
+        let mut v = Viewer::handing(&desk, CAP_H264_420, None, None, handover.clone());
+        v.config();
+        assert_eq!(v.recv(), HostMsg::AwayServer(AwayServer::None));
+        v.send(ClientMsg::AwayServer(at("a.example")));
+        let end = Instant::now() + Duration::from_secs(5);
+        while settings::load(&path).unwrap().link().is_none() {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let now = settings::load(&path).unwrap();
+        assert_eq!((now.says(), now.from.as_deref(), now.unseen), (at("a.example"), Some("test"), true));
+        drop(v.s);
+        v.host.take().unwrap().join().unwrap();
+        // A managed session: nothing is said, nothing is taken.
+        std::fs::remove_file(&path).unwrap();
+        let grant = grant(crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, audio: false, security_keys: Default::default() });
+        let mut v = Viewer::handing(&desk, CAP_H264_420, Some(grant), None, handover);
+        v.config();
+        assert!(matches!(v.recv(), HostMsg::VideoFrame { .. }));
+        v.send(ClientMsg::AwayServer(at("a.example")));
+        v.send(ClientMsg::Ping { client_time_us: 5 });
+        while !matches!(v.recv(), HostMsg::Pong { client_time_us: 5, .. }) {}
+        assert!(!path.exists());
+        drop(v.s);
+        v.host.take().unwrap().join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -182,6 +182,53 @@ impl HostType {
     }
 }
 
+/// Both directions (§3.9): `u8 state`, and with state 1 `str link`.
+pub const MSG_AWAY_SERVER: u8 = 0x48;
+/// Longest link that is read.
+const MAX_AWAY_LINK: usize = 512;
+
+/// The meeting point where the sender can be reached from anywhere (§3.9, docs/AWAY_PROTOCOL.md).
+#[derive(Clone, PartialEq, Eq)]
+pub enum AwayServer {
+    None,
+    /// Its link, not checked yet.
+    At(String),
+    /// Its user turned this off.
+    Off,
+}
+
+/// Without the link, which holds an access key.
+impl std::fmt::Debug for AwayServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AwayServer::None => "AwayServer::None",
+            AwayServer::At(_) => "AwayServer::At(…)",
+            AwayServer::Off => "AwayServer::Off",
+        })
+    }
+}
+
+impl AwayServer {
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new(MSG_AWAY_SERVER);
+        match self {
+            AwayServer::None => w.u8(0),
+            AwayServer::At(link) => w.u8(1).str(link),
+            AwayServer::Off => w.u8(2),
+        };
+        w.finish()
+    }
+    /// None = a state this version doesn't know, or a link that is none: ignored.
+    fn read(r: &mut Reader) -> Option<AwayServer> {
+        match r.u8().ok()? {
+            0 => Some(AwayServer::None),
+            1 => r.str().ok().filter(|l| l.len() <= MAX_AWAY_LINK).map(AwayServer::At),
+            2 => Some(AwayServer::Off),
+            _ => None,
+        }
+    }
+}
+
 pub const MSG_CLIPBOARD_CAPS: u8 = 0x51;
 pub const MSG_CLIPBOARD_SWITCH: u8 = 0x52;
 /// Per-frame host pipeline timestamps (§3.4), host -> client.
@@ -727,6 +774,8 @@ pub enum ClientMsg {
     LockState { locks: u8 },
     /// §3.6 KeyExtra kind 1: HID Consumer page usage (media keys).
     ConsumerKey { usage: u16, down: bool },
+    /// §3.9: the viewer's meeting point, for a host that said it has none.
+    AwayServer(AwayServer),
 }
 
 /// One Mac display from DisplayList (§3.5). `id` is volatile (this connection only).
@@ -815,6 +864,8 @@ pub enum HostMsg {
     HostState { screen: u8, access: u8 },
     /// §3.8: what kind of computer the host is. The first message after ServerHello, for every viewer.
     HostType(HostType),
+    /// §3.9: where this host can be reached from anywhere.
+    AwayServer(AwayServer),
     /// Security keys (§7): `SkCaps`, `SkOpen`, `SkData`, `SkAck`, `SkClose`. A §7 message too
     /// short for its fields decodes as `Unknown` (dropped, the session stays up, §7.7).
     Sk(crate::seckey::SkMsg),
@@ -1022,6 +1073,7 @@ impl ClientMsg {
                 c.write(&mut w, privacy);
                 w.finish()
             }
+            ClientMsg::AwayServer(a) => a.encode(),
             ClientMsg::ClipboardSwitch { on } => Writer::new(MSG_CLIPBOARD_SWITCH).u8(*on).finish(),
             ClientMsg::AudioEnable { enabled } => Writer::new(MSG_AUDIO_ENABLE).u8(*enabled as u8).finish(),
             ClientMsg::PairConfirm { matched } => Writer::new(MSG_PAIR_CONFIRM).u8(*matched as u8).finish(),
@@ -1078,6 +1130,7 @@ impl ClientMsg {
                 (c, p) => ClientMsg::ClipboardWithPrivacy(c, p),
             },
             MSG_CLIPBOARD_SWITCH => ClientMsg::ClipboardSwitch { on: r.u8()? },
+            t @ MSG_AWAY_SERVER => AwayServer::read(&mut r).map(ClientMsg::AwayServer).ok_or(DecodeError::BadLength(t))?, // unknown state: a host ignores it
             MSG_AUDIO_ENABLE => ClientMsg::AudioEnable { enabled: r.u8()? != 0 },
             MSG_PAIR_CONFIRM => ClientMsg::PairConfirm { matched: r.u8()? != 0 },
             t if FileMsg::is_file_type(t) => ClientMsg::File(FileMsg::read(t, &mut r)?),
@@ -1202,6 +1255,7 @@ impl HostMsg {
             MSG_INPUT_CAPS => HostMsg::InputCaps { flags: r.u32()? },
             MSG_HOST_STATE => HostMsg::HostState { screen: r.u8()?, access: r.u8()? },
             MSG_HOST_TYPE => HostMsg::HostType(HostType::from_wire(r.u8()?)),
+            t @ MSG_AWAY_SERVER => AwayServer::read(&mut r).map_or(HostMsg::Unknown { msg_type: t }, HostMsg::AwayServer),
             t if crate::seckey::SkMsg::is_sk_type(t) => match crate::seckey::SkMsg::decode(buf) {
                 Ok(m) => HostMsg::Sk(m),
                 Err(_) => HostMsg::Unknown { msg_type: t }, // malformed: dropped (§7.7)
@@ -1316,6 +1370,7 @@ impl HostMsg {
             HostMsg::InputCaps { flags } => Writer::new(MSG_INPUT_CAPS).u32(*flags).finish(),
             HostMsg::HostState { screen, access } => vec![MSG_HOST_STATE, *screen, *access],
             HostMsg::HostType(t) => vec![MSG_HOST_TYPE, t.wire()],
+            HostMsg::AwayServer(a) => a.encode(),
             HostMsg::Sk(m) => m.encode(),
             HostMsg::Usb(m) => m.encode(),
             HostMsg::Unknown { msg_type } => vec![*msg_type],

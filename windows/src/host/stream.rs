@@ -86,6 +86,8 @@ pub enum Action {
     File(crate::protocol::FileMsg),
     /// About the UDP path (§9); only from a viewer that was offered one, otherwise it is ignored.
     Udp(super::udp::FromViewer),
+    /// The viewer's meeting point (§3.9).
+    AwayServer(crate::protocol::AwayServer),
     /// Valid but unused here (not negotiated or not implemented); logged at most once per type.
     Ignore(&'static str),
 }
@@ -143,6 +145,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::ClipboardSwitch { on: on @ (0 | 1) } => Action::ClipboardSwitch(on == 1),
         ClientMsg::ClipboardSwitch { .. } => Action::Ignore("ClipboardSwitch with an unknown value"),
         ClientMsg::File(m) => Action::File(m),
+        ClientMsg::AwayServer(m) => Action::AwayServer(m),
         ClientMsg::LatencyEnable { .. } => Action::Ignore("LatencyEnable"),
         ClientMsg::LatencyReport(_) => Action::Ignore("LatencyReport"),
         ClientMsg::SetDisplayPreference { .. } => Action::Ignore("SetDisplayPreference"),

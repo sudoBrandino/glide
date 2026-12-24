@@ -36,6 +36,10 @@ pub struct PinnedHost {
     pub name: String,
     /// When it was paired (RFC 3339 UTC).
     pub paired: String,
+    /// The meeting point where this host can be reached from anywhere, as it said itself (its link).
+    /// Used for this host only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub away: Option<String>,
 }
 
 fn de_shown_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -613,7 +617,7 @@ fn save(path: &Path, c: &Config) -> io::Result<()> {
     result
 }
 
-fn lock_config(path: &Path) -> io::Result<File> {
+pub(crate) fn lock_config(path: &Path) -> io::Result<File> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -716,7 +720,7 @@ impl Store {
             return Err(io::Error::other("config is unavailable for writing"));
         }
         let previous = self.config.pinned_hosts.get(target).cloned();
-        let pin = PinnedHost { key: crate::util::hex(key), name: host_name.to_string(), paired: rfc3339_utc(SystemTime::now()) };
+        let pin = PinnedHost { key: crate::util::hex(key), name: host_name.to_string(), paired: rfc3339_utc(SystemTime::now()), away: None };
         if let Err(e) = self.try_update(|c| {
             c.pinned_hosts.insert(target.to_string(), pin);
         }) {
@@ -1281,7 +1285,7 @@ mod tests {
         let before = ro.config.clone();
         assert!(ro.pin_host("mac:7420", &[7; 32], "Mac").is_err());
         assert_eq!(ro.config, before, "a refused pin isn't kept in memory");
-        ro.config.pinned_hosts.insert("mac:7420".into(), PinnedHost { key: "07".repeat(32), name: "Mac".into(), paired: "2026-12-01T00:00:00Z".into() });
+        ro.config.pinned_hosts.insert("mac:7420".into(), PinnedHost { key: "07".repeat(32), name: "Mac".into(), paired: "2026-12-01T00:00:00Z".into(), away: None });
         assert!(ro.forget_host("mac:7420").is_err(), "a removal that wasn't saved is reported");
         assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"version":99,"hud":false}"#);
         let _ = fs::remove_dir_all(&dir);
@@ -1313,7 +1317,7 @@ mod tests {
     fn pinned_hosts_roundtrip_and_validation() {
         let mut c = Config::default();
         let key = "ab".repeat(32);
-        c.pinned_hosts.insert("192.168.50.4:7420".into(), PinnedHost { key: key.clone(), name: "Mac".into(), paired: "2026-11-06T13:00:00Z".into() });
+        c.pinned_hosts.insert("192.168.50.4:7420".into(), PinnedHost { key: key.clone(), name: "Mac".into(), paired: "2026-11-06T13:00:00Z".into(), away: None });
         let back = parse(&to_json(&c));
         assert_eq!(back.config, c);
         assert_eq!(back.config.pinned_key("192.168.50.4:7420"), Some([0xab; 32]));
@@ -1359,12 +1363,12 @@ mod tests {
         let mut c = Config::default();
         assert!(c.needs_setup());
         let (a, b) = ("ab".repeat(32), "cd".repeat(32));
-        c.pinned_hosts.insert("listen:7420".into(), PinnedHost { key: a, name: "Mac".into(), paired: String::new() });
+        c.pinned_hosts.insert("listen:7420".into(), PinnedHost { key: a, name: "Mac".into(), paired: String::new(), away: None });
         assert!(!c.needs_setup());
         assert_eq!(c.pinned_key_or("192.168.50.4:7420", Some("listen:7420")), Some([0xab; 32]));
         assert_eq!(c.pin_entry("192.168.50.4:7420", Some("listen:7420")).unwrap().0, "listen:7420");
         assert_eq!(c.pinned_key_or("192.168.50.4:7420", None), None);
-        c.pinned_hosts.insert("192.168.50.4:7420".into(), PinnedHost { key: b, name: "Mac".into(), paired: String::new() });
+        c.pinned_hosts.insert("192.168.50.4:7420".into(), PinnedHost { key: b, name: "Mac".into(), paired: String::new(), away: None });
         assert_eq!(c.pinned_key_or("192.168.50.4:7420", Some("listen:7420")), Some([0xcd; 32]), "the address pin wins");
         let mut c = Config { host: Some(" ".into()), ..Config::default() };
         assert!(c.needs_setup());

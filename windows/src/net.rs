@@ -536,6 +536,41 @@ impl Auth {
     }
 }
 
+/// For two attempts to reach the same host at once: from where the host has proven its key, one goes on
+/// at a time, and none after one has succeeded. A host takes the newer session, so a late second one
+/// would end the first.
+#[derive(Default)]
+pub struct Turn {
+    over: std::sync::atomic::AtomicBool,
+    one: Mutex<()>,
+}
+
+impl Turn {
+    pub fn too_late() -> ConnectError {
+        ConnectError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "not needed any more"))
+    }
+    fn take(&self) -> Result<std::sync::MutexGuard<'_, ()>, ConnectError> {
+        let g = self.one.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_over() { Err(Self::too_late()) } else { Ok(g) }
+    }
+    /// The one with the turn is through. Err = given up meanwhile.
+    fn won(&self) -> Result<(), ConnectError> {
+        if self.over.swap(true, std::sync::atomic::Ordering::SeqCst) { Err(Self::too_late()) } else { Ok(()) }
+    }
+    #[cfg(test)]
+    pub fn run<T>(&self, f: impl FnOnce() -> Result<T, ConnectError>) -> Result<T, ConnectError> {
+        let _turn = self.take()?;
+        let done = f()?;
+        self.won().map(|()| done)
+    }
+    pub fn give_up(&self) {
+        self.over.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn is_over(&self) -> bool {
+        self.over.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 pub struct Connection {
     pub sender: Sender,
     pub host_name: String,
@@ -548,6 +583,8 @@ pub struct Connection {
     udp_video: bool,
     reader: Option<(BufReader<TcpStream>, Opener)>,
     stop: Arc<StopFlag>,
+    /// It came through a meeting point (docs/AWAY_PROTOCOL.md): the other end of `stream`.
+    away: Option<Arc<crate::away::Carrier>>,
     /// Managed session: which host records are accepted (`cloud::perms`); None = all.
     inbound_filter: Option<crate::cloud::perms::PlainFilter>,
 }
@@ -578,6 +615,8 @@ pub enum ConnectError {
     /// A Mac connected to this unpaired PC to pair while this PC's inbound pairing window was
     /// closed (`pairing_gate`); `peer` is the IP it came from.
     InboundPairingClosed { peer: String },
+    /// Not at its address, and the call through the meeting point didn't come about either.
+    Away(crate::away::viewer::NoCall),
 }
 
 /// How to let the other computer accept a new one. It hasn't said what it is before the two are paired.
@@ -640,6 +679,7 @@ impl ConnectError {
             ConnectError::Rejected(c) => format!("{host} rejected this viewer (code {c})"),
             ConnectError::PairingCancelled => "Pairing cancelled on this PC".into(),
             ConnectError::PairingFailed(s) => format!("Pairing failed: {s}"),
+            ConnectError::Away(e) => format!("Can't reach {host} at its address or through the server: {e}"),
             other => other.to_string(),
         }
     }
@@ -665,6 +705,7 @@ impl std::fmt::Display for ConnectError {
             ConnectError::Rejected(c) => write!(f, "host rejected the viewer (AuthResult {c})"),
             ConnectError::PairingCancelled => write!(f, "pairing cancelled by the user"),
             ConnectError::PairingFailed(s) => write!(f, "pairing failed: {s}"),
+            ConnectError::Away(e) => write!(f, "not at its address, and from away: {e}"),
             ConnectError::HostPairingClosed => write!(f, "the host's pairing window is closed (no pair request sent)"),
             ConnectError::InboundPairingClosed { peer } => write!(f, "{peer} asked to pair while this PC's inbound pairing window is closed"),
         }
@@ -983,6 +1024,11 @@ impl Connection {
         Self::from_stream_timeout(stream, auth, hello, HANDSHAKE_TIMEOUT, &|| {}, None)
     }
 
+    /// `from_stream` for one of two attempts at once.
+    pub fn from_stream_in_turn(stream: TcpStream, auth: &Auth, hello: &ClientMsg, turn: &Turn) -> Result<Connection, ConnectError> {
+        Self::handshake(stream, auth, hello, HANDSHAKE_TIMEOUT, &|| {}, None, turn)
+    }
+
     /// Like `from_stream`, with an explicit pre-auth deadline. Everything up to the first
     /// authenticated host record (ServerHello, or PairReveal with a valid commitment) must arrive
     /// within `read_timeout` of wall-clock time, enforced through the socket read timeout (on
@@ -992,12 +1038,24 @@ impl Connection {
     /// pre-auth timer there). `inbound` is the peer's IP when the Mac connected to this PC (None
     /// when this viewer dialed): it decides what the prompt names and `pairing_gate`.
     pub fn from_stream_timeout(
+        stream: TcpStream,
+        auth: &Auth,
+        hello: &ClientMsg,
+        read_timeout: Duration,
+        on_pairing: &dyn Fn(),
+        inbound: Option<std::net::IpAddr>,
+    ) -> Result<Connection, ConnectError> {
+        Self::handshake(stream, auth, hello, read_timeout, on_pairing, inbound, &Turn::default())
+    }
+
+    fn handshake(
         mut stream: TcpStream,
         auth: &Auth,
         hello: &ClientMsg,
         read_timeout: Duration,
         on_pairing: &dyn Fn(),
         inbound: Option<std::net::IpAddr>,
+        turn: &Turn,
     ) -> Result<Connection, ConnectError> {
         stream.set_nodelay(true).map_err(ConnectError::Io)?;
         let preauth = Instant::now() + read_timeout.min(HANDSHAKE_TIMEOUT).max(Duration::from_millis(50));
@@ -1016,6 +1074,8 @@ impl Connection {
             let _ = stream.shutdown(Shutdown::Both);
             return Err(e);
         }
+        // Until this returns.
+        let _turn = turn.take()?;
         // -> msg3 (+ ClientHello right away when already paired)
         let mut out = hs.write_msg3(if pairing { VIEWER_FLAG_PAIR_REQUEST } else { 0 });
         let n_v = hs.nonce();
@@ -1134,8 +1194,10 @@ impl Connection {
         // drop, sleep) leaves the receiver blocked forever: Windows' shutdown() doesn't wake recv().
         stream.set_read_timeout(Some(STREAM_READ_TIMEOUT)).map_err(ConnectError::Io)?;
         reader.get_ref().set_read_timeout(Some(STREAM_READ_TIMEOUT)).map_err(ConnectError::Io)?;
+        let sender = Sender::new(stream, sealer, WRITE_TIMEOUT).map_err(ConnectError::Io)?;
+        turn.won()?;
         Ok(Connection {
-            sender: Sender::new(stream, sealer, WRITE_TIMEOUT).map_err(ConnectError::Io)?,
+            sender,
             host_name,
             config,
             clock: Arc::new(Mutex::new(ClockSync::default())),
@@ -1144,6 +1206,7 @@ impl Connection {
             udp_video: matches!(hello, ClientMsg::ClientHello { codec_caps, .. } if codec_caps & crate::protocol::CAP_UDP_VIDEO != 0),
             reader: Some((reader, opener)),
             stop: StopFlag::new(),
+            away: None,
             inbound_filter: None,
         })
     }
@@ -1162,8 +1225,18 @@ impl Connection {
             udp_video: true,
             reader: Some((reader, opener)),
             stop: StopFlag::new(),
+            away: None,
             inbound_filter: None,
         }
+    }
+
+    /// Its stream was the end of this tunnel. Call before `spawn_receiver`.
+    pub fn came_through(&mut self, tunnel: Arc<crate::away::Carrier>) {
+        self.away = Some(tunnel);
+    }
+
+    pub fn away(&self) -> Option<&Arc<crate::away::Carrier>> {
+        self.away.as_ref()
     }
 
     /// Managed session (docs/ENTERPRISE.md §6.3): enforce `perms` on what this viewer sends and
@@ -1186,6 +1259,7 @@ impl Connection {
         let sender = self.sender.clone();
         let inbound = self.inbound_filter.clone();
         let can_offer = self.udp_video;
+        let away = self.away.clone();
         let handler = Arc::new(Mutex::new(handler));
         thread::Builder::new()
             .name("glide-recv".into())
@@ -1229,8 +1303,21 @@ impl Connection {
                             if let Some(wire::Control::Offer(o)) = offer {
                                 if o.acceptable() {
                                     let h = handler.clone();
-                                    match reader.get_ref().peer_addr().and_then(|peer| {
-                                        Path::start(peer, o, last_epoch, sender.clone(), inbound.clone(), move |ev| h.lock().unwrap()(ev))
+                                    // Through a tunnel, the video goes to it and it passes it on.
+                                    let peer = match &away {
+                                        Some(a) => a.video_address(),
+                                        None => reader.get_ref().peer_addr().map(|mut p| {
+                                            p.set_port(o.port);
+                                            p
+                                        }),
+                                    };
+                                    let bound = |port| {
+                                        if let Some(a) = &away {
+                                            a.set_video_port(port);
+                                        }
+                                    };
+                                    match peer.and_then(|peer| {
+                                        Path::start(peer, bound, o, last_epoch, sender.clone(), inbound.clone(), move |ev| h.lock().unwrap()(ev))
                                     }) {
                                         Ok(path) => udp = Some(path),
                                         Err(e) => crate::viewer_log!("UDP setup failed: {e}"),

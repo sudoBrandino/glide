@@ -7,6 +7,7 @@ use crate::identity::Identity;
 use crate::util::StopFlag;
 use std::collections::{HashMap, VecDeque};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +16,8 @@ type Key = [u8; 32];
 
 /// What the host does for the agent.
 pub struct Hooks {
+    /// The server in use, asked every few seconds.
+    pub link: Box<dyn Fn() -> Option<Link> + Send + Sync>,
     /// The paired viewers' keys, while connections are accepted; empty otherwise.
     pub viewers: Box<dyn Fn() -> Vec<Key> + Send + Sync>,
     /// A viewer has called: run its session. On its own thread.
@@ -36,6 +39,19 @@ pub enum Reach {
     Ready,
     /// Tries again by itself.
     Failed(NoLine),
+}
+
+impl Reach {
+    /// None = no server.
+    pub fn in_words(&self) -> Option<String> {
+        Some(match self {
+            Reach::Off => return None,
+            Reach::NotNeeded => "Waiting for a paired computer".into(),
+            Reach::Connecting => "Connecting to the server…".into(),
+            Reach::Ready => "Ready: paired computers can reach this one from anywhere".into(),
+            Reach::Failed(e) => format!("Not reachable from anywhere: {e}"),
+        })
+    }
 }
 
 const LOOK: Duration = Duration::from_secs(5);
@@ -97,18 +113,13 @@ impl Doorman {
     }
 }
 
-#[derive(Default)]
-struct State {
-    link: Option<Link>,
-    reach: Reach,
-}
-
 pub struct Agent {
     identity: Arc<Identity>,
     hooks: Hooks,
-    state: Mutex<State>,
+    reach: Mutex<Reach>,
     doorman: Mutex<Doorman>,
     tunnels: Mutex<Vec<Weak<Carrier>>>,
+    asked: AtomicBool,
     /// Nudged when there is something to look at.
     stop: Arc<StopFlag>,
 }
@@ -121,13 +132,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 type Boxes = HashMap<Box32, (Key, Arc<Pair>)>;
 
 impl Agent {
-    pub fn start(identity: Arc<Identity>, link: Option<Link>, hooks: Hooks) -> std::io::Result<Arc<Agent>> {
+    pub fn start(identity: Arc<Identity>, hooks: Hooks) -> std::io::Result<Arc<Agent>> {
         let a = Arc::new(Agent {
             identity,
             hooks,
-            state: Mutex::new(State { link, reach: Reach::Off }),
+            reach: Mutex::default(),
             doorman: Mutex::new(Doorman::new(Instant::now())),
             tunnels: Mutex::default(),
+            asked: AtomicBool::new(false),
             stop: StopFlag::new(),
         });
         let me = a.clone();
@@ -136,17 +148,12 @@ impl Agent {
     }
 
     pub fn reach(&self) -> Reach {
-        lock(&self.state).reach.clone()
+        lock(&self.reach).clone()
     }
 
-    /// Another server, or none. Sessions that run go on.
-    pub fn set_link(&self, link: Option<Link>) {
-        lock(&self.state).link = link;
-        self.stop.nudge();
-    }
-
-    /// The paired viewers may have changed, or whether connections are accepted.
+    /// Something that the hooks say may have changed: asks now. Sessions that run go on.
     pub fn look(&self) {
+        self.asked.store(true, Ordering::SeqCst);
         self.stop.nudge();
     }
 
@@ -155,11 +162,8 @@ impl Agent {
     }
 
     fn now_is(&self, r: Reach) {
-        let new = {
-            let mut s = lock(&self.state);
-            std::mem::replace(&mut s.reach, r.clone()) != r
-        };
-        if new {
+        let was = std::mem::replace(&mut *lock(&self.reach), r.clone());
+        if was != r {
             (self.hooks.changed)();
         }
     }
@@ -178,10 +182,11 @@ impl Agent {
         let mut known = HashMap::new();
         let mut wait = Duration::from_secs(1);
         while !self.stop.is_stopped() {
-            let link = lock(&self.state).link.clone();
+            let link = (self.hooks.link)();
             let viewers = if link.is_some() { (self.hooks.viewers)() } else { Vec::new() };
+            let idle = if link.is_some() { Reach::NotNeeded } else { Reach::Off };
             let Some(link) = link.filter(|_| !viewers.is_empty()) else {
-                self.now_is(if lock(&self.state).link.is_some() { Reach::NotNeeded } else { Reach::Off });
+                self.now_is(idle);
                 wait = Duration::from_secs(1);
                 self.stop.nap(LOOK);
                 continue;
@@ -212,7 +217,7 @@ impl Agent {
                 }
                 Err(e) => e,
             };
-            if self.stop.is_stopped() || lock(&self.state).link.as_ref() != Some(&link) {
+            if self.stop.is_stopped() || (self.hooks.link)().as_ref() != Some(&link) {
                 wait = Duration::from_secs(1);
                 continue;
             }
@@ -236,15 +241,15 @@ impl Agent {
     fn watch(&self, line: &Arc<Line>, link: &Link, mut viewers: Vec<Key>, boxes: &Mutex<Boxes>, known: &mut HashMap<Key, Option<Arc<Pair>>>) {
         let mut looked = Instant::now();
         while !line.gone().is_stopped() && !self.stop.is_stopped() {
-            // `nap` ends early for `look` and `set_link`; the short step is for a connection that ended.
+            // The short step is for a connection that ended.
             self.stop.nap(Duration::from_millis(500));
-            if lock(&self.state).link.as_ref() != Some(link) {
-                return;
-            }
-            if looked.elapsed() < LOOK / 2 {
+            if !self.asked.swap(false, Ordering::SeqCst) && looked.elapsed() < LOOK / 2 {
                 continue;
             }
             looked = Instant::now();
+            if (self.hooks.link)().as_ref() != Some(link) {
+                return;
+            }
             let now = (self.hooks.viewers)();
             if now.is_empty() {
                 return;

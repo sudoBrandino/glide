@@ -205,3 +205,31 @@ fn addresses_never_sent_to() {
         assert_eq!(wire::may_send(&a), x["ok"].as_bool().unwrap(), "{a}");
     }
 }
+
+#[test]
+fn the_handover_message() {
+    use crate::protocol::{AwayServer, ClientMsg, HostMsg, MSG_AWAY_SERVER};
+    for v in list(&vectors()["handover"]) {
+        let (bytes, is) = (b(&v["message"]), &v["is"]);
+        let want = (!is.is_null()).then(|| match num(&is["state"]) {
+            0 => AwayServer::None,
+            1 => AwayServer::At(s(&is["link"]).into()),
+            _ => AwayServer::Off,
+        });
+        let host = match HostMsg::decode_slice(&bytes).unwrap() {
+            HostMsg::AwayServer(m) => Some(m),
+            m => {
+                assert_eq!(m, HostMsg::Unknown { msg_type: MSG_AWAY_SERVER });
+                None
+            }
+        };
+        let viewer = match ClientMsg::decode(&bytes) {
+            Ok(ClientMsg::AwayServer(m)) => Some(m),
+            r => r.map(|m| panic!("{m:?}")).ok(),
+        };
+        assert_eq!((&host, &viewer), (&want, &want), "{}", s(&v["message"]));
+        if let Some(m) = want {
+            assert!(bytes.starts_with(&HostMsg::AwayServer(m.clone()).encode()) && bytes.starts_with(&ClientMsg::AwayServer(m).encode()));
+        }
+    }
+}

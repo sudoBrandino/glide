@@ -24,14 +24,14 @@ fn server_program() -> &'static str {
     })
 }
 
-struct Server {
+pub(crate) struct Server {
     program: Child,
-    link: Link,
+    pub link: Link,
     config: std::path::PathBuf,
 }
 
 impl Server {
-    fn start(change: impl Fn(String) -> String) -> Server {
+    pub fn start(change: impl Fn(String) -> String) -> Server {
         let run = |args: &[&str]| String::from_utf8(Command::new(server_program()).args(args).output().unwrap().stdout).unwrap();
         let text = run(&["init", "https://meet.example.org", "--behind-proxy"]).replace("127.0.0.1:8080", "127.0.0.1:0").replace("[::]:3478", "127.0.0.1:0");
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -66,21 +66,24 @@ struct Host {
     agent: Arc<Agent>,
     paired: Arc<Mutex<Vec<[u8; 32]>>>,
     sessions: mpsc::Receiver<Session>,
+    link: Arc<Mutex<Option<Link>>>,
 }
 
 fn host(link: &Link, viewers: &[&Identity]) -> Host {
     let id = Identity::generate();
     let paired = Arc::new(Mutex::new(viewers.iter().map(|v| v.public()).collect::<Vec<_>>()));
     let (tx, sessions) = mpsc::channel();
-    let (p, tx) = (paired.clone(), Mutex::new(tx));
+    let at = Arc::new(Mutex::new(Some(link.clone())));
+    let (p, l, tx) = (paired.clone(), at.clone(), Mutex::new(tx));
     let hooks = Hooks {
+        link: Box::new(move || l.lock().unwrap().clone()),
         viewers: Box::new(move || p.lock().unwrap().clone()),
         session: Box::new(move |s, c, k| drop(tx.lock().unwrap().send((s, c, k)))),
         changed: Box::new(|| {}),
     };
-    let agent = Agent::start(Arc::new(id.clone()), Some(link.clone()), hooks).unwrap();
+    let agent = Agent::start(Arc::new(id.clone()), hooks).unwrap();
     until("the host waits", || agent.reach() == Reach::Ready);
-    Host { id, agent, paired, sessions }
+    Host { id, agent, paired, sessions, link: at }
 }
 
 impl Drop for Host {
@@ -123,7 +126,7 @@ fn carry(from: &TcpStream, to: &TcpStream, n: usize) {
 }
 
 /// Whether this computer has an address that two programs on it can reach each other by.
-fn has_a_network() -> bool {
+pub(crate) fn has_a_network() -> bool {
     let s = UdpSocket::bind("0.0.0.0:0").unwrap();
     s.connect("192.0.2.1:9").is_ok()
 }
@@ -186,7 +189,8 @@ fn only_for_paired_viewers() {
     h.paired.lock().unwrap().retain(|k| *k == viewer.public());
     h.agent.look();
     until("and no more", || call(&server.link, &stranger, &h.id.public(), &go()).err() == Some(NoCall::NotThere));
-    h.agent.set_link(None);
+    *h.link.lock().unwrap() = None;
+    h.agent.look();
     until("it is off", || h.agent.reach() == Reach::Off);
     assert_eq!(call(&server.link, &viewer, &h.id.public(), &go()).err(), Some(NoCall::NotThere));
 }
@@ -214,7 +218,8 @@ fn the_server_comes_and_goes() {
     until("the host notices", || matches!(h.agent.reach(), Reach::Failed(NoLine::Network(_))));
     assert!(matches!(call(&server.link, &viewer, &h.id.public(), &go()), Err(NoCall::Line(NoLine::Network(_)))));
     let again = Server::start(|t| t);
-    h.agent.set_link(Some(again.link.clone()));
+    *h.link.lock().unwrap() = Some(again.link.clone());
+    h.agent.look();
     until("the host waits at another", || h.agent.reach() == Reach::Ready);
     assert!(call(&again.link, &viewer, &h.id.public(), &go()).is_ok());
 }

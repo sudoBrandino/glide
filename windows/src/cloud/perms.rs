@@ -177,6 +177,8 @@ impl Permissions {
             MSG_USB_DETACH => true,
             MSG_USB_CAPS => !viewer && pt.get(1..5) == Some(&[0, 0, 0, 0][..]),
             MSG_USB_ATTACH..=MSG_USB_ACK => false,
+            // The two aren't paired.
+            MSG_AWAY_SERVER => false,
             MSG_FILE_PULL_RESULT if !viewer => p.files.to_viewer() || pt.get(1).is_some_and(|&s| s != 0),
             _ => true,
         }
