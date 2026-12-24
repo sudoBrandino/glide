@@ -279,32 +279,53 @@ pub fn wake_advice(cards: &[Card]) -> &'static str {
     }
 }
 
-/// The networks this computer is in.
+/// One IPv4 address of a network interface that is up.
 #[cfg(unix)]
-pub fn networks() -> Vec<Network> {
+pub struct Interface {
+    pub name: String,
+    pub ip: Ipv4Addr,
+    pub mask: Option<Ipv4Addr>,
+    pub loopback: bool,
+}
+
+#[cfg(unix)]
+pub fn interfaces() -> Vec<Interface> {
+    // SAFETY: `a` is null or an address of the list below; an AF_INET one is a sockaddr_in.
+    let ip = |a: *const libc::sockaddr| unsafe {
+        let family = a.as_ref()?.sa_family;
+        (i32::from(family) == libc::AF_INET).then(|| Ipv4Addr::from(u32::from_be((*a.cast::<libc::sockaddr_in>()).sin_addr.s_addr)))
+    };
     let mut out = Vec::new();
-    let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: getifaddrs fills a list that stays valid until freeifaddrs; every pointer in it is
-    // checked before it is read, and an AF_INET address is a sockaddr_in.
+    let mut list = std::mem::MaybeUninit::<*mut libc::ifaddrs>::uninit();
+    // SAFETY: when getifaddrs succeeds, it has set `list`, which stays valid until freeifaddrs. The last
+    // entry has no next one, and every name is a C string.
     unsafe {
-        if libc::getifaddrs(&mut first) != 0 {
+        if libc::getifaddrs(list.as_mut_ptr()) != 0 {
             return out;
         }
-        let ip = |a: *const libc::sockaddr| {
-            (!a.is_null() && i32::from((*a).sa_family) == libc::AF_INET)
-                .then(|| Ipv4Addr::from(u32::from_be((*a.cast::<libc::sockaddr_in>()).sin_addr.s_addr)))
-        };
+        let first = list.assume_init();
         let mut at = first;
         while let Some(a) = at.as_ref() {
-            let up = a.ifa_flags & libc::IFF_UP as u32 != 0 && a.ifa_flags & libc::IFF_LOOPBACK as u32 == 0;
-            if let (true, Some(own), Some(mask)) = (up, ip(a.ifa_addr), ip(a.ifa_netmask)) {
-                out.push(Network::from_mask(own, mask));
+            let is = |flag: libc::c_int| a.ifa_flags & flag as u32 != 0;
+            if let (true, Some(own)) = (is(libc::IFF_UP), ip(a.ifa_addr)) {
+                out.push(Interface {
+                    name: std::ffi::CStr::from_ptr(a.ifa_name).to_string_lossy().into_owned(),
+                    ip: own,
+                    mask: ip(a.ifa_netmask),
+                    loopback: is(libc::IFF_LOOPBACK),
+                });
             }
             at = a.ifa_next;
         }
         libc::freeifaddrs(first);
     }
     out
+}
+
+/// The networks this computer is in.
+#[cfg(unix)]
+pub fn networks() -> Vec<Network> {
+    interfaces().iter().filter(|i| !i.loopback).filter_map(|i| Some(Network::from_mask(i.ip, i.mask?))).collect()
 }
 
 #[cfg(windows)]
@@ -438,5 +459,13 @@ mod tests {
         assert!(wake_advice(&[card(CARD_WIRED, WAKE_OFF)]).contains("turned off on that computer"));
         assert!(wake_advice(&[card(CARD_WIFI, WAKE_UNKNOWN)]).contains("Wi-Fi"));
         assert!(wake_advice(&[card(CARD_WIRED, WAKE_ON), card(CARD_WIFI, WAKE_OFF)]).contains("switched off"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_systems_own_list_is_read() {
+        let all = interfaces();
+        assert!(all.iter().all(|i| !i.name.is_empty() && (i.loopback || !i.ip.is_loopback())));
+        assert!(networks().len() <= all.len());
     }
 }

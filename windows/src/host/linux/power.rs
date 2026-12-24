@@ -166,24 +166,7 @@ fn start(name: &'static str) -> Result<(), String> {
 
 /// The IPv4 addresses by network interface.
 fn addresses() -> Vec<(String, Ipv4Addr)> {
-    let mut out = Vec::new();
-    let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: as in `crate::power::networks`; the name is a C string in the same list.
-    unsafe {
-        if libc::getifaddrs(&mut first) != 0 {
-            return out;
-        }
-        let mut at = first;
-        while let Some(a) = at.as_ref() {
-            if !a.ifa_addr.is_null() && i32::from((*a.ifa_addr).sa_family) == libc::AF_INET && a.ifa_flags & libc::IFF_UP as u32 != 0 {
-                let ip = Ipv4Addr::from(u32::from_be((*a.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr));
-                out.push((std::ffi::CStr::from_ptr(a.ifa_name).to_string_lossy().into_owned(), ip));
-            }
-            at = a.ifa_next;
-        }
-        libc::freeifaddrs(first);
-    }
-    out
+    crate::power::interfaces().into_iter().map(|i| (i.name, i.ip)).collect()
 }
 
 /// Only real cards: they have a `device`. A bridge over one has the card's address, but not that.

@@ -328,8 +328,8 @@ enum CaptureCover {
     static func refresh() { for p in running { p.requestKeyframe() } }
 
     static func filter(_ display: SCDisplay, _ content: SCShareableContent) throws -> SCContentFilter {
-        let (on, black) = lock.withLock { (on, windows) }
-        guard on else { return SCContentFilter(display: display, excludingWindows: []) }
+        let (hidden, black) = lock.withLock { (on, windows) }
+        guard hidden else { return SCContentFilter(display: display, excludingWindows: []) }
         let me = getpid()
         guard let glide = content.applications.first(where: { $0.processID == me }) else {
             throw NSError(domain: "Glide", code: 2, userInfo: [NSLocalizedDescriptionKey: "macOS doesn't list Glide's windows"])

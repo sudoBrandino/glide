@@ -143,7 +143,8 @@ struct MacPowerDesk: PowerDesk {
     /// The black windows and the event tap need what a session needs anyway.
     var privacy: PrivacyFeatures {
         guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { return [] }
-        return [.available, .ignoresLocal].union(LockNow.protection)
+        let black: PrivacyFeatures = [.available, .ignoresLocal]
+        return black.union(LockNow.protection)
     }
 
     var cards: [PowerCard] {
