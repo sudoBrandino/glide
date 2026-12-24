@@ -26,7 +26,7 @@ use windows::Win32::Security::Authorization::SE_WINDOW_OBJECT;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::*;
-use windows::Win32::System::Threading::{GetCurrentThreadId, GetExitCodeProcess, WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, SetPriorityClass, WaitForSingleObject, HIGH_PRIORITY_CLASS, INFINITE};
 use windows::Win32::UI::Accessibility::FILTERKEYS;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
@@ -227,7 +227,7 @@ pub fn run() -> Result<u8> {
     // Before anything that another program can make last: it can keep the screen for as long as it likes. Also when only one
     // of them could be started. If somebody was allowed before, all stays as it was. The window can have crashed after it
     // had turned them on for good, for somebody who is allowed.
-    let runs = if off && !matches!(allowed, Ok(true)) { scm::turn_off_unused() } else { Ok(None) };
+    let runs = if off && !matches!(allowed, Ok(true)) { scm::turn_off_unused(true) } else { Ok(None) };
     drop(alone);
     if let Some(d) = desktop.filter(|_| !back) {
         d.give_back();
@@ -765,6 +765,11 @@ impl Ui {
 
 /// The second process, which was started on its own desktop.
 pub fn show() -> Result<bool> {
+    // Other programs that keep the PC busy shouldn't end set-up. What they can do all the same, `Watch` notices.
+    // SAFETY: this process.
+    if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) } {
+        log(BROKER, &format!("Set-up: priority: {e}"));
+    }
     let mut ui = Ui::new()?;
     let user = ui.user;
     // SAFETY: no pointers. The thread keeps this desktop.
@@ -774,13 +779,18 @@ pub fn show() -> Result<bool> {
     let mut pages = Pages::default();
     ui.show(pages.page())?;
     let start = Instant::now();
-    // SAFETY: no pointers.
-    while !unsafe { (user.SwitchDesktop)(own) }.as_bool() || !on_screen(user, own) {
+    let there = loop {
+        // SAFETY: no pointers.
+        let switched = unsafe { (user.SwitchDesktop)(own) }.as_bool();
+        let now = Instant::now();
+        if switched && on_screen(user, own) {
+            break now;
+        }
         if start.elapsed() > SWITCH {
             return Err(failed("the desktop doesn't come to the screen"));
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
+    };
     // SAFETY: this thread made the window.
     let _ = unsafe { (user.SetForegroundWindow)(ui.window) };
     let (to, from) = channel();
@@ -789,7 +799,7 @@ pub fn show() -> Result<bool> {
     } else {
         pages.stop(Over::Closed(Closed::Policy));
     }
-    let result = messages(&mut ui, &mut pages, own, &own_name, from);
+    let result = messages(&mut ui, &mut pages, (own, &own_name, there), from);
     // Not now? The process that waits for this one tries again.
     give_back(user, own);
     result.map(|_| pages.allowed())
@@ -809,14 +819,14 @@ fn listen(user: User32, window: HWND, to: Sender<Heard>) -> Result<()> {
     std::thread::Builder::new().name("service".into()).spawn(run).map(drop).map_err(|e| format!("thread: {e}"))
 }
 
-/// Until the person closes the window.
-fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Receiver<Heard>) -> Result<()> {
+/// Until the person closes the window. With its desktop, what that is called, and since when it is on the screen.
+fn messages(ui: &mut Ui, pages: &mut Pages, (own, own_name, there): (HDESK, &str, Instant), from: Receiver<Heard>) -> Result<()> {
     let user = ui.user;
     // SAFETY: this thread made the window.
     if unsafe { (user.SetTimer)(ui.window, 1, LOOK, std::ptr::null()) } == 0 {
         return Err(failed("a timer"));
     }
-    let (start, mut watch) = (Instant::now(), Watch::default());
+    let (start, mut watch) = (Instant::now(), Watch::new(there));
     let (mut conn, mut over, mut unread): (Option<Arc<Conn>>, Option<Instant>, Option<Instant>) = (None, None, None);
     loop {
         ui.show(pages.page())?;
@@ -834,8 +844,8 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
             }
             if !pages.allowed() {
                 // Not only when somebody has read this page. The process that waits for this one makes sure of it, and says
-                // which one doesn't stop.
-                std::thread::spawn(|| scm::turn_off_unused().map_err(|e| log(BROKER, &format!("Set-up: {e}"))));
+                // which one doesn't stop. Only that one knows whether they were off before.
+                std::thread::spawn(|| scm::turn_off_unused(false).map_err(|e| log(BROKER, &format!("Set-up: {e}"))));
             }
             if pages.covered() {
                 // For the reason, and so that nobody goes on with something false.
@@ -850,20 +860,36 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
         }
         let mut m = MSG::default();
         // SAFETY: a valid structure, and this thread's own window.
+        if unsafe { (user.GetMessageW)(&mut m, HWND::default(), 0, 0) } <= 0 {
+            return Err(failed("messages"));
+        }
+        let (mut say, mut close) = (vec![], false);
+        // With every message, and before it counts: a key can come from what somebody has just seen elsewhere.
+        let before = Instant::now();
+        let mine = on_screen(user, own);
+        let (look, missed) = watch.look(mine, pages.ready(), (before, Instant::now()));
+        if !pages.over() {
+            let covered = Leave::Because(Over::Closed(Closed::Covered));
+            match look {
+                Look::Nothing => {}
+                Look::Tell(m) => say.push(m),
+                Look::Covered => say.extend(pages.leave(covered, before)),
+            }
+            // One that it can open is neither Windows' own nor, a moment later, this one.
+            if !mine && elsewhere(user, own_name) {
+                say.extend(pages.leave(covered, before));
+            }
+            say.extend(pages.unwatched(missed, before));
+        }
+        // SAFETY: a valid structure, and this thread's own window.
         unsafe {
-            if (user.GetMessageW)(&mut m, HWND::default(), 0, 0) <= 0 {
-                return Err(failed("messages"));
-            }
             ui.keep_keys();
-            if ui.ignores(&m, on_screen(user, own)) {
-                continue;
-            }
             // Esc is the way back from the Ctrl+Alt+Del screen. Pressed twice, it mustn't end set-up.
-            if matches!(m.message, WM_KEYDOWN | WM_KEYUP) && m.wParam.0 == VK_ESCAPE.0 as usize {
-                continue;
-            }
-            // Windows would take it for *Continue* on every button. Kept down, it mustn't answer the next page too.
-            if m.message == WM_KEYDOWN && m.wParam.0 == VK_RETURN.0 as usize {
+            let esc = matches!(m.message, WM_KEYDOWN | WM_KEYUP) && m.wParam.0 == VK_ESCAPE.0 as usize;
+            if ui.ignores(&m, mine) || esc {
+                // Nothing.
+            } else if m.message == WM_KEYDOWN && m.wParam.0 == VK_RETURN.0 as usize {
+                // Windows would take it for *Continue* on every button. Kept down, it mustn't answer the next page too.
                 if m.lParam.0 & (1 << 30) == 0 {
                     let close = ui.control(CLOSE) == Some((user.GetFocus)());
                     EVENTS.with_borrow_mut(|v| v.push(Event::Command(if close { CLOSE } else { CONTINUE }, 0)));
@@ -873,7 +899,6 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
                 (user.DispatchMessageW)(&m);
             }
         }
-        let (mut say, mut close) = (vec![], false);
         for e in EVENTS.with_borrow_mut(std::mem::take) {
             match e {
                 Event::Command(CLOSE, CLICKED | AGAIN) => close = true,
@@ -903,20 +928,11 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
         if close && pages.over() {
             return Ok(());
         }
-        let covered = Leave::Because(Over::Closed(Closed::Covered));
         if !pages.over() {
-            let now = on_screen(user, own);
-            match watch.look(now, pages.ready()) {
-                Look::Nothing => {}
-                Look::Tell(m) => say.push(m),
-                Look::Covered => say.extend(pages.leave(covered, Instant::now())),
-            }
+            // An attempt can have failed now.
+            say.extend(pages.unwatched(false, Instant::now()));
             if !pages.ready() && start.elapsed() > READY {
                 pages.stop(Over::NoService);
-            }
-            // One that it can open is neither Windows' own nor, a moment later, this one.
-            if !now && elsewhere(user, own_name) {
-                say.extend(pages.leave(covered, Instant::now()));
             }
             if close {
                 say.extend(pages.leave(Leave::Person, Instant::now()));

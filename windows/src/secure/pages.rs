@@ -27,8 +27,10 @@ pub enum Over {
     Closed(Closed),
     /// The service isn't there, or ended in the middle.
     NoService,
-    /// The same, or it says nothing, after a code was right. It can have allowed the computer.
+    /// The same, or it says nothing, after a code was sent. It can have allowed the computer.
     Unsure,
+    /// Nobody has looked for a while what is on the screen, see `Watch`.
+    Unwatched,
 }
 
 /// Why the window wants to end. The service has the last word: it can have allowed the computer a moment before.
@@ -57,6 +59,8 @@ pub struct Pages {
     n: u32,
     /// It waits for the service's last word, since then.
     leaving: Option<(Leave, Instant)>,
+    /// Nobody has looked for a while what is on the screen, so something else can have shown a code.
+    missed: bool,
     /// Nothing is left to show.
     gone: bool,
 }
@@ -112,7 +116,7 @@ const PROMPTS_MEANS: &str = "Whoever uses that computer can then install softwar
 impl Default for Pages {
     fn default() -> Pages {
         let none = Permissions::default();
-        Pages { step: Step::Opening, account: String::new(), already: vec![], mine: 0, others: 0, may: none, given: none, code: String::new(), n: 0, leaving: None, gone: false }
+        Pages { step: Step::Opening, account: String::new(), already: vec![], mine: 0, others: 0, may: none, given: none, code: String::new(), n: 0, leaving: None, missed: false, gone: false }
     }
 }
 
@@ -157,8 +161,8 @@ impl Pages {
         if self.over() || self.gone {
             return;
         }
-        // Before that the service always says that the code was right.
-        let unsure = matches!(self.step, Step::Compares { .. });
+        // What the service said after the code can have been lost.
+        let unsure = self.sent();
         self.step = Step::Over(match (self.leaving.take(), why) {
             (_, Over::NoService) if unsure => Over::Unsure,
             (Some((Leave::Because(first), _)), _) => first,
@@ -179,6 +183,19 @@ impl Pages {
         // Nobody can have been allowed yet.
         self.leave_now(None);
         None
+    }
+
+    /// After each look, with what `Watch` says of the time before it, and after what the service said. Until a code has been
+    /// typed, that ends set-up. A code that was typed before belongs to the right computer, so that attempt goes on. But no
+    /// other one may follow. Some: as in `leave`.
+    pub fn unwatched(&mut self, missed: bool, now: Instant) -> Option<FromWindow> {
+        self.missed |= missed;
+        if self.missed && !self.sent() { self.leave(Leave::Because(Over::Unwatched), now) } else { None }
+    }
+
+    /// A code was typed, and the attempt isn't over.
+    fn sent(&self) -> bool {
+        matches!(self.step, Step::Sent { .. } | Step::Compares { .. })
     }
 
     fn leave_now(&mut self, service: Option<Closed>) {
@@ -217,7 +234,7 @@ impl Pages {
 
     /// Something else can still be on the screen, and the person has to see why it is over.
     pub fn covered(&self) -> bool {
-        matches!(self.step, Step::Over(Over::Closed(Closed::Covered) | Over::Unsure))
+        matches!(self.step, Step::Over(Over::Closed(Closed::Covered) | Over::Unsure | Over::Unwatched))
     }
 
     /// The person ticks a box, or takes the tick away.
@@ -341,11 +358,16 @@ impl Pages {
 
 /// What the window finds out about the screen, and what the service knows of it. An administrator's program can't tell Windows'
 /// own desktop from one that a program closed to administrators. Only the service can, through its helper.
-#[derive(Default)]
 pub struct Watch {
     /// The service has heard that something else is there.
     told: bool,
+    /// Just before the last look.
+    last: Instant,
 }
+
+/// The window looks about every 100 ms. Any program can keep all processors busy, so that the window has to wait. In a longer
+/// time than this, something else could have been on the screen that nobody has seen.
+const UNSEEN: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Look {
@@ -356,8 +378,21 @@ pub enum Look {
 }
 
 impl Watch {
-    /// `mine`: the window's own desktop is on the screen. `ready`: the service hears what the window says.
-    pub fn look(&mut self, mine: bool, ready: bool) -> Look {
+    /// `at`: the window's own desktop is on the screen since then.
+    pub fn new(at: Instant) -> Self {
+        Self { told: false, last: at }
+    }
+
+    /// `mine`: the window's own desktop is on the screen. `ready`: the service hears what the window says. `before` and `after`:
+    /// when Windows was asked. The second answer: whether something can have been there since the last look, for
+    /// `Pages::unwatched`.
+    pub fn look(&mut self, mine: bool, ready: bool, (before, after): (Instant, Instant)) -> (Look, bool) {
+        let missed = after.duration_since(self.last) > UNSEEN;
+        self.last = before;
+        (self.tell(mine, ready), missed)
+    }
+
+    fn tell(&mut self, mine: bool, ready: bool) -> Look {
         // Nobody can say what that was. A program could show a false set-up with a code of its own, and be gone again.
         if !ready {
             return if mine { Look::Nothing } else { Look::Covered };
@@ -416,6 +451,7 @@ fn over(why: Over) -> &'static str {
     match why {
         Over::NoService => "Glide's service on this PC doesn't answer. Restart the PC and try again.",
         Over::Unsure => "Glide's service on this PC stopped answering. Restart the PC, and look in Glide's settings whether the other computer is allowed.",
+        Over::Unwatched => "This PC was so busy for a moment that Glide couldn't watch the screen. A program may have imitated this window, so don't use a code that you saw there. Close other programs and try again.",
         Over::Closed(c) => match c {
             Closed::NotAtThePc => "This works only while you are signed in at the PC itself, and it isn't locked.",
             Closed::Policy => "Whoever manages this PC doesn't allow it.",
@@ -524,18 +560,76 @@ mod tests {
     fn something_else_on_the_screen_is_told_or_ends_it() {
         let (gone, back) = (Look::Tell(FromWindow::Screen { mine: false }), Look::Tell(FromWindow::Screen { mine: true }));
         // The service is there: at once, and once.
-        let mut w = Watch::default();
-        assert_eq!([w.look(true, false), w.look(true, true), w.look(false, true), w.look(false, true), w.look(true, true), w.look(true, true)], [Look::Nothing, Look::Nothing, gone, Look::Nothing, back, Look::Nothing]);
+        let now = Instant::now();
+        let mut w = Watch::new(now);
+        let mut look = |mine, ready| w.look(mine, ready, (now, now)).0;
+        assert_eq!([look(true, false), look(true, true), look(false, true), look(false, true), look(true, true), look(true, true)], [Look::Nothing, Look::Nothing, gone, Look::Nothing, back, Look::Nothing]);
         // It hasn't answered yet: nobody could say what is there.
-        assert_eq!(Watch::default().look(false, false), Look::Covered);
+        assert_eq!(Watch::new(now).look(false, false, (now, now)), (Look::Covered, false));
     }
 
-    fn compares() -> Pages {
+    /// A program can keep the window waiting, and be on the screen just then.
+    #[test]
+    fn a_look_that_comes_late_is_noticed() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut w = Watch::new(start);
+        // From just before one look to just after the next: also if the window had to wait in the middle of one.
+        for (before, after, missed) in [(100, 100, false), (400, 400, false), (650, 701, true), (900, 950, false), (1000, 1201, true), (1300, 1300, false), (1601, 1601, true), (1700, 1700, false)] {
+            assert_eq!(w.look(true, true, (at(before), at(after))), (Look::Nothing, missed), "{before}");
+        }
+        // What is there is told all the same.
+        assert_eq!(w.look(false, true, (at(3000), at(3000))), (Look::Tell(FromWindow::Screen { mine: false }), true));
+    }
+
+    #[test]
+    fn nobody_types_a_code_after_a_time_without_a_look() {
+        let (now, no_name) = (Instant::now(), |_: &str| unreachable!());
+        let busy = |p: &Pages| p.over() && p.covered() && !p.allowed() && format!("{:?}", p.page()).contains("so busy");
+        // The service isn't there yet: at once.
+        let mut p = Pages::default();
+        assert_eq!((p.unwatched(false, now), p.over(), p.unwatched(true, now)), (None, false, None));
+        assert!(busy(&p));
+        // Nobody asks yet, or the code is typed just now.
+        for asked in [false, true] {
+            let mut p = open();
+            if asked {
+                asks(&mut p, 1);
+                p.tick(Tick::Lock);
+                p.type_code("123456");
+            }
+            assert_eq!((p.unwatched(false, now), p.unwatched(true, now), p.go_on()), (None, Some(FromWindow::Cancel), None));
+            p.told(ToWindow::Closed(Closed::Cancelled), no_name);
+            assert!(busy(&p));
+        }
+        // It was typed before: that attempt can still succeed, but no other one may follow.
+        for mut p in [sent(), compares()] {
+            assert_eq!((p.unwatched(true, now), p.unwatched(false, now)), (None, None));
+            p.told(ToWindow::Done { n: 1 }, no_name);
+            assert_eq!((p.unwatched(false, now), p.allowed()), (None, true));
+        }
+        for mut p in [sent(), compares()] {
+            p.unwatched(true, now);
+            p.told(ToWindow::Failed { n: 1, why: Failure::NotConfirmed }, no_name);
+            // Also if the next computer is already there.
+            asks(&mut p, 2);
+            assert_eq!(p.unwatched(false, now), Some(FromWindow::Cancel));
+            p.told(ToWindow::Closed(Closed::Cancelled), no_name);
+            assert!(busy(&p));
+        }
+    }
+
+    fn sent() -> Pages {
         let mut p = open();
         asks(&mut p, 1);
         p.tick(Tick::Lock);
         p.type_code("123456");
         p.go_on().unwrap();
+        p
+    }
+
+    fn compares() -> Pages {
+        let mut p = sent();
         p.told(ToWindow::Compare { n: 1 }, |_| unreachable!());
         p
     }
@@ -569,7 +663,12 @@ mod tests {
                 assert!(!p.over() && !p.gone());
                 silent(&mut p, now);
                 assert_eq!((title(&p), p.gone()), ("Set-up was interrupted", false));
-                // Before a code was right, nobody can have been allowed.
+                // The code was sent, but the window has read no answer: the same.
+                let mut p = sent();
+                p.leave(why, now);
+                silent(&mut p, now);
+                assert_eq!((title(&p), p.gone()), ("Set-up was interrupted", false));
+                // Before a code was sent, nobody can have been allowed.
                 let mut p = open();
                 asks(&mut p, 1);
                 p.leave(why, now);

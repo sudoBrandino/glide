@@ -700,8 +700,10 @@ try {
     function Press([string]$Keys) { Start-Sleep -Milliseconds 1300; $null = Probe admin 'set-up-keys', $Keys }
     function Get-Screen { (Probe admin 'on-screen')[0] }
     # A program with the user's ordinary rights shows a desktop of its own for less than a second. Then Windows goes back.
-    function Show-ShortCover {
+    # `-Busy`: meanwhile it keeps every processor busy, with the highest priority that it may take. Then nobody else can look.
+    function Show-ShortCover([switch]$Busy) {
         $out = "$work\short-cover.txt"
+        if ($Busy) { New-Item "$work\busy.txt" | Out-Null }
         Remove-Item $out, "$work\cover.txt" -ErrorAction SilentlyContinue
         Copy-Item "$work\secure-probe.exe" $program
         $a = New-ScheduledTaskAction -Execute "$program\secure-probe.exe" -Argument "$work\cover.txt short-cover $((Get-Process -Id $PID).SessionId)"
@@ -710,6 +712,7 @@ try {
         $null = Wait-For { (Test-Path "$work\cover.txt") -and (Get-Content "$work\cover.txt") -match 'done|panicked' }
         Unregister-ScheduledTask glidecover -Confirm:$false
         $null = Wait-For { Remove-Item "$program\secure-probe.exe" -ErrorAction SilentlyContinue; -not (Test-Path "$program\secure-probe.exe") }
+        Remove-Item "$work\busy.txt" -ErrorAction SilentlyContinue
         , @(Get-Content $out, "$work\cover.txt" -ErrorAction SilentlyContinue)
     }
     function Stop-Window { Get-CimInstance Win32_Process -Filter "Name='glide-secure.exe'" | Where-Object CommandLine -like '*--setup-window' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force } }
@@ -803,6 +806,20 @@ try {
     Press '|$'
     Check 'after Cancel all is as before' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5 -and (Get-Services) -eq 'Running Automatic, Running Automatic' -and (Get-Allowed).Count -eq 1) "$($w.ExitCode) $(Get-Services) $((Get-Allowed).Count)"
 
+    # The same when set-up ends by itself, and Windows doesn't say whether they are on.
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $rights = ((sc.exe sdshow GlideSecureBroker) -join '').Trim()
+    sc.exe sdset GlideSecureBroker ($rights -replace '^D:', 'D:(D;;CC;;;BA)') | Out-Null
+    $null = Show-ShortCover
+    $r = Wait-Page 'Something else was on the screen' 'unsure'
+    $good = Wait-For { (Get-Log) -match 'Set-up: GlideSecureBroker: ' }
+    Start-Sleep 2
+    sc.exe sdset GlideSecureBroker $rights | Out-Null
+    Check 'who was allowed before keeps that, also when Windows gives no answer about the services' ($good -and $r -match 'Something else' -and (Get-Services) -eq 'Running Automatic, Running Automatic') ($r + (Get-Services) + ((Get-Log) -match 'Set-up'))
+    Press '$'
+    Check 'then it goes, and they still run' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5 -and (Get-Services) -eq 'Running Automatic, Running Automatic') "$($w.ExitCode) $(Get-Services)"
+
     # The service hangs, so nobody can look what is on the screen.
     $h = Suspend-It (Get-ServicePid GlideSecure)
     $w = Start-SetUp
@@ -852,6 +869,25 @@ try {
     $r = Wait-Page 'Something else was on the screen' 'covered-short'
     Check 'a program without rights that shows something for a moment ends set-up' ($r -match 'Something else was on the screen' -and $r -contains 'on the screen: true' -and $c -contains 'covered: true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
     Check 'the field for the code is gone, and nobody is allowed' (-not ($r -match '^Edit') -and -not (Get-Allowed).Count) $r
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+    Press '$'
+    Check 'then it goes' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5) $w.ExitCode
+
+    # The same, and it keeps the window from looking meanwhile. A PC that is only busy ends nothing.
+    Set-Off
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $p = Start-Pairing
+    $null = Wait-Page 'What may this computer do' 'asks'
+    $c = Start-Probe admin 'busy', '5'
+    $null = $c.Process.WaitForExit(20000)
+    $r = Wait-Page 'What may this computer do' 'asks'
+    Check 'a PC that is busy for a while ends no set-up' ($r -match 'What may this computer do' -and (Peek-Probe $c) -contains 'done') ($r + (Peek-Probe $c))
+    $c = Show-ShortCover -Busy
+    $r = Wait-Page 'Something else was on the screen|so busy for a moment' 'covered-busy'
+    Check 'nor can it hide behind a busy PC' ($r -match 'Something else was on the screen|so busy for a moment' -and $c -contains 'covered: true' -and $c -contains 'priority: true true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
+    Write-Host "    it says: $($r -match 'Something else was on the screen|so busy for a moment')"
+    Check 'nobody is allowed then' (-not ($r -match '^Edit') -and -not (Get-Allowed).Count) $r
     if (-not $p.Process.HasExited) { $p.Process.Kill() }
     Press '$'
     Check 'then it goes' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5) $w.ExitCode

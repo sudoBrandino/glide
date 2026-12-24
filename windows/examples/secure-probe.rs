@@ -118,6 +118,11 @@ mod probe {
             // The name of the desktop on the screen.
             ["on-screen"] => say(input_desktop()),
             // Puts another desktop on the screen, which administrators can open, or can't ("closed"). "keep": and again and again.
+            ["busy", seconds] => {
+                busy(false);
+                say("busy");
+                std::thread::sleep(Duration::from_secs(seconds.parse().unwrap()));
+            }
             ["cover", how, seconds] => cover(*how == "open", *how == "keep", false, Duration::from_secs(seconds.parse().unwrap())),
             ["cover", how, seconds, "held"] => cover(*how == "open", *how == "keep", true, Duration::from_secs(seconds.parse().unwrap())),
             // How two pictures differ, each by its folder and its number there, or `last` for the last one.
@@ -1042,6 +1047,8 @@ mod probe {
     }
 
     const KEY: &str = r"C:\secure-probe\key.txt";
+    /// If this file is there, the short cover keeps the PC busy.
+    const BUSY: &str = r"C:\secure-probe\busy.txt";
     const SHORT_COVER: &str = r"C:\secure-probe\short-cover.txt";
     /// The names of desktops to try.
     const DESKTOP: &str = r"C:\secure-probe\desktop.txt";
@@ -1085,11 +1092,34 @@ mod probe {
         }
     }
 
+    /// Keeps every processor busy until this program ends. `first`: with the highest priority that every program may take, so
+    /// that others have to wait, and this one doesn't.
+    fn busy(first: bool) {
+        let up = || unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+        if first {
+            let class = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
+            say(format!("priority: {} {}", class.is_ok(), up().is_ok()));
+        }
+        for _ in 0..2 * std::thread::available_parallelism().map_or(4, |n| n.get()) {
+            std::thread::spawn(move || {
+                if first {
+                    let _ = up();
+                }
+                loop {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+    }
+
     /// In the place of the program that locks the PC, with the ordinary rights of the user: shows another desktop, which
     /// administrators can't open, for less than a second.
     pub fn short_cover() {
         OUT.set(std::fs::File::create(SHORT_COVER).unwrap()).unwrap();
         rights();
+        if std::path::Path::new(BUSY).exists() {
+            busy(true);
+        }
         cover(false, false, false, Duration::from_millis(700));
         say("done");
     }

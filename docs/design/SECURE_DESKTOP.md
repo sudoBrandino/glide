@@ -421,6 +421,10 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
     bring up a prompt for an administrator, and show its copy right before or after. So a Ctrl+Alt+Del that comes too early
     ends set-up too, and so does the prompt of another program. The person can start again. The window ends it itself
     until the service answers, and after that the service does.
+  - The window looks with every message, and at least about every 100 ms. Any program can keep all processors busy, so that the
+    window has to wait, and show its copy just then. So more than 300 ms without a look count like something else on the
+    screen. While the codes are compared, the attempt goes on, but no other one may follow it. The window has a high
+    priority, so that a PC that is only busy doesn't end set-up *(tests on Server 2022 and 2025)*.
   - **While the codes are compared,** the helper has to see `Winlogon` before the window is back. If it saw anything else
     before that, or for more than a second after it, or nobody could tell for ten seconds, set-up is over. If the window can
     open the other desktop itself, it is over at once. Once the window was off the screen, an attempt that

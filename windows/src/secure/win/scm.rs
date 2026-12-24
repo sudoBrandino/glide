@@ -204,9 +204,11 @@ pub fn keep_on() -> Result<()> {
     both(CHANGE)?.iter().try_for_each(|s| change(s, SERVICE_AUTO_START))
 }
 
-/// `turn_off`, unless somebody is allowed by now. If Windows doesn't say, they go off.
-pub fn turn_off_unused() -> Result<Option<&'static str>> {
-    if are_off().unwrap_or(true) { turn_off() } else { Ok(None) }
+/// `turn_off`, unless somebody is allowed by now. `were_off`: they were off before set-up. Then they also go off if Windows
+/// doesn't say. If not, somebody who was allowed before would lose access.
+pub fn turn_off_unused(were_off: bool) -> Result<Option<&'static str>> {
+    let off = are_off().or_else(|e| if were_off { Ok(true) } else { Err(e) })?;
+    if off { turn_off() } else { Ok(None) }
 }
 
 /// As the installer left them. It returns once both have stopped, or gives up and says which one still runs.
