@@ -1366,6 +1366,55 @@ mod tests {
         assert_eq!(got, vec![Action::Connect { id: "b".into(), view_only: false }], "not the one that was selected before");
     }
 
+    /// A button held for long still works when it is released, as everywhere on Windows, and how
+    /// far apart the clicks of a double-click may be is what Windows says.
+    #[test]
+    fn slow_clicks_count() {
+        for (speed, gap, want) in [(500, 0.7, 0), (900, 0.7, 1)] {
+            let (mut w, mut v) = (Window::new(DARK, (980.0, 680.0), 1.0), view());
+            w.surface.set_double_click(std::time::Duration::from_millis(speed));
+            w.settle(|ui| _ = v.ui(ui));
+            let at = w.place(row_id("b")).left_center() + vec2(80.0, 0.0);
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                for (i, e) in click(at, egui::PointerButton::Primary).into_iter().enumerate() {
+                    w.frame(if i == 0 { gap - 0.1 } else { 0.05 }, e, |ui| out.extend(v.ui(ui)));
+                }
+            }
+            assert_eq!(out.len(), want, "{speed} ms");
+        }
+        let (mut w, mut v) = (Window::new(DARK, (980.0, 680.0), 1.0), view());
+        w.settle(|ui| _ = v.ui(ui));
+        let at = w.place(row_id("b").with("connect")).center();
+        let mut out = Vec::new();
+        for e in click(at, egui::PointerButton::Primary) {
+            w.frame(3.0, e, |ui| out.extend(v.ui(ui)));
+        }
+        assert_eq!(out, [Action::Connect { id: "b".into(), view_only: false }]);
+    }
+
+    /// Tab goes round the form's own fields and buttons, and nothing one can't see.
+    #[test]
+    fn tab_stays_on_what_a_sheet_shows() {
+        let (mut w, mut v) = (Window::new(DARK, (980.0, 680.0), 1.0), view());
+        w.settle(|ui| _ = v.ui(ui));
+        press(&mut w, &mut v, vec![key(Key::N, Modifiers::COMMAND)]);
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            press(&mut w, &mut v, vec![key(Key::Tab, Modifiers::NONE)]);
+            let mut now = None;
+            w.frame(0.05, Vec::new(), |ui| {
+                v.ui(ui);
+                now = ui.memory(|m| m.focused());
+            });
+            let now = now.expect("something has the focus");
+            assert!(w.place(now).width() < 900.0, "the whole window has the focus");
+            seen.push(now);
+        }
+        // Address, name, more options, cancel, add.
+        assert_eq!(seen[0], seen[5]);
+    }
+
     #[test]
     fn a_question_is_answered_no_by_default() {
         for (keys, want) in [

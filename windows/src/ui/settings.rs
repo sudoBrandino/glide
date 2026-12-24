@@ -867,7 +867,7 @@ impl<'a, 'b> Card<'a, 'b> {
         self.row(30.0, |ui, r| {
             let mid = r.top() + 15.0;
             w::text(ui.painter(), pos2(r.left(), mid), Align2::LEFT_CENTER, name, Type::Body, c.muted);
-            let label = if copied { "Copied".to_string() } else { format!("Copy {}", name.to_lowercase()) };
+            let label = if copied { "Copied".to_string() } else { format!("Copy {}", name[..1].to_lowercase() + &name[1..]) };
             let at = Rect::from_min_size(pos2(r.right() - 32.0, r.top() - 1.0), vec2(32.0, 32.0));
             clicked = w::icon_button(ui, id(key), at, Some(if copied { icons::CHECK } else { icons::COPY }), &label, true, false).clicked();
             let t = w::text_in(ui.painter(), pos2(r.left() + 104.0, mid), Align2::LEFT_CENTER, value, Type::Mono, c.text, r.width() - 104.0 - 44.0);
