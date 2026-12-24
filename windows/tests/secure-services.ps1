@@ -2,7 +2,8 @@
 # Windows, and what other programs on the PC can do to them. Nothing of this is in a release yet.
 #
 # For a throwaway Windows machine, run as administrator in the session at its screen: it installs
-# services, adds a user, changes policies, shows administrator prompts and locks the screen at the end.
+# services, adds a user, signs it in to a second session, changes policies, shows administrator prompts and
+# locks the screen at the end.
 #
 #   secure-services.ps1 -Dir folder\with\glide-secure.exe\and\secure-probe.exe
 param([Parameter(Mandatory)][string]$Dir)
@@ -38,6 +39,7 @@ if ($env:GITHUB_ACTIONS) { "::add-mask::$secret" }
 $password = ConvertTo-SecureString $secret -AsPlainText -Force
 New-LocalUser glidetest -Password $password | Out-Null
 Add-LocalGroupMember -Group Users -Member glidetest
+Add-LocalGroupMember -Group 'Remote Desktop Users' -Member glidetest
 $user = [pscredential]::new('glidetest', $password)
 $userSid = (Get-LocalUser glidetest).SID.Value
 
@@ -53,9 +55,44 @@ foreach ($s in 'GlideSecure', 'GlideSecureBroker') {
     sc.exe failureflag $s 1 | Out-Null
 }
 
+# Signs the test user in, in a session of its own beside the one at the screen: by Remote Desktop from this PC
+# to itself.
+function Start-Session {
+    $t = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+    Set-ItemProperty $t fDenyTSConnections 0
+    Set-ItemProperty "$t\WinStations\RDP-Tcp" UserAuthentication 0
+    # This PC's own certificate is one that nobody vouches for, and nobody is here to answer the question.
+    New-Item 'HKCU:\Software\Microsoft\Terminal Server Client' -Force | Out-Null
+    Set-ItemProperty 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0 -Type DWord
+    cmdkey.exe /generic:TERMSRV/127.0.0.2 /user:"$env:COMPUTERNAME\glidetest" /pass:$secret | Out-Null
+    Start-Process mstsc.exe -ArgumentList '/v:127.0.0.2', '/w:800', '/h:600'
+    if (-not (Wait-For { Get-UserSession } 90)) { query.exe session; throw 'no second session' }
+    cmdkey.exe /delete:TERMSRV/127.0.0.2 | Out-Null
+}
+function Get-UserSession { $m = [regex]::Match((query.exe session) -join "`n", 'glidetest\s+(\d+)\s+Active'); if ($m.Success) { [int]$m.Groups[1].Value } }
+
 # Starts the probe; Read-Probe waits for it. Its lines are always an array, also a single one (`,`).
+#   admin   the account at the screen, in its session
+#   there   the test user, in its own session
+#   user    the test user's account, but in the session at the screen
 function Start-Probe([string]$As, [string[]]$Do) {
     $out = "$work\$([guid]::NewGuid().ToString('N')).txt"
+    if ($As -eq 'there') {
+        $task = Split-Path $out -LeafBase
+        $a = New-ScheduledTaskAction -Execute "$work\secure-probe.exe" -Argument ((@($out) + @($Do | ForEach-Object { "`"$_`"" })) -join ' ') -WorkingDirectory $work
+        Register-ScheduledTask $task -Action $a -Principal (New-ScheduledTaskPrincipal -UserId glidetest -LogonType Interactive) | Out-Null
+        Start-ScheduledTask $task
+        # Its process, or None if it is over already.
+        $found = @{ P = $null }
+        $null = Wait-For {
+            $found.P = Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object { (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").CommandLine -match $task } | Select-Object -First 1
+            $found.P -or ((Test-Path $out) -and (Get-Item $out).Length)
+        }
+        Unregister-ScheduledTask $task -Confirm:$false
+        $p = $found.P
+        if (-not $p) { $p = [pscustomobject]@{ HasExited = $true }; $p | Add-Member ScriptMethod WaitForExit { $true }; $p | Add-Member ScriptMethod Kill { } }
+        return [pscustomobject]@{ Process = $p; Out = $out }
+    }
     $a = @{ FilePath = "$work\secure-probe.exe"; ArgumentList = @($out) + @($Do | ForEach-Object { "`"$_`"" }); WorkingDirectory = $work; PassThru = $true }
     if ($As -eq 'user') { $a.Credential = $user }
     [pscustomobject]@{ Process = Start-Process @a; Out = $out }
@@ -73,7 +110,8 @@ function Peek-Probe($P) {
     $f = [IO.File]::Open($P.Out, 'Open', 'Read', 'ReadWrite,Delete')
     try { , @([IO.StreamReader]::new($f).ReadToEnd() -split "`n" | Where-Object { $_ }) } finally { $f.Dispose() }
 }
-function Test-Up { (Get-Service GlideSecure).Status -eq 'Running' -and (Get-Service GlideSecureBroker).Status -eq 'Running' -and [IO.Directory]::GetFiles('\\.\pipe\') -contains $pipeA }
+# The broker answers, so it has the service's word on who is signed in.
+function Test-Up { (Get-Service GlideSecure).Status -eq 'Running' -and (Get-Service GlideSecureBroker).Status -eq 'Running' -and (Probe admin 'status')[0] -like 'list:*' }
 function Start-Both { Start-Service GlideSecureBroker; if (-not (Wait-For { Test-Up })) { Show-Log; throw 'the services are not up' } }
 function Stop-Both { Stop-Service GlideSecure -Force; if (-not (Wait-For { (Get-Service GlideSecure).Status -eq 'Stopped' -and (Get-Service GlideSecureBroker).Status -eq 'Stopped' })) { throw 'the services do not stop' } }
 function Get-Log { @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $begin } -ErrorAction SilentlyContinue | Where-Object ProviderName -like 'GlideSecure*' | Sort-Object TimeCreated | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.ProviderName): $($_.Properties[0].Value)" }) }
@@ -131,10 +169,32 @@ try {
         $r = Probe user 'process', (Get-ServicePid $s)
         Check "a user and the process of $s" ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
     }
+    foreach ($c in 'stop GlideSecure', 'stop GlideSecureBroker', 'config GlideSecure start= disabled', 'config GlideSecureBroker obj= LocalSystem', 'delete GlideSecure') {
+        $o = "$work\sc.txt"
+        $p = Start-Process cmd.exe -ArgumentList "/c sc.exe $c > $o 2>&1" -Credential $user -WorkingDirectory $work -PassThru
+        $null = $p.WaitForExit(20000)
+        $r = @(Get-Content $o | Where-Object { $_ }); Remove-Item $o
+        Check "a user: sc $c" ($r -match 'FAILED 5:') $r
+    }
+    Check 'both still run' (Test-Up)
 
     # ---- pipes: who gets in ----
 
-    $r = Probe user 'open', $pipeA
+    # Who can open which of the broker's pipes, as numbers.
+    function Get-Places([string]$As) { , @((Probe $As 'places') | Where-Object { $_ -match 'allowed' } | ForEach-Object { [int]($_ -replace ':.*') }) }
+    $r = Probe user 'places'
+    Check 'nobody else is signed in: no pipe lets the account in' ($r.Count -eq 16 -and @($r -match 'refused 0x80070005').Count -eq 16) $r
+    Start-Session
+    $there = Get-UserSession
+    "the user's session: $there"
+    Check 'signing in opens a pipe' (Wait-For { (Get-Places there).Count -eq 1 })
+    $mine, $its = (Get-Places admin), (Get-Places there)
+    Check 'each account has one, and not the same' ($mine.Count -eq 1 -and $its.Count -eq 1 -and $mine[0] -ne $its[0]) "$mine", "$its"
+    $r = Probe user 'status'
+    # The pipe opens for the account, and then the broker sees the session. The program can notice that when it
+    # looks who owns the pipe, or later.
+    Check "the right account in somebody else's session" ("$(Get-Places user)" -eq "$its" -and -not ($r -match 'list') -and "$r" -match 'end: disconnected|no pipe for this account') $r
+    $r = Probe there 'open', "$pipeA$($its[0])"
     Check 'a user at pipe A: a client and no more' ($r[0] -eq 'client: allowed' -and @($r -match '^(change access|take): refused 0x80070005').Count -eq 2) $r
     # The right to create an instance is part of what `generic` got, but Windows gives that to every client
     # and asks the list again when someone creates one. The same pipe with and without that right shows it.
@@ -149,28 +209,37 @@ try {
     foreach ($who in 'user', 'admin') {
         $r = Probe $who 'open', $pipeB
         Check "$who at pipe B: nothing" ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
-        foreach ($p in $pipeA, $pipeB) {
+        foreach ($p in "$pipeA$($its[0])", "${pipeA}16", $pipeB) {
             $r = Probe $who 'serve', $p, '1'
             Check "$who can't serve $p" ($r[0] -like 'refused*') $r
         }
     }
-    $r = Probe user 'open', $pipeA.Replace('\\.\', "\\$env:COMPUTERNAME\")
+    $r = Probe there 'open-own', $env:COMPUTERNAME
     Check 'pipe A over the network' (-not ($r -match 'allowed')) $r
-    $r = Probe user 'anonymous'
+    $r = Probe there 'anonymous'
     Check 'a client that hides who it is' ($r -contains 'disconnected') $r
-    $r = Probe user 'junk'
+    $r = Probe there 'junk'
     Check 'more bytes than a viewer sends' ($r -contains 'sent less than 1 MB') $r
-    $c = Start-Probe user 'crowd', '300'
+    $c = Start-Probe there 'crowd', '300'
     $null = Wait-For { (Peek-Probe $c) -match 'open later' } 30
     # It still holds its ends of all 300: that mustn't keep anyone else out.
     $r = Probe admin 'status'
     Check 'other programs still get in' ($r[0] -eq 'list: ') $r
     $r = Read-Probe $c
     Check 'connections that say nothing' ($r[0] -eq 'connected: 300' -and $r[1] -eq 'open: 4' -and $r[2] -eq 'open later: 0') $r
+    # Without a pause, at every pipe. Once alone, to compare.
+    $alone = Probe admin 'again', '5'
+    $f = Start-Probe there 'flood', '15'
+    $null = Wait-For { (Peek-Probe $f) -contains 'flooding' }
+    $r = Probe admin 'again', '8'
+    $still = -not $f.Process.HasExited
+    $f = Read-Probe $f
+    $slow = [int][regex]::Match($r[0], 'longest (\d+) ms').Groups[1].Value
+    Check "another session that connects without a pause doesn't keep this one out" ($still -and [int]($f[-1] -replace '\D') -gt 100 -and $r[0] -match 'failed 0,' -and $slow -lt 2000) "alone: $alone", "with it: $r", $f[-1]
 
     # ---- the list ----
 
-    $r = Probe user 'status'
+    $r = Probe there 'status'
     Check 'an empty list' ($r[0] -eq 'list: ') $r
     Stop-Both
     $one, $two, $three, $four, $five = 1..5 | ForEach-Object { (Probe admin 'public', "$_")[0] }
@@ -182,7 +251,7 @@ try {
     Check 'a list that SYSTEM does not own' (Wait-For { (Get-Log) -match 'viewers.json: it belongs to' })
     icacls "$data\viewers.json" /setowner '*S-1-5-18' | Out-Null
     Start-Both
-    $r = Probe user 'status'
+    $r = Probe there 'status'
     Check "a user sees its own account's viewers" ($r[0] -eq "list: Mac 2 $two") $r
     $r = Probe admin 'status'
     Check "an administrator sees its own account's viewers" ($r[0] -eq "list: Mac 1 $one, Mac 3 $three, Mac 4 $four, Mac 5 $five") $r
@@ -191,9 +260,9 @@ try {
 
     $r = Probe admin 'viewer', '1', '3'
     Check 'the desktop, after it was unknown' (($r -match 'screen').Count -eq 2 -and $r[0] -match 'screen Other None None' -and $r[1] -match 'screen Desktop Control None') $r
-    $r = Probe user 'viewer', '2', '3'
-    Check "allowed for an account that isn't the session's" (($r -match 'screen').Count -eq 1 -and $r[0] -match 'screen Other None None') $r
-    $r = Probe user 'viewer', '1', '3'
+    $r = Probe there 'viewer', '2', '3'
+    Check "allowed, but its session isn't at the screen" (($r -match 'screen').Count -eq 2 -and $r[0] -match 'screen Other None None' -and $r[1] -match 'screen OtherSession None None') $r
+    $r = Probe there 'viewer', '1', '3'
     Check 'allowed for another account' ($r[0] -match 'AuthResult\(1\)' -and -not ($r -match 'screen')) $r
     $r = Probe admin 'viewer', '9', '3'
     Check 'allowed for nobody' ($r[0] -match 'AuthResult\(1\)' -and -not ($r -match 'screen')) $r
@@ -242,7 +311,7 @@ try {
 
     # Also for a new minute: the broker takes ten handshakes a minute from one session.
     Stop-Both; Start-Both
-    $r = Probe user 'remove', '1'
+    $r = Probe there 'remove', '1'
     Check "a user can't remove another account's viewer" ($r[0] -eq 'Removed(false)') $r
     # Someone reads the list and lets nobody replace it.
     $f = [IO.File]::Open("$data\viewers.json", 'Open', 'Read', 'Read')
@@ -279,7 +348,7 @@ try {
 
     # ---- one side goes away ----
 
-    $v = Start-Probe user 'viewer', '2', '30'
+    $v = Start-Probe there 'viewer', '2', '30'
     $null = Wait-For { (Peek-Probe $v) -match 'screen' }
     $before = Get-ServicePid GlideSecure
     taskkill.exe /f /pid (Get-ServicePid GlideSecure) | Out-Null
@@ -287,21 +356,21 @@ try {
     Check 'without the service the viewer is disconnected' ($r[-2] -match 'Closed\(Unavailable\)') $r
     Check 'the service comes back' (Wait-For { (Get-ServicePid GlideSecure) -notin 0, $before })
     Start-Sleep 3
-    Check 'and the broker finds it' ((Probe user 'viewer', '2', '1') -match 'screen Other')
+    Check 'and the broker finds it' ((Probe there 'viewer', '2', '1') -match 'screen Other')
     $before = Get-ServicePid GlideSecureBroker
     taskkill.exe /f /pid $before | Out-Null
     Check 'the broker comes back' (Wait-For { (Get-ServicePid GlideSecureBroker) -notin 0, $before -and (Test-Up) })
-    Check 'and the service takes it' ((Probe user 'viewer', '2', '1') -match 'screen Other')
+    Check 'and the service takes it' ((Probe there 'viewer', '2', '1') -match 'screen Other')
 
     # ---- a client keeps its end when the server goes ----
 
     # It doesn't keep the name of the pipe that way, so the server that starts again gets it.
     foreach ($how in 'killed', 'stopped') {
-        $s = Start-Probe user 'hold', '60'
+        $s = Start-Probe there 'hold', '60'
         $null = Wait-For { (Peek-Probe $s) -contains 'holding' }
         $before = Get-ServicePid GlideSecureBroker
         if ($how -eq 'killed') { taskkill.exe /f /pid $before | Out-Null } else { Stop-Both; Start-Both }
-        $back = Wait-For { (Get-ServicePid GlideSecureBroker) -notin 0, $before -and (Test-Up) -and (Probe user 'status')[0] -like 'list:*' }
+        $back = Wait-For { (Get-ServicePid GlideSecureBroker) -notin 0, $before -and (Test-Up) -and (Probe there 'status')[0] -like 'list:*' }
         Check "the broker was $how while a client holds on, and comes back" ($back -and -not $s.Process.HasExited)
         $s.Process.Kill()
     }
@@ -316,7 +385,7 @@ try {
     Check 'the service comes back while a broker holds on' ($back -and (Get-ServicePid GlideSecure) -eq $new)
     Resume-It $h
     Start-Sleep 3
-    Check 'and that broker finds it' ((Probe user 'viewer', '2', '1') -match 'screen Other')
+    Check 'and that broker finds it' ((Probe there 'viewer', '2', '1') -match 'screen Other')
 
     # ---- the names of the pipes were taken first ----
 
@@ -334,13 +403,33 @@ try {
     Start-Both
     sc.exe config GlideSecureBroker depend= GlideSecure | Out-Null
     Stop-Both
-    $s = Start-Probe user 'serve', $pipeA, '6'
+    $s = Start-Probe user 'serve', "${pipeA}1", '30'
     $null = Wait-For { (Peek-Probe $s) -match 'created' }
+    Start-Service GlideSecureBroker
+    Check 'one name of pipe A is taken: the others work' (Wait-For { (Test-Up) -and (Probe there 'status')[0] -like 'list:*' })
+    Check 'and the log says so' ((Get-Log) -match "GlideSecureBroker: can't create .*GlideSecureBroker1: .*Another program has this name")
+    $said = Peek-Probe $s
+    Check 'only the programs that look for the broker came by, and told it nothing' (-not ($said -match 'got')) $said
+    $s.Process.Kill()
+    Stop-Both
+    $s = Start-Probe user 'take-all', '6'
+    $null = Wait-For { (Peek-Probe $s) -contains 'created 16' }
     Start-Service GlideSecureBroker -ErrorAction SilentlyContinue
-    Check "the broker doesn't share pipe A" (Wait-For { (Get-Log) -match "GlideSecureBroker: Stopped: can't create" })
+    Check "all are taken: the broker doesn't share them" (Wait-For { (Get-Log) -match 'GlideSecureBroker: Stopped: other programs have the names' })
     $null = Read-Probe $s
-    Check 'and serves it when the name is free' (Wait-For { Test-Up } 20)
+    Check 'and serves them when they are free' (Wait-For { Test-Up } 20)
     Check 'the key is still the same' ((Get-FileHash "$data\broker.key").Hash -eq $key)
+
+    # ---- signing out ----
+
+    $v = Start-Probe there 'viewer', '2', '30'
+    $null = Wait-For { (Peek-Probe $v) -match 'screen' }
+    Check 'before signing out' ((Probe user 'places') -match 'allowed')
+    logoff.exe (Get-UserSession)
+    Check 'signing out shuts its pipe' (Wait-For { -not ((Probe user 'places') -match 'allowed') })
+    Check 'and no other' ((Probe admin 'status')[0] -like 'list:*')
+    Start-Session
+    Check 'signing in again opens one' (Wait-For { (Probe there 'status')[0] -like 'list:*' })
 
     # ---- the lock screen, last: nobody can unlock it here ----
 

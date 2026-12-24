@@ -2,14 +2,21 @@
 //! between them. Without I/O: `win::broker` moves the bytes.
 //!
 //! Who a program is comes from its token, never from what it says.
+//!
+//! Every session has a pipe of its own that only the account signed in to it can open. So nobody can keep
+//! another person's programs out by connecting without a pause. The names of these pipes are numbered
+//! places, which the broker takes when it starts and never gives back: a name with the session in it could
+//! be taken by somebody else before that session is there. A program tries them all, and only its own
+//! lets it in.
 
 use super::broker::{Broker, Conn, End, Out, Session};
 use super::outer::MAX_DATA;
-use super::pipe_a::{Answer, Ask, Budget, Reader, FIRST_MESSAGE, IN_ALL, OTHER_VERSION, PER_SESSION};
-use super::pipe_b::{FromService, ToService, Was};
+use super::pipe_a::{Answer, Ask, Budget, Reader, FIRST_MESSAGE, OTHER_VERSION, PER_SESSION};
+use super::pipe_b::{FromService, Tick, ToService, Was};
 use super::store::List;
+use super::wire::{Kind, Screen, Why};
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use x25519_dalek::StaticSecret;
 
 /// A connection to pipe A. Never used again.
@@ -23,6 +30,17 @@ pub enum Act {
     Service(ToService),
     /// Read key and list again, then call `list`.
     ReadList,
+    /// This place is for this account now.
+    Open { place: usize, account: String },
+    /// Nobody can use it any more. `shut` when the last connection is gone.
+    Shut(usize),
+}
+
+enum Place {
+    Free,
+    For(Session, String),
+    /// Somebody can still be connected. Nobody else gets it before `shut`.
+    Closing,
 }
 
 enum Use {
@@ -48,20 +66,24 @@ pub struct Front {
     programs: BTreeMap<Pipe, Program>,
     /// The number of the latest `Viewer` message for each session. The service's answers carry it.
     watches: BTreeMap<Session, u32>,
-    /// Whether the service is there. Without it, nothing can be checked, so nothing runs.
-    service: bool,
+    /// Who is signed in, from the service. Without the service nobody is, so nothing runs.
+    signed_in: BTreeMap<Session, String>,
+    places: Vec<Place>,
     numbers: u32,
 }
 
 impl Front {
-    pub fn new(identity: StaticSecret, list: List) -> Front {
-        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), service: false, numbers: 0 }
+    pub fn new(identity: StaticSecret, list: List, places: usize) -> Front {
+        let places = (0..places).map(|_| Place::Free).collect();
+        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), places, numbers: 0 }
     }
 
-    /// A program connected. Session and account come from its token. False: too many already.
-    pub fn connected(&mut self, pipe: Pipe, session: Session, account: &str, now: Instant) -> bool {
+    /// A program connected at this place. Session and account come from its token. False: it doesn't belong
+    /// there, or there are too many already.
+    pub fn connected(&mut self, pipe: Pipe, place: usize, session: Session, account: &str, now: Instant) -> bool {
+        let right = matches!(self.places.get(place), Some(Place::For(s, a)) if *s == session && a == account);
         let mine = self.programs.values().filter(|p| p.session == session).count();
-        if mine >= PER_SESSION || self.programs.len() >= IN_ALL || self.programs.contains_key(&pipe) {
+        if !right || mine >= PER_SESSION || self.programs.contains_key(&pipe) {
             return false;
         }
         let p = Program { session, account: account.into(), since: now, reader: Reader::default(), budget: Budget::new(now), used_for: Use::New };
@@ -94,16 +116,14 @@ impl Front {
         let Some(p) = self.programs.get_mut(&pipe) else { return };
         match (&p.used_for, ask) {
             (Use::Carry, Ask::Data(d)) => self.broker.data(Conn(pipe), &d, now),
-            (Use::New, Ask::Carry) if self.service => {
+            (Use::New, Ask::Carry) => {
                 p.used_for = Use::Carry;
                 self.broker.open(Conn(pipe), p.session, &p.account, now);
             }
-            (Use::New, Ask::Carry) => self.end(pipe, Answer::Closed(End::Unavailable), acts),
             (Use::New, Ask::Status) => {
                 let viewers = self.list.of(&p.account).cloned().collect();
                 self.end(pipe, Answer::List { window: false, viewers }, acts);
             }
-            (Use::New, Ask::Remove(_) | Ask::RemoveAll) if !self.service => self.end(pipe, Answer::Refused, acts),
             (Use::New, ask @ (Ask::Remove(_) | Ask::RemoveAll)) => {
                 // An all-zero key means "all" on pipe B; nobody has it.
                 if ask == Ask::Remove([0; 32]) {
@@ -129,31 +149,73 @@ impl Front {
         acts
     }
 
-    /// The service is there and has the same version, or it is gone.
-    pub fn service(&mut self, there: bool) -> Vec<Act> {
+    /// The service is gone. The next one says again who is signed in.
+    pub fn service_gone(&mut self) -> Vec<Act> {
         let mut acts = vec![];
-        self.service = there;
-        if !there {
-            for pipe in self.programs.iter().filter(|(_, p)| !matches!(p.used_for, Use::New)).map(|(p, _)| *p).collect::<Vec<_>>() {
-                let answer = match self.programs[&pipe].used_for {
-                    Use::Carry => Answer::Closed(End::Unavailable),
-                    _ => Answer::Refused,
-                };
-                self.end(pipe, answer, &mut acts);
-            }
-            // What the old service said about the screens doesn't count any more.
-            self.broker.forget_screens();
-            self.pass_on(&mut acts);
-            acts.retain(|a| !matches!(a, Act::Service(_)));
+        for (session, _) in std::mem::take(&mut self.signed_in) {
+            self.leave(session, &mut acts);
         }
+        // What the old service said about the screens doesn't count any more.
+        self.broker.forget_screens();
+        self.pass_on(&mut acts);
+        acts.retain(|a| !matches!(a, Act::Service(_)));
         acts
     }
 
-    pub fn from_service(&mut self, m: FromService, now: Instant) -> Vec<Act> {
+    /// Everyone at this place is gone.
+    pub fn shut(&mut self, place: usize) -> Vec<Act> {
+        let mut acts = vec![];
+        if let Some(p @ Place::Closing) = self.places.get_mut(place) {
+            *p = Place::Free;
+        }
+        self.settle(&mut acts);
+        acts
+    }
+
+    /// Nobody is signed in to this session any more, or somebody else is.
+    fn leave(&mut self, session: Session, acts: &mut Vec<Act>) {
+        for pipe in self.programs.iter().filter(|(_, p)| p.session == session).map(|(p, _)| *p).collect::<Vec<_>>() {
+            let answer = if matches!(self.programs[&pipe].used_for, Use::Carry) { Answer::Closed(End::Unavailable) } else { Answer::Refused };
+            self.end(pipe, answer, acts);
+        }
+        for (i, p) in self.places.iter_mut().enumerate().filter(|(_, p)| matches!(p, Place::For(s, _) if *s == session)) {
+            *p = Place::Closing;
+            acts.push(Act::Shut(i));
+        }
+    }
+
+    /// Gives everyone who is signed in a place, if there is one.
+    fn settle(&mut self, acts: &mut Vec<Act>) {
+        for (session, account) in &self.signed_in {
+            if self.places.iter().any(|p| matches!(p, Place::For(s, _) if s == session)) {
+                continue;
+            }
+            let Some((i, p)) = self.places.iter_mut().enumerate().find(|(_, p)| matches!(p, Place::Free)) else { return };
+            *p = Place::For(*session, account.clone());
+            acts.push(Act::Open { place: i, account: account.clone() });
+        }
+    }
+
+    /// `tick` is the same moment as `now`, on the clock that the service uses.
+    pub fn from_service(&mut self, m: FromService, now: Instant, tick: Tick) -> Vec<Act> {
         let mut acts = vec![];
         match m {
             FromService::Hello { .. } => {}
-            FromService::Screen { session, watch, screen } if self.watches.get(&session) == Some(&watch) => self.broker.screen(session, screen, now),
+            FromService::SignedIn { session, account } => {
+                if self.signed_in.get(&session) != account.as_ref() {
+                    self.signed_in.remove(&session);
+                    self.leave(session, &mut acts);
+                    self.signed_in.extend(account.map(|a| (session, a)));
+                    self.settle(&mut acts);
+                }
+            }
+            FromService::Screen { session, watch, at, screen } if self.watches.get(&session) == Some(&watch) => {
+                // From before this PC's clock began, as a program sees it: older than anything that counts.
+                match now.checked_sub(Duration::from_millis(tick.saturating_sub(at))) {
+                    Some(at) => self.broker.screen(session, screen, at, now),
+                    None => self.broker.screen(session, Screen::closed(Kind::Other, Why::None), now, now),
+                }
+            }
             // Meant for the viewer before.
             FromService::Screen { .. } => {}
             FromService::ListChanged => acts.push(Act::ReadList),
