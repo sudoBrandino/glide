@@ -11,6 +11,7 @@ direction, a Mac controlling a PC, is a preview with its own page:
 - [Pairing and security](#security)
 - [The Mac's menu bar, settings and display mode](#host-menu-bar-and-display-mode)
 - [The Windows viewer](#the-windows-viewer)
+- [Game controllers, touch and pen](#game-controllers-touch-and-pen)
 - [File transfer](#file-transfer)
 - [Which side connects](#network-model)
 - [Mac permissions, configuration file and flags](#mac-reference)
@@ -94,6 +95,37 @@ Glide.exe --viewer --connection "Studio Mac"  :: use a saved connection (and mak
 
 See [`windows/README.md`](../windows/README.md) for every flag, `--probe`, `--bench` and the test
 hooks.
+
+## Game controllers, touch and pen
+
+After 0.9.8, on both computers. What you connect to the computer in front of you works on the one you control:
+
+| You control | Game controller | Touchscreen | Pen |
+|---|---|---|---|
+| a Windows PC | yes, if ViGEmBus is installed there | yes | yes |
+| a Linux computer | yes, [once allowed](LINUX_HOST.md#game-controllers-touch-and-pen) | on GNOME and KDE yes, on Hyprland once allowed | yes, once allowed |
+| a Mac | not yet | as a mouse | yes |
+
+**Game controllers**
+
+- Connect one before or during a session. Xbox, PlayStation and most others work, up to four at once, with rumble.
+  Games on the other computer see Xbox controllers.
+- They work there while the session's window has the keyboard. In another window, with the keyboard handed back, or
+  while your computer is locked, the controller stays with your computer.
+- If a controller can't work there, Glide says why when you press a button.
+- To keep controllers on your own computer, turn off **Use game controllers on the other computer** in
+  Glide's settings. On Linux that's `"controllers": false` in `~/.config/glide/config.json`.
+- **Controlling a Windows PC:** Windows takes controllers from another computer only through a driver. Glide uses
+  ViGEmBus if another program has already installed it. It is no longer maintained, so Glide doesn't install it.
+
+**Touch and pen**
+
+- Fingers and pens arrive as what they are, with pressure and tilt if yours has them. Up to ten fingers at once.
+- Where touch isn't possible, fingers work as a mouse: tap to click, hold still for a right click, move to
+  drag, two fingers to scroll.
+- A Mac takes the pen of a graphics tablet connected to it or to the computer you sit at.
+
+If you may only watch a computer, none of this is sent.
 
 ## File transfer
 

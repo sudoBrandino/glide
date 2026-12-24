@@ -214,9 +214,9 @@ private func viewerMessageTests() throws {
     let rustHello = ClientMessage.hello(version: 1, caps: [.hevc420, .hevc444, .h264], viewW: 3840, viewH: 2160, mode: .fast, maxFps: 60, name: "test-client")
     check(rustHello.encoded.hex == "01010007000000000f7008003c0b00746573742d636c69656e74", "ClientHello matches the Rust viewer's bytes")
     let hello = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "mac", clipboard: true, files: true, udp: true)
-    check(hello.encoded.hex == "010200053b690180073804003c03006d6163", "viewer ClientHello: v2, HEVC 4:2:0 + H.264, clipboard, sound, files, input extensions, displays, host screen state, UDP video, copied files, clipboard switch, fast, 60 fps")
+    check(hello.encoded.hex == "010200053b691580073804003c03006d6163", "viewer ClientHello: v2, HEVC 4:2:0 + H.264, clipboard, sound, files, input extensions, displays, host screen state, UDP video, copied files, clipboard switch, controllers, touch and pen, fast, 60 fps")
     if case let .hello(v, caps, w, h, mode, fps, name) = try ClientMessage.decode(hello.encoded) {
-        check(v == 2 && caps == [.hevc420, .h264, .clipboard, .audioPCM, .files, .inputExt, .displays, .clipboardPrivacy, .udpVideo, .hostState, .viewerFileClip, .clipboardSwitch] && w == 1920 && h == 1080 && mode == .fast && fps == 60 && name == "mac",
+        check(v == 2 && caps == [.hevc420, .h264, .clipboard, .audioPCM, .files, .inputExt, .displays, .clipboardPrivacy, .udpVideo, .hostState, .viewerFileClip, .clipboardSwitch, .gamepads, .pointerInput] && w == 1920 && h == 1080 && mode == .fast && fps == 60 && name == "mac",
               "viewer ClientHello decodes; only the feature bits this viewer implements")
     } else { check(false, "viewer ClientHello decodes") }
     if case let .hello(_, _, w, h, _, fps, _) = ViewerHello.message(viewW: 99_999, viewH: -1, maxFps: 500, name: "x", clipboard: false, files: false, udp: true) {

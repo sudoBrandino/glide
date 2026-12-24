@@ -1,12 +1,15 @@
 //! A session's window on a Wayland desktop: its surfaces, and what the user does in it as events.
 
+use super::contacts::Contacts;
 use super::keys::Key;
 use super::picture::{lay, pixels, steps, Kept, Layer, Stage, LAYERS, MENU, QUESTION, SCALE_ONE};
 use crate::connbar::Rect;
 use crate::host::linux::clipboard;
 use crate::host::linux::wl::{self, ShmBuffer, Wake};
-use crate::linux::frame::{Frame, Look, Parts};
+use crate::linux::frame::{Frame, Look, Parts, LEFT};
 use crate::ui::session::Picture;
+use crate::pointer::PenState;
+use crate::viewer::pointer::Finger;
 use crate::viewer::session::CursorImage;
 use std::io::PipeReader;
 use std::os::fd::AsFd;
@@ -60,6 +63,11 @@ pub enum Event {
     Wheel(i32, i32),
     /// A touchpad's, in logical units; right and up are positive.
     Swipe(f64, f64),
+    /// What a finger does, and that this was all that happened at one moment.
+    Finger(Finger),
+    Touched,
+    /// The pen's state and where it is; the state's own position isn't set.
+    Pen(PenState, (f64, f64)),
     /// Files were dropped on it: `Window::take_drop`.
     Dropped,
 }
@@ -156,13 +164,14 @@ impl Dropped {
     }
 }
 
-struct State {
+pub(super) struct State {
     /// Something dragged is over the window.
     dragged: Option<wl_data_offer::WlDataOffer>,
     dropped: Option<Dropped>,
     takes_files: bool,
     stage: Arc<Mutex<Stage>>,
-    events: Vec<Event>,
+    pub(super) events: Vec<Event>,
+    pub(super) contacts: Contacts,
     /// The desktop has given the window its first size.
     shown: bool,
     /// It has told the scale.
@@ -177,7 +186,7 @@ struct State {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_shape: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
-    shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    pub(super) shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     /// Of the pointer's last entering; None while it is elsewhere.
     entered: Option<u32>,
     /// It came in: it has the look of the window it came from.
@@ -286,6 +295,7 @@ impl Window {
         let cursor_surface = compositor.create_surface(&qh, ());
         let cursor_view = viewporter.get_viewport(&cursor_surface, &qh, ());
 
+        super::contacts::ask_for_pens(&globals, &seat, &qh);
         // Files can be dropped on it.
         if let Ok(m) = globals.bind::<wl_data_device_manager::WlDataDeviceManager, _, _>(&qh, 1..=3, ()) {
             m.get_data_device(&seat, &qh, ());
@@ -297,6 +307,7 @@ impl Window {
             takes_files: false,
             stage: Arc::new(Mutex::new(stage)),
             events: Vec::new(),
+            contacts: Contacts::default(),
             shown: false,
             scaled: fractional.is_none(),
             asked: None,
@@ -575,12 +586,14 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         }
         if let Some(k) = s.keyboard.take_if(|_| !keyboard) {
             k.release();
+            s.events.push(Event::Focus(false));
         }
         if pointer && s.pointer.is_none() {
             let p = seat.get_pointer(qh, ());
             s.pointer_shape = s.shapes.as_ref().map(|m| m.get_pointer(&p, qh, ()));
             s.pointer = Some(p);
         }
+        s.contacts.on_seat(seat, c.contains(wl_seat::Capability::Touch), qh);
         if let Some(p) = s.pointer.take_if(|_| !pointer) {
             if let Some(d) = s.pointer_shape.take() {
                 d.destroy();
@@ -682,6 +695,39 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             }
             _ => {}
         }
+    }
+}
+
+/// For fingers and pens.
+impl State {
+    /// Something is at a place of `surface`. Some = that belongs to the frame.
+    pub(super) fn frame_enter(&mut self, surface: &wl_surface::WlSurface, at: (f64, f64), qh: &QueueHandle<Self>) -> Option<wp_cursor_shape_device_v1::Shape> {
+        let shape = self.frame.as_mut()?.enter(surface, at.0, at.1)?;
+        self.frame_changed(qh);
+        Some(shape)
+    }
+
+    pub(super) fn frame_moved(&mut self, at: (f64, f64), qh: &QueueHandle<Self>) {
+        self.frame.iter_mut().for_each(|f| f.moved(at.0, at.1));
+        self.frame_changed(qh);
+    }
+
+    pub(super) fn frame_pressed(&mut self, serial: u32, down: bool, qh: &QueueHandle<Self>) {
+        let time = (crate::util::now_us() / 1000) as u32;
+        if self.frame.as_mut().is_some_and(|f| f.button(serial, LEFT, down, time)) {
+            self.events.push(Event::Close);
+        }
+        self.frame_changed(qh);
+    }
+
+    pub(super) fn frame_leave(&mut self, qh: &QueueHandle<Self>) {
+        self.frame.iter_mut().for_each(Frame::leave);
+        self.frame_changed(qh);
+    }
+
+    fn frame_changed(&mut self, qh: &QueueHandle<Self>) {
+        let window = self.stage.lock().unwrap().window.clone();
+        self.frame.iter_mut().for_each(|f| f.refresh(&window, qh));
     }
 }
 

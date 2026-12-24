@@ -51,6 +51,10 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let clipboardSwitch = CodecCaps(rawValue: 1 << 24)
     /// USB redirection (§8): the viewer understands UsbCaps and the device-channel messages.
     public static let usb = CodecCaps(rawValue: 1 << 18)
+    /// Game controllers (§11): the viewer understands PadCaps and the other messages.
+    public static let gamepads = CodecCaps(rawValue: 1 << 26)
+    /// Touch and pen (§3.10). Set together with `inputExt`.
+    public static let pointerInput = CodecCaps(rawValue: 1 << 28)
 }
 
 /// InputCaps flags (PROTOCOL.md §3.6): which input-extension messages the host accepts.
@@ -61,7 +65,13 @@ public struct InputCaps: OptionSet, Sendable {
     public static let relative = InputCaps(rawValue: 1 << 1)
     public static let locks = InputCaps(rawValue: 1 << 2)
     public static let consumer = InputCaps(rawValue: 1 << 3)
+    /// Only to viewers with `CodecCaps.pointerInput` (§3.10).
+    public static let touch = InputCaps(rawValue: 1 << 5)
+    public static let pen = InputCaps(rawValue: 1 << 6)
     public static let all: InputCaps = [.scroll, .relative, .locks, .consumer]
+
+    /// What this Mac's host takes from a viewer: there is no way to inject touch on a Mac.
+    public static func macHost(_ viewer: CodecCaps) -> InputCaps { viewer.contains(.pointerInput) ? all.union(.pen) : all }
 }
 
 /// `0x19` KeyExtra bodies (§3.6).
@@ -416,6 +426,11 @@ public enum ClientMessage {
     case mouseDelta(dx: Int16, dy: Int16)
     /// §3.6 `0x19`.
     case keyExtra(KeyExtra)
+    /// Fingers and pen (§3.10), only after `InputCaps` said so.
+    case touch([TouchContact])
+    case pen(PenState)
+    /// Game controllers (§11).
+    case pad(PadMessage)
     /// §7 (0x90–0x95), only once negotiated; the host's `HostSecurityKeyChannels` ignores the
     /// host-to-viewer types.
     case securityKey(SecurityKeyMessage)
@@ -427,6 +442,9 @@ public enum ClientMessage {
     public var encoded: Data {
         switch self {
         case let .file(m): return m.encoded
+        case let .touch(c): return TouchContact.encode(c)
+        case let .pen(p): return p.encoded
+        case let .pad(m): return m.encoded
         case let .securityKey(m): return m.encoded
         case let .usb(m): return m.encoded
         case let .udp(m): return m.encoded
@@ -527,6 +545,9 @@ public enum ClientMessage {
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
         case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d, anyCloseReason: true))
+        case 0x1B: return .touch(try TouchContact.read(&r))
+        case 0x1C: return .pen(try PenState.read(&r))
+        case 0xD8...0xDD: return .pad(try PadMessage.decode(d))
         case 0x80: return .latencyEnable(flags: try r.u8())
         case 0x82:
             let n = try r.u16(), f = try r.u8()
@@ -667,6 +688,8 @@ public enum HostMessage {
     case hostState(HostScreenState)
     /// §3.8, to every viewer: the first message after ServerHello.
     case hostType(HostType)
+    /// Game controllers (§11).
+    case pad(PadMessage)
     /// §7 (0x90–0x95), only to viewers with caps bit 17.
     case securityKey(SecurityKeyMessage)
     /// §8 (0xA0–0xA4), only to viewers with caps bit 18.
@@ -746,6 +769,7 @@ public enum HostMessage {
             var w = ByteWriter(capacity: 3); w.u8(0x46); w.u8(s.screen.rawValue); w.u8(s.access.rawValue); return w.data
         case let .hostType(t):
             var w = ByteWriter(capacity: 2); w.u8(0x47); w.u8(t.rawValue); return w.data
+        case let .pad(m): return m.encoded
         }
     }
 
@@ -786,6 +810,7 @@ public enum HostMessage {
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
         case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d))
+        case 0xD8...0xDD: return .pad(try PadMessage.decode(d))
         case 0x81: return .frameTiming(try FrameTiming.read(&r))
         case 0x05: return .displayInfo(preference: try r.u8(), modeW: try r.u16(), modeH: try r.u16(), hidpi: try r.u8() != 0)
         case 0x06:

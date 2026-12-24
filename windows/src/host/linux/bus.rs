@@ -48,6 +48,10 @@ impl Bus {
         self.0.with_proxy(to, path, LIMIT).get(interface, name).map_err(|e| format!("{name}: {}", text(e)))
     }
 
+    pub fn set(&self, to: &str, path: &str, interface: &str, name: &str, value: impl dbus::arg::Arg + dbus::arg::Append) -> Result<(), String> {
+        self.0.with_proxy(to, path, LIMIT).set(interface, name, value).map_err(|e| format!("{name}: {}", text(e)))
+    }
+
     /// A program has this name, or one is started for it.
     pub fn has(&self, name: &str) -> bool {
         self.call::<(bool,)>("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", (name,)).is_ok_and(|r| r.0)

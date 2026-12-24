@@ -70,10 +70,12 @@ pub mod menu_model;
 pub mod net;
 pub mod noise;
 pub mod packaged;
+pub mod pads;
 pub mod paste;
 #[cfg(test)]
 mod paste_mock_tests;
 pub mod peers;
+pub mod pointer;
 pub mod protocol;
 pub mod reverse;
 pub mod seckey;

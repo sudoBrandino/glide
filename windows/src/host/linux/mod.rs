@@ -18,7 +18,7 @@ mod inject;
 mod kde;
 pub(crate) mod lock;
 mod portal;
-mod seat;
+pub(crate) mod seat;
 mod sound;
 mod theme;
 pub(crate) mod wl;
@@ -175,6 +175,10 @@ impl Platform for Linux {
         Some(Arc::new(files::Desk))
     }
 
+    fn pads(&self) -> Option<Arc<dyn crate::host::pads::PadDesk>> {
+        seat::can_tell().then(|| Arc::new(crate::host::uinput::Pads(seat::is_ours)) as _)
+    }
+
     fn pipeline(&self, display: Option<u32>) -> Result<SoftwarePipeline, String> {
         let displays = self.displays.borrow();
         let name = display.and_then(|id| displays.name(id));
@@ -203,7 +207,12 @@ impl Platform for Linux {
             Err(_) => Box::new(|_| Err(String::new())),
             Ok(Way::Protocols) => Box::new(|display| Ok(Box::new(inject::Virtual::new(display)?))),
         };
-        inject::Injector::new(self.active.clone(), out, connect)
+        let contacts = match self.way {
+            Ok(Way::Kde) => inject::Pointing::kde(),
+            Ok(Way::Gnome) => inject::Pointing::gnome(),
+            _ => inject::Pointing::usual(),
+        };
+        inject::Injector::new(self.active.clone(), out, connect, contacts)
     }
 
     fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<Cursor, String> {

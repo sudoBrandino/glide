@@ -4,7 +4,9 @@
 
 use super::cast::{Cast, CursorFeed};
 use super::gnome::streamed;
-use super::inject::{Devices, NOTCH};
+use super::bus::Bus;
+use super::inject::{Devices, Fingers, NOTCH};
+use crate::pointer::{Contact, Phase};
 use super::wl::{wait, wait_until, Desktop, Output, Setup};
 use super::Source;
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
@@ -141,6 +143,7 @@ pub struct Input {
     /// Positions count over all displays, whose arrangement can change.
     desktop: (EventQueue<Desktop>, Desktop),
     display: String,
+    fingers: Fingers,
 }
 
 impl Input {
@@ -149,10 +152,33 @@ impl Input {
         let q = conn.new_event_queue::<State>();
         let fake: OrgKdeKwinFakeInput = globals.bind(&q.handle(), INPUT_VERSION..=5, ()).map_err(|e| format!("KDE doesn't take input from Glide ({e})"))?;
         fake.authenticate("Glide".into(), "a paired computer controls this one".into());
-        let mut i = Input { conn, fake, q, state: State::default(), desktop: (dq, d), display: display.into() };
+        let mut i = Input { conn, fake, q, state: State::default(), desktop: (dq, d), display: display.into(), fingers: Fingers::default() };
         i.flush()?;
         Ok(i)
     }
+
+    fn output(&self) -> Option<Output> {
+        let d = &self.desktop.1;
+        d.outputs.iter().find(|o| o.name == self.display && o.is_on()).or_else(|| d.main()).cloned()
+    }
+}
+
+const KWIN: &str = "org.kde.KWin";
+const DEVICES: &str = "/org/kde/KWin/InputDevice";
+
+/// KDE can tie a pen to a display.
+pub fn binds() -> bool {
+    Bus::session().is_ok_and(|b| b.get::<Vec<String>>(KWIN, DEVICES, "org.kde.KWin.InputDeviceManager", "devicesSysNames").is_ok())
+}
+
+/// Ties the device called `name` to a display. False = KDE doesn't have it yet, or it didn't work.
+pub fn bind(name: &str, display: &str) -> bool {
+    const DEVICE: &str = "org.kde.KWin.InputDevice";
+    let Ok(bus) = Bus::session() else { return false };
+    let all: Vec<String> = bus.get(KWIN, DEVICES, "org.kde.KWin.InputDeviceManager", "devicesSysNames").unwrap_or_default();
+    let mut paths = all.iter().map(|n| format!("{DEVICES}/{n}"));
+    let Some(path) = paths.find(|p| bus.get::<String>(KWIN, p, DEVICE, "name").is_ok_and(|n| n == name)) else { return false };
+    bus.set(KWIN, &path, DEVICE, "outputName", display.to_string()).is_ok()
 }
 
 /// A place on `o` (0 to 1) as KWin counts: over all displays, in logical pixels.
@@ -171,9 +197,8 @@ impl Devices for Input {
     }
 
     fn motion(&mut self, x: f32, y: f32) {
-        let d = &self.desktop.1;
-        if let Some(o) = d.outputs.iter().find(|o| o.name == self.display && o.is_on()).or_else(|| d.main()) {
-            let (x, y) = place(o, x, y);
+        if let Some(o) = self.output() {
+            let (x, y) = place(&o, x, y);
             self.fake.pointer_motion_absolute(x, y);
         }
     }
@@ -190,6 +215,22 @@ impl Devices for Input {
         for (axis, notches) in [(0, -dy as f64), (1, dx as f64)].into_iter().filter(|a| a.1 != 0.0) {
             self.fake.axis(axis, notches * NOTCH);
         }
+    }
+
+    fn touch(&mut self, frame: &[Contact]) {
+        let Some(o) = self.output() else { return };
+        for c in frame {
+            let Some(n) = self.fingers.number(c) else { continue };
+            let (x, y) = place(&o, c.x, c.y);
+            match c.phase {
+                Phase::Down => self.fake.touch_down(n, x, y),
+                Phase::Moved => self.fake.touch_motion(n, x, y),
+                // KWin only cancels all at once.
+                Phase::Cancelled if self.fingers.none() => self.fake.touch_cancel(),
+                Phase::Up | Phase::Cancelled => self.fake.touch_up(n),
+            }
+        }
+        self.fake.touch_frame();
     }
 
     fn flush(&mut self) -> Result<(), String> {

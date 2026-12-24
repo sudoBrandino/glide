@@ -29,6 +29,7 @@ use super::displays::SessionDisplays;
 use super::files::{Ending, FileDesk, FileOptions, SessionFiles, SessionInfo};
 use super::input::PxRect;
 use super::log;
+use super::pads::{PadDesk, SessionPads};
 use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
 use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
@@ -36,7 +37,7 @@ use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_d
 use super::video_log::{why, VideoLog};
 use crate::cloud::audit::AuditQueue;
 use crate::net::{Closed, Sender};
-use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_POINTER_INPUT, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
 use crate::util::now_us;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -53,6 +54,8 @@ pub struct SessionOpts {
     pub audio: bool,
     pub files: FileOptions,
     pub udp: UdpOptions,
+    /// Present the viewer's game controllers.
+    pub pads: bool,
 }
 
 /// The display being streamed.
@@ -133,6 +136,11 @@ pub trait InputSink: Send {
     fn caps(&self) -> u32 {
         0
     }
+    /// Whether it applies touch and pen (`INPUT_CAPS_TOUCH`, `INPUT_CAPS_PEN`, §3.10). Asked once, if the viewer
+    /// knows them.
+    fn pointer_caps(&self) -> u32 {
+        0
+    }
     /// Capture runs (again), on this display: input works again if it was refused.
     fn set_output(&mut self, out: &OutputInfo);
     /// The desktop is back after a screen that refuses input.
@@ -208,6 +216,10 @@ pub trait Platform {
     fn clipboard(&self, sync: ClipSync) -> Result<Option<Self::Clipboard>, String>;
     /// File transfer; None = this platform's host has none yet.
     fn files(&self) -> Option<Arc<dyn FileDesk>> {
+        None
+    }
+    /// Game controllers; None = this kind of computer offers no way to present them.
+    fn pads(&self) -> Option<Arc<dyn PadDesk>> {
         None
     }
     /// As `clipboard`, for sound.
@@ -411,12 +423,18 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         end: Mutex::default(),
     });
     let input = platform.input(&out);
-    if hello.codec_caps & crate::protocol::CAP_INPUT_EXT != 0 && input.caps() != 0 {
-        if let Err(e) = tx.send_plaintext(&HostMsg::InputCaps { flags: input.caps() }.encode()) {
+    let allowed = perms.map_or(hello.codec_caps, |p| p.filter_caps(hello.codec_caps));
+    let input_caps = input.caps() | if allowed & CAP_POINTER_INPUT != 0 { input.pointer_caps() } else { 0 };
+    if hello.codec_caps & crate::protocol::CAP_INPUT_EXT != 0 && input_caps != 0 {
+        if let Err(e) = tx.send_plaintext(&HostMsg::InputCaps { flags: input_caps }.encode()) {
             return log(&format!("session {id}: InputCaps failed: {e}"));
         }
     }
     let input = Arc::new(Mutex::new(input));
+    let pads = {
+        let control = control.clone();
+        SessionPads::start(id, platform.pads(), opts.pads, allowed, &tx, move || control.no_input.load(Ordering::SeqCst)).map(Arc::new)
+    };
     let cursor = match platform.cursor(tx.clone(), &out, cursor_scale(ew, nw)) {
         Ok(c) => c,
         Err(e) => return log(&format!("session {id}: cursor: {e}")),
@@ -445,6 +463,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         displays_checked: None,
         announce: None,
         switch_failures: 0,
+        pads: pads.clone(),
         udp: SessionUdp::new(id, &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp),
         await_keyframe: false,
         full_kbps: 0,
@@ -455,7 +474,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     };
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, clip_switch.flatten(), sound_switch, files, perms))
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, clip_switch.flatten(), sound_switch, files, pads, perms))
     };
     // Last, so that it is dropped first: before the pipeline, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
@@ -525,6 +544,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     clip_switch: Option<Arc<ClipSwitch>>,
     sound: Arc<AudioSwitch>,
     files: Option<Arc<SessionFiles>>,
+    pads: Option<Arc<SessionPads>>,
     perms: Option<crate::cloud::Permissions>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -554,6 +574,9 @@ fn receive<I: InputSink, C: ClipboardTask>(
         };
         match dispatch_permitted(&pt, perms.as_ref()) {
             Ok(Action::Input(ev)) => {
+                if let (InputEvent::ReleaseAll, Some(p)) = (&ev, &pads) {
+                    p.release_all();
+                }
                 let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
                 // Read with `input` locked: `check_screen` sets it that way, before it releases what is held.
                 if ev.only_releases() || !control.no_input.load(Ordering::SeqCst) {
@@ -599,6 +622,14 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 None => {
                     if ignored.insert("files") {
                         log(&format!("session {id}: ignoring file transfer (not negotiated)"));
+                    }
+                }
+            },
+            Ok(Action::Pad(m)) => match &pads {
+                Some(p) => p.on_message(m),
+                None => {
+                    if ignored.insert("pads") {
+                        log(&format!("session {id}: ignoring a game controller (not negotiated)"));
                     }
                 }
             },
@@ -679,6 +710,7 @@ struct Video<P: Platform> {
     announce: Option<u32>,
     /// Failed starts since the viewer picked a display.
     switch_failures: u32,
+    pads: Option<Arc<SessionPads>>,
     udp: SessionUdp,
     /// The video moved between TCP and UDP, or the UDP path lost a frame: nothing before the next
     /// keyframe can be decoded.
@@ -771,6 +803,9 @@ impl<P: Platform> Video<P> {
                 // Without waiting for the viewer's own ReleaseAll, which may never come. What the
                 // screen refuses stays pending until the desktop is back.
                 input.lock().unwrap_or_else(|e| e.into_inner()).handle(&InputEvent::ReleaseAll);
+                if let Some(p) = &self.pads {
+                    p.release_all();
+                }
             }
         }
         // What was in the way (an elevated window) may be gone without any input from the viewer.
@@ -1133,6 +1168,9 @@ mod tests {
         input: Vec<InputEvent>,
         finished: bool,
         input_caps: u32,
+        pointer_caps: u32,
+        /// None = a platform without game controllers.
+        pads: Option<Arc<crate::host::pads::fake::Desk>>,
         /// The encoder can change its bitrate, and what it was told.
         live_bitrate: bool,
         bitrates: Vec<u32>,
@@ -1267,6 +1305,9 @@ mod tests {
             (d.clip, d.marker) = (Some(sync.clone()), 3);
             Ok(Some(FakeClipboard(self.clone(), sync)))
         }
+        fn pads(&self) -> Option<Arc<dyn PadDesk>> {
+            self.desk().pads.clone().map(|p| Arc::new(p) as _)
+        }
         fn files(&self) -> Option<Arc<dyn FileDesk>> {
             self.desk().downloads.is_some().then(|| Arc::new(self.clone()) as _)
         }
@@ -1366,6 +1407,9 @@ mod tests {
         }
         fn caps(&self) -> u32 {
             self.desk().input_caps
+        }
+        fn pointer_caps(&self) -> u32 {
+            self.desk().pointer_caps
         }
         fn set_output(&mut self, _: &OutputInfo) {}
         fn recover(&mut self) {
@@ -1473,7 +1517,7 @@ mod tests {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2) = (desk.clone(), stop.clone());
-            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() } }, stop2));
+            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() }, pads: true }, stop2));
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
         }
 
@@ -2502,6 +2546,127 @@ mod tests {
             v.frame();
             v.stop.store(true, Ordering::SeqCst);
             v.join();
+        }
+    }
+
+    /// Bits 5 and 6 are only for viewers that say they know them (§3.10).
+    #[test]
+    fn touch_and_pen_are_offered_to_viewers_that_know_them() {
+        use crate::pointer::{Contact, PenState, Phase, PEN_IN_RANGE, PEN_TOUCHES};
+        use crate::protocol::{CAP_INPUT_EXT, INPUT_CAPS_PEN, INPUT_CAPS_SCROLL, INPUT_CAPS_TOUCH};
+        let new_desk = || {
+            let desk = Fake::default();
+            desk.desk().input_caps = INPUT_CAPS_SCROLL;
+            desk.desk().pointer_caps = INPUT_CAPS_TOUCH | INPUT_CAPS_PEN;
+            desk
+        };
+        let caps = INPUT_CAPS_SCROLL | INPUT_CAPS_TOUCH | INPUT_CAPS_PEN;
+        for (viewer, offered) in [(CAP_INPUT_EXT, INPUT_CAPS_SCROLL), (CAP_INPUT_EXT | CAP_POINTER_INPUT, caps)] {
+            let desk = new_desk();
+            let mut v = Viewer::new(&desk, CAP_H264_420 | viewer);
+            v.config();
+            assert_eq!(v.recv(), HostMsg::InputCaps { flags: offered });
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+        }
+        let desk = new_desk();
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_INPUT_EXT | CAP_POINTER_INPUT);
+        v.config();
+        let touch = |phase| vec![Contact { id: 4, phase, x: 0.5, y: 0.25, pressure: 9 }];
+        let pen = |flags| PenState { flags, x: 0.5, ..PenState::GONE };
+        v.send(ClientMsg::Touch(touch(Phase::Down)));
+        v.send(ClientMsg::Pen(pen(PEN_IN_RANGE | PEN_TOUCHES)));
+        let mut want = vec![InputEvent::Touch(touch(Phase::Down)), InputEvent::Pen(pen(PEN_IN_RANGE | PEN_TOUCHES))];
+        desk.wait("a finger and the pen", |d| d.input == want);
+        // A screen that takes no input: what is down goes, and nothing new comes.
+        desk.desk().screen = Some(Screen::Protected);
+        want.push(InputEvent::ReleaseAll);
+        desk.wait("letting go", |d| d.input == want);
+        v.send(ClientMsg::Touch(touch(Phase::Moved)));
+        v.send(ClientMsg::Pen(pen(PEN_IN_RANGE)));
+        v.send(ClientMsg::Touch(touch(Phase::Up)));
+        want.push(InputEvent::Touch(touch(Phase::Up)));
+        desk.wait("only the end of the touch", |d| d.input == want);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    /// The next message about controllers, if there is one before the host answers a ping.
+    fn pad_message(v: &mut Viewer) -> Option<crate::pads::PadMsg> {
+        v.send(ClientMsg::Ping { client_time_us: 9 });
+        let mut got = None;
+        loop {
+            match v.recv() {
+                HostMsg::Pad(m) => assert_eq!(got.replace(m), None),
+                HostMsg::Pong { .. } => return got,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn the_viewers_controllers_play_here() {
+        use crate::pads::{button::*, PadKind, PadMsg, PadState, PAD_CONNECTED};
+        use crate::protocol::CAP_GAMEPADS;
+        let desk = Fake::default();
+        let pads = Arc::new(crate::host::pads::fake::Desk::default());
+        desk.desk().pads = Some(pads.clone());
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_GAMEPADS);
+        assert_eq!(pad_message(&mut v), Some(PadMsg::Caps { status: 0, max_pads: 2, features: 1 }));
+        let state = |buttons| ClientMsg::Pad(PadMsg::State { pad: 5, state: PadState { buttons, ..Default::default() } });
+        let is = |what: &str, want: &[Option<u32>]| desk.wait(what, |_| pads.states.lock().unwrap().iter().map(|s| s.map(|s| s.buttons)).eq(want.iter().copied()));
+        v.send(ClientMsg::Pad(PadMsg::Attach { pad: 5, kind: PadKind::Nintendo, features: 1 }));
+        v.send(state(SOUTH));
+        is("a press", &[Some(SOUTH)]);
+        assert_eq!(pad_message(&mut v), Some(PadMsg::Result { pad: 5, result: PAD_CONNECTED }));
+        // The game shakes it.
+        (pads.rumbles.lock().unwrap()[0])(500, 6);
+        loop {
+            if let HostMsg::Pad(m) = v.recv() {
+                break assert_eq!(m, PadMsg::Rumble { pad: 5, strong: 500, weak: 6 });
+            }
+        }
+        // The viewer's window lost the keyboard.
+        v.send(ClientMsg::ReleaseAll);
+        is("at rest", &[Some(0)]);
+        v.send(state(EAST));
+        is("the next press", &[Some(EAST)]);
+        desk.desk().screen = Some(Screen::Protected);
+        is("a screen without input", &[Some(0)]);
+        v.send(state(EAST | UP));
+        pad_message(&mut v);
+        is("still at rest", &[Some(0)]);
+        desk.desk().screen = None;
+        desk.wait("the desktop", |d| d.recovered == 1);
+        v.send(state(UP));
+        is("the desktop is back", &[Some(UP)]);
+        // The connection is lost with a button down.
+        v.s.shutdown(std::net::Shutdown::Both).unwrap();
+        v.join();
+        assert_eq!(*pads.states.lock().unwrap(), [None], "unplugged");
+    }
+
+    #[test]
+    fn controllers_only_where_they_were_negotiated_and_allowed() {
+        use crate::cloud::Permissions;
+        use crate::pads::{PadKind, PadMsg, PADS_IMPOSSIBLE};
+        use crate::protocol::CAP_GAMEPADS;
+        let view_only = || Some(grant(Permissions { control: false, ..Permissions::default() }));
+        for (caps, there, grant, want) in [
+            (0, true, None, None),
+            (CAP_GAMEPADS, false, None, Some(PADS_IMPOSSIBLE)),
+            (CAP_GAMEPADS, true, view_only(), None),
+        ] {
+            let desk = Fake::default();
+            let pads = Arc::new(crate::host::pads::fake::Desk::default());
+            desk.desk().pads = there.then(|| pads.clone());
+            let mut v = Viewer::with(&desk, CAP_H264_420 | caps, grant, None);
+            v.config();
+            v.send(ClientMsg::Pad(PadMsg::Attach { pad: 0, kind: PadKind::Xbox, features: 0 }));
+            assert_eq!(pad_message(&mut v), want.map(|status| PadMsg::Caps { status, max_pads: 0, features: 0 }));
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+            assert!(pads.states.lock().unwrap().is_empty());
         }
     }
 

@@ -640,6 +640,7 @@ do {
 do {
     let vpath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json"
     try securityKeyTests(vectorsDir: URL(fileURLWithPath: vpath).deletingLastPathComponent())
+    try padTests(vectorsDir: URL(fileURLWithPath: vpath).deletingLastPathComponent())
 } catch { failures += 1; print("  FAIL security keys threw \(error)") }
 do {
     let vpath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json"

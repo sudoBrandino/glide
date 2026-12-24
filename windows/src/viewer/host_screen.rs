@@ -5,7 +5,9 @@
 use crate::protocol::{
     ClientMsg, HostType, HOST_ACCESS_INPUT, HOST_ACCESS_SHOWN, HOST_SCREEN_ADMIN_PROMPT, HOST_SCREEN_DESKTOP, HOST_SCREEN_LOCK, HOST_SCREEN_OTHER_SESSION,
 };
-use std::collections::HashSet;
+use crate::pads::PadMsg;
+use crate::pointer::Phase;
+use std::collections::{HashMap, HashSet};
 
 /// The last `HostState` of a connection, with the protocol's rules applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,11 +114,25 @@ pub struct InputGate {
     stale: HashSet<Held>,
     /// The lock keys as they were last, for when the gate opens.
     locks: Option<ClientMsg>,
+    /// Fingers that are down on the host (§3.10).
+    fingers: HashSet<u8>,
+    /// The pen has touched since before the gate opened.
+    stale_pen: bool,
+    pen_touches: bool,
+    pads: HashMap<u8, PadButtons>,
+}
+
+/// A controller's buttons (§11.4).
+#[derive(Debug, Default)]
+struct PadButtons {
+    down: u32,
+    /// Down since before the gate opened: not pressed on the host until they were released.
+    stale: u32,
 }
 
 impl Default for InputGate {
     fn default() -> InputGate {
-        InputGate { open: true, held: HashSet::new(), stale: HashSet::new(), locks: None }
+        InputGate { open: true, held: HashSet::new(), stale: HashSet::new(), locks: None, fingers: HashSet::new(), stale_pen: false, pen_touches: false, pads: HashMap::new() }
     }
 }
 
@@ -135,11 +151,57 @@ impl InputGate {
             return self.locks.take();
         }
         self.stale.extend(self.held.drain());
+        self.end_contacts();
         Some(ClientMsg::ReleaseAll)
     }
 
-    /// Whether to send `m`. Everything that isn't input goes on in every state.
-    pub fn pass(&mut self, m: &ClientMsg) -> bool {
+    /// The host let go of the fingers, the pen and the controllers' buttons. They are still held here.
+    fn end_contacts(&mut self) {
+        self.fingers.clear();
+        self.stale_pen = self.pen_touches;
+        for p in self.pads.values_mut() {
+            p.stale = p.down;
+        }
+    }
+
+    /// What to send of `m`, if anything.
+    pub fn filter(&mut self, m: ClientMsg) -> Option<ClientMsg> {
+        match m {
+            ClientMsg::Touch(mut contacts) => {
+                contacts.retain(|c| match c.phase {
+                    Phase::Down => {
+                        if self.open {
+                            self.fingers.insert(c.id);
+                        }
+                        self.open
+                    }
+                    Phase::Moved => self.fingers.contains(&c.id),
+                    Phase::Up | Phase::Cancelled => self.fingers.remove(&c.id),
+                });
+                (!contacts.is_empty()).then_some(ClientMsg::Touch(contacts))
+            }
+            ClientMsg::Pen(p) => {
+                self.pen_touches = p.touches();
+                self.stale_pen = self.pen_touches && (self.stale_pen || !self.open);
+                (self.open && !self.stale_pen).then_some(ClientMsg::Pen(p))
+            }
+            ClientMsg::Pad(PadMsg::State { pad, mut state }) => {
+                let b = self.pads.entry(pad).or_default();
+                b.down = state.buttons;
+                b.stale = if self.open { b.stale & state.buttons } else { state.buttons };
+                state.buttons &= !b.stale;
+                self.open.then_some(ClientMsg::Pad(PadMsg::State { pad, state }))
+            }
+            ClientMsg::Pad(m @ (PadMsg::Attach { pad, .. } | PadMsg::Detach { pad })) => {
+                self.pads.remove(&pad);
+                Some(ClientMsg::Pad(m))
+            }
+            m => self.pass(&m).then_some(m),
+        }
+    }
+
+    /// `filter` for everything that goes on whole or not at all. What isn't input always does.
+    fn pass(&mut self, m: &ClientMsg) -> bool {
         let (what, down) = match *m {
             ClientMsg::Key { hid_usage, down } => (Held::Key(hid_usage), down),
             ClientMsg::ConsumerKey { usage, down } => (Held::Consumer(usage), down),
@@ -156,6 +218,7 @@ impl InputGate {
             ClientMsg::ReleaseAll => {
                 self.held.clear();
                 self.stale.clear();
+                self.end_contacts();
                 return self.open;
             }
             _ => return true,
@@ -281,6 +344,52 @@ mod tests {
         g.pass(&ClientMsg::ReleaseAll);
         g.set_open(true);
         assert!(g.pass(&key(4, true)));
+    }
+
+    #[test]
+    fn a_finger_and_a_pen_from_before_do_nothing_until_they_come_again() {
+        use crate::pointer::{Contact, PenState, PEN_IN_RANGE, PEN_TOUCHES};
+        let touch = |list: &[(u8, Phase)]| ClientMsg::Touch(list.iter().map(|&(id, phase)| Contact { id, phase, x: 0.5, y: 0.5, pressure: 0 }).collect());
+        let pen = |flags| ClientMsg::Pen(PenState { flags, ..PenState::GONE });
+        let (draws, hovers) = (pen(PEN_IN_RANGE | PEN_TOUCHES), pen(PEN_IN_RANGE));
+        for close in [true, false] {
+            let mut g = InputGate::default();
+            assert!(g.filter(touch(&[(1, Phase::Down)])).is_some() && g.filter(draws.clone()).is_some());
+            if close {
+                g.set_open(false);
+                assert_eq!(g.filter(touch(&[(1, Phase::Moved), (2, Phase::Down)])), None);
+                assert_eq!((g.filter(draws.clone()), g.filter(hovers.clone())), (None, None));
+                assert_eq!(g.filter(draws.clone()), None);
+                g.set_open(true);
+            } else {
+                assert!(g.filter(ClientMsg::ReleaseAll).is_some());
+            }
+            // Neither finger is down on the host. A third one is.
+            assert_eq!(g.filter(touch(&[(1, Phase::Moved), (2, Phase::Up), (3, Phase::Down)])), Some(touch(&[(3, Phase::Down)])));
+            assert_eq!(g.filter(touch(&[(1, Phase::Up)])), None);
+            assert!(g.filter(touch(&[(3, Phase::Up)])).is_some() && g.filter(touch(&[(1, Phase::Down)])).is_some());
+            assert_eq!(g.filter(draws.clone()), None);
+            assert!(g.filter(hovers.clone()).is_some() && g.filter(draws.clone()).is_some());
+        }
+    }
+
+    #[test]
+    fn a_controllers_buttons_from_before_are_not_pressed_again() {
+        use crate::pads::{button::*, PadKind, PadState};
+        let state = |buttons, left_x| ClientMsg::Pad(PadMsg::State { pad: 1, state: PadState { buttons, left_x, ..Default::default() } });
+        let mut g = InputGate::default();
+        assert!(g.filter(state(SOUTH, 0)).is_some());
+        g.set_open(false);
+        assert_eq!(g.filter(state(SOUTH | EAST, 0)), None);
+        let attach = ClientMsg::Pad(PadMsg::Attach { pad: 2, kind: PadKind::Xbox, features: 0 });
+        assert_eq!(g.filter(attach.clone()), Some(attach), "plugging in isn't input");
+        g.set_open(true);
+        // The sticks count at once; the buttons when they are pressed the next time.
+        assert_eq!(g.filter(state(SOUTH | EAST | WEST, 900)), Some(state(WEST, 900)));
+        assert_eq!(g.filter(state(WEST, 0)), Some(state(WEST, 0)));
+        assert_eq!(g.filter(state(SOUTH, 0)), Some(state(SOUTH, 0)));
+        g.filter(ClientMsg::ReleaseAll);
+        assert_eq!(g.filter(state(SOUTH | NORTH, 0)), Some(state(NORTH, 0)));
     }
 
     #[test]

@@ -6,7 +6,8 @@
 
 use super::bus::{missing, options, Bus};
 use super::cast::{Cast, CursorFeed};
-use super::inject::{Devices, Scroll, NOTCH};
+use super::inject::{Devices, Fingers, Scroll, NOTCH};
+use crate::pointer::{Contact, Phase};
 use super::wl::{Output, Setup};
 use super::{Activity, Source};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
@@ -170,7 +171,7 @@ impl Link {
         if !has.contains(wl_seat::Capability::Pointer) {
             s.tell("NotifyPointerMotionRelative", (0.0f64, 0.0f64))?;
         }
-        Ok(Box::new(Input { session: s, failed: None, scroll: Scroll::default(), at_top: true }))
+        Ok(Box::new(Input { session: s, failed: None, scroll: Scroll::default(), at_top: true, fingers: Fingers::default(), touched: false }))
     }
 }
 
@@ -234,12 +235,22 @@ pub fn streamed(o: &Output, size: (u32, u32)) -> OutputInfo {
     OutputInfo { rect: PxRect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }, ..o.info() }
 }
 
+/// Programs have heard of a new touchscreen by then.
+const TOUCH_READY: Duration = Duration::from_millis(100);
+
+/// A place on the stream. The far edge belongs to the next display.
+fn within(v: f32, size: f64) -> f64 {
+    (v.clamp(0.0, 1.0) as f64 * size).min(size - 0.01).max(0.0)
+}
+
 struct Input {
     session: Arc<Session>,
     failed: Option<String>,
     scroll: Scroll,
     /// The pointer is at the display's top edge, or may be.
     at_top: bool,
+    fingers: Fingers,
+    touched: bool,
 }
 
 impl Input {
@@ -258,15 +269,13 @@ impl Devices for Input {
     }
 
     fn motion(&mut self, x: f32, y: f32) {
-        // The far edge belongs to the next display.
-        let at = |v: f32, size: f64| (v.clamp(0.0, 1.0) as f64 * size).min(size - 0.01).max(0.0);
         let (w, h) = self.session.size;
         let stream = self.session.stream.to_string();
         // GNOME holds a pointer that leaves the top edge at its corner, once (the overview opens
         // there). A jump from there would end at the edge.
-        let held = std::mem::replace(&mut self.at_top, at(y, h) < 1.0);
+        let held = std::mem::replace(&mut self.at_top, within(y, h) < 1.0);
         for _ in 0..1 + u8::from(held) {
-            self.tell("NotifyPointerMotionAbsolute", (stream.as_str(), at(x, w), at(y, h)));
+            self.tell("NotifyPointerMotionAbsolute", (stream.as_str(), within(x, w), within(y, h)));
         }
     }
 
@@ -296,6 +305,26 @@ impl Devices for Input {
     fn scroll_over(&mut self) {
         self.scroll = Scroll::default();
         self.tell("NotifyPointerAxis", (0.0f64, 0.0f64, AXIS_FINISH | AXIS_FINGER));
+    }
+
+    fn touch(&mut self, frame: &[Contact]) {
+        if !std::mem::replace(&mut self.touched, true) && !Setup::new(None).and_then(|s| s.seat_has()).is_ok_and(|h| h.contains(wl_seat::Capability::Touch)) {
+            // As in `Link::devices`, but only now: with a touchscreen GNOME may behave differently.
+            self.tell("NotifyTouchUp", (0u32,));
+            std::thread::sleep(TOUCH_READY);
+        }
+        let stream = self.session.stream.to_string();
+        let (w, h) = self.session.size;
+        for c in frame {
+            let Some(n) = self.fingers.number(c) else { continue };
+            let place = (stream.as_str(), n, within(c.x, w), within(c.y, h));
+            match c.phase {
+                Phase::Down => self.tell("NotifyTouchDown", place),
+                Phase::Moved => self.tell("NotifyTouchMotion", place),
+                // GNOME has no other way to end one.
+                Phase::Up | Phase::Cancelled => self.tell("NotifyTouchUp", (n,)),
+            }
+        }
     }
 
     fn flush(&mut self) -> Result<(), String> {

@@ -21,7 +21,7 @@ const SHADOW: i32 = 24;
 const GRAB: i32 = 10;
 /// Two clicks this close (ms) maximize the window.
 const DOUBLE_CLICK: u32 = 400;
-const LEFT: u32 = 0x110;
+pub const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 
 /// The edges and corners, and in which direction from the window they are.

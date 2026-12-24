@@ -11,6 +11,10 @@ protocol VideoViewInput: AnyObject {
     /// Relative motion while `pointerLocked`, in counts of the mouse (y down).
     func pointerMovedBy(dx: Double, dy: Double)
     func mouseButton(_ button: UInt8, down: Bool)
+    /// The pen of a graphics tablet over the video, positioned as in `pointerMoved`. False: it counts as a mouse.
+    func pen(_ p: PenState, onControls: Bool) -> Bool
+    /// It left the tablet or the view.
+    func penLeft()
     func scrolled(dx: Double, dy: Double, precise: Bool)
     /// A click while the keyboard is released (⌃⌥⇧K): true if it took the keyboard back, and
     /// the click is not sent to the PC.
@@ -269,6 +273,58 @@ final class VideoView: NSView {
         }
     }
 
+    // MARK: Pen (§3.10)
+
+    /// The pen that is near has its other end down.
+    private var penIsEraser = false
+    private var proximity: Any?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            if let proximity { NSEvent.removeMonitor(proximity) }
+            proximity = nil
+        } else if proximity == nil {
+            proximity = NSEvent.addLocalMonitorForEvents(matching: .tabletProximity) { [weak self] e in
+                guard let self else { return e }
+                self.penIsEraser = e.isEnteringProximity && e.pointingDeviceType == .eraser
+                // Every point of a line that is drawn, not only the last ones.
+                NSEvent.isMouseCoalescingEnabled = !e.isEnteringProximity && !self.pointerLocked
+                if !e.isEnteringProximity { self.input?.penLeft() }
+                return e
+            }
+        }
+    }
+
+    static func penState(_ e: NSEvent, touches: Bool, eraser: Bool, x: Float, y: Float) -> PenState {
+        var s = PenState(flags: touches ? [.inRange, .touches] : .inRange, x: x, y: y)
+        if e.buttonMask.contains(.penLowerSide) { s.flags.insert(.barrel) }
+        if e.buttonMask.contains(.penUpperSide) { s.flags.insert(.barrel2) }
+        if eraser { s.flags.insert(.eraser) }
+        if touches {
+            // `pressure` has only 256 steps; the pen's own number has all of them.
+            let fine = Float(e.cgEvent?.getDoubleValueField(.tabletEventPointPressure) ?? 0)
+            s.pressure = max(PadState.part(fine > 0 ? fine : e.pressure), 1)
+        }
+        // Up is positive here.
+        s.tiltX = PenState.degrees(e.tilt.x)
+        s.tiltY = PenState.degrees(-e.tilt.y)
+        // 0 is also what a pen without it says.
+        if e.rotation != 0 { s.rotation = UInt16((e.rotation.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360)) }
+        return s
+    }
+
+    /// The driver of a tablet sends mouse events that also say what the pen does. False: this one is a mouse's.
+    private func pen(_ e: NSEvent, touches: Bool) -> Bool {
+        guard active, !pointerLocked, videoSize.width > 0, e.subtype == .tabletPoint else { return false }
+        let p = convert(e.locationInWindow, from: nil), dragging = NSEvent.pressedMouseButtons != 0
+        let onControls = input?.pointerSeen(at: p, dragging: dragging) ?? false
+        let n = PointerMath.normalize(p, in: videoRect, scale: window?.backingScaleFactor ?? 2)
+        let s = Self.penState(e, touches: touches, eraser: penIsEraser, x: n.x, y: n.y)
+        defer { if !touches, !bounds.contains(p) { input?.penLeft() } }
+        return input?.pen(s, onControls: onControls && !dragging) ?? false
+    }
+
     private func pointer(_ e: NSEvent) {
         if pointerLocked {
             guard active else { return }
@@ -298,6 +354,9 @@ final class VideoView: NSView {
             captureClickButton = nil
             return
         }
+        if b == 0, pen(e, touches: down) { return }
+        // The driver made a click of a barrel button. While the pen counts as near, it would pull the pointer back.
+        if b != 0, e.subtype == .tabletPoint { input?.penLeft() }
         pointer(e)
         input?.mouseButton(b, down: down)
     }
@@ -321,9 +380,13 @@ final class VideoView: NSView {
         return true
     }
 
-    override func mouseMoved(with e: NSEvent) { pointer(e) }
-    override func mouseExited(with e: NSEvent) { _ = input?.pointerSeen(at: nil, dragging: NSEvent.pressedMouseButtons != 0) }
-    override func mouseDragged(with e: NSEvent) { pointer(e) }
+    override func mouseMoved(with e: NSEvent) { if !pen(e, touches: false) { pointer(e) } }
+    override func mouseExited(with e: NSEvent) {
+        let dragging = NSEvent.pressedMouseButtons != 0
+        _ = input?.pointerSeen(at: nil, dragging: dragging)
+        if !dragging { input?.penLeft() }
+    }
+    override func mouseDragged(with e: NSEvent) { if !pen(e, touches: true) { pointer(e) } }
     override func rightMouseDragged(with e: NSEvent) { pointer(e) }
     override func otherMouseDragged(with e: NSEvent) { pointer(e) }
     override func mouseDown(with e: NSEvent) { if active { button(e, 0, true) } else { super.mouseDown(with: e) } }

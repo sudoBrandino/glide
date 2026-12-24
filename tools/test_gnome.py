@@ -10,7 +10,7 @@ Runs everything in a session of its own: nothing of yours is touched. Needs gnom
 pipewire, wireplumber, wl-clipboard, python3-gi and python3-cryptography, and must not run as root in
 a real session. The logs stay in the folder it prints when something fails.
 """
-import os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 import gi  # noqa: F401
 from gi.repository import Gio, GLib
@@ -233,6 +233,32 @@ class Tests:
         wait("the Super key closing the overview", lambda: not self.d.get("OverviewActive"))
         p.wait(20)
         assert int(re.search(r'"video": (\d+)', out())[1]) > 1, out()
+
+    def test_fingers(self):
+        """On GNOME's own Activities button, then in the picture and on the title bar of Glide's viewer."""
+        p, out = self.connected("tap:0.02,0.02 wait:2 tap:0.02,0.02", 6)
+        wait("a finger opening the overview", lambda: self.d.get("OverviewActive"))
+        assert int(re.search(r'"InputCaps".*"flags": (\d+)', out())[1]) & 1 << 5, out()
+        wait("a finger closing the overview", lambda: not self.d.get("OverviewActive"))
+        p.wait(20)
+        mock, v, log = self.viewer()
+        try:
+            wait("the session", lambda: "sent InputCaps" in log(), 20)
+            time.sleep(1.5)  # until its window is there
+            self.d.allow()
+            x, y, w, h = json.loads(json.loads(self.d.eval("""(() => { const r = global.get_window_actors().map(a => a.meta_window).find(w => w.title?.includes('Glide') || w.get_wm_class()?.includes('glide')).get_frame_rect(); return JSON.stringify([r.x, r.y, r.width, r.height]); })()""")))
+            at = lambda dx, dy: f"{(x + dx) / 1280:.4f},{(y + dy) / 720:.4f}"
+            a, b = at(w / 2, h / 2), at(w / 2 + 40, h / 2)
+            p, out = self.connected(f"finger-down:{a} wait:0.2 finger-down:{b},1 wait:0.2 finger-move:{b} wait:0.2 finger-up:{b} finger-up:{b},1 wait:2 tap:{at(w - 20, 17)}")
+            # Finger, phase (0 down, 1 moved, 2 up).
+            wait("the viewer's fingers", lambda: re.findall(r"\((\d+), (\d+), [^)]*\)", "".join(re.findall(r"touch \{.*", log())))[-1:] == [("1", "2")])
+            seen = [c[:2] for c in re.findall(r"\((\d+), (\d+), [^)]*\)", "".join(re.findall(r"touch \{.*", log())))]
+            assert [c for i, c in enumerate(seen) if c not in seen[:i]] == [("0", "0"), ("1", "0"), ("0", "1"), ("0", "2"), ("1", "2")], seen
+            wait("the viewer closed by a finger", lambda: v.poll() is not None)
+            self.end(p)
+        finally:
+            self.end(mock)
+            self.end(v)
 
     def test_clipboard_both_ways(self):
         self.d.copy("before")

@@ -36,6 +36,15 @@ paired with a code that is compared at both.
 Both are the desktops' own interfaces and can change with a new version. Then the portal takes over, with its
 question, and the log says why.
 
+## Fingers, pens and controllers
+
+- **Fingers** go through the same interface as the mouse on both desktops, which knows the display they are on. So
+  they need no permission, unlike the kernel's touch screen that Hyprland gets (`host/uinput.rs`).
+- **Pens:** neither desktop's interface has them, so they use the kernel's device, once the user allowed it. KWin can
+  be told which display it belongs to (`outputName` of the device on its D-Bus). GNOME can't, so with several
+  displays the pen isn't offered there, and the viewer sends a mouse.
+- **Controllers** are the kernel's on every desktop.
+
 ## Choosing at run time
 
 Once per session, by what the desktop offers and not by its name: the capture protocol → KDE's → GNOME's → the

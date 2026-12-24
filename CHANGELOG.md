@@ -21,11 +21,6 @@ Write for testers and users: say what changed for them, not how.
 - When your router gives a paired computer a new address, Glide finds it again by the name it has on your
   network, on Mac, Windows and Linux. The pairing decides that it is the right one. Nothing to set up:
   connect once with this version. [How it works](docs/WINDOWS_HOST.md#when-a-computers-address-changes).
-- Preview: Linux computers with GNOME or KDE Plasma, not only Hyprland. They can be controlled (picture, mouse,
-  keyboard, clipboard, sound, choosing the display) and control others. Tried with Ubuntu 26.04 in a virtual
-  machine. GNOME ends the connection when it locks, and Glide says so on both sides.
-  What is copied on a locked one stays there, as with Hyprland.
-  [What each desktop allows](docs/LINUX_HOST.md#gnome-and-kde).
 
 ### Fixed
 
