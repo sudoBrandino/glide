@@ -1372,9 +1372,12 @@ reads. Here the controlled computer asks, so the viewer gives away less by itsel
 
 1. The viewer announces copied files only while its session window has the keyboard. Files copied while
    another window is in front are announced when the session window next gets the keyboard, and never if
-   the clipboard has changed by then. Pasting needs that window anyway.
+   the clipboard has changed by then. Pasting needs that window anyway. The keyboard decides only about the
+   announcement: the host can list an announced clip, and fetch from it, while another window is in front.
 2. After the clipboard has changed, the viewer answers no first `FileClipList` for an older clip
-   (`status` 11). Clips that were already listed stay readable, so a running paste can finish.
+   (`status` 11). Clips that were already listed stay readable, so a running paste can finish. That ends
+   with Cancel (point 3), when clipboard sync goes off, with the session, or when newer clips push the clip
+   out (§6.7).
 3. The viewer shows every fetch as it shows its own transfers (what, how much, Cancel) and records it.
    Cancel ends that fetch, and the viewer refuses further lists and fetches for every clip that was listed
    until then (reason 7), until something is copied again. Turning clipboard sync off on the viewer ends

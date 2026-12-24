@@ -71,11 +71,14 @@ security step.** Decline any pairing prompt you didn't start.
   the Mac. Pairing authenticates *machines*, not the person at them.
 - **Files you copied and brought along into a session.** When a Mac controls a PC, files copied on the
   Mac can be pasted on the PC (PROTOCOL.md §6.8). A compromised PC doesn't have to wait for a paste: it
-  can read whatever files are on the Mac's clipboard while the session window has the keyboard. It
-  can't reach anything else on the Mac. Glide limits this and makes it visible: files copied while
-  another window is in front aren't announced until you return to the session, an older copy that was
-  never listed is refused, every read is shown in the session with its size and a Cancel that holds
-  until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on the
+  can read every copy that was announced to it. A copy is announced only while the session window has the
+  keyboard. Files copied while another window is in front wait until you return to the session, and are
+  never announced if something else was copied by then. Once a copy is announced, the PC can ask for its
+  list until the clipboard changes, also while another window is in front. A copy that it has listed
+  stays readable after the clipboard has changed, so that a running paste can finish. That ends with
+  Cancel, when clipboard sync goes off, with the session, or once four newer copies were announced. The PC
+  can't reach anything else on the Mac. Every read is shown in the session with its size and a Cancel
+  that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on the
   Mac before controlling a PC you don't trust.
 - **A stolen key.** Copying `host-key` or the viewer's `identity.dpapi` (with the user's DPAPI
   secrets) allows impersonation. Unpair (Mac: *Paired Viewers ▸ Remove…*; viewer: *Forget host*)
