@@ -30,7 +30,9 @@ pub const MAX_NAME: usize = 64;
 pub struct SavedConnection {
     /// Stable id ("c1", "c2", …), referenced by `active_connection`.
     pub id: String,
-    /// Display name ("Studio Mac").
+    /// Display name ("Studio Mac"). Cleaned when read: up to 0.9.5 it could be a host's own name for
+    /// itself, as the host sent it.
+    #[serde(deserialize_with = "crate::displays::de_name")]
     pub name: String,
     /// What the other end is (`PLATFORM_MAC`). Unknown platforms are kept but can't be used here.
     pub platform: String,

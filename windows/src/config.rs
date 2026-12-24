@@ -1295,6 +1295,9 @@ mod tests {
         let p: PinnedHost = serde_json::from_value(v).unwrap();
         assert!(p.name.starts_with("Studio[2Jxxx") && p.name.chars().count() == 128, "{:?}", p.name);
         assert_eq!(serde_json::from_str::<PinnedHost>("{}").unwrap(), PinnedHost::default());
+        // Copied into the list of computers by those versions. Names people choose keep their emoji.
+        let l = parse(&serde_json::json!({ "version": 1, "connections": [{ "id": "c1", "name": "Stu\u{1b}dio\n👨\u{200d}👩\u{200d}👧" }] }).to_string());
+        assert_eq!(l.config.connections[0].name, "Studio👨\u{200d}👩\u{200d}👧");
     }
 
     #[test]

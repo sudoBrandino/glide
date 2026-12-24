@@ -4680,7 +4680,7 @@ fn run_connection(mut conn: Connection, shared: &Arc<Shared>, tx: &Arc<RenderQue
                             let _ = sender.send(&ClientMsg::SelectDisplay { display_id: id });
                         }
                         None if remembered.is_some() && st.selected == 0 => {
-                            crate::viewer_log!("display: remembered “{}” isn't connected to the Mac; showing the default", remembered.unwrap().name)
+                            crate::viewer_log!("display: remembered “{}” isn't connected to the Mac; showing the default", displays::display_name(&remembered.unwrap().name, None))
                         }
                         None => {}
                     }

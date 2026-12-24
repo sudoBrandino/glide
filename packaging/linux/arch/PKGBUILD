@@ -2,7 +2,8 @@
 #
 #   cd packaging/linux/arch && makepkg -si
 #
-# On its own (as on the AUR) it builds the release's source. Not published there yet.
+# On its own (as on the AUR) it builds the release's source. Not published there yet: first
+# replace the tag below by its commit (#commit=), because a tag can be moved.
 #
 # The package isn't called "glide": Arch's own package of that name is a media player, which also
 # has /usr/bin/glide, so the two can't be installed together.

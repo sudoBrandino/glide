@@ -332,6 +332,11 @@ impl SessionSlot {
     }
 }
 
+/// An action's name without its contents, which can say what somebody types.
+fn kind_of(a: &Action) -> String {
+    format!("{a:?}").chars().take_while(char::is_ascii_alphanumeric).collect()
+}
+
 /// `--test-mode`: ServerHello with a placeholder config, then Pong for Ping until the viewer
 /// leaves. Never captures the screen or injects input.
 pub fn run_test_session(a: Authed, host_name: &str, stop: Arc<AtomicBool>) {
@@ -352,6 +357,7 @@ pub fn run_test_session(a: Authed, host_name: &str, stop: Arc<AtomicBool>) {
     let mut r = &stream;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut reader = RecordReader::default();
+    let mut ignored = std::collections::HashSet::new();
     while !stop.load(Ordering::SeqCst) {
         let pt = match reader.poll(&mut r, &mut opener) {
             Ok(Some(pt)) => pt,
@@ -365,7 +371,12 @@ pub fn run_test_session(a: Authed, host_name: &str, stop: Arc<AtomicBool>) {
             Ok(Action::Pong { client_time_us }) => {
                 let _ = tx.send_plaintext(&HostMsg::Pong { client_time_us, host_time_us: crate::util::now_us() }.encode());
             }
-            Ok(a) => super::log(&format!("session {conn_id}: TEST MODE: ignoring {a:?}")),
+            Ok(a) => {
+                let what = kind_of(&a);
+                if ignored.insert(what.clone()) {
+                    super::log(&format!("session {conn_id}: TEST MODE: ignoring {what}"));
+                }
+            }
             Err(e) => super::log(&format!("session {conn_id}: dropped message: {e}")),
         }
     }
@@ -381,6 +392,12 @@ mod tests {
 
     fn d(m: ClientMsg) -> Result<Action, String> {
         dispatch(&m.encode())
+    }
+
+    #[test]
+    fn an_ignored_action_is_named_without_what_was_typed() {
+        assert_eq!(kind_of(&d(ClientMsg::Key { hid_usage: 0x04, down: true }).unwrap()), "Input");
+        assert_eq!(kind_of(&d(ClientMsg::RequestKeyframe).unwrap()), "RequestKeyframe");
     }
 
     #[test]

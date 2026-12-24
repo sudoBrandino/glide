@@ -43,7 +43,8 @@ not with `sudo`.
 
    Then add the PC's address, with `:7422`, in Glide on the other computer and connect within 2
    minutes. That computer shows six digits. Type them on the PC, and confirm on the other computer.
-   The PC doesn't show the digits itself, so nobody can pair without seeing both screens.
+   The PC doesn't show the digits itself, so pairing over the network needs
+   somebody who sees both screens.
 
 After that, the paired computer connects whenever you are logged in.
 

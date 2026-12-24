@@ -1,0 +1,323 @@
+//! Handles, access lists and named pipes.
+
+use super::{is, wide, Result};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use windows::core::{Error, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT, SE_OBJECT_TYPE};
+use windows::Win32::Security::{
+    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, RevertToSelf, TokenSessionId, TokenUser, ACL, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+};
+use windows::Win32::System::Pipes::*;
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentThread, OpenThreadToken, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+/// How long a client waits while the server makes room for it.
+const BUSY: Duration = Duration::from_secs(2);
+
+/// Of a pipe, for each direction.
+const BUFFER: u32 = 65536;
+
+/// Closed when dropped.
+pub struct Handle(pub HANDLE);
+
+// SAFETY: a handle is a number that any thread may use.
+unsafe impl Send for Handle {}
+unsafe impl Sync for Handle {}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: this is the only owner.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// An access list with its owner, from Windows' text form.
+pub struct Access(PSECURITY_DESCRIPTOR);
+
+// SAFETY: never changed after it was made.
+unsafe impl Send for Access {}
+
+impl Access {
+    pub fn new(sddl: &str) -> Result<Access> {
+        let (text, mut sd) = (wide(sddl), PSECURITY_DESCRIPTOR::default());
+        // SAFETY: the text ends with 0; Windows allocates the result, which `drop` frees.
+        unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(text.as_ptr()), SDDL_REVISION_1, &mut sd, None) }.map_err(|e| format!("access list: {e}"))?;
+        Ok(Access(sd))
+    }
+
+    /// Valid as long as `self`.
+    pub fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: self.0 .0, bInheritHandle: false.into() }
+    }
+
+    /// Owner and list, valid as long as `self`.
+    pub fn parts(&self) -> Result<(PSID, *const ACL)> {
+        let (mut owner, mut acl, mut there, mut default) = (PSID::default(), std::ptr::null_mut(), false.into(), false.into());
+        // SAFETY: a valid descriptor and out pointers.
+        unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut default).and_then(|_| GetSecurityDescriptorDacl(self.0, &mut there, &mut acl, &mut default)) }
+            .map_err(|e| format!("access list: {e}"))?;
+        // Without a list, everyone would have access.
+        if owner.is_invalid() || acl.is_null() {
+            return Err("the access list is incomplete".into());
+        }
+        Ok((owner, acl))
+    }
+}
+
+impl Drop for Access {
+    fn drop(&mut self) {
+        // SAFETY: allocated by Windows in `new`.
+        unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
+    }
+}
+
+/// # Safety
+/// `sid` must be valid.
+unsafe fn sid_text(sid: PSID) -> Result<String> {
+    let mut s = PWSTR::null();
+    ConvertSidToStringSidW(sid, &mut s).map_err(|e| format!("SID: {e}"))?;
+    let text = s.to_string();
+    LocalFree(Some(HLOCAL(s.0.cast())));
+    text.map_err(|e| format!("SID: {e}"))
+}
+
+/// Who owns the file, folder or pipe behind this handle, as a SID.
+pub fn owner(h: &Handle, kind: SE_OBJECT_TYPE) -> Result<String> {
+    let (mut owner, mut sd) = (PSID::default(), PSECURITY_DESCRIPTOR::default());
+    // SAFETY: valid out pointers; the owner points into the descriptor, which is freed after its use.
+    unsafe {
+        super::ok(GetSecurityInfo(h.0, kind, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut sd))).map_err(|e| format!("owner: {e}"))?;
+        let text = if owner.is_invalid() { Err("no owner".into()) } else { sid_text(owner) };
+        LocalFree(Some(HLOCAL(sd.0)));
+        text
+    }
+}
+
+/// The account and the Windows session of a token.
+pub fn who(token: &Handle) -> Result<(String, u32)> {
+    // Room for the longest SID; u64 for the alignment.
+    let (mut user, mut session, mut n) = ([0u64; 32], 0u32, 0u32);
+    // SAFETY: the buffers have the sizes that are passed, and the SID points into `user`.
+    unsafe {
+        GetTokenInformation(token.0, TokenUser, Some(user.as_mut_ptr().cast()), size_of_val(&user) as u32, &mut n).map_err(|e| format!("token: {e}"))?;
+        GetTokenInformation(token.0, TokenSessionId, Some((&raw mut session).cast()), 4, &mut n).map_err(|e| format!("token: {e}"))?;
+        Ok((sid_text((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid)?, session))
+    }
+}
+
+fn event() -> Result<Handle> {
+    // SAFETY: no pointers.
+    unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map(Handle).map_err(|e| format!("event: {e}"))
+}
+
+/// Why reading or writing stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stop {
+    /// Nothing came, or nothing was taken, for this long.
+    TimedOut,
+    /// `Conn::close`.
+    Closed,
+    /// The other side is gone.
+    Gone(String),
+}
+
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stop::TimedOut => write!(f, "timed out"),
+            Stop::Closed => write!(f, "closed"),
+            Stop::Gone(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+/// One end of a pipe. One thread may read while another writes.
+pub struct Conn {
+    h: Handle,
+    /// Set by `close`: it ends whatever waits.
+    end: Handle,
+    write: Mutex<()>,
+}
+
+impl Conn {
+    fn new(h: Handle) -> Result<Conn> {
+        Ok(Conn { h, end: event()?, write: Mutex::new(()) })
+    }
+
+    /// A new instance of a pipe that only this process serves. `first`: it fails if someone else has
+    /// the name already.
+    pub fn serve(name: &str, access: &Access, instances: u32, first: bool) -> Result<Conn> {
+        let open = PIPE_ACCESS_DUPLEX.0 | FILE_FLAG_OVERLAPPED.0 | if first { FILE_FLAG_FIRST_PIPE_INSTANCE.0 } else { 0 };
+        let mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+        let (wname, sa) = (wide(name), access.attributes());
+        // SAFETY: the name ends with 0; name and access list outlive the call.
+        let h = unsafe { CreateNamedPipeW(PCWSTR(wname.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(open), mode, instances, BUFFER, BUFFER, 0, Some(&sa)) };
+        if h.is_invalid() {
+            return Err(format!("can't create {name}: {}", Error::from_thread()));
+        }
+        Conn::new(Handle(h))
+    }
+
+    /// Connects to a pipe that this account must own: anyone can create one with the name while the real
+    /// one isn't there. The other side may only learn who we are, not act as us.
+    pub fn open(name: &str, by: &str) -> Result<Conn> {
+        let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
+        let wname = wide(name);
+        let start = Instant::now();
+        let h = loop {
+            // SAFETY: the name ends with 0 and outlives the call.
+            match unsafe { CreateFileW(PCWSTR(wname.as_ptr()), super::PIPE_CLIENT, FILE_SHARE_NONE, None, OPEN_EXISTING, flags, None) } {
+                Ok(h) => break Handle(h),
+                // Somebody else has just connected, and the next instance isn't there yet.
+                Err(e) if is(&e, ERROR_PIPE_BUSY) && start.elapsed() < BUSY => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) => return Err(format!("{name}: {e}")),
+            }
+        };
+        match owner(&h, SE_KERNEL_OBJECT)? {
+            o if o == by => Conn::new(h),
+            o => Err(format!("{name} belongs to {o}")),
+        }
+    }
+
+    /// Waits for a client.
+    pub fn accept(&self) -> std::result::Result<(), Stop> {
+        // SAFETY: `run` keeps `ov` in place until the operation is over.
+        match self.run(None, true, |ov| match unsafe { ConnectNamedPipe(self.h.0, Some(ov)) } {
+            Err(e) if is(&e, ERROR_PIPE_CONNECTED) => Ok(true),
+            r => r.map(|_| false),
+        }) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Ends the connection to this client; `accept` waits for the next one.
+    pub fn next_client(&self) {
+        // SAFETY: a valid handle.
+        let _ = unsafe { DisconnectNamedPipe(self.h.0) };
+    }
+
+    /// Account and session of the client, from its token as it was when it connected. It never uses the
+    /// process ID, which a program can fake. A client that doesn't let its token be read is an error.
+    pub fn client(&self) -> Result<(String, u32)> {
+        let mut token = HANDLE::default();
+        // SAFETY: this thread acts as the client between the two calls only, and does nothing then but
+        // open the token, with the rights of this process (`openasself`).
+        let opened = unsafe {
+            ImpersonateNamedPipeClient(self.h.0).map_err(|e| format!("client: {e}"))?;
+            let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token);
+            if RevertToSelf().is_err() {
+                // Nothing may go on as somebody else.
+                std::process::abort();
+            }
+            opened
+        };
+        opened.map_err(|e| format!("client's token: {e}"))?;
+        who(&Handle(token))
+    }
+
+    /// The next bytes, at least one.
+    pub fn read(&self, buf: &mut [u8], wait: Option<Duration>) -> std::result::Result<usize, Stop> {
+        loop {
+            // SAFETY: `run` keeps `ov` in place until the operation is over, and `buf` outlives it.
+            let n = self.run(wait, true, |ov| unsafe { ReadFile(self.h.0, Some(&mut *buf), None, Some(ov)) }.map(|_| false))?;
+            // 0: the other side wrote nothing, which means nothing.
+            if n > 0 {
+                return Ok(n as usize);
+            }
+        }
+    }
+
+    pub fn read_exact(&self, buf: &mut [u8], wait: Option<Duration>) -> std::result::Result<(), Stop> {
+        let mut at = 0;
+        while at < buf.len() {
+            at += self.read(&mut buf[at..], wait)?;
+        }
+        Ok(())
+    }
+
+    /// All of it. `wait` is for each part that the other side takes.
+    pub fn write(&self, mut bytes: &[u8], wait: Duration) -> std::result::Result<(), Stop> {
+        let _one = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        while !bytes.is_empty() {
+            // SAFETY: as in `read`.
+            let n = self.run(Some(wait), true, |ov| unsafe { WriteFile(self.h.0, Some(bytes), None, Some(ov)) }.map(|_| false))?;
+            if n == 0 {
+                return Err(Stop::Gone("nothing written".into()));
+            }
+            bytes = &bytes[n as usize..];
+        }
+        Ok(())
+    }
+
+    /// Whoever reads or writes stops, now and later.
+    pub fn close(&self) {
+        // SAFETY: a valid handle.
+        let _ = unsafe { SetEvent(self.end.0) };
+    }
+
+    /// The end, from the server's side, also after `close`. The client has this long to read what is still
+    /// there and to go. Then it is cut off: a client that keeps its end open would keep the instance, and
+    /// there are only so many. It is cut off at once if it goes on writing. Nobody else may read at the
+    /// same time.
+    pub fn hang_up(&self, grace: Duration) {
+        let (until, mut buf, mut room) = (Instant::now() + grace, [0u8; 4096], BUFFER);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            // SAFETY: as in `read`.
+            match self.run(Some(left), false, |ov| unsafe { ReadFile(self.h.0, Some(&mut buf), None, Some(ov)) }.map(|_| false)) {
+                // What it had already written, and little more.
+                Ok(n) if n < room => room -= n,
+                _ => break,
+            }
+        }
+        self.next_client();
+    }
+
+    /// Runs one overlapped operation to its end, or to `close` if it is `closable`. `start` returns true if
+    /// it was over before it began.
+    fn run(&self, wait: Option<Duration>, closable: bool, start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<bool>) -> std::result::Result<u32, Stop> {
+        let gone = |e: Error| Stop::Gone(e.to_string());
+        // Asked before each one: a program that writes without a pause gives every read its bytes at once, and
+        // the wait below would never see the end.
+        // SAFETY: a valid handle.
+        if closable && unsafe { WaitForSingleObject(self.end.0, 0) } == WAIT_OBJECT_0 {
+            return Err(Stop::Closed);
+        }
+        let done = event().map_err(Stop::Gone)?;
+        let mut ov = OVERLAPPED { hEvent: done.0, ..Default::default() };
+        match start(&mut ov) {
+            Ok(true) => return Ok(0),
+            Ok(false) => {}
+            Err(e) if is(&e, ERROR_IO_PENDING) => {}
+            Err(e) => return Err(gone(e)),
+        }
+        let ms = wait.map_or(INFINITE, |d| d.as_millis().min(u128::from(INFINITE - 1)) as u32);
+        let mut n = 0;
+        // SAFETY: `ov` and its event stay in place until the operation is over: it has ended, or it is
+        // cancelled and waited for.
+        unsafe {
+            let first = WaitForMultipleObjects(&[done.0, self.end.0][..1 + closable as usize], false, ms);
+            if first != WAIT_OBJECT_0 {
+                let _ = CancelIoEx(self.h.0, Some(&ov));
+            }
+            match GetOverlappedResult(self.h.0, &ov, &mut n, true) {
+                // It can end in the moment before it is cancelled. Then the bytes were moved.
+                Ok(()) => Ok(n),
+                Err(e) if first == WAIT_OBJECT_0 => Err(gone(e)),
+                Err(_) if first == WAIT_TIMEOUT => Err(Stop::TimedOut),
+                Err(_) => Err(Stop::Closed),
+            }
+        }
+    }
+}
