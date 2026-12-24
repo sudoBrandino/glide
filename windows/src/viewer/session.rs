@@ -593,11 +593,7 @@ impl Shared {
         list.as_ref().filter(|_| display != 0).map(|l| l.name(display)).or(kept.map(|n| displays::display_name(&n, None)))
     }
 
-    /// What the stats overlay says.
-    pub(crate) fn hud_info(&self, rates: hud::Rates, audio: Option<hud::AudioHud>, latency: Option<Summary>, keyboard_captured: bool) -> hud::HudInfo {
-        self.hud_of(&self.main, rates, audio, latency, keyboard_captured)
-    }
-
+    /// What the stats overlay says about a picture.
     fn hud_of(&self, feed: &Feed, rates: hud::Rates, audio: Option<hud::AudioHud>, latency: Option<Summary>, keyboard_captured: bool) -> hud::HudInfo {
         let cfg = *feed.config.lock().unwrap();
         let (vw, vh, _) = *feed.view.lock().unwrap();

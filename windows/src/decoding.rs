@@ -361,6 +361,32 @@ impl Watch {
     }
 }
 
+/// What each window shows now, when there is one for every display (docs/PROTOCOL.md §13). What works in
+/// one of them works on this PC: another that fails at the same has no room left on the graphics card,
+/// and the session doesn't give it up for that.
+#[derive(Debug, Default)]
+pub struct Showing(Vec<(isize, (Codec, bool), Instant)>);
+
+impl Showing {
+    pub const fn none() -> Showing {
+        Showing(Vec::new())
+    }
+
+    /// `window` shows this kind from `now` on, or nothing any more.
+    pub fn set(&mut self, window: isize, kind: Option<(Codec, bool)>, now: Instant) {
+        self.0.retain(|s| s.0 != window);
+        self.0.extend(kind.map(|k| (window, k, now)));
+    }
+
+    /// `next`, unless another window shows this kind. Where decoders fail only later, it has to have
+    /// gone well for a while.
+    pub fn unless_elsewhere(&self, window: isize, kind: (Codec, bool), fault: Fault, next: Next, now: Instant) -> Next {
+        let long = if fault == Fault::Decoding { Watch::SOON } else { Duration::ZERO };
+        let works = self.0.iter().any(|&(w, k, since)| w != window && k == kind && now.saturating_duration_since(since) >= long);
+        if works { Next::Again } else { next }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,6 +616,25 @@ mod tests {
         assert_eq!(w.failed((Codec::Hevc, false), false, Fault::Making, t), Next::H264);
         assert_eq!(w.failed((Codec::H264, false), true, Fault::Making, t), Next::Processor);
         assert_eq!(w.failed((Codec::H264, false), false, Fault::Making, t), Next::Again);
+    }
+
+    #[test]
+    fn what_works_in_another_window_is_not_given_up() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let (fast, sharp, h264) = ((Codec::Hevc, false), (Codec::Hevc, true), (Codec::H264, false));
+        let mut w = Showing::none();
+        assert_eq!(w.unless_elsewhere(1, fast, Fault::Making, Next::H264, t), Next::H264, "the only window");
+        w.set(1, Some(fast), t);
+        assert_eq!(w.unless_elsewhere(1, fast, Fault::Making, Next::H264, t + s(60)), Next::H264, "it worked here, not elsewhere");
+        assert_eq!(w.unless_elsewhere(2, fast, Fault::Making, Next::H264, t), Next::Again, "no room for one more");
+        assert_eq!(w.unless_elsewhere(2, sharp, Fault::Making, Next::Fast, t), Next::Fast, "another kind");
+        assert_eq!(w.unless_elsewhere(2, h264, Fault::Making, Next::Processor, t), Next::Processor);
+        // Both have just begun, and one fails already: the other may be about to.
+        assert_eq!(w.unless_elsewhere(2, fast, Fault::Decoding, Next::H264, t + s(3)), Next::H264);
+        assert_eq!(w.unless_elsewhere(2, fast, Fault::Decoding, Next::H264, t + s(10)), Next::Again);
+        w.set(1, None, t + s(11));
+        assert_eq!(w.unless_elsewhere(2, fast, Fault::Making, Next::H264, t + s(11)), Next::H264);
     }
 
     #[test]

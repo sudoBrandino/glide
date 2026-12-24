@@ -578,8 +578,9 @@ impl View {
             if let Some(w) = wins.iter_mut().find(|w| Some(w.id) == self.focused) {
                 self.key(w, repeat);
             }
+            let on_processor = wins.iter().filter(|w| !w.hidden && !w.kind.is_card()).count();
             for w in wins.iter_mut().filter(|w| !w.hidden) {
-                self.look_after(w)?;
+                self.look_after(w, on_processor)?;
             }
             self.look_at_stats(wins);
             self.check_rate(wins);
@@ -666,7 +667,7 @@ impl View {
     }
 
     /// What a window needs again and again.
-    fn look_after(&mut self, w: &mut Win) -> Result<(), String> {
+    fn look_after(&mut self, w: &mut Win, on_processor: usize) -> Result<(), String> {
         if w.bar.pinned() != self.pinned {
             w.bar.pin(self.pinned, Instant::now());
         }
@@ -674,7 +675,7 @@ impl View {
         w.look_at_bar(self.held != 0);
         self.point(w);
         if self.live() {
-            w.check_pace(self.resolution);
+            w.check_pace(self.resolution, on_processor);
         }
         self.observe_size(w);
         w.look |= w.window.take_look_lost();

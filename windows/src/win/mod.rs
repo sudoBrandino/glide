@@ -46,6 +46,7 @@ pub mod usb_setup;
 pub mod ui_window;
 pub mod uimsg;
 pub(crate) mod udp_wait;
+mod views;
 
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;

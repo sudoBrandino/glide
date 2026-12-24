@@ -175,12 +175,14 @@ impl Win {
     }
 
     /// Whether to ask for less, because this computer can't keep up, or for more, because it can.
-    pub fn check_pace(&mut self, asked: StreamResolution) -> bool {
+    /// `on_processor`: how many windows it decodes for.
+    pub fn check_pace(&mut self, asked: StreamResolution, on_processor: usize) -> bool {
         let (n, st) = (|c: &AtomicU64| c.load(Ordering::Relaxed), &self.source.feed().stats);
         let totals = Totals { pictures: n(&st.decoded), busy: Duration::from_micros(n(&self.busy)), skips: n(&st.session.overflows) };
         let (w, _) = self.window.pixels();
         let width = super::resolution(asked, self.kind).max_width().map_or(w, |max| w.min(max));
-        let Some(l) = self.pace.look(Instant::now(), totals, width) else { return false };
+        let shared = if self.kind.is_card() { None } else { self.pace.share(on_processor, crate::util::cores(), Instant::now()) };
+        let Some(l) = shared.or_else(|| self.pace.look(Instant::now(), totals, width)) else { return false };
         crate::viewer_log!("asking for {} pictures a second{}", l.fps, l.width.map(|w| format!(", at most {w} wide")).unwrap_or_default());
         true
     }

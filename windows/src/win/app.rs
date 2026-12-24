@@ -1,7 +1,8 @@
 //! The viewer: Win32 window + message loop (input, cursor, fullscreen) on the UI thread,
 //! a render thread that owns D3D11 / the MF decoders / the swap chain, and the session thread
 //! (`viewer::session`), which reaches this window through `Win`. Frames go network → render thread
-//! over a bounded video queue and are presented as soon as they decode.
+//! over a bounded video queue and are presented as soon as they decode. With *Show all displays* there
+//! are more windows, each with a render thread of its own (`views`); the rest is there once.
 //!
 //! UX layer: local hotkeys (`hotkeys`), a stats HUD and toasts drawn by the renderer, persisted
 //! preferences / per-monitor window placement (`config::Store`), the pairing dialog (`prompt`,
@@ -16,10 +17,10 @@ use super::decoder::Decoder;
 use super::prompt::{Kind, Mark, Middle, Prompt};
 use super::render::{FrameStatsEvent, Readback, Renderer};
 use super::scanout::ScanoutClock;
-use super::{connbar as cbar, menu, placement, prompt, seckey, touch, tray, usb};
+use super::{connbar as cbar, menu, placement, prompt, seckey, touch, tray, usb, views};
 use crate::menu_model::{self, Cmd};
 use crate::config::{self, Store};
-use crate::decoding::{Fault, Found, Next, Part as VideoPart, Watch, HOPELESS, PROCESSOR_WIDTH};
+use crate::decoding::{Fault, Found, Next, Part as VideoPart, Showing, Watch, HOPELESS, PROCESSOR_WIDTH};
 use crate::displays::{self, DisplayState};
 use crate::hid;
 use crate::hotkeys::{self, Action};
@@ -37,16 +38,17 @@ use crate::ui::session::{Bar, Part};
 use crate::session_log::{Decoded, LocalClose};
 use crate::util::{letterbox, now_us, present_rect};
 use crate::view_size;
+use crate::viewer::panes::Pane;
 use crate::viewer::session::{
     hello_for, hello_name, run_connection, session_thread, set_status, short_error, sk_usable, start_input_thread, usb_usable, Event, Extras,
-    ManagedRun, Platform, RenderCmd, Session, Shared, SkSetup, Sound, Start, DRAWING_LIMIT, FINISH_LIMIT,
+    ManagedRun, Platform, RenderCmd, Session, Shared, SkSetup, Sound, Source, Start, FINISH_LIMIT,
 };
 pub use crate::viewer::session::{Connector, Target};
 use crate::viewer::pads;
-use crate::viewer::pointer::{Do, Pointers};
-use std::cell::RefCell;
+use crate::viewer::pointer::Do;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -112,6 +114,14 @@ const WM_APP_PICK: u32 = WM_APP + 11;
 const WM_APP_FOCUS: u32 = WM_APP + 12;
 /// DisplayList / DisplayChanged arrived (session thread): refresh the connection bar label.
 const WM_APP_DISPLAYS: u32 = WM_APP + 13;
+/// Other windows are needed than there are (session thread, `Event::Panes`).
+const WM_APP_PANES: u32 = WM_APP + 14;
+/// A window beside the main one: its render thread has ended.
+pub(super) const WM_APP_DRAWN: u32 = WM_APP + 15;
+/// The same: it can't show anything. The text for the log is in `uimsg`.
+const WM_APP_FAILED: u32 = WM_APP + 16;
+/// The app ends this session (`session_link`).
+const WM_APP_END: u32 = WM_APP + 17;
 const TITLE_TIMER: usize = 1;
 const EXIT_TIMER: usize = 2;
 const VIEW_TIMER: usize = 3;
@@ -147,7 +157,8 @@ struct UiCtx {
     /// Ctrl → Command, Win → Control (menu → Input toggles it; read by the keyboard hook).
     ctrl_as_cmd: AtomicBool,
     natural_scrolling: AtomicBool,
-    render_tx: Arc<RenderQueue<RenderCmd>>,
+    /// Of the window in use, for what Glide says there.
+    front_tx: Mutex<Arc<RenderQueue<RenderCmd>>>,
     shared: Arc<Shared>,
     store: Mutex<Store>,
     /// Audio output (None with --no-audio).
@@ -155,8 +166,6 @@ struct UiCtx {
     pads: Option<pads::Running>,
     /// What this PC decodes, less what failed since.
     found: Mutex<Found>,
-    /// The viewer window; 0 until it exists.
-    hwnd: AtomicIsize,
 }
 
 static UI: OnceLock<UiCtx> = OnceLock::new();
@@ -182,33 +191,30 @@ impl TestStep {
     }
 }
 
-/// UI-thread-only mutable state.
+/// UI-thread-only mutable state of the session. What each window has of its own is a `views::View`.
 #[derive(Default)]
 struct UiState {
     hook: Option<HHOOK>,
-    fullscreen_saved: Option<(isize, WINDOWPLACEMENT)>,
-    last_move: Option<(f32, f32)>,
     keys: KeyRouter,
     wheel: WheelState,
-    /// Relative mouse mode (§3.6 MouseDelta): raw input registered, cursor hidden and confined.
-    relative: bool,
+    /// Relative mouse mode (§3.6 MouseDelta): raw input registered, cursor hidden and confined to
+    /// this window.
+    relative: Option<HWND>,
     /// Last LockState sent (None: not since connect / focus gain).
     sent_locks: Option<u8>,
     buttons_down: u8,
     cursor_cache: HashMap<(u32, u32), HCURSOR>,
-    stats_last: Option<hud::Counters>,
-    focused: bool,
-    last_title: String,
+    /// The window with the keyboard.
+    focused: Option<HWND>,
+    /// The tray icon's text.
+    tip: String,
     /// Ctrl+Alt+Shift+K: keyboard released to Windows (no LL hook, nothing forwarded).
     kb_released: bool,
     /// Last DESKTOP_TIMER tick (None while unfocused): a long gap means this thread stalled.
     desktop_tick: Option<Instant>,
     hud_on: bool,
+    /// The main window's.
     last_hud: Vec<String>,
-    /// What the render thread was last sent: Some(true) = HUD lines, Some(false) = hidden.
-    hud_sent: Option<bool>,
-    /// Last normal (not maximized / fullscreen / minimized) outer window rect.
-    normal_rect: Option<RECT>,
     test_actions: Vec<TestStep>,
     /// Mouse buttons whose down went to the connection bar (their ups aren't forwarded either).
     bar_buttons: u8,
@@ -224,13 +230,8 @@ struct UiState {
     balloon_shows_files: bool,
     last_latency_report: Option<Instant>,
     last_latency_log: Option<Instant>,
-    touch: Pointers,
-    /// Where they last had the mouse, in the window's pixels.
-    touched: Option<(i32, i32)>,
-    /// Holds a new view size back until the window has kept it a moment and no resize drag is on.
-    view_debounce: view_size::Debounce,
-    /// While the processor decodes: how much it is asked to (`check_pace`).
-    pace: Option<Pace>,
+    /// The pictures a second that the host was last asked for, while the processor decodes (`check_pace`).
+    asked_fps: u8,
 }
 
 thread_local! {
@@ -252,6 +253,12 @@ static MODE_BEFORE: Mutex<Option<Mode>> = Mutex::new(None);
 /// The PC woke up at this time: its graphics driver may need a moment (`Watch::disturbed`).
 static WOKE: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// What the windows show now.
+static SHOWING: Mutex<Showing> = Mutex::new(Showing::none());
+
+/// In a window whose display the graphics card has no room for beside the others.
+const NO_ROOM: &str = "This PC can’t show one more display. Close another window to make room.";
+
 /// The person starts a new session: what failed in the last one gets another chance, unless it keeps
 /// failing (`decoding::went`). On the UI thread.
 fn use_all_again() {
@@ -266,8 +273,9 @@ fn use_all_again() {
         ui().shared.mode.store(m as u8, Ordering::Relaxed);
     }
     if old.on_processor() && !new.on_processor() {
-        STATE.with(|s| s.borrow_mut().pace = None);
-        check_view(HWND(ui().hwnd.load(Ordering::Relaxed) as *mut _));
+        STATE.with(|s| s.borrow_mut().asked_fps = 0);
+        views::each(|v| v.pace = None);
+        views::all().into_iter().for_each(check_view);
     }
 }
 
@@ -300,9 +308,9 @@ pub(super) fn is_paused() -> bool {
 
 /// Connect to the running target (Connections → Connect on the connection already in use while
 /// paused): the same as the tray's Connect.
-pub(super) fn connect_now(hwnd: HWND) {
+pub(super) fn connect_now() {
     if is_paused() {
-        set_paused(hwnd, false);
+        set_paused(false);
     }
 }
 
@@ -358,20 +366,20 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
     for &l in changes {
         match l {
             Live::Hud(on) => {
-                set_hud_on(hwnd, on);
+                set_hud_on(on);
             }
-            Live::BarPinned(on) => cbar::set_pinned(hwnd, on),
+            Live::BarPinned(on) => set_bars_pinned(on),
             Live::Mode(m) => {
                 let (next, _) = config::resolve_mode(m, &config::Config::default(), found().sharp());
                 if next != current_mode() {
-                    switch_mode(hwnd, next, false);
+                    switch_mode(next, false);
                 }
             }
             // The config is saved already.
-            Live::StreamResolution(r) => set_stream_resolution(hwnd, r, false),
+            Live::StreamResolution(r) => set_stream_resolution(r, false),
             Live::CtrlAsCmd(on) => {
                 if ui().ctrl_as_cmd.load(Ordering::Relaxed) != on {
-                    release_all(hwnd); // held keys were sent with the old mapping
+                    release_all(); // held keys were sent with the old mapping
                     ui().ctrl_as_cmd.store(on, Ordering::Relaxed);
                 }
             }
@@ -381,12 +389,12 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
                 if let Some(a) = ui().audio.as_ref().filter(|a| a.muted() != muted) {
                     a.set_muted(muted);
                     send(ClientMsg::AudioEnable { enabled: !muted });
-                    update_title(hwnd);
+                    update_titles();
                 }
             }
             Live::Clipboard(on) => {
                 if clipboard::is_active() != on {
-                    clipboard::set_active(hwnd, on);
+                    clipboard::set_active(views::main(), on);
                     if connected() && clipboard::needs_reconnect() {
                         do_action(hwnd, Action::Reconnect);
                     }
@@ -395,10 +403,7 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
             Live::ClipboardSecrets(on) => clipboard::set_sync_secrets(on),
             Live::UsbOff => {
                 usb::turned_off(hwnd);
-                if connected() {
-                    refresh_bar_label(hwnd);
-                }
-                update_title(hwnd);
+                show_marks();
             }
         }
     }
@@ -409,6 +414,12 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
 
 fn send(msg: ClientMsg) {
     ui().shared.send(msg);
+}
+
+/// Something about the picture in `hwnd`. Nothing, if that has no stream now.
+fn send_about(hwnd: HWND, msg: ClientMsg) -> bool {
+    let m = views::source(hwnd).and_then(|s| s.about(msg));
+    m.map(send).is_some()
 }
 
 /// `Shared::close_connection`.
@@ -448,7 +459,7 @@ fn host_receives_files() -> bool {
     files::peer_flags().is_some_and(|f| f & protocol::FILE_CAPS_RECEIVE != 0)
 }
 
-fn client_size(hwnd: HWND) -> (u32, u32) {
+pub(super) fn client_size(hwnd: HWND) -> (u32, u32) {
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut rc);
@@ -458,8 +469,8 @@ fn client_size(hwnd: HWND) -> (u32, u32) {
 
 fn video_rect(hwnd: HWND) -> (i32, i32, i32, i32) {
     let (cw, ch) = client_size(hwnd);
-    let c = *ui().shared.config.lock().unwrap();
-    present_rect(cw, ch, c.width as u32, c.height as u32)
+    let c = views::source(hwnd).map(|s| *s.feed().config.lock().unwrap());
+    c.map_or((0, 0, 0, 0), |c| present_rect(cw, ch, c.width as u32, c.height as u32))
 }
 
 /// Measure the window again soon (coalesces a burst of WM_SIZE / WM_MOVE).
@@ -475,7 +486,7 @@ fn measure_view(hwnd: HWND) -> Option<(u16, u16)> {
     if unsafe { IsIconic(hwnd).as_bool() } {
         return None;
     }
-    let pace = STATE.with(|s| s.borrow().pace.as_ref().map(|p| p.level()));
+    let pace = views::with(hwnd, |v| v.pace.as_ref().map(|p| p.level())).flatten();
     view_size::request(cw, ch, stream_resolution()).map(|v| pace::at_most(v, pace.and_then(|l| l.width)))
 }
 
@@ -493,89 +504,121 @@ fn monitor_rate(hwnd: HWND) -> u8 {
 }
 
 /// While the processor decodes, the video may come faster than it can: asks the host for fewer
-/// pictures then, and for smaller ones if that isn't enough (`Pace`). `rate`: the monitor's.
+/// pictures then, and for smaller ones if that isn't enough (`Pace`). `rate`: the monitor's. Each
+/// window has a decoder and a pace of its own.
 fn check_pace(hwnd: HWND, rate: u8) {
     if !found().on_processor() {
         return;
     }
-    let sh = &ui().shared;
-    let (n, st) = (|c: &AtomicU64| c.load(Ordering::Relaxed), &sh.stats);
+    let Some(source) = views::source(hwnd) else { return };
+    let (n, st) = (|c: &AtomicU64| c.load(Ordering::Relaxed), &source.feed().stats);
     let totals = Totals { pictures: n(&st.decoded), busy: Duration::from_micros(n(&st.decode_us_total)), skips: n(&st.session.overflows) };
     let width = (client_size(hwnd).0).min(PROCESSOR_WIDTH);
-    let changed = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let first = s.pace.is_none();
-        let pace = s.pace.get_or_insert_with(|| Pace::new(rate.min(60), Instant::now()));
-        let new = if connected() { pace.look(Instant::now(), totals, width) } else { None };
+    let windows = views::shown().len();
+    let changed = views::with(hwnd, |v| {
+        let first = v.pace.is_none();
+        let now = Instant::now();
+        let pace = v.pace.get_or_insert_with(|| Pace::new(rate.min(60), now));
+        let new = pace.share(windows, crate::util::cores(), now);
+        let new = new.or_else(|| pace.look(now, totals, width).filter(|_| connected()));
         new.or(first.then(|| pace.level()))
     });
-    if let Some(l) = changed {
+    if let Some(l) = changed.flatten() {
         crate::viewer_log!("the processor decodes: asking for {} pictures a second{}", l.fps, l.width.map(|w| format!(", at most {w} wide")).unwrap_or_default());
         check_view_as(hwnd, true);
-        if connected() {
-            send(ClientMsg::SetMode { mode: current_mode() as u8, bitrate_kbps: 0, max_fps: l.fps });
+    }
+    // How many pictures a second the host sends holds for all displays.
+    if let Some(fps) = paced_rate().filter(|_| connected()) {
+        if STATE.with(|s| std::mem::replace(&mut s.borrow_mut().asked_fps, fps)) != fps {
+            send(ClientMsg::SetMode { mode: current_mode() as u8, bitrate_kbps: 0, max_fps: fps });
         }
     }
 }
 
+/// While the processor decodes: the pictures a second that the slowest of the open windows can take.
+fn paced_rate() -> Option<u8> {
+    views::shown().into_iter().filter_map(|h| views::with(h, |v| v.pace.as_ref().map(|p| p.level().fps)).flatten()).min()
+}
+
 /// Update the view size from the window's client area and tell the host once it has settled
 /// (`view_size::Debounce`): the host rebuilds its virtual display for every new size.
-fn check_view(hwnd: HWND) {
+pub(super) fn check_view(hwnd: HWND) {
     check_view_as(hwnd, false);
 }
 
 /// `check_view`; `now`: send a changed size at once (Stream resolution was changed, not the window).
 fn check_view_as(hwnd: HWND, now: bool) {
     let sh = &ui().shared;
+    let Some(source) = views::source(hwnd) else { return };
+    let feed = source.feed();
+    let main = source.pane == Pane::Main;
     let monitor = unsafe { super::monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) };
     let rate = monitor.as_ref().map_or(60, |m| m.fps);
     check_pace(hwnd, rate);
-    let fps = STATE.with(|s| s.borrow().pace.as_ref().map_or(rate, |p| p.level().fps));
-    if let (Some(m), None) = (monitor, sh.view_override) {
+    let fps = paced_rate().unwrap_or(rate);
+    if let (Some(m), None, true) = (monitor, sh.view_override, main) {
         let percent = unsafe { GetDpiForWindow(hwnd) } * 100 / 96;
         *sh.screen.lock().unwrap() = view_size::screen(m.w as u32, m.h as u32, percent, stream_resolution());
     }
     let measured = sh.view_override.or_else(|| measure_view(hwnd));
+    let sent = *feed.sent_view.lock().unwrap();
     let t = Instant::now();
-    let poll = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.view_debounce.observe(measured, t);
-        let latest = s.view_debounce.latest();
-        if let Some((w, h)) = latest {
-            *sh.view.lock().unwrap() = (w, h, fps);
-        } else {
-            sh.view.lock().unwrap().2 = fps;
-        }
-        let sent = *sh.sent_view.lock().unwrap();
-        match s.view_debounce.poll((sent != (0, 0)).then_some(sent), t) {
-            view_size::Poll::Wait(_) if now => latest.map_or(view_size::Poll::Idle, view_size::Poll::Send),
-            p => p,
-        }
-    });
-    if sh.view_override.is_none() && connected() {
+    let (latest, poll) = views::with(hwnd, |v| {
+        v.view_debounce.observe(measured, t);
+        (v.view_debounce.latest(), v.view_debounce.poll((sent != (0, 0)).then_some(sent), t))
+    })
+    .unwrap_or((None, view_size::Poll::Idle));
+    let first = {
+        let mut view = feed.view.lock().unwrap();
+        let first = view.0 == 0 && latest.is_some();
+        let (w, h) = latest.unwrap_or((view.0, view.1));
+        *view = (w, h, fps);
+        first
+    };
+    if first && !main {
+        sh.panes(|_| ()); // now its stream can start
+    }
+    let poll = match poll {
+        view_size::Poll::Wait(_) if now => latest.map_or(view_size::Poll::Idle, view_size::Poll::Send),
+        p => p,
+    };
+    // The main window's stream is paused while that is closed.
+    if sh.view_override.is_none() && connected() && unsafe { IsWindowVisible(hwnd) }.as_bool() {
         match poll {
             view_size::Poll::Send((w, h)) => {
-                let (cw, ch) = client_size(hwnd);
-                let res = stream_resolution();
-                crate::viewer_log!("view size -> {w}x{h} (window {cw}x{ch}, {}); sending ViewSize", res.label());
-                sh.send_view((w, h));
+                // A stream that doesn't run hears it when it starts.
+                let sent = if main {
+                    sh.send_view((w, h));
+                    true
+                } else {
+                    send_about(hwnd, ClientMsg::ViewSize { view_w: w, view_h: h })
+                };
+                if sent {
+                    *feed.sent_view.lock().unwrap() = (w, h);
+                    let (cw, ch) = client_size(hwnd);
+                    let res = stream_resolution();
+                    crate::viewer_log!("view size -> {w}x{h} (window {cw}x{ch}, {}); sent ViewSize", res.label());
+                }
             }
             view_size::Poll::Wait(d) => unsafe {
                 SetTimer(Some(hwnd), VIEW_TIMER, d.as_millis().clamp(10, 1000) as u32, None);
             },
             // The window may be as large on another screen.
-            view_size::Poll::Idle => sh.tell_screen(),
+            view_size::Poll::Idle if main => sh.tell_screen(),
+            view_size::Poll::Idle => {}
         }
     }
-    update_title(hwnd);
+    update_titles();
 }
 
 /// Stream resolution (menu or Settings): remembered in the config, sent to the host at once.
-fn set_stream_resolution(hwnd: HWND, r: view_size::StreamResolution, persist: bool) {
+fn set_stream_resolution(r: view_size::StreamResolution, persist: bool) {
     if persist {
         ui().store.lock().unwrap().update(|c| c.set_stream_resolution(r));
     }
-    check_view_as(hwnd, true);
+    for h in views::shown() {
+        check_view_as(h, true);
+    }
     if persist {
         toast(format!("Stream resolution: {}{}", r.label(), if connected() { "" } else { " — applies when connected" }));
     }
@@ -779,13 +822,26 @@ fn use_less(shared: &Shared, next: Next, failures: u32) {
     shared.close_connection(s, LocalClose::Codec, None);
 }
 
-fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Shared>, init: (u32, u32)) {
+/// Draws one window: what comes through `rx`, which is about `source`.
+pub(super) fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, source: Source, init: (u32, u32)) {
     let hwnd = HWND(hwnd_raw as *mut _);
+    let (shared, feed, is_main) = (&source.shared, source.feed(), source.pane == Pane::Main);
     let fail = |e: String| {
+        if !is_main {
+            super::uimsg::post(hwnd_raw, WM_APP_FAILED, e);
+            return;
+        }
         crate::viewer_log!("fatal: {e}");
         *shared.status.lock().unwrap() = Some(e);
         unsafe {
             let _ = PostMessageW(Some(hwnd), WM_APP_CLOSED, WPARAM(0), LPARAM(0));
+        }
+    };
+    let request_keyframe = || {
+        let sender = shared.sender.lock().unwrap().clone();
+        if let (Some(s), Some(m)) = (sender, source.about(ClientMsg::RequestKeyframe)) {
+            feed.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
+            let _ = s.send(&m);
         }
     };
     let mut gpu = match Gpu::new() {
@@ -797,7 +853,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         Ok(r) => r,
         Err(e) => return fail(format!("renderer init failed: {e}")),
     };
-    let mut cfg = *shared.config.lock().unwrap(); // zero-sized until the first VideoConfig
+    let mut cfg = *feed.config.lock().unwrap(); // zero-sized until the first VideoConfig
     let mut sharp_cfg: Option<VideoConfig> = None;
     let mut dim = 1.0f32;
     let scale = || unsafe { GetDpiForWindow(hwnd).max(96) as f32 / 96.0 };
@@ -822,15 +878,42 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
     // changes (not per frame); a "decoder error" stays until the next configuration.
     let update_decoder_desc = |d: &Option<Decoder>, s: &Option<Decoder>| {
         let want = describe(d, s);
-        let mut desc = shared.decoder_desc.lock().unwrap();
+        let mut desc = feed.decoder_desc.lock().unwrap();
         if !desc.starts_with("decoder error") && *desc != want {
             *desc = want;
         }
     };
     let mut watch = Watch::default();
+    // What this window shows is known to the others, which may have no room beside it: then that isn't
+    // given up for all of them, and this one says so (`no_room`) until it has a picture.
+    struct Mark(isize, Cell<bool>);
+    impl Mark {
+        fn set(&self, kind: Option<(protocol::Codec, bool)>) {
+            if self.1.replace(kind.is_some()) != kind.is_some() {
+                SHOWING.lock().unwrap().set(self.0, kind, Instant::now());
+            }
+        }
+    }
+    impl Drop for Mark {
+        fn drop(&mut self) {
+            self.set(None);
+        }
+    }
+    let showing = Mark(hwnd_raw, Cell::new(false));
+    let no_room = Cell::new(false);
+    let failed = |watch: &mut Watch, c: &VideoConfig, card: bool, fault: Fault| {
+        let (kind, now) = ((c.codec, c.chroma == 1), Instant::now());
+        let next = watch.failed(kind, card, fault, now);
+        let instead = SHOWING.lock().unwrap().unless_elsewhere(hwnd_raw, kind, fault, next, now);
+        if instead != next && !no_room.replace(true) {
+            crate::viewer_log!("decoder: {} works in another window; no room for one more", c.codec.name());
+        }
+        instead
+    };
     // The device turned out to be lost when a decoder couldn't be made on it: why.
     let gone: RefCell<Option<String>> = RefCell::default();
     let new_decoder = |gpu: &Gpu, c: &VideoConfig, watch: &mut Watch| -> Option<Decoder> {
+        showing.set(None);
         loop {
             let card = found().h264_card;
             match Decoder::new(gpu, c, card || c.codec != protocol::Codec::H264) {
@@ -848,12 +931,12 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     if let Some(t) = *WOKE.lock().unwrap() {
                         watch.woke(t);
                     }
-                    let next = watch.failed((c.codec, c.chroma == 1), card, fault, Instant::now());
-                    use_less(&shared, next, 1);
+                    let next = failed(watch, c, card, fault);
+                    use_less(shared, next, 1);
                     if next == Next::Processor {
                         continue;
                     }
-                    *shared.decoder_desc.lock().unwrap() = format!("decoder error: {e}");
+                    *feed.decoder_desc.lock().unwrap() = format!("decoder error: {e}");
                     return None;
                 }
             }
@@ -888,7 +971,8 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
     let mut dec_retry = DecoderRetry::default();
     update_decoder_desc(&dec, &sdec);
     // What the panels show, kept to rebuild them after a device loss.
-    let mut status_text: Option<String> = shared.status.lock().unwrap().clone();
+    let mut status_text: Option<String> = source.card();
+    let mut said_no_room = false;
     let mut bar_shown: Option<Bar> = None;
     if let Some(s) = &status_text {
         let _ = renderer.set_overlay(Some(s), scale());
@@ -981,12 +1065,13 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             if next != Next::Again {
                 crate::viewer_log!("graphics device: lost again and again while decoding {}", cfg.codec.name());
                 // The next session shouldn't go through that again: it rests at once.
-                use_less(&shared, next, HOPELESS);
+                use_less(shared, next, HOPELESS);
             }
             if next == Next::H264 {
                 // Nothing more of this stream: the new connection sends its own configuration.
                 (cfg.width, cfg.height, sharp_cfg) = (0, 0, None);
             }
+            showing.set(None);
             drop(dec.take());
             drop(sdec.take());
             sdec_retry = SharpRetry::default();
@@ -1039,7 +1124,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     Err(e) => {
                         delay = backoff.next().unwrap_or(Duration::from_secs(5));
                         crate::viewer_log!("graphics device: still unavailable ({e}); retrying in {} ms", delay.as_millis());
-                        *shared.decoder_desc.lock().unwrap() = format!("decoder error: graphics device lost, retrying ({e})");
+                        *feed.decoder_desc.lock().unwrap() = format!("decoder error: graphics device lost, retrying ({e})");
                     }
                 }
             }
@@ -1055,28 +1140,27 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 // `use_less` takes away what this stream needs and the card can't do.
                 *ui().found.lock().unwrap() = Found { hevc: new.hevc || no_hevc, hevc444: new.hevc444 || no_444, ..new };
                 if no_hevc || no_444 {
-                    use_less(&shared, if no_hevc { Next::H264 } else { Next::Fast }, 1);
+                    use_less(shared, if no_hevc { Next::H264 } else { Next::Fast }, 1);
                 }
             }
             if cfg.width > 0 && cfg.height > 0 {
                 reset_canvas(&mut renderer, &cfg);
             }
+            no_room.set(false);
+            said_no_room = false;
             let _ = renderer.set_overlay(status_text.as_deref(), scale());
             let _ = renderer.set_hud(hud_lines.as_deref(), scale());
             if let Ok(Some((w, h))) = renderer.set_bar(bar_shown.as_ref(), scale()) {
-                cbar::set_size(w, h);
+                cbar::set_size(hwnd, w, h);
             }
-            shared.decoder_desc.lock().unwrap().clear();
+            feed.decoder_desc.lock().unwrap().clear();
             rect_q.clear();
             dec = (cfg.width > 0).then(|| new_decoder(&gpu, &cfg, &mut watch)).flatten();
             dec_retry.record(cfg.width == 0 || dec.is_some(), Instant::now());
             update_decoder_desc(&dec, &sdec);
             need_key = true;
-            shared.stats.showing_sharp.store(0, Ordering::Relaxed);
-            if let Some(s) = shared.sender.lock().unwrap().clone() {
-                shared.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
-                let _ = s.send(&ClientMsg::RequestKeyframe);
-            }
+            feed.stats.showing_sharp.store(0, Ordering::Relaxed);
+            request_keyframe();
             toast_text = Some("Graphics driver reset — video restored".into());
             let _ = renderer.set_toast(toast_text.as_deref(), scale());
             toast_since = Some(Instant::now());
@@ -1085,7 +1169,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         }
         // Poll every 2 ms only while HUD or latency test awaits scan-out (or readbacks are in
         // flight); while a toast is fading, wake up ~30x/s to animate it; otherwise block cleanly.
-        let latency_on = shared.latency_active();
+        let latency_on = source.latency_active();
         let awaiting = latency_on && !renderer.is_offscreen() && shared.latency.lock().unwrap().awaiting_scanout(now_us());
         let wait = if recovered {
             Some(Duration::ZERO)
@@ -1143,7 +1227,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             if dec.is_some() {
                 crate::viewer_log!("base decoder created on retry; requesting a keyframe");
                 rect_q.clear();
-                shared.decoder_desc.lock().unwrap().clear();
+                feed.decoder_desc.lock().unwrap().clear();
                 desc_dirty = true;
                 need_key = true;
                 rx.request_keyframe();
@@ -1180,7 +1264,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         // Frames whose canvas/screen updates the next present shows (latency tracking).
         shown.clear();
         decoded.clear();
-        let latency_on = shared.latency_active();
+        let latency_on = source.latency_active();
         for (idx, c) in cmds.drain(..).enumerate() {
             let plan = frame_plan.get(idx).copied().unwrap_or(FramePlan::Normal);
             match c {
@@ -1201,12 +1285,12 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     drop(sdec.take());
                     sdec_retry = SharpRetry::default();
                     sharp_cfg = None;
-                    shared.stats.showing_sharp.store(0, Ordering::Relaxed);
+                    feed.stats.showing_sharp.store(0, Ordering::Relaxed);
                     if lost.is_none() {
                         // A new configuration gets a fresh HUD decoder line: an earlier
                         // "decoder error" (another codec, size or session) no longer applies.
                         // `new_decoder` sets it again if this one fails too.
-                        shared.decoder_desc.lock().unwrap().clear();
+                        feed.decoder_desc.lock().unwrap().clear();
                         dec = new_decoder(&gpu, &cfg, &mut watch);
                         dec_retry.record(dec.is_some(), Instant::now());
                     }
@@ -1228,7 +1312,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                         crate::viewer_log!("overlay failed: {e}");
                     }
                     dim = if text.is_some() { NOT_LIVE } else { 1.0 };
-                    status_text = text;
+                    (status_text, said_no_room) = (text, false);
                     redraw = true;
                 }
                 RenderCmd::Hud(lines) => {
@@ -1243,7 +1327,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 }
                 RenderCmd::Bar(text) => {
                     match renderer.set_bar(text.as_ref(), scale()) {
-                        Ok(Some((w, h))) => cbar::set_size(w, h),
+                        Ok(Some((w, h))) => cbar::set_size(hwnd, w, h),
                         Ok(None) => {}
                         Err(e) => crate::viewer_log!("connection bar failed: {e}"),
                     }
@@ -1300,7 +1384,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                             // Resets the backoff only if the decoder produced a frame.
                             sdec_retry.decode_ok(n);
                             desc_dirty |= sc_changed;
-                            shared.stats.decode_us_total.fetch_add(t1 - t0, Ordering::Relaxed);
+                            feed.stats.decode_us_total.fetch_add(t1 - t0, Ordering::Relaxed);
                             if n > 0 {
                                 start_picture(&mut renderer, &mut held, &cfg);
                                 direct_src = Some(DirectSrc::Sharp);
@@ -1311,14 +1395,14 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                                     drop(l);
                                     shown.push(frame_id);
                                 }
-                                shared.stats.decoded.fetch_add(n as u64, Ordering::Relaxed);
-                                shared.stats.sharp.fetch_add(1, Ordering::Relaxed);
-                                shared.stats.showing_sharp.store(1, Ordering::Relaxed);
+                                feed.stats.decoded.fetch_add(n as u64, Ordering::Relaxed);
+                                feed.stats.sharp.fetch_add(1, Ordering::Relaxed);
+                                feed.stats.showing_sharp.store(1, Ordering::Relaxed);
                                 new_frame = true;
                             }
                         }
                         Err(e) => {
-                            shared.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                            feed.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                             if let Some(why) = device_lost(&gpu) {
                                 crate::viewer_log!("sharp-layer decode error: {e}");
                                 lost = Some(why);
@@ -1357,7 +1441,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                         rect_q.clear();
                         if dec.is_some() {
                             crate::viewer_log!("base decoder created on retry");
-                            shared.decoder_desc.lock().unwrap().clear();
+                            feed.decoder_desc.lock().unwrap().clear();
                             desc_dirty = true;
                             need_key = true;
                             if !keyframe {
@@ -1415,9 +1499,13 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                                 }
                             }
                             desc_dirty |= sc_changed;
-                            shared.stats.decode_us_total.fetch_add(t1 - t0, Ordering::Relaxed);
+                            feed.stats.decode_us_total.fetch_add(t1 - t0, Ordering::Relaxed);
                             if n > 0 {
-                                shared.stats.decoded.fetch_add(n as u64, Ordering::Relaxed);
+                                if cfg.codec != protocol::Codec::H264 || d.d3d {
+                                    showing.set(Some((cfg.codec, cfg.chroma == 1)));
+                                }
+                                no_room.set(false);
+                                feed.stats.decoded.fetch_add(n as u64, Ordering::Relaxed);
                                 decoded.push(Decoded { arrival, start: t0, done: t1 });
                                 if !copy_output {
                                     // Superseded burst frame: decoded for the reference chain
@@ -1450,14 +1538,14 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                                         let clamped: Vec<(u32, u32, u32, u32)> =
                                             rs.iter().filter_map(|r| r.clamped(f.w, f.h)).collect();
                                         renderer.apply(f, Some(&clamped));
-                                        shared.stats.rect_frames.fetch_add(1, Ordering::Relaxed);
+                                        feed.stats.rect_frames.fetch_add(1, Ordering::Relaxed);
                                     }
                                 } else {
                                     // Full base update replaces any sharp pixels; defer canvas
                                     // write so un-dimmed presents can render YUV directly.
                                     start_picture(&mut renderer, &mut held, &cfg);
                                     direct_src = Some(DirectSrc::Base);
-                                    shared.stats.showing_sharp.store(0, Ordering::Relaxed);
+                                    feed.stats.showing_sharp.store(0, Ordering::Relaxed);
                                 }
                                 new_frame = true;
                                 if latency_on {
@@ -1470,7 +1558,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                             }
                         }
                         Err(e) => {
-                            shared.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                            feed.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                             if let Some(why) = device_lost(&gpu) {
                                 // Not the stream's fault: rebuild (and request one keyframe) then.
                                 crate::viewer_log!("decode error: {e}");
@@ -1481,19 +1569,22 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                             if let Some(t) = *WOKE.lock().unwrap() {
                                 watch.woke(t);
                             }
-                            let next = watch.failed((cfg.codec, cfg.chroma == 1), found().h264_card, Fault::Decoding, Instant::now());
-                            use_less(&shared, next, 1);
+                            use_less(shared, failed(&mut watch, &cfg, found().h264_card, Fault::Decoding), 1);
                             if direct_src == Some(DirectSrc::Base) {
                                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
                             }
-                            if let Some(s) = shared.sender.lock().unwrap().clone() {
-                                shared.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
-                                let _ = s.send(&ClientMsg::RequestKeyframe);
-                            }
                             drop(dec.take());
                             rect_q.clear();
-                            dec = new_decoder(&gpu, &cfg, &mut watch);
-                            dec_retry.record(dec.is_some(), Instant::now());
+                            if no_room.get() {
+                                // Again in a second, not at once and all the time.
+                                showing.set(None);
+                                dec_retry.record(false, Instant::now());
+                                dec_retry.dropped_frame();
+                            } else {
+                                request_keyframe();
+                                dec = new_decoder(&gpu, &cfg, &mut watch);
+                                dec_retry.record(dec.is_some(), Instant::now());
+                            }
                             desc_dirty = true;
                             need_key = true;
                         }
@@ -1509,6 +1600,15 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         }
         if desc_dirty {
             update_decoder_desc(&dec, &sdec);
+        }
+        // What the session has to say comes first.
+        if status_text.is_none() && said_no_room != no_room.get() {
+            said_no_room = no_room.get();
+            if let Err(e) = renderer.set_overlay(said_no_room.then_some(NO_ROOM), scale()) {
+                crate::viewer_log!("overlay failed: {e}");
+            }
+            dim = if said_no_room { NOT_LIVE } else { 1.0 };
+            redraw = true;
         }
         if let Some(t0) = toast_since {
             let age = t0.elapsed();
@@ -1527,8 +1627,8 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 crate::viewer_log!("resize failed: {e}");
                 lost = device_lost(&gpu);
             } else if renderer.size.0 != before {
-                match renderer.fit_width(status_text.as_deref(), hud_lines.as_deref(), toast_text.as_deref(), bar_shown.as_ref(), scale()) {
-                    Ok(Some((w, h))) => cbar::set_size(w, h),
+                match renderer.fit_width(status_text.as_deref().or(said_no_room.then_some(NO_ROOM)), hud_lines.as_deref(), toast_text.as_deref(), bar_shown.as_ref(), scale()) {
+                    Ok(Some((w, h))) => cbar::set_size(hwnd, w, h),
                     Ok(None) => {}
                     Err(e) => crate::viewer_log!("text over the picture failed: {e}"),
                 }
@@ -1541,7 +1641,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         redraw |= held.expire(Instant::now());
         redraw |= renderer.animate();
         // Present the picture (also on resize/expose, without needing a new frame).
-        let latency_test_on = shared.latency_test.load(Ordering::Relaxed);
+        let latency_test_on = is_main && shared.latency_test.load(Ordering::Relaxed);
         if (new_frame || redraw) && !unsafe { IsIconic(hwnd) }.as_bool() {
             renderer.wait_ready(100);
             let (bw, bh) = renderer.size;
@@ -1573,8 +1673,8 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 }
                 Ok(t_call) => {
                     if new_frame {
-                        shared.stats.presented.fetch_add(1, Ordering::Relaxed);
-                        shared.stats.session.presented(&decoded, t_call);
+                        feed.stats.presented.fetch_add(1, Ordering::Relaxed);
+                        feed.stats.session.presented(&decoded, t_call);
                     }
                     if !shown.is_empty() {
                         let present_id = renderer.last_present_count().map(|c| c as u64);
@@ -1587,10 +1687,10 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             }
         }
         // Scan-out times of earlier presents (only while HUD or latency test is active).
-        if shared.latency_active() && !renderer.is_offscreen() {
+        if source.latency_active() && !renderer.is_offscreen() {
             match renderer.frame_stats() {
                 Some(FrameStatsEvent::Stats(st)) => {
-                    let hz = shared.view.lock().unwrap().2.max(1) as f64;
+                    let hz = feed.view.lock().unwrap().2.max(1) as f64;
                     if let Some((pc, t)) = scan.poll(st, hz) {
                         shared.latency.lock().unwrap().on_scanout(pc, t);
                     }
@@ -1600,7 +1700,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             }
         }
         if !lt.pending.is_empty() {
-            lt.poll(&renderer, &shared);
+            lt.poll(&renderer, shared);
         }
         if latency_test_on && last_info.elapsed() > Duration::from_secs(2) {
             last_info = Instant::now();
@@ -1609,7 +1709,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 renderer.is_offscreen(),
                 renderer.tearing(),
                 crate::util::json_opt(scan.refresh_hz()),
-                shared.view.lock().unwrap().2
+                feed.view.lock().unwrap().2
             );
         }
     }
@@ -1708,10 +1808,8 @@ impl LatencyTest {
 
 // ------------------------------------------------------------------ input
 
-fn release_all(hwnd: HWND) {
-    let mut todo = vec![];
-    STATE.with(|s| s.borrow_mut().touch.release(&mut todo));
-    act_touched(hwnd, todo);
+fn release_all() {
+    views::all().into_iter().for_each(let_go);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.keys.reset();
@@ -1725,15 +1823,15 @@ fn release_all(hwnd: HWND) {
 
 // ------------------------------------------------------------------ controllers, touch, pen (§11, §3.10)
 
-/// Controllers play on the other computer while the window has the keyboard. Their thread wants to hear again and
-/// again that the window is alive, too.
+/// Controllers play on the other computer while one of the windows has the keyboard. Their thread wants to hear
+/// again and again that the windows are alive, too.
 fn look_at_pads() {
     if let Some(p) = &ui().pads {
         p.host_type(host_type());
         // A lock screen can take the keyboard without a word to the window; see also `Source::ours`.
         // SAFETY: no arguments.
-        let in_front = unsafe { GetForegroundWindow() }.0 as isize == ui().hwnd.load(Ordering::Relaxed);
-        p.focus(in_front && STATE.with(|s| s.borrow().focused && !s.borrow().kb_released) && !MENU_OPEN.load(Ordering::Relaxed));
+        let in_front = views::is_one(unsafe { GetForegroundWindow() });
+        p.focus(in_front && STATE.with(|s| s.borrow().focused.is_some() && !s.borrow().kb_released) && !MENU_OPEN.load(Ordering::Relaxed));
     }
 }
 
@@ -1756,8 +1854,8 @@ fn on_pointer(hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
         (part(x, vx, vw), part(y, vy, vh))
     };
     let (now, caps, mut todo) = (Instant::now(), ui().shared.input_caps.load(Ordering::Relaxed), vec![]);
-    STATE.with(|s| {
-        let t = &mut s.borrow_mut().touch;
+    views::with(hwnd, |v| {
+        let t = &mut v.touch;
         t.set_host(caps);
         match input {
             touch::Input::Fingers(f) => t.touch(&f, here, place, now, &mut todo),
@@ -1770,24 +1868,31 @@ fn on_pointer(hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
 }
 
 fn set_touch_timer(hwnd: HWND) {
-    if let Some(d) = STATE.with(|s| s.borrow().touch.due_in(Instant::now())) {
+    if let Some(d) = views::with(hwnd, |v| v.touch.due_in(Instant::now())).flatten() {
         unsafe {
             SetTimer(Some(hwnd), TOUCH_TIMER, d.as_millis().clamp(10, 1000) as u32, None);
         }
     }
 }
 
+/// What touches the window means nothing until it was lifted.
+pub(super) fn let_go(hwnd: HWND) {
+    let mut todo = vec![];
+    views::with(hwnd, |v| v.touch.release(&mut todo));
+    act_touched(hwnd, todo);
+}
+
 fn act_touched(hwnd: HWND, todo: Vec<Do>) {
     let scale = touch::scale(hwnd);
     for d in todo {
         // Nowhere: a button of the bar that was let go of isn't clicked.
-        let (x, y) = STATE.with(|s| s.borrow().touched).unwrap_or((-1, -1));
+        let (x, y) = views::with(hwnd, |v| v.touched).flatten().unwrap_or((-1, -1));
         let at = |x: i32, y: i32| LPARAM(((x as u16 as u32) | (y as u16 as u32) << 16) as isize);
         match d {
-            Do::Send(m) => send(m),
+            Do::Send(m) => drop(send_about(hwnd, m)),
             Do::Point(p) => {
                 let p = p.map(|(x, y)| ((x * scale) as i32, (y * scale) as i32));
-                STATE.with(|s| s.borrow_mut().touched = p);
+                views::with(hwnd, |v| v.touched = p);
                 if let Some((x, y)) = p {
                     mouse_move(hwnd, at(x, y));
                 }
@@ -1913,7 +2018,7 @@ fn sync_locks(force: bool) {
 
 /// The keyboard was taken mid-chord by the secure desktop (Ctrl+Alt+Del, UAC): its key-ups never
 /// reach us, so release everything instead of leaving Command/Option held on the Mac.
-fn check_input_desktop(hwnd: HWND) {
+fn check_input_desktop() {
     let held = STATE.with(|s| {
         let s = s.borrow();
         !s.keys.down.is_empty() || s.buttons_down != 0
@@ -1923,7 +2028,7 @@ fn check_input_desktop(hwnd: HWND) {
     }
     if !input_desktop_is_ours() {
         crate::viewer_log!("input: secure desktop has the keyboard; releasing held keys");
-        release_all(hwnd);
+        release_all();
     }
 }
 
@@ -1936,8 +2041,7 @@ pub(super) fn input_desktop_is_ours() -> bool {
 // ------------------------------------------------------------------ relative mouse (§3.6)
 
 fn set_relative(hwnd: HWND, on: bool) {
-    let was = STATE.with(|s| s.borrow().relative);
-    if on == was {
+    if on == relative() {
         return;
     }
     if on {
@@ -1946,24 +2050,29 @@ fn set_relative(hwnd: HWND, on: bool) {
             toast(format!("Relative mouse unavailable: {e}"));
             return;
         }
-        STATE.with(|s| s.borrow_mut().relative = true);
+        STATE.with(|s| s.borrow_mut().relative = Some(hwnd));
         lock_pointer(hwnd);
         toast("Relative mouse on (games, 3D) — Ctrl+Alt+Shift+G to exit");
     } else {
-        STATE.with(|s| s.borrow_mut().relative = false);
+        STATE.with(|s| s.borrow_mut().relative = None);
         let rid = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_REMOVE, hwndTarget: HWND::default() };
         unsafe {
             let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
             let _ = ClipCursor(None);
         }
-        apply_cursor_if_inside(hwnd);
+        apply_cursor();
         toast("Relative mouse off");
     }
-    update_title(hwnd);
+    update_titles();
 }
 
 fn relative() -> bool {
-    STATE.with(|s| s.borrow().relative)
+    STATE.with(|s| s.borrow().relative.is_some())
+}
+
+/// The relative mouse has the pointer, in this window.
+fn pointer_locked_in(hwnd: HWND) -> bool {
+    pointer_locked() && STATE.with(|s| s.borrow().relative) == Some(hwnd)
 }
 
 /// The relative mouse has the pointer. A host's screen that takes no input (§3.7) gives it back for as
@@ -1977,7 +2086,7 @@ fn host_takes_input() -> bool {
 }
 
 fn lock_pointer(hwnd: HWND) {
-    if pointer_locked() {
+    if pointer_locked_in(hwnd) {
         confine_cursor(hwnd);
         unsafe {
             SetCursor(None);
@@ -1987,18 +2096,18 @@ fn lock_pointer(hwnd: HWND) {
 
 /// The host shows another screen or its desktop again (§3.7). The session shows the card and holds
 /// the input back.
-fn host_screen_changed(hwnd: HWND) {
+fn host_screen_changed() {
     if relative() && !host_takes_input() {
         unsafe {
             let _ = ClipCursor(None);
         }
-    } else if STATE.with(|s| s.borrow().focused) && !MENU_OPEN.load(Ordering::Relaxed) {
-        lock_pointer(hwnd);
+    } else if let Some(h) = STATE.with(|s| s.borrow().focused).filter(|_| !MENU_OPEN.load(Ordering::Relaxed)) {
+        lock_pointer(h);
     }
     if !pointer_locked() {
-        apply_cursor_if_inside(hwnd);
+        apply_cursor();
     }
-    STATE.with(|s| s.borrow_mut().last_move = None); // where it has been meanwhile wasn't sent
+    views::each(|v| v.last_move = None); // where it has been meanwhile wasn't sent
     let screen = *ui().shared.host_screen.lock().unwrap();
     if let Some(note) = screen.note(host_type(), super::managed::keyboard_control()) {
         toast(note);
@@ -2048,32 +2157,45 @@ fn wheel_from_touchpad() -> bool {
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn ll_keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        if let Some(ctx) = UI.get() {
-            let ours = ctx.hwnd.load(Ordering::Relaxed);
-            let fg = GetForegroundWindow();
-            // While a Glide menu is open, keys navigate the menu (not the Mac).
-            // View-only managed session: keys stay with Windows (hotkeys still reach the window).
-            if fg.0 as isize == ours && ours != 0 && !MENU_OPEN.load(Ordering::Relaxed) && super::managed::keyboard_control() {
-                let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-                let msg = wparam.0 as u32;
-                let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-                let ext = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
-                if handle_key(HWND(ours as *mut _), kb.vkCode, kb.scanCode, ext, down) {
-                    return LRESULT(1);
-                }
+    if code == HC_ACTION as i32 && UI.get().is_some() {
+        let fg = GetForegroundWindow();
+        // While a Glide menu is open, keys navigate the menu (not the Mac).
+        // View-only managed session: keys stay with Windows (hotkeys still reach the window).
+        if views::is_one(fg) && !MENU_OPEN.load(Ordering::Relaxed) && super::managed::keyboard_control() {
+            let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            let msg = wparam.0 as u32;
+            let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let ext = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
+            if handle_key(fg, kb.vkCode, kb.scanCode, ext, down) {
+                return LRESULT(1);
             }
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+/// The keyboard came to one of Glide's windows, or left it.
 fn set_focus_state(hwnd: HWND, active: bool) {
-    let was = STATE.with(|s| s.borrow().focused);
-    if active == was {
+    let before = STATE.with(|s| s.borrow().focused);
+    if active == (before == Some(hwnd)) {
         return;
     }
-    STATE.with(|s| s.borrow_mut().focused = active);
+    STATE.with(|s| s.borrow_mut().focused = active.then_some(hwnd));
+    if active {
+        if let Some(tx) = views::queue(hwnd) {
+            *ui().front_tx.lock().unwrap() = tx;
+        }
+        if let Some(s) = views::source(hwnd) {
+            ui().shared.panes(|p| p.focus(s.pane));
+        }
+    }
+    if let Some(from) = before.filter(|_| active) {
+        // Between two windows of the session: what is held stays held, as on one desk.
+        unsafe {
+            let _ = KillTimer(Some(from), DESKTOP_TIMER);
+        }
+        set_relative(from, false);
+    }
     look_at_pads();
     files::set_keyboard(active);
     if active {
@@ -2097,7 +2219,15 @@ fn set_focus_state(hwnd: HWND, active: bool) {
         }
         set_relative(hwnd, false);
         remove_hook();
-        release_all(hwnd);
+        release_all();
+    }
+}
+
+/// `hwnd` loses the keyboard to `to`. If that is another window of the session, it says so itself, and
+/// nothing is let go of.
+fn focus_lost(hwnd: HWND, to: HWND) {
+    if to == hwnd || !views::is_one(to) {
+        set_focus_state(hwnd, false);
     }
 }
 
@@ -2144,14 +2274,26 @@ fn check_ui_stall() {
     }
 }
 
-fn mouse_pos(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
-    let x = (lparam.0 & 0xFFFF) as i16 as f32;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+/// Where a point of the window is on its picture: 0..1, or outside that beside it.
+fn on_picture(hwnd: HWND, x: i32, y: i32) -> Option<(f64, f64)> {
     let (rx, ry, rw, rh) = video_rect(hwnd);
-    if rw <= 0 || rh <= 0 {
-        return (0.5, 0.5);
+    let at = |v: i32, start: i32, len: i32| (f64::from(v - start) + 0.5) / f64::from(len);
+    (rw > 0 && rh > 0).then(|| (at(x, rx, rw), at(y, ry, rh)))
+}
+
+/// The other window of the session under a point of this one, and where it is there.
+fn over_another(hwnd: HWND, x: i32, y: i32) -> Option<(HWND, f64, f64)> {
+    let mut p = POINT { x, y };
+    let other = unsafe {
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p);
+        WindowFromPoint(p)
+    };
+    if other == hwnd || !views::is_one(other) {
+        return None;
     }
-    (((x + 0.5 - rx as f32) / rw as f32).clamp(0.0, 1.0), ((y + 0.5 - ry as f32) / rh as f32).clamp(0.0, 1.0))
+    let _ = unsafe { ScreenToClient(other, &mut p) };
+    let (x, y) = on_picture(other, p.x, p.y)?;
+    ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((other, x, y))
 }
 
 fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
@@ -2173,17 +2315,27 @@ fn mouse_move(hwnd: HWND, lparam: LPARAM) {
     }
 }
 
+/// The pointer is there. A drag may leave the window: it goes on in the one it is over, else on the
+/// display that is beside this one on the other computer's desk (`streams::cross`).
 fn send_move(hwnd: HWND, lparam: LPARAM) {
-    let p = mouse_pos(hwnd, lparam);
-    let changed = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let c = s.last_move != Some(p);
-        s.last_move = Some(p);
-        c
-    });
-    if changed {
-        send(ClientMsg::MouseMove { x: p.0, y: p.1 });
+    let (x, y) = lparam_xy(lparam);
+    let dragging = STATE.with(|s| s.borrow().buttons_down != 0);
+    let (over, x, y) = match over_another(hwnd, x, y).filter(|_| dragging) {
+        Some(o) => o,
+        None => match on_picture(hwnd, x, y) {
+            Some((x, y)) if dragging => (hwnd, x, y),
+            Some((x, y)) => (hwnd, x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)),
+            None => (hwnd, 0.5, 0.5),
+        },
+    };
+    if views::with(over, |v| v.last_move) == Some(Some((x, y))) {
+        return;
     }
+    // None: there is no picture to point at.
+    let Some(m) = views::source(over).and_then(|s| s.pointer(x, y)) else { return };
+    // Where it was over any other picture doesn't count any more.
+    views::each(|v| v.last_move = v.is(over).then_some((x, y)));
+    send(m);
 }
 
 /// A button of the connection bar was clicked.
@@ -2243,7 +2395,7 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
                 unsafe {
                     SetCapture(hwnd);
                 }
-                set_paused(hwnd, false);
+                set_paused(false);
             }
             return;
         }
@@ -2290,7 +2442,7 @@ fn current_cursor(hwnd: HWND) -> Option<HCURSOR> {
     }
     let img = img?;
     let (_, _, rw, _) = video_rect(hwnd);
-    let vw = ctx.shared.config.lock().unwrap().width.max(1) as f32;
+    let vw = views::source(hwnd)?.feed().config.lock().unwrap().width.max(1) as f32;
     let scale = (rw as f32 / vw).clamp(0.25, 4.0);
     let key = (id, (scale * 1000.0) as u32);
     STATE.with(|s| {
@@ -2309,13 +2461,15 @@ fn current_cursor(hwnd: HWND) -> Option<HCURSOR> {
     })
 }
 
-fn apply_cursor_if_inside(hwnd: HWND) {
+/// The pointer's look changed: at once, if it is on one of the pictures.
+fn apply_cursor() {
     unsafe {
         let mut pt = POINT::default();
         if GetCursorPos(&mut pt).is_err() {
             return;
         }
-        if WindowFromPoint(pt) != hwnd {
+        let hwnd = WindowFromPoint(pt);
+        if !views::is_one(hwnd) {
             return;
         }
         let _ = ScreenToClient(hwnd, &mut pt);
@@ -2328,79 +2482,28 @@ fn apply_cursor_if_inside(hwnd: HWND) {
 
 // ------------------------------------------------------------------ window
 
-fn toggle_fullscreen(hwnd: HWND) {
-    unsafe {
-        let saved = STATE.with(|s| s.borrow_mut().fullscreen_saved.take());
-        if let Some((style, wp)) = saved {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-            let _ = SetWindowPlacement(hwnd, &wp);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-            );
-        } else {
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-            let _ = GetWindowPlacement(hwnd, &mut wp);
-            // Never restore into a hidden/minimized state (the window may not be shown yet).
-            if wp.showCmd != SW_SHOWMAXIMIZED.0 as u32 {
-                wp.showCmd = SW_SHOWNORMAL.0 as u32;
-            }
-            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            if GetMonitorInfoW(mon, &mut mi).as_bool() {
-                // Mark fullscreen first: the WM_SIZE below must not be taken as the normal rect.
-                STATE.with(|s| s.borrow_mut().fullscreen_saved = Some((style, wp)));
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as isize));
-                let r = mi.rcMonitor;
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOP),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-                );
-            }
-        }
-    }
-    cbar::set_fullscreen(hwnd, is_fullscreen());
-}
-
-fn is_fullscreen() -> bool {
-    STATE.with(|s| s.borrow().fullscreen_saved.is_some())
-}
-
 fn current_mode() -> Mode {
     Mode::from_u8(ui().shared.mode.load(Ordering::Relaxed))
 }
 
-/// Sample the stats (every 500 ms) → window title + HUD. With the HUD hidden only the title is
-/// kept current: no HUD text is built and the render thread isn't woken.
-fn update_title(hwnd: HWND) {
+/// Sample the stats (every 500 ms) → window titles + HUDs. With the HUD hidden only the titles are
+/// kept current: no HUD text is built and the render threads aren't woken.
+fn update_titles() {
     let ctx = ui();
     let sh = &ctx.shared;
     let host_name = sh.host_name.lock().unwrap().clone();
     let status = sh.status.lock().unwrap().clone();
-    let kb_released = STATE.with(|s| s.borrow().kb_released);
-    let hud_on = STATE.with(|s| s.borrow().hud_on);
-    if hud_on {
-        update_hud(sh, kb_released);
-    } else {
-        // Hidden: tell the render thread once, then leave it alone.
-        let was_shown = STATE.with(|s| s.borrow_mut().hud_sent.replace(false)).unwrap_or(true);
-        if was_shown {
-            render_cmd(RenderCmd::Hud(None));
-        }
-        // The latency test runs without the HUD too (its report needs the tick).
-        if sh.latency_test.load(Ordering::Relaxed) {
-            let _ = latency_tick();
+    let (hud_on, kb_released) = STATE.with(|s| (s.borrow().hud_on, s.borrow().kb_released));
+    // The latency test runs without the HUD too (its report needs the tick).
+    let mut latency = if hud_on || sh.latency_test.load(Ordering::Relaxed) { latency_tick() } else { None };
+    for h in views::all() {
+        if hud_on {
+            // It is measured for the main window's stream.
+            let latency = if h == views::main() { latency.take() } else { None };
+            update_hud(h, latency, kb_released);
+        } else if views::with(h, |v| v.hud_sent.replace(false)) != Some(Some(false)) {
+            // Hidden: tell the render thread once, then leave it alone.
+            views::send(h, RenderCmd::Hud(None));
         }
     }
     // Keep a toast line up while the connection doesn't answer, or transfers run (this runs every 500 ms).
@@ -2409,53 +2512,60 @@ fn update_title(hwnd: HWND) {
     }
 
     // Title: just who we're looking at (stats live in the HUD, Ctrl+Alt+Shift+H).
-    let mut t = match &status {
+    let base = match &status {
         // The first line: the paused status has a second one for the window only.
         Some(st) => format!("Glide — {}", st.lines().next().unwrap_or_default()),
         None => format!("{host_name} — Glide"),
     };
-    if kb_released && status.is_none() {
-        t.push_str(" — keyboard released (Ctrl+Alt+Shift+K)");
-    }
-    if status.is_none() && seckey::forwarding() {
-        t.insert_str(0, SECKEY_MARK);
-        t.push_str(" — security keys on");
-    }
-    let usb_n = if status.is_none() { usb::attached_count() } else { 0 };
-    if usb_n > 0 {
-        t.insert_str(0, USB_MARK);
-        t.push_str(&format!(" — {usb_n} USB device{} attached", if usb_n == 1 { "" } else { "s" }));
-    }
-    let changed = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let c = s.last_title != t;
-        s.last_title = t.clone();
-        c
-    });
-    if changed {
-        let wide: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+    let (mut before, mut after) = (String::new(), String::new());
+    if status.is_none() {
+        if kb_released {
+            after.push_str(" — keyboard released (Ctrl+Alt+Shift+K)");
         }
+        if seckey::forwarding() {
+            before.insert_str(0, SECKEY_MARK);
+            after.push_str(" — security keys on");
+        }
+        let usb_n = usb::attached_count();
+        if usb_n > 0 {
+            before.insert_str(0, USB_MARK);
+            after.push_str(&format!(" — {usb_n} USB device{} attached", if usb_n == 1 { "" } else { "s" }));
+        }
+    }
+    let single = sh.panes(|p| p.single());
+    for h in views::all() {
+        // With several windows, each says which display it is.
+        let name = views::source(h).filter(|_| !single && status.is_none()).and_then(|s| sh.name_of(&s.pane));
+        let t = format!("{before}{}{base}{after}", name.map(|n| format!("{n} — ")).unwrap_or_default());
+        if views::with(h, |v| std::mem::replace(&mut v.title, t.clone()) != t) == Some(true) {
+            let wide: Vec<u16> = t.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let _ = SetWindowTextW(h, PCWSTR(wide.as_ptr()));
+            }
+        }
+    }
+    let tip = format!("{before}{base}{after}");
+    if STATE.with(|s| std::mem::replace(&mut s.borrow_mut().tip, tip.clone()) != tip) {
         if let Some(tr) = STATE.with(|s| s.borrow().tray.clone()) {
-            tr.set_tip(&t);
+            tr.set_tip(&tip);
         }
     }
 }
 
-/// Build the HUD lines and hand them to the render thread (which re-rasterizes only on change).
-fn update_hud(sh: &Shared, kb_released: bool) {
-    let now = sh.counters();
-    let prev = STATE.with(|s| s.borrow_mut().stats_last.replace(now));
-    let rates = prev.map(|p| hud::rates(&p, &now)).unwrap_or_default();
-    let info = sh.hud_info(rates, audio_hud(), latency_tick(), !kb_released);
-    let lines = hud::lines(&info);
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.last_hud = lines.clone();
-        s.hud_sent = Some(true);
+/// Build a window's HUD lines and hand them to its render thread (which re-rasterizes only on change).
+fn update_hud(hwnd: HWND, latency: Option<crate::latency::Summary>, kb_released: bool) {
+    let Some(source) = views::source(hwnd) else { return };
+    let now = source.counters();
+    let prev = views::with(hwnd, |v| {
+        v.hud_sent = Some(true);
+        v.stats_last.replace(now)
     });
-    render_cmd(RenderCmd::Hud(Some(lines)));
+    let rates = prev.flatten().map(|p| hud::rates(&p, &now)).unwrap_or_default();
+    let lines = hud::lines(&source.hud_info(rates, audio_hud(), latency, !kb_released));
+    if source.pane == Pane::Main {
+        STATE.with(|s| s.borrow_mut().last_hud = lines.clone());
+    }
+    views::send(hwnd, RenderCmd::Hud(Some(lines)));
 }
 
 /// Finalize latency records, send the viewer's breakdown to the host every 2 s (§3.4), and in
@@ -2537,16 +2647,18 @@ fn set_latency_test(on: bool) {
 
 /// Show or hide the stats HUD (hotkey, menu, settings). Per-frame latency timing from the host
 /// runs only while something shows it.
-fn set_hud_on(hwnd: HWND, on: bool) {
+fn set_hud_on(on: bool) {
     STATE.with(|s| s.borrow_mut().hud_on = on);
     let sh = &ui().shared;
     sh.hud_on.store(on, Ordering::Relaxed);
     sh.sync_latency_enable();
-    update_title(hwnd);
+    update_titles();
 }
 
-fn toast(text: impl Into<String>) {
-    render_cmd(RenderCmd::Toast(text.into()));
+/// Says something for a moment, in the window in use.
+pub(super) fn toast(text: impl Into<String>) {
+    let tx = ui().front_tx.lock().unwrap().clone();
+    tx.send(RenderCmd::Toast(text.into()));
 }
 
 /// Run a hotkey / tray / test action on the UI thread.
@@ -2556,7 +2668,7 @@ fn do_action(hwnd: HWND, a: Action) {
         Action::ToggleHud => {
             let on = !STATE.with(|s| s.borrow().hud_on);
             ui().store.lock().unwrap().update(|c| c.hud = on);
-            set_hud_on(hwnd, on);
+            set_hud_on(on);
             toast(if on { "Stats overlay on" } else { "Stats overlay off" });
         }
         Action::CycleMode => {
@@ -2566,15 +2678,15 @@ fn do_action(hwnd: HWND, a: Action) {
                 toast("Only Fast mode — this PC can't decode HEVC 4:4:4");
                 return;
             }
-            set_mode(hwnd, next);
+            set_mode(next);
         }
         Action::OpenMenu => open_menu(hwnd, menu::Anchor::Cursor),
         Action::ToggleFullscreen => {
             STATE.with(|s| s.borrow_mut().placement_hold = false);
-            toggle_fullscreen(hwnd);
-            schedule_view_check(hwnd);
-            remember_placement(hwnd);
-            toast(if is_fullscreen() { "Fullscreen — F11 or Ctrl+Alt+Shift+F to exit" } else { "Windowed" });
+            views::full_screen(!views::is_fullscreen(hwnd), hwnd);
+            views::shown().into_iter().for_each(schedule_view_check);
+            remember_placement();
+            toast(if views::is_fullscreen(hwnd) { "Fullscreen — F11 or Ctrl+Alt+Shift+F to exit" } else { "Windowed" });
         }
         Action::ToggleKeyboardCapture => {
             let released = STATE.with(|s| {
@@ -2588,24 +2700,24 @@ fn do_action(hwnd: HWND, a: Action) {
                 send(ClientMsg::ReleaseAll);
                 toast("Keyboard released — shortcuts go to Windows · Ctrl+Alt+Shift+K to recapture");
             } else {
-                if STATE.with(|s| s.borrow().focused) {
+                if STATE.with(|s| s.borrow().focused.is_some()) {
                     install_hook();
                 }
                 sync_locks(true); // Caps Lock may have changed while Windows had the keyboard
                 toast(format!("Keyboard captured — shortcuts go to {}", HostType::the(host_type())));
             }
             look_at_pads();
-            update_title(hwnd);
+            update_titles();
         }
         Action::RequestKeyframe => {
             if connected() {
-                send(ClientMsg::RequestKeyframe);
+                send_about(hwnd, ClientMsg::RequestKeyframe);
                 toast("Keyframe requested");
             } else {
                 toast("Not connected");
             }
         }
-        Action::ToggleMute => toggle_mute(hwnd),
+        Action::ToggleMute => toggle_mute(),
         Action::ToggleRelativeMouse => {
             if relative() {
                 set_relative(hwnd, false);
@@ -2619,8 +2731,8 @@ fn do_action(hwnd: HWND, a: Action) {
         }
         Action::PullFiles => toast(files::pull()),
         Action::CancelFiles => toast(files::cancel()),
-        Action::NextDisplay => cycle_display(1),
-        Action::PrevDisplay => cycle_display(-1),
+        Action::NextDisplay => cycle_display(hwnd, 1),
+        Action::PrevDisplay => cycle_display(hwnd, -1),
         Action::LatencyTest => {
             if sh.latency_test.load(Ordering::Relaxed) {
                 let path = write_latency_report();
@@ -2637,7 +2749,7 @@ fn do_action(hwnd: HWND, a: Action) {
                 }
                 toast(format!("Latency test on — run glide-probe --pattern-only on {} · Ctrl+Alt+Shift+L to stop", HostType::the(host_type())));
             }
-            update_title(hwnd);
+            update_titles();
         }
         Action::Reconnect => {
             resume(sh);
@@ -2654,14 +2766,17 @@ fn do_action(hwnd: HWND, a: Action) {
     }
 }
 
-/// Ctrl+Alt+Shift+→/←: stream the next/previous Mac display (§3.5). The host answers with
-/// DisplayChanged, whose toast replaces this one.
-fn cycle_display(step: i32) {
+/// Ctrl+Alt+Shift+→/←: stream the next/previous display (§3.5). The host answers with
+/// DisplayChanged, whose toast replaces this one. While all are shown: to the window of the one beside.
+fn cycle_display(hwnd: HWND, step: i32) {
     if !connected() {
         toast("Not connected");
         return;
     }
-    let st = ui().shared.displays.lock().unwrap().clone();
+    let mut st = ui().shared.displays.lock().unwrap().clone();
+    if let (Some(st), Some(s)) = (&mut st, views::source(hwnd).filter(|s| s.pane != Pane::Main)) {
+        st.streamed = ui().shared.panes(|p| p.display_of(&s.pane));
+    }
     match st {
         None => toast(format!("Can't switch displays — update Glide on {}", HostType::the(host_type()))),
         Some(st) => match st.cycle(step) {
@@ -2671,15 +2786,65 @@ fn cycle_display(step: i32) {
     }
 }
 
-/// Connection bar label while connected: the host, plus the streamed Mac display when it has
-/// several, behind a key while this PC's security keys are forwarded (SECURITY_KEYS.md §7.2
-/// requirement 6).
-fn refresh_bar_label(hwnd: HWND) {
-    let host = ui().shared.host_name.lock().unwrap().clone();
-    let st = ui().shared.displays.lock().unwrap().clone();
-    cbar::set_label(hwnd, &displays::bar_label(&host, st.as_ref()), true);
-    // Security keys in use there, and USB devices attached (USB_REDIRECTION.md §2.2).
-    cbar::set_marks(hwnd, seckey::forwarding(), usb::attached_count());
+/// The connection bars' labels: the host, plus the display when it has several, behind a key while this
+/// PC's security keys are forwarded (SECURITY_KEYS.md §7.2 requirement 6).
+fn refresh_bar_labels() {
+    let sh = &ui().shared;
+    let host = sh.host_name.lock().unwrap().clone();
+    let on = connected();
+    let st = sh.displays.lock().unwrap().clone();
+    let single = sh.panes(|p| p.single());
+    for h in views::all() {
+        let shown = views::source(h).filter(|_| !single).map(|s| sh.panes(|p| p.display_of(&s.pane)));
+        let label = match (on, shown) {
+            (false, _) => format!("{host} — disconnected"),
+            (true, None) => displays::bar_label(&host, st.as_ref()),
+            (true, Some(streamed)) => displays::bar_label(&host, st.clone().map(|l| DisplayState { streamed, ..l }).as_ref()),
+        };
+        cbar::set_label(h, &label, on);
+        if on {
+            // Security keys in use there, and USB devices attached (USB_REDIRECTION.md §2.2).
+            cbar::set_marks(h, seckey::forwarding(), usb::attached_count());
+        }
+    }
+}
+
+/// Security keys or USB devices went there, or came back.
+fn show_marks() {
+    if connected() {
+        refresh_bar_labels();
+    }
+    update_titles();
+}
+
+/// Windows were opened or closed, or show other displays (`views::follow`).
+pub(super) fn windows_changed() {
+    if STATE.with(|s| s.borrow().focused).is_none() {
+        // What Glide says needs a window that is there.
+        if let Some(tx) = views::queue(views::visible(views::main())) {
+            *ui().front_tx.lock().unwrap() = tx;
+        }
+    }
+    if connected() {
+        refresh_bar_labels();
+    }
+    update_titles();
+}
+
+fn set_bars_pinned(on: bool) {
+    for h in views::all() {
+        cbar::set_pinned(h, on);
+    }
+}
+
+/// Bring one of the session's windows to the front.
+fn come_forward(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
 }
 
 /// In front of the window title while security keys are forwarded.
@@ -2687,20 +2852,31 @@ const SECKEY_MARK: &str = "\u{1F511} ";
 /// In front of them while this PC's USB devices are attached to the Mac.
 const USB_MARK: &str = "\u{1F50C} ";
 
-/// Ask the host to stream display `id` (0 = its default).
+/// Ask the host to stream display `id` (0 = its default). While all are shown it has a window, or gets
+/// one.
 fn select_display(id: u32, st: &DisplayState) {
+    let sh = &ui().shared;
+    if id != 0 && sh.all_displays().0 == Some(true) {
+        let pane = sh.panes(|p| p.show(id));
+        views::follow(sh);
+        match pane.and_then(|p| views::of(&p)) {
+            Some(h) => come_forward(h),
+            None => toast("No more displays can be shown at the same time"),
+        }
+        return;
+    }
     crate::viewer_log!("display: SelectDisplay {id}");
     send(ClientMsg::SelectDisplay { display_id: id });
     toast(if id == 0 { "Switching to the main display…".to_string() } else { format!("Switching to “{}”…", st.name(id)) });
 }
 
 /// Switch the stream mode (SetMode), remembered in the config and used for reconnects.
-fn set_mode(hwnd: HWND, next: Mode) {
-    switch_mode(hwnd, next, true);
+fn set_mode(next: Mode) {
+    switch_mode(next, true);
 }
 
 /// `set_mode`; `persist` false when the config already says what to use (Settings: Automatic).
-fn switch_mode(hwnd: HWND, next: Mode, persist: bool) {
+fn switch_mode(next: Mode, persist: bool) {
     let sh = &ui().shared;
     if next != Mode::Fast && !found().sharp() {
         toast("Only Fast mode — this PC can't decode HEVC 4:4:4");
@@ -2708,7 +2884,9 @@ fn switch_mode(hwnd: HWND, next: Mode, persist: bool) {
     }
     sh.mode.store(next as u8, Ordering::Relaxed);
     MODE_BEFORE.lock().unwrap().take(); // this is the choice now
-    sh.stats.showing_sharp.store(0, Ordering::Relaxed);
+    for s in views::all().into_iter().filter_map(views::source) {
+        s.feed().stats.showing_sharp.store(0, Ordering::Relaxed);
+    }
     if persist {
         ui().store.lock().unwrap().update(|c| c.set_mode(next));
     }
@@ -2719,15 +2897,21 @@ fn switch_mode(hwnd: HWND, next: Mode, persist: bool) {
     } else {
         toast(format!("Mode: {} — applies when connected", hotkeys::mode_label(next)));
     }
-    update_title(hwnd);
+    update_titles();
 }
 
 // ------------------------------------------------------------------ context menu
 
+/// The Glide items of a window's system menu.
+pub(super) fn system_items(hwnd: HWND) -> Vec<menu_model::Item> {
+    menu_model::system_items(&menu_state(hwnd, false))
+}
+
 /// The menu's state. `popup`: for the Glide menu about to open, the one build whose USB device
 /// indexes `Cmd::UsbDevice` refers to (other builds don't replace that list).
-fn menu_state(popup: bool) -> menu_model::MenuState {
+fn menu_state(hwnd: HWND, popup: bool) -> menu_model::MenuState {
     let sh = &ui().shared;
+    let (all_displays, open_displays) = sh.all_displays();
     STATE.with(|s| {
         let s = s.borrow();
         menu_model::MenuState {
@@ -2742,18 +2926,20 @@ fn menu_state(popup: bool) -> menu_model::MenuState {
             audio_muted: ui().audio.as_ref().map(|a| a.muted()),
             clipboard_on: clipboard::is_active(),
             hud: s.hud_on,
-            fullscreen: s.fullscreen_saved.is_some(),
+            fullscreen: views::is_fullscreen(hwnd),
             keyboard_released: s.kb_released,
-            bar_pinned: cbar::pinned(),
+            bar_pinned: cbar::pinned(hwnd),
             files_on: files::enabled(),
             file_transfer: host_receives_files(),
             file_pull: files::peer_flags().is_some_and(|f| f & protocol::FILE_CAPS_SEND != 0),
             files_busy: files::busy(),
             latency_test: sh.latency_test.load(Ordering::Relaxed),
             displays: sh.displays.lock().unwrap().clone(),
+            all_displays,
+            open_displays,
             ctrl_as_cmd: ui().ctrl_as_cmd.load(Ordering::Relaxed),
             natural_scrolling: ui().natural_scrolling.load(Ordering::Relaxed),
-            relative_mouse: (connected() && sh.input_caps.load(Ordering::Relaxed) & protocol::INPUT_CAPS_RELATIVE != 0).then_some(s.relative),
+            relative_mouse: (connected() && sh.input_caps.load(Ordering::Relaxed) & protocol::INPUT_CAPS_RELATIVE != 0).then_some(s.relative.is_some()),
             security_keys: seckey::menu_item(),
             usb: usb::menu(popup),
         }
@@ -2769,7 +2955,7 @@ fn open_menu(hwnd: HWND, anchor: menu::Anchor) {
         send(ClientMsg::ReleaseAll);
     }
     cbar::hold(hwnd);
-    let items = menu_model::build(&menu_state(true));
+    let items = menu_model::build(&menu_state(hwnd, true));
     MENU_OPEN.store(true, Ordering::Relaxed);
     let choice = menu::track(hwnd, items, anchor);
     MENU_OPEN.store(false, Ordering::Relaxed);
@@ -2784,13 +2970,13 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
     crate::viewer_log!("menu: {}", c.name());
     if let Some(m) = c.mode() {
         if m != current_mode() {
-            set_mode(hwnd, m);
+            set_mode(m);
         }
         return;
     }
     if let Some(r) = c.stream_resolution() {
         if r != ui().store.lock().unwrap().config.stream_resolution() {
-            set_stream_resolution(hwnd, r, true);
+            set_stream_resolution(r, true);
         }
         return;
     }
@@ -2811,7 +2997,7 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
         return;
     }
     match c {
-        Cmd::ToggleMute => toggle_mute(hwnd),
+        Cmd::ToggleMute => toggle_mute(),
         Cmd::ToggleClipboard => toggle_clipboard(hwnd),
         Cmd::ToggleHud => do_action(hwnd, Action::ToggleHud),
         Cmd::LatencyTest => do_action(hwnd, Action::LatencyTest),
@@ -2819,11 +3005,11 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
         Cmd::ToggleKeyboard => do_action(hwnd, Action::ToggleKeyboardCapture),
         Cmd::RefreshPicture => do_action(hwnd, Action::RequestKeyframe),
         Cmd::Reconnect => do_action(hwnd, Action::Reconnect),
-        Cmd::Disconnect => set_paused(hwnd, true),
-        Cmd::Connect => set_paused(hwnd, false),
+        Cmd::Disconnect => set_paused(true),
+        Cmd::Connect => set_paused(false),
         Cmd::PinBar => {
-            let pinned = !cbar::pinned();
-            cbar::set_pinned(hwnd, pinned);
+            let pinned = !cbar::pinned(hwnd);
+            set_bars_pinned(pinned);
             ui().store.lock().unwrap().update(|c| c.bar_pinned = pinned);
             toast(if pinned { "Connection bar pinned" } else { "Connection bar unpinned" });
         }
@@ -2839,8 +3025,8 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
         Cmd::ReceiveFiles => do_action(hwnd, Action::PullFiles),
         Cmd::CancelFiles => do_action(hwnd, Action::CancelFiles),
         Cmd::OpenReceived => files::open_folder(),
-        Cmd::NextDisplay => cycle_display(1),
-        Cmd::PrevDisplay => cycle_display(-1),
+        Cmd::NextDisplay => cycle_display(hwnd, 1),
+        Cmd::PrevDisplay => cycle_display(hwnd, -1),
         Cmd::ShowDefaultDisplay | Cmd::ShowDisplay(_) => {
             let Some(st) = ui().shared.displays.lock().unwrap().clone().filter(|_| connected()) else { return };
             match c {
@@ -2850,6 +3036,11 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
                 },
                 _ => select_display(0, &st),
             }
+        }
+        Cmd::ShowAllDisplays => {
+            let sh = &ui().shared;
+            sh.show_all_displays(sh.all_displays().0 != Some(true), &ui().store);
+            views::follow(sh);
         }
         Cmd::ToggleRelativeMouse => do_action(hwnd, Action::ToggleRelativeMouse),
         Cmd::UsbDevice(i) => usb::select(i as usize),
@@ -2865,7 +3056,7 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
         Cmd::ToggleCtrlAsCmd => {
             let on = !ui().ctrl_as_cmd.load(Ordering::Relaxed);
             // Held keys were sent with the old mapping: release them before switching.
-            release_all(hwnd);
+            release_all();
             ui().ctrl_as_cmd.store(on, Ordering::Relaxed);
             ui().store.lock().unwrap().update(|c| c.ctrl_as_cmd = on);
             toast(if on { "Ctrl → Command, Win → Control" } else { "Ctrl → Control, Win → Command" });
@@ -2884,7 +3075,7 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
 /// computer whose Glide can't switch it (`clipboard::needs_reconnect`).
 fn toggle_clipboard(hwnd: HWND) {
     let on = !clipboard::is_active();
-    clipboard::set_active(hwnd, on);
+    clipboard::set_active(views::main(), on);
     ui().store.lock().unwrap().update(|c| c.clipboard = on);
     if connected() && clipboard::needs_reconnect() {
         toast("Clipboard sync on — reconnecting to enable it");
@@ -2895,7 +3086,7 @@ fn toggle_clipboard(hwnd: HWND) {
 }
 
 /// Tray "Disconnect" / "Connect".
-fn set_paused(hwnd: HWND, paused: bool) {
+fn set_paused(paused: bool) {
     let sh = &ui().shared;
     sh.paused.store(paused, Ordering::Relaxed);
     sh.wake_session();
@@ -2909,7 +3100,7 @@ fn set_paused(hwnd: HWND, paused: bool) {
         resume(sh);
         toast("Connecting…");
     }
-    update_title(hwnd);
+    update_titles();
 }
 
 /// Leave the paused state (Connect, Enter / click, the reconnect hotkey or menu item). The first
@@ -2923,8 +3114,9 @@ fn resume(sh: &Shared) {
     }
 }
 
-/// Save the window's normal rect, maximized and fullscreen state for its current monitor.
-fn remember_placement(hwnd: HWND) {
+/// Save the main window's normal rect, maximized and fullscreen state for its current monitor.
+fn remember_placement() {
+    let hwnd = views::main();
     if STATE.with(|s| s.borrow().placement_hold) {
         return;
     }
@@ -2933,10 +3125,7 @@ fn remember_placement(hwnd: HWND) {
             return;
         }
         let Some(mon) = placement::monitor_desc(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) else { return };
-        let (fs, saved_wp, normal) = STATE.with(|s| {
-            let s = s.borrow();
-            (s.fullscreen_saved.is_some(), s.fullscreen_saved.map(|f| f.1), s.normal_rect)
-        });
+        let Some((saved_wp, normal)) = views::with(hwnd, |v| (v.fullscreen.map(|f| f.1), v.normal_rect)) else { return };
         let maximized = match saved_wp {
             Some(wp) => wp.showCmd == SW_SHOWMAXIMIZED.0 as u32,
             None => IsZoomed(hwnd).as_bool(),
@@ -2950,20 +3139,20 @@ fn remember_placement(hwnd: HWND) {
             }
         };
         ui().store.lock().unwrap().update(|c| {
-            config::record_placement(c, &mon, placement::rect(normal), maximized, fs);
+            config::record_placement(c, &mon, placement::rect(normal), maximized, saved_wp.is_some());
         });
     }
 }
 
 /// Track the normal (restored, windowed) rect as the window moves/resizes.
-fn track_normal_rect(hwnd: HWND) {
+pub(super) fn track_normal_rect(hwnd: HWND) {
     unsafe {
-        if is_fullscreen() || IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+        if views::is_fullscreen(hwnd) || IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
             return;
         }
         let mut r = RECT::default();
         if GetWindowRect(hwnd, &mut r).is_ok() {
-            STATE.with(|s| s.borrow_mut().normal_rect = Some(r));
+            views::with(hwnd, |v| v.normal_rect = Some(r));
         }
     }
 }
@@ -3013,8 +3202,9 @@ impl PairingUi for GuiPairing {
 }
 
 /// WM_APP_PAIR: show the pairing dialog for the session thread's request.
-fn show_pairing(hwnd: HWND, req: PairRequest) {
+fn show_pairing(req: PairRequest) {
     let p = &req.prompt;
+    let hwnd = views::visible(views::main());
     set_focus_state(hwnd, false); // the LL keyboard hook must not swallow the dialog's keys
     unsafe {
         if IsIconic(hwnd).as_bool() {
@@ -3156,7 +3346,7 @@ fn inbound_pairing_minutes() -> Option<u64> {
 
 /// Mute/unmute: stops local playback and tells the host to stop/start sending (AudioEnable).
 /// Persisted in the config (`audio_muted`).
-fn toggle_mute(hwnd: HWND) {
+fn toggle_mute() {
     let Some(a) = &ui().audio else {
         toast("Audio is off (--no-audio or config \"audio\": false)");
         return;
@@ -3166,7 +3356,7 @@ fn toggle_mute(hwnd: HWND) {
     send(ClientMsg::AudioEnable { enabled: !muted });
     ui().store.lock().unwrap().update(|c| c.audio_muted = muted);
     toast(if muted { "Audio muted" } else { "Audio on" });
-    update_title(hwnd);
+    update_titles();
 }
 
 fn audio_hud() -> Option<hud::AudioHud> {
@@ -3184,19 +3374,23 @@ fn audio_hud() -> Option<hud::AudioHud> {
     })
 }
 
-fn render_cmd(c: RenderCmd) {
-    ui().render_tx.send(c);
-}
-
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if UI.get().is_none() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if msg == WM_APP_DRAWN {
+        views::on_drawn(hwnd);
+        return LRESULT(0);
+    }
+    // Still being made, or closed: nothing of the session is in it.
+    if !views::is_one(hwnd) {
+        return if msg == WM_CLOSE { LRESULT(0) } else { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
     match msg {
         WM_SIZE => {
             let (w, h) = ((lparam.0 & 0xFFFF) as u32, ((lparam.0 >> 16) & 0xFFFF) as u32);
             if w > 0 && h > 0 {
-                render_cmd(RenderCmd::Resize(w, h));
+                views::send(hwnd, RenderCmd::Resize(w, h));
             }
             schedule_view_check(hwnd);
             track_normal_rect(hwnd);
@@ -3204,14 +3398,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 STATE.with(|s| s.borrow_mut().placement_hold = false);
             }
             SetTimer(Some(hwnd), PLACEMENT_TIMER, 1000, None);
-            if pointer_locked() {
+            if pointer_locked_in(hwnd) {
                 confine_cursor(hwnd);
             }
             LRESULT(0)
         }
         WM_ENTERSIZEMOVE => {
             // A resize drag: no ViewSize until it ends (the host rebuilds its display each time).
-            STATE.with(|s| s.borrow_mut().view_debounce.set_dragging(true));
+            views::with(hwnd, |v| v.view_debounce.set_dragging(true));
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_POWERBROADCAST => {
@@ -3222,13 +3416,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOVE | WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => {
             if msg == WM_EXITSIZEMOVE {
-                STATE.with(|s| s.borrow_mut().view_debounce.set_dragging(false));
+                views::with(hwnd, |v| v.view_debounce.set_dragging(false));
             }
             if msg != WM_MOVE {
                 // The shell can reposition windows during dock/undock or an RDP switch.
                 STATE.with(|s| s.borrow_mut().placement_hold = msg == WM_DISPLAYCHANGE);
             }
-            if pointer_locked() {
+            if pointer_locked_in(hwnd) {
                 confine_cursor(hwnd);
             }
             schedule_view_check(hwnd);
@@ -3248,10 +3442,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == DESKTOP_TIMER => {
             check_ui_stall();
-            check_input_desktop(hwnd);
+            check_input_desktop();
             // Windows resets the cursor clip (Ctrl+Alt+Del, UAC, another app's ClipCursor): put
             // it back, or the hidden cursor wanders out of the window.
-            if pointer_locked() && STATE.with(|s| s.borrow().focused) && !MENU_OPEN.load(Ordering::Relaxed) {
+            if pointer_locked_in(hwnd) && !MENU_OPEN.load(Ordering::Relaxed) {
                 confine_cursor(hwnd);
             }
             LRESULT(0)
@@ -3260,7 +3454,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == TOUCH_TIMER => {
             let _ = KillTimer(Some(hwnd), TOUCH_TIMER);
             let mut todo = vec![];
-            STATE.with(|s| s.borrow_mut().touch.tick(Instant::now(), &mut todo));
+            views::with(hwnd, |v| v.touch.tick(Instant::now(), &mut todo));
             act_touched(hwnd, todo);
             set_touch_timer(hwnd);
             LRESULT(0)
@@ -3271,12 +3465,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_HOST_SCREEN => {
-            host_screen_changed(hwnd);
+            host_screen_changed();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == PLACEMENT_TIMER => {
             let _ = KillTimer(Some(hwnd), PLACEMENT_TIMER);
-            remember_placement(hwnd);
+            remember_placement();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TEST_ACTION_TIMER => {
@@ -3297,7 +3491,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_CONNECT => {
             if paused_idle() {
-                set_paused(hwnd, false);
+                set_paused(false);
             }
             LRESULT(0)
         }
@@ -3316,7 +3510,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_PAIR => {
             if let Some(req) = super::uimsg::take::<PairRequest>(hwnd, WM_APP_PAIR) {
-                show_pairing(hwnd, req);
+                show_pairing(req);
             }
             LRESULT(0)
         }
@@ -3363,12 +3557,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             match tray::MenuCmd::from_id(id) {
-                Some(tray::MenuCmd::Connect) => set_paused(hwnd, false),
-                Some(tray::MenuCmd::Disconnect) => set_paused(hwnd, true),
+                Some(tray::MenuCmd::Connect) => set_paused(false),
+                Some(tray::MenuCmd::Disconnect) => set_paused(true),
                 Some(tray::MenuCmd::Reconnect) => do_action(hwnd, Action::Reconnect),
                 Some(tray::MenuCmd::ToggleHud) => do_action(hwnd, Action::ToggleHud),
                 Some(tray::MenuCmd::Settings) => super::settings::show(hwnd),
-                Some(tray::MenuCmd::ToggleMute) => toggle_mute(hwnd),
+                Some(tray::MenuCmd::ToggleMute) => toggle_mute(),
                 Some(tray::MenuCmd::ForgetHost) => forget_host(hwnd),
                 Some(tray::MenuCmd::CancelFiles) => do_action(hwnd, Action::CancelFiles),
                 Some(tray::MenuCmd::OpenDownloads) => files::open_folder(),
@@ -3395,7 +3589,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut ps = PAINTSTRUCT::default();
             BeginPaint(hwnd, &mut ps);
             let _ = EndPaint(hwnd, &ps);
-            render_cmd(RenderCmd::Redraw);
+            views::send(hwnd, RenderCmd::Redraw);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -3468,12 +3662,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_ACTIVATE => {
-            let active = (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE;
-            set_focus_state(hwnd, active);
+            if (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE {
+                set_focus_state(hwnd, true);
+            } else {
+                focus_lost(hwnd, HWND(lparam.0 as *mut _));
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_KILLFOCUS => {
-            set_focus_state(hwnd, false);
+            focus_lost(hwnd, HWND(wparam.0 as *mut _));
             LRESULT(0)
         }
         WM_SETFOCUS => {
@@ -3515,7 +3712,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_INITMENU => {
             // The system menu is about to open: refresh the Glide items' check marks.
-            menu::refresh_system_menu(hwnd, &menu_model::system_items(&menu_state(false)));
+            menu::refresh_system_menu(hwnd, &system_items(hwnd));
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == cbar::BAR_TIMER => {
@@ -3523,9 +3720,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TITLE_TIMER => {
-            update_title(hwnd);
+            update_titles();
             look_at_pads();
-            check_pace(hwnd, monitor_rate(hwnd));
+            views::shown().into_iter().for_each(|h| check_pace(h, monitor_rate(h)));
             use crate::ipc::SessionState;
             super::session_link::report(if connected() {
                 SessionState::Connected
@@ -3568,10 +3765,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     Notice::Changed => {
                         // The key indicator (SECURITY_KEYS.md §7.2 requirement 6).
-                        if connected() {
-                            refresh_bar_label(hwnd);
-                        }
-                        update_title(hwnd);
+                        show_marks();
                     }
                 }
             }
@@ -3581,12 +3775,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             for n in super::uimsg::take::<Vec<usb::Notice>>(hwnd, usb::WM_APP_USB).unwrap_or_default() {
                 match n {
                     usb::Notice::Toast(t) => toast(t),
-                    usb::Notice::Changed => {
-                        if connected() {
-                            refresh_bar_label(hwnd);
-                        }
-                        update_title(hwnd);
-                    }
+                    usb::Notice::Changed => show_marks(),
                 }
             }
             LRESULT(0)
@@ -3606,7 +3795,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == EXIT_TIMER => {
             if crate::util::test_hook("GLIDE_DUMP_MENU").as_deref() == Some("1") {
                 // Test hook: the menu as text (session 0 can't show real menus).
-                let st = menu_state(false);
+                let st = menu_state(hwnd, false);
                 crate::viewer_log!("context menu:\n{}", menu_model::to_text(&menu_model::build(&st)));
                 crate::viewer_log!("system menu additions:\n{}", menu_model::to_text(&menu_model::system_items(&st)));
             }
@@ -3622,52 +3811,75 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_CURSOR => {
-            apply_cursor_if_inside(hwnd);
+            apply_cursor();
             LRESULT(0)
         }
         WM_APP_CLOSED => {
-            update_title(hwnd);
+            update_titles();
             LRESULT(0)
         }
         WM_APP_DISCONNECTED => {
             // No stuck keys/buttons: drop all local held state (the host side is gone anyway).
             ui().shared.input_caps.store(0, Ordering::Relaxed);
-            set_relative(hwnd, false);
-            release_all(hwnd);
-            let host = ui().shared.host_name.lock().unwrap().clone();
-            cbar::set_label(hwnd, &format!("{host} — disconnected"), false);
+            if let Some(h) = STATE.with(|s| s.borrow().relative) {
+                set_relative(h, false);
+            }
+            release_all();
+            refresh_bar_labels();
             {
                 let mut c = ui().shared.cursor.lock().unwrap();
                 c.visible = true;
             }
-            apply_cursor_if_inside(hwnd);
-            update_title(hwnd);
+            apply_cursor();
+            update_titles();
             LRESULT(0)
         }
         WM_APP_DISPLAYS => {
             // Not yet (or no longer) connected: WM_APP_CONNECTED sets it, or "— disconnected" stays.
             if connected() {
-                refresh_bar_label(hwnd);
+                refresh_bar_labels();
             }
             LRESULT(0)
         }
-        WM_APP_FOCUS => {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+        WM_APP_PANES => {
+            views::follow(&ui().shared);
+            LRESULT(0)
+        }
+        WM_APP_FAILED => {
+            let why = super::uimsg::take::<String>(hwnd, WM_APP_FAILED).unwrap_or_default();
+            crate::viewer_log!("a display's window can't show its picture: {why}");
+            if !end_window(hwnd) {
+                end_session();
+            } else {
+                toast("A display’s window couldn’t be opened");
             }
-            let _ = SetForegroundWindow(hwnd);
+            LRESULT(0)
+        }
+        // Only the display it shows, unless it is the last one.
+        WM_CLOSE => {
+            if !end_window(hwnd) {
+                end_session();
+            }
+            LRESULT(0)
+        }
+        WM_APP_END => {
+            end_session();
+            LRESULT(0)
+        }
+        WM_APP_FOCUS => {
+            come_forward(views::visible(hwnd));
             LRESULT(0)
         }
         WM_APP_PICK => {
             // Still waiting for a choice (not connected from the window in the meantime).
             if paused_idle() {
-                manage_connections(hwnd);
+                manage_connections(views::visible(hwnd));
             }
             LRESULT(0)
         }
         WM_APP_CONFIG_WARNING => {
             if let Some(message) = super::uimsg::take::<String>(hwnd, WM_APP_CONFIG_WARNING) {
-                prompt::say(Some(hwnd), Mark::Attention, "A setting needs your attention", &message);
+                prompt::say(Some(views::visible(hwnd)), Mark::Attention, "A setting needs your attention", &message);
             }
             LRESULT(0)
         }
@@ -3680,17 +3892,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 s.keys.reset();
                 s.sent_locks = None;
-                s.last_move = None;
-                s.stats_last = None;
             });
+            views::each(|v| (v.last_move, v.stats_last) = (None, None));
             // InputCaps may have arrived before the connection was published (WM_APP_INPUTCAPS then
             // found nothing to send on).
             sync_locks(false);
             // The hello carried the view at connect time; re-check in case the window moved since.
-            check_view(hwnd);
-            apply_cursor_if_inside(hwnd);
-            update_title(hwnd);
-            refresh_bar_label(hwnd);
+            views::all().into_iter().for_each(check_view);
+            apply_cursor();
+            update_titles();
+            refresh_bar_labels();
             let host = ui().shared.host_name.lock().unwrap().clone();
             let paired = ui().shared.just_paired.lock().unwrap().take();
             match (paired, ui().shared.just_pinned.lock().unwrap().take()) {
@@ -3700,9 +3911,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_DESTROY if hwnd != views::main() => LRESULT(0),
         WM_DESTROY => {
+            views::hide_all();
             set_focus_state(hwnd, false);
-            remember_placement(hwnd);
+            remember_placement();
             if let Some(t) = STATE.with(|s| s.borrow_mut().tray.take()) {
                 t.remove();
             }
@@ -3719,6 +3932,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+const CLASS: PCWSTR = w!("GlideViewer");
+
+/// Another window of the session, at an outer rect.
+pub(super) fn create_window(title: &str, at: config::Rect) -> Result<HWND, String> {
+    create_window_at(title, (at.l, at.t, at.w(), at.h()))
+}
+
+fn create_window_at(title: &str, (x, y, w, h): (i32, i32, i32, i32)) -> Result<HWND, String> {
+    let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, PCWSTR(title.as_ptr()), WS_OVERLAPPEDWINDOW, x, y, w, h, None, None, Some(HINSTANCE(hinst.0)), None)
+            .map_err(|e| format!("CreateWindowExW: {e}"))
     }
 }
 
@@ -3739,7 +3968,22 @@ fn initial_client_size(vw: u32, vh: u32) -> (i32, i32) {
     }
 }
 
-fn post(hwnd_raw: isize, m: u32) {
+/// All windows go, and with them the session. The main one's end ends the message loop.
+pub(super) fn end_session() {
+    let _ = unsafe { DestroyWindow(views::main()) };
+}
+
+/// The user closes one window, or it can't show anything. False = it was the last one.
+fn end_window(hwnd: HWND) -> bool {
+    let sh = &ui().shared;
+    let more = views::source(hwnd).is_some_and(|s| sh.panes(|p| p.close(&s.pane)));
+    if more {
+        views::follow(sh);
+    }
+    more
+}
+
+pub(super) fn post(hwnd_raw: isize, m: u32) {
     unsafe {
         let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), m, WPARAM(0), LPARAM(0));
     }
@@ -3854,6 +4098,7 @@ impl Platform for Win {
             Event::Cursor => WM_APP_CURSOR,
             Event::InputCaps => WM_APP_INPUTCAPS,
             Event::Displays => WM_APP_DISPLAYS,
+            Event::Panes => WM_APP_PANES,
             Event::HostScreen => WM_APP_HOST_SCREEN,
             // Read when it is needed.
             Event::HostType => return,
@@ -4076,12 +4321,11 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         pads,
         ctrl_as_cmd: AtomicBool::new(opts.ctrl_as_cmd),
         natural_scrolling: AtomicBool::new(opts.store.config.natural_scrolling),
-        render_tx: render_tx.clone(),
+        front_tx: Mutex::new(render_tx.clone()),
         shared: shared.clone(),
         store: Mutex::new(opts.store),
         audio: audio.clone(),
         found: Mutex::new(opts.found),
-        hwnd: AtomicIsize::new(0),
     });
     start_input_thread(shared.clone(), || unsafe {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
@@ -4104,7 +4348,6 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     // --- window (shown immediately, before any connection)
     let hwnd = unsafe {
         let hinst = GetModuleHandleW(None).map_err(|e| e.to_string())?;
-        let class = w!("GlideViewer");
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
@@ -4112,7 +4355,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             hInstance: HINSTANCE(hinst.0),
             hCursor: HCURSOR::default(), // we set it per WM_SETCURSOR
             hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-            lpszClassName: class,
+            lpszClassName: CLASS,
             hIcon: prompt::app_icon(GetSystemMetrics(SM_CXICON))
                 .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
                 .unwrap_or_default(),
@@ -4154,7 +4397,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             }
         };
         let _ = AdjustWindowRectExForDpi(&mut rc, style, false, WINDOW_EX_STYLE(0), dpi);
-        let title: Vec<u16> = format!("Glide — {}", shared.status.lock().unwrap().as_deref().unwrap_or_default().lines().next().unwrap_or_default()).encode_utf16().chain(std::iter::once(0)).collect();
+        let title = format!("Glide — {}", shared.status.lock().unwrap().as_deref().unwrap_or_default().lines().next().unwrap_or_default());
         // Restore the remembered placement (last monitor) if any, else centered on the cursor monitor.
         let (x, y, w, h) = match &restore {
             Some(p) => (p.rect.l, p.rect.t, p.rect.w(), p.rect.h()),
@@ -4165,32 +4408,19 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
                 rc.bottom - rc.top,
             ),
         };
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            class,
-            PCWSTR(title.as_ptr()),
-            style,
-            x,
-            y,
-            w,
-            h,
-            None,
-            None,
-            Some(HINSTANCE(hinst.0)),
-            None,
-        )
-        .map_err(|e| format!("CreateWindowExW: {e}"))?
+        create_window_at(&title, (x, y, w, h))?
     };
     let hwnd_raw = hwnd.0 as isize;
-    ui().hwnd.store(hwnd_raw, Ordering::Relaxed);
+    let source = Source { shared: shared.clone(), pane: Pane::Main };
+    views::add(hwnd, source.clone(), render_tx.clone());
     track_normal_rect(hwnd);
     let show = match &restore {
         Some(p) if p.fullscreen => {
-            toggle_fullscreen(hwnd);
+            views::full_screen(true, hwnd);
             if p.maximized {
                 // Leaving fullscreen later returns to a maximized window.
-                STATE.with(|s| {
-                    if let Some(f) = s.borrow_mut().fullscreen_saved.as_mut() {
+                views::with(hwnd, |v| {
+                    if let Some(f) = v.fullscreen.as_mut() {
                         f.1.showCmd = SW_SHOWMAXIMIZED.0 as u32;
                     }
                 });
@@ -4209,7 +4439,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         }
     }
     menu::init_dark_mode();
-    menu::refresh_system_menu(hwnd, &menu_model::system_items(&menu_state(false)));
+    menu::refresh_system_menu(hwnd, &system_items(hwnd));
     super::ui_window::dark_title(hwnd);
     touch::no_circles(hwnd);
     // Devices Glide shared with usbipd-win and Glide's rule not in effect: say so now, not only
@@ -4220,7 +4450,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         cbar::init(hwnd, opts_bar_pinned, "Glide — not connected", Box::new(move |t| {
             tx.send(RenderCmd::Bar(t));
         }));
-        cbar::set_fullscreen(hwnd, is_fullscreen()); // restored that way
+        cbar::set_fullscreen(hwnd, views::is_fullscreen(hwnd)); // restored that way
     }
     check_view(hwnd); // the monitor's refresh rate and the window's size (again once it is shown)
     clipboard::set_active(hwnd, opts_clipboard);
@@ -4257,13 +4487,10 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
 
     // --- render thread
     let init = client_size(hwnd);
-    let rt = {
-        let shared = shared.clone();
-        std::thread::Builder::new()
-            .name("glide-render".into())
-            .spawn(move || render_thread(hwnd_raw, render_rx, shared, init))
-            .map_err(|e| e.to_string())?
-    };
+    let rt = std::thread::Builder::new()
+        .name("glide-render".into())
+        .spawn(move || render_thread(hwnd_raw, render_rx, source, init))
+        .map_err(|e| e.to_string())?;
 
     // Shown before the session starts: the first ClientHello asks for the size of the window as
     // it opens (maximized or fullscreen included), not of the hidden one.
@@ -4292,13 +4519,13 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     }
     // A session window of the app has no icon of its own: the app's is the one.
     if let Some(id) = &session {
-        super::session_link::start(id.clone(), hwnd_raw, WM_APP_FOCUS);
+        super::session_link::start(id.clone(), hwnd_raw, WM_APP_FOCUS, WM_APP_END);
     } else if std::env::var("GLIDE_NO_TRAY").as_deref() != Ok("1") {
         let t = tray::Tray::new(hwnd, WM_APP_TRAY);
         t.add();
         STATE.with(|s| s.borrow_mut().tray = Some(t));
     }
-    update_title(hwnd);
+    update_titles();
     if opts_pick {
         // After the window and tray are up, so Connections opens on top of them, modal to the window.
         post(hwnd_raw, WM_APP_PICK);
@@ -4327,9 +4554,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     if let Some(a) = &audio {
         a.shutdown();
     }
-    if !crate::util::join_within(rt, DRAWING_LIMIT) {
-        crate::viewer_log!("the graphics driver doesn't answer: closing without it");
-    }
+    views::end(rt);
     // The process ends right after this. Without waiting, the log lacked how the session ended.
     shared.finish_work(FINISH_LIMIT);
     if shared.latency_test.load(Ordering::Relaxed) {
@@ -4349,7 +4574,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             st.decode_errors.load(Ordering::Relaxed),
             shared.decoder_desc.lock().unwrap(),
             shared.status.lock().unwrap(),
-            STATE.with(|s| s.borrow().last_title.clone()),
+            STATE.with(|s| s.borrow().tip.clone()),
             Mode::from_u8(shared.mode.load(Ordering::Relaxed)).name(),
             STATE.with(|s| s.borrow().last_hud.clone())
         );

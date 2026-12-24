@@ -232,7 +232,7 @@ impl More {
     pub const PER_CORE: u64 = 40_000_000;
 
     pub fn on_the_processor() -> u64 {
-        Self::PER_CORE * thread::available_parallelism().map_or(4, |n| n.get()) as u64
+        Self::PER_CORE * crate::util::cores() as u64
     }
 }
 

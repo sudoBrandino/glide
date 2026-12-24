@@ -151,7 +151,7 @@ pub fn switch_to(hwnd: HWND, id: &str) {
     match res {
         Ok(true) => restart(hwnd),
         // Already running this target: connect if it is waiting (opened without connecting).
-        Ok(false) => super::app::connect_now(hwnd),
+        Ok(false) => super::app::connect_now(),
         Err(e) => error_box(Some(hwnd), &e),
     }
 }
@@ -170,9 +170,7 @@ pub(super) fn restart(hwnd: HWND) {
         None => Vec::new(),
     };
     match super::setup::spawn_args(&super::setup::current_exe(), &args) {
-        Ok(()) => unsafe {
-            let _ = DestroyWindow(hwnd);
-        },
+        Ok(()) => super::app::end_session(),
         Err(e) => error_box(Some(hwnd), &e),
     }
 }
