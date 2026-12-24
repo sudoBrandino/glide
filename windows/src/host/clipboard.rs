@@ -193,7 +193,10 @@ impl ClipSync {
         self.guard.baseline(marker);
         self.guard.forget();
         self.announced = false;
-        self.sent_secret = None;
+        // The viewer removed it, unless it was still on its way while sync was off for a moment.
+        if is_on(now) && self.sent_secret.is_some_and(|m| m != marker) {
+            self.clear();
+        }
         was_on && self.ended(marker)
     }
 
@@ -336,11 +339,13 @@ impl ClipSync {
     }
 
     fn clear(&mut self) {
-        self.sent_secret = None;
+        let secret = self.sent_secret.take();
         if self.privacy {
             // The same content copied again is a new copy.
             self.guard.forget();
-            self.send(ClipboardData { seq: self.seq + 1, ..Default::default() }, ClipboardPrivacy::Clear);
+            if !self.send(ClipboardData { seq: self.seq + 1, ..Default::default() }, ClipboardPrivacy::Clear) {
+                self.sent_secret = secret; // see `switched`
+            }
         }
     }
 
@@ -846,6 +851,52 @@ pub(crate) mod tests {
         assert_eq!(c.incoming(ClipboardData::default(), ClipboardPrivacy::Clear, 10), Some(Apply::Clear));
         c.applied(11);
         assert!(!c.ended(11));
+    }
+
+    #[test]
+    fn a_secret_replaced_while_sync_was_off_goes_once_it_is_on() {
+        let clear = |seq| HostMsg::ClipboardWithPrivacy(ClipboardData { seq, ..Default::default() }, ClipboardPrivacy::Clear);
+        for secret in [true, false] {
+            let (mut c, mut p) = Peer::new(true, true, true);
+            let switch = ClipSwitch::new(true);
+            c.with_switch(switch.clone());
+            c.start(1);
+            assert!(c.changed(2, secret));
+            c.local(text("hunter2"), secret, 2);
+            p.got();
+            let flip = |c: &mut ClipSync, on, marker| {
+                assert!(switch.set(on));
+                assert!(!c.switched(marker));
+            };
+            // Still there.
+            flip(&mut c, false, 2);
+            flip(&mut c, true, 2);
+            assert_eq!(p.got(), []);
+            // Replaced while it is off: nothing is said until it is on again, then once.
+            flip(&mut c, false, 2);
+            assert!(!c.changed(3, false));
+            assert_eq!(p.got(), []);
+            flip(&mut c, true, 3);
+            assert_eq!(p.got(), if secret { vec![clear(2)] } else { vec![] });
+            flip(&mut c, false, 3);
+            flip(&mut c, true, 4);
+            assert_eq!(p.got(), []);
+        }
+        // The off comes between the copy that replaced it and the clear.
+        let (mut c, mut p) = Peer::new(true, true, true);
+        let switch = ClipSwitch::new(true);
+        c.with_switch(switch.clone());
+        c.start(1);
+        assert!(c.changed(2, true));
+        c.local(text("hunter2"), true, 2);
+        p.got();
+        assert!(c.changed(3, false));
+        switch.set(false);
+        c.unsent();
+        assert_eq!(p.got(), []);
+        switch.set(true);
+        assert!(!c.switched(3));
+        assert!(matches!(p.got()[..], [HostMsg::ClipboardWithPrivacy(_, ClipboardPrivacy::Clear)]));
     }
 
     #[test]
