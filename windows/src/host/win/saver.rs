@@ -148,14 +148,14 @@ mod tests {
     const BLANK: &str = r"C:\Windows\System32\scrnsave.scr";
 
     /// Makes `saver` this account's screen saver and starts it.
-    fn start(saver: &str, password: bool) {
-        for (name, value) in [("SCRNSAVE.EXE", saver), ("ScreenSaverIsSecure", if password { "1" } else { "0" })] {
+    fn start(saver: &str, locks: bool) {
+        for (name, value) in [("SCRNSAVE.EXE", saver), ("ScreenSaverIsSecure", if locks { "1" } else { "0" })] {
             let set = Command::new("reg").args(["add", r"HKCU\Control Panel\Desktop", "/v", name, "/d", value, "/f"]).status().unwrap();
             assert!(set.success());
         }
         // SAFETY: these settings take a number and no pointer.
         unsafe {
-            SystemParametersInfoW(SPI_SETSCREENSAVESECURE, u32::from(password), None, SPIF_SENDCHANGE).unwrap();
+            SystemParametersInfoW(SPI_SETSCREENSAVESECURE, u32::from(locks), None, SPIF_SENDCHANGE).unwrap();
             SystemParametersInfoW(SPI_SETSCREENSAVETIMEOUT, 3600, None, SPIF_SENDCHANGE).unwrap();
             SystemParametersInfoW(SPI_SETSCREENSAVEACTIVE, 1, None, SPIF_SENDCHANGE).unwrap();
         }

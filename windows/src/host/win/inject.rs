@@ -8,15 +8,16 @@
 //! (rate-limited) and the session continues. A screen saver refuses input too: it is ended, and
 //! gets nothing from the viewer (`input::SaverGate`, `saver`).
 //!
-//! UIPI blocks silently: SendInput counts the event as injected all the same. So a release only counts as done if no elevated window was in the way and
-//! the key or button then reads as up (`inject_releases`). Any other stays held and pending
-//! (`input::Held`) and is retried with the next input event, when capture recovers, and a few times
-//! a second otherwise (`retry_releases`, `retry_due`). Releases still pending when the session ends are logged and handed to a
-//! host-level thread that retries them every second for up to 10 minutes after their session
-//! ended (each release has its own deadline: `input::Leftover`; the UAC prompt or lock screen may
-//! still be up); the next session takes over whatever is left. Only after that are they given up,
-//! with a log line naming them. The same thread puts Caps Lock and Num Lock back
-//! (`input::LockKeys`) if that has to wait for the desktop, however long.
+//! UIPI blocks silently: SendInput counts the event as injected all the same. So a release only
+//! counts as done if no elevated window was in the way and the key or button then reads as up
+//! (`inject_releases`). Any other stays held and pending (`input::Held`) and is retried with the
+//! next input event, when capture recovers, and a few times a second otherwise (`retry_releases`,
+//! `retry_due`). Releases still pending when the session ends are logged and handed to a host-level
+//! thread that retries them every second for up to 10 minutes after their session ended (each
+//! release has its own deadline: `input::Leftover`; the UAC prompt or lock screen may still be up);
+//! the next session takes over whatever is left. Only after that are they given up, with a log line
+//! naming them. The same thread puts Caps Lock and Num Lock back (`input::LockKeys`) if that has to
+//! wait for the desktop, however long.
 
 use crate::host::input::{
     back_inside, consumer_vk, describe, hid_to_key, to_absolute, to_pixel, Held, KeyCode, Leftover, LockKeys, PxRect, Release, SaverGate, WheelAccumulator,
