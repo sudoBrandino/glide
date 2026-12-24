@@ -118,10 +118,19 @@ the mouse to the middle of the window's upper edge for the bar with the menu, fu
 | Ctrl+Alt+Shift+A | Sound off or on |
 | Ctrl+Alt+Shift+H | Show frame rate, bandwidth and delays |
 | Ctrl+Alt+Shift+← or → | Show another of its displays |
+| Ctrl+Alt+Shift+V | Get the files copied on the other computer |
+| Ctrl+Alt+Shift+X | Cancel a file transfer |
 
 On a Mac, Ctrl acts as Command, so Ctrl+C copies as usual. The menu turns that off. What you copy on one
 computer can be pasted on the other; **Clipboard sync** in the menu turns that off, and
 `--no-clipboard` for one connection.
+
+**Files and folders:** drag them from a file manager onto the window, or copy them and choose **Files → Send
+files copied here** in the menu. The other computer saves them. Hyprland and Sway don't pass on drags from
+programs that run under Xwayland: copy there instead. To get files, copy them there and press
+Ctrl+Alt+Shift+V here. They land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
+never opens them or makes them executable. Nothing is overwritten. In `~/.config/glide/config.json`, `"file_transfer": false` turns
+all of this off, `"file_receive": false` only lets you send, and `"download_dir"` names another folder.
 
 **If Glide says HOST KEY CHANGED,** the other computer isn't the one you paired. If you reinstalled Glide
 there, `glide forget ADDRESS` lets you pair again. Otherwise somebody may be pretending to be it.
@@ -176,11 +185,11 @@ When this PC is controlled:
 
 When it controls another computer:
 
-- **Works:** picture, keyboard, mouse and cursor, sound, clipboard, choosing the display, full screen and
+- **Works:** picture, keyboard, mouse and cursor, sound, clipboard, files, choosing the display, full screen and
   reconnecting by itself.
 - **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
   Without that, the processor does it, and Glide asks for at most 1920 pixels across and 60 frames a second.
-- **Not yet:** a list of your computers and a settings window, sharp text mode, file transfer, the relative
-  mouse for games, security keys and USB devices.
+- **Not yet:** a list of your computers and a settings window, sharp text mode, pasting files copied on the
+  other computer directly into a folder, the relative mouse for games, security keys and USB devices.
 - **After you close the window,** Glide keeps running as long as what you copied on the other computer is on
   the clipboard: on Wayland it would be gone otherwise. Ctrl+C in the terminal ends it.
