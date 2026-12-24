@@ -4,6 +4,7 @@
 use super::io::{who, Handle};
 use super::{is, ok, wide};
 use super::program::identify;
+use crate::secure::again::Seen;
 use crate::secure::helper::Program;
 use crate::secure::watch::{Facts, PastClock, Policy, Programs};
 use std::collections::BTreeMap;
@@ -12,9 +13,12 @@ use std::sync::OnceLock;
 use windows::core::{s, w, Error, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_TOKEN, HANDLE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, REG_DWORD, REG_ROUTINE_FLAGS, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY, RRF_SUBKEY_WOW6464KEY};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_OPTION_VOLATILE,
+    REG_ROUTINE_FLAGS, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY,
+};
 use windows::Win32::System::RemoteDesktop::{
-    WTSActive, WTSClientProtocolType, WTSGetActiveConsoleSessionId, WTSSessionInfoEx, WTSINFOEXW, WTS_INFO_CLASS, WTS_PROCESS_INFOW, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
+    WTSActive, WTSClientProtocolType, WTSGetActiveConsoleSessionId, WTSSessionInfoEx, WTSINFOEXW, WTSINFOEX_LEVEL1_W, WTS_INFO_CLASS, WTS_PROCESS_INFOW, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
     WTS_SESSION_INFOW,
 };
 
@@ -26,12 +30,14 @@ struct Wts {
     list: ListPrograms,
     query: QuerySession,
     token: QueryToken,
+    disconnect: Disconnect,
     free: FreeMemory,
 }
 type ListSessions = unsafe extern "system" fn(HANDLE, u32, u32, *mut *mut WTS_SESSION_INFOW, *mut u32) -> BOOL;
 type ListPrograms = unsafe extern "system" fn(HANDLE, u32, u32, *mut *mut WTS_PROCESS_INFOW, *mut u32) -> BOOL;
 type QuerySession = unsafe extern "system" fn(HANDLE, u32, WTS_INFO_CLASS, *mut PWSTR, *mut u32) -> BOOL;
 type QueryToken = unsafe extern "system" fn(u32, *mut HANDLE) -> BOOL;
+type Disconnect = unsafe extern "system" fn(HANDLE, u32, BOOL) -> BOOL;
 type FreeMemory = unsafe extern "system" fn(*mut c_void);
 
 fn wts() -> Option<Wts> {
@@ -43,8 +49,9 @@ fn wts() -> Option<Wts> {
         let list: ListPrograms = std::mem::transmute(GetProcAddress(lib, s!("WTSEnumerateProcessesW"))?);
         let query: QuerySession = std::mem::transmute(GetProcAddress(lib, s!("WTSQuerySessionInformationW"))?);
         let token: QueryToken = std::mem::transmute(GetProcAddress(lib, s!("WTSQueryUserToken"))?);
+        let disconnect: Disconnect = std::mem::transmute(GetProcAddress(lib, s!("WTSDisconnectSession"))?);
         let free: FreeMemory = std::mem::transmute(GetProcAddress(lib, s!("WTSFreeMemory"))?);
-        Some(Wts { sessions, list, query, token, free })
+        Some(Wts { sessions, list, query, token, disconnect, free })
     })
 }
 
@@ -129,26 +136,111 @@ pub fn signed_in() -> Option<BTreeMap<u32, Option<String>>> {
     Some(sessions.into_iter().filter_map(answer).collect())
 }
 
+fn info(wts: &Wts, session: u32) -> Option<WTSINFOEX_LEVEL1_W> {
+    let info = ask::<WTSINFOEXW>(wts, session, WTSSessionInfoEx).filter(|i| i.Level == 1);
+    // SAFETY: level 1 is this member.
+    info.map(|i| unsafe { i.Data.WTSInfoExLevel1 }).filter(|i| i.SessionId == session)
+}
+
+fn locked(i: WTSINFOEX_LEVEL1_W) -> Option<bool> {
+    match i.SessionFlags as u32 {
+        WTS_SESSIONSTATE_LOCK => Some(true),
+        WTS_SESSIONSTATE_UNLOCK => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a session is locked, at the PC's screen or not. None: nobody is signed in to it.
+pub fn lock_state(session: u32) -> Option<Seen> {
+    let wts = wts()?;
+    if token(&wts, session).is_err_and(|e| is(&e, ERROR_NO_TOKEN)) {
+        return None;
+    }
+    Some(Seen { at_the_screen: at_the_screen() == Some(session), locked: info(&wts, session).and_then(locked) })
+}
+
+/// Takes the session off the PC's screen. Whoever wants it back has to sign in, unless Windows does that itself.
+pub fn disconnect(session: u32) -> Result<(), Error> {
+    let wts = wts().ok_or_else(Error::from_thread)?;
+    // SAFETY: no pointers.
+    unsafe { (wts.disconnect)(HANDLE::default(), session, false.into()) }.ok()
+}
+
+/// No policy turns off locking for this account. What can't be read counts as one that does.
+fn can_lock(account: &str) -> bool {
+    const POLICIES: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+    let free = |root, key: &str| matches!(value_in(root, key, "DisableLockWorkstation"), Ok(None | Some((_, Some(0)))));
+    free(HKEY_LOCAL_MACHINE, POLICIES) && free(HKEY_USERS, &format!(r"{account}\{POLICIES}"))
+}
+
+/// Windows signs in by itself. Asked right before it matters. What can't be read counts as yes.
+pub fn automatic_sign_in() -> bool {
+    ["AutoAdminLogon", "ForceAutoLogon"].iter().any(|name| {
+        let (key, name) = (wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"), wide(name));
+        let (mut text, mut len) = ([0u16; 8], 16u32);
+        let flags = REG_ROUTINE_FLAGS(RRF_RT_REG_SZ.0 | RRF_SUBKEY_WOW6464KEY.0);
+        // SAFETY: both names end with 0, and the buffer is as long as `len` says.
+        let r = ok(unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), flags, None, Some(text.as_mut_ptr().cast()), Some(&mut len)) });
+        match r {
+            Ok(()) => !matches!(String::from_utf16_lossy(&text).trim_end_matches('\0').trim(), "" | "0"),
+            Err(e) => !is(&e, ERROR_FILE_NOT_FOUND),
+        }
+    })
+}
+
+/// Where the service keeps what it still has to lock: under its own entry, so it goes with it, and only until the
+/// PC restarts. Administrators and SYSTEM may write there.
+fn note_key() -> Result<HKEY, Error> {
+    let (name, mut key) = (wide(&format!(r"SYSTEM\CurrentControlSet\Services\{}\Again", super::SERVICE)), HKEY::default());
+    // SAFETY: the name ends with 0; a valid out pointer. The caller closes the key.
+    ok(unsafe { RegCreateKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(name.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_QUERY_VALUE | KEY_SET_VALUE, None, &mut key, None) }).map(|_| key)
+}
+
+pub fn keep_notes(notes: &BTreeMap<u32, u32>) -> Result<(), Error> {
+    let key = note_key()?;
+    let bytes: Vec<u8> = notes.iter().flat_map(|(s, n)| [s.to_le_bytes(), n.to_le_bytes()].concat()).collect();
+    // SAFETY: an open key that is closed after its use.
+    unsafe {
+        let r = ok(RegSetValueExW(key, w!("Sessions"), None, REG_BINARY, Some(&bytes)));
+        let _ = RegCloseKey(key);
+        r
+    }
+}
+
+/// Empty after a restart of the PC.
+pub fn kept_notes() -> Result<BTreeMap<u32, u32>, Error> {
+    let key = note_key()?;
+    let (mut bytes, mut len) = ([0u8; 1024], 1024u32);
+    // SAFETY: an open key that is closed after its use. The buffer is as long as `len` says.
+    let r = unsafe {
+        let r = ok(RegQueryValueExW(key, w!("Sessions"), None, None, Some(bytes.as_mut_ptr()), Some(&mut len)));
+        let _ = RegCloseKey(key);
+        r
+    };
+    match r {
+        Err(e) if is(&e, ERROR_FILE_NOT_FOUND) => return Ok(BTreeMap::new()),
+        r => r?,
+    }
+    let number = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("four bytes"));
+    Ok(bytes[..len as usize].chunks_exact(8).map(|c| (number(&c[..4]), number(&c[4..]))).collect())
+}
+
 /// `named`: the program and process that the helper sees in front.
 pub fn facts(session: u32, named: Option<(Program, u32)>) -> Facts {
-    let nothing = Facts { at_the_screen: at_the_screen(), active: false, remote: true, account: None, locked: None, programs: None, confirmed: None, clock: None };
+    let nothing = Facts { at_the_screen: at_the_screen(), active: false, remote: true, account: None, locked: None, programs: None, confirmed: None, clock: None, can_lock: false };
     // Another session is at the screen: nothing else is asked about this one.
     if nothing.at_the_screen != Some(session) {
         return nothing;
     }
     let Some(wts) = wts() else { return nothing };
-    let info = ask::<WTSINFOEXW>(&wts, session, WTSSessionInfoEx).filter(|i| i.Level == 1);
-    // SAFETY: level 1 is this member.
-    let info = info.map(|i| unsafe { i.Data.WTSInfoExLevel1 }).filter(|i| i.SessionId == session);
+    let info = info(&wts, session);
+    let account = account(token(&wts, session), session);
     Facts {
+        can_lock: account.as_deref().is_some_and(can_lock),
         active: info.is_some_and(|i| i.SessionState == WTSActive),
         remote: ask::<u16>(&wts, session, WTSClientProtocolType) != Some(0),
-        account: account(token(&wts, session), session),
-        locked: info.and_then(|i| match i.SessionFlags as u32 {
-            WTS_SESSIONSTATE_LOCK => Some(true),
-            WTS_SESSIONSTATE_UNLOCK => Some(false),
-            _ => None,
-        }),
+        account,
+        locked: info.and_then(locked),
         programs: programs(&wts, session),
         confirmed: named.filter(|(p, pid)| identify(*pid, session).is_some_and(|f| f.program == Some(*p))),
         clock: past_the_clock(),
@@ -185,12 +277,16 @@ fn policy_value(name: &str) -> Result<Option<(REG_VALUE_TYPE, Option<u32>)>, Err
 
 /// A value of the PC's in the registry: its type and, if it is a number, that.
 fn value(key: &str, name: &str) -> Result<Option<(REG_VALUE_TYPE, Option<u32>)>, Error> {
+    value_in(HKEY_LOCAL_MACHINE, key, name)
+}
+
+fn value_in(root: HKEY, key: &str, name: &str) -> Result<Option<(REG_VALUE_TYPE, Option<u32>)>, Error> {
     let (key, name) = (wide(key), wide(name));
     let (mut kind, mut value, mut len) = (REG_VALUE_TYPE::default(), 0u32, 4u32);
     let flags = REG_ROUTINE_FLAGS(RRF_RT_ANY.0 | RRF_NOEXPAND.0 | RRF_SUBKEY_WOW6464KEY.0);
     let r = |data: Option<*mut c_void>, kind: &mut REG_VALUE_TYPE, len: &mut u32| {
         // SAFETY: both names end with 0; `data` is four bytes, as `len` says, or nothing.
-        ok(unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), flags, Some(kind), data, Some(len)) })
+        ok(unsafe { RegGetValueW(root, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), flags, Some(kind), data, Some(len)) })
     };
     match r(None, &mut kind, &mut len) {
         Err(e) if is(&e, ERROR_FILE_NOT_FOUND) => return Ok(None),

@@ -1,5 +1,5 @@
 use super::super::store::tests::{entry, KIM, LEE};
-use super::super::wire::{Input, Kind, Screen, ToBroker, ToViewer, Why};
+use super::super::wire::{Dropped, Input, Kind, Screen, ToBroker, ToViewer, Why};
 use super::super::SECURE;
 use super::*;
 use crate::handshake::{self, ViewerHandshake, HOST_PREAMBLE_LEN};
@@ -367,14 +367,15 @@ fn random_programs_and_messages() {
                     pc.did(|f, now| f.bytes(pipe, &b, now));
                 }
                 7 => pc.hears(FromService::Removed { ticket: pipe as u32, was: Was::Removed }),
-                8 => match rnd(11) {
+                8 => match rnd(12) {
                     0 => pc.did(|f, _| f.service_gone()),
                     1 => pc.did(|f, _| f.gone(pipe)),
                     2 | 3 => pc.did(|f, _| f.shut(pipe as usize % 4)),
                     6 => pc.hears(FromService::AtTheScreen { session: rnd(4) as u32 }),
                     7 => pc.hears(FromService::Memory { session: rnd(3) as u32, handle: rnd(3) as _ }),
                     8 => pc.hears(FromService::Picture { session: rnd(3) as u32, watch: rnd(20) as u32, prompt: rnd(3), width: 1366, height: 768 }),
-                    9 => pc.hears(FromService::Dropped { session: rnd(3) as u32, watch: rnd(20) as u32 }),
+                    9 => pc.hears(FromService::Dropped { session: rnd(3) as u32, watch: rnd(20) as u32, wait: rnd(3) as u16 }),
+                    11 => pc.hears(FromService::LockResult { session: rnd(3) as u32, watch: rnd(20) as u32, locked: rnd(2) == 0 }),
                     10 => pc.hears(FromService::KeyHeld { session: rnd(3) as u32, watch: rnd(20) as u32, usage: rnd(0x10000) as u16 }),
                     n => pc.signed_in(rnd(3) as u32, [Some(KIM), Some(LEE), Some(KIM), None][(n as usize + pipe as usize) % 4]),
                 },
@@ -571,13 +572,13 @@ fn input_goes_to_the_service_and_a_drop_comes_back() {
     assert_eq!(pc.service, [ToService::Input { session: 1, watch, prompt: 9, at: 0, input }]);
     assert!(matches!(pc.service.pop().unwrap().sent(5), ToService::Input { at: 5, .. }));
     // About the connection before: nothing.
-    pc.hears(FromService::Dropped { session: 1, watch: watch - 1 });
+    pc.hears(FromService::Dropped { session: 1, watch: watch - 1, wait: 0 });
     pc.hears(FromService::KeyHeld { session: 1, watch: watch - 1, usage: 4 });
     assert!(pc.messages(1, &mut o).is_empty());
-    pc.hears(FromService::Dropped { session: 1, watch });
+    pc.hears(FromService::Dropped { session: 1, watch, wait: 7 });
     pc.hears(FromService::KeyHeld { session: 1, watch, usage: 4 });
     let got = pc.messages(1, &mut o);
-    let [ToViewer::InputDropped { drop, .. }, ToViewer::KeyHeld(4)] = got[..] else { panic!("{got:?}") };
+    let [ToViewer::InputDropped { drop, why: Dropped::Wait(7) }, ToViewer::KeyHeld(4)] = got[..] else { panic!("{got:?}") };
     say(&mut pc, ToBroker::Input { challenge, prompt: 9, input });
     assert_eq!(pc.service, [], "nothing behind a missing letter");
     say(&mut pc, ToBroker::DropSeen(drop));

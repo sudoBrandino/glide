@@ -59,15 +59,25 @@ fn tick() -> crate::secure::pipe_b::Tick {
     unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
 }
 
-/// A line in Windows' event log (Application), under the service's name. Never a code, a key or what
-/// someone typed.
+/// A line in Windows' event log, under the service's name: something went wrong. Never a code, a key or what someone
+/// typed. Which log it is stands in the registry: for the broker the common one (Application), for the service one of
+/// its own, where Windows lets nobody else write. Without that entry it is the common one too.
 pub fn log(service: &str, text: &str) {
-    use windows::Win32::System::EventLog::{DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_WARNING_TYPE};
+    write_log(service, text, windows::Win32::System::EventLog::EVENTLOG_WARNING_TYPE);
+}
+
+/// The same for what an allowed computer did.
+fn record(service: &str, text: &str) {
+    write_log(service, text, windows::Win32::System::EventLog::EVENTLOG_INFORMATION_TYPE);
+}
+
+fn write_log(service: &str, text: &str, kind: windows::Win32::System::EventLog::REPORT_EVENT_TYPE) {
+    use windows::Win32::System::EventLog::{DeregisterEventSource, RegisterEventSourceW, ReportEventW};
     let (name, text) = (wide(service), wide(text));
     // SAFETY: both strings end with 0 and outlive the calls; the handle is closed after its use.
     unsafe {
         if let Ok(h) = RegisterEventSourceW(PCWSTR::null(), PCWSTR(name.as_ptr())) {
-            let _ = ReportEventW(h, EVENTLOG_WARNING_TYPE, 0, 1, None, 0, Some(&[PCWSTR(text.as_ptr())]), None);
+            let _ = ReportEventW(h, kind, 0, 1, None, 0, Some(&[PCWSTR(text.as_ptr())]), None);
             let _ = DeregisterEventSource(h);
         }
     }
@@ -113,6 +123,7 @@ pub fn main() -> std::process::ExitCode {
             _ => return 2.into(),
         },
         ["--key"] => key::run(),
+        ["--lock"] => key::lock(),
         _ => return 2.into(),
     };
     if started.is_ok() { 0 } else { 1 }.into()

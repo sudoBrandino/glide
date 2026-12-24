@@ -44,6 +44,11 @@ $user = [pscredential]::new('glidetest', $password)
 $userSid = (Get-LocalUser glidetest).SID.Value
 
 # As the MSI will set them up.
+# The service's own event log: only SYSTEM writes there, only administrators may read it and clear it.
+$log = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Glide Secure'
+New-Item $log -Force | Out-Null
+Set-ItemProperty $log CustomSD 'O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)'
+New-Item "$log\GlideSecure" -Force | Out-Null
 sc.exe create GlideSecure binPath= "`"$program\glide-secure.exe`" --service" start= demand | Out-Null
 sc.exe sidtype GlideSecure unrestricted | Out-Null
 # The last two are for the programs that it starts in the user's session.
@@ -115,7 +120,7 @@ function Peek-Probe($P) {
 function Test-Up { (Get-Service GlideSecure).Status -eq 'Running' -and (Get-Service GlideSecureBroker).Status -eq 'Running' -and (Probe admin 'status')[0] -like 'list:*' }
 function Start-Both { Start-Service GlideSecureBroker; if (-not (Wait-For { Test-Up })) { Show-Log; throw 'the services are not up' } }
 function Stop-Both { Stop-Service GlideSecure -Force; if (-not (Wait-For { (Get-Service GlideSecure).Status -eq 'Stopped' -and (Get-Service GlideSecureBroker).Status -eq 'Stopped' })) { throw 'the services do not stop' } }
-function Get-Log { @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $begin } -ErrorAction SilentlyContinue | Where-Object ProviderName -like 'GlideSecure*' | Sort-Object TimeCreated | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.ProviderName): $($_.Properties[0].Value)" }) }
+function Get-Log { @(Get-WinEvent -FilterHashtable @{ LogName = 'Application', 'Glide Secure'; StartTime = $begin } -ErrorAction SilentlyContinue | Where-Object ProviderName -like 'GlideSecure*' | Sort-Object TimeCreated | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.ProviderName): $($_.Properties[0].Value)" }) }
 function Show-Log { '--- event log'; Get-Log; sc.exe query GlideSecure; sc.exe query GlideSecureBroker }
 # Keys at the lock screen, as from the PC's own keyboard. `$ is Enter.
 function Type-AtThePc([string]$Text) {
@@ -216,6 +221,16 @@ try {
         $r = @(Get-Content $o | Where-Object { $_ }); Remove-Item $o
         Check "a user: sc $c" ($r -match 'FAILED 5:') $r
     }
+    # The log that says who used the lock screen: nobody but SYSTEM adds a line to it.
+    foreach ($as in 'user', 'admin') { Check "false lines in the event log as $as" ((Probe $as 'log')[0] -eq 'the service: refused 0x80070005') (Probe $as 'log') }
+    # Nor does a standard user read who was there and when.
+    $o = "$work\log.txt"
+    $p = Start-Process cmd.exe -ArgumentList "/c wevtutil.exe qe `"Glide Secure`" /c:1 > $o 2>&1" -Credential $user -WorkingDirectory $work -PassThru
+    $null = $p.WaitForExit(20000)
+    $r = @(Get-Content $o | Where-Object { $_ }); Remove-Item $o
+    Check "a user can't read the event log" ($r -match 'Access is denied') $r
+    wevtutil.exe qe 'Glide Secure' /c:1 | Out-Null
+    Check 'an administrator can' ($LASTEXITCODE -eq 0)
     Check 'both still run' (Test-Up)
 
     # ---- pipes: who gets in ----
@@ -611,13 +626,32 @@ try {
     Check 'then there is no helper any more' (Wait-For { -not (Get-Helper).Count } 5)
     Check 'and Caps Lock is on, as before' ([Win.Nt]::CapsLock())
     Check 'what was typed from away was cleared each time' (-not ((Get-Log) -match 'may still be in the field'))
+    Start-Sleep 5
+    Check 'the PC stays open while the viewer is there' (-not (Get-Process LogonUI -ErrorAction SilentlyContinue)) (Peek-Probe $v)
+
+    # ---- locked again when the viewer has gone, also if the service was restarted meanwhile ----
+
+    # `LogonUI` runs while a lock screen is there.
+    $isLocked = { [bool](Get-Process LogonUI -ErrorAction SilentlyContinue | Where-Object SessionId -eq $console) }
+    $console = (Get-Process -Id $PID).SessionId
+    if (-not $v.Process.HasExited) { $v.Process.Kill() }
+    $left = Get-Date
+    Start-Sleep 3
+    Stop-Both
+    Start-Both
+    $good = Wait-For $isLocked 45
+    $after = ((Get-Date) - $left).TotalSeconds
+    Check 'half a minute after the viewer went, the PC locks again' ($good -and $after -gt 25) "$([int]$after) s"
+    # The service writes the line when it sees the lock screen itself, a moment later.
+    $null = Wait-For { (Get-Log) -match 'is locked again' } 5
+    $log = (Get-Log) -join ' | '
+    Check 'the event log says who used the lock screen, how long, and that the PC was locked' ($log -match 'can use the lock screen now' -and $log -match 'used the lock screen for \d+ s and sent input' -and $log -match 'was unlocked after a computer' -and $log -match 'is locked again') $log
+    Check 'and nothing that was typed' (-not $log.Contains($secret)) ''
 
     # ---- what the next viewer's first picture shows ----
 
     # Windows takes the keys that clear the field before it draws the empty field. The next viewer connects right after the
     # last key of the one before.
-    rundll32.exe user32.dll,LockWorkStation
-    if (-not $v.Process.HasExited) { $v.Process.Kill() }
     function Open-Field([string]$Seconds) {
         # Viewers before this one count their pictures from 1 too.
         Remove-Item "$work\pics\*.h264" -Force -ErrorAction SilentlyContinue
@@ -630,9 +664,10 @@ try {
         $p
     }
     function Get-LastPicture($P) { [int]([regex]::Matches(((Peek-Probe $P) -join "`n"), ' frame (\d+) of') | Select-Object -Last 1).Groups[1].Value }
-    # What the probe says, and the number of pixels in it.
-    function Compare-Picture([string]$Folder, [int]$From) {
-        $r = "$(Probe admin 'pictures', $Folder, $From)"
+    # The kept picture with this number, and another one: what the probe says, and the number of pixels in it.
+    $kept = "$work\pics\kept"
+    function Compare-Picture([string]$Number, [string]$Folder, [string]$Other) {
+        $r = "$(Probe admin 'pictures', $kept, $Number, $Folder, $Other)"
         if ($r -notmatch '^(\d+) pixels differ') { throw "the pictures can't be compared: $r" }
         $r
         [int]$Matches[1]
@@ -656,19 +691,24 @@ try {
     [IO.File]::WriteAllText("$work\pics\type", 'wwwwwwwwwwww')
     $null = Wait-For { (Peek-Probe $before) -match 'typed 12 keys' }
     Start-Sleep 2
-    $r = Compare-Picture "$work\pics" $empty
+    # The last one shows the letters.
+    New-Item -ItemType Directory $kept | Out-Null
+    Copy-Item "$work\pics\*.h264" $kept
+    $r = Compare-Picture $empty $kept 'last'
     Check 'letters in the field can be told from an empty one' ($r[1] -gt 200) $r[0]
     # Without another letter: this starts the other viewer.
     $v = Take-Over $before ''
-    $r = Compare-Picture "$work\pics\next" 1
+    $r = Compare-Picture $empty "$work\pics\next" 1
     Check 'the first picture of the next viewer shows the empty field' ($r[1] -lt 200) $r[0]
-    # And right after an Enter, which leaves nothing to clear. The screen moves until Windows has said no.
+    # And right after an Enter, which leaves nothing to clear. Windows draws the answer to it faster than the next viewer
+    # can be there, so this holds without the wait too. That the wait comes then as well, only the tests without Windows
+    # show.
     if (-not $v.Process.HasExited) { $v.Process.Kill() }
     $before = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     $null = Wait-For { (& $shown) -and (Peek-Probe $before) -match 'frame' }
     $v = Take-Over $before "wwwwwwwwwwww`n"
-    $r = Compare-Picture "$work\pics\next" 1
-    Check 'nor what one sent off just before' ($r[1] -lt 200) $r[0]
+    $r = Compare-Picture 'last' "$work\pics\next" 1
+    Check "after an Enter it doesn't show the letters either (that says nothing about the wait)" ($r[1] -gt 200) $r[0]
     # Past the message about the wrong one.
     [IO.File]::WriteAllText("$work\pics\next\type", "`n")
     Start-Sleep 3
@@ -684,8 +724,9 @@ try {
     $before = Open-Field 60
     [IO.File]::WriteAllText("$work\pics\type", 'abc')
     $null = Wait-For { (Peek-Probe $before) -match 'typed 3 keys' }
-    Start-Sleep 1
-    Type-AtThePc 'xy'
+    Start-Sleep -Milliseconds 300
+    # One key is enough, also soon after the viewer's Ctrl+Alt+Del.
+    Type-AtThePc 'x'
     $quiet = [Diagnostics.Stopwatch]::StartNew()
     $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     $null = Wait-For $shown
@@ -718,6 +759,77 @@ try {
     $v = Start-Probe admin 'viewer', '1', '20', "$work\pics"
     Check 'and they finish their password' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' }) (Peek-Probe $v)
     if (-not $v.Process.HasExited) { $v.Process.Kill() }
+    # Windows doesn't tell a service who typed the password, so this lock happens too, once.
+    Check 'as the viewer had typed there too, the PC locks once more' (Wait-For $isLocked 45)
+
+    # ---- a policy that turns off locking ----
+
+    $policies = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System'
+    New-Item $policies -Force | Out-Null
+    Set-ItemProperty $policies DisableLockWorkstation 1
+    $v = Start-Probe admin 'viewer', '1', '150', "$work\pics"
+    Check 'where locking is turned off, the lock screen stays closed' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Lock None Policy' }) (Peek-Probe $v)
+    Remove-ItemProperty $policies DisableLockWorkstation
+    Check 'and without that policy it opens' (Wait-For $shown) (Peek-Probe $v)
+
+    # ---- wrong passwords: the viewer has to wait, longer each time ----
+
+    # The count starts anew with the service. All the passwords above were less than ten minutes apart.
+    $v.Process.Kill()
+    Stop-Both
+    Start-Both
+    $v = Start-Probe admin 'viewer', '1', '150', "$work\pics"
+    $null = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
+
+    [IO.File]::WriteAllText("$work\pics\type", '^')
+    $null = Wait-For { (Peek-Probe $v) -match 'typed 1 keys' }
+    Start-Sleep 3
+    # The second Enter closes Windows' message about the first.
+    foreach ($n in 1..3) {
+        [IO.File]::WriteAllText("$work\pics\type", "wrong`n")
+        $null = Wait-For { @((Peek-Probe $v) -match 'typed 6 keys').Count -eq $n }
+        if ($n -lt 3) {
+            Start-Sleep 3
+            [IO.File]::WriteAllText("$work\pics\type", "`n")
+            $null = Wait-For { @((Peek-Probe $v) -match 'typed 1 keys').Count -eq 1 + $n }
+            Start-Sleep 1
+        }
+    }
+    [IO.File]::WriteAllText("$work\pics\type", "`n")
+    Check 'after three wrong passwords nothing more is taken for some seconds' (Wait-For { (Peek-Probe $v) -match 'dropped Wait\([1-5]\)' } 4) (Peek-Probe $v)
+    Check 'the event log says so' (((Get-Log) -join ' ') -match 'has sent 3 passwords to session \d+ through Glide without unlocking it') (Get-Log)
+    # Another connection, another helper and another broker don't get around it: the next one is the fourth.
+    $v.Process.Kill()
+    $null = Wait-For { -not (Get-Helper).Count } 5
+    $before = Get-ServicePid GlideSecureBroker
+    taskkill.exe /f /pid $before | Out-Null
+    $null = Wait-For { (Get-ServicePid GlideSecureBroker) -notin 0, $before -and (Test-Up) } 20
+    $v = Start-Probe admin 'viewer', '1', '150', "$work\pics"
+    $null = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
+    Start-Sleep 1
+    # Windows' message about the third one can have gone when another viewer comes. So this Enter counts as a try.
+    [IO.File]::WriteAllText("$work\pics\type", "`n")
+    $null = Wait-For { (Peek-Probe $v) -match 'typed 1 keys' }
+    Start-Sleep 3
+    [IO.File]::WriteAllText("$work\pics\type", "`n")
+    Check 'connecting again to a new broker and a new helper: the count goes on' (Wait-For { ((Get-Log) -join ' ') -match 'has sent 4 passwords to session \d+ through Glide without unlocking it. It has to wait for 10 seconds' } 5) (Get-Log)
+    Start-Sleep 11
+
+    # ---- locking fails: the session is disconnected ----
+
+    [IO.File]::WriteAllText("$work\pics\type", "$secret`n")
+    Check 'unlocked once more' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' } 20) ((Peek-Probe $v) -notmatch ' frame ')
+    Start-Sleep 1
+    Check "the right one isn't reported as a wrong one" (-not (((Get-Log) -join ' ') -match 'has sent 5 passwords')) (Get-Log)
+    Set-ItemProperty $policies DisableLockWorkstation 1
+    # So that Windows doesn't sign in again by itself.
+    Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' AutoAdminLogon '0'
+    Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' ForceAutoLogon '0'
+    if (-not $v.Process.HasExited) { $v.Process.Kill() }
+    $state = { (query.exe session $console 2>&1) -join ' | ' }
+    $good = Wait-For { (& $state) -match "\s$console\s+Disc" } 50
+    Check 'where locking fails, the session is disconnected' $good (& $state)
+    Check 'and the event log says so' (((Get-Log) -join ' ') -match "couldn't be locked. Glide keeps trying") (Get-Log)
 }
 catch { $problems.Add("$_"); "$_"; $_.ScriptStackTrace }
 Show-Log
