@@ -352,7 +352,8 @@ impl Service {
     pub fn from_window(&mut self, m: FromWindow, now: Tick) -> Vec<FromService> {
         match m {
             FromWindow::Typed { n, code, may } => self.setup.typed(n, code, may, &mut self.list, now),
-            FromWindow::Screen { mine } => self.setup.on_screen(mine, now),
+            FromWindow::Screen { mine } => self.setup.on_screen(mine, &mut self.list, now),
+            FromWindow::Cancel => self.setup.cancel(&mut self.list),
             FromWindow::Hello { .. } => {}
         }
         self.setup_says()

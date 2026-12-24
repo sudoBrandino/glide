@@ -218,8 +218,8 @@ pub fn turn_off() -> Result<Option<&'static str>> {
     // On a thread of its own: Windows waits up to 30 s for a service that doesn't answer. The broker needs the other one,
     // so it has to go first.
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || each.iter().rev().all(|s| tx.send(s.as_ref().map_or(Err(String::new()), stop)).is_ok()));
     let until = Instant::now() + STOPS;
+    std::thread::spawn(move || each.iter().rev().all(|s| tx.send(s.as_ref().map_or(Err(String::new()), |s| stop(s, until))).is_ok()));
     let mut runs = None;
     for name in [BROKER, MAIN] {
         let end = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
@@ -243,9 +243,9 @@ pub fn turn_off() -> Result<Option<&'static str>> {
     }
 }
 
-/// Until it has stopped, however long that takes.
-fn stop(s: &Open) -> Result<()> {
-    loop {
+/// Until it has stopped. Not after `until`: another set-up can have started it again by then.
+fn stop(s: &Open, until: Instant) -> Result<()> {
+    while Instant::now() < until {
         let mut status = SERVICE_STATUS::default();
         // SAFETY: a valid handle and out pointer.
         match unsafe { ControlService(s.0, SERVICE_CONTROL_STOP, &mut status) } {
@@ -255,4 +255,6 @@ fn stop(s: &Open) -> Result<()> {
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+    // Whoever waits for it has given up.
+    Err(String::new())
 }

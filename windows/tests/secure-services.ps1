@@ -682,6 +682,20 @@ try {
     }
     function Press([string]$Keys) { $null = Probe admin 'set-up-keys', $Keys }
     function Get-Screen { (Probe admin 'on-screen')[0] }
+    # A program with the user's ordinary rights shows a desktop of its own for less than a second. Then Windows goes back.
+    function Show-ShortCover {
+        $out = "$work\short-cover.txt"
+        Remove-Item $out, "$work\cover.txt" -ErrorAction SilentlyContinue
+        Copy-Item "$work\secure-probe.exe" $program
+        $a = New-ScheduledTaskAction -Execute "$program\secure-probe.exe" -Argument "$work\cover.txt short-cover $((Get-Process -Id $PID).SessionId)"
+        Register-ScheduledTask glidecover -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
+        Start-ScheduledTask glidecover
+        $null = Wait-For { (Test-Path "$work\cover.txt") -and (Get-Content "$work\cover.txt") -match 'done|panicked' }
+        Unregister-ScheduledTask glidecover -Confirm:$false
+        $null = Wait-For { Remove-Item "$program\secure-probe.exe" -ErrorAction SilentlyContinue; -not (Test-Path "$program\secure-probe.exe") }
+        , @(Get-Content $out, "$work\cover.txt" -ErrorAction SilentlyContinue)
+    }
+    function Stop-Window { Get-CimInstance Win32_Process -Filter "Name='glide-secure.exe'" | Where-Object CommandLine -like '*--setup-window' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force } }
 
     Set-Off
     $w = Start-SetUp
@@ -775,13 +789,12 @@ try {
     $h = Suspend-It (Get-ServicePid GlideSecure)
     $w = Start-SetUp
     $null = Wait-Page 'One moment' 'moment'
-    $c = Start-Probe admin 'cover', 'closed', '20'
-    $r = Wait-Page 'put something else on the screen' 'covered-early'
-    Check 'another desktop ends set-up before the service answers, too' ($r -match 'put something else on the screen' -and (Peek-Probe $c) -contains 'covered: true') ($r + (Peek-Probe $c))
+    $c = Show-ShortCover
+    $r = Wait-Page 'Something else was on the screen' 'covered-early'
+    Check 'another desktop ends set-up before the service answers, however short' ($r -match 'Something else was on the screen' -and $c -contains 'covered: true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
     Resume-It $h
     Press '$'
     Check 'then the window goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 5) $w.ExitCode
-    if (-not $c.Process.HasExited) { $c.Process.Kill() }
     Check 'the services are up again' (Wait-For { Test-Up }) (Get-Services)
 
     # Something else comes to the screen.
@@ -789,12 +802,14 @@ try {
         $w = Start-SetUp
         $null = Wait-Page 'Waiting' 'waiting'
         $c = Start-Probe admin 'cover', $how, '20'
-        $r = Wait-Page 'put something else on the screen' "covered-$how"
-        Check "another desktop on the screen ends set-up ($how to administrators)" ($r -match 'put something else on the screen' -and (Peek-Probe $c) -contains 'covered: true') ($r + (Peek-Probe $c))
+        $r = Wait-Page 'Something else was on the screen' "covered-$how"
+        Check "another desktop on the screen ends set-up ($how to administrators)" ($r -match 'Something else was on the screen' -and (Peek-Probe $c) -contains 'covered: true') ($r + (Peek-Probe $c))
         Check 'and the window is back on the screen to say so' ($r -contains 'on the screen: true') $r
         # Windows can give the keys to the window itself then.
         $r = Probe admin 'set-up-active'
         Check 'and Enter closes it, also when Windows has made it the active one again' ($r -contains 'the keys: Close') $r
+        $r = Probe admin 'set-up-held'
+        Check 'but not a key that was held when it came back' ($r -contains 'still there: true') $r
         Press '$'
         Check 'then it goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 5) $w.ExitCode
         if (-not $c.Process.HasExited) { $c.Process.Kill() }
@@ -804,9 +819,55 @@ try {
     # The part with the window crashes.
     $w = Start-SetUp
     $null = Wait-Page 'Waiting' 'waiting'
-    Get-CimInstance Win32_Process -Filter "Name='glide-secure.exe'" | Where-Object CommandLine -like '*--setup-window' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    Stop-Window
     Check "without its window the user's desktop is back too" ($w.WaitForExit(10000) -and $w.ExitCode -eq 1 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
     Check 'and the event log says why' ((Get-Log) -match 'Set-up: the window ended with') ((Get-Log) -match 'Set-up')
+
+    # The trick: a program with the user's ordinary rights asks, and for a moment shows a copy of the window with its own code.
+    Set-Off
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $p = Start-Pairing
+    $null = Wait-Page 'What may this computer do' 'asks'
+    $c = Show-ShortCover
+    $r = Wait-Page 'Something else was on the screen' 'covered-short'
+    Check 'a program without rights that shows something for a moment ends set-up' ($r -match 'Something else was on the screen' -and $r -contains 'on the screen: true' -and $c -contains 'covered: true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
+    Check 'the field for the code is gone, and nobody is allowed' (-not ($r -match '^Edit') -and -not (Get-Allowed).Count) $r
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+    Press '$'
+    Check 'then it goes' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5) $w.ExitCode
+
+    # The window crashes while it says that the computer is allowed.
+    Set-Off
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $p = Start-Pairing
+    $null = Wait-Page 'What may this computer do' 'asks'
+    Press "_||$((Get-Code $p).ToString('000000'))`$"
+    $null = Wait-Page 'Press Ctrl\+Alt\+Del' 'compare'
+    Remove-Item "$answers\yes" -ErrorAction SilentlyContinue
+    New-Item "$answers\yes" | Out-Null
+    $r = Wait-Page 'This computer is allowed' 'done-again'
+    Stop-Window
+    Check 'the services stay on for somebody who is allowed, also when the window crashes then' ($w.WaitForExit(15000) -and $w.ExitCode -eq 1 -and (Get-Allowed).Count -eq 1 -and (Get-Services) -eq 'Running Automatic, Running Automatic') "$($w.ExitCode) $((Get-Allowed).Count) $(Get-Services) $r"
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+
+    # The window crashes, a program keeps the screen, and a service hangs.
+    Set-Off
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $h = Suspend-It (Get-ServicePid GlideSecureBroker)
+    $c = Start-Probe admin 'cover', 'keep', '60'
+    $null = Wait-For { (Peek-Probe $c) -contains 'covered: true' }
+    Stop-Window
+    $good = Wait-For { -not (Test-Path "$program\set-up.lock") } 30
+    Check 'the next set-up could begin while a program keeps the screen' ($good -and -not $w.HasExited) (Get-Services)
+    Resume-It $h
+    $null = Wait-For { (Get-Service GlideSecureBroker).Status -eq 'Stopped' }
+    Start-Sleep 2
+    Check 'then the old one stops nothing any more' ((Get-Services) -eq 'Running Disabled, Stopped Disabled') (Get-Services)
+    if (-not $c.Process.HasExited) { $c.Process.Kill() }
+    Check 'and names the service that hung, also after a crash' ($w.WaitForExit(10000) -and $w.ExitCode -eq 8 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
 
     # A program keeps its own desktop on the screen, for as long as it likes. Nothing of Glide waits for that.
     Set-Off

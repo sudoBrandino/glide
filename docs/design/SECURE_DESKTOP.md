@@ -408,15 +408,25 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
 - **On a desktop of its own**, like Windows' own prompts. Only administrators and SYSTEM may open that
   desktop, and administrators own it. Its name is random, and `glide-secure.exe` checks owner and access
   list before it shows anything: if a desktop with that name exists, Windows hands out that one instead
-  of creating it. If the screen switches to any desktop but `Winlogon`, set-up is cancelled. Blocking
+  of creating it. If the screen switches to any other desktop, set-up is cancelled. Only while the person compares the codes
+  may it be `Winlogon`. Blocking
   clicks isn't enough: on the normal desktop, any program can draw over an elevated window, for example
   another code. The ordinary Glide and a Mac that controls the PC can't reach it. The helper doesn't
   serve it either: it works on `Winlogon` only.
   - An administrator's program can't open `Winlogon`, so it can't tell it from a desktop that a program closed to
-    administrators *(CI, Server 2022 and 2025)*. The window only says that its own desktop is off the screen. The service
-    then starts the helper, which can tell. If it is anything else for more than a second, or nobody could tell for ten
-    seconds, set-up is over. If the window can open the other desktop itself, it is over at once. Until the service answers,
-    nobody can look, so then the window itself ends set-up after a second.
+    administrators *(CI, Server 2022 and 2025)*. The window only says that its own desktop is off the screen.
+  - **Until a code has been typed, nothing else may be on the screen, however briefly.** Any program of the user can show a
+    copy of the window for a moment, with a code of its own. When its desktop closes, Windows goes back to the real window
+    *(CI, Server 2022 and 2025)*, and the person would type that code there. `Winlogon` is no excuse either: every program can
+    bring up a prompt for an administrator, and show its copy right before or after. So a Ctrl+Alt+Del that comes too early
+    ends set-up too, and so does the prompt of another program. The person can start again. The window ends it itself
+    until the service answers, and after that the service does.
+  - **While the codes are compared,** the helper has to see `Winlogon` before the window is back. If it saw anything else
+    before that, or for more than a second after it, or nobody could tell for ten seconds, set-up is over. If the window can
+    open the other desktop itself, it is over at once. An attempt that fails while the window isn't on the screen ends set-up:
+    otherwise another computer could ask before the person has seen that.
+  - Space and Enter count only once both were up while the window was on the screen. Somebody can still hold one that was
+    meant for what was there before.
   - The window is a process of its own. The one that made the desktop waits for it and then puts the user's desktop
     on the screen again, also after a crash. While the Ctrl+Alt+Del screen is up, it waits with that.
   - Esc doesn't close the window, because Esc is the way back from the Ctrl+Alt+Del screen, and somebody can press it twice.
@@ -432,10 +442,13 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
   allowed or only one of them started, it turns them off again as soon as set-up is over, before anything that a program can
   make last. Services that are on but have stopped are started too, and *Cancel* changes nothing about them.
   Set-up ends when both have stopped: the broker needs the service, so Windows doesn't stop the
-  service before the broker has gone. After ten seconds it gives up, and Glide's settings name the service that still runs
-  and say to restart the PC. Neither of them starts with Windows then. If a policy forbids the feature, they stay off.
+  service before the broker has gone. After ten seconds it gives up and tries no more, so that it can't stop the services of
+  the next set-up. Glide's settings then name the service that still runs and say to restart the PC. Neither of them starts with Windows then. If a policy forbids the feature, they stay off.
 - **It says who is allowed already,** before anybody asks and again at the end: up to three names for this account, and how many
   there are for others. Old entries can still be in the list when the services were off, and they count again as soon as those run.
+- **The service has the last word.** *Cancel*, and every other end that the window decides, is a message to the service. The
+  window waits up to two seconds for the answer: either set-up is closed, or the computer was allowed just before, and the
+  window says that. If there is no answer after a code was right, it says that nobody knows, and to look in the settings.
 - **What goes wrong** in set-up is in Windows' common event log (Application).
 - **The user types the 6-digit code that the Mac shows.** The window never shows a code itself. The
   broker works out its own code and the service compares the two. With malware between Mac and PC, the

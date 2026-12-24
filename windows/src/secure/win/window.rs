@@ -10,7 +10,7 @@ use super::lib::library;
 use super::line::shown_name;
 use super::{failed, files, log, scm, start, wide, wts, Result, BROKER, PIPE_C, SYSTEM_SID};
 use crate::secure::letters::readable;
-use crate::secure::pages::{Look, Over, Page, Pages, Part, Tick, Watch};
+use crate::secure::pages::{Leave, Look, Over, Page, Pages, Part, Tick, Watch};
 use crate::secure::pipe_b::SIZE;
 use crate::secure::pipe_c::{Closed, FromWindow, ToWindow, VERSION};
 use crate::secure::pointer;
@@ -28,7 +28,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::{GetCurrentThreadId, GetExitCodeProcess, WaitForSingleObject, INFINITE};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 library!(User32, "user32.dll", {
@@ -48,6 +48,7 @@ library!(User32, "user32.dll", {
     SetForegroundWindow: fn(HWND) -> BOOL,
     SetFocus: fn(HWND) -> HWND,
     GetFocus: fn() -> HWND,
+    GetAsyncKeyState: fn(i32) -> i16,
     GetWindowLongPtrW: fn(HWND, WINDOW_LONG_PTR_INDEX) -> isize,
     SetWindowLongPtrW: fn(HWND, WINDOW_LONG_PTR_INDEX, isize) -> isize,
     EnableWindow: fn(HWND, BOOL) -> BOOL,
@@ -213,17 +214,24 @@ pub fn run() -> Result<u8> {
     // Mostly the window has done that. Not if it crashed.
     let back = desktop.as_ref().is_none_or(|d| give_back(user, d.d));
     // Before anything that another program can make last: it can keep the screen for as long as it likes. Also when only one
-    // of them could be started. If somebody was allowed before, all stays as it was.
-    let runs = if off && !matches!(allowed, Ok(true)) { scm::turn_off() } else { Ok(None) };
+    // of them could be started. If somebody was allowed before, all stays as it was. The window can have crashed after it
+    // had turned them on for good, for somebody who is allowed.
+    let runs = if off && !matches!(allowed, Ok(true)) { scm::are_off().and_then(|off| if off { scm::turn_off() } else { Ok(None) }) } else { Ok(None) };
     drop(alone);
     if let Some(d) = desktop.filter(|_| !back) {
         d.give_back();
     }
-    match (allowed?, runs?) {
-        (true, _) => Ok(ALLOWED),
-        (_, None) => Ok(NOT_ALLOWED),
-        (_, Some(BROKER)) => Ok(BROKER_RUNS),
-        (_, Some(_)) => Ok(SERVICE_RUNS),
+    // A service that still runs is named, whatever else went wrong.
+    match (runs, allowed) {
+        (Ok(Some(name)), allowed) => {
+            if let Err(e) = allowed {
+                log(BROKER, &format!("Set-up: {e}"));
+            }
+            Ok(if name == BROKER { BROKER_RUNS } else { SERVICE_RUNS })
+        }
+        (Ok(None), allowed) => Ok(if allowed? { ALLOWED } else { NOT_ALLOWED }),
+        (Err(e), Ok(_)) => Err(e),
+        (Err(e), Err(first)) => Err(format!("{first}; {e}")),
     }
 }
 
@@ -515,6 +523,9 @@ struct Ui {
     controls: Vec<(u32, HWND)>,
     /// The control that has the keys, or had them last.
     keys: Option<HWND>,
+    /// Space and Enter count only once both were up while this window was on the screen: somebody can still hold one of them
+    /// that was meant for what was there before.
+    held: bool,
     /// What the controls were made for.
     drawn: Option<Page>,
     /// Width of the first display and dots per inch, for the name as the line will show it.
@@ -542,7 +553,7 @@ impl Ui {
             if window.is_invalid() {
                 return Err(failed("the window"));
             }
-            Ok(Ui { user, gdi, window, module, letters: Letters::load()?, fonts: vec![], controls: vec![], keys: None, drawn: None, width: (user.GetSystemMetrics)(SM_CXSCREEN), dpi: (user.GetDpiForSystem)() })
+            Ok(Ui { user, gdi, window, module, letters: Letters::load()?, fonts: vec![], controls: vec![], keys: None, held: true, drawn: None, width: (user.GetSystemMetrics)(SM_CXSCREEN), dpi: (user.GetDpiForSystem)() })
         }
     }
 
@@ -636,9 +647,22 @@ impl Ui {
             if self.controls.iter().any(|(_, h)| *h == now) {
                 self.keys = Some(now);
             } else if let (true, Some(h)) = (now == self.window, self.keys) {
+                self.held = true;
                 (self.user.SetFocus)(h);
             }
         }
+    }
+
+    /// Whether this message is a key that doesn't count, see `held`.
+    fn ignores(&mut self, m: &MSG, on_screen: bool) -> bool {
+        self.held |= !on_screen;
+        let keys = [VK_SPACE, VK_RETURN];
+        // Windows sends this one only when no key is waiting in front of it.
+        // SAFETY: no pointers.
+        if m.message == WM_TIMER && on_screen && keys.iter().all(|k| unsafe { (self.user.GetAsyncKeyState)(k.0.into()) } >= 0) {
+            self.held = false;
+        }
+        self.held && [WM_KEYDOWN, WM_KEYUP].contains(&m.message) && keys.iter().any(|k| m.wParam.0 == k.0 as usize)
     }
 
     /// How high and wide this text is, in lines of at most `width`.
@@ -787,6 +811,9 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
     let (mut conn, mut over, mut unread): (Option<Arc<Conn>>, Option<Instant>, Option<Instant>) = (None, None, None);
     loop {
         ui.show(pages.page())?;
+        if pages.gone() {
+            return Ok(());
+        }
         if pages.over() && over.is_none() {
             over = Some(Instant::now());
             if pages.allowed() {
@@ -819,6 +846,9 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
                 return Err(failed("messages"));
             }
             ui.keep_keys();
+            if ui.ignores(&m, on_screen(user, own)) {
+                continue;
+            }
             // Esc is the way back from the Ctrl+Alt+Del screen. Pressed twice, it mustn't end set-up.
             if matches!(m.message, WM_KEYDOWN | WM_KEYUP) && m.wParam.0 == VK_ESCAPE.0 as usize {
                 continue;
@@ -861,27 +891,33 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
             // The page that says so comes first, also if *Cancel* was clicked a moment ago.
             continue;
         }
-        if close {
+        if close && pages.over() {
             return Ok(());
         }
+        let covered = Leave::Because(Over::Closed(Closed::Covered));
         if !pages.over() {
             let now = on_screen(user, own);
-            match watch.look(now, pages.ready(), Instant::now()) {
+            match watch.look(now, pages.ready()) {
                 Look::Nothing => {}
                 Look::Tell(m) => say.push(m),
-                Look::Covered => pages.stop(Over::Closed(Closed::Covered)),
+                Look::Covered => say.extend(pages.leave(covered, Instant::now())),
             }
             if !pages.ready() && start.elapsed() > READY {
                 pages.stop(Over::NoService);
             }
             // One that it can open is neither Windows' own nor, a moment later, this one.
             if !now && elsewhere(user, own_name) {
-                pages.stop(Over::Closed(Closed::Covered));
+                say.extend(pages.leave(covered, Instant::now()));
             }
+            if close {
+                say.extend(pages.leave(Leave::Person, Instant::now()));
+            }
+            pages.waits(Instant::now());
         }
         for m in say {
+            // If it can't be sent, the service has hung up, or hangs. What it said before that comes first.
             if conn.as_ref().is_some_and(|c| c.write(&m.encode(), PATIENCE).is_err()) {
-                pages.stop(Over::NoService);
+                pages.leave(Leave::Because(Over::NoService), Instant::now());
             }
         }
     }

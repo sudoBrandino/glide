@@ -22,6 +22,8 @@ pub enum FromWindow {
     Typed { n: u32, code: u32, may: Permissions },
     /// Whether the window's own desktop is on the screen. At first it is.
     Screen { mine: bool },
+    /// It ends, whatever the reason, and waits for the last word: `Closed`, or `Done` if the viewer was allowed before that.
+    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +76,11 @@ pub enum Closed {
     TimedOut = 8,
     /// Something that is neither the window nor Windows' own Ctrl+Alt+Del screen was on the screen.
     Covered = 9,
+    /// The codes weren't confirmed, or the list couldn't be written, while the window wasn't on the screen.
+    NotConfirmed = 10,
+    NotSaved = 11,
+    /// The window wanted that.
+    Cancelled = 12,
 }
 
 fn permissions(p: &Permissions) -> u8 {
@@ -86,6 +93,7 @@ impl FromWindow {
             FromWindow::Hello { version } => Put::new(1).u32(*version),
             FromWindow::Typed { n, code, may } => Put::new(2).u32(*n).u32(*code).bytes(&[permissions(may)]),
             FromWindow::Screen { mine } => Put::new(3).bytes(&[*mine as u8]),
+            FromWindow::Cancel => Put::new(4),
         }
         .0
     }
@@ -109,6 +117,7 @@ impl FromWindow {
                     _ => return Err(Malformed("yes or no")),
                 },
             },
+            4 => FromWindow::Cancel,
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -159,6 +168,9 @@ impl ToWindow {
                 7 => Closed::Contested,
                 8 => Closed::TimedOut,
                 9 => Closed::Covered,
+                10 => Closed::NotConfirmed,
+                11 => Closed::NotSaved,
+                12 => Closed::Cancelled,
                 _ => return Err(Malformed("reason")),
             }),
             8 => ToWindow::Has { name: t.text() },
@@ -176,14 +188,14 @@ mod tests {
     #[test]
     fn messages_survive_the_pipe() {
         let may = |prompts, lock| Permissions { prompts, lock };
-        for m in [FromWindow::Hello { version: 1 }, FromWindow::Typed { n: 7, code: 0, may: may(false, true) }, FromWindow::Typed { n: u32::MAX, code: 999_999, may: may(true, true) }, FromWindow::Screen { mine: true }, FromWindow::Screen { mine: false }] {
+        for m in [FromWindow::Hello { version: 1 }, FromWindow::Typed { n: 7, code: 0, may: may(false, true) }, FromWindow::Typed { n: u32::MAX, code: 999_999, may: may(true, true) }, FromWindow::Screen { mine: true }, FromWindow::Screen { mine: false }, FromWindow::Cancel] {
             assert_eq!(FromWindow::decode(&m.encode()), Ok(m));
         }
         for m in [FromWindow::Typed { n: 7, code: CODES, may: may(false, true) }, FromWindow::Typed { n: 7, code: 1, may: may(false, false) }] {
             assert!(FromWindow::decode(&m.encode()).is_err(), "{m:?}");
         }
         let failures = [Failure::WrongCode, Failure::NotTyped, Failure::NotConfirmed, Failure::NotSaved].map(|why| ToWindow::Failed { n: 3, why });
-        let ends = [Closed::NotAtThePc, Closed::Policy, Closed::Busy, Closed::NoBroker, Closed::Version, Closed::TooManyFailures, Closed::Contested, Closed::TimedOut, Closed::Covered].map(ToWindow::Closed);
+        let ends = [Closed::NotAtThePc, Closed::Policy, Closed::Busy, Closed::NoBroker, Closed::Version, Closed::TooManyFailures, Closed::Contested, Closed::TimedOut, Closed::Covered, Closed::NotConfirmed, Closed::NotSaved, Closed::Cancelled].map(ToWindow::Closed);
         let rest = [ToWindow::Hello { version: 1 }, ToWindow::Ready { account: Text::new("PC\\Kim"), mine: 4, others: 1 }, ToWindow::Has { name: Text::new("Studio Mac") }, ToWindow::Asks { n: 1, name: Text::new("Studio Mac") }, ToWindow::Compare { n: 1 }, ToWindow::Done { n: 1 }];
         for m in failures.into_iter().chain(ends).chain(rest) {
             assert_eq!(ToWindow::decode(&m.encode()), Ok(m));
@@ -208,7 +220,7 @@ mod tests {
             let mut m = [0u8; SIZE];
             m[0] = byte() % 9;
             for _ in 0..i % 5 {
-                m[byte() as usize % 14] = byte() % 9;
+                m[byte() as usize % 14] = byte() % 14;
             }
             if let Ok(v) = FromWindow::decode(&m) {
                 assert_eq!(v.encode(), m);

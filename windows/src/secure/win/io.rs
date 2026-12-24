@@ -10,7 +10,7 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
 };
 use windows::Win32::Security::{
-    GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, RevertToSelf, TokenSessionId, TokenUser, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    AclSizeInformation, GetAclInformation, ACL_SIZE_INFORMATION, GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, RevertToSelf, TokenSessionId, TokenUser, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -127,7 +127,9 @@ pub fn security(h: HANDLE, kind: SE_OBJECT_TYPE) -> Result<(String, Vec<String>)
             if owner.is_invalid() || acl.is_null() {
                 return Err("no owner or no access list".to_string());
             }
-            let allowed = (0..u32::from((*acl).AceCount)).map(|i| {
+            let mut size = ACL_SIZE_INFORMATION::default();
+            GetAclInformation(acl, (&raw mut size).cast(), size_of_val(&size) as u32, AclSizeInformation).map_err(|e| format!("access list: {e}"))?;
+            let allowed = (0..size.AceCount).map(|i| {
                 let mut ace = std::ptr::null_mut();
                 GetAce(acl, i, &mut ace).map_err(|e| format!("access list: {e}"))?;
                 let ace = ace.cast::<ACCESS_ALLOWED_ACE>();

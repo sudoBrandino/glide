@@ -18,9 +18,11 @@ use super::store::{Entry, List};
 const IDLE: Tick = 600_000;
 /// No step of an attempt takes longer: the broker ends each of them before that. In ms.
 const STEP: Tick = 130_000;
-/// While the window isn't on the screen, only Windows' Ctrl+Alt+Del screen may be. From one to the other the helper can see
-/// neither for a moment. In ms.
+/// While the codes are compared, Windows' Ctrl+Alt+Del screen may take the place of the window. On the way back the helper can
+/// see neither for a moment. In ms.
 const BETWEEN: Tick = 1000;
+/// The helper can see Windows' screen so long before the window says that it isn't there any more. In ms.
+const EARLIER: Tick = 500;
 /// And for so long nobody may have looked: the helper has to start first. In ms.
 const UNSEEN: Tick = 10_000;
 /// The window closes after so many.
@@ -61,14 +63,27 @@ struct Window {
     idle: Tick,
     /// Since when something else is on the screen.
     away: Option<Away>,
+    /// When the helper last saw Windows' own desktop, before the window says that it isn't there any more.
+    own: Option<Tick>,
 }
 
 struct Away {
     since: Tick,
     /// When the helper looked last. Before that, when it began.
     seen: Tick,
-    /// Since when it has seen something else than Windows' own desktop.
+    /// It has seen Windows' own desktop.
+    own: bool,
+    /// Since when it has seen something else than that.
     foreign: Option<Tick>,
+    /// And that came before Windows' own.
+    first: bool,
+}
+
+impl Away {
+    /// It can't have been Windows' own desktop alone.
+    fn over(&self, now: Tick) -> bool {
+        self.first || self.foreign.is_some_and(|t| now.saturating_sub(t) > BETWEEN) || now.saturating_sub(self.seen) > UNSEEN
+    }
 }
 
 #[derive(Default)]
@@ -85,7 +100,7 @@ pub struct Setup {
 impl Setup {
     /// A window of an administrator, in this session with this account. `label` is what the person calls the account.
     pub fn open(&mut self, session: Session, account: &str, label: &str, by: &str, list: &List, now: Tick) {
-        self.window = Some(Window { session, account: account.into(), by: by.into(), attempt: None, failed: 0, idle: now, away: None });
+        self.window = Some(Window { session, account: account.into(), by: by.into(), attempt: None, failed: 0, idle: now, away: None, own: None });
         // Whoever is allowed already could connect again as soon as the services were on.
         let mine = list.of(account).count();
         self.to_window = vec![ToWindow::Ready { account: Text::new(label), mine: mine as u32, others: (list.count() - mine) as u32 }];
@@ -129,10 +144,44 @@ impl Setup {
         self.to_broker.clear();
     }
 
+    /// The person clicked *Cancel*, or the window has to end. It waits for the last word: this one, or `Done` if that was
+    /// first.
+    pub fn cancel(&mut self, list: &mut List) {
+        self.close(Closed::Cancelled, list);
+    }
+
     /// What the window says about its own desktop.
-    pub fn on_screen(&mut self, mine: bool, now: Tick) {
-        if let Some(w) = &mut self.window {
-            w.away = if mine { None } else { w.away.take().or(Some(Away { since: now, seen: now, foreign: None })) };
+    ///
+    /// A program of the user can show a copy of the window with a code of its own, for a moment only, and the person types
+    /// that into the real one. So nothing else may be on the screen, however briefly, until a code has been typed. While the
+    /// codes are compared, Windows' own screen may. Before that it doesn't count: any program can bring up a prompt for an
+    /// administrator, and its copy right before or after.
+    pub fn on_screen(&mut self, mine: bool, list: &mut List, now: Tick) {
+        let Some(w) = &mut self.window else { return };
+        let compares = w.attempt.as_ref().is_some_and(|a| a.step != Step::Typing);
+        let over = match (&w.away, mine) {
+            (None, true) => false,
+            (None, false) => {
+                let own = w.own.is_some_and(|t| now.saturating_sub(t) <= EARLIER);
+                w.away = Some(Away { since: now, seen: now, own, foreign: None, first: false });
+                !compares
+            }
+            (Some(_), false) => false,
+            (Some(a), true) => {
+                let over = !a.own || a.over(now);
+                (w.away, w.own) = (None, None);
+                over
+            }
+        };
+        if over {
+            self.covered(list);
+        }
+    }
+
+    fn covered(&mut self, list: &mut List) {
+        if let Some(w) = &self.window {
+            self.log.push(format!("Set-up by {} was closed: something else was on the screen.", w.by));
+            self.close(Closed::Covered, list);
         }
     }
 
@@ -145,9 +194,22 @@ impl Setup {
     /// The helper has looked, and began at `at`.
     pub fn saw(&mut self, session: Session, view: View, at: Tick) {
         let Some(w) = self.window.as_mut().filter(|w| w.session == session) else { return };
-        let Some(a) = w.away.as_mut().filter(|a| at >= a.since) else { return };
+        let own = matches!(view, View::Open { .. } | View::Blocked(_));
+        let Some(a) = &mut w.away else {
+            if view != View::Unknown {
+                w.own = own.then_some(at);
+            }
+            return;
+        };
+        if at < a.since {
+            return;
+        }
         a.seen = at;
-        a.foreign = if matches!(view, View::Elsewhere { .. } | View::Other) { a.foreign.or(Some(at)) } else { None };
+        match view {
+            View::Unknown => {}
+            _ if own => (a.own, a.first) = (true, a.first || a.foreign.is_some()),
+            _ => a.foreign = a.foreign.or(Some(at)),
+        }
     }
 
     /// The broker says that a viewer asks.
@@ -246,9 +308,8 @@ impl Setup {
 
     pub fn tick(&mut self, list: &mut List, now: Tick) {
         let Some(w) = &self.window else { return };
-        if w.away.as_ref().is_some_and(|a| a.foreign.is_some_and(|t| now.saturating_sub(t) > BETWEEN) || now.saturating_sub(a.seen) > UNSEEN) {
-            self.log.push(format!("Set-up by {} was closed: something else was on the screen.", w.by));
-            return self.close(Closed::Covered, list);
+        if w.away.as_ref().is_some_and(|a| a.over(now)) {
+            return self.covered(list);
         }
         match &w.attempt {
             // The broker should have ended it. One that hangs doesn't keep anything open.
@@ -279,6 +340,8 @@ impl Setup {
         let Some(w) = &mut self.window else { return };
         let Some(a) = w.attempt.take() else { return };
         (w.failed, w.idle) = (w.failed + 1, now);
+        // Another one could ask while nobody sees the window.
+        let away = w.away.is_some().then(|| w.by.clone());
         self.to_window.push(ToWindow::Failed { n: a.n, why });
         // The broker counts too. This one counts for a broker that somebody has taken over.
         let too_many = (w.failed >= FAILURES).then(|| format!("Set-up by {} was closed: too many attempts failed.", w.by));
@@ -286,6 +349,9 @@ impl Setup {
         if let Some(line) = too_many {
             self.log.push(line);
             self.close(Closed::TooManyFailures, list);
+        } else if let Some(by) = away {
+            self.log.push(format!("Set-up by {by} was closed: it failed while the codes were compared."));
+            self.close(if why == Failure::NotSaved { Closed::NotSaved } else { Closed::NotConfirmed }, list);
         }
     }
 

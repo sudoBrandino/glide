@@ -12,6 +12,9 @@ fn main() {
     if args == ["--key"] {
         return probe::key();
     }
+    if args == ["--lock"] {
+        return probe::short_cover();
+    }
     let (out, rest) = args.split_first().expect("OUT COMMAND");
     probe::OUT.set(std::fs::File::create(out).unwrap()).unwrap();
     std::panic::set_hook(Box::new(|p| {
@@ -102,6 +105,25 @@ mod probe {
                 pointer();
                 screenshot(file);
             }),
+            // Space is held while Windows makes it the active one again, and let go after that.
+            ["set-up-held"] => on_set_up(|w| {
+                use windows::Win32::Foundation::WPARAM;
+                use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW, WA_ACTIVE, WM_ACTIVATE};
+                let space = |up| {
+                    let ki = KEYBDINPUT { wVk: VK_SPACE, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() };
+                    let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
+                    assert_eq!(unsafe { SendInput(&[i], size_of::<INPUT>() as i32) }, 1);
+                    std::thread::sleep(Duration::from_millis(300));
+                };
+                space(false);
+                unsafe { SendMessageW(w, WM_ACTIVATE, Some(WPARAM(WA_ACTIVE as usize)), None) };
+                std::thread::sleep(Duration::from_millis(300));
+                // Windows repeats it while it is held.
+                space(false);
+                space(true);
+                std::thread::sleep(Duration::from_millis(500));
+                say(format!("still there: {}", unsafe { IsWindow(Some(w)) }.as_bool()));
+            }),
             // Keys for it, as from the PC's own keyboard: "_" is Space, "|" is Tab, "^" opens the menu of what has the keys.
             ["set-up-keys", text] => on_set_up(|_| type_here(text)),
             // Windows says that it is the active one again, as when it comes back to the screen.
@@ -153,6 +175,8 @@ mod probe {
             // As SYSTEM: with the token of each of these processes.
             ["as", broker, pids @ ..] => pids.iter().for_each(|p| copy_handles_as(p.parse().unwrap(), broker.parse().unwrap())),
             ["press", session] => press(session.parse().unwrap()),
+            // As SYSTEM, from the services' folder: starts this program as the one that locks the PC, see `short_cover`.
+            ["short-cover", session] => glide::secure::win::start::lock(session.parse().unwrap()).unwrap(),
             // As SYSTEM: somebody at the PC types this at the lock screen. The second one is what the first one starts there.
             ["at-the-pc", session, text] => at_the_pc(session.parse().unwrap(), &format!("type-here {text}")),
             ["type-here", text] => type_here(text),
@@ -1006,6 +1030,7 @@ mod probe {
     }
 
     const KEY: &str = r"C:\secure-probe\key.txt";
+    const SHORT_COVER: &str = r"C:\secure-probe\short-cover.txt";
     /// The names of desktops to try.
     const DESKTOP: &str = r"C:\secure-probe\desktop.txt";
     const MARK: &str = r"C:\secure-probe\mark.txt";
@@ -1030,6 +1055,33 @@ mod probe {
         })
     }
 
+    /// Whether this process has an administrator's rights.
+    fn rights() {
+        unsafe {
+            let mut t = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).unwrap();
+            let (t, mut elevated, mut buf, mut n) = (Handle(t), TOKEN_ELEVATION::default(), [0u64; 16], 0);
+            GetTokenInformation(t.0, TokenElevation, Some((&raw mut elevated).cast()), 4, &mut n).unwrap();
+            GetTokenInformation(t.0, TokenIntegrityLevel, Some(buf.as_mut_ptr().cast()), 128, &mut n).unwrap();
+            let label = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let level = *GetSidSubAuthority(label, *GetSidSubAuthorityCount(label) as u32 - 1);
+            let (mut sid, mut len, mut admin) = ([0u64; 9], 72, windows::core::BOOL(1));
+            let sid = PSID(sid.as_mut_ptr().cast());
+            CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut len).unwrap();
+            CheckTokenMembership(None, sid, &mut admin).unwrap();
+            say(format!("elevated {}, administrator {}, level {level:#x}", elevated.TokenIsElevated, admin.0));
+        }
+    }
+
+    /// In the place of the program that locks the PC, with the ordinary rights of the user: shows another desktop, which
+    /// administrators can't open, for less than a second.
+    pub fn short_cover() {
+        OUT.set(std::fs::File::create(SHORT_COVER).unwrap()).unwrap();
+        rights();
+        cover(false, false, Duration::from_millis(700));
+        say("done");
+    }
+
     /// In the place of the program that presses the key: what was it given? It stays until it is ended.
     pub fn key() {
         // Before it opens anything itself.
@@ -1045,20 +1097,7 @@ mod probe {
                 Err(e) => format!("the set-up window's desktop: refused {:#x}", e.code().0),
             });
         }
-        unsafe {
-            let mut t = HANDLE::default();
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).unwrap();
-            let (t, mut elevated, mut buf, mut n) = (Handle(t), TOKEN_ELEVATION::default(), [0u64; 16], 0);
-            GetTokenInformation(t.0, TokenElevation, Some((&raw mut elevated).cast()), 4, &mut n).unwrap();
-            GetTokenInformation(t.0, TokenIntegrityLevel, Some(buf.as_mut_ptr().cast()), 128, &mut n).unwrap();
-            let label = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
-            let level = *GetSidSubAuthority(label, *GetSidSubAuthorityCount(label) as u32 - 1);
-            let (mut sid, mut len, mut admin) = ([0u64; 9], 72, windows::core::BOOL(1));
-            let sid = PSID(sid.as_mut_ptr().cast());
-            CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut len).unwrap();
-            CheckTokenMembership(None, sid, &mut admin).unwrap();
-            say(format!("elevated {}, administrator {}, level {level:#x}", elevated.TokenIsElevated, admin.0));
-        }
+        rights();
         say(format!("starts another program: {}", std::process::Command::new(r"C:\Windows\System32\whoami.exe").status().is_ok()));
         say("done");
         std::thread::sleep(Duration::from_secs(60));

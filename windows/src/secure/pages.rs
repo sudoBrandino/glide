@@ -27,7 +27,20 @@ pub enum Over {
     Closed(Closed),
     /// The service isn't there, or ended in the middle.
     NoService,
+    /// The same, or it says nothing, after a code was right. It can have allowed the computer.
+    Unsure,
 }
+
+/// Why the window wants to end. The service has the last word: it can have allowed the computer a moment before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leave {
+    /// The person clicked *Cancel*.
+    Person,
+    Because(Over),
+}
+
+/// So long for the last word.
+const LAST_WORD: Duration = Duration::from_secs(2);
 
 pub struct Pages {
     step: Step,
@@ -42,6 +55,10 @@ pub struct Pages {
     code: String,
     /// The last attempt's number.
     n: u32,
+    /// It waits for the service's last word, since then.
+    leaving: Option<(Leave, Instant)>,
+    /// Nothing is left to show.
+    gone: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,15 +112,25 @@ const PROMPTS_MEANS: &str = "Whoever uses that computer can then install softwar
 impl Default for Pages {
     fn default() -> Pages {
         let none = Permissions::default();
-        Pages { step: Step::Opening, account: String::new(), already: vec![], mine: 0, others: 0, may: none, given: none, code: String::new(), n: 0 }
+        Pages { step: Step::Opening, account: String::new(), already: vec![], mine: 0, others: 0, may: none, given: none, code: String::new(), n: 0, leaving: None, gone: false }
     }
 }
 
 impl Pages {
     /// `shown`: how a name looks later, on the line at the top of the secure screen.
     pub fn told(&mut self, m: ToWindow, shown: impl Fn(&str) -> String) {
-        if self.over() {
+        if self.over() || self.gone {
             return;
+        }
+        if self.leaving.is_some() {
+            match m {
+                ToWindow::Done { .. } => self.leaving = None,
+                // Its own word for what the window has asked for.
+                ToWindow::Closed(why) => return self.leave_now((why != Closed::Cancelled).then_some(why)),
+                // Which computer it is about, if that was the last word.
+                ToWindow::Compare { .. } => {}
+                _ => return,
+            }
         }
         match m {
             ToWindow::Hello { .. } => {}
@@ -125,11 +152,53 @@ impl Pages {
         }
     }
 
-    /// The window has to stop, for a reason that the service didn't give.
+    /// The window has to stop, for a reason that the service didn't give. It says nothing any more.
     pub fn stop(&mut self, why: Over) {
-        if !self.over() {
-            self.step = Step::Over(why);
+        if self.over() || self.gone {
+            return;
         }
+        // Before that the service always says that the code was right.
+        let unsure = matches!(self.step, Step::Compares { .. });
+        self.step = Step::Over(match (self.leaving.take(), why) {
+            (_, Over::NoService) if unsure => Over::Unsure,
+            (Some((Leave::Because(first), _)), _) => first,
+            (Some((Leave::Person, _)), _) => return self.gone = true,
+            _ => why,
+        });
+    }
+
+    /// The window wants to end. Some: what the service has to hear. Then its last word decides, see `told` and `waits`.
+    pub fn leave(&mut self, why: Leave, now: Instant) -> Option<FromWindow> {
+        if self.over() || self.leaving.is_some() {
+            return None;
+        }
+        self.leaving = Some((why, now));
+        if self.ready() {
+            return Some(FromWindow::Cancel);
+        }
+        // Nobody can have been allowed yet.
+        self.leave_now(None);
+        None
+    }
+
+    fn leave_now(&mut self, service: Option<Closed>) {
+        match (self.leaving.take(), service) {
+            (Some((Leave::Because(_), _)), Some(why)) => self.step = Step::Over(Over::Closed(why)),
+            (Some((Leave::Because(why), _)), None) => self.step = Step::Over(why),
+            _ => self.gone = true,
+        }
+    }
+
+    /// Every now and then: the service doesn't say its last word.
+    pub fn waits(&mut self, now: Instant) {
+        if self.leaving.is_some_and(|(_, t)| now.duration_since(t) > LAST_WORD) {
+            self.stop(Over::NoService);
+        }
+    }
+
+    /// The window can go.
+    pub fn gone(&self) -> bool {
+        self.gone
     }
 
     /// The service has said that set-up is open, and hears what the window says.
@@ -146,13 +215,14 @@ impl Pages {
         matches!(self.step, Step::Done { .. })
     }
 
+    /// Something else can still be on the screen, and the person has to see why it is over.
     pub fn covered(&self) -> bool {
-        self.step == Step::Over(Over::Closed(Closed::Covered))
+        matches!(self.step, Step::Over(Over::Closed(Closed::Covered) | Over::Unsure))
     }
 
     /// The person ticks a box, or takes the tick away.
     pub fn tick(&mut self, what: Tick) {
-        if matches!(self.step, Step::Asks { .. }) {
+        if self.leaving.is_none() && matches!(self.step, Step::Asks { .. }) {
             let box_ = match what {
                 Tick::Lock => &mut self.may.lock,
                 Tick::Prompts => &mut self.may.prompts,
@@ -162,14 +232,14 @@ impl Pages {
     }
 
     pub fn type_code(&mut self, text: &str) {
-        if matches!(self.step, Step::Asks { .. }) {
+        if self.leaving.is_none() && matches!(self.step, Step::Asks { .. }) {
             self.code = text.into();
         }
     }
 
     /// The person clicks *Continue*. That counts once for each attempt.
     pub fn go_on(&mut self) -> Option<FromWindow> {
-        let (Step::Asks { n, name }, Some(code)) = (&self.step, self.whole_code()) else { return None };
+        let (Step::Asks { n, name }, Some(code), None) = (&self.step, self.whole_code(), self.leaving) else { return None };
         let m = FromWindow::Typed { n: *n, code, may: self.may };
         (self.given, self.step) = (self.may, Step::Sent { name: name.clone() });
         Some(m)
@@ -257,7 +327,14 @@ impl Pages {
                 text.push(own("You can take that back at any time in Glide's settings on this PC."));
                 page("This computer is allowed", text)
             }
-            Step::Over(why) => page(if *why == Over::Closed(Closed::Policy) { "Turned off on this PC" } else { "Nothing was allowed" }, vec![own(over(*why))]),
+            Step::Over(why) => {
+                let title = match why {
+                    Over::Closed(Closed::Policy) => "Turned off on this PC",
+                    Over::Unsure => "Set-up was interrupted",
+                    _ => "Nothing was allowed",
+                };
+                page(title, vec![own(over(*why))])
+            }
         }
     }
 }
@@ -268,7 +345,6 @@ impl Pages {
 pub struct Watch {
     /// The service has heard that something else is there.
     told: bool,
-    away: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,15 +355,12 @@ pub enum Look {
     Covered,
 }
 
-/// So long something else may be there while the service can't look. A program could show its own false set-up meanwhile.
-const UNKNOWN: Duration = Duration::from_secs(1);
-
 impl Watch {
     /// `mine`: the window's own desktop is on the screen. `ready`: the service hears what the window says.
-    pub fn look(&mut self, mine: bool, ready: bool, now: Instant) -> Look {
-        self.away = if mine { None } else { self.away.or(Some(now)) };
+    pub fn look(&mut self, mine: bool, ready: bool) -> Look {
+        // Nobody can say what that was. A program could show a false set-up with a code of its own, and be gone again.
         if !ready {
-            return if self.away.is_some_and(|t| now.duration_since(t) > UNKNOWN) { Look::Covered } else { Look::Nothing };
+            return if mine { Look::Nothing } else { Look::Covered };
         }
         if self.told != mine {
             return Look::Nothing;
@@ -309,6 +382,7 @@ fn failure(why: Failure) -> &'static str {
 fn over(why: Over) -> &'static str {
     match why {
         Over::NoService => "Glide's service on this PC doesn't answer. Restart the PC and try again.",
+        Over::Unsure => "Glide's service on this PC stopped answering. Restart the PC, and look in Glide's settings whether the other computer is allowed.",
         Over::Closed(c) => match c {
             Closed::NotAtThePc => "This works only while you are signed in at the PC itself, and it isn't locked.",
             Closed::Policy => "Whoever manages this PC doesn't allow it.",
@@ -318,7 +392,11 @@ fn over(why: Over) -> &'static str {
             Closed::TooManyFailures => "It failed three times, so it was stopped. If the codes were different, don't try again on this network.",
             Closed::Contested => "Two computers asked at the same time. One of them may only pretend to be yours. Make sure that only yours asks, and try again.",
             Closed::TimedOut => "No computer asked within ten minutes.",
-            Closed::Covered => "Another program put something else on the screen. Close other programs and try again.",
+            Closed::Covered => "Something else was on the screen in between. A program may have imitated this window, so don't use a code that you saw there. Close other programs and try again. Press Ctrl+Alt+Del only when this window asks for it.",
+            Closed::NotConfirmed => "The codes weren't confirmed on the other computer. If they were different, don't try again on this network: somebody may be between the two computers.",
+            Closed::NotSaved => "This PC couldn't save it. The list may be full: take a computer off it in Glide's settings.",
+            // The window goes then, and shows nothing.
+            Closed::Cancelled => "It was cancelled.",
         },
     }
 }
@@ -331,7 +409,7 @@ mod tests {
     const NONE: Permissions = Permissions { prompts: false, lock: false };
     const LOCK_ONLY: Permissions = Permissions { prompts: false, lock: true };
 
-    const ENDS: [Closed; 9] = [Closed::NotAtThePc, Closed::Policy, Closed::Busy, Closed::NoBroker, Closed::Version, Closed::TooManyFailures, Closed::Contested, Closed::TimedOut, Closed::Covered];
+    const ENDS: [Closed; 11] = [Closed::NotAtThePc, Closed::Policy, Closed::Busy, Closed::NoBroker, Closed::Version, Closed::TooManyFailures, Closed::Contested, Closed::TimedOut, Closed::Covered, Closed::NotConfirmed, Closed::NotSaved];
 
     fn asked(n: u32) -> ToWindow {
         ToWindow::Asks { n, name: Text::new("Studio Mac") }
@@ -408,24 +486,86 @@ mod tests {
         assert_eq!(with(1, 0).before().len(), 1);
     }
 
-    /// Whatever is on the screen before the service answers must not be forgotten.
+    /// Whatever is on the screen before the service answers must not be forgotten, however short it was.
     #[test]
     fn something_else_on_the_screen_is_told_or_ends_it() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
         let (gone, back) = (Look::Tell(FromWindow::Screen { mine: false }), Look::Tell(FromWindow::Screen { mine: true }));
         // The service is there: at once, and once.
         let mut w = Watch::default();
-        assert_eq!([w.look(true, true, at(0)), w.look(false, true, at(100)), w.look(false, true, at(5000)), w.look(true, true, at(5100)), w.look(true, true, at(5200))], [Look::Nothing, gone, Look::Nothing, back, Look::Nothing]);
-        // It answers while something else is there: then it hears that.
-        let mut w = Watch::default();
-        assert_eq!([w.look(false, false, at(0)), w.look(false, false, at(900)), w.look(false, true, at(950)), w.look(false, true, at(1100))], [Look::Nothing, Look::Nothing, gone, Look::Nothing]);
-        // It doesn't answer for so long: nobody could say what is there.
-        let mut w = Watch::default();
-        assert_eq!([w.look(false, false, at(0)), w.look(false, false, at(1000)), w.look(false, false, at(1001))], [Look::Nothing, Look::Nothing, Look::Covered]);
-        // Back in time.
-        let mut w = Watch::default();
-        assert_eq!([w.look(false, false, at(0)), w.look(true, false, at(900)), w.look(false, false, at(1000)), w.look(false, false, at(2000)), w.look(true, true, at(2050))], [Look::Nothing; 5]);
+        assert_eq!([w.look(true, false), w.look(true, true), w.look(false, true), w.look(false, true), w.look(true, true), w.look(true, true)], [Look::Nothing, Look::Nothing, gone, Look::Nothing, back, Look::Nothing]);
+        // It hasn't answered yet: nobody could say what is there.
+        assert_eq!(Watch::default().look(false, false), Look::Covered);
+    }
+
+    fn compares() -> Pages {
+        let mut p = open();
+        asks(&mut p, 1);
+        p.tick(Tick::Lock);
+        p.type_code("123456");
+        p.go_on().unwrap();
+        p.told(ToWindow::Compare { n: 1 }, |_| unreachable!());
+        p
+    }
+
+    /// The service can have allowed the computer just before *Cancel*, or before something else came to the screen.
+    #[test]
+    fn the_last_word_is_the_services() {
+        let covered = Leave::Because(Over::Closed(Closed::Covered));
+        let title = |p: &Pages| p.page().title;
+        let (now, no_name) = (Instant::now(), |_: &str| unreachable!());
+        for why in [Leave::Person, covered] {
+            // It was allowed first.
+            let mut p = compares();
+            assert_eq!((p.leave(why, now), p.leave(why, now)), (Some(FromWindow::Cancel), None), "once");
+            assert!(!p.over() && !p.gone(), "nothing is said before that");
+            p.told(ToWindow::Done { n: 1 }, no_name);
+            assert!(p.allowed() && !p.gone() && says(&p, Part::Name("Computer:", "STUDIO MAC".into())));
+            // The service hangs up after its last word.
+            p.stop(Over::NoService);
+            assert!(p.allowed());
+            // The window ended it first.
+            let mut p = compares();
+            p.leave(why, now);
+            p.told(ToWindow::Closed(Closed::Cancelled), no_name);
+            assert_eq!((p.gone(), p.over(), p.allowed()), (why == Leave::Person, why == covered, false));
+            // No last word: it hangs, or has gone. Nobody knows.
+            for silent in [(|p, now| p.waits(now + LAST_WORD + Duration::from_millis(1))) as fn(&mut Pages, Instant), |p, _| p.stop(Over::NoService)] {
+                let mut p = compares();
+                p.leave(why, now);
+                p.waits(now + LAST_WORD);
+                assert!(!p.over() && !p.gone());
+                silent(&mut p, now);
+                assert_eq!((title(&p), p.gone()), ("Set-up was interrupted", false));
+                // Before a code was right, nobody can have been allowed.
+                let mut p = open();
+                asks(&mut p, 1);
+                p.leave(why, now);
+                silent(&mut p, now);
+                assert_eq!((p.gone(), p.covered()), (why == Leave::Person, why == covered));
+            }
+            // The service isn't there yet: at once.
+            let mut p = Pages::default();
+            assert_eq!((p.leave(why, now), p.gone(), p.covered()), (None, why == Leave::Person, why == covered));
+        }
+        // It ended for a reason of its own at the same moment: that is the better one.
+        let mut p = compares();
+        p.leave(covered, now);
+        p.told(ToWindow::Closed(Closed::NotAtThePc), no_name);
+        assert!(p.over() && !p.covered());
+    }
+
+    #[test]
+    fn nothing_can_be_chosen_while_it_ends() {
+        let mut p = open();
+        asks(&mut p, 1);
+        p.tick(Tick::Lock);
+        p.type_code("123456");
+        p.leave(Leave::Person, Instant::now());
+        p.tick(Tick::Prompts);
+        p.type_code("999999");
+        assert_eq!((p.go_on(), p.may, p.code.as_str()), (None, LOCK_ONLY, "123456"));
+        asks(&mut p, 2);
+        assert_eq!(p.n, 1);
     }
 
     #[test]
@@ -490,7 +630,7 @@ mod tests {
             p.told(m, |_| unreachable!());
             add(&p);
         }
-        ENDS.map(Over::Closed).into_iter().chain([Over::NoService]).for_each(|why| {
+        ENDS.map(Over::Closed).into_iter().chain([Over::NoService, Over::Unsure]).for_each(|why| {
             let mut p = open();
             p.stop(why);
             add(&p);
