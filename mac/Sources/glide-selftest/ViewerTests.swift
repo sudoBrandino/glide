@@ -213,16 +213,16 @@ private func viewerMessageTests() throws {
     // Same inputs as windows/src/protocol.rs client_hello_matches_vector_plaintext.
     let rustHello = ClientMessage.hello(version: 1, caps: [.hevc420, .hevc444, .h264], viewW: 3840, viewH: 2160, mode: .fast, maxFps: 60, name: "test-client")
     check(rustHello.encoded.hex == "01010007000000000f7008003c0b00746573742d636c69656e74", "ClientHello matches the Rust viewer's bytes")
-    let hello = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "mac", clipboard: true)
-    check(hello.encoded.hex == "0102000533210080073804003c03006d6163", "viewer ClientHello: v2, HEVC 4:2:0 + H.264, clipboard, sound, input extensions, displays, host screen state, fast, 60 fps")
+    let hello = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "mac", clipboard: true, files: true)
+    check(hello.encoded.hex == "010200053b210080073804003c03006d6163", "viewer ClientHello: v2, HEVC 4:2:0 + H.264, clipboard, sound, files, input extensions, displays, host screen state, fast, 60 fps")
     if case let .hello(v, caps, w, h, mode, fps, name) = try ClientMessage.decode(hello.encoded) {
-        check(v == 2 && caps == [.hevc420, .h264, .clipboard, .audioPCM, .inputExt, .displays, .clipboardPrivacy, .hostState] && w == 1920 && h == 1080 && mode == .fast && fps == 60 && name == "mac",
+        check(v == 2 && caps == [.hevc420, .h264, .clipboard, .audioPCM, .files, .inputExt, .displays, .clipboardPrivacy, .hostState] && w == 1920 && h == 1080 && mode == .fast && fps == 60 && name == "mac",
               "viewer ClientHello decodes; only the feature bits this viewer implements")
     } else { check(false, "viewer ClientHello decodes") }
-    if case let .hello(_, _, w, h, _, fps, _) = ViewerHello.message(viewW: 99_999, viewH: -1, maxFps: 500, name: "x", clipboard: false) {
+    if case let .hello(_, _, w, h, _, fps, _) = ViewerHello.message(viewW: 99_999, viewH: -1, maxFps: 500, name: "x", clipboard: false, files: false) {
         check(w == UInt16.max && h == 0 && fps == 255, "viewer ClientHello clamps")
     }
-    if case let .hello(_, _, _, _, _, fps, _) = ViewerHello.message(viewW: 1, viewH: 1, maxFps: 0, name: "x", clipboard: false) { check(fps == 1, "viewer ClientHello: fps at least 1") }
+    if case let .hello(_, _, _, _, _, fps, _) = ViewerHello.message(viewW: 1, viewH: 1, maxFps: 0, name: "x", clipboard: false, files: false) { check(fps == 1, "viewer ClientHello: fps at least 1") }
 
     let refs: [(ClientMessage, String)] = [
         (.key(usage: 0xE0, down: true), "13e00001"),

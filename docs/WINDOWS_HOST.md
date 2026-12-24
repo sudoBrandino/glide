@@ -63,7 +63,9 @@ First cut. It is built and unit-tested in CI. It has not yet had a live session 
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
 | Sound (§3.2) | yes (WASAPI) | yes |
 | Clipboard (§5): text and images, both ways | yes | yes |
-| Hybrid 4:4:4 sharp layer, file transfer | not yet | not yet |
+| File transfer (§6), both ways | yes | yes |
+| Files copied on the PC, pasted on the viewer (§6.7) | yes | not yet: they're fetched into the download folder |
+| Hybrid 4:4:4 sharp layer | not yet | not yet |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
 Capabilities the programs don't implement are simply not advertised (`codec_caps` bits, `InputCaps`,
@@ -218,6 +220,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
+| Files | Send files, get the ones copied on the PC, cancel, and show what you received. See [File transfer](#file-transfer). Not with a computer that has none, or if your organization doesn't allow it |
 | Mute Sound | See [Sound](#sound). Only with a computer that sends sound |
 | Clipboard Sync | See [Clipboard](#clipboard). Not with a computer that has none, or if your organization doesn't allow it |
 | Stats Overlay | Frame rate, decode time, delay, bandwidth, picture size and codec, top left |
@@ -259,6 +262,8 @@ Accessibility permission, and in full screen.
 | ⌃⌥⇧A | Mute the PC's [sound](#sound) on this Mac, or turn it on again |
 | ⌃⌥⇧→, ⌃⌥⇧← | The PC's next or previous display |
 | ⌃⌥⇧G | Turn the [relative mouse](#relative-mouse) on or off |
+| ⌃⌥⇧V | Get the [files](#file-transfer) copied on the PC |
+| ⌃⌥⇧X | Cancel the file transfer |
 | ⌃⌥⇧Space | The [Controls menu](#session-controls) at the pointer |
 
 - They're Control + Option + Shift + key on the **physical Mac keys**, whatever the
@@ -308,13 +313,42 @@ you connected stays where it is, and nothing over 16 MiB is sent.
   {"syncConcealed": true}` in its `host.json`. A password that arrives keeps its mark, so it stays out
   of the clipboard history, and when the password manager clears it, it's cleared on the other side too.
 - To keep this PC's clipboard to itself, whoever connects, set `"clipboard": {"enabled": false}` in its
-  `host.json`.
+  `host.json`. Files copied on it stay there too.
 - macOS may ask on the Mac whether Glide may paste from other apps. If you say no, copies made on the
   PC still arrive, but nothing copied on the Mac is sent.
 - In a session managed by Glide Cloud, the organization decides about each direction. Its audit log
   records the direction, the kind and the size, never the content.
 
-This needs Glide 0.9.6 or later on both computers. Copied files aren't sent yet.
+This needs Glide 0.9.6 or later on both computers. For files, see the next section.
+
+### File transfer
+
+Files and folders go both ways over the session's encrypted connection.
+
+- **Mac → PC:** drag them from Finder onto the session, or choose **Files → Send Files to the PC…** in the
+  Controls menu. They land in `Downloads\Glide` on the PC.
+- **PC → Mac:** copy them on the PC (Ctrl+C in Explorer), then press ⌃⌥⇧V in the session, or choose
+  **Files → Get Files Copied on the PC**. They land in the folder chosen in Settings → Sharing,
+  `~/Downloads/Glide` unless you change it. A notification shows them in Finder.
+- The title bar and the connection bar show how far a transfer is. ⌃⌥⇧X cancels it.
+- Nothing is overwritten: a second `a.txt` becomes `a (2).txt`. Every file is checked after it arrives, and
+  marked as downloaded from the internet. Glide never opens received files.
+- While the PC is locked, ⌃⌥⇧V gets nothing: what was copied before the lock stays there until someone
+  unlocks the PC. A transfer that already runs goes on, and the PC still takes files.
+- Files copied by a program that marks them as private aren't sent, unless `"clipboard":
+  {"syncConcealed": true}` is in the PC's `host.json`.
+- To turn it off on the Mac: Settings → General → **Exchange files with the other computer**. On the PC, set
+  `"files": {"enabled": false}` in its `host.json`; `"receive": false` only stops files sent to it.
+  `"downloadDir"` there chooses another folder, and `"maxTotalBytes"` (8 GiB) and `"maxFiles"` (10,000)
+  limit one transfer.
+- In a session managed by Glide Cloud, the organization decides about each direction, and its audit log
+  records the files that were really sent, also when a transfer was cut short. View-only sessions can't send
+  files to the PC.
+
+A Windows PC that controls this PC can also paste copied files straight into a folder, as with a Mac. Copying
+files on the Mac and pasting them on the PC doesn't work yet.
+
+This needs Glide 0.9.7 or later on both computers.
 
 ### Relative mouse
 
@@ -349,6 +383,8 @@ ordinary keys, and media keys stay with the Mac.
 - **Stream resolution** (`streamResolution`: `display`, the default, `2560` or `1920`) and
   **Frame rate** (`maxFrameRate`: 0, the default, matches this Mac's display; 60 or 30): see
   [Session controls](#session-controls). Changes apply to running sessions at once.
+- **Exchange files with the other computer** (`files`, on by default): see [File transfer](#file-transfer).
+  Applies from the next connection.
 - **Prefer Tailscale when connecting** (`preferTailscale`, on by default): see
   [TAILSCALE.md](TAILSCALE.md). `--tailscale` / `--no-tailscale` override it for one run.
 - **Session shortcuts:** the list above, for reference.

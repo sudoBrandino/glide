@@ -8,7 +8,7 @@
 //!   chunking + hashing;
 //! - `Service`: runs one outgoing and one incoming transfer at a time for a connection, with
 //!   FileAck flow control, over any transport (`SendFn`). `win::files` adds drag & drop,
-//!   notifications and the UI.
+//!   notifications and the UI for the viewer, `host::files` serves a session of the host.
 //!
 //! Received files are never opened or executed.
 
@@ -93,6 +93,13 @@ impl std::fmt::Display for PathError {
 /// Bidi overrides, zero-width and other invisible format characters (extension spoofing).
 fn is_format_char(c: char) -> bool {
     matches!(c as u32, 0x061C | 0xFEFF | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 | 0x2066..=0x2069)
+}
+
+/// Text the other computer sent, safe to show and to log: one short line, without characters that
+/// control the terminal or reorder text.
+pub(crate) fn peer_text(s: &str) -> String {
+    let line = s.split(|c: char| c.is_control()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ");
+    line.chars().filter(|&c| !is_format_char(c)).take(300).collect::<String>().trim().to_string()
 }
 
 /// Windows device names (also with an extension: "con.txt").
@@ -1124,7 +1131,12 @@ fn open_source_nofollow(p: &Path) -> io::Result<File> {
 /// One outgoing transfer: yields Chunk/End messages in order, hashing as it reads.
 pub struct Outgoing {
     pub id: u32,
-    files: Vec<SourceFile>,
+    files: Arc<Vec<SourceFile>>,
+    /// Starts with this file.
+    first: usize,
+    /// §6.7, where the list may be older than the reading: the modification time must match the
+    /// list too, before and after, and a changed or missing file is reported by its path alone.
+    strict: bool,
     idx: usize,
     cur: Option<(File, Sha256, u64)>,
     /// Chunk bytes produced so far.
@@ -1137,7 +1149,20 @@ pub struct Outgoing {
 
 impl Outgoing {
     pub fn new(id: u32, c: Collected) -> Outgoing {
-        Outgoing { id, total: c.total, files: c.files, idx: 0, cur: None, sent: 0, buf: Vec::new(), reported: false }
+        Outgoing { id, total: c.total, files: Arc::new(c.files), first: 0, strict: false, idx: 0, cur: None, sent: 0, buf: Vec::new(), reported: false }
+    }
+
+    /// The files of an earlier list from `first` on, exactly as they were then (§6.7).
+    pub fn fetch(id: u32, files: Arc<Vec<SourceFile>>, first: usize) -> Outgoing {
+        let total = files[first..].iter().map(|f| f.entry.size).sum();
+        Outgoing { id, total, files, first, strict: true, idx: first, cur: None, sent: 0, buf: Vec::new(), reported: false }
+    }
+
+    /// Of a `fetch`: how many files are out completely, and the bytes of the first `n` of them.
+    pub fn used(&self, n: u32) -> (u32, u64) {
+        let used = &self.files[self.first..self.idx];
+        let used = &used[..used.len().min(n as usize)];
+        (used.len() as u32, used.iter().map(|f| f.entry.size).sum())
     }
 
     pub fn file_count(&self) -> u32 {
@@ -1150,7 +1175,7 @@ impl Outgoing {
 
     /// What has been sent so far, whether or not the peer confirmed it: the files whose contents
     /// are out completely, and the one that was cut short.
-    fn transferred(&self) -> Vec<Transferred> {
+    pub fn transferred(&self) -> Vec<Transferred> {
         let at = self.cur.as_ref().map_or(0, |c| c.2);
         // All of its bytes are out; only its `End` is missing.
         let whole = self.idx + self.files.get(self.idx).is_some_and(|f| at > 0 && at == f.entry.size) as usize;
@@ -1161,8 +1186,8 @@ impl Outgoing {
             partial,
         };
         let mut out = Vec::new();
-        if whole > 0 {
-            let done = &self.files[..whole];
+        if whole > self.first {
+            let done = &self.files[self.first..whole];
             out.push(of(done, done.iter().map(|f| f.entry.size).sum(), false));
         }
         if whole == self.idx && at > 0 {
@@ -1183,11 +1208,17 @@ impl Outgoing {
     pub fn next_msg(&mut self) -> Result<Option<FileMsg>, Fail> {
         let Some(f) = self.files.get(self.idx) else { return Ok(None) };
         let size = f.entry.size;
-        let changed = |what: &str| (status::SOURCE_CHANGED, format!("'{}' {what}", f.entry.path));
+        let strict = self.strict;
+        let changed = |what: &str| (status::SOURCE_CHANGED, if strict { f.entry.path.clone() } else { format!("'{}' {what}", f.entry.path) });
+        let same_time = |m: &fs::Metadata| !strict || mtime_ms(m) == f.entry.mtime_ms;
         if self.cur.is_none() {
-            let file = open_source_nofollow(&f.abs).map_err(|e| (status::IO, format!("cannot read '{}': {e}", f.entry.path)))?;
-            if file.metadata().map(|m| m.len()).ok() != Some(size) {
-                return Err(changed("changed size"));
+            let file = match open_source_nofollow(&f.abs) {
+                Ok(file) => file,
+                Err(_) if strict && !fs::symlink_metadata(&f.abs).is_ok_and(|m| m.is_file()) => return Err(changed("is gone")),
+                Err(e) => return Err((status::IO, format!("cannot read '{}': {e}", f.entry.path))),
+            };
+            if !file.metadata().is_ok_and(|m| m.len() == size && same_time(&m)) {
+                return Err(changed("changed"));
             }
             self.cur = Some((file, Sha256::new(), 0));
         }
@@ -1218,6 +1249,9 @@ impl Outgoing {
         let mut one = [0u8; 1];
         if matches!(file.read(&mut one), Ok(n) if n > 0) {
             return Err(changed("grew while being sent"));
+        }
+        if !file.metadata().is_ok_and(|m| same_time(&m)) {
+            return Err(changed("changed while being sent"));
         }
         let sha256: [u8; 32] = std::mem::take(hash).finalize().into();
         self.cur = None;
@@ -1309,6 +1343,8 @@ struct State {
     /// The writer thread has a transfer that isn't recorded yet (`settle`).
     inc_open: bool,
     next_id: u32,
+    /// `stop` was called.
+    stopped: bool,
 }
 
 enum IncJob {
@@ -1321,9 +1357,12 @@ enum IncJob {
     Overflow { id: u32 },
     /// Drop whatever is in progress (user cancel or disconnect); tell the peer if `notify`.
     Abort { notify: bool },
+    Stop,
 }
 
 struct Shared {
+    /// What messages for the user call the other side.
+    peer: &'static str,
     st: Mutex<State>,
     cv: Condvar,
     cfg: Mutex<ServiceConfig>,
@@ -1356,6 +1395,7 @@ impl Service {
         let (tx, rx) = mpsc::channel();
         let next_id = if cfg.host_role { FILE_HOST_ID_BIT | 1 } else { 1 };
         let sh = Arc::new(Shared {
+            peer: if cfg.host_role { "viewer" } else { "host" },
             st: Mutex::new(State {
                 peer: None,
                 gen: 0,
@@ -1366,6 +1406,7 @@ impl Service {
                 inc_id: 0,
                 inc_open: false,
                 next_id,
+                stopped: false,
             }),
             cv: Condvar::new(),
             cfg: Mutex::new(cfg),
@@ -1427,6 +1468,13 @@ impl Service {
         let _ = self.sh.cv.wait_timeout_while(st, wait, |st| st.out.is_some() || st.inc_open);
     }
 
+    /// Ends the service's threads, after `disconnected`.
+    pub fn stop(&self) {
+        self.sh.st.lock().unwrap().stopped = true;
+        self.sh.cv.notify_all();
+        let _ = self.sh.inc_tx.lock().unwrap().send(IncJob::Stop);
+    }
+
     /// The host's FileCaps (viewer) — or, for a host-role service, the caps we advertise.
     pub fn set_peer_caps(&self, flags: u32, limits: Limits) {
         let mut st = self.sh.st.lock().unwrap();
@@ -1449,9 +1497,9 @@ impl Service {
         let msg = {
             let mut st = self.sh.st.lock().unwrap();
             match st.peer.as_ref().map(|p| p.caps) {
-                None => Some("Not connected — files not sent"),
-                Some(None) | Some(Some((0, _))) => Some("This host doesn't support file transfer"),
-                Some(Some((f, _))) if f & FILE_CAPS_RECEIVE == 0 => Some("This host doesn't accept files"),
+                None => Some("Not connected — files not sent".to_string()),
+                Some(None) | Some(Some((0, _))) => Some(format!("This {} doesn't support file transfer", self.sh.peer)),
+                Some(Some((f, _))) if f & FILE_CAPS_RECEIVE == 0 => Some(format!("This {} doesn't accept files", self.sh.peer)),
                 Some(_) => {
                     st.queue.push_back(paths);
                     self.sh.cv.notify_all();
@@ -1460,7 +1508,7 @@ impl Service {
             }
         };
         if let Some(m) = msg {
-            (self.sh.notify)(Notice::Failed(m.into()));
+            (self.sh.notify)(Notice::Failed(m));
         }
     }
 
@@ -1553,10 +1601,10 @@ impl Service {
                 }
             }
             FileMsg::End { id, index, sha256 } => Some(IncJob::End { gen, id, index, sha256 }),
-            FileMsg::Cancel { id, reason, detail } if !ours(id) => Some(IncJob::PeerCancel { id, reason, detail }),
+            FileMsg::Cancel { id, reason, detail } if !ours(id) => Some(IncJob::PeerCancel { id, reason, detail: peer_text(&detail) }),
             FileMsg::Answer { id, status: s, detail } => {
                 if let Some(o) = st.out.as_mut().filter(|o| o.id == id && o.phase == Phase::Offered) {
-                    o.phase = if s == status::OK { Phase::Sending } else { Phase::Declined(s, detail) };
+                    o.phase = if s == status::OK { Phase::Sending } else { Phase::Declined(s, peer_text(&detail)) };
                 }
                 None
             }
@@ -1574,12 +1622,13 @@ impl Service {
             }
             FileMsg::Cancel { id, reason, detail } => {
                 if let Some(o) = st.out.as_mut().filter(|o| o.id == id) {
-                    o.phase = Phase::PeerCancelled(reason, detail);
+                    o.phase = Phase::PeerCancelled(reason, peer_text(&detail));
                 }
                 None
             }
             FileMsg::PullResult { status: s, detail } => {
                 drop(st);
+                let detail = peer_text(&detail);
                 if s != status::OK {
                     let d = if detail.is_empty() { status::text(s).to_string() } else { detail };
                     (self.sh.notify)(Notice::Info(d));
@@ -1605,6 +1654,9 @@ fn out_worker(sh: &Shared) {
         let (paths, send, session, gen, peer_limits) = {
             let mut st = sh.st.lock().unwrap();
             loop {
+                if st.stopped {
+                    return;
+                }
                 if let (Some(Peer { send, session, caps: Some((_, l)) }), false) = (st.peer.as_ref(), st.queue.is_empty()) {
                     let (send, session, l) = (send.clone(), session.clone(), *l);
                     let paths = st.queue.pop_front().unwrap();
@@ -1699,11 +1751,11 @@ fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, session: &Option<String>, 
             match &o.phase {
                 Phase::Declined(s, d) => {
                     let d = if d.is_empty() { status::text(*s).to_string() } else { format!("{} — {d}", status::text(*s)) };
-                    return Err(Some(format!("Files not sent: the host declined ({d})")));
+                    return Err(Some(format!("Files not sent: the {} declined ({d})", sh.peer)));
                 }
                 Phase::PeerCancelled(s, d) => {
                     let d = if d.is_empty() { status::text(*s).to_string() } else { format!("{} — {d}", status::text(*s)) };
-                    return Err(Some(format!("File transfer stopped by the host ({d})")));
+                    return Err(Some(format!("File transfer stopped by the {} ({d})", sh.peer)));
                 }
                 _ if pred(o) => return Ok(o.phase.clone()),
                 _ => {}
@@ -1792,7 +1844,7 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                     let _ = send(&FileMsg::Answer { id, status: s, detail }, false);
                 };
                 if !cfg.receive {
-                    answer(status::DECLINED, "receiving files is turned off on this PC".into());
+                    answer(status::DECLINED, "receiving files is turned off on that computer".into());
                     continue;
                 }
                 if let Some((g, _)) = &cur {
@@ -1807,7 +1859,7 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                     Ok(r) => r,
                     Err((s, why)) => {
                         answer(s, why.clone());
-                        (sh.notify)(Notice::Failed(format!("Refused files from the host: {why}")));
+                        (sh.notify)(Notice::Failed(format!("Refused files from the {}: {why}", sh.peer)));
                         continue;
                     }
                 };
@@ -1847,7 +1899,7 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                     end_incoming(sh, &mut cur, &session);
                     set_progress(None, 0);
                     let d = if detail.is_empty() { status::text(reason).to_string() } else { detail };
-                    (sh.notify)(Notice::Failed(format!("The host stopped sending files ({d})")));
+                    (sh.notify)(Notice::Failed(format!("The {} stopped sending files ({d})", sh.peer)));
                 }
             }
             IncJob::Overflow { id } => {
@@ -1867,6 +1919,7 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                     set_progress(None, 0);
                 }
             }
+            IncJob::Stop => return,
         }
     }
 }
@@ -1937,6 +1990,13 @@ pub(crate) mod tests {
 
     fn vectors() -> serde_json::Value {
         serde_json::from_str(include_str!("../../docs/file-transfer-vectors.json")).unwrap()
+    }
+
+    #[test]
+    fn text_from_the_other_computer_is_one_plain_line() {
+        assert_eq!(peer_text("disk full\r\n12:00 host: fake\u{1b}[31m line\u{202e}"), "disk full 12:00 host: fake [31m line");
+        assert_eq!(peer_text(&"a".repeat(999)).len(), 300);
+        assert_eq!(peer_text("\n\u{200b}"), "");
     }
 
     #[test]
@@ -2762,6 +2822,11 @@ pub(crate) mod tests {
         b.disconnected();
         wait_for(&arx, |n| matches!(n, Notice::Failed(_)));
         eventually("receiver folder emptied", || walk_names(&a_dir).is_empty());
+        // A host has a service per session: nothing may stay behind.
+        for s in [a, b] {
+            s.stop();
+            eventually("both threads end", || Arc::strong_count(&s.sh) == 1);
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 
