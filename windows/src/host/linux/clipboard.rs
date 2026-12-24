@@ -6,7 +6,7 @@
 //! holds that content.
 
 use super::files::{listed, FILE_LISTS};
-use super::wl::{connect, wait, wait_until, Wake};
+use super::wl::{connect, take_arrived, wait, wait_until, Wake};
 use crate::clipboard::{png_trim, to_wire_text, LocalClip};
 use crate::host::clipboard::{Apply, ClipSync};
 use crate::host::files::OnClipboard;
@@ -314,7 +314,14 @@ impl Link {
                 }
                 if seen != self.state.changes {
                     seen = self.state.changes;
+                    let watch = sync.watch();
                     self.changed(shared, sync)?;
+                    if watch.is_some_and(|w| w.was_locked()) {
+                        take_arrived(&mut self.q, &mut self.state)?;
+                        if sync.locked_meanwhile(self.state.marker()) {
+                            seen = self.state.changes;
+                        }
+                    }
                     continue; // it may have changed again meanwhile
                 }
             }

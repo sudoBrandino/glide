@@ -55,6 +55,37 @@ public struct ClipboardLockGate {
     }
 }
 
+/// Asks while the pasteboard is being read, which macOS can hold up for as long as it asks the user for
+/// permission. The next look comes only afterwards, and the Mac may have been locked and unlocked by then.
+public final class ClipboardLockWatch: @unchecked Sendable {
+    private let every: TimeInterval
+    private let ask: () -> Bool?
+    private let state = NSLock()
+    private var over = false, locked = false
+
+    /// `ask` is called on another thread. nil = macOS doesn't say.
+    public init(every: TimeInterval = 0.25, ask: @escaping () -> Bool?) {
+        (self.every, self.ask) = (every, ask)
+        next()
+    }
+
+    private func next() {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + every) { [self] in
+            guard !state.withLock({ over }) else { return }
+            if ask() == true { return state.withLock { locked = true } }
+            next()
+        }
+    }
+
+    /// The reading is over. true = the Mac was locked meanwhile.
+    public func end() -> Bool {
+        state.withLock {
+            over = true
+            return locked
+        }
+    }
+}
+
 /// Echo suppression (PROTOCOL.md §5): a change marker for our own writes plus a hash of the last
 /// content sent or applied. Not thread-safe; use it from one queue (the host uses the main thread).
 public struct ClipboardEchoGuard {

@@ -137,12 +137,12 @@ fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
         // up with the viewer's.
         let incoming = s.incoming.lock().unwrap().take();
         if let Some((d, privacy)) = incoming {
-            c.apply(sync, d, privacy);
+            c.held_up(sync, |sync| c.apply(sync, d, privacy));
         }
         let left = look_at.map(|t| t.saturating_duration_since(Instant::now()));
         if left == Some(Duration::ZERO) {
             look_at = None;
-            c.look(sync);
+            c.held_up(sync, |sync| c.look(sync));
             continue;
         }
         // Rounded up, so that it doesn't wake just before the time.
@@ -188,6 +188,15 @@ impl Desk<'_> {
             }
             h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
         })
+    }
+
+    /// Runs `f`, during which no change is noticed.
+    fn held_up(&self, sync: &mut ClipSync, f: impl FnOnce(&mut ClipSync)) {
+        let watch = sync.watch();
+        f(sync);
+        if watch.is_some_and(|w| self.aside(|| w.was_locked())) {
+            sync.locked_meanwhile(marker());
+        }
     }
 
     /// Empties the clipboard, as `ClipSync::switched` or `ended` asked.

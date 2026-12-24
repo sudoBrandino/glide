@@ -6,6 +6,7 @@ use crate::host::log;
 use crate::net::Sender;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,21 @@ impl Question {
         a
     }
 
+    /// From now on, notices when the computer is locked.
+    pub fn watch(self: &Arc<Self>) -> Watch {
+        let (stop, stopped) = mpsc::channel();
+        let q = self.clone();
+        let thread = std::thread::spawn(move || {
+            while stopped.recv_timeout(AGAIN) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if q.now() == Lock::Locked {
+                    return true;
+                }
+            }
+            false
+        });
+        Watch { stop, thread }
+    }
+
     /// Whether it is locked. Waits a moment for an answer if there is none.
     pub fn locked(&self) -> bool {
         for _ in 0..TRIES {
@@ -107,12 +123,27 @@ impl Question {
     }
 }
 
+/// Asks while the clipboard's thread is held up by one copy, as a large one that is sent: it hears of the
+/// next copy only afterwards, and the computer may have been locked and unlocked by then.
+pub struct Watch {
+    stop: mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<bool>,
+}
+
+impl Watch {
+    /// The thread is free again. True = the computer was locked meanwhile.
+    pub fn was_locked(self) -> bool {
+        drop(self.stop);
+        self.thread.join().unwrap_or(true)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::host::clipboard::tests::Peer;
     use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     /// A computer that says what a test tells it to.
     #[derive(Clone, Default)]
@@ -133,6 +164,14 @@ pub(crate) mod tests {
         }
         pub(crate) fn asked(&self) -> u32 {
             self.0.lock().unwrap().2
+        }
+        /// Waits until all the next answers were heard.
+        pub(crate) fn heard(&self) {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !self.0.lock().unwrap().0.is_empty() {
+                assert!(Instant::now() < end, "nobody asks");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         pub(crate) fn ask(&self) -> Ask {
             let s = self.clone();
@@ -165,6 +204,22 @@ pub(crate) mod tests {
         assert_eq!(says.asked() - before, TRIES + 1);
         says.set(Lock::Open);
         assert!(!q.locked(), "and it is asked anew each time");
+    }
+
+    #[test]
+    fn a_lock_that_is_over_already_was_noticed() {
+        let says = Says::default();
+        let q = Arc::new(Question::new(says.ask()));
+        let while_busy = |answers: &[Lock]| {
+            says.next(answers);
+            let w = q.watch();
+            says.heard();
+            w.was_locked()
+        };
+        assert!(while_busy(&[Lock::Open, Lock::Locked]));
+        assert!(!while_busy(&[Lock::Open, NO_ANSWER, Lock::Open]));
+        says.set(Lock::Locked);
+        assert!(!q.watch().was_locked(), "over at once: whoever asks next hears it");
     }
 
     #[test]

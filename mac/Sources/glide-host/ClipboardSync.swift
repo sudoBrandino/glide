@@ -51,6 +51,8 @@ final class ClipboardSync: @unchecked Sendable {
     /// Whether this Mac is locked: then nothing that is copied on it is sent, now or later. nil: macOS
     /// doesn't say.
     var isLocked: () -> Bool? = { ScreenLock.answer }
+    /// The same, for any thread (`ClipboardLockWatch`).
+    var isLockedMeanwhile: () -> Bool? = { ScreenLock.answer }
 
     /// Whether sync is on (`turn`). Every change gets a number, odd while it is on: what was read before
     /// a change never goes out after it, however soon sync is on again. `switchLock` is held while
@@ -267,12 +269,19 @@ final class ClipboardSync: @unchecked Sendable {
         }
         guard echo.changed(marker: marker) else { return }
         saidLocked = false
-        let t0 = Date()
+        let t0 = Date(), watch = ClipboardLockWatch(ask: isLockedMeanwhile)
         let content = ClipboardPasteboard.read(pb, syncConcealed: syncConcealed, files: onFiles != nil && takesFiles())
+        let wasLocked = watch.end()
         if Date().timeIntervalSince(t0) > 0.5 {
             log(String(format: "reading the pasteboard took %.1f s (privacy alert or huge content?)", Date().timeIntervalSince(t0)))
         }
-        guard pb.changeCount == marker else { return }
+        guard pb.changeCount == marker else {
+            if wasLocked {  // perhaps copied then
+                echo.baseline(marker: pb.changeCount)
+                staysHere()
+            }
+            return
+        }
         if let urls = content?.fileURLs {
             unsent()  // before they are announced
             guard isLocked() == false else { return lockedMeanwhile() }

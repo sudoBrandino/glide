@@ -1,3 +1,4 @@
+import Foundation
 import GlideCore
 import Testing
 
@@ -22,6 +23,26 @@ import Testing
         // Never an answer: each change is given up after a while, and the next one is asked about anew.
         let polls = Array(repeating: (locked: Bool?.none, changed: true), count: ClipboardLockGate.tries + 1)
         #expect(steps(polls + [(nil, true), (false, true)]) == Array(repeating: .ask, count: ClipboardLockGate.tries) + [.keep, .ask, .look])
+    }
+
+    @Test func aLockThatIsOverAlreadyWasNoticed() {
+        /// Reads for as long as macOS is asked as often as there are answers.
+        func wasLocked(_ answers: [Bool?]) -> Bool {
+            let lock = NSLock(), all = DispatchSemaphore(value: 0)
+            nonisolated(unsafe) var left = answers
+            let w = ClipboardLockWatch(every: 0.01) {
+                lock.withLock {
+                    guard !left.isEmpty else { return false }
+                    defer { if left.isEmpty { all.signal() } }
+                    return left.removeFirst()
+                }
+            }
+            #expect(all.wait(timeout: .now() + 5) == .success)
+            Thread.sleep(forTimeInterval: 0.05)
+            return w.end()
+        }
+        #expect(wasLocked([false, nil, true]))
+        #expect(!wasLocked([false, nil, false]))
     }
 
     @Test func newsIsAskedForWithoutTakingNote() {

@@ -6,7 +6,7 @@
 use super::files::SessionFiles;
 use super::log;
 use crate::clipboard::{content_hash, data_hash, png_refusal, EchoGuard, LocalClip};
-use crate::lock::{Ask, Lock, Question, Sent};
+use crate::lock::{Ask, Lock, Question, Sent, Watch};
 use crate::net::Sender;
 use crate::protocol::{
     ClipboardData, ClipboardPrivacy, HostMsg, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_PRIVACY, CLIP_CAPS_SWITCH, CLIP_CAPS_TEXT, CLIP_FORMAT_PNG,
@@ -138,7 +138,7 @@ pub struct ClipSync {
     /// The viewer was told about files that are still on the clipboard.
     announced: bool,
     /// Whether this computer is locked: then nothing that is copied here goes out, now or later.
-    lock: Question,
+    lock: Arc<Question>,
     /// It was when the change was reported that `may_look` is asked about next.
     noticed_locked: bool,
     /// The log says that copies stay here; until one is sent again.
@@ -159,7 +159,7 @@ pub type OnTransfer = Box<dyn Fn(bool, bool, usize) + Send>;
 impl ClipSync {
     /// `privacy`: the viewer has CAP_CLIPBOARD_PRIVACY. `lock`: whether this computer is locked.
     pub fn new(tx: Sender, lock: Ask, privacy: bool, sync_concealed: bool, to_viewer: bool) -> ClipSync {
-        ClipSync { tx, switch: None, follows: 1, secret: None, guard: EchoGuard::default(), seq: 0, privacy, sync_concealed, to_viewer, wayland: false, sent_secret: None, incoming: None, on_transfer: None, host_takes: None, off: false, files: None, announced: false, lock: Question::new(lock), noticed_locked: false, said_locked: false }
+        ClipSync { tx, switch: None, follows: 1, secret: None, guard: EchoGuard::default(), seq: 0, privacy, sync_concealed, to_viewer, wayland: false, sent_secret: None, incoming: None, on_transfer: None, host_takes: None, off: false, files: None, announced: false, lock: Arc::new(Question::new(lock)), noticed_locked: false, said_locked: false }
     }
 
     /// The viewer's side, once the host has sent its ClipboardCaps.
@@ -283,6 +283,23 @@ impl ClipSync {
         self.guard.baseline(marker);
         self.stays_here();
         false
+    }
+
+    /// Before something that can hold this thread up: until it is done, no change is noticed. None =
+    /// nothing goes out anyway.
+    pub fn watch(&self) -> Option<Watch> {
+        (self.on() && self.to_viewer).then(|| self.lock.watch())
+    }
+
+    /// The computer was locked meanwhile (`Watch::was_locked`), and the clipboard is at `marker` now. True =
+    /// something was copied in that time, perhaps while it was locked: it stays here for good.
+    pub fn locked_meanwhile(&mut self, marker: u64) -> bool {
+        let copied = self.on() && self.to_viewer && self.guard.is_news(marker);
+        if copied {
+            self.guard.baseline(marker);
+            self.stays_here();
+        }
+        copied
     }
 
     /// What was copied isn't sent, because this computer is locked.
@@ -1039,6 +1056,42 @@ pub(crate) mod tests {
             pc.set(Open);
             assert_eq!(copy(&mut c, &mut p, "on its way", secret, marker + 10).len(), 1, "copied again");
         }
+    }
+
+    #[test]
+    fn copied_while_locked_and_noticed_after_unlocking() {
+        use Lock::*;
+        let pc = Says::default();
+        let (mut c, mut p) = Peer::on(&pc, true, true, true);
+        c.start(1);
+        p.got();
+        // A large copy, and what the computer says while it is sent. Then it is open.
+        let hold_up = |c: &mut ClipSync, p: &mut Peer, meanwhile: Lock, marker| {
+            let w = c.watch().unwrap();
+            assert_eq!(copy(c, p, &format!("large {marker}"), true, marker).len(), 1);
+            pc.next(&[meanwhile]);
+            pc.heard();
+            let was_locked = w.was_locked();
+            pc.set(Open);
+            was_locked
+        };
+        // Nothing else was copied: the next copy goes out as always.
+        assert!(hold_up(&mut c, &mut p, Locked, 2));
+        assert!(!c.locked_meanwhile(2));
+        assert_eq!(p.got(), []);
+        assert_eq!(copy(&mut c, &mut p, "after unlocking", false, 3).len(), 1);
+        // Something was.
+        assert!(hold_up(&mut c, &mut p, Locked, 4));
+        assert!(c.locked_meanwhile(5));
+        assert!(cleared(&p.got()));
+        assert_eq!(copy(&mut c, &mut p, "while locked", false, 5), []);
+        assert_eq!(copy(&mut c, &mut p, "after unlocking", false, 6).len(), 1);
+        // It wasn't locked.
+        assert!(!hold_up(&mut c, &mut p, Open, 7));
+        assert_eq!(copy(&mut c, &mut p, "meanwhile", false, 8).len(), 1);
+        // Nothing goes out anyway.
+        let (c, _p) = Peer::on(&pc, true, false, false);
+        assert!(c.watch().is_none());
     }
 
     #[test]

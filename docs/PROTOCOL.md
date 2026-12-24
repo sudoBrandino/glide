@@ -1154,6 +1154,7 @@ negotiation: each side applies it to its own clipboard.
   what it is for files (§6.7): also a screen saver that asks for a password, and another user at the
   screen. It looks when a change is noticed and again before the content is sent. What is copied while it
   is locked isn't sent after unlocking either, not even the last item; only what is copied from then on.
+  That holds too if the computer was busy sending something else and notices the copy only after unlocking.
   A message that has begun is finished. Copied files aren't announced, and those announced before are
   withdrawn once something else is copied. One thing still goes: if the other side may hold a secret from
   here and this clipboard changes, a clear (format 3). It has no content, and leaving the secret there
