@@ -1,6 +1,7 @@
 //! `GlideSecureBroker`: the process between the user's programs and the service. It has its own account
 //! without privileges, and a write-restricted token.
 
+use super::encode::{self, Done, Work};
 use super::io::{Access, Conn, Name, Stop, INSTANCES};
 use super::{files, log, scm, tick, Result, BROKER, BROKER_SID, PIPE_A, PIPE_B, PIPE_CLIENT, SYSTEM_SID};
 use crate::secure::broker::Session;
@@ -36,6 +37,7 @@ enum Event {
     Shut(usize),
     Bytes(Pipe, Vec<u8>),
     Gone(Pipe),
+    Encoder(Done),
     Failed(String),
     Stop,
 }
@@ -210,6 +212,11 @@ pub fn run() -> Result<()> {
     let mut lists = Lists { folder: &folder, again: None, said: String::new() };
     let mut front = Front::new(identity, lists.read(), places.len());
 
+    let pictures = {
+        let tell = tell.clone();
+        encode::start(move |d| tell.send(Event::Encoder(d)).is_ok(), |e| log(BROKER, e))?
+    };
+
     let mut programs: HashMap<Pipe, Program> = HashMap::new();
     // Places that wait for the last program to go.
     let mut closing = vec![];
@@ -254,6 +261,8 @@ pub fn run() -> Result<()> {
                 }
                 vec![]
             }
+            Some(Event::Encoder(Done::Copied(p))) => front.copied(p),
+            Some(Event::Encoder(Done::Encoded(p, whole, data))) => front.encoded(p, whole, data),
             Some(Event::Bytes(pipe, b)) => front.bytes(pipe, &b, now),
             Some(Event::Gone(pipe)) => {
                 programs.remove(&pipe);
@@ -284,6 +293,9 @@ pub fn run() -> Result<()> {
                 match a {
                     Act::Open { place, account } => places[*place].open(*place, account, &tell)?,
                     Act::Shut(place) => places[*place].shut()?,
+                    Act::Memory { session, handle } => drop(pictures.send(Work::Memory { session: *session, handle: *handle })),
+                    Act::Encode(p) => drop(pictures.send(Work::Encode(*p))),
+                    Act::Keyframe { session, prompt } => drop(pictures.send(Work::Keyframe { session: *session, prompt: *prompt })),
                     _ => {}
                 }
             }
@@ -317,7 +329,8 @@ fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Pro
                 }
             }
             Act::ReadList => more.extend(front.list(lists.read(), Instant::now())),
-            Act::Open { .. } | Act::Shut(_) => {}
+            // Done above.
+            Act::Open { .. } | Act::Shut(_) | Act::Memory { .. } | Act::Encode(_) | Act::Keyframe { .. } => {}
         }
     }
     more

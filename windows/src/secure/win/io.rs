@@ -179,7 +179,7 @@ fn instance(name: &str, access: &Access, instances: u32, flags: u32) -> Result<H
     Ok(Handle(h))
 }
 
-fn connect(name: &str) -> windows::core::Result<Handle> {
+pub fn connect(name: &str) -> windows::core::Result<Handle> {
     // The other side may only learn who we are, not act as us.
     let flags = FILE_FLAGS_AND_ATTRIBUTES(FILE_FLAG_OVERLAPPED.0 | SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0);
     let wname = wide(name);
@@ -217,7 +217,8 @@ pub struct Conn {
 }
 
 impl Conn {
-    fn new(h: Handle) -> Result<Conn> {
+    /// For one end of a pipe that is open already.
+    pub fn new(h: Handle) -> Result<Conn> {
         Ok(Conn { h, end: event()?, write: Mutex::new(()) })
     }
 

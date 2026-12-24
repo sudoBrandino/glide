@@ -73,7 +73,9 @@ mod probe {
             ["public", n] => say(hex(&public(n))),
             // Reads a list as the services do.
             ["list", file] => say(format!("{:?}", List::decode(&std::fs::read(file).unwrap()))),
-            ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap()),
+            ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap(), None),
+            // Writes the pictures to FOLDER, and asks for the sign-in field when a file `ask` is there.
+            ["viewer", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder)),
             ["status"] => ask(Ask::Status),
             ["remove", n] => ask(Ask::Remove(public(n))),
             ["remove-all"] => ask(Ask::RemoveAll),
@@ -177,14 +179,14 @@ mod probe {
     }
 
     /// A Mac: the whole inner connection. It says what the broker tells it, with the time in ms.
-    fn viewer(n: &str, seconds: u64) {
+    fn viewer(n: &str, seconds: u64, folder: Option<&str>) {
         let (c, start) = (find().unwrap(), Instant::now());
         let send = |b: &[u8]| c.write(&Ask::Data(b.to_vec()).encode(), SHORT).is_ok();
         c.write(&Ask::Carry.encode(), SHORT).unwrap();
         let mut hs = Some(ViewerHandshake::with_suite(&SECURE, secret(n), &format!("Mac {n}"), None, None));
         send(&hs.as_mut().unwrap().first_flight());
         let mut keys: Option<(Opener, Sealer)> = None;
-        let mut data = vec![];
+        let (mut data, mut stream) = (vec![], None::<std::fs::File>);
         answers(&c, Duration::from_secs(8), |a| {
             let Answer::Data(d) = a else {
                 say(format!("{} {a:?}", start.elapsed().as_millis()));
@@ -211,8 +213,21 @@ mod probe {
                 match ToViewer::decode(&m).unwrap() {
                     ToViewer::Challenge(ch) => drop(send(&sealer.seal(&ToBroker::Alive(ch).encode()))),
                     ToViewer::Screen(s) => say(format!("{} screen {:?} {:?} {:?}", start.elapsed().as_millis(), s.kind, s.access, s.why)),
+                    ToViewer::Frame { prompt, frame_id, keyframe, data } => {
+                        say(format!("{} frame {frame_id} of {prompt:x}: {} bytes{}", start.elapsed().as_millis(), data.len(), if keyframe { ", whole" } else { "" }));
+                        if let (true, Some(f)) = (keyframe, folder) {
+                            stream = Some(std::fs::File::create(format!("{f}\\{frame_id}.h264")).unwrap());
+                        }
+                        if let Some(f) = &mut stream {
+                            f.write_all(&data).unwrap();
+                        }
+                    }
                     m => say(format!("{} {m:?}", start.elapsed().as_millis())),
                 }
+            }
+            if folder.is_some_and(|f| std::fs::remove_file(format!("{f}\\ask")).is_ok()) {
+                say(format!("{} asks for the sign-in field", start.elapsed().as_millis()));
+                send(&sealer.seal(&ToBroker::ShowSignIn.encode()));
             }
             start.elapsed().as_secs() < seconds
         });

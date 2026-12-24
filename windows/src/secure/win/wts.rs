@@ -3,7 +3,9 @@
 
 use super::io::{who, Handle};
 use super::{is, ok, wide};
-use crate::secure::watch::{Facts, Policy, Programs};
+use super::program::identify;
+use crate::secure::helper::Program;
+use crate::secure::watch::{Facts, PastClock, Policy, Programs};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -90,6 +92,11 @@ fn token(wts: &Wts, session: u32) -> Result<Handle, Error> {
     unsafe { (wts.token)(session, &mut token) }.ok().map(|_| Handle(token))
 }
 
+/// The token that the user's ordinary programs in this session have.
+pub fn user(session: u32) -> Option<Handle> {
+    token(&wts()?, session).ok()
+}
+
 /// Whose token it is. The session is asked for again: it is the token's that counts.
 fn account(token: Result<Handle, Error>, session: u32) -> Option<String> {
     who(&token.ok()?).ok().filter(|(_, s)| *s == session).map(|(sid, _)| sid)
@@ -116,10 +123,11 @@ pub fn signed_in() -> Option<BTreeMap<u32, Option<String>>> {
     Some(sessions.into_iter().filter_map(answer).collect())
 }
 
-pub fn facts(session: u32) -> Facts {
+/// `named`: the program and process that the helper sees in front.
+pub fn facts(session: u32, named: Option<(Program, u32)>) -> Facts {
     // SAFETY: no arguments.
     let console = unsafe { WTSGetActiveConsoleSessionId() };
-    let nothing = Facts { at_the_screen: (console != u32::MAX).then_some(console), active: false, remote: true, account: None, locked: None, programs: None };
+    let nothing = Facts { at_the_screen: (console != u32::MAX).then_some(console), active: false, remote: true, account: None, locked: None, programs: None, confirmed: None, clock: None };
     // Another session is at the screen: nothing else is asked about this one.
     if nothing.at_the_screen != Some(session) {
         return nothing;
@@ -138,13 +146,42 @@ pub fn facts(session: u32) -> Facts {
             _ => None,
         }),
         programs: programs(&wts, session),
+        confirmed: named.filter(|(p, pid)| identify(*pid, session).is_some_and(|f| f.program == Some(*p))),
+        clock: past_the_clock(),
         ..nothing
     }
 }
 
-/// A value under `HKLM\SOFTWARE\Policies\Glide`: its type and, if it fits, its first four bytes.
+/// How Windows lets somebody past the clock of the lock screen.
+fn past_the_clock() -> Option<PastClock> {
+    const SYSTEM: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+    let number = |key, name| match value(key, name) {
+        Ok(None) => Some(None),
+        Ok(Some((_, n))) => n.map(Some),
+        Err(_) => None,
+    };
+    // "Do not require CTRL+ALT+DEL": the policy, then what the PC's own setting says. Without either, a key is enough.
+    let free = match number(SYSTEM, "DisableCAD")? {
+        None => number(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", "DisableCAD")?,
+        n => n,
+    };
+    if free != Some(0) {
+        return Some(PastClock::AnyKey);
+    }
+    // "Disable or enable software Secure Attention Sequence": 1 and 3 allow services.
+    Some(match number(SYSTEM, "SoftwareSASGeneration")? {
+        Some(1 | 3) => PastClock::Attention,
+        _ => PastClock::AtThePc,
+    })
+}
+
 fn policy_value(name: &str) -> Result<Option<(REG_VALUE_TYPE, Option<u32>)>, Error> {
-    let (key, name) = (wide(r"SOFTWARE\Policies\Glide"), wide(name));
+    value(r"SOFTWARE\Policies\Glide", name)
+}
+
+/// A value of the PC's in the registry: its type and, if it is a number, that.
+fn value(key: &str, name: &str) -> Result<Option<(REG_VALUE_TYPE, Option<u32>)>, Error> {
+    let (key, name) = (wide(key), wide(name));
     let (mut kind, mut value, mut len) = (REG_VALUE_TYPE::default(), 0u32, 4u32);
     let flags = REG_ROUTINE_FLAGS(RRF_RT_ANY.0 | RRF_NOEXPAND.0 | RRF_SUBKEY_WOW6464KEY.0);
     let r = |data: Option<*mut c_void>, kind: &mut REG_VALUE_TYPE, len: &mut u32| {

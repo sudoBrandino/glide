@@ -15,6 +15,7 @@ pub mod outer;
 pub mod pipe_a;
 pub mod pipe_b;
 pub mod pipe_h;
+pub mod picture;
 pub mod service;
 pub mod store;
 pub mod watch;

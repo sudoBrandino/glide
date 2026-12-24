@@ -46,7 +46,8 @@ $userSid = (Get-LocalUser glidetest).SID.Value
 # As the MSI will set them up.
 sc.exe create GlideSecure binPath= "`"$program\glide-secure.exe`" --service" start= demand | Out-Null
 sc.exe sidtype GlideSecure unrestricted | Out-Null
-sc.exe privs GlideSecure SeTcbPrivilege/SeChangeNotifyPrivilege | Out-Null
+# The last two are for the programs that it starts in the user's session.
+sc.exe privs GlideSecure SeTcbPrivilege/SeChangeNotifyPrivilege/SeAssignPrimaryTokenPrivilege/SeIncreaseQuotaPrivilege | Out-Null
 sc.exe create GlideSecureBroker binPath= "`"$program\glide-secure.exe`" --broker" obj= 'NT SERVICE\GlideSecureBroker' start= demand depend= GlideSecure | Out-Null
 sc.exe sidtype GlideSecureBroker restricted | Out-Null
 sc.exe privs GlideSecureBroker SeChangeNotifyPrivilege | Out-Null
@@ -164,7 +165,7 @@ try {
     $r = Probe admin 'token', (Get-ServicePid GlideSecureBroker)
     Check 'rights of the broker' ($r[0] -eq "account $brokerSid" -and $r[1] -eq 'privileges SeChangeNotifyPrivilege' -and $r[2] -match '^restricting SIDs [1-9]') $r
     $r = Probe admin 'token', (Get-ServicePid GlideSecure)
-    Check 'rights of the service' ($r[0] -eq 'account S-1-5-18' -and (($r[1] -split ' ' | Select-Object -Skip 1 | Sort-Object) -join ' ') -eq 'SeChangeNotifyPrivilege SeTcbPrivilege') $r
+    Check 'rights of the service' ($r[0] -eq 'account S-1-5-18' -and (($r[1] -split ' ' | Select-Object -Skip 1 | Sort-Object) -join ' ') -eq 'SeAssignPrimaryTokenPrivilege SeChangeNotifyPrivilege SeIncreaseQuotaPrivilege SeTcbPrivilege') $r
     foreach ($s in 'GlideSecure', 'GlideSecureBroker') {
         $r = Probe user 'process', (Get-ServicePid $s)
         Check "a user and the process of $s" ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
