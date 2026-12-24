@@ -1626,6 +1626,11 @@ mod tests {
         }
     }
 
+    /// For what takes the place of a sealer or opener that moved elsewhere.
+    fn unused_key() -> [u8; 32] {
+        crate::identity::Identity::generate().public()
+    }
+
     /// The real viewer's file transfer, on a session with a desk that has `there/note.txt` copied.
     struct Files {
         dir: std::path::PathBuf,
@@ -1660,7 +1665,7 @@ mod tests {
                 move |n| drop(tx.send(n)),
             );
             let paste = crate::paste::Paste::new(Limits::default(), true, |_| {});
-            let sealer = std::mem::replace(&mut v.sealer, Sealer::new(&[0; 32]));
+            let sealer = std::mem::replace(&mut v.sealer, Sealer::new(&unused_key()));
             let out = Sender::with_writer(Box::new(v.s.try_clone().unwrap()), None, sealer);
             let send: SendFn = Arc::new(move |m: &FileMsg, _| out.send_plaintext(&m.encode()));
             service.connected(send.clone(), None);
@@ -1689,7 +1694,7 @@ mod tests {
                     _ => {}
                 }
             }
-            let opener = std::mem::replace(&mut self.v.opener, Opener::new(&[0; 32]));
+            let opener = std::mem::replace(&mut self.v.opener, Opener::new(&unused_key()));
             let (mut s, mut opener, service, paste, ended) = (self.v.s.try_clone().unwrap(), opener, self.service.clone(), self.paste.clone(), self.ended.clone());
             self.reader = Some(thread::spawn(move || {
                 while let Ok(pt) = opener.read_record(&mut s, &mut Vec::new()) {
