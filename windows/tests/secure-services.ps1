@@ -799,6 +799,8 @@ try {
         $off = @('GlideSecure', 'GlideSecureBroker' | Where-Object { (Get-ItemPropertyValue "HKLM:\SYSTEM\CurrentControlSet\Services\$_" Start) -eq 4 })
         Check 'and neither of them starts with Windows' ($off.Count -eq 2) $off
         Resume-It $h
+        # It gets the request to stop only now. Until it has, Windows refuses another one.
+        Check 'once it goes on, it stops by itself' (Wait-For { (Get-Service $hangs[0]).Status -eq 'Stopped' }) (Get-Services)
     }
     Set-Off
     $policy = 'HKLM:\SOFTWARE\Policies\Glide'
