@@ -594,6 +594,55 @@ pub(crate) mod tests {
         assert_eq!(next(&mut p), (text("after unlocking"), Ordinary));
     }
 
+    /// See `syncs_with_the_real_clipboard`. Something else is copied while a copy is still being sent.
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn copies_made_while_one_is_sent() {
+        use crate::lock::{tests::Says, Lock::*};
+        use ClipboardPrivacy::Ordinary;
+        let (app, pc) = (App::new(), Says::default());
+        let (tx, mut p) = Peer::link();
+        let _c = Clipboard::start(ClipSync::new(tx, pc.ask(), true, true, true)).unwrap();
+        p.got();
+        nothing(&mut p);
+        // Two large pictures in a row.
+        for seed in [7u32, 11] {
+            let mut n = seed;
+            let mut noise = || {
+                n = n.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (n >> 24) as u8
+            };
+            let px = (0..700 * 500 * 4).map(|i| if i % 4 == 3 { 255 } else { noise() }).collect();
+            let png = rgba_to_png(&Rgba { w: 700, h: 500, px }).unwrap();
+            assert!(png.len() > 1_000_000);
+            let picture = ClipboardData { seq: 0, text: None, png: Some(png) };
+            app.copy(&picture, Ordinary);
+            assert!(next(&mut p) == (picture, Ordinary), "picture {seed}");
+        }
+        nothing(&mut p);
+        // Slow connection: the first copy is on its way, and another is made meanwhile.
+        let meanwhile = |p: &Peer, first: &str, second: &str, locked: bool| {
+            let stalled = p.stall();
+            app.copy(&text(first), Ordinary);
+            rest(u64::from(SETTLE_MS) + 300);
+            if locked {
+                pc.set(Locked);
+                rest(100);
+            }
+            app.copy(&text(second), Ordinary);
+            pc.set(Open);
+            drop(stalled);
+        };
+        meanwhile(&p, "one", "two", false);
+        assert_eq!(next(&mut p), (text("one"), Ordinary));
+        assert_eq!(next(&mut p), (text("two"), Ordinary));
+        meanwhile(&p, "three", "while locked", true);
+        assert_eq!(next(&mut p), (text("three"), Ordinary));
+        nothing(&mut p);
+        app.copy(&text("after unlocking"), Ordinary);
+        assert_eq!(next(&mut p), (text("after unlocking"), Ordinary));
+    }
+
     /// The real question, on a PC that somebody uses.
     #[test]
     fn windows_says_whether_this_pc_is_locked() {

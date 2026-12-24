@@ -590,6 +590,12 @@ pub(crate) mod tests {
             (Sender::with_writer(Box::new(wire.clone()), None, Sealer::new(&key)), Peer { wire, opener: Opener::new(&key) })
         }
 
+        /// The connection takes nothing until this is dropped: a write that has begun waits.
+        #[cfg(windows)]
+        pub(crate) fn stall(&self) -> impl Drop + '_ {
+            self.wire.0.lock().unwrap()
+        }
+
         pub(crate) fn got(&mut self) -> Vec<HostMsg> {
             self.records().into_iter().map(|r| HostMsg::decode(r).unwrap()).collect()
         }
