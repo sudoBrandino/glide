@@ -11,8 +11,8 @@ Steps, separated by spaces (_ stands for a space in texts):
   tap:X,Y  finger-down:X,Y[,FINGER]  finger-move:…  finger-up:…  pen:FLAGS,X,Y,PRESSURE
   display:N (of the last list, 0 = automatic)
   screen:W,H,SCALE (this viewer's screen, in pixels and percent)  mode:N (display mode, 0 automatic ... 4 don't change)
-  with --streams: open:N (display N of the last list as stream N; 0 = the main one again)  close:N  on:N,X,Y (the pointer, on stream N)
-    frames (how many each stream has had)
+  with --streams: open:N (display N of the last list as stream N; 0 = the main one again)  close:N
+    frames (how many each stream has had)  N/move:X,Y (on stream N; the same for tap, finger-… and pen)
   with --files: send:PATH  pull (the files copied there)  paste (those it announced last)
 
 --files takes part in file transfers. What arrives is checked and reported, not saved. --wav FILE writes the received sound. Pairing shows the code and asks whether it matches; --yes answers
@@ -322,6 +322,8 @@ def main():
         if stop.is_set():
             break
         k, _, arg = step.partition(":")
+        n, _, k = k.rpartition("/")
+        on_stream = lambda m, n=int(n or 0): v.send(gs.data(n, m) if n else m)
         arg_text = arg.replace("_", " ")
         if k == "wait":
             stop.wait(float(arg))
@@ -358,25 +360,21 @@ def main():
             v.send(gs.open_(int(arg), displays[int(arg) - 1] if int(arg) else 0, 1280, 720))
         elif k == "close":
             v.send(gs.close(int(arg)))
-        elif k == "on":
-            n, x, y = arg.split(",")
-            m = bytes([0x10]) + struct.pack("<ff", float(x), float(y))
-            v.send(gs.data(int(n), m) if int(n) else m)
         elif k == "frames":
             say("frames", main=seen["video"], streams=streams)
         elif k == "move":
-            v.send(bytes([0x10]) + struct.pack("<ff", *map(float, arg.split(","))))
+            on_stream(bytes([0x10]) + struct.pack("<ff", *map(float, arg.split(","))))
         elif k in ("button", "press", "release"):
             for down in {"button": (1, 0), "press": (1,), "release": (0,)}[k]:
                 v.send(bytes([0x11, int(arg), down]))
         elif k in ("tap", "finger-down", "finger-move", "finger-up"):
             x, y, *n = arg.split(",")
             for phase in {"tap": (pads.DOWN, pads.UP), "finger-down": (pads.DOWN,), "finger-move": (pads.MOVED,), "finger-up": (pads.UP,)}[k]:
-                v.send(pads.touch((int(n[0]) if n else 0, phase, float(x), float(y), 0)))
+                on_stream(pads.touch((int(n[0]) if n else 0, phase, float(x), float(y), 0)))
                 stop.wait(0.05)
         elif k == "pen":
             f, x, y, pressure = arg.split(",")
-            v.send(pads.pen(int(f), float(x), float(y), int(pressure)))
+            on_stream(pads.pen(int(f), float(x), float(y), int(pressure)))
         elif k == "wheel":
             v.send(bytes([0x12]) + struct.pack("<ff", *map(float, arg.split(","))))
         else:

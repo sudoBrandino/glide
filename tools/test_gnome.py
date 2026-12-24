@@ -176,11 +176,16 @@ class Desktop:
                 pass  # GNOME ended it before
 
     def rotate(self, transform):
-        """Turns the display, as GNOME's settings do."""
+        """Turns the first display, as GNOME's settings do. The other one stays beside it."""
         name, path = "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig"
         serial, monitors, logical, _ = self.call(name, path, name, "GetCurrentState")
-        mode = next(m[0] for m in monitors[0][1] if m[6].get("is-current"))
-        self.call(name, path, name, "ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, [(0, 0, logical[0][2], transform, True, [(monitors[0][0][0], mode, {})])], {})))
+        x, all = 0, []
+        for i, (monitor, modes, _) in enumerate(sorted(monitors)):
+            mode, w, h = next(m[:3] for m in modes if m[6].get("is-current"))
+            turn = 0 if i else transform
+            all.append((x, 0, logical[0][2], turn, not i, [(monitor[0], mode, {})]))
+            x += h if turn & 1 else w
+        self.call(name, path, name, "ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, all, {})))
 
     def forge(self, pid, path, interface, signal, args):
         """A signal from a program that isn't GNOME: to everybody, and to each connection of process `pid`."""
@@ -235,9 +240,10 @@ class Desktop:
         """`answer()` allows what was asked last, `end()` takes it back; `told` has the input that arrived."""
         cast = "org.gnome.Mutter.ScreenCast"
         def picture():
+            # With the cursor in the picture: the other way, GNOME sends none until something changes.
             node = []
             s = self.call(cast, "/org/gnome/Mutter/ScreenCast", cast, "CreateSession", GLib.Variant("(a{sv})", ({},)))[0]
-            stream = self.call(cast, s, f"{cast}.Session", "RecordMonitor", GLib.Variant("(sa{sv})", ("", {"cursor-mode": GLib.Variant("u", 2)})))[0]
+            stream = self.call(cast, s, f"{cast}.Session", "RecordMonitor", GLib.Variant("(sa{sv})", ("", {"cursor-mode": GLib.Variant("u", 1)})))[0]
             self.bus.signal_subscribe(cast, f"{cast}.Stream", "PipeWireStreamAdded", stream, None, Gio.DBusSignalFlags.NONE, lambda *a: node.append(a[-1].unpack()[0]))
             self.call(cast, s, f"{cast}.Session", "Start")
             self.casts.append(s)
@@ -560,11 +566,12 @@ class Tests:
 
     def test_a_first_picture_although_nothing_moves(self):
         """Three times: each ends what GNOME did for the one before."""
+        before = len(self.d.log("host"))  # another test may have ended a session before its picture
         for _ in range(3):
             p, out = self.probe("", 2.5)
             p.wait(20)
             assert int(re.search(r'"video": (\d+)', out())[1]) > 0, out() + self.d.log("host")[-1500:]
-        assert "no first picture" not in self.d.log("host"), self.d.log("host")[-1500:]
+        assert "no first picture" not in self.d.log("host")[before:], self.d.log("host")[-1500:]
         name = "org.gnome.Mutter.ScreenCast"
         left = lambda: Gio.DBusNodeInfo.new_for_xml(self.d.call(name, "/org/gnome/Mutter/ScreenCast/Stream", "org.freedesktop.DBus.Introspectable", "Introspect")[0]).nodes
         wait("the streams' end", lambda: not left())
@@ -602,9 +609,11 @@ class Tests:
 
     def test_every_display_at_once(self):
         """A picture of each, the pointer on each, and one that goes on without the main one."""
-        steps = ("open:2 wait:3 on:2,0.5,0.5 wait:1 on:0,0.5,0.5 wait:1 on:2,-0.25,0.5 wait:1 on:2,0.25,0.5 wait:1 "
-                 "close:0 wait:1 frames on:2,0.5,0.5 wait:2 frames open:0 wait:2 frames close:2 wait:1 on:0,0.25,0.25 wait:1")
+        steps = ("wait:2 open:2 wait:2 frames 2/move:0.5,0.5 wait:1 move:0.5,0.5 wait:1 2/move:-0.25,0.5 wait:1 2/move:0.25,0.5 wait:1 "
+                 "close:0 wait:1 frames 2/move:0.5,0.5 wait:2 frames open:0 wait:2 frames 2/tap:0.25,0.5 wait:0.5 close:2 wait:1 move:0.25,0.25 wait:1")
         got = lambda kind: [r for r in map(json.loads, (l for l in out().splitlines() if l.startswith("{"))) if r["got"] == kind]
+        self.d.eval("""globalThis.touched = []; globalThis.touching = global.stage.connect('captured-event', (_, e) => {
+            if (e.type() === imports.gi.Clutter.EventType.TOUCH_BEGIN) touched.push(e.get_coords().slice(-2).map(Math.round)); return false; })""")
         seen, (p, out) = [], self.connected(steps, 5, "--streams")
         while p.poll() is None:
             if not seen or seen[-1] != self.pointer():
@@ -615,11 +624,13 @@ class Tests:
         near = lambda a, b: abs(a[0] - b[0]) <= 1 and abs(a[1] - b[1]) <= 1
         rest = iter(seen)
         assert all(any(near(s, w) for s in rest) for w in want), (seen, out())
+        assert json.loads(self.d.eval("global.stage.disconnect(touching); touched")) == [[1536, 384]], "a finger on the other display"
         assert [(s["stream"], s["open"]) for s in got("StreamState")] == [(2, True), (0, False), (0, True), (2, False)], out()
         assert got("StreamConfig")[0] | {"t": 0, "scale": 0} == {"t": 0, "got": "StreamConfig", "stream": 2, "w": 1024, "h": 768, "scale": 0}, out()
-        a, b, c = got("frames")
-        assert a["main"] == b["main"] < c["main"], "the main one was closed, then opened again"
-        assert 1 < a["streams"]["2"] < b["streams"]["2"], "the other one goes on"
+        first, a, b, c = got("frames")
+        assert first["main"] and first["streams"]["2"], f"a picture of each, although nothing moves: {first}"
+        assert a["main"] == b["main"] < c["main"], f"the main one was closed, then opened again: {a, b, c}"
+        assert 1 < a["streams"]["2"] < b["streams"]["2"], f"the other one goes on: {a, b}"
 
     def test_clipboard_both_ways(self):
         self.d.copy("before")

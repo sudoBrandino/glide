@@ -31,6 +31,8 @@ final class InputInjector {
     private var scroller = ScrollConverter()
     private var scrollTimer: DispatchSourceTimer?
     private var hostPen = HostPen()
+    /// The display the pen is on, if it isn't the main stream's (§13).
+    private var penDisplay: CGDirectDisplayID?
     private var penTimer: DispatchSourceTimer?
     /// GLIDE_KEYBOARD_TYPE=ansi|iso|jis: present injected keys as that keyboard type instead of
     /// the Mac's current one (decides the ISO key swap, see HIDKeymap).
@@ -88,7 +90,7 @@ final class InputInjector {
         // The last position belongs to the old display's rectangle; relative motion would continue
         // from there (off the new display, or clamped to its edge).
         if displayID != id {
-            liftPen()  // its contact belongs to the old display, too
+            leave(nil)  // its contact belongs to the old display, too
             pointerDisplay = nil
             lastPos = nil
         }
@@ -100,6 +102,12 @@ final class InputInjector {
     func refreshDisplayBounds() {
         let id = displayID.flatMap { ActiveDisplay.isOnline($0) ? $0 : nil } ?? ActiveDisplay.current()
         let b = CGDisplayBounds(id)
+        // The pen's display is another one now, or in another place: lifted while the old place is known.
+        if let p = penDisplay {
+            if !ActiveDisplay.isOnline(p) || otherBounds[p].map({ $0 != CGDisplayBounds(p) }) ?? false { leave(p) }
+        } else if cachedBounds != nil, cachedBounds != b {
+            leave(nil)
+        }
         if cachedBounds != b || pointerDisplay != nil { lastPos = nil }
         cachedBounds = b
         otherBounds = [:]
@@ -113,8 +121,11 @@ final class InputInjector {
     }
 
     /// Of the display the pointer was last moved on.
-    private var pointerBounds: CGRect {
-        guard let id = pointerDisplay else { return bounds }
+    private var pointerBounds: CGRect { bounds(of: pointerDisplay) }
+
+    /// nil: the main stream's display.
+    private func bounds(of display: CGDirectDisplayID?) -> CGRect {
+        guard let id = display else { return bounds }
         if let b = otherBounds[id] { return b }
         let b = CGDisplayBounds(id)
         otherBounds[id] = b
@@ -249,8 +260,15 @@ final class InputInjector {
 
     /// The driver of a tablet makes mouse events that also say what the pen does, and one event when it comes near
     /// and one when it leaves. So does this: programs without a use for a pen see a mouse.
-    func pen(_ p: PenState) {
+    /// `display`: another one than the main stream's (§13).
+    func pen(_ p: PenState, on display: CGDirectDisplayID? = nil) {
         guard !closed else { return }
+        switch hostPen.place(p, is: penDisplay, new: display) {
+        case .overtaken: return
+        case .elsewhere: liftPen()
+        case .here: break
+        }
+        penDisplay = display
         post(hostPen.pen(p, at: ProcessInfo.processInfo.systemUptime))
         guard hostPen.inRange else { liftPen(); return }
         guard penTimer == nil else { return }
@@ -263,6 +281,13 @@ final class InputInjector {
         }
         penTimer = t
         t.resume()
+    }
+
+    /// This display isn't sent any more, or is about to have another place. nil: the main stream's.
+    func leave(_ display: CGDirectDisplayID?) {
+        if penDisplay == display { liftPen() }
+        // Relative movement stays on the display the pointer was moved on last.
+        if display != nil, pointerDisplay == display { pointerDisplay = nil }
     }
 
     private func liftPen() {
@@ -282,7 +307,7 @@ final class InputInjector {
             case let .hovers(p): postPen(p, .mouseMoved, nil)
             case let .down(p, b):
                 clicks.interval = NSEvent.doubleClickInterval
-                _ = clicks.down(button: b, at: PointerMapping.point(x: p.x, y: p.y, in: bounds), time: ProcessInfo.processInfo.systemUptime)
+                _ = clicks.down(button: b, at: PointerMapping.point(x: p.x, y: p.y, in: bounds(of: penDisplay)), time: ProcessInfo.processInfo.systemUptime)
                 postPen(p, b == 0 ? .leftMouseDown : b == 1 ? .rightMouseDown : .otherMouseDown, b)
             case let .dragged(p, b): postPen(p, b == 0 ? .leftMouseDragged : b == 1 ? .rightMouseDragged : .otherMouseDragged, b)
             case let .up(p, b): postPen(p, b == 0 ? .leftMouseUp : b == 1 ? .rightMouseUp : .otherMouseUp, b)
@@ -291,7 +316,8 @@ final class InputInjector {
     }
 
     private func postPen(_ p: PenState, _ type: CGEventType, _ button: UInt8?) {
-        let at = PointerMapping.point(x: p.x, y: p.y, in: bounds), from = currentPos
+        pointerDisplay = penDisplay
+        let at = PointerMapping.point(x: p.x, y: p.y, in: pointerBounds), from = currentPos
         lastPos = at
         guard let e = Self.penEvent(p, type, button, at: at, source) else { return }
         let d = deltas.add(dx: at.x - from.x, dy: at.y - from.y)

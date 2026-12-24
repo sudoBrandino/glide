@@ -15,6 +15,8 @@ enum Got {
     Frame(u64, bool),
     List { streamed: u32, ids: Vec<u32> },
     Changed(u32, u8),
+    /// DisplayInfo: the preference and the width.
+    Info(u8, u16),
 }
 
 struct Many {
@@ -31,7 +33,7 @@ fn desk() -> Fake {
     let desk = two_displays();
     let third = MacDisplay { id: 3, x: 5120, ..desk.desk().displays[1].clone() };
     desk.desk().displays.push(third);
-    desk.desk().more = Some(More { streams: 7, pixels_per_second: More::GRAPHICS_CARD });
+    desk.desk().more = Some(More { streams: 7, pixels_per_second: || More::GRAPHICS_CARD });
     desk
 }
 
@@ -72,6 +74,7 @@ impl Many {
             HostMsg::VideoFrame { capture_time_us, flags, .. } => Got::Frame(capture_time_us, flags & FRAME_FLAG_KEYFRAME != 0),
             HostMsg::DisplayList { streamed, displays, .. } => Got::List { streamed, ids: displays.iter().map(|d| d.id).collect() },
             HostMsg::DisplayChanged { display_id, reason, .. } => Got::Changed(display_id, reason),
+            HostMsg::DisplayInfo { preference, mode_w, .. } => Got::Info(preference, mode_w),
             _ => return,
         };
         self.got.entry(stream).or_default().push_back(got);
@@ -130,6 +133,57 @@ impl Many {
     }
 }
 
+/// Somebody at this computer has to allow it first: a further display waits for that like the main one.
+#[test]
+fn a_further_display_waits_for_the_answer_too() {
+    let desk = desk();
+    desk.desk().allows = Some(Allows::Nothing);
+    let mut v = Many::new(&desk, ALL);
+    assert!(matches!((v.next(0), v.next(0)), (Got::Config(1920), Got::List { streamed: 1, .. })));
+    v.send(&open(1, 2));
+    assert_eq!(v.next(1), Got::Open(2));
+    let point = wrap(1, &ClientMsg::MouseMove { x: 0.5, y: 0.5 }.encode());
+    for _ in 0..3 {
+        v.send(&point);
+        thread::sleep(Duration::from_millis(50));
+        v.settle();
+    }
+    assert!(v.running().is_empty() && desk.desk().moved_on.is_empty());
+
+    desk.desk().allows = Some(Allows::ToWatch);
+    assert!(matches!((v.next(1), v.next(1)), (Got::Config(1280), Got::Frame(_, true))));
+    v.send(&point);
+    v.show(2, 9001);
+    assert_eq!(v.next(1), Got::Frame(9001, false));
+    assert!(desk.desk().moved_on.is_empty(), "only to watch");
+
+    desk.desk().allows = Some(Allows::Everything);
+    desk.wait("the answer", |d| d.recovered == 1);
+    v.send(&point);
+    desk.wait("the pointer", |d| !d.moved_on.is_empty());
+    v.end();
+}
+
+/// A connection for the file window (§15.1) has no picture, whatever it asks for.
+#[test]
+fn a_connection_only_for_files_opens_no_stream() {
+    let (dir, files) = looks("streams");
+    {
+        let (all, mut d) = (desk(), files.desk());
+        let mut all = all.desk();
+        (d.displays, d.others, d.more) = (std::mem::take(&mut all.displays), std::mem::take(&mut all.others), all.more.take());
+    }
+    let mut v = Viewer::files(&files, FileOptions::default(), Arc::new(Here { shows: AtomicBool::new(true), said: Default::default() }));
+    assert!(matches!((v.recv(), v.recv(), v.recv()), (HostMsg::ServerHello { .. }, HostMsg::HostType(_), HostMsg::File(_))));
+    let r = v.sealer.seal(&open(1, 2));
+    v.s.write_all(&r).unwrap();
+    v.join();
+    let d = files.desk();
+    assert!(d.pipelines == 0 && d.others.values().all(|o| o.running == 0));
+    drop(d);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn every_display_has_a_stream_of_its_own() {
     let desk = desk();
@@ -172,7 +226,7 @@ fn every_display_has_a_stream_of_its_own() {
 #[test]
 fn what_the_host_refuses() {
     let desk = desk();
-    desk.desk().more = Some(More { streams: 1, pixels_per_second: More::GRAPHICS_CARD });
+    desk.desk().more = Some(More { streams: 1, pixels_per_second: || More::GRAPHICS_CARD });
     let mut v = Many::new(&desk, ALL);
     v.begin();
     for (display, reason) in [(1, REASON_TAKEN), (77, REASON_NO_DISPLAY)] {
@@ -192,9 +246,9 @@ fn what_the_host_refuses() {
     v.settle();
     v.end();
 
-    // Two at 1440p fit, three don't leave each other 5 fps next to the first one's 60.
+    // Two fit, three wouldn't leave each other 15 pictures a second.
     let desk = self::desk();
-    desk.desk().more = Some(More { streams: 7, pixels_per_second: 1920 * 1080 * 60 + 1280 * 720 * 7 });
+    desk.desk().more = Some(More { streams: 7, pixels_per_second: || (1920 * 1080 + 1280 * 720) * 15 });
     let mut v = Many::new(&desk, ALL);
     v.begin().opened(1, 2);
     v.send(&open(2, 3));
@@ -301,6 +355,148 @@ fn no_stream_sends_a_picture_of_a_locked_computer() {
             break;
         }
     }
+    v.end();
+}
+
+/// Everything about a display that isn't the main one, also with the pointer's display left of it.
+#[test]
+fn touch_and_pen_on_another_display() {
+    use crate::pointer::{Contact, PenState, Phase, PEN_IN_RANGE};
+    let desk = desk();
+    desk.desk().displays[1].x = -2560;
+    let mut v = Many::new(&desk, ALL);
+    v.begin();
+    let touch = |phase| ClientMsg::Touch(vec![Contact { id: 4, phase, x: 0.5, y: 0.25, pressure: 9 }]);
+    let on = |stream: u8, m: &ClientMsg| wrap(stream, &m.encode());
+    let hover = PenState { flags: PEN_IN_RANGE, x: 0.75, ..PenState::GONE };
+    v.send(&on(1, &touch(Phase::Down))); // nothing there yet
+    v.opened(1, 2).opened(2, 3);
+    v.send(&on(1, &touch(Phase::Down)));
+    v.send(&on(2, &ClientMsg::Pen(hover)));
+    v.v.send(touch(Phase::Down));
+    desk.wait("the main one's own", |d| d.input.len() == 1);
+    let down = |phase| InputEvent::Touch(vec![Contact { id: 4, phase, x: 0.5, y: 0.25, pressure: 9 }]);
+    assert_eq!(std::mem::take(&mut desk.desk().pointed_on), [(1, "TEST-2".into(), down(Phase::Down)), (2, "TEST-3".into(), InputEvent::Pen(hover))]);
+    assert!(desk.desk().left.is_empty());
+
+    // One display moves, one is unplugged: what is on it ends there, and nowhere else.
+    desk.desk().displays[2].y = 300;
+    desk.wait("the one that moved", |d| d.left == [2]);
+    desk.desk().displays.remove(1);
+    assert_eq!(v.next(1), Got::Closed(REASON_NO_DISPLAY));
+    desk.wait("the one that is gone", |d| d.left == [2, 1]);
+    v.send(&on(1, &touch(Phase::Up)));
+
+    // While the screen takes no input, only the end of a touch gets through.
+    desk.desk().screen = Some(Screen::AdminPrompt);
+    desk.wait("everything let go", |d| d.input.last() == Some(&InputEvent::ReleaseAll));
+    v.send(&on(2, &touch(Phase::Down)));
+    v.send(&on(2, &touch(Phase::Up)));
+    desk.wait("the end", |d| !d.pointed_on.is_empty());
+    assert_eq!(desk.desk().pointed_on, [(2, "TEST-3".into(), down(Phase::Up))]);
+    // Closed windows are over as well, also the main one.
+    v.send(&close(0));
+    desk.wait("the main one", |d| d.left == [2, 1, 0]);
+    v.send(&close(2));
+    desk.wait("the last one", |d| d.left == [2, 1, 0, 2]);
+    v.end();
+}
+
+/// The first display is a 4K monitor at 150 % that was fitted to the viewer.
+fn fitted() -> (Many, crate::host::fit::switch::tests::Fake) {
+    let (desk, monitors) = fitted_desk();
+    desk.desk().more = Some(More { streams: 7, pixels_per_second: || More::GRAPHICS_CARD });
+    let mut v = Many::new(&desk, ALL);
+    v.v.laptop();
+    v.until(0, |g| matches!(g, Got::Frame(..)));
+    assert_eq!(monitors.pc().monitors[0].mode.w, 1920);
+    (v, monitors)
+}
+
+impl Many {
+    fn until(&mut self, stream: u8, f: impl Fn(&Got) -> bool) {
+        while !f(&self.next(stream)) {}
+    }
+}
+
+#[test]
+fn a_fitted_display_gets_its_own_mode_back_first() {
+    let (mut v, monitors) = fitted();
+    v.send(&open(1, 2));
+    assert_eq!(v.next(1), Got::Open(2));
+    assert_eq!(monitors.pc().monitors[0].mode.w, 3840, "before the other one is shown");
+    v.until(1, |g| matches!(g, Got::Frame(..)));
+    // The viewer hears what holds, and can't change it now.
+    v.until(0, |g| *g == Got::Info(4, 3840));
+    v.v.send(ClientMsg::SetDisplayPreference { mode: 1 });
+    v.until(0, |g| *g == Got::Info(4, 3840));
+    assert_eq!(monitors.pc().flashes, 2);
+    // Both windows closed one after the other and opened again: nothing changes in between.
+    v.send(&close(0));
+    v.until(0, |g| *g == Got::Closed(REASON_ASKED));
+    v.send(&open(0, 0));
+    v.until(0, |g| matches!(g, Got::Frame(..)));
+    assert_eq!(monitors.pc().flashes, 2);
+    // One display again: it fits again.
+    v.send(&close(1));
+    v.until(0, |g| *g == Got::Info(0, 1920));
+    assert_eq!(monitors.pc().flashes, 3);
+    v.end();
+}
+
+fn width_and_switches(monitors: &crate::host::fit::switch::tests::Fake) -> (u32, u32) {
+    let pc = monitors.pc();
+    (pc.monitors[0].mode.w, pc.flashes)
+}
+
+/// The viewer asks again and again for a display that it can't have. The monitor mustn't switch each time.
+#[test]
+fn a_refused_display_leaves_the_fitted_one_alone() {
+    let (desk, monitors) = fitted_desk();
+    desk.desk().more = Some(More { streams: 7, pixels_per_second: || 1 });
+    let mut v = Many::new(&desk, ALL);
+    v.v.laptop();
+    v.until(0, |g| matches!(g, Got::Frame(..)));
+    for (display, reason) in [(2, REASON_FULL), (77, REASON_NO_DISPLAY), (1, REASON_TAKEN)] {
+        v.send(&open(1, display));
+        assert_eq!(v.next(1), Got::Closed(reason));
+        v.settle();
+        assert_eq!(width_and_switches(&monitors), (1920, 1));
+    }
+    v.end();
+}
+
+#[test]
+fn a_display_that_fails_switches_the_fitted_one_once() {
+    let (mut v, monitors) = fitted();
+    v.desk.desk().dead = Some(2);
+    for _ in 0..2 {
+        v.send(&open(1, 2));
+        v.until(1, |g| *g == Got::Closed(REASON_FAILED));
+        assert_eq!(width_and_switches(&monitors), (3840, 2));
+    }
+    v.end();
+}
+
+#[test]
+fn the_main_window_closed_before_the_others_open() {
+    let (mut v, monitors) = fitted();
+    v.send(&close(0));
+    v.send(&open(1, 2));
+    v.send(&open(2, 1));
+    assert_eq!([v.next(1), v.next(2)], [Got::Open(2), Got::Open(1)]);
+    assert_eq!(monitors.pc().monitors[0].mode.w, 3840);
+    v.end();
+}
+
+#[test]
+fn a_game_doesnt_keep_the_other_displays_away() {
+    let (mut v, monitors) = fitted();
+    monitors.pc().game = true;
+    v.send(&open(1, 2));
+    assert_eq!(v.next(1), Got::Open(2));
+    assert_eq!(monitors.pc().monitors[0].mode.w, 1920);
+    assert_eq!(monitors.pc().flashes, 1);
     v.end();
 }
 

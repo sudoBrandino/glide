@@ -121,7 +121,7 @@ impl Platform for Windows {
     }
 
     fn more(&self) -> Option<More> {
-        Some(More { streams: 7, pixels_per_second: if encoder::in_graphics_card() { More::GRAPHICS_CARD } else { More::on_the_processor() } })
+        Some(More { streams: 7, pixels_per_second: || if encoder::in_graphics_card() { More::GRAPHICS_CARD } else { More::on_the_processor() } })
     }
 
     fn another(&self, display: u32) -> Option<Capture<Pipe>> {

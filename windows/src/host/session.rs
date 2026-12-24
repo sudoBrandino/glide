@@ -167,6 +167,11 @@ pub trait InputSink: Send {
     /// The pointer goes to a place (0..=1) on this display, which is sent next to the main one.
     /// `fresh`: it was captured (again) since the last time.
     fn move_on(&mut self, _out: &OutputInfo, _fresh: bool, _x: f32, _y: f32) {}
+    /// Touch or pen (§3.10) on this display, which is sent next to the main one as `stream` (§13). There is one
+    /// set of finger numbers and one pen for all of them.
+    fn point_on(&mut self, _stream: u8, _out: &OutputInfo, _ev: &InputEvent) {}
+    /// That display isn't sent any more, or has another place now: cancels what touches there, and nothing else.
+    fn leave(&mut self, _stream: u8) {}
     /// The desktop is back after a screen that refuses input.
     fn recover(&mut self) {}
     /// Asked every `SCREEN_EVERY`: repeats releases that didn't get through, if there are any.
@@ -213,8 +218,8 @@ impl ClipboardTask for std::convert::Infallible {
 pub struct More {
     /// Displays next to the main one.
     pub streams: u8,
-    /// Encoded, for all of them together.
-    pub pixels_per_second: u64,
+    /// Encoded, for all of them together. Asked when the viewer opens one.
+    pub pixels_per_second: fn() -> u64,
 }
 
 impl More {
@@ -222,8 +227,12 @@ impl More {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub const GRAPHICS_CARD: u64 = 2_000_000_000;
 
+    /// One processor thread. Measured with `the_speed_of_one_core` (`linux/encode.rs`, x264 as Glide uses it):
+    /// 35 to 51 million on a server processor of 2014 with all its threads busy. Newer ones do more.
+    pub const PER_CORE: u64 = 40_000_000;
+
     pub fn on_the_processor() -> u64 {
-        60_000_000 * thread::available_parallelism().map_or(4, |n| n.get()) as u64
+        Self::PER_CORE * thread::available_parallelism().map_or(4, |n| n.get()) as u64
     }
 }
 
@@ -569,7 +578,8 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     }
     let displays = platform.displays();
     let link = |tcp| Link { id, tx: tx.clone(), tcp, stop: stop.clone(), udp_can: hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0 && away.is_none(), direct: perms.is_none(), udp: opts.udp, gate: gate.clone() };
-    let more = platform.more().filter(|_| displays.is_some() && hello.codec_caps & CAP_STREAMS != 0 && hello.codec_caps & CAP_DISPLAYS != 0);
+    let several = displays.is_some() && hello.codec_caps & CAP_STREAMS != 0 && hello.codec_caps & CAP_DISPLAYS != 0;
+    let more = if several { platform.more() } else { None };
     let streams = more.zip(stream.try_clone().ok()).map(|(more, tcp)| Arc::new(Streams::new(link(tcp), more)));
     if let Some(s) = &streams {
         if let Err(e) = tx.send_plaintext(&s.caps()) {
@@ -952,11 +962,17 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 Some(s) => {
                     let Some((stream, a)) = s.receive(a, &control) else { continue };
                     match a {
-                        Action::Input(InputEvent::MouseMove { x, y }) => {
-                            let Some((out, fresh)) = s.place(stream) else { continue };
+                        Action::Input(ev) => {
                             let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
-                            if !control.no_input.load(Ordering::SeqCst) {
-                                input.move_on(&out, fresh, x, y);
+                            // As for the main one above. The place is read with `input` locked as well:
+                            // `leave` for an earlier one is over then.
+                            let Some(out) = s.place(stream) else { continue };
+                            if ev.only_releases() || !control.no_input.load(Ordering::SeqCst) {
+                                note_remote_input();
+                                match ev {
+                                    InputEvent::MouseMove { x, y } => input.move_on(&out, s.fresh(stream), x, y),
+                                    ev => input.point_on(stream, &out, &ev),
+                                }
                             }
                         }
                         a => {
@@ -1461,7 +1477,7 @@ impl<P: Platform> Video<P> {
         }
         self.check_screen(platform, input);
         self.check_displays(platform);
-        self.check_streams(platform, cursor);
+        self.check_streams(platform, input, cursor);
         self.check_udp();
         if self.control.restart.swap(false, Ordering::SeqCst) {
             self.drop_pipe();
@@ -1483,7 +1499,7 @@ impl<P: Platform> Video<P> {
             }
             let target = self.displays.as_ref().and_then(|d| d.target());
             if let (Some(s), Some(t)) = (self.streams.as_ref().filter(|_| self.stream == 0), target) {
-                if !s.make_room(t) {
+                if !s.make_room(t) || self.threads.has(t) {
                     thread::sleep(Duration::from_millis(5));
                     return;
                 }
@@ -1788,6 +1804,9 @@ pub(crate) mod tests {
         others: std::collections::BTreeMap<u32, Other>,
         /// Pointer moves on them.
         moved_on: Vec<(String, bool, f32, f32)>,
+        /// Touch and pen on them, and the streams that nothing touches any more.
+        pointed_on: Vec<(u8, String, InputEvent)>,
+        left: Vec<u8>,
         /// What the pointer thread was told last: the main one is sent, and streams with scales.
         pointer: (bool, Vec<(u8, String, f32)>),
     }
@@ -1904,13 +1923,12 @@ pub(crate) mod tests {
             let desk = self.clone();
             Some(Box::new(move || {
                 let mut d = desk.desk();
-                if d.dead == Some(display) || !d.displays.iter().any(|x| x.id == display) {
-                    return Err("no picture".into());
-                }
+                let Some(at) = d.displays.iter().find(|x| x.id == display && d.dead != Some(display)).cloned() else { return Err("no picture".into()) };
+                let rect = PxRect { left: at.x, top: at.y, right: at.x + i32::from(at.width), bottom: at.y + i32::from(at.height) };
                 let o = d.others.entry(display).or_default();
                 (o.running, o.started) = (o.running + 1, o.started + 1);
                 o.pictures = vec![1000 * u64::from(display) + u64::from(o.started)];
-                Ok(FakePipe(desk.clone(), Some(display), true, OutputInfo { name: format!("TEST-{display}"), ..screen() }))
+                Ok(FakePipe(desk.clone(), Some(display), true, OutputInfo { name: format!("TEST-{display}"), rect, scale: 1.5 }))
             }))
         }
         fn input(&self, _: &OutputInfo) -> Fake {
@@ -2071,6 +2089,12 @@ pub(crate) mod tests {
         fn set_output(&mut self, _: &OutputInfo) {}
         fn move_on(&mut self, out: &OutputInfo, fresh: bool, x: f32, y: f32) {
             self.desk().moved_on.push((out.name.clone(), fresh, x, y));
+        }
+        fn point_on(&mut self, stream: u8, out: &OutputInfo, ev: &InputEvent) {
+            self.desk().pointed_on.push((stream, out.name.clone(), ev.clone()));
+        }
+        fn leave(&mut self, stream: u8) {
+            self.desk().left.push(stream);
         }
         fn recover(&mut self) {
             self.desk().recovered += 1;

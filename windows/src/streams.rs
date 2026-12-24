@@ -37,7 +37,7 @@ fn may_carry(from: From, inner: u8) -> bool {
     use crate::protocol::*;
     match from {
         From::Host => matches!(inner, MSG_VIDEO_CONFIG | MSG_SHARP_LAYER_CONFIG | MSG_VIDEO_FRAME | MSG_CURSOR_POS | wire::OFFER | wire::PATH),
-        From::Viewer => matches!(inner, MSG_MOUSE_MOVE | MSG_VIEW_SIZE | MSG_REQUEST_KEYFRAME | wire::ANSWER | wire::CLOSE),
+        From::Viewer => matches!(inner, MSG_MOUSE_MOVE | MSG_TOUCH | MSG_PEN | MSG_VIEW_SIZE | MSG_REQUEST_KEYFRAME | wire::ANSWER | wire::CLOSE),
     }
 }
 

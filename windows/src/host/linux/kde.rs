@@ -5,8 +5,8 @@
 use super::cast::{Cast, CursorFeed};
 use super::gnome::streamed;
 use super::bus::Bus;
-use super::inject::{Devices, Fingers, NOTCH};
-use crate::pointer::{Contact, Phase};
+use super::inject::{Devices, Fingers, OnDisplay, NOTCH};
+use crate::pointer::Phase;
 use super::wl::{wait, wait_until, Desktop, Output, Setup};
 use super::Source;
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
@@ -227,11 +227,11 @@ impl Devices for Input {
         }
     }
 
-    fn touch(&mut self, frame: &[Contact]) {
-        let Some(o) = self.output(&self.display) else { return };
-        for c in frame {
+    fn touch(&mut self, frame: &[OnDisplay]) {
+        for (display, c) in frame {
             let Some(n) = self.fingers.number(c) else { continue };
-            let (x, y) = place(&o, c.x, c.y);
+            let on = self.output(display).map(|o| place(&o, c.x, c.y));
+            let Some((x, y)) = on.or(c.phase.ends().then_some((0.0, 0.0))) else { continue };
             match c.phase {
                 Phase::Down => self.fake.touch_down(n, x, y),
                 Phase::Moved => self.fake.touch_motion(n, x, y),

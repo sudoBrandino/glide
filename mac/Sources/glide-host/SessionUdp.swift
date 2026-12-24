@@ -67,6 +67,7 @@ final class SessionUdp: @unchecked Sendable {
     /// The viewer's UdpAnswer. Returns a line for the log and whether probing started (false:
     /// declined or unusable; the caller drops the path).
     func answer(status: UInt8, port: UInt16) -> (String, Bool) {
+        let ceiling = ceilingBps()  // before the lock: it takes others
         lock.lock()
         defer { lock.unlock() }
         guard !stopped, !answered else { return ("ignored a second UdpAnswer for one offer", true) }
@@ -76,7 +77,7 @@ final class SessionUdp: @unchecked Sendable {
             return ("can't reach \(peerIP) port \(port) from the UDP socket; video stays on TCP", false)
         }
         acceptedValue = true
-        sender = UdpVideoSender(connId: connId, keyH2C: keyH2C, keyC2H: keyC2H, destination: dest, ceilingBps: ceilingBps(), nowUs: hostTimeMicros())
+        sender = UdpVideoSender(connId: connId, keyH2C: keyH2C, keyC2H: keyC2H, destination: dest, ceilingBps: ceiling, nowUs: hostTimeMicros())
         queue.async { [weak self] in self?.pump() }
         return ("the viewer accepted UDP video at \(dest); probing from \(socket.address) port \(socket.port)", true)
     }

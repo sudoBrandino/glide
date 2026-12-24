@@ -7,6 +7,8 @@ the Swift and Rust code. tools/mock_host.py uses it to send several displays.
 """
 import json, os, struct, sys
 
+import glide_pads
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 CAP_STREAMS = 1 << 29
@@ -16,7 +18,7 @@ MAX_STREAM = 15
 R_ASKED, R_NO_DISPLAY, R_TAKEN, R_FULL, R_FAILED = range(5)
 # Inner message types a StreamData may carry.
 FROM_HOST = {0x03: "VideoConfig", 0x04: "SharpLayerConfig", 0x40: "VideoFrame", 0x41: "CursorPos", 0xB0: "UdpOffer", 0xB2: "VideoPath"}
-FROM_VIEWER = {0x10: "MouseMove", 0x15: "ViewSize", 0x20: "RequestKeyframe", 0xB1: "UdpAnswer", 0xB3: "UdpClose"}
+FROM_VIEWER = {0x10: "MouseMove", 0x15: "ViewSize", 0x1B: "Touch", 0x1C: "Pen", 0x20: "RequestKeyframe", 0xB1: "UdpAnswer", 0xB3: "UdpClose"}
 MAX_ARRANGED = 8
 TURNED = 300  # cost of a tall display on a wide monitor, or the other way round
 
@@ -146,6 +148,8 @@ def arrange(displays, monitors):
 # ------------------------------------------------------------------ vectors
 
 MOVE = bytes([0x10]) + struct.pack("<ff", 0.5, 0.25)
+TOUCH = glide_pads.touch((7, glide_pads.DOWN, 0.5, 0.25, 0))
+PEN = glide_pads.pen(glide_pads.PEN_IN_RANGE, 0.5, 0.25, 0, 30, -10)
 CONFIG = bytes([0x03]) + struct.pack("<HHBBBf", 2560, 1440, 1, 0, 0, 1.0)
 
 MESSAGES = [  # name, from_host, bytes
@@ -159,6 +163,8 @@ MESSAGES = [  # name, from_host, bytes
     ("StreamState", True, state(0, False, 0)),
     ("StreamFocus", False, focus(1)),
     ("StreamData", False, data(1, MOVE)),
+    ("StreamData", False, data(2, TOUCH)),
+    ("StreamData", False, data(2, PEN)),
     ("StreamData", True, data(15, CONFIG)),
 ]
 
@@ -177,7 +183,10 @@ BAD = [  # why, from_host, bytes
     ("a clipboard in a StreamData", True, data(1, bytes([0x50, 0, 0, 0, 0, 0]))),
     ("the host's message from the viewer", False, data(1, CONFIG)),
     ("the viewer's message from the host", True, data(1, MOVE)),
-    ("touch in a StreamData, until its section says otherwise", False, data(1, bytes([0x1B, 0]))),
+    ("touch from the host", True, data(1, TOUCH)),
+    ("everything let go in a StreamData", False, data(1, bytes([0x14]))),
+    ("a game controller in a StreamData", False, data(1, bytes([0xDB, 0]))),
+    ("a display mode in a StreamData", False, data(1, bytes([0x16, 4]))),
     ("a power message in a StreamData", False, data(1, bytes([0xD0, 0]))),
     ("a secure screen in a StreamData", True, data(1, bytes([0xC0, 1, 0]))),
     ("StreamOpen from the host", True, open_(1, 5, 1, 1)),

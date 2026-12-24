@@ -62,6 +62,21 @@ func streamTests(vectorsDir docs: URL) throws {
     check(ManagedPermissions.hostAccepts(size, look) && ManagedPermissions.hostAccepts(.stream(.open(stream: 1, display: 2, viewW: 1, viewH: 1)), look)
         && ManagedPermissions.hostAccepts(move, .full) && ManagedPermissions.viewerMaySend(move, .full), "view only: every display can be watched")
 
+    // Whatever is wrapped follows the same rule as the plain message, also what never belongs in there.
+    let plain: [ClientMessage] = [
+        .mouseMove(x: 0.5, y: 0.5), .pen(PenState(flags: [.inRange, .touches], x: 0.5, y: 0.5, pressure: 32768)), .touch([TouchContact(id: 1, phase: .down, x: 0.5, y: 0.25, pressure: 0)]), .mouseButton(button: 0, down: true), .key(usage: 4, down: true),
+        .mouseWheel(dx: 0, dy: 1), .mouseDelta(dx: 1, dy: 1), .setDisplayPreference(mode: 1), .scroll(precise: true, dx: 0, dy: 1), .viewSize(w: 800, h: 600), .requestKeyframe, .releaseAll,
+    ]
+    let differ = [CloudPermissions.full, look].flatMap { p in
+        plain.filter { m in
+            let w = ClientMessage.stream(.data(stream: 1, inner: m.encoded))
+            return ManagedPermissions.hostAccepts(w, p) != ManagedPermissions.hostAccepts(m, p) || ManagedPermissions.viewerMaySend(w, p) != ManagedPermissions.viewerMaySend(m, p)
+        }
+    }
+    check(differ.isEmpty && !ManagedPermissions.hostAccepts(plain[1], look), "wrapped messages follow the same rules as plain ones \(differ)")
+    let nested = ClientMessage.stream(.data(stream: 1, inner: size.encoded)), junk = ClientMessage.stream(.data(stream: 1, inner: Data([0x1C, 1])))
+    check(![nested, junk].contains { ManagedPermissions.hostAccepts($0, .full) || ManagedPermissions.viewerMaySend($0, .full) }, "nothing in a StreamData that can't be read")
+
     let desk = (v["desk"] as? [[NSNumber]] ?? []).map { d in
         display(d[0].uint32Value, x: d[1].int32Value, w: d[3].uint16Value, h: d[4].uint16Value, y: d[2].int32Value)
     }
@@ -96,13 +111,17 @@ private func shareTests() {
     s.remove(2)
     check(a == [60, 20, 20] && b == [20, 20, 60] && s.limit(1, fps: 60).fps == 40, "share: the display in use goes first, the rest is even \(a) \(b)")
 
-    var f = StreamShare(budget: pixels * 70)
+    s.remove(1)
+    check(s.limit(0, fps: 240) == .init(fps: 240, step: 0) && StreamShare(budget: 1).fits(w: w, h: h), "share: the last one left has no limit")
+
+    var f = StreamShare(budget: pixels * 45)
     f.set(0, w: w, h: h, fps: 60)
     let one = f.fits(w: w, h: h)
     f.set(1, w: w, h: h, fps: 60)
     let two = f.fits(w: w, h: h)
     f.set(2, w: w, h: h, fps: 60)
-    check(one && two && !f.fits(w: w, h: h) && !f.fits(w: 1920, h: 1080), "share: no display that would starve the others")
+    check(one && two && !f.fits(w: w, h: h) && !f.fits(w: 1920, h: 1080), "share: a display is refused only when 15 fps for each are too much")
+    check((0..<3).map { f.limit(UInt8($0), fps: 60).fps } == [60, 15, 15], "share: the one in use as if it were alone")
 
     var t = StreamShare(budget: .max / 4), now: UInt64 = 1_000_000
     t.set(0, w: w, h: h, fps: 60)

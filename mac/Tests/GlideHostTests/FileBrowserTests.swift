@@ -241,7 +241,7 @@ import Testing
         #expect(!b.entries.isEmpty && b.entries.count <= FileBrowser.sortedHere, "the first ones at once")
         // Sorted anew meanwhile, by what the person clicks.
         b.sort(by: .name, ascending: false)
-        let end = Date() + 60
+        let end = Date() + 300  // only against hanging: a busy Mac needs minutes
         while b.loading, Date() < end { try await Task.sleep(nanoseconds: 5_000_000) }
         #expect(!b.loading, "all of them")
         #expect(b.entries.count == FileBrowser.entriesMax && b.cutShort)

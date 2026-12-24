@@ -167,6 +167,17 @@ mod tests {
             }
             assert_eq!(moves > 0, allows != Allows::Everything, "a pointer move needs everything");
         }
+        // The meeting point (§3.9): only with everything allowed, and never in an envelope.
+        let away = crate::protocol::AwayServer::None;
+        for (pt, from) in [(ClientMsg::AwayServer(away.clone()).encode(), streams::From::Viewer), (HostMsg::AwayServer(away).encode(), streams::From::Host)] {
+            let a = dispatch(&pt).unwrap();
+            for allows in [Allows::Nothing, Allows::ToWatch, Allows::Everything] {
+                let gate = Gate::new(move || allows);
+                assert_eq!((gate.lets_in(&pt, &a), gate.lets_out(&pt)), (allows == Allows::Everything, allows == Allows::Everything), "{allows:?}");
+            }
+            let w = streams::wrap(1, &pt);
+            assert!(streams::Msg::decode(&w, from).is_none() && !Gate::new(|| Allows::Everything).lets_out(&w));
+        }
         for m in [[0xEC].as_slice(), &[0xEC, 1], &[0xEC, 16, 0x03]] {
             assert!(!Gate::new(|| Allows::Everything).lets_out(m), "{m:?}");
         }

@@ -283,7 +283,10 @@ mod tests {
         for m in [ClientMsg::RequestKeyframe, ClientMsg::ViewSize { view_w: 100, view_h: 100 }] {
             assert!(view.allows(Flow::FromViewer, &wrap(1, &m.encode())));
         }
-        assert!(full.allows(Flow::FromViewer, &wrap(1, &mv)) && !view.allows(Flow::FromViewer, &wrap(1, &mv)));
+        for m in [&mv, &ClientMsg::Pen(crate::pointer::PenState::GONE).encode(), &ClientMsg::Touch(vec![crate::pointer::Contact { id: 1, phase: crate::pointer::Phase::Down, x: 0.5, y: 0.5, pressure: 0 }]).encode()] {
+            assert!(full.allows(Flow::FromViewer, &wrap(1, m)) && !view.allows(Flow::FromViewer, &wrap(1, m)));
+            assert!(!full.allows(Flow::FromHost, &wrap(1, m)));
+        }
         for m in [&key, &scroll, &wrap(2, &mv), &ClientMsg::Clipboard(clip()).encode(), &ClientMsg::File(offer(1)).encode()] {
             assert!(!full.allows(Flow::FromViewer, &wrap(1, m)));
             assert!(Msg::decode(&wrap(1, m), From::Viewer).is_none());

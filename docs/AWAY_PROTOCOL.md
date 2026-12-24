@@ -202,7 +202,8 @@ What Glide's apps do; the receiver doesn't depend on it. The reasons are in desi
 The session in the tunnel offers UDP video (PROTOCOL.md §9) once its path is direct, and its datagrams (first byte `0xC1`)
 travel on the direct path as they are, beside the tunnel's packets: they have their own keys and numbers. The addresses
 and ports in `UdpOffer` and `UdpAnswer` mean nothing here and are ignored. Without a direct path the datagrams are dropped,
-and §9.7's fallback puts the video back into the tunnel.
+and §9.7's fallback puts the video back into the tunnel. With every display at once (§13 there) this is the main stream's
+video; that of the other displays stays in the tunnel.
 
 ## 5. Rules for the apps
 

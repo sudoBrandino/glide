@@ -17,7 +17,8 @@ and resync points for each display inside it: a second version of §9 in three l
 gives all that for nothing: a lost datagram on one display never delays another, and a path that fails takes
 only its own display back to TCP. What it costs is a socket (none on the Mac, which has one for all) and a
 few keepalives per second. The paths share one line, though, and each has its own rate control; see
-*priority*.
+*priority*. Through a meeting point only the main display has one: the tunnel hands UDP datagrams to one
+socket at each end. The other displays go through the tunnel's TCP, which has its own congestion control.
 
 **The main stream stays special.** It carries what belongs to the session, and a viewer or host without this
 feature knows nothing else. So its window can be closed only by pausing it (`StreamClose(0)`).
@@ -28,7 +29,13 @@ and nobody needs it.
 **The host decides what to give up, and measures it.** Encoders limit sessions (NVIDIA's consumer cards) and
 pixels per second, and neither can be asked reliably. So there is only a generous ceiling (§13, *Limits*).
 Below it, every stream starts at full rate, and when the display in use comes up short, the others step down
-(§13, *When it gets tight*).
+(§13, *When it gets tight*). The display in use never gets a fixed limit, so that it is as fast as alone, on a
+weak processor too. The ceiling only decides what the others start with, down to 15 pictures a second, and
+whether there is room for one more. For the processor it comes from a measurement (`the_speed_of_one_core` in
+`linux/encode.rs`): x264 as Glide uses it encodes 35 to 51 million pixels per second and thread on a server
+processor of 2014 with all its threads busy. So two threads are enough for two displays of 1080p, four for two
+of 1440p, and eight for two of 4K. A Mac without an encoder in the graphics card (a virtual one) uses
+the same number; it hasn't been measured there.
 Its shortage shows in three places: pictures that wait for the network, an encoder that takes longer than a
 frame lasts, a UDP rate well below its ceiling. A stream whose encoder can't start is refused with reason 4
 and the viewer says so in that window; the others go on. If the last encoder is a processor one, the same
@@ -49,6 +56,23 @@ window where it began keeps getting the pointer. Windows and macOS say which win
 doesn't, so the viewer there computes it from the other computer's own arrangement (*crossing rule*). So do
 the others where no window of the session is under the pointer.
 
+**Touch and pen** go to the display of the window they are on, wrapped like a pointer move. Fingers have one
+set of numbers and there is one pen for the whole session, so two hands on two monitors work, and a finger that
+slides off a window stays with it. Windows has one touchscreen for the whole desktop and wants all of its fingers
+in every frame, so there each finger brings its display along. Hyprland ties a touchscreen to one display, so
+there each display gets one of its own.
+
+**A game controller** belongs to the session and not to a window. It is read while any of the session's windows
+has the keyboard, and once, however many there are.
+
+**A fitted screen** ([FITTED_SCREEN.md](FITTED_SCREEN.md)) and all displays: one or the other. A monitor in
+another mode moves its neighbours, and the arrangement is the point here. So a PC or Linux computer gives its
+display the own mode back before it shows a second one, and may fit it again when only one is shown. What is
+refused is refused before anything happens to the monitor, and after a display that failed it keeps its own mode
+for a while, since the viewer asks again: a monitor that switches back and forth is worse than one that doesn't
+fit. The viewer's menu says so. A Mac leaves the modes of its monitors alone anyway, and its virtual display takes the place of the
+main one.
+
 **Full screen** is for all windows together: they take the viewer's monitors in the arrangement that comes
 closest (*arranging rule*). Displays without a monitor keep a window. Leaving full screen in one leaves it
 in all.
@@ -63,8 +87,8 @@ switch anything.
 
 `StreamData` hides one message in another. So there is a short list of what may be inside, and the decoder
 drops everything else before anyone sees it: keys, clicks, clipboard, files, pairing, power, secure screens
-and whatever comes later. Pointer moves are the only input on the list, and the permission check and the
-block while the PC shows a prompt or its lock screen apply to them. Every type is tested in both directions,
+and whatever comes later. Pointer moves, touch and pen are the only input on the list, and the permission check
+and the block while the PC shows a prompt or its lock screen apply to them. Every type is tested in both directions,
 and the fuzz tests cover the envelope.
 
 A viewer can ask for many captures at once. The host has limits for their number, their pixels per second
@@ -79,5 +103,5 @@ On Windows and Linux, sound has a source of its own.
 ## Not in the first version
 
 - Latency numbers (§3.4) for the extra displays.
-- The Mac's display mode for extra displays: they are shown as they are.
+- Fitting an extra display to the viewer: they are shown as they are.
 - A window for a display that the other computer creates on request (as an extra virtual monitor).

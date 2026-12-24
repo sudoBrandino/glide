@@ -228,16 +228,19 @@ public enum ManagedPermissions {
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
         case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
-        // §13: what is inside counts. Of what may be there, only the pointer needs control.
+        // §13: what is inside counts.
         case let .stream(s):
-            return streamAllowed(s, p)
+            return streamAllowed(s) { hostAccepts($0, p) }
         }
     }
 
-    /// A §13 message from the viewer: a mouse move in a StreamData is input like any other.
-    static func streamAllowed(_ m: StreamMessage, _ p: CloudPermissions) -> Bool {
+    /// A §13 message from the viewer: what is wrapped follows the same rules as a plain message.
+    private static func streamAllowed(_ m: StreamMessage, _ plain: (ClientMessage) -> Bool) -> Bool {
         guard case let .data(_, inner) = m else { return true }
-        return p.control || inner.first != 0x10
+        guard let message = try? ClientMessage.decode(inner) else { return false }
+        // Never one in another, so this goes no deeper.
+        if case .stream = message { return false }
+        return plain(message)
     }
 
     /// A §7 message, either way (same rule as Windows `Permissions::allows`, PROTOCOL.md §7.7):
@@ -316,9 +319,9 @@ public enum ManagedPermissions {
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
         case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
-        // §13: what is inside counts. Of what may be there, only the pointer needs control.
+        // §13: what is inside counts.
         case let .stream(s):
-            return streamAllowed(s, p)
+            return streamAllowed(s) { viewerMaySend($0, p) }
         }
     }
 

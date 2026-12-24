@@ -29,7 +29,12 @@ final class Session: @unchecked Sendable {
     /// The main stream's pictures on their way to the viewer, over TCP or UDP.
     private let video: VideoLink
     /// The other displays, for a viewer that can show every display at once (§13).
-    private var streams: SessionStreams?
+    /// `stateLock`: the pipeline's callbacks use it as well.
+    private var streamsValue: SessionStreams?
+    private var streams: SessionStreams? {
+        get { stateLock.withLock { streamsValue } }
+        set { stateLock.withLock { streamsValue = newValue } }
+    }
     /// The viewer closed the main window while others are open (§13). `stateLock`.
     private var mainClosedValue = false
     private var mainClosed: Bool {
@@ -868,7 +873,10 @@ final class Session: @unchecked Sendable {
         case let .scroll(precise, dx, dy): inputQueue.async { self.injector.scroll(precise: precise, dx: dx, dy: dy) }
         case let .mouseDelta(dx, dy): Power.wakeDisplay(); inputQueue.async { self.injector.mouseDelta(dx: dx, dy: dy) }
         case let .keyExtra(k): Power.wakeDisplay(); inputQueue.async { self.injector.keyExtra(k) }
-        case let .pen(p): Power.wakeDisplay(); inputQueue.async { self.injector.pen(p) }
+        case let .pen(p):
+            guard !mainClosed else { return }  // as with a move
+            Power.wakeDisplay()
+            inputQueue.async { self.injector.pen(p) }
         case .touch, .pad: break  // never offered (§3.10, §11.5)
         case .requestKeyframe:
             // A base keyframe still on its way (queued here or being taken by the network stack)
@@ -1170,7 +1178,11 @@ final class Session: @unchecked Sendable {
             return [self.displayLock.withLock { self.announcedDisplay }, ActiveDisplay.current()].compactMap { $0 }
         }
         extra.mainInTrouble = { [weak self] in self.map { s in s.stateLock.withLock { s.capturing } } ?? false }
-        extra.onScale = { [weak self] display, scale in self?.cursor.setScale(scale, of: display) }
+        extra.onScale = { [weak self] display, scale in
+            guard let self else { return }
+            self.cursor.setScale(scale, of: display)
+            if scale == nil { self.inputQueue.async { self.injector.leave(display) } }
+        }
         streams = extra
         p.makeRoom = { [weak extra] display in await extra?.makeRoom(display) }
     }
@@ -1186,12 +1198,17 @@ final class Session: @unchecked Sendable {
         case let .focus(stream): streams.focus(stream)
         case let .data(stream, inner):
             guard let msg = try? ClientMessage.decode(inner) else { return }
-            if case let .mouseMove(x, y) = msg {
+            switch msg {
+            case let .mouseMove(x, y):
                 guard let display = streams.display(of: stream) else { return }
                 Power.wakeDisplay()
                 inputQueue.async { self.injector.mouseMove(x: x, y: y, on: display) }
-            } else if let ignored = streams.receive(msg, for: stream) {
-                peerLog("session \(id): \(ignored)")
+            case let .pen(p):
+                guard let display = streams.display(of: stream) else { return }
+                Power.wakeDisplay()
+                inputQueue.async { self.injector.pen(p, on: display) }
+            case .touch: break  // never offered (§3.10)
+            default: if let ignored = streams.receive(msg, for: stream) { peerLog("session \(id): \(ignored)") }
             }
         case .caps, .state: break  // the host's
         }
@@ -1208,6 +1225,7 @@ final class Session: @unchecked Sendable {
         } else {
             displayLock.withLock { announcedDisplay = nil }
             streams?.mainClosed()
+            inputQueue.async { self.injector.leave(nil) }
         }
         let before = mainTurn
         mainTurn = Task { [weak self] in

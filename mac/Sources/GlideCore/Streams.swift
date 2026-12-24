@@ -44,7 +44,7 @@ public enum StreamMessage: Equatable, Sendable {
     public static func mayCarry(_ type: UInt8, from: From) -> Bool {
         switch from {
         case .host: return [0x03, 0x04, 0x40, 0x41, 0xB0, 0xB2].contains(type)
-        case .viewer: return [0x10, 0x15, 0x20, 0xB1, 0xB3].contains(type)
+        case .viewer: return [0x10, 0x15, 0x1B, 0x1C, 0x20, 0xB1, 0xB3].contains(type)
         }
     }
 
@@ -180,7 +180,9 @@ public enum DisplayDesk {
 /// others get what is left of the pixel budget, and slow down step by step while the first one comes up
 /// short. Not thread-safe.
 public struct StreamShare: Sendable {
-    /// No stream gets less than this.
+    /// What every display gets while the encoder has to be shared. One more that would leave them less is refused.
+    public static let sharedFps = 15
+    /// No stream gets less than this while the one in use comes up short.
     public static let minFps = 5
     public static let minBps = 2_000_000
     /// Each step halves the others' frame rate and bitrate.
@@ -190,6 +192,8 @@ public struct StreamShare: Sendable {
     private static let calmUs: UInt64 = 5_000_000, calmMaxUs: UInt64 = 60_000_000
     /// With an encoder in the graphics card: four 4K displays at 60 fps.
     public static let hardwareBudget = 2_000_000_000
+    /// Where the processor encodes (an Intel virtual machine): as the other hosts' `PER_CORE`; not measured on a Mac.
+    public static func processorBudget(threads: Int) -> Int { threads * 40_000_000 }
 
     public struct Limit: Equatable, Sendable {
         public var fps: Int
@@ -228,7 +232,7 @@ public struct StreamShare: Sendable {
         }
     }
 
-    private let budget: Int
+    public var budget: Int
     private var streams: [UInt8: Stream] = [:]
     private var focused: UInt8 = 0
     private var tight = Tight(0)
@@ -240,25 +244,23 @@ public struct StreamShare: Sendable {
     public mutating func remove(_ stream: UInt8) { streams[stream] = nil }
     public mutating func focus(_ stream: UInt8) { focused = stream }
 
-    /// Whether one more stream leaves every one of them `minFps`, next to the biggest at full rate.
+    /// Whether one more stream leaves every one of them `sharedFps`. The first one always fits.
     public func fits(w: Int, h: Int) -> Bool {
-        let all = streams.values.reduce(w * h * Self.minFps) { $0 + $1.pixels * Self.minFps }
-        let first = streams.values.map { max(0, $0.pixels * ($0.fps - Self.minFps)) }.max() ?? 0
-        return all + first <= budget
+        streams.isEmpty || streams.values.reduce(w * h) { $0 + $1.pixels } * Self.sharedFps <= budget
     }
 
     /// The stream in use, or the first one while that is closed.
     private var first: UInt8? { streams[focused] != nil ? focused : streams.keys.min() }
 
+    /// The stream in use has no limit, as if it were alone: if that is too much, it comes up short, and the
+    /// others step down.
     public func limit(_ stream: UInt8, fps: Int) -> Limit {
         let first = first
-        if first == stream || streams.count < 2 {
-            return Limit(fps: max(min(fps, budget / max(streams[stream]?.pixels ?? 1, 1)), Self.minFps), step: 0)
-        }
+        if first == stream || streams.count < 2 { return Limit(fps: fps, step: 0) }
         let used = first.flatMap { streams[$0] }.map { $0.pixels * $0.fps } ?? 0
         let others = streams.reduce(0) { $1.key == first ? $0 : $0 + $1.value.pixels }
         let left = max(0, budget - used) / max(others, 1)
-        return Limit(fps: max(min(fps, left) >> tight.step, Self.minFps), step: tight.step)
+        return Limit(fps: max(min(fps, max(left, Self.sharedFps)) >> tight.step, min(fps, Self.minFps)), step: tight.step)
     }
 
     /// How the latest picture of `stream` fared: `short` = it had to wait for the network or the

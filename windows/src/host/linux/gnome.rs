@@ -6,9 +6,9 @@
 
 use super::bus::{missing, options, Bus};
 use super::cast::{Cast, CursorFeed};
-use super::inject::{Devices, Fingers, Scroll, NOTCH};
-use crate::pointer::{Contact, Phase};
+use super::inject::{Devices, Fingers, OnDisplay, Scroll, NOTCH};
 use super::lock::Saw;
+use crate::pointer::Phase;
 use super::wl::{Output, Setup};
 use super::{stop, Activity, Source};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
@@ -145,15 +145,22 @@ impl Session {
         } else {
             self.bus.call::<()>(CAST, &path, CAST_STREAM, "Start", ())?;
         }
-        let node = self.bus.wait_for(START, "screen sharing", || node.get().copied()).inspect_err(|_| {
+        let node = self.node(&node).inspect_err(|_| {
             let _ = self.bus.call::<()>(CAST, &path, CAST_STREAM, "Stop", ());
         })?;
         self.streams().push(Shown { display: display.into(), path: path.clone(), size: (w as f64, h as f64) });
         Ok((node, path))
     }
 
+    /// Waits for a stream's PipeWire node. Not after the session's end: `Link::check` has to look at once why it ended.
+    fn node(&self, node: &OnceLock<u32>) -> Result<u32, String> {
+        let there = || node.get().map(|n| Some(*n)).or_else(|| self.ended.load(Ordering::SeqCst).then_some(None));
+        self.bus.wait_for(START, "screen sharing", there)?.ok_or("GNOME ended the screen sharing".into())
+    }
+
+    /// Called for every picture.
     fn check(&self) -> Result<(), String> {
-        self.bus.read()?;
+        self.bus.read_if_free()?;
         if self.ended.load(Ordering::SeqCst) {
             Err("GNOME ended the screen sharing".into())
         } else if self.moved.load(Ordering::SeqCst) {
@@ -202,7 +209,7 @@ impl Extra {
         let (path, node) = record(&session.bus, &session.cast, name, cursor)?;
         let stream = Stream(session.clone(), path);
         session.bus.call::<()>(CAST, &stream.1, CAST_STREAM, "Start", ())?;
-        let node = session.bus.wait_for(START, "screen sharing", || node.get().copied())?;
+        let node = session.node(&node)?;
         Ok(Extra { cast: Cast::start(node, None, Arc::default())?, _stream: stream })
     }
 }
@@ -280,8 +287,14 @@ pub fn shares(bus: &Bus) -> Option<bool> {
 pub struct Link(Mutex<Option<Arc<Session>>>, Mutex<Option<Guard>>);
 
 impl Link {
+    /// Held while a stream starts, which can take the desktop a moment. So the input asks `if_free`.
     fn now(&self) -> MutexGuard<'_, Option<Arc<Session>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session, if there is one and no stream is starting.
+    fn if_free(&self) -> Option<Arc<Session>> {
+        self.0.try_lock().ok()?.clone()
     }
 
     /// Notices that somebody stopped the sharing since the last picture.
@@ -329,7 +342,7 @@ impl Link {
 
     /// For the `Injector`, whose main display is `display`. An empty error = not yet.
     pub fn devices(self: &Arc<Self>, display: &str) -> Result<Box<dyn Devices>, String> {
-        let s = self.now().clone().ok_or("")?;
+        let s = self.if_free().ok_or("")?;
         // A computer without a keyboard or mouse gets one with the first event, too late for programs to
         // see that event. So make it one that means nothing; nobody can see it.
         let has = Setup::new(None)?.seat_has()?;
@@ -340,7 +353,7 @@ impl Link {
         if !has.contains(wl_seat::Capability::Pointer) {
             s.tell("NotifyPointerMotionRelative", (0.0f64, 0.0f64))?;
         }
-        Ok(Box::new(Input { session: s, link: self.clone(), display: display.into(), failed: None, scroll: Scroll::default(), at_top: true, fingers: Fingers::default(), touched: false }))
+        Ok(Box::new(Input { session: s, link: self.clone(), display: display.into(), failed: None, scroll: Scroll::default(), at_top: true, at: (String::new(), 0.5), fingers: Fingers::default(), touched: false }))
     }
 }
 
@@ -357,6 +370,8 @@ impl Drop for Recording {
         let mut all = self.session.streams();
         all.retain(|s| s.path != self.stream);
         if !all.is_empty() {
+            // The input needs both.
+            drop((all, now));
             let _ = self.session.bus.call::<()>(CAST, &self.stream, CAST_STREAM, "Stop", ());
         } else if now.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.session)) {
             *now = None;
@@ -469,6 +484,8 @@ struct Input {
     scroll: Scroll,
     /// The pointer is at a display's top edge, or may be.
     at_top: bool,
+    /// The display the pointer is on, and where across it. Before the first move: the middle of the main one.
+    at: (String, f32),
     fingers: Fingers,
     touched: bool,
 }
@@ -483,7 +500,7 @@ impl Input {
     /// A place on the stream of a display. None = it has none.
     fn place(&mut self, display: &str, x: f32, y: f32) -> Option<(Path<'static>, f64, f64)> {
         let stream = self.session.streams().iter().rfind(|s| s.display == display).cloned();
-        if stream.is_none() && self.link.now().as_ref().is_some_and(|s| !Arc::ptr_eq(s, &self.session)) {
+        if stream.is_none() && self.link.if_free().is_some_and(|s| !Arc::ptr_eq(&s, &self.session)) {
             // It is in a newer session: that one is taken then.
             self.failed = Some(String::new());
         }
@@ -491,6 +508,20 @@ impl Input {
     }
 
     fn point(&mut self, display: &str, x: f32, y: f32) {
+        if self.at.0 != display {
+            // At the main display's upper corners GNOME lets no pointer through to the next display (the
+            // top bar's ends are easy to hit then), and a jump that crosses one there ends at the edge.
+            // So it goes halfway down first, over, and up again; twice, for the edge below.
+            let (from, across) = std::mem::replace(&mut self.at, (display.into(), x));
+            let from = if from.is_empty() { self.display.clone() } else { from };
+            for (d, x) in [(&*from, across), (&*from, across), (display, x), (display, x)] {
+                if let Some((stream, x, y)) = self.place(d, x, 0.5) {
+                    self.tell("NotifyPointerMotionAbsolute", (&*stream, x, y));
+                }
+            }
+            self.failed = None; // the way there doesn't matter, and the display before may be gone
+        }
+        self.at.1 = x;
         let Some((stream, x, y)) = self.place(display, x, y) else { return };
         // GNOME holds a pointer that leaves the top edge at its corner, once (the overview opens
         // there). A jump from there would end at the edge.
@@ -544,18 +575,17 @@ impl Devices for Input {
         self.tell("NotifyPointerAxis", (0.0f64, 0.0f64, AXIS_FINISH | AXIS_FINGER));
     }
 
-    fn touch(&mut self, frame: &[Contact]) {
+    fn touch(&mut self, frame: &[OnDisplay]) {
         if !std::mem::replace(&mut self.touched, true) && !Setup::new(None).and_then(|s| s.seat_has()).is_ok_and(|h| h.contains(wl_seat::Capability::Touch)) {
             // As in `Link::devices`, but only now: with a touchscreen GNOME may behave differently.
             self.tell("NotifyTouchUp", (0u32,));
             std::thread::sleep(TOUCH_READY);
         }
-        let display = self.display.clone();
-        for c in frame {
+        for (display, c) in frame {
             let Some(n) = self.fingers.number(c) else { continue };
             if c.phase.ends() {
                 self.tell("NotifyTouchUp", (n,)); // GNOME has no other way to end one
-            } else if let Some((stream, x, y)) = self.place(&display, c.x, c.y) {
+            } else if let Some((stream, x, y)) = self.place(display, c.x, c.y) {
                 self.tell(if c.phase == Phase::Down { "NotifyTouchDown" } else { "NotifyTouchMotion" }, (&*stream, n, x, y));
             }
         }

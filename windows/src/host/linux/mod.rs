@@ -227,7 +227,7 @@ impl Platform for Linux {
 
     fn more(&self) -> Option<More> {
         // With the portal the person at the computer chose one display.
-        self.way.as_ref().is_ok_and(|w| *w != Way::Portal).then(|| More { streams: 7, pixels_per_second: More::on_the_processor() })
+        self.way.as_ref().is_ok_and(|w| *w != Way::Portal).then_some(More { streams: 7, pixels_per_second: More::on_the_processor })
     }
 
     fn another(&self, display: u32) -> Option<session::Capture<SoftwarePipeline>> {

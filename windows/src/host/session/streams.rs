@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::streams::{self, REASON_ASKED, REASON_FAILED, REASON_FULL, REASON_NO_DISPLAY, REASON_TAKEN};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::net::TcpStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -19,6 +19,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 /// A display that shows no picture for this long is given up, unless the whole computer shows a
 /// screen that can't be captured.
 const GIVE_UP: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// After one failed, the fitted display keeps its own mode for this long: the viewer asks again at least once
+/// a minute, and the monitor shouldn't switch back and forth each time.
+const NOT_FITTED: Duration = Duration::from_secs(90);
 
 /// What every stream of a session needs.
 pub(super) struct Link {
@@ -53,6 +56,10 @@ pub(super) struct Streams {
     open: Mutex<BTreeMap<u8, Extra>>,
     /// About stream 0: pause, or go on with this view width.
     main: Mutex<Vec<Main>>,
+    /// These are over, or their display has another place now: nothing touches there any more.
+    left: Mutex<BTreeSet<u8>>,
+    /// The last time a display couldn't be captured or encoded.
+    failed: Mutex<Option<Instant>>,
 }
 
 enum Main {
@@ -63,6 +70,8 @@ enum Main {
 struct Extra {
     display: u32,
     control: Arc<Control>,
+    /// There is room for it (it is in `share`), and nothing else shows its display.
+    accepted: bool,
     started: bool,
     /// Why it is to end.
     end: Option<u8>,
@@ -88,6 +97,8 @@ impl Streams {
             moved: AtomicBool::new(false),
             open: Mutex::default(),
             main: Mutex::default(),
+            left: Mutex::default(),
+            failed: Mutex::default(),
         }
     }
 
@@ -111,7 +122,7 @@ impl Streams {
                 // One with this number that isn't closed yet stays; the new one is dropped.
                 self.open().entry(stream).or_insert_with(|| {
                     let control = Control::new(view_w, main.bitrate.load(Ordering::SeqCst), main.fps.load(Ordering::SeqCst));
-                    Extra { display, control: Arc::new(control), started: false, end: None, listed: None, place: None, fresh: false }
+                    Extra { display, control: Arc::new(control), accepted: false, started: false, end: None, listed: None, place: None, fresh: false }
                 });
             }
             StreamAction::Close(stream) => self.end(stream, REASON_ASKED),
@@ -134,13 +145,18 @@ impl Streams {
         self.open().values().map(|e| e.control.clone()).collect()
     }
 
-    /// Where a pointer move on this stream goes, and whether the display was captured (again) since
-    /// the last time.
-    pub fn place(&self, stream: u8) -> Option<(OutputInfo, bool)> {
-        let mut open = self.open();
-        let e = open.get_mut(&stream)?;
-        let place = e.place.as_ref()?.0.clone();
-        Some((place, std::mem::take(&mut e.fresh)))
+    /// Where the pointer, a finger or the pen on this stream is.
+    pub fn place(&self, stream: u8) -> Option<OutputInfo> {
+        self.open().get(&stream)?.place.as_ref().map(|p| p.0.clone())
+    }
+
+    /// Whether the display was captured (again) since the pointer was last moved on it.
+    pub fn fresh(&self, stream: u8) -> bool {
+        self.open().get_mut(&stream).is_some_and(|e| std::mem::take(&mut e.fresh))
+    }
+
+    fn left(&self) -> std::sync::MutexGuard<'_, BTreeSet<u8>> {
+        self.left.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The stream has to end. The first reason counts.
@@ -159,15 +175,26 @@ impl Streams {
     fn over(&self, stream: u8) -> Vec<u8> {
         self.share.remove(stream);
         self.moved.store(true, Ordering::SeqCst);
-        let reason = self.open().remove(&stream).and_then(|e| e.end).unwrap_or(REASON_FAILED);
+        // In this order: once `leave` has run, nothing finds a place on it any more.
+        let was = self.open().remove(&stream);
+        self.left().insert(stream);
+        let reason = was.and_then(|e| e.end).unwrap_or(REASON_FAILED);
+        if reason == REASON_FAILED {
+            *self.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
         streams::Msg::State { stream, open: false, display: 0, reason }.encode()
     }
 
     fn captured(&self, stream: u8, out: &OutputInfo) {
+        let mut elsewhere = false;
         if let Some(e) = self.open().get_mut(&stream) {
-            let scale = e.place.take().map_or(1.0, |p| p.1);
-            e.place = Some((out.clone(), scale));
+            let was = e.place.take();
+            elsewhere = was.as_ref().is_some_and(|p| p.0 != *out);
+            e.place = Some((out.clone(), was.map_or(1.0, |p| p.1)));
             e.fresh = true;
+        }
+        if elsewhere {
+            self.left().insert(stream);
         }
         self.moved.store(true, Ordering::SeqCst);
     }
@@ -212,13 +239,21 @@ impl Streams {
 }
 
 /// Ends with the session: waits until the last display isn't captured any more. Dropped after the
-/// connection was closed, which ends them.
+/// connection was closed, which ends them. Each with the display it shows.
 #[derive(Default)]
-pub(super) struct Threads(Vec<thread::JoinHandle<()>>);
+pub(super) struct Threads(Vec<(u32, thread::JoinHandle<()>)>);
+
+impl Threads {
+    /// A stream with this display isn't over, or its last message isn't sent yet: streams have queues of their own,
+    /// and the main one may only say that it shows a display after the other one said that it doesn't.
+    pub fn has(&self, display: u32) -> bool {
+        self.0.iter().any(|(d, t)| *d == display && !t.is_finished())
+    }
+}
 
 impl Drop for Threads {
     fn drop(&mut self) {
-        for t in self.0.drain(..) {
+        for (_, t) in self.0.drain(..) {
             let _ = t.join();
         }
     }
@@ -232,9 +267,15 @@ impl<P: Platform> Video<P> {
     }
 
     /// The main loop's part: starts what the viewer opened, or refuses it.
-    pub(super) fn check_streams(&mut self, platform: &P, cursor: &P::Cursor) {
+    pub(super) fn check_streams(&mut self, platform: &P, input: &Mutex<P::Input>, cursor: &P::Cursor) {
         let Some(s) = self.streams.clone().filter(|_| self.stream == 0) else { return };
-        self.threads.0.retain(|t| !t.is_finished());
+        self.threads.0.retain(|(_, t)| !t.is_finished());
+        // Before a new stream takes the number.
+        let left = std::mem::take(&mut *s.left());
+        if !left.is_empty() {
+            let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
+            left.into_iter().for_each(|n| input.leave(n));
+        }
         let asked = std::mem::take(&mut *s.main.lock().unwrap());
         for m in asked {
             match m {
@@ -243,11 +284,28 @@ impl<P: Platform> Video<P> {
                 _ => {} // it crossed
             }
         }
-        let new: Vec<u8> = s.open().iter().filter(|(_, e)| !e.started).map(|(k, _)| *k).collect();
-        for stream in new {
+        // What can't be shown is refused here, before anything happens to the monitor.
+        let waiting = |s: &Streams| -> Vec<u8> { s.open().iter().filter(|(_, e)| !e.started).map(|(k, _)| *k).collect() };
+        let asked = waiting(&s);
+        if !asked.is_empty() {
+            s.share.prepare();
+        }
+        for stream in asked {
+            if let Err(reason) = self.accept(&s, stream) {
+                self.refuse(&s, stream, reason);
+            }
+        }
+        // Fitted to the viewer's screen, or all displays as they are: the fitted one gets its own mode back
+        // before another one is shown.
+        let failed = s.failed.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < NOT_FITTED);
+        let several = self.paused || failed || !s.open().is_empty();
+        let as_they_are = self.fit.as_mut().is_none_or(|f| f.hold(several));
+        if self.paused && !as_they_are {
+            self.check_fit(platform); // `step` ends before it gets there
+        }
+        for stream in if as_they_are { waiting(&s) } else { vec![] } {
             if let Err(reason) = self.start(platform, &s, stream) {
-                s.end(stream, reason);
-                self.out.send_plain(s.over(stream));
+                self.refuse(&s, stream, reason);
             }
         }
         if s.moved.swap(false, Ordering::SeqCst) {
@@ -260,6 +318,7 @@ impl<P: Platform> Video<P> {
         log(&format!("session {}: the viewer closed the main window; the other displays go on", self.who));
         self.paused = true;
         self.drop_pipe();
+        s.left().insert(0);
         s.share.remove(0);
         s.moved.store(true, Ordering::SeqCst);
         self.out.send(streams::Msg::State { stream: 0, open: false, display: 0, reason: REASON_ASKED }.encode());
@@ -283,35 +342,47 @@ impl<P: Platform> Video<P> {
         self.out.send(streams::Msg::State { stream: 0, open: true, display: display.unwrap_or(0), reason: 0 }.encode());
     }
 
-    /// Err = why not.
-    fn start(&mut self, platform: &P, s: &Arc<Streams>, stream: u8) -> Result<(), u8> {
+    fn refuse(&mut self, s: &Streams, stream: u8, reason: u8) {
+        s.end(stream, reason);
+        self.out.send_plain(s.over(stream));
+    }
+
+    /// Whether the display is there, free, and within the limits. From then on it has its share. Err = why not.
+    fn accept(&self, s: &Streams, stream: u8) -> Result<(u32, Arc<Control>), u8> {
         let displays = self.displays.as_ref().ok_or(REASON_NO_DISPLAY)?;
-        let (display, control, size) = {
-            let mut open = s.open();
-            let running = open.values().filter(|e| e.started).count();
-            let e = open.get(&stream).ok_or(REASON_ASKED)?;
-            if let Some(reason) = e.end {
-                return Err(reason);
-            }
-            let d = displays.all().iter().find(|d| d.id == e.display).ok_or(REASON_NO_DISPLAY)?;
-            if !self.paused && displays.target() == Some(d.id) || open.values().any(|o| o.started && o.display == d.id) {
-                return Err(REASON_TAKEN);
-            }
-            let size = encode_size(d.pixel_width.max(d.width).into(), d.pixel_height.max(d.height).into(), *e.control.view_w.lock().unwrap(), self.codec);
-            if running >= usize::from(s.max) || !s.share.fits(size.0, size.1) {
+        let mut open = s.open();
+        let accepted = open.values().filter(|e| e.accepted).count();
+        let e = open.get(&stream).ok_or(REASON_ASKED)?;
+        if let Some(reason) = e.end {
+            return Err(reason);
+        }
+        let d = displays.all().iter().find(|d| d.id == e.display).ok_or(REASON_NO_DISPLAY)?;
+        if !self.paused && displays.target() == Some(d.id) || open.iter().any(|(k, o)| *k != stream && o.accepted && o.display == d.id) {
+            return Err(REASON_TAKEN);
+        }
+        if !e.accepted {
+            let (w, h) = encode_size(d.pixel_width.max(d.width).into(), d.pixel_height.max(d.height).into(), *e.control.view_w.lock().unwrap(), self.codec);
+            // A closed stream's thread can hang on its last message for some seconds. They count as well, or a
+            // viewer that opens and closes without reading would pile them up.
+            let max = usize::from(s.max);
+            if accepted >= max || self.threads.0.len() >= 2 * max || !s.share.fits(w, h) {
                 return Err(REASON_FULL);
             }
-            let e = open.get_mut(&stream).ok_or(REASON_ASKED)?;
-            e.listed = Some(listed(d));
-            (d.id, e.control.clone(), size)
-        };
+            s.share.set(stream, w, h, e.control.fps.load(Ordering::SeqCst));
+        }
+        let e = open.get_mut(&stream).ok_or(REASON_ASKED)?;
+        (e.accepted, e.listed) = (true, Some(listed(d)));
+        Ok((d.id, e.control.clone()))
+    }
+
+    fn start(&mut self, platform: &P, s: &Arc<Streams>, stream: u8) -> Result<(), u8> {
+        let (display, control) = self.accept(s, stream)?;
         let capture = platform.another(display).ok_or(REASON_FAILED)?;
-        s.share.set(stream, size.0, size.1, control.fps.load(Ordering::SeqCst));
         if let Some(e) = s.open().get_mut(&stream) {
             e.started = true;
         }
         let (s, codec, sent) = (s.clone(), self.codec, self.sent);
-        self.threads.0.push(thread::spawn(move || run(s, stream, display, control, codec, sent, capture)));
+        self.threads.0.push((display, thread::spawn(move || run(s, stream, display, control, codec, sent, capture))));
         Ok(())
     }
 }
@@ -410,5 +481,38 @@ impl CursorTask for Place {
     }
     fn set_scale(&self, scale: f32) {
         self.streams.scaled(self.stream, scale);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise a finger could go down there after `leave`, and stay.
+    #[test]
+    fn a_stream_that_is_left_has_no_place() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let tx = Sender::with_writer(Box::new(std::io::sink()), None, crate::crypto::Sealer::new(&crate::handshake::random32()));
+        let link = Link { id: 1, tx, tcp, stop: Arc::default(), udp_can: false, direct: true, udp: UdpOptions::default(), gate: Gate::default() };
+        let s = Streams::new(link, More { streams: 7, pixels_per_second: || More::GRAPHICS_CARD });
+        let main = Control::new(None, 0, 60);
+        let out = OutputInfo { name: "TEST-2".into(), rect: crate::host::input::PxRect { left: 0, top: 0, right: 100, bottom: 100 }, scale: 1.0 };
+        for _ in 0..200 {
+            s.receive(StreamAction::Open { stream: 1, display: 2, view_w: None }, &main);
+            s.captured(1, &out);
+            assert_eq!(s.place(1), Some(out.clone()));
+            std::thread::scope(|t| {
+                let seen = t.spawn(|| {
+                    while !s.left().contains(&1) {
+                        std::hint::spin_loop();
+                    }
+                    s.place(1)
+                });
+                s.over(1);
+                assert_eq!(seen.join().unwrap(), None);
+            });
+            s.left().clear();
+        }
     }
 }

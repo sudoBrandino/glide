@@ -1123,7 +1123,7 @@ type).
   nothing stays pressed when the viewer hangs or the network is gone.
 - `ReleaseAll`, a change of the streamed display (§3.5), a screen that takes no input (§3.7) and the end of
   the session cancel every finger and
-  take the pen away. A viewer sends nothing more about a contact from before, until a new `down` or
+  take the pen away. (With several displays shown, a change of one ends only what is on that one, §13.) A viewer sends nothing more about a contact from before, until a new `down` or
   until the pen was lifted.
 - While fingers or the pen are down, the viewer sends no mouse messages for them.
 - Where input isn't allowed (view-only sessions, [ENTERPRISE.md](ENTERPRISE.md) §6.3) the viewer drops bit 28,
@@ -3254,31 +3254,43 @@ at least 10 seconds before it asks for that display again.
 | dir | inner types |
 |----|----|
 | H→C | `0x03` VideoConfig, `0x04` SharpLayerConfig, `0x40` VideoFrame, `0x41` CursorPos, `0xB0` UdpOffer, `0xB2` VideoPath |
-| C→H | `0x10` MouseMove, `0x15` ViewSize, `0x20` RequestKeyframe, `0xB1` UdpAnswer, `0xB3` UdpClose |
+| C→H | `0x10` MouseMove, `0x15` ViewSize, `0x1B` Touch, `0x1C` Pen, `0x20` RequestKeyframe, `0xB1` UdpAnswer, `0xB3` UdpClose |
 
 - The receiver checks this list before anything else looks at the message. It drops everything else: keys,
   buttons, clipboard, files, pairing, power, secure screens, types that don't exist yet, and another
   `StreamData`. A `StreamData` for stream 0 or for a stream that isn't open is dropped too.
 - So a new message type can't get past a check by being wrapped. A type is added here only if its position
-  belongs to one display; it then means a place on that stream's display. Touch and pen (`0x1B`, `0x1C`) are
-  meant to be added this way.
+  belongs to one display; it then means a place on that stream's display.
 - The messages mean for that stream what they mean for the main one, with the same limits and checks.
-  `MouseMove` is the only one that is input: it needs a session with control ([ENTERPRISE.md](ENTERPRISE.md)
-  §6.3), and is blocked with all other input (§3.7, §10.5).
+  `MouseMove`, `Touch` and `Pen` are input: they need a session with control ([ENTERPRISE.md](ENTERPRISE.md)
+  §6.3), and are blocked with all other input (§3.7, §10.5).
 
 **Input is one.** Held keys and buttons are one state for the session, whichever window they were pressed
-in. `ReleaseAll`, a viewer that fell silent, and the end of the connection release all of it. While the host
+in, and so are game controllers (§11), whose messages never travel in a `StreamData`. `ReleaseAll`, a viewer
+that fell silent, and the end of the connection release all of it. While the host
 shows a screen the viewer can't use (§3.7), the block holds for every display, and **no stream sends
 pictures**: the extra streams stay open and go on with a keyframe. With §10, all of them are "normal video".
 
 **UDP.** Each stream has a path of its own (§9): an own offer, keys, `conn_id`, epochs and rate. A lost
 datagram or a path that failed on one stream doesn't touch the others. On that path the `VideoFrame`s are
-what §9.3 says, without `StreamData` around them; `conn_id` tells the streams apart.
+what §9.3 says, without `StreamData` around them; `conn_id` tells the streams apart. A session through a
+meeting point (§3.9) carries the path of the main stream only: a host offers no other there, a viewer
+declines one, and the extra streams stay on TCP, inside the tunnel.
 
 **Session-wide.** `SetMode` holds for every stream, a bitrate in it for each of them. `HostState`,
 `CursorShape` and `CursorShapeRef` count for all. `FrameTiming` and `LatencyReport` are about the main
-stream, and the display-mode policy (§3.3) applies to its display only: opening an extra stream never
-changes a display.
+stream.
+
+**A display that fits the viewer, or every display** (PC and Linux hosts, §3.3): one or the other, because the
+arrangement of a desk with one monitor in another size isn't the user's any more. From the first `StreamOpen`
+until no extra stream is open and the main one isn't paused, the display preference in force is `manual`. The host
+gives the display its own mode back *before* it opens the first extra stream, and says so with `DisplayInfo` if the
+session gets any. It answers a `SetDisplayPreference` that comes meanwhile the same way, and forgets it. Afterwards
+the preference from before is in force again. A host that can't give the mode back now (a full-screen program runs),
+or whose desktop doesn't answer within a second, opens the streams anyway. A viewer that is going to show every
+display from the start sends its `ViewSize` without the screen's fields until it shows one display only, so that the
+host doesn't fit one first. A Mac changes no other display for the viewer: there the preference goes on applying
+to the main stream's display.
 
 **Pointer.** A plain `MouseMove` is over the main stream's display, one in a `StreamData` over that
 stream's. Buttons, wheel, relative motion and keys go wherever the pointer and the focus are, as always.
@@ -3286,6 +3298,17 @@ stream's. Buttons, wheel, relative motion and keys go wherever the pointer and t
 display the pointer is on, and a hidden one for the main stream if it is on none. The newest `CursorPos`
 replaces every earlier one, whichever stream it was for. `CursorShape` is in encoded pixels of the stream it
 is on.
+
+**Touch and pen** (§3.10) work like `MouseMove`: plain for the main stream's display, in a `StreamData` for
+another one. The ids of fingers, the limit of ten and the one pen count for the whole session.
+
+- A finger stays with the stream in which it went down, also while it moves outside that display. What another
+  stream says about that id is ignored.
+- A pen that is in range in one stream has left all others. "Out of range" from a stream that it isn't in any
+  more is ignored: it was overtaken.
+- When a stream is closed or paused, or its display gets another place, size or mode, the host cancels the
+  contacts of this stream and ends its pen. All others stay. `ReleaseAll`, and everything else that releases all
+  input, ends them on every display.
 
 While a button is held, a window system reports the pointer outside the window where the drag began. The
 viewer sends the position in the window that is under it. Where it can't know that, it uses the *crossing
@@ -3317,10 +3340,11 @@ Only the first 8 displays and monitors count. Displays without a monitor keep a 
 
 - At most `max_streams` extra streams. One more is refused with reason 3.
 - A budget of pixels per second for all streams together, encoded width × height × frame rate. Glide's hosts
-  take 2 000 000 000 with an encoder in the graphics card (four 4K displays at 60 fps), and 60 000 000 for
-  each processor core without one. The stream in use gets what it needs first. The others share the rest
-  evenly, by pixels, as a lower frame rate. A stream that would leave them less than 5 fps is refused with
-  reason 3.
+  take 2 000 000 000 with an encoder in the graphics card (four 4K displays at 60 fps), and 40 000 000 for
+  each processor thread without one. The stream in use has no limit, and neither has a single one. The others
+  share evenly, by pixels, what that leaves, as a lower frame rate, but get at least 15 fps each. A further
+  stream is refused with reason 3 only if 15 fps for each of them, also for the one in use, are more than the
+  budget.
 - For each stream, `view_w` and `view_h` have the limits of `ViewSize`, and at most two encoded frames wait
   to be sent. On UDP, §9.8 limits what waits.
 

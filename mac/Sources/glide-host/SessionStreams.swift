@@ -86,6 +86,8 @@ final class SessionStreams: @unchecked Sendable {
         guard !ended, open[stream] == nil, let main = settings() else { return }
         var o = main
         (o.displayID, o.fixed, o.maxWidth, o.adaptiveCap, o.adaptiveFps) = (display, true, min(maxWidth, viewW ?? maxWidth), nil, nil)
+        o.onProcessor = o.codec == .h264 && MacVideo.processorEncodesH264
+        if o.onProcessor { share { $0.budget = StreamShare.processorBudget(threads: ProcessInfo.processInfo.activeProcessorCount) } }
         if let no = refusal(display, o) {
             log("session \(sessionId): the viewer asked for display \(display) as well; refused (\(no))")
             send(.state(stream: stream, open: false, display: 0, reason: no.rawValue))
@@ -103,7 +105,7 @@ final class SessionStreams: @unchecked Sendable {
     private func refusal(_ display: CGDirectDisplayID, _ o: VideoPipeline.Options) -> StreamMessage.Reason? {
         guard let d = ActiveDisplay.descriptor(display) else { return .noDisplay }
         if mainShows().contains(display) || open.values.contains(where: { $0.display == display }) { return .taken }
-        let size = ViewSizeLimits.captureSize(pixelW: Int(d.pixelWidth), pixelH: Int(d.pixelHeight), maxWidth: o.maxWidth, codec: o.codec)
+        let size = ViewSizeLimits.captureSize(pixelW: Int(d.pixelWidth), pixelH: Int(d.pixelHeight), maxWidth: o.effectiveMaxWidth, codec: o.codec)
         return open.count < Int(Self.maxExtra) && share({ $0.fits(w: size.w, h: size.h) }) ? nil : .full
     }
 
