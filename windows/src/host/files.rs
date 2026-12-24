@@ -7,6 +7,7 @@ use super::clipboard::ClipOptions;
 use super::log;
 use crate::cloud::audit::AuditQueue;
 use crate::cloud::{Direction, Permissions};
+use super::clipboard::CopiedFiles;
 use crate::copied::{self, Copied, LOCKED};
 use crate::files::kept::{Kept, Who};
 use crate::files::{self, count_files, human_bytes, status, Limits, MarkFn, Notice, SendFn, Service, ServiceConfig, Transferred};
@@ -133,6 +134,25 @@ pub struct SessionFiles {
     id: u64,
 }
 
+impl CopiedFiles for SessionFiles {
+    fn announces(&self) -> bool {
+        self.copied.is_some()
+    }
+    fn announce(&self, paths: Vec<PathBuf>) {
+        if let Some(c) = &self.copied {
+            c.announce(paths);
+        }
+    }
+    fn withdraw(&self) {
+        if let Some(c) = &self.copied {
+            c.withdraw();
+        }
+    }
+    fn begin(&self) {
+        SessionFiles::begin(self, true);
+    }
+}
+
 impl SessionFiles {
     /// None = not negotiated, turned off here, or not allowed in this session. `kept`: what the session before
     /// left there may go on.
@@ -174,6 +194,8 @@ impl SessionFiles {
             let d = desk.clone();
             Copied::start(End::Viewer, o.limits, send.clone(), move || d.locked(), move |e| match e {
                 copied::Event::Sent(t) => record(true, &t),
+                // Told when it arrived.
+                copied::Event::Started { .. } => {}
                 copied::Event::Pasted { files, bytes } => log(&format!("session {id}: files: pasted on the viewer: {} ({})", count_files(files), human_bytes(bytes))),
                 // The text can name a file, which no log may.
                 copied::Event::Failed(_) => log(&format!("session {id}: files: a paste of this computer's copied files failed on the viewer")),
@@ -216,11 +238,6 @@ impl SessionFiles {
         Some(Arc::new(SessionFiles { service, pasting, copied, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer, sync_concealed: clip.sync_concealed, pulling: AtomicBool::new(false), id }))
     }
 
-    /// Copied files can be announced, if clipboard sync runs.
-    pub fn announces(&self) -> bool {
-        self.copied.is_some()
-    }
-
     /// Sends FileCaps, once. `clipboard`: clipboard sync runs, and has said so to the viewer: only
     /// then are copied files announced, either way.
     pub fn begin(&self, clipboard: bool) {
@@ -240,20 +257,6 @@ impl SessionFiles {
         }
         if let Some(p) = &self.pasting {
             p.paste.switch(on);
-        }
-    }
-
-    /// `paths` were copied here.
-    pub fn announce(&self, paths: Vec<PathBuf>) {
-        if let Some(c) = &self.copied {
-            c.announce(paths);
-        }
-    }
-
-    /// The announced files are no longer on the clipboard.
-    pub fn withdraw(&self) {
-        if let Some(c) = &self.copied {
-            c.withdraw();
         }
     }
 

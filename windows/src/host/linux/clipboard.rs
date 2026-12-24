@@ -17,7 +17,7 @@ use std::io::{PipeReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_registry, wl_seat};
@@ -43,6 +43,8 @@ const RETRY: Duration = Duration::from_secs(1);
 const IDLE: Duration = Duration::from_secs(60);
 /// The app that content was copied in has to hand it over within this time.
 const READ_LIMIT: Duration = Duration::from_secs(5);
+/// How long `Look::done` waits: such an app may be read from.
+const LOOK_LIMIT: Duration = Duration::from_secs(6);
 /// The longest list of files, in bytes.
 const FILE_LIST_MAX: usize = CLIPBOARD_MAX_BYTES;
 /// An app that stops reading what it pastes is given up on after this long.
@@ -67,6 +69,10 @@ struct Shared {
     incoming: Mutex<Option<(ClipboardData, ClipboardPrivacy)>>,
     /// A changed setting, not applied yet: sync at all, and secrets too.
     sharing: Mutex<Option<(bool, bool)>>,
+    /// How often somebody asked for every change until then to be looked at, and up to which of these
+    /// questions that is done.
+    looks: Mutex<(u64, u64)>,
+    looked: Condvar,
     ended: AtomicBool,
 }
 
@@ -116,9 +122,20 @@ impl Clipboard {
         self.wake.wake();
     }
 
+    /// Asks for every change until now to be looked at.
+    pub fn look(&self) -> Look {
+        let mut l = self.shared.looks.lock().unwrap();
+        l.0 += 1;
+        self.wake.wake();
+        Look(self.shared.clone(), l.0)
+    }
+
     /// Ends the sync. The thread stays for as long as the clipboard holds what the other computer copied.
     pub fn end(&self) {
         self.shared.ended.store(true, Ordering::SeqCst);
+        // Under the lock, so that nobody misses it who is about to wait.
+        drop(self.shared.looks.lock().unwrap());
+        self.shared.looked.notify_all();
         self.wake.wake();
     }
 
@@ -141,6 +158,25 @@ impl Clipboard {
             holding();
         }
         let _ = t.join();
+    }
+}
+
+/// Somebody asked (`Clipboard::look`).
+pub struct Look(Arc<Shared>, u64);
+
+impl Look {
+    /// Waits until it was done; false = it takes too long, or the sync has ended.
+    pub fn done(self) -> bool {
+        let end = Instant::now() + LOOK_LIMIT;
+        let mut l = self.0.looks.lock().unwrap();
+        while l.1 < self.1 {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.0.ended.load(Ordering::SeqCst) {
+                return false;
+            }
+            l = self.0.looked.wait_timeout(l, left).unwrap().0;
+        }
+        true
     }
 }
 
@@ -298,6 +334,7 @@ impl Link {
     /// any more: it goes with this connection to the desktop.
     fn run(&mut self, shared: &Shared, wake: &Wake, sync: &mut ClipSync) -> Result<(), String> {
         let mut seen = self.state.changes;
+        let mut answered = shared.looks.lock().unwrap().1;
         loop {
             let ended = shared.ended.load(Ordering::SeqCst);
             if self.state.finished {
@@ -323,6 +360,19 @@ impl Link {
                         }
                     }
                     continue; // it may have changed again meanwhile
+                }
+                let asked = shared.looks.lock().unwrap().0;
+                if asked != answered {
+                    // What the desktop said before the question may not have been read yet.
+                    take_arrived(&mut self.q, &mut self.state)?;
+                    if seen != self.state.changes {
+                        continue;
+                    }
+                    sync.up_to_date();
+                    answered = asked;
+                    shared.looks.lock().unwrap().1 = asked;
+                    shared.looked.notify_all();
+                    continue;
                 }
             }
             wait(&mut self.q, &mut self.state, IDLE, Some(wake))?;

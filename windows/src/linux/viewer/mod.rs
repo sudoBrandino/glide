@@ -26,7 +26,7 @@ use crate::menu_model::{self, Cmd, MenuState};
 use crate::net::{Connection, PairPrompt, PairingUi, Sender};
 use crate::pointer::Phase;
 use crate::protocol::{
-    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, ViewerScreen, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_POINTER_INPUT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
+    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, ViewerScreen, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_POINTER_INPUT, CAP_UDP_VIDEO, CAP_VIEWER_FILE_CLIP, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
 };
 use crate::render_queue::RenderQueue;
 use crate::session_log::LocalClose;
@@ -120,7 +120,7 @@ fn resolution(asked: StreamResolution, kind: Kind) -> StreamResolution {
 
 /// The clipboard's bit stands for what Glide can do; the session drops it while sync is off.
 fn codec_caps(c: Choice, udp: bool, audio: bool, files: bool, pads: bool) -> u32 {
-    CAP_H264_420 | CAP_INPUT_EXT | CAP_POINTER_INPUT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | if files { CAP_FILES } else { 0 } | if pads { CAP_GAMEPADS } else { 0 }
+    CAP_H264_420 | CAP_INPUT_EXT | CAP_POINTER_INPUT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | if files { CAP_FILES | CAP_VIEWER_FILE_CLIP } else { 0 } | if pads { CAP_GAMEPADS } else { 0 }
 }
 
 /// The clipboards of the sessions so far. On Wayland, content copied on the other computer is on the
@@ -273,6 +273,9 @@ impl Extras for Beside {
             HostMsg::ClipboardCaps { formats, max_bytes } if all.current.is_none() => {
                 let mut sync = ClipSync::of_viewer(self.sender.clone(), Box::new(crate::host::linux::lock), formats, max_bytes, all.sharing.secrets);
                 sync.set_sharing(all.sharing.on, all.sharing.secrets);
+                if let Some(f) = &self.files {
+                    sync.with_files(f.copied.clone());
+                }
                 all.current = Clipboard::start(sync).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();
             }
             HostMsg::Clipboard(d) => all.current.iter().for_each(|c| c.apply(d.clone(), ClipboardPrivacy::Ordinary)),
@@ -285,10 +288,11 @@ impl Extras for Beside {
     }
     fn ended(&self, _: bool) {
         self.pads.iter().for_each(|p| p.disconnected());
+        // The clipboard first: a list of copied files may wait for it.
+        self.clipboards.lock().unwrap().end();
         if let Some(f) = &self.files {
             f.lost();
         }
-        self.clipboards.lock().unwrap().end();
     }
 }
 
@@ -306,7 +310,15 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let sound = o.audio.then(|| Sound::start(o.store.config.audio_muted).inspect_err(|e| crate::viewer_log!("no sound: {e}")).ok()).flatten().map(Arc::new);
 
     let heard = post.clone();
-    let files = Files::start(&o.store.config, move |n| heard.send(News::File(n)));
+    let mut switch = ClipboardSwitch { setting: o.clipboard, used: false, off: false };
+    let clipboards = Arc::new(Mutex::new(Clipboards { sharing: switch.now(), ..Clipboards::default() }));
+    let desks = clipboards.clone();
+    let settled = move || {
+        let look = desks.lock().unwrap().current.as_ref().map(|c| c.look());
+        look.is_some_and(|l| l.done())
+    };
+    let sync = clipboards.lock().unwrap().sharing.on;
+    let files = Files::start(&o.store.config, sync, settled, move |n| heard.send(News::File(n)));
 
     if !seat::can_tell() {
         crate::viewer_log!("no game controllers: systemd-logind can’t be asked who is at the screen");
@@ -328,8 +340,6 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     }
     session::start_input_thread(shared.clone(), || {});
 
-    let mut switch = ClipboardSwitch { setting: o.clipboard, used: false, off: false };
-    let clipboards = Arc::new(Mutex::new(Clipboards { sharing: switch.now(), ..Clipboards::default() }));
     let config = &o.store.config;
     let (resolution, natural_scrolling, pinned, stats) = (config.stream_resolution(), config.natural_scrolling, config.bar_pinned, config.hud);
     let (tx, rx) = RenderQueue::channel();
@@ -1092,6 +1102,9 @@ impl View {
             if let Some(c) = &all.current {
                 c.set_sharing(now.on, now.secrets);
             }
+            if let Some(f) = &self.desk.files {
+                f.copied.switch(now.on);
+            }
         }
     }
 
@@ -1123,6 +1136,13 @@ impl View {
                 (self.focused, self.ours, self.held) = (on, 0, 0);
                 if !on {
                     self.let_go(window)?;
+                }
+                if let Some(f) = &self.desk.files {
+                    f.copied.set_keyboard(on);
+                    // Files copied meanwhile are announced now, if they are still on the clipboard.
+                    if let Some(c) = self.desk.clipboards.lock().unwrap().current.as_ref().filter(|_| on) {
+                        c.look();
+                    }
                 }
             }
             Event::Pointer(at) => {
@@ -1388,7 +1408,7 @@ mod tests {
     fn what_the_processor_asks_for() {
         let card = Choice { kind: Kind::Vulkan, hevc: true };
         let none = Choice { kind: Kind::Processor, hevc: false };
-        assert_eq!(codec_caps(card, true, true, true, true), CAP_GAMEPADS | CAP_POINTER_INPUT | CAP_FILES | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
+        assert_eq!(codec_caps(card, true, true, true, true), CAP_GAMEPADS | CAP_POINTER_INPUT | CAP_FILES | CAP_VIEWER_FILE_CLIP | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
         assert_eq!(codec_caps(none, false, false, false, false), CAP_POINTER_INPUT | CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS);
         assert_eq!(resolution(StreamResolution::Window, card.kind), StreamResolution::Window);
         for r in StreamResolution::ALL {

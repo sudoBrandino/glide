@@ -82,6 +82,8 @@ public final class FileClipHost: @unchecked Sendable {
     /// Clips whose list is on its way out. Asking again gets no second copy: lists are long, and a
     /// viewer that reads slowly could make them pile up here.
     private var listing: Set<UInt32> = []
+    /// Asked for again meanwhile: the answer may have arrived before this Mac knows that it left.
+    private var askedAgain: Set<UInt32> = []
     /// What is on the clipboard now, and the copies whose paste was cancelled here (`Peer.host`).
     private var current: UInt32?
     private var cancelled: Set<UInt32> = []
@@ -147,7 +149,12 @@ public final class FileClipHost: @unchecked Sendable {
     public func kick() { queue.async { [self] in pump() } }
 
     /// The list of `clip` left the connection's send queue.
-    public func listingSent(_ clip: UInt32) { queue.async { [self] in listing.remove(clip) } }
+    public func listingSent(_ clip: UInt32) {
+        queue.async { [self] in
+            listing.remove(clip)
+            if askedAgain.remove(clip) != nil, !stopped { list(clip) }
+        }
+    }
 
     /// Cancel every fetch (the menu's Cancel File Transfer).
     public func cancelAll() {
@@ -195,7 +202,7 @@ public final class FileClipHost: @unchecked Sendable {
     }
 
     private func list(_ id: UInt32) {
-        guard listing.insert(id).inserted else { return }
+        guard listing.insert(id).inserted else { askedAgain.insert(id); return }
         // Asked again afterwards: a large folder takes a while to read, and its names stay here too.
         let answer = isLocked() ? nil : read(id)
         guard let answer, !isLocked() else {

@@ -4,10 +4,11 @@
 
 use crate::config::Config;
 use crate::files::kept::{Who, PAUSED};
-use crate::files::{count_files, human_bytes, mark_downloaded, progress_line, Limits, Notice, Service, ServiceConfig};
+use crate::files::{count_files, human_bytes, mark_downloaded, progress_line, Limits, Notice, SendFn, Service, ServiceConfig};
 use crate::host::files::FileDesk;
 use crate::host::linux::{clipboard, files::Desk};
 use crate::menu_model::MenuState;
+use crate::viewer::copied::{CopiedHere, Hooks};
 use crate::net::Sender;
 use crate::protocol::{FileMsg, HostType, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
 use std::path::{Path, PathBuf};
@@ -19,11 +20,17 @@ const SETTLE: Duration = Duration::from_secs(2);
 
 pub struct Files {
     service: Service,
+    /// Files copied here, for the other computer to paste.
+    pub copied: Arc<CopiedHere>,
 }
 
 impl Files {
-    /// None: file transfer is turned off in the settings. `notify` hears from other threads.
-    pub fn start(c: &Config, notify: impl Fn(Notice) + Send + Sync + 'static) -> Option<Arc<Files>> {
+    /// None: file transfer is turned off in the settings. `notify` hears from other threads. `settled`: see
+    /// `Copied::start_with`. `sync`: the clipboard is shared.
+    pub fn start(c: &Config, sync: bool, settled: impl Fn() -> bool + Send + Sync + 'static, notify: impl Fn(Notice) + Send + Sync + 'static) -> Option<Arc<Files>> {
+        if !c.file_transfer {
+            return None;
+        }
         let cfg = ServiceConfig {
             download_dir: Desk.download_dir(c.download_dir.as_deref()),
             limits: Limits { max_total_bytes: c.file_max_total_bytes, max_files: c.file_max_files },
@@ -31,23 +38,34 @@ impl Files {
             mark: mark_downloaded,
             host_role: false,
         };
-        c.file_transfer.then(|| Arc::new(Files { service: Service::start(cfg, notify) }))
+        let notify = Arc::new(notify);
+        let hears = notify.clone();
+        let hooks = Hooks { limits: cfg.limits, locked: Box::new(|| Desk.locked()), settled: Box::new(settled), notify: Box::new(move |n| hears(n)) };
+        Some(Arc::new(Files { service: Service::start(cfg, move |n| notify(n)), copied: Arc::new(CopiedHere::new(hooks, sync)) }))
     }
 
     pub fn connected(&self, sender: Sender, host_key: [u8; 32]) {
-        let send = move |m: &FileMsg, bulk: bool| {
+        let send: SendFn = Arc::new(move |m: &FileMsg, bulk: bool| {
             let m = m.encode();
             if bulk { sender.send_bulk_plaintext(&m) } else { sender.send_plaintext(&m) }
-        };
-        self.service.connected_to(Arc::new(send), None, Some(Who { key: host_key, user: None }));
+        });
+        self.copied.connected(send.clone(), None, true);
+        self.service.connected_to(send, None, Some(Who { key: host_key, user: None }));
     }
 
     pub fn incoming(&self, m: FileMsg) {
+        if self.copied.incoming(&m) {
+            return;
+        }
+        if let FileMsg::Caps { flags, max_total_bytes, max_files } = m {
+            self.copied.caps(flags, Limits { max_total_bytes, max_files });
+        }
         self.service.on_message(m);
     }
 
     /// The connection is gone. Transfers go on when it is back, if the host can (§6.9).
     pub fn lost(&self) {
+        self.copied.disconnected();
         self.service.lost();
     }
 
@@ -58,6 +76,7 @@ impl Files {
 
     /// The window is closed: no half a file stays.
     pub fn finish(&self) {
+        self.copied.disconnected();
         self.service.disconnected();
         self.service.settle(SETTLE);
         self.service.stop();
@@ -72,7 +91,7 @@ impl Files {
     }
 
     pub fn menu(&self, s: MenuState) -> MenuState {
-        MenuState { files_on: true, file_transfer: self.host_takes_files(), file_pull: self.host_can(FILE_CAPS_SEND), files_busy: self.service.busy(), ..s }
+        MenuState { files_on: true, file_transfer: self.host_takes_files(), file_pull: self.host_can(FILE_CAPS_SEND), files_busy: self.service.busy() || !self.copied.progress().is_empty(), ..s }
     }
 
     /// The files that came with a drop.
@@ -103,11 +122,14 @@ impl Files {
     }
 
     pub fn cancel(&self) -> &'static str {
-        if self.service.cancel_all() { "File transfer cancelled" } else { "No file transfer in progress" }
+        // Both, always: a paste and a transfer can run at once.
+        if self.service.cancel_all() | self.copied.cancel_all() { "File transfer cancelled" } else { "No file transfer in progress" }
     }
 
     pub fn progress(&self, host: Option<HostType>) -> Option<String> {
-        progress_line(&self.service.progress(), HostType::the(host))
+        let mut p = self.service.progress();
+        p.extend(self.copied.progress());
+        progress_line(&p, HostType::the(host))
     }
 
     /// Shows where received files are, in the file manager.
@@ -173,8 +195,8 @@ mod tests {
     #[test]
     fn turned_off_there_is_none() {
         let off = Config { file_transfer: false, ..Config::default() };
-        assert!(Files::start(&off, |_| {}).is_none());
-        let on = Files::start(&Config::default(), |_| {}).unwrap();
+        assert!(Files::start(&off, true, || true, |_| {}).is_none());
+        let on = Files::start(&Config::default(), true, || true, |_| {}).unwrap();
         let s = on.menu(MenuState::default());
         assert!(s.files_on && !s.file_transfer && !s.file_pull && !s.files_busy, "nobody is connected");
         assert!(on.send_dropped(Vec::new()).is_err());
