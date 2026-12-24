@@ -328,9 +328,12 @@ jobs:
           toolchain: stable
           targets: x86_64-pc-windows-gnu
           components: clippy
+      # Pull requests use main's cache and save none of their own: saving took longer than the next
+      # push gained from it, and 3 GB for each pull request pushed main's out of the 10 GB there are.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo test
         # Includes the seeded fuzz tests (src/fuzz_tests.rs); GLIDE_FUZZ_SEED reproduces a failure.
         run: |
@@ -380,6 +383,7 @@ jobs:
         with:
           workspaces: windows
           shared-key: cross
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Stamped with the commit like a release (version.rs COMMIT), so `Glide.exe --version` on a
       # test PC names the build it came from.
       - name: Cross-build Glide.exe and the forwarders glide-client.exe, glide-host.exe (x86_64-pc-windows-gnu)
@@ -496,6 +500,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build (release, MSVC)
         run: GLIDE_BUILD_COMMIT="${GITHUB_SHA:0:12}" cargo build --locked --release
       - name: Version line (Glide.exe and through the glide-client.exe forwarder)
@@ -564,6 +569,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo test
         run: |
           export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
