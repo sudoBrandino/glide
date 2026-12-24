@@ -29,7 +29,6 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
 - Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
   message is no longer cut off. Both follow when you change the window's width.
-- Windows viewer: the log says how a session went when you end it by closing the window, too.
 
 ### Security
 
