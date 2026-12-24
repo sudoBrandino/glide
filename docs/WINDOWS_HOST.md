@@ -48,7 +48,9 @@ has its own pairing.
 
 ## Status
 
-First cut. It is built and unit-tested in CI. It has not yet had a live session on real hardware.
+Preview. Built and tested in CI. With 0.9.7, picture, sound, switching monitors, full screen, clipboard and
+files were also checked in live sessions between one Mac and one PC, but not administrator prompts or the
+lock screen.
 
 | Feature | Windows host | Mac viewer |
 |---|---|---|
@@ -225,7 +227,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 | Item | What it does |
 |---|---|
-| Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.6 or later on it |
+| Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.7 or later on it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
@@ -242,7 +244,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 The names and the order follow the Windows viewer's menu. The menu only lists what works with the
 computer you're connected to: a view-only managed session has nothing about input, and *Send to PC*
-needs a Windows PC. From Glide 0.9.6 on, the other computer says what it is; an older one is taken for
+needs a Windows PC. From Glide 0.9.7 on, the other computer says what it is; an older one is taken for
 a PC unless it was saved as a Mac or uses a Mac's port. The limits are for a slow or metered connection. They apply to every session, and are
 remembered. They work with a PC on Glide 0.9.4 or earlier too. The Connection and View menus in the
 menu bar have the same items.
@@ -306,7 +308,7 @@ either computer, the sound follows. Nothing has to be set up.
   own sound, and you hear it as an echo. Mute one of the two sessions.
 - To never send this PC's sound to anyone, set `"audio": {"enabled": false}` in its `host.json`.
 
-This needs Glide 0.9.6 or later on both computers.
+This needs Glide 0.9.7 or later on both computers.
 
 ### Clipboard
 
@@ -328,7 +330,7 @@ you connected stays where it is, and nothing over 16 MiB is sent.
 - In a session managed by Glide Cloud, the organization decides about each direction. Its audit log
   records the direction, the kind and the size, never the content.
 
-This needs Glide 0.9.6 or later on both computers. For files, see the next section.
+This needs Glide 0.9.7 or later on both computers. For files, see the next section.
 
 ### File transfer
 

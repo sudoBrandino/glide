@@ -134,10 +134,11 @@ PC with an NVIDIA GPU. It works well there and has had little testing elsewhere.
 | **Control a Mac from Windows** | Works | Mac: Apple silicon, macOS 14 or later<br>PC: Windows 10 or 11 (x64) and a GPU that decodes HEVC, with Microsoft's HEVC Video Extensions |
 | **Full-color sharp text** | Works | A recent NVIDIA or Intel GPU in the PC. On other GPUs Glide sends the fast video only |
 | **Mac without a monitor** | Works, new | Passes its self-test on real hardware; still being checked in everyday sessions |
-| **Control a PC from a Mac** | Preview | Picture, keyboard, mouse and pointer only. Not yet tested in a live session on real hardware. [Details](docs/WINDOWS_HOST.md) |
+| **Control a PC from a Mac** | Preview | Picture, sound, keyboard, mouse, clipboard and files. No full-color sharp text yet. Tested on one Mac and one PC. [Details](docs/WINDOWS_HOST.md) |
+| **Control a Linux PC** | Early preview | [Omarchy](https://omarchy.org) only, and you build the package yourself. So far tried only in a virtual machine. [Details](docs/LINUX_HOST.md) |
 | **Away from home** | With [Tailscale](docs/TAILSCALE.md) | Glide finds your Tailscale devices by itself. It has no relay of its own for personal use |
 
-Not supported: Intel Macs, Linux, phones and tablets, and more than one viewer at a time.
+Not supported: Intel Macs, Linux as the computer you sit at, phones and tablets, and more than one viewer at a time.
 
 The [roadmap](docs/ROADMAP.md) lists every feature and what's next, and the
 [changelog](CHANGELOG.md) says what changed in each release.
@@ -247,7 +248,7 @@ on port 7421, the same way.
 | [User guide](docs/USER_GUIDE.md): features, settings, troubleshooting | [Protocol](docs/PROTOCOL.md) and [threat model](docs/THREAT_MODEL.md) |
 | [Tailscale](docs/TAILSCALE.md) | [Latency](docs/LATENCY.md): measurements and method |
 | [Displays](docs/DISPLAY_MANAGEMENT.md) and the [virtual display](docs/VIRTUAL_DISPLAY.md) | [Building from source](docs/BUILDING.md) |
-| [Control a PC from a Mac](docs/WINDOWS_HOST.md) (preview) | [Windows app reference](windows/README.md) |
+| Control [a PC from a Mac](docs/WINDOWS_HOST.md) or [a Linux PC](docs/LINUX_HOST.md) (previews) | [Windows app reference](windows/README.md) |
 | [Security keys](docs/SECURITY_KEYS.md) (experimental) | [Roadmap](docs/ROADMAP.md) |
 | [For organizations](docs/DEPLOYMENT.md): MDM, Intune, Group Policy | [Brand guide](brand/BRAND_GUIDE.md) |
 
