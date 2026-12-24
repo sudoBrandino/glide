@@ -228,6 +228,8 @@ struct PongSample {
 pub struct ClockSync {
     pub rtts_ms: Vec<f64>,
     pub last_rtt_ms: Option<f64>,
+    /// When the last Pong came in.
+    pub last_pong_us: Option<u64>,
     /// host_time_us - client_time_us at the most recent sample time (see `offset_at`).
     pub offset_us: Option<i64>,
     window: std::collections::VecDeque<PongSample>,
@@ -242,6 +244,7 @@ impl Default for ClockSync {
         ClockSync {
             rtts_ms: Vec::new(),
             last_rtt_ms: None,
+            last_pong_us: None,
             offset_us: None,
             window: std::collections::VecDeque::new(),
             fit: None,
@@ -258,6 +261,7 @@ impl ClockSync {
         }
         let rtt = now - client_time_us;
         self.last_rtt_ms = Some(rtt as f64 / 1000.0);
+        self.last_pong_us = Some(now);
         self.rtts_ms.push(rtt as f64 / 1000.0);
         if self.rtts_ms.len() > 10_000 {
             self.rtts_ms.drain(..5_000);
@@ -364,6 +368,8 @@ pub const PING_BURST: u32 = 8;
 pub const PING_INTERVAL: Duration = Duration::from_millis(500);
 /// A streaming connection that delivers nothing (not even Pong) for this long is dead.
 pub const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// After this long without a Pong the window says that the connection is unsteady.
+pub const UNSTEADY_AFTER: Duration = Duration::from_secs(3);
 
 /// Per-read timeout during the handshake (an idle pre-auth peer is dropped after this).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -387,7 +393,7 @@ pub enum Closed {
     /// This side closed it (`Sender::shutdown`). The error that then breaks the pending read is
     /// only its echo.
     Local,
-    /// The host closed it in order.
+    /// The other side closed it in order.
     ByHost,
     /// The network gave out, or the host vanished.
     Lost(String),
@@ -408,7 +414,7 @@ impl std::fmt::Display for Closed {
 
 impl Closed {
     /// Why reading failed. `sender` closed first: its reason, not the read error that followed.
-    fn from_read(e: &CryptoError, sender: &Sender) -> Closed {
+    pub(crate) fn from_read(e: &CryptoError, sender: &Sender) -> Closed {
         if sender.is_closed() {
             return sender.closed();
         }

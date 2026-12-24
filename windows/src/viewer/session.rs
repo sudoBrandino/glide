@@ -413,6 +413,19 @@ impl Shared {
         self.hud_on.load(Ordering::Relaxed) || self.latency_test.load(Ordering::Relaxed)
     }
 
+    /// How long the host has left pings unanswered, once that is long enough to tell the user.
+    fn silent(&self, now: u64) -> Option<Duration> {
+        let last = self.clock.lock().unwrap().as_ref()?.lock().unwrap().last_pong_us?;
+        Some(Duration::from_micros(now.saturating_sub(last))).filter(|d| *d >= crate::net::UNSTEADY_AFTER)
+    }
+
+    /// The line to keep over the picture while the connection doesn't answer: the picture stands
+    /// still then, and it takes `STREAM_READ_TIMEOUT` until the viewer gives up and reconnects.
+    pub(crate) fn unsteady(&self, now: u64) -> Option<String> {
+        let silent = self.silent(now)?;
+        Some(format!("Connection unsteady: no answer from {} for {} s", protocol::HostType::the(*self.host_type.lock().unwrap()), silent.as_secs()))
+    }
+
     /// What the stats overlay's rates are made of.
     pub(crate) fn counters(&self) -> hud::Counters {
         let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
@@ -1612,8 +1625,23 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
         shared.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
         let _ = conn.sender.send(&ClientMsg::RequestKeyframe);
     };
+    // The longest silence so far, while there is one.
+    let mut silent = None;
     // Some(how the connection ended), or None on quit.
     let end = loop {
+        match (shared.silent(now_us()), silent) {
+            (now @ Some(_), before) => {
+                if before.is_none() {
+                    crate::viewer_log!("connection unsteady: no answer for {} s", crate::net::UNSTEADY_AFTER.as_secs());
+                }
+                silent = now;
+            }
+            (None, Some(d)) => {
+                crate::viewer_log!("the host answers again, after {:.1} s", d.as_secs_f32());
+                silent = None;
+            }
+            (None, None) => {}
+        }
         if log.due(now_us()) {
             let state = log_now(s, &conn);
             crate::viewer_log!("{}", log.period(&shared.stats.session, now_us(), log_counters(s), &state));
@@ -1894,6 +1922,25 @@ mod tests {
             got.push(ClientMsg::decode(&r).unwrap());
         }
         got
+    }
+
+    /// Said after three seconds without a Pong, and gone with the next one or with the connection.
+    #[test]
+    fn an_unanswered_connection_is_unsteady() {
+        let r = Rig::new(true, false);
+        assert_eq!(r.shared.unsteady(60_000_000), None, "no connection");
+        let clock = Arc::new(Mutex::new(ClockSync::default()));
+        *r.shared.clock.lock().unwrap() = Some(clock.clone());
+        assert_eq!(r.shared.unsteady(60_000_000), None, "nothing answered yet");
+        clock.lock().unwrap().on_pong(1_000_000, 5, 1_020_000);
+        assert_eq!(r.shared.unsteady(4_000_000), None);
+        assert_eq!(r.shared.unsteady(4_020_000).unwrap(), "Connection unsteady: no answer from the Mac for 3 s");
+        *r.shared.host_type.lock().unwrap() = Some(protocol::HostType::Windows);
+        assert_eq!(r.shared.unsteady(9_000_000).unwrap(), "Connection unsteady: no answer from the other PC for 7 s");
+        clock.lock().unwrap().on_pong(8_900_000, 5, 9_000_000);
+        assert_eq!(r.shared.unsteady(9_000_000), None);
+        *r.shared.clock.lock().unwrap() = None;
+        assert_eq!(r.shared.unsteady(60_000_000), None);
     }
 
     #[test]

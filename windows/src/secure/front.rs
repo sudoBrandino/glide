@@ -92,12 +92,14 @@ pub struct Front {
     next_picture: BTreeMap<Session, Picture>,
     whole: BTreeMap<Session, u64>,
     encoding: BTreeSet<Session>,
+    /// The session with the open set-up window.
+    window: Option<Session>,
 }
 
 impl Front {
     pub fn new(identity: StaticSecret, list: List, places: usize) -> Front {
         let places = (0..places).map(|_| Place::Free).collect();
-        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), at_the_screen: None, places, numbers: 0, next_picture: BTreeMap::new(), whole: BTreeMap::new(), encoding: BTreeSet::new() }
+        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), at_the_screen: None, places, numbers: 0, next_picture: BTreeMap::new(), whole: BTreeMap::new(), encoding: BTreeSet::new(), window: None }
     }
 
     /// A program connected at this place. Session and account come from its token. False: it doesn't belong
@@ -144,7 +146,8 @@ impl Front {
             }
             (Use::New, Ask::Status) => {
                 let viewers = self.list.of(&p.account).cloned().collect();
-                self.end(pipe, Answer::List { window: false, viewers }, acts);
+                let window = self.window == Some(p.session);
+                self.end(pipe, Answer::List { window, viewers }, acts);
             }
             (Use::New, ask @ (Ask::Remove(_) | Ask::RemoveAll)) => {
                 // An all-zero key means "all" on pipe B; nobody has it.
@@ -180,6 +183,8 @@ impl Front {
         self.at_the_screen = None;
         // What the old service said about the screens doesn't count any more.
         self.broker.forget_screens();
+        self.window = None;
+        self.broker.window(None);
         self.next_picture.clear();
         self.pass_on(&mut acts);
         acts.retain(|a| !matches!(a, Act::Service(_)));
@@ -274,6 +279,12 @@ impl Front {
             FromService::KeyHeld { session, watch, usage } if self.watches.get(&session) == Some(&watch) => self.broker.key_held(session, usage),
             FromService::LockResult { session, watch, locked } if self.watches.get(&session) == Some(&watch) => self.broker.lock_result(session, locked),
             FromService::Dropped { .. } | FromService::KeyHeld { .. } | FromService::LockResult { .. } => {}
+            FromService::Window { session } => {
+                self.window = session;
+                self.broker.window(session);
+            }
+            FromService::Typed { conn, right } => self.broker.typed(Conn(conn), right, now),
+            FromService::Saved { conn, ok } => self.broker.saved(Conn(conn), ok, now),
             FromService::Removed { ticket, was } => {
                 let asked = self.programs.iter().find(|(_, p)| matches!(p.used_for, Use::Remove(t) if t == ticket)).map(|(p, _)| *p);
                 if let Some(pipe) = asked {
@@ -404,8 +415,15 @@ impl Front {
                     let watch = self.watches.get(&session).copied().unwrap_or_default();
                     acts.push(Act::Service(ToService::DropSeen { session, watch }));
                 }
-                // Nothing opens a set-up window yet.
-                Out::Pairing { .. } | Out::ShowCode { .. } | Out::Allow { .. } | Out::PairingFailed(_) | Out::CloseWindow => {}
+                Out::Pairing { conn: Conn(conn), session, viewer, name, code } => acts.push(Act::Service(ToService::Pairing { conn, session, viewer, code, name })),
+                // The service has compared the code itself, so it knows.
+                Out::ShowCode { .. } => {}
+                Out::Allow { conn: Conn(conn), .. } => acts.push(Act::Service(ToService::Allow { conn })),
+                Out::PairingFailed(Conn(conn)) => acts.push(Act::Service(ToService::PairingFailed { conn })),
+                Out::CloseWindow => {
+                    self.window = None;
+                    acts.push(Act::Service(ToService::WindowClosed));
+                }
             }
         }
         self.pictures(acts);

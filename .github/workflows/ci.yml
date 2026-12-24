@@ -186,7 +186,9 @@ jobs:
     # architecture-specific parts. Pushes to main and releases (release.yml) build on arm64, which
     # is what Glide ships.
     runs-on: ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
-    timeout-minutes: 45
+    # A Mac that dies in the middle of a job counts as running until this is over (GitHub adds 10
+    # minutes); ci-retry.yml then starts the job again. The slowest good run took 23 minutes.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -196,6 +198,7 @@ jobs:
           sw_vers
           xcode-select -p
           swift --version
+      # One build after the other: at the same time, on the Mac's four cores, both together took longer.
       - name: Build (release)
         working-directory: mac
         # The default build backend is used when it works; fall back to the native backend
@@ -205,14 +208,21 @@ jobs:
             echo "::warning::default build system failed; retrying with --build-system native"
             swift build -c release --build-system native
           fi
+          BIN="$(swift build -c release --show-bin-path 2>/dev/null || echo "$PWD/.build/release")"
+          [ -x "$BIN/glide-selftest" ] || BIN="$PWD/.build/release"
+          echo "MAC_BIN=$BIN" >> "$GITHUB_ENV"
+      - name: Installer (install.sh in a throwaway home; loads no LaunchAgent)
+        id: installer
+        background: true  # next to the self-test
+        run: tools/test-install.sh "$MAC_BIN/glide-host"
       - name: Self-test
         working-directory: mac
         run: |
-          BIN="$(swift build -c release --show-bin-path 2>/dev/null || echo .build/release)"
-          [ -x "$BIN/glide-selftest" ] || BIN=.build/release
           export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
           echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
-          "$BIN/glide-selftest" ../docs/test-vectors.json
+          "$MAC_BIN/glide-selftest" ../docs/test-vectors.json
+      - name: Installer checks passed
+        wait: installer
       - name: Unit tests (GlideHostTests)
         working-directory: mac
         # With Xcode, plain `swift test` finds swift-testing. The native-backend fallback needs the
@@ -226,16 +236,9 @@ jobs:
             swift test --build-system native -Xswiftc -F -Xswiftc "$F" -Xlinker -F -Xlinker "$F" \
               -Xlinker -rpath -Xlinker "$F" -Xlinker -rpath -Xlinker "$L"
           fi
-      - name: Installer (install.sh in a throwaway home; loads no LaunchAgent)
-        run: |
-          BIN="$(cd mac && swift build -c release --show-bin-path 2>/dev/null || echo .build/release)"
-          [ -x "$BIN/glide-host" ] || BIN=mac/.build/release
-          tools/test-install.sh "$BIN/glide-host"
       - name: Start at login after an install (real, on this throwaway Mac)
-        run: |
-          BIN="$(cd mac && swift build -c release --show-bin-path 2>/dev/null || echo "$PWD/mac/.build/release")"
-          [ -x "$BIN/glide-host" ] || BIN="$PWD/mac/.build/release"
-          tools/test-login-item.sh "$BIN/glide-host"
+        # Alone: it counts the running Glides and waits for macOS to notice each change.
+        run: tools/test-login-item.sh "$MAC_BIN/glide-host"
       - name: Tools compile / syntax check
         run: |
           swiftc -O tools/display-mode.swift -o "$RUNNER_TEMP/glide-display-mode"
@@ -296,11 +299,11 @@ jobs:
           pacman -Qi glide-remote-desktop | grep -E 'libavcodec\.so=[0-9]+-64'
           glide --version | grep -F "$(cat ../../../VERSION)"
 
-  # Rust viewer: platform-independent unit tests on Linux, plus the MinGW cross-build of the exe.
+  # Rust viewer: platform-independent unit tests on Linux, and clippy for both targets.
   rust:
     permissions:
       contents: read
-    name: Viewer (cargo test + Windows cross-build)
+    name: Viewer (cargo test + clippy)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
@@ -312,16 +315,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install MinGW-w64
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+      - &mingw
+        name: Install MinGW-w64
+        # Usually 20 seconds, but now and then the download hangs for up to half an hour: give up on
+        # it early and start again. Only the download is ever cut short, not the installation.
+        run: |
+          fetch() {
+            sudo timeout -k 5 60 apt-get update -qq &&
+              sudo timeout -k 5 90 apt-get install -y -qq --download-only gcc-mingw-w64-x86-64
+          }
+          fetch || fetch || fetch
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
           targets: x86_64-pc-windows-gnu
           components: clippy
+      # Pull requests use main's cache and save none of their own: saving took longer than the next
+      # push gained from it, and 3 GB for each pull request pushed main's out of the 10 GB there are.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: cargo test
         # Includes the seeded fuzz tests (src/fuzz_tests.rs); GLIDE_FUZZ_SEED reproduces a failure.
         run: |
@@ -344,6 +359,34 @@ jobs:
           # Not in releases yet.
           cargo clippy --locked --lib --features secure-screens -- -D warnings
           cargo clippy --locked --lib --bin glide-secure --example secure-probe --features secure-screens --target x86_64-pc-windows-gnu -- -D warnings
+
+  # The programs releases ship. Next to the tests, not after them: the jobs that check the finished
+  # programs on Windows wait only for this one.
+  cross:
+    permissions:
+      contents: read
+    name: Windows exes (MinGW cross-build)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *mingw
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: windows
+          shared-key: cross
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Stamped with the commit like a release (version.rs COMMIT), so `Glide.exe --version` on a
       # test PC names the build it came from.
       - name: Cross-build Glide.exe and the forwarders glide-client.exe, glide-host.exe (x86_64-pc-windows-gnu)
@@ -390,8 +433,34 @@ jobs:
           path: windows/target/x86_64-pc-windows-gnu/release/glide-host.exe
           if-no-files-found: error
           retention-days: 14
-      # Not in releases yet (docs/design/SECURE_DESKTOP.md): built after the programs above are uploaded, for
-      # the job `secure` only. The name doesn't fit the pattern that the MSI is made from.
+
+  # Not in releases yet (docs/design/SECURE_DESKTOP.md): for the job `secure` only, away from the
+  # programs that ship. The artifact's name doesn't fit the pattern that the MSI is made from.
+  cross-secure:
+    permissions:
+      contents: read
+    name: Secure screens (cross-build of the services)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *mingw
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: windows
+          shared-key: cross  # the same dependencies as the job `cross`, which saves them
+          save-if: false
       - name: Cross-build the services of secure screens and their test program
         run: |
           cargo build --locked --release --target x86_64-pc-windows-gnu --features secure-screens --bin glide-secure --example secure-probe
@@ -410,9 +479,9 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Native Windows build (MSVC) + tests, and a smoke run of --probe (no GPU decoder on the runner,
+  # Native Windows build (MSVC), and a smoke run of --probe (no GPU decoder on the runner,
   # so only check that it runs and exits cleanly; the decode verdict is informational).
-  windows:
+  windows-release:
     permissions:
       contents: read
     name: Viewer (native Windows build + probe smoke)
@@ -434,19 +503,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: windows
-      - name: cargo test
-        run: |
-          export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
-          echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
-          cargo test --locked
-      # Ignored by default: they replace the clipboard of whoever runs them. The shell's own Paste
-      # into a folder, with a fake Mac on the other end.
-      - name: Paste copied files through the real clipboard and shell (PROTOCOL.md §6.7)
-        timeout-minutes: 6
-        run: cargo test --locked --lib win::paste -- --ignored --test-threads=1 --nocapture
-      - name: Sync a PC's real clipboard, as host and as viewer (PROTOCOL.md §5)
-        timeout-minutes: 3
-        run: cargo test --locked --lib win::clipboard -- --ignored --test-threads=1 --nocapture
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build (release, MSVC)
         run: GLIDE_BUILD_COMMIT="${GITHUB_SHA:0:12}" cargo build --locked --release
       - name: Version line (Glide.exe and through the glide-client.exe forwarder)
@@ -479,6 +536,56 @@ jobs:
             $first = Get-Content "$exe-fw.txt" | Select-Object -First 1
             if ($first -notmatch $want[$exe]) { Write-Error "unexpected $exe firewall status: $first"; exit 1 }
           }
+      - name: Probe smoke test
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target\release\glide-client.exe -ArgumentList '--probe' `
+                -NoNewWindow -PassThru -RedirectStandardOutput probe.json -RedirectStandardError probe.err
+          $null = $p.Handle  # keep the handle so ExitCode is available after exit
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Error "--probe hung"; exit 1 }
+          Get-Content probe.json; Get-Content probe.err
+          "exit code: $($p.ExitCode)"
+          # 101 = Rust panic; negative = NTSTATUS crash (0xC0000005 access violation etc.)
+          if ($p.ExitCode -eq 101 -or $p.ExitCode -lt 0) { Write-Error "--probe crashed"; exit 1 }
+          Get-Content probe.json -Raw | ConvertFrom-Json | Out-Null
+
+  # The tests on a real Windows, with its clipboard, shell, firewall and desktop.
+  windows:
+    permissions:
+      contents: read
+    name: Viewer (native Windows tests)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: cargo test
+        run: |
+          export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
+          echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
+          cargo test --locked
+      # Ignored by default: they replace the clipboard of whoever runs them. The shell's own Paste
+      # into a folder, with a fake Mac on the other end.
+      - name: Paste copied files through the real clipboard and shell (PROTOCOL.md §6.7)
+        timeout-minutes: 6
+        run: cargo test --locked --lib win::paste -- --ignored --test-threads=1 --nocapture
+      - name: Sync a PC's real clipboard, as host and as viewer (PROTOCOL.md §5)
+        timeout-minutes: 3
+        run: cargo test --locked --lib win::clipboard -- --ignored --test-threads=1 --nocapture
       - name: Firewall Repair without administrator rights of its own (#129)
         shell: pwsh
         run: |
@@ -497,18 +604,6 @@ jobs:
       - name: A key let go while an elevated window is in front doesn't stay held
         timeout-minutes: 6
         run: cargo test --locked --lib a_release_that_an_elevated_window_swallows_is_repeated -- --ignored --nocapture
-      - name: Probe smoke test
-        shell: pwsh
-        run: |
-          $p = Start-Process -FilePath target\release\glide-client.exe -ArgumentList '--probe' `
-                -NoNewWindow -PassThru -RedirectStandardOutput probe.json -RedirectStandardError probe.err
-          $null = $p.Handle  # keep the handle so ExitCode is available after exit
-          if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Error "--probe hung"; exit 1 }
-          Get-Content probe.json; Get-Content probe.err
-          "exit code: $($p.ExitCode)"
-          # 101 = Rust panic; negative = NTSTATUS crash (0xC0000005 access violation etc.)
-          if ($p.ExitCode -eq 101 -or $p.ExitCode -lt 0) { Write-Error "--probe crashed"; exit 1 }
-          Get-Content probe.json -Raw | ConvertFrom-Json | Out-Null
       # Leaves the machine locked: nothing that needs its screen can come after this.
       - name: A screen saver with a password locks the PC
         timeout-minutes: 6
@@ -520,8 +615,8 @@ jobs:
     permissions:
       contents: read
     name: Exes ignore planted libraries (MinGW build)
-    needs: [changes, rust]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.rust.result == 'success' }}
+    needs: [changes, cross]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.cross.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -541,8 +636,8 @@ jobs:
     permissions:
       contents: read
     name: Secure screens (services, pipes and files on Windows)
-    needs: [changes, rust]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.rust.result == 'success' }}
+    needs: [changes, cross-secure]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.cross-secure.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -562,8 +657,8 @@ jobs:
     permissions:
       contents: read
     name: Windows MSI (build, nothing unreleased in the files)
-    needs: [changes, rust]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.rust.result == 'success' }}
+    needs: [changes, cross]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.cross.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 15
     defaults:
@@ -595,7 +690,7 @@ jobs:
     permissions:
       contents: read
     name: Windows MSIX (pack, validate, sideload smoke)
-    needs: [changes, rust]
+    needs: [changes, cross]
     if: ${{ !cancelled() && needs.changes.outputs.msix != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 20
@@ -631,7 +726,7 @@ jobs:
     permissions: {}
     name: CI OK
     if: always()
-    needs: [changes, vectors, mac, rust, linux, windows, planted, secure, msi, msix]
+    needs: [changes, vectors, mac, rust, cross, cross-secure, linux, windows, windows-release, planted, secure, msi, msix]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

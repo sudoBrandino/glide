@@ -53,8 +53,8 @@ pub use session::{Connector, Target};
 const SWIPE_NOTCH: f64 = 48.0;
 /// The window's thread looks after requests that are due at least this often.
 const TICK: Duration = Duration::from_millis(100);
-/// How often to say how far the files are.
-const FILES_EVERY: Duration = Duration::from_millis(500);
+/// How often a line that stays up is said again.
+const NOTE_EVERY: Duration = Duration::from_millis(500);
 /// How often the numbers change, and how often the other computer is told the delays.
 const STATS_EVERY: Duration = Duration::from_millis(500);
 const REPORT_EVERY: Duration = Duration::from_secs(2);
@@ -341,7 +341,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         tx: tx.clone(),
         desk,
         post: posted,
-        asked_files: Instant::now(),
+        kept_note: Instant::now(),
         sound,
         switch,
         asked_sharing: Instant::now(),
@@ -432,8 +432,8 @@ struct View {
     tx: Arc<RenderQueue<RenderCmd>>,
     desk: Arc<Desk>,
     post: Post,
-    /// When the transfers were last looked at.
-    asked_files: Instant,
+    /// When a line was last kept up.
+    kept_note: Instant,
     sound: Option<Arc<Sound>>,
     switch: ClipboardSwitch,
     asked_sharing: Instant,
@@ -658,15 +658,17 @@ impl View {
         *self.shared.host_type.lock().unwrap()
     }
 
-    /// Says how far the transfers are, and whether files can be dropped now.
+    /// Says that the connection doesn't answer, or how far the transfers are; and whether files can be dropped now.
     fn look_at_files(&mut self, window: &mut Window) {
-        let Some(f) = &self.desk.files else { return };
-        window.take_files(!self.taken() && f.host_takes_files());
-        if self.asked_files.elapsed() < FILES_EVERY {
+        let files = self.desk.files.as_ref();
+        if let Some(f) = files {
+            window.take_files(!self.taken() && f.host_takes_files());
+        }
+        if self.kept_note.elapsed() < NOTE_EVERY {
             return;
         }
-        self.asked_files = Instant::now();
-        if let Some(line) = f.progress(self.host_type()) {
+        self.kept_note = Instant::now();
+        if let Some(line) = self.shared.unsteady(now_us()).or_else(|| files?.progress(self.host_type())) {
             self.note(&line);
         }
     }

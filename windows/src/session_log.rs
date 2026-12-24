@@ -27,7 +27,7 @@ pub const EVERY: Duration = Duration::from_secs(60);
 const MOVING_US: u64 = 250_000;
 
 /// Durations in µs, in buckets about 3 % wide. Fixed size: a session of any length costs the same.
-struct Histogram {
+pub(crate) struct Histogram {
     n: u64,
     buckets: Box<[u32; Histogram::BUCKETS]>,
 }
@@ -43,7 +43,7 @@ impl Histogram {
     const SUB: u64 = 32;
     const BUCKETS: usize = 22 * 32;
 
-    fn add(&mut self, us: u64) {
+    pub(crate) fn add(&mut self, us: u64) {
         let i = if us < Self::SUB {
             us
         } else {
@@ -55,7 +55,7 @@ impl Histogram {
         self.n += 1;
     }
 
-    fn merge(&mut self, o: &Histogram) {
+    pub(crate) fn merge(&mut self, o: &Histogram) {
         self.n += o.n;
         for (a, b) in self.buckets.iter_mut().zip(o.buckets.iter()) {
             *a = a.saturating_add(*b);
@@ -63,7 +63,7 @@ impl Histogram {
     }
 
     /// The `p`th percentile in µs (the middle of its bucket).
-    fn percentile(&self, p: f64) -> Option<f64> {
+    pub(crate) fn percentile(&self, p: f64) -> Option<f64> {
         let rank = ((p / 100.0 * self.n as f64).ceil() as u64).max(1);
         let mut seen = 0;
         let i = self.buckets.iter().position(|&c| {
@@ -302,7 +302,7 @@ impl SessionLog {
     }
 }
 
-fn duration(us: u64) -> String {
+pub(crate) fn duration(us: u64) -> String {
     let s = (us + 500_000) / 1_000_000;
     match (s / 3600, s / 60 % 60, s % 60) {
         (0, 0, s) => format!("{s} s"),

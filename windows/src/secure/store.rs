@@ -41,6 +41,10 @@ pub struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct List(Vec<Entry>);
 
+/// The list has no place left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Full;
+
 #[derive(Serialize, Deserialize)]
 struct File {
     version: u32,
@@ -123,6 +127,22 @@ impl List {
         gone
     }
 
+    /// Allows a viewer for its account, instead of what it was allowed before, which this returns.
+    pub fn allow(&mut self, e: Entry) -> Result<Option<Entry>, Full> {
+        match self.position(&e.viewer, &e.account) {
+            Some(i) => Ok(Some(std::mem::replace(&mut self.0[i], e))),
+            None if self.0.len() < MAX_VIEWERS => {
+                self.0.push(e);
+                Ok(None)
+            }
+            None => Err(Full),
+        }
+    }
+
+    pub fn entry(&self, viewer: &Key, account: &str) -> Option<&Entry> {
+        self.position(viewer, account).map(|i| &self.0[i])
+    }
+
     pub fn used(&mut self, account: &str, viewer: &Key, now: u64) -> bool {
         match self.position(viewer, account) {
             Some(i) => {
@@ -142,7 +162,6 @@ impl List {
         self.0.iter().position(|e| e.viewer == *viewer && e.account == account)
     }
 
-    /// For tests, until the set-up window exists: nothing else can add a viewer yet.
     #[cfg(test)]
     pub(crate) fn with(entries: Vec<Entry>) -> List {
         List(entries)
@@ -220,6 +239,25 @@ pub(crate) mod tests {
         assert!(List::decode(&twice).is_err());
         let many = List::with((0..=MAX_VIEWERS as u8).map(|n| entry(n, KIM)).collect()).encode();
         assert!(List::decode(&many).is_err());
+    }
+
+    #[test]
+    fn allowing_replaces_and_has_an_end() {
+        let mut l = List::with(vec![entry(1, KIM), entry(1, LEE)]);
+        let new = Entry { may: Permissions { prompts: true, lock: false }, ..entry(1, KIM) };
+        assert_eq!(l.allow(new.clone()), Ok(Some(entry(1, KIM))));
+        assert_eq!((l.entry(&[1; 32], KIM), l.entry(&[1; 32], LEE)), (Some(&new), Some(&entry(1, LEE))));
+        for n in 2..MAX_VIEWERS as u8 {
+            assert_eq!(l.allow(entry(n, KIM)), Ok(None));
+        }
+        assert_eq!(l.allow(entry(200, KIM)), Err(Full));
+        assert_eq!(l.allow(entry(5, KIM)), Ok(Some(entry(5, KIM))), "one that is there already has its place");
+        // The longest names there are: the file still can be read.
+        let mut long = List::default();
+        for n in 0..MAX_VIEWERS as u8 {
+            long.allow(Entry { name: "\u{1F5A5}".repeat(32), account: format!("S-1-5-21{}", "-4294967295".repeat(14)), ..entry(n, KIM) }).unwrap();
+        }
+        assert_eq!(List::decode(&long.encode()), Ok(long));
     }
 
     #[test]
