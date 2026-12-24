@@ -496,7 +496,7 @@ fn each_phase_accepts_only_its_messages() {
             seen += 1;
         }
     }
-    assert_eq!(seen, 36);
+    assert_eq!(seen, 39);
 }
 
 #[test]
@@ -806,6 +806,47 @@ fn ctrl_alt_del_only_on_the_lock_screen() {
     pc.see(&mut v, 8);
     pc.input(&mut v, 8, Input::SecureAttention);
     assert_eq!(pc.arrived(), [(8, Input::SecureAttention)]);
+}
+
+#[test]
+fn the_sign_in_field_can_be_asked_for_at_the_clock_only() {
+    let clock = |why| Screen::closed(Kind::Lock, why);
+    let mut pc = Pc::new();
+    let mut v = pc.connect(1, 7, KIM, false).unwrap();
+    pc.out();
+    // At any other screen it is ignored: it may have been on its way when the screen changed.
+    for s in [None, Some(Screen::DESKTOP), Some(Screen::open(Kind::Prompt, 5)), Some(Screen::open(Kind::Lock, 6)), Some(clock(Why::None)), Some(clock(Why::ClockNeedsPc))] {
+        if let Some(s) = s {
+            pc.screen(s);
+        }
+        pc.out();
+        pc.send(&mut v, ToBroker::ShowSignIn);
+        assert!(pc.is_open(&v) && !pc.out().contains(&Out::ShowSignIn(7)), "{s:?}");
+    }
+    pc.screen(clock(Why::Clock));
+    pc.out();
+    pc.send(&mut v, ToBroker::ShowSignIn);
+    assert_eq!(pc.out(), [Out::ShowSignIn(7)]);
+    pc.send(&mut v, ToBroker::ShowSignIn);
+    assert_eq!(pc.out(), [], "once in 2 seconds");
+    pc.pass(ms(2_000));
+    pc.out();
+    pc.send(&mut v, ToBroker::ShowSignIn);
+    assert!(pc.out().contains(&Out::ShowSignIn(7)));
+
+    // Who may not use the lock screen doesn't learn that it could be asked for, and can't.
+    let mut pc = Pc::new();
+    pc.b.allowed_mut().0.insert((public(1), KIM.into()), Permissions { prompts: true, lock: false });
+    let mut v = pc.connect(1, 7, KIM, false).unwrap();
+    for why in [Why::Clock, Why::ClockNeedsPc] {
+        pc.screen(UNKNOWN);
+        pc.news(&mut v);
+        pc.screen(clock(why));
+        assert_eq!(pc.news(&mut v), [ToViewer::Screen(clock(Why::NotAllowed))]);
+    }
+    pc.out();
+    pc.send(&mut v, ToBroker::ShowSignIn);
+    assert_eq!(pc.out(), []);
 }
 
 #[test]

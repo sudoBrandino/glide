@@ -44,6 +44,8 @@ public struct SecureScreensText: Equatable, Sendable {
         case .policy: return "The settings of your organization don't allow this. Someone at the PC has to answer it."
         case .otherWindow: return "Another program has a window on that screen, so Glide doesn't send it. Someone at the PC has to answer it."
         case .accessibilityMenu: return "The accessibility menu is open there. Someone has to close it at the PC."
+        case .clock: return "Press any key to bring up the sign-in field. Type your password only while Glide shows the lock frame around the picture."
+        case .clockNeedsPC: return "It wants Ctrl+Alt+Del first, and its settings don't let Glide send that. Someone has to press it at the PC. The Windows policy for it is “Disable or enable software Secure Attention Sequence”."
         }
     }
 

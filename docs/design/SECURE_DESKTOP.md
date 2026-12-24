@@ -768,11 +768,23 @@ stays behind the build switch that keeps the feature out of releases.
 2.3, 2.4, 2.5 and 2.6 don't depend on each other. Stage 3 needs all of them.
 
 **Getting past the clock** belongs to 2.2. The password field appears after any key press, and that press
-holds no secret. The clock is on the normal desktop, so the helper doesn't serve it. Planned: a request in the
-inner connection, for which the service runs a small program with the user's own rights that presses one fixed
-key, only while the session is locked. That is how it already locks. PROTOCOL.md §10.4 has no message for
-it yet; it is added and looked at by the reviewer before 2.2. Where Windows wants Ctrl+Alt+Del at that
-point, [Special cases](#special-cases) applies. *(CI and the VM first, Windows 11: real PC.)*
+holds no secret. The clock is on the normal desktop, so the helper doesn't serve it. The Mac asks with
+`ShowSignIn` ([PROTOCOL.md §10.4](../PROTOCOL.md)), which has no content. The service then runs a small program
+with the user's own rights that presses one fixed key, only while the session is locked. That is how it already
+locks.
+- The key is one that does nothing on a desktop, in case someone unlocks the PC in that moment. Which one
+  Windows accepts at the clock is tested first.
+- **What it could be misused for:** nothing that the user's programs can't do already. They can press a key at the
+  clock too. The agent can hold the message back, but not make one or change it.
+- Where Windows wants Ctrl+Alt+Del at that point, the service sends that instead, under the conditions in
+  [Special cases](#special-cases). If it may not, the Mac says so before anyone tries (`reason` 6).
+- The key press alone may already sign in: Windows Hello, or an account without a password. So it counts as input
+  from the Mac, and the PC locks again when that Mac leaves. Both cases are tested.
+- The program starts by its full path in Glide's protected folder, with the user's normal token and not an
+  administrator's. It inherits no handles, runs once at a time and only for a short time. The service doesn't
+  believe its result, but asks Windows again. A program of the user can stop it or slow it down, no more.
+
+*(CI and the VM first, Windows 11: real PC.)*
 
 ### Later: Send Ctrl+Alt+Del
 

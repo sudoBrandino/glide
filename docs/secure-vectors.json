@@ -344,6 +344,11 @@
      "prompt": "72623859790382856"
     },
     "bytes": "340807060504030201"
+   },
+   {
+    "name": "ShowSignIn",
+    "fields": {},
+    "bytes": "35"
    }
   ],
   "to_viewer": [
@@ -434,6 +439,26 @@
      "reason": 0
     },
     "bytes": "210000000000000000040000"
+   },
+   {
+    "name": "Screen",
+    "fields": {
+     "prompt": "0",
+     "screen": 2,
+     "access": 0,
+     "reason": 5
+    },
+    "bytes": "210000000000000000020005"
+   },
+   {
+    "name": "Screen",
+    "fields": {
+     "prompt": "0",
+     "screen": 2,
+     "access": 0,
+     "reason": 6
+    },
+    "bytes": "210000000000000000020006"
    },
    {
     "name": "ScreenVideo",
@@ -781,6 +806,14 @@
    {
     "why": "NeedKeyframe, a byte too long",
     "bytes": "34080706050403020100"
+   },
+   {
+    "why": "ShowSignIn, a byte short",
+    "bytes": ""
+   },
+   {
+    "why": "ShowSignIn, a byte too long",
+    "bytes": "3500"
    }
   ],
   "bad_to_viewer": [
@@ -1050,7 +1083,55 @@
    },
    {
     "why": "Screen with an unknown reason",
+    "bytes": "210000000000000000020007"
+   },
+   {
+    "why": "Screen 0 with access 3 and reason 5",
+    "bytes": "210000000000000000000305"
+   },
+   {
+    "why": "Screen 1 with access 0 and reason 5",
     "bytes": "210000000000000000010005"
+   },
+   {
+    "why": "Screen 2 with access 1 and reason 5",
+    "bytes": "210100000000000000020105"
+   },
+   {
+    "why": "Screen 2 with access 3 and reason 5",
+    "bytes": "210100000000000000020305"
+   },
+   {
+    "why": "Screen 3 with access 0 and reason 5",
+    "bytes": "210000000000000000030005"
+   },
+   {
+    "why": "Screen 4 with access 0 and reason 5",
+    "bytes": "210000000000000000040005"
+   },
+   {
+    "why": "Screen 0 with access 3 and reason 6",
+    "bytes": "210000000000000000000306"
+   },
+   {
+    "why": "Screen 1 with access 0 and reason 6",
+    "bytes": "210000000000000000010006"
+   },
+   {
+    "why": "Screen 2 with access 1 and reason 6",
+    "bytes": "210100000000000000020106"
+   },
+   {
+    "why": "Screen 2 with access 3 and reason 6",
+    "bytes": "210100000000000000020306"
+   },
+   {
+    "why": "Screen 3 with access 0 and reason 6",
+    "bytes": "210000000000000000030006"
+   },
+   {
+    "why": "Screen 4 with access 0 and reason 6",
+    "bytes": "210000000000000000040006"
    },
    {
     "why": "AuthResult, a byte short",
@@ -1133,6 +1214,22 @@
     "bytes": "21000000000000000004000000"
    },
    {
+    "why": "Screen, a byte short",
+    "bytes": "2100000000000000000200"
+   },
+   {
+    "why": "Screen, a byte too long",
+    "bytes": "21000000000000000002000500"
+   },
+   {
+    "why": "Screen, a byte short",
+    "bytes": "2100000000000000000200"
+   },
+   {
+    "why": "Screen, a byte too long",
+    "bytes": "21000000000000000002000600"
+   },
+   {
     "why": "ScreenVideo, a byte short",
     "bytes": "22000f70"
    },
@@ -1197,7 +1294,8 @@
      "Wheel",
      "SecureAttention",
      "DropSeen",
-     "NeedKeyframe"
+     "NeedKeyframe",
+     "ShowSignIn"
     ]
    }
   ],

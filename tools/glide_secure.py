@@ -108,6 +108,7 @@ def messages():
         ("SecureAttention", {}, inp(4)),
         ("DropSeen", {"drop": 9}, b"\x33" + struct.pack("<I", 9)),
         ("NeedKeyframe", {"prompt": str(p)}, b"\x34" + struct.pack("<Q", p)),
+        ("ShowSignIn", {}, b"\x35"),
     ]
     to_viewer = [
         ("AuthResult", {"code": 0}, b"\x08\x00"),
@@ -120,6 +121,8 @@ def messages():
         ("Screen", {"prompt": "0", "screen": 1, "access": 0, "reason": 1}, screen(0, 1, 0, 1)),
         ("Screen", {"prompt": "0", "screen": 3, "access": 0, "reason": 4}, screen(0, 3, 0, 4)),
         ("Screen", {"prompt": "0", "screen": 4, "access": 0, "reason": 0}, screen(0, 4, 0, 0)),
+        ("Screen", {"prompt": "0", "screen": 2, "access": 0, "reason": 5}, screen(0, 2, 0, 5)),
+        ("Screen", {"prompt": "0", "screen": 2, "access": 0, "reason": 6}, screen(0, 2, 0, 6)),
         ("ScreenVideo", {"width": 3840, "height": 2160}, b"\x22" + struct.pack("<HH", 3840, 2160)),
         ("Frame", {"prompt": str(p), "frame_id": 1, "keyframe": True, "data": "0000000167"},
          frame(p, 1, 1, bytes.fromhex("0000000167"))),
@@ -154,7 +157,10 @@ def messages():
             for pr in (0, 1):
                 if good.get((k, a)) != pr:
                     bad_to_viewer.append((f"Screen {k} with access {a} and prompt {pr}", screen(pr, k, a, 0)))
-    bad_to_viewer.append(("Screen with an unknown reason", screen(0, 1, 0, 5)))
+    bad_to_viewer.append(("Screen with an unknown reason", screen(0, 2, 0, 7)))
+    # The clock belongs to the lock screen without access.
+    bad_to_viewer += [(f"Screen {k} with access {a} and reason {r}", screen(pr, k, a, r)) for r in (5, 6)
+                      for k, a, pr in ((0, 3, 0), (1, 0, 0), (2, 1, 1), (2, 3, 1), (3, 0, 0), (4, 0, 0))]
     # Every message with a fixed size: one byte less and one more.
     for ok, bad in ((to_broker, bad_to_broker), (to_viewer, bad_to_viewer)):
         for name, _, b in ok:
@@ -173,7 +179,7 @@ def phases():
             {"phase": "pairing, code not typed yet", "accepts": []},
             {"phase": "pairing, after AuthResult 0", "accepts": ["PairConfirm"]},
             {"phase": "running", "accepts": ["Alive", "Shown", "KeyPress", "Pointer", "Click", "Wheel", "SecureAttention",
-                                             "DropSeen", "NeedKeyframe"]},
+                                             "DropSeen", "NeedKeyframe", "ShowSignIn"]},
         ],
         "viewer": [
             {"phase": "pairing, after msg3", "accepts": ["PairReveal", "AuthResult other than 0"]},

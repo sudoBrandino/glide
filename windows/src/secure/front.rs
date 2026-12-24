@@ -286,7 +286,7 @@ impl Front {
                 // Nothing opens a set-up window yet, and without a helper there is no prompt number, so
                 // no picture and no input.
                 Out::Pairing { .. } | Out::ShowCode { .. } | Out::Allow { .. } | Out::PairingFailed(_) | Out::CloseWindow => {}
-                Out::Input { .. } | Out::DropSeen(_) | Out::Keyframe { .. } => {}
+                Out::Input { .. } | Out::DropSeen(_) | Out::Keyframe { .. } | Out::ShowSignIn(_) => {}
             }
         }
     }
