@@ -278,6 +278,18 @@ check "the same build while macOS doesn't know the item" start_run
 check "  the LaunchAgent is written again" test "$(file_id "$PLIST")" != "$before"
 check "  says that macOS doesn't confirm the next login" grep -q "macOS doesn't confirm that it will start it at your next login" "$T/out"
 check "  no temporary plist left" test ! -e "$PLIST.new"
+# A first install on a slow Mac: macOS sees the new item only after a while. (Only a build with its
+# own login item inside, like a release, is worth waiting for.)
+mkdir -p "$STUBSRC/Contents/Library/LaunchAgents"
+cp "$PLIST" "$STUBSRC/Contents/Library/LaunchAgents/$LABEL.plist"
+codesign --force --sign - --identifier "$LABEL" "$STUBSRC" 2>/dev/null
+rm -f "$PLIST"
+( while [[ ! -e "$PLIST" ]]; do sleep 0.2; done; sleep 9; echo enabled > "$STATE" ) &
+LATE_PID=$!
+check "a first install that macOS sees late" start_run
+check "  waits for it, and says so" grep -q "Waiting for macOS to register Glide" "$T/out"
+check "  no warning about the next login" bash -c '! grep -q "next login" "$0"' "$T/out"
+kill "$LATE_PID" 2>/dev/null || true; wait "$LATE_PID" 2>/dev/null || true
 kill "$CTL_PID" 2>/dev/null || true; wait "$CTL_PID" 2>/dev/null || true
 rm -rf "$APP" "$GLIDE_HOST_CONFIG_DIR/control.sock"
 

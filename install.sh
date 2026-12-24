@@ -1007,14 +1007,18 @@ start_host() {
 # Running now says nothing about the next login: macOS starts the LaunchAgent only while its own
 # record of it is on. It notices a new plist a moment later. Until it has seen a first install at all
 # (notFound), a slow Mac takes 10 seconds and more: worth the wait, or a good install gets a warning.
+# A build without a login item of its own inside always says notFound: no use waiting for that.
 check_start_at_login() {
-  local state="" start="$SECONDS"
+  local state="" start="$SECONDS" limit=5 told=0
+  if [[ -f "$APP/Contents/Library/LaunchAgents/$LABEL.plist" ]]; then limit=30; fi
   while :; do
     state="$(login_state "$APP")"
     case "$state" in
       ""|enabled|requiresApproval) break ;;
       notRegistered) (( SECONDS - start < 5 )) || break ;;
-      *) (( SECONDS - start < 30 )) || break ;;
+      *)
+        (( SECONDS - start < limit )) || break
+        if (( told == 0 && SECONDS - start >= 5 )); then info "Waiting for macOS to register Glide…"; told=1; fi ;;
     esac
     sleep 0.2
   done
