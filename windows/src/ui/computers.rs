@@ -559,7 +559,10 @@ impl Computers {
             }
             ui.allocate_rect(Rect::from_min_max(top, pos2(area.right(), y)), Sense::hover());
         });
-        ui.ctx().accesskit_node_builder(list_id, |n| n.set_role(Role::List));
+        ui.ctx().accesskit_node_builder(list_id, |n| {
+            n.set_role(Role::List);
+            n.set_label("Computers");
+        });
         self.rows = rows;
         self.focus_list = false;
     }
@@ -656,6 +659,7 @@ impl Computers {
                 self.selected = Some(r.id.clone());
                 self.menu = Some(more_at);
             }
+            ui.ctx().accesskit_node_builder(me.with("more"), |n| n.set_label(format!("More for {}", r.name)));
         }
         if act {
             let mut buttons = ui.new_child(egui::UiBuilder::new().id_salt(me.with("act")).max_rect(at));
@@ -670,6 +674,14 @@ impl Computers {
                     self.connect(r, false, out);
                 }
             }
+            // Read on its own when the keyboard moves there.
+            let of = match label {
+                "Cancel" => format!("Cancel connecting to {}", r.name),
+                "Show window" => format!("Show window of {}", r.name),
+                "Pair" => format!("Pair with {}", r.name),
+                _ => format!("Connect to {}", r.name),
+            };
+            ui.ctx().accesskit_node_builder(me.with("connect"), |n| n.set_label(of));
         }
         if resp.secondary_clicked() && items {
             let at = resp.interact_pointer_pos().unwrap_or(at.center());
@@ -1391,6 +1403,19 @@ mod tests {
             w.frame(3.0, e, |ui| out.extend(v.ui(ui)));
         }
         assert_eq!(out, [Action::Connect { id: "b".into(), view_only: false }]);
+    }
+
+    /// A screen reader reads a row's button alone: it says which computer it is for.
+    #[test]
+    fn every_button_has_its_own_name() {
+        let (mut w, mut v) = (Window::new(DARK, (980.0, 900.0), 1.0), view());
+        w.surface.enable_accessibility();
+        w.settle(|ui| _ = v.ui(ui));
+        let tree = w.frame(0.1, Vec::new(), |ui| _ = v.ui(ui)).tree.expect("it is described");
+        let names: Vec<&str> = tree.nodes.iter().filter(|(_, n)| n.role() == Role::Button).map(|(_, n)| n.label().expect("a name")).collect();
+        let once: std::collections::HashSet<_> = names.iter().collect();
+        assert_eq!(once.len(), names.len(), "{names:?}");
+        assert!(names.contains(&"Connect to MacBook Pro") && names.contains(&"Pair with Front desk"), "{names:?}");
     }
 
     /// Tab goes round the form's own fields and buttons, and nothing one can't see.
