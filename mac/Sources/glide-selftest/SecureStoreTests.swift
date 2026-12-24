@@ -69,6 +69,8 @@ func secureTextTests() {
     }
     let (typing, comparing) = (T.pairing(.typing(973_429), pc: "desk"), T.pairing(.comparing(1_042), pc: "desk"))
     check(typing.title == "973 429" && comparing.title == "001 042" && comparing.detail.contains("Ctrl+Alt+Del") && comparing.detail.contains("Doesn't Match"), "secure text: the codes")
+    // A program can imitate the screen, but not at once after Ctrl+Alt+Del.
+    check(comparing.detail.contains("by itself") && comparing.detail.contains("Esc") && comparing.detail.contains("clock"), "secure text: how to tell an imitation")
     // The PC's "it fits" proves nothing: only the last step may say that it's done.
     for p in [SecureScreens.Pairing.connecting, .typing(1), .comparing(1), .saving] {
         let t = T.pairing(p, pc: "desk")

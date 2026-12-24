@@ -66,7 +66,7 @@ public struct SecureScreensText: Equatable, Sendable {
         case .connecting: return SecureScreensText(title: "Connecting to \(pc)…", detail: "")
         case let .typing(c): return SecureScreensText(title: GlideHandshake.sasText(c), detail: "Type this code in Glide's window on \(pc).")
         case let .comparing(c):
-            return SecureScreensText(title: GlideHandshake.sasText(c), detail: "Now press Ctrl+Alt+Del on \(pc)'s own keyboard. Does that screen show the same code next to “Glide”? If it shows no code or another one, choose Doesn't Match.")
+            return SecureScreensText(title: GlideHandshake.sasText(c), detail: "Now press Ctrl+Alt+Del on \(pc)'s own keyboard. The code has to appear there by itself, next to “Glide”, right after you press them. Is it the same one? If it's another one or none, if Windows' menu or a clock comes first, or if you have to press Esc before it appears, choose Doesn't Match.")
         case .saving: return SecureScreensText(title: "Finishing…", detail: "")
         case .done:
             return SecureScreensText(title: "This Mac can now use \(pc)'s prompts and lock screen", detail: "Type a password for them only while Glide shows the lock frame around the picture.")
