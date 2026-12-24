@@ -102,7 +102,9 @@ starts the helper, which sees the desktop itself. The broker reports the desktop
 neither, or the helper sees that the normal desktop is back. What the agent says never counts for that, and
 if a check fails, the screen counts as unknown. The service reports every look, not only changes, and the
 broker takes a report that is older than two seconds as "unknown": a service that hangs leaves no old "desktop"
-standing while a prompt opens. Writing to the disk has its own thread, so a slow disk doesn't stop the looking.
+standing while a prompt opens. The age counts from before the service began to look, on a clock that both see,
+and a look that took more than a second says "unknown" itself. Writing to the disk has its own thread, so a slow
+disk doesn't stop the looking.
 *(CI in stage 2.)*
 
 The two program names can miss another program on the secure desktop. So the helper checks the name of the desktop
@@ -247,13 +249,19 @@ waiting times make that hard to use, but don't exclude it.
 - Who is at the other end is read from its **token**, never from a pipe's process ID, which a program can
   fake ([Project Zero](https://projectzero.google/2019/09/windows-exploitation-tricks-spoofing.html)). A
   client that doesn't let its token be read is refused.
-- Pipe A accepts local signed-in users only, rejects remote clients, and limits size and rate. A session has
-  at most four connections and one allowed Mac at a time. Session and account come from the client's token,
-  not from the message. Its commands are listed below.
-  The broker always keeps one instance, so nobody can take the name while it runs, and it cuts off whoever
-  doesn't leave. Programs check that the broker's account owns the pipe before they believe it.
-  *Before a release:* one pipe for each session, open to that session's account only. With one pipe for all,
-  a program of another account that connects without a pause can keep the real agent out.
+- **Pipe A: one for each session, open to the account signed in to it.** So a program of another account that
+  connects without a pause can't keep the real agent out. The service tells the broker who is signed in. The
+  broker also checks session and account in the client's token, and takes neither from a message. It rejects
+  remote clients and limits size and rate. A session has at most four connections and one allowed Mac at a
+  time. The commands are listed below.
+- **The names of these pipes are 16 numbered places.** The broker takes them all when it starts, before it
+  lets anybody in, and keeps them while it runs. With the session's number in the name, another user could
+  take the name before that session is there. A program tries all 16: only its own lets it in, and it counts
+  only if the broker's account owns it. When someone signs out, the broker cuts off everyone at that place
+  before anyone else can get it. If more than 16 are signed in, the last ones wait for a free place.
+- **A program that takes a name before the broker starts** only takes that place away; the others work. If all
+  16 are taken, the broker doesn't start, so any user of the PC can switch the feature off this way until
+  that program ends. Nobody gets access through it, and the event log names the reason.
 - Pipe B accepts the broker's service account only. The service sets SYSTEM as its owner explicitly, and
   the broker checks that.
   The service creates the pipe as its first instance, or not at all.
@@ -262,6 +270,7 @@ waiting times make that hard to use, but don't exclude it.
   services *(CI in stage 2)*, so a server that starts again gets its name.
 - **A viewer that was taken off the list** loses access at once. The answer is "removed" only when the file
   is written; until then the list still shows it, and the service tries again, at the latest when it stops.
+  A program waits for the removals of its own account only.
 - **What the service reports about a screen counts for one connection of one Mac.** Each gets a new number,
   and the service repeats it. A report for the Mac before, or one that was on its way when the Mac changed,
   says nothing. Until the service has looked for this one, the screen is unknown.
@@ -343,8 +352,8 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
   failures the window closes. One click on the Mac is one attempt; the Mac never tries again by itself.
   On both sides, every attempt that ends after handshake message 3 counts as a failure, also a
   connection that just drops. Otherwise malware could throw away attempts until its code happens to fit.
-- Only the Windows session that the window is in can pair. A program of another signed-in account can
-  open pipe A too, but its requests are refused and don't count.
+- Only the Windows session that the window is in can pair. A program of another signed-in account has a
+  pipe of its own; its requests are refused and don't count.
 - **The account** is the one of the session that the window is in. The service reads it from Windows,
   and the window shows it. Neither the ordinary Glide nor the window can choose it. When a standard user
   starts set-up and an administrator types their password, the window runs as the administrator; the
