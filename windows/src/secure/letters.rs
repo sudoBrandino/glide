@@ -3,9 +3,24 @@
 //! the font is built in, and it gets a random name each time: Windows finds fonts by name only, and nobody else knows this
 //! one. `win::letters` hands it to Windows.
 
+use skrifa::{FontRef, MetadataProvider};
+
 /// Inter, SIL Open Font License 1.1 (brand/fonts/Inter-OFL.txt).
 pub const REGULAR: &[u8] = include_bytes!("../../assets/fonts/Inter-400.ttf");
 pub const STRONG: &[u8] = include_bytes!("../../assets/fonts/Inter-600.ttf");
+
+/// A name with the letters that Glide's font has: Latin, Greek and Cyrillic ones. For the others Windows would take a font of
+/// the session, which any program can have made, and lay out its letters with it, in a process that runs as SYSTEM.
+pub fn readable(name: &str) -> String {
+    let map = FontRef::new(STRONG).ok().map(|f| f.charmap());
+    let there = |c: char| !c.is_control() && map.as_ref().is_some_and(|m| m.map(c).is_some_and(|g| g.to_u32() != 0));
+    // What only joins or changes the signs beside it: with those gone, it is nothing.
+    let joins = |c: &char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FE00}'..='\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}');
+    name.chars().filter(|c| !joins(c)).map(|c| if there(c) { c } else { MISSING }).collect()
+}
+
+/// In place of a letter that isn't there. The font has no box.
+pub const MISSING: char = '\u{2022}';
 
 /// The font as a family of its own with this name. None: it isn't a font as we have them.
 pub fn rename(font: &[u8], family: &str) -> Option<Vec<u8>> {
@@ -67,7 +82,6 @@ fn names(family: &str) -> Vec<u8> {
 mod tests {
     use super::*;
     use skrifa::string::StringId;
-    use skrifa::{FontRef, MetadataProvider};
 
     #[test]
     fn a_font_with_another_name() {
@@ -99,6 +113,32 @@ mod tests {
         for font in [REGULAR, STRONG] {
             let map = FontRef::new(font).unwrap().charmap();
             assert!(text.chars().all(|c| map.map(c).is_some_and(|g| g.to_u32() != 0)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_has_only_letters_that_are_there() {
+        for (name, shown) in [
+            ("Kim's MacBook Pro (2)", "Kim's MacBook Pro (2)"),
+            ("J\u{F6}rg \u{2013} B\u{FC}ro & K\u{FC}che", "J\u{F6}rg \u{2013} B\u{FC}ro & K\u{FC}che"),
+            ("\u{39A}\u{3AF}\u{3BC} \u{418}\u{432}\u{430}\u{43D}", "\u{39A}\u{3AF}\u{3BC} \u{418}\u{432}\u{430}\u{43D}"),
+            // Hebrew, Chinese, Thai, a whole family, and a hand with a colour.
+            ("\u{5D2}\u{5D5}\u{5DF} Mac", "\u{2022}\u{2022}\u{2022} Mac"),
+            ("\u{9F8D}", "\u{2022}"),
+            ("\u{E01}\u{E33}", "\u{2022}\u{2022}"),
+            ("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} home", "\u{2022}\u{2022}\u{2022} home"),
+            ("\u{1F44B}\u{1F3FD}", "\u{2022}"),
+            ("a\nb\0", "a\u{2022}b\u{2022}"),
+            ("", ""),
+        ] {
+            assert_eq!(readable(name), shown, "{name}");
+        }
+        // Whatever comes in, Windows finds every letter in both fonts.
+        let all: String = (1..=0x1FFFF).filter_map(char::from_u32).collect();
+        let left: std::collections::BTreeSet<char> = readable(&all).chars().collect();
+        for font in [REGULAR, STRONG] {
+            let map = FontRef::new(font).unwrap().charmap();
+            assert!(left.len() > 1000 && left.iter().all(|c| map.map(*c).is_some_and(|g| g.to_u32() != 0)));
         }
     }
 

@@ -680,7 +680,9 @@ try {
     [IO.File]::WriteAllText("$work\desktop.txt", ($r -match '^desktop ' -replace '^desktop ')[0])
     Copy-Item "$work\secure-probe.exe" $program
     $null, $k, $null = Press-Key
-    Remove-Item "$work\desktop.txt", "$program\secure-probe.exe"
+    Remove-Item "$work\desktop.txt"
+    # Windows can keep a program's file a little longer than its process.
+    Check 'the test program is gone from the folder' (Wait-For { Remove-Item "$program\secure-probe.exe" -ErrorAction SilentlyContinue; -not (Test-Path "$program\secure-probe.exe") })
     Check "an administrator's ordinary programs can't open that desktop" ($k -contains "the set-up window's desktop: refused 0x80070005") $k
     $second = Start-SetUp
     Check 'a second window ends at once' ($second.WaitForExit(15000) -and $second.ExitCode -eq 6) $second.ExitCode

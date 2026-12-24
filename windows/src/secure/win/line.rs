@@ -7,6 +7,7 @@ use super::letters::{Font, Letters, Weight};
 use super::lib::library;
 use super::Result;
 use crate::secure::helper::Display;
+use crate::secure::letters::readable;
 use crate::secure::line::{code_rows, fit, shortest, Said};
 use std::ffi::c_void;
 use windows::core::{w, BOOL, PCWSTR};
@@ -177,7 +178,7 @@ impl Line {
         match says {
             Says::Controls(name) => letters(&mut rows, name, d.width as i32 - 2 * px(EDGES), dpi),
             Says::Code(name, code) => {
-                for (said, size) in code_rows(name, *code).into_iter().zip(CODE_SIZES) {
+                for (said, size) in code_rows(&readable(name), *code).into_iter().zip(CODE_SIZES) {
                     rows.try_add(size, dpi, |_| Some(said));
                 }
             }
@@ -216,18 +217,9 @@ impl Line {
     }
 }
 
-/// A text in one font.
-struct Part {
+struct Row {
     text: Vec<u16>,
     font: usize,
-    width: i32,
-    /// Only the other computer's name can be in letters that aren't ours. They could reach far beyond their place, so it is
-    /// cut off there.
-    ours: bool,
-}
-
-struct Row {
-    parts: Vec<Part>,
     size: SIZE,
     said: Said,
 }
@@ -251,42 +243,29 @@ impl<'a> Rows<'a> {
 
     /// Whether every row is there as it has to be.
     fn whole(&self) -> bool {
-        !self.failed && !self.rows.is_empty() && self.rows.iter().all(|r| r.size.cx > 0 && r.parts.iter().all(|p| !p.ours || p.text.is_empty() || p.width > 0))
+        !self.failed && !self.rows.is_empty() && self.rows.iter().all(|r| r.size.cx > 0)
     }
 
     /// Another row, which `text` chooses once the font is there: it is told how to measure one. None: not in this size.
     unsafe fn try_add(&mut self, size: i32, dpi: u32, text: impl FnOnce(&dyn Fn(&Said) -> i32) -> Option<Said>) -> bool {
-        let height = (size * dpi as i32 / 96).max(1);
-        let Ok(ours) = self.letters.font(height, Weight::Strong) else {
+        let Ok(font) = self.letters.font((size * dpi as i32 / 96).max(1), Weight::Strong) else {
             self.failed = true;
             return true;
         };
-        let (n, letters) = (self.fonts.len(), self.letters);
-        self.fonts.extend([ours, letters.any(height, Weight::Strong)]);
         let (gdi, dc) = (self.gdi, self.dc);
-        let was = (gdi.SelectObject)(dc, self.fonts[n].font.into());
+        let was = (gdi.SelectObject)(dc, font.font.into());
         self.before.get_or_insert(was);
-        let fonts = &self.fonts;
+        self.fonts.push(font);
         let measure = |said: &Said| {
-            let own_name = letters.has(&fonts[n], &said.name);
-            let mut size = SIZE::default();
-            let parts = [(&said.before, true), (&said.name, own_name), (&said.after, true)].map(|(text, ours)| {
-                let (text, font, mut s): (Vec<u16>, _, _) = (text.encode_utf16().collect(), n + !ours as usize, SIZE::default());
-                (gdi.SelectObject)(dc, fonts[font].font.into());
-                let known = (gdi.GetTextExtentPoint32W)(dc, text.as_ptr(), text.len() as i32, &mut s).as_bool();
-                let width = if known { s.cx.max(0) } else { 0 };
-                size.cx = size.cx.saturating_add(width);
-                // Not from a font that anybody can have made.
-                if ours {
-                    size.cy = size.cy.max(s.cy);
-                }
-                Part { text, font, width, ours }
-            });
-            (parts, size)
+            let (text, mut size): (Vec<u16>, _) = (said.to_string().encode_utf16().collect(), SIZE::default());
+            // What can't be measured has no width, and then nothing is shown.
+            let known = (gdi.GetTextExtentPoint32W)(dc, text.as_ptr(), text.len() as i32, &mut size).as_bool();
+            (text, if known { size } else { SIZE::default() })
         };
+        let font = self.fonts.len() - 1;
         let row = text(&|s| measure(s).1.cx).map(|said| {
-            let (parts, size) = measure(&said);
-            Row { parts: parts.into(), size, said }
+            let (text, size) = measure(&said);
+            Row { text, font, size, said }
         });
         let there = row.is_some();
         self.rows.extend(row);
@@ -296,18 +275,10 @@ impl<'a> Rows<'a> {
     /// Below each other, in the middle of this width.
     unsafe fn write(&self, width: i32, mut y: i32) -> bool {
         self.rows.iter().all(|r| {
-            let mut x = (width - r.size.cx) / 2;
-            let done = r.parts.iter().filter(|p| !p.text.is_empty()).all(|p| {
-                (self.gdi.SelectObject)(self.dc, self.fonts[p.font].font.into());
-                let place = RECT { left: x, top: y, right: x + p.width, bottom: y + r.size.cy };
-                let how = if p.ours { ETO_OPTIONS(0) } else { ETO_CLIPPED };
-                let done = (self.gdi.ExtTextOutW)(self.dc, x, y, how, &place, p.text.as_ptr(), p.text.len() as u32, std::ptr::null());
-                x += p.width;
-                // Whatever became of a name in other letters.
-                done.as_bool() || !p.ours
-            });
+            (self.gdi.SelectObject)(self.dc, self.fonts[r.font].font.into());
+            let done = (self.gdi.ExtTextOutW)(self.dc, (width - r.size.cx) / 2, y, ETO_OPTIONS(0), std::ptr::null(), r.text.as_ptr(), r.text.len() as u32, std::ptr::null());
             y += r.size.cy;
-            done
+            done.as_bool()
         })
     }
 }
@@ -325,6 +296,7 @@ impl Drop for Rows<'_> {
 
 /// Adds the sentence for a name in `room`, as large as it can be.
 unsafe fn letters(rows: &mut Rows, name: &str, room: i32, dpi: u32) {
+    let name = &readable(name);
     // Smaller letters before a name that nobody would know any more. The smallest size takes the shortest text.
     for (n, size) in SIZES.into_iter().enumerate() {
         let last = n + 1 == SIZES.len();

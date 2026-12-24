@@ -407,6 +407,94 @@ fn the_broker_alone_allows_nobody() {
     assert_eq!((pc.told(), pc.file), (vec![], List::default()));
 }
 
+/// Somebody who took over the broker and tries one code after the other gets three tries, as everybody.
+#[test]
+fn the_service_counts_failures_itself() {
+    let mut pc = Pc::new(List::default());
+    pc.opens();
+    for conn in 1..=50 {
+        for m in [ToService::Pairing { conn, session: 1, viewer: [7; 32], code: 5, name: "Mac".into() }, ToService::PairingFailed { conn }] {
+            pc.service.from_broker(m, pc.now);
+        }
+    }
+    pc.settle();
+    let told = pc.told();
+    assert_eq!((told.iter().filter(|m| matches!(m, ToWindow::Asks { .. })).count(), told.last()), (3, Some(&ToWindow::Closed(Closed::TooManyFailures))));
+    assert_eq!((pc.service.window(), pc.file), (None, List::default()));
+}
+
+/// The rules alone, up to where the file has been written and only the broker's last word is missing.
+fn saved(list: &mut List) -> Setup {
+    let mut s = Setup::default();
+    s.open(1, KIM, "PC\\Kim", ADMIN, 0);
+    s.asks(7, 1, public(1), 5, "Studio Mac".into(), 0);
+    s.typed(1, 5, LOCK, list, 0);
+    s.allow(7, list, 0);
+    s.saved(7, true, list, 0);
+    assert!(s.take_changed() && list.entry(&public(1), KIM).is_some_and(|e| e.may == LOCK));
+    s.take_to_window();
+    s
+}
+
+#[test]
+fn a_file_that_is_written_is_undone_too() {
+    let older = Entry { viewer: public(1), may: Permissions { prompts: true, lock: false }, ..entry(1, KIM) };
+    for before in [List::default(), List::with(vec![older])] {
+        let ends: [fn(&mut Setup, &mut List); 5] = [|s, l| s.gone(l), |s, l| s.broker_gone(l), |s, l| s.close(Closed::NotAtThePc, l), |s, l| s.failed(7, l, 0), |s, l| s.tick(l, STEP + 1)];
+        for (i, end) in ends.into_iter().enumerate() {
+            let mut list = before.clone();
+            let mut s = saved(&mut list);
+            end(&mut s, &mut list);
+            assert_eq!((&list, s.take_changed()), (&before, true), "{i}");
+            assert!(!s.take_to_window().iter().any(|m| matches!(m, ToWindow::Done { .. })), "{i}");
+        }
+    }
+}
+
+#[test]
+fn who_was_taken_off_meanwhile_stays_off() {
+    let older = Entry { viewer: public(1), ..entry(1, KIM) };
+    let mut list = List::with(vec![older]);
+    let mut s = saved(&mut list);
+    list.remove(KIM, Some(&public(1)));
+    s.gone(&mut list);
+    assert_eq!((list, s.take_changed()), (List::default(), false));
+}
+
+/// A broker that hangs keeps nothing open, in no step.
+#[test]
+fn no_attempt_lasts_for_ever() {
+    type Step = fn(&mut Setup, &mut List);
+    let steps: [Step; 3] = [|_, _| {}, |s, l| s.typed(1, 5, LOCK, l, 1000), |s, l| {
+        s.typed(1, 5, LOCK, l, 1000);
+        s.allow(7, l, 1000);
+    }];
+    for (i, step) in steps.into_iter().enumerate() {
+        let (mut s, mut list) = (Setup::default(), List::default());
+        s.open(1, KIM, "PC\\Kim", ADMIN, 1000);
+        s.asks(7, 1, public(1), 5, "Studio Mac".into(), 1000);
+        step(&mut s, &mut list);
+        s.take_to_window();
+        s.tick(&mut list, 1000 + STEP);
+        assert_eq!(s.take_to_window(), [], "{i}");
+        s.tick(&mut list, 1001 + STEP);
+        assert_eq!((s.take_to_window(), s.session(), list), (vec![ToWindow::Closed(Closed::NoBroker)], None, List::default()), "{i}");
+    }
+}
+
+/// The broker says that it is done while the file isn't written: then it isn't.
+#[test]
+fn nothing_is_done_before_it_is_written() {
+    let (mut s, mut list) = (Setup::default(), List::default());
+    s.open(1, KIM, "PC\\Kim", ADMIN, 0);
+    s.asks(7, 1, public(1), 5, "Studio Mac".into(), 0);
+    s.typed(1, 5, LOCK, &mut list, 0);
+    s.allow(7, &mut list, 0);
+    s.take_to_window();
+    s.broker_closed(&mut list);
+    assert_eq!((s.take_to_window(), list), (vec![ToWindow::Closed(Closed::Contested)], List::default()));
+}
+
 /// The service ends while it saves: nothing half done stays in the file.
 #[test]
 fn a_stop_undoes_what_is_not_finished() {

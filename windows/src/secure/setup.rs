@@ -23,7 +23,7 @@ const STEP: Tick = 130_000;
 const BETWEEN: Tick = 1000;
 /// And for so long nobody may have looked: the helper has to start first. In ms.
 const UNSEEN: Tick = 10_000;
-/// The broker closes the window after so many.
+/// The window closes after so many.
 const FAILURES: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,10 +163,11 @@ impl Setup {
         if right {
             (a.step, a.since) = (Step::Comparing(may), now);
             self.to_window.push(ToWindow::Compare { n });
-        } else {
-            self.end(Failure::WrongCode, list, now);
         }
         self.to_broker.push(FromService::Typed { conn, right });
+        if !right {
+            self.end(Failure::WrongCode, list, now);
+        }
     }
 
     /// The viewer to name on the Ctrl+Alt+Del screen of this session, with the code: only after the right one was typed, and
@@ -190,8 +191,8 @@ impl Setup {
                 self.changed = true;
             }
             Err(_) => {
-                self.end(Failure::NotSaved, list, now);
                 self.to_broker.push(FromService::Saved { conn, ok: false });
+                self.end(Failure::NotSaved, list, now);
             }
         }
     }
@@ -207,10 +208,11 @@ impl Setup {
         let Step::Saving(new, before) = a.step.clone() else { return };
         if ok {
             (a.step, a.since) = (Step::Saved(new, before), now);
-        } else {
-            self.end(Failure::NotSaved, list, now);
         }
         self.to_broker.push(FromService::Saved { conn, ok });
+        if !ok {
+            self.end(Failure::NotSaved, list, now);
+        }
     }
 
     /// The broker says that this attempt has ended without success.
@@ -234,10 +236,9 @@ impl Setup {
             self.window = None;
             return;
         }
-        // The first two failures can be anything. Before the third, only a second viewer closes it.
-        let why = if w.failed >= FAILURES { Closed::TooManyFailures } else { Closed::Contested };
-        self.log.push(format!("Set-up by {} was closed: {}.", w.by, if why == Closed::Contested { "two computers asked at once" } else { "too many attempts failed" }));
-        self.close(why, list);
+        // Too many failures have closed it already, in `end`. What is left is a second viewer.
+        self.log.push(format!("Set-up by {} was closed: two computers asked at once.", w.by));
+        self.close(Closed::Contested, list);
     }
 
     pub fn tick(&mut self, list: &mut List, now: Tick) {
@@ -276,7 +277,13 @@ impl Setup {
         let Some(a) = w.attempt.take() else { return };
         (w.failed, w.idle) = (w.failed + 1, now);
         self.to_window.push(ToWindow::Failed { n: a.n, why });
+        // The broker counts too. This one counts for a broker that somebody has taken over.
+        let too_many = (w.failed >= FAILURES).then(|| format!("Set-up by {} was closed: too many attempts failed.", w.by));
         self.undo(Some(a), list);
+        if let Some(line) = too_many {
+            self.log.push(line);
+            self.close(Closed::TooManyFailures, list);
+        }
     }
 
     /// The viewer comes off the list again. What it was allowed before set-up stays.

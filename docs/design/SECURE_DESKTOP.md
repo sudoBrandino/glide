@@ -99,7 +99,8 @@ screen goes away, the session changes or the broker goes quiet. Its service entr
 `SeTcbPrivilege` to ask for the user's token, `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege` to
 start a program with another token, and `SeChangeNotifyPrivilege`. A Glide process runs as SYSTEM in the user's
 session only while an allowed Mac is connected and the desktop isn't confirmed: for a moment after the Mac
-connects, and after that while a secure screen is up.
+connects, and after that while a secure screen is up. During set-up it also runs from the right code until the person has
+compared the codes, and while something else is on the screen than the set-up window.
 
 **Which screen it is,** the service and the helper find out themselves, because the Mac opens the normal
 session on the word "desktop". While an allowed Mac is connected, the service checks at least four times a
@@ -160,7 +161,7 @@ graphics driver into SYSTEM, so it needs a new review first.)*
 | Taken over | Gives an attacker |
 |---|---|
 | Agent, or anything else running as the user | nothing here beyond blocking the feature or removing Macs from the list (R1) |
-| Broker | what the allowed Mac could do: answer prompts, so in effect administrator |
+| Broker | what the allowed Mac could do: answer prompts, so in effect administrator. If somebody sets up a Mac meanwhile and types its code, the broker can put a key of its own on the list under that Mac's name. That entry stays when the broker is itself again, until somebody removes it |
 | Service or helper | SYSTEM |
 | An allowed Mac | administrator of this PC |
 
@@ -462,11 +463,17 @@ there. Only then does the Mac store the broker's key. Without the line or with a
 is *Doesn't match*, and nothing is stored. This happens once per Mac. In CI the code shows over that
 screen. *(Windows 11: real PC.)*
 
+**The comparison can be imitated.** A program can show a false set-up, wait until the person has pressed Ctrl+Alt+Del, seen
+Windows' menu and pressed Esc, and only then draw the dark blue screen with the Mac's code. So the window and the Mac both
+say it in plain words: the code appears by itself after Ctrl+Alt+Del. If Windows' menu or a clock is there instead, or the
+code comes only after Esc, the answer is *Doesn't match*, even if the codes are the same.
+
 The user's programs can't draw there, but they can change what everything in the session draws with:
 - **Letters.** Every program can take Windows' own fonts away and add a "Segoe UI" that shows other digits. That is what
   the protected desktop then draws with too *(CI, Server 2022 and 2025)*. So Glide brings its own letters. Windows finds a font only by its name, and
-  Glide gives it a random one each time. If Windows takes another font all the same, nothing is shown. Only a name with
-  letters that Glide's font doesn't have is drawn with Windows' own, and it is cut off at the edges of its place.
+  Glide gives it a random one each time. If Windows takes another font all the same, nothing is shown. Glide's font has
+  Latin, Greek and Cyrillic letters. Any other letter in a name is shown as "•": a font of the session never gets into a
+  process that runs as SYSTEM, because Windows would also lay out the letters with it.
 - **The pointer** can be as large as the whole code, with another one on it *(CI, Server 2022; the machine with 2025 has no
   pointer)*. So during the comparison everything around the
   code is covered by a window that shows no pointer. Clicks do nothing there; Esc leads back.

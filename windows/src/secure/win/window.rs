@@ -9,6 +9,7 @@ use super::letters::{Font, Letters, Weight};
 use super::lib::library;
 use super::line::shown_name;
 use super::{failed, files, scm, start, wide, wts, Result, PIPE_C, SYSTEM_SID};
+use crate::secure::letters::readable;
 use crate::secure::pages::{Over, Page, Pages, Part, Tick};
 use crate::secure::pipe_b::SIZE;
 use crate::secure::pipe_c::{Closed, FromWindow, ToWindow, VERSION};
@@ -451,10 +452,6 @@ const TITLE: usize = 0;
 const STRONG: usize = 1;
 const PLAIN: usize = 2;
 const DIGITS: usize = 3;
-/// For a name that ours don't have all letters for.
-const OTHER: usize = 4;
-/// Lines that a name can have.
-const LINES: i32 = 3;
 /// Around a button or a box to tick, for the frame that says that it has the keys.
 const ROUND: i32 = 4;
 /// The box to tick, and what is between it and its text.
@@ -544,7 +541,6 @@ impl Ui {
             let mut dpi = self.dpi as i32;
             let (items, field, size) = loop {
                 self.fonts = FONTS.iter().map(|(size, weight)| self.letters.font(size * dpi / 96, *weight)).collect::<Result<_>>()?;
-                self.fonts.push(self.letters.any(FONTS[STRONG].0 * dpi / 96, Weight::Strong));
                 let (items, field, size) = self.items(page, dpi, width);
                 if size.cy <= height || dpi < 60 {
                     break (items, field, size);
@@ -604,11 +600,7 @@ impl Ui {
         let line = unsafe { self.measure(&wide("0"), STRONG, inside) }.cy;
         let words = |text: &str, font, indent: i32, y: &mut i32| {
             let text = wide(text);
-            let mut high = unsafe { self.measure(&text, font, inside - indent) }.cy;
-            if font == OTHER {
-                // Whatever such letters say about themselves, they get a place among ours, and it is cut off there.
-                high = high.clamp(line, LINES * line);
-            }
+            let high = unsafe { self.measure(&text, font, inside - indent) }.cy;
             let at = RECT { left: edge + indent, top: *y, right: card - edge, bottom: *y + high };
             *y = at.bottom;
             Item { class: w!("Static"), text, style: label, id: TEXT, font, at }
@@ -626,7 +618,7 @@ impl Ui {
                 Part::Name(what, name) => {
                     items.push(words(what, PLAIN, 0, &mut y));
                     y += px(2);
-                    items.push(words(name, if self.letters.has(&self.fonts[STRONG], name) { STRONG } else { OTHER }, 0, &mut y));
+                    items.push(words(&readable(name), STRONG, 0, &mut y));
                 }
             }
         }

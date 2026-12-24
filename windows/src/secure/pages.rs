@@ -58,8 +58,8 @@ pub struct Choice {
 pub enum Part {
     /// Glide's own words.
     Own(String),
-    /// A name that came from elsewhere, with what it is. It gets a place of its own: any program can decide how letters look
-    /// that Glide's font doesn't have, and then it could change the words beside it.
+    /// A name that came from elsewhere, with what it is. It gets a place of its own: in a sentence, it could change what
+    /// that says.
     Name(&'static str, String),
 }
 
@@ -205,10 +205,10 @@ impl Pages {
                 "Now check it from the other side",
                 vec![
                     computer(name),
-                    own("1.  Press Ctrl+Alt+Del on this PC's keyboard. Glide shows a code there."),
-                    own("2.  Compare it with the code on the other computer, and answer there whether they are the same."),
-                    own("3.  Press Esc here to come back."),
-                    own("If Glide shows no code there, something is wrong. Then answer that they differ."),
+                    own("1.  Press Ctrl+Alt+Del on this PC's keyboard. Glide's code appears there by itself."),
+                    own("2.  Compare it with the code on the other computer, and answer there."),
+                    own("3.  Then press Esc here to come back."),
+                    own("Do you see Windows' menu or a clock instead, or does the code come only after you pressed Esc? Then another program is imitating Glide. Answer \u{201C}Doesn't match\u{201D} on the other computer, even if the codes are the same."),
                 ],
             ),
             Step::Done { name } => page(
