@@ -134,6 +134,8 @@ pub struct Hands {
     /// done anything.
     typed: Option<Process>,
     moved: bool,
+    /// So many places forward from the field, by the viewer's own Tabs. 0 also if nobody knows.
+    tabs: i32,
     /// The next `clear` goes round all buttons.
     round: bool,
     /// So often `clear` has tried it, and whether the last one gave keys for that.
@@ -188,6 +190,7 @@ impl Hands {
                 self.round = false;
                 if text(usage) {
                     self.moved = self.moved && self.typed == now.program || !plain;
+                    self.tabs = if self.moved { self.tabs } else { 0 };
                     self.typed = now.program;
                 } else if ENTER.contains(&usage) && plain && !self.moved {
                     // It takes everything in the field, whoever typed it.
@@ -195,6 +198,9 @@ impl Hands {
                 } else if !ENTER.contains(&usage) {
                     // Enter on the eye beside the field only shows what is in it.
                     self.moved |= !matches!(usage, HOME | END) || !plain;
+                    if usage == TAB && plain {
+                        self.tabs += if modifiers & MOD_SHIFT == 0 { 1 } else { -1 };
+                    }
                 }
                 if ENTER.contains(&usage) {
                     // It can be the last one that this desktop gets.
@@ -210,7 +216,7 @@ impl Hands {
             }
             Input::Pointer { x, y } => events.push(Event::Move(x, y)),
             Input::Click { x, y, button } => {
-                (self.moved, self.round) = (true, false);
+                (self.moved, self.round, self.tabs) = (true, false, 0);
                 events.extend(self.caps_back(now));
                 events.extend([Event::Move(x, y), Event::Button(button, true), Event::Button(button, false)]);
             }
@@ -225,6 +231,7 @@ impl Hands {
     pub fn pressed_here(&mut self, at: Tick) {
         self.here = Some(at);
         self.moved |= self.typed.is_some();
+        self.tabs = 0;
     }
 
     fn somebody(&self, at: Tick) -> bool {
@@ -237,7 +244,8 @@ impl Hands {
     ///
     /// If something else may have the focus, the field can be anywhere among the buttons. Then there is Escape as well,
     /// which says no to a prompt and closes what is open over the lock screen. On the lock screen, the next call goes
-    /// round all buttons and does the same at each. In a list of accounts these keys may choose another one, and then
+    /// round all buttons and does the same at each. It ends where it began, or in the field if only the viewer's own Tabs
+    /// led away from it: otherwise the next one's Enter would press some other button. In a list of accounts these keys may choose another one, and then
     /// the field goes with what is in it.
     ///
     /// Nothing happens while somebody uses the PC's own keyboard: the letters in the field can be theirs.
@@ -259,7 +267,13 @@ impl Hands {
         if self.asked {
             events.extend(MODIFIERS.filter(|m| down(*m)).flat_map(|m| keys(&[(m, false)])));
             if self.round {
-                events.extend((0..STOPS).flat_map(|_| [keys(&[(0xE1, true), (TAB, true), (TAB, false), (0xE1, false)]), keys(EMPTY)]).flatten());
+                // The eye beside the field goes with the letters. So the field comes first, and then the way back is as long.
+                let (forth, back) = (keys(&[(TAB, true), (TAB, false)]), keys(&[(0xE1, true), (TAB, true), (TAB, false), (0xE1, false)]));
+                let own = if self.tabs > 0 { &back } else { &forth };
+                events.extend(own.repeat(self.tabs.unsigned_abs().min(STOPS as u32) as usize));
+                events.extend(keys(EMPTY));
+                events.extend([back, keys(EMPTY)].concat().repeat(STOPS));
+                events.extend(forth.repeat(STOPS));
             } else {
                 events.extend(keys(EMPTY));
                 if self.moved {
@@ -303,7 +317,7 @@ impl Hands {
     }
 
     fn empty(&mut self) {
-        (self.typed, self.moved, self.round, self.tries, self.left) = (None, false, false, 0, None);
+        (self.typed, self.moved, self.round, self.tabs, self.tries, self.left) = (None, false, false, 0, 0, None);
     }
 
     /// The input is over, but the desktop is still there: puts Caps Lock back.
@@ -567,8 +581,7 @@ mod tests {
             let mut h = typed(&inputs);
             assert_eq!(clear(&mut h, &now(T)), if away { [cleared(), press(ESCAPE)].concat() } else { cleared() }, "{what}");
             assert_eq!(h.more_to_clear(), away, "{what}");
-            let round = if away { [vec![shift(true)], press(TAB), vec![shift(false)], cleared()].concat().repeat(STOPS) } else { vec![] };
-            assert_eq!((clear(&mut h, &now(T)), h.more_to_clear()), (round, false), "{what}");
+            assert_eq!((clear(&mut h, &now(T)).is_empty(), h.more_to_clear()), (!away, false), "{what}");
         }
         // Escape was enough: the prompt has gone.
         let mut h = typed(&[A, click]);
@@ -590,6 +603,88 @@ mod tests {
             let mut h = hands();
             send(&mut h, A, Now { caps: true, ..now(T) });
             assert_eq!(h.clear(&Now { program, ..now(T + SETTLE) }, up), [first, press(HID_CAPSLOCK)].concat());
+        }
+    }
+
+    /// A lock screen, as far as the keys for clearing matter: the field is 0, and the eye is there only while it has text.
+    struct Screen {
+        /// The places without the eye, and where that is.
+        stops: usize,
+        eye: usize,
+        focus: usize,
+        text: usize,
+        shift: bool,
+        all: bool,
+    }
+
+    impl Screen {
+        fn places(&self) -> Vec<usize> {
+            // The eye is place 99.
+            let mut p: Vec<usize> = (0..self.stops).collect();
+            if self.text > 0 {
+                p.insert(self.eye, 99);
+            }
+            p
+        }
+        fn take(&mut self, events: &[Event]) {
+            for e in events {
+                let Event::Key(k, down) = *e else { panic!("{e:?}") };
+                let is = |usage| hid_to_key(usage) == Some(k);
+                if is(0xE1) {
+                    self.shift = down;
+                } else if down && is(TAB) {
+                    let p = self.places();
+                    let at = p.iter().position(|x| *x == self.focus).unwrap();
+                    self.focus = p[(at + if self.shift { p.len() - 1 } else { 1 }) % p.len()];
+                    self.all = false;
+                } else if down && self.focus == 0 {
+                    if is(HOME) {
+                        self.all = self.shift;
+                    } else if is(BACKSPACE) && self.all {
+                        self.text = 0;
+                    } else if is(4) {
+                        self.text += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn afterwards_the_field_is_empty_and_has_the_focus() {
+        let tab = |back: bool| Input::KeyPress { usage: TAB, modifiers: if back { MOD_SHIFT } else { 0 } };
+        for stops in 2..=STOPS {
+            for eye in [1, stops] {
+                for own in -9i32..=9 {
+                    let mut h = hands();
+                    let mut s = Screen { stops, eye, focus: 0, text: 0, shift: false, all: false };
+                    for i in [A, A].into_iter().chain(vec![tab(own < 0); own.unsigned_abs() as usize]) {
+                        let Do::Send(e) = send(&mut h, i, now(T)) else { panic!() };
+                        s.take(&e);
+                    }
+                    while h.more_to_clear() {
+                        let events = h.clear(&now(T), |_| false);
+                        s.take(&events);
+                        h.cleared(true, true);
+                    }
+                    assert_eq!(s.text, 0, "{own} of {stops}, eye {eye}");
+                    // After more than one lap it can end beside the field.
+                    assert!(s.focus == 0 || own.unsigned_abs() as usize > stops, "{own} of {stops}, eye {eye}");
+                    // Somebody at the PC was in the field, or anywhere: then it is empty at least.
+                    let focus = own.unsigned_abs() as usize % stops;
+                    let mut s = Screen { stops, eye, focus, text: 5, shift: false, all: false };
+                    let mut h = hands();
+                    send(&mut h, A, now(T));
+                    h.pressed_here(T);
+                    while h.more_to_clear() {
+                        let events = h.clear(&now(T + THEIRS), |_| false);
+                        s.take(&events);
+                        h.cleared(true, true);
+                    }
+                    assert_eq!(s.text, 0, "{own} of {stops}, eye {eye}");
+                    assert!(focus != 0 || s.focus == 0, "{own} of {stops}, eye {eye}");
+                }
+            }
         }
     }
 

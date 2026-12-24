@@ -598,13 +598,14 @@ Glide.
   the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
   desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper also sends
   Escape, which says no to a prompt but leaves the lock screen's field as it is. After a new look it goes round all
-  buttons with Shift+Tab and does the same at each: 16 stops in one go, however many there are. None of these keys
-  presses a button. A prompt gets Escape again until it has gone, and never the round. While something else is open
-  above the field, it waits, and the next viewer gets no picture and no input until this is done. Otherwise the next
-  person at the PC could finish the password, or look at it with the eye beside the field. Caps Lock comes back at
-  the same time. The service gives the helper half a second for this before it ends it. If the helper hangs or
-  crashes, the letters stay in the field, as they do when someone walks away from the keyboard, until Windows goes
-  back to its clock.
+  buttons with Shift+Tab and does the same at each: 16 stops in one go, however many there are, and the same way
+  back. So the focus is in the field again if somebody typed there, or if only the viewer's own Tabs led away from
+  it: otherwise the next Enter would press another button. None of these keys presses a button. A prompt gets Escape
+  again until it has gone, and never the round. While something else is open above the field, it waits, and the next
+  viewer gets no picture and no input until this is done. Otherwise the next person at the PC could finish the
+  password, or look at it with the eye beside the field. Caps Lock comes back at the same time. The service gives
+  the helper half a second for this before it ends it. If the helper hangs or crashes, the letters stay in the
+  field, as they do when someone walks away from the keyboard, until Windows goes back to its clock.
 
   Somebody at the PC may be typing at the same time, and nothing tells their letters from the viewer's in the field.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
