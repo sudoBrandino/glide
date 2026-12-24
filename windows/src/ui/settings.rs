@@ -468,7 +468,7 @@ impl Settings {
         let s = &self.facts.signin;
         // Shown as it is; what isn't the user's to change stays out of the draft.
         let mut on = if s.enabled { self.draft.values.autostart } else { s.on };
-        if card.switch("signin", "Open Glide when I sign in", if s.note.is_empty() { "It waits in the notification area." } else { &s.note }, &mut on, s.enabled) {
+        if card.switch("signin", "Open Glide when I sign in", if s.note.is_empty() { "Its window opens." } else { &s.note }, &mut on, s.enabled) {
             self.draft.values.autostart = on;
         }
         card.end();

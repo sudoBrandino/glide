@@ -1068,12 +1068,12 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             # "Open Glide when I sign in": unattended (-Yes) it stays as it is.
             $config = Read-ViewerConfig
             $autostartNow = Get-Autostart $config
-            if (Confirm 'Open Glide when you sign in to Windows? (It waits in the notification area.)' $autostartNow) {
+            if (Confirm 'Open Glide when you sign in to Windows? (Its window opens.)' $autostartNow) {
                 Set-Autostart $true $exe
-                Ok 'opens at sign-in, in the notification area'
+                Ok 'opens at sign-in, with its window'
             } elseif ($Interactive -or (Get-ConfigValue $config 'open_at_signin') -isnot [bool]) {
                 Set-Autostart $false $exe
-                Ok 'does not open at sign-in (it still starts then while this computer can be controlled)'
+                Ok 'does not open at sign-in (while this computer can be controlled it still starts then, without a window)'
             }
 
             # 5. Start it. In the background first: the first start takes over a 0.7 setup (sign-in
