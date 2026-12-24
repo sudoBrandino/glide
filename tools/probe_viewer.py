@@ -9,8 +9,9 @@ Steps, separated by spaces (_ stands for a space in texts):
   wait:SECONDS  copy:TEXT  secret:TEXT  copy-png:FILE  clear  sound:on|off  key:USAGE[+USAGE...]  down:USAGE  up:USAGE  move:X,Y
   button:N (0 left, 1 right, 2 middle)  press:N  release:N  wheel:DX,DY
   display:N (of the last list, 0 = automatic)
+  with --files: send:PATH  pull (the files copied there)  paste (those it announced last)
 
---wav FILE writes the received sound. Pairing shows the code and asks whether it matches; --yes answers
+--files takes part in file transfers. What arrives is checked and reported, not saved. --wav FILE writes the received sound. Pairing shows the code and asks whether it matches; --yes answers
 for unattended tests of this viewer. The host still needs someone to confirm there.
 """
 import argparse, hashlib, json, os, socket, struct, sys, threading, time, wave
@@ -105,13 +106,14 @@ def main():
     ap.add_argument("--pair", action="store_true")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--no-privacy", action="store_true", help="like a viewer older than clipboard privacy")
+    ap.add_argument("--files", action="store_true", help="also transfer files")
     ap.add_argument("--wav", help="write the received sound here")
     ap.add_argument("--cursor", action="store_true", help="also print what the host says about the cursor")
     ap.add_argument("--video", help="write the received H.264 here")
     a = ap.parse_args()
     v = Viewer(a.host, load_key(a.key))
     v.handshake(a.pair, a.yes, "probe viewer")
-    caps = CAP_H264 | CAP_AUDIO_PCM | CAP_HOST_STATE | mh.CAP_CLIPBOARD | (0 if a.no_privacy else mh.CAP_CLIPBOARD_PRIVACY) | mh.CAP_DISPLAYS
+    caps = CAP_H264 | CAP_AUDIO_PCM | CAP_HOST_STATE | mh.CAP_CLIPBOARD | (0 if a.no_privacy else mh.CAP_CLIPBOARD_PRIVACY) | mh.CAP_DISPLAYS | (mh.CAP_FILES | mh.CAP_FILE_CLIP if a.files else 0)
     v.send(b"\x01" + struct.pack("<HIHHBB", gn.VERSION, caps, 1920, 1080, 0, 60) + gn.pstr("probe viewer"))
     v.sock.settimeout(0.2)
     t0, stop = time.monotonic(), threading.Event()
@@ -122,6 +124,71 @@ def main():
     place = lambda i: displays.index(i) + 1 if i in displays else i and f"id {i}"
     shapes, video = {}, open(a.video, "wb") if a.video else None
     sound = {"cfg": None, "seq": None, "pcm": bytearray(), "gaps": [], "last": None}
+
+    # Transfers: what comes in by id, what we send, and the files announced last.
+    coming, sending, clip = {}, {"id": 0, "acked": 0, "answer": None}, {"id": 0, "listed": 0}
+
+    def on_file(m):
+        kind, f = mh.file_decode(m)
+        if kind == "caps":
+            say("FileCaps", **f)
+        elif kind == "offer":
+            coming[f["id"]] = {"files": f["files"], "bytes": 0, "sha": hashlib.sha256()}
+            say("FileOffer", files=[(p, n) for p, n, _ in f["files"]])
+            v.send(mh.file_answer(f["id"], mh.ST_OK))
+        elif kind == "chunk" and f["id"] in coming:
+            c = coming[f["id"]]
+            c["bytes"] += len(f["data"])
+            c["sha"].update(f["data"])
+            v.send(mh.file_ack(f["id"], c["bytes"]))
+        elif kind == "end" and f["id"] in coming:
+            c = coming[f["id"]]
+            say("File", name=c["files"][f["index"]][0], intact=c["sha"].digest() == f["sha"], sha256=f["sha"].hex()[:16])
+            c["sha"] = hashlib.sha256()
+            if f["index"] + 1 == len(c["files"]):
+                v.send(mh.file_done(f["id"], len(c["files"])))
+                say("received", files=len(c["files"]), bytes=c["bytes"])
+                del coming[f["id"]]
+        elif kind == "answer":
+            sending["answer"] = f["status"]
+            say("FileAnswer", status=f["status"], detail=f["detail"])
+        elif kind == "ack":
+            sending["acked"] = f["bytes"]
+        elif kind == "done":
+            say("FileDone", files=f["files"])
+        elif kind == "cancel":
+            sending["answer"] = f["status"]
+            coming.pop(f["id"], None)
+            say("FileCancel", reason=f["status"], detail=f["detail"])
+        elif kind == "pull_result":
+            say("FilePullResult", status=f["status"], detail=f["detail"])
+        elif kind == "clip":
+            clip["id"] = f["clip"]
+            say("FileClip", clip=f["clip"], items=f["items"])
+        elif kind == "clip_listing":
+            say("FileClipListing", clip=f["clip"], status=f["status"], detail=f["detail"], files=[(p, n) for p, n, _ in f["files"]])
+            if f["status"] == mh.ST_OK:
+                clip["listed"] += 1
+                i = 0xC0000000 + clip["listed"]
+                coming[i] = {"files": f["files"], "bytes": 0, "sha": hashlib.sha256()}
+                v.send(mh.file_clip_fetch(i, f["clip"], 0))
+
+    def send_file(path):
+        with open(path, "rb") as f:
+            data = f.read()
+        sending.update(id=sending["id"] + 1, acked=0, answer=None)
+        i = sending["id"]
+        v.send(mh.file_offer(i, [(os.path.basename(path), len(data), int(os.stat(path).st_mtime * 1000))]))
+        while sending["answer"] is None and not stop.wait(0.01):
+            pass
+        for at in range(0, len(data), mh.FILE_CHUNK_MAX):
+            while at + mh.FILE_CHUNK_MAX - sending["acked"] > mh.FILE_SEND_WINDOW and sending["answer"] == mh.ST_OK and not stop.wait(0.001):
+                pass
+            if sending["answer"] != mh.ST_OK or stop.is_set():
+                return
+            v.send(mh.file_chunk(i, 0, at, data[at:at + mh.FILE_CHUNK_MAX]))
+        if sending["answer"] == mh.ST_OK:
+            v.send(mh.file_end(i, 0, hashlib.sha256(data).digest()))
 
     def on(m):
         t = m[0]
@@ -162,6 +229,8 @@ def main():
         elif t == 0x50:
             seq, text, png, privacy = mh.clip_decode_full(m, not a.no_privacy)
             say("Clipboard", seq=seq, text=short(text), png=png and len(png), privacy={None: None, 1: "concealed", 2: "clear"}[privacy])
+        elif 0x70 <= t <= 0x7F:
+            on_file(m)
         elif t == 0x60:
             c, rate, ch, n = struct.unpack("<BIBH", m[1:9])
             sound["cfg"], sound["seq"] = (c, rate, ch), None
@@ -222,6 +291,12 @@ def main():
             png = open(arg, "rb").read() if k == "copy-png" else None
             privacy = {"secret": mh.PRIVACY_CONCEALED, "clear": mh.PRIVACY_CLEAR}.get(k)
             v.send(mh.clip_encode(seq, arg_text if k in ("copy", "secret") else None, png, privacy))
+        elif k == "send":
+            send_file(arg)
+        elif k == "pull":
+            v.send(mh.file_pull())
+        elif k == "paste":
+            v.send(mh.file_clip_list(clip["id"]))
         elif k == "sound":
             v.send(bytes([0x62, arg == "on"]))
         elif k == "key":

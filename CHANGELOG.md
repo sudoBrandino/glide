@@ -22,6 +22,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
   `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard and choosing the display, in a window
   with the same bar and menu as on Windows. Tested with a Mac, not yet with a PC.
   [How to use it, and what doesn't work yet](docs/LINUX_HOST.md#control-another-computer).
+- Preview: a Linux computer being controlled takes files and folders, and gives those copied in its file
+  manager. Received ones go to `Glide` in the Downloads folder. While the computer is locked, nobody can fetch
+  them.
+  [More about files](docs/LINUX_HOST.md#files).
+- Preview: the picture of a Linux computer being controlled travels over UDP too, if the viewer can do that, and
+  its bitrate follows what the network can carry. The firewall needs no new rule.
 
 ### Changed
 

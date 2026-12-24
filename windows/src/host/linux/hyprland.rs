@@ -26,6 +26,11 @@ pub fn locked() -> Option<bool> {
     locked_in(&ask("j/locked")?)
 }
 
+/// Hyprland is this desktop.
+pub fn is_here() -> bool {
+    socket().is_some()
+}
+
 fn locked_in(answer: &str) -> Option<bool> {
     serde_json::from_str::<serde_json::Value>(answer).ok()?["locked"].as_bool()
 }
