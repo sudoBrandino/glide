@@ -600,18 +600,19 @@ Glide.
   Escape, which says no to a prompt but leaves the lock screen's field as it is. After a new look it goes round all
   buttons with Shift+Tab and does the same at each: 16 stops in one go, however many there are. None of these keys
   presses a button. A prompt gets Escape again until it has gone, and never the round. While something else is open
-  above the field, it waits, and the next viewer gets no picture and no input until this is done. Otherwise the next person at the PC could finish the
-  password, or look at it with the eye beside the field. Caps Lock comes back at the same time. The service gives the
-  helper half a second for this before it ends it. If the helper hangs or crashes, the letters stay in the field, as
-  they do when someone walks away from the keyboard, until Windows goes back to its clock.
+  above the field, it waits, and the next viewer gets no picture and no input until this is done. Otherwise the next
+  person at the PC could finish the password, or look at it with the eye beside the field. Caps Lock comes back at
+  the same time. The service gives the helper half a second for this before it ends it. If the helper hangs or
+  crashes, the letters stay in the field, as they do when someone walks away from the keyboard, until Windows goes
+  back to its clock.
 
-  Somebody at the PC may be typing at the same time, and nothing tells their letters from the viewer's in the field. So
-  the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the viewer's
-  Enter has sent all of it off since. It asks Windows when the last input was, at every look and right before it
-  clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count. The next
-  viewer waits that long, because it could look at their password with the eye. If no other viewer comes, there is no
-  helper that could clear the field later, and the letters stay with the person who is there. When they stay for this
-  reason, or because Windows didn't take the keys, the event log says so.
+  Somebody at the PC may be typing at the same time, and nothing tells their letters from the viewer's in the field.
+  So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
+  viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every look and right
+  before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count.
+  The next viewer waits that long, because it could look at their password with the eye. If no other viewer comes,
+  there is no helper that could clear the field later, and the letters stay with the person who is there. When they
+  stay for this reason, or because Windows didn't take the keys, the event log says so.
 - **What is typed doesn't stay in memory.** The three programs wipe every block of memory that they free, and the
   buffers of their pipes after each message. When one of them crashes, it ends itself before Windows can write a
   report with its memory. The installer also puts `glide-secure.exe` on Windows' list of programs that are left out of
