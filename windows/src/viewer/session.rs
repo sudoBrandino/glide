@@ -1726,6 +1726,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 platform.post(Event::Displays);
             }
             // Clipboard, files, security keys and USB devices.
+            NetEvent::StreamCaps(_) | NetEvent::StreamState { .. } | NetEvent::Stream(..) => {}
             NetEvent::Msg(m) => extras.incoming(m),
             NetEvent::Closed(reason) => {
                 let _ = ended_tx.send(SessionEvent::Closed(reason));
