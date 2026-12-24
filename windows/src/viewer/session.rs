@@ -1238,7 +1238,7 @@ fn both_round(
         Ok(conn) => return Attempt::Connected { conn, inbound: false },
         // Nobody there: the Mac may come to this PC.
         Err(e @ ConnectError::Io(_)) if !reached.load(Ordering::Relaxed) => e,
-        Err(e @ ConnectError::Away(_)) => e,
+        Err(e @ ConnectError::Away { .. }) => e,
         Err(e) => return Attempt::DialFailed(e),
     };
     match listener {

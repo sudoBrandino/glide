@@ -28,6 +28,13 @@ pub enum NoCall {
     Failed(String),
 }
 
+impl NoCall {
+    /// The computer itself answered.
+    pub fn shows_it_is_on(&self) -> bool {
+        matches!(self, NoCall::NotNow)
+    }
+}
+
 impl std::fmt::Display for NoCall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

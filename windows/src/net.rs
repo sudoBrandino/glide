@@ -615,8 +615,9 @@ pub enum ConnectError {
     /// A Mac connected to this unpaired PC to pair while this PC's inbound pairing window was
     /// closed (`pairing_gate`); `peer` is the IP it came from.
     InboundPairingClosed { peer: String },
-    /// Not at its address, and the call through the meeting point didn't come about either.
-    Away(crate::away::viewer::NoCall),
+    /// Not at its address, and the call through the meeting point didn't come about either. `silent`:
+    /// nothing answered at the address (`nobody_there`).
+    Away { why: crate::away::viewer::NoCall, silent: bool },
 }
 
 /// How to let the other computer accept a new one. It hasn't said what it is before the two are paired.
@@ -632,6 +633,16 @@ impl ConnectError {
     /// host's failed-attempt slots), so `try_substitutes` doesn't fall through on these.
     pub fn is_final(&self) -> bool {
         matches!(self, ConnectError::Rejected(_) | ConnectError::PairingCancelled | ConnectError::PairingFailed(_))
+    }
+
+    /// Nothing answered: the computer may be off or asleep. A refused connection is an answer.
+    pub fn nobody_there(&self) -> bool {
+        match self {
+            ConnectError::Resolve(_) => true,
+            ConnectError::Io(e) => e.kind() != std::io::ErrorKind::ConnectionRefused,
+            ConnectError::Away { why, silent } => *silent && !why.shows_it_is_on(),
+            _ => false,
+        }
     }
 
     /// The host doesn't accept this viewer's key (unknown / not paired): retrying without
@@ -679,7 +690,7 @@ impl ConnectError {
             ConnectError::Rejected(c) => format!("{host} rejected this viewer (code {c})"),
             ConnectError::PairingCancelled => "Pairing cancelled on this PC".into(),
             ConnectError::PairingFailed(s) => format!("Pairing failed: {s}"),
-            ConnectError::Away(e) => format!("Can't reach {host} at its address or through the server: {e}"),
+            ConnectError::Away { why: e, .. } => format!("Can't reach {host} at its address or through the server: {e}"),
             other => other.to_string(),
         }
     }
@@ -705,7 +716,7 @@ impl std::fmt::Display for ConnectError {
             ConnectError::Rejected(c) => write!(f, "host rejected the viewer (AuthResult {c})"),
             ConnectError::PairingCancelled => write!(f, "pairing cancelled by the user"),
             ConnectError::PairingFailed(s) => write!(f, "pairing failed: {s}"),
-            ConnectError::Away(e) => write!(f, "not at its address, and from away: {e}"),
+            ConnectError::Away { why: e, .. } => write!(f, "not at its address, and from away: {e}"),
             ConnectError::HostPairingClosed => write!(f, "the host's pairing window is closed (no pair request sent)"),
             ConnectError::InboundPairingClosed { peer } => write!(f, "{peer} asked to pair while this PC's inbound pairing window is closed"),
         }

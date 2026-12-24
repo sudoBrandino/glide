@@ -16,12 +16,23 @@ const HEAD_START: Duration = Duration::from_millis(700);
 const FIRST_REST: Duration = Duration::from_secs(3);
 const LONGEST_REST: Duration = Duration::from_secs(30);
 
+/// `worse` finds out about the address.
+fn no_call(why: NoCall) -> ConnectError {
+    ConnectError::Away { why, silent: true }
+}
+
 /// The error to show when neither way worked.
 fn worse(home: ConnectError, away: ConnectError, learned: bool) -> ConnectError {
     let answered = matches!(home, ConnectError::HostKeyChanged { .. } | ConnectError::Refused { .. } | ConnectError::HostIsV1 | ConnectError::Rejected(_));
     // A server that this computer uses, but maybe not the other one.
-    let guess = !learned && matches!(away, ConnectError::Away(NoCall::NotThere));
-    if !away.is_final() && (answered || guess) { home } else { away }
+    let guess = !learned && matches!(away, ConnectError::Away { why: NoCall::NotThere, .. });
+    if !away.is_final() && (answered || guess) {
+        return home;
+    }
+    match away {
+        ConnectError::Away { why, .. } => ConnectError::Away { why, silent: home.nobody_there() },
+        other => other,
+    }
 }
 
 /// Runs `home`, and `away` after `head_start` or once `home` has failed. Each on its own thread, which
@@ -115,7 +126,7 @@ impl Elsewhere {
         }
         if self.next.is_some_and(|t| Instant::now() < t) {
             return home(&turn).map_err(|e| match &self.last {
-                Some(why) if !e.is_final() => worse(e, ConnectError::Away(why.clone()), learned),
+                Some(why) if !e.is_final() => worse(e, no_call(why.clone()), learned),
                 _ => e,
             });
         }
@@ -127,7 +138,7 @@ impl Elsewhere {
             move || {
                 let (stream, carrier) = crate::away::viewer::call(&link, &auth.identity, &host, &cancel).map_err(|e| {
                     *why.lock().unwrap() = Some(e.clone());
-                    ConnectError::Away(e)
+                    no_call(e)
                 })?;
                 let done = Connection::from_stream_in_turn(stream, &auth, &hello, &turn);
                 match done {
@@ -201,7 +212,7 @@ mod tests {
         ConnectError::Io(std::io::ErrorKind::ConnectionRefused.into())
     }
     fn nobody() -> ConnectError {
-        ConnectError::Away(NoCall::NotThere)
+        no_call(NoCall::NotThere)
     }
     /// A handshake with this end.
     fn through(turn: &Turn, end: Result<u8, ConnectError>) -> Result<u8, ConnectError> {
@@ -261,13 +272,19 @@ mod tests {
     #[test]
     fn what_is_said_when_both_fail() {
         let both = |h: fn() -> ConnectError, a: fn() -> ConnectError, learned| race::<u8>(Arc::default(), move || Err(h()), move || Err(a()), 200 * MS, learned, || false).unwrap_err();
-        assert!(matches!(both(refused, nobody, true), ConnectError::Away(NoCall::NotThere)));
+        assert!(matches!(both(refused, nobody, true), ConnectError::Away { why: NoCall::NotThere, .. }));
         assert!(matches!(both(refused, nobody, false), ConnectError::Io(_)));
         let changed = || ConnectError::HostKeyChanged { pinned: [1; 32], presented: [2; 32] };
         assert!(matches!(both(changed, nobody, true), ConnectError::HostKeyChanged { .. }));
         let unknown = || ConnectError::Rejected(crate::protocol::AUTH_UNKNOWN_VIEWER);
         assert!(both(changed, unknown, true).is_unknown_viewer());
         assert!(both(unknown, nobody, true).is_unknown_viewer());
+        // Whether anything answered stays known: a computer that is asleep can be woken.
+        let silence = || ConnectError::Io(std::io::ErrorKind::TimedOut.into());
+        for learned in [true, false] {
+            assert!(both(silence, nobody, learned).nobody_there());
+            assert!(!both(refused, nobody, learned).nobody_there());
+        }
     }
 
     #[test]
