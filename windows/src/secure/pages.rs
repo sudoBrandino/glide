@@ -185,7 +185,23 @@ impl Pages {
         None
     }
 
-    /// After each look, with what `Watch` says of the time before it, and after what the service said. Until a code has been
+    /// Before anything that the person does counts: a key can come from what somebody has just seen elsewhere. What the service
+    /// has to hear.
+    pub fn seen(&mut self, seen: Seen, now: Instant) -> Vec<FromWindow> {
+        let mut say = vec![];
+        for mine in seen.changes {
+            if self.ready() {
+                say.extend((!self.over()).then_some(FromWindow::Screen { mine }));
+            } else if !mine {
+                // Nobody can say what that was. A program could show a false set-up with a code of its own, and be gone again.
+                say.extend(self.leave(Leave::Because(Over::Closed(Closed::Covered)), now));
+            }
+        }
+        say.extend(self.unwatched(seen.missed, now));
+        say
+    }
+
+    /// With what `Watch` says of the time without a look, and after what the service said. Until a code has been
     /// typed, that ends set-up. A code that was typed before belongs to the right computer, so that attempt goes on. But no
     /// other one may follow. Some: as in `leave`.
     pub fn unwatched(&mut self, missed: bool, now: Instant) -> Option<FromWindow> {
@@ -358,50 +374,47 @@ impl Pages {
 
 /// What the window finds out about the screen, and what the service knows of it. An administrator's program can't tell Windows'
 /// own desktop from one that a program closed to administrators. Only the service can, through its helper.
+///
+/// A thread of its own keeps it up to date, and the window takes what it has before anything that the person does counts.
 pub struct Watch {
-    /// The service has heard that something else is there.
-    told: bool,
+    mine: bool,
     /// Just before the last look.
     last: Instant,
+    seen: Seen,
 }
 
-/// The window looks about every 100 ms. Any program can keep all processors busy, so that the window has to wait. In a longer
-/// time than this, something else could have been on the screen that nobody has seen.
-const UNSEEN: Duration = Duration::from_millis(300);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Look {
-    Nothing,
-    Tell(FromWindow),
-    /// Set-up has to end.
-    Covered,
+/// What was on the screen since the window has asked last.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// Each time that something else came: false. And that the window's own desktop was back: true.
+    changes: Vec<bool>,
+    /// There was a longer time without a look.
+    missed: bool,
 }
+
+/// The thread looks about every 10 ms, and no program without an administrator's rights can keep it waiting *(at most 26 ms
+/// between two looks, Server 2022 and 2025)*. In a longer time than this, something else could have been there that nobody has
+/// seen.
+const UNSEEN: Duration = Duration::from_millis(100);
 
 impl Watch {
     /// `at`: the window's own desktop is on the screen since then.
     pub fn new(at: Instant) -> Self {
-        Self { told: false, last: at }
+        Self { mine: true, last: at, seen: Seen::default() }
     }
 
-    /// `mine`: the window's own desktop is on the screen. `ready`: the service hears what the window says. `before` and `after`:
-    /// when Windows was asked. The second answer: whether something can have been there since the last look, for
-    /// `Pages::unwatched`.
-    pub fn look(&mut self, mine: bool, ready: bool, (before, after): (Instant, Instant)) -> (Look, bool) {
-        let missed = after.duration_since(self.last) > UNSEEN;
+    /// `mine`: the window's own desktop is on the screen. `before` and `after`: when Windows was asked.
+    pub fn look(&mut self, mine: bool, before: Instant, after: Instant) {
+        self.seen.missed |= after.duration_since(self.last) > UNSEEN;
         self.last = before;
-        (self.tell(mine, ready), missed)
+        if mine != self.mine {
+            self.mine = mine;
+            self.seen.changes.push(mine);
+        }
     }
 
-    fn tell(&mut self, mine: bool, ready: bool) -> Look {
-        // Nobody can say what that was. A program could show a false set-up with a code of its own, and be gone again.
-        if !ready {
-            return if mine { Look::Nothing } else { Look::Covered };
-        }
-        if self.told != mine {
-            return Look::Nothing;
-        }
-        self.told = !mine;
-        Look::Tell(FromWindow::Screen { mine })
+    pub fn take(&mut self) -> Seen {
+        std::mem::take(&mut self.seen)
     }
 }
 
@@ -555,17 +568,29 @@ mod tests {
         assert_eq!(with(1, 0).before().len(), 1);
     }
 
-    /// Whatever is on the screen before the service answers must not be forgotten, however short it was.
+    /// However short it was, and also if the window was busy with something else.
     #[test]
-    fn something_else_on_the_screen_is_told_or_ends_it() {
-        let (gone, back) = (Look::Tell(FromWindow::Screen { mine: false }), Look::Tell(FromWindow::Screen { mine: true }));
-        // The service is there: at once, and once.
+    fn whatever_was_on_the_screen_is_told_or_ends_it() {
         let now = Instant::now();
+        let screen = |mine| FromWindow::Screen { mine };
         let mut w = Watch::new(now);
-        let mut look = |mine, ready| w.look(mine, ready, (now, now)).0;
-        assert_eq!([look(true, false), look(true, true), look(false, true), look(false, true), look(true, true), look(true, true)], [Look::Nothing, Look::Nothing, gone, Look::Nothing, back, Look::Nothing]);
-        // It hasn't answered yet: nobody could say what is there.
-        assert_eq!(Watch::new(now).look(false, false, (now, now)), (Look::Covered, false));
+        for mine in [true, false, false, true, true, false, true] {
+            w.look(mine, now, now);
+        }
+        let mut p = open();
+        assert_eq!(p.seen(w.take(), now), [screen(false), screen(true), screen(false), screen(true)]);
+        assert!(!p.over(), "the service says what follows from that");
+        // Once each.
+        w.look(true, now, now);
+        assert_eq!((p.seen(w.take(), now), w.take()), (vec![], Seen::default()));
+        // The service hasn't answered yet: nobody could say what is there.
+        let mut p = Pages::default();
+        w.look(true, now, now);
+        assert_eq!((p.seen(w.take(), now), p.over()), (vec![], false));
+        w.look(false, now, now);
+        w.look(true, now, now);
+        assert_eq!((p.seen(w.take(), now), p.over(), p.covered()), (vec![], true, true));
+        assert_eq!(p.page().text, [Part::Own(over(Over::Closed(Closed::Covered)).into())]);
     }
 
     /// A program can keep the window waiting, and be on the screen just then.
@@ -574,12 +599,18 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut w = Watch::new(start);
-        // From just before one look to just after the next: also if the window had to wait in the middle of one.
-        for (before, after, missed) in [(100, 100, false), (400, 400, false), (650, 701, true), (900, 950, false), (1000, 1201, true), (1300, 1300, false), (1601, 1601, true), (1700, 1700, false)] {
-            assert_eq!(w.look(true, true, (at(before), at(after))), (Look::Nothing, missed), "{before}");
+        // From just before one look to just after the next: also if it had to wait in the middle of one.
+        for (before, after, missed) in [(10, 10, false), (110, 110, false), (180, 211, true), (250, 280, false), (300, 351, true), (400, 400, false), (501, 501, true), (520, 520, false)] {
+            w.look(true, at(before), at(after));
+            assert_eq!(w.take(), Seen { changes: vec![], missed }, "{before}");
         }
-        // What is there is told all the same.
-        assert_eq!(w.look(false, true, (at(3000), at(3000))), (Look::Tell(FromWindow::Screen { mine: false }), true));
+        // Until the window asks, it isn't forgotten. What is there is told all the same.
+        for (ms, mine) in [(1000, false), (1010, true), (1020, true)] {
+            w.look(mine, at(ms), at(ms));
+        }
+        let seen = w.take();
+        assert_eq!(seen, Seen { changes: vec![false, true], missed: true });
+        assert_eq!(open().seen(seen, start), [FromWindow::Screen { mine: false }, FromWindow::Screen { mine: true }, FromWindow::Cancel]);
     }
 
     #[test]

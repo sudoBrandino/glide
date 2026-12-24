@@ -424,10 +424,12 @@ it says so instead of showing an empty one. While they are off it says only that
     bring up a prompt for an administrator, and show its copy right before or after. So a Ctrl+Alt+Del that comes too early
     ends set-up too, and so does the prompt of another program. The person can start again. The window ends it itself
     until the service answers, and after that the service does.
-  - The window looks with every message, and at least about every 100 ms. Any program can keep all processors busy, so that the
-    window has to wait, and show its copy just then. So more than 300 ms without a look count like something else on the
-    screen. While the codes are compared, the attempt goes on, but no other one may follow it. The window has a high
-    priority, so that a PC that is only busy doesn't end set-up *(tests on Server 2022 and 2025)*.
+  - A thread of the window does nothing but look, about every 10 ms, and what it has seen counts before the next key or click.
+    Any program can keep all processors busy with threads of the highest ordinary priority, and show its copy just then. A
+    thread with that same priority then waits up to 200 ms each time, and one with a normal priority for seconds. So the thread
+    has a real-time priority, which only administrators can give: at most 26 ms between two looks, whatever ran beside it
+    *(measured on Server 2022 and 2025)*. More than 100 ms count like something else on the screen. While the codes are
+    compared, the attempt goes on then, but no other one may follow it.
   - **While the codes are compared,** the helper has to see `Winlogon` before the window is back. If it saw anything else
     before that, or for more than a second after it, or nobody could tell for ten seconds, set-up is over. If the window can
     open the other desktop itself, it is over at once. Once the window was off the screen, an attempt that

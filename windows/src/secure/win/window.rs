@@ -10,14 +10,14 @@ use super::lib::library;
 use super::line::shown_name;
 use super::{failed, files, log, scm, start, wide, wts, Result, BROKER, PIPE_C, SYSTEM_SID};
 use crate::secure::letters::readable;
-use crate::secure::pages::{repeats, Held, Leave, Look, Over, Page, Pages, Part, Tick, Watch};
+use crate::secure::pages::{repeats, Held, Leave, Over, Page, Pages, Part, Tick, Watch};
 use crate::secure::pipe_b::SIZE;
 use crate::secure::pipe_c::{Closed, FromWindow, ToWindow, VERSION};
 use crate::secure::pointer;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -26,7 +26,7 @@ use windows::Win32::Security::Authorization::SE_WINDOW_OBJECT;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::*;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess, SetPriorityClass, WaitForSingleObject, HIGH_PRIORITY_CLASS, INFINITE};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass, SetPriorityClass, SetThreadPriority, WaitForSingleObject, INFINITE, REALTIME_PRIORITY_CLASS, THREAD_PRIORITY, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_TIME_CRITICAL};
 use windows::Win32::UI::Accessibility::FILTERKEYS;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
@@ -114,8 +114,10 @@ const CONNECT: Duration = Duration::from_secs(15);
 /// One that hangs takes the connection and says nothing.
 const READY: Duration = Duration::from_secs(20);
 const PATIENCE: Duration = Duration::from_secs(2);
-/// How often it looks what is on the screen, in ms.
-const LOOK: u32 = 100;
+/// How often the window asks what was on the screen, in ms.
+const ASK: u32 = 100;
+/// How often the thread for that looks.
+const LOOK: Duration = Duration::from_millis(10);
 /// When nothing more can come, the window closes by itself after so long: nobody can use the PC from away meanwhile.
 const LINGER: Duration = Duration::from_secs(300);
 /// And after so long when the user's desktop is there again: then nobody can read any more why it is over. Not while Windows'
@@ -765,11 +767,17 @@ impl Ui {
 
 /// The second process, which was started on its own desktop.
 pub fn show() -> Result<bool> {
-    // Other programs that keep the PC busy shouldn't end set-up. What they can do all the same, `Watch` notices.
+    // Only an administrator's program gets this one, so no other can keep it waiting. If Windows refuses, it takes the next lower
+    // one without a word, and `Watch` still notices what somebody does with that.
     // SAFETY: this process.
-    if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) } {
-        log(BROKER, &format!("Set-up: priority: {e}"));
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), REALTIME_PRIORITY_CLASS);
+        if GetPriorityClass(GetCurrentProcess()) != REALTIME_PRIORITY_CLASS.0 {
+            log(BROKER, "Set-up: Windows gave the window no real-time priority.");
+        }
     }
+    // The window itself has no hurry.
+    priority(THREAD_PRIORITY_IDLE);
     let mut ui = Ui::new()?;
     let user = ui.user;
     // SAFETY: no pointers. The thread keeps this desktop.
@@ -791,6 +799,7 @@ pub fn show() -> Result<bool> {
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    let watch = watch(user, own, there)?;
     // SAFETY: this thread made the window.
     let _ = unsafe { (user.SetForegroundWindow)(ui.window) };
     let (to, from) = channel();
@@ -799,10 +808,45 @@ pub fn show() -> Result<bool> {
     } else {
         pages.stop(Over::Closed(Closed::Policy));
     }
-    let result = messages(&mut ui, &mut pages, (own, &own_name, there), from);
+    let result = messages(&mut ui, &mut pages, (own, &own_name, &watch), from);
     // Not now? The process that waits for this one tries again.
     give_back(user, own);
     result.map(|_| pages.allowed())
+}
+
+/// Of this thread, within that of the program.
+fn priority(p: THREAD_PRIORITY) {
+    // SAFETY: this thread.
+    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), p) } {
+        log(BROKER, &format!("Set-up: priority: {e}"));
+    }
+}
+
+/// Looks what is on the screen until nobody asks any more, on a thread that does nothing else. `there`: this desktop is on the
+/// screen since then.
+fn watch(user: User32, own: HDESK, there: Instant) -> Result<Arc<Mutex<Watch>>> {
+    let watch = Arc::new(Mutex::new(Watch::new(there)));
+    let (w, own) = (Arc::downgrade(&watch), own.0 as usize);
+    let run = move || {
+        priority(THREAD_PRIORITY_TIME_CRITICAL);
+        while let Some(w) = w.upgrade() {
+            look(&w, user, HDESK(own as *mut c_void));
+            drop(w);
+            std::thread::sleep(LOOK);
+        }
+    };
+    std::thread::Builder::new().name("screen".into()).spawn(run).map_err(|e| format!("thread: {e}"))?;
+    Ok(watch)
+}
+
+/// Whether this desktop is on the screen now, and all that was there since the last `take`.
+fn look(watch: &Mutex<Watch>, user: User32, own: HDESK) -> bool {
+    // First, so that the looks of both threads stay in order.
+    let mut w = watch.lock().unwrap_or_else(PoisonError::into_inner);
+    let before = Instant::now();
+    let mine = on_screen(user, own);
+    w.look(mine, before, Instant::now());
+    mine
 }
 
 fn listen(user: User32, window: HWND, to: Sender<Heard>) -> Result<()> {
@@ -819,14 +863,14 @@ fn listen(user: User32, window: HWND, to: Sender<Heard>) -> Result<()> {
     std::thread::Builder::new().name("service".into()).spawn(run).map(drop).map_err(|e| format!("thread: {e}"))
 }
 
-/// Until the person closes the window. With its desktop, what that is called, and since when it is on the screen.
-fn messages(ui: &mut Ui, pages: &mut Pages, (own, own_name, there): (HDESK, &str, Instant), from: Receiver<Heard>) -> Result<()> {
+/// Until the person closes the window. With its desktop, what that is called, and what was on the screen.
+fn messages(ui: &mut Ui, pages: &mut Pages, (own, own_name, watch): (HDESK, &str, &Mutex<Watch>), from: Receiver<Heard>) -> Result<()> {
     let user = ui.user;
     // SAFETY: this thread made the window.
-    if unsafe { (user.SetTimer)(ui.window, 1, LOOK, std::ptr::null()) } == 0 {
+    if unsafe { (user.SetTimer)(ui.window, 1, ASK, std::ptr::null()) } == 0 {
         return Err(failed("a timer"));
     }
-    let (start, mut watch) = (Instant::now(), Watch::new(there));
+    let start = Instant::now();
     let (mut conn, mut over, mut unread): (Option<Arc<Conn>>, Option<Instant>, Option<Instant>) = (None, None, None);
     loop {
         ui.show(pages.page())?;
@@ -865,21 +909,12 @@ fn messages(ui: &mut Ui, pages: &mut Pages, (own, own_name, there): (HDESK, &str
         }
         let (mut say, mut close) = (vec![], false);
         // With every message, and before it counts: a key can come from what somebody has just seen elsewhere.
-        let before = Instant::now();
-        let mine = on_screen(user, own);
-        let (look, missed) = watch.look(mine, pages.ready(), (before, Instant::now()));
-        if !pages.over() {
-            let covered = Leave::Because(Over::Closed(Closed::Covered));
-            match look {
-                Look::Nothing => {}
-                Look::Tell(m) => say.push(m),
-                Look::Covered => say.extend(pages.leave(covered, before)),
-            }
-            // One that it can open is neither Windows' own nor, a moment later, this one.
-            if !mine && elsewhere(user, own_name) {
-                say.extend(pages.leave(covered, before));
-            }
-            say.extend(pages.unwatched(missed, before));
+        let mine = look(watch, user, own);
+        let (seen, now) = (watch.lock().unwrap_or_else(PoisonError::into_inner).take(), Instant::now());
+        say.extend(pages.seen(seen, now));
+        // One that it can open is neither Windows' own nor, a moment later, this one.
+        if !pages.over() && !mine && elsewhere(user, own_name) {
+            say.extend(pages.leave(Leave::Because(Over::Closed(Closed::Covered)), now));
         }
         // SAFETY: a valid structure, and this thread's own window.
         unsafe {

@@ -700,10 +700,11 @@ try {
     function Press([string]$Keys) { Start-Sleep -Milliseconds 1300; $null = Probe admin 'set-up-keys', $Keys }
     function Get-Screen { (Probe admin 'on-screen')[0] }
     # A program with the user's ordinary rights shows a desktop of its own for less than a second. Then Windows goes back.
-    # `-Busy`: meanwhile it keeps every processor busy, with the highest priority that it may take. Then nobody else can look.
-    function Show-ShortCover([switch]$Busy) {
+    # `-Busy all`: meanwhile it keeps every processor busy, with the highest priority that it may take. `-Busy pulse`: it shows
+    # it only for a fraction of a second, and keeps them busy just then.
+    function Show-ShortCover([string]$Busy) {
         $out = "$work\short-cover.txt"
-        if ($Busy) { New-Item "$work\busy.txt" | Out-Null }
+        if ($Busy) { [IO.File]::WriteAllText("$work\busy.txt", $Busy) }
         Remove-Item $out, "$work\cover.txt" -ErrorAction SilentlyContinue
         Copy-Item "$work\secure-probe.exe" $program
         $a = New-ScheduledTaskAction -Execute "$program\secure-probe.exe" -Argument "$work\cover.txt short-cover $((Get-Process -Id $PID).SessionId)"
@@ -890,24 +891,26 @@ try {
     Press '$'
     Check 'then it goes' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5) $w.ExitCode
 
-    # The same, and it keeps the window from looking meanwhile. A PC that is only busy ends nothing.
-    Set-Off
-    $w = Start-SetUp
-    $null = Wait-Page 'Waiting' 'waiting'
-    $p = Start-Pairing
-    $null = Wait-Page 'What may this computer do' 'asks'
-    $c = Start-Probe admin 'busy', '5'
-    $null = $c.Process.WaitForExit(20000)
-    $r = Wait-Page 'What may this computer do' 'asks'
-    Check 'a PC that is busy for a while ends no set-up' ($r -match 'What may this computer do' -and (Peek-Probe $c) -contains 'done') ($r + (Peek-Probe $c))
-    $c = Show-ShortCover -Busy
-    $r = Wait-Page 'Something else was on the screen|so busy for a moment' 'covered-busy'
-    Check 'nor can it hide behind a busy PC' ($r -match 'Something else was on the screen|so busy for a moment' -and $c -contains 'covered: true' -and $c -contains 'priority: true true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
-    Write-Host "    it says: $($r -match 'Something else was on the screen|so busy for a moment')"
-    Check 'nobody is allowed then' (-not ($r -match '^Edit') -and -not (Get-Allowed).Count) $r
-    if (-not $p.Process.HasExited) { $p.Process.Kill() }
-    Press '$'
-    Check 'then it goes' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5) $w.ExitCode
+    # The same, and it tries to keep the window from looking meanwhile. A PC that is only busy ends nothing.
+    foreach ($how in 'all', 'pulse') {
+        Set-Off
+        $w = Start-SetUp
+        $null = Wait-Page 'Waiting' 'waiting'
+        $p = Start-Pairing
+        $null = Wait-Page 'What may this computer do' 'asks'
+        $c = Start-Probe admin 'busy', '5'
+        $null = $c.Process.WaitForExit(20000)
+        $r = Wait-Page 'What may this computer do' 'asks'
+        Check 'a PC that is busy for a while ends no set-up' ($r -match 'What may this computer do' -and (Peek-Probe $c) -contains 'done') ($r + (Peek-Probe $c))
+        $c = Show-ShortCover -Busy $how
+        $r = Wait-Page 'Something else was on the screen' "covered-busy-$how"
+        Check "nor can it hide behind a busy PC ($how)" ($r -match 'Something else was on the screen' -and $c -contains 'covered: true' -and $c -contains 'priority: true true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
+        Check 'nobody is allowed then' (-not ($r -match '^Edit') -and -not (Get-Allowed).Count) $r
+        if (-not $p.Process.HasExited) { $p.Process.Kill() }
+        Press '$'
+        Check 'then it goes' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5) $w.ExitCode
+    }
+    Check 'the window has the priority that no such program can take' (-not ((Get-Log) -match 'real-time priority'))
 
     # The window crashes while it says that the computer is allowed.
     Set-Off
