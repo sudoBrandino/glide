@@ -186,7 +186,9 @@ jobs:
     # architecture-specific parts. Pushes to main and releases (release.yml) build on arm64, which
     # is what Glide ships.
     runs-on: ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
-    timeout-minutes: 45
+    # A Mac that dies in the middle of a job counts as running until this is over (GitHub adds 10
+    # minutes); ci-retry.yml then starts the job again. The slowest good run took 23 minutes.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
