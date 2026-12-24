@@ -1873,7 +1873,7 @@ pub(crate) mod tests {
     #[test]
     fn a_bulk_message_can_be_taken_back_while_it_waits() {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let s = Sender::with_writer(Box::new(SlowLink::new(log.clone(), Arc::default(), 0)), None, Sealer::new(&[1; 32]));
+        let s = Sender::with_writer(Box::new(SlowLink::new(log.clone(), Arc::default(), 0)), None, Sealer::new(&crate::handshake::random32()));
         assert!(s.send_bulk_plaintext_if(&[1], || true).unwrap());
         assert!(!s.send_bulk_plaintext_if(&[1], || false).unwrap());
         s.urgent.fetch_add(1, Ordering::SeqCst);
