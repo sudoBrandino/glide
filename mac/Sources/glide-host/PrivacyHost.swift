@@ -360,14 +360,17 @@ enum CaptureCover {
         for p in running { Task { try? await p.coverChanged() } }
     }
 
-    /// Changes the captures that run now. Says why not all of them could be.
+    /// Changes the captures that run now, all at once: there can be one for every display. Says why not all
+    /// of them could be.
     static func apply(within limit: TimeInterval) -> String? {
         let done = DispatchSemaphore(value: 0)
         let problem = Locked<String?>(nil)
         let all = running
         Task {
-            for p in all {
-                do { try await p.coverChanged() } catch { problem.value = error.localizedDescription }
+            await withTaskGroup(of: Void.self) { group in
+                for p in all {
+                    group.addTask { do { try await p.coverChanged() } catch { problem.value = error.localizedDescription } }
+                }
             }
             done.signal()
         }
