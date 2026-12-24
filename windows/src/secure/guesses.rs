@@ -23,6 +23,8 @@ const MOST: u32 = 8;
 /// If the PC is still locked after so long, Windows has said no. Until then the event log doesn't count a try as a wrong
 /// one, unless the next input shows it earlier. In ms.
 const ANSWER: Tick = 30_000;
+/// The message about a wrong password goes by itself when the clock comes back, after about 30 seconds. In ms.
+const MESSAGE: Tick = 20_000;
 /// One try is forgotten in this time. In ms.
 const FORGET: Tick = LONGEST;
 
@@ -72,7 +74,7 @@ impl Guesses {
         if now < e.until {
             return Err((e.until - now).div_ceil(1000).try_into().unwrap_or(u16::MAX));
         }
-        let message = std::mem::take(&mut e.message);
+        let message = std::mem::take(&mut e.message) && now.saturating_sub(e.since) < MESSAGE;
         let sent = match *input {
             Input::KeyPress { usage: 0x28 | 0x58, .. } | Input::Click { .. } => true,
             Input::KeyPress { usage: 0x2C, .. } => e.moved,
@@ -88,8 +90,8 @@ impl Guesses {
             return Ok(());
         }
         // The lock screen sends off an empty field too, and Windows counts it as a wrong password. A click can be anywhere,
-        // and at a prompt Enter is the answer to a question.
-        let empty = !message && e.locked == Some(true) && !matches!(input, Input::Click { .. });
+        // and at a prompt Enter is the answer to a question. As long as nobody has looked, it can be the lock screen.
+        let empty = !message && e.locked != Some(false) && !matches!(input, Input::Click { .. });
         if !std::mem::take(&mut e.typed) && !empty {
             return Ok(());
         }
@@ -304,8 +306,13 @@ mod tests {
         ] {
             assert_eq!(tries(&inputs), n, "{what}");
         }
+        // The message is gone by itself. And nobody has looked yet.
+        let mut g = Guesses::default();
+        [T, T, T + 1, T + 1 + MESSAGE].iter().for_each(|at| g.input(1, &ENTER, *at).unwrap());
+        assert_eq!(g.sessions[&1].tries, 3);
         // At a prompt.
-        let mut g = locked();
+        let mut g = Guesses::default();
+        g.input(1, &Input::Pointer { x: 1, y: 1 }, T).unwrap();
         g.look(1, Some(false), T);
         [ENTER, key(0x2B), key(0x2C), ENTER, ENTER].iter().for_each(|i| g.input(1, i, T).unwrap());
         assert_eq!(g.sessions[&1].tries, 0);
