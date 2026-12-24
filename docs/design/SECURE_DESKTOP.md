@@ -325,7 +325,17 @@ waiting times make that hard to use, but don't exclude it.
 - **What the service reports about a screen counts for one connection of one Mac.** Each gets a new number,
   and the service repeats it. A report for the Mac before, or one that was on its way when the Mac changed,
   says nothing. Until the service has looked for this one, the screen is unknown.
-- The set-up window talks to the service over a third pipe that accepts elevated administrators only.
+- **The set-up window** talks to the service over a third pipe that accepts elevated administrators only. In the
+  token of an administrator's ordinary programs that group only forbids, and the pipe has the label for high
+  integrity as well. It takes one window at a time.
+  - The window hears the Mac's name and which step comes next, never the code. It sends the code that the person
+    typed, once for each attempt, and the permissions they chose.
+  - The service takes the account from Windows. It opens set-up only for the session at the PC's screen, unlocked,
+    and ends it when that session is locked, somebody else is at the screen, a policy forbids it, the broker or the
+    window goes, or nobody asks for ten minutes.
+  - The Mac is on the list only once the file is written. If anything ends before that, the entry is taken back, and
+    an older one of the same Mac stays as it was.
+  - Another program that has the name of this pipe first stops only set-up. The event log says so.
 - **The broker's process can be opened by the service alone,** and only to pass a handle to it. The broker sets that
   itself when it starts, for the SID of the service `GlideSecure`: whoever may copy handles can take over the whole
   process, so SYSTEM in general doesn't get this right. Administrators with the debug privilege can always do it.
@@ -429,8 +439,21 @@ later collect the password typed there. So the window asks the person to press *
 screen, where the user's programs can't draw, the helper shows "Glide: *Studio Mac*", and on a line of its
 own the code of the broker's connection: `973 429`. The person compares it with the Mac and confirms
 there. Only then does the Mac store the broker's key. Without the line or with another code, the answer
-is *Doesn't match*, and nothing is stored. This happens once per Mac. In CI the line shows over that
+is *Doesn't match*, and nothing is stored. This happens once per Mac. In CI the code shows over that
 screen. *(Windows 11: real PC.)*
+
+The user's programs can't draw there, but they can change what everything in the session draws with:
+- **Letters.** Every program can take Windows' own fonts away and add a "Segoe UI" that shows other digits. That is what
+  the protected desktop then draws with too *(CI, Server 2022 and 2025)*. So Glide brings its own letters. Windows finds a font only by its name, and
+  Glide gives it a random one each time. If Windows takes another font all the same, nothing is shown. Only a name with
+  letters that Glide's font doesn't have is drawn with Windows' own, and it is cut off at the edges of its place.
+- **The pointer** can be as large as the whole code, with another one on it *(CI, Server 2022; the machine with 2025 has no
+  pointer)*. So during the comparison everything around the
+  code is covered by a window that shows no pointer. Clicks do nothing there; Esc leads back.
+- **Colours** can be the same for letters and background. Glide uses its own.
+
+A policy that blocks fonts from outside `C:\Windows\Fonts` also blocks Glide's. Then the helper stops, and the event log says
+why.
 
 A copy of the set-up window on the normal desktop gains nothing: a code typed there allows nothing on
 the PC, and a false "Done" doesn't get past the last step. The Mac's name is its own claim; the code is
@@ -697,6 +720,9 @@ Glide.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
   viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every look and right
   before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count.
+  A busy PC can set that time late. If it isn't there right after Glide's own keys, the first new one within a second
+  counts as Glide's. A key
+  from the PC is missed that way only if both fall between two looks, and the next one counts.
   The next viewer waits that long, because it could look at their password with the eye. It gets nothing for as long
   as somebody goes on typing. If no other viewer comes, there is no helper that could clear the field later, and the
   letters stay with the person who is there. When they stay for this reason, or because Windows didn't take the keys,
@@ -958,9 +984,6 @@ stays behind the build switch that keeps the feature out of releases.
 Left for the later parts by the security review of 2.3:
 - **2.5:** a Mac that gets no picture because somebody may be typing at the PC, or because the field isn't clean yet,
   has to say so. Now it only looks as if nothing happened.
-- **2.4 or later:** the event log gets a line when the wait for the empty field to be drawn takes more than ten seconds.
-  And the first new time from Windows after Glide's own keys counts as Glide's, so that a slow PC doesn't look like
-  somebody at the keyboard.
 - **2.6:** an upgrade that deletes the service's registry entry deletes the notes under it: a PC that was unlocked from
   away would stay open, and letters in a field would be forgotten. Either the notes go to a key of their own that
   only administrators and SYSTEM can write, or the old version locks before it is removed.
@@ -971,8 +994,8 @@ Left for the later parts by the security review of 2.3:
 - **Before a release:** an allowed Mac that has the PC locked again and again on purpose ([Consent](#consent)).
   Refusing it for 15 minutes after two such locks in a row covers only a Mac that has gone when the PC is unlocked. One
   that stays until then looks just like somebody with a bad connection, who must not be refused.
-- **Before a release:** clicks on the arrow of an empty field. Windows most likely counts each as a wrong password, as
-  it does with Enter, and the service can't tell them from a click anywhere else. The same goes for Space on the arrow
+- **Before a release:** clicks on the arrow of an empty field. Windows counts each as a wrong password, as
+  it does with Enter *(VM with Windows Server 2025)*, and the service can't tell them from a click anywhere else. The same goes for Space on the arrow
   right after a try. So a Mac that is allowed to unlock can still lock the account for ten minutes on purpose. To see
   that, the service has to ask Windows for its own count. For Microsoft and domain accounts that may not be there to
   read, so there has to be another way as well, such as only a few such clicks in ten minutes.

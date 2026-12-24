@@ -3,8 +3,10 @@
 //! those on pipe B, and what the helper says about a window's program, the service looks up itself.
 
 use super::hands::Left;
+use super::redraw::Slow;
 use super::helper::{Program, View};
 use super::pipe_b::{Put, Take, Tick, SIZE};
+use super::pipe_c::CODES;
 use super::wire::{Input, Malformed, Why};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +26,8 @@ pub enum FromHelper {
     /// To the last `Clear` or `End`, which had this number: whether the field has nothing any more that a viewer typed
     /// before it. Again when it becomes true later.
     Clean { n: u32, clean: bool },
+    /// The next viewer waits long for the field to be drawn again. For the event log.
+    Slow(Slow),
 }
 
 /// What is in the field when a viewer comes.
@@ -40,7 +44,7 @@ pub enum Before {
 
 /// A text, or its start if it is longer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Text([u8; 200]);
+pub struct Text(pub(super) [u8; 200]);
 
 impl Text {
     pub fn new(text: &str) -> Text {
@@ -77,6 +81,9 @@ pub enum ToHelper {
     End(u32),
     /// The service presses a key now, to bring up the password field. That isn't somebody at the PC.
     Pressing,
+    /// Set-up: show this viewer's name and this code on the Ctrl+Alt+Del screen, where no program of the user can draw. None:
+    /// not any more.
+    Code(Option<(Text, u32)>),
 }
 
 impl FromHelper {
@@ -97,6 +104,8 @@ impl FromHelper {
             FromHelper::KeyHeld(usage) => Put::new(5).u16(usage),
             FromHelper::Left(why) => Put::new(6).bytes(&[why as u8]),
             FromHelper::Clean { n, clean } => Put::new(7).u32(n).bytes(&[clean as u8]),
+            FromHelper::Slow(Slow::Waiting(s)) => Put::new(8).u32(s),
+            FromHelper::Slow(Slow::Took(s)) => Put::new(9).u32(s),
         }
         .0
     }
@@ -143,6 +152,8 @@ impl FromHelper {
                 2 => Left::DidntWork,
                 _ => return Err(Malformed("reason")),
             }),
+            8 => FromHelper::Slow(Slow::Waiting(t.u32())),
+            9 => FromHelper::Slow(Slow::Took(t.u32())),
             7 => FromHelper::Clean {
                 n: t.u32(),
                 clean: match t.u8() {
@@ -169,6 +180,8 @@ impl ToHelper {
             ToHelper::Clear { n, before } => Put::new(6).u32(n).bytes(&[before as u8]),
             ToHelper::End(n) => Put::new(7).u32(n),
             ToHelper::Pressing => Put::new(8),
+            ToHelper::Code(None) => Put::new(9),
+            ToHelper::Code(Some((name, code))) => Put::new(10).u32(code).text(&name),
         }
         .0
     }
@@ -192,6 +205,11 @@ impl ToHelper {
             },
             7 => ToHelper::End(t.u32()),
             8 => ToHelper::Pressing,
+            9 => ToHelper::Code(None),
+            10 => match t.u32() {
+                code if code < CODES => ToHelper::Code(Some((t.text(), code))),
+                _ => return Err(Malformed("code")),
+            },
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -213,12 +231,12 @@ mod tests {
             View::Open { program: Program::Lock, pid: 99, prompt: u64::MAX },
             View::Open { program: Program::Prompt, pid: 99, prompt: 1 },
         ];
-        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Text::new("no room")), FromHelper::Dropped, FromHelper::KeyHeld(0x28), FromHelper::Left(Left::SomebodyIsThere), FromHelper::Left(Left::DidntWork), FromHelper::Clean { n: 7, clean: true }, FromHelper::Clean { n: u32::MAX, clean: false }]) {
+        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Text::new("no room")), FromHelper::Dropped, FromHelper::KeyHeld(0x28), FromHelper::Left(Left::SomebodyIsThere), FromHelper::Left(Left::DidntWork), FromHelper::Clean { n: 7, clean: true }, FromHelper::Clean { n: u32::MAX, clean: false }, FromHelper::Slow(Slow::Waiting(10)), FromHelper::Slow(Slow::Took(u32::MAX))]) {
             assert_eq!(FromHelper::decode(&m.encode()), Ok(m));
         }
         assert_eq!(Text::new("no room").to_string(), "no room");
         assert_eq!(Text::new(&"é".repeat(300)).to_string(), "é".repeat(100));
-        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken, ToHelper::DropSeen, ToHelper::Clear { n: 1, before: Before::Nothing }, ToHelper::Clear { n: u32::MAX, before: Before::Known }, ToHelper::Clear { n: 3, before: Before::LeftOver }, ToHelper::End(4), ToHelper::Pressing, ToHelper::Viewer(Text::new("Studio Mac")), ToHelper::Input { prompt: 9, at: 7, input: Input::KeyPress { usage: 4, modifiers: 8 } }] {
+        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken, ToHelper::DropSeen, ToHelper::Clear { n: 1, before: Before::Nothing }, ToHelper::Clear { n: u32::MAX, before: Before::Known }, ToHelper::Clear { n: 3, before: Before::LeftOver }, ToHelper::End(4), ToHelper::Pressing, ToHelper::Code(None), ToHelper::Code(Some((Text::new("Studio Mac"), 973_429))), ToHelper::Viewer(Text::new("Studio Mac")), ToHelper::Input { prompt: 9, at: 7, input: Input::KeyPress { usage: 4, modifiers: 8 } }] {
             assert_eq!(ToHelper::decode(&m.encode()), Ok(m));
         }
         for m in [

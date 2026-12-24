@@ -1,18 +1,23 @@
 //! Pipe B: between the broker and the service that runs as SYSTEM (docs/design/SECURE_DESKTOP.md,
 //! "Parts"). Every message has the same size, so nothing that came over the network decides how much
-//! the service reads or allocates. It holds no text from a viewer.
+//! the service reads or allocates. The only text from a viewer in it is its name, cut to 32 characters, when it asks to
+//! be allowed while the set-up window is open.
 //!
 //! The service believes the broker about the viewer's key, and about who wants a viewer off the list,
 //! which can only reduce access. It looks up session, account, policy and permission itself.
 
-use super::broker::{Key, Session};
+use super::broker::{display_name, Key, Session};
 use super::helper::picture_size;
+use super::pipe_c::CODES;
+use super::pipe_h::Text;
 use super::store::{is_sid, MAX_SID};
 use super::wire::{Access, Input, Kind, Malformed, Screen, Why};
 
 /// Service and broker are one program, but an update can leave an old one running for a moment.
 pub const VERSION: u32 = 1;
 pub const SIZE: usize = 256;
+/// 32 characters.
+const NAME: usize = 32 * 4;
 
 /// Milliseconds since the PC started, on the clock that both services see.
 pub type Tick = u64;
@@ -34,6 +39,15 @@ pub enum ToService {
     Input { session: Session, watch: u32, prompt: u64, at: Tick, input: Input },
     /// The viewer knows that input was dropped: what comes from now on counts again.
     DropSeen { session: Session, watch: u32 },
+    /// Set-up: this viewer asks to be allowed. `conn` stands for the attempt. The service asks for the code at the PC, and
+    /// compares.
+    Pairing { conn: u64, session: Session, viewer: Key, code: u32, name: String },
+    /// The person has confirmed at the viewer that the codes are the same.
+    Allow { conn: u64 },
+    /// The attempt ended without success.
+    PairingFailed { conn: u64 },
+    /// No more attempts: it worked, too many failed, or two viewers asked at once.
+    WindowClosed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +78,12 @@ pub enum FromService {
     KeyHeld { session: Session, watch: u32, usage: u16 },
     /// Whether the PC could be locked again after a viewer had unlocked it.
     LockResult { session: Session, watch: u32, locked: bool },
+    /// The set-up window is open in this session, or closed.
+    Window { session: Option<Session> },
+    /// The code that the person typed for this attempt.
+    Typed { conn: u64, right: bool },
+    /// The viewer of `Allow` is on the list, or couldn't be saved. Comes behind `ListChanged`.
+    Saved { conn: u64, ok: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +127,9 @@ impl Put {
     pub(super) fn account(self, a: &str) -> Put {
         let a = if is_sid(a) { a } else { "" };
         self.bytes(&[a.len() as u8]).bytes(a.as_bytes())
+    }
+    pub(super) fn text(self, t: &Text) -> Put {
+        self.bytes(&t.0)
     }
     pub(super) fn key(self, k: &Option<Key>) -> Put {
         self.bytes(&[k.is_some() as u8]).bytes(&k.unwrap_or_default())
@@ -167,6 +190,19 @@ impl Take<'_> {
         self.0 = rest;
         std::str::from_utf8(a).ok().filter(|a| is_sid(a)).map(String::from).ok_or(Malformed("account"))
     }
+    pub(super) fn text(&mut self) -> Text {
+        Text(self.bytes())
+    }
+    /// Of a viewer: only what `display_name` can give.
+    fn name(&mut self) -> Result<String, Malformed> {
+        let len = self.u8() as usize;
+        if len > NAME {
+            return Err(Malformed("name"));
+        }
+        let (n, rest) = self.0.split_at(len);
+        self.0 = rest;
+        std::str::from_utf8(n).ok().filter(|n| display_name(n) == *n).map(String::from).ok_or(Malformed("name"))
+    }
     pub(super) fn end(&self) -> Result<(), Malformed> {
         if self.0.iter().all(|b| *b == 0) {
             Ok(())
@@ -195,6 +231,12 @@ impl ToService {
             ToService::ShowSignIn { session, watch } => Put::new(6).u32(*session).u32(*watch),
             ToService::Input { session, watch, prompt, at, input } => Put::new(7).u32(*session).u32(*watch).u64(*prompt).u64(*at).input(input),
             ToService::DropSeen { session, watch } => Put::new(8).u32(*session).u32(*watch),
+            ToService::Pairing { conn, session, viewer, code, name } => {
+                Put::new(9).u64(*conn).u32(*session).key(&Some(*viewer)).u32(*code).bytes(&[name.len() as u8]).bytes(name.as_bytes())
+            }
+            ToService::Allow { conn } => Put::new(10).u64(*conn),
+            ToService::PairingFailed { conn } => Put::new(11).u64(*conn),
+            ToService::WindowClosed => Put::new(12),
         }
         .0
     }
@@ -210,6 +252,16 @@ impl ToService {
             6 => ToService::ShowSignIn { session: t.u32(), watch: t.u32() },
             7 => ToService::Input { session: t.u32(), watch: t.u32(), prompt: t.u64(), at: t.u64(), input: t.input()? },
             8 => ToService::DropSeen { session: t.u32(), watch: t.u32() },
+            9 => {
+                let (conn, session, viewer, code) = (t.u64(), t.u32(), t.key()?.ok_or(Malformed("key"))?, t.u32());
+                if code >= CODES {
+                    return Err(Malformed("code"));
+                }
+                ToService::Pairing { conn, session, viewer, code, name: t.name()? }
+            }
+            10 => ToService::Allow { conn: t.u64() },
+            11 => ToService::PairingFailed { conn: t.u64() },
+            12 => ToService::WindowClosed,
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -236,6 +288,9 @@ impl FromService {
             FromService::Dropped { session, watch, wait } => Put::new(9).u32(*session).u32(*watch).u16(*wait),
             FromService::KeyHeld { session, watch, usage } => Put::new(10).u32(*session).u32(*watch).u16(*usage),
             FromService::LockResult { session, watch, locked } => Put::new(11).u32(*session).u32(*watch).bytes(&[*locked as u8]),
+            FromService::Window { session } => Put::new(12).bytes(&[session.is_some() as u8]).u32(session.unwrap_or_default()),
+            FromService::Typed { conn, right } => Put::new(13).u64(*conn).bytes(&[*right as u8]),
+            FromService::Saved { conn, ok } => Put::new(14).u64(*conn).bytes(&[*ok as u8]),
         }
         .0
     }
@@ -287,6 +342,13 @@ impl FromService {
             9 => FromService::Dropped { session: t.u32(), watch: t.u32(), wait: t.u16() },
             10 => FromService::KeyHeld { session: t.u32(), watch: t.u32(), usage: t.u16() },
             11 => FromService::LockResult { session: t.u32(), watch: t.u32(), locked: t.flag()? },
+            12 => match (t.flag()?, t.u32()) {
+                (true, session) => FromService::Window { session: Some(session) },
+                (false, 0) => FromService::Window { session: None },
+                _ => return Err(Malformed("session")),
+            },
+            13 => FromService::Typed { conn: t.u64(), right: t.flag()? },
+            14 => FromService::Saved { conn: t.u64(), ok: t.flag()? },
             7 => {
                 let (session, watch, prompt) = (t.u32(), t.u32(), t.u64());
                 let (width, height) = t.size()?;
@@ -320,6 +382,11 @@ mod tests {
             ToService::Input { session: 3, watch: 6, prompt: u64::MAX, at: 5, input: Input::KeyPress { usage: 0x1C, modifiers: 2 } },
             ToService::Input { session: 3, watch: 6, prompt: 1, at: 5, input: Input::Wheel { x: 1, y: u16::MAX, dy: -120 } },
             ToService::DropSeen { session: 3, watch: 6 },
+            ToService::Pairing { conn: 5, session: 3, viewer: [8; 32], code: 973_429, name: "Studio Mac".into() },
+            ToService::Pairing { conn: u64::MAX, session: 3, viewer: [8; 32], code: 0, name: "\u{1F5A5}".repeat(32) },
+            ToService::Allow { conn: 5 },
+            ToService::PairingFailed { conn: 5 },
+            ToService::WindowClosed,
         ] {
             assert_eq!(ToService::decode(&m.encode()), Ok(m));
         }
@@ -339,6 +406,10 @@ mod tests {
             FromService::Dropped { session: 3, watch: 6, wait: 900 },
             FromService::KeyHeld { session: 3, watch: 6, usage: 0x28 },
             FromService::LockResult { session: 3, watch: 6, locked: true },
+            FromService::Window { session: Some(3) },
+            FromService::Window { session: None },
+            FromService::Typed { conn: 5, right: true },
+            FromService::Saved { conn: 5, ok: false },
         ] {
             assert_eq!(FromService::decode(&m.encode()), Ok(m));
         }
@@ -353,6 +424,16 @@ mod tests {
         }
     }
 
+    /// A name that could turn the text around it, or hide a part, doesn't get this far.
+    #[test]
+    fn a_name_is_what_the_broker_made_of_it() {
+        let asks = |code, name: &str| ToService::Pairing { conn: 5, session: 3, viewer: [8; 32], code, name: name.into() };
+        for (code, name) in [(1, ""), (1, " Mac"), (1, "Mac\u{202E}"), (1, "Mac\nMac"), (CODES, "Mac"), (1, &"x".repeat(33))] {
+            assert!(ToService::decode(&asks(code, name).encode()).is_err(), "{code} {name:?}");
+        }
+        assert!(ToService::decode(&asks(1, "Mac").encode()).is_ok());
+    }
+
     /// Every message has one form: whatever is read, writing it again gives the same bytes.
     #[test]
     fn anything_else_is_refused() {
@@ -364,7 +445,7 @@ mod tests {
         let (mut to, mut from) = (0, 0);
         for i in 0..200_000 {
             let mut m = [0u8; SIZE];
-            m[0] = byte() % 12;
+            m[0] = byte() % 15;
             for _ in 0..i % 4 {
                 let at = byte() as usize % if i % 3 == 0 { SIZE } else { 20 };
                 m[at] = byte() % 6;

@@ -150,6 +150,15 @@ fn locked(i: WTSINFOEX_LEVEL1_W) -> Option<bool> {
     }
 }
 
+/// What people call the account that is signed in to this session, for the set-up window. From Windows' own notes about the
+/// session: to translate a SID, it might ask a server.
+pub fn name(session: u32) -> Option<String> {
+    let i = info(&wts()?, session)?;
+    let text = |t: &[u16]| String::from_utf16_lossy(&t[..t.iter().position(|c| *c == 0).unwrap_or(t.len())]);
+    let (domain, user) = (text(&i.DomainName), text(&i.UserName));
+    (!user.is_empty()).then(|| if domain.is_empty() { user } else { format!("{domain}\\{user}") })
+}
+
 /// Whether a session is locked, at the PC's screen or not. None: nobody is signed in to it.
 pub fn lock_state(session: u32) -> Option<Seen> {
     let wts = wts()?;
