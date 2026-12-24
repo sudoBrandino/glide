@@ -18,13 +18,18 @@ on:
         description: "Optional decimal fuzz seed for reproduction"
         required: false
         type: string
+      without_mac:
+        description: "Everything but the Mac job, for any branch. Never counts as CI OK"
+        required: false
+        type: boolean
+        default: false
   schedule:
     - cron: "23 4 * * 1"
 
 concurrency:
-  group: ci-${{ github.ref }}
-  # Cancel superseded runs on pull requests; let every push to main finish.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref }}${{ inputs.without_mac && '-without-mac' || '' }}
+  # Cancel superseded runs on pull requests and without a Mac; let every push to main finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.without_mac == true }}
 
 permissions:
   contents: read
@@ -126,7 +131,9 @@ jobs:
       - run: |
           python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
       - name: Version consistency (VERSION, Cargo.toml, Version.swift) and changelog entry
-        run: tools/release.sh check
+        run: |
+          python3 tools/changelog.py --selftest
+          tools/release.sh check
       - name: Regenerate and compare
         run: |
           python3 tools/glide_noise.py                                # official Noise vectors
@@ -145,6 +152,8 @@ jobs:
           cmp "$RUNNER_TEMP/u.json" docs/usb-vectors.json
           python3 tools/glide_udp.py --vectors "$RUNNER_TEMP/p.json"         # §9 UDP video path
           cmp "$RUNNER_TEMP/p.json" docs/udp-vectors.json
+          python3 tools/glide_pads.py --vectors "$RUNNER_TEMP/g.json"        # §3.10 touch and pen, §11 game controllers
+          cmp "$RUNNER_TEMP/g.json" docs/pad-vectors.json
           python3 tools/glide_secure.py --vectors "$RUNNER_TEMP/q.json"      # §10 secure screens: inner connection
           cmp "$RUNNER_TEMP/q.json" docs/secure-vectors.json
           python3 tools/glide_udp.py --selftest
@@ -180,7 +189,7 @@ jobs:
       contents: read
     name: Mac host (Swift build + selftest)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' && !inputs.without_mac }}
     # Pull requests build on Intel: GitHub is short of arm64 Macs, and a job that gets none within
     # about 15 minutes is cancelled. Same macOS, Xcode and Swift, and the code has no
     # architecture-specific parts. Pushes to main and releases (release.yml) build on arm64, which
@@ -326,11 +335,19 @@ jobs:
           }
           fetch || fetch || fetch
           sudo apt-get install -y -qq gcc-mingw-w64-x86-64
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          targets: x86_64-pc-windows-gnu
-          components: clippy
+      - &rust
+        name: Install Rust (the version in windows/rust-toolchain.toml)
+        # And no other: rust-cache's key has every installed version in it, so the one that comes with
+        # GitHub's machines would throw the cache away whenever they update it.
+        working-directory: windows
+        shell: bash
+        run: |
+          rustup toolchain install
+          pinned="$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustup default "$pinned"
+          for other in $(rustup toolchain list --quiet); do
+            [ "$other" = "$pinned" ] || rustup toolchain uninstall "$other"
+          done
       # Pull requests use main's cache and save none of their own: saving took longer than the next
       # push gained from it, and 3 GB for each pull request pushed main's out of the 10 GB there are.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -378,10 +395,7 @@ jobs:
         with:
           persist-credentials: false
       - *mingw
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          targets: x86_64-pc-windows-gnu
+      - *rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: windows
@@ -452,10 +466,7 @@ jobs:
         with:
           persist-credentials: false
       - *mingw
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-          targets: x86_64-pc-windows-gnu
+      - *rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: windows
@@ -497,9 +508,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
+      - *rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: windows
@@ -566,9 +575,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
+      - *rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: windows
@@ -724,7 +731,9 @@ jobs:
   # skipped as not needed (a skipped job reports nothing, so it can't be required itself).
   ci-ok:
     permissions: {}
-    name: CI OK
+    # GitHub takes a check by its name, whichever run on that commit it comes from. So a run without the
+    # Mac job must not say "CI OK": the commit would look ready to merge.
+    name: ${{ inputs.without_mac && 'CI without a Mac (not enough to merge)' || 'CI OK' }}
     if: always()
     needs: [changes, vectors, mac, rust, cross, cross-secure, linux, windows, windows-release, planted, secure, msi, msix]
     runs-on: ubuntu-latest

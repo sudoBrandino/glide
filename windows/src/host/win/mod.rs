@@ -20,6 +20,8 @@ pub mod displays;
 pub mod encoder;
 pub mod files;
 pub mod inject;
+pub mod pads;
+pub mod pointer;
 pub mod saver;
 pub mod session;
 pub mod sound;

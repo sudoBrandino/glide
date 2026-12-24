@@ -25,6 +25,8 @@
 #   tools/release.sh cask            glide-host.rb, the Homebrew cask, from SHA256SUMS
 #                                    (packaging/homebrew/README.md)
 #   tools/release.sh check           version consistency + CHANGELOG entry, nothing is built
+#   tools/release.sh fold            puts the entries in changelog.d/ under [Unreleased] in
+#                                    CHANGELOG.md and deletes the files (tools/changelog.py)
 #
 # The Windows MSI is built on Windows, after viewer-build: pwsh packaging/windows/build-msi.ps1.
 #
@@ -71,11 +73,11 @@ if [[ -z "${GLIDE_BUILD_COMMIT:-}" ]]; then
 fi
 export GLIDE_BUILD_COMMIT
 
-# cargo on PATH, or the default rustup toolchain's (Homebrew's rustup doesn't link the proxies).
+# cargo on PATH, or rustup's for windows/ (Homebrew's rustup doesn't link the proxies).
 ensure_cargo() {
   command -v cargo >/dev/null && return
   command -v rustup >/dev/null || die "cargo not found (install Rust: https://rustup.rs)"
-  PATH="$(dirname "$(rustup which cargo)"):$PATH"
+  PATH="$(dirname "$(cd "$ROOT/windows" && rustup which cargo)"):$PATH"
   export PATH
 }
 
@@ -98,11 +100,15 @@ cmd_check() {
   [[ -n "$(changelog_section "$VERSION" | tr -d '[:space:]')" ]] \
     || die "CHANGELOG.md has no '## [$VERSION]' section with content"
   echo "CHANGELOG.md: [$VERSION] section present"
+  local entries; entries="$(python3 "$ROOT/tools/changelog.py" check)"
+  echo "changelog.d: $entries entry files, all readable"
   # Releasing from a tag: everything under [Unreleased] must have been folded into [$VERSION],
   # or the release notes silently miss it.
   if [[ "${GITHUB_REF:-}" == refs/tags/* || "${GLIDE_RELEASE_STRICT:-0}" == 1 ]]; then
     [[ -z "$(changelog_section Unreleased | { grep -v '^###' || true; } | tr -d '[:space:]')" ]] \
       || die "CHANGELOG.md still has entries under [Unreleased]; fold them into [$VERSION] before tagging"
+    [[ "$entries" == 0 ]] \
+      || die "changelog.d still has $entries entry files; run tools/release.sh fold and move them to [$VERSION] before tagging"
   fi
   if [[ "$GLIDE_BUILD_COMMIT" == *-dirty ]]; then
     echo "warning: the working tree has uncommitted changes; artifacts are stamped $GLIDE_BUILD_COMMIT" >&2
@@ -571,6 +577,7 @@ cmd_sums() {
 
 case "${1:-all}" in
   check) cmd_check ;;
+  fold) python3 "$ROOT/tools/changelog.py" fold ;;
   host) cmd_host ;;
   mac-viewer) die "Glide Viewer.app is retired: Glide.app (tools/release.sh host) controls other computers too" ;;
   dmg) cmd_dmg ;;

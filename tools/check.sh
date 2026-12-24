@@ -121,6 +121,8 @@ vector_check() {
   cmp "$t/u.json" docs/usb-vectors.json
   python3 tools/glide_udp.py --vectors "$t/p.json"
   cmp "$t/p.json" docs/udp-vectors.json
+  python3 tools/glide_pads.py --vectors "$t/g.json"
+  cmp "$t/g.json" docs/pad-vectors.json
   python3 tools/glide_udp.py --selftest >/dev/null
   python3 tools/mock_host.py --selftest >/dev/null
   echo "vectors reproduce the committed files"
@@ -152,11 +154,11 @@ swift_unit_tests() {   # as ci.yml: with Command Line Tools only, spell out the 
 
 need() { command -v "$1" >/dev/null 2>&1; }
 
-# cargo on PATH, or ~/.cargo/bin / default rustup toolchain (as tools/release.sh).
+# cargo on PATH, or ~/.cargo/bin, or rustup's for windows/ (as tools/release.sh).
 if ! need cargo; then
   [ -x "${HOME:-}/.cargo/bin/cargo" ] && PATH="$HOME/.cargo/bin:$PATH"
   if ! need cargo && need rustup; then
-    c="$(rustup which cargo 2>/dev/null || true)"
+    c="$(cd windows && rustup which cargo 2>/dev/null || true)"
     [ -n "$c" ] && PATH="$(dirname "$c"):$PATH"
   fi
   export PATH

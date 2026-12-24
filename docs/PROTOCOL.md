@@ -380,6 +380,7 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x18` | MouseDelta | `i16 dx`, `i16 dy` — relative pointer motion, see §3.6 (only after `InputCaps` bit1) |
 | `0x19` | KeyExtra | `u8 kind`, then a kind-specific body: lock-key state or a consumer (media) key, see §3.6 (only after `InputCaps` bit2/bit3) |
 | `0x1A` | SelectDisplay | `u32 display_id` — which Mac display to stream (0 = the host's default), see §3.5 |
+| `0x1B`, `0x1C` | Touch, Pen | fingers and pen, see §3.10 (only after `InputCaps` bit5/bit6) |
 | `0x20` | RequestKeyframe | (none) |
 | `0x21` | SetMode | `u8 mode` (0 fast, 1 sharp), `u32 bitrate_kbps` (0 = auto), `u8 max_fps` (0 = keep) |
 | `0x30` | Ping | `u64 client_time_us` |
@@ -393,6 +394,7 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0xA1`–`0xA4` | USB redirection | `UsbAttach`, device data/acks/detaches, see §8 (only after the host sent `UsbCaps`; specified, not implemented) |
 | `0xB1`, `0xB3` | UDP video | `UdpAnswer`, `UdpClose`, see §9 (only after the host sent `UdpOffer`) |
 | `0xC1`–`0xC3` | Secure screens | `SecureOpen`, inner data/closes, see §10 (only after the host sent `SecureCaps`; specified, not implemented) |
+| `0xD9`–`0xDB` | Game controllers | `PadAttach`, `PadState`, `PadDetach`, see §11 (only after a `PadCaps` with `status` 0) |
 
 `codec_caps` bits (despite the name, a general capability mask): bits 0–7 are video codecs —
 `0` HEVC 4:2:0, `1` HEVC 4:4:4, `2` H.264 4:2:0; bits 8+ are non-video features — `8` clipboard
@@ -401,7 +403,7 @@ extensions (§3.6), `13` display selection (§3.5), `14–15` viewer keyboard ge
 field, §3.6), `16` clipboard privacy (§5), `17` security keys (§7), `18` USB redirection (§8, specified, not
 implemented), `19` UDP video transport (§9), `20` pasting the host's copied files (§6.7), `21` host screen state
 (§3.7), `22` pasting the viewer's copied files on the host (§6.8), `23` secure screens (§10, specified, not implemented),
-`24` clipboard switch (§5). Hosts ignore bits
+`24` clipboard switch (§5), `26` game controllers (§11), `28` touch and pen (§3.10). Hosts ignore bits
 they don't know;
 codec selection looks at bits 0–7 only.
 `mode`: `0` fast (4:2:0 only), `1` sharp (4:4:4 every frame), `2` **hybrid** (4:2:0 while the screen
@@ -460,6 +462,7 @@ dimensions separately.
 | `0xA0`, `0xA2`–`0xA4` | USB redirection | `UsbCaps`, device data/acks/detaches, see §8 (only to clients with caps bit 18; specified, not implemented) |
 | `0xB0`, `0xB2` | UDP video | `UdpOffer`, `VideoPath`, see §9 (only to clients with caps bit 19) |
 | `0xC0`, `0xC2`–`0xC3` | Secure screens | `SecureCaps`, inner data/closes, see §10 (only to clients with caps bit 23; specified, not implemented) |
+| `0xD8`, `0xDC`, `0xDD` | Game controllers | `PadCaps`, `PadRumble`, `PadResult`, see §11 (only to clients with caps bit 26) |
 
 Rules:
 - Host sends `ServerHello` after it accepted the viewer (§2.3) and received `ClientHello`.
@@ -658,7 +661,7 @@ read back by the viewer) is not part of the wire protocol; its layout is in `doc
 
 A Mac can have several displays (built-in panel, external monitors, virtual displays). The host
 streams exactly one of them; the viewer can see the list and pick which one. Message types
-`0x06–0x07` (H→C) and `0x1A–0x1C` (C→H) are reserved for this; `0x1B–0x1C` are unused.
+`0x06–0x07` (H→C) and `0x1A` (C→H) are reserved for this.
 
 **Hosts other than a Mac** use the same messages. There, `id` is any nonzero number that names one
 connected display for the connection; `x`, `y`, `width` and `height` are physical desktop pixels
@@ -790,6 +793,8 @@ negotiated, so old peers on either side lose nothing:
 | 1 | relative pointer motion | `0x18` MouseDelta |
 | 2 | lock-key state | `0x19` kind 0 |
 | 3 | consumer (media) keys | `0x19` kind 1 |
+| 5 | touch (only to viewers with caps bit 28) | `0x1B`, §3.10 |
+| 6 | pen (only to viewers with caps bit 28) | `0x1C`, §3.10 |
 
 ### `0x17` Scroll (C→H)
 
@@ -975,6 +980,91 @@ HostType {Windows}  47 02
 HostType {Linux}    47 03
 ```
 
+## 3.10 Touch and pen (v1.x)
+
+A touchscreen or pen in front of the user arrives on the host as touch and as a pen, with pressure and
+tilt, not as a mouse. An iPad sends the same messages.
+
+**Capability.** ClientHello `codec_caps` bit **28** = `POINTER_INPUT`, set together with bit 12
+(§3.6). The host answers in `InputCaps` (§3.6), and only to viewers with bit 28:
+
+| `InputCaps` bit | feature | message |
+|----|----|----|
+| 5 | touch | `0x1B` Touch |
+| 6 | pen | `0x1C` Pen |
+
+`0x1D` is reserved for this section. Hosts set only the bits they can inject as what they are: a Mac
+has no touch input, so a Mac host sets bit 6 only. Where a bit is missing the **viewer** turns that device
+into mouse messages, so it works with every host. Which gesture means what is the viewer's choice.
+
+### `0x1B` Touch (C→H)
+
+`u8 count` (1..=10), then `count` × 12 bytes: `u8 id`, `u8 phase`, `f32 x`, `f32 y`, `u16 pressure`.
+
+| `phase` | meaning |
+|----|----|
+| 0 | down: a finger touches the screen |
+| 1 | moved, or still there |
+| 2 | up |
+| 3 | cancelled: the contact ends without being a tap (a palm, the system took it over) |
+
+- `x`, `y` as in `MouseMove` (§3): 0..=1 across the **streamed** display (§3.5), clamped to it by the host. `pressure` 0..=65535; 0 = the
+  screen doesn't report any.
+- `id` tells the fingers that are down apart. It is free again after `up` or `cancelled`. At most
+  10 are down at once; the host drops a further `down` and everything about that finger.
+- One message is one moment: it has each `id` once, and only the fingers that changed. What isn't in it
+  stays where it was.
+- `moved` for an id that isn't down is dropped: it was released on the host meanwhile. `down` for one that
+  is down counts as `moved`.
+- The numbers, the limit of 10 and the one pen count for the whole session. With several displays shown a
+  contact stays with the display on which it began, up to its end.
+
+### `0x1C` Pen (C→H)
+
+`u8 flags`, `f32 x`, `f32 y`, `u16 pressure`, `i8 tilt_x`, `i8 tilt_y`, `u16 rotation` (16 bytes with the
+type).
+
+| `flags` bit | meaning |
+|----|----|
+| 0 | in range: the pen is over or on the screen |
+| 1 | it touches the screen |
+| 2 | first barrel button |
+| 3 | second barrel button |
+| 4 | the eraser end |
+
+- Every message is the pen's whole state. There is one pen. Bit 1 without bit 0 counts as both; without
+  either, the pen is gone and the rest of the message means nothing.
+- `pressure` 0..=65535, only while it touches. A pen without pressure sends 65535.
+- `tilt_x`, `tilt_y`: degrees from upright, −90..=90, positive to the right and towards the user.
+  `rotation`: degrees clockwise around its own axis, 0..=359; 65535 = not reported. The host clamps
+  what is outside.
+- Turning the pen around (bit 4 changes) takes it out of range on the host first.
+
+### Rules for both
+
+- A message with a non-finite coordinate or one outside ±1000, a `count` of 0 or over 10, an unknown
+  `phase`, the same `id` twice, or a length that doesn't fit is malformed: the host drops all of it and
+  keeps the session open.
+- **Held contacts need to be confirmed.** While a finger is down or a pen in range, the viewer sends its
+  last state again (`moved` for fingers) when it has sent nothing about it for **500 ms**. The host ends
+  a contact it has heard nothing about for **2 s**: fingers are cancelled, the pen is lifted. So
+  nothing stays pressed when the viewer hangs or the network is gone.
+- `ReleaseAll`, a change of the streamed display (§3.5), a screen that takes no input (§3.7) and the end of
+  the session cancel every finger and
+  take the pen away. A viewer sends nothing more about a contact from before, until a new `down` or
+  until the pen was lifted.
+- While fingers or the pen are down, the viewer sends no mouse messages for them.
+- Where input isn't allowed (view-only sessions, [ENTERPRISE.md](ENTERPRISE.md) §6.3) the viewer drops bit 28,
+  and the host drops the messages.
+
+Reference encodings (`docs/pad-vectors.json`, with §11's):
+
+```
+InputCaps {touch, pen}                          44 60000000
+Touch {id 1 down 0.5, 0.25}                     1b 01 01 00 0000003f 0000803e 0000
+Pen {touching, 0.5, 0.5, half, tilt 30, -10}    1c 03 0000003f 0000003f 0080 1e f6 ffff
+```
+
 ## 4. Test vectors
 
 - `docs/noise-vectors.json`: the official Noise_XX_25519_ChaChaPoly_SHA256 vectors (cacophony,
@@ -1001,6 +1091,8 @@ HostType {Linux}    47 03
 - `docs/udp-vectors.json` (§9): UDP path messages, sealed datagrams, fragmentation, replay-window
   and NACK cases, generated by `tools/glide_udp.py --vectors`; CI regenerates and compares it,
   and `glide-selftest` and `cargo test` check it.
+- `docs/pad-vectors.json` (§3.10, §11): touch, pen and game controller encodings, and messages that must be
+  refused, generated by `tools/glide_pads.py --vectors`; CI regenerates and compares it.
 - `docs/clipboard-privacy-vectors.json` (§5 step 4): a ClientHello with the clipboard-privacy
   bits, `ClipboardCaps` with the privacy bit, a concealed text item and a clear; fixed bytes,
   checked by `glide-selftest` and `cargo test`.
@@ -2848,3 +2940,125 @@ just before that `Screen`; the viewer does the same then.
 for byte, each message, messages that must be refused, and which phase accepts which message. Rust and Swift
 both check all of it. The rules with times and with more than one connection are tests of the side that
 has them: `windows/src/secure/broker_tests.rs` and `glide-selftest/SecureScreenTests.swift`.
+
+## 11. Game controllers (v1.x)
+
+Message types `0xD8`–`0xDF` are reserved for game controllers. A controller connected to the viewer's
+computer works in games on the host, which presents a controller of its own to them and sends
+rumble back.
+
+The host never gets the device itself, its serial number, its name or its raw reports, only what is
+pressed: §8 is for whole devices.
+
+### 11.1 Negotiation
+
+1. The viewer sets ClientHello `codec_caps` bit **26** = `GAMEPADS`.
+2. The host answers such a viewer once with **`PadCaps`**, after `ServerHello`, also when it can't
+   present controllers: the viewer then says why instead of letting a controller do nothing.
+3. The viewer sends `PadAttach` for each controller it lends, but only after a `PadCaps` with `status` 0.
+
+A host that never sends `PadCaps` is older and can't do it.
+
+### 11.2 Messages
+
+| dir | type | name | payload |
+|----|----|----|----|
+| H→C | `0xD8` | PadCaps | `u8 status`, `u8 max_pads`, `u32 features` |
+| C→H | `0xD9` | PadAttach | `u8 pad`, `u8 kind`, `u32 features` |
+| C→H | `0xDA` | PadState | `u8 pad`, `u32 buttons`, `u16 left_trigger`, `u16 right_trigger`, `i16 left_x`, `i16 left_y`, `i16 right_x`, `i16 right_y` |
+| C→H | `0xDB` | PadDetach | `u8 pad` |
+| H→C | `0xDC` | PadRumble | `u8 pad`, `u16 strong`, `u16 weak` |
+| H→C | `0xDD` | PadResult | `u8 pad`, `u8 result` |
+
+`0xDE` and `0xDF` are reserved. Receivers ignore bytes after these fields.
+
+`PadCaps.status`:
+
+| value | the host |
+|----|----|
+| 0 | presents controllers, up to `max_pads` at once (1..=16) |
+| 1 | can't: this kind of computer offers no way to |
+| 2 | could, but something is missing on it: on Windows the ViGEmBus driver, on Linux access to `/dev/uinput` |
+| 3 | is set not to |
+
+Viewers treat an unknown status as 1. The host may send `PadCaps` again when that changes. A status
+other than 0 ends every attached controller.
+
+`features` bit 0: rumble. A host sends `PadRumble` only for a controller that was attached with it.
+
+`PadAttach.kind` is what the controller looks like, so that the host can choose the closest one it has: `0`
+unknown, `1` Xbox, `2` PlayStation, `3` Nintendo. It changes no meaning below.
+
+`PadResult.result` answers each `PadAttach`: `0` connected, `1` too many controllers, `2` it couldn't be
+created. After `1` or `2` the pad isn't attached.
+
+### 11.3 State
+
+`PadState` is the controller's whole state, never a change. Buttons go by **place**, not by their
+label: Nintendo's A is on the right and is sent as `east`.
+
+| bit | button | bit | button |
+|----|----|----|----|
+| 0 | south (A, ✕) | 8 | guide (Xbox, PS, Home) |
+| 1 | east (B, ○) | 9 | left stick pressed |
+| 2 | west (X, □) | 10 | right stick pressed |
+| 3 | north (Y, △) | 11 | D-pad up |
+| 4 | left shoulder | 12 | D-pad down |
+| 5 | right shoulder | 13 | D-pad left |
+| 6 | back (View, Create, −) | 14 | D-pad right |
+| 7 | start (Menu, Options, +) | 15 | share or microphone |
+| | | 16–19 | back paddles |
+| | | 20 | touchpad pressed |
+
+The host ignores bits it has no button for. Triggers go from 0 to 65535, sticks from −32768 to 32767 with
+positive **right and down**, as for the mouse. Neither side applies a dead zone: games do.
+
+- `pad` is 0..=15 and chosen by the viewer. Attaching one that is attached replaces it.
+- The viewer sends `PadState` right after a `PadResult` of 0, and on every change, at most 250 times a
+  second. When the link is behind it may skip states, but never one in which a button changed.
+- **A controller that isn't at rest needs to be confirmed:** the viewer repeats its `PadState` after
+  **500 ms** without one. The host puts a controller it has heard nothing about for **2 s** at rest, so
+  that no car keeps driving when the network is gone.
+- `PadRumble` holds until the next one. The host repeats one that isn't zero every second, and sends
+  zero when it puts a silent controller at rest. The viewer stops the motors after **2 s** without one, when
+  it sends no states (below), and when the connection ends.
+
+### 11.4 When input doesn't go to the host
+
+- `ReleaseAll` puts every controller at rest; they stay attached. So does a screen that takes no input
+  (§3.7), and until that is gone the host keeps them at rest.
+- The viewer sends states only while its window has the keyboard, so that a game on its own computer
+  can be played beside a session. When that ends it sends `ReleaseAll`, as for keys.
+- Buttons that were down before input came back are not pressed again until they were released, as with
+  keys (§3.7). Sticks and triggers count at once.
+- When a session ends, for whatever reason, the host unplugs its controllers. Those the host's own
+  process leaves behind in a crash are removed by the system.
+- Permissions: controllers follow `control` ([ENTERPRISE.md](ENTERPRISE.md) §6.3). A view-only viewer drops
+  bit 26 and sends none of the messages, and the host drops them. `PadDetach` always passes: it only
+  ends something.
+
+### 11.5 What the hosts do
+
+| host | presents | needs |
+|----|----|----|
+| Linux | an Xbox 360 controller per pad, through `uinput`, with rumble | write access to `/dev/uinput` ([LINUX_HOST.md](LINUX_HOST.md)) |
+| Windows | an Xbox 360 controller per pad (at most 4), with rumble | the ViGEmBus driver, if the user has installed it; Glide neither brings nor installs it |
+| Mac | nothing: `status` 1 | an entitlement that Apple grants per app ([design/CONTROLLERS.md](design/CONTROLLERS.md)) |
+
+A `PadAttach` that the host can't check against a `PadCaps` it sent, a `pad` over 15, or a wrong length is
+malformed and dropped.
+
+### Reference bytes
+
+`docs/pad-vectors.json`, generated by `tools/glide_pads.py --vectors`; `glide-selftest`, `cargo
+test` and `mock_host.py --selftest` check them:
+
+```
+PadCaps {0, 4 pads, rumble}                           d8 00 04 01000000
+PadAttach {pad 0, Xbox, rumble}                       d9 00 01 01000000
+PadState {pad 0, south + D-pad up, right trigger full,
+          left stick (-32768, 32767)}                 da 00 01080000 0000 ffff 0080 ff7f 0000 0000
+PadDetach {pad 0}                                     db 00
+PadRumble {pad 0, strong full, weak half}             dc 00 ffff 0080
+PadResult {pad 0, connected}                          dd 00 00
+```

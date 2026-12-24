@@ -5,12 +5,16 @@
 //! has the client work out the modifier state as well, which xkbcommon does from the same keymap.
 
 use super::Activity;
-use super::wl::{monotonic_us, wait, wait_until, Setup};
+use super::{hyprland, seat};
+use super::wl::{monotonic_us, wait, wait_until, Desktop, Setup};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
 use crate::host::input::{describe, Held, Release};
 use crate::host::log;
+use crate::host::pointer::Contacts;
 use crate::host::session::{InputSink, OutputInfo, VIEWER_SILENT};
 use crate::host::stream::InputEvent;
+use crate::host::uinput::{self, TouchPen};
+use crate::protocol::{INPUT_CAPS_PEN, INPUT_CAPS_TOUCH};
 use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
@@ -36,6 +40,33 @@ const SCROLL_OVER: Duration = Duration::from_millis(250);
 const MODIFIERS: std::ops::RangeInclusive<u16> = 0xE0..=0xE7;
 /// A lost connection is tried again at most this often.
 const RETRY: Duration = Duration::from_secs(1);
+/// A new touchscreen or pen is in use by then.
+const DEVICE_READY: Duration = Duration::from_secs(1);
+/// Hyprland forgets which display they belong to when it reads its configuration again; a touch after a pause
+/// of this length says it again.
+const BIND_AGAIN: Duration = Duration::from_secs(10);
+
+/// Called with a device's name; returns once the desktop takes its input.
+type Ready = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
+
+fn touch_and_pen() -> Contacts<TouchPen<Ready>> {
+    Contacts::new(TouchPen::new(Box::new(|name| {
+        let end = Instant::now() + DEVICE_READY;
+        while hyprland::has_device(name) != Some(true) {
+            if Instant::now() >= end {
+                // Other desktops don't say. Hyprland should have it by now.
+                return if hyprland::is_here() { Err("the desktop doesn't take the new touchscreen or pen".into()) } else { Ok(()) };
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }), seat::is_ours))
+}
+
+/// Ties touchscreen and pen to a display.
+fn bind(display: &str) -> bool {
+    [uinput::TOUCH_NAME, uinput::PEN_NAME].iter().all(|d| hyprland::bind(d, display))
+}
 
 pub struct Injector {
     held: Held,
@@ -45,11 +76,14 @@ pub struct Injector {
     active: Arc<Activity>,
     /// The streamed display's name.
     display: String,
+    pointers: Contacts<TouchPen<Ready>>,
+    /// The last touch or pen; None = not since `display` was picked.
+    pointed: Option<Instant>,
 }
 
 impl Injector {
     pub fn new(active: Arc<Activity>, out: &OutputInfo) -> Injector {
-        let mut i = Injector { display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active };
+        let mut i = Injector { display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active, pointers: touch_and_pen(), pointed: None };
         i.connect();
         i
     }
@@ -102,6 +136,31 @@ impl Injector {
         self.held.released(r, true);
     }
 
+    fn point(&mut self, ev: &InputEvent) {
+        let now = Instant::now();
+        if !self.pointers.any() && self.pointed.is_none_or(|t| now - t > BIND_AGAIN) {
+            bind(&self.display);
+        }
+        self.pointed = Some(now);
+        let r = match ev {
+            InputEvent::Touch(contacts) => self.pointers.touch(contacts, now),
+            InputEvent::Pen(p) => self.pointers.pen(p, now),
+            _ => Ok(()),
+        };
+        self.point_failed(r);
+    }
+
+    fn point_failed(&mut self, r: Result<(), String>) {
+        match r {
+            Ok(()) => {}
+            Err(e) if self.last_error.as_ref() == Some(&e) => {}
+            Err(e) => {
+                log(&format!("input: touch or pen: {e}"));
+                self.last_error = Some(e);
+            }
+        }
+    }
+
     /// Tells programs that the touchpad's scrolling is over, once it is: otherwise what they do with
     /// it, like swiping back a page, stays half done.
     fn end_scroll(&mut self) {
@@ -121,6 +180,8 @@ impl Injector {
     }
 
     fn release_all(&mut self) {
+        let r = self.pointers.release_all();
+        self.point_failed(r);
         let all = self.held.all();
         if !all.is_empty() {
             log(&format!("input: releasing {}", describe(&all)));
@@ -133,6 +194,7 @@ impl InputSink for Injector {
     fn handle(&mut self, ev: &InputEvent) {
         self.active.note();
         match *ev {
+            InputEvent::Touch(_) | InputEvent::Pen(_) => self.point(ev),
             InputEvent::MouseMove { x, y } => {
                 self.with(|d| d.motion(x, y));
             }
@@ -168,9 +230,29 @@ impl InputSink for Injector {
         }
     }
 
+    fn pointer_caps(&self) -> u32 {
+        // Alone, a display gets them anyway.
+        let alone = || Desktop::open().is_ok_and(|(_, _, _, d)| d.outputs.iter().filter(|o| o.is_on()).count() == 1);
+        let usable = if seat::can_tell() { uinput::usable() } else { Err("systemd-logind can’t be asked who is at the screen".into()) };
+        match usable {
+            Ok(()) if bind(&self.display) || alone() => INPUT_CAPS_TOUCH | INPUT_CAPS_PEN,
+            Ok(()) => {
+                log("input: touch and pen arrive as a mouse: this desktop can't tie them to one of its displays");
+                0
+            }
+            Err(e) => {
+                log(&format!("input: touch and pen arrive as a mouse: {e}"));
+                0
+            }
+        }
+    }
+
     fn set_output(&mut self, out: &OutputInfo) {
         // The pointer is bound to a display object of its connection: connect again.
         self.close();
+        if self.display != out.name {
+            self.pointed = None;
+        }
         self.display = out.name.clone();
         self.last_try = None;
         self.connect();
@@ -178,6 +260,10 @@ impl InputSink for Injector {
 
     fn retry_due(&mut self) {
         self.end_scroll();
+        match self.pointers.expire(Instant::now()) {
+            Ok(true) => log("input: nothing from the viewer for a while; ending its touch or pen"),
+            r => self.point_failed(r.map(drop)),
+        }
     }
 
     /// Programs repeat a held key until they are told that it was released. If the viewer comes back
@@ -448,6 +534,8 @@ mod tests {
             last_error: None,
             active: Arc::new(Activity(Default::default())),
             display: String::new(),
+            pointers: touch_and_pen(),
+            pointed: None,
         }
     }
 

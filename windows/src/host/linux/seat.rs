@@ -24,12 +24,39 @@ fn seat_get_active() -> Option<SeatGetActive> {
 
 /// False when it can't be told.
 pub fn shows_someone_else() -> bool {
-    let Some(f) = seat_get_active() else { return false };
+    let (r, uid) = active();
+    elsewhere(r, uid, own())
+}
+
+/// What sd_seat_get_active says of the screen's session, and its user. ENOSYS: it can't be asked.
+fn active() -> (c_int, libc::uid_t) {
+    let Some(f) = seat_get_active() else { return (-libc::ENOSYS, 0) };
     let mut uid = 0;
     // SAFETY: a NUL-terminated name, no session wanted, a valid place for the user ID.
     let r = unsafe { f(c"seat0".as_ptr(), std::ptr::null_mut(), &mut uid) };
+    (r, uid)
+}
+
+fn own() -> libc::uid_t {
     // SAFETY: no arguments, can't fail.
-    elsewhere(r, uid, unsafe { libc::geteuid() })
+    unsafe { libc::geteuid() }
+}
+
+/// Whether logind can be asked at all.
+pub fn can_tell() -> bool {
+    seat_get_active().is_some()
+}
+
+/// Whether it is clear that nobody else is at the screen: for input that doesn't stay in this session. Cheap
+/// enough for every event (it reads one small file in memory).
+pub fn is_ours() -> bool {
+    let (r, uid) = active();
+    ours(r, uid, own())
+}
+
+/// ENXIO: a computer without a screen, where there is nobody else either.
+fn ours(result: c_int, uid: libc::uid_t, own: libc::uid_t) -> bool {
+    if result < 0 { result == -libc::ENXIO } else { uid == own }
 }
 
 /// `result` of sd_seat_get_active: negative errno. ENODATA = nobody's session (a sign-in prompt).
@@ -52,5 +79,9 @@ mod tests {
         assert!(elsewhere(-libc::ENODATA, 0, 1000));
         assert!(!elsewhere(-libc::ENXIO, 0, 1000), "no such seat: a computer without a screen");
         shows_someone_else();
+        assert!(ours(0, 1000, 1000) && ours(-libc::ENXIO, 0, 1000));
+        for (r, uid) in [(1, 1001), (-libc::ENODATA, 0), (-libc::ENOSYS, 0), (-libc::EIO, 0)] {
+            assert!(!ours(r, uid, 1000), "{r}");
+        }
     }
 }

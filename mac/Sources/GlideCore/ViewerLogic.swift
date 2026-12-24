@@ -181,7 +181,8 @@ public enum ViewerHello {
     /// pasting files copied here on the other computer (§6.8). `udp`: whether the video may come over UDP (§9).
     /// `sharp`: this computer decodes and shows the 4:4:4 layer, so hybrid mode is asked for (§3.1).
     public static func caps(clipboard: Bool, files: Bool, udp: Bool, sharp: Bool = false) -> CodecCaps {
-        var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState, .clipboardPrivacy, .clipboardSwitch]
+        var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState, .clipboardPrivacy, .clipboardSwitch,
+                            .gamepads, .pointerInput]
         if clipboard { c.insert(.clipboard) }
         if files { c.formUnion([.files, .viewerFileClip]) }
         if udp { c.insert(.udpVideo) }

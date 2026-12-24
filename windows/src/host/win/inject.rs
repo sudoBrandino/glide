@@ -23,12 +23,13 @@ use crate::host::input::{
     back_inside, consumer_vk, describe, hid_to_key, to_absolute, to_pixel, Held, KeyCode, Leftover, LockKeys, PxRect, Release, SaverGate, WheelAccumulator,
 };
 use super::desktop::locked;
+use super::pointer::Pointers;
 use super::saver;
 use crate::host::log;
 use crate::host::session::{InputSink, OutputInfo};
 use crate::host::stream::InputEvent;
 use crate::protocol::{
-    INPUT_CAPS_CONSUMER, INPUT_CAPS_LOCKS, INPUT_CAPS_RELATIVE, INPUT_CAPS_SCROLL, LOCK_CAPS, LOCK_NUM, MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE,
+    INPUT_CAPS_CONSUMER, INPUT_CAPS_LOCKS, INPUT_CAPS_PEN, INPUT_CAPS_RELATIVE, INPUT_CAPS_SCROLL, INPUT_CAPS_TOUCH, LOCK_CAPS, LOCK_NUM, MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE,
     MOUSE_RIGHT,
 };
 use crate::win::pipe::{current_integrity, process_integrity};
@@ -48,6 +49,7 @@ pub struct Injector {
     wheel_y: WheelAccumulator,
     locks: LockKeys,
     saver: SaverGate,
+    pointers: Pointers,
     /// The captured output in virtual-desktop pixels.
     pub output: PxRect,
     failures: u32,
@@ -306,6 +308,7 @@ impl Injector {
             saver: SaverGate::default(),
             wheel_x: WheelAccumulator::default(),
             wheel_y: WheelAccumulator::default(),
+            pointers: Pointers::new(output),
             output,
             failures: 0,
             last_failure_log: None,
@@ -356,12 +359,18 @@ impl Injector {
             InputEvent::ReleaseAll => {
                 self.wheel_x.reset();
                 self.wheel_y.reset();
+                let _ = self.pointers.release_all();
                 for r in self.held.all() {
                     self.release_later(r);
                 }
             }
             InputEvent::Locks(want) => self.locks.follow(want),
             InputEvent::Consumer { down: false, .. } => {}
+            InputEvent::Touch(_) | InputEvent::Pen(_) => {
+                if !ev.only_releases() {
+                    self.end_saver();
+                }
+            }
             InputEvent::Key { .. } | InputEvent::MouseButton { .. } | InputEvent::MouseMove { .. } | InputEvent::MouseDelta { .. } | InputEvent::Wheel { .. } | InputEvent::Consumer { .. } => {
                 self.end_saver()
             }
@@ -371,6 +380,16 @@ impl Injector {
     fn release_later(&mut self, r: Release) {
         if self.held.holds(r) {
             self.held.released(r, false);
+        }
+    }
+
+    /// Touch and pen are over after an error; a screen saver in the way is ended like for a mouse.
+    fn pointed(&mut self, r: Result<(), String>) {
+        if let Err(e) = r {
+            self.end_saver();
+            if !self.saver.closed() {
+                self.failed(&e);
+            }
         }
     }
 
@@ -430,6 +449,14 @@ impl Injector {
         self.retry_due();
         press_locks(&mut self.locks);
         match *ev {
+            InputEvent::Touch(ref contacts) => {
+                let r = self.pointers.touch(contacts);
+                self.pointed(r);
+            }
+            InputEvent::Pen(ref p) => {
+                let r = self.pointers.pen(p);
+                self.pointed(r);
+            }
             InputEvent::MouseMove { x, y } => {
                 let (px, py) = to_pixel(x, y, self.output);
                 let (ax, ay) = to_absolute(px, py, virtual_desktop());
@@ -513,6 +540,8 @@ impl Injector {
         let all = self.held.all();
         self.wheel_x.reset();
         self.wheel_y.reset();
+        // Refused (the secure desktop): then nothing touches any more either.
+        let _ = self.pointers.release_all();
         if !all.is_empty() {
             log(&format!("input: releasing {} keys/buttons", all.len()));
         }
@@ -548,8 +577,12 @@ impl InputSink for Injector {
     fn caps(&self) -> u32 {
         INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER
     }
+    fn pointer_caps(&self) -> u32 {
+        if super::pointer::available() { INPUT_CAPS_TOUCH | INPUT_CAPS_PEN } else { 0 }
+    }
     fn set_output(&mut self, out: &OutputInfo) {
         self.output = out.rect;
+        self.pointers.set_output(out.rect);
         // Back from the secure desktop (or a mode change): input works again.
         self.recover();
     }
