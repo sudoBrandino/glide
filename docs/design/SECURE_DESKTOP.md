@@ -707,7 +707,8 @@ Glide.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
   viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every look and right
   before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count.
-  A busy PC can set that time late, so the first new one within a second of Glide's own keys counts as Glide's. A key
+  A busy PC can set that time late. If it isn't there right after Glide's own keys, the first new one within a second
+  counts as Glide's. A key
   from the PC is missed that way only if both fall between two looks, and the next one counts.
   The next viewer waits that long, because it could look at their password with the eye. It gets nothing for as long
   as somebody goes on typing. If no other viewer comes, there is no helper that could clear the field later, and the

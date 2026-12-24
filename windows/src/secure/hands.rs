@@ -30,7 +30,7 @@ const TRIES: u32 = 20;
 const THEIRS: Tick = 60_000;
 /// Windows' clock for the last input may be so much later than the end of the call that sent it. In ms.
 const OURS: u32 = 40;
-/// A busy PC takes longer. Then only the first new time after Glide's own input counts as Glide's. In ms.
+/// A busy PC takes longer. Then only the first new time after Glide's own input still counts as Glide's. In ms.
 const FIRST: u32 = 1_000;
 /// The service's own key for the clock comes at most so long after it said so. In ms.
 const SOON: u32 = 5_000;
@@ -85,7 +85,7 @@ pub struct AtThePc {
     pointer: (i32, i32),
     /// The end of the last call that sent input from here.
     sent: Option<u32>,
-    /// Windows hasn't shown a new time since then.
+    /// Windows hadn't shown the time of that input yet, and hasn't since.
     first: bool,
     /// Since when the service's own key is on its way.
     coming: Option<u32>,
@@ -96,8 +96,15 @@ impl AtThePc {
         AtThePc { input, pointer, sent: None, first: false, coming: None }
     }
 
-    pub fn sent(&mut self, at: u32) {
-        (self.sent, self.first) = (Some(at), true);
+    /// Input went out from here. `began` and `at`: right before and after the call. `shown`: the time of the last input
+    /// as Windows says it right after that.
+    pub fn sent(&mut self, began: u32, at: u32, shown: u32) {
+        // Two calls can have the same time, and then the second one never gets a new one.
+        let late = (shown.wrapping_sub(began) as i32) < 0;
+        (self.sent, self.first) = (Some(at), late);
+        if !late {
+            self.input = shown;
+        }
     }
 
     /// The service is about to press a key itself, to bring up the password field.
@@ -865,27 +872,32 @@ mod tests {
         assert!(p.pressed(1016, at), "a key here");
         assert!(!p.pressed(1016, at), "once");
         assert!(!p.pressed(1050, (6, 5)), "the mouse moves");
-        p.sent(2000);
+        p.sent(1990, 2000, 1990);
         assert!(!p.pressed(1990, at) && !p.pressed(2000 + OURS, at), "from away");
         assert!(p.pressed(2001 + OURS, at), "a key here, later");
         // On a busy PC the time comes late. That excuses one, and not forever.
-        p.sent(2200);
+        p.sent(2190, 2200, 2041);
         assert!(!p.pressed(2200 + 5 * OURS, at) && p.pressed(2216 + 5 * OURS, at), "from away, then a key here");
-        p.sent(2500);
+        p.sent(2500, 2500, 2416);
         assert!(!p.pressed(2501, (6, 5)) && !p.pressed(2502, at), "from away, with the pointer");
         assert!(p.pressed(2503 + OURS, at), "a key here");
-        p.sent(2600);
+        // Two in the same moment: there is no other time to wait for, so the next one is a key here.
+        for _ in 0..2 {
+            p.sent(2550, 2550, 2550);
+        }
+        assert!(!p.pressed(2550, at) && p.pressed(2650, at));
+        p.sent(2700, 2700, 2650);
         // The service's key for the clock: this one, and no other.
-        p.pressed(2601, at);
+        p.pressed(2701, at);
         p.coming(3000);
         assert!(!p.pressed(3100, at) && !p.pressed(3110, at) && p.pressed(3200, at));
         p.coming(4000);
         assert!(p.pressed(4001 + SOON, at), "it never came");
         // Windows' clock starts again after 49 days.
         let mut p = AtThePc::new(u32::MAX - 100, at);
-        p.sent(u32::MAX - 5);
+        p.sent(u32::MAX - 7, u32::MAX - 5, u32::MAX - 100);
         assert!(!p.pressed(10, at) && p.pressed(500, at));
-        p.sent(600);
+        p.sent(600, 600, 500);
         assert!(p.pressed(601 + FIRST, at), "too late for Glide's");
     }
 
