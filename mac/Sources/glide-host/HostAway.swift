@@ -12,7 +12,8 @@ final class HostAway: @unchecked Sendable {
     /// Another computer gave this Mac a server, or was removed with it, until somebody has seen that.
     struct Notice: Equatable {
         /// nil = its server isn't used any more.
-        var server: String?, from: String
+        let server: String?
+        let from: String
         var title: String { server == nil ? "This Mac can no longer be reached from anywhere" : "This Mac can be reached from anywhere" }
         var text: String {
             server.map { "“\(from)” set this Mac up to be reached from anywhere, through \($0)." }
