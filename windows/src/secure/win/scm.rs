@@ -143,17 +143,19 @@ fn manager() -> Result<Open> {
     unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.map(Open).map_err(|e| format!("services: {e}"))
 }
 
-/// For an administrator.
-fn open(manager: &Open, name: &str) -> Result<Open> {
-    let (wname, rights) = (wide(name), SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP);
+/// To turn them on or off, which only an administrator can.
+const CHANGE: u32 = SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP;
+
+fn open(manager: &Open, name: &str, rights: u32) -> Result<Open> {
+    let wname = wide(name);
     // SAFETY: the name ends with 0 and outlives the call.
     unsafe { OpenServiceW(manager.0, PCWSTR(wname.as_ptr()), rights) }.map(Open).map_err(|e| format!("{name}: {e}"))
 }
 
 /// Both services, the one that the broker needs first.
-fn both() -> Result<[Open; 2]> {
+fn both(rights: u32) -> Result<[Open; 2]> {
     let m = manager()?;
-    Ok([open(&m, MAIN)?, open(&m, BROKER)?])
+    Ok([open(&m, MAIN, rights)?, open(&m, BROKER, rights)?])
 }
 
 fn change(s: &Open, how: SERVICE_START_TYPE) -> Result<()> {
@@ -173,15 +175,15 @@ fn automatic(s: &Open) -> Result<bool> {
 }
 
 /// Nobody has been allowed. They are disabled then, as the installer leaves them, or a set-up that was interrupted has left
-/// them running.
+/// them running. Everybody may ask that.
 pub fn are_off() -> Result<bool> {
-    let [a, b] = both()?;
+    let [a, b] = both(SERVICE_QUERY_CONFIG)?;
     Ok(!automatic(&a)? || !automatic(&b)?)
 }
 
 /// For set-up. If they were off, they still don't start with Windows: whatever interrupts set-up, that stays so.
 pub fn start_both(off: bool) -> Result<()> {
-    let both = both()?;
+    let both = both(CHANGE)?;
     if off {
         for s in &both {
             change(s, SERVICE_DEMAND_START)?;
@@ -199,7 +201,12 @@ pub fn start_both(off: bool) -> Result<()> {
 
 /// Somebody is allowed: from now on they start with Windows.
 pub fn keep_on() -> Result<()> {
-    both()?.iter().try_for_each(|s| change(s, SERVICE_AUTO_START))
+    both(CHANGE)?.iter().try_for_each(|s| change(s, SERVICE_AUTO_START))
+}
+
+/// `turn_off`, unless somebody is allowed by now. If Windows doesn't say, they go off.
+pub fn turn_off_unused() -> Result<Option<&'static str>> {
+    if are_off().unwrap_or(true) { turn_off() } else { Ok(None) }
 }
 
 /// As the installer left them. It returns once both have stopped, or gives up and says which one still runs.
@@ -208,7 +215,7 @@ pub fn turn_off() -> Result<Option<&'static str>> {
     let mut problems = vec![];
     // Both first, and each for itself: whatever happens then, neither of them starts with Windows again.
     let each = [MAIN, BROKER].map(|name| {
-        let s = open(&m, name).inspect(|s| {
+        let s = open(&m, name, CHANGE).inspect(|s| {
             if let Err(e) = change(s, SERVICE_DISABLED) {
                 problems.push(format!("{name}: {e}"));
             }

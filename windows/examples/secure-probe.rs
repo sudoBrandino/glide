@@ -105,24 +105,16 @@ mod probe {
                 pointer();
                 screenshot(file);
             }),
-            // Space is held while Windows makes it the active one again, and let go after that.
+            // `cover` has pressed Space, and it is still down: now Windows would repeat it, and then it is let go.
             ["set-up-held"] => on_set_up(|w| {
-                use windows::Win32::Foundation::WPARAM;
-                use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW, WA_ACTIVE, WM_ACTIVATE};
-                let space = |up| {
-                    let ki = KEYBDINPUT { wVk: VK_SPACE, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() };
-                    let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
-                    assert_eq!(unsafe { SendInput(&[i], size_of::<INPUT>() as i32) }, 1);
-                    std::thread::sleep(Duration::from_millis(300));
-                };
-                space(false);
-                unsafe { SendMessageW(w, WM_ACTIVATE, Some(WPARAM(WA_ACTIVE as usize)), None) };
-                std::thread::sleep(Duration::from_millis(300));
-                // Windows repeats it while it is held.
-                space(false);
-                space(true);
-                std::thread::sleep(Duration::from_millis(500));
-                say(format!("still there: {}", unsafe { IsWindow(Some(w)) }.as_bool()));
+                use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+                use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+                say(format!("down: {}", unsafe { GetAsyncKeyState(VK_SPACE.0.into()) } < 0));
+                for (up, what) in [(false, "repeated"), (true, "let go")] {
+                    space(up, what);
+                    std::thread::sleep(Duration::from_millis(500));
+                    say(format!("still there: {}", unsafe { IsWindow(Some(w)) }.as_bool()));
+                }
             }),
             // Keys for it, as from the PC's own keyboard: "_" is Space, "|" is Tab, "^" opens the menu of what has the keys.
             ["set-up-keys", text] => on_set_up(|_| type_here(text)),
@@ -137,7 +129,8 @@ mod probe {
             // The name of the desktop on the screen.
             ["on-screen"] => say(input_desktop()),
             // Puts another desktop on the screen, which administrators can open, or can't ("closed"). "keep": and again and again.
-            ["cover", how, seconds] => cover(*how == "open", *how == "keep", Duration::from_secs(seconds.parse().unwrap())),
+            ["cover", how, seconds] => cover(*how == "open", *how == "keep", false, Duration::from_secs(seconds.parse().unwrap())),
+            ["cover", how, seconds, "held"] => cover(*how == "open", *how == "keep", true, Duration::from_secs(seconds.parse().unwrap())),
             // How two pictures differ, each by its folder and its number there, or `last` for the last one.
             ["pictures", folder, n, other, m] => pictures((folder, n.parse().ok()), (other, m.parse().ok())),
             ["status"] => ask(Ask::Status),
@@ -992,13 +985,17 @@ mod probe {
         }
     }
 
-    fn cover(open: bool, keep: bool, time: Duration) {
+    fn cover(open: bool, keep: bool, held: bool, time: Duration) {
         // In the token of an administrator's ordinary programs the group only forbids, so a program of theirs can do the same.
         let access = Access::new(if open { "D:(A;;GA;;;WD)" } else { "D:(D;;GA;;;BA)(A;;GA;;;WD)" }).unwrap();
         let name = wide("Other");
         unsafe {
             let d = CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, Some(&access.attributes())).unwrap();
             say(format!("covered: {}", SwitchDesktop(d).is_ok()));
+            if held {
+                SetThreadDesktop(d).unwrap();
+                space(false, "pressed");
+            }
             let start = Instant::now();
             let mut last = String::new();
             while start.elapsed() < time {
@@ -1013,6 +1010,12 @@ mod probe {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
+    }
+
+    fn space(up: bool, what: &str) {
+        let ki = KEYBDINPUT { wVk: VK_SPACE, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() };
+        let n = unsafe { SendInput(&[INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }], size_of::<INPUT>() as i32) };
+        say(format!("{what}: {n}"));
     }
 
     /// Letters as they are, whatever the keyboard layout. "$" is Enter, "~" is Esc.
@@ -1078,7 +1081,7 @@ mod probe {
     pub fn short_cover() {
         OUT.set(std::fs::File::create(SHORT_COVER).unwrap()).unwrap();
         rights();
-        cover(false, false, Duration::from_millis(700));
+        cover(false, false, false, Duration::from_millis(700));
         say("done");
     }
 

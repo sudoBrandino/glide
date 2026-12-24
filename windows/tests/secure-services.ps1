@@ -803,16 +803,17 @@ try {
     foreach ($how in 'open', 'closed') {
         $w = Start-SetUp
         $null = Wait-Page 'Waiting' 'waiting'
-        $c = Start-Probe admin 'cover', $how, '20'
+        # Space is down since then.
+        $c = Start-Probe admin 'cover', $how, '20', 'held'
         $r = Wait-Page 'Something else was on the screen' "covered-$how"
         Check "another desktop on the screen ends set-up ($how to administrators)" ($r -match 'Something else was on the screen' -and (Peek-Probe $c) -contains 'covered: true') ($r + (Peek-Probe $c))
         Check 'and the window is back on the screen to say so' ($r -contains 'on the screen: true') $r
+        $r = Probe admin 'set-up-held'
+        Check 'a key that was held when it came back does nothing' (($r -join ' ') -match 'down: true.*repeated.*still there: true.*let go.*still there: true') $r
         # Windows can give the keys to the window itself then.
         $r = Probe admin 'set-up-active'
-        Check 'and Enter closes it, also when Windows has made it the active one again' ($r -contains 'the keys: Close') $r
-        $r = Probe admin 'set-up-held'
-        Check 'but not a key that was held when it came back' ($r -contains 'still there: true') $r
-        Press '$'
+        Check 'but the next one closes it, also when Windows has made it the active one again' ($r -contains 'the keys: Close') $r
+        Press $(if ($how -eq 'open') { '_' } else { '$' })
         Check 'then it goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 5) $w.ExitCode
         if (-not $c.Process.HasExited) { $c.Process.Kill() }
         Check "the user's desktop is back" ((Get-Screen) -eq 'Default') (Get-Screen)
@@ -864,7 +865,7 @@ try {
     $null = Wait-For { (Peek-Probe $c) -contains 'covered: true' }
     Stop-Window
     $good = Wait-For { -not (Test-Path "$program\set-up.lock") } 30
-    Check 'the next set-up could begin while a program keeps the screen' ($good -and -not $w.HasExited) (Get-Services)
+    Check 'the next set-up could begin while a program keeps the screen' ($good -and -not $c.Process.HasExited) (Get-Services)
     # The next one starts the service again as soon as that has stopped.
     sc.exe config GlideSecureBroker start= demand | Out-Null
     $next = Get-Service GlideSecureBroker

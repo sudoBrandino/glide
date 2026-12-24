@@ -216,7 +216,7 @@ pub fn run() -> Result<u8> {
     // Before anything that another program can make last: it can keep the screen for as long as it likes. Also when only one
     // of them could be started. If somebody was allowed before, all stays as it was. The window can have crashed after it
     // had turned them on for good, for somebody who is allowed.
-    let runs = if off && !matches!(allowed, Ok(true)) { scm::are_off().and_then(|off| if off { scm::turn_off() } else { Ok(None) }) } else { Ok(None) };
+    let runs = if off && !matches!(allowed, Ok(true)) { scm::turn_off_unused() } else { Ok(None) };
     drop(alone);
     if let Some(d) = desktop.filter(|_| !back) {
         d.give_back();
@@ -826,7 +826,7 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
             if !pages.allowed() {
                 // Not only when somebody has read this page. The process that waits for this one makes sure of it, and says
                 // which one doesn't stop.
-                std::thread::spawn(|| scm::are_off().and_then(|off| if off { scm::turn_off().map(drop) } else { Ok(()) }).map_err(|e| log(BROKER, &format!("Set-up: {e}"))));
+                std::thread::spawn(|| scm::turn_off_unused().map_err(|e| log(BROKER, &format!("Set-up: {e}"))));
             }
             if pages.covered() {
                 // For the reason, and so that nobody goes on with something false.
