@@ -110,7 +110,7 @@ fn on() -> Result<(), String> {
     if std::fs::read_to_string("/etc/ufw/ufw.conf").is_ok_and(|c| ufw_on(&c)) {
         say!("\nThe firewall of this computer blocks incoming connections. Allow Glide once, only from\nprivate networks and Tailscale:\n\n  {}", ufw_command(port));
     }
-    if let Some(n) = crate::host::linux::desktop::notes() {
+    if let Some(n) = desktop_notes() {
         say!("\n{n}");
     }
     if config()?.paired_viewers.is_empty() {
@@ -138,6 +138,18 @@ fn off() -> Result<(), String> {
     Ok(())
 }
 
+/// What the user should know about this desktop. A build without the desktop's code can't tell.
+fn desktop_notes() -> Option<String> {
+    #[cfg(feature = "linux-desktop")]
+    {
+        crate::host::linux::desktop::notes()
+    }
+    #[cfg(not(feature = "linux-desktop"))]
+    {
+        None
+    }
+}
+
 fn status() -> Result<(), String> {
     let (on, service) = (is_on(), is_running());
     let by_hand = !service && runs_by_hand(config_dir().as_deref())?;
@@ -162,7 +174,7 @@ fn status() -> Result<(), String> {
         }
     }
     say!("Paired computers: {}", config()?.paired_viewers.len());
-    if let Some(n) = crate::host::linux::desktop::notes().filter(|_| on || running) {
+    if let Some(n) = desktop_notes().filter(|_| on || running) {
         say!("{n}");
     }
     Ok(())
