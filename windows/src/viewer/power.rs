@@ -173,7 +173,7 @@ impl HostPower {
         Some(match status {
             STATUS_NOT_ALLOWED => format!("“{}” isn’t allowed on {the}", a.name()),
             STATUS_NOT_POSSIBLE => format!("“{}” isn’t possible on {the}", a.name()),
-            STATUS_NEEDS_PERMISSION => format!("{} needs permission for this. Somebody has to allow it there: System Settings → Privacy & Security → Automation", capital(the)),
+            STATUS_NEEDS_PERMISSION => format!("{} needs permission for this. Allow it in the question on its screen, or there in System Settings → Privacy & Security → Automation. Then try again", capital(the)),
             _ => format!("{} didn’t {what}", capital(the)),
         })
     }

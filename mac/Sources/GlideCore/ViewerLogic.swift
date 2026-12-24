@@ -159,7 +159,7 @@ public enum ViewerHello {
     /// asked for either way (PROTOCOL.md §5). `files`: whether file transfer is on (§6), and with it
     /// pasting files copied here on the other computer (§6.8). `udp`: whether the video may come over UDP (§9).
     public static func caps(clipboard: Bool, files: Bool, udp: Bool) -> CodecCaps {
-        var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState, .clipboardPrivacy, .clipboardSwitch]
+        var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState, .clipboardPrivacy, .clipboardSwitch, .power]
         if clipboard { c.insert(.clipboard) }
         if files { c.formUnion([.files, .viewerFileClip]) }
         if udp { c.insert(.udpVideo) }

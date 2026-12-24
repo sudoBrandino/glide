@@ -164,6 +164,15 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var relativeMouse = false
     /// The PC's displays, once it named them in this connection.
     private var displays: ViewerDisplays?
+    /// Power commands and the privacy screen of the other computer (§12).
+    private var power = HostPower()
+    private var powerAlert: NSAlert?
+    /// Wakes the computer while it doesn't answer (§12.3). Only after the person asked to connect.
+    private var waker: Waker?
+    private var wakeTimer: Timer?
+    private var wakeCards: [PowerCard] = []
+    /// It restarts because it was told to here: until when to wait for it.
+    private var backBy: TimeInterval?
     private var pendingPair: SecureChannel.ViewerConnected?
     private var pairConfirmed = false
     private var pairingAlert: NSAlert?
@@ -328,6 +337,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         workspace.addObserver(self, selector: #selector(woke(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
         workspace.addObserver(self, selector: #selector(woke(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         overlay.freshStart()
+        wakeWhenSilent()
         connect()
     }
 
@@ -452,6 +462,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.muted = soundMuted
         s.clipboard = clip.checked(streaming: phase == .streaming, allowed: clipboardAllowed)
         s.files = phase == .streaming ? files?.state : nil
+        s.power = phase == .streaming ? power.menu : nil
         s.barPinned = bar.pinned
         s.mapsModifiers = keys.remap
         s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
@@ -479,6 +490,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case .getFiles: getFiles()
         case .cancelFiles: cancelFiles()
         case .showReceivedFiles: showReceivedFiles()
+        case let .power(a): ask(power.chosen(a, on: computerName))
+        case .togglePrivacyScreen: ask(power.choseHiding(on: computerName))
         case .reconnect: reconnect(nil)
         // Not from inside the button or menu that asked for it: closing the window removes them.
         case .disconnect: DispatchQueue.main.async { [weak self] in self?.close() }
@@ -922,7 +935,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         candidateIndex = index
         let cand = dialCandidates[index]
         let viaTS = Tailscale.isTailscaleAddress(cand.host) && cand.host.lowercased() != target.host.lowercased()
-        showBusy(SessionCardText.connecting(label), detail: viaTS ? "via Tailscale (\(cand.host))" : "")
+        if let w = waitingText { showBusy(w.title, detail: w.detail) } else {
+            showBusy(SessionCardText.connecting(label), detail: viaTS ? "via Tailscale (\(cand.host))" : "")
+        }
         guard let port = NWEndpoint.Port(rawValue: cand.port) else { stop(message: "Bad port \(cand.port)"); return }
         let conn = NWConnection(host: NWEndpoint.Host(cand.host), port: port, using: SecureChannel.tcpParameters())
         attach(conn, gen: gen)
@@ -933,8 +948,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             guard let self else { return false }
             return self.generation == gen && self.phase == .connecting && self.channel === ch
         }
-        let fallbackOrFail: (String) -> Void = { [weak self] msg in
+        let refused: (NWError) -> Bool = { $0 == .posix(.ECONNREFUSED) }
+        let fallbackOrFail: (String, Bool) -> Void = { [weak self] msg, awake in
             guard let self, isCurrent() else { return }
+            if awake { self.stopWaking() }
             if hasFallback {
                 viewerLog("\(msg); falling back to \(self.dialCandidates[index + 1].display)")
                 ch?.onClose = nil
@@ -950,16 +967,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             case .ready:
                 DispatchQueue.main.async { if isCurrent() { self?.connected(gen) } }
             case .failed(let e):
-                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e))") }
+                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e))", refused(e)) }
             case .waiting(let e):
-                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e))") }
+                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e))", refused(e)) }
             default:
                 break
             }
         }
         if hasFallback {
             deadlineWork?.cancel()
-            let w = DispatchWorkItem { fallbackOrFail("Timed out connecting to \(cand.display)") }
+            let w = DispatchWorkItem { fallbackOrFail("Timed out connecting to \(cand.display)", false) }
             deadlineWork = w
             DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
         } else {
@@ -1079,6 +1096,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     private func connected(_ gen: Int) {
         guard gen == generation, phase == .connecting, let ch = channel else { return }
+        stopWaking()  // it answers
         phase = .handshaking
         // Pre-auth deadline (PROTOCOL.md §2.4): 5 s for the handshake and PairReveal / ServerHello.
         arm(gen, seconds: 5, what: "waiting for the host")
@@ -1310,6 +1328,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             video.active = true
             inputGate = HostInputGate()
             hostSaysType = nil
+            backBy = nil
+            power.connected(host: currentPin() ?? Data())
             overlay.streamStarted()
             applyOverlay()
             applyConfig(cfg)
@@ -1388,6 +1408,20 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             renderControls()
         case .audioConfig:
             renderControls()
+        case let .powerCaps(c):
+            guard phase == .streaming else { return }
+            if let m = power.offered(c) { send(m) }
+            keepWakeCards(c.cards)
+            renderControls()
+        case let .powerResult(action, status):
+            guard phase == .streaming, let words = power.answered(action: action, status: status, on: hostType, now: ProcessInfo.processInfo.systemUptime) else { return }
+            viewerLog("power: action \(action), status \(status)")
+            toast.show(words, seconds: status == PowerStatus.ok ? 4 : 8)
+        case let .privacyState(on, reason):
+            guard phase == .streaming else { return }
+            viewerLog("privacy screen: \(on ? "on" : "off") (reason \(reason))")
+            if let words = power.privacy(on: on, reason: reason, on: hostType) { toast.show(words, seconds: 6) }
+            renderControls()
         default:
             break
         }
@@ -1430,6 +1464,93 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         if let old = screenWords { toast.hide(old) }
         screenWords = HostScreenText.shown(s, on: hostType, control: cloud?.permissions?.control ?? true)
         if let words = screenWords { toast.show(words, seconds: 8) }
+    }
+
+    // MARK: Power, waking and the privacy screen (§12)
+
+    private var computerName: String { hostName.isEmpty ? label : hostName }
+
+    /// Asks first where something can get lost or go wrong, then sends it.
+    private func ask(_ c: (question: PowerQuestion?, chosen: HostPower.Chosen)) {
+        guard phase == .streaming, powerAlert == nil, window.attachedSheet == nil else { return }
+        guard let q = c.question else {
+            if let m = power.confirmed(c.chosen) { send(m) }
+            return
+        }
+        releaseAll()
+        let a = NSAlert()
+        a.messageText = q.title
+        a.informativeText = q.text
+        a.addButton(withTitle: q.yes).hasDestructiveAction = q.danger
+        a.addButton(withTitle: "Cancel")
+        powerAlert = a
+        a.beginSheetModal(for: window) { [weak self] r in
+            guard let self, self.powerAlert === a else { return }
+            self.powerAlert = nil
+            if r == .alertFirstButtonReturn, let m = self.power.confirmed(c.chosen) { self.send(m) }
+        }
+    }
+
+    private func dismissPowerAlert() {
+        guard let a = powerAlert else { return }
+        powerAlert = nil
+        window.endSheet(a.window, returnCode: .abort)
+    }
+
+    /// The computer is off or asleep because the person wanted that: no more attempts until they do.
+    private func stayAway(_ e: HostPower.Ended) {
+        stop(message: e.line(computerName, wakes: power.wakes))
+    }
+
+    /// The latest cards replace the old ones, also when there are none.
+    private func keepWakeCards(_ cards: [PowerCard]) {
+        guard cloud == nil, let saved = try? ViewerStore.load(), saved.wakeCards(for: target) != cards else { return }
+        let t = target
+        ViewerStore.update { $0.setWakeCards(cards, for: t) }
+    }
+
+    /// The person wants this computer: wake it if it doesn't answer. Nothing happens without its cards, or
+    /// from another network.
+    private func wakeWhenSilent() {
+        stopWaking()
+        guard cloud == nil, ManagedViewer.shared.lanBlockedReason == nil else { return }
+        wakeCards = (try? ViewerStore.load())?.wakeCards(for: target) ?? []
+        guard !Wake.plan(Wake.networks(), wakeCards).isEmpty else { return }
+        waker = Waker(now: ProcessInfo.processInfo.systemUptime)
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.wakeTick() }
+        RunLoop.main.add(t, forMode: .common)
+        wakeTimer = t
+    }
+
+    private func wakeTick() {
+        guard let before = waker?.phase else { return }
+        let send = waker?.tick(now: ProcessInfo.processInfo.systemUptime) == true
+        if send {
+            let cards = wakeCards, first = before == .waiting
+            DispatchQueue.global().async {
+                // The networks can change meanwhile: this Mac may just have woken up itself.
+                let problem = Wake.send(Wake.plan(Wake.networks(), cards))
+                if first { viewerLog(problem.map { "wake: nothing could be sent: \($0)" } ?? "wake: asked the computer to wake up") }
+            }
+        }
+        if waker?.phase == .gaveUp {
+            wakeTimer?.invalidate()
+            wakeTimer = nil
+        } else if before == .waiting, send, phase == .connecting || phase == .idle, let w = waitingText {
+            showBusy(w.title, detail: w.detail)
+        }
+    }
+
+    private func stopWaking() {
+        wakeTimer?.invalidate()
+        wakeTimer = nil
+        waker = nil
+    }
+
+    /// What the card says instead of "connecting", and why it tries again at once.
+    private var waitingText: (title: String, detail: String)? {
+        if backBy != nil { return ("\(computerName) is restarting", "Waiting for it to come back. This can take a few minutes.") }
+        return waker?.phase == .waking ? (WakeText.waking(label), WakeText.wakingDetail) : nil
     }
 
     // MARK: Relative mouse and lock keys (§3.6)
@@ -1542,14 +1663,26 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             stop(message: message)
             return
         }
-        drop(message)
-        let delay = retryAfter ?? backoff.next()
-        phase = .idle
-        viewerLog("\(message); retrying in \(delay) s")
         let now = ProcessInfo.processInfo.systemUptime
-        overlay.retrying(title: SessionCardText.retrying(label, wasStreaming: hasStreamed), detail: message, until: now + delay, now: now)
-        applyOverlay()
-        startCountdown()
+        if phase == .streaming, let e = power.ended(now: now) {
+            guard e == .restarting else { stayAway(e); return }
+            backBy = now + Wake.restartLimit
+        }
+        if let b = backBy, now >= b { stayAway(.restarting); return }
+        drop(message)
+        phase = .idle
+        let delay: TimeInterval
+        if let w = waitingText {
+            delay = retryAfter ?? 2
+            showBusy(w.title, detail: w.detail)
+        } else {
+            delay = retryAfter ?? backoff.next()
+            viewerLog("\(message); retrying in \(delay) s")
+            let detail = waker?.phase == .gaveUp ? "\(message)\nIt couldn’t be woken. \(Wake.advice(wakeCards))" : message
+            overlay.retrying(title: SessionCardText.retrying(label, wasStreaming: hasStreamed), detail: detail, until: now + delay, now: now)
+            applyOverlay()
+            startCountdown()
+        }
         let w = DispatchWorkItem { [weak self] in
             guard let self, self.phase == .idle else { return }
             self.connect()
@@ -1596,6 +1729,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         show(silence: nil)
         stopCountdown()
         dismissPairingAlert()
+        dismissPowerAlert()
         if phase == .streaming { channel?.send(ClientMessage.releaseAll.encoded) }
         gate.close()
         overlay.streamEnded(frameOnScreen: video.endStream(keepLastFrame: keepLastFrame))
@@ -1633,6 +1767,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private func stop(message: String?) {
         drop(message ?? "ended on this Mac")
         phase = .stopped
+        stopWaking()
+        backBy = nil
+        power.left()
         if let message { viewerLog(message) }
         overlay.stopped(title: SessionCardText.stopped(label, wasStreaming: hasStreamed), detail: message ?? "")
         applyOverlay()
@@ -1644,6 +1781,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         drop("reconnecting (asked for on this Mac)")
         backoff.reset()
         phase = .idle
+        backBy = nil
+        wakeWhenSilent()
         connect()
     }
 
@@ -1878,6 +2017,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     fileprivate func windowClosing() {
         closing = true
+        stopWaking()
         cloud?.close(byUser: phase == .streaming)
         drop("window closed", keepLastFrame: false)
         phase = .stopped

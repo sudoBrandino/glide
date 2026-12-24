@@ -179,6 +179,7 @@ extension ViewerConfig {
         var out = RemovedConnection(name: s.name, unpaired: false)
         if let key = s.target?.pinKey, !connections.contains(where: { $0.target?.pinKey == key }) {
             out.unpaired = pinnedHosts.removeValue(forKey: key) != nil
+            wake[key] = nil
             lastDisplays[key] = nil
         }
         return out

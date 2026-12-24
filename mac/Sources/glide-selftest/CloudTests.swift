@@ -406,6 +406,12 @@ func permissionTests() {
           && ManagedPermissions.hostAccepts(.viewSize(w: 1920, h: 1080), viewOnly) && ManagedPermissions.hostAccepts(.selectDisplay(id: 0), viewOnly),
           "permissions: view only still allows ReleaseAll, ping, view size, display choice")
     let offer = FileMessage.offer(id: 1, totalBytes: 1, files: [FileEntry(path: "a", size: 1, mtimeMs: 0)])
+    let hostSays: [HostMessage] = [.powerCaps(PowerCaps()), .powerResult(action: 0, status: 0), .privacyState(on: true, reason: 0)]
+    check([viewOnly, .full].allSatisfy { p in
+        ([.powerCommand(action: 0), .privacySwitch(on: 1)] as [ClientMessage]).allSatisfy { ManagedPermissions.hostAccepts($0, p) == p.control && ManagedPermissions.viewerMaySend($0, p) == p.control }
+            && hostSays.allSatisfy { ManagedPermissions.viewerAccepts($0, p) == p.control && ManagedPermissions.hostMaySend($0, p) == p.control }
+            && ManagedPermissions.viewerCaps([.hevc420, .power], p).contains(.power) == p.control
+    }, "permissions: power commands and the privacy screen need control")
     check(!ManagedPermissions.hostAccepts(.clipboard(clip), viewOnly) && !ManagedPermissions.hostAccepts(.file(offer), viewOnly),
           "permissions: control false refuses the viewer's clipboard pushes and file offers")
     let toViewer = CloudPermissions(control: true, clipboard: .toViewer, files: .toViewer, audio: false)

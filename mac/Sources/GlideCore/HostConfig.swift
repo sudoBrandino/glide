@@ -35,6 +35,16 @@ public struct UdpSettings: Codable, Equatable, Sendable {
     public var isEnabled: Bool { enabled ?? true }
 }
 
+/// host.json `"power": {"enabled": true}` and `"privacyScreen": {"enabled": true}` (PROTOCOL.md §12.5).
+public struct SwitchSettings: Codable, Equatable, Sendable {
+    /// Default true.
+    public var enabled: Bool?
+
+    public init(enabled: Bool? = nil) { self.enabled = enabled }
+
+    public var isEnabled: Bool { enabled ?? true }
+}
+
 /// host.json `"files": {"enabled": true, "receive": true, "downloadDir": "~/Downloads/Glide",
 /// "maxTotalBytes": 8589934592, "maxFiles": 10000}` (PROTOCOL.md §6).
 public struct FileSettings: Codable, Equatable, Sendable {
@@ -60,7 +70,7 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
     /// Every key (the synthesized Codable uses this enum); ConfigFile keeps any other key as is.
     enum CodingKeys: String, CodingKey, CaseIterable {
         case salt, password, connect, connectAtLaunch, listen, display, clipboard, audio, pairedViewers, files
-        case virtualDisplay, tailscale, setupVersion, allowControl, securityKeys, usb, udp
+        case virtualDisplay, tailscale, setupVersion, allowControl, securityKeys, usb, udp, power, privacyScreen
     }
     public static var knownKeys: Set<String> { keys(CodingKeys.self) }
 
@@ -101,17 +111,22 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
     public var usb: USBSettings?
     /// The UDP video path (UdpVideo.swift, PROTOCOL.md §9). On by default.
     public var udp: UdpSettings?
+    /// Lock, sleep, sign out, restart and shut down from a viewer (Power.swift, PROTOCOL.md §12). On by default.
+    public var power: SwitchSettings?
+    /// A viewer may make this Mac's screens black (PROTOCOL.md §12.4). On by default.
+    public var privacyScreen: SwitchSettings?
 
     public init(salt: String? = nil, password: String? = nil, connect: String? = nil, connectAtLaunch: Bool? = nil,
                 listen: Bool? = nil, display: DisplaySettings? = nil, clipboard: ClipboardSettings? = nil,
                 audio: AudioSettings? = nil, pairedViewers: [PairedViewer]? = nil, files: FileSettings? = nil,
                 virtualDisplay: VirtualDisplayConfig? = nil, tailscale: TailscaleSettings? = nil, setupVersion: String? = nil,
-                allowControl: Bool? = nil, securityKeys: SecurityKeySettings? = nil, usb: USBSettings? = nil, udp: UdpSettings? = nil) {
+                allowControl: Bool? = nil, securityKeys: SecurityKeySettings? = nil, usb: USBSettings? = nil, udp: UdpSettings? = nil,
+                power: SwitchSettings? = nil, privacyScreen: SwitchSettings? = nil) {
         self.salt = salt; self.password = password; self.connect = connect; self.connectAtLaunch = connectAtLaunch
         self.listen = listen; self.display = display; self.clipboard = clipboard; self.audio = audio
         self.pairedViewers = pairedViewers; self.files = files; self.virtualDisplay = virtualDisplay
         self.tailscale = tailscale; self.setupVersion = setupVersion; self.allowControl = allowControl
-        self.securityKeys = securityKeys; self.usb = usb; self.udp = udp
+        self.securityKeys = securityKeys; self.usb = usb; self.udp = udp; self.power = power; self.privacyScreen = privacyScreen
     }
 
     /// Prefer Tailscale addresses when showing this Mac's addresses and dialing out (default true).

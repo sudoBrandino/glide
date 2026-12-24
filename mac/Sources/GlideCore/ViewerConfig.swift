@@ -196,20 +196,22 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     public var udpVideo: Bool
     /// The display last chosen on a computer with several. Keyed by `ViewerTarget.pinKey`.
     public var lastDisplays: [String: DisplayIdentity]
+    /// How to wake a paired computer (PROTOCOL.md §12.3). Kept and deleted with its pin, under the same key.
+    public var wake: [String: PowerCards]
 
     public init(connections: [SavedConnection] = [], pinnedHosts: [String: PinnedHostEntry] = [:], remapModifiers: Bool = true,
                 startFullScreen: Bool = false, preferTailscale: Bool = true, streamResolution: StreamResolution = .display,
                 maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false, muteSound: Bool = false,
                 clipboard: Bool = true, clipboardSecrets: Bool = false, files: Bool = true, udpVideo: Bool = true,
-                lastDisplays: [String: DisplayIdentity] = [:]) {
+                lastDisplays: [String: DisplayIdentity] = [:], wake: [String: PowerCards] = [:]) {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
         self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
         self.streamResolution = streamResolution; self.maxFrameRate = maxFrameRate; self.pinConnectionBar = pinConnectionBar
-        self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.files = files; self.udpVideo = udpVideo; self.lastDisplays = lastDisplays
+        self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.files = files; self.udpVideo = udpVideo; self.lastDisplays = lastDisplays; self.wake = wake
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, lastDisplays
+        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, lastDisplays, wake
     }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
@@ -235,6 +237,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
             d.name = CloudText.deviceName(d.name)
             return d
         }
+        wake = (try? c.decodeIfPresent([String: PowerCards].self, forKey: .wake)) ?? [:]
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -253,6 +256,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         try c.encode(files, forKey: .files)
         try c.encode(udpVideo, forKey: .udpVideo)
         try c.encode(lastDisplays, forKey: .lastDisplays)
+        if !wake.isEmpty { try c.encode(wake, forKey: .wake) }
     }
 
     public static func timestamp(_ d: Date) -> String { ISO8601DateFormatter().string(from: d) }
@@ -263,6 +267,13 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     public mutating func pin(_ t: ViewerTarget, key: Data, name: String, at date: Date) {
         pinnedHosts[t.pinKey] = PinnedHostEntry(key: key.hex, name: name, paired: ViewerConfig.timestamp(date))
     }
+
+    /// Keeps what a host says about its network cards; none = forgets them. Only with its pin.
+    public mutating func setWakeCards(_ cards: [PowerCard], for t: ViewerTarget) {
+        wake[t.pinKey] = cards.isEmpty || pinnedHosts[t.pinKey] == nil ? nil : PowerCards(cards)
+    }
+
+    public func wakeCards(for t: ViewerTarget) -> [PowerCard] { pinnedHosts[t.pinKey] == nil ? [] : wake[t.pinKey]?.cards ?? [] }
 
     /// Updates the display name of the pin for `t` when it holds `key` (after ServerHello).
     public mutating func renamePin(_ t: ViewerTarget, key: Data, name: String) {
@@ -276,13 +287,15 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     @discardableResult
     public mutating func forget(_ t: ViewerTarget) -> Bool {
         lastDisplays[t.pinKey] = nil
+        wake[t.pinKey] = nil
         return pinnedHosts.removeValue(forKey: t.pinKey) != nil
     }
 
-    /// Forgets the displays of computers that are neither saved nor paired. Versions up to 0.9.7 kept
-    /// them when a connection was removed. Returns whether there were any.
+    /// Forgets the displays of computers that are neither saved nor paired, and how to wake those that aren't
+    /// paired. Versions up to 0.9.7 kept the displays when a connection was removed. Returns whether there were any.
     @discardableResult
     public mutating func forgetRemovedDisplays() -> Bool {
+        wake = wake.filter { pinnedHosts[$0.key] != nil }
         let known = Set(pinnedHosts.keys).union(connections.compactMap { $0.target?.pinKey })
         let kept = lastDisplays.filter { known.contains($0.key) }
         defer { lastDisplays = kept }
