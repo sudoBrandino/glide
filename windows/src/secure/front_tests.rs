@@ -367,7 +367,7 @@ fn random_programs_and_messages() {
                     pc.did(|f, now| f.bytes(pipe, &b, now));
                 }
                 7 => pc.hears(FromService::Removed { ticket: pipe as u32, was: Was::Removed }),
-                8 => match rnd(11) {
+                8 => match rnd(12) {
                     0 => pc.did(|f, _| f.service_gone()),
                     1 => pc.did(|f, _| f.gone(pipe)),
                     2 | 3 => pc.did(|f, _| f.shut(pipe as usize % 4)),
@@ -375,6 +375,7 @@ fn random_programs_and_messages() {
                     7 => pc.hears(FromService::Memory { session: rnd(3) as u32, handle: rnd(3) as _ }),
                     8 => pc.hears(FromService::Picture { session: rnd(3) as u32, watch: rnd(20) as u32, prompt: rnd(3), width: 1366, height: 768 }),
                     9 => pc.hears(FromService::Dropped { session: rnd(3) as u32, watch: rnd(20) as u32 }),
+                    11 => pc.hears(FromService::LockResult { session: rnd(3) as u32, watch: rnd(20) as u32, locked: rnd(2) == 0 }),
                     10 => pc.hears(FromService::KeyHeld { session: rnd(3) as u32, watch: rnd(20) as u32, usage: rnd(0x10000) as u16 }),
                     n => pc.signed_in(rnd(3) as u32, [Some(KIM), Some(LEE), Some(KIM), None][(n as usize + pipe as usize) % 4]),
                 },

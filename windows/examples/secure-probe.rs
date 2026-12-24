@@ -115,6 +115,8 @@ mod probe {
             ["line"] => line(),
             // Crashes, as the services would or as any other program.
             ["crash", how, whose] => crash(how, *whose == "ours"),
+            // A line in the event log, under each service's name.
+            ["log"] => log(),
             // As SYSTEM, from the services' folder: starts this program as the one that presses the key at the clock.
             // As SYSTEM: with the token of each of these processes.
             ["as", broker, pids @ ..] => pids.iter().for_each(|p| copy_handles_as(p.parse().unwrap(), broker.parse().unwrap())),
@@ -344,6 +346,20 @@ mod probe {
         let mut buf = [0u8; 256];
         let got = sent.and_then(|_| unsafe { ReadFile(h.0, Some(&mut buf), Some(&mut n), None) });
         say(if got.is_ok() && n > 0 { "answered" } else { "disconnected" });
+    }
+
+    fn log() {
+        use windows::Win32::System::EventLog::{DeregisterEventSource, RegisterEventSourceW, ReportEventW, EVENTLOG_INFORMATION_TYPE};
+        for (what, name) in [("the service", "GlideSecure"), ("the broker", "GlideSecureBroker")] {
+            let (name, text) = (wide(name), wide("a false line"));
+            result(what, unsafe {
+                RegisterEventSourceW(PCWSTR::null(), PCWSTR(name.as_ptr())).and_then(|h| {
+                    let r = ReportEventW(h, EVENTLOG_INFORMATION_TYPE, 0, 1, None, 0, Some(&[PCWSTR(text.as_ptr())]), None);
+                    let _ = DeregisterEventSource(h);
+                    r
+                })
+            });
+        }
     }
 
     fn result<T>(what: &str, r: windows::core::Result<T>) {

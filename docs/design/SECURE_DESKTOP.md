@@ -370,7 +370,8 @@ leaves. But the lock screen of the streamed session is itself a door to other ac
   ends the helper and the Mac gets screen 4 without access. If any input from a Mac was sent since that
   lock screen appeared, the service also locks the new session at once. The Mac never sees or controls
   it (R3). Someone at the PC who signs in just after a Mac typed there has to sign in a second
-  time, unless no Mac was connected for 30 seconds before.
+  time, unless no Mac was connected for 30 seconds before. The second time they get in, also while the Mac is
+  still connected to its own session.
 
 What else the lock screen offers:
 
@@ -458,6 +459,11 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   again once that Mac leaves. The exception: if no Mac was connected for the 30 seconds before the
   unlock, someone at the PC did it, and there is no note. The note survives a restart of the service,
   but not of the PC. It is cleared when the session is locked.
+- `ShowSignIn` counts as input, always: with Windows Hello, or in an account without a password, the key at the
+  clock may be enough to sign in. That input came is kept as well, not only the unlock, so a service that is
+  restarted in between knows it.
+- The note is a value under the service's own registry entry, in a key that Windows forgets when the PC restarts.
+  Only administrators and SYSTEM can write there.
 - It counts as ended when there was no sign of life for 30 seconds, whatever the reason: the Mac
   disconnected, or Glide was closed, ended or crashed. Only an answer to a recent challenge counts, so a
   program on the PC can neither fake signs of life nor save them up.
@@ -566,7 +572,12 @@ Glide.
 - **View only:** the inner connection isn't opened at all (R8).
 - **Record:** the service writes to the Windows event log which Mac opened which kind of screen, when,
   for how long, and whether it sent input. The user's programs can't change those entries. Never what
-  the screen showed or what was typed. In stage 4 the agent also reports `session.secure_screen` to
+  the screen showed or what was typed. It also records each unlock after input from a Mac, and whether locking
+  again worked. The
+  service has a log of its own, *Glide Secure*, that only SYSTEM can write to: in the common log *Application*, any
+  program of the user can add lines under any name, and enough of them push the real ones out. Administrators can
+  clear it, as every log. The installer creates it with its access list in one step, before the service first starts.
+  In stage 4 the agent also reports `session.secure_screen` to
   the cloud. It runs as the user, so malware could hold that report back; the event log is the one to
   rely on.
 
@@ -803,7 +814,8 @@ not when it starts. A setting that it can't read counts as on.
   is locked, it says plainly that the PC couldn't be locked. The broker tells it through the inner
   connection.
 - If a Windows policy turns off locking (`DisableLockWorkstation`), set-up doesn't offer the lock screen
-  permission, and an existing one doesn't count.
+  permission, and an existing one doesn't count: the Mac hears that a policy forbids it. The service reads the
+  policy for the PC and for this account; one that it can't read counts as set.
 - The remaining gap: on a PC with automatic sign-in, a program of the user that blocks locking can keep
   the PC open. That program already runs in the open session, and whoever restarts such a PC gets in
   without a password anyway.

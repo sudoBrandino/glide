@@ -61,6 +61,8 @@ pub enum FromService {
     Dropped { session: Session, watch: u32 },
     /// A key that was pressed for this viewer was still down when the secure screen closed.
     KeyHeld { session: Session, watch: u32, usage: u16 },
+    /// Whether the PC could be locked again after a viewer had unlocked it.
+    LockResult { session: Session, watch: u32, locked: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,6 +234,7 @@ impl FromService {
             FromService::Picture { session, watch, prompt, width, height } => Put::new(7).u32(*session).u32(*watch).u64(*prompt).size(*width, *height),
             FromService::Dropped { session, watch } => Put::new(9).u32(*session).u32(*watch),
             FromService::KeyHeld { session, watch, usage } => Put::new(10).u32(*session).u32(*watch).u16(*usage),
+            FromService::LockResult { session, watch, locked } => Put::new(11).u32(*session).u32(*watch).bytes(&[*locked as u8]),
         }
         .0
     }
@@ -282,6 +285,7 @@ impl FromService {
             8 => FromService::AtTheScreen { session: t.u32() },
             9 => FromService::Dropped { session: t.u32(), watch: t.u32() },
             10 => FromService::KeyHeld { session: t.u32(), watch: t.u32(), usage: t.u16() },
+            11 => FromService::LockResult { session: t.u32(), watch: t.u32(), locked: t.flag()? },
             7 => {
                 let (session, watch, prompt) = (t.u32(), t.u32(), t.u64());
                 let (width, height) = t.size()?;
@@ -332,6 +336,7 @@ mod tests {
             FromService::Picture { session: 3, watch: 6, prompt: 77, width: 3840, height: 2160 },
             FromService::Dropped { session: 3, watch: 6 },
             FromService::KeyHeld { session: 3, watch: 6, usage: 0x28 },
+            FromService::LockResult { session: 3, watch: 6, locked: true },
         ] {
             assert_eq!(FromService::decode(&m.encode()), Ok(m));
         }

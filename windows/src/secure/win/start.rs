@@ -1,5 +1,5 @@
 //! What the service starts in the user's session: the helper, as SYSTEM on the desktop with the prompt or the
-//! lock screen, and the program that presses one key at the clock, with the user's own rights.
+//! lock screen, and the program that presses one key at the clock or locks the PC, with the user's own rights.
 
 use super::io::{connect, owner, who, Access, Conn, Handle};
 use super::lib::library;
@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::*;
 
 /// The other side has this long to take a message.
 const PATIENCE: Duration = Duration::from_secs(2);
-/// The program that presses the key has this long. It needs a few milliseconds.
+/// The program that presses the key or locks has this long. It needs a few milliseconds.
 const PRESS: u32 = 1500;
 /// And the helper this long to clear up and end.
 const LAST: Duration = Duration::from_millis(500);
@@ -270,13 +270,22 @@ pub fn past_the_clock(session: Session, how: PastClock) -> Result<()> {
             unsafe { (sas.SendSAS)(false.into()) };
             Ok(())
         }
-        PastClock::AnyKey => {
-            let (process, _job) = run(&user_token(session)?, "--key", r"winsta0\default", &[])?;
-            let mut code = 0;
-            // SAFETY: a valid handle and out pointer. Afterwards the job ends it, if it is still there.
-            let ended = unsafe { WaitForSingleObject(process.0, PRESS) == WAIT_OBJECT_0 && GetExitCodeProcess(process.0, &mut code).is_ok() };
-            // For the log only.
-            if ended && code != 0 { Err(format!("the program for the key ended with {code:#x}")) } else { Ok(()) }
-        }
+        PastClock::AnyKey => as_user(session, "--key"),
     }
+}
+
+/// Locks the session with the rights of whoever is signed in to it, as Windows+L does. Nothing of Glide runs as
+/// SYSTEM on their desktop. Whether it worked, the next look shows.
+pub fn lock(session: Session) -> Result<()> {
+    as_user(session, "--lock")
+}
+
+/// Starts this program for a moment on the desktop of the user, with their ordinary rights.
+fn as_user(session: Session, what: &str) -> Result<()> {
+    let (process, _job) = run(&user_token(session)?, what, r"winsta0\default", &[])?;
+    let mut code = 0;
+    // SAFETY: a valid handle and out pointer. Afterwards the job ends it, if it is still there.
+    let ended = unsafe { WaitForSingleObject(process.0, PRESS) == WAIT_OBJECT_0 && GetExitCodeProcess(process.0, &mut code).is_ok() };
+    // For the log only.
+    if ended && code != 0 { Err(format!("{what} ended with {code:#x}")) } else { Ok(()) }
 }

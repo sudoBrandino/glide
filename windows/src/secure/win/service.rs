@@ -2,8 +2,9 @@
 //! but messages of one fixed size from it.
 
 use super::io::{Access, Conn, Stop};
-use super::start::{past_the_clock, Helper};
-use super::{files, log, scm, tick, wts, Result, BROKER_SID, PIPE_B, SERVICE};
+use super::start::{lock, past_the_clock, Helper};
+use super::{files, log, record, scm, tick, wts, Result, BROKER_SID, PIPE_B, SERVICE};
+use crate::secure::again::{Again, Do};
 use crate::secure::helper::View;
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::hands::Left;
@@ -11,7 +12,7 @@ use crate::secure::pipe_h::{FromHelper, ToHelper};
 use crate::secure::service::{Restart, Service, LOOK_EVERY};
 use crate::secure::wire::Input;
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -67,6 +68,8 @@ enum Event {
     Gone,
     /// The list was written, or couldn't be.
     Written(bool),
+    /// A session that couldn't be locked was disconnected.
+    Disconnected,
     /// From the helper with this number. None: it is gone.
     Helper(u32, Option<FromHelper>),
 }
@@ -128,7 +131,12 @@ fn prepare(folder: &Path) -> Result<List> {
 
 pub fn run() -> Result<()> {
     let folder = files::folder()?;
-    let mut service = Service::new(prepare(&folder)?);
+    let list = prepare(&folder)?;
+    let mut kept = wts::kept_notes().unwrap_or_else(|e| {
+        log(SERVICE, &format!("What has to be locked again couldn't be read: {e}"));
+        BTreeMap::new()
+    });
+    let mut service = Service::new(list, Again::new(&kept, tick()));
     let disk = Arc::new(Disk(Mutex::new(Some(folder))));
     // SYSTEM is the owner explicitly: otherwise it would be the administrators. The broker checks it.
     let access = Access::new(&format!("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;{:#x};;;{BROKER_SID})", super::PIPE_CLIENT))?;
@@ -160,9 +168,11 @@ pub fn run() -> Result<()> {
         }
     };
     loop {
-        let look = (!service.sessions().is_empty()).then_some(next_look);
+        let look = service.looks().then_some(next_look);
         let save = service.unsaved().then_some(next_save);
-        let who = broker.then_some(next_who);
+        // Without a broker nobody waits for the answer, but a session that has gone needs no lock.
+        let ask = broker || look.is_some();
+        let who = ask.then_some(next_who);
         let told = scm::wait(look.into_iter().chain(save).chain(who).min(), || !inbox.is_empty());
         if told.stop {
             // The last chance for a removal that isn't in the file yet.
@@ -243,6 +253,7 @@ pub fn run() -> Result<()> {
                     let same = before == now || matches!((before, now), (Some(View::Elsewhere { .. }), Some(View::Elsewhere { .. })));
                     soon |= !same;
                 }
+                Event::Disconnected => service.disconnected(tick()),
                 Event::Written(ok) => {
                     let news = service.written(ok);
                     // A broker that asks for more removals doesn't make it faster.
@@ -256,8 +267,9 @@ pub fn run() -> Result<()> {
         }
         // Before the next question to Windows, which can take its time: a locked screen mustn't wait for it.
         send(&pipe, &mut say);
-        if broker && Instant::now() >= next_who {
-            say.extend(service.signed_in(wts::signed_in(), wts::at_the_screen(), tick()));
+        if ask && Instant::now() >= next_who {
+            let news = service.signed_in(wts::signed_in(), wts::at_the_screen(), tick());
+            say.extend(news.into_iter().filter(|_| broker));
             for session in service.left_over() {
                 service.looked_aside(session, &wts::facts(session, None));
             }
@@ -290,9 +302,28 @@ pub fn run() -> Result<()> {
                 say.extend(says);
             }
             send(&pipe, &mut say);
+            for session in service.to_lock(wts::at_the_screen()) {
+                if let Some(seen) = wts::lock_state(session) {
+                    service.lock_state(session, seen, tick());
+                }
+            }
+            for (session, what) in service.lock_now(tick()) {
+                let inbox = inbox.clone();
+                // Aside: it waits for the program that it starts.
+                std::thread::Builder::new().name("lock".into()).spawn(move || lock_again(session, what, &inbox)).map_err(|e| format!("thread: {e}"))?;
+            }
             last_look = Some(Instant::now());
             next_look = Instant::now() + LOOK_EVERY;
         }
+        // Before the helper gets the input that this is about.
+        let notes = service.again();
+        if notes != kept {
+            if let Err(e) = wts::keep_notes(&notes) {
+                log(SERVICE, &format!("What has to be locked again couldn't be kept: {e}"));
+            }
+            kept = notes;
+        }
+        service.take_log().iter().for_each(|l| record(SERVICE, l));
         let need = service.needs_helper();
         if service.helper_hangs(tick()) {
             stopped("didn't answer".into());
@@ -359,6 +390,18 @@ fn let_go(helper: Option<Helper>, last: Option<ToHelper>) {
     if let Some(h) = helper {
         // Without a thread it is ended at once.
         let _ = std::thread::Builder::new().name("end".into()).spawn(move || h.end(last));
+    }
+}
+
+fn lock_again(session: u32, what: Do, inbox: &Inbox) {
+    if what == Do::LockOrDisconnect && !wts::automatic_sign_in() {
+        match wts::disconnect(session) {
+            Ok(()) => return inbox.push(Event::Disconnected),
+            Err(e) => log(SERVICE, &format!("Session {session} couldn't be disconnected: {e}")),
+        }
+    }
+    if let Err(e) = lock(session) {
+        log(SERVICE, &format!("Session {session} couldn't be locked: {e}"));
     }
 }
 

@@ -272,7 +272,8 @@ impl Front {
             }
             FromService::Dropped { session, watch } if self.watches.get(&session) == Some(&watch) => self.broker.helper_dropped(session),
             FromService::KeyHeld { session, watch, usage } if self.watches.get(&session) == Some(&watch) => self.broker.key_held(session, usage),
-            FromService::Dropped { .. } | FromService::KeyHeld { .. } => {}
+            FromService::LockResult { session, watch, locked } if self.watches.get(&session) == Some(&watch) => self.broker.lock_result(session, locked),
+            FromService::Dropped { .. } | FromService::KeyHeld { .. } | FromService::LockResult { .. } => {}
             FromService::Removed { ticket, was } => {
                 let asked = self.programs.iter().find(|(_, p)| matches!(p.used_for, Use::Remove(t) if t == ticket)).map(|(p, _)| *p);
                 if let Some(pipe) = asked {
