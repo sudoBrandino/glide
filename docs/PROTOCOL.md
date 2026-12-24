@@ -2546,7 +2546,8 @@ the latest `Screen`.
 - The viewer sends `Click` when the button comes up, with the place where it went down, and only if the
   pointer is still close to it (8 points). Whoever moves away first cancels the click.
 - **Caps Lock:** the viewer applies its own, as Shift, and only to keys that give a letter in its keyboard
-  layout. The helper turns the PC's Caps Lock off before the first key of a prompt.
+  layout. The helper turns the PC's Caps Lock off before the first key of a prompt. If it was on, the helper
+  turns it on again before Enter or a click, which may close the screen, and when the window goes.
 - **Keypad** digits and the decimal key always mean the digit or the decimal sign, whatever the PC's Num
   Lock says.
 
@@ -2607,7 +2608,7 @@ letters, so "all keys were up once" isn't enough. If the person types while a pa
 viewer says so briefly, so that it doesn't look broken.
 
 **Life.** The broker sends a `Challenge` every second while a secure screen is up, otherwise every 5
-seconds. The viewer answers each at once with `Alive`. An answer counts as a sign of life if the broker sent
+seconds, and one more directly before and one directly after each `Frame`. The viewer answers each at once with `Alive`. An answer counts as a sign of life if the broker sent
 that challenge at most 10 seconds ago. After 30 seconds without one the viewer counts as gone, and the
 broker closes the inner connection.
 
@@ -2616,13 +2617,18 @@ broker closes the inner connection.
 | who checks | rule |
 |----|----|
 | viewer | a quiet pause has passed since it first drew this prompt, and another one since the latest `InputDropped` |
+| viewer | its newest challenge arrived at most 2 seconds ago |
 | broker | 500 ms have passed since `Shown` for this prompt arrived |
 | broker | it sent the challenge in the message at most 2 seconds ago |
 | helper | the prompt number still belongs to the window that would get the input, checked in the same step |
+| helper | the broker passed the input on at most 1 second ago |
 
 - The viewer puts the newest challenge it has into every `Input`.
-- The helper has the same rule as the broker below: after the first input that it dropped, it drops everything
-  until the broker passes `DropSeen` on. More input may already be on its way to it.
+- If that challenge is older than 2 seconds, the broker has gone quiet and the picture may be an old one. The
+  viewer doesn't send the input, tells the person as for a dropped one, and starts the quiet pause. There is
+  no `DropSeen` for it, because the broker dropped nothing. Pointer moves are left out without a message.
+- Service and helper have the same rule as the broker below: after the first input that they dropped, they drop
+  everything until the broker passes `DropSeen` on. More input may already be on its way to them.
 - After it dropped an input, the broker sends `InputDropped` with a new `drop` number and drops every other
   input until `DropSeen` with that number arrives. The viewer sends `DropSeen` only after the quiet pause,
   never at once. So the rest of a password, a Tab or an Enter can't arrive behind a missing letter. The
@@ -2638,6 +2644,11 @@ the latest `Screen`. Before the keyframe that starts a number it draws nothing a
 frame could show parts of the prompt before. The broker ignores a `Shown` for a frame that it didn't send
 with that number. The helper throws a picture away if the prompt number changed while it copied it.
 
+**One picture at a time.** The broker sends the next `Frame` only when the viewer has answered the `Challenge`
+directly after the latest one, or a later one. Pictures that came up meanwhile are left out, not queued. So on a
+slow connection there are fewer pictures, and at most one of them is ahead of a new challenge. The `Challenge`
+directly before a `Frame` is there for what is typed while that picture arrives.
+
 **`ShowSignIn`** counts only if the latest `Screen` that the broker sent has `reason` 5, and at most once in 2
 seconds. Otherwise the broker ignores it: the screen may have changed while it was on its way. The service then
 checks for itself, right before it acts, that this session is at the PC's screen, is locked and shows the clock,
@@ -2651,7 +2662,8 @@ an account without a password may sign in on a key press alone. Then the desktop
 pause. For locking the PC again, `ShowSignIn` counts as input from the viewer.
 
 **When the screen closes,** the broker sends `Screen {0, 0, 3, 0}`. For a `KeyHeld` after it, the viewer
-sends a normal release of that key in the normal session (§3). It never sends a press.
+sends a normal release of that key in the normal session (§3). It never sends a press. `KeyHeld` can also come
+just before that `Screen`; the viewer does the same then.
 
 **Vectors.** `docs/secure-vectors.json`, written by `tools/glide_secure.py`: a pairing and a stored key byte
 for byte, each message, messages that must be refused, and which phase accepts which message. Rust and Swift

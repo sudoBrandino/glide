@@ -8,7 +8,7 @@
 use super::broker::{Key, Session};
 use super::helper::picture_size;
 use super::store::{is_sid, MAX_SID};
-use super::wire::{Access, Kind, Malformed, Screen, Why};
+use super::wire::{Access, Input, Kind, Malformed, Screen, Why};
 
 /// Service and broker are one program, but an update can leave an old one running for a moment.
 pub const VERSION: u32 = 1;
@@ -30,6 +30,10 @@ pub enum ToService {
     Taken { session: Session, prompt: u64 },
     /// The viewer wants the sign-in field instead of the clock. The service checks everything itself.
     ShowSignIn { session: Session, watch: u32 },
+    /// For this window and no other. `at`: when the broker checked its age and passed it on.
+    Input { session: Session, watch: u32, prompt: u64, at: Tick, input: Input },
+    /// The viewer knows that input was dropped: what comes from now on counts again.
+    DropSeen { session: Session, watch: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +57,10 @@ pub enum FromService {
     Memory { session: Session, handle: u64 },
     /// A new picture is in it, and nobody writes there before `Taken`.
     Picture { session: Session, watch: u32, prompt: u64, width: u16, height: u16 },
+    /// Input didn't reach the window that it was for. Nothing counts until `DropSeen`.
+    Dropped { session: Session, watch: u32 },
+    /// A key that was pressed for this viewer was still down when the secure screen closed.
+    KeyHeld { session: Session, watch: u32, usage: u16 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +84,13 @@ impl Put {
         self.0[self.1..self.1 + b.len()].copy_from_slice(b);
         self.1 += b.len();
         self
+    }
+    pub(super) fn u16(self, n: u16) -> Put {
+        self.bytes(&n.to_le_bytes())
+    }
+    pub(super) fn input(self, i: &Input) -> Put {
+        let (kind, body) = i.encode();
+        self.bytes(&[kind]).bytes(&body)
     }
     pub(super) fn u32(self, n: u32) -> Put {
         self.bytes(&n.to_le_bytes())
@@ -105,6 +120,14 @@ impl Take<'_> {
     }
     pub(super) fn u8(&mut self) -> u8 {
         self.bytes::<1>()[0]
+    }
+    pub(super) fn u16(&mut self) -> u16 {
+        u16::from_le_bytes(self.bytes())
+    }
+    /// The same check as for a message from the viewer: only keys and modifiers that it may send.
+    pub(super) fn input(&mut self) -> Result<Input, Malformed> {
+        let kind = self.u8();
+        Input::decode(kind, self.bytes())
     }
     pub(super) fn u32(&mut self) -> u32 {
         u32::from_le_bytes(self.bytes())
@@ -151,6 +174,14 @@ impl Take<'_> {
 }
 
 impl ToService {
+    /// Input carries the time when it left the broker, so that it can't wait anywhere behind it and still count.
+    pub fn sent(mut self, now: Tick) -> ToService {
+        if let ToService::Input { at, .. } = &mut self {
+            *at = now;
+        }
+        self
+    }
+
     pub fn encode(&self) -> [u8; SIZE] {
         match self {
             ToService::Hello { version } => Put::new(1).u32(*version),
@@ -159,6 +190,8 @@ impl ToService {
             ToService::Remove { ticket, account, viewer } => Put::new(4).u32(*ticket).key(viewer).account(account),
             ToService::Taken { session, prompt } => Put::new(5).u32(*session).u64(*prompt),
             ToService::ShowSignIn { session, watch } => Put::new(6).u32(*session).u32(*watch),
+            ToService::Input { session, watch, prompt, at, input } => Put::new(7).u32(*session).u32(*watch).u64(*prompt).u64(*at).input(input),
+            ToService::DropSeen { session, watch } => Put::new(8).u32(*session).u32(*watch),
         }
         .0
     }
@@ -172,6 +205,8 @@ impl ToService {
             4 => ToService::Remove { ticket: t.u32(), viewer: t.key()?, account: t.account()? },
             5 => ToService::Taken { session: t.u32(), prompt: t.u64() },
             6 => ToService::ShowSignIn { session: t.u32(), watch: t.u32() },
+            7 => ToService::Input { session: t.u32(), watch: t.u32(), prompt: t.u64(), at: t.u64(), input: t.input()? },
+            8 => ToService::DropSeen { session: t.u32(), watch: t.u32() },
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -195,6 +230,8 @@ impl FromService {
             FromService::Memory { session, handle } => Put::new(6).u32(*session).u64(*handle),
             FromService::AtTheScreen { session } => Put::new(8).u32(*session),
             FromService::Picture { session, watch, prompt, width, height } => Put::new(7).u32(*session).u32(*watch).u64(*prompt).size(*width, *height),
+            FromService::Dropped { session, watch } => Put::new(9).u32(*session).u32(*watch),
+            FromService::KeyHeld { session, watch, usage } => Put::new(10).u32(*session).u32(*watch).u16(*usage),
         }
         .0
     }
@@ -243,6 +280,8 @@ impl FromService {
             }
             6 => FromService::Memory { session: t.u32(), handle: t.u64() },
             8 => FromService::AtTheScreen { session: t.u32() },
+            9 => FromService::Dropped { session: t.u32(), watch: t.u32() },
+            10 => FromService::KeyHeld { session: t.u32(), watch: t.u32(), usage: t.u16() },
             7 => {
                 let (session, watch, prompt) = (t.u32(), t.u32(), t.u64());
                 let (width, height) = t.size()?;
@@ -273,6 +312,9 @@ mod tests {
             ToService::Remove { ticket: 9, account: longest.clone(), viewer: None },
             ToService::Taken { session: 3, prompt: 6 },
             ToService::ShowSignIn { session: 3, watch: 6 },
+            ToService::Input { session: 3, watch: 6, prompt: u64::MAX, at: 5, input: Input::KeyPress { usage: 0x1C, modifiers: 2 } },
+            ToService::Input { session: 3, watch: 6, prompt: 1, at: 5, input: Input::Wheel { x: 1, y: u16::MAX, dy: -120 } },
+            ToService::DropSeen { session: 3, watch: 6 },
         ] {
             assert_eq!(ToService::decode(&m.encode()), Ok(m));
         }
@@ -288,8 +330,19 @@ mod tests {
             FromService::Removed { ticket: 4, was: Was::NotSaved },
             FromService::Memory { session: 3, handle: 0x1234 },
             FromService::Picture { session: 3, watch: 6, prompt: 77, width: 3840, height: 2160 },
+            FromService::Dropped { session: 3, watch: 6 },
+            FromService::KeyHeld { session: 3, watch: 6, usage: 0x28 },
         ] {
             assert_eq!(FromService::decode(&m.encode()), Ok(m));
+        }
+    }
+
+    /// The Windows keys and the lock keys can't get through, whatever the broker says.
+    #[test]
+    fn keys_that_nobody_may_press_are_refused_here_too() {
+        for usage in [0xE3, 0x39, 0x46, 0x53, 0x65, 0x04] {
+            let m = ToService::Input { session: 3, watch: 6, prompt: 1, at: 5, input: Input::KeyPress { usage, modifiers: 0 } }.encode();
+            assert_eq!(ToService::decode(&m).is_ok(), usage == 0x04, "{usage:#x}");
         }
     }
 
@@ -304,7 +357,7 @@ mod tests {
         let (mut to, mut from) = (0, 0);
         for i in 0..200_000 {
             let mut m = [0u8; SIZE];
-            m[0] = byte() % 9;
+            m[0] = byte() % 12;
             for _ in 0..i % 4 {
                 let at = byte() as usize % if i % 3 == 0 { SIZE } else { 20 };
                 m[at] = byte() % 6;

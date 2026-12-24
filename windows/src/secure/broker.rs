@@ -133,6 +133,9 @@ struct Running {
     /// The latest `Screen` that was sent.
     screen: Option<Screen>,
     challenges: VecDeque<(Challenge, Instant)>,
+    /// The one right behind the latest picture, until the viewer answers it or a later one: so long the picture is on
+    /// its way.
+    behind_picture: Option<Challenge>,
     alive: Instant,
     /// Frames sent with the current prompt number: first and last id.
     frames: Option<(u32, u32)>,
@@ -293,8 +296,14 @@ impl<A: Allowed> Broker<A> {
         self.screens.clear();
     }
 
+    /// The viewer doesn't have the latest picture yet. Another one would only keep it from hearing the rest: with the
+    /// challenges behind a row of pictures, what someone types there gets too old.
+    pub fn picture_on_its_way(&self, session: Session) -> bool {
+        self.links.values().any(|l| l.session == session && matches!(&l.phase, Phase::Running(r, _) if r.behind_picture.is_some()))
+    }
+
     /// An encoded picture. One that doesn't fit is left out, and a keyframe is asked for if needed.
-    pub fn frame(&mut self, session: Session, prompt: u64, size: (u16, u16), keyframe: bool, data: Vec<u8>) {
+    pub fn frame(&mut self, session: Session, prompt: u64, size: (u16, u16), keyframe: bool, data: Vec<u8>, now: Instant) {
         let Some(conn) = self.running(session) else { return };
         let Some(r) = self.run_mut(conn) else { return };
         if prompt == 0 || r.screen.is_none_or(|s| s.prompt != prompt) {
@@ -313,7 +322,13 @@ impl<A: Allowed> Broker<A> {
         if new_size {
             self.send(conn, &ToViewer::ScreenVideo { width: size.0, height: size.1 });
         }
+        // One in front, so that input has a fresh one while the picture arrives, and one behind it.
+        self.challenge(conn, now);
         self.send(conn, &ToViewer::Frame { prompt, frame_id, keyframe, data });
+        self.challenge(conn, now);
+        if let Some(r) = self.run_mut(conn) {
+            r.behind_picture = r.challenges.back().map(|(c, _)| *c);
+        }
     }
 
     /// The helper dropped input because another window would have got it. It drops everything
@@ -650,6 +665,11 @@ impl<A: Allowed> Broker<A> {
             (Phase::Running(r, _), ToBroker::Alive(c)) => {
                 if r.age(&c, now).is_some_and(|a| a <= ALIVE_AGE) {
                     r.alive = now;
+                    // Whatever was sent before this one has arrived too. One that isn't there any more was long before it.
+                    let place = |c: &Challenge| r.challenges.iter().position(|(x, _)| x == c);
+                    if r.behind_picture.is_some_and(|p| place(&p) <= place(&c)) {
+                        r.behind_picture = None;
+                    }
                     self.out.push(Out::Alive(session));
                 }
             }
@@ -707,6 +727,7 @@ impl Running {
             may,
             screen: None,
             challenges: VecDeque::new(),
+            behind_picture: None,
             alive: now,
             frames: None,
             next_frame: 1,

@@ -123,6 +123,8 @@ public final class SecureScreens {
     static let lasted: TimeInterval = 60
     /// The PC takes `ShowSignIn` only this often.
     static let signInAgain: TimeInterval = 2
+    /// The PC refuses input with a challenge that it sent longer ago than this.
+    static let fresh: TimeInterval = 2
 
     private let identity: Curve25519.KeyAgreement.PrivateKey
     private let name: String
@@ -150,7 +152,8 @@ public final class SecureScreens {
     public private(set) var screen: SecureScreen?
     public private(set) var pairing: Pairing?
     public private(set) var gate = SecureInputGate()
-    private var challenge: Data?
+    /// The newest one, and when it arrived.
+    private var challenge: (Data, at: TimeInterval)?
     private var hasVideo = false
     /// A keyframe of the current prompt has arrived.
     private var hasKeyframe = false
@@ -350,9 +353,18 @@ public final class SecureScreens {
         case .drop: return false
         case .normal: return !blocked
         case let .secure(prompt, input):
-            guard dropped == nil, let challenge, screen?.prompt == prompt, screen?.access == .control else { return false }
+            guard dropped == nil, screen?.prompt == prompt, screen?.access == .control else { return false }
+            guard let challenge, now - challenge.at <= Self.fresh else {
+                // The PC's part for this screen has gone quiet: the picture may be an old one. As if it had
+                // dropped this input, but it didn't get it, so there is no number to wait for.
+                if case .pointer = input { return false }
+                inputLost = true
+                gate.restart(now)
+                out.append(.changed)
+                return false
+            }
             inputLost = false
-            send(.input(challenge: challenge, prompt: prompt, input))
+            send(.input(challenge: challenge.0, prompt: prompt, input))
             return false
         }
     }
@@ -426,7 +438,7 @@ public final class SecureScreens {
     private func message(_ m: SecureFromBroker, _ now: TimeInterval) {
         switch m {
         case let .challenge(c):
-            challenge = c
+            challenge = (c, now)
             send(.alive(c))
         case let .screen(s):
             if s.prompt != screen?.prompt || s.kind != screen?.kind {

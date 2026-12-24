@@ -7,9 +7,9 @@ use super::{files, log, scm, tick, wts, Result, BROKER_SID, PIPE_B, SERVICE};
 use crate::secure::helper::View;
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::pipe_h::FromHelper;
-use crate::secure::service::{Service, LOOK_EVERY};
+use crate::secure::service::{Restart, Service, LOOK_EVERY};
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -28,8 +28,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(50);
 const ASK_WHO: Duration = Duration::from_secs(5);
 /// And how soon again when Windows gave no answer.
 const ASK_AGAIN: Duration = Duration::from_secs(1);
-/// How soon it starts the helper again after one that ended, or couldn't start.
-const START_AGAIN: Duration = Duration::from_secs(1);
+/// So many different reasons why the helper stopped go to the event log, each of them once.
+const REASONS: usize = 16;
 
 /// The folder that the list is kept in. One write at a time, and none after `save_last`: an older list that
 /// was still waiting for its turn would bring a viewer back.
@@ -146,7 +146,13 @@ pub fn run() -> Result<()> {
     let (mut next_look, mut last_look) = (Instant::now(), None::<Instant>);
     let (mut next_save, mut save_again) = (Instant::now(), SAVE_AGAIN.0);
     let (mut broker, mut next_who) = (false, Instant::now());
-    let (mut helper, mut helpers, mut next_start, mut said) = (None::<Helper>, 0u32, Instant::now(), String::new());
+    let (mut helper, mut helpers, mut restart, mut said) = (None::<Helper>, 0u32, Restart::default(), BTreeSet::new());
+    let mut stopped = |why: String| {
+        if said.len() < REASONS && !said.contains(&why) {
+            log(SERVICE, &format!("The helper {why}"));
+            said.insert(why);
+        }
+    };
     loop {
         let look = (!service.sessions().is_empty()).then_some(next_look);
         let save = service.unsaved().then_some(next_save);
@@ -190,9 +196,11 @@ pub fn run() -> Result<()> {
                 }
                 // One that was replaced can still have said something.
                 Event::Helper(n, _) if n != helpers || helper.is_none() => {}
+                Event::Helper(_, Some(FromHelper::Stopped(why))) => stopped(format!("stopped: {why}")),
                 Event::Helper(_, None) => {
                     helper = None;
                     service.helper_gone();
+                    restart.failed(tick());
                     soon = true;
                 }
                 Event::Helper(_, Some(m)) => {
@@ -230,8 +238,8 @@ pub fn run() -> Result<()> {
                 let began = tick();
                 let named = service.view(session).and_then(|v| if let View::Open { program, pid, .. } = v { Some((program, pid)) } else { None });
                 let (facts, policy) = (wts::facts(session, named), wts::policy());
-                let says = service.look(session, &facts, policy, (began, tick()), seconds);
-                if let Some(how) = service.past_the_clock(session, &facts, says.first(), tick()) {
+                let mut says = service.look(session, &facts, policy, (began, tick()), seconds);
+                if let Some(how) = service.past_the_clock(session, &facts, &mut says, tick()) {
                     // Aside: it waits for the program that it starts.
                     let press = move || {
                         if let Err(e) = past_the_clock(session, how) {
@@ -247,12 +255,20 @@ pub fn run() -> Result<()> {
             next_look = Instant::now() + LOOK_EVERY;
         }
         let need = service.needs_helper();
-        if helper.as_ref().is_some_and(|h| need != Some(h.session)) || service.helper_hangs(tick()) {
+        if service.helper_hangs(tick()) {
+            stopped("didn't answer".into());
+            helper = None;
+            service.helper_gone();
+            restart.failed(tick());
+        } else if let Some(h) = helper.as_ref().filter(|h| need != Some(h.session)) {
+            if service.view(h.session).is_some() {
+                restart.done();
+            }
             helper = None;
             service.helper_gone();
         }
-        if let (Some(session), None, true) = (need, &helper, Instant::now() >= next_start) {
-            next_start = Instant::now() + START_AGAIN;
+        if let (Some(session), None, true) = (need, &helper, restart.may(tick())) {
+            restart.began(tick());
             helpers = helpers.wrapping_add(1);
             let (n, inbox) = (helpers, inbox.clone());
             match Helper::start(session, move |m| inbox.push(Event::Helper(n, m))).and_then(|h| Ok((h.share()?, h))) {
@@ -262,18 +278,18 @@ pub fn run() -> Result<()> {
                     send(&pipe, &mut say);
                     helper = Some(h);
                 }
-                // Once for each reason. Until one starts, the screen is unknown.
-                Err(e) if e != said => {
-                    log(SERVICE, &format!("The helper couldn't be started: {e}"));
-                    said = e;
+                // Until one starts, the screen is unknown.
+                Err(e) => {
+                    stopped(format!("couldn't be started: {e}"));
+                    restart.failed(tick());
                 }
-                Err(_) => {}
             }
         }
         let orders = service.take_to_helper();
         if helper.as_ref().is_some_and(|h| !orders.into_iter().all(|m| h.tell(m))) {
             helper = None;
             service.helper_gone();
+            restart.failed(tick());
         }
         if Instant::now() >= next_save {
             // There is room: this is the only write.

@@ -4,7 +4,7 @@
 
 use super::helper::{Program, View};
 use super::pipe_b::{Put, Take, Tick, SIZE};
-use super::wire::{Malformed, Why};
+use super::wire::{Input, Malformed, Why};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FromHelper {
@@ -12,14 +12,46 @@ pub enum FromHelper {
     Saw { at: Tick, view: View },
     /// A picture of the window with this number is in the memory. The number was the same before and after.
     Picture { prompt: u64, width: u16, height: u16 },
+    /// It ends now, for this reason. For the event log.
+    Stopped(Text),
+    /// Input would have reached another window, or came too late. Nothing counts until `DropSeen`.
+    Dropped,
+    /// This key was still down when the secure screen closed.
+    KeyHeld(u16),
+}
+
+/// A text, or its start if it is longer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Text([u8; 200]);
+
+impl Text {
+    pub fn new(text: &str) -> Text {
+        let mut b = [0; 200];
+        let n = text.len().min(b.len());
+        b[..n].copy_from_slice(&text.as_bytes()[..n]);
+        Text(b)
+    }
+}
+
+impl std::fmt::Display for Text {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self.0.iter().position(|b| *b == 0).unwrap_or(self.0.len());
+        f.write_str(&String::from_utf8_lossy(&self.0[..len]))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToHelper {
-    /// The service agrees to pictures of this window, and of no other; 0: of none.
+    /// The service agrees to pictures of this window and input for it, and for no other; 0: for none.
     Show(u64),
     /// The broker has the latest picture: the next one may go there.
     Taken,
+    /// `at`: when the broker passed it on.
+    Input { prompt: u64, at: Tick, input: Input },
+    /// The viewer knows that input was dropped, or it is a new one.
+    DropSeen,
+    /// What the viewer is called, for the line at the top of the screen. Comes before `Show`.
+    Viewer(Text),
 }
 
 impl FromHelper {
@@ -35,6 +67,9 @@ impl FromHelper {
                 }
             }
             FromHelper::Picture { prompt, width, height } => Put::new(2).u64(prompt).size(width, height),
+            FromHelper::Stopped(why) => Put::new(3).bytes(&why.0),
+            FromHelper::Dropped => Put::new(4),
+            FromHelper::KeyHeld(usage) => Put::new(5).u16(usage),
         }
         .0
     }
@@ -73,6 +108,9 @@ impl FromHelper {
                 let (width, height) = t.size()?;
                 FromHelper::Picture { prompt, width, height }
             }
+            3 => FromHelper::Stopped(Text(t.bytes())),
+            4 => FromHelper::Dropped,
+            5 => FromHelper::KeyHeld(t.u16()),
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -85,6 +123,9 @@ impl ToHelper {
         match *self {
             ToHelper::Show(prompt) => Put::new(1).u64(prompt),
             ToHelper::Taken => Put::new(2),
+            ToHelper::Input { prompt, at, ref input } => Put::new(3).u64(prompt).u64(at).input(input),
+            ToHelper::DropSeen => Put::new(4),
+            ToHelper::Viewer(name) => Put::new(5).bytes(&name.0),
         }
         .0
     }
@@ -94,6 +135,9 @@ impl ToHelper {
         let msg = match m[0] {
             1 => ToHelper::Show(t.u64()),
             2 => ToHelper::Taken,
+            3 => ToHelper::Input { prompt: t.u64(), at: t.u64(), input: t.input()? },
+            4 => ToHelper::DropSeen,
+            5 => ToHelper::Viewer(Text(t.bytes())),
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -115,10 +159,12 @@ mod tests {
             View::Open { program: Program::Lock, pid: 99, prompt: u64::MAX },
             View::Open { program: Program::Prompt, pid: 99, prompt: 1 },
         ];
-        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }]) {
+        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Text::new("no room")), FromHelper::Dropped, FromHelper::KeyHeld(0x28)]) {
             assert_eq!(FromHelper::decode(&m.encode()), Ok(m));
         }
-        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken] {
+        assert_eq!(Text::new("no room").to_string(), "no room");
+        assert_eq!(Text::new(&"é".repeat(300)).to_string(), "é".repeat(100));
+        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken, ToHelper::DropSeen, ToHelper::Viewer(Text::new("Studio Mac")), ToHelper::Input { prompt: 9, at: 7, input: Input::KeyPress { usage: 4, modifiers: 8 } }] {
             assert_eq!(ToHelper::decode(&m.encode()), Ok(m));
         }
         for m in [
@@ -150,6 +196,7 @@ mod tests {
                 *b = if x & 0x300 == 0 { (x >> 32) as u8 } else { (x >> 32) as u8 & 3 & (x >> 40) as u8 };
             }
             m[10 + (x >> 50) as usize % 13..].fill(0);
+            m[0] &= 7;
             if let Ok(msg) = FromHelper::decode(&m) {
                 assert_eq!(msg.encode(), m);
                 from += 1;

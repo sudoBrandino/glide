@@ -87,12 +87,16 @@ pub struct Front {
     at_the_screen: Option<Session>,
     places: Vec<Place>,
     numbers: u32,
+    /// The next picture of a session, still in the shared memory, and the window that a whole one is wanted of. Both
+    /// wait while the viewer doesn't have the one before.
+    next_picture: BTreeMap<Session, Picture>,
+    whole: BTreeMap<Session, u64>,
 }
 
 impl Front {
     pub fn new(identity: StaticSecret, list: List, places: usize) -> Front {
         let places = (0..places).map(|_| Place::Free).collect();
-        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), at_the_screen: None, places, numbers: 0 }
+        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), at_the_screen: None, places, numbers: 0, next_picture: BTreeMap::new(), whole: BTreeMap::new() }
     }
 
     /// A program connected at this place. Session and account come from its token. False: it doesn't belong
@@ -175,6 +179,7 @@ impl Front {
         self.at_the_screen = None;
         // What the old service said about the screens doesn't count any more.
         self.broker.forget_screens();
+        self.next_picture.clear();
         self.pass_on(&mut acts);
         acts.retain(|a| !matches!(a, Act::Service(_)));
         acts
@@ -256,14 +261,17 @@ impl Front {
             // Meant for the viewer before.
             FromService::Screen { .. } => {}
             FromService::ListChanged => acts.push(Act::ReadList),
-            FromService::Memory { session, handle } => acts.push(Act::Memory { session, handle }),
-            FromService::Picture { session, watch, prompt, width, height } => {
-                if self.watches.get(&session) == Some(&watch) {
-                    acts.push(Act::Encode(Picture { session, watch, prompt, size: (width, height) }));
-                } else {
-                    acts.push(Act::Service(ToService::Taken { session, prompt }));
-                }
+            FromService::Memory { session, handle } => {
+                // A picture of the helper before isn't in the new one's memory.
+                self.next_picture.remove(&session);
+                acts.push(Act::Memory { session, handle });
             }
+            FromService::Picture { session, watch, prompt, width, height } => {
+                self.next_picture.insert(session, Picture { session, watch, prompt, size: (width, height) });
+            }
+            FromService::Dropped { session, watch } if self.watches.get(&session) == Some(&watch) => self.broker.helper_dropped(session),
+            FromService::KeyHeld { session, watch, usage } if self.watches.get(&session) == Some(&watch) => self.broker.key_held(session, usage),
+            FromService::Dropped { .. } | FromService::KeyHeld { .. } => {}
             FromService::Removed { ticket, was } => {
                 let asked = self.programs.iter().find(|(_, p)| matches!(p.used_for, Use::Remove(t) if t == ticket)).map(|(p, _)| *p);
                 if let Some(pipe) = asked {
@@ -286,10 +294,10 @@ impl Front {
     }
 
     /// A picture was encoded. Meanwhile the connection it was for can have ended: then nobody gets it.
-    pub fn encoded(&mut self, p: Picture, keyframe: bool, data: Vec<u8>) -> Vec<Act> {
+    pub fn encoded(&mut self, p: Picture, keyframe: bool, data: Vec<u8>, now: Instant) -> Vec<Act> {
         let mut acts = vec![];
         if self.watches.get(&p.session) == Some(&p.watch) {
-            self.broker.frame(p.session, p.prompt, p.size, keyframe, data);
+            self.broker.frame(p.session, p.prompt, p.size, keyframe, data, now);
         }
         self.pass_on(&mut acts);
         acts
@@ -326,6 +334,30 @@ impl Front {
         }
     }
 
+    /// Gives out the next picture where the viewer has the one before.
+    fn pictures(&mut self, acts: &mut Vec<Act>) {
+        let (broker, watches) = (&self.broker, &self.watches);
+        self.whole.retain(|session, prompt| {
+            let wait = broker.picture_on_its_way(*session);
+            if !wait {
+                acts.push(Act::Keyframe { session: *session, prompt: *prompt });
+            }
+            wait
+        });
+        self.next_picture.retain(|session, p| {
+            if watches.get(session) != Some(&p.watch) {
+                // For the viewer before. The helper waits for this answer.
+                acts.push(Act::Service(ToService::Taken { session: *session, prompt: p.prompt }));
+                return false;
+            }
+            let wait = broker.picture_on_its_way(*session);
+            if !wait {
+                acts.push(Act::Encode(*p));
+            }
+            wait
+        });
+    }
+
     fn pass_on(&mut self, acts: &mut Vec<Act>) {
         for o in self.broker.take() {
             match o {
@@ -343,16 +375,25 @@ impl Front {
                     let watch = self.watches.get(&session).copied().unwrap_or_default();
                     acts.push(Act::Service(ToService::Alive { session, watch }));
                 }
-                Out::Keyframe { session, prompt } => acts.push(Act::Keyframe { session, prompt }),
+                Out::Keyframe { session, prompt } => drop(self.whole.insert(session, prompt)),
                 Out::ShowSignIn(session) => {
                     let watch = self.watches.get(&session).copied().unwrap_or_default();
                     acts.push(Act::Service(ToService::ShowSignIn { session, watch }));
                 }
-                // Nothing opens a set-up window yet, and no screen is reported as one that takes input.
+                Out::Input { session, prompt, input } => {
+                    let watch = self.watches.get(&session).copied().unwrap_or_default();
+                    // Its time is written when it goes out (`ToService::sent`).
+                    acts.push(Act::Service(ToService::Input { session, watch, prompt, at: 0, input }));
+                }
+                Out::DropSeen(session) => {
+                    let watch = self.watches.get(&session).copied().unwrap_or_default();
+                    acts.push(Act::Service(ToService::DropSeen { session, watch }));
+                }
+                // Nothing opens a set-up window yet.
                 Out::Pairing { .. } | Out::ShowCode { .. } | Out::Allow { .. } | Out::PairingFailed(_) | Out::CloseWindow => {}
-                Out::Input { .. } | Out::DropSeen(_) => {}
             }
         }
+        self.pictures(acts);
     }
 }
 
