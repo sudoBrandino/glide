@@ -411,6 +411,16 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
   clicks isn't enough: on the normal desktop, any program can draw over an elevated window, for example
   another code. The ordinary Glide and a Mac that controls the PC can't reach it. The helper doesn't
   serve it either: it works on `Winlogon` only.
+  - An administrator's program can't open `Winlogon`, so it can't tell it from a desktop that a program closed to
+    administrators *(CI, Server 2022 and 2025)*. The window only says that its own desktop is off the screen. The service
+    then starts the helper, which can tell. If it is anything else for more than a second, or nobody could tell for ten
+    seconds, set-up is over. If the window can open the other desktop itself, it is over at once.
+  - The window is a process of its own. The one that made the desktop waits for it and then puts the user's desktop
+    on the screen again, also after a crash. While the Ctrl+Alt+Del screen is up, it waits with that.
+  - Esc doesn't close the window, because Esc is the way back from the Ctrl+Alt+Del screen, and somebody can press it twice.
+  - When set-up is over, the window closes by itself after five minutes. Until then the PC can't be used from away.
+- **It turns both services on,** if they are off as the installer leaves them, and off again if nobody was allowed. If a
+  policy forbids the feature, they stay off.
 - **The user types the 6-digit code that the Mac shows.** The window never shows a code itself. The
   broker works out its own code and the service compares the two. With malware between Mac and PC, the
   codes differ and nothing is allowed.
