@@ -370,7 +370,7 @@ impl Link {
                 Ok(b) => b,
                 Err(e) => {
                     log(&format!("clipboard: {mime} not sent: {e}"));
-                    return Ok(());
+                    break;
                 }
             };
             let clip = match mime {
@@ -382,6 +382,7 @@ impl Link {
             sync.local(clip, concealed, marker);
             return Ok(());
         }
+        sync.unsent();
         Ok(())
     }
 }

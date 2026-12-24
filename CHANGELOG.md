@@ -31,6 +31,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
   message is no longer cut off.
 - Windows viewer: the log says how a session went when you end it by closing the window, too.
 
+### Security
+
+- A Windows PC or Linux computer being controlled, with passwords included in clipboard sync: when something
+  that isn't sent takes the password's place there, for example an image that is too large, the password now
+  goes from the other computer's clipboard too. Before, it stayed until the next copy.
+
 ## [0.9.7] - 2026-12-24
 
 The Windows app has a new look, in every window. Controlling a PC from a Mac now has sound, a shared

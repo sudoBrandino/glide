@@ -96,7 +96,7 @@ impl ClipSync {
 
     /// The setting changed during the session. Nothing new goes either way while it is off, and what is
     /// copied meanwhile isn't sent later. Clears still do: a secret that was shared before must not
-    /// stay on one side when the other loses it.
+    /// stay on one side when the other loses it, by something else copied there too.
     pub fn set_sharing(&mut self, on: bool, concealed: bool) {
         (self.off, self.sync_concealed) = (!on, concealed);
     }
@@ -146,6 +146,7 @@ impl ClipSync {
         if concealed && !self.sync_concealed {
             log("clipboard: files marked as a secret, not announced");
             self.withdraw();
+            self.unsent();
             return false;
         }
         true
@@ -154,6 +155,8 @@ impl ClipSync {
     /// The clipboard holds these files (none = they couldn't be read) at `marker`.
     pub fn files(&mut self, paths: Vec<PathBuf>, marker: u64) {
         self.guard.baseline(marker);
+        // Before they are announced: a viewer may put them where the secret was.
+        self.unsent();
         let Some(f) = self.files.as_ref().filter(|_| !paths.is_empty()) else { return self.withdraw() };
         f.announce(paths);
         self.announced = true;
@@ -170,27 +173,49 @@ impl ClipSync {
     }
 
     /// The clipboard changed, to content marked as a secret or not. True = read it and call
-    /// `local`; a secret that isn't sent is never read.
+    /// `local`, or `unsent` if there is nothing to send; a secret that isn't sent is never read.
     pub fn changed(&mut self, marker: u64, concealed: bool) -> bool {
-        if !self.guard.changed(marker) || !self.to_viewer || self.off {
+        if !self.guard.changed(marker) || !self.to_viewer {
             return false;
         }
         self.withdraw();
+        if self.off {
+            self.unsent();
+            return false;
+        }
         if concealed && !(self.sync_concealed && self.privacy) {
             log("clipboard: content marked as a secret, not sent");
+            self.unsent();
             return false;
         }
         true
     }
 
+    /// The clipboard changed to something that the other side doesn't get. It must not keep a secret
+    /// that this has replaced.
+    pub fn unsent(&mut self) {
+        if self.sent_secret {
+            self.clear();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.sent_secret = false;
+        if self.privacy {
+            // The same content copied again is a new copy.
+            self.guard.forget();
+            self.send(ClipboardData { seq: self.seq + 1, ..Default::default() }, ClipboardPrivacy::Clear);
+        }
+    }
+
     /// What the clipboard holds at `marker`.
     pub fn local(&mut self, clip: LocalClip, concealed: bool, marker: u64) {
         if self.off || concealed && !self.sync_concealed {
-            return; // turned off while it was read
+            return self.unsent(); // turned off while it was read
         }
         let (formats, max) = self.host_takes.unwrap_or((!0, CLIPBOARD_MAX_BYTES));
         if formats & if matches!(clip, LocalClip::Text(_)) { CLIP_CAPS_TEXT } else { CLIP_CAPS_PNG } == 0 {
-            return;
+            return self.unsent();
         }
         let h = if concealed { !clip.hash() } else { clip.hash() };
         if !self.guard.should_send(h, marker) {
@@ -202,7 +227,10 @@ impl ClipSync {
                 self.transferred(false, d.text.is_none(), d.payload_len());
                 self.send(d, if concealed { ClipboardPrivacy::Concealed } else { ClipboardPrivacy::Ordinary });
             }
-            Err(e) => log(&format!("clipboard: {e}")),
+            Err(e) => {
+                log(&format!("clipboard: {e}"));
+                self.unsent();
+            }
         }
     }
 
@@ -212,13 +240,8 @@ impl ClipSync {
             return;
         }
         self.withdraw();
-        if !self.privacy {
-            return;
-        }
-        if std::mem::take(&mut self.sent_secret) || !self.wayland {
-            // The same content copied again is a new copy.
-            self.guard.forget();
-            self.send(ClipboardData { seq: self.seq + 1, ..Default::default() }, ClipboardPrivacy::Clear);
+        if self.sent_secret || !self.wayland {
+            self.clear();
         }
     }
 
@@ -423,9 +446,7 @@ pub(crate) mod tests {
         c.local(text("hunter2"), true, 2);
         p.got();
         c.set_sharing(false, true);
-        assert!(!c.changed(3, false), "copied while it is off");
-        assert_eq!(c.incoming(data("from there"), ClipboardPrivacy::Ordinary, 3), None);
-        c.local(text("was being read"), false, 3);
+        assert_eq!(c.incoming(data("from there"), ClipboardPrivacy::Ordinary, 2), None);
         assert_eq!(p.got(), []);
         c.emptied(4);
         assert_eq!(p.got(), [HostMsg::ClipboardWithPrivacy(ClipboardData { seq: 2, ..Default::default() }, ClipboardPrivacy::Clear)]);
@@ -443,6 +464,109 @@ pub(crate) mod tests {
         assert_eq!(c.incoming(data("next"), ClipboardPrivacy::Ordinary, 100), Some(Apply::Clear), "the secret was replaced there");
         c.applied(101);
         assert_eq!(c.incoming(data("next"), ClipboardPrivacy::Ordinary, 101), None);
+    }
+
+    #[test]
+    fn a_secret_replaced_by_something_that_isnt_sent_goes_there_too() {
+        type Replace = fn(&mut ClipSync);
+        let cases: [(&str, Replace); 9] = [
+            ("sync is off", |c| {
+                c.set_sharing(false, true);
+                assert!(!c.changed(3, false));
+            }),
+            ("secrets are off, and it is another one", |c| {
+                c.set_sharing(true, false);
+                assert!(!c.changed(3, true));
+            }),
+            ("sync went off while it was read", |c| {
+                assert!(c.changed(3, false));
+                c.set_sharing(false, true);
+                c.local(text("new"), false, 3);
+            }),
+            ("secrets went off while it was read", |c| {
+                assert!(c.changed(3, true));
+                c.set_sharing(true, false);
+                c.local(text("new"), true, 3);
+            }),
+            ("too large", |c| {
+                assert!(c.changed(3, false));
+                c.local(text(&"x".repeat(CLIPBOARD_MAX_BYTES + 1)), false, 3);
+            }),
+            ("an image that the other side doesn't take", |c| {
+                c.host_takes = Some((CLIP_CAPS_TEXT, CLIPBOARD_MAX_BYTES));
+                assert!(c.changed(3, false));
+                c.local(LocalClip::Png(b"png".to_vec()), false, 3);
+            }),
+            ("nothing in it that can be sent", |c| {
+                assert!(c.changed(3, false));
+                c.unsent();
+            }),
+            ("files marked as a secret", |c| {
+                c.set_sharing(true, false);
+                assert!(!c.changed_to_files(3, true));
+            }),
+            ("files that can't be read", |c| {
+                assert!(c.changed_to_files(3, false));
+                c.files(vec![], 3);
+            }),
+        ];
+        let clear = |seq| HostMsg::ClipboardWithPrivacy(ClipboardData { seq, ..Default::default() }, ClipboardPrivacy::Clear);
+        for (what, replace) in cases {
+            for secret in [true, false] {
+                let (mut c, mut p) = Peer::new(true, true, true);
+                let _files = with_files(&mut c);
+                c.on_wayland();
+                c.start(1);
+                assert!(c.changed(2, secret));
+                c.local(text("hunter2"), secret, 2);
+                assert_eq!(p.got().len(), 3, "caps of both, and the content");
+                replace(&mut c);
+                assert_eq!(p.got(), if secret { vec![clear(2)] } else { vec![] }, "{what}");
+                c.emptied(4);
+                c.set_sharing(true, true);
+                assert_eq!(p.got(), [], "{what}: once");
+                if secret {
+                    assert!(c.changed(5, true));
+                    c.local(text("hunter2"), true, 5);
+                    assert_eq!(p.got().len(), 1, "{what}: the same secret again is a new copy");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_stays_while_it_is_on_the_clipboard() {
+        let (mut c, mut p) = Peer::sync(true, true, true);
+        assert!(c.changed(2, true));
+        c.local(text("hunter2"), true, 2);
+        p.got();
+        assert!(!c.changed(2, true));
+        // Written again, the same.
+        assert!(c.changed(3, true));
+        c.local(text("hunter2"), true, 3);
+        c.set_sharing(false, false);
+        assert!(!c.changed(3, true));
+        assert_eq!(p.got(), []);
+    }
+
+    #[test]
+    fn a_secret_goes_before_the_files_that_replace_it_are_announced() {
+        use crate::protocol::FileMsg;
+        let (mut c, mut p) = Peer::new(true, true, true);
+        let _files = with_files(&mut c);
+        c.start(1);
+        assert!(c.changed(2, true));
+        c.local(text("hunter2"), true, 2);
+        p.got();
+        assert!(c.changed_to_files(3, false));
+        c.files(vec!["a".into()], 3);
+        assert_eq!(
+            p.got(),
+            [
+                HostMsg::ClipboardWithPrivacy(ClipboardData { seq: 2, ..Default::default() }, ClipboardPrivacy::Clear),
+                HostMsg::File(FileMsg::Clip { clip: 1, items: 1 })
+            ]
+        );
     }
 
     #[test]
