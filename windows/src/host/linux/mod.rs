@@ -170,6 +170,10 @@ impl Pipeline for SoftwarePipeline {
         Ok(())
     }
 
+    fn set_bitrate(&mut self, kbps: u32) -> bool {
+        self.encoder.as_mut().is_some_and(|e| e.set_bitrate(kbps))
+    }
+
     fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault> {
         self.capture.acquire(timeout).map_err(Fault::Lost)
     }

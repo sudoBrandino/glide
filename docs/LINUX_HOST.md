@@ -65,6 +65,12 @@ After that, the paired computer connects whenever you are logged in.
 | `glide host paired` | Lists the paired computers |
 | `glide host unpair NAME` | Removes one |
 
+From Glide 0.9.8 on, the picture travels over UDP, from this PC's port 7422, so a lost packet doesn't hold up
+the ones after it. That needs no firewall rule of its own: this PC sends first, and ufw lets the answers in.
+Where UDP doesn't get through, the picture uses the TCP connection. To keep everything on TCP, set
+`"udp": {"enabled": false}` in `~/.config/glide/host.json` and restart the host with
+`systemctl --user try-restart glide-host`.
+
 Settings, keys and pairings are in `~/.config/glide`, readable only by you. The log is
 `journalctl --user -u glide-host`; [what it contains and how to delete it](PRIVACY.md#linux-preview).
 
@@ -161,7 +167,7 @@ When this PC is controlled:
 - **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound, choosing which monitor the
   other computer sees, and showing it that the PC is locked.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
-  text mode, UDP video, GNOME, KDE and X11.
+  text mode, GNOME, KDE and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
   own (some games and design programs) and with a Hyprcursor-only theme: there it is part of the picture.
 - **After a restart** nobody can connect until someone has unlocked the disk and logged in at the PC.
