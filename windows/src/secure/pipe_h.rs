@@ -1,0 +1,137 @@
+//! Between the service and the helper that it starts in the user's session (docs/design/SECURE_DESKTOP.md,
+//! "Parts"). Both are this program and run as SYSTEM, so this is no boundary. The messages have the form of
+//! those on pipe B, and what the helper says about a window's program, the service looks up itself.
+
+use super::helper::{Program, View};
+use super::pipe_b::{Put, Take, Tick, SIZE};
+use super::wire::{Malformed, Why};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FromHelper {
+    /// It looked, and began at `at`. Every look is reported: without one for a while, nobody knows the screen.
+    Saw { at: Tick, view: View },
+    /// A picture of the window with this number is in the memory. The number was the same before and after.
+    Picture { prompt: u64, width: u16, height: u16 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToHelper {
+    /// The service agrees to pictures of this window, and of no other; 0: of none.
+    Show(u64),
+    /// The broker has the latest picture: the next one may go there.
+    Taken,
+}
+
+impl FromHelper {
+    pub fn encode(&self) -> [u8; SIZE] {
+        match *self {
+            FromHelper::Saw { at, view } => {
+                let m = Put::new(1).u64(at);
+                match view {
+                    View::Unknown => m.bytes(&[0]),
+                    View::Elsewhere { for_ms } => m.bytes(&[1]).u32(for_ms),
+                    View::Blocked(why) => m.bytes(&[2, why as u8]),
+                    View::Open { program, pid, prompt } => m.bytes(&[3, program as u8]).u32(pid).u64(prompt),
+                }
+            }
+            FromHelper::Picture { prompt, width, height } => Put::new(2).u64(prompt).size(width, height),
+        }
+        .0
+    }
+
+    pub fn decode(m: &[u8; SIZE]) -> Result<FromHelper, Malformed> {
+        let mut t = Take(&m[1..]);
+        let msg = match m[0] {
+            1 => {
+                let at = t.u64();
+                let view = match t.u8() {
+                    0 => View::Unknown,
+                    1 => View::Elsewhere { for_ms: t.u32() },
+                    2 => View::Blocked(match t.u8() {
+                        3 => Why::OtherWindow,
+                        4 => Why::AccessibilityMenu,
+                        _ => return Err(Malformed("reason")),
+                    }),
+                    3 => {
+                        let program = match t.u8() {
+                            1 => Program::Prompt,
+                            2 => Program::Lock,
+                            _ => return Err(Malformed("program")),
+                        };
+                        let (pid, prompt) = (t.u32(), t.u64());
+                        if prompt == 0 {
+                            return Err(Malformed("no number"));
+                        }
+                        View::Open { program, pid, prompt }
+                    }
+                    _ => return Err(Malformed("view")),
+                };
+                FromHelper::Saw { at, view }
+            }
+            2 => {
+                let prompt = t.u64();
+                let (width, height) = t.size()?;
+                FromHelper::Picture { prompt, width, height }
+            }
+            _ => return Err(Malformed("unknown type")),
+        };
+        t.end()?;
+        Ok(msg)
+    }
+}
+
+impl ToHelper {
+    pub fn encode(&self) -> [u8; SIZE] {
+        match *self {
+            ToHelper::Show(prompt) => Put::new(1).u64(prompt),
+            ToHelper::Taken => Put::new(2),
+        }
+        .0
+    }
+
+    pub fn decode(m: &[u8; SIZE]) -> Result<ToHelper, Malformed> {
+        let mut t = Take(&m[1..]);
+        let msg = match m[0] {
+            1 => ToHelper::Show(t.u64()),
+            2 => ToHelper::Taken,
+            _ => return Err(Malformed("unknown type")),
+        };
+        t.end()?;
+        Ok(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_survive_the_pipe() {
+        let views = [
+            View::Unknown,
+            View::Elsewhere { for_ms: 1234 },
+            View::Blocked(Why::OtherWindow),
+            View::Blocked(Why::AccessibilityMenu),
+            View::Open { program: Program::Lock, pid: 99, prompt: u64::MAX },
+            View::Open { program: Program::Prompt, pid: 99, prompt: 1 },
+        ];
+        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }]) {
+            assert_eq!(FromHelper::decode(&m.encode()), Ok(m));
+        }
+        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken] {
+            assert_eq!(ToHelper::decode(&m.encode()), Ok(m));
+        }
+        for m in [
+            FromHelper::Saw { at: 7, view: View::Open { program: Program::Lock, pid: 1, prompt: 0 } }.encode(),
+            FromHelper::Saw { at: 7, view: View::Open { program: Program::AccessibilityMenu, pid: 1, prompt: 1 } }.encode(),
+            FromHelper::Saw { at: 7, view: View::Blocked(Why::Policy) }.encode(),
+            FromHelper::Picture { prompt: 5, width: 1365, height: 768 }.encode(),
+            FromHelper::Picture { prompt: 5, width: 3842, height: 768 }.encode(),
+            [0; SIZE],
+            [2; SIZE],
+        ] {
+            assert!(FromHelper::decode(&m).is_err());
+        }
+        assert!(ToHelper::decode(&[2; SIZE]).is_err() && ToHelper::decode(&[0; SIZE]).is_err());
+    }
+}

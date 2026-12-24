@@ -1,9 +1,9 @@
 use super::super::store::tests::{entry, KIM, LEE};
-use super::super::wire::{Kind, Screen, ToViewer, Why};
+use super::super::wire::{Access, Kind, Screen, ToBroker, ToViewer, Why};
 use super::super::SECURE;
 use super::*;
 use crate::handshake::{self, ViewerHandshake, HOST_PREAMBLE_LEN};
-use crate::crypto::Opener;
+use crate::crypto::{Opener, Sealer};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -26,6 +26,8 @@ struct Pc {
     read_list: usize,
     /// Who each place is open for, or that it was shut.
     places: Vec<(usize, Option<String>)>,
+    /// What the thread that encodes has to do.
+    encode: Vec<Act>,
 }
 
 /// The service's clock now.
@@ -36,7 +38,7 @@ impl Pc {
     fn new() -> Pc {
         // Room for what happened before, also on a PC that has just started.
         let now = Instant::now() + Duration::from_secs(3600);
-        let mut pc = Pc { f: Front::new(secret(100), list(), 3), now, read: HashMap::new(), closed: vec![], service: vec![], read_list: 0, places: vec![] };
+        let mut pc = Pc { f: Front::new(secret(100), list(), 3), now, read: HashMap::new(), closed: vec![], service: vec![], read_list: 0, places: vec![], encode: vec![] };
         pc.signed_in(1, Some(KIM));
         assert_eq!(pc.opened(), [(0, Some(KIM.into()))]);
         pc
@@ -64,6 +66,7 @@ impl Pc {
                 Act::ReadList => self.read_list += 1,
                 Act::Open { place, account } => self.places.push((place, Some(account))),
                 Act::Shut(place) => self.places.push((place, None)),
+                a @ (Act::Memory { .. } | Act::Encode(_) | Act::Keyframe { .. }) => self.encode.push(a),
             }
         }
     }
@@ -95,14 +98,15 @@ impl Pc {
         opener
     }
     fn screens(&mut self, pipe: Pipe, o: &mut Opener) -> Vec<Kind> {
+        self.messages(pipe, o).into_iter().filter_map(|m| if let ToViewer::Screen(s) = m { Some(s.kind) } else { None }).collect()
+    }
+    fn messages(&mut self, pipe: Pipe, o: &mut Opener) -> Vec<ToViewer> {
         let (b, mut at, mut found) = (self.data(pipe), 0, vec![]);
         while at < b.len() {
             let n = u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
             let mut m = b[at + 4..at + 4 + n].to_vec();
             o.open_in_place(&mut m).unwrap();
-            if let ToViewer::Screen(s) = ToViewer::decode(&m).unwrap() {
-                found.push(s.kind);
-            }
+            found.push(ToViewer::decode(&m).unwrap());
             at += 4 + n;
         }
         found
@@ -352,4 +356,58 @@ fn random_programs_and_messages() {
             assert!(matches!(m, ToService::Remove { account, .. } if account == KIM) || matches!(m, ToService::Viewer { viewer: None, .. }), "{m:?}");
         }
     }
+}
+
+/// A picture reaches the viewer it was made for, and nobody else.
+#[test]
+fn pictures_go_to_the_connection_they_are_for() {
+    let mut pc = Pc::new();
+    let mut o = pc.viewer(1, 1);
+    let watch = |pc: &Pc| pc.service.iter().rev().find_map(|m| if let ToService::Viewer { watch, viewer: Some(_), .. } = m { Some(*watch) } else { None }).unwrap();
+    let first = watch(&pc);
+    let screen = Screen { access: Access::See, ..Screen::open(Kind::Lock, 9) };
+    pc.hears(FromService::Screen { session: 1, watch: first, at: TICK, screen });
+    assert_eq!(pc.encode, [Act::Keyframe { session: 1, prompt: 9 }]);
+    pc.encode.clear();
+    pc.hears(FromService::Memory { session: 1, handle: 77 });
+    pc.hears(FromService::Picture { session: 1, watch: first, prompt: 9, width: 1366, height: 768 });
+    let picture = Picture { session: 1, watch: first, prompt: 9, size: (1366, 768) };
+    assert_eq!(std::mem::take(&mut pc.encode), [Act::Memory { session: 1, handle: 77 }, Act::Encode(picture)]);
+    pc.service.clear();
+    pc.did(|f, _| f.copied(picture));
+    assert_eq!(pc.service, [ToService::Taken { session: 1, prompt: 9 }]);
+    pc.did(|f, _| f.encoded(picture, true, vec![1, 2, 3]));
+    let got = pc.messages(1, &mut o);
+    assert!(got.contains(&ToViewer::ScreenVideo { width: 1366, height: 768 }));
+    assert!(got.iter().any(|m| matches!(m, ToViewer::Frame { prompt: 9, keyframe: true, data, .. } if *data == [1, 2, 3])));
+
+    // The next connection sees the same window. What was made for the one before isn't for it.
+    let mut o = pc.viewer(2, 1);
+    let second = watch(&pc);
+    assert_ne!(first, second);
+    pc.hears(FromService::Screen { session: 1, watch: second, at: TICK, screen });
+    pc.encode.clear();
+    pc.service.clear();
+    pc.did(|f, _| f.encoded(picture, true, vec![1, 2, 3]));
+    assert!(!pc.messages(2, &mut o).iter().any(|m| matches!(m, ToViewer::Frame { .. })));
+    pc.hears(FromService::Picture { session: 1, watch: first, prompt: 9, width: 1366, height: 768 });
+    assert_eq!((pc.encode.len(), &pc.service[..]), (0, &[ToService::Taken { session: 1, prompt: 9 }][..]), "nobody reads it, so the memory is free");
+}
+
+#[test]
+fn the_wish_for_the_sign_in_field_carries_the_number_of_the_connection() {
+    let mut pc = Pc::new();
+    pc.program(1, Ask::Carry);
+    let mut hs = ViewerHandshake::with_suite(&SECURE, secret(1), "Studio Mac", None, None);
+    pc.say(1, Ask::Data(hs.first_flight()));
+    let b = pc.data(1);
+    let version = SECURE.parse_host_preamble(b[..HOST_PREAMBLE_LEN].try_into().unwrap()).unwrap();
+    hs.read_msg2(&b[HOST_PREAMBLE_LEN + 2..], version).unwrap();
+    let m3 = hs.write_msg3(0);
+    let mut sealer = Sealer::new(hs.finish().send_key());
+    pc.say(1, Ask::Data(m3));
+    let Some(ToService::Viewer { watch, .. }) = pc.service.pop() else { panic!() };
+    pc.hears(FromService::Screen { session: 1, watch, at: TICK, screen: Screen::closed(Kind::Lock, Why::Clock) });
+    pc.say(1, Ask::Data(sealer.seal(&ToBroker::ShowSignIn.encode())));
+    assert_eq!(pc.service, [ToService::ShowSignIn { session: 1, watch }]);
 }

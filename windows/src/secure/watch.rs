@@ -2,7 +2,9 @@
 //! (docs/design/SECURE_DESKTOP.md, "Who checks what"). Everything comes from Windows, asked by the
 //! service itself. What can't be found out counts as unknown, never as the desktop.
 
-use super::wire::{Kind, Screen, Why};
+use super::broker::Permissions;
+use super::helper::{Program, View, AWAY};
+use super::wire::{Access, Kind, Screen, Why};
 
 /// What the service found out about one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +20,21 @@ pub struct Facts {
     pub locked: Option<bool>,
     /// Which of Windows' two programs for secure screens run in it.
     pub programs: Option<Programs>,
+    /// The program and process that the helper named, if the service found the same: the file in System32,
+    /// running as SYSTEM in this session.
+    pub confirmed: Option<(Program, u32)>,
+    /// How to get past the clock of the lock screen. None: Windows doesn't say.
+    pub clock: Option<PastClock>,
+}
+
+/// What Windows wants at the clock, by its settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PastClock {
+    AnyKey,
+    /// Ctrl+Alt+Del, and a service may send it.
+    Attention,
+    /// Ctrl+Alt+Del, from the PC's own keyboard only.
+    AtThePc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,26 +73,68 @@ pub fn served(session: u32, f: &Facts) -> Option<&str> {
     f.account.as_deref()
 }
 
-/// The screen of a session, as far as the service can tell without a helper: which one it is, never
-/// with access to a secure one.
-pub fn screen(session: u32, f: &Facts, policy: Policy) -> Screen {
+/// What the helper has to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Helper {
+    /// It isn't needed here: nothing but the desktop was seen since it last said so.
+    NotNeeded,
+    /// It has to run. None: it isn't there yet, or said nothing lately.
+    Says(Option<View>),
+}
+
+/// Whether one of Windows' secure screens is up, or can be. Only the helper can say which window is there.
+pub fn secure(f: &Facts) -> bool {
+    f.locked != Some(false) || f.programs != Some(Programs::default())
+}
+
+/// The screen of a session. Access needs both: the service's own answers and the helper's.
+pub fn screen(session: u32, f: &Facts, policy: Policy, may: Permissions, helper: Helper) -> Screen {
     if f.at_the_screen.is_some_and(|s| s != session) {
         return Screen::closed(Kind::OtherSession, Why::None);
     }
+    let unknown = Screen::closed(Kind::Other, Why::None);
     if served(session, f).is_none() {
-        return Screen::closed(Kind::Other, Why::None);
+        return unknown;
     }
-    let (Some(locked), Some(programs)) = (f.locked, f.programs) else { return Screen::closed(Kind::Other, Why::None) };
-    let why = if policy.allows() { Why::None } else { Why::Policy };
+    let (Some(locked), Some(programs)) = (f.locked, f.programs) else { return unknown };
     // A locked session never counts as the desktop, also while Windows draws the clock on the normal
-    // one. `LogonUI.exe` without a lock is the Ctrl+Alt+Del screen.
-    if locked || programs.lock {
-        return Screen::closed(Kind::Lock, why);
+    // one. `LogonUI.exe` without a lock is the Ctrl+Alt+Del screen: nothing on it is needed from afar.
+    let kind = if locked || programs.lock {
+        Kind::Lock
+    } else if programs.prompt {
+        Kind::Prompt
+    } else {
+        Kind::Desktop
+    };
+    if !policy.allows() {
+        return if kind == Kind::Desktop { Screen::DESKTOP } else { Screen::closed(kind, Why::Policy) };
     }
-    if programs.prompt {
-        return Screen::closed(Kind::Prompt, why);
+    let view = match helper {
+        Helper::NotNeeded if kind == Kind::Desktop => return Screen::DESKTOP,
+        Helper::NotNeeded | Helper::Says(None) => View::Unknown,
+        Helper::Says(Some(v)) => v,
+    };
+    match (kind, view) {
+        // The two names can miss a program on the secure desktop. The helper sees that desktop, whoever is on it.
+        (Kind::Desktop, View::Elsewhere { .. }) => Screen::DESKTOP,
+        (Kind::Desktop, _) => unknown,
+        // `consent.exe` runs, but its prompt is on the normal desktop (a Windows setting), or over. For a moment
+        // that is also true before a prompt.
+        (Kind::Prompt, View::Elsewhere { for_ms }) if u64::from(for_ms) >= AWAY => Screen::DESKTOP,
+        (Kind::Lock, View::Elsewhere { .. }) if locked => match f.clock {
+            _ if !may.lock => Screen::closed(kind, Why::NotAllowed),
+            Some(PastClock::AnyKey | PastClock::Attention) => Screen::closed(kind, Why::Clock),
+            Some(PastClock::AtThePc) => Screen::closed(kind, Why::ClockNeedsPc),
+            None => Screen::closed(kind, Why::None),
+        },
+        (_, View::Blocked(why)) => Screen::closed(kind, why),
+        (_, View::Open { program, pid, .. }) if f.confirmed != Some((program, pid)) => unknown,
+        (Kind::Lock, View::Open { program: Program::Lock, prompt, .. }) if locked => {
+            if may.lock { Screen { access: Access::See, ..Screen::open(kind, prompt) } } else { Screen::closed(kind, Why::NotAllowed) }
+        }
+        // Prompts come with their own part.
+        _ => Screen::closed(kind, Why::None),
     }
-    Screen::DESKTOP
 }
 
 /// What Windows announced about a session (`SERVICE_CONTROL_SESSIONCHANGE`).
@@ -99,7 +158,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn desktop(session: u32, account: &str) -> Facts {
-        Facts { at_the_screen: Some(session), active: true, remote: false, account: Some(account.into()), locked: Some(false), programs: Some(Programs::default()) }
+        Facts { at_the_screen: Some(session), active: true, remote: false, account: Some(account.into()), locked: Some(false), programs: Some(Programs::default()), confirmed: None, clock: None }
     }
 
     #[test]
@@ -114,16 +173,25 @@ pub(crate) mod tests {
             ("nobody is signed in", Facts { account: None, ..f.clone() }, Kind::Other),
         ] {
             assert_eq!(served(2, &f), None, "{what}");
-            assert_eq!(screen(2, &f, Policy::default()), Screen::closed(kind, Why::None), "{what}");
+            assert_eq!(screen(2, &f, Policy::default(), LOCK, Helper::NotNeeded), Screen::closed(kind, Why::None), "{what}");
         }
+    }
+
+    const LOCK: Permissions = Permissions { prompts: false, lock: true };
+
+    /// Without a helper.
+    fn alone(f: &Facts, p: Policy) -> Screen {
+        screen(1, f, p, LOCK, if secure(f) { Helper::Says(None) } else { Helper::NotNeeded })
+    }
+    fn run(prompt: bool, lock: bool) -> Option<Programs> {
+        Some(Programs { prompt, lock })
     }
 
     #[test]
     fn the_desktop_needs_every_answer() {
         let f = desktop(1, "S");
         let p = Policy::default();
-        let run = |prompt, lock| Some(Programs { prompt, lock });
-        assert_eq!(screen(1, &f, p), Screen::DESKTOP);
+        assert_eq!(alone(&f, p), Screen::DESKTOP);
         for (what, f, kind) in [
             ("lock state unknown", Facts { locked: None, ..f.clone() }, Kind::Other),
             ("programs unknown", Facts { programs: None, ..f.clone() }, Kind::Other),
@@ -133,10 +201,74 @@ pub(crate) mod tests {
             ("Ctrl+Alt+Del", Facts { programs: run(false, true), ..f.clone() }, Kind::Lock),
             ("prompt", Facts { programs: run(true, false), ..f.clone() }, Kind::Prompt),
         ] {
-            assert_eq!(screen(1, &f, p), Screen::closed(kind, Why::None), "{what}");
+            assert!(secure(&f), "{what}: the helper has to look");
+            assert_eq!(alone(&f, p), Screen::closed(kind, Why::None), "{what}");
         }
         for n in [Notice::Locked, Notice::Changed] {
             assert_ne!(after(n).kind, Kind::Desktop);
+        }
+    }
+
+    /// A program on the secure desktop that nobody knows is unknown, never the desktop.
+    #[test]
+    fn once_the_helper_runs_the_desktop_needs_its_word() {
+        let (f, p) = (desktop(1, "S"), Policy::default());
+        let says = |f: &Facts, v| screen(1, f, p, LOCK, Helper::Says(v));
+        let open = View::Open { program: Program::Lock, pid: 5, prompt: 9 };
+        for v in [None, Some(View::Unknown), Some(View::Blocked(Why::OtherWindow)), Some(open)] {
+            assert_ne!(says(&f, v).kind, Kind::Desktop, "{v:?}");
+            assert_eq!(says(&f, v).access, Access::None);
+        }
+        assert_eq!(says(&f, Some(View::Elsewhere { for_ms: 0 })), Screen::DESKTOP);
+        let prompt = Facts { programs: run(true, false), ..f.clone() };
+        assert_eq!(says(&prompt, Some(View::Elsewhere { for_ms: 999 })), Screen::closed(Kind::Prompt, Why::None), "it may be about to come up");
+        assert_eq!(says(&prompt, Some(View::Elsewhere { for_ms: 1000 })), Screen::DESKTOP);
+        for f in [Facts { locked: Some(true), ..f.clone() }, Facts { locked: Some(true), programs: run(true, false), ..f.clone() }, Facts { programs: run(false, true), ..f.clone() }] {
+            assert_eq!(says(&f, Some(View::Elsewhere { for_ms: u32::MAX })).kind, Kind::Lock, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn the_lock_screen_opens_when_all_agree() {
+        let open = View::Open { program: Program::Lock, pid: 5, prompt: 9 };
+        let locked = Facts { locked: Some(true), programs: run(false, true), confirmed: Some((Program::Lock, 5)), ..desktop(1, "S") };
+        let see = |f: &Facts, may, v| screen(1, f, Policy::default(), may, Helper::Says(Some(v)));
+        assert_eq!(see(&locked, LOCK, open), Screen { access: Access::See, ..Screen::open(Kind::Lock, 9) }, "input comes with the next part");
+        assert_eq!(see(&locked, Permissions { prompts: true, lock: false }, open), Screen::closed(Kind::Lock, Why::NotAllowed));
+        for why in [Why::OtherWindow, Why::AccessibilityMenu] {
+            assert_eq!(see(&locked, LOCK, View::Blocked(why)), Screen::closed(Kind::Lock, why));
+        }
+        for (what, f) in [
+            ("the service found no such program", Facts { confirmed: None, ..locked.clone() }),
+            ("another process", Facts { confirmed: Some((Program::Lock, 6)), ..locked.clone() }),
+            ("another program", Facts { confirmed: Some((Program::Prompt, 5)), ..locked.clone() }),
+            ("not locked: Ctrl+Alt+Del", Facts { locked: Some(false), ..locked.clone() }),
+            ("Windows doesn't say", Facts { locked: None, ..locked.clone() }),
+            ("Remote Desktop", Facts { remote: true, ..locked.clone() }),
+            ("another session is at the screen", Facts { at_the_screen: Some(2), ..locked.clone() }),
+        ] {
+            assert_eq!(see(&f, LOCK, open).access, Access::None, "{what}");
+        }
+        assert_eq!(screen(1, &locked, Policy { secure_screens: Some(0), managed: false }, LOCK, Helper::Says(Some(open))), Screen::closed(Kind::Lock, Why::Policy));
+        let prompt = View::Open { program: Program::Prompt, pid: 5, prompt: 9 };
+        let f = Facts { locked: Some(false), programs: run(true, false), confirmed: Some((Program::Prompt, 5)), ..locked.clone() };
+        assert_eq!(see(&f, Permissions { prompts: true, lock: true }, prompt), Screen::closed(Kind::Prompt, Why::None), "not yet");
+    }
+
+    #[test]
+    fn the_clock() {
+        let clock = Facts { locked: Some(true), clock: Some(PastClock::AnyKey), ..desktop(1, "S") };
+        let see = |f: &Facts, may| screen(1, f, Policy::default(), may, Helper::Says(Some(View::Elsewhere { for_ms: 0 })));
+        assert_eq!(see(&clock, LOCK), Screen::closed(Kind::Lock, Why::Clock));
+        assert_eq!(see(&clock, Permissions::default()), Screen::closed(Kind::Lock, Why::NotAllowed));
+        for (c, why) in [(Some(PastClock::Attention), Why::Clock), (Some(PastClock::AtThePc), Why::ClockNeedsPc), (None, Why::None)] {
+            assert_eq!(see(&Facts { clock: c, ..clock.clone() }, LOCK), Screen::closed(Kind::Lock, why));
+        }
+        // Names of programs say nothing: any program can have them.
+        assert_eq!(see(&Facts { programs: run(true, true), ..clock.clone() }, LOCK).why, Why::Clock);
+        assert_eq!(see(&Facts { locked: Some(false), programs: run(false, true), ..clock.clone() }, LOCK).why, Why::None);
+        for v in [None, Some(View::Unknown)] {
+            assert_eq!(screen(1, &clock, Policy::default(), LOCK, Helper::Says(v)).why, Why::None, "nobody knows whether it is the clock");
         }
     }
 
@@ -147,8 +279,8 @@ pub(crate) mod tests {
             assert_eq!(policy.allows(), allows, "{policy:?}");
         }
         let locked = Facts { locked: Some(true), ..desktop(1, "S") };
-        assert_eq!(screen(1, &locked, p(Some(0), false)), Screen::closed(Kind::Lock, Why::Policy));
+        assert_eq!(alone(&locked, p(Some(0), false)), Screen::closed(Kind::Lock, Why::Policy));
         // Which screen it is stays true: the viewer relies on that for its normal session.
-        assert_eq!(screen(1, &desktop(1, "S"), p(Some(0), false)), Screen::DESKTOP);
+        assert_eq!(alone(&desktop(1, "S"), p(Some(0), false)), Screen::DESKTOP);
     }
 }

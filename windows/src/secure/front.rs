@@ -34,6 +34,21 @@ pub enum Act {
     Open { place: usize, account: String },
     /// Nobody can use it any more. `shut` when the last connection is gone.
     Shut(usize),
+    /// Pictures of this session come through this memory from now on. The handle is ours.
+    Memory { session: Session, handle: u64 },
+    /// Copy this picture out of it, call `copied`, encode it and call `encoded`.
+    Encode(Picture),
+    /// Encode the latest picture of this window again, as a whole one.
+    Keyframe { session: Session, prompt: u64 },
+}
+
+/// A picture in the shared memory, and the connection that it is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Picture {
+    pub session: Session,
+    pub watch: u32,
+    pub prompt: u64,
+    pub size: (u16, u16),
 }
 
 enum Place {
@@ -219,6 +234,14 @@ impl Front {
             // Meant for the viewer before.
             FromService::Screen { .. } => {}
             FromService::ListChanged => acts.push(Act::ReadList),
+            FromService::Memory { session, handle } => acts.push(Act::Memory { session, handle }),
+            FromService::Picture { session, watch, prompt, width, height } => {
+                if self.watches.get(&session) == Some(&watch) {
+                    acts.push(Act::Encode(Picture { session, watch, prompt, size: (width, height) }));
+                } else {
+                    acts.push(Act::Service(ToService::Taken { session, prompt }));
+                }
+            }
             FromService::Removed { ticket, was } => {
                 let asked = self.programs.iter().find(|(_, p)| matches!(p.used_for, Use::Remove(t) if t == ticket)).map(|(p, _)| *p);
                 if let Some(pipe) = asked {
@@ -230,6 +253,21 @@ impl Front {
                     self.end(pipe, answer, &mut acts);
                 }
             }
+        }
+        self.pass_on(&mut acts);
+        acts
+    }
+
+    /// Nobody reads the shared memory any more.
+    pub fn copied(&mut self, p: Picture) -> Vec<Act> {
+        vec![Act::Service(ToService::Taken { session: p.session, prompt: p.prompt })]
+    }
+
+    /// A picture was encoded. Meanwhile the connection it was for can have ended: then nobody gets it.
+    pub fn encoded(&mut self, p: Picture, keyframe: bool, data: Vec<u8>) -> Vec<Act> {
+        let mut acts = vec![];
+        if self.watches.get(&p.session) == Some(&p.watch) {
+            self.broker.frame(p.session, p.prompt, p.size, keyframe, data);
         }
         self.pass_on(&mut acts);
         acts
@@ -283,10 +321,14 @@ impl Front {
                     let watch = self.watches.get(&session).copied().unwrap_or_default();
                     acts.push(Act::Service(ToService::Alive { session, watch }));
                 }
-                // Nothing opens a set-up window yet, and without a helper there is no prompt number, so
-                // no picture and no input.
+                Out::Keyframe { session, prompt } => acts.push(Act::Keyframe { session, prompt }),
+                Out::ShowSignIn(session) => {
+                    let watch = self.watches.get(&session).copied().unwrap_or_default();
+                    acts.push(Act::Service(ToService::ShowSignIn { session, watch }));
+                }
+                // Nothing opens a set-up window yet, and no screen is reported as one that takes input.
                 Out::Pairing { .. } | Out::ShowCode { .. } | Out::Allow { .. } | Out::PairingFailed(_) | Out::CloseWindow => {}
-                Out::Input { .. } | Out::DropSeen(_) | Out::Keyframe { .. } | Out::ShowSignIn(_) => {}
+                Out::Input { .. } | Out::DropSeen(_) => {}
             }
         }
     }
