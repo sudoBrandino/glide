@@ -1,7 +1,8 @@
 import Foundation
 
 /// File transfer with the computer this Mac controls (PROTOCOL.md §6), for one connection: files
-/// sent to it, and files it sends, asked for or not. Every method can be called from any thread;
+/// sent to it, files it sends, asked for or not, and files copied here that are pasted there (§6.8).
+/// Every method can be called from any thread;
 /// `onNotice` and `onAudit` run on the transfer queue.
 public final class ViewerFiles: @unchecked Sendable {
     /// What the session's controls show.
@@ -22,7 +23,7 @@ public final class ViewerFiles: @unchecked Sendable {
         case started(incoming: Bool, files: Int, bytes: UInt64)
         /// Complete and checked. `items`: the top-level files and folders.
         case received(files: Int, bytes: UInt64, items: [URL])
-        /// The other computer has saved them.
+        /// The other computer has saved them, or a program there has read them to paste.
         case sent(files: Int, bytes: UInt64)
         case failed(String)
         case info(String)
@@ -55,13 +56,21 @@ public final class ViewerFiles: @unchecked Sendable {
     public var onNotice: (Notice) -> Void = { _ in }
     /// Everything sent and received, however it ended.
     public var onAudit: ((_ sent: Bool, FileTransferred) -> Void)?
+    /// For the log. Names no files.
+    public var onLog: (String) -> Void = { _ in }
+    /// Runs its argument once `announce` and `withdraw` were called for what is on the clipboard at
+    /// this moment: the other computer is about to get a list of copied files, and only of those.
+    public var beforeListing: (@escaping () -> Void) -> Void = { $0() }
 
     public let downloadDir: URL
     let engine: FileTransferEngine
-    private let maySend: Bool, mayGet: Bool
+    private let maySend: Bool, mayGet: Bool, mayAnnounce: Bool
+    private let makeCopied: (FileLimits) -> FileClipHost
     private let lock = NSLock()
     /// The other computer's `FileCaps`.
     private var caps: UInt32?
+    /// Files copied here. nil while the other computer can't paste them.
+    private var copied: FileClipHost?
 
     /// `send(message, onSent)`: `onSent` (chunks) runs once the bytes left the send queue.
     /// `canSendBulk`: whether another chunk would hold up nothing else. Called on the transfer queue.
@@ -69,22 +78,38 @@ public final class ViewerFiles: @unchecked Sendable {
         downloadDir = o.downloadDir
         maySend = o.permissions.map(ManagedPermissions.hostAcceptsFiles) ?? true
         mayGet = o.permissions.map(ManagedPermissions.hostSendsFiles) ?? true
+        mayAnnounce = o.permissions.map(ManagedPermissions.viewerSendsCopiedFiles) ?? true
+        let filtered: (FileMessage, (() -> Void)?) -> Void = { m, onSent in
+            if let p = o.permissions, !ManagedPermissions.viewerMaySend(.file(m), p) { onSent?(); return }
+            send(m, onSent)
+        }
+        makeCopied = { theirs in
+            let c = FileClipHost(limits: o.limits.min(theirs), peer: .host)
+            c.canSendBulk = canSendBulk
+            c.send = { [weak c] m, bulk in
+                if case let .clipListing(clip, _, _, _, _) = m {
+                    filtered(m) { c?.listingSent(clip) }
+                } else {
+                    filtered(m, bulk ? { c?.kick() } : nil)
+                }
+            }
+            return c
+        }
         let e = FileTransferEngine(config: .init(downloadDir: o.downloadDir, limits: o.limits, receive: mayGet, hostRole: false, peer: o.peer))
         engine = e
         e.canSendBulk = canSendBulk
-        e.send = { [weak e] m, bulk in
-            if let p = o.permissions, !ManagedPermissions.viewerMaySend(.file(m), p) { return }
-            send(m, bulk ? { e?.kick() } : nil)
-        }
+        e.send = { [weak e] m, bulk in filtered(m, bulk ? { e?.kick() } : nil) }
         e.onEvent = { [weak self] in self?.on($0) }
     }
 
     /// nil until the other computer said what it can do, or when that is nothing.
     public var state: State? {
-        guard let c = lock.withLock({ caps }) else { return nil }
+        let (caps, copied) = lock.withLock { (self.caps, self.copied) }
+        guard let c = caps else { return nil }
         let sends = maySend && c & FileMessage.capsReceive != 0, gets = mayGet && c & FileMessage.capsSend != 0
-        guard sends || gets else { return nil }
-        let p = engine.progress
+        let p = engine.progress + (copied?.progress ?? [])
+        // What is on its way shows, with Cancel, whatever the other computer says about itself.
+        guard sends || gets || !p.isEmpty else { return nil }
         return State(sends: sends, gets: gets, busy: !p.isEmpty, progress: Self.text(p))
     }
 
@@ -107,21 +132,68 @@ public final class ViewerFiles: @unchecked Sendable {
         engine.queue.async { [self] in engine.send(.pull, false) }
     }
 
-    public func cancelAll() { engine.cancelAll() }
+    /// Whether the other computer can paste files copied here.
+    public var takesCopied: Bool { pasting != nil }
+    private var pasting: FileClipHost? { lock.withLock { copied } }
+
+    /// These files were copied here. Nothing is sent but how many there are, until something there
+    /// pastes them.
+    public func announce(_ urls: [URL]) { pasting?.announce(urls) }
+
+    /// They are no longer on this Mac's clipboard. A running paste goes on.
+    public func withdraw() { pasting?.withdraw() }
+
+    /// Clipboard sync was turned off: nothing copied until now can be pasted any more.
+    public func revokeCopied() { pasting?.revoke() }
+
+    public func cancelAll() {
+        engine.cancelAll()
+        pasting?.cancelAll()
+    }
 
     /// The connection is over. What was sent and received until now is still reported.
-    public func stop() { engine.stop { withExtendedLifetime(self) {} } }
+    public func stop() {
+        engine.stop { withExtendedLifetime(self) {} }
+        pasting?.stop { withExtendedLifetime(self) {} }
+    }
 
     public func handle(_ m: FileMessage) {
+        if FileClipHost.wants(m, from: .host) {
+            guard let c = pasting else { return }
+            if case .clipList = m { return beforeListing { c.handle(m) } }
+            return c.handle(m)
+        }
         switch m {
-        case let .caps(flags, _, _):
-            lock.withLock { caps = flags }
+        case let .caps(flags, maxTotalBytes, maxFiles):
+            let needs = FileMessage.capsPaste | FileMessage.capsReceive
+            let gone: FileClipHost? = lock.withLock {
+                caps = flags
+                let before = copied
+                guard mayAnnounce, flags & needs == needs else { copied = nil; return before }
+                if before == nil {
+                    let c = makeCopied(FileLimits(maxTotalBytes: maxTotalBytes, maxFiles: Int(maxFiles)))
+                    c.onEvent = { [weak self] in self?.on($0) }
+                    copied = c
+                }
+                return nil
+            }
+            gone?.revoke()
             engine.handle(m)
         case let .pullResult(status, detail):
             // On success an offer follows.
             if status != FileStatus.ok { engine.queue.async { [self] in onNotice(.info(engine.said(status, detail))) } }
         case .pull, .clip, .clipList, .clipListing, .clipFetch: break
         default: engine.handle(m)
+        }
+    }
+
+    private func on(_ e: FileClipHost.Event) {
+        switch e {
+        case let .started(files, bytes): onNotice(.started(incoming: false, files: files, bytes: bytes))
+        case let .sent(files, bytes, names, partial): onAudit?(true, .init(files: files, bytes: bytes, names: names, partial: partial))
+        case let .pasted(files, bytes): onNotice(.sent(files: files, bytes: bytes))
+        case let .failed(why): onNotice(.failed(why))
+        case let .info(m): onLog(m)
         }
     }
 

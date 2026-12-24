@@ -381,8 +381,9 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x21` | SetMode | `u8 mode` (0 fast, 1 sharp), `u32 bitrate_kbps` (0 = auto), `u8 max_fps` (0 = keep) |
 | `0x30` | Ping | `u64 client_time_us` |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only after the host sent `ClipboardCaps`) |
+| `0x52` | ClipboardSwitch | `u8 on` — clipboard sync on or off for this session, see §5 (only after a `ClipboardCaps` with bit 3) |
 | `0x62` | AudioEnable | `u8 enabled` — see §3.2 |
-| `0x70`–`0x7F` | File transfer | see §6 (only after the host sent `FileCaps`; `0x7B` and `0x7D` only after it set `FileCaps` bit 2, §6.7) |
+| `0x70`–`0x7F` | File transfer | see §6 (only after the host sent `FileCaps`; `0x7B` and `0x7D` only after it set `FileCaps` bit 2, §6.7; `0x7A` and `0x7C` only after it set bit 3, §6.8) |
 | `0x80` | LatencyEnable | `u8 flags` — see §3.4 |
 | `0x82` | LatencyReport | viewer latency breakdown — see §3.4 |
 | `0x91`, `0x93`–`0x95` | Security keys | `SkEnable`, channel data/acks/closes, see §7 (only after the host sent `SkCaps`) |
@@ -395,8 +396,9 @@ in place (unused) so a rollback to v1 binaries still works.
 sync (§5), `9` audio PCM, `10` audio Opus (reserved) (§3.2), `11` file transfer (§6), `12` input
 extensions (§3.6), `13` display selection (§3.5), `14–15` viewer keyboard geometry (a 2-bit
 field, §3.6), `16` clipboard privacy (§5), `17` security keys (§7), `18` USB redirection (§8, specified, not
-implemented), `19` UDP video transport (§9), `20` pasting copied files (§6.7), `21` host screen state
-(§3.7), `23` secure screens (§10, specified, not implemented). Hosts ignore bits
+implemented), `19` UDP video transport (§9), `20` pasting the host's copied files (§6.7), `21` host screen state
+(§3.7), `22` pasting the viewer's copied files on the host (§6.8), `23` secure screens (§10, specified, not implemented),
+`24` clipboard switch (§5). Hosts ignore bits
 they don't know;
 codec selection looks at bits 0–7 only.
 `mode`: `0` fast (4:2:0 only), `1` sharp (4:4:4 every frame), `2` **hybrid** (4:2:0 while the screen
@@ -449,7 +451,7 @@ dimensions separately.
 | `0x51` | ClipboardCaps | `u32 formats`, `u32 max_bytes` — see §5 (only to clients with caps bit 8) |
 | `0x60` | AudioConfig | see §3.2 (only to clients with caps bit 9) |
 | `0x61` | AudioFrame | see §3.2 (only to clients with caps bit 9) |
-| `0x70`–`0x7F` | File transfer | see §6 (only to clients with caps bit 11; `0x7A` and `0x7C` only to clients with caps bit 20, §6.7) |
+| `0x70`–`0x7F` | File transfer | see §6 (only to clients with caps bit 11; `0x7A` and `0x7C` only to clients with caps bit 20, §6.7; `0x7B` and `0x7D` only to clients with caps bit 22, §6.8) |
 | `0x81` | FrameTiming | per-frame host timestamps, see §3.4 (only after `LatencyEnable`) |
 | `0x90`, `0x92`–`0x95` | Security keys | `SkCaps`, channel opens/data/acks/closes, see §7 (only to clients with caps bit 17) |
 | `0xA0`, `0xA2`–`0xA4` | USB redirection | `UsbCaps`, device data/acks/detaches, see §8 (only to clients with caps bit 18; specified, not implemented) |
@@ -1061,6 +1063,75 @@ Limits: the sum of item `len`s is at most **16 MiB** (`CLIPBOARD_MAX`, also boun
 line saying so (a partial paste is worse than none). A receiver ignores (and logs) a message over
 its limit.
 
+### `0x52` ClipboardSwitch (viewer → host, v1.16)
+
+The user can turn clipboard sync off and on during a session. With this message the host stops
+sending what the viewer would only throw away, and turning sync on takes no new connection.
+
+`u8 on`: `1` on, `0` off. The host ignores any other value.
+
+**Negotiation.** `codec_caps` bit **24** = `CLIPBOARD_SWITCH`: the viewer implements this section. It
+sets the bit whether sync is on or off there, and bit 8 only if sync is on. To such a viewer the host
+sends `ClipboardCaps` even without bit 8, and sets bit 3 of `formats`: "this session's sync starts as
+your bit 8 says, and I follow `ClipboardSwitch`". Wherever this section, §6.7 and §6.8 ask for bit 8
+in a negotiation, bit 24 does as well: the viewer sets bits 16, 20 and 22 by what it can do, also while
+its sync is off, and the host answers them as if it were on. Otherwise sync turned on later would have
+no privacy marks. If they weren't negotiated, no marked content is sent after a switch either (step 4
+above). The host never sets bit 3 for a viewer without bit 24, and the viewer never sends `0x52`
+without bit 3.
+
+So a viewer whose sync is off gets nothing from the first moment, whatever the host's version. An
+older host sees no bit 8 and has no clipboard sync in that session: turning it on takes a new
+connection, and turning it off only makes the viewer ignore what still arrives, both as before.
+
+**When it is sent.** Whenever the user's choice changes, and right after a `ClipboardCaps` with bit 3
+if the choice changed since `ClientHello`. The switch belongs to one connection. After a reconnect the
+new `ClientHello` carries the current choice.
+
+**Off** holds from the moment the host reads the message:
+
+1. The host sends no `Clipboard` and no `FileClip`. It discards those that wait to be sent; one that
+   is already partly sent is completed.
+2. It ends every fetch of §6.7 and §6.8 (`FileCancel`, reason 7), forgets the clips of both
+   directions, and takes a promise of the viewer's files off its own clipboard if it is still there.
+   Until sync is on again it answers a `FileClipList` with `status` 11 and refuses every fetch.
+3. It ignores a `Clipboard` or a `FileClip` that arrives.
+
+The viewer does the same on its side when the user turns sync off, before it sends the message.
+It drops what was already on its way, as it always did, without applying it. Text and images that were
+synced earlier stay on both clipboards, but not concealed ones: see "Secrets don't outlive the sync".
+
+**On** sends nothing by itself, as with connecting: only what is copied from then on. Both sides keep
+following their own clipboard's change marker while sync is off, so that what was copied meanwhile
+isn't taken for a new copy, and forget the content hash (guard 2 below) when it goes on, so that
+copying the same thing again is sent. The one exception: if the last item the host sent before Off was
+concealed and something else has replaced it since, the host sends a clear. The viewer removed that item
+at Off, unless it was still on its way.
+
+Off and soon On again: what the host sent before it read Off can reach a viewer that is on again, which
+then applies it. That is accepted, because the user wants sync at both moments. A list or a fetch for a
+clip from before Off gets `status` 11 or a `FileCancel` with reason 11, and the user sees the usual
+message that the files are no longer there.
+
+**What it doesn't change.** Transfers the user starts (§6.4, and `FilePull`) go on: they are file
+transfer, not clipboard sync. The message grants nothing. The host's own switch, a view-only viewer's
+limits and a managed session's permissions apply as before; where they allow no clipboard, there is no
+`ClipboardCaps` and so no switch. In a managed session without a clipboard permission the viewer
+clears bit 24 along with bit 8. The audit records what was really sent, so nothing while sync is off.
+A view-only viewer may send the message: it only concerns what that viewer gets.
+
+Reference bytes: off `52 00`, on `52 01`; `ClipboardCaps{text, PNG, privacy, switch, 16 MiB}` =
+`51 0f000000 00000001`.
+
+### Secrets don't outlive the sync
+
+A concealed item is removed from the receiver's clipboard by the sender's clear. After sync has gone off,
+or the session has ended, no clear can arrive any more. So at that moment each side empties its own
+clipboard if it still holds a concealed item that this session last wrote there (the check of a clear:
+the OS change marker is unchanged). This holds however the session ends, a lost connection included, and
+when Glide quits; only a crash can leave the item. Ordinary content stays. The rule needs no
+negotiation: each side applies it to its own clipboard.
+
 ### Sender rules
 
 - If the clipboard holds text, send the text item only (apps like Excel also put a rendered image
@@ -1141,7 +1212,7 @@ over the existing encrypted record layer, only inside an authenticated session.
 
 | type | name | dir | payload |
 |----|----|----|----|
-| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files, bit2 it announces copied files, §6.7), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
+| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files, bit2 it announces copied files, §6.7, bit3 it can paste the viewer's copied files, §6.8), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
 | `0x71` | FileOffer | S→R | `u32 transfer_id`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) |
 | `0x72` | FileAnswer | R→S | `u32 transfer_id`, `u8 status` (0 = accept, else a decline reason, §6.5), `str detail` |
 | `0x73` | FileChunk | S→R | `u32 transfer_id`, `u32 file_index`, `u64 offset`, then 1..262144 bytes of file data (the rest of the message) |
@@ -1151,11 +1222,13 @@ over the existing encrypted record layer, only inside an authenticated session.
 | `0x77` | FileDone | R→S | `u32 transfer_id`, `u32 files` — every file was verified and saved |
 | `0x78` | FilePull | C→H | (none) — "send me the files on your pasteboard" (Finder copy; viewer Ctrl+Alt+Shift+V) |
 | `0x79` | FilePullResult | H→C | `u8 status` (0 = an offer follows, else a reason, e.g. 11 nothing to send), `str detail` |
-| `0x7A` | FileClip | H→C | `u32 clip_id`, `u32 items` — the host's clipboard now holds `items` copied files and folders (0 = it no longer holds the announced ones), §6.7 |
-| `0x7B` | FileClipList | C→H | `u32 clip_id` — "which files are those?", §6.7 |
-| `0x7C` | FileClipListing | H→C | `u32 clip_id`, `u8 status` (0 = ok, else a reason, §6.5), `str detail`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) as in `FileOffer`. `count` = 0 unless `status` = 0 |
-| `0x7D` | FileClipFetch | C→H | `u32 fetch_id`, `u32 clip_id`, `u32 first_index` — "send the listed files from this one on", §6.7 |
+| `0x7A` | FileClip | either | `u32 clip_id`, `u32 items` — the sender's clipboard now holds `items` copied files and folders (0 = it no longer holds the announced ones), §6.7, §6.8 |
+| `0x7B` | FileClipList | either | `u32 clip_id` — "which files are those?", §6.7, §6.8 |
+| `0x7C` | FileClipListing | either | `u32 clip_id`, `u8 status` (0 = ok, else a reason, §6.5), `str detail`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) as in `FileOffer`. `count` = 0 unless `status` = 0 |
+| `0x7D` | FileClipFetch | either | `u32 fetch_id`, `u32 clip_id`, `u32 first_index` — "send the listed files from this one on", §6.7, §6.8 |
 
+- `0x7A`–`0x7D`: the side with the copied files sends `FileClip` and `FileClipListing`, the other side
+  `FileClipList` and `FileClipFetch`. §6.7 is the host's files, §6.8 the viewer's.
 - `path` is the file's path relative to the transfer, `/`-separated UTF-8 (a dropped folder
   `Photos` yields `Photos/a.jpg`, `Photos/2024/b.jpg`). Only regular files are listed: folders are
   implied by the paths (empty folders are not transferred). Invalid UTF-8 in any `str` of these
@@ -1164,7 +1237,7 @@ over the existing encrypted record layer, only inside an authenticated session.
   only if `1 ≤ mtime_ms ≤ 253402300799999` (year 9999); any other value is ignored, never an error.
 - `total_bytes` must equal the sum of the sizes.
 - **Transfer ids** are chosen by the sender: the viewer's are `1..=0x7FFFFFFF`, the host's have
-  bit 31 set (and bit 30 clear: ids with both are fetches, §6.7). A `FileCancel` therefore always
+  bit 31 set. In both ranges ids with bit 30 set are fetches (§6.7, §6.8). A `FileCancel` therefore always
   identifies the transfer unambiguously. An offer whose id is outside the sender's range is
   refused (status 9).
 
@@ -1342,6 +1415,59 @@ every file as coming from the internet, unless the drive can't store that. (On W
 lists `<file>:Zone.Identifier` with `[ZoneTransfer]\r\nZoneId=3\r\n` after each file: the shell applies
 the `ZoneIdentifier` clipboard format to the first entry only.) Folders without files are not
 transferred, as in §6.4.
+
+### 6.8 Pasting the viewer's files on the host (v1.15)
+
+Files copied on the viewer's computer can be pasted on the host in the same way. §6.7 applies with
+"host" and "viewer" swapped, except for the following.
+
+**Negotiation.** The viewer sets `codec_caps` bit **22** next to bits 8 and 11 if it can announce its
+copied files. The host then sets `FileCaps.flags` bit **3** if it can paste them, its clipboard sync and
+its receiving of files are both on, and the session allows control as well as clipboard and files toward
+the host. Without bit 22 the host never sets bit 3. Without bit 3 the viewer never sends `0x7A` or
+`0x7C`, and the host never sends `0x7B` or `0x7D`. Bits 20 and 22 are independent: either direction can
+exist without the other.
+
+**Ids.** Each side counts its own `clip_id`s, and the direction of a message says whose clip it means.
+The host picks the `fetch_id` from `0x40000001..=0x7FFFFFFF`: bit 31 is clear because the viewer sends
+the data. A viewer that sets bit 22 keeps the ids of its own transfers below `0x40000000`. `FileAck`,
+`FileDone` and `FileCancel` with a fetch id belong to that fetch.
+
+**Limits.** The viewer lists files within its own limits and those in the host's `FileCaps`. The host
+checks the list like an offer (§6.3) against its own limits.
+
+**Echo.** A promise that one side put on its clipboard is its own write (§5, change marker): it is never
+announced back.
+
+**Sending.** Chunks have the priority of §6.4: an input event never waits behind more than one chunk.
+
+**Permissions.** In a managed session both sides enforce the permissions named above, and both record the
+files that were really sent, as in §6.7.
+
+**Privacy of the viewer's files.** In §6.7 the side that asks already controls the computer whose files it
+reads. Here the controlled computer asks, so the viewer gives away less by itself:
+
+1. The viewer announces copied files only while its session window has the keyboard. Files copied while
+   another window is in front are announced when the session window next gets the keyboard, and never if
+   the clipboard has changed by then. Pasting needs that window anyway. The keyboard decides only about the
+   announcement: the host can list an announced clip, and fetch from it, while another window is in front.
+2. After the clipboard has changed, the viewer answers no first `FileClipList` for an older clip
+   (`status` 11). Clips that were already listed stay readable, so a running paste can finish. That ends
+   with Cancel (point 3), when clipboard sync goes off, with the session, or when newer clips push the clip
+   out (§6.7).
+3. The viewer shows every fetch as it shows its own transfers (what, how much, Cancel) and records it.
+   Cancel ends that fetch, and the viewer refuses further lists and fetches for every clip that was listed
+   until then (reason 7), until something is copied again. Turning clipboard sync off on the viewer ends
+   every fetch and takes back every clip.
+4. The listing has only the names relative to what was copied, never the folder on the viewer's computer.
+   The same holds for every `detail`.
+5. The host asks for names or contents only when a program there really pastes (the receiver rules of
+   §6.7): names when something reads the promised list of files, contents when it reads a file.
+
+A host that can't put a promise on its clipboard doesn't set bit 3. The viewer then sends copied files as
+an ordinary transfer into the host's download folder when the user asks for it.
+
+**Status:** the Windows host and the Mac viewer since 0.9.8.
 
 ### Reference bytes
 

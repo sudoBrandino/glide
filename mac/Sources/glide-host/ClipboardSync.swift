@@ -32,18 +32,38 @@ final class ClipboardSync: @unchecked Sendable {
     /// Also send pasteboard content marked org.nspasteboard.ConcealedType (host.json
     /// `clipboard.syncConcealed`, viewer.json `clipboardSecrets`; default false).
     let privacyNegotiated: Bool
-    private let syncConcealed: Bool
+    /// `ClipboardSwitch` was negotiated (only for `Peer.viewer`).
+    let switches: Bool
+    private var syncConcealed: Bool  // main thread
     /// Managed session permissions (ENTERPRISE.md §6.3): this Mac -> peer and peer -> this Mac.
     private let allowSend: Bool
     private let allowReceive: Bool
     /// Called after each transfer (managed sessions: the audit event; never the contents).
     /// `toHost`: to the computer being controlled, whichever end this is.
     var onTransfer: ((_ toHost: Bool, _ image: Bool, _ bytes: Int) -> Void)?
-    /// Set before `start` if the viewer can paste files copied here (§6.7): called on the main
-    /// thread with the files, and with nil once something else replaced them.
+    /// Set before `start` if the peer may be able to paste files copied here (§6.7, §6.8): called on
+    /// the main thread with the files, and with nil once something else replaced them.
     var onFiles: ((_ copied: [URL]?) -> Void)?
+    /// Whether the peer can paste them. Until then they are treated like any content that can't go.
+    var takesFiles: () -> Bool = { true }
+    /// Whether it may be told about them right now (`CopiedFilesGate`).
+    var mayAnnounceFiles: () -> Bool = { true }
+
+    /// Whether sync is on (`turn`). Every change gets a number, odd while it is on: what was read before
+    /// a change never goes out after it, however soon sync is on again. `switchLock` is held while
+    /// something is handed to the connection. Recursive: a send that fails may end this sync.
+    private var change: UInt32
+    private let switchLock = NSRecursiveLock()
 
     // Main-thread state.
+    /// The change that the state below follows.
+    private var follows: UInt32
+    /// changeCount at which the pasteboard holds a secret of the peer's.
+    private var secret: Int? { didSet { Self.holdSecrets[ObjectIdentifier(self)] = secret == nil ? nil : self } }
+    private static var holdSecrets: [ObjectIdentifier: ClipboardSync] = [:]
+    /// changeCount at which a secret was sent. nil once the peer got something else: it may hold the
+    /// secret until then.
+    private var sentSecret: Int?
     private var echo = ClipboardEchoGuard()
     private var timer: Timer?
     private var seq: UInt32 = 0
@@ -52,16 +72,19 @@ final class ClipboardSync: @unchecked Sendable {
     /// copy in progress: it counts as a clear only if the next poll still finds it empty.
     private var emptyMarker: Int?
     private var stopped = false
-    /// The viewer was told about copied files that are still on the pasteboard.
-    private var filesAnnounced = false
+    private var copiedFiles = CopiedFilesGate()
 
-    init(peer: Peer, privacyNegotiated: Bool, syncConcealed: Bool = false, allowSend: Bool = true, allowReceive: Bool = true,
+    /// `switches`: the viewer may `turn` sync on and off, and `on` says how it starts there.
+    init(peer: Peer, on: Bool = true, switches: Bool = false, privacyNegotiated: Bool, syncConcealed: Bool = false, allowSend: Bool = true, allowReceive: Bool = true,
          pasteboard: NSPasteboard = .general, send: @escaping (ClipboardData) -> Void) {
         self.peer = peer
         switch peer {
         case .viewer: (formats, maxBytes) = (ClipboardData.capsText | ClipboardData.capsPNG, ClipboardData.maxBytes)
         case let .host(f, m): (formats, maxBytes) = (f, m)
         }
+        self.switches = switches
+        change = on ? 1 : 0
+        follows = change
         self.pasteboard = pasteboard
         self.privacyNegotiated = privacyNegotiated
         self.syncConcealed = syncConcealed && privacyNegotiated
@@ -98,7 +121,7 @@ final class ClipboardSync: @unchecked Sendable {
             t.tolerance = 0.05
             RunLoop.main.add(t, forMode: .common)
             timer = t
-            log("sync on" + (syncConcealed ? " (syncing concealed items too)" : "") + accessNote())
+            log((Self.isOn(follows) ? "sync on" : "sync off in the viewer, which can turn it on") + (syncConcealed ? " (syncing concealed items too)" : "") + accessNote())
         }
     }
 
@@ -115,51 +138,153 @@ final class ClipboardSync: @unchecked Sendable {
         }
     }
 
+    /// The session is over, or (in the viewer) sync was turned off. On the main thread, nothing is sent
+    /// once this returns.
     func stop() {
-        DispatchQueue.main.async { [self] in
-            stopped = true
-            timer?.invalidate()
-            timer = nil
+        guard Thread.isMainThread else { return DispatchQueue.main.async { self.stop() } }
+        guard !stopped else { return }
+        // Sync was turned off: the computer controlled from here no longer has them to paste. And if it
+        // can't be told about the switch, it doesn't know that a secret has to go.
+        if case let .host(formats, _) = peer {
+            if formats & ClipboardData.capsSwitch == 0 { unsent() }
+            step(copiedFiles.replaced())
+        }
+        stopped = true
+        timer?.invalidate()
+        timer = nil
+        removeSecret()
+    }
+
+    // MARK: On and off (PROTOCOL.md §5, `ClipboardSwitch`)
+
+    private static func isOn(_ change: UInt32) -> Bool { change % 2 == 1 }
+
+    /// Any thread. After an off, nothing more is sent or applied. false = it was so already.
+    func turn(on: Bool) -> Bool {
+        let changed = switchLock.withLock { () -> Bool in
+            guard Self.isOn(change) != on else { return false }
+            change &+= 1
+            return true
+        }
+        if changed { DispatchQueue.main.async { self.follow() } }
+        return changed
+    }
+
+    /// Main thread: catch up with `turn`. What was copied until now isn't sent.
+    private func follow() {
+        let now = switchLock.withLock { change }
+        guard now != follows, !stopped else { return }
+        let wasOn = Self.isOn(follows) || now &- follows > 1  // also when it is on again already
+        follows = now
+        echo.baseline(marker: pasteboard.changeCount)
+        echo.forget()
+        emptyMarker = nil
+        copiedFiles = CopiedFilesGate()
+        if wasOn { removeSecret() }
+        // The viewer removed it, unless it was still on its way while sync was off for a moment.
+        if Self.isOn(now), let at = sentSecret, pasteboard.changeCount != at { unsent() }
+        log("sync turned \(Self.isOn(now) ? "on" : "off") in the viewer")
+    }
+
+    /// Hands something to the connection, unless sync was switched since `at`.
+    @discardableResult private func sending(at: UInt32, _ send: () -> Void) -> Bool {
+        switchLock.withLock {
+            guard change == at, Self.isOn(at) else { return false }
+            send()
+            return true
         }
     }
 
+    /// Main thread: also send what is marked as a secret, from the next copy on.
+    func setSyncConcealed(_ on: Bool) { syncConcealed = on && privacyNegotiated }
+
+    // MARK: Secrets don't outlive the sync (§5)
+
+    /// Main thread: nobody is left to clear a secret of the peer's. Only if it is still there.
+    private func removeSecret() {
+        guard let at = secret else { return }
+        secret = nil
+        guard pasteboard.changeCount == at else { return }
+        echo.baseline(marker: pasteboard.clearContents())
+        log("a secret from the \(peerName) was removed, because its sync ended")
+    }
+
+    /// Main thread: something that isn't sent took the place of what was sent. If that was a secret, the
+    /// peer must not keep it.
+    private func unsent() {
+        guard let at = sentSecret else { return }
+        let clear = ClipboardData(seq: nextSeq(), privacy: .clear)
+        sentSecret = nil  // before sending: if that fails, it may end this sync
+        guard sending(at: follows, { sendMessage(clear) }) else { return sentSecret = at }  // see `follow`
+        echo.forget()  // the same secret copied again is a new copy
+        log("-> \(peerName): the secret sent before is no longer on this Mac's clipboard, cleared")
+    }
+
+    /// Main thread, when Glide quits: the same for every session.
+    static func removeSecrets() { for s in Array(holdSecrets.values) { s.removeSecret() } }
+
     // MARK: Local -> peer
 
+    /// Look at the pasteboard now rather than at the next poll. Main thread.
+    func look() { if timer != nil { poll() } }
+
+    private func step(_ s: CopiedFilesGate.Step) {
+        switch s {
+        case .none: break
+        case let .announce(urls):
+            echo.forget()  // the peer's clipboard has them now
+            log("-> \(peerName): \(urls.count) copied file(s) or folder(s) announced")
+            sending(at: follows) { onFiles?(urls) }
+        case .withdraw: sending(at: follows) { onFiles?(nil) }
+        }
+    }
+
     private func poll() {
+        guard !stopped else { return }
+        follow()
         let pb = pasteboard
         let marker = pb.changeCount
-        guard !stopped, echo.changed(marker: marker) else { return }
+        guard Self.isOn(follows) else { return echo.baseline(marker: marker) }  // not even read
+        step(copiedFiles.look(marker: marker, keyboard: mayAnnounceFiles()))
+        guard echo.changed(marker: marker) else { return }
         let t0 = Date()
-        let content = ClipboardPasteboard.read(pb, syncConcealed: syncConcealed, files: onFiles != nil)
+        let content = ClipboardPasteboard.read(pb, syncConcealed: syncConcealed, files: onFiles != nil && takesFiles())
         if Date().timeIntervalSince(t0) > 0.5 {
             log(String(format: "reading the pasteboard took %.1f s (privacy alert or huge content?)", Date().timeIntervalSince(t0)))
         }
         guard pb.changeCount == marker else { return }
         if let urls = content?.fileURLs {
-            echo.forget()
-            filesAnnounced = true
-            log("-> \(peerName): \(urls.count) copied file(s) or folder(s) announced")
-            onFiles?(urls)
-            return
+            unsent()  // before they are announced
+            return step(copiedFiles.copied(urls, marker: marker, keyboard: mayAnnounceFiles()))
         }
-        if content != .clear || emptyMarker == marker { withdrawFiles() }
-        guard let content else { return }
+        // One empty read may be a copy in progress (`emptyMarker`).
+        if content != .clear || emptyMarker == marker { step(copiedFiles.replaced()) }
+        guard let content else { return unsent() }
         if case .clear = content {
             guard emptyMarker == marker else { emptyMarker = marker; echo.recheck(); return }
             guard privacyNegotiated else { return }
         }
-        if case let .skipped(why) = content { return log(why) }
-        guard content.isTaken(formats: formats) else { return log("the other computer doesn't take this kind of content, not sent") }
+        if case let .skipped(why) = content {
+            log(why)
+            return unsent()
+        }
+        guard content.isTaken(formats: formats) else {
+            log("the other computer doesn't take this kind of content, not sent")
+            return unsent()
+        }
         guard let hash = content.hash, echo.shouldSend(hash: hash, marker: marker) else { return }
-        let seq = nextSeq()
+        let seq = nextSeq(), at = follows
         let deliver: (Result<ClipboardData, ClipboardRefusal>) -> Void = { [weak self] result in
             guard let self, !self.stopped, pb.changeCount == marker else { return }
             switch result {
             case let .success(c):
+                guard self.sending(at: at, { self.sendMessage(c) }) else { return }
+                self.sentSecret = c.privacy == .concealed ? marker : nil
                 self.log("-> \(self.peerName): \(c.summary)")
-                self.sendMessage(c)
                 self.transferred(c, sent: true)
-            case let .failure(r): self.log(r.reason)
+            case let .failure(r):
+                self.log(r.reason)
+                self.unsent()
             }
         }
         if content.needsConversion {
@@ -168,12 +293,6 @@ final class ClipboardSync: @unchecked Sendable {
                 DispatchQueue.main.async { deliver(result) }
             }
         } else { deliver(content.message(seq: seq, maxBytes: maxBytes)) }
-    }
-
-    private func withdrawFiles() {
-        guard filesAnnounced else { return }
-        filesAnnounced = false
-        onFiles?(nil)
     }
 
     private func nextSeq() -> UInt32 {
@@ -188,12 +307,15 @@ final class ClipboardSync: @unchecked Sendable {
     func apply(_ c: ClipboardData) {
         guard allowReceive else { return log("<- \(peerName): dropped (this session doesn't allow the \(peerName)'s clipboard)") }
         guard c.privacy == .ordinary || privacyNegotiated else { return }
+        let at = switchLock.withLock { change }
+        guard Self.isOn(at) else { return }
         work.async { [self] in
             switch ClipboardPasteboard.prepare(c) {
             case let .failure(r): log("\(r.reason) (seq \(c.seq))")
             case let .success((data, tiff)):
                 DispatchQueue.main.async { [self] in
-                    guard !stopped else { return }
+                    guard !stopped, switchLock.withLock({ change }) == at else { return }
+                    follow()
                     let pb = pasteboard
                     if data.privacy == .clear && !echo.owns(marker: pb.changeCount) { return }
                     let hash = ClipboardEchoGuard.hash(data)
@@ -205,7 +327,9 @@ final class ClipboardSync: @unchecked Sendable {
                         return log("<- \(peerName): \(data.summary) not applied (can't mark it concealed)")
                     }
                     echo.didApply(hash: hash, marker: marker)
-                    withdrawFiles()
+                    secret = data.privacy == .concealed ? marker : nil
+                    sentSecret = nil
+                    step(copiedFiles.replaced())
                     log("<- \(peerName): \(data.summary)")
                     transferred(data, sent: false)
                 }

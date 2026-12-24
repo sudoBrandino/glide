@@ -337,7 +337,7 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
             Live::Clipboard(on) => {
                 if clipboard::is_active() != on {
                     clipboard::set_active(hwnd, on);
-                    if on && connected() && !clipboard::negotiated() {
+                    if connected() && clipboard::needs_reconnect() {
                         do_action(hwnd, Action::Reconnect);
                     }
                 }
@@ -2044,8 +2044,8 @@ fn update_title(hwnd: HWND) {
             let _ = latency_tick();
         }
     }
-    // File transfer progress: keep a toast line up while transfers run (this runs every 500 ms).
-    if let Some(line) = files::progress_line() {
+    // Keep a toast line up while the connection doesn't answer, or transfers run (this runs every 500 ms).
+    if let Some(line) = sh.unsteady(now_us()).or_else(files::progress_line) {
         toast(line);
     }
 
@@ -2519,13 +2519,13 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
     }
 }
 
-/// Menu → Clipboard sync: on/off at runtime, persisted. Turning it on mid-session reconnects if
-/// this connection didn't negotiate clipboard sync (ClientHello only advertises it while on).
+/// Menu → Clipboard sync: on/off at runtime, persisted. Turning it on mid-session reconnects to a
+/// computer whose Glide can't switch it (`clipboard::needs_reconnect`).
 fn toggle_clipboard(hwnd: HWND) {
     let on = !clipboard::is_active();
     clipboard::set_active(hwnd, on);
     ui().store.lock().unwrap().update(|c| c.clipboard = on);
-    if on && connected() && !clipboard::negotiated() {
+    if connected() && clipboard::needs_reconnect() {
         toast("Clipboard sync on — reconnecting to enable it");
         do_action(hwnd, Action::Reconnect);
     } else {
@@ -3485,7 +3485,7 @@ impl Platform for Win {
     }
 
     fn clipboard_on(&self) -> bool {
-        clipboard::is_active()
+        clipboard::for_hello(clipboard::is_active())
     }
 
     fn sound(&self) -> Option<Arc<dyn Sound>> {
@@ -3593,7 +3593,7 @@ fn layout_caps(lang: u16) -> u32 {
 pub fn incoming_hello(template: &ClientMsg, clipboard: bool) -> ClientMsg {
     match template {
         ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name } => {
-            let codec_caps = crate::clipboard::viewer_caps(*codec_caps, clipboard);
+            let codec_caps = crate::clipboard::viewer_caps(*codec_caps, clipboard::for_hello(clipboard));
             let layout = unsafe { GetKeyboardLayout(0).0 as usize as u16 };
             ClientMsg::ClientHello {
                 version: *version,

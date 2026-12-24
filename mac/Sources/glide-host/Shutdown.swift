@@ -7,7 +7,8 @@ import Foundation
 /// 0. let go of every key and mouse button sessions hold (at most `inputReleaseTimeout`; from the
 ///    calling thread, before the hop to the main thread, so a caller on an input queue can't wait
 ///    on itself), so nothing stays pressed on this Mac after the host is gone,
-/// 1. remove the control socket (a new copy can start right away),
+/// 1. remove the control socket (a new copy can start right away), and take passwords that sessions
+///    synced off the clipboard,
 /// 2. give the displays back (virtual display removed, monitor modes restored; waits up to 1.5 s
 ///    for the monitor to settle), unless in test mode,
 /// 3. end managed sessions at the cloud and send queued audit events (at most 2 s), unless in
@@ -25,6 +26,7 @@ enum HostShutdown {
         var restoreDisplays: (String) -> Void
         var endManaged: () -> Void
         var releaseInput: () -> Void = {}
+        var removeSecrets: () -> Void = { ClipboardSync.removeSecrets() }
     }
 
     static let real = Steps(
@@ -63,6 +65,7 @@ enum HostShutdown {
         guard !done else { return }
         done = true
         steps.unlinkSocket()
+        steps.removeSecrets()
         guard !testMode else { return }
         steps.restoreDisplays(reason)
         steps.endManaged()

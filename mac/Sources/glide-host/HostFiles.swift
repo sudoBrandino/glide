@@ -145,6 +145,7 @@ final class SessionFiles: @unchecked Sendable {
 
     private func on(_ e: FileClipHost.Event) {
         switch e {
+        case .started: break  // only told about at the viewer's end
         case let .sent(files, bytes, names, partial):
             log("sent for a paste: \(partial ? "part of a file" : FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
             onAudit?(true, files, bytes, names, partial)

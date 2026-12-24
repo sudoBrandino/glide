@@ -571,6 +571,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let secrets = clipSecrets != cfg.clipboardSecrets
         clipSecrets = cfg.clipboardSecrets
         // A managed session isn't connected again: that would be a new request for its host to approve.
+        defer { tellClipboard() }  // after an off is complete here
         switch clip.set(cfg.clipboard, streaming: phase == .streaming) {
         case let .start(offer): startClipboard(offer)
         case .stop: stopClipboard()
@@ -579,8 +580,13 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             reconnect(nil)
         case .reconnect: toast.show("Clipboard sync is on from the next session.", seconds: 3)
         case .none:
-            if secrets, clipSync != nil, let offer = clip.offer { startClipboard(offer) }
+            if secrets { clipSync?.setSyncConcealed(clipSecrets) }
         }
+    }
+
+    /// The other computer follows the setting, if its Glide can.
+    private func tellClipboard() {
+        if let on = clip.toTell() { send(.clipboardSwitch(on: on ? 1 : 0)) }
     }
 
     private func startClipboard(_ offer: ViewerClipboard.Offer) {
@@ -594,11 +600,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 ManagedViewer.shared.audit?.clipboard(sessionId: sid, toHost: toHost, image: image, bytes: bytes)
             }
         }
+        // Files copied here, to paste there (PROTOCOL.md §6.8).
+        s.onFiles = { [weak self] urls in if let urls { self?.files?.announce(urls) } else { self?.files?.withdraw() } }
+        s.takesFiles = { [weak self] in self?.files?.takesCopied == true }
+        s.mayAnnounceFiles = { [weak self] in self?.window.isKeyWindow == true && NSApp.isActive }
         clipSync = s
         s.start()
     }
 
     private func stopClipboard() {
+        if clipSync != nil { files?.revokeCopied() }
         clipSync?.stop()
         clipSync = nil
     }
@@ -626,6 +637,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 ManagedViewer.shared.audit?.files(sent: sent, sessionId: sid, count: t.files, bytes: t.bytes, names: t.names, partial: t.partial)
             }
         }
+        f.onLog = { viewerLog("files: \($0)") }
+        f.beforeListing = { [weak self] list in DispatchQueue.main.async { self?.clipSync?.look(); list() } }
         let name = label
         f.onNotice = { [weak self] n in
             switch n {
@@ -1333,8 +1346,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .cursorPos(_, _, visible):
             video.setHostCursorVisible(visible)
         case let .clipboardCaps(formats, maxBytes):
-            guard phase == .streaming, let offer = clip.offered(formats: formats, maxBytes: maxBytes) else { return }
-            startClipboard(offer)
+            guard phase == .streaming else { return }
+            if let offer = clip.offered(formats: formats, maxBytes: maxBytes) { startClipboard(offer) }
+            tellClipboard()  // it may have changed since the ClientHello
         case let .clipboard(c):
             guard phase == .streaming else { return }
             clipSync?.apply(c)
@@ -1838,6 +1852,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     fileprivate func windowBecameKey() {
         // Coming back to the session (a click on it, ⌘Tab) ends "keyboard released".
         if keyboardReleased && phase == .streaming { setKeyboardReleased(false) }
+        clipSync?.look()  // files copied in another app can be pasted there from now on
         // Modifiers already held when the window became key (⌘ still down after ⌘Tab, Shift
         // held while clicking in) produced no event here: send them now.
         if capturingKeys { keys.modifiersHeld() }

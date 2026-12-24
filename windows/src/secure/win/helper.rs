@@ -5,7 +5,7 @@
 use super::hands::{clock, Hands};
 use super::io::{Conn, Handle};
 use super::lib::library;
-use super::line::Line;
+use super::line::{Line, Says};
 use super::program::{identify, Found};
 use super::{tick, Result};
 use crate::secure::hands::{Do, Hands as Rules, Now};
@@ -13,7 +13,7 @@ use crate::secure::helper::{is_winlogon, picture_size, Display, Helper, Look, Pr
 use crate::secure::pipe_b::{Tick, SIZE};
 use crate::secure::pipe_h::{Before, FromHelper, Text, ToHelper};
 use crate::secure::picture::MEMORY;
-use crate::secure::redraw::{Need, Redraw};
+use crate::secure::redraw::{Need, Redraw, Waits};
 use crate::secure::wire::Input;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -307,9 +307,11 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
     // What the service said last: the window whose pictures it wants, whether it wants a whole one now, what the viewer is
     // called, and whether the broker still reads the picture in the memory.
     let (mut show, mut fresh, mut name, mut reading) = (0, false, String::new(), false);
+    // Set-up: who asks, and the code to compare.
+    let mut code = None::<(Text, u32)>;
     // What the viewer before has typed may still be there: the next one sees nothing and types nothing until it has gone,
     // from the screen too. And the number of the service's question about that, and when the field may be tried again.
-    let (mut clearing, mut asked, mut redraw, mut again) = (false, 0, Redraw::default(), 0);
+    let (mut clearing, mut asked, mut redraw, mut waits, mut again) = (false, 0, Redraw::default(), Waits::default(), 0);
     loop {
         let at = tick();
         let look = eyes.look();
@@ -326,6 +328,13 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
         rules.menu(&look, at).into_iter().for_each(|w| hands.close(w));
         if hands.at_the_pc(look.winlogon == Some(true)) {
             rules.pressed_here(at);
+        }
+        if clearing && !rules.more_to_clear() && helper.prompt().is_some() {
+            if let Some(s) = waits.goes_on(at) {
+                say(FromHelper::Slow(s))?;
+            }
+        } else {
+            waits.stop();
         }
         if clearing && rules.more_to_clear() {
             redraw.start();
@@ -353,6 +362,9 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                             rules.empty();
                             // Before the first picture.
                             say(FromHelper::Clean { n: asked, clean: true })?;
+                            if let Some(s) = waits.over(tick()) {
+                                say(FromHelper::Slow(s))?;
+                            }
                         }
                     }
                     Need::Picture => {
@@ -382,7 +394,12 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
         // Whoever sits at the PC sees who else does, before that one gets a picture or can type.
         line.answer();
         match (helper.prompt(), look.front) {
-            (Some((n, display)), Some((front, _))) if n == show => line.show(&name, display, front.id)?,
+            (Some((n, display)), Some((front, _))) if n == show => line.show(Says::Controls(name.clone()), display, front.id)?,
+            // Nobody sees or controls this screen from afar now.
+            (Some((_, display)), Some((front, _))) if matches!(view, View::Open { program: Program::Lock, .. }) && code.is_some() => {
+                let (name, code) = code.expect("just seen");
+                line.show(Says::Code(name.to_string(), code), display, front.id)?;
+            }
             _ => line.hide(),
         }
         let due = fresh || last_picture.is_none_or(|t| t.elapsed() >= PICTURE);
@@ -418,6 +435,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                     rules.open(n);
                 }
                 ToHelper::Viewer(n) => name = n.to_string(),
+                ToHelper::Code(c) => code = c,
                 ToHelper::Taken => reading = false,
                 ToHelper::DropSeen => rules.seen(),
                 ToHelper::Pressing => hands.coming(),
@@ -430,6 +448,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                     // Also with nothing to clear: an Enter takes the letters from the field, but not at once from the screen.
                     (clearing, asked, again) = (true, n, 0);
                     redraw.start();
+                    waits.stop();
                 }
                 // Without waiting until the field was drawn again: the next helper does that before its first picture.
                 ToHelper::End(n) => {

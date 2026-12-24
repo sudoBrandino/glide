@@ -68,6 +68,7 @@ lock screen.
 | Clipboard (§5): text and images, both ways | yes | yes |
 | File transfer (§6), both ways | yes | yes |
 | Files copied on the PC, pasted on the viewer (§6.7) | yes | not yet: they're fetched into the download folder |
+| Files copied on the viewer, pasted on the PC (§6.8) | yes | yes |
 | Hybrid 4:4:4 sharp layer | not yet | not yet |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
@@ -324,13 +325,17 @@ Copy on one computer, paste on the other: text and images, both ways. What was o
 you connected stays where it is, and nothing over 16 MiB is sent.
 
 - **Clipboard Sync** in the Controls menu turns it off, or on again, for every session. The same setting
-  is in Settings → General: **Sync the clipboard with the other computer**. If you turn it off during a
-  session, the Mac at once sends nothing more and throws away what still arrives. The PC only learns of it
-  at the next connection, so until then it keeps sending what is copied there.
+  is in Settings → General: **Sync the clipboard with the other computer**. It works at once, on both
+  computers: neither sends its clipboard any more, and pasting files that were copied on the other computer
+  ends. Files you send or get yourself go on. After you turn it on again, only what you copy from then on
+  is synced. If the PC has Glide 0.9.6 or older, it keeps sending until the next connection, and the Mac
+  throws that away.
 - What a password manager marks as private isn't sent. **Also sync passwords from password managers**
   in Settings → General changes that for this Mac. The PC has its own switch: `"clipboard":
   {"syncConcealed": true}` in its `host.json`. A password that arrives keeps its mark, so it stays out
   of the clipboard history, and when the password manager clears it, it's cleared on the other side too.
+  It is also taken off the other computer's clipboard when the session ends, when you turn the sync off,
+  and when Glide quits there.
 - To keep this PC's clipboard to itself, whoever connects, set `"clipboard": {"enabled": false}` in its
   `host.json`. Files copied on it stay there too.
 - macOS may ask on the Mac whether Glide may paste from other apps. If you say no, copies made on the
@@ -346,6 +351,8 @@ Files and folders go both ways over the session's encrypted connection.
 
 - **Mac → PC:** drag them from Finder onto the session, or choose **Files → Send Files to the PC…** in the
   Controls menu. They land in `Downloads\Glide` on the PC.
+- **Mac → PC, into any folder:** copy them in Finder (⌘C), click the session, and paste in the folder on the
+  PC (⌘V or Ctrl+V in Explorer). See [Pasting Mac files on the PC](#pasting-mac-files-on-the-pc).
 - **PC → Mac:** copy them on the PC (Ctrl+C in Explorer), then press ⌃⌥⇧V in the session, or choose
   **Files → Get Files Copied on the PC**. They land in the folder chosen in Settings → Sharing,
   `~/Downloads/Glide` unless you change it. A notification shows them in Finder.
@@ -364,10 +371,25 @@ Files and folders go both ways over the session's encrypted connection.
   records the files that were really sent, also when a transfer was cut short. View-only sessions can't send
   files to the PC.
 
-A Windows PC that controls this PC can also paste copied files straight into a folder, as with a Mac. Copying
-files on the Mac and pasting them on the PC doesn't work yet.
+A Windows PC that controls this PC can also paste files copied here straight into one of its folders, as with
+a Mac.
 
-This needs Glide 0.9.7 or later on both computers.
+#### Pasting Mac files on the PC
+
+- When you copy files in Finder, the PC only learns how many there are. It gets the names and the contents
+  when a program there pastes them.
+- The PC learns that only while the session window has the keyboard. Files you copy for something else, and
+  replace before you come back to the session, are never mentioned to it. Once it has learned of a copy, it
+  can get those files until you copy something else, also while another window is in front. A paste that
+  has begun can finish after that.
+- The session shows what is being sent, and ⌃⌥⇧X cancels it. After that the PC gets nothing more of those
+  files until you copy something again.
+- It needs clipboard sync and file exchange on both computers. In a session managed by Glide Cloud, it needs
+  control, and both the clipboard and files allowed toward the PC.
+- The PC's limits (`maxTotalBytes`, `maxFiles`) and the Mac's own hold for one copy. A pasted file is marked as
+  downloaded from the internet, and one that changed on the Mac since you copied it isn't pasted.
+
+This needs Glide 0.9.7 or later on both computers. Pasting Mac files on the PC needs 0.9.8 or later.
 
 ### Relative mouse
 

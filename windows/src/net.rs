@@ -148,6 +148,11 @@ impl Sender {
 
     /// `send_bulk` for an already encoded message.
     pub fn send_bulk_plaintext(&self, pt: &[u8]) -> std::io::Result<()> {
+        self.send_bulk_plaintext_if(pt, || true).map(|_| ())
+    }
+
+    /// `send_bulk_plaintext`, unless `still` says no when its turn has come: Ok(false), and nothing was sent.
+    pub fn send_bulk_plaintext_if(&self, pt: &[u8], still: impl Fn() -> bool) -> std::io::Result<bool> {
         let mut spins = 0u32;
         loop {
             if self.is_closed() {
@@ -157,8 +162,11 @@ impl Sender {
                 let mut g = self.inner.lock().unwrap();
                 // Re-check under the lock: a normal send that arrived meanwhile goes first.
                 if self.urgent.load(Ordering::SeqCst) == 0 {
-                    return self.write_locked(&mut g, pt);
+                    return if still() { self.write_locked(&mut g, pt).map(|()| true) } else { Ok(false) };
                 }
+            }
+            if !still() {
+                return Ok(false);
             }
             spins += 1;
             if spins < 64 {
@@ -220,6 +228,8 @@ struct PongSample {
 pub struct ClockSync {
     pub rtts_ms: Vec<f64>,
     pub last_rtt_ms: Option<f64>,
+    /// When the last Pong came in.
+    pub last_pong_us: Option<u64>,
     /// host_time_us - client_time_us at the most recent sample time (see `offset_at`).
     pub offset_us: Option<i64>,
     window: std::collections::VecDeque<PongSample>,
@@ -234,6 +244,7 @@ impl Default for ClockSync {
         ClockSync {
             rtts_ms: Vec::new(),
             last_rtt_ms: None,
+            last_pong_us: None,
             offset_us: None,
             window: std::collections::VecDeque::new(),
             fit: None,
@@ -250,6 +261,7 @@ impl ClockSync {
         }
         let rtt = now - client_time_us;
         self.last_rtt_ms = Some(rtt as f64 / 1000.0);
+        self.last_pong_us = Some(now);
         self.rtts_ms.push(rtt as f64 / 1000.0);
         if self.rtts_ms.len() > 10_000 {
             self.rtts_ms.drain(..5_000);
@@ -356,6 +368,8 @@ pub const PING_BURST: u32 = 8;
 pub const PING_INTERVAL: Duration = Duration::from_millis(500);
 /// A streaming connection that delivers nothing (not even Pong) for this long is dead.
 pub const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// After this long without a Pong the window says that the connection is unsteady.
+pub const UNSTEADY_AFTER: Duration = Duration::from_secs(3);
 
 /// Per-read timeout during the handshake (an idle pre-auth peer is dropped after this).
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -379,7 +393,7 @@ pub enum Closed {
     /// This side closed it (`Sender::shutdown`). The error that then breaks the pending read is
     /// only its echo.
     Local,
-    /// The host closed it in order.
+    /// The other side closed it in order.
     ByHost,
     /// The network gave out, or the host vanished.
     Lost(String),
@@ -400,7 +414,7 @@ impl std::fmt::Display for Closed {
 
 impl Closed {
     /// Why reading failed. `sender` closed first: its reason, not the read error that followed.
-    fn from_read(e: &CryptoError, sender: &Sender) -> Closed {
+    pub(crate) fn from_read(e: &CryptoError, sender: &Sender) -> Closed {
         if sender.is_closed() {
             return sender.closed();
         }
@@ -1854,6 +1868,25 @@ pub(crate) mod tests {
         let l = log.lock().unwrap();
         let first_bulk_after_input = l.iter().position(|e| !e.0).map(|i| l[i..].iter().any(|e| e.0));
         assert_eq!(first_bulk_after_input, Some(true));
+    }
+
+    #[test]
+    fn a_bulk_message_can_be_taken_back_while_it_waits() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let s = Sender::with_writer(Box::new(SlowLink::new(log.clone(), Arc::default(), 0)), None, Sealer::new(&[1; 32]));
+        assert!(s.send_bulk_plaintext_if(&[1], || true).unwrap());
+        assert!(!s.send_bulk_plaintext_if(&[1], || false).unwrap());
+        s.urgent.fetch_add(1, Ordering::SeqCst);
+        let wanted = Arc::new(AtomicBool::new(true));
+        let waiting = {
+            let (s, wanted) = (s.clone(), wanted.clone());
+            thread::spawn(move || s.send_bulk_plaintext_if(&[1; 8192], || wanted.load(Ordering::SeqCst)).unwrap())
+        };
+        thread::sleep(Duration::from_millis(20));
+        wanted.store(false, Ordering::SeqCst);
+        assert!(!waiting.join().unwrap());
+        s.urgent.fetch_sub(1, Ordering::SeqCst);
+        assert_eq!(log.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -143,6 +143,8 @@ struct Pipe {
     /// Runtime failures per encoder on this capture device (repeat offenders tried last).
     encoder_failures: EncoderFailures,
     pointer: Arc<CursorShared>,
+    /// See `Pipeline::merged`.
+    merged: u32,
     /// The captured display's id in the list the viewer has.
     display: Option<u32>,
 }
@@ -161,7 +163,7 @@ impl Pipe {
         // Rotated outputs: the cursor thread polls GetCursorInfo instead.
         pointer.set_dxgi(matches!(out.rotation, DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED));
         let display = displays.id(&out.device_name);
-        Ok(Pipe { display, out, dev, dup, conv: None, enc: None, encoder_failures: EncoderFailures::default(), pointer })
+        Ok(Pipe { display, out, dev, dup, conv: None, enc: None, encoder_failures: EncoderFailures::default(), pointer, merged: 0 })
     }
 
     /// The encoder failed while streaming: re-create it. After repeated failures it is tried
@@ -250,6 +252,7 @@ impl Pipeline for Pipe {
         if !r.updated {
             return Ok(None);
         }
+        self.merged = r.merged;
         let us = now_us();
         if self.conv.as_ref().is_some_and(|c| (c.in_w, c.in_h) != (self.dup.tex_w, self.dup.tex_h)) {
             if self.out.geometry_changed() {
@@ -259,6 +262,10 @@ impl Pipeline for Pipe {
             return Err(Fault::Resized(us));
         }
         Ok(Some(us))
+    }
+
+    fn merged(&self) -> u32 {
+        self.merged
     }
 
     fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {

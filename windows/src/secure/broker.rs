@@ -76,7 +76,7 @@ pub enum Out {
     Close(Conn, End),
     // For the service:
     /// A viewer asks to pair. The set-up window asks for the code, which it never shows.
-    Pairing { conn: Conn, name: String, code: u32 },
+    Pairing { conn: Conn, session: Session, viewer: Key, name: String, code: u32 },
     /// The typed code was right: show this on the Ctrl+Alt+Del screen.
     ShowCode { conn: Conn, name: String, code: u32 },
     /// The person confirmed at the viewer. Save it, then call `saved`.
@@ -563,7 +563,7 @@ impl<A: Allowed> Broker<A> {
         // The older attempt may have been the third failure, which ends this one too.
         if self.links.contains_key(&conn) {
             self.send(conn, &ToViewer::PairReveal(n_h));
-            self.out.push(Out::Pairing { conn, name, code });
+            self.out.push(Out::Pairing { conn, session, viewer, name, code });
         }
         Ok(())
     }

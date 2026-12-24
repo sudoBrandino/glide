@@ -25,16 +25,18 @@ fn main() {
 #[cfg(windows)]
 mod probe {
     use glide::crypto::{Opener, Sealer};
-    use glide::handshake::{identity_public, ViewerHandshake, HOST_PREAMBLE_LEN};
+    use glide::handshake::{identity_public, ViewerHandshake, HOST_PREAMBLE_LEN, VIEWER_FLAG_PAIR_REQUEST};
     use glide::secure::pipe_a::{Answer, Ask, Reader, PLACES};
     use glide::secure::picture::MEMORY;
+    use glide::secure::broker::Permissions;
     use glide::secure::pipe_b::ToService;
+    use glide::secure::pipe_c::{self, FromWindow, ToWindow};
     use glide::secure::store::List;
     use glide::secure::win::io::{find, who, Access, Conn, Handle, Stop};
     use glide::secure::watch::PastClock;
     use glide::secure::win::line::measured;
     use glide::secure::win::start::past_the_clock;
-    use glide::secure::win::{no_reports, BROKER_SID, PIPE_A, PIPE_CLIENT, SYSTEM_SID};
+    use glide::secure::win::{no_reports, BROKER_SID, PIPE_A, PIPE_C, PIPE_CLIENT, SYSTEM_SID};
     use glide::secure::wire::{Access as May, Input, ToBroker, ToViewer, MOD_SHIFT};
     use glide::secure::SECURE;
     use std::io::Write;
@@ -82,11 +84,15 @@ mod probe {
             ["public", n] => say(hex(&public(n))),
             // Reads a list as the services do.
             ["list", file] => say(format!("{:?}", List::decode(&std::fs::read(file).unwrap()))),
-            ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap(), None),
+            ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap(), None, false),
             // Writes the pictures to FOLDER, asks for the sign-in field when a file `ask` is there, and types what is
             // in a file `type`, where ^ is Ctrl+Alt+Del. `type-wrong`: for a window that isn't there. While there is a file
             // `wait`, it doesn't connect. After typing, it removes the one in FOLDER\next: another viewer comes right then.
-            ["viewer", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder)),
+            ["viewer", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder), false),
+            // A viewer that asks to be allowed. It says its code, and waits for a file `yes` or `no`: what the person says there.
+            ["pair", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder), true),
+            // In the place of the set-up window: what the service tells it. The person's code is in a file `code`.
+            ["window", seconds, folder] => window(Duration::from_secs(seconds.parse().unwrap()), folder),
             // How two pictures differ, each by its folder and its number there, or `last` for the last one.
             ["pictures", folder, n, other, m] => pictures((folder, n.parse().ok()), (other, m.parse().ok())),
             ["status"] => ask(Ask::Status),
@@ -125,8 +131,19 @@ mod probe {
             ["as", broker, pids @ ..] => pids.iter().for_each(|p| copy_handles_as(p.parse().unwrap(), broker.parse().unwrap())),
             ["press", session] => press(session.parse().unwrap()),
             // As SYSTEM: somebody at the PC types this at the lock screen. The second one is what the first one starts there.
-            ["at-the-pc", session, text] => at_the_pc(session.parse().unwrap(), text),
+            ["at-the-pc", session, text] => at_the_pc(session.parse().unwrap(), &format!("type-here {text}")),
             ["type-here", text] => type_here(text),
+            // As SYSTEM: Ctrl+Alt+Del, as the service sends it.
+            ["attention"] => past_the_clock(0, PastClock::Attention).unwrap(),
+            // As SYSTEM: what Glide shows there on Windows' protected desktop, and a picture of that screen in FILE.
+            ["look", session, file] => {
+                at_the_pc(session.parse().unwrap(), &format!("look-here {file}"));
+                say(std::fs::read_to_string(THERE).unwrap().trim());
+            }
+            ["look-here", file] => look_here(file),
+            // What any program can change for the whole session, until there is a file `end` in FOLDER: other letters under the
+            // name of Windows' own, and a pointer as large as this in the middle of the screen.
+            ["change", size, folder] => change(size.parse().unwrap(), folder),
             _ => panic!("{args:?}?"),
         }
     }
@@ -197,7 +214,7 @@ mod probe {
         let _ = c.write(&a.encode(), SHORT);
         answers(&c, SHORT, |a| {
             say(match a {
-                Answer::List { viewers, .. } => format!("list: {}", viewers.iter().map(|v| format!("{} {}", v.name, hex(&v.viewer))).collect::<Vec<_>>().join(", ")),
+                Answer::List { window, viewers } => format!("list{}: {}", if window { ", set-up is open" } else { "" }, viewers.iter().map(|v| format!("{} {}", v.name, hex(&v.viewer))).collect::<Vec<_>>().join(", ")),
                 a => format!("{a:?}"),
             });
             true
@@ -205,7 +222,7 @@ mod probe {
     }
 
     /// A Mac: the whole inner connection. It says what the broker tells it, with the time in ms.
-    fn viewer(n: &str, seconds: u64, folder: Option<&str>) {
+    fn viewer(n: &str, seconds: u64, folder: Option<&str>, pairs: bool) {
         while folder.is_some_and(|f| std::path::Path::new(&format!("{f}\\wait")).exists()) {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -215,6 +232,8 @@ mod probe {
         let mut hs = Some(ViewerHandshake::with_suite(&SECURE, secret(n), &format!("Mac {n}"), None, None));
         send(&hs.as_mut().unwrap().first_flight());
         let mut keys: Option<(Opener, Sealer)> = None;
+        // For the code: the hash of the connection, and this side's number.
+        let mut ours = ([0; 32], [0; 32]);
         let (mut data, mut stream) = (vec![], None::<std::fs::File>);
         // The latest challenge, and the window whose picture came, with the time.
         let (mut challenge, mut open, mut shown) = ([0; 16], 0, None::<(u64, Instant)>);
@@ -231,8 +250,10 @@ mod probe {
                 let mut h = hs.take().unwrap();
                 h.read_msg2(&data[HOST_PREAMBLE_LEN + 2..], version).unwrap();
                 data = rest;
-                let m3 = h.write_msg3(0);
+                let m3 = h.write_msg3(if pairs { VIEWER_FLAG_PAIR_REQUEST } else { 0 });
+                let nonce = h.nonce();
                 let e = h.finish();
+                ours = (e.handshake_hash, nonce);
                 keys = Some((Opener::new(e.recv_key()), Sealer::new(e.send_key())));
                 send(&m3);
             }
@@ -245,6 +266,18 @@ mod probe {
                     ToViewer::Challenge(ch) => {
                         challenge = ch;
                         send(&sealer.seal(&ToBroker::Alive(ch).encode()));
+                    }
+                    ToViewer::PairReveal(theirs) => {
+                        say(format!("code {}", SECURE.sas_code(&ours.0, &ours.1, &theirs)));
+                        let said = |f| std::fs::remove_file(format!("{}\\{f}", folder.unwrap())).is_ok();
+                        while start.elapsed().as_secs() < seconds {
+                            let (yes, no) = (said("yes"), said("no"));
+                            if yes || no {
+                                send(&sealer.seal(&ToBroker::PairConfirm(yes).encode()));
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
                     }
                     ToViewer::InputDropped { drop, why } => {
                         say(format!("{} dropped {why:?}", start.elapsed().as_millis()));
@@ -292,6 +325,46 @@ mod probe {
             }
             start.elapsed().as_secs() < seconds
         });
+    }
+
+    /// It allows the lock screen, and no administrator prompts.
+    fn window(time: Duration, folder: &str) {
+        let c = std::sync::Arc::new(Conn::open(PIPE_C, SYSTEM_SID).unwrap_or_else(|e| {
+            say(format!("no set-up: {e}"));
+            say("done");
+            std::process::exit(0);
+        }));
+        let send = |m: FromWindow| c.write(&m.encode(), SHORT).is_ok();
+        send(FromWindow::Hello { version: pipe_c::VERSION });
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (reads, last) = (c.clone(), n.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0; 256];
+            while reads.read_exact(&mut buf, None).is_ok() {
+                let m = ToWindow::decode(&buf).unwrap();
+                if let ToWindow::Asks { n, .. } = m {
+                    last.store(n, std::sync::atomic::Ordering::SeqCst);
+                }
+                say(match m {
+                    ToWindow::Ready { account } => format!("ready for {account}"),
+                    ToWindow::Asks { n, name } => format!("{n} asks: {name}"),
+                    m => format!("{m:?}"),
+                });
+            }
+            say("end");
+            say("done");
+            std::process::exit(0);
+        });
+        let (start, file) = (Instant::now(), format!("{folder}\\code"));
+        while start.elapsed() < time {
+            // Empty: still being written.
+            if let Some(code) = std::fs::read_to_string(&file).ok().and_then(|c| c.trim().parse().ok()) {
+                if std::fs::remove_file(&file).is_ok() {
+                    send(FromWindow::Typed { n: n.load(std::sync::atomic::Ordering::SeqCst), code, may: Permissions { prompts: false, lock: true } });
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Compares two pictures, each by its folder and its number there. No number: the last one.
@@ -423,12 +496,13 @@ mod probe {
         }
     }
 
-    /// The line at the top of the screen, with Windows' own letters: also where Segoe UI has none.
+    /// The line at the top of the screen, also with names that Glide has no letters for.
     fn line() {
         let names = ["Mac 1".to_string(), "W".repeat(32), "\u{9F8D}".repeat(32), "\u{1F600}".repeat(32), "\u{FDFD}".repeat(32), "\u{AC00}\u{0645}".repeat(16)];
         for name in &names {
             for (width, dpi) in [(640, 96), (800, 144), (1024, 96), (1024, 192), (1280, 288), (1920, 96), (1920, 192), (3840, 288)] {
-                let (text, is, room) = measured(name, width, dpi).unwrap();
+                let (said, is, room) = measured(name, width, dpi).unwrap();
+                let text = said.to_string();
                 let whole = text.ends_with("\u{201D} is controlling this screen through Glide") && text.chars().nth(1) == name.chars().next();
                 say(format!("{} {width} at {dpi}: {is} of {room}, {} letters", if whole && is > 0 && is <= room { "fits" } else { "DOESN'T FIT" }, text.chars().count()));
             }
@@ -680,10 +754,13 @@ mod probe {
         }
     }
 
-    fn at_the_pc(session: u32, text: &str) {
+    /// What the program there wrote.
+    const THERE: &str = r"C:\secure-probe\there.txt";
+
+    fn at_the_pc(session: u32, what: &str) {
         let (mut own, mut there) = (HANDLE::default(), HANDLE::default());
         let exe = std::env::current_exe().unwrap();
-        let mut line = wide(&format!("\"{}\" C:\\secure-probe\\typed-here.txt type-here {text}", exe.display()));
+        let mut line = wide(&format!("\"{}\" {THERE} {what}", exe.display()));
         let mut desktop = wide(r"winsta0\Winlogon");
         unsafe {
             OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();
@@ -699,13 +776,83 @@ mod probe {
         }
     }
 
-    /// Letters as they are, whatever the keyboard layout. "$" is Enter.
+    /// The helper's window, if it is to be seen, and a picture of the whole screen.
+    fn look_here(file: &str) {
+        use windows::core::w;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{GetObjectW, BITMAP};
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let mut r = RECT::default();
+            match FindWindowW(w!("Static"), w!("Glide")).ok().filter(|h| IsWindowVisible(*h).as_bool()) {
+                Some(h) => {
+                    GetWindowRect(h, &mut r).unwrap();
+                    say(format!("Glide's window: {}x{} at {},{}", r.right - r.left, r.bottom - r.top, r.left, r.top));
+                }
+                None => say("no window of Glide's"),
+            }
+            let (mut i, mut icon, mut b) = (CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() }, ICONINFO::default(), BITMAP::default());
+            GetCursorInfo(&mut i).unwrap();
+            if GetIconInfo(HICON(i.hCursor.0), &mut icon).is_ok() {
+                GetObjectW(if icon.hbmColor.is_invalid() { icon.hbmMask } else { icon.hbmColor }.into(), size_of::<BITMAP>() as i32, Some((&raw mut b).cast()));
+            }
+            say(format!("the pointer: {} wide, {}", b.bmWidth, if i.hCursor == LoadCursorW(None, IDC_ARROW).unwrap() { "Windows' arrow" } else { "another one" }));
+            let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
+            let (screen, mut bits) = (GetDC(None), std::ptr::null_mut());
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            SelectObject(dc, bitmap.into());
+            BitBlt(dc, 0, 0, w, h, Some(screen), 0, 0, SRCCOPY | CAPTUREBLT).unwrap();
+            let _ = GdiFlush();
+            let size = (w * h * 4) as usize;
+            let mut bmp = b"BM".to_vec();
+            for n in [54 + size as u32, 0, 54] {
+                bmp.extend(n.to_le_bytes());
+            }
+            bmp.extend(std::slice::from_raw_parts((&raw const info.bmiHeader).cast::<u8>(), 40));
+            bmp.extend(std::slice::from_raw_parts(bits.cast::<u8>(), size));
+            std::fs::write(file, bmp).unwrap();
+        }
+    }
+
+    fn change(size: i32, folder: &str) {
+        use glide::secure::letters::{rename, STRONG};
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let all: Vec<Vec<u16>> = ["segoeui", "segoeuib", "segoeuii", "segoeuiz", "segoeuil", "segoeuisl", "seguisb", "seguibl", "seguisli", "seguili", "seguibli", "seguisbi", "SegUIVar"].iter().map(|f| wide(&format!("{f}.ttf"))).collect();
+        unsafe {
+            let gone: Vec<_> = all.iter().filter(|f| RemoveFontResourceW(PCWSTR(f.as_ptr())).as_bool()).collect();
+            let file = format!("{folder}\\other.ttf");
+            std::fs::write(&file, rename(STRONG, "Segoe UI").unwrap()).unwrap();
+            let other = wide(&file);
+            say(format!("fonts: {} gone, {} new", gone.len(), AddFontResourceW(PCWSTR(other.as_ptr()))));
+            let color = CreateCompatibleBitmap(GetDC(None), size, size);
+            let mask = CreateBitmap(size, size, 1, 1, Some(vec![0u8; (size as usize).div_ceil(16) * 2 * size as usize].as_ptr().cast()));
+            let c = CreateIconIndirect(&ICONINFO { fIcon: false.into(), xHotspot: size as u32 / 2, yHotspot: size as u32 / 2, hbmMask: mask, hbmColor: color }).unwrap();
+            say(format!("pointer: {}", SetSystemCursor(HCURSOR(c.0), OCR_NORMAL).is_ok()));
+            SetCursorPos(GetSystemMetrics(SM_CXSCREEN) / 2, GetSystemMetrics(SM_CYSCREEN) / 3).unwrap();
+            say("changed");
+            let start = Instant::now();
+            while !std::path::Path::new(&format!("{folder}\\end")).exists() && start.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = RemoveFontResourceW(PCWSTR(other.as_ptr()));
+            for f in gone {
+                AddFontResourceW(PCWSTR(f.as_ptr()));
+            }
+            SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).unwrap();
+        }
+    }
+
+    /// Letters as they are, whatever the keyboard layout. "$" is Enter, "~" is Esc.
     fn type_here(text: &str) {
         for c in text.encode_utf16() {
-            let enter = c == u16::from(b'$');
+            let special = [(b'$', VK_RETURN), (b'~', VK_ESCAPE)].into_iter().find(|(b, _)| u16::from(*b) == c).map(|(_, k)| k);
             let key = |up| {
                 let flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
-                let ki = if enter { KEYBDINPUT { wVk: VK_RETURN, dwFlags: flags, ..Default::default() } } else { KEYBDINPUT { wScan: c, dwFlags: flags | KEYEVENTF_UNICODE, ..Default::default() } };
+                let ki = if let Some(k) = special { KEYBDINPUT { wVk: k, dwFlags: flags, ..Default::default() } } else { KEYBDINPUT { wScan: c, dwFlags: flags | KEYEVENTF_UNICODE, ..Default::default() } };
                 INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
             };
             assert_eq!(unsafe { SendInput(&[key(false), key(true)], size_of::<INPUT>() as i32) }, 2);
@@ -744,6 +891,7 @@ mod probe {
         say(format!("path {}", std::env::current_exe().unwrap().display()));
         say(format!("handed down: {marked}"));
         token(std::process::id());
+        result("the set-up pipe", create(PIPE_C, PIPE_CLIENT, 0));
         unsafe {
             let mut t = HANDLE::default();
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).unwrap();

@@ -1,4 +1,4 @@
-//! Files copied on this computer, for the other one to paste (docs/PROTOCOL.md §6.7): the sending
+//! Files copied on this computer, for the other one to paste (docs/PROTOCOL.md §6.7, §6.8): the sending
 //! side of `crate::paste`, and what `FileClipHost.swift` is on the Mac. Copying only announces them.
 //! The other side asks for the list, and then for contents, when something there pastes.
 //!
@@ -6,7 +6,7 @@
 //! reads the files and sends; the acknowledgements bound what is on its way.
 
 use crate::files::{collect, count_files, human_bytes, status, Limits, Outgoing, SendFn, SourceFile, Transferred};
-use crate::paste::id_is_fetch;
+use crate::paste::End;
 use crate::protocol::{FileMsg, FILE_CHUNK_MAX, FILE_SEND_WINDOW};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -35,13 +35,18 @@ enum Job {
     Ack { id: u32, bytes: u64 },
     Done { id: u32, files: u32 },
     Cancel { id: u32, reason: u8 },
+    /// Clipboard sync went off: every fetch ends and every clip is forgotten.
+    Off,
     Stop,
 }
 
 struct Shared {
+    /// The end that pastes: the other one.
+    pasting: End,
     send: SendFn,
     jobs: mpsc::Sender<Job>,
-    last_clip: Mutex<u32>,
+    /// The number of the last clip, and whether clipboard sync is on.
+    last_clip: Mutex<(u32, bool)>,
     /// Clips whose list is on its way out. Asking again gets no second copy: lists are long, and a
     /// peer that reads slowly could make them pile up here.
     listing: Arc<Mutex<HashSet<u32>>>,
@@ -54,23 +59,23 @@ struct Shared {
 pub struct Copied(Arc<Shared>);
 
 impl Copied {
-    pub fn start(limits: Limits, send: SendFn, notify: impl Fn(Event) + Send + 'static) -> std::io::Result<Copied> {
+    pub fn start(pasting: End, limits: Limits, send: SendFn, notify: impl Fn(Event) + Send + 'static) -> std::io::Result<Copied> {
         let (jobs, rx) = mpsc::channel();
         let (alive, ended) = mpsc::channel();
         let listing = Arc::<Mutex<HashSet<u32>>>::default();
-        let mut w = Worker { limits, send: send.clone(), notify: Box::new(notify), listing: listing.clone(), clips: VecDeque::new(), fetches: vec![] };
+        let mut w = Worker { pasting, limits, send: send.clone(), notify: Box::new(notify), listing: listing.clone(), clips: VecDeque::new(), fetches: vec![] };
         std::thread::Builder::new().name("glide-copied".into()).spawn(move || {
             let _alive = alive;
             w.run(&rx);
         })?;
-        Ok(Copied(Arc::new(Shared { send, jobs, last_clip: Mutex::new(0), listing, ended: Mutex::new(ended) })))
+        Ok(Copied(Arc::new(Shared { pasting, send, jobs, last_clip: Mutex::new((0, true)), listing, ended: Mutex::new(ended) })))
     }
 
     /// Is `m` for this module (rather than for `files::Service`)?
-    pub fn wants(m: &FileMsg) -> bool {
+    pub fn wants(&self, m: &FileMsg) -> bool {
         match m {
             FileMsg::ClipList { .. } | FileMsg::ClipFetch { .. } => true,
-            FileMsg::Ack { id, .. } | FileMsg::Done { id, .. } | FileMsg::Cancel { id, .. } => id_is_fetch(*id),
+            FileMsg::Ack { id, .. } | FileMsg::Done { id, .. } | FileMsg::Cancel { id, .. } => self.0.pasting.is_fetch(*id),
             _ => false,
         }
     }
@@ -80,17 +85,31 @@ impl Copied {
     pub fn announce(&self, paths: Vec<PathBuf>) {
         let items = paths.len().try_into().unwrap_or(u32::MAX);
         let mut last = self.0.last_clip.lock().unwrap();
-        *last = last.checked_add(1).unwrap_or(1);
+        if !last.1 {
+            return;
+        }
+        last.0 = last.0.checked_add(1).unwrap_or(1);
         // Before the message: the answer to it must find the clip.
-        self.job(Job::Copied(*last, paths));
-        let _ = (self.0.send)(&FileMsg::Clip { clip: *last, items }, false);
+        self.job(Job::Copied(last.0, paths));
+        let _ = (self.0.send)(&FileMsg::Clip { clip: last.0, items }, false);
+    }
+
+    /// Clipboard sync goes on or off (§5). Once this returns after an off, no announcement goes out.
+    pub fn switch(&self, on: bool) {
+        let mut last = self.0.last_clip.lock().unwrap();
+        if std::mem::replace(&mut last.1, on) && !on {
+            self.job(Job::Off);
+        }
     }
 
     /// Something else is on the clipboard now. Running pastes go on.
     pub fn withdraw(&self) {
         let mut last = self.0.last_clip.lock().unwrap();
-        *last = last.checked_add(1).unwrap_or(1);
-        let _ = (self.0.send)(&FileMsg::Clip { clip: *last, items: 0 }, false);
+        if !last.1 {
+            return;
+        }
+        last.0 = last.0.checked_add(1).unwrap_or(1);
+        let _ = (self.0.send)(&FileMsg::Clip { clip: last.0, items: 0 }, false);
     }
 
     /// A message from the other side (receive thread; returns quickly).
@@ -150,6 +169,7 @@ impl Fetch {
 }
 
 struct Worker {
+    pasting: End,
     limits: Limits,
     send: SendFn,
     notify: Box<dyn Fn(Event) + Send>,
@@ -224,6 +244,13 @@ impl Worker {
                     self.end(f, 0);
                 }
             }
+            Job::Off => {
+                self.clips.clear();
+                for f in std::mem::take(&mut self.fetches) {
+                    self.refuse(f.out.id, status::CANCELLED, "clipboard sync was turned off");
+                    self.end(f, 0);
+                }
+            }
             Job::Stop => {}
         }
     }
@@ -270,7 +297,7 @@ impl Worker {
     }
 
     fn fetch(&mut self, id: u32, clip: u32, first: usize) {
-        if !id_is_fetch(id) || self.fetches.iter().any(|f| f.out.id == id) {
+        if !self.pasting.is_fetch(id) || self.fetches.iter().any(|f| f.out.id == id) {
             return self.refuse(id, status::PROTOCOL, "bad fetch id");
         }
         let list = self.clips.iter().find(|c| c.id == clip).and_then(|c| c.files.as_ref());
@@ -378,7 +405,7 @@ mod tests {
         fn new() -> Raw {
             let ((tx, msgs), (etx, events)) = (mpsc::channel(), mpsc::channel());
             let send: SendFn = Arc::new(move |m: &FileMsg, _| tx.send(m.clone()).map_err(|_| std::io::ErrorKind::BrokenPipe.into()));
-            let c = Copied::start(Limits { max_total_bytes: 10 << 20, max_files: 100 }, send, move |e| drop(etx.send(e))).unwrap();
+            let c = Copied::start(End::Viewer, Limits { max_total_bytes: 10 << 20, max_files: 100 }, send, move |e| drop(etx.send(e))).unwrap();
             Raw { c, msgs, events }
         }
         fn next(&self) -> FileMsg {
@@ -414,12 +441,12 @@ mod tests {
         for (i, (p, n)) in files.iter().enumerate() {
             d.file(p, &contents(i, *n));
         }
-        let paste = Paste::new(Limits::default(), true, |_| {});
+        let paste = Paste::new(crate::paste::End::Viewer, Limits::default(), true, |_| {});
         let (etx, events) = mpsc::channel();
         let p = paste.clone();
-        let host = Copied::start(Limits::default(), Arc::new(move |m: &FileMsg, _| { p.on_message(m.clone()); Ok(()) }), move |e| drop(etx.send(e))).unwrap();
+        let host = Copied::start(End::Viewer, Limits::default(), Arc::new(move |m: &FileMsg, _| { p.on_message(m.clone()); Ok(()) }), move |e| drop(etx.send(e))).unwrap();
         let h = host.clone();
-        paste.connected(Arc::new(move |m: &FileMsg, _| { assert!(Copied::wants(m), "{m:?}"); h.on_message(m.clone()); Ok(()) }), None);
+        paste.connected(Arc::new(move |m: &FileMsg, _| { assert!(h.wants(m), "{m:?}"); h.on_message(m.clone()); Ok(()) }), None);
         paste.set_caps(FILE_CAPS_CLIP);
         host.announce(vec![d.0.join("Photos"), d.0.join("note.txt")]);
         let (gen, clip) = paste.current().unwrap();
@@ -515,12 +542,12 @@ mod tests {
     fn a_lost_connection_fails_the_paste_that_runs() {
         let d = Dir::new("lost");
         let f = d.file("a.bin", &contents(1, 4 << 20));
-        let paste = Paste::new(Limits::default(), true, |_| {});
+        let paste = Paste::new(crate::paste::End::Viewer, Limits::default(), true, |_| {});
         let (p, host) = (paste.clone(), Arc::new(OnceLock::<Copied>::new()));
         let h = host.clone();
         paste.connected(Arc::new(move |m: &FileMsg, _| { h.get().unwrap().on_message(m.clone()); Ok(()) }), None);
         paste.set_caps(FILE_CAPS_CLIP);
-        let _ = host.set(Copied::start(Limits::default(), Arc::new(move |m: &FileMsg, _| { p.on_message(m.clone()); Ok(()) }), |_| {}).unwrap());
+        let _ = host.set(Copied::start(End::Viewer, Limits::default(), Arc::new(move |m: &FileMsg, _| { p.on_message(m.clone()); Ok(()) }), |_| {}).unwrap());
         host.get().unwrap().announce(vec![f]);
         let (gen, clip) = paste.current().unwrap();
         let l = paste.listing(gen, clip, &ThreadWaiter::new()).unwrap();

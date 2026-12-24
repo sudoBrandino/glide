@@ -1,7 +1,7 @@
 //! The host's side of file transfer (docs/PROTOCOL.md §6) without anything platform-specific, for
 //! one session: transfers both ways (`files::Service`), files copied here for the viewer to paste
-//! (`copied::Copied`), the settings, the session's permissions and the audit record. The platform's
-//! part is a `FileDesk`.
+//! (`copied::Copied`), files copied on the viewer to paste here (`paste::Paste`), the settings, the
+//! session's permissions and the audit record. The platform's part is a `FileDesk`.
 
 use super::clipboard::ClipOptions;
 use super::log;
@@ -10,11 +10,12 @@ use crate::cloud::{Direction, Permissions};
 use crate::copied::{self, Copied};
 use crate::files::{count_files, human_bytes, status, Limits, MarkFn, Notice, SendFn, Service, ServiceConfig, Transferred};
 use crate::net::Sender;
-use crate::protocol::{FileMsg, HostMsg, CAP_CLIPBOARD, CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
+use crate::paste::{self, End, Paste};
+use crate::protocol::{FileMsg, HostMsg, CAP_CLIPBOARD, CAP_CLIPBOARD_SWITCH, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
 use crate::tailscale::clean_display;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// How long the end of a session waits for the last transfers to be recorded.
@@ -61,6 +62,14 @@ pub struct OnClipboard {
     pub concealed: bool,
 }
 
+/// Keeps the clipboard in step with `Paste::current`: it holds a promise of those files, or not.
+pub trait Promise: Send + Sync {
+    /// `Paste::current` changed. Returns at once.
+    fn changed(&self);
+    /// Takes the promise off the clipboard if it is still there. Waits briefly for it.
+    fn stop(&self);
+}
+
 /// What only the platform knows. Called from any thread.
 pub trait FileDesk: Send + Sync {
     /// Where received files go: `configured` (host.json `downloadDir`) or `Glide` in the user's
@@ -73,6 +82,11 @@ pub trait FileDesk: Send + Sync {
     /// Marks received files as downloaded (§6.6).
     fn mark(&self) -> MarkFn {
         crate::files::mark_downloaded
+    }
+    /// Starts to offer the files of `paste` to this computer's programs. None: this platform can't
+    /// promise files before they are here (§6.8), so the viewer isn't asked to announce any.
+    fn promise(&self, _paste: Paste) -> Option<Result<Box<dyn Promise>, String>> {
+        None
     }
     /// Something the person at this computer may want to see. Logged already.
     fn notice(&self, _viewer: &str, _n: &Notice) {}
@@ -89,8 +103,17 @@ pub struct SessionInfo {
     pub audit: Option<(Arc<AuditQueue>, String)>,
 }
 
+/// Files copied on the viewer's computer, for programs here.
+struct Pasting {
+    paste: Paste,
+    promise: Arc<OnceLock<Box<dyn Promise>>>,
+}
+
 pub struct SessionFiles {
     service: Service,
+    /// None = the viewer doesn't announce its copied files, this desktop can't promise them, or the
+    /// session doesn't allow it.
+    pasting: Option<Pasting>,
     /// None = the viewer can't paste them, or the session doesn't allow it.
     copied: Option<Copied>,
     desk: Arc<dyn FileDesk>,
@@ -135,11 +158,13 @@ impl SessionFiles {
         };
         let record = Arc::new(record);
 
-        let pastes = s.caps & CAP_FILE_CLIP != 0 && s.caps & CAP_CLIPBOARD != 0;
+        // Without sync in the end, `begin` says so.
+        let syncs = s.caps & (CAP_CLIPBOARD | CAP_CLIPBOARD_SWITCH) != 0;
+        let pastes = s.caps & CAP_FILE_CLIP != 0 && syncs;
         let allowed = to_viewer && perms.is_none_or(|p| p.clipboard.to_viewer());
         let copied = (pastes && allowed).then(|| {
             let record = record.clone();
-            Copied::start(o.limits, send.clone(), move |e| match e {
+            Copied::start(End::Viewer, o.limits, send.clone(), move |e| match e {
                 copied::Event::Sent(t) => record(true, &t),
                 copied::Event::Pasted { files, bytes } => log(&format!("session {id}: files: pasted on the viewer: {} ({})", count_files(files), human_bytes(bytes))),
                 // The text can name a file, which no log may.
@@ -148,6 +173,10 @@ impl SessionFiles {
             })
         });
         let copied = copied.and_then(|c| c.map_err(|e| log(&format!("session {id}: files: no thread for copied files: {e}"))).ok());
+
+        let announced = s.caps & CAP_VIEWER_FILE_CLIP != 0 && syncs && clip.enabled;
+        let allowed = receive && perms.is_none_or(|p| p.control && p.clipboard.to_host());
+        let pasting = (announced && allowed).then(|| Pasting::start(id, desk.as_ref(), o.limits, send.clone(), record.clone())).flatten();
 
         let cfg = ServiceConfig { download_dir: desk.download_dir(o.download_dir.as_deref()), limits: o.limits, receive, mark: desk.mark(), host_role: true };
         let d = desk.clone();
@@ -168,8 +197,8 @@ impl SessionFiles {
         // The viewer has no limits to tell: it declines what it won't take.
         let any = Limits { max_total_bytes: u64::MAX, max_files: u32::MAX };
         service.set_peer_caps(if to_viewer { FILE_CAPS_RECEIVE } else { 0 }, any);
-        let flags = flags | if copied.is_some() { FILE_CAPS_CLIP } else { 0 };
-        Some(Arc::new(SessionFiles { service, copied, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer, sync_concealed: clip.sync_concealed, pulling: AtomicBool::new(false), id }))
+        let flags = flags | if copied.is_some() { FILE_CAPS_CLIP } else { 0 } | if pasting.is_some() { FILE_CAPS_PASTE } else { 0 };
+        Some(Arc::new(SessionFiles { service, pasting, copied, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer, sync_concealed: clip.sync_concealed, pulling: AtomicBool::new(false), id }))
     }
 
     /// Copied files can be announced, if clipboard sync runs.
@@ -178,11 +207,25 @@ impl SessionFiles {
     }
 
     /// Sends FileCaps, once. `clipboard`: clipboard sync runs, and has said so to the viewer: only
-    /// then are copied files announced.
+    /// then are copied files announced, either way.
     pub fn begin(&self, clipboard: bool) {
         let Some(flags) = self.flags.lock().unwrap().take() else { return };
-        let flags = if clipboard { flags } else { flags & !FILE_CAPS_CLIP };
+        let flags = if clipboard { flags } else { flags & !(FILE_CAPS_CLIP | FILE_CAPS_PASTE) };
+        if let Some(p) = &self.pasting {
+            p.paste.set_caps(flags);
+        }
         let _ = (self.send)(&FileMsg::Caps { flags, max_total_bytes: self.limits.max_total_bytes, max_files: self.limits.max_files }, false);
+    }
+
+    /// The viewer turned clipboard sync off or on (§5): off ends every paste, either way, and forgets
+    /// what was announced. Transfers that a person started go on.
+    pub fn switch(&self, on: bool) {
+        if let Some(c) = &self.copied {
+            c.switch(on);
+        }
+        if let Some(p) = &self.pasting {
+            p.paste.switch(on);
+        }
     }
 
     /// `paths` were copied here.
@@ -203,14 +246,13 @@ impl SessionFiles {
     pub fn on_message(self: &Arc<Self>, m: FileMsg) {
         match m {
             FileMsg::Pull => self.pull(),
-            m if Copied::wants(&m) => {
-                if let Some(c) = &self.copied {
-                    c.on_message(m);
-                }
-            }
             // Only a host sends these.
-            FileMsg::Caps { .. } | FileMsg::PullResult { .. } | FileMsg::Clip { .. } | FileMsg::ClipListing { .. } => {}
-            m => self.service.on_message(m),
+            FileMsg::Caps { .. } | FileMsg::PullResult { .. } => {}
+            m => match (&self.copied, &self.pasting) {
+                (Some(c), _) if c.wants(&m) => c.on_message(m),
+                (_, Some(p)) if p.paste.wants(&m) => p.paste.on_message(m),
+                _ => self.service.on_message(m),
+            },
         }
     }
 
@@ -262,11 +304,50 @@ impl SessionFiles {
     /// The connection is closed. Waits until what was sent and received is in the audit record.
     fn stop(&self) {
         self.service.disconnected();
+        if let Some(p) = &self.pasting {
+            // First, so that no program is left waiting for the viewer.
+            p.paste.disconnected();
+            if let Some(promise) = p.promise.get() {
+                promise.stop();
+            }
+        }
         if let Some(c) = &self.copied {
             c.stop(SETTLE);
         }
         self.service.settle(SETTLE);
         self.service.stop();
+    }
+}
+
+impl Pasting {
+    fn start(id: u64, desk: &dyn FileDesk, limits: Limits, send: SendFn, record: Arc<dyn Fn(bool, &Transferred) + Send + Sync>) -> Option<Pasting> {
+        let promise = Arc::<OnceLock<Box<dyn Promise>>>::default();
+        let p = promise.clone();
+        let paste = Paste::new(End::Host, limits, true, move |e| match e {
+            paste::Event::Changed => {
+                if let Some(p) = p.get() {
+                    p.changed();
+                }
+            }
+            paste::Event::Pasted { files, bytes, names, .. } => {
+                log(&format!("session {id}: files: pasted {} ({}) copied on the viewer", count_files(files), human_bytes(bytes)));
+                record(false, &Transferred { files, bytes, names, partial: false });
+            }
+            // The program that pastes says so itself. The text can name a file, which no log may.
+            paste::Event::Failed(_) => log(&format!("session {id}: files: a paste of files copied on the viewer failed")),
+            paste::Event::Info(_) => log(&format!("session {id}: files: the viewer left out some of the copied files")),
+        });
+        match desk.promise(paste.clone())? {
+            Ok(started) => {
+                let _ = promise.set(started);
+                paste.connected(send, None);
+                Some(Pasting { paste, promise })
+            }
+            Err(e) => {
+                log(&format!("session {id}: files: files copied on the viewer can't be pasted: {e}"));
+                None
+            }
+        }
     }
 }
 
