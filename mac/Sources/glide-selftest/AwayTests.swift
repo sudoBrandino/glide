@@ -140,6 +140,9 @@ private func linkTests(_ v: Obj) {
         AwayAddress(ip: $0["ip"] as! String, port: UInt16(num($0["port"])))?.maySend != $0["ok"] as? Bool
     }.map { $0["ip"] as! String }
     check(bad.isEmpty, "away: addresses never sent to \(bad)")
+    let loose = ["01.2.3.4", "1.2.3.04", "1.2.3.00", "1.2.3", "0x1.2.3.4", "fe80::1%en0", "::1%1", "::ffff:01.2.3.4"].filter { AwayAddress(ip: $0, port: 1) != nil }
+    let plain = ["0.0.0.0", "10.0.0.1", "::", "fd00::1", "::ffff:10.0.0.1"].filter { AwayAddress(ip: $0, port: 1) == nil }
+    check(loose.isEmpty && plain.isEmpty, "away: addresses only in their plain form \(loose + plain)")
 }
 
 private func keyTests(_ v: Obj) {

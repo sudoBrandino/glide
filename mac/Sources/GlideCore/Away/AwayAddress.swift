@@ -12,10 +12,13 @@ public struct AwayAddress: Hashable, Sendable, CustomStringConvertible {
         self.port = port
     }
 
-    /// A numeric address.
+    /// A numeric address: IPv4 as four plain decimal numbers, IPv6 without a zone.
     public init?(ip text: String, port: UInt16) {
+        // macOS's `inet_pton` also takes zones (`fe80::1%en0`) and leading zeros (`01.2.3.4`), Linux's and Rust's don't.
+        let dotted = text[(text.lastIndex(of: ":").map(text.index(after:)) ?? text.startIndex)...]
+        let plain = !dotted.contains(".") || dotted.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { $0 == "0" || !$0.hasPrefix("0") }
+        guard plain, !text.contains("%") else { return nil }
         var v4 = in_addr(), v6 = in6_addr()
-        // Not `inet_aton`'s short and octal forms.
         if inet_pton(AF_INET, text, &v4) == 1 {
             self.init(ip: withUnsafeBytes(of: v4) { Array($0) }, port: port)
         } else if inet_pton(AF_INET6, text, &v6) == 1 {
