@@ -2,7 +2,8 @@
 # Does macOS start Glide at the next login after an install? A real test on a real Mac: it installs
 # Glide, loads its LaunchAgent and reads macOS's own record of login items (System Settings →
 # General → Login Items), which decides that. Only for a throwaway GitHub-hosted runner: it refuses
-# to run anywhere else, because it uses the real app id and ~/Library/LaunchAgents.
+# to run anywhere else, because it uses the real app id, ~/Library/LaunchAgents, /Applications and
+# /Library/LaunchAgents.
 #
 # Usage: tools/test-login-item.sh PATH/TO/glide-host   (absolute; a release or debug build)
 # INSTALLER: another copy of install.sh to test.
@@ -15,9 +16,12 @@ BIN="${1:?usage: tools/test-login-item.sh PATH/TO/glide-host}"
 LABEL=dev.brandino.glide.host
 DOMAIN="gui/$(id -u)"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+AGENT="/Library/LaunchAgents/$LABEL.plist"
 APP="$HOME/Applications/Glide.app"
+SYSAPP="/Applications/Glide.app"
+SCRIPTS="$ROOT/packaging/macos/scripts/host"
 T="$(mktemp -d)"
-[[ ! -e "$PLIST" && ! -e "$APP" && ! -e "/Applications/Glide.app" ]] || { echo "Glide is already installed here" >&2; exit 2; }
+[[ ! -e "$PLIST" && ! -e "$APP" && ! -e "$AGENT" && ! -e "$SYSAPP" ]] || { echo "Glide is already installed here" >&2; exit 2; }
 
 fails=0
 check() { local what="$1"; shift; if "$@"; then echo "ok   $what"; else echo "FAIL $what"; fails=$((fails + 1)); fi; }
@@ -88,6 +92,106 @@ PLIST
 make_app 99.0.1; make_app 99.0.2; make_app 99.0.3
 V1="$T/99.0.1/Glide.app" V2="$T/99.0.2/Glide.app" V3="$T/99.0.3/Glide.app"
 
+one_glide() { # one_glide APP: one Glide runs, and it is that one
+  local n=""
+  for _ in $(seq 1 25); do
+    n="$(pgrep -f '/Glide.app/Contents/MacOS/' | wc -l | tr -d ' ')"
+    [[ "$n" == 1 ]] && pgrep -f "^$1/Contents/MacOS/" >/dev/null && return 0
+    sleep 0.2
+  done
+  echo "     $n running"; return 1
+}
+clear_all() {
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  rm -f "$PLIST"; sudo rm -f "$AGENT"
+  sleep 1
+  for a in "$SYSAPP" "$APP"; do
+    if [[ -d "$a" ]]; then "$a/Contents/MacOS/glide-host" --login-item unregister >/dev/null 2>&1 || true; sudo rm -rf "$a"; fi
+  done
+  sleep 2
+}
+# What the package does: preinstall, its files, postinstall.
+pkg() {
+  sudo /bin/bash "$SCRIPTS/preinstall" glide.pkg / / || return 1
+  sudo rm -rf "$SYSAPP"; sudo ditto "$1" "$SYSAPP"; sudo chown -R root:wheel "$SYSAPP"
+  sudo install -o root -g wheel -m 0644 "$ROOT/packaging/macos/$LABEL.plist" "$AGENT"
+  sleep "${2:-2}"
+  sudo /bin/bash "$SCRIPTS/postinstall" glide.pkg / /
+}
+# The app's own login item, on (Start at Login in Glide, or a .dmg install). Not every runner allows it.
+own_item() {
+  mkdir -p "$HOME/Applications"; ditto "$V1" "$APP"
+  "$APP/Contents/MacOS/glide-host" --login-item on || true
+  sleep 3
+  [[ "$(app_state "$APP")" == enabled ]]
+}
+
+echo "== over the app's own login item"
+if own_item; then
+  show "before" "$APP" "$PLIST"
+  check "install.sh" install_app "$V2"
+  show "after it" "$APP" "$PLIST"
+  check "  macOS starts Glide at login" starts_at_login "$PLIST"
+  check "  launchd runs it from the LaunchAgent" test "$(job_path)" == "$PLIST"
+  check "  one Glide runs" one_glide "$APP"
+  clear_all
+  own_item || true
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  sleep 2
+  show "before, on but not running" "$APP" "$PLIST"
+  check "install.sh, the same version" install_app "$V1"
+  show "after it" "$APP" "$PLIST"
+  check "  macOS starts Glide at login" starts_at_login "$PLIST"
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  sleep 2
+  check "  the LaunchAgent starts again" launchctl bootstrap "$DOMAIN" "$PLIST"
+  check "  launchd runs it from the LaunchAgent" test "$(job_path)" == "$PLIST"
+  check "  one Glide runs" one_glide "$APP"
+  clear_all
+  own_item || true
+  show "before" "$APP" "$PLIST"
+  check "the .pkg" pkg "$V2"
+  show "after it" "$SYSAPP" "$AGENT"
+  check "  macOS starts Glide at login" starts_at_login "$AGENT"
+  check "  launchd runs it from the LaunchAgent" test "$(job_path)" == "$AGENT"
+  check "  one Glide runs, the package's" one_glide "$SYSAPP"
+else
+  echo "NOT TESTED: this runner doesn't let the app register its login item"
+fi
+clear_all
+
+echo "== the .pkg"
+check "a first install" pkg "$V1"
+show "after it" "$SYSAPP" "$AGENT"
+check "  macOS starts Glide at login" starts_at_login "$AGENT"
+check "an update" pkg "$V2"
+show "after it" "$SYSAPP" "$AGENT"
+check "  macOS starts Glide at login" starts_at_login "$AGENT"
+check "  launchd runs it from the LaunchAgent" test "$(job_path)" == "$AGENT"
+check "the same version again" pkg "$V2"
+check "  macOS starts Glide at login" starts_at_login "$AGENT"
+check "an update whose scripts run right after its files are there" pkg "$V1" 0
+show "after it" "$SYSAPP" "$AGENT"
+check "  macOS starts Glide at login" starts_at_login "$AGENT"
+"$SYSAPP/Contents/MacOS/glide-host" --login-item unregister >/dev/null || true
+check "turned off, as the .pkg of 0.5.0 to 0.9.6 can do" becomes "$AGENT" 0
+check "an update" pkg "$V3"
+show "after it" "$SYSAPP" "$AGENT"
+check "  macOS starts Glide at login again" starts_at_login "$AGENT"
+sudo /bin/bash "$ROOT/packaging/macos/uninstall.sh" --force >/dev/null || true
+sleep 3
+check "uninstalled (glide-uninstall): the package's LaunchAgent and app are gone" test ! -e "$AGENT" -a ! -e "$SYSAPP"
+check "the same version again" pkg "$V3"
+show "after it" "$SYSAPP" "$AGENT"
+check "  macOS starts Glide at login" starts_at_login "$AGENT"
+clear_all
+install_app "$V1" || true
+check "the .pkg over an install.sh install" pkg "$V2"
+show "after it" "$SYSAPP" "$AGENT"
+check "  install.sh's LaunchAgent is gone" test ! -e "$PLIST"
+check "  macOS starts Glide at login" starts_at_login "$AGENT"
+clear_all
+
 echo "== install.sh"
 check "a first install" install_app "$V1"
 check "  no warning about the next login" no_warning
@@ -126,9 +230,8 @@ echo "== uninstalled, then the same version again"
 sleep 3
 check "install" install_app "$V1"
 show "after it" "$APP" "$PLIST"
-if [[ "$("$T/legacy" "$PLIST")" == 0 ]]; then
-  check "  says that Glide won't start at login" grep -q "macOS won't start it at your next login" "$T/out"
-fi
+check "  macOS starts Glide at login" starts_at_login "$PLIST"
+check "  no warning about the next login" no_warning
 check "the next version" install_app "$V2"
 check "  macOS starts Glide at login" starts_at_login "$PLIST"
 

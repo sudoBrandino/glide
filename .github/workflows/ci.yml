@@ -155,7 +155,7 @@ jobs:
             tools/release.sh tools/signing-preflight.sh tools/version.sh tools/build-env.sh tools/mac-sign.sh \
             tools/make-host-app.sh tools/notarize.sh tools/fill-mdm-profiles.sh \
             tools/check.sh tools/pr-map.sh tools/test-release-verify.sh tools/test-mac-sign.sh \
-            packaging/macos/uninstall.sh packaging/macos/scripts/host/postinstall
+            packaging/macos/uninstall.sh packaging/macos/scripts/host/{common.sh,preinstall,postinstall}
           tools/test-release-verify.sh  # the release's exact package inventory
           # shellcheck disable=SC2016  # the PowerShell is single-quoted on purpose
           for PS_FILE in install.ps1 packaging/windows/build-msi.ps1 packaging/windows/build-msix.ps1 \
@@ -240,7 +240,7 @@ jobs:
         run: |
           swiftc -O tools/display-mode.swift -o "$RUNNER_TEMP/glide-display-mode"
           swiftc -O tools/compare.swift -o "$RUNNER_TEMP/glide-compare"
-          for f in tools/*.sh install.sh packaging/macos/uninstall.sh packaging/macos/scripts/host/postinstall; do bash -n "$f"; done
+          for f in tools/*.sh install.sh packaging/macos/uninstall.sh packaging/macos/scripts/host/{common.sh,preinstall,postinstall}; do bash -n "$f"; done
           plutil -lint packaging/macos/*.plist packaging/macos/*.entitlements packaging/mdm/*.mobileconfig packaging/mdm/*.plist
           python3 -m py_compile tools/mock_host.py tools/gen_vectors.py tools/glide_noise.py
       - name: Signing (provisioning profiles, restricted-entitlement guard, launch check on stand-ins; signs ad hoc)
