@@ -1,4 +1,4 @@
-//! What the line at the top of the secure screen says. `win::line` draws it.
+//! What the line at the top of the secure screen says, and the code there during set-up. `win::line` draws both.
 
 fn sentence(name: &str) -> String {
     format!("\u{201C}{name}\u{201D} is controlling this screen through Glide")
@@ -23,9 +23,38 @@ fn shortened(name: &str, n: usize) -> String {
     sentence(&format!("{}\u{2026}", start.trim_end()))
 }
 
+/// The name as the line shows it, or less of it.
+pub fn name_in(line: &str) -> &str {
+    line.strip_prefix('\u{201C}').and_then(|l| l.split_once("\u{201D} is controlling")).map_or("", |(name, _)| name)
+}
+
+/// During set-up, on the Ctrl+Alt+Del screen: who asks, and the code on a row of its own, so that no name can look like
+/// one.
+pub fn code_rows(name: &str, code: u32) -> [String; 3] {
+    [format!("Glide: \u{201C}{name}\u{201D}"), code_text(code), "Is it the same code there? Answer there, then press Esc here.".into()]
+}
+
+/// As the viewer writes it.
+pub fn code_text(code: u32) -> String {
+    format!("{:03} {:03}", code / 1000, code % 1000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_code_has_its_own_row() {
+        assert_eq!(code_rows("Mac 123 456", 7_005), ["Glide: \u{201C}Mac 123 456\u{201D}", "007 005", "Is it the same code there? Answer there, then press Esc here."].map(String::from));
+    }
+
+    #[test]
+    fn the_name_in_the_line() {
+        for name in ["Studio Mac", "", "\u{201D} is controlling"] {
+            assert!(name.starts_with(name_in(&sentence(name))));
+        }
+        assert_eq!(name_in(&fit(&"W".repeat(32), 3, 760, |s| width(s, 2)).unwrap()), "WWW\u{2026}");
+    }
 
     /// About what Segoe UI has, for letters of 16 at 100 %: Chinese signs are twice as wide.
     fn width(s: &str, scale: i32) -> i32 {

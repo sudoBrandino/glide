@@ -10,6 +10,8 @@ use super::broker::{display_name, Allowed, Key, Session};
 use super::hands::LATE;
 use super::helper::View;
 use super::pipe_b::{FromService, Tick, ToService, Was};
+use super::pipe_c::{Closed, FromWindow, ToWindow};
+use super::setup::Setup;
 use super::pipe_h::{Before, FromHelper, Text, ToHelper};
 use super::store::List;
 use super::watch::{self, Facts, Helper, Notice, PastClock, Policy};
@@ -149,6 +151,8 @@ struct Running {
     saw: Option<(Tick, View)>,
     /// The window whose pictures it may send; 0: none. None: it has to be told, whatever it is.
     showing: Option<u64>,
+    /// The attempt whose code it shows.
+    code: Option<(Text, u32)>,
     /// By its last word it had a window open. If it goes now, the input for that window may be lost.
     open: bool,
     /// The broker still reads the picture of this window; 0: it reads none.
@@ -219,6 +223,8 @@ struct Removals {
     gone: BTreeSet<(String, Key)>,
     /// The broker's numbers for the answers.
     tickets: Vec<u32>,
+    /// And the attempt whose viewer this write puts there.
+    allowed: Option<u64>,
 }
 
 pub struct Service {
@@ -247,6 +253,7 @@ pub struct Service {
     asked: u32,
     again: Again,
     guesses: Guesses,
+    setup: Setup,
     log: Vec<String>,
 }
 
@@ -255,7 +262,7 @@ impl Service {
     pub fn new(list: List, kept: &BTreeMap<Session, u32>, now: Tick) -> Self {
         let again = Again::new(kept, now);
         let left_over = kept.iter().filter(|(_, n)| *n & LEFT_OVER != 0).map(|(s, _)| *s).collect();
-        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new(), at_the_screen: None, helper: None, to_helper: vec![], pressed: BTreeMap::new(), left_over, ending: None, asked: 0, again, guesses: Guesses::default(), log: vec![] }
+        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new(), at_the_screen: None, helper: None, to_helper: vec![], pressed: BTreeMap::new(), left_over, ending: None, asked: 0, again, guesses: Guesses::default(), setup: Setup::default(), log: vec![] }
     }
 
     /// The sessions to look at now and every `LOOK_EVERY`: those with a viewer. Without one, nothing
@@ -278,7 +285,7 @@ impl Service {
             return None;
         }
         self.unsaved = false;
-        self.writing = Some(std::mem::take(&mut self.removals));
+        self.writing = Some(Removals { allowed: self.setup.saving(), ..std::mem::take(&mut self.removals) });
         Some(self.list.clone())
     }
 
@@ -287,7 +294,7 @@ impl Service {
     ///
     /// The broker reads the file, so it hears of every new one, and only then. Until a removal is in the
     /// file, it goes on showing the viewer as allowed, which is what the PC would do after a restart.
-    pub fn written(&mut self, ok: bool) -> Vec<FromService> {
+    pub fn written(&mut self, ok: bool, now: Tick) -> Vec<FromService> {
         let Some(r) = self.writing.take() else { return vec![] };
         if !ok {
             self.unsaved = true;
@@ -295,11 +302,18 @@ impl Service {
         }
         let was = if ok { Was::Removed } else { Was::NotSaved };
         let answers = r.tickets.into_iter().map(|ticket| FromService::Removed { ticket, was });
-        ok.then_some(FromService::ListChanged).into_iter().chain(answers).collect()
+        if let Some(conn) = r.allowed {
+            self.setup.saved(conn, ok, &mut self.list, now);
+        }
+        // The broker has to read the file before it hears that a viewer is in it.
+        ok.then_some(FromService::ListChanged).into_iter().chain(answers).chain(self.setup_says()).collect()
     }
 
     /// For the end of the service: what the file must have, if it doesn't have it for sure.
-    pub fn last_write(&self) -> Option<&List> {
+    pub fn last_write(&mut self) -> Option<&List> {
+        // Nobody can finish that any more.
+        self.setup.gone(&mut self.list);
+        self.unsaved |= self.setup.take_changed();
         (self.unsaved || self.writing.is_some()).then_some(&self.list)
     }
 
@@ -315,6 +329,62 @@ impl Service {
         if let Some(w) = &mut self.writing {
             w.tickets.clear();
         }
+        self.setup.broker_gone(&mut self.list);
+        self.unsaved |= self.setup.take_changed();
+    }
+
+    // ---- set-up ----
+
+    /// An administrator's set-up window is there, in this session. `by`: who that is, as a SID. `label`: what people call the
+    /// account that is signed in. The caller asks Windows for everything but the first message.
+    pub fn window_opens(&mut self, session: Session, by: &str, label: &str, f: &Facts, policy: Policy, broker: bool, now: Tick) -> Vec<FromService> {
+        let account = watch::served(session, f).filter(|_| f.locked == Some(false));
+        match account {
+            _ if self.setup.session().is_some() => self.setup.refuse(Closed::Busy),
+            _ if !policy.allows() => self.setup.refuse(Closed::Policy),
+            None => self.setup.refuse(Closed::NotAtThePc),
+            _ if !broker => self.setup.refuse(Closed::NoBroker),
+            Some(account) => self.setup.open(session, account, label, by, now),
+        }
+        self.setup_says()
+    }
+
+    pub fn from_window(&mut self, m: FromWindow, now: Tick) -> Vec<FromService> {
+        if let FromWindow::Typed { n, code, may } = m {
+            self.setup.typed(n, code, may, &mut self.list, now);
+        }
+        self.setup_says()
+    }
+
+    pub fn window_gone(&mut self) -> Vec<FromService> {
+        self.setup.gone(&mut self.list);
+        self.setup_says()
+    }
+
+    /// The session with the open window, to look at every `LOOK_EVERY`.
+    pub fn window(&self) -> Option<Session> {
+        self.setup.session()
+    }
+
+    /// Whether set-up may go on there.
+    pub fn look_at_window(&mut self, f: &Facts, policy: Policy, now: Tick) -> Vec<FromService> {
+        let Some(session) = self.setup.session() else { return vec![] };
+        if !policy.allows() {
+            self.setup.close(Closed::Policy, &mut self.list);
+        } else if watch::served(session, f) != self.setup.account() || f.locked != Some(false) {
+            self.setup.close(Closed::NotAtThePc, &mut self.list);
+        }
+        self.setup.tick(&mut self.list, now);
+        self.setup_says()
+    }
+
+    pub fn take_to_window(&mut self) -> Vec<ToWindow> {
+        self.setup.take_to_window()
+    }
+
+    fn setup_says(&mut self) -> Vec<FromService> {
+        self.unsaved |= self.setup.take_changed();
+        self.setup.take_to_broker()
     }
 
     /// Who is signed in now, as Windows says. The broker hears what changed. It opens a pipe for each session
@@ -453,6 +523,22 @@ impl Service {
                 }
                 vec![]
             }
+            ToService::Pairing { conn, session, viewer, code, name } => {
+                self.setup.asks(conn, session, viewer, code, name, now);
+                self.setup_says()
+            }
+            ToService::Allow { conn } => {
+                self.setup.allow(conn, &mut self.list, now);
+                self.setup_says()
+            }
+            ToService::PairingFailed { conn } => {
+                self.setup.failed(conn, &mut self.list, now);
+                self.setup_says()
+            }
+            ToService::WindowClosed => {
+                self.setup.broker_closed(&mut self.list);
+                self.setup_says()
+            }
             ToService::Remove { ticket, account, viewer } => {
                 let gone = self.list.remove(&account, viewer.as_ref());
                 self.unsaved |= !gone.is_empty();
@@ -581,7 +667,7 @@ impl Service {
 
     /// There is something to look at every `LOOK_EVERY`.
     pub fn looks(&self) -> bool {
-        !self.watched.is_empty() || self.again.waiting() || self.guesses.waiting().next().is_some()
+        !self.watched.is_empty() || self.setup.session().is_some() || self.again.waiting() || self.guesses.waiting().next().is_some()
     }
 
     /// Somebody is signed in to this session, and Windows said whether it is locked.
@@ -629,19 +715,21 @@ impl Service {
         for (session, tries, pause) in self.guesses.take_news() {
             self.log.push(format!("A computer has sent {tries} passwords to session {session} through Glide without unlocking it. It has to wait for {pause} seconds now. The PC's own keyboard doesn't."));
         }
+        self.log.extend(self.setup.take_log());
         std::mem::take(&mut self.log)
     }
 
-    /// The session that needs the helper now, if one does. Any other that runs has to stop.
+    /// The session that needs the helper now, if one does. Any other that runs has to stop. For set-up it shows a code on the
+    /// Ctrl+Alt+Del screen.
     pub fn needs_helper(&self) -> Option<Session> {
-        self.watched.iter().find(|(_, w)| w.needs_helper).map(|(s, _)| *s)
+        self.setup.shows().map(|(s, ..)| s).or_else(|| self.watched.iter().find(|(_, w)| w.needs_helper).map(|(s, _)| *s))
     }
 
     /// The one before must have ended, with its last word.
     pub fn helper_started(&mut self, session: Session, now: Tick) {
         let before = self.left_over.contains(&session);
         let field = Field { asked: 0, clean: None, before, typed: false };
-        self.helper = Some(Running { session, heard: now, saw: None, showing: None, open: false, reading: 0, field });
+        self.helper = Some(Running { session, heard: now, saw: None, showing: None, code: None, open: false, reading: 0, field });
         self.ending = None;
         self.to_helper.clear();
         self.ask(if before { Before::LeftOver } else { Before::Nothing });
@@ -766,6 +854,13 @@ impl Service {
     }
 
     pub fn take_to_helper(&mut self) -> Vec<ToHelper> {
+        if let Some(h) = &mut self.helper {
+            let code = self.setup.shows().filter(|(s, ..)| *s == h.session).map(|(_, name, code)| (name, code));
+            if h.code != code {
+                h.code = code;
+                self.to_helper.push(ToHelper::Code(code));
+            }
+        }
         std::mem::take(&mut self.to_helper)
     }
 
@@ -846,7 +941,7 @@ pub(crate) mod tests {
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 99), says(Kind::Desktop));
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 100), says(Kind::Desktop), "every look, not only changes");
         assert_eq!(s.write().unwrap().of(KIM).next().unwrap().last_used, 99);
-        assert_eq!((s.written(true), s.unsaved()), (vec![FromService::ListChanged], false));
+        assert_eq!((s.written(true, 0), s.unsaved()), (vec![FromService::ListChanged], false));
         s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 101);
         assert!(!s.unsaved(), "once per connection");
         assert_eq!(s.look(1, &desktop(1, LEE), Policy::default(), (t, t), 100), says(Kind::Other), "another account");
@@ -1089,7 +1184,7 @@ pub(crate) mod tests {
         let (mut s, t) = at_the_desktop(1);
         look(&mut s, &desktop(1, KIM), t);
         s.write();
-        s.written(DONE);
+        s.written(DONE, 0);
         let one = |account: &str| ToService::Remove { ticket: 7, account: account.into(), viewer: Some([1; 32]) };
         assert_eq!(s.from_broker(one(LEE), t), [answer(7, Was::NotThere)]);
         assert!(!s.unsaved());
@@ -1097,7 +1192,7 @@ pub(crate) mod tests {
         assert_eq!(s.from_broker(one(KIM), t), [], "the answer waits for the disk");
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 1), says(Kind::Other), "the permission is gone already");
         assert_eq!(s.write(), Some(List::with(vec![entry(2, LEE)])));
-        assert_eq!(s.written(DONE), [FromService::ListChanged, answer(7, Was::Removed)]);
+        assert_eq!(s.written(DONE, 0), [FromService::ListChanged, answer(7, Was::Removed)]);
         assert_eq!(s.from_broker(one(KIM), t), [answer(7, Was::NotThere)]);
     }
 
@@ -1110,15 +1205,15 @@ pub(crate) mod tests {
         // Asked again while the disk is busy, and one more.
         assert_eq!(s.from_broker(remove(2, LEE), t), []);
         assert_eq!(s.from_broker(remove(3, KIM), t), []);
-        assert_eq!(s.written(FAILED), [answer(1, Was::NotSaved)], "no new file, so nothing to read");
+        assert_eq!(s.written(FAILED, 0), [answer(1, Was::NotSaved)], "no new file, so nothing to read");
         assert_eq!(s.last_write(), Some(&List::default()));
         assert!(s.write().is_some());
-        assert_eq!(s.written(FAILED), [answer(2, Was::NotSaved), answer(3, Was::NotSaved)]);
+        assert_eq!(s.written(FAILED, 0), [answer(2, Was::NotSaved), answer(3, Was::NotSaved)]);
         assert_eq!(s.from_broker(remove(4, LEE), t), [], "off the list, but the file still has it");
         s.broker_gone();
         // Nobody waits any more. It is written all the same, and told.
         assert_eq!(s.write(), Some(List::default()));
-        assert_eq!((s.written(DONE), s.unsaved(), s.last_write()), (vec![FromService::ListChanged], false, None));
+        assert_eq!((s.written(DONE, 0), s.unsaved(), s.last_write()), (vec![FromService::ListChanged], false, None));
         assert_eq!(s.from_broker(remove(5, LEE), t), [answer(5, Was::NotThere)]);
     }
 
@@ -1144,10 +1239,10 @@ pub(crate) mod tests {
         assert!(s.write().unwrap().of(LEE).next().is_some());
         assert_eq!(s.from_broker(remove(1, LEE), t), []);
         assert_eq!(s.last_write().unwrap().of(LEE).count(), 0, "if the service stops now");
-        assert_eq!(s.written(DONE), [FromService::ListChanged]);
+        assert_eq!(s.written(DONE, 0), [FromService::ListChanged]);
         assert_eq!(s.from_broker(remove(2, LEE), t), []);
         assert!(s.write().unwrap().of(LEE).next().is_none());
-        assert_eq!(s.written(DONE), [FromService::ListChanged, answer(1, Was::Removed), answer(2, Was::Removed)]);
+        assert_eq!(s.written(DONE, 0), [FromService::ListChanged, answer(1, Was::Removed), answer(2, Was::Removed)]);
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub const SERVICE_SID: &str = "S-1-5-80-3726564568-583041103-302910595-167325654
 /// knows which. And for the broker.
 pub const PIPE_A: &str = r"\\.\pipe\GlideSecureBroker";
 pub const PIPE_B: &str = r"\\.\pipe\GlideSecureService";
+/// For the set-up window.
+pub const PIPE_C: &str = r"\\.\pipe\GlideSecureSetup";
 
 /// Everything a client of our pipes needs: read, write, and read the owner. Not the right to create
 /// another instance of the pipe, which `GENERIC_WRITE` in an access list includes.

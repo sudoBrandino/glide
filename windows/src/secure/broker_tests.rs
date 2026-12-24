@@ -421,7 +421,7 @@ fn pairing_needs_the_typed_code_and_then_the_viewer() {
     pc.b.window(Some(7));
     let mut v = pairing(&mut pc, 2);
     let name = "Studio Mac".to_string();
-    assert_eq!(pc.out(), [Out::Pairing { conn: v.conn, name: name.clone(), code: v.code }]);
+    assert_eq!(pc.out(), [Out::Pairing { conn: v.conn, session: 7, viewer: public(2), name: name.clone(), code: v.code }]);
     pc.b.typed(v.conn, true, pc.now);
     pc.collect();
     assert_eq!(pc.read(&mut v), [ToViewer::AuthResult(0)]);

@@ -5,7 +5,7 @@
 use super::hands::{clock, Hands};
 use super::io::{Conn, Handle};
 use super::lib::library;
-use super::line::Line;
+use super::line::{Line, Says};
 use super::program::{identify, Found};
 use super::{tick, Result};
 use crate::secure::hands::{Do, Hands as Rules, Now};
@@ -307,6 +307,8 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
     // What the service said last: the window whose pictures it wants, whether it wants a whole one now, what the viewer is
     // called, and whether the broker still reads the picture in the memory.
     let (mut show, mut fresh, mut name, mut reading) = (0, false, String::new(), false);
+    // Set-up: who asks, and the code to compare.
+    let mut code = None::<(Text, u32)>;
     // What the viewer before has typed may still be there: the next one sees nothing and types nothing until it has gone,
     // from the screen too. And the number of the service's question about that, and when the field may be tried again.
     let (mut clearing, mut asked, mut redraw, mut again) = (false, 0, Redraw::default(), 0);
@@ -382,7 +384,12 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
         // Whoever sits at the PC sees who else does, before that one gets a picture or can type.
         line.answer();
         match (helper.prompt(), look.front) {
-            (Some((n, display)), Some((front, _))) if n == show => line.show(&name, display, front.id)?,
+            (Some((n, display)), Some((front, _))) if n == show => line.show(Says::Controls(name.clone()), display, front.id)?,
+            // Nobody sees or controls this screen from afar now.
+            (Some((_, display)), Some((front, _))) if matches!(view, View::Open { program: Program::Lock, .. }) && code.is_some() => {
+                let (name, code) = code.expect("just seen");
+                line.show(Says::Code(name.to_string(), code), display, front.id)?;
+            }
             _ => line.hide(),
         }
         let due = fresh || last_picture.is_none_or(|t| t.elapsed() >= PICTURE);
@@ -418,6 +425,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                     rules.open(n);
                 }
                 ToHelper::Viewer(n) => name = n.to_string(),
+                ToHelper::Code(c) => code = c,
                 ToHelper::Taken => reading = false,
                 ToHelper::DropSeen => rules.seen(),
                 ToHelper::Pressing => hands.coming(),

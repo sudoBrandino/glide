@@ -1,13 +1,14 @@
 //! `GlideSecure`, the service that runs as SYSTEM. It serves one client, the broker, and reads nothing
 //! but messages of one fixed size from it.
 
-use super::io::{Access, Conn, Stop};
+use super::io::{Access, Conn, Name, Stop, INSTANCES};
 use super::start::{lock, past_the_clock, Helper};
-use super::{files, log, record, scm, tick, wts, Result, BROKER_SID, PIPE_B, SERVICE};
+use super::{files, log, record, scm, tick, wts, Result, BROKER_SID, PIPE_B, PIPE_C, SERVICE};
 use crate::secure::again::Do;
 use crate::secure::helper::View;
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::hands::Left;
+use crate::secure::pipe_c::{self, FromWindow, ToWindow};
 use crate::secure::pipe_h::{FromHelper, ToHelper};
 use crate::secure::service::{Kept, Restart, Service, LOOK_EVERY};
 use crate::secure::wire::Input;
@@ -38,6 +39,8 @@ const LAST_WORDS: Duration = Duration::from_millis(1500);
 const STUCK: Duration = Duration::from_secs(10);
 /// So many different reasons why the helper stopped go to the event log, each of them once.
 const REASONS: usize = 16;
+/// The set-up window has this long to read the last message.
+const GRACE: Duration = Duration::from_secs(1);
 
 /// A helper that was told to end, by its number.
 struct Ending {
@@ -88,6 +91,10 @@ enum Event {
     Disconnected,
     /// From the helper with this number. None: it is gone.
     Helper(u32, Option<FromHelper>),
+    /// An administrator's set-up window connected: its session, and whose it is.
+    WindowOpened(Arc<Conn>, u32, String),
+    Window(FromWindow),
+    WindowGone,
 }
 
 /// Between the threads that read the pipe and write the list, and the service.
@@ -169,6 +176,16 @@ pub fn run() -> Result<()> {
         let (pipe, inbox) = (pipe.clone(), inbox.clone());
         std::thread::Builder::new().name("pipe".into()).spawn(move || serve(&pipe, &inbox)).map_err(|e| format!("thread: {e}"))?;
     }
+    {
+        let inbox = inbox.clone();
+        // Elevated administrators only: in the token of an administrator's ordinary programs, that group only forbids.
+        let access = Access::new(&format!("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;{:#x};;;BA)S:(ML;;NRNWNX;;;HI)", super::PIPE_CLIENT))?;
+        // The name can't be taken while the service runs. If another program has it already, everything but set-up works.
+        match Name::take(PIPE_C, &access) {
+            Ok(name) => drop(std::thread::Builder::new().name("setup".into()).spawn(move || serve_windows(&name, &access, &inbox)).map_err(|e| format!("thread: {e}"))?),
+            Err(e) => log(SERVICE, &format!("No computer can be allowed until this service starts again: {e}")),
+        }
+    }
     // Aside: a disk that hangs mustn't keep the service from looking at the screen.
     let (to_disk, lists) = sync_channel::<List>(1);
     {
@@ -183,6 +200,7 @@ pub fn run() -> Result<()> {
     let (mut helper, mut helpers, mut restart, mut said) = (None::<Helper>, 0u32, Restart::default(), BTreeSet::new());
     // The number of the helper that is ending. The next one starts after it: only then is it known what is in the field.
     let mut ending = None::<Ending>;
+    let mut window = None::<Arc<Conn>>;
     let mut stopped = |why: String| {
         if said.len() < REASONS && !said.contains(&why) {
             log(SERVICE, &format!("The helper {why}"));
@@ -281,8 +299,19 @@ pub fn run() -> Result<()> {
                     soon |= !same;
                 }
                 Event::Disconnected => service.disconnected(tick()),
+                Event::WindowOpened(conn, session, by) => {
+                    let name = wts::name(session).unwrap_or_default();
+                    say.extend(service.window_opens(session, &by, &name, &wts::facts(session, None), wts::policy(), broker, tick()));
+                    window = Some(conn);
+                }
+                Event::Window(m) => say.extend(service.from_window(m, tick())),
+                Event::WindowGone => {
+                    window = None;
+                    say.extend(service.window_gone());
+                    service.take_to_window();
+                }
                 Event::Written(ok) => {
-                    let news = service.written(ok);
+                    let news = service.written(ok, tick());
                     // A broker that asks for more removals doesn't make it faster.
                     (next_save, save_again) = if ok { (Instant::now(), SAVE_AGAIN.0) } else { (Instant::now() + save_again, (save_again * 2).min(SAVE_AGAIN.1)) };
                     // A new broker reads the file anyway, and hears "hello" first.
@@ -331,6 +360,10 @@ pub fn run() -> Result<()> {
                 say.extend(says);
             }
             send(&pipe, &mut say);
+            if let Some(session) = service.window() {
+                say.extend(service.look_at_window(&wts::facts(session, None), wts::policy(), tick()));
+            }
+            send(&pipe, &mut say);
             for session in service.to_lock(wts::at_the_screen()) {
                 if let Some(seen) = wts::lock_state(session) {
                     service.lock_state(session, seen, tick());
@@ -344,6 +377,7 @@ pub fn run() -> Result<()> {
             last_look = Some(Instant::now());
             next_look = Instant::now() + LOOK_EVERY;
         }
+        tell_window(&mut window, service.take_to_window());
         // Before the helper gets the input that this is about.
         keep(&mut kept, &service);
         service.take_log().iter().for_each(|l| record(SERVICE, l));
@@ -440,6 +474,53 @@ fn send(pipe: &Conn, say: &mut Vec<FromService>) {
     let all: Vec<u8> = say.drain(..).flat_map(|m| m.encode()).collect();
     if pipe.write(&all, PATIENCE).is_err() {
         pipe.next_client();
+    }
+}
+
+/// After the last message it hangs up.
+fn tell_window(window: &mut Option<Arc<Conn>>, say: Vec<ToWindow>) {
+    let Some(conn) = window.clone() else { return };
+    for m in say {
+        let last = matches!(m, ToWindow::Done { .. } | ToWindow::Closed(_));
+        if conn.write(&m.encode(), PATIENCE).is_err() || last {
+            // Its thread reads the end, and says that the window has gone.
+            conn.close();
+            *window = None;
+            return;
+        }
+    }
+}
+
+/// One set-up window after the other.
+fn serve_windows(_name: &Name, access: &Access, inbox: &Inbox) {
+    loop {
+        let conn = match Conn::serve(PIPE_C, access, INSTANCES, false) {
+            Ok(c) => Arc::new(c),
+            Err(e) => return log(SERVICE, &format!("No set-up window can connect any more: {e}")),
+        };
+        if conn.accept().is_err() {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let mut buf = [0u8; SIZE];
+        let mut read = |wait| conn.read_exact(&mut buf, wait).ok().and_then(|_| FromWindow::decode(&buf).ok());
+        match (conn.client(), read(Some(PATIENCE))) {
+            (Ok((by, session)), Some(FromWindow::Hello { version: pipe_c::VERSION })) => {
+                let hello = ToWindow::Hello { version: pipe_c::VERSION };
+                if conn.write(&hello.encode(), PATIENCE).is_ok() {
+                    inbox.push(Event::WindowOpened(conn.clone(), session, by));
+                    while let Some(m) = read(None) {
+                        inbox.push(Event::Window(m));
+                    }
+                    inbox.push(Event::WindowGone);
+                }
+            }
+            // It learns ours.
+            (Ok(_), Some(_)) => drop(conn.write(&ToWindow::Hello { version: pipe_c::VERSION }.encode(), PATIENCE)),
+            (Err(e), _) => log(SERVICE, &format!("Refused a set-up window: {e}")),
+            _ => {}
+        }
+        conn.hang_up(GRACE);
     }
 }
 
