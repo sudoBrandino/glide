@@ -22,6 +22,9 @@
 //!   `SkEnable` only from the viewer; channel data, acks and closes need some granted kind (a
 //!   close always passes: it only stops a channel). Which channel is which kind is the channel
 //!   owner's check.
+//! - Every display at once (PROTOCOL.md §13): seeing is always allowed; a pointer move for an extra
+//!   display needs control like any other, and an envelope with anything else than what a display
+//!   needs is refused.
 //! - USB redirection (PROTOCOL.md §8.6, 0xA0–0xA4): grants carry no `usb` object yet (it comes
 //!   with the `session.usb` audit events, USB_REDIRECTION.md §8 phase U3), and a missing one
 //!   allows nothing: only `UsbDetach` and a withdrawing `UsbCaps` (`speeds` 0) pass, and only in
@@ -129,6 +132,14 @@ impl Permissions {
         let p = self.effective();
         let Some(&ty) = pt.first() else { return false };
         let viewer = flow == Flow::FromViewer;
+        if crate::streams::is_ours(pt) {
+            // What an envelope carries (PROTOCOL.md §13) counts as if it came alone.
+            use crate::streams::{From, Msg};
+            return match Msg::decode(pt, if viewer { From::Viewer } else { From::Host }) {
+                Some(Msg::Data { inner, .. }) => self.allows(flow, inner),
+                m => m.is_some(),
+            };
+        }
         match ty {
             MSG_MOUSE_MOVE | MSG_MOUSE_BUTTON | MSG_MOUSE_WHEEL | MSG_KEY | MSG_RELEASE_ALL | MSG_SCROLL | MSG_MOUSE_DELTA | MSG_KEY_EXTRA | MSG_TOUCH | MSG_PEN if viewer => {
                 // ReleaseAll lets nothing new happen; it is always fine.
@@ -262,6 +273,20 @@ mod tests {
         // Video control and pings are always fine (the host scales to the viewer's size).
         for m in [ClientMsg::Ping { client_time_us: 1 }, ClientMsg::RequestKeyframe, ClientMsg::ViewSize { view_w: 100, view_h: 100 }] {
             assert!(view.allows(Flow::FromViewer, &m.encode()));
+        }
+        // Every display at once: looking is allowed, and an envelope doesn't get anything past the check.
+        use crate::streams::{wrap, From, Msg};
+        for m in [Msg::Open { stream: 1, display: 7, view_w: 100, view_h: 100 }, Msg::Close { stream: 1 }, Msg::Focus { stream: 1 }] {
+            assert!(view.allows(Flow::FromViewer, &m.encode()), "{m:?}");
+            assert!(!view.allows(Flow::FromHost, &m.encode()), "{m:?}");
+        }
+        for m in [ClientMsg::RequestKeyframe, ClientMsg::ViewSize { view_w: 100, view_h: 100 }] {
+            assert!(view.allows(Flow::FromViewer, &wrap(1, &m.encode())));
+        }
+        assert!(full.allows(Flow::FromViewer, &wrap(1, &mv)) && !view.allows(Flow::FromViewer, &wrap(1, &mv)));
+        for m in [&key, &scroll, &wrap(2, &mv), &ClientMsg::Clipboard(clip()).encode(), &ClientMsg::File(offer(1)).encode()] {
+            assert!(!full.allows(Flow::FromViewer, &wrap(1, m)));
+            assert!(Msg::decode(&wrap(1, m), From::Viewer).is_none());
         }
         // ...but view only never changes the host's display mode.
         let pref = ClientMsg::SetDisplayPreference { mode: DISPLAY_PREF_RETINA }.encode();
