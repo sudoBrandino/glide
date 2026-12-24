@@ -228,7 +228,16 @@ public enum ManagedPermissions {
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
         case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
+        // §13: what is inside counts. Of what may be there, only the pointer needs control.
+        case let .stream(s):
+            return streamAllowed(s, p)
         }
+    }
+
+    /// A §13 message from the viewer: a mouse move in a StreamData is input like any other.
+    static func streamAllowed(_ m: StreamMessage, _ p: CloudPermissions) -> Bool {
+        guard case let .data(_, inner) = m else { return true }
+        return p.control || inner.first != 0x10
     }
 
     /// A §7 message, either way (same rule as Windows `Permissions::allows`, PROTOCOL.md §7.7):
@@ -307,6 +316,9 @@ public enum ManagedPermissions {
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
         case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
+        // §13: what is inside counts. Of what may be there, only the pointer needs control.
+        case let .stream(s):
+            return streamAllowed(s, p)
         }
     }
 
@@ -323,7 +335,7 @@ public enum ManagedPermissions {
         case .awayServer: return false
         case let .folder(f): return folderAllowed(f, p, fromViewer: false)
         case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
-             .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .hostState, .hostType, .udp:
+             .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .hostState, .hostType, .udp, .stream:
             return true
         }
     }

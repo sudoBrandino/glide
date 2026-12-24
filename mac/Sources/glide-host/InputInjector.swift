@@ -13,6 +13,10 @@ final class InputInjector {
     private var displayID: CGDirectDisplayID?
     /// Cached bounds of the active display; refreshed on `setDisplay` and display configuration changes.
     private var cachedBounds: CGRect?
+    /// The display the pointer was last moved on, if it isn't that one (§13), and the bounds of such
+    /// displays, cached as well.
+    private var pointerDisplay: CGDirectDisplayID?
+    private var otherBounds: [CGDirectDisplayID: CGRect] = [:]
     private var heldButtons = Set<UInt8>()
     private var heldKeys = Set<UInt16>()      // mac key codes
     private var heldSystemKeys = Set<Int32>()  // NX key types (media keys)
@@ -85,6 +89,7 @@ final class InputInjector {
         // from there (off the new display, or clamped to its edge).
         if displayID != id {
             liftPen()  // its contact belongs to the old display, too
+            pointerDisplay = nil
             lastPos = nil
         }
         displayID = id
@@ -95,8 +100,10 @@ final class InputInjector {
     func refreshDisplayBounds() {
         let id = displayID.flatMap { ActiveDisplay.isOnline($0) ? $0 : nil } ?? ActiveDisplay.current()
         let b = CGDisplayBounds(id)
-        if cachedBounds != b { lastPos = nil }
+        if cachedBounds != b || pointerDisplay != nil { lastPos = nil }
         cachedBounds = b
+        otherBounds = [:]
+        if let p = pointerDisplay, !ActiveDisplay.isOnline(p) { pointerDisplay = nil }
     }
 
     private var bounds: CGRect {
@@ -105,9 +112,18 @@ final class InputInjector {
         return cachedBounds!
     }
 
+    /// Of the display the pointer was last moved on.
+    private var pointerBounds: CGRect {
+        guard let id = pointerDisplay else { return bounds }
+        if let b = otherBounds[id] { return b }
+        let b = CGDisplayBounds(id)
+        otherBounds[id] = b
+        return b
+    }
+
     private var currentPos: CGPoint {
         if let p = lastPos { return p }
-        return CGEvent(source: nil)?.location ?? CGPoint(x: bounds.midX, y: bounds.midY)
+        return CGEvent(source: nil)?.location ?? CGPoint(x: pointerBounds.midX, y: pointerBounds.midY)
     }
 
     private func post(_ e: CGEvent?) {
@@ -118,9 +134,11 @@ final class InputInjector {
 
     // MARK: Mouse
 
-    func mouseMove(x: Float, y: Float) {
+    /// `display`: another one than the main stream's (§13).
+    func mouseMove(x: Float, y: Float, on display: CGDirectDisplayID? = nil) {
         guard !closed else { return }
-        let p = PointerMapping.point(x: x, y: y, in: bounds)
+        pointerDisplay = display
+        let p = PointerMapping.point(x: x, y: y, in: pointerBounds)
         let from = currentPos
         movePointer(to: p, dx: Double(p.x - from.x), dy: Double(p.y - from.y))
     }
@@ -129,7 +147,7 @@ final class InputInjector {
     /// display) while the event's delta carries the full motion, so games keep turning at the edge.
     func mouseDelta(dx: Int16, dy: Int16) {
         guard !closed else { return }
-        let p = PointerMapping.offset(currentPos, dx: CGFloat(dx), dy: CGFloat(dy), in: bounds)
+        let p = PointerMapping.offset(currentPos, dx: CGFloat(dx), dy: CGFloat(dy), in: pointerBounds)
         movePointer(to: p, dx: Double(dx), dy: Double(dy))
     }
 
