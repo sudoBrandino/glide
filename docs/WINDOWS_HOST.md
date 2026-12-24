@@ -342,6 +342,8 @@ Files and folders go both ways over the session's encrypted connection.
 - The title bar and the connection bar show how far a transfer is. ⌃⌥⇧X cancels it.
 - Nothing is overwritten: a second `a.txt` becomes `a (2).txt`. Every file is checked after it arrives, and
   marked as downloaded from the internet. Glide never opens received files.
+- While the PC is locked, ⌃⌥⇧V gets nothing: what was copied before the lock stays there until someone
+  unlocks the PC. A transfer that already runs goes on, and the PC still takes files.
 - Files copied by a program that marks them as private aren't sent, unless `"clipboard":
   {"syncConcealed": true}` is in the PC's `host.json`.
 - To turn it off on the Mac: Settings → General → **Exchange files with the other computer**. On the PC, set
