@@ -1,5 +1,8 @@
 import AppKit
 import CoreVideo
+import CryptoKit
+import Foundation
+import GlideCore
 import Testing
 @testable import glide_host
 
