@@ -15,6 +15,7 @@ $data = "$program\Data"
 $work = 'C:\secure-probe'
 $pipeA = '\\.\pipe\GlideSecureBroker'
 $pipeB = '\\.\pipe\GlideSecureService'
+$pipeC = '\\.\pipe\GlideSecureSetup'
 $begin = Get-Date
 $problems = [Collections.Generic.List[string]]::new()
 function Check([string]$What, $Good, $Detail = '') {
@@ -122,16 +123,21 @@ function Start-Both { Start-Service GlideSecureBroker; if (-not (Wait-For { Test
 function Stop-Both { Stop-Service GlideSecure -Force; if (-not (Wait-For { (Get-Service GlideSecure).Status -eq 'Stopped' -and (Get-Service GlideSecureBroker).Status -eq 'Stopped' })) { throw 'the services do not stop' } }
 function Get-Log { @(Get-WinEvent -FilterHashtable @{ LogName = 'Application', 'Glide Secure'; StartTime = $begin } -ErrorAction SilentlyContinue | Where-Object ProviderName -like 'GlideSecure*' | Sort-Object TimeCreated | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.ProviderName): $($_.Properties[0].Value)" }) }
 function Show-Log { '--- event log'; Get-Log; sc.exe query GlideSecure; sc.exe query GlideSecureBroker }
-# Keys at the lock screen, as from the PC's own keyboard. `$ is Enter.
-function Type-AtThePc([string]$Text) {
+# The probe as SYSTEM.
+function Probe-System([string]$Do) {
     $out = "$work\at-the-pc.txt"
     Remove-Item $out -ErrorAction SilentlyContinue
-    $a = New-ScheduledTaskAction -Execute "$work\secure-probe.exe" -Argument "$out at-the-pc $((Get-Process -Id $PID).SessionId) $Text"
+    $a = New-ScheduledTaskAction -Execute "$work\secure-probe.exe" -Argument "$out $Do"
     Register-ScheduledTask glidehere -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
     Start-ScheduledTask glidehere
     $null = Wait-For { (Test-Path $out) -and (Get-Content $out) -contains 'done' }
     Unregister-ScheduledTask glidehere -Confirm:$false
-    Check 'keys are pressed at the PC' ((Get-Content $out) -contains 'typed: 0') (Get-Content $out)
+    , @(Get-Content $out)
+}
+# Keys at the lock screen, as from the PC's own keyboard. `$ is Enter, ~ is Esc.
+function Type-AtThePc([string]$Text) {
+    $r = Probe-System "at-the-pc $((Get-Process -Id $PID).SessionId) $Text"
+    Check 'keys are pressed at the PC' ($r -contains 'typed: 0') $r
 }
 # A process that hangs.
 Add-Type -Namespace Win -Name Nt -MemberDefinition @'
@@ -268,6 +274,15 @@ try {
             $r = Probe $who 'serve', $p, '1'
             Check "$who can't serve $p" ($r[0] -like 'refused*') $r
         }
+    }
+    # The set-up window's pipe.
+    foreach ($who in 'user', 'there') {
+        $r = Probe $who 'open', $pipeC
+        Check "$who at pipe C: nothing" ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
+    }
+    foreach ($who in 'user', 'admin') {
+        $r = Probe $who 'serve', $pipeC, '1'
+        Check "$who can't serve pipe C" ($r[0] -like 'refused*') $r
     }
     $r = Probe there 'open-own', $env:COMPUTERNAME
     Check 'pipe A over the network' (-not ($r -match 'allowed')) $r
@@ -514,11 +529,98 @@ try {
     $k = @(Get-Content "$work\key.txt" -ErrorAction SilentlyContinue)
     Check 'the program for the key starts by its full path' ($r -contains 'press: allowed' -and $k -contains "path $program\secure-probe.exe") ($r + $k)
     Check 'as the user at the screen, without the rights of an administrator' ($k -contains "account $admin" -and $k -contains 'elevated 0, administrator 0, level 0x2000')
+    Check "an administrator's ordinary programs can't begin a set-up" ($k -contains 'the set-up pipe: refused 0x80070005') $k
     Check 'it is handed no handles down' ($r -contains 'a handle to hand down: true' -and $k -contains 'handed down: false')
     Check 'it starts nothing itself' ($k -contains 'starts another program: false')
     $ms = [int][regex]::Match($r -join "`n", 'ms (\d+)').Groups[1].Value
     Check 'it is ended when it takes too long' ($ms -ge 1400 -and $ms -le 4000 -and -not $left.Count -and $k -notcontains 'still there') "$ms ms, left: $($left.Count)"
     Remove-Item "$program\secure-probe.exe"
+
+    # ---- set-up: a viewer gets on the list ----
+
+    Stop-Both
+    Remove-Item "$data\viewers.json"
+    Start-Both
+    $six = (Probe admin 'public', '6')[0]
+    New-Item -ItemType Directory "$work\pics\setup" | Out-Null
+    $answers = "$work\pics\setup"
+    function Get-Allowed { if (Test-Path "$data\viewers.json") { , @((Get-Content "$data\viewers.json" -Raw | ConvertFrom-Json).viewers) } else { , @() } }
+    # A viewer that asks, and its code.
+    function Start-Pairing {
+        $p = Start-Probe admin 'pair', '6', '100', $answers
+        $null = Wait-For { (Peek-Probe $p) -match '^code|AuthResult|^end' }
+        $p
+    }
+    function Get-Code($P) { [int][regex]::Match((Peek-Probe $P) -join "`n", '(?m)^code (\d+)').Groups[1].Value }
+    function Say-Code([int]$Code) { [IO.File]::WriteAllText("$answers\code", "$Code") }
+    $p = Start-Pairing
+    Check 'without the window at the PC nobody can ask' (-not ((Peek-Probe $p) -match '^code') -and (Peek-Probe $p) -match 'AuthResult') (Peek-Probe $p)
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+    $w = Start-Probe admin 'window', '200', $answers
+    Check 'the window opens set-up, for the account that Windows names' (Wait-For { (Peek-Probe $w) -contains "ready for $(whoami)" }) (Peek-Probe $w)
+    Check 'the program of this account hears that' ((Probe admin 'status')[0] -eq 'list, set-up is open: ') (Probe admin 'status')
+    Check "the other account's doesn't" ((Probe there 'status')[0] -eq 'list: ') (Probe there 'status')
+    $r = Probe admin 'window', '3', $answers
+    Check 'a second window gets nothing' ($r[0] -like 'no set-up:*') $r
+
+    # A wrong code.
+    $p = Start-Pairing
+    $code = Get-Code $p
+    Check 'the window hears who asks' (Wait-For { (Peek-Probe $w) -contains '1 asks: Mac 6' }) (Peek-Probe $w)
+    Say-Code (($code + 1) % 1000000)
+    Check 'a wrong code ends the attempt' (Wait-For { (Peek-Probe $w) -match 'Failed.*n: 1.*WrongCode' }) (Peek-Probe $w)
+    Check 'and the viewer hears that' (Wait-For { (Peek-Probe $p) -match 'AuthResult\([1-9]' }) (Peek-Probe $p)
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+    Check 'the window never hears the code' (-not (((Peek-Probe $w) -join ' ') -match "\b0*$code\b")) ''
+
+    # The right one, then the comparison on the Ctrl+Alt+Del screen.
+    $look = { param($Name) Probe-System "look $((Get-Process -Id $PID).SessionId) $answers\$Name.bmp" }
+    $p = Start-Pairing
+    $null = Wait-For { (Peek-Probe $w) -contains '2 asks: Mac 6' }
+    $r = & $look 'before'
+    Check 'before the code was typed, Glide shows nothing on the protected desktop' ($r -contains "no window of Glide's") $r
+    Say-Code (Get-Code $p)
+    Check 'the right code' (Wait-For { (Peek-Probe $w) -match 'Compare.*n: 2' }) (Peek-Probe $w)
+    Set-ItemProperty $uac SoftwareSASGeneration 1
+    $null = Probe-System 'attention'
+    $good = Wait-For { (& $look 'compare') -match "^Glide's window: \d{3}" }
+    # When the screen has come to rest.
+    Start-Sleep 1
+    $r = & $look 'compare'
+    Check 'the Ctrl+Alt+Del screen shows a code' ($good -and $r -match "^Glide's window: \d{3}") ($r + (Peek-Probe $w))
+    Check 'nobody is allowed yet' (-not (Get-Allowed).Count)
+    Type-AtThePc '~'
+    $good = Wait-For { (& $look 'after') -contains "no window of Glide's" }
+    Check 'after Esc it is gone' $good
+    Check 'and set-up goes on' ((Probe admin 'status')[0] -eq 'list, set-up is open: ') (Peek-Probe $w)
+    # The person says no on the viewer.
+    New-Item "$answers\no" | Out-Null
+    Check 'codes that differ: no' (Wait-For { (Peek-Probe $w) -match 'Failed.*n: 2.*NotConfirmed' }) (Peek-Probe $w)
+    Check 'and nobody is on the list' (-not (Get-Allowed).Count -and (Probe admin 'status')[0] -eq 'list, set-up is open: ')
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+
+    $p = Start-Pairing
+    $null = Wait-For { (Peek-Probe $w) -contains '3 asks: Mac 6' }
+    Say-Code (Get-Code $p)
+    $null = Wait-For { (Peek-Probe $w) -match 'Compare.*n: 3' }
+    New-Item "$answers\yes" | Out-Null
+    Check 'codes that are the same: the viewer is allowed' (Wait-For { (Peek-Probe $w) -match 'Done.*n: 3' }) (Peek-Probe $w)
+    Check 'and connected at once' (Wait-For { (Peek-Probe $p) -match 'screen Desktop Control None' }) (Peek-Probe $p)
+    $r = Get-Allowed
+    Check 'the file has it with its key and account, and only what the person chose' ($r.Count -eq 1 -and $r[0].key -eq $six -and $r[0].account -eq $admin -and $r[0].name -eq 'Mac 6' -and $r[0].lock -and -not $r[0].prompts) ($r | ConvertTo-Json -Compress)
+    Check 'the file still belongs to SYSTEM' ((Get-Acl "$data\viewers.json").Owner -eq 'NT AUTHORITY\SYSTEM') (Get-Acl "$data\viewers.json").Owner
+    Check 'then set-up is closed' ((Wait-For { $w.Process.HasExited }) -and (Probe admin 'status')[0] -eq "list: Mac 6 $six") (Probe admin 'status')
+    Check 'the event log says who allowed it' ((Get-Log) -match 'Mac 6' -and (Get-Log) -match $admin) (Get-Log)
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+
+    # The window goes while a viewer asks.
+    $w = Start-Probe admin 'window', '200', $answers
+    $null = Wait-For { (Peek-Probe $w) -match 'ready' }
+    $p = Start-Pairing
+    $w.Process.Kill()
+    Check 'without its window set-up ends' (Wait-For { (Probe admin 'status')[0] -like 'list: *' }) (Probe admin 'status')
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+    Remove-ItemProperty $uac SoftwareSASGeneration
 
     # ---- the lock screen, last: the tests before it need the desktop ----
 
@@ -528,7 +630,6 @@ try {
     $list = @{ version = 1; viewers = @((& $line $one $admin 1), $no) } | ConvertTo-Json -Depth 4
     [IO.File]::WriteAllText("$data\viewers.json", $list)
     Start-Both
-    New-Item -ItemType Directory "$work\pics" | Out-Null
     $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     $null = Wait-For { (Peek-Probe $v) -match 'Desktop' }
     Check 'the helper confirmed the desktop, and is gone' (Wait-For { -not (Get-Helper).Count } 3)
@@ -540,8 +641,11 @@ try {
     Set-LocalUser -Name $env:USERNAME -Password $password
     if (-not [Win.Nt]::CapsLock()) { [Win.Nt]::PressCapsLock() }
     Check 'Caps Lock is on' (Wait-For { [Win.Nt]::CapsLock() } 3)
+    $w = Start-Probe admin 'window', '30', $answers
+    $null = Wait-For { (Peek-Probe $w) -match 'ready' }
     rundll32.exe user32.dll,LockWorkStation
     $good = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
+    Check 'locking ends a set-up' (Wait-For { (Peek-Probe $w) -match 'Closed\(NotAtThePc\)' }) (Peek-Probe $w)
     $r = Peek-Probe $v
     $screens = @($r -match ' screen ' -replace '^\d+ ')
     # Server has its clock on the sign-in screen itself, so there is a picture of it at once.
