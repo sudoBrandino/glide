@@ -29,6 +29,8 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         }
         Ok(Role::Session(a) | Role::Viewer(a)) => crate::viewer_main::main(a),
         Ok(Role::HostAgent(a)) => crate::host_main::main(a),
+        #[cfg(target_os = "linux")]
+        Ok(Role::HostCommand(a)) => crate::linux::host_command::main(&a),
         #[cfg(windows)]
         Ok(Role::Sessions) => crate::win::glide_app::query_sessions(),
         #[cfg(windows)]

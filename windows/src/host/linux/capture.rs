@@ -82,6 +82,8 @@ pub enum Outcome {
     Ready,
     /// The buffer no longer fits: read the new constraints.
     Constraints,
+    /// The session is over, although the desktop didn't say so.
+    Stopped,
     Failed,
 }
 
@@ -101,6 +103,7 @@ impl FrameState {
             }
             Event::Ready => self.outcome = Some(Outcome::Ready),
             Event::Failed { reason: WEnum::Value(FailureReason::BufferConstraints) } => self.outcome = Some(Outcome::Constraints),
+            Event::Failed { reason: WEnum::Value(FailureReason::Stopped) } => self.outcome = Some(Outcome::Stopped),
             Event::Failed { .. } => self.outcome = Some(Outcome::Failed),
             _ => {}
         }
@@ -174,8 +177,8 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn new(cursor: Arc<CursorMode>, active: Arc<Activity>) -> Result<Capture, String> {
-        let Setup { conn, globals, output } = Setup::new()?;
+    pub fn new(display: Option<&str>, cursor: Arc<CursorMode>, active: Arc<Activity>) -> Result<Capture, String> {
+        let Setup { conn, globals, output } = Setup::new(display)?;
         let mut q = conn.new_event_queue::<State>();
         let qh = q.handle();
         let need = |e: wayland_client::globals::BindError| format!("this desktop has no screen capture for programs ({e})");
@@ -290,7 +293,7 @@ impl Capture {
                         wait(&mut self.q, &mut self.state, Duration::from_millis(100), None)?;
                         return Err(self.changed().unwrap_or_else(|| "the display changed".into()));
                     }
-                    Outcome::Failed => return Err("the desktop couldn't copy the picture".into()),
+                    Outcome::Stopped | Outcome::Failed => return Err("the desktop couldn't copy the picture".into()),
                 }
             }
             let left = end.saturating_duration_since(Instant::now());

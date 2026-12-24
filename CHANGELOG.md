@@ -18,6 +18,35 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
+- Mac, controlling a PC: send files and folders by dropping them on the session, and get the files copied on
+  the PC with ⌃⌥⇧V. Both are also under **Controls → Files**. They land in the *Glide* folder in
+  Downloads. A Windows PC that controls another PC can do this too, and can paste the other PC's
+  copied files into any folder. Needs this version on both computers.
+- Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
+  names and contents only when something there pastes them. Needs this version on both computers.
+
+### Changed
+
+- Mac, controlling a PC: the picture travels over UDP now, as it already does when a PC controls a Mac, so
+  a lost packet no longer freezes it for a moment. That helps most over Wi-Fi and Tailscale. The bitrate
+  follows what the network can carry, and where UDP doesn't get through, the picture uses TCP as before.
+  Needs this version on both computers.
+- Mac, controlling a PC: ⌃⌥⇧V and ⌃⌥⇧X are session shortcuts now and are no longer sent to the PC.
+
+## [0.9.6] - 2026-12-24
+
+The Windows app has a new look, in every window. Controlling a PC from a Mac now has sound, a shared
+clipboard, a choice of the PC's monitors, and a mouse for games. Computers that run Omarchy can be
+controlled too, as a first preview. Protocol version 2 is unchanged.
+
+### Added
+
+- Preview: Glide can share a Linux computer that runs [Omarchy](https://omarchy.org) (Arch with
+  Hyprland): picture, keyboard, mouse, clipboard and sound. With several monitors, the other computer
+  chooses which one it sees, if it can do that for PCs. You build and install it as a package, turn
+  it on with `glide host on`, and from then on it starts when you log in. So far it has run only in a
+  virtual machine with a test viewer, not yet with the Mac or Windows app.
+  [How to set it up, and what doesn't work yet](docs/LINUX_HOST.md).
 - Mac, controlling a PC with several monitors: choose which one you see, under **Controls → Display** or
   with ⌃⌥⇧→ and ⌃⌥⇧←. Before, it was always the main one. The Mac remembers your choice for each
   computer. If the monitor is unplugged, you get the main one until it's back. Needs this version on
@@ -27,13 +56,7 @@ changed for them, not how. Delete empty subsections when the release is cut.
   on both computers.
 - Mac, controlling a PC: copy on one computer and paste on the other, text and images, both ways.
   Passwords from password managers aren't sent unless you turn that on in Settings → General.
-  **Controls → Clipboard Sync** turns all of it off. Needs this version on both computers.
-- Mac, controlling a PC: send files and folders by dropping them on the session, and get the files copied on
-  the PC with ⌃⌥⇧V. Both are also under **Controls → Files**. They land in the *Glide* folder in
-  Downloads. A Windows PC that controls another PC can do this too, and can paste the other PC's
-  copied files into any folder. Needs this version on both computers.
-- Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
-  names and contents only when something there pastes them. Needs this version on both computers.
+  **Controls → Clipboard Sync** turns it off. Needs this version on both computers.
 - Mac, controlling a PC: a relative mouse for games and 3D programs, under **Controls → Input** or with
   ⌃⌥⇧G. The view keeps turning instead of stopping at the edge of the picture. Needs this version on
   both computers.
@@ -45,12 +68,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Mac, controlling a PC: the log says how a session went, for example its delays, frame rate and why it
   ended. It has no names of files, no clipboard contents and nothing you type.
-- Mac, controlling a PC: the picture travels over UDP now, as it already does when a PC controls a Mac, so
-  a lost packet no longer freezes it for a moment. That helps most over Wi-Fi and Tailscale. The bitrate
-  follows what the network can carry, and where UDP doesn't get through, the picture uses TCP as before.
-  Needs this version on both computers.
-- Mac, controlling a PC: ⌃⌥⇧→, ⌃⌥⇧←, ⌃⌥⇧G, ⌃⌥⇧A, ⌃⌥⇧V and ⌃⌥⇧X are session shortcuts now and are no
-  longer sent to the PC.
+- Mac, controlling a PC: ⌃⌥⇧→, ⌃⌥⇧←, ⌃⌥⇧G and ⌃⌥⇧A are session shortcuts now and are no longer sent
+  to the PC.
 - Windows: the computer list is a new, modern window with Glide's own look. It follows Windows'
   dark or light mode, contrast themes and "Animation effects", and stays sharp at every scale.
   - Each computer has its own button: **Connect**, **Pair**, or **Cancel** while it is connecting.
@@ -77,6 +96,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
     same one, is gone. Every keyboard
     shortcut is the same and is still shown beside its entry.
   - The menus of the icon beside the clock match.
+- Windows, controlling a PC or a Linux computer: Ctrl+C, Ctrl+V and the other shortcuts now arrive as they
+  are. Before, Ctrl arrived as the Windows key unless you turned "Ctrl as Command" off. The Glide menu also
+  leaves out what only a Mac has (*Mac display mode*, *Send to Mac*), and texts no longer say "the Mac".
+  Needs this version on both computers.
 
 ### Fixed
 
@@ -91,13 +114,26 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - When a PC you control shows an administrator prompt or its lock screen, the other computer now says
   which of the two it is. In 0.9.5 it only said that the PC is showing a protected screen. Needs this
   version on the PC only.
-- The logs no longer name the files you send or receive, only how many and how large they are. Earlier
-  versions wrote the names to the logs on your own computers, although the privacy policy said they
-  didn't. Nothing was uploaded. To remove the old names, quit Glide and delete
-  `~/Library/Logs/glide-host.log` and `glide-host.log.1` on the Mac, and `*.log` and `*.log.1` in
-  `%LOCALAPPDATA%\Glide` on the PC.
-- The PC's log no longer says which key was still held down when a session ended.
-- Uninstalling with `--purge` (Homebrew: `--zap`, Windows: `-Purge`) also removes all logs.
+- Windows, controlling another computer: while Glide was connected, copying could hang the program you
+  copied in for a second and fail with a message about the clipboard. Glide now waits until the program
+  is done.
+- When a PC you control is locked and shows the clock, nothing you type is sent there any more. Before,
+  the first keys of a password could still arrive on the PC's normal desktop. Needs this version on the
+  PC only.
+- The logs no longer name the files you send or receive, only how many and how large they are. A PC's log
+  no longer says which keys were still held down when a session ended. Earlier versions wrote both to the
+  logs on your own computers, and for file names the privacy policy said they didn't. Nothing was uploaded.
+  - To remove what is there, quit Glide and delete `~/Library/Logs/glide-host.log` and `glide-host.log.1`
+    on the Mac, and `*.log` and `*.log.1` in `%LOCALAPPDATA%\Glide` on the PC.
+  - Removing Glide together with its data (`--purge`, Homebrew `--zap`, Windows `-Purge`) left the older
+    log file behind. Now it goes too.
+
+### Security
+
+- Windows and Mac, controlling another computer: the names it gives itself and its monitors are cleaned of
+  control characters before Glide shows them, and cut to 128 characters. That includes computer names that
+  earlier versions saved, and those that come from Tailscale.
+- The host on Windows and Linux with `--test-mode` no longer logs which keys the other computer sends.
 
 ## [0.9.5] - 2026-12-23
 
@@ -1406,7 +1442,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.5...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.6...HEAD
+[0.9.6]: https://github.com/sudoBrandino/glide/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/sudoBrandino/glide/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/sudoBrandino/glide/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/sudoBrandino/glide/compare/v0.9.2...v0.9.3

@@ -83,7 +83,7 @@ jobs:
               all="$(diff_rc)"
               changelog="$(diff_rc CHANGELOG.md)"
               not_windows="$(diff_rc . "${neither[@]}" ':!windows/' \
-                ':!packaging/windows/' ':!install.ps1')"
+                ':!packaging/windows/' ':!packaging/linux/' ':!install.ps1')"
               not_mac="$(diff_rc . "${neither[@]}" ':!mac/' ':!packaging/macos/' \
                 ':!packaging/mdm/' ':!packaging/homebrew/' ':!install.sh')"
               msix_diff="$(diff_rc packaging/windows/msix/ packaging/windows/build-msix.ps1 \
@@ -159,7 +159,8 @@ jobs:
           tools/test-release-verify.sh  # the release's exact package inventory
           # shellcheck disable=SC2016  # the PowerShell is single-quoted on purpose
           for PS_FILE in install.ps1 packaging/windows/build-msi.ps1 packaging/windows/build-msix.ps1 \
-              windows/tests/planted-dlls.ps1 windows/tests/repair-unelevated.ps1; do
+              windows/tests/planted-dlls.ps1 windows/tests/repair-unelevated.ps1 windows/tests/release-files.ps1 \
+              windows/tests/secure-services.ps1; do
             PS_FILE="$PS_FILE" pwsh -NoProfile -Command '$e = $null; [void][Management.Automation.Language.Parser]::ParseFile("$PWD/$env:PS_FILE", [ref]$null, [ref]$e); if ($e) { $e | ForEach-Object { "{0}: {1}" -f $_.Extent.StartLineNumber, $_.Message }; exit 1 }'
           done
           pwsh -NoProfile -File packaging/windows/build-msix.ps1 -TestStoreVersions  # the MSIX version table
@@ -271,6 +272,24 @@ jobs:
         run: |
           cargo build --locked --features linux-desktop --bin Glide
           ldd target/debug/Glide | tee /dev/stderr | grep -q libavcodec || { echo "::error::not linked to FFmpeg"; exit 1; }
+      - name: The service file is valid
+        run: |
+          install -m755 target/debug/Glide /usr/bin/glide
+          # Unknown settings are only warnings: fail on any line about this file.
+          systemd-analyze verify ../packaging/linux/glide-host.service 2>&1 | tee /tmp/verify
+          ! grep glide-host.service /tmp/verify
+      - name: The Arch package builds and installs
+        working-directory: packaging/linux/arch
+        run: |
+          rm /usr/bin/glide
+          useradd -m builder && chown -R builder "$GITHUB_WORKSPACE"
+          runuser -u builder -- env BUILDDIR=/tmp/build PKGDEST=/tmp/out makepkg --noconfirm
+          pacman -U --noconfirm /tmp/out/glide-remote-desktop-*.pkg.tar.zst
+          pacman -Ql glide-remote-desktop
+          test -f /usr/lib/systemd/user/glide-host.service
+          # Tied to this FFmpeg: pacman must refuse the next one until Glide is built for it.
+          pacman -Qi glide-remote-desktop | grep -E 'libavcodec\.so=[0-9]+-64'
+          glide --version | grep -F "$(cat ../../../VERSION)"
 
   # Rust viewer: platform-independent unit tests on Linux, plus the MinGW cross-build of the exe.
   rust:
@@ -317,7 +336,9 @@ jobs:
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings
-          cargo clippy --locked --lib --features secure-screens -- -D warnings  # not in releases yet
+          # Not in releases yet.
+          cargo clippy --locked --lib --features secure-screens -- -D warnings
+          cargo clippy --locked --lib --bin glide-secure --example secure-probe --features secure-screens --target x86_64-pc-windows-gnu -- -D warnings
       # Stamped with the commit like a release (version.rs COMMIT), so `Glide.exe --version` on a
       # test PC names the build it came from.
       - name: Cross-build Glide.exe and the forwarders glide-client.exe, glide-host.exe (x86_64-pc-windows-gnu)
@@ -364,6 +385,25 @@ jobs:
           path: windows/target/x86_64-pc-windows-gnu/release/glide-host.exe
           if-no-files-found: error
           retention-days: 14
+      # Not in releases yet (docs/design/SECURE_DESKTOP.md): built after the programs above are uploaded, for
+      # the job `secure` only. The name doesn't fit the pattern that the MSI is made from.
+      - name: Cross-build the services of secure screens and their test program
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-gnu --features secure-screens --bin glide-secure --example secure-probe
+          cd target/x86_64-pc-windows-gnu/release
+          mkdir secure && mv glide-secure.exe examples/secure-probe.exe secure
+          # What runs as SYSTEM has no network, graphics, sound or shell code. (oleaut32: the `windows` crate
+          # fetches the text of Windows' errors with it.)
+          x86_64-w64-mingw32-objdump -p secure/glide-secure.exe | sed -n 's/.*DLL Name: //p' | tr '[:upper:]' '[:lower:]' | sort | tee needs.txt
+          if grep -vxE 'kernel32.dll|ntdll.dll|advapi32.dll|oleaut32.dll|bcryptprimitives.dll|msvcrt.dll|api-ms-win-(core|crt)-[a-z0-9-]+.dll' needs.txt; then
+            echo "::error::glide-secure.exe is linked to more than it needs (above)"; exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: secure-screens-test
+          path: windows/target/x86_64-pc-windows-gnu/release/secure/
+          if-no-files-found: error
+          retention-days: 3
 
   # Native Windows build (MSVC) + tests, and a smoke run of --probe (no GPU decoder on the runner,
   # so only check that it runs and exits cleanly; the decode verdict is informational).
@@ -483,6 +523,26 @@ jobs:
       - shell: pwsh
         run: windows\tests\planted-dlls.ps1 -Dir out\windows
 
+  # The services of secure screens, installed and attacked as a standard user. Not in releases yet.
+  secure:
+    permissions:
+      contents: read
+    name: Secure screens (services, pipes and files on Windows)
+    needs: [changes, rust]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.rust.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: secure-screens-test
+          path: out/secure
+      - shell: pwsh
+        run: windows\tests\secure-services.ps1 -Dir out\secure
+
   # The finished programs and the MSI made of them have nothing that isn't released yet. The release
   # workflow asks the same of the files it publishes.
   msi:
@@ -558,7 +618,7 @@ jobs:
     permissions: {}
     name: CI OK
     if: always()
-    needs: [changes, vectors, mac, rust, linux, windows, planted, msi, msix]
+    needs: [changes, vectors, mac, rust, linux, windows, planted, secure, msi, msix]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

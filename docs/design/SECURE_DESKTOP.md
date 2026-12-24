@@ -100,7 +100,14 @@ session on the word "desktop". While an allowed Mac is connected, the service ch
 second whether that session is locked, and whether `consent.exe` or `LogonUI.exe` runs in it. If so, it
 starts the helper, which sees the desktop itself. The broker reports the desktop only if the service finds
 neither, or the helper sees that the normal desktop is back. What the agent says never counts for that, and
-if a check fails, the screen counts as unknown. *(CI in stage 2.)*
+if a check fails, the screen counts as unknown. The service reports every look, not only changes, and the
+broker takes a report that is older than two seconds as "unknown": a service that hangs leaves no old "desktop"
+standing while a prompt opens. Writing to the disk has its own thread, so a slow disk doesn't stop the looking.
+*(CI in stage 2.)*
+
+The two program names can miss another program on the secure desktop. So the helper checks the name of the desktop
+itself before anything can be typed, and a program there that it doesn't know makes the screen unknown, never the
+desktop. *(Part 2.)*
 
 **A locked session never counts as the desktop**, whatever the helper sees: Windows draws the lock screen's
 clock on the normal desktop. If the broker reported the desktop then, the first keys of a password typed at
@@ -240,12 +247,24 @@ waiting times make that hard to use, but don't exclude it.
 - Who is at the other end is read from its **token**, never from a pipe's process ID, which a program can
   fake ([Project Zero](https://projectzero.google/2019/09/windows-exploitation-tricks-spoofing.html)). A
   client that doesn't let its token be read is refused.
-- Pipe A accepts local signed-in users only, rejects remote clients, limits size and rate, and allows
-  one connection per session. Session and account come from the client's token, not from the message.
-  Its commands are listed below.
+- Pipe A accepts local signed-in users only, rejects remote clients, and limits size and rate. A session has
+  at most four connections and one allowed Mac at a time. Session and account come from the client's token,
+  not from the message. Its commands are listed below.
+  The broker always keeps one instance, so nobody can take the name while it runs, and it cuts off whoever
+  doesn't leave. Programs check that the broker's account owns the pipe before they believe it.
+  *Before a release:* one pipe for each session, open to that session's account only. With one pipe for all,
+  a program of another account that connects without a pause can keep the real agent out.
 - Pipe B accepts the broker's service account only. The service sets SYSTEM as its owner explicitly, and
   the broker checks that.
   The service creates the pipe as its first instance, or not at all.
+- **A client that keeps its end doesn't keep the name of the pipe** when the server crashes or stops, whatever
+  Microsoft's page on pipe instances suggests. Tested on Windows Server 2022 and 2025, alone and with both
+  services *(CI in stage 2)*, so a server that starts again gets its name.
+- **A viewer that was taken off the list** loses access at once. The answer is "removed" only when the file
+  is written; until then the list still shows it, and the service tries again, at the latest when it stops.
+- **What the service reports about a screen counts for one connection of one Mac.** Each gets a new number,
+  and the service repeats it. A report for the Mac before, or one that was on its way when the Mac changed,
+  says nothing. Until the service has looked for this one, the screen is unknown.
 - The set-up window talks to the service over a third pipe that accepts elevated administrators only.
 - Shared memory has no name. The service hands its handle to the two processes that need it, and gives
   it an access list when creating it: the broker may only read. Without a list, a read-only handle
@@ -262,7 +281,8 @@ waiting times make that hard to use, but don't exclude it.
 | `Remove(Mac)`, `RemoveAll` | takes a Mac, or all of them, off the list of the caller's own account |
 
 `Remove` is what makes "turn it off without an administrator" possible (R7). The broker passes it to
-the service, which deletes the entry and ends a running connection of that Mac. It can only ever
+the service, which deletes the entry and ends a running connection of that Mac. If the file can't be written,
+the entry is gone all the same, the answer says so, and the service tries again until it is. It can only ever
 reduce access:
 - There is no command to add a Mac, change a permission or undo a removal. Those exist only in the
   elevated set-up window, on a separate pipe that accepts administrators only.

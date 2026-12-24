@@ -232,6 +232,9 @@ struct Control {
     select: Mutex<Vec<u32>>,
     /// About the UDP path.
     udp: Mutex<Vec<FromViewer>>,
+    /// The viewer can't use the screen this computer shows: nothing it presses or types is passed on.
+    /// Most such screens refuse input themselves, but at the clock of the lock screen Windows takes it.
+    no_input: AtomicBool,
 }
 
 /// SelectDisplay or UDP path messages waiting for the video loop; a viewer sending more is flooding.
@@ -379,6 +382,8 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         fps: AtomicU32::new(fps),
         select: Mutex::default(),
         udp: Mutex::default(),
+        // Before the first message is read, in case the PC is locked now.
+        no_input: AtomicBool::new(!ScreenState::new(P::LOCK_USABLE).usable(platform.screen())),
     });
     let input = platform.input(&out);
     if hello.codec_caps & crate::protocol::CAP_INPUT_EXT != 0 && input.caps() != 0 {
@@ -420,6 +425,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         full_kbps: 0,
         path_kbps: None,
         built: Instant::now(),
+        picks: 0,
     };
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
@@ -503,7 +509,13 @@ fn receive<I: InputSink, C: ClipboardTask>(
             }
         };
         match dispatch_permitted(&pt, perms.as_ref()) {
-            Ok(Action::Input(ev)) => input.lock().unwrap_or_else(|e| e.into_inner()).handle(&ev),
+            Ok(Action::Input(ev)) => {
+                let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
+                // Read with `input` locked: `check_screen` sets it that way, before it releases what is held.
+                if ev.only_releases() || !control.no_input.load(Ordering::SeqCst) {
+                    input.handle(&ev);
+                }
+            }
             Ok(Action::Pong { client_time_us }) => {
                 let _ = tx.send_plaintext(&HostMsg::Pong { client_time_us, host_time_us: now_us() }.encode());
             }
@@ -622,6 +634,8 @@ struct Video<P: Platform> {
     path_kbps: Option<u32>,
     /// When the encoder was built.
     built: Instant,
+    /// How often the viewer picked a display.
+    picks: u32,
 }
 
 impl<P: Platform> Video<P> {
@@ -684,6 +698,10 @@ impl<P: Platform> Video<P> {
         let msg = self.screen.observe(shows, now);
         if shows != before {
             log(&format!("session {}: this PC shows {}", self.id, shows.describe()));
+            {
+                let _input = input.lock().unwrap_or_else(|e| e.into_inner());
+                self.control.no_input.store(!self.screen.usable(shows), Ordering::SeqCst);
+            }
             if shows == Screen::Desktop {
                 self.capture_retry = None;
                 // Also when capture never stopped: what was held then is released now.
@@ -724,7 +742,10 @@ impl<P: Platform> Video<P> {
         }
         self.displays_checked = Some(now);
         for id in picked {
-            log(&format!("session {}: the viewer picked display {id}", self.id));
+            self.picks += 1;
+            if self.picks <= 20 || self.picks.is_power_of_two() {
+                log(&format!("session {}: the viewer picked display {id}", self.id));
+            }
             msgs.extend(d.select(id));
             self.switch_failures = 0;
             self.capture_retry = None;
@@ -1501,6 +1522,35 @@ mod tests {
         v.join();
     }
 
+    /// Windows would take input at the clock, so the host itself has to refuse it: this viewer doesn't
+    /// know `HostState`, and one that does may have sent a key before it heard.
+    #[test]
+    fn nothing_typed_at_the_lock_screen_arrives() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        v.frame();
+        let mut want = vec![InputEvent::ReleaseAll];
+        // As Windows locks: at first it isn't clear which screen that is. It can be unclear later too.
+        for (usage, s) in [(4, Screen::Protected), (5, Screen::LockClock), (6, Screen::Lock), (7, Screen::Protected), (8, Screen::LockClock)] {
+            desk.desk().screen = Some(s);
+            let n = desk.desk().retries;
+            desk.wait("two more looks at the screen", |d| d.retries >= n + 2);
+            v.send(ClientMsg::Key { hid_usage: usage, down: true });
+            v.send(ClientMsg::MouseButton { button: 0, down: true });
+            v.send(ClientMsg::Key { hid_usage: usage, down: false });
+            want.push(InputEvent::Key { usage, down: false });
+            desk.wait("the release", |d| d.input.last() == want.last());
+            assert_eq!(desk.desk().input, want, "{s:?}");
+        }
+        desk.desk().screen = None;
+        desk.wait("the desktop", |d| d.recovered == 1);
+        v.send(ClientMsg::Key { hid_usage: 4, down: true });
+        desk.wait("the next key", |d| d.input.last() == Some(&InputEvent::Key { usage: 4, down: true }));
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
     /// The viewer doesn't have to say anything, and needn't know `HostState`.
     #[test]
     fn a_screen_that_refuses_input_releases_what_is_held_once() {
@@ -1542,11 +1592,18 @@ mod tests {
     fn managed_clipboards_follow_the_permissions_and_are_recorded() {
         use crate::cloud::{Direction, Permissions};
         let (to_host, to_viewer) = (("to_host", 6), ("to_viewer", 4));
-        for (clipboard, want) in [(Direction::Both, vec![to_viewer, to_host]), (Direction::ToHost, vec![to_host]), (Direction::ToViewer, vec![to_viewer]), (Direction::Off, vec![])] {
+        for (control, clipboard, want) in [
+            (true, Direction::Both, vec![to_viewer, to_host]),
+            (true, Direction::ToHost, vec![to_host]),
+            (true, Direction::ToViewer, vec![to_viewer]),
+            (true, Direction::Off, vec![]),
+            // View only: nothing toward the host, whatever the clipboard permission says.
+            (false, Direction::Both, vec![to_viewer]),
+        ] {
             let desk = Fake::default();
             desk.desk().copied_here = Some("here".into());
             let queue = Arc::new(AuditQueue::default());
-            let perms = Permissions { control: true, clipboard, ..Permissions::default() };
+            let perms = Permissions { control, clipboard, ..Permissions::default() };
             let mut v = Viewer::with(&desk, CAP_H264_420 | CAP_CLIPBOARD, Some(grant(perms)), Some(queue.clone()));
             v.config();
             v.send(ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("viewer".into()), png: None }));
@@ -1559,9 +1616,9 @@ mod tests {
                     _ => {}
                 }
             }
-            assert_eq!(got, if clipboard.to_viewer() { vec!["here"] } else { vec![] }, "{clipboard:?}");
+            assert_eq!(got, if clipboard.to_viewer() { vec!["here"] } else { vec![] }, "control {control}, {clipboard:?}");
             let copied = desk.desk().copied.clone();
-            assert_eq!(copied, if clipboard.to_host() { vec!["viewer"] } else { vec![] }, "{clipboard:?}");
+            assert_eq!(copied, if control && clipboard.to_host() { vec!["viewer"] } else { vec![] }, "control {control}, {clipboard:?}");
             v.stop.store(true, Ordering::SeqCst);
             v.join();
             let events = crate::cloud::audit::tests::take(&queue);
@@ -1573,7 +1630,7 @@ mod tests {
                     (e["detail"]["direction"].as_str().unwrap().to_string(), e["detail"]["bytes"].as_u64().unwrap())
                 })
                 .collect();
-            assert_eq!(events.iter().map(|(d, n)| (d.as_str(), *n)).collect::<Vec<_>>(), want, "{clipboard:?}");
+            assert_eq!(events.iter().map(|(d, n)| (d.as_str(), *n)).collect::<Vec<_>>(), want, "control {control}, {clipboard:?}");
         }
     }
 

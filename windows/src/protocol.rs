@@ -164,6 +164,19 @@ impl HostType {
     pub fn wire(self) -> u8 {
         self as u8
     }
+    /// Offer what only a Mac has. Hosts before 0.9.6 don't say what they are (`None`): they keep
+    /// what they always had.
+    pub fn is_mac(host: Option<HostType>) -> bool {
+        matches!(host, None | Some(HostType::Mac))
+    }
+    /// The host in a sentence of the Windows viewer, where "the PC" could be this one.
+    pub fn the(host: Option<HostType>) -> &'static str {
+        match host {
+            None | Some(HostType::Mac) => "the Mac",
+            Some(HostType::Windows) => "the other PC",
+            Some(HostType::Linux | HostType::Unknown) => "the other computer",
+        }
+    }
 }
 
 pub const MSG_CLIPBOARD_CAPS: u8 = 0x51;

@@ -82,8 +82,10 @@ other can't handle.
   sides from 0.9.5). The picture and input come back by themselves when the desktop does. Before
   Glide on the PC opens such a prompt itself (**Repair**, USB sharing) while the PC is being
   controlled, it says that someone has to be at the PC.
-- **The clock of the lock screen:** Windows draws it on the normal desktop, so the host treats it as
-  the desktop. The viewer hears about the lock screen when Windows asks for the password.
+- **The clock of the lock screen:** Windows draws it on the normal desktop, so the stream shows it. The
+  host reports it as the lock screen, shown but without input, so that nobody starts to type a
+  password there: the user's programs could read its first keys. It also drops presses that arrive
+  while such a screen is up, so this holds for older viewers too. Unlocking needs someone at the PC.
 - **Administrator prompts on the normal desktop** (the secure desktop turned off in Windows) can be
   seen but not answered, and Glide doesn't point that out.
 - **Elevated windows:** Windows blocks input to windows running as administrator. The host
@@ -313,7 +315,9 @@ Copy on one computer, paste on the other: text and images, both ways. What was o
 you connected stays where it is, and nothing over 16 MiB is sent.
 
 - **Clipboard Sync** in the Controls menu turns it off, or on again, for every session. The same setting
-  is in Settings → General: **Sync the clipboard with the other computer**.
+  is in Settings → General: **Sync the clipboard with the other computer**. If you turn it off during a
+  session, the Mac at once sends nothing more and throws away what still arrives. The PC only learns of it
+  at the next connection, so until then it keeps sending what is copied there.
 - What a password manager marks as private isn't sent. **Also sync passwords from password managers**
   in Settings → General changes that for this Mac. The PC has its own switch: `"clipboard":
   {"syncConcealed": true}` in its `host.json`. A password that arrives keeps its mark, so it stays out
@@ -384,8 +388,9 @@ menu gives the pointer back while it is open.
 - **Keypad:** it types digits, as on the Mac: Glide turns the PC's Num Lock on when you connect.
   **Clear** switches the PC's keypad between digits and arrows until the session ends.
 - When the session ends, the PC gets its own Caps Lock and Num Lock back, except for one that somebody
-  switched at the PC meanwhile. If the PC is locked by then, or a program running as administrator is
-  in front, that happens afterwards.
+  switched at the PC meanwhile. If a program running as administrator is in front, that happens
+  afterwards. If the PC is locked by then, Num Lock waits until it's unlocked, and so does Caps Lock if
+  the password screen is already up.
 - **Play/pause, next and previous** go to the PC while the session has the keyboard. This needs the
   Accessibility permission, like ⌘Tab. The volume and brightness keys stay with the Mac.
 

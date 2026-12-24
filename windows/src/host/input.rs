@@ -131,7 +131,18 @@ impl LockKeys {
 
     /// The keys to press now, by HID usage. `now`: the real state; `window`: the one in front.
     pub fn step(&mut self, now: u8, window: isize, t: Instant) -> Vec<u16> {
-        self.0.iter_mut().filter_map(|k| k.step(now & k.bit != 0, window, t).then_some(k.usage)).collect()
+        self.step_some(|_| true, now, window, t)
+    }
+
+    /// `step` while the PC is locked and its lock screen shows the clock: Num Lock waits until the PC
+    /// is unlocked, because pressing it there opens the password screen, and Windows Hello could then
+    /// unlock the PC. Caps Lock leaves the clock up, and has to be right for the password.
+    pub fn step_locked(&mut self, now: u8, window: isize, t: Instant) -> Vec<u16> {
+        self.step_some(|usage| usage == HID_CAPSLOCK, now, window, t)
+    }
+
+    fn step_some(&mut self, press: impl Fn(u16) -> bool, now: u8, window: isize, t: Instant) -> Vec<u16> {
+        self.0.iter_mut().filter(|k| press(k.usage)).filter_map(|k| k.step(now & k.bit != 0, window, t).then_some(k.usage)).collect()
     }
 
     /// The press of `usage` was refused (the secure desktop has the input): it doesn't count, and is
@@ -475,19 +486,23 @@ mod tests {
         swallows: bool,
         /// The secure desktop is up: presses are refused.
         secure: bool,
+        /// The PC is locked, and the lock screen's clock is up.
+        clock: bool,
         presses: usize,
         t: Instant,
     }
 
     impl Pc {
         fn new(locks: u8) -> Pc {
-            Pc { locks, window: 1, swallows: false, secure: false, presses: 0, t: Instant::now() }
+            Pc { locks, window: 1, swallows: false, secure: false, clock: false, presses: 0, t: Instant::now() }
         }
 
         /// One input event (or one round of the thread after the session), a second after the last.
         fn step(&mut self, k: &mut LockKeys) {
             self.t += Duration::from_secs(1);
-            for usage in k.step(self.locks, self.window, self.t) {
+            let press = if self.clock { k.step_locked(self.locks, self.window, self.t) } else { k.step(self.locks, self.window, self.t) };
+            for usage in press {
+                assert!(!self.clock || usage != HID_NUMLOCK, "opens the password screen");
                 assert!(hid_to_key(usage).is_some());
                 self.presses += 1;
                 if self.secure {
@@ -586,6 +601,28 @@ mod tests {
         assert_eq!(pc.locks, 0);
         pc.end(&mut k);
         assert_eq!(pc.locks, LOCK_NUM);
+    }
+
+    #[test]
+    fn a_session_that_ends_at_the_clock_leaves_num_lock_until_the_pc_is_unlocked() {
+        let (mut pc, mut k) = (Pc::new(0), LockKeys::default());
+        k.follow(LOCK_CAPS | LOCK_NUM);
+        pc.step(&mut k);
+        (pc.clock, pc.window) = (true, 2);
+        pc.end(&mut k);
+        assert_eq!(pc.locks, LOCK_NUM);
+        // The password screen, the clock again, and back at the desktop.
+        for secure in [true, false] {
+            pc.secure = secure;
+            for _ in 0..100 {
+                pc.step(&mut k);
+            }
+            assert!(k.busy() && pc.locks == LOCK_NUM);
+        }
+        (pc.clock, pc.window) = (false, 1);
+        pc.step(&mut k);
+        pc.step(&mut k);
+        assert_eq!((pc.locks, pc.presses, k.busy()), (0, 4, false));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::handshake::{ViewerHandshake, HOST_PREAMBLE_LEN, VIEWER_FLAG_PAIR_REQU
 const KIM: &str = "S-1-5-21-1-2-3-1001";
 const LEE: &str = "S-1-5-21-1-2-3-1002";
 const BOTH: Permissions = Permissions { prompts: true, lock: true };
+const UNKNOWN: Screen = Screen { prompt: 0, kind: Kind::Other, access: Access::None, why: Why::None };
 const YES: Input = Input::KeyPress { usage: 0x1C, modifiers: MOD_ALT };
 
 #[derive(Default)]
@@ -32,6 +33,8 @@ struct Pc {
     /// What came out besides the bytes for viewers.
     out: Vec<Out>,
     bytes: HashMap<Conn, Vec<u8>>,
+    /// The service says nothing more, though it is still there.
+    hangs: bool,
 }
 
 /// One inner connection, seen from the viewer.
@@ -52,7 +55,7 @@ impl Pc {
     fn new() -> Pc {
         let mut list = List::default();
         list.0.insert((public(1), KIM.into()), BOTH);
-        Pc { b: Broker::new(secret(100), list), now: Instant::now(), next: 1, out: vec![], bytes: HashMap::new() }
+        Pc { b: Broker::new(secret(100), list), now: Instant::now(), next: 1, out: vec![], bytes: HashMap::new(), hangs: false }
     }
 
     fn collect(&mut self) {
@@ -64,11 +67,14 @@ impl Pc {
         }
     }
 
-    /// Lets time pass in small steps, as the real timer does.
+    /// Lets time pass in small steps, as the real timer does. The service goes on reporting its screen.
     fn pass(&mut self, d: Duration) {
         let end = self.now + d;
         while self.now < end {
             self.now = (self.now + ms(100)).min(end);
+            if let Some((s, _)) = self.b.screens.get(&7).copied().filter(|_| !self.hangs) {
+                self.b.screen(7, s, self.now);
+            }
             self.b.tick(self.now);
         }
         self.collect();
@@ -185,8 +191,8 @@ impl Pc {
     /// An allowed viewer at a prompt that it has seen for long enough.
     fn at_prompt(prompt: u64) -> (Pc, Viewer) {
         let mut pc = Pc::new();
-        pc.screen(Screen::DESKTOP);
         let mut v = pc.connect(1, 7, KIM, false).unwrap();
+        pc.screen(Screen::DESKTOP);
         pc.screen(Screen::open(Kind::Prompt, prompt));
         pc.see(&mut v, prompt);
         pc.out();
@@ -212,12 +218,28 @@ fn failed(out: &[Out]) -> usize {
 #[test]
 fn an_allowed_viewer_hears_the_screen_first() {
     let mut pc = Pc::new();
-    pc.screen(Screen::DESKTOP);
     let mut v = pc.connect(1, 7, KIM, false).unwrap();
-    let m = pc.read(&mut v);
-    assert_eq!(m[0], ToViewer::Screen(Screen::DESKTOP));
-    assert!(matches!(m[1], ToViewer::Challenge(_)) && m.len() == 2);
     assert_eq!(pc.out(), [Out::Viewer(7, Some(public(1)))]);
+    let m = pc.read(&mut v);
+    assert_eq!(m[0], ToViewer::Screen(UNKNOWN), "until the service has looked");
+    assert!(matches!(m[1], ToViewer::Challenge(_)) && m.len() == 2);
+    pc.screen(Screen::DESKTOP);
+    assert_eq!(pc.read(&mut v), [ToViewer::Screen(Screen::DESKTOP)]);
+}
+
+/// The desktop that was reported for one viewer says nothing to the next: the service has to look again.
+#[test]
+fn an_earlier_viewers_screen_doesnt_count() {
+    let mut pc = Pc::new();
+    let first = pc.connect(1, 7, KIM, false).unwrap();
+    pc.screen(Screen::DESKTOP);
+    let mut second = pc.connect(1, 7, KIM, false).unwrap();
+    assert!(!pc.is_open(&first));
+    assert_eq!(pc.news(&mut second), [ToViewer::Screen(UNKNOWN)], "replaced");
+    pc.screen(Screen::DESKTOP);
+    pc.b.closed(second.conn);
+    let mut third = pc.connect(1, 7, KIM, false).unwrap();
+    assert_eq!(pc.news(&mut third), [ToViewer::Screen(UNKNOWN)], "after it was gone");
 }
 
 #[test]
@@ -229,6 +251,33 @@ fn a_screen_that_nobody_checked_is_never_the_desktop() {
     pc.b.screen(8, Screen::DESKTOP, pc.now);
     pc.screen(Screen { prompt: 0, kind: Kind::Prompt, access: Access::Control, why: Why::None });
     assert_eq!(pc.news(&mut v), []);
+}
+
+#[test]
+fn a_service_that_hangs_leaves_no_old_screen_standing() {
+    let (mut pc, mut v) = Pc::at_prompt(5);
+    pc.see(&mut v, 5);
+    pc.input(&mut v, 5, YES);
+    assert_eq!(pc.arrived(), [(5, YES)]);
+    let unknown = ToViewer::Screen(Screen::closed(Kind::Other, Why::None));
+    for real in [Screen::DESKTOP, Screen::open(Kind::Prompt, 6)] {
+        pc.hangs = false;
+        pc.screen(real);
+        pc.pass(ms(5000));
+        assert_eq!(pc.news(&mut v), [ToViewer::Screen(real)], "it goes on reporting");
+        pc.hangs = true;
+        pc.pass(SCREEN_AGE);
+        assert_eq!(pc.news(&mut v), []);
+        pc.pass(ms(100));
+        assert_eq!(pc.news(&mut v), std::slice::from_ref(&unknown));
+        pc.input(&mut v, real.prompt, YES);
+        assert_eq!(pc.arrived(), []);
+        pc.pass(ms(5000));
+        pc.read(&mut v);
+    }
+    // It works again: the same screen, told anew.
+    pc.screen(Screen::DESKTOP);
+    assert!(pc.news(&mut v).contains(&ToViewer::Screen(Screen::DESKTOP)));
 }
 
 #[test]
@@ -265,9 +314,9 @@ fn each_permission_opens_its_own_screen_only() {
     for (may, yes, no) in cases {
         let mut pc = Pc::new();
         pc.b.allowed_mut().0.insert((public(1), KIM.into()), may);
-        pc.screen(Screen::open(no, 3));
         let mut v = pc.connect(1, 7, KIM, false).unwrap();
-        assert_eq!(pc.news(&mut v), [ToViewer::Screen(Screen::closed(no, Why::NotAllowed))]);
+        pc.screen(Screen::open(no, 3));
+        assert_eq!(pc.news(&mut v), [ToViewer::Screen(UNKNOWN), ToViewer::Screen(Screen::closed(no, Why::NotAllowed))]);
         pc.frame(3, true);
         pc.input(&mut v, 3, YES);
         assert_eq!(pc.news(&mut v), [ToViewer::InputDropped { drop: 1, why: Dropped::OtherPrompt }], "no picture");
@@ -376,8 +425,10 @@ fn pairing_needs_the_typed_code_and_then_the_viewer() {
     pc.b.allowed_mut().0.insert((public(2), KIM.into()), BOTH);
     pc.b.saved(v.conn, true, pc.now);
     pc.collect();
-    assert_eq!(pc.news(&mut v), [ToViewer::Screen(Screen::DESKTOP)]);
+    assert_eq!(pc.news(&mut v), [ToViewer::Screen(UNKNOWN)]);
     assert_eq!(pc.out(), [Out::CloseWindow, Out::Viewer(7, Some(public(2)))]);
+    pc.screen(Screen::DESKTOP);
+    assert_eq!(pc.news(&mut v), [ToViewer::Screen(Screen::DESKTOP)]);
 }
 
 #[test]
@@ -743,8 +794,8 @@ fn ctrl_alt_del_only_on_the_lock_screen() {
     assert_eq!(pc.arrived(), []);
     assert!(!pc.is_open(&v));
     let mut pc = Pc::new();
-    pc.screen(Screen::open(Kind::Lock, 8));
     let mut v = pc.connect(1, 7, KIM, false).unwrap();
+    pc.screen(Screen::open(Kind::Lock, 8));
     pc.see(&mut v, 8);
     pc.input(&mut v, 8, Input::SecureAttention);
     assert_eq!(pc.arrived(), [(8, Input::SecureAttention)]);
@@ -803,8 +854,8 @@ fn answers_keep_it_alive_but_saved_ones_dont() {
 #[test]
 fn challenges_come_faster_on_a_secure_screen() {
     let mut pc = Pc::new();
-    pc.screen(Screen::DESKTOP);
     let mut v = pc.connect(1, 7, KIM, false).unwrap();
+    pc.screen(Screen::DESKTOP);
     let mut count = |pc: &mut Pc| {
         pc.pass(ms(10_000));
         pc.read(&mut v).iter().filter(|m| matches!(m, ToViewer::Challenge(_))).count()
@@ -865,8 +916,8 @@ fn changed_repeated_and_oversized_records_end_the_connection() {
 /// raw bytes. The first malformed one ends the connection, and no input ever arrives.
 pub(crate) fn fuzz_broker(msgs: &[Vec<u8>], raw: Option<&[u8]>) {
     let mut pc = Pc::new();
-    pc.screen(Screen::open(Kind::Lock, 0x0102030405060708));
     let mut v = pc.connect(1, 7, KIM, false).unwrap();
+    pc.screen(Screen::open(Kind::Lock, 0x0102030405060708));
     for m in msgs {
         let fits = ToBroker::decode(m).is_ok_and(|m| !matches!(m, ToBroker::PairConfirm(_)));
         let b = v.sealer.as_mut().unwrap().seal(m);

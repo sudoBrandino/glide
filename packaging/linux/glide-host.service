@@ -1,0 +1,24 @@
+# Lets paired computers control this one, while the user is logged in to a desktop.
+# Off by default. `glide host on` enables it, `glide host off` disables it.
+[Unit]
+Description=Glide host
+Documentation=https://github.com/sudoBrandino/glide
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionEnvironment=WAYLAND_DISPLAY
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/glide --host-agent
+Restart=on-failure
+RestartSec=1
+RestartSteps=6
+RestartMaxDelaySec=60
+# Already running, turned off by policy, unreadable settings (AGENT_* in windows/src/ipc.rs):
+# starting again changes nothing.
+RestartPreventExitStatus=3 4 6
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target

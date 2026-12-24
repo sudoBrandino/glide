@@ -18,13 +18,22 @@ public struct ViewerDisplays: Equatable, Sendable {
     private static let maxNames = 512
 
     public init(streamed: UInt32, selected: UInt32, list: [DisplayDescriptor]) {
-        self.streamed = streamed; self.selected = selected; self.list = list
-        remember(list)
+        self.streamed = streamed; self.selected = selected; self.list = Self.clean(list)
+        remember(self.list)
     }
 
     public mutating func update(streamed: UInt32, selected: UInt32, list: [DisplayDescriptor]) {
-        self.streamed = streamed; self.selected = selected; self.list = list
-        remember(list)
+        self.streamed = streamed; self.selected = selected; self.list = Self.clean(list)
+        remember(self.list)
+    }
+
+    /// The names are the other computer's: they go into the menu, the title bar and viewer.json.
+    private static func clean(_ list: [DisplayDescriptor]) -> [DisplayDescriptor] {
+        list.map {
+            var d = $0
+            d.name = CloudText.deviceName(d.name)
+            return d
+        }
     }
 
     private mutating func remember(_ list: [DisplayDescriptor]) {
