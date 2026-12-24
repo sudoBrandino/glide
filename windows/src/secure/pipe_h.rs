@@ -12,6 +12,28 @@ pub enum FromHelper {
     Saw { at: Tick, view: View },
     /// A picture of the window with this number is in the memory. The number was the same before and after.
     Picture { prompt: u64, width: u16, height: u16 },
+    /// It ends now, for this reason. For the event log.
+    Stopped(Reason),
+}
+
+/// The start of a text that has no end if it is longer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reason([u8; 200]);
+
+impl Reason {
+    pub fn new(text: &str) -> Reason {
+        let mut b = [0; 200];
+        let n = text.len().min(b.len());
+        b[..n].copy_from_slice(&text.as_bytes()[..n]);
+        Reason(b)
+    }
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self.0.iter().position(|b| *b == 0).unwrap_or(self.0.len());
+        f.write_str(&String::from_utf8_lossy(&self.0[..len]))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +57,7 @@ impl FromHelper {
                 }
             }
             FromHelper::Picture { prompt, width, height } => Put::new(2).u64(prompt).size(width, height),
+            FromHelper::Stopped(why) => Put::new(3).bytes(&why.0),
         }
         .0
     }
@@ -73,6 +96,7 @@ impl FromHelper {
                 let (width, height) = t.size()?;
                 FromHelper::Picture { prompt, width, height }
             }
+            3 => FromHelper::Stopped(Reason(t.bytes())),
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -115,9 +139,11 @@ mod tests {
             View::Open { program: Program::Lock, pid: 99, prompt: u64::MAX },
             View::Open { program: Program::Prompt, pid: 99, prompt: 1 },
         ];
-        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }]) {
+        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Reason::new("no room"))]) {
             assert_eq!(FromHelper::decode(&m.encode()), Ok(m));
         }
+        assert_eq!(Reason::new("no room").to_string(), "no room");
+        assert_eq!(Reason::new(&"é".repeat(300)).to_string(), "é".repeat(100));
         for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken] {
             assert_eq!(ToHelper::decode(&m.encode()), Ok(m));
         }

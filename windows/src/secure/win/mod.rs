@@ -84,7 +84,7 @@ pub fn main() -> std::process::ExitCode {
         ["--service"] => scm::start(SERVICE, service::run).map_err(|e| e.to_string()),
         ["--broker"] => scm::start(BROKER, broker::run).map_err(|e| e.to_string()),
         ["--helper", pipe, memory] => match (handle(pipe), handle(memory)) {
-            (Some(p), Some(m)) => helper::run(p, m).inspect_err(|e| log(SERVICE, &format!("The helper stopped: {e}"))),
+            (Some(p), Some(m)) => helper::run(p, m),
             _ => return 2.into(),
         },
         ["--key"] => key::run(),

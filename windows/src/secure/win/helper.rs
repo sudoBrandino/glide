@@ -8,7 +8,7 @@ use super::program::{identify, Found};
 use super::{tick, Result};
 use crate::secure::helper::{picture_size, Display, Helper, Look, View, Window};
 use crate::secure::pipe_b::SIZE;
-use crate::secure::pipe_h::{FromHelper, ToHelper};
+use crate::secure::pipe_h::{FromHelper, Reason, ToHelper};
 use crate::secure::picture::MEMORY;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -229,9 +229,15 @@ impl Drop for Canvas {
     }
 }
 
-/// `pipe` and `memory` were inherited from the service.
+/// `pipe` and `memory` were inherited from the service. It writes to the event log why this ended, each reason once.
 pub fn run(pipe: HANDLE, memory: HANDLE) -> Result<()> {
-    let (conn, memory) = (Arc::new(Conn::new(Handle(pipe))?), Handle(memory));
+    let conn = Arc::new(Conn::new(Handle(pipe))?);
+    watch(conn.clone(), Handle(memory)).inspect_err(|e| {
+        let _ = conn.write(&FromHelper::Stopped(Reason::new(e)).encode(), PATIENCE);
+    })
+}
+
+fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
     let user = User32::load()?;
     let gdi = Gdi32::load()?;
     // Without it, Windows would give sizes and places of a smaller, invented screen.

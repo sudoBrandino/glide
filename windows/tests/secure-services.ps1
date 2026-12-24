@@ -86,7 +86,7 @@ function Start-Probe([string]$As, [string[]]$Do) {
         # Its process, or None if it is over already.
         $found = @{ P = $null }
         $null = Wait-For {
-            $found.P = Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object { (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").CommandLine -match $task } | Select-Object -First 1
+            $found.P = Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object { Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)" | Where-Object CommandLine -match $task } | Select-Object -First 1
             $found.P -or ((Test-Path $out) -and (Get-Item $out).Length)
         }
         Unregister-ScheduledTask $task -Confirm:$false
@@ -476,7 +476,7 @@ try {
     New-Item -ItemType Directory "$work\pics" | Out-Null
     $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     $null = Wait-For { (Peek-Probe $v) -match 'Desktop' }
-    Check 'no helper at the desktop' (-not (Get-Helper).Count)
+    Check 'the helper confirmed the desktop, and is gone' (Wait-For { -not (Get-Helper).Count } 3)
     $shown = { @((Peek-Probe $v) -match ' screen ')[-1] -match 'screen Lock See None' }
     rundll32.exe user32.dll,LockWorkStation
     $good = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
@@ -493,6 +493,15 @@ try {
     Check 'a user and the process of the helper' ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
     $r = Probe admin 'memory', (Get-ServicePid GlideSecureBroker)
     Check 'the broker can read the pictures, and not write there' ($r.Count -eq 2 -and $r[0] -eq 'the memory: 0x2, made with 0x2' -and $r[1] -like 'write: refused*') $r
+    # The service's own token opens the broker's process, and the one that it gives the helper doesn't.
+    $out = "$work\as.txt"
+    $a = New-ScheduledTaskAction -Execute "$work\secure-probe.exe" -Argument "$out as $(Get-ServicePid GlideSecureBroker) $(Get-ServicePid GlideSecure) $($h.Id)"
+    Register-ScheduledTask glideas -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
+    Start-ScheduledTask glideas
+    $null = Wait-For { (Test-Path $out) -and (Get-Content $out) -contains 'done' }
+    Unregister-ScheduledTask glideas -Confirm:$false
+    $r = @(Get-Content $out)
+    Check "copying handles from the broker: the service may, the helper mustn't" (($r -match '^copy handles').Count -eq 2 -and $r[0] -eq 'copy handles: allowed' -and $r[1] -like 'copy handles: refused*') $r
     $null = Suspend-It $h.Id
     Check 'a helper that hangs: what it saw soon counts no more' (Wait-For { @((Peek-Probe $v) -match ' screen ')[-1] -match 'screen Lock None None' } 4) (Peek-Probe $v)
     Check 'and another one takes its place' (Wait-For { (& $shown) -and (Get-Helper).Count -eq 1 -and (Get-Helper)[0].Id -ne $h.Id }) (Peek-Probe $v)
