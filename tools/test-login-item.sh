@@ -136,6 +136,19 @@ if own_item; then
   check "  one Glide runs" one_glide "$APP"
   clear_all
   own_item || true
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  sleep 2
+  show "before, on but not running" "$APP" "$PLIST"
+  check "install.sh, the same version" install_app "$V1"
+  show "after it" "$APP" "$PLIST"
+  check "  macOS starts Glide at login" starts_at_login "$PLIST"
+  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  sleep 2
+  check "  the LaunchAgent starts again" launchctl bootstrap "$DOMAIN" "$PLIST"
+  check "  launchd runs it from the LaunchAgent" test "$(job_path)" == "$PLIST"
+  check "  one Glide runs" one_glide "$APP"
+  clear_all
+  own_item || true
   show "before" "$APP" "$PLIST"
   check "the .pkg" pkg "$V2"
   show "after it" "$SYSAPP" "$AGENT"

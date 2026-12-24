@@ -676,7 +676,12 @@ install_files() {
       fi
     fi
     if [[ "$a" != "$APP" && "$a" != "$REPLACED_APP" && -d "$a" ]]; then
-      warn "another copy is at $a; it doesn't start at login. Delete it if you don't use it."
+      # Its login item stays when launchd isn't running it (above); then this can't be promised.
+      if [[ -n "$LOGIN_ITEM_REMOVED" || "$from" == "$PLIST" || "$(login_state "$a")" == notRegistered ]]; then
+        warn "another copy is at $a; it doesn't start at login. Delete it if you don't use it."
+      else
+        warn "another copy is at $a. Delete it if you don't use it."
+      fi
     fi
   done
   # An earlier release's own login item (its old bundle id, KeepAlive) can't be unregistered by
