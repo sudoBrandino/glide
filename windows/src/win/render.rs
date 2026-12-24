@@ -508,6 +508,23 @@ impl Renderer {
         Ok(Some(size))
     }
 
+    /// The window's width changed: write everything over the picture again to fit it. The card's spinner
+    /// keeps turning, and a note that fades goes on fading. Returns the bar's size like `set_bar`.
+    pub fn fit_width(&mut self, status: Option<&str>, stats: Option<&[String]>, note: Option<&str>, bar: Option<&Bar>, scale: f32) -> Result<Option<(u32, u32)>> {
+        let turning = self.spinner.as_ref().map(|s| s.since);
+        self.set_overlay(status, scale)?;
+        if let Some((s, since)) = self.spinner.as_mut().zip(turning) {
+            s.since = since;
+        }
+        self.set_hud(stats, scale)?;
+        let opacity = self.toast.as_ref().map(|t| t.1);
+        self.set_toast(note, scale)?;
+        if let Some(a) = opacity {
+            self.set_toast_opacity(a);
+        }
+        bar.map_or(Ok(None), |b| self.set_bar(Some(b), scale))
+    }
+
     pub fn set_toast_opacity(&mut self, a: f32) {
         if let Some(t) = self.toast.as_mut() {
             t.1 = a.clamp(0.0, 1.0);

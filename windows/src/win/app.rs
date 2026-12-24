@@ -662,6 +662,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
     const TOAST_HOLD: Duration = Duration::from_millis(1400);
     const TOAST_FADE: Duration = Duration::from_millis(350);
     let mut toast_since: Option<Instant> = None;
+    let mut toast_text: Option<String> = None;
     let mut hud_lines: Option<Vec<String>> = None;
     // Base layer decoder (continuous 4:2:0 stream) and sharp-layer decoder (standalone 4:4:4 IDRs).
     let mut sdec: Option<Decoder> = None;
@@ -864,7 +865,8 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 shared.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
                 let _ = s.send(&ClientMsg::RequestKeyframe);
             }
-            let _ = renderer.set_toast(Some("Graphics driver reset — video restored"), scale());
+            toast_text = Some("Graphics driver reset — video restored".into());
+            let _ = renderer.set_toast(toast_text.as_deref(), scale());
             toast_since = Some(Instant::now());
             recovered = true;
             crate::viewer_log!("graphics device: rebuilt");
@@ -1041,6 +1043,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                         crate::viewer_log!("toast failed: {e}");
                     }
                     toast_since = Some(Instant::now());
+                    toast_text = Some(text);
                     redraw = true;
                 }
                 RenderCmd::SharpConfig(c) => {
@@ -1272,7 +1275,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             let age = t0.elapsed();
             if age >= TOAST_HOLD + TOAST_FADE {
                 let _ = renderer.set_toast(None, 1.0);
-                toast_since = None;
+                (toast_since, toast_text) = (None, None);
                 redraw = true;
             } else if age > TOAST_HOLD {
                 renderer.set_toast_opacity(1.0 - (age - TOAST_HOLD).as_secs_f32() / TOAST_FADE.as_secs_f32());
@@ -1280,9 +1283,16 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             }
         }
         if let Some((w, h)) = resize.filter(|_| lost.is_none()) {
+            let before = renderer.size.0;
             if let Err(e) = renderer.resize(w, h) {
                 crate::viewer_log!("resize failed: {e}");
                 lost = device_lost(&gpu);
+            } else if renderer.size.0 != before {
+                match renderer.fit_width(status_text.as_deref(), hud_lines.as_deref(), toast_text.as_deref(), bar_shown.as_ref(), scale()) {
+                    Ok(Some((w, h))) => cbar::set_size(w, h),
+                    Ok(None) => {}
+                    Err(e) => crate::viewer_log!("text over the picture failed: {e}"),
+                }
             }
             redraw = true;
         }
