@@ -68,6 +68,7 @@ import Testing
 
         init(_ peer: ClipboardSync.Peer, privacy: Bool = true, secrets: Bool = false, send: Bool = true, receive: Bool = true) {
             pasteboard.clearContents()
+            pasteboard.setString("copied before the session", forType: .string)
             sync = ClipboardSync(peer: peer, privacyNegotiated: privacy, syncConcealed: secrets, allowSend: send, allowReceive: receive,
                                  pasteboard: pasteboard) { [weak self] c in MainActor.assumeIsolated { self?.sent.append(c) } }
             sync.onTransfer = { [weak self] toHost, image, bytes in
@@ -113,6 +114,17 @@ import Testing
         try await Self.settle()
         #expect(mac.sent.count == 1, "never sent back")
         #expect(mac.transfers == ["to host text 12", "to viewer text 11"])
+    }
+
+    /// Whoever connects to a locked Mac doesn't get what was copied before the lock.
+    @Test @MainActor func aNewSessionSendsNothingCopiedBefore() async throws {
+        let mac = End(.viewer(id: 1))
+        defer { mac.close() }
+        try await Self.settle()
+        #expect(mac.sent.isEmpty && mac.transfers.isEmpty)
+        mac.copy("in the session")
+        #expect(try await Self.wait { mac.sent.count == 1 })
+        #expect(mac.sent.first?.text == "in the session")
     }
 
     @Test @MainActor func respectsWhatTheOtherComputerTakes() async throws {

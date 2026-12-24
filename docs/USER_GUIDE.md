@@ -107,7 +107,8 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
 - **Mac → PC:** menu bar → *Send Files to Viewer…* (files and folders, multi-select), or copy
   files in Finder (Cmd+C) and press **Ctrl+Alt+Shift+V** in the viewer (Glide menu: *Files ▸
   Receive files copied on the Mac*). They land in
-  `%USERPROFILE%\Downloads\Glide\`; a Windows notification opens the folder when clicked.
+  `%USERPROFILE%\Downloads\Glide\`; a Windows notification opens the folder when clicked. While the
+  Mac is locked, Ctrl+Alt+Shift+V gets nothing: unlock it first.
 - **Mac → PC, into any folder:** copy files or folders in Finder (Cmd+C), then press **Ctrl+V** in
   Windows Explorer. Their contents are sent only when you paste. Needs clipboard sync on, and
   Glide 0.9.4 or later on both computers.
