@@ -1,6 +1,8 @@
 //! The viewer's parts that are the same on every platform.
 
 pub mod host_screen;
+#[cfg(target_os = "linux")]
+pub mod joysticks;
 pub mod pads;
 pub mod pointer;
 pub mod session;

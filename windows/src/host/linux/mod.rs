@@ -109,7 +109,7 @@ impl Platform for Linux {
     }
 
     fn pads(&self) -> Option<Arc<dyn crate::host::pads::PadDesk>> {
-        Some(Arc::new(crate::host::uinput::Pads))
+        seat::can_tell().then(|| Arc::new(crate::host::uinput::Pads(seat::is_ours)) as _)
     }
 
     fn pipeline(&self, display: Option<u32>) -> Result<SoftwarePipeline, String> {

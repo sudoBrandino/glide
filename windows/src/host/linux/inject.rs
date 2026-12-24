@@ -5,7 +5,7 @@
 //! has the client work out the modifier state as well, which xkbcommon does from the same keymap.
 
 use super::Activity;
-use super::hyprland;
+use super::{hyprland, seat};
 use super::wl::{monotonic_us, wait, wait_until, Desktop, Setup};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
 use crate::host::input::{describe, Held, Release};
@@ -60,7 +60,7 @@ fn touch_and_pen() -> Contacts<TouchPen<Ready>> {
             std::thread::sleep(Duration::from_millis(10));
         }
         Ok(())
-    })))
+    }), seat::is_ours))
 }
 
 /// Ties touchscreen and pen to a display.
@@ -233,7 +233,8 @@ impl InputSink for Injector {
     fn pointer_caps(&self) -> u32 {
         // Alone, a display gets them anyway.
         let alone = || Desktop::open().is_ok_and(|(_, _, _, d)| d.outputs.iter().filter(|o| o.is_on()).count() == 1);
-        match uinput::usable() {
+        let usable = if seat::can_tell() { uinput::usable() } else { Err("systemd-logind can’t be asked who is at the screen".into()) };
+        match usable {
             Ok(()) if bind(&self.display) || alone() => INPUT_CAPS_TOUCH | INPUT_CAPS_PEN,
             Ok(()) => {
                 log("input: touch and pen arrive as a mouse: this desktop can't tie them to one of its displays");

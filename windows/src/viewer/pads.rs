@@ -83,6 +83,8 @@ pub(crate) struct Pads {
     active: bool,
     /// The host's `PadCaps`: status, how many, features. None = it can't, or hasn't said yet.
     caps: Option<(u8, u8, u32)>,
+    /// Messages reach this connection's host now.
+    ready: bool,
     host: Option<HostType>,
     devices: BTreeMap<Id, Device>,
     /// Why nothing happens was said on this connection.
@@ -91,12 +93,12 @@ pub(crate) struct Pads {
 
 impl Pads {
     pub(crate) fn new(on: bool) -> Pads {
-        Pads { on, active: false, caps: None, host: None, devices: BTreeMap::new(), explained: false }
+        Pads { on, active: false, caps: None, ready: false, host: None, devices: BTreeMap::new(), explained: false }
     }
 
     /// A connection starts or ends.
     fn restart(&mut self, out: &mut Vec<Out>) {
-        self.caps = None;
+        (self.caps, self.ready) = (None, false);
         self.explained = false;
         self.forget_all(out);
     }
@@ -110,7 +112,7 @@ impl Pads {
         }
     }
 
-    fn turn(&mut self, on: bool, now: Instant, out: &mut Vec<Out>) {
+    fn turn(&mut self, on: bool, out: &mut Vec<Out>) {
         if std::mem::replace(&mut self.on, on) == on {
             return;
         }
@@ -120,7 +122,7 @@ impl Pads {
             }
             self.forget_all(out);
         }
-        self.lend(now, out);
+        self.lend(out);
     }
 
     /// The window has the keyboard now, or not.
@@ -129,9 +131,9 @@ impl Pads {
             return;
         }
         if active {
-            for (id, d) in &mut self.devices {
+            for d in self.devices.values_mut() {
                 d.masked = d.state.buttons;
-                tell(*id, d, true, now, out);
+                tell(d, true, now, out);
             }
             return;
         }
@@ -153,7 +155,7 @@ impl Pads {
                     self.forget_all(out);
                 }
                 self.explained = false;
-                self.lend(now, out);
+                self.lend(out);
             }
             PadMsg::Result { pad, result } => {
                 let Some((id, d)) = self.devices.iter_mut().find(|(_, d)| d.pad.number() == Some(pad)) else { return };
@@ -164,7 +166,7 @@ impl Pads {
                     }
                     if self.active {
                         d.masked = d.state.buttons;
-                        tell(*id, d, true, now, out);
+                        tell(d, true, now, out);
                     }
                     return;
                 }
@@ -193,7 +195,7 @@ impl Pads {
                 self.news(News::Gone { id }, now, out);
                 let rest = PadState::default();
                 self.devices.insert(id, Device { kind, rumble, state: rest, masked: 0, pad: Pad::None, sent: rest, sent_at: now, motors: (0, 0), motors_at: now });
-                self.lend(now, out);
+                self.lend(out);
             }
             News::State { id, state } => {
                 let Some(d) = self.devices.get_mut(&id) else { return };
@@ -201,7 +203,7 @@ impl Pads {
                 d.state = state;
                 d.masked &= state.buttons;
                 if self.active {
-                    tell(id, d, false, now, out);
+                    tell(d, false, now, out);
                     if pressed {
                         self.explain(out);
                     }
@@ -212,14 +214,14 @@ impl Pads {
                 if let Some(pad) = d.pad.number() {
                     out.push(Out::Send(ClientMsg::Pad(PadMsg::Detach { pad })));
                 }
-                self.lend(now, out);
+                self.lend(out);
             }
         }
     }
 
     /// Offers the host every controller it has room for.
-    fn lend(&mut self, _now: Instant, out: &mut Vec<Out>) {
-        let Some((PADS_OK, max, features)) = self.caps.filter(|_| self.on) else { return };
+    fn lend(&mut self, out: &mut Vec<Out>) {
+        let Some((PADS_OK, max, features)) = self.caps.filter(|_| self.on && self.ready) else { return };
         let mut taken: Vec<u8> = self.devices.values().filter_map(|d| d.pad.number()).collect();
         for d in self.devices.values_mut().filter(|d| d.pad == Pad::None) {
             let Some(pad) = (0..max.min(crate::pads::PADS_MAX)).find(|n| !taken.contains(n)) else { return };
@@ -244,7 +246,7 @@ impl Pads {
                 still(*id, d, out);
             }
             if self.active {
-                tell(*id, d, false, now, out);
+                tell(d, false, now, out);
             }
         }
     }
@@ -277,7 +279,7 @@ impl Device {
 }
 
 /// Sends the state if there is something new in it, or if it has to be confirmed.
-fn tell(_id: Id, d: &mut Device, at_once: bool, now: Instant, out: &mut Vec<Out>) {
+fn tell(d: &mut Device, at_once: bool, now: Instant, out: &mut Vec<Out>) {
     let Pad::Has(pad) = d.pad else { return };
     let (state, since) = (d.to_send(), now.saturating_duration_since(d.sent_at));
     let due = at_once || if state == d.sent { !state.at_rest() && since >= CONFIRM_AFTER } else { state.buttons != d.sent.buttons || since >= STATE_SPACING };
@@ -311,8 +313,8 @@ fn cannot(status: u8, host: Option<HostType>) -> String {
 }
 
 enum Cmd {
-    Connected,
-    Disconnected,
+    Restart,
+    Ready,
     Host(PadMsg),
     HostType(Option<HostType>),
     /// The window is alive, and has the keyboard or not.
@@ -346,16 +348,25 @@ pub fn start<S: Source>(on: bool, wake: Waker, source: impl FnOnce() -> S + Send
             if over {
                 pads.forget_all(&mut out);
             }
+            // What was pressed while nobody looked was pressed before the window had the keyboard.
+            if !pads.active && todo.iter().any(|c| matches!(c, Cmd::Focus(true))) {
+                source.wait(Duration::ZERO, true, &mut news);
+                news.drain(..).for_each(|n| pads.news(n, now, &mut out));
+            }
             for c in todo {
                 match c {
-                    Cmd::Connected | Cmd::Disconnected => pads.restart(&mut out),
+                    Cmd::Restart => pads.restart(&mut out),
+                    Cmd::Ready => {
+                        pads.ready = true;
+                        pads.lend(&mut out);
+                    }
                     Cmd::Host(m) => pads.host_says(m, now, &mut out),
                     Cmd::HostType(t) => pads.host = t,
                     Cmd::Focus(on) => {
                         said = now;
                         pads.focus(on, now, &mut out);
                     }
-                    Cmd::On(on) => pads.turn(on, now, &mut out),
+                    Cmd::On(on) => pads.turn(on, &mut out),
                 }
             }
             if pads.active && now.saturating_duration_since(said) >= EXPIRE_AFTER {
@@ -390,10 +401,14 @@ impl Running {
     }
     /// A connection starts. Before the first message of its host.
     pub fn connected(&self) {
-        self.tell(Cmd::Connected);
+        self.tell(Cmd::Restart);
+    }
+    /// Messages can be sent to it.
+    pub fn ready(&self) {
+        self.tell(Cmd::Ready);
     }
     pub fn disconnected(&self) {
-        self.tell(Cmd::Disconnected);
+        self.tell(Cmd::Restart);
     }
     pub fn host(&self, m: PadMsg) {
         self.tell(Cmd::Host(m));
@@ -410,10 +425,17 @@ impl Running {
     }
 }
 
-impl Drop for Running {
-    fn drop(&mut self) {
+impl Running {
+    /// Lets go of the controllers.
+    pub fn stop(&self) {
         self.cmds.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
         (self.wake)();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -433,7 +455,7 @@ mod tests {
         /// Connected to a host with room for two, and the window has the keyboard.
         fn new() -> Rig {
             let mut r = Rig { pads: Pads::new(true), t: Instant::now() };
-            r.pads.host = Some(HostType::Windows);
+            (r.pads.host, r.pads.ready) = (Some(HostType::Windows), true);
             r.host(CAPS);
             r.focus(true);
             r
@@ -489,7 +511,9 @@ mod tests {
         assert_eq!(r.plug(7), [], "the host hasn't said that it can");
         r.plug(8);
         r.plug(9);
-        assert_eq!(r.host(CAPS), [attach(0), attach(1)]);
+        assert_eq!(r.host(CAPS), [], "nothing could be sent yet");
+        r.pads.ready = true;
+        assert_eq!(r.go(|p, _, o| p.lend(o)), [attach(0), attach(1)]);
         assert_eq!(r.host(PadMsg::Result { pad: 1, result: PAD_CONNECTED }).len(), 1);
         // The third one waits for a place.
         assert_eq!(r.go(|p, t, o| p.news(News::Gone { id: 7 }, t, o)), [detach(0), attach(0)]);
@@ -497,14 +521,16 @@ mod tests {
         assert_eq!(r.host(PadMsg::Caps { status: PADS_OFF, max_pads: 0, features: 0 }), []);
         assert_eq!(r.host(CAPS), [attach(0), attach(1)]);
         assert_eq!(r.go(|p, _, o| p.restart(o)), []);
+        r.pads.ready = true;
         assert_eq!(r.host(CAPS), [attach(0), attach(1)], "another connection");
         // Off, and on again.
-        assert_eq!(r.go(|p, t, o| p.turn(false, t, o)), [detach(0), detach(1)]);
+        assert_eq!(r.go(|p, _, o| p.turn(false, o)), [detach(0), detach(1)]);
         assert_eq!(r.host(CAPS), []);
-        assert_eq!(r.go(|p, t, o| p.turn(true, t, o)), [attach(0), attach(1)]);
+        assert_eq!(r.go(|p, _, o| p.turn(true, o)), [attach(0), attach(1)]);
         // A place number outside the protocol's isn't used, whatever the host says.
         let mut r = Rig { pads: Pads::new(true), t: Instant::now() };
         (0..20).for_each(|id| drop(r.plug(id)));
+        r.pads.ready = true;
         assert_eq!(r.host(PadMsg::Caps { status: PADS_OK, max_pads: 255, features: 0 }).len(), 16);
     }
 
@@ -609,6 +635,7 @@ mod tests {
         let next = || sent.recv_timeout(Duration::from_secs(5)).unwrap();
         r.connected();
         r.host(CAPS);
+        r.ready();
         r.focus(true);
         feed.send(News::Plugged { id: 3, kind: PadKind::Xbox, rumble: false }).unwrap();
         assert_eq!(next(), ClientMsg::Pad(PadMsg::Attach { pad: 0, kind: PadKind::Xbox, features: 0 }));

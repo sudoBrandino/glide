@@ -111,6 +111,7 @@ pub struct Settings {
     pub stream_resolution: StreamResolution,
     pub ctrl_as_cmd: bool,
     pub natural_scrolling: bool,
+    pub controllers: bool,
     pub audio: bool,
     pub audio_muted: bool,
     pub clipboard: bool,
@@ -144,6 +145,7 @@ impl Settings {
             stream_resolution: c.stream_resolution(),
             ctrl_as_cmd: c.ctrl_as_cmd,
             natural_scrolling: c.natural_scrolling,
+            controllers: c.controllers,
             audio: c.audio,
             audio_muted: c.audio_muted,
             clipboard: c.clipboard,
@@ -333,6 +335,7 @@ pub enum Live {
     StreamResolution(StreamResolution),
     CtrlAsCmd(bool),
     NaturalScrolling(bool),
+    Controllers(bool),
     AudioMuted(bool),
     Clipboard(bool),
     ClipboardSecrets(bool),
@@ -374,6 +377,7 @@ pub fn diff(before: &Settings, after: &Settings, run: &Running) -> Changes {
     live(before.stream_resolution != after.stream_resolution, Live::StreamResolution(after.stream_resolution));
     live(before.ctrl_as_cmd != after.ctrl_as_cmd, Live::CtrlAsCmd(after.ctrl_as_cmd));
     live(before.natural_scrolling != after.natural_scrolling, Live::NaturalScrolling(after.natural_scrolling));
+    live(before.controllers != after.controllers, Live::Controllers(after.controllers));
     // Muting needs running playback; otherwise it is saved for the next start.
     live(before.audio_muted != after.audio_muted && run.audio && after.audio, Live::AudioMuted(after.audio_muted));
     live(before.clipboard != after.clipboard, Live::Clipboard(after.clipboard));
@@ -431,6 +435,7 @@ pub fn apply(c: &mut Config, before: &Settings, after: &Settings) {
         hud,
         ctrl_as_cmd,
         natural_scrolling,
+        controllers,
         audio,
         audio_muted,
         clipboard,
@@ -499,7 +504,7 @@ pub fn to_text(d: &Draft, has444: bool) -> String {
     line(format!("stream resolution: {} ({})", v.stream_resolution.label(), stream_resolution_help(v.stream_resolution)));
     line(format!("remembered Mac displays: {}", v.remembered_displays));
     line(format!("[{}]", Page::Input.title()));
-    line(format!("ctrl as command: {}; natural scrolling: {}", b(v.ctrl_as_cmd), b(v.natural_scrolling)));
+    line(format!("ctrl as command: {}; natural scrolling: {}; game controllers: {}", b(v.ctrl_as_cmd), b(v.natural_scrolling), b(v.controllers)));
     line(format!("[{}]", Page::Audio.title()));
     line(format!("audio: {}; muted: {}", b(v.audio), b(v.audio_muted)));
     line(format!("[{}]", Page::Clipboard.title()));
@@ -683,6 +688,7 @@ mod tests {
             mode: Some(Mode::Fast),
             ctrl_as_cmd: false,
             natural_scrolling: true,
+            controllers: false,
             audio_muted: true,
             clipboard: false,
             clipboard_sync_secrets: true,
@@ -710,6 +716,7 @@ mod tests {
                 Live::Mode(Some(Mode::Fast)),
                 Live::CtrlAsCmd(false),
                 Live::NaturalScrolling(true),
+                Live::Controllers(false),
                 Live::AudioMuted(true),
                 Live::Clipboard(false),
                 Live::ClipboardSecrets(true),
