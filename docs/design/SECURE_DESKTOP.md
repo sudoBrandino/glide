@@ -425,8 +425,9 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
     before that, or for more than a second after it, or nobody could tell for ten seconds, set-up is over. If the window can
     open the other desktop itself, it is over at once. Once the window was off the screen, an attempt that
     fails ends set-up: what was there can have shown a code for another computer that asks next.
-  - Space and Enter count only once both were up while the window was on the screen. Somebody can still hold one that was
-    meant for what was there before.
+  - When the window comes to the screen, Space and Enter count only after they were let go, or didn't come for 1.2
+    seconds. Somebody can still hold one that was meant for what was there before. Windows doesn't know that: it takes
+    all keys for released when another desktop comes, and the next repeat for a new key *(tests on Server 2022 and 2025)*.
   - The window is a process of its own. The one that made the desktop waits for it and then puts the user's desktop
     on the screen again, also after a crash. While the Ctrl+Alt+Del screen is up, it waits with that.
   - Esc doesn't close the window, because Esc is the way back from the Ctrl+Alt+Del screen, and somebody can press it twice.

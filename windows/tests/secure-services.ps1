@@ -681,7 +681,8 @@ try {
         $null = Wait-For { $found.Page = Probe admin 'set-up', "$answers\window-$Name.bmp"; $found.Page -match $Text -and $found.Page -contains 'on the screen: true' }
         , $found.Page
     }
-    function Press([string]$Keys) { $null = Probe admin 'set-up-keys', $Keys }
+    # Right after the window has come, Space and Enter don't count.
+    function Press([string]$Keys) { Start-Sleep -Milliseconds 1300; $null = Probe admin 'set-up-keys', $Keys }
     function Get-Screen { (Probe admin 'on-screen')[0] }
     # A program with the user's ordinary rights shows a desktop of its own for less than a second. Then Windows goes back.
     function Show-ShortCover {
@@ -803,13 +804,13 @@ try {
     foreach ($how in 'open', 'closed') {
         $w = Start-SetUp
         $null = Wait-Page 'Waiting' 'waiting'
-        # Space is down since then.
+        # Space is down since then, and Windows repeats it.
         $c = Start-Probe admin 'cover', $how, '20', 'held'
         $r = Wait-Page 'Something else was on the screen' "covered-$how"
         Check "another desktop on the screen ends set-up ($how to administrators)" ($r -match 'Something else was on the screen' -and (Peek-Probe $c) -contains 'covered: true') ($r + (Peek-Probe $c))
         Check 'and the window is back on the screen to say so' ($r -contains 'on the screen: true') $r
-        $r = Probe admin 'set-up-held'
-        Check 'a key that was held when it came back does nothing' (($r -join ' ') -match 'down: true.*repeated.*still there: true.*let go.*still there: true') $r
+        $null = Wait-For { (Peek-Probe $c) -match '^after that' }
+        Check 'a key that was held when it came back does nothing' ((Peek-Probe $c) -contains 'repeated: 20, still there: true' -and (Peek-Probe $c) -contains 'after that still there: true') (Peek-Probe $c)
         # Windows can give the keys to the window itself then.
         $r = Probe admin 'set-up-active'
         Check 'but the next one closes it, also when Windows has made it the active one again' ($r -contains 'the keys: Close') $r

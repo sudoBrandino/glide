@@ -10,7 +10,7 @@ use super::lib::library;
 use super::line::shown_name;
 use super::{failed, files, log, scm, start, wide, wts, Result, BROKER, PIPE_C, SYSTEM_SID};
 use crate::secure::letters::readable;
-use crate::secure::pages::{Leave, Look, Over, Page, Pages, Part, Tick, Watch};
+use crate::secure::pages::{Held, Leave, Look, Over, Page, Pages, Part, Tick, Watch};
 use crate::secure::pipe_b::SIZE;
 use crate::secure::pipe_c::{Closed, FromWindow, ToWindow, VERSION};
 use crate::secure::pointer;
@@ -48,7 +48,6 @@ library!(User32, "user32.dll", {
     SetForegroundWindow: fn(HWND) -> BOOL,
     SetFocus: fn(HWND) -> HWND,
     GetFocus: fn() -> HWND,
-    GetAsyncKeyState: fn(i32) -> i16,
     GetWindowLongPtrW: fn(HWND, WINDOW_LONG_PTR_INDEX) -> isize,
     SetWindowLongPtrW: fn(HWND, WINDOW_LONG_PTR_INDEX, isize) -> isize,
     EnableWindow: fn(HWND, BOOL) -> BOOL,
@@ -523,9 +522,7 @@ struct Ui {
     controls: Vec<(u32, HWND)>,
     /// The control that has the keys, or had them last.
     keys: Option<HWND>,
-    /// Space and Enter count only once both were up while this window was on the screen: somebody can still hold one of them
-    /// that was meant for what was there before.
-    held: bool,
+    held: Held,
     /// What the controls were made for.
     drawn: Option<Page>,
     /// Width of the first display and dots per inch, for the name as the line will show it.
@@ -553,7 +550,7 @@ impl Ui {
             if window.is_invalid() {
                 return Err(failed("the window"));
             }
-            Ok(Ui { user, gdi, window, module, letters: Letters::load()?, fonts: vec![], controls: vec![], keys: None, held: true, drawn: None, width: (user.GetSystemMetrics)(SM_CXSCREEN), dpi: (user.GetDpiForSystem)() })
+            Ok(Ui { user, gdi, window, module, letters: Letters::load()?, fonts: vec![], controls: vec![], keys: None, held: Held::new(Instant::now()), drawn: None, width: (user.GetSystemMetrics)(SM_CXSCREEN), dpi: (user.GetDpiForSystem)() })
         }
     }
 
@@ -647,22 +644,22 @@ impl Ui {
             if self.controls.iter().any(|(_, h)| *h == now) {
                 self.keys = Some(now);
             } else if let (true, Some(h)) = (now == self.window, self.keys) {
-                self.held = true;
+                self.held.away(Instant::now());
                 (self.user.SetFocus)(h);
             }
         }
     }
 
-    /// Whether this message is a key that doesn't count, see `held`.
+    /// Whether this message is a key that doesn't count, see `Held`.
     fn ignores(&mut self, m: &MSG, on_screen: bool) -> bool {
-        self.held |= !on_screen;
-        let keys = [VK_SPACE, VK_RETURN];
-        // Windows sends this one only when no key is waiting in front of it.
-        // SAFETY: no pointers.
-        if m.message == WM_TIMER && on_screen && keys.iter().all(|k| unsafe { (self.user.GetAsyncKeyState)(k.0.into()) } >= 0) {
-            self.held = false;
+        if !on_screen {
+            self.held.away(Instant::now());
         }
-        self.held && [WM_KEYDOWN, WM_KEYUP].contains(&m.message) && keys.iter().any(|k| m.wParam.0 == k.0 as usize)
+        let key = [VK_SPACE, VK_RETURN].iter().position(|k| m.wParam.0 == k.0 as usize);
+        match (m.message, key) {
+            (WM_KEYDOWN | WM_KEYUP, Some(key)) => self.held.ignores(key, m.message == WM_KEYDOWN, Instant::now()),
+            _ => false,
+        }
     }
 
     /// How high and wide this text is, in lines of at most `width`.

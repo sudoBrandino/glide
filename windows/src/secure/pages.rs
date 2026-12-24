@@ -370,6 +370,32 @@ impl Watch {
     }
 }
 
+/// Windows waits at most a second until it repeats a key that is held, and less than that from then on.
+const REPEATS: Duration = Duration::from_millis(1200);
+
+/// Space and Enter, when the window has come to the screen: somebody can still hold one that was meant for what was there
+/// before. Windows can't be asked. It takes all keys for released when another desktop comes, and the next repeat for a new
+/// key. So each of them counts only after it was let go, or hasn't come for longer than Windows waits.
+pub struct Held([Option<Instant>; 2]);
+
+impl Held {
+    pub fn new(now: Instant) -> Self {
+        Self([Some(now); 2])
+    }
+
+    /// Something else is on the screen.
+    pub fn away(&mut self, now: Instant) {
+        *self = Self::new(now);
+    }
+
+    /// Whether this key doesn't count: the first one or the second one, pressed or let go.
+    pub fn ignores(&mut self, key: usize, down: bool, now: Instant) -> bool {
+        let held = self.0[key].is_some_and(|t| now.duration_since(t) <= REPEATS);
+        self.0[key] = (held && down).then_some(now);
+        held
+    }
+}
+
 fn failure(why: Failure) -> &'static str {
     match why {
         Failure::WrongCode => "That wasn't the right code. Start again on the other computer.",
@@ -653,5 +679,28 @@ mod tests {
             p.stop(Over::NoService);
             assert_eq!(p.page(), page, "{why:?}");
         }
+    }
+
+    #[test]
+    fn a_key_that_was_held_does_nothing() {
+        let (start, ms) = (Instant::now(), Duration::from_millis);
+        let mut held = Held::new(start);
+        // Windows repeats it: first after a second, then faster. The other key is none of that.
+        for t in [1000, 1500, 1530, 2700] {
+            assert!(held.ignores(0, true, start + ms(t)), "{t}");
+        }
+        assert!(!held.ignores(1, true, start + ms(2700)));
+        // Let go: that doesn't count either, but the next one does.
+        assert!(held.ignores(0, false, start + ms(2710)));
+        for down in [true, false] {
+            assert!(!held.ignores(0, down, start + ms(2720)));
+        }
+        // Nobody held one.
+        held.away(start + ms(5000));
+        assert!(!held.ignores(0, true, start + ms(6201)));
+        // Away again while it is held.
+        held.away(start + ms(7000));
+        held.away(start + ms(8000));
+        assert!(held.ignores(1, true, start + ms(9100)));
     }
 }

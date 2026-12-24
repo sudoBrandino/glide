@@ -105,17 +105,6 @@ mod probe {
                 pointer();
                 screenshot(file);
             }),
-            // `cover` has pressed Space, and it is still down: now Windows would repeat it, and then it is let go.
-            ["set-up-held"] => on_set_up(|w| {
-                use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-                use windows::Win32::UI::WindowsAndMessaging::IsWindow;
-                say(format!("down: {}", unsafe { GetAsyncKeyState(VK_SPACE.0.into()) } < 0));
-                for (up, what) in [(false, "repeated"), (true, "let go")] {
-                    space(up, what);
-                    std::thread::sleep(Duration::from_millis(500));
-                    say(format!("still there: {}", unsafe { IsWindow(Some(w)) }.as_bool()));
-                }
-            }),
             // Keys for it, as from the PC's own keyboard: "_" is Space, "|" is Tab, "^" opens the menu of what has the keys.
             ["set-up-keys", text] => on_set_up(|_| type_here(text)),
             // Windows says that it is the active one again, as when it comes back to the screen.
@@ -994,7 +983,7 @@ mod probe {
             say(format!("covered: {}", SwitchDesktop(d).is_ok()));
             if held {
                 SetThreadDesktop(d).unwrap();
-                space(false, "pressed");
+                say(format!("pressed: {}", space(false)));
             }
             let start = Instant::now();
             let mut last = String::new();
@@ -1007,15 +996,34 @@ mod probe {
                 if keep {
                     let _ = SwitchDesktop(d);
                 }
+                if held && last.starts_with("Glide-") {
+                    return held_there(&last);
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
 
-    fn space(up: bool, what: &str) {
+    /// Space is still down when the set-up window is back: Windows would repeat it for a second, and then it is let go.
+    fn held_there(name: &str) {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        unsafe { SetThreadDesktop(open_desktop(name).unwrap()) }.unwrap();
+        let there = || unsafe { FindWindowW(windows::core::w!("GlideSetup"), None) }.is_ok();
+        let mut n = 0;
+        for _ in 0..20 {
+            n += space(false);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        say(format!("repeated: {n}, still there: {}", there()));
+        say(format!("let go: {}", space(true)));
+        std::thread::sleep(Duration::from_millis(500));
+        say(format!("after that still there: {}", there()));
+    }
+
+    /// Down or up. How many keys Windows has taken.
+    fn space(up: bool) -> u32 {
         let ki = KEYBDINPUT { wVk: VK_SPACE, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() };
-        let n = unsafe { SendInput(&[INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }], size_of::<INPUT>() as i32) };
-        say(format!("{what}: {n}"));
+        unsafe { SendInput(&[INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }], size_of::<INPUT>() as i32) }
     }
 
     /// Letters as they are, whatever the keyboard layout. "$" is Enter, "~" is Esc.
