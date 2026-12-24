@@ -223,10 +223,10 @@ unsafe fn hooks() -> Result<(Hook, Hook), Error> {
 struct Touch;
 
 impl Touch {
-    /// HID's page for digitizers, and on it a pen and a touch screen. A touchpad moves the pointer, so
-    /// the mouse hook has it.
+    /// HID's page for digitizers, and on it a pen tablet, a pen and a touch screen. A touchpad moves the
+    /// pointer, so the mouse hook has it.
     const PAGE: u16 = 0x0D;
-    const KINDS: [u16; 2] = [0x02, 0x04];
+    const KINDS: [u16; 3] = [0x01, 0x02, 0x04];
 
     fn register(flags: RAWINPUTDEVICE_FLAGS, to: HWND) -> Result<(), Error> {
         let d = Self::KINDS.map(|k| RAWINPUTDEVICE { usUsagePage: Self::PAGE, usUsage: k, dwFlags: flags, hwndTarget: to });
@@ -260,9 +260,11 @@ unsafe fn from_a_device(lp: LPARAM) -> bool {
     n == 0 || n == u32::MAX || real(&String::from_utf16_lossy(&name[..(n as usize).min(name.len())]))
 }
 
-/// Windows names the devices that programs make up `\\?\VIRTUAL_DIGITIZER…`.
+/// Windows names the devices that programs make up `\\?\VIRTUAL_DIGITIZER…` or `\\?\Microsoft HID RID\…`;
+/// those that are there begin with `\\?\HID#`.
 fn real(name: &str) -> bool {
-    !name.to_ascii_uppercase().contains("VIRTUAL_DIGITIZER")
+    let name = name.to_ascii_uppercase();
+    !["VIRTUAL_DIGITIZER", "\\MICROSOFT HID RID\\"].iter().any(|n| name.contains(n))
 }
 
 struct Window(HWND);
@@ -471,8 +473,8 @@ enum By {
     /// Another program: one that changes keys, the on-screen keyboard, or one that the viewer uses. It
     /// works, but the way out counts from there, too.
     Program,
-    /// Also what Windows makes of a touch or a pen, for programs that only know a mouse: [`Touch`] sees
-    /// whether that was this PC's own or the viewer's.
+    /// Also what Windows makes of a touch or a pen that a program sends, for programs that only know a
+    /// mouse: [`Touch`] sees this PC's own.
     Viewer,
 }
 
@@ -482,7 +484,7 @@ const FROM_TOUCH: u32 = 0xFF51_5700;
 impl By {
     fn of(injected: bool, extra: usize) -> By {
         match (injected, extra) {
-            (_, e) if e as u32 & 0xFFFF_FF00 == FROM_TOUCH => By::Viewer,
+            (true, e) if e as u32 & 0xFFFF_FF00 == FROM_TOUCH => By::Viewer,
             (true, FROM_VIEWER) => By::Viewer,
             (true, _) => By::Program,
             _ => By::Here,
@@ -619,6 +621,8 @@ mod tests {
     #[test]
     fn a_touch_that_a_program_makes_isnt_the_way_out() {
         assert!(!real("\\\\?\\VIRTUAL_DIGITIZER\0"));
+        assert!(!real("\\\\?\\Microsoft HID RID\\000D_0004\\0\0"), "touch, as Windows 11 has it");
+        assert!(!real("\\\\?\\Microsoft HID RID\\000D_0002\\1\0"), "a pen");
         assert!(real("\\\\?\\HID#VID_1234&PID_5678&Col01#7&1#{4d1e55b2-f16f-11cf-88cb-001111000030}"));
     }
 
@@ -649,8 +653,8 @@ mod tests {
     #[test]
     fn what_a_program_presses_works_and_can_be_the_way_out() {
         assert!(By::of(true, FROM_VIEWER) == By::Viewer && By::of(true, 0) == By::Program && By::of(false, FROM_VIEWER) == By::Here);
-        // The viewer's finger and pen. This PC's own are seen elsewhere.
-        assert!([0xFF51_5780, 0xFF51_5703].iter().all(|e| By::of(true, *e) == By::Viewer && By::of(false, *e) == By::Viewer));
+        // The viewer's finger and pen, and this PC's own.
+        assert!([0xFF51_5780, 0xFF51_5703].iter().all(|e| By::of(true, *e) == By::Viewer && By::of(false, *e) == By::Here));
         let mut l = local();
         let p = POINT { x: 10, y: 10 };
         for from in [By::Viewer, By::Program] {

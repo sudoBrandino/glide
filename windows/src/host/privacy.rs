@@ -100,8 +100,9 @@ struct Machine {
     state: State,
     /// The session that runs now, if its viewer knows the privacy screen.
     session: Option<Session>,
-    /// Of the session that made the screens black.
-    note: Option<Note>,
+    /// Of the sessions that had the screens black: the one that asked for it, and those in which its
+    /// viewer came back.
+    notes: Vec<Note>,
     /// When somebody at the computer last took it back.
     taken_back: Option<Instant>,
     start_guard: StartGuard,
@@ -116,6 +117,13 @@ impl Machine {
     fn tell(&self, on: bool, reason: u8) {
         if let Some(s) = &self.session {
             (s.tell)(on, reason);
+        }
+    }
+
+    fn note_black(&mut self) {
+        if let Some(n) = self.session.as_ref().and_then(|s| s.note.clone()) {
+            n(true, PRIVACY_ASKED);
+            self.notes.push(n);
         }
     }
 
@@ -151,10 +159,7 @@ impl Machine {
             Ok(()) => {
                 log("privacy screen: this computer's screens are black");
                 self.state = State::On { viewer, alone: None };
-                self.note = self.session.as_ref().and_then(|s| s.note.clone());
-                if let Some(n) = &self.note {
-                    n(true, PRIVACY_ASKED);
-                }
+                self.note_black();
                 self.tell(true, PRIVACY_ASKED);
             }
             Err(e) => {
@@ -205,6 +210,7 @@ impl Machine {
         match &mut self.state {
             State::On { viewer: v, alone } if *v == viewer => {
                 *alone = None;
+                self.note_black();
                 self.tell(true, PRIVACY_ASKED);
             }
             State::On { .. } => self.lock(PRIVACY_LOCKED, now),
@@ -262,9 +268,7 @@ impl Machine {
             }
             self.state = State::Off;
             log(&format!("privacy screen: ended ({})", reason_text(reason)));
-            if let Some(n) = self.note.take() {
-                n(false, reason);
-            }
+            self.notes.drain(..).for_each(|n| n(false, reason));
             self.tell(false, reason);
         } else if now.saturating_duration_since(since) >= GIVE_UP {
             log("privacy screen: the black doesn't go away; ending Glide's host");
@@ -399,7 +403,7 @@ impl Privacy {
     fn start(curtain: Box<dyn Curtain>, start_guard: StartGuard) -> Privacy {
         let (tx, rx) = mpsc::channel();
         let run = move || {
-            let mut m = Machine { curtain, state: State::Off, session: None, note: None, taken_back: None, start_guard, guard: None, beaten: None, die: || std::process::abort() };
+            let mut m = Machine { curtain, state: State::Off, session: None, notes: Vec::new(), taken_back: None, start_guard, guard: None, beaten: None, die: || std::process::abort() };
             let mut waiting: Vec<mpsc::Sender<()>> = Vec::new();
             loop {
                 let cmd = if m.off() { rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected) } else { rx.recv_timeout(TICK) };
@@ -756,7 +760,7 @@ mod tests {
     }
 
     fn off(desk: &Arc<Mutex<Desk>>) -> Machine {
-        Machine { curtain: Box::new(Fake(desk.clone())), state: State::Off, session: None, note: None, taken_back: None, start_guard: guards(desk), guard: None, beaten: None, die: || panic!("dies") }
+        Machine { curtain: Box::new(Fake(desk.clone())), state: State::Off, session: None, notes: Vec::new(), taken_back: None, start_guard: guards(desk), guard: None, beaten: None, die: || panic!("dies") }
     }
 
     type Told = Arc<Mutex<Vec<(bool, u8)>>>;
@@ -989,14 +993,16 @@ mod tests {
         m.turn_on([1; 32], now);
         m.turn_on([1; 32], now);
         m.ended(1, now);
-        // It comes back for a moment: that is another session, but still the same black.
+        // It comes back for a moment, in another session.
         let ((_, tell), (second, note)) = (told(), told());
         m.began([1; 32], Session { id: 2, tell, note: Some(note) }, now);
         m.ended(2, now);
         m.tick(now + GRACE);
         m.tick(now + GRACE);
         assert!(m.off());
-        assert_eq!((noted.lock().unwrap().clone(), second.lock().unwrap().len()), (vec![(true, PRIVACY_ASKED), (false, PRIVACY_LOCKED)], 0));
+        for n in [&noted, &second] {
+            assert_eq!(*n.lock().unwrap(), [(true, PRIVACY_ASKED), (false, PRIVACY_LOCKED)]);
+        }
         // Refused, or not possible: nothing was hidden.
         m.turn_on([1; 32], now + GRACE);
         assert_eq!(noted.lock().unwrap().len(), 2);

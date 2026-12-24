@@ -257,7 +257,7 @@ private func privacyMachineTests() {
     r.m.turnOn(viewer: a, now: 0); r.m.turnOn(viewer: a, now: 0); r.m.ended(session: 1, now: 1)
     r.m.began(viewer: a, session: 2, now: 2, note: { on, x in second.append("\(on ? 1 : 0)\(x)") }) { _, _ in }
     r.m.ended(session: 2, now: 3); r.m.tick(now: 13); r.m.tick(now: 13.1)
-    check(r.m.isOff && notes == ["10", "05"] && second.isEmpty, "privacy screen: an organization hears why it ended, also without the viewer")
+    check(r.m.isOff && notes == ["10", "05"] && second == notes, "privacy screen: an organization hears why it ended, also without the viewer")
 
     r = Rig(); r.on(); r.c.next = .takenBack; r.c.locks = false
     r.m.tick(now: 1)

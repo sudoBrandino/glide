@@ -88,8 +88,9 @@ public struct PrivacyMachine {
     private var state = State.off
     /// The session that runs now, if its viewer knows the privacy screen.
     private var session: (id: Int, tell: Tell, note: Note)?
-    /// Of the session that made the screens black.
-    private var note: Note?
+    /// Of the sessions that had the screens black: the one that asked for it, and those in which its viewer
+    /// came back.
+    private var notes: [Note] = []
     /// When somebody at the computer last took it back.
     private var takenBack: TimeInterval?
     /// Since when it runs.
@@ -137,8 +138,7 @@ public struct PrivacyMachine {
             } else {
                 log("privacy screen: this Mac's screens are black")
                 state = .on(viewer: viewer, alone: nil)
-                note = session?.note
-                note?(true, PrivacyReason.asked)
+                noteBlack()
                 tell(true, PrivacyReason.asked)
             }
         }
@@ -180,6 +180,7 @@ public struct PrivacyMachine {
         guard case let .on(v, _) = state else { return }
         if v == viewer {
             state = .on(viewer: v, alone: nil)
+            noteBlack()
             tell(true, PrivacyReason.asked)
         } else {
             lock(PrivacyReason.locked, now)
@@ -251,6 +252,12 @@ public struct PrivacyMachine {
         }
     }
 
+    private mutating func noteBlack() {
+        guard let note = session?.note else { return }
+        note(true, PrivacyReason.asked)
+        notes.append(note)
+    }
+
     /// What happened at the Mac. That somebody takes it back is remembered here, whatever else ends the
     /// privacy screen in the same moment.
     private mutating func event(_ now: TimeInterval) -> PrivacyEvent? {
@@ -280,8 +287,8 @@ public struct PrivacyMachine {
             watcher = nil
             state = .off
             log("privacy screen: ended (reason \(reason))")
-            note?(false, reason)
-            note = nil
+            notes.forEach { $0(false, reason) }
+            notes = []
             tell(false, reason)
         } else if now - since >= Self.giveUp {
             log("privacy screen: the black doesn't go away; ending Glide")
