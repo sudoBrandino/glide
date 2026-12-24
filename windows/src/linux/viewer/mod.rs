@@ -271,7 +271,7 @@ impl Extras for Beside {
                 let mut sync = ClipSync::of_viewer(self.sender.clone(), formats, max_bytes, all.sharing.secrets);
                 sync.set_sharing(all.sharing.on, all.sharing.secrets);
                 let window = self.window.clone();
-                all.current = Clipboard::start_on(sync, Box::new(move || open_clipboard(&window))).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();
+                all.current = Clipboard::start_on(sync, Box::new(move || open_clipboard(&window)), false).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();
             }
             HostMsg::Clipboard(d) => all.current.iter().for_each(|c| c.apply(d.clone(), ClipboardPrivacy::Ordinary)),
             HostMsg::ClipboardWithPrivacy(d, p) => all.current.iter().for_each(|c| c.apply(d.clone(), p)),

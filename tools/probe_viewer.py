@@ -278,6 +278,16 @@ def main():
 
     th = threading.Thread(target=receive, daemon=True)  # an unknown step ends the program
     th.start()
+
+    # As every viewer does, about once a second: the host takes a long silence for a lost viewer.
+    def ping():
+        while not stop.wait(1):
+            try:
+                v.send(b"\x30" + struct.pack("<Q", time.monotonic_ns() // 1000))
+            except OSError:
+                return
+
+    threading.Thread(target=ping, daemon=True).start()
     seq = 0
     for step in a.steps.split():
         if stop.is_set():

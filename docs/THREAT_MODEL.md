@@ -91,6 +91,16 @@ security step.** Decline any pairing prompt you didn't start.
 - **The person at the viewer.** A paired viewer is trusted to control the Mac. There is no
   per-session approval and no restricted (view-only) mode in LAN mode; managed mode has both
   ([below](#managed-mode-glide-cloud)).
+- **Other programs on a Linux computer.** To show and control the screen, Glide uses what the desktop gives
+  programs. On GNOME, every program the signed-in user runs outside a sandbox can use the same interfaces, with
+  or without Glide. On KDE, only programs that an installed launcher entry names can, and Glide's entry gives
+  them to `/usr/bin/glide`. Neither lets anybody in by itself: Glide listens only after the user turned it on
+  (`glide host on`), and only paired computers can connect.
+- **A Linux computer that never locks.** GNOME ends screen sharing when it locks, so its owner may turn off
+  the automatic lock or turn on automatic sign-in to reach it from away. Then anybody who stands in front of it
+  can use it. Glide changes neither setting. While somebody is connected, it only keeps GNOME from locking
+  because nobody is at the computer. That ends with the connection, with Glide itself, and 30 seconds after the
+  last sign of life from the viewer. A lock that somebody asks for always works.
 - **Denial of service** from the local network: anyone who can reach the port can keep it busy
   or reset connections. A paired peer can also overload the other side (for example a host
   flooding video reconfigurations); the caps above prevent crashes and unbounded memory from

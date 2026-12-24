@@ -7,12 +7,12 @@ mod capture;
 mod cast;
 pub(crate) mod clipboard;
 mod cursor;
-mod desktop;
+pub(crate) mod desktop;
 mod displays;
 mod encode;
 pub(crate) mod files;
 mod gnome;
-mod gnome_clipboard;
+pub(crate) mod gnome_clipboard;
 mod hyprland;
 mod inject;
 mod kde;
@@ -24,14 +24,14 @@ mod theme;
 pub(crate) mod wl;
 
 use super::screen::Screen;
-use super::session::{CursorTask, EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform};
+use super::session::{CursorTask, EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform, VIEWER_SILENT};
 use crate::net::Sender;
 use crate::protocol::{Codec, HostType, MacDisplay};
 use crate::util::now_us;
 use desktop::Way;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_shm;
 
@@ -46,16 +46,38 @@ pub struct CursorMode {
     in_video: AtomicBool,
 }
 
-/// When the viewer last did something (`now_us`), connecting included: wakes a display that is asleep.
-pub struct Activity(AtomicU64);
+/// A viewer that has sent nothing for this long isn't there any more, although the connection may look
+/// alive for much longer. Viewers give up on a silent host after half of it.
+const VIEWER_GONE: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+pub struct Activity {
+    /// When the viewer last did something (`now_us`), connecting included: wakes a display that is asleep.
+    last: AtomicU64,
+    /// Its silence: when it was first noticed, and last.
+    silence: Mutex<Option<(Instant, Instant)>>,
+}
 
 impl Activity {
     fn note(&self) {
-        self.0.store(now_us(), Ordering::SeqCst);
+        self.last.store(now_us(), Ordering::SeqCst);
     }
 
     fn is_recent(&self) -> bool {
-        now_us().saturating_sub(self.0.load(Ordering::SeqCst)) < 2_000_000
+        now_us().saturating_sub(self.last.load(Ordering::SeqCst)) < 2_000_000
+    }
+
+    /// Nothing has come for `VIEWER_SILENT`. Said about twice a second while that lasts, so a longer
+    /// gap means that the viewer was back in between.
+    fn silent(&self, now: Instant) {
+        let mut s = self.silence.lock().unwrap_or_else(|e| e.into_inner());
+        let first = s.filter(|(_, last)| now.duration_since(*last) < VIEWER_SILENT).map_or(now, |(first, _)| first);
+        *s = Some((first, now));
+    }
+
+    fn viewer_gone(&self, now: Instant) -> bool {
+        let s = *self.silence.lock().unwrap_or_else(|e| e.into_inner());
+        s.is_some_and(|(first, last)| now.duration_since(last) < VIEWER_SILENT && now.duration_since(first) + VIEWER_SILENT >= VIEWER_GONE)
     }
 }
 
@@ -100,7 +122,7 @@ impl Linux {
             gnome: Arc::default(),
             portal: Arc::default(),
             cursor: Arc::new(CursorMode { viewer_can: AtomicBool::new(false), in_video: AtomicBool::new(true) }),
-            active: Arc::new(Activity(AtomicU64::new(now_us()))),
+            active: Arc::new(Activity { last: AtomicU64::new(now_us()), ..Activity::default() }),
             displays: RefCell::default(),
         }
     }
@@ -140,6 +162,7 @@ impl Platform for Linux {
     }
 
     fn screen(&self) -> Screen {
+        self.lock.keep_awake(!self.active.viewer_gone(Instant::now()));
         screen_of(seat::shows_someone_else(), || self.lock.locked().or_else(hyprland::locked))
     }
 
@@ -187,7 +210,8 @@ impl Platform for Linux {
 
     fn clipboard(&self, sync: crate::host::clipboard::ClipSync) -> Result<Option<clipboard::Clipboard>, String> {
         match self.way {
-            Ok(Way::Gnome) => clipboard::Clipboard::start_on(sync, Box::new(|| Ok(Box::new(gnome_clipboard::Shell::new()?)))),
+            // Not while GNOME is locked or blank.
+            Ok(Way::Gnome) => clipboard::Clipboard::start_on(sync, Box::new(|| Ok(Box::new(gnome_clipboard::Shell::new()?))), true),
             _ => clipboard::Clipboard::start(sync),
         }
         .map(Some)
@@ -291,6 +315,21 @@ fn failed(e: String) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_viewer_is_gone_after_a_long_silence() {
+        let (a, t) = (Activity::default(), Instant::now());
+        let ms = |n| t + Duration::from_millis(n);
+        assert!(!a.viewer_gone(t));
+        // Silent for 2 s when it is first noticed.
+        (0..56).for_each(|i| a.silent(ms(i * 500)));
+        assert!(!a.viewer_gone(ms(27_900)));
+        assert!(a.viewer_gone(ms(28_000)));
+        // Nobody says so any more: it is back. The next silence starts anew.
+        assert!(!a.viewer_gone(ms(29_600)));
+        a.silent(ms(31_000));
+        assert!(!a.viewer_gone(ms(31_100)));
+    }
 
     #[test]
     fn locked_when_the_desktop_says_so_or_shows_someone_else() {

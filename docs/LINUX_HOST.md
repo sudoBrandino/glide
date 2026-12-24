@@ -1,7 +1,7 @@
 # Glide on Linux
 
-**Preview.** On a Linux PC that runs [Omarchy](https://omarchy.org) (4.6 or later), or Hyprland on an
-up-to-date Arch Linux, Glide
+**Preview.** On a Linux PC that runs [Omarchy](https://omarchy.org) (4.6 or later), Hyprland on an
+up-to-date Arch Linux, or [GNOME or KDE Plasma](#gnome-and-kde), Glide
 
 - lets your other computers control the PC ([how](#let-other-computers-in)), and
 - controls your other computers from it ([how](#control-another-computer)).
@@ -85,8 +85,8 @@ connection as the picture:
   executable. Linux has no mark for downloaded files, so nothing warns you when you open one.
 - **From this PC:** copy them in the file manager here, then paste them on a Windows PC, or press ⌃⌥⇧V on a Mac.
 - **While this PC is locked,** nobody can fetch the files copied here. A computer that was already connected when
-  you copied them can still paste them. On other desktops than Hyprland, Glide can't tell that the screen is
-  locked.
+  you copied them can still paste them. On other desktops than Hyprland, GNOME and KDE, Glide can't tell that
+  the screen is locked.
 - **To turn it off,** or to choose another folder, edit `~/.config/glide/host.json` and restart the host with
   `systemctl --user try-restart glide-host`: `"files": {"enabled": false}`, `"files": {"receive": false}` to
   send only, `"files": {"downloadDir": "~/Received"}`.
@@ -135,6 +135,76 @@ all of this off, `"file_receive": false` only lets you send, and `"download_dir"
 **If Glide says HOST KEY CHANGED,** the other computer isn't the one you paired. If you reinstalled Glide
 there, `glide forget ADDRESS` lets you pair again. Otherwise somebody may be pretending to be it.
 
+## GNOME and KDE
+
+Glide also runs on GNOME and KDE Plasma 6, with their Wayland sessions. X11 sessions can't be shown.
+`glide host` says so if your desktop doesn't work with Glide.
+
+**What this was tested with:** Ubuntu 26.04 with GNOME 50.1 and with KDE Plasma 6.6, in a virtual machine and
+with test programs on the other side. No computer with a real graphics card was tested, and no older version.
+
+### Install it on Ubuntu or Fedora
+
+There is no package for them yet. Build Glide on the computer from this repository's source, with a
+current [Rust](https://rustup.rs):
+
+```sh
+# Ubuntu 26.04
+sudo apt install git clang pkg-config libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libxkbcommon-dev libdbus-1-dev
+# Fedora 45
+sudo dnf install git clang pkgconf ffmpeg-free-devel pipewire-devel libxkbcommon-devel dbus-devel
+
+git clone https://github.com/sudoBrandino/glide.git
+cd glide
+cargo build --release --locked --features linux-desktop --bin Glide --manifest-path windows/Cargo.toml
+sudo install -Dm755 windows/target/release/Glide /usr/bin/glide
+sudo install -Dm644 packaging/linux/glide-host.service -t /usr/lib/systemd/user
+sudo install -Dm644 packaging/linux/dev.brandino.glide.desktop -t /usr/share/applications
+```
+
+Then log out and in once. KDE lets a program show and control the screen only if its launcher entry, the last
+of those files, says so.
+
+After that, [let other computers in](#let-other-computers-in) as on Omarchy.
+
+### What each desktop allows
+
+| | KDE Plasma | GNOME |
+|---|---|---|
+| Asks at the computer before each connection | no | no |
+| Shows that somebody is connected | no | an orange sign in the top bar, whose menu can end it |
+| Locked | shown, and you can unlock it from the other computer | not shown: the connection stops until somebody unlocks it at the computer |
+| The screen went dark, without a lock | comes back when you connect | comes back when you connect |
+| Restarted, nobody signed in yet | can't be reached | can't be reached |
+
+**KDE without the launcher entry, and other Wayland desktops:** there Glide uses the desktop's own question
+for sharing the screen, if it has one. When the first computer connects, somebody at this one has to choose the
+display and allow the control. Glide remembers the answer, also after a restart of the host, but the desktop can
+ask again, for example when a monitor was changed. The clipboard isn't shared there if the desktop keeps it from
+programs in the background. So that way isn't for a computer you reach while nobody is there.
+
+### A GNOME computer that you reach while nobody is there
+
+GNOME shares nothing while it is locked. Glide keeps it from locking by itself while you are connected, but not
+in between: that ends with the connection, and half a minute after the other computer fell silent. You can still
+lock it by hand at any time. So turn off **Settings → Privacy & Security → Screen Lock → Automatic Screen Lock**.
+
+After a restart, somebody has to sign in first, on every desktop. To avoid that, turn on **Automatic Login** in
+**Settings → System → Users** (on KDE: **System Settings → Login Screen**). An encrypted disk still asks for its
+password first.
+
+**Both make the computer less safe:** anybody who stands in front of it can use it, with your files and
+accounts. Do this only where you trust everybody who can reach it. Glide never changes these settings.
+
+### Controlling another computer from GNOME or KDE
+
+It works as [above](#control-another-computer), with two differences on GNOME:
+
+- The first time, GNOME asks whether Glide may take over shortcuts. Allow it, so that the Super key and
+  Alt+Tab go to the other computer. **Super+Esc** gives them back to GNOME.
+- What was copied on one computer can be pasted on the other as soon as Glide's window is active again: GNOME
+  shows its clipboard only to the active window.
+
 ## Update
 
 ```sh
@@ -176,7 +246,7 @@ When this PC is controlled:
 - **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound, choosing which monitor the
   other computer sees, and showing it that the PC is locked.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
-  text mode, GNOME, KDE and X11.
+  text mode, and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
   own (some games and design programs) and with a Hyprcursor-only theme: there it is part of the picture.
 - **After a restart** nobody can connect until someone has unlocked the disk and logged in at the PC.

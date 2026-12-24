@@ -4,11 +4,15 @@
 //!
 //! It shares the window's connection to the desktop, because the keyboard belongs to that.
 
-use crate::host::linux::clipboard::{is_own, paste, Board, Copied};
+use crate::host::linux::clipboard::{is_own, paste, read, Board, Copied, PNG, READ_LIMIT, TEXT};
+use crate::host::linux::files::FILE_LISTS;
+use crate::host::linux::gnome_clipboard;
 use crate::host::linux::wl::{wait, wait_until, Wake};
+use crate::protocol::CLIPBOARD_MAX_BYTES;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::PipeReader;
 use std::os::fd::AsFd;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
@@ -35,8 +39,12 @@ struct State {
     /// The types of what is there, or was when the window lost the keyboard.
     types: Option<Vec<String>>,
     changes: u64,
-    /// The desktop has told what is there.
+    /// The desktop has told what is there. It does whenever the window gets the keyboard, so that alone
+    /// isn't a change.
     told: bool,
+    /// What `offer` was when it was looked at last (`Focused::look`). None = not known: the next isn't
+    /// sent, as it can be from before this connection or from while sync was off.
+    known: Option<Vec<u64>>,
     /// With the number of the last event, which taking the clipboard over needs.
     focused: Option<u32>,
     /// Glide's, not on the clipboard yet: the window hasn't had the keyboard since.
@@ -86,6 +94,52 @@ impl Focused {
         c.types.iter().for_each(|t| source.offer(t.clone()));
         self.device.set_selection(Some(&source), serial);
         (self.st.source, self.st.secret, self.st.types) = (Some(source), c.secret, Some(c.types));
+        self.st.known = Some(Vec::new());
+    }
+
+    /// Whether what the desktop told is something else than before.
+    fn look(&mut self) {
+        if !std::mem::take(&mut self.st.told) {
+            return;
+        }
+        let types = self.st.types.clone().unwrap_or_default();
+        let now = if is_own(&types) { Some(Vec::new()) } else { self.sums(&types) };
+        if is_new(self.st.known.as_deref(), now.as_deref()) {
+            self.st.changes += 1;
+        }
+        self.st.known = now;
+    }
+
+    /// Of each form that Glide reads. None = the app didn't hand it over.
+    fn sums(&self, types: &[String]) -> Option<Vec<u64>> {
+        let forms = [&FILE_LISTS[..], &TEXT[..], &[PNG]];
+        let forms = forms.iter().filter_map(|f| f.iter().find(|t| types.iter().any(|m| m == *t)));
+        forms.map(|t| {
+            let data = read(self.ask(t).ok()?, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &AtomicBool::new(false)).ok()?;
+            let mut h = DefaultHasher::new();
+            data.hash(&mut h);
+            (!data.is_empty()).then(|| h.finish())
+        }).collect()
+    }
+
+    /// A secret doesn't outlive the connection it came over, in GNOME's copy either.
+    fn forget(&mut self) {
+        let Some(old) = self.st.source.clone().filter(|_| self.st.secret) else { return };
+        // The desktop says so when it has taken it.
+        let taken = |s: &mut Focused| s.st.pending.is_none() && wait_until(&mut s.q, &mut s.st, START, "clipboard", |_| !old.is_alive()).is_ok();
+        if self.clear().is_err() || !taken(self) {
+            // Without the keyboard this window can't.
+            old.data::<Copied>().cloned().into_iter().for_each(gnome_clipboard::forget);
+        }
+    }
+}
+
+/// `now` is something else than `known`, for sure. When the app closes that it was copied in, GNOME
+/// offers a copy with fewer forms.
+fn is_new(known: Option<&[u64]>, now: Option<&[u64]>) -> bool {
+    match (known, now) {
+        (Some(known), Some(now)) => known != now && !now.iter().any(|n| known.contains(n)),
+        _ => false,
     }
 }
 
@@ -127,6 +181,7 @@ impl Board for Focused {
 
     fn wait(&mut self, wake: &Wake) -> Result<(), String> {
         wait(&mut self.q, &mut self.st, IDLE, Some(wake))?;
+        self.look();
         if self.st.pending.is_some() {
             self.settle();
             self.flush()?;
@@ -137,10 +192,7 @@ impl Board for Focused {
 
 impl Drop for Focused {
     fn drop(&mut self) {
-        self.st.pending = None;
-        if self.st.secret && self.st.source.is_some() {
-            let _ = self.clear();
-        }
+        self.forget();
         // The window may live on, for the next connection.
         if let Some(k) = self.st.keyboard.take() {
             k.release();
@@ -199,10 +251,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                 if let Some(old) = std::mem::replace(&mut s.offer, id) {
                     old.destroy();
                 }
-                // What was there before this connection isn't sent, also when it is only seen now.
-                if std::mem::replace(&mut s.told, true) {
-                    s.changes += 1;
-                }
+                s.told = true;
             }
             wl_data_device::Event::Enter { id: Some(o), .. } => o.destroy(),
             _ => {}
@@ -250,3 +299,19 @@ impl Dispatch<wayland_client::protocol::wl_callback::WlCallback, ()> for State {
 }
 
 delegate_noop!(State: wl_data_device_manager::WlDataDeviceManager);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coming_back_to_the_window_is_not_a_new_copy() {
+        assert!(!is_new(None, Some(&[1])), "from before the connection");
+        assert!(!is_new(Some(&[1]), Some(&[1])));
+        assert!(!is_new(Some(&[1, 2]), Some(&[1])), "GNOME's copy, without the picture");
+        assert!(!is_new(Some(&[1]), None), "not handed over");
+        assert!(is_new(Some(&[1]), Some(&[2])));
+        assert!(is_new(Some(&[]), Some(&[2])), "after what the other computer copied");
+        assert!(is_new(Some(&[1]), Some(&[])), "emptied");
+    }
+}

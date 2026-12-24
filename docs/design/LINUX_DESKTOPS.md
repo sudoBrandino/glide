@@ -1,8 +1,8 @@
 # Design: Glide on GNOME and KDE
 
 Status: **in progress**, 2026-12-24. Background: [LINUX.md](LINUX.md) and [LINUX_VIEWER.md](LINUX_VIEWER.md).
-✔ = seen on a running desktop (GNOME Shell 50 and KWin 6.6 of Ubuntu 26.04, KWin 6.8 of Fedora 45, without a
-screen) or read in its shipped code. ◻ = still to be checked.
+✔ = seen on a running desktop (GNOME Shell 50 and KWin 6.6 of Ubuntu 26.04, in a virtual machine) or read in its
+shipped code. No real graphics card was tested. ◻ = still to be checked.
 
 Hyprland keeps the code it has. GNOME and KDE get their own way to capture and to type, behind the same
 three interfaces: a picture source, input devices, a cursor.
@@ -57,18 +57,38 @@ Xorg” when you sign in."
 
 | | Hyprland | KDE | GNOME |
 |---|---|---|---|
-| Locked | shown, can be unlocked | ◻ | **not shown**: GNOME ends every session when it locks and starts none until it is unlocked ✔ |
+| Locked | shown, can be unlocked | shown, can be unlocked ✔ | **not shown**: GNOME ends every session when it locks and starts none until it is unlocked ✔ |
 | Nobody signed in after a restart | not reachable | not reachable | not reachable |
-| Automatic sign-in turned on | reachable | reachable | reachable |
+| Screen dark, not locked | wakes up | wakes up with the first input ✔ | wakes up when somebody connects ✔ |
+| Automatic sign-in turned on | reachable | reachable ✔ | reachable ✔ |
 
 - On GNOME the viewer is told that the computer is locked and that this can't be done from here, and the picture
   comes back by itself after somebody unlocked it.
 - While somebody is connected, Glide keeps GNOME from locking by itself: that would end the session in the
-  middle. Afterwards the desktop's own time starts again.
+  middle. Afterwards the desktop's own time starts again ✔. "Afterwards" is when the session ends, when the host
+  dies, because GNOME drops the request with its D-Bus connection, or when nothing has come from the viewer for 30
+  seconds: a connection whose other end is gone can look alive for much longer. A lock by hand always works ✔.
 - For a GNOME computer that has to be reached at any time, its owner turns off the automatic lock. The guide
   says so, and what that means for somebody who stands in front of it.
 - A sign-in screen belongs to the system, not to the user. Showing it needs a service with more rights. That is
   not part of this.
+
+### Later: reachable without anybody signed in
+
+What the desktops have for it, looked at for a package of its own. None of it is used yet.
+
+- **GNOME (GDM 50)** can start a session for a user who hasn't signed in, without a monitor: root calls
+  `CreateUserDisplay(user)` of `org.gnome.DisplayManager.RemoteDisplayFactory`, and `DestroyUserDisplay` ends it ✔.
+  A full GNOME runs then, with the user's systemd services, so a host turned on by its user starts too. Two things
+  are missing in Glide ✔: that session has no display until a program asks for a virtual one (`RecordVirtual` of
+  the ScreenCast interface), and Glide takes it for somebody else's, since it isn't the one on the screen.
+  GDM's own service for this, `gnome-headless-session@USER`, failed on Ubuntu 26.04 ✔.
+- What it means for safety has to be decided first: the user's session runs, unlocked, after every start. Nothing
+  shows it at the computer, but whoever is paired can use it.
+- `CreateRemoteDisplay` of the same interface is what GNOME Remote Desktop uses for its “Remote Login”: a sign-in
+  screen for the other computer. It needs a service with rights of its own, and hands the connection over to the
+  user's session after signing in ◻.
+- **KDE:** its own server, KRdp, shares the session of somebody who is signed in ◻. Nothing to start one was found.
 
 ## The viewer
 

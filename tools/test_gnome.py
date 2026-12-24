@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Tests Glide on a real GNOME Shell, without a screen or a graphics card: being controlled (picture,
+input, clipboard, keeping GNOME awake) and the viewer's clipboard. Also shows whether a new GNOME
+still has the interfaces Glide uses.
+
+  cargo build --features linux-desktop,test-hooks --bin Glide
+  python3 tools/test_gnome.py target/debug/Glide [TEST...]
+
+Runs everything in a session of its own: nothing of yours is touched. Needs gnome-shell, dbus-daemon,
+pipewire, wireplumber, wl-clipboard, python3-gi and python3-cryptography, and must not run as root in
+a real session. The logs stay in the folder it prints when something fails.
+"""
+import os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+
+import gi  # noqa: F401
+from gi.repository import Gio, GLib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BUS = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>%s</type><listen>unix:path=%s</listen>%s<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow own="*"/>
+<allow receive_sender="*"/><allow receive_type="signal"/><allow receive_type="method_call"/><allow receive_type="method_return"/><allow receive_type="error"/>
+<allow send_type="method_call"/><allow user="*"/></policy></busconfig>"""
+# What GNOME's session manager is asked, as far as this needs it.
+MANAGER = """<node><interface name="org.gnome.SessionManager">
+<method name="Inhibit"><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="out"/></method>
+<method name="Uninhibit"><arg type="u" direction="in"/></method>
+<property name="InhibitedActions" type="u" access="read"/></interface></node>"""
+IDLE = 8
+
+
+def wait(what, check, limit=10.0):
+    end = time.monotonic() + limit
+    while True:
+        r = check()
+        if r:
+            return r
+        if time.monotonic() > end:
+            raise AssertionError(f"not within {limit:g} s: {what}")
+        time.sleep(0.1)
+
+
+class Desktop:
+    """GNOME Shell with one virtual display, in a session of its own."""
+
+    def __init__(self, dir):
+        self.dir, self.all, self.awake = dir, [], {}
+        run = f"{dir}/run"
+        for d in (run, f"{dir}/home"):
+            os.mkdir(d, 0o700)
+        self.env = {k: v for k, v in os.environ.items() if k in ("PATH", "LD_LIBRARY_PATH")} | {
+            "HOME": f"{dir}/home", "XDG_RUNTIME_DIR": run, "LANG": "C.UTF-8", "XDG_SESSION_TYPE": "wayland",
+            "XDG_CURRENT_DESKTOP": "GNOME", "GSETTINGS_BACKEND": "memory", "LIBGL_ALWAYS_SOFTWARE": "1",
+            "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={run}/system", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={run}/bus",
+            "WAYLAND_DISPLAY": "wayland-glide", "GLIDE_CONFIG_DIR": f"{dir}/host"}
+        services = "<standard_session_servicedirs/>"
+        for kind, name, more in (("system", "system", ""), ("session", "bus", services)):
+            with open(f"{dir}/{name}.conf", "w") as f:
+                f.write(BUS % (kind, f"{run}/{name}", more))
+            self.start(name, "dbus-daemon", f"--config-file={dir}/{name}.conf", "--nofork", "--nopidfile")
+            wait(f"the {kind} bus", lambda: os.path.exists(f"{run}/{name}"))
+        self.start("pipewire", "pipewire")
+        wait("PipeWire", lambda: os.path.exists(f"{run}/pipewire-0"))
+        self.start("wireplumber", "wireplumber")
+        self.start("gnome-shell", "gnome-shell", "--headless", "--unsafe-mode", "--virtual-monitor", "1280x720@60", "--wayland-display", "wayland-glide", "--no-x11")
+        flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
+        self.bus = Gio.DBusConnection.new_for_address_sync(self.env["DBUS_SESSION_BUS_ADDRESS"], flags, None, None)
+        threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
+        self.version = wait("GNOME Shell", lambda: self.get("ShellVersion"), 40)
+        self.be_session_manager()
+        self.keyboard()
+
+    def keyboard(self):
+        """The computer's own: without any, no window has the focus, which wl-copy and wl-paste need."""
+        name = "org.gnome.Mutter.RemoteDesktop"
+        path = self.call(name, "/org/gnome/Mutter/RemoteDesktop", name, "CreateSession")[0]
+        self.call(name, path, f"{name}.Session", "Start")
+        for down in (True, False):
+            self.call(name, path, f"{name}.Session", "NotifyKeyboardKeycode", GLib.Variant("(ub)", (42, down)))
+
+    def start(self, name, *cmd, env=None, **kw):
+        log = open(f"{self.dir}/{name}.log", "ab")
+        p = subprocess.Popen(cmd, env=self.env | (env or {}), stdout=log, stderr=log, **{"stdin": subprocess.DEVNULL, **kw})
+        self.all.append(p)
+        return p
+
+    def log(self, name):
+        try:
+            with open(f"{self.dir}/{name}.log", errors="replace") as f:
+                return f.read()
+        except FileNotFoundError:
+            return ""
+
+    def run(self, *cmd, limit=10):
+        """What `cmd` prints, None when it fails."""
+        try:
+            r = subprocess.run(cmd, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=limit)
+        except subprocess.TimeoutExpired:
+            return None
+        return r.stdout if r.returncode == 0 else None
+
+    def call(self, name, path, interface, method, args=None):
+        return self.bus.call_sync(name, path, interface, method, args, None, Gio.DBusCallFlags.NONE, 5000, None).unpack()
+
+    def get(self, what):
+        """A property of the shell."""
+        try:
+            return self.call("org.gnome.Shell", "/org/gnome/Shell", "org.freedesktop.DBus.Properties", "Get", GLib.Variant("(ss)", ("org.gnome.Shell", what)))[0]
+        except GLib.Error:
+            return None
+
+    def sharing(self, on):
+        """What GNOME does when it locks or goes blank: it ends all remote control and allows none.
+        (Its lock screen itself needs a login manager.)"""
+        ok, why = self.call("org.gnome.Shell", "/org/gnome/Shell", "org.gnome.Shell", "Eval",
+                            GLib.Variant("(s)", (f"global.backend.get_remote_access_controller().{'uninhibit' if on else 'inhibit'}_remote_access()",)))
+        assert ok, why
+        if on:
+            self.keyboard()  # it went too
+
+    def be_session_manager(self):
+        """`awake` has who keeps GNOME from becoming idle. As in GNOME, that ends with their connection."""
+        def on_call(_c, sender, _p, _i, method, args, call):
+            if method == "Inhibit":
+                app, _, _, what = args.unpack()
+                if what & IDLE:
+                    self.awake[sender] = app
+                call.return_value(GLib.Variant("(u)", (1,)))
+            else:
+                self.awake.pop(sender, None)
+                call.return_value(None)
+
+        def on_owner(_c, _s, _p, _i, _m, args):
+            name, _, now = args.unpack()
+            if not now:
+                self.awake.pop(name, None)
+
+        self.bus.register_object("/org/gnome/SessionManager", Gio.DBusNodeInfo.new_for_xml(MANAGER).interfaces[0], on_call,
+                                 lambda *_: GLib.Variant("u", IDLE if self.awake else 0), None)
+        self.bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", None, None, Gio.DBusSignalFlags.NONE, on_owner)
+        self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", GLib.Variant("(su)", ("org.gnome.SessionManager", 0)))
+
+    def copied(self):
+        """The text on the clipboard, None = nothing."""
+        return self.run("wl-paste", "-n", limit=4)
+
+    def copy(self, text):
+        self.start("wl-copy", "wl-copy", text)
+        wait("the copied text", lambda: self.copied() == text)
+
+    def stop(self):
+        for p in reversed(self.all):
+            if p.poll() is None:
+                p.send_signal(signal.SIGCONT)
+                p.terminate()
+        for p in self.all:
+            try:
+                p.wait(5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+
+class Tests:
+    def __init__(self, desktop, glide):
+        self.d, self.glide, self.probes = desktop, glide, 0
+        with socket.socket() as s, socket.socket() as t:
+            s.bind(("127.0.0.1", 0)), t.bind(("127.0.0.1", 0))
+            self.port, self.mock_port = s.getsockname()[1], t.getsockname()[1]
+        self.key = f"{desktop.dir}/viewer.key"
+        self.host()
+
+    def host(self):
+        paired, before = os.path.exists(self.key), self.d.log("host").count(" listening on ")
+        self.h = self.d.start("host", self.glide, "--host-agent", "--no-tailscale", "--bind", "127.0.0.1", "--port", str(self.port), *([] if paired else ["--pair"]), stdin=subprocess.PIPE)
+        wait("the host", lambda: self.d.log("host").count(" listening on ") > before)
+        if not paired:
+            p, out = self.probe("", 1, "--pair", "--yes")
+            code = wait("the pairing code", lambda: re.search(r"^code ([0-9 ]+)$", out(), re.M))
+            time.sleep(0.5)
+            self.h.stdin.write(code[1].encode() + b"\n")
+            self.h.stdin.flush()
+            assert p.wait(20) == 0, out()
+
+    def probe(self, steps, seconds, *more):
+        """A viewer. Returns it and what it has printed so far. The steps begin with the picture."""
+        self.probes += 1
+        name = f"probe{self.probes}"
+        p = self.d.start(name, sys.executable, "-u", f"{HERE}/probe_viewer.py", f"127.0.0.1:{self.port}", "--key", self.key, "--seconds", str(seconds), *more, f"display:0 wait:0.5 {steps}" if steps else "")
+        return p, lambda: self.d.log(name)
+
+    def connected(self, steps="", seconds=60, *more):
+        p, out = self.probe(steps, seconds, *more)
+        wait("the session", lambda: '"DisplayList"' in out() or p.poll() is not None)
+        assert p.poll() is None, out()
+        return p, out
+
+    def end(self, p):
+        p.kill()
+        p.wait()
+
+    # The tests.
+
+    def test_picture_and_input(self):
+        p, out = self.connected("key:0xE3 wait:2 key:0xE3 wait:1", 4)
+        wait("the Super key opening the overview", lambda: self.d.get("OverviewActive"))
+        wait("the Super key closing the overview", lambda: not self.d.get("OverviewActive"))
+        p.wait(20)
+        assert int(re.search(r'"video": (\d+)', out())[1]) > 1, out()
+
+    def test_clipboard_both_ways(self):
+        self.d.copy("before")
+        p, out = self.connected("copy:from_the_viewer")
+        wait("the viewer's text", lambda: self.d.copied() == "from the viewer")
+        assert '"before"' not in out(), "sent what was copied before the session"
+        self.d.copy("from the host")
+        wait("the host's text", lambda: '"from the host"' in out())
+        self.end(p)
+        time.sleep(1)
+        assert self.d.copied() == "from the host", "ordinary text stays"
+
+    def test_marked_text_goes_with_the_session(self):
+        p, _ = self.connected("secret:marked")
+        wait("the marked text", lambda: self.d.copied() == "marked")
+        self.end(p)
+        wait("the marked text gone", lambda: self.d.copied() is None)
+
+    def test_marked_text_goes_when_the_screen_went_blank(self):
+        """GNOME ends all sharing then, and keeps a copy of its own."""
+        p, _ = self.connected("secret:marked")
+        wait("the marked text", lambda: self.d.copied() == "marked")
+        self.d.sharing(False)
+        time.sleep(1)
+        self.end(p)
+        time.sleep(1)
+        self.d.sharing(True)
+        wait("the marked text gone", lambda: self.d.copied() is None)
+
+    def test_marked_text_goes_from_a_window_in_the_background(self):
+        """The viewer: GNOME gives the clipboard only to the window in front."""
+        mock = self.d.start("mock", sys.executable, "-u", f"{HERE}/mock_host.py", "--bind", "127.0.0.1", "--port", str(self.mock_port), "--no-audio", "--pair", "60", "--pair-confirm", "yes",
+                            "--latency-pattern", "--key-file", f"{self.d.dir}/mock.key", "--paired-file", f"{self.d.dir}/mock.paired", "--clip-text", "marked", "--clip-concealed")
+        wait("the mock host", lambda: "listening" in self.d.log("mock"))
+        if self.d.get("OverviewActive"):
+            self.overview(False)
+        v = self.d.start("viewer", self.glide, "connect", f"127.0.0.1:{self.mock_port}", env={"GLIDE_PAIR_CONFIRM": "yes", "GLIDE_CONFIG_DIR": f"{self.d.dir}/viewer"})
+        wait("the marked text", lambda: self.d.copied() == "marked", 20)
+        self.overview(True)
+        time.sleep(0.5)
+        self.end(mock)
+        try:
+            wait("the marked text gone", lambda: self.d.copied() is None)
+            assert v.poll() is None, "the viewer ended by itself"
+        finally:
+            v.terminate()
+            self.overview(False)
+
+    def overview(self, on):
+        self.d.bus.call_sync("org.gnome.Shell", "/org/gnome/Shell", "org.freedesktop.DBus.Properties", "Set",
+                             GLib.Variant("(ssv)", ("org.gnome.Shell", "OverviewActive", GLib.Variant("b", on))), None, Gio.DBusCallFlags.NONE, 5000, None)
+        wait("the overview", lambda: self.d.get("OverviewActive") == on)
+
+    def test_awake_only_during_a_session(self):
+        wait("no session", lambda: not self.d.awake)
+        p, _ = self.connected()
+        wait("GNOME kept awake", lambda: self.d.awake)
+        self.end(p)
+        wait("GNOME left alone after the session", lambda: not self.d.awake)
+
+    def test_awake_ends_with_a_silent_viewer(self):
+        """Its connection stays open: only the silence tells."""
+        p, _ = self.connected()
+        wait("GNOME kept awake", lambda: self.d.awake)
+        p.send_signal(signal.SIGSTOP)
+        t = time.monotonic()
+        wait("GNOME left alone", lambda: not self.d.awake, 40)
+        assert time.monotonic() - t > 25, "too soon for a short hiccup"
+        p.send_signal(signal.SIGCONT)
+        wait("GNOME kept awake for the viewer that is back", lambda: self.d.awake)
+        self.end(p)
+        wait("GNOME left alone after the session", lambda: not self.d.awake)
+
+    def test_awake_ends_with_a_killed_host(self):
+        p, _ = self.connected()
+        wait("GNOME kept awake", lambda: self.d.awake)
+        self.h.kill()
+        wait("GNOME left alone", lambda: not self.d.awake, 3)
+        self.end(p)
+        self.host()
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+        sys.exit(__doc__)
+    glide, only = os.path.abspath(sys.argv[1]), sys.argv[2:]
+    dir = tempfile.mkdtemp(prefix="glide-gnome-")
+    d, failed = Desktop.__new__(Desktop), []
+    try:
+        d.__init__(dir)
+        print("GNOME Shell", d.version, flush=True)
+        t = Tests(d, glide)
+        for name in [n for n in vars(Tests) if n.startswith("test_") and (not only or any(o in n for o in only))]:
+            start = time.monotonic()
+            try:
+                t.overview(False)  # no window has the keyboard there
+                getattr(t, name)()
+                r = "ok"
+            except (AssertionError, GLib.Error) as e:
+                failed.append(name)
+                r = f"FAILED: {e}"
+            print(f"{name}: {r} ({time.monotonic() - start:.0f} s)", flush=True)
+    except AssertionError as e:
+        failed.append("setup")
+        print("FAILED:", e)
+    finally:
+        d.stop()
+    if failed:
+        sys.exit(f"{len(failed)} failed; the logs are in {dir}")
+    shutil.rmtree(dir)
+
+
+if __name__ == "__main__":
+    main()

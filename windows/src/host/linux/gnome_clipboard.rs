@@ -74,8 +74,9 @@ impl Shell {
         }).map_err(failed)?;
         bus.call::<()>(REMOTE, &path, REMOTE_SESSION, "Start", ())?;
         bus.call::<()>(REMOTE, &path, REMOTE_SESSION, "EnableClipboard", (options([]),))?;
-        // Mutter reports the current content first; this answer comes after it.
+        // Mutter reports the current content before this answer. It isn't a change.
         let _: String = bus.get(REMOTE, &path, REMOTE_SESSION, "SessionId")?;
+        bus.read()?;
         Ok(Shell { bus: Arc::new(bus), path, seen, content: None, secret: false, described: Cell::new(0), pastes: Arc::default() })
     }
 
@@ -107,7 +108,7 @@ impl Shell {
 fn texts(v: &dyn RefArg) -> Vec<String> {
     match (v.as_str(), v.as_iter()) {
         (Some(s), _) => vec![s.to_string()],
-        (None, Some(all)) => all.flat_map(|v| texts(v)).collect(),
+        (None, Some(all)) => all.flat_map(texts).collect(),
         _ => Vec::new(),
     }
 }
@@ -164,28 +165,36 @@ impl Board for Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        // Only what is still there: `types` names it.
-        if self.secret && self.types().is_some_and(|t| super::clipboard::is_own(&t)) && self.select(vec![NOTHING.into()]).is_err() {
-            // GNOME has ended the session, because the screen went blank. It clears the clipboard when
-            // it locks, but not then.
-            if let Some(c) = self.content.take() {
-                let _ = std::thread::Builder::new().name("glide-clipboard-clear".into()).spawn(move || clear_later(c));
-            }
+        // Without the session GNOME may already say that the content is its own copy.
+        let closed = lock(&self.seen).closed;
+        let there = || self.types().is_some_and(|t| super::clipboard::is_own(&t));
+        if self.secret && (closed || there() && self.select(vec![NOTHING.into()]).is_err()) {
+            // GNOME ended the session because the screen went blank. It clears the clipboard when it
+            // locks, but not then.
+            self.content.take().into_iter().for_each(forget);
         }
         let _ = self.call::<()>("Stop", ());
     }
 }
 
-/// Takes `secret` out of GNOME's copy of the clipboard as soon as GNOME lets Glide at it again.
-fn clear_later(secret: Copied) {
+/// Takes `secret` out of GNOME's copy of the clipboard, as soon as GNOME lets Glide at it.
+pub fn forget(secret: Copied) {
+    // Content of an app that doesn't hand it over isn't GNOME's copy.
+    let mut unread = 0;
     // Without a session bus the desktop is gone, and the clipboard with it.
-    while Bus::session().is_ok_and(|b| b.has(REMOTE)) {
+    while unread < 5 && Bus::session().is_ok_and(|b| b.has(REMOTE)) {
         if let Ok(s) = Shell::new() {
-            let mime = [TEXT[0], PNG].into_iter().find(|m| s.types().is_some_and(|t| t.iter().any(|t| t == m)));
-            let Some(mime) = mime else { return };
-            let there = s.ask(mime).and_then(|r| read(r, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &AtomicBool::new(false)));
-            if there.is_ok_and(|t| t != *secret.get(mime)) || s.select(vec![NOTHING.into()]).is_ok() {
-                return;
+            let types = s.types().unwrap_or_default();
+            let Some(mime) = [TEXT[0], PNG].into_iter().find(|m| types.iter().any(|t| t == m)) else { return };
+            match s.ask(mime).and_then(|r| read(r, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &AtomicBool::new(false))) {
+                Ok(t) if !t.is_empty() && t == *secret.get(mime) => {
+                    if s.select(vec![NOTHING.into()]).is_ok() {
+                        return;
+                    }
+                }
+                // Something else was copied.
+                Ok(t) if !t.is_empty() => return,
+                _ => unread += 1,
             }
         }
         std::thread::sleep(RETRY);

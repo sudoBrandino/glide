@@ -267,7 +267,7 @@ jobs:
     steps:
       - name: Install FFmpeg, PipeWire, xkbcommon, clang and Rust
         working-directory: /
-        run: pacman -Syu --noconfirm --needed ffmpeg libpipewire libxkbcommon clang pkgconf rust git
+        run: pacman -Syu --noconfirm --needed ffmpeg libpipewire libxkbcommon dbus clang pkgconf rust git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -280,6 +280,13 @@ jobs:
         run: |
           cargo build --locked --features linux-desktop --bin Glide
           ldd target/debug/Glide | tee /dev/stderr | grep -q libavcodec || { echo "::error::not linked to FFmpeg"; exit 1; }
+      - name: On a real GNOME Shell, without a screen
+        # The interfaces Glide uses there aren't promised to stay. Arch has the newest GNOME.
+        run: |
+          pacman -S --noconfirm --needed gnome-shell wireplumber wl-clipboard python-gobject python-cryptography
+          cargo build --locked --features linux-desktop,test-hooks --bin Glide --target-dir /tmp/hooks
+          useradd -m tester
+          runuser -u tester -- python3 -W ignore ../tools/test_gnome.py /tmp/hooks/debug/Glide
       - name: The service file is valid
         run: |
           install -m755 target/debug/Glide /usr/bin/glide

@@ -110,6 +110,9 @@ fn on() -> Result<(), String> {
     if std::fs::read_to_string("/etc/ufw/ufw.conf").is_ok_and(|c| ufw_on(&c)) {
         say!("\nThe firewall of this computer blocks incoming connections. Allow Glide once, only from\nprivate networks and Tailscale:\n\n  {}", ufw_command(port));
     }
+    if let Some(n) = crate::host::linux::desktop::notes() {
+        say!("\n{n}");
+    }
     if config()?.paired_viewers.is_empty() {
         say!("\nThen pair the other computer: glide host pair");
     }
@@ -159,6 +162,9 @@ fn status() -> Result<(), String> {
         }
     }
     say!("Paired computers: {}", config()?.paired_viewers.len());
+    if let Some(n) = crate::host::linux::desktop::notes().filter(|_| on || running) {
+        say!("{n}");
+    }
     Ok(())
 }
 

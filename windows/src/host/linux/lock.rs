@@ -4,7 +4,7 @@
 use super::bus::Bus;
 use dbus::message::MatchRule;
 use dbus::Path;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -24,14 +24,29 @@ pub struct Lock {
     /// The connection, and what the screen saver said last: it is on.
     watch: RefCell<Option<(Bus, Arc<AtomicBool>)>>,
     system: RefCell<Option<Bus>>,
-    /// GNOME doesn't become idle for as long as this connection lives.
-    _awake: Option<Bus>,
+    /// GNOME doesn't become idle for as long as this connection lives. It ends with the session, and
+    /// with this process however that ends.
+    awake: RefCell<Option<Bus>>,
+    keeps_awake: Cell<bool>,
 }
 
 impl Lock {
     pub fn new(saver: Saver) -> Lock {
-        let awake = (saver == GNOME).then(stay_awake).and_then(|r| r.inspect_err(|e| crate::host::log(&format!("GNOME may lock by itself: {e}"))).ok());
-        Lock { saver: Some(saver), _awake: awake, ..Lock::default() }
+        let l = Lock { saver: Some(saver), ..Lock::default() };
+        l.keep_awake(true);
+        l
+    }
+
+    /// Whether GNOME is kept from locking by itself: only while there is a viewer. A lock somebody asks
+    /// for always works.
+    pub fn keep_awake(&self, on: bool) {
+        if self.saver == Some(GNOME) && self.keeps_awake.replace(on) != on {
+            if !on {
+                crate::host::log("nothing from the viewer: GNOME may lock by itself again");
+            }
+            let awake = on.then(stay_awake).and_then(|r| r.inspect_err(|e| crate::host::log(&format!("GNOME may lock by itself: {e}"))).ok());
+            *self.awake.borrow_mut() = awake;
+        }
     }
 
     /// The screen saver is on. That isn't the lock yet: GNOME also shows it, without a password, when

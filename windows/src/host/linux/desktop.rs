@@ -36,6 +36,30 @@ pub fn way() -> Result<Way, String> {
     r.map(|(w, _)| w)
 }
 
+/// What the person at this computer should know about its desktop before relying on Glide, in whole
+/// sentences. Nothing when no desktop is in sight (over SSH).
+pub fn notes() -> Option<String> {
+    if ["WAYLAND_DISPLAY", "DISPLAY"].iter().all(|v| std::env::var_os(v).is_none()) {
+        return None;
+    }
+    note(find(), super::lock::gnome_locks_by_itself)
+}
+
+fn note(way: Result<(Way, Option<String>), String>, gnome_locks: impl FnOnce() -> bool) -> Option<String> {
+    match way {
+        Err(e) => Some(format!("Paired computers can't see this one: {e}.")),
+        Ok((Way::Portal, why)) => {
+            let asks = "The desktop asks here, at this computer, before another one may see and control it. Somebody has to be here the first time, and sometimes later.";
+            Some(why.map_or(asks.into(), |w| format!("{asks} The reason: {w}.")))
+        }
+        Ok((Way::Gnome, _)) if gnome_locks() => Some(
+            "GNOME ends the connection when this computer locks, and allows no new one until somebody unlocks it here. To reach it while nobody is there, turn off the automatic lock in GNOME's Settings, under Privacy & Security. Then anybody near this computer can use it."
+                .into(),
+        ),
+        Ok(_) => None,
+    }
+}
+
 fn name(w: Way) -> &'static str {
     match w {
         Way::Protocols => "the desktop's Wayland protocols",
@@ -83,6 +107,16 @@ fn x11() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_what_a_desktop_does_not_do() {
+        assert_eq!(note(Ok((Way::Kde, None)), || true), None);
+        assert_eq!(note(Ok((Way::Protocols, None)), || true), None);
+        assert_eq!(note(Ok((Way::Gnome, None)), || false), None);
+        assert!(note(Ok((Way::Portal, Some("KDE says no".into()))), || true).unwrap().ends_with("KDE says no."));
+        assert!(note(Ok((Way::Gnome, None)), || true).unwrap().contains("automatic lock"));
+        assert!(note(Err("GNOME 3 is too old".into()), || false).unwrap().ends_with("GNOME 3 is too old."));
+    }
 
     #[test]
     fn the_portal_is_the_second_choice() {

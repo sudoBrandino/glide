@@ -2495,6 +2495,16 @@ mod tests {
     }
 
     #[test]
+    fn a_viewer_that_never_said_anything_is_silent_too() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        desk.wait("silence", |d| d.silent > 0);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
     fn a_panic_in_the_video_loop_takes_control_away() {
         let desk = Fake::default();
         let mut v = Viewer::new(&desk, CAP_H264_420);

@@ -205,6 +205,7 @@ impl InputSink for Injector {
     /// with the key still held, its own repeat presses it again. Mouse buttons and the keys that type
     /// nothing stay as they are: they do no harm meanwhile, and a drag would end in the wrong place.
     fn viewer_silent(&mut self) {
+        self.active.silent(Instant::now());
         let types = |r: &Release| matches!(r, Release::Key(usage) if !MODIFIERS.contains(usage));
         let keys: Vec<Release> = self.held.all().into_iter().filter(types).collect();
         if !keys.is_empty() {
@@ -478,7 +479,7 @@ mod tests {
             devices: None,
             last_try: Some(Instant::now()),
             last_error: None,
-            active: Arc::new(Activity(Default::default())),
+            active: Arc::default(),
             display: String::new(),
         }
     }

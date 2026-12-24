@@ -17,6 +17,7 @@ license=(MIT)
 # makepkg adds the versions these libraries have at build time. A program built for one FFmpeg
 # doesn't start with the next, and this way pacman says so instead of installing both.
 depends=(
+  dbus
   gcc-libs
   glibc
   libavcodec.so
@@ -58,5 +59,6 @@ package() {
   install -Dm755 "$srcdir/target/release/Glide" "$pkgdir/usr/bin/glide"
   cd "${_checkout:-$srcdir/glide}"
   install -Dm644 packaging/linux/glide-host.service -t "$pkgdir/usr/lib/systemd/user"
+  install -Dm644 packaging/linux/dev.brandino.glide.desktop -t "$pkgdir/usr/share/applications"
   install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
 }

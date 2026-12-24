@@ -108,23 +108,33 @@ pub struct Clipboard {
 
 impl Clipboard {
     pub fn start(sync: ClipSync) -> Result<Clipboard, String> {
-        Clipboard::start_on(sync, Box::new(open))
+        Clipboard::start_on(sync, Box::new(open), false)
     }
 
-    /// On the clipboard that `open` opens, again whenever the desktop is gone.
-    pub fn start_on(mut sync: ClipSync, open: Open) -> Result<Clipboard, String> {
+    /// On the clipboard that `open` opens, again whenever the desktop is gone. `later`: also when it
+    /// can't be opened yet.
+    pub fn start_on(mut sync: ClipSync, open: Open, later: bool) -> Result<Clipboard, String> {
         let shared = Arc::new(Shared::default());
         let wake = Arc::new(Wake::new().map_err(|e| format!("eventfd: {e}"))?);
-        let mut board = open()?;
+        let mut board = open();
+        if !later {
+            board = Ok(board?);
+        }
         sync.on_wayland();
-        sync.start(marker(board.as_ref()));
+        sync.start(board.as_ref().map_or(0, |b| marker(b.as_ref())));
         let (s, w) = (shared.clone(), wake.clone());
         let thread = std::thread::Builder::new()
             .name("glide-clipboard".into())
             .spawn(move || {
                 let mut last_error = String::new();
                 loop {
-                    let Err(e) = run(board.as_mut(), &s, &w, &mut sync) else { return };
+                    let e = match &mut board {
+                        Ok(b) => match run(b.as_mut(), &s, &w, &mut sync) {
+                            Err(e) => e,
+                            Ok(()) => return,
+                        },
+                        Err(e) => std::mem::take(e),
+                    };
                     // The desktop is gone, and what it held for the viewer with it.
                     board = loop {
                         if s.ended.load(Ordering::SeqCst) {
@@ -136,7 +146,7 @@ impl Clipboard {
                         }
                         std::thread::sleep(RETRY);
                         if let Ok(b) = open() {
-                            break b;
+                            break Ok(b);
                         }
                     };
                 }
@@ -201,7 +211,7 @@ impl Drop for Clipboard {
 }
 
 /// What Glide hands out when an app pastes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Copied {
     text: Option<Arc<[u8]>>,
     png: Option<Arc<[u8]>>,

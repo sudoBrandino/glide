@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=Glide
+GenericName=Remote Desktop
+Comment=Control your other computers, and let them control this one
+Exec=glide
+Icon=dev.brandino.glide
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=remote;desktop;screen;mac;windows;linux;
+StartupWMClass=dev.brandino.glide
+Actions=settings;
+# KDE lets a program capture the screen and send input only if its entry here says so. Others ignore it.
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1,org_kde_kwin_fake_input
+
+[Desktop Action settings]
+Name=Settings
+Exec=glide --settings
