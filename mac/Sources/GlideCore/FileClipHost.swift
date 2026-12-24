@@ -72,6 +72,10 @@ public final class FileClipHost: @unchecked Sendable {
     /// May a chunk be sent right now (no video backlog)? Polled.
     public var canSendBulk: () -> Bool = { true }
     public var onEvent: (Event) -> Void = { _ in }
+    /// This computer is locked now. Then it gives no list and starts no fetch, whenever the files were
+    /// copied. A fetch that runs already ends with the file it is at for `Peer.viewer` (§6.7), and goes
+    /// on for `Peer.host` (§6.8). Set it before the first message; asked on `queue`.
+    public var isLocked: () -> Bool = { false }
 
     private var clips: [Clip] = []
     private var fetches: [Fetch] = []
@@ -192,39 +196,53 @@ public final class FileClipHost: @unchecked Sendable {
 
     private func list(_ id: UInt32) {
         guard listing.insert(id).inserted else { return }
-        func refuse(_ status: UInt8, _ why: String) {
-            send(.clipListing(clip: id, status: status, detail: why, totalBytes: 0, files: []), false)
-            onEvent(.failed("Copied files not pasted: \(why)"))
-        }
-        let known = clips.firstIndex { $0.id == id }
-        if peer == .host, let (status, why) = known.map({ withheld(clips[$0]) }) ?? (FileStatus.nothing, Self.gone) {
+        // Asked again afterwards: a large folder takes a while to read, and its names stay here too.
+        let answer = isLocked() ? nil : read(id)
+        guard let answer, !isLocked() else {
             // Nobody here did anything, so this is no notice.
-            send(.clipListing(clip: id, status: status, detail: why, totalBytes: 0, files: []), false)
-            return onEvent(.info("a list of files copied earlier was refused (\(FileStatus.text(status)))"))
+            send(.clipListing(clip: id, status: FileStatus.declined, detail: Self.locked, totalBytes: 0, files: []), false)
+            return onEvent(.info("this computer is locked, the copied files weren't listed"))
         }
-        guard let i = known else { return refuse(FileStatus.nothing, Self.gone) }
+        // Only now, because a clip counts as listed from here on (`withheld`).
+        if let files = answer.files, let i = clips.firstIndex(where: { $0.id == id }) { clips[i].files = files }
+        send(answer.message, false)
+        onEvent(answer.event)
+    }
+
+    /// The answer to a request for the list of clip `id`, and the files if there are any to paste.
+    private func read(_ id: UInt32) -> (message: FileMessage, event: Event, files: FileCollection?) {
+        func refuse(_ status: UInt8, _ why: String, _ event: Event? = nil) -> (message: FileMessage, event: Event, files: FileCollection?) {
+            (.clipListing(clip: id, status: status, detail: why, totalBytes: 0, files: []), event ?? .failed("Copied files not pasted: \(why)"), nil)
+        }
+        let known = clips.first { $0.id == id }
+        if peer == .host, let (status, why) = known.map({ withheld($0) }) ?? (FileStatus.nothing, Self.gone) {
+            // Nobody here did anything, so this is no notice.
+            return refuse(status, why, .info("a list of files copied earlier was refused (\(FileStatus.text(status)))"))
+        }
+        guard let clip = known else { return refuse(FileStatus.nothing, Self.gone) }
         let files: FileCollection
-        if let known = clips[i].files { files = known } else {
-            for u in clips[i].urls {
+        if let known = clip.files { files = known } else {
+            for u in clip.urls {
                 var st = stat()
                 guard lstat(u.path, &st) == 0 else { return refuse(FileStatus.nothing, "“\(u.lastPathComponent)” is no longer where it was copied") }
             }
-            switch FileCollector.collect(clips[i].urls, limits: limits) {
+            switch FileCollector.collect(clip.urls, limits: limits) {
             case let .failure(f): return refuse(f.status, f.detail)
             case let .success(c): files = c
             }
-            clips[i].files = files
         }
         var note = ""
         if !files.skipped.isEmpty {
             note = "Left out: " + files.skipped.prefix(3).joined(separator: ", ") + (files.skipped.count > 3 ? " and \(files.skipped.count - 3) more" : "")
         }
         guard !files.files.isEmpty else { return refuse(FileStatus.nothing, note.isEmpty ? "only empty folders were copied" : note) }
-        send(.clipListing(clip: id, status: FileStatus.ok, detail: note, totalBytes: files.total, files: files.files.map(\.entry)), false)
-        onEvent(.info("\(peer.name) asked for the copied files: \(FileOffers.fileText(files.files.count)), \(FileOffers.byteText(files.total))" + (note.isEmpty ? "" : " (some left out)")))
+        return (.clipListing(clip: id, status: FileStatus.ok, detail: note, totalBytes: files.total, files: files.files.map(\.entry)),
+                .info("\(peer.name) asked for the copied files: \(FileOffers.fileText(files.files.count)), \(FileOffers.byteText(files.total))" + (note.isEmpty ? "" : " (some left out)")),
+                files)
     }
 
     private static let gone = "those files are no longer on the Mac clipboard"
+    private static let locked = "The other computer is locked"
 
     /// Why the computer controlled from here gets nothing of `c` (§6.8, privacy 2 and 3).
     private func withheld(_ c: Clip) -> (UInt8, String)? {
@@ -235,6 +253,10 @@ public final class FileClipHost: @unchecked Sendable {
     private func fetch(_ id: UInt32, clip: UInt32, first: Int) {
         let refuse = { (status: UInt8, why: String) in self.send(.cancel(id: id, reason: status, detail: why), false) }
         guard peer.isFetch(id), !fetches.contains(where: { $0.id == id }) else { return refuse(FileStatus.protocolError, "bad fetch id") }
+        guard !isLocked() else {
+            refuse(FileStatus.declined, Self.locked)
+            return onEvent(.info("this computer is locked, the copied files weren't sent"))
+        }
         guard let c = clips.first(where: { $0.id == clip }), let files = c.files, first < files.files.count else { return refuse(FileStatus.nothing, Self.gone) }
         if peer == .host, let (status, why) = withheld(c) { return refuse(status, why) }
         guard fetches.count < Self.maxFetches else { return refuse(FileStatus.busy, "too many pastes at once") }
@@ -256,6 +278,15 @@ public final class FileClipHost: @unchecked Sendable {
                         queue.asyncAfter(deadline: .now() + .milliseconds(3)) { [weak self] in self?.pumpScheduled = false; self?.pump() }
                     }
                     return
+                }
+                // The file that is on its way when this computer gets locked may finish. What another
+                // computer pastes from its viewer arrives whole (§6.8).
+                if peer == .viewer, f.out.startsFile, isLocked() {
+                    send(.cancel(id: f.id, reason: FileStatus.declined, detail: Self.locked), false)
+                    onEvent(.info("this computer was locked, the rest of the copied files wasn't sent"))
+                    end(f)
+                    sent = true
+                    continue
                 }
                 do {
                     guard let m = try f.out.next() else { f.allSent = true; record(f); continue }

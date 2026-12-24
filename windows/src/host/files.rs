@@ -7,8 +7,8 @@ use super::clipboard::ClipOptions;
 use super::log;
 use crate::cloud::audit::AuditQueue;
 use crate::cloud::{Direction, Permissions};
-use crate::copied::{self, Copied};
-use crate::files::{count_files, human_bytes, status, Limits, MarkFn, Notice, SendFn, Service, ServiceConfig, Transferred};
+use crate::copied::{self, Copied, LOCKED};
+use crate::files::{self, count_files, human_bytes, status, Limits, MarkFn, Notice, SendFn, Service, ServiceConfig, Transferred};
 use crate::net::Sender;
 use crate::paste::{self, End, Paste};
 use crate::protocol::{FileMsg, HostMsg, CAP_CLIPBOARD, CAP_CLIPBOARD_SWITCH, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
@@ -77,7 +77,8 @@ pub trait FileDesk: Send + Sync {
     fn download_dir(&self, configured: Option<&str>) -> PathBuf;
     /// The files on the clipboard now. May take a while.
     fn copied(&self) -> Result<OnClipboard, String>;
-    /// This computer is locked now (`Screen::locked`). False if that can't be told.
+    /// This computer is locked now (`Screen::locked`), or a screen saver that asks for a password
+    /// runs: nobody may take files that were copied here, however they ask.
     fn locked(&self) -> bool;
     /// Marks received files as downloaded (§6.6).
     fn mark(&self) -> MarkFn {
@@ -164,7 +165,8 @@ impl SessionFiles {
         let allowed = to_viewer && perms.is_none_or(|p| p.clipboard.to_viewer());
         let copied = (pastes && allowed).then(|| {
             let record = record.clone();
-            Copied::start(End::Viewer, o.limits, send.clone(), move |e| match e {
+            let d = desk.clone();
+            Copied::start(End::Viewer, o.limits, send.clone(), move || d.locked(), move |e| match e {
                 copied::Event::Sent(t) => record(true, &t),
                 copied::Event::Pasted { files, bytes } => log(&format!("session {id}: files: pasted on the viewer: {} ({})", count_files(files), human_bytes(bytes))),
                 // The text can name a file, which no log may.
@@ -186,6 +188,7 @@ impl SessionFiles {
                 Notice::Received { files, bytes, .. } => format!("received {} ({})", count_files(*files), human_bytes(*bytes)),
                 Notice::Sent { files, bytes } => format!("the viewer saved {} ({})", count_files(*files), human_bytes(*bytes)),
                 Notice::Started { incoming, files, bytes } => format!("{} {} ({})", if *incoming { "receiving" } else { "sending" }, count_files(*files), human_bytes(*bytes)),
+                Notice::Failed(why) if why == files::KEPT => "this computer is locked, the copied files weren't sent".into(),
                 // Their text can name a file, which no log may: the notice on this computer has it.
                 Notice::Failed(_) => "a transfer failed (this computer's notice says why)".into(),
                 Notice::Info(_) => "a note about a transfer (in this computer's notice)".into(),
@@ -274,7 +277,7 @@ impl SessionFiles {
             if f.desk.locked() {
                 f.pulling.store(false, Ordering::SeqCst);
                 log(&format!("session {}: files: this computer is locked, the copied files weren't sent", f.id));
-                return answer(&f, status::DECLINED, "The other computer is locked");
+                return answer(&f, status::DECLINED, LOCKED);
             }
             let mut copied = f.desk.copied();
             if let Ok(c) = &mut copied {
@@ -290,7 +293,8 @@ impl SessionFiles {
                 Ok(OnClipboard { paths, .. }) => {
                     log(&format!("session {}: files: the viewer asked for {} copied item(s)", f.id, paths.len()));
                     answer(&f, status::OK, "");
-                    f.service.send_paths(paths);
+                    let d = f.desk.clone();
+                    f.service.send_copied(paths, Arc::new(move || d.locked()));
                 }
                 Err(e) => answer(&f, status::IO, &format!("The other computer's clipboard can't be read: {e}")),
             }

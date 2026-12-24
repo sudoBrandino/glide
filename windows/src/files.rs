@@ -13,6 +13,7 @@
 //! Received files are never opened or executed.
 
 use crate::protocol::{FileEntry, FileMsg, FILE_CAPS_RECEIVE, FILE_CAPS_SEND, FILE_CHUNK_MAX, FILE_HOST_ID_BIT, FILE_SEND_WINDOW, FILE_WINDOW};
+use crate::copied::{LOCKED, LOCK_ASKED_EVERY};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1222,6 +1223,11 @@ impl Outgoing {
         }
     }
 
+    /// The next message would start another file.
+    pub fn between_files(&self) -> bool {
+        self.cur.is_none() && self.idx < self.files.len()
+    }
+
     /// The next Chunk or End message; None once every file has been sent.
     pub fn next_msg(&mut self) -> Result<Option<FileMsg>, Fail> {
         let Some(f) = self.files.get(self.idx) else { return Ok(None) };
@@ -1283,6 +1289,12 @@ impl Outgoing {
 
 /// Sends a file message to the peer; `bulk` = a chunk (low priority, `Sender::send_bulk`).
 pub type SendFn = Arc<dyn Fn(&FileMsg, bool) -> io::Result<()> + Send + Sync>;
+
+/// Whether this computer is locked, so that nobody may take what was copied on it.
+pub type LockedFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What a transfer that ended because of `LockedFn` says on this computer.
+pub const KEPT: &str = "This computer is locked, so the copied files weren\u{2019}t sent";
 
 #[derive(Clone)]
 pub struct ServiceConfig {
@@ -1364,7 +1376,8 @@ struct State {
     peer: Option<Peer>,
     /// Bumped on every connect/disconnect: work from an older connection is dropped.
     gen: u64,
-    queue: VecDeque<Vec<PathBuf>>,
+    /// With `LockedFn`: the other side asked for them (`send_copied`).
+    queue: VecDeque<(Vec<PathBuf>, Option<LockedFn>)>,
     out: Option<Out>,
     /// The user cancelled the outgoing transfer.
     out_cancel: bool,
@@ -1519,8 +1532,19 @@ impl Service {
         self.sh.st.lock().unwrap().peer.as_ref().and_then(|p| p.caps.map(|c| c.0))
     }
 
-    /// Queue files/folders to send to the peer.
+    /// Queue files/folders to send to the peer. Somebody at this computer chose them, so they are sent
+    /// even if it is locked meanwhile.
     pub fn send_paths(&self, paths: Vec<PathBuf>) {
+        self.send(paths, None);
+    }
+
+    /// Queue what was copied here, because the peer asked for it (§6.2). While this computer is locked,
+    /// no further file of it is started.
+    pub fn send_copied(&self, paths: Vec<PathBuf>, locked: LockedFn) {
+        self.send(paths, Some(locked));
+    }
+
+    fn send(&self, paths: Vec<PathBuf>, locked: Option<LockedFn>) {
         if paths.is_empty() {
             return;
         }
@@ -1531,7 +1555,7 @@ impl Service {
                 Some(None) | Some(Some((0, _))) => Some(format!("This {} doesn't support file transfer", self.sh.peer)),
                 Some(Some((f, _))) if f & FILE_CAPS_RECEIVE == 0 => Some(format!("This {} doesn't accept files", self.sh.peer)),
                 Some(_) => {
-                    st.queue.push_back(paths);
+                    st.queue.push_back((paths, locked));
                     self.sh.cv.notify_all();
                     None
                 }
@@ -1681,7 +1705,7 @@ impl Service {
 fn out_worker(sh: &Shared) {
     loop {
         // Wait for work: connected, caps known, queue non-empty.
-        let (paths, send, session, gen, peer_limits) = {
+        let ((paths, locked), send, session, gen, peer_limits) = {
             let mut st = sh.st.lock().unwrap();
             loop {
                 if st.stopped {
@@ -1689,9 +1713,9 @@ fn out_worker(sh: &Shared) {
                 }
                 if let (Some(Peer { send, session, caps: Some((_, l)) }), false) = (st.peer.as_ref(), st.queue.is_empty()) {
                     let (send, session, l) = (send.clone(), session.clone(), *l);
-                    let paths = st.queue.pop_front().unwrap();
+                    let next = st.queue.pop_front().unwrap();
                     st.out_cancel = false;
-                    break (paths, send, session, st.gen, l);
+                    break (next, send, session, st.gen, l);
                 }
                 if !st.queue.is_empty() && st.peer.is_none() {
                     st.queue.clear();
@@ -1715,6 +1739,12 @@ fn out_worker(sh: &Shared) {
             (sh.notify)(Notice::Failed("Nothing to send (only empty folders or links)".into()));
             continue;
         }
+        // It may have waited for another transfer. The names stay here too.
+        if locked.as_ref().is_some_and(|l| l()) {
+            let _ = send(&FileMsg::PullResult { status: status::DECLINED, detail: LOCKED.into() }, false);
+            (sh.notify)(Notice::Failed(KEPT.into()));
+            continue;
+        }
         let id = {
             let mut st = sh.st.lock().unwrap();
             if st.gen != gen {
@@ -1732,7 +1762,7 @@ fn out_worker(sh: &Shared) {
         let mut og = Outgoing::new(id, c);
         let (files, total) = (og.file_count(), og.total);
         eprintln!("files: offering {} ({}) as transfer {id:#x}", count_files(files), human_bytes(total));
-        let result = run_outgoing(sh, &send, gen, &session, &mut og);
+        let result = run_outgoing(sh, &send, gen, &session, &mut og, locked.as_ref());
         report_sent(sh, &session, &mut og); // if it ended before everything was sent
         let mut st = sh.st.lock().unwrap();
         st.out = None;
@@ -1756,8 +1786,8 @@ fn report_sent(sh: &Shared, session: &Option<String>, og: &mut Outgoing) {
 }
 
 /// Offer → wait for the answer → stream chunks within the ack window → wait for Done.
-/// Err(None) = the connection went away.
-fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, session: &Option<String>, og: &mut Outgoing) -> Result<(), Option<String>> {
+/// Err(None) = the connection went away. `locked`: see `Service::send_copied`.
+fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, session: &Option<String>, og: &mut Outgoing, locked: Option<&LockedFn>) -> Result<(), Option<String>> {
     let id = og.id;
     let lost = |e: io::Error| {
         eprintln!("files: send failed: {e}");
@@ -1801,10 +1831,19 @@ fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, session: &Option<String>, 
     };
     wait(&|o| o.phase != Phase::Offered, Duration::from_secs(60))?;
     (sh.notify)(Notice::Started { incoming: false, files: og.file_count(), bytes: og.total });
+    let mut open_at: Option<Instant> = None;
     loop {
         // Flow control: at most FILE_SEND_WINDOW unacknowledged (bounds what sits ahead of input).
         let sent = og.sent;
         wait(&|o| sent.saturating_sub(o.acked) + FILE_CHUNK_MAX as u64 <= FILE_SEND_WINDOW, Duration::from_secs(60))?;
+        // A file on its way may finish. The next one isn't started on a locked computer.
+        if let Some(locked) = locked.filter(|_| og.between_files() && open_at.is_none_or(|t| t.elapsed() >= LOCK_ASKED_EVERY)) {
+            if locked() {
+                let _ = send(&FileMsg::Cancel { id, reason: status::DECLINED, detail: LOCKED.into() }, false);
+                return Err(Some(KEPT.into()));
+            }
+            open_at = Some(Instant::now());
+        }
         match og.next_msg() {
             Ok(Some(m)) => {
                 let bulk = matches!(m, FileMsg::Chunk { .. });
@@ -2702,6 +2741,117 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// A host that sends and the real viewer, with every message in the test's hands.
+    struct ByHand {
+        viewer: Service,
+        host: Service,
+        from_viewer: mpsc::Receiver<FileMsg>,
+        from_host: mpsc::Receiver<FileMsg>,
+        viewer_says: mpsc::Receiver<Notice>,
+        host_says: mpsc::Receiver<Notice>,
+    }
+
+    impl ByHand {
+        fn new(dir: &Path) -> ByHand {
+            let start = |host_role: bool| {
+                let ((tx, says), (out, sent)) = (mpsc::channel(), mpsc::channel());
+                let cfg = ServiceConfig { download_dir: dir.into(), limits: Limits::default(), receive: true, mark: no_mark, host_role };
+                let s = Service::start(cfg, move |n| drop(tx.send(n)));
+                s.connected(Arc::new(move |m: &FileMsg, _| out.send(m.clone()).map_err(|_| io::ErrorKind::BrokenPipe.into())), None);
+                s.set_peer_caps(FILE_CAPS_RECEIVE | FILE_CAPS_SEND, Limits::default());
+                (s, sent, says)
+            };
+            let ((viewer, from_viewer, viewer_says), (host, from_host, host_says)) = (start(false), start(true));
+            ByHand { viewer, host, from_viewer, from_host, viewer_says, host_says }
+        }
+
+        /// The host's next message, passed on to the viewer.
+        fn host_sends(&self) -> FileMsg {
+            let m = self.from_host.recv_timeout(Duration::from_secs(10)).expect("a message of the host");
+            self.viewer.on_message(m.clone());
+            m
+        }
+
+        /// Passes on what the viewer says until the host goes on.
+        fn until_host_sends(&self) -> FileMsg {
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                while let Ok(m) = self.from_viewer.try_recv() {
+                    self.host.on_message(m);
+                }
+                if let Ok(m) = self.from_host.recv_timeout(Duration::from_millis(5)) {
+                    self.viewer.on_message(m.clone());
+                    return m;
+                }
+                assert!(Instant::now() < end, "the host doesn't go on");
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_viewer_pulls_ends_with_the_file_on_its_way_when_the_host_is_locked() {
+        let base = tmpdir("pull-lock");
+        let src = base.join("src");
+        fs::create_dir_all(src.join("Album/nested")).unwrap();
+        let big = pseudo_random(2 * FILE_CHUNK_MAX + 7, 3);
+        fs::write(src.join("Album/a.bin"), &big).unwrap();
+        fs::write(src.join("Album/nested/b.txt"), b"second").unwrap();
+        fs::write(src.join("c.txt"), b"third").unwrap();
+        // Pulled, or sent by somebody at the host.
+        for pulled in [true, false] {
+            let dir = base.join(format!("in-{pulled}"));
+            let t = ByHand::new(&dir);
+            let locked = Arc::new(AtomicBool::new(false));
+            let paths = vec![src.join("Album"), src.join("c.txt")];
+            let l = locked.clone();
+            if pulled {
+                t.host.send_copied(paths, Arc::new(move || l.load(Ordering::SeqCst)));
+            } else {
+                t.host.send_paths(paths);
+            }
+            assert!(matches!(t.host_sends(), FileMsg::Offer { files, .. } if files.len() == 3));
+            assert!(matches!(t.until_host_sends(), FileMsg::Chunk { index: 0, .. }));
+            assert!(matches!(t.host_sends(), FileMsg::Chunk { index: 0, .. }));
+            // The window is full: the rest of the first file waits for the viewer.
+            locked.store(true, Ordering::SeqCst);
+            std::thread::sleep(LOCK_ASKED_EVERY);
+            assert!(matches!(t.until_host_sends(), FileMsg::Chunk { index: 0, .. }), "it finishes");
+            assert!(matches!(t.until_host_sends(), FileMsg::End { index: 0, .. }));
+            let next = t.until_host_sends();
+            let sent = |t: &ByHand| match wait_for(&t.host_says, |n| matches!(n, Notice::Audit { .. })) {
+                Notice::Audit { what, .. } => what,
+                _ => unreachable!(),
+            };
+            if !pulled {
+                assert!(matches!(next, FileMsg::Chunk { index: 1, .. }), "somebody there chose to send them");
+                while !matches!(t.until_host_sends(), FileMsg::End { index: 2, .. }) {}
+                wait_for(&t.viewer_says, |n| matches!(n, Notice::Received { files: 3, .. }));
+                assert_eq!(sent(&t).files, 3);
+                continue;
+            }
+            let FileMsg::Cancel { reason, detail, .. } = next else { panic!("{next:?}") };
+            assert_eq!((reason, detail.as_str()), (status::DECLINED, LOCKED));
+            assert_eq!(wait_for(&t.host_says, |n| matches!(n, Notice::Failed(_))), Notice::Failed(KEPT.into()));
+            let says = wait_for(&t.viewer_says, |n| matches!(n, Notice::Failed(_)));
+            assert_eq!(says, Notice::Failed(format!("The host stopped sending files ({LOCKED})")));
+            assert_eq!(fs::read(dir.join("Album (incomplete)/a.bin")).unwrap(), big, "the viewer keeps what arrived");
+            assert!(!dir.join("Album (incomplete)/nested/b.txt").exists() && !dir.join("c.txt").exists());
+
+            // Several at once: the one that waited starts nothing, not even its list.
+            for _ in 0..2 {
+                let l = locked.clone();
+                t.host.send_copied(vec![src.join("c.txt")], Arc::new(move || l.load(Ordering::SeqCst)));
+                assert!(matches!(t.host_sends(), FileMsg::PullResult { status: status::DECLINED, detail } if detail == LOCKED));
+            }
+            locked.store(false, Ordering::SeqCst);
+            t.host.send_copied(vec![src.join("c.txt")], Arc::new(|| false));
+            assert!(matches!(t.host_sends(), FileMsg::Offer { .. }));
+            while !matches!(t.until_host_sends(), FileMsg::End { index: 0, .. }) {}
+            wait_for(&t.viewer_says, |n| matches!(n, Notice::Received { files: 1, .. }));
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn loopback_transfer_both_directions() {
         let base = tmpdir("loop");
@@ -3010,6 +3160,41 @@ pub(crate) mod tests {
             assert!(!a.busy() && !rx.try_iter().any(|n| matches!(n, Notice::Audit { .. } | Notice::Received { .. })));
             fs::remove_dir_all(&base).unwrap();
         }
+    }
+
+    /// The files copied on the other computer were asked for, and it is locked while it sends the
+    /// first one (docs/PROTOCOL.md §6.7).
+    #[test]
+    fn a_computer_that_is_locked_in_between_keeps_the_rest() {
+        let base = tmpdir("recv-locked");
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let cfg = ServiceConfig { download_dir: base.clone(), limits: Limits::default(), receive: true, mark: no_mark, host_role: false };
+        let a = Service::start(cfg, move |n| {
+            let _ = tx.lock().unwrap().send(n);
+        });
+        a.connected(Arc::new(|_: &FileMsg, _| Ok(())), None);
+        a.on_message(FileMsg::PullResult { status: status::OK, detail: String::new() });
+        let id = 0x8000_0001;
+        a.on_message(FileMsg::Offer { id, total_bytes: 9, files: vec![entry("first.txt", 5), entry("second.txt", 4)] });
+        a.on_message(FileMsg::Chunk { id, index: 0, offset: 0, data: b"first".to_vec() });
+        a.on_message(FileMsg::End { id, index: 0, sha256: sha(b"first") });
+        let locked = "The other computer is locked".to_string();
+        a.on_message(FileMsg::Cancel { id, reason: status::DECLINED, detail: locked.clone() });
+        let Notice::Failed(why) = wait_for(&rx, |n| matches!(n, Notice::Failed(_))) else { unreachable!() };
+        assert!(why.ends_with("stopped sending files (The other computer is locked)"), "{why}");
+        a.settle(Duration::from_secs(20));
+        assert!(!a.busy());
+        // The first file, whole, and nothing else: no part of the second, no folder for unfinished files.
+        let there: Vec<_> = fs::read_dir(&base).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(there, ["first.txt"]);
+        assert_eq!(fs::read(base.join("first.txt")).unwrap(), b"first");
+
+        // Locked before anything was offered: refused after all.
+        a.on_message(FileMsg::PullResult { status: status::OK, detail: String::new() });
+        a.on_message(FileMsg::PullResult { status: status::DECLINED, detail: locked.clone() });
+        assert_eq!(wait_for(&rx, |n| matches!(n, Notice::Info(_))), Notice::Info(locked));
+        fs::remove_dir_all(&base).unwrap();
     }
 
 }

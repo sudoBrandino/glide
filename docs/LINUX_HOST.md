@@ -84,8 +84,8 @@ connection as the picture:
   Nothing is overwritten, every file is checked after it arrives, and Glide never opens one or makes it
   executable. Linux has no mark for downloaded files, so nothing warns you when you open one.
 - **From this PC:** copy them in the file manager here, then paste them on a Windows PC, or press ⌃⌥⇧V on a Mac.
-- **While this PC is locked,** nobody can fetch the files copied here. A computer that was already connected when
-  you copied them can still paste them. On other desktops than Hyprland, Glide can't tell that the screen is
+- **While this PC is locked,** nobody can fetch or paste the files copied here, whenever they were copied. A file
+  that is on its way then still arrives, the next one isn't started. On other desktops than Hyprland, Glide can't tell that the screen is
   locked.
 - **To turn it off,** or to choose another folder, edit `~/.config/glide/host.json` and restart the host with
   `systemctl --user try-restart glide-host`: `"files": {"enabled": false}`, `"files": {"receive": false}` to

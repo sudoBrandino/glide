@@ -25,8 +25,7 @@ changed for them, not how. Delete empty subsections when the release is cut.
   window with the same bar and menu as on Windows. Tested with a Mac, not yet with a PC.
   [How to use it, and what doesn't work yet](docs/LINUX_HOST.md#control-another-computer).
 - Preview: a Linux computer being controlled takes files and folders, and gives those copied in its file
-  manager. Received ones go to `Glide` in the Downloads folder. While the computer is locked, nobody can fetch
-  them.
+  manager. Received ones go to `Glide` in the Downloads folder.
   [More about files](docs/LINUX_HOST.md#files).
 - Preview: the picture of a Linux computer being controlled travels over UDP too, if the viewer can do that, and
   its bitrate follows what the network can carry. The firewall needs no new rule.
@@ -86,6 +85,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - With passwords included in clipboard sync: when something that isn't sent takes the password's place, for
   example an image that is too large, the password now goes from the other computer's clipboard too. Before,
   it stayed until the next copy.
+- While a computer is locked, or runs a screen saver that asks for a password, a computer that controls it can no
+  longer paste files copied there, even if they were copied before. A file that is on its way then still arrives,
+  the next one isn't started. After unlocking, pasting works again. On Linux this needs Hyprland, as in Omarchy.
 
 ## [0.9.7] - 2026-12-24
 

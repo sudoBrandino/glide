@@ -1112,6 +1112,8 @@ mod tests {
         /// Returned once by the next `acquire`.
         fault: Option<Fault>,
         screen: Option<Screen>,
+        /// The lock screen comes when files were asked about this often.
+        locks_after: Option<u32>,
         recovered: u32,
         retries: u32,
         silent: u32,
@@ -1273,6 +1275,14 @@ mod tests {
             Ok(crate::host::files::OnClipboard { paths: d.files_here.clone(), concealed: d.secret_here })
         }
         fn locked(&self) -> bool {
+            let mut d = self.desk();
+            if let Some(n) = &mut d.locks_after {
+                match n.checked_sub(1) {
+                    Some(left) => *n = left,
+                    None => (d.locks_after, d.screen) = (None, Some(Screen::Lock)),
+                }
+            }
+            drop(d);
             self.screen().locked()
         }
         fn promise(&self, paste: crate::paste::Paste) -> Option<Result<Box<dyn crate::host::files::Promise>, String>> {
@@ -1869,7 +1879,7 @@ mod tests {
         use crate::protocol::{FileMsg, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_PASTE};
         let caps = CAP_CLIPBOARD_SWITCH | CAP_FILES | CAP_FILE_CLIP | CAP_VIEWER_FILE_CLIP;
         let mut f = Files::with("switch", caps, None, None, true);
-        let copied = Copied::start(End::Host, crate::files::Limits::default(), f.send.clone(), |_| {}).unwrap();
+        let copied = Copied::start(End::Host, crate::files::Limits::default(), f.send.clone(), || false, |_| {}).unwrap();
         let _ = f.copied.set(copied.clone());
         let (there, here) = (f.dir.join("there/big.bin"), f.dir.join("here/big.bin"));
         for p in [&there, &here] {
@@ -2115,7 +2125,7 @@ mod tests {
         let queue = Arc::new(AuditQueue::default());
         let all = crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, ..Default::default() };
         let mut f = Files::with("paste-here", CAP_CLIPBOARD | CAP_FILES | CAP_VIEWER_FILE_CLIP, Some(all), Some(queue.clone()), true);
-        let copied = Copied::start(End::Host, crate::files::Limits::default(), f.send.clone(), |_| {}).unwrap();
+        let copied = Copied::start(End::Host, crate::files::Limits::default(), f.send.clone(), || false, |_| {}).unwrap();
         let _ = f.copied.set(copied.clone());
         f.begin();
         assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_PASTE));
@@ -2170,7 +2180,7 @@ mod tests {
         std::fs::write(&here, "from the viewer").unwrap();
         std::fs::write(&there, "from the host").unwrap();
         f.desk.desk().files_here = vec![there];
-        let copied = Copied::start(End::Host, Limits::default(), f.send.clone(), |_| {}).unwrap();
+        let copied = Copied::start(End::Host, Limits::default(), f.send.clone(), || false, |_| {}).unwrap();
         let _ = f.copied.set(copied.clone());
         f.begin();
         f.service.send_paths(vec![here.clone()]);
@@ -2308,7 +2318,24 @@ mod tests {
             f.notice(|n| matches!(n, Notice::Received { files: 1, .. }));
             f.end();
         }
-        // Announced in this session, before the lock: still there to paste.
+        // Locked just after the viewer asked: neither the names nor the contents leave.
+        for asked in 1..3 {
+            let mut f = Files::new(&format!("locks-{asked}"), CAP_FILES, None, None);
+            f.begin();
+            f.desk.desk().locks_after = Some(asked);
+            f.service.pull().unwrap();
+            f.notice(|n| match n {
+                Notice::Info(m) => asked == 1 && m == "The other computer is locked",
+                Notice::Failed(m) => asked == 2 && m.contains("The other computer is locked"),
+                Notice::Received { .. } | Notice::Audit { .. } => panic!("{asked}: {n:?}"),
+                _ => false,
+            });
+            f.desk.desk().screen = Some(Screen::Desktop);
+            f.service.pull().unwrap();
+            f.notice(|n| matches!(n, Notice::Received { files: 1, .. }));
+            f.end();
+        }
+        // Announced in this session, before the lock: stays here too, until it is unlocked.
         let mut f = Files::new("announced", CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP, None, None);
         f.begin();
         let end = Instant::now() + Duration::from_secs(5);
@@ -2319,7 +2346,18 @@ mod tests {
         f.desk.desk().screen = Some(Screen::Lock);
         let (gen, clip) = f.paste.current().unwrap();
         let w = crate::paste::ThreadWaiter::new();
-        let l = f.paste.listing(gen, clip, &w).unwrap();
+        let refused = crate::paste::PasteError::Failed(crate::files::status::DECLINED, crate::copied::LOCKED.into());
+        assert_eq!(f.paste.listing(gen, clip, &w).err(), Some(refused));
+        f.desk.desk().screen = Some(Screen::Desktop);
+        // The pasting side keeps an error for a moment.
+        let end = Instant::now() + Duration::from_secs(5);
+        let l = loop {
+            assert!(Instant::now() < end, "still refused");
+            match f.paste.listing(gen, clip, &w) {
+                Ok(l) => break l,
+                Err(_) => thread::sleep(Duration::from_millis(50)),
+            }
+        };
         let mut buf = [0; 99];
         assert_eq!(f.paste.reader(&l, 0).unwrap().read(&mut buf, &w), Ok(13));
         f.end();

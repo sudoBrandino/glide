@@ -11,12 +11,16 @@ use crate::protocol::{FileMsg, FILE_CHUNK_MAX, FILE_SEND_WINDOW};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Fetches open at once, and copies remembered so that a running paste goes on (§6.7).
 const MAX_FETCHES: usize = 4;
 const CLIPS_KEPT: usize = 4;
 const GONE: &str = "those files are no longer on the other computer's clipboard";
+/// The answer to whoever asks for copied files while this computer is locked.
+pub const LOCKED: &str = "The other computer is locked";
+/// A paste of many small files doesn't ask before each one.
+pub(crate) const LOCK_ASKED_EVERY: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -59,11 +63,22 @@ struct Shared {
 pub struct Copied(Arc<Shared>);
 
 impl Copied {
-    pub fn start(pasting: End, limits: Limits, send: SendFn, notify: impl Fn(Event) + Send + 'static) -> std::io::Result<Copied> {
+    /// `locked`: nobody may take files from this computer now (`host::files::FileDesk::locked`).
+    pub fn start(pasting: End, limits: Limits, send: SendFn, locked: impl Fn() -> bool + Send + 'static, notify: impl Fn(Event) + Send + 'static) -> std::io::Result<Copied> {
         let (jobs, rx) = mpsc::channel();
         let (alive, ended) = mpsc::channel();
         let listing = Arc::<Mutex<HashSet<u32>>>::default();
-        let mut w = Worker { pasting, limits, send: send.clone(), notify: Box::new(notify), listing: listing.clone(), clips: VecDeque::new(), fetches: vec![] };
+        let mut w = Worker {
+            pasting,
+            limits,
+            send: send.clone(),
+            locked: Box::new(locked),
+            open_at: None,
+            notify: Box::new(notify),
+            listing: listing.clone(),
+            clips: VecDeque::new(),
+            fetches: vec![],
+        };
         std::thread::Builder::new().name("glide-copied".into()).spawn(move || {
             let _alive = alive;
             w.run(&rx);
@@ -172,6 +187,9 @@ struct Worker {
     pasting: End,
     limits: Limits,
     send: SendFn,
+    locked: Box<dyn Fn() -> bool + Send>,
+    /// When this computer was last seen not to be locked.
+    open_at: Option<Instant>,
     notify: Box<dyn Fn(Event) + Send>,
     listing: Arc<Mutex<HashSet<u32>>>,
     clips: VecDeque<Clip>,
@@ -255,8 +273,24 @@ impl Worker {
         }
     }
 
+    fn is_locked(&mut self) -> bool {
+        let locked = (self.locked)();
+        self.open_at = (!locked).then(Instant::now);
+        locked
+    }
+
+    fn not_sent(&self) {
+        (self.notify)(Event::Info("this computer is locked, the copied files weren't sent".into()));
+    }
+
     fn list(&mut self, clip: u32) {
-        let m = match self.files_of(clip) {
+        // Asked again afterwards: a large folder takes a while to read, and its names stay here too.
+        let list = (!self.is_locked()).then(|| self.files_of(clip)).filter(|_| !self.is_locked());
+        let Some(list) = list else {
+            self.not_sent();
+            return self.say(&FileMsg::ClipListing { clip, status: status::DECLINED, detail: LOCKED.into(), total_bytes: 0, files: vec![] });
+        };
+        let m = match list {
             Ok(l) => {
                 // For the log: the note itself names files.
                 let note = if l.note.is_empty() { "" } else { " (some left out)" };
@@ -300,6 +334,10 @@ impl Worker {
         if !self.pasting.is_fetch(id) || self.fetches.iter().any(|f| f.out.id == id) {
             return self.refuse(id, status::PROTOCOL, "bad fetch id");
         }
+        if self.is_locked() {
+            self.not_sent();
+            return self.refuse(id, status::DECLINED, LOCKED);
+        }
         let list = self.clips.iter().find(|c| c.id == clip).and_then(|c| c.files.as_ref());
         let Some(l) = list.filter(|l| first < l.files.len()) else { return self.refuse(id, status::NOTHING, GONE) };
         if self.fetches.len() >= MAX_FETCHES {
@@ -312,6 +350,13 @@ impl Worker {
     fn pump(&mut self) {
         for mut f in std::mem::take(&mut self.fetches) {
             if f.ready() {
+                // A file on its way may finish. The next one isn't started on a locked computer.
+                if f.out.between_files() && self.open_at.is_none_or(|t| t.elapsed() >= LOCK_ASKED_EVERY) && self.is_locked() {
+                    self.not_sent();
+                    self.refuse(f.out.id, status::DECLINED, LOCKED);
+                    self.end(f, 0);
+                    continue;
+                }
                 match f.out.next_msg() {
                     Ok(Some(m)) => {
                         let sent = (self.send)(&m, matches!(m, FileMsg::Chunk { .. }));
@@ -364,8 +409,8 @@ mod tests {
     use super::*;
     use crate::paste::{Paste, PasteError, ThreadWaiter};
     use crate::protocol::{FILE_CAPS_CLIP, FILE_FETCH_ID_BITS};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
-    use std::time::Instant;
 
     struct Dir(PathBuf);
 
@@ -399,14 +444,17 @@ mod tests {
         c: Copied,
         msgs: mpsc::Receiver<FileMsg>,
         events: mpsc::Receiver<Event>,
+        locked: Arc<AtomicBool>,
     }
 
     impl Raw {
         fn new() -> Raw {
             let ((tx, msgs), (etx, events)) = (mpsc::channel(), mpsc::channel());
+            let locked = Arc::new(AtomicBool::new(false));
+            let l = locked.clone();
             let send: SendFn = Arc::new(move |m: &FileMsg, _| tx.send(m.clone()).map_err(|_| std::io::ErrorKind::BrokenPipe.into()));
-            let c = Copied::start(End::Viewer, Limits { max_total_bytes: 10 << 20, max_files: 100 }, send, move |e| drop(etx.send(e))).unwrap();
-            Raw { c, msgs, events }
+            let c = Copied::start(End::Viewer, Limits { max_total_bytes: 10 << 20, max_files: 100 }, send, move || l.load(Ordering::SeqCst), move |e| drop(etx.send(e))).unwrap();
+            Raw { c, msgs, events, locked }
         }
         fn next(&self) -> FileMsg {
             self.msgs.recv_timeout(Duration::from_secs(10)).expect("a message")
@@ -444,7 +492,7 @@ mod tests {
         let paste = Paste::new(crate::paste::End::Viewer, Limits::default(), true, |_| {});
         let (etx, events) = mpsc::channel();
         let p = paste.clone();
-        let host = Copied::start(End::Viewer, Limits::default(), Arc::new(move |m: &FileMsg, _| { p.on_message(m.clone()); Ok(()) }), move |e| drop(etx.send(e))).unwrap();
+        let host = Copied::start(End::Viewer, Limits::default(), Arc::new(move |m: &FileMsg, _| { p.on_message(m.clone()); Ok(()) }), || false, move |e| drop(etx.send(e))).unwrap();
         let h = host.clone();
         paste.connected(Arc::new(move |m: &FileMsg, _| { assert!(h.wants(m), "{m:?}"); h.on_message(m.clone()); Ok(()) }), None);
         paste.set_caps(FILE_CAPS_CLIP);
@@ -539,6 +587,57 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_computer_starts_no_file() {
+        let d = Dir::new("locked");
+        let files = [d.file("a.bin", &contents(1, 2 * FILE_CHUNK_MAX)), d.file("b.txt", b"second")];
+        let r = Raw::new();
+        r.c.announce(files.to_vec());
+        r.next();
+        let refused = (status::DECLINED, LOCKED.to_string());
+        let lock = |on| r.locked.store(on, Ordering::SeqCst);
+        lock(true);
+        assert_eq!(r.list(1), (refused.0, refused.1.clone(), 0));
+        assert_eq!(r.refused(ID, 1, 0), refused);
+        lock(false);
+        assert_eq!(r.list(1), (status::OK, String::new(), 2), "open again: the same copy works");
+        lock(true);
+        assert_eq!(r.refused(ID, 1, 0), refused, "also what was listed before");
+        lock(false);
+
+        // Locked while the first file is on its way.
+        r.c.on_message(FileMsg::ClipFetch { id: ID, clip: 1, first: 0 });
+        for _ in 0..2 {
+            assert!(matches!(r.next(), FileMsg::Chunk { index: 0, .. }));
+        }
+        lock(true);
+        std::thread::sleep(LOCK_ASKED_EVERY);
+        // Its last part waits for this: the window is full.
+        r.c.on_message(FileMsg::Ack { id: ID, bytes: 2 * FILE_CHUNK_MAX as u64 });
+        assert!(matches!(r.next(), FileMsg::End { index: 0, .. }), "it finishes");
+        assert_eq!(r.next(), FileMsg::Cancel { id: ID, reason: refused.0, detail: refused.1 }, "the next one isn't started");
+        lock(false);
+        r.c.on_message(FileMsg::ClipFetch { id: ID + 1, clip: 1, first: 1 });
+        assert!(matches!(r.next(), FileMsg::Chunk { index: 1, .. }));
+        assert!(matches!(r.next(), FileMsg::End { index: 1, .. }));
+        let sent = r.ended().into_iter().filter_map(|e| if let Event::Sent(t) = e { Some((t.names, t.partial)) } else { None }).collect::<Vec<_>>();
+        assert_eq!(sent, [(vec!["a.bin".to_string()], false), (vec!["b.txt".to_string()], false)], "the record has what really left");
+    }
+
+    #[test]
+    fn a_list_that_is_read_while_the_computer_locks_stays_there() {
+        let d = Dir::new("locks");
+        let ((tx, rx), asked) = (mpsc::channel(), std::sync::atomic::AtomicU32::new(0));
+        let send: SendFn = Arc::new(move |m: &FileMsg, _| { let _ = tx.send(m.clone()); Ok(()) });
+        // Open at the first question only.
+        let c = Copied::start(End::Viewer, Limits::default(), send, move || asked.fetch_add(1, Ordering::SeqCst) > 0, |_| {}).unwrap();
+        c.announce(vec![d.file("a.txt", b"first")]);
+        let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(next(), FileMsg::Clip { .. }));
+        c.on_message(FileMsg::ClipList { clip: 1 });
+        assert_eq!(next(), FileMsg::ClipListing { clip: 1, status: status::DECLINED, detail: LOCKED.into(), total_bytes: 0, files: vec![] });
+    }
+
+    #[test]
     fn a_lost_connection_fails_the_paste_that_runs() {
         let d = Dir::new("lost");
         let f = d.file("a.bin", &contents(1, 4 << 20));
@@ -547,7 +646,7 @@ mod tests {
         let h = host.clone();
         paste.connected(Arc::new(move |m: &FileMsg, _| { h.get().unwrap().on_message(m.clone()); Ok(()) }), None);
         paste.set_caps(FILE_CAPS_CLIP);
-        let _ = host.set(Copied::start(End::Viewer, Limits::default(), Arc::new(move |m: &FileMsg, _| { p.on_message(m.clone()); Ok(()) }), |_| {}).unwrap());
+        let _ = host.set(Copied::start(End::Viewer, Limits::default(), Arc::new(move |m: &FileMsg, _| { p.on_message(m.clone()); Ok(()) }), || false, |_| {}).unwrap());
         host.get().unwrap().announce(vec![f]);
         let (gen, clip) = paste.current().unwrap();
         let l = paste.listing(gen, clip, &ThreadWaiter::new()).unwrap();

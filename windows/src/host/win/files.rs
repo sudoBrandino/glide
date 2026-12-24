@@ -1,7 +1,9 @@
 //! The Windows half of the host's file transfer (`host::files`).
 
-use super::desktop;
+use super::{desktop, saver};
 use crate::host::files::{FileDesk, OnClipboard, Promise};
+use crate::host::log;
+use crate::host::screen::Screen;
 use crate::paste::Paste;
 use crate::win::clipboard::Formats;
 use crate::win::files::{default_download_dir, expand_env};
@@ -52,6 +54,19 @@ impl FileDesk for Desk {
     }
 
     fn locked(&self) -> bool {
-        desktop::locked() || desktop::screen().locked()
+        // The saver first: if it ends meanwhile, what comes after it is seen below.
+        if saver::asks_for_password() {
+            return true;
+        }
+        // Protected: a moment ago Windows switched to a screen of its own, and it isn't clear yet
+        // whether that is the lock screen.
+        let screen = desktop::screen();
+        if screen.locked() || screen == Screen::Protected {
+            return true;
+        }
+        desktop::lock_state().unwrap_or_else(|| {
+            log("files: Windows doesn't say whether this PC is locked, so it counts as locked");
+            true
+        })
     }
 }
