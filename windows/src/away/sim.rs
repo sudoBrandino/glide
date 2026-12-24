@@ -26,20 +26,20 @@ impl Rnd {
 
 /// One direction of a line: speed in Mbit/s, delay, and the queue in front of it in bytes.
 #[derive(Clone, Copy)]
-struct Line {
+pub struct Line {
     mbit: f64,
     delay: Us,
     queue: usize,
-    loss: f64,
+    pub loss: f64,
     /// Up to this much more delay for each packet, so that they overtake each other.
-    jitter: Us,
-    up: bool,
+    pub jitter: Us,
+    pub up: bool,
     free_at: f64,
     /// Queueing that the packets met: sum, count, most.
     waited: (f64, f64, f64),
 }
 
-fn line(mbit: f64, delay_ms: u64, queue_ms: u64) -> Line {
+pub fn line(mbit: f64, delay_ms: u64, queue_ms: u64) -> Line {
     Line {
         mbit,
         delay: delay_ms * MS,
@@ -54,7 +54,7 @@ fn line(mbit: f64, delay_ms: u64, queue_ms: u64) -> Line {
 
 impl Line {
     /// When a packet arrives at the other end, if it does.
-    fn send(&mut self, now: Us, size: usize, rnd: &mut Rnd) -> Option<Us> {
+    pub fn send(&mut self, now: Us, size: usize, rnd: &mut Rnd) -> Option<Us> {
         let per_us = self.mbit / 8.0;
         let wait = (self.free_at - now as f64).max(0.0);
         if !self.up || wait * per_us + size as f64 > self.queue as f64 {
@@ -224,7 +224,7 @@ pub fn pair_of_tunnels(relays: bool, relay_kbps: u32) -> [Tunnel; 2] {
     [true, false].map(|viewer| Tunnel::new(0, &Setup { viewer, relays, relay_kbps }, &keys))
 }
 
-fn byte(i: u64) -> u8 {
+pub fn byte(i: u64) -> u8 {
     (i ^ (i >> 8) ^ (i >> 16)) as u8
 }
 

@@ -21,6 +21,8 @@ pub use line::NoLine;
 #[cfg(all(test, unix))]
 pub(crate) mod end_to_end;
 #[cfg(test)]
+mod routers;
+#[cfg(test)]
 mod sim;
 #[cfg(test)]
 mod tests;

@@ -1,9 +1,9 @@
-//! The tunnel's rules one by one, hostile packets, and finding a direct path through home routers.
+//! The tunnel's rules one by one, and hostile packets.
 use super::flow::{Us, MS};
 use super::sim::{pair_of_tunnels, Rnd};
 use super::tunnel::{Over, Tunnel, Way, BUFFER};
 use super::wire::{Frame, PacketKey, MAX_PACKET, ROOM};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 const S: Us = 1000 * MS;
@@ -298,110 +298,4 @@ fn random_frames_never_panic() {
 }
 fn data_for(n: u64) -> Vec<u8> {
     vec![n as u8; (n % 3000) as usize]
-}
-
-// ------------------------------------------------------------------ home routers
-
-/// How a router treats UDP (RFC 4787): whether one inside port has one outside port for everybody, and who may
-/// answer to it.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Router {
-    /// No router: a public address.
-    None,
-    Open,
-    SameAddress,
-    SamePort,
-    /// Another outside port for each destination.
-    Strict,
-}
-
-struct Home {
-    router: Router,
-    inside: SocketAddr,
-    outside: IpAddr,
-    /// Outside port → who it sent to; and the port used for a destination.
-    ports: HashMap<u16, Vec<SocketAddr>>,
-    by_target: HashMap<SocketAddr, u16>,
-    next: u16,
-}
-
-impl Home {
-    fn new(i: u8, router: Router) -> Home {
-        let outside = IpAddr::from([20, 0, 0, i]);
-        let inside = SocketAddr::new(if router == Router::None { outside } else { [192, 168, i, 5].into() }, 50000);
-        Home { router, inside, outside, ports: HashMap::new(), by_target: HashMap::new(), next: 40000 + u16::from(i) * 1000 }
-    }
-    /// Where a packet to `to` seems to come from.
-    fn send(&mut self, to: SocketAddr) -> SocketAddr {
-        if self.router == Router::None {
-            return self.inside;
-        }
-        let known = if self.router == Router::Strict { self.by_target.get(&to) } else { self.by_target.values().next() };
-        let port = known.copied().unwrap_or_else(|| {
-            self.next += 7;
-            self.next
-        });
-        self.by_target.insert(to, port);
-        self.ports.entry(port).or_default().push(to);
-        SocketAddr::new(self.outside, port)
-    }
-    fn lets_in(&self, from: SocketAddr, port: u16) -> bool {
-        let Some(asked) = self.ports.get(&port) else { return self.router == Router::None && port == self.inside.port() };
-        match self.router {
-            Router::None | Router::Open => true,
-            Router::SameAddress => asked.iter().any(|a| a.ip() == from.ip()),
-            Router::SamePort | Router::Strict => asked.contains(&from),
-        }
-    }
-}
-
-/// Whether the two find a direct path both ways.
-fn find_path(v: Router, h: Router) -> bool {
-    let stun = a("30.0.0.1:3478");
-    let mut homes = [Home::new(1, v), Home::new(2, h)];
-    let mut ends = pair_of_tunnels(true, 0);
-    let mut flying: Vec<(Us, usize, Way, Vec<u8>)> = Vec::new();
-    let mut now = 0;
-    while now < 9 * S {
-        for i in 0..2 {
-            if ends[i].wants_addresses() {
-                let outside = homes[i].send(stun);
-                let mut list = vec![homes[i].inside];
-                list.extend((outside != homes[i].inside).then_some(outside));
-                ends[i].set_addresses(list);
-            }
-            for (way, p) in drain(&mut ends[i], now) {
-                let Way::Direct(to) = way else {
-                    flying.push((now + 40 * MS, 1 - i, way, p));
-                    continue;
-                };
-                let from = homes[i].send(to);
-                let other = &homes[1 - i];
-                if to.ip() == other.outside && other.lets_in(from, to.port()) {
-                    flying.push((now + 25 * MS, 1 - i, Way::Direct(from), p));
-                }
-            }
-        }
-        now += 5 * MS;
-        for (_, to, from, mut p) in flying.extract_if(.., |f| f.0 <= now) {
-            ends[to].received(now, from, &mut p);
-        }
-        if ends.iter().all(|e| e.direct().is_some()) {
-            return true;
-        }
-    }
-    false
-}
-
-#[test]
-fn through_home_routers() {
-    use Router::*;
-    let all = [None, Open, SameAddress, SamePort, Strict];
-    for v in all {
-        for h in all {
-            // The two that can't be crossed without guessing ports.
-            let hopeless = matches!((v, h), (Strict, Strict) | (Strict, SamePort) | (SamePort, Strict));
-            assert_eq!(find_path(v, h), !hopeless, "{v:?} to {h:?}");
-        }
-    }
 }
