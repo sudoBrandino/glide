@@ -583,7 +583,11 @@ fn write_new(path: &Path, suffix: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     loop {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = path.with_extension(format!("json.{suffix}.{time}.{}.{id}", std::process::id()));
-        let mut file = match File::options().write(true).create_new(true).open(&name) {
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = match options.open(&name) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             result => result?,
         };
@@ -1189,6 +1193,11 @@ mod tests {
         let (mut st, warn) = Store::open(Some(dir.clone()));
         assert!(warn.is_empty());
         assert!(dir.join(CONFIG_FILE).exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(dir.join(CONFIG_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
         let (mut other, _) = Store::open(Some(dir.clone()));
         st.update(|c| c.hud = true);
         other.pin_host("listen:7420", &[1; 32], "Mac").unwrap();

@@ -5,16 +5,19 @@
 //! viewer copied that is Glide, so the thread stays after the session for as long as the clipboard
 //! holds that content.
 
+use super::files::{listed, FILE_LISTS};
 use super::wl::{connect, wait, wait_until, Wake};
 use crate::clipboard::{png_trim, to_wire_text, LocalClip};
 use crate::host::clipboard::{Apply, ClipSync};
+use crate::host::files::OnClipboard;
 use crate::host::log;
 use crate::host::session::ClipboardTask;
 use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES};
 use std::io::{PipeReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_registry, wl_seat};
@@ -40,6 +43,8 @@ const RETRY: Duration = Duration::from_secs(1);
 const IDLE: Duration = Duration::from_secs(60);
 /// The app that content was copied in has to hand it over within this time.
 const READ_LIMIT: Duration = Duration::from_secs(5);
+/// The longest list of files, in bytes.
+const FILE_LIST_MAX: usize = CLIPBOARD_MAX_BYTES;
 /// An app that stops reading what it pastes is given up on after this long.
 const WRITE_STALL: Duration = Duration::from_secs(10);
 /// Pastes served at the same time.
@@ -47,18 +52,28 @@ const MAX_PASTES: usize = 16;
 
 /// Markers of Glide's own contents (`ClipSync`), apart from those of the changes others made.
 const OWN_MARKER: u64 = 1 << 63;
-static OWN_COUNT: AtomicU64 = AtomicU64::new(1);
+
+/// Numbers Glide's contents. They start somewhere random: the host and a viewer on the same computer
+/// must not take each other's for their own.
+fn next_own() -> u64 {
+    static COUNT: OnceLock<AtomicU64> = OnceLock::new();
+    let start = || AtomicU64::new(u64::from_le_bytes(crate::handshake::random32()[..8].try_into().unwrap()));
+    COUNT.get_or_init(start).fetch_add(1, Ordering::SeqCst) & !OWN_MARKER
+}
 
 #[derive(Default)]
 struct Shared {
     /// The latest from the viewer, not applied yet.
     incoming: Mutex<Option<(ClipboardData, ClipboardPrivacy)>>,
+    /// A changed setting, not applied yet: sync at all, and secrets too.
+    sharing: Mutex<Option<(bool, bool)>>,
     ended: AtomicBool,
 }
 
 pub struct Clipboard {
     shared: Arc<Shared>,
     wake: Arc<Wake>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Clipboard {
@@ -69,7 +84,7 @@ impl Clipboard {
         sync.on_wayland();
         sync.start(link.state.marker());
         let (s, w) = (shared.clone(), wake.clone());
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("glide-clipboard".into())
             .spawn(move || {
                 let mut last_error = String::new();
@@ -92,7 +107,48 @@ impl Clipboard {
                 }
             })
             .map_err(|e| format!("thread: {e}"))?;
-        Ok(Clipboard { shared, wake })
+        Ok(Clipboard { shared, wake, thread: Some(thread) })
+    }
+
+    /// The setting changed: see `ClipSync::set_sharing`.
+    pub fn set_sharing(&self, on: bool, concealed: bool) {
+        *self.shared.sharing.lock().unwrap() = Some((on, concealed));
+        self.wake.wake();
+    }
+
+    /// Ends the sync. The thread stays for as long as the clipboard holds what the other computer copied.
+    pub fn end(&self) {
+        self.shared.ended.store(true, Ordering::SeqCst);
+        self.wake.wake();
+    }
+
+    /// Ended, and nothing of it is on the clipboard any more.
+    pub fn done(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
+    /// Ends the sync. Content of the other computer that is still on the clipboard would go with this
+    /// process: waits until something else is copied. `holding` hears that it does.
+    pub fn finish(mut self, holding: impl FnOnce()) {
+        let thread = self.thread.take();
+        drop(self);
+        let Some(t) = thread else { return };
+        let soon = Instant::now() + Duration::from_millis(300);
+        while !t.is_finished() && Instant::now() < soon {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !t.is_finished() {
+            holding();
+        }
+        let _ = t.join();
+    }
+}
+
+impl Shared {
+    fn apply_sharing(&self, sync: &mut ClipSync) {
+        if let Some((on, concealed)) = self.sharing.lock().unwrap().take() {
+            sync.set_sharing(on, concealed);
+        }
     }
 }
 
@@ -105,8 +161,7 @@ impl ClipboardTask for Clipboard {
 
 impl Drop for Clipboard {
     fn drop(&mut self) {
-        self.shared.ended.store(true, Ordering::SeqCst);
-        self.wake.wake();
+        self.end();
     }
 }
 
@@ -252,6 +307,7 @@ impl Link {
                 return Ok(());
             }
             if !ended {
+                shared.apply_sharing(sync);
                 if let Some((d, privacy)) = shared.incoming.lock().unwrap().take() {
                     self.apply(sync, d, privacy);
                     self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))?;
@@ -274,7 +330,7 @@ impl Link {
                 sync.applied(self.state.marker());
             }
             Apply::Set { text, png, concealed } => {
-                let n = OWN_COUNT.fetch_add(1, Ordering::SeqCst);
+                let n = next_own();
                 let mut types = vec![format!("{OWN}{n}")];
                 if text.is_some() {
                     types.extend(TEXT.map(String::from));
@@ -305,21 +361,36 @@ impl Link {
         };
         let types = mimes(&offer);
         let concealed = types.iter().any(|t| t == SECRET);
-        if !sync.changed(marker, concealed) {
+        let list = FILE_LISTS.iter().find(|t| types.iter().any(|m| m == *t));
+        let announce = list.is_some() && sync.changed_to_files(marker, concealed);
+        if !announce && !sync.changed(marker, concealed) {
+            return Ok(());
+        }
+        let files = match list {
+            Some(l) => read_files(self.ask(&offer, l)?, &shared.ended),
+            None => Ok(Vec::new()),
+        };
+        let files = files.inspect_err(|e| log(&format!("clipboard: copied files not read: {e}")));
+        if announce && !files.as_ref().is_ok_and(|f| f.is_empty()) {
+            sync.files(files.unwrap_or_default(), marker);
+            return Ok(());
+        }
+        if files.is_ok_and(|f| !f.is_empty()) {
+            // File managers offer the paths as text too, which mean nothing on the other computer.
+            sync.unsent();
+            return Ok(());
+        }
+        if announce && !sync.not_files(concealed) {
             return Ok(());
         }
         let text = TEXT.iter().find(|t| types.iter().any(|m| m == *t)).copied();
         let png = types.iter().any(|t| t == PNG).then_some(PNG);
         for mime in text.into_iter().chain(png) {
-            let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-            offer.receive(mime.into(), w.as_fd());
-            self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))?;
-            drop(w);
-            let bytes = match read(r, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &shared.ended) {
+            let bytes = match self.receive(&offer, mime, &shared.ended)? {
                 Ok(b) => b,
                 Err(e) => {
                     log(&format!("clipboard: {mime} not sent: {e}"));
-                    return Ok(());
+                    break;
                 }
             };
             let clip = match mime {
@@ -327,11 +398,47 @@ impl Link {
                 PNG => LocalClip::Png(png_trim(&bytes).to_vec()),
                 _ => LocalClip::Text(to_wire_text(&String::from_utf8_lossy(&bytes))),
             };
+            shared.apply_sharing(sync);
             sync.local(clip, concealed, marker);
             return Ok(());
         }
+        sync.unsent();
         Ok(())
     }
+
+    /// Has the app that something was copied in hand it over.
+    fn ask(&self, offer: &ExtDataControlOfferV1, mime: &str) -> Result<PipeReader, String> {
+        let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+        offer.receive(mime.into(), w.as_fd());
+        self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))?;
+        Ok(r)
+    }
+
+    /// What it hands over, and one byte more than allowed if it is too much. The outer error: the
+    /// desktop is gone.
+    fn receive(&self, offer: &ExtDataControlOfferV1, mime: &str, ended: &AtomicBool) -> Result<Result<Vec<u8>, String>, String> {
+        Ok(read(self.ask(offer, mime)?, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, ended))
+    }
+}
+
+/// The files in a list that an app hands over, copied or dropped. A list that is too long is refused
+/// as a whole: cut off, its last path could name something else, such as the folder around it.
+pub fn read_files(r: PipeReader, ended: &AtomicBool) -> Result<Vec<PathBuf>, String> {
+    let list = read(r, FILE_LIST_MAX + 1, READ_LIMIT, ended)?;
+    if list.len() > FILE_LIST_MAX {
+        return Err("too many files at once".into());
+    }
+    Ok(listed(&list))
+}
+
+/// The files on the clipboard now.
+pub fn copied_files() -> Result<OnClipboard, String> {
+    let link = Link::new()?;
+    let Some(offer) = &link.state.offer else { return Ok(OnClipboard::default()) };
+    let types = mimes(offer);
+    let Some(list) = FILE_LISTS.iter().find(|t| types.iter().any(|m| m == *t)) else { return Ok(OnClipboard::default()) };
+    let paths = read_files(link.ask(offer, list)?, &AtomicBool::new(false))?;
+    Ok(OnClipboard { paths, concealed: types.iter().any(|t| t == SECRET) })
 }
 
 /// Reads until the end, `max` bytes, or `limit`.
@@ -399,6 +506,22 @@ mod tests {
         let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(own_marker(&v(&["text/plain", "application/x-glide-copy-7"])), Some(7 | OWN_MARKER));
         assert_eq!(own_marker(&v(&["text/plain", "application/x-glide-copy-x"])), None);
+    }
+
+    /// What copied and dropped files are both read with.
+    #[test]
+    fn a_list_of_files_that_is_too_long_is_refused_whole() {
+        let hand_over = |len: usize| {
+            let mut list = b"file:///a/b\r\nfile:///folder/".to_vec();
+            list.resize(len, b'x');
+            let (r, w) = std::io::pipe().unwrap();
+            paste(list.into(), w.into(), &Arc::new(AtomicUsize::new(0)));
+            read_files(r, &AtomicBool::new(false))
+        };
+        let all = hand_over(FILE_LIST_MAX).unwrap();
+        assert_eq!((all.len(), all[1].as_os_str().len()), (2, FILE_LIST_MAX - 20), "to the last byte");
+        assert_eq!(hand_over(FILE_LIST_MAX + 1), Err("too many files at once".into()));
+        assert_eq!(hand_over(FILE_LIST_MAX + 100_000), Err("too many files at once".into()));
     }
 
     #[test]

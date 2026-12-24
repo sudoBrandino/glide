@@ -101,6 +101,11 @@ impl KeyRouter {
         KeyOutcome::Send(if ctx.ctrl_as_cmd { hid::remap_ctrl_as_cmd(usage) } else { usage })
     }
 
+    /// Whether `on_key` saw this physical key go down, and not yet up.
+    pub fn holds(&self, key: u16) -> bool {
+        self.held_as.contains_key(&key)
+    }
+
     /// Forget every held key (the host was told ReleaseAll, or the keys' releases went elsewhere:
     /// focus loss, a Glide menu, a dialog). Without this, modifiers whose ups went to a menu stayed
     /// "held" here, so a later plain letter matched a Ctrl+Alt+Shift hotkey, and the next Space up

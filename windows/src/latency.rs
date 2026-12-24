@@ -337,7 +337,7 @@ impl Tracker {
 
     fn sample(id: u32, r: &Pending, now: u64, clock: Option<&ClockSync>) -> Sample {
         let h = r.host.unwrap_or_default();
-        let d = |a: u32, b: u32| (a != TIMING_UNKNOWN && b != TIMING_UNKNOWN).then(|| (b as f64 - a as f64) / 1000.0);
+        let d = |a: u32, b: u32| (a != TIMING_UNKNOWN && b != TIMING_UNKNOWN).then_some((b as f64 - a as f64) / 1000.0);
         let conv = |host_us: Option<u64>| -> Option<i64> { clock?.host_to_client_us(host_us?) };
         let cap_c = conv(Some(h.capture_us));
         let opt = |a: Option<u64>, b: Option<u64>| Some(ms(a?, b?));

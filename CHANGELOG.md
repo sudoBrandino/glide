@@ -16,6 +16,19 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
+  `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard, files and choosing the display, in a
+  window with the same bar and menu as on Windows. Tested with a Mac, not yet with a PC.
+  [How to use it, and what doesn't work yet](docs/LINUX_HOST.md#control-another-computer).
+- Preview: a Linux computer being controlled takes files and folders, and gives those copied in its file
+  manager. Received ones go to `Glide` in the Downloads folder. While the computer is locked, nobody can fetch
+  them.
+  [More about files](docs/LINUX_HOST.md#files).
+- Preview: the picture of a Linux computer being controlled travels over UDP too, if the viewer can do that, and
+  its bitrate follows what the network can carry. The firewall needs no new rule.
+
 ### Changed
 
 - Mac, controlling a PC: the picture travels over UDP now, as it already does when a PC controls a Mac, so
@@ -34,8 +47,20 @@ changed for them, not how. Delete empty subsections when the release is cut.
   and serial number. What earlier versions left behind is deleted when Glide starts.
 - Mac, controlling a computer whose lock screen you can see and use, such as one with Linux: Glide tells you
   that it is the lock screen and that you can unlock it from the Mac.
+- Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
+- Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
+  message is no longer cut off. Both follow when you change the window's width.
+- Controlling a PC: a screen saver no longer gets in the way. Before, it ran on until somebody ended it at the
+  PC. Now it ends when you move the mouse, click or press a key. If it asks for a password, the PC is locked
+  then, as always.
 - Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold
   up the installation.
+
+### Security
+
+- A Windows PC or Linux computer being controlled, with passwords included in clipboard sync: when something
+  that isn't sent takes the password's place there, for example an image that is too large, the password now
+  goes from the other computer's clipboard too. Before, it stayed until the next copy.
 
 ## [0.9.7] - 2026-12-24
 

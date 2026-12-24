@@ -20,7 +20,8 @@ The wire format doesn't change. Linux code goes into the existing Rust crate in 
 2. **Viewer on Omarchy.** Window, hardware decoding, input, sound, clipboard.
 3. **Package**, install instructions, and Linux build and tests in CI. An unpublished package is
    built from step 1 on, because that is how it gets onto the test machine.
-4. Files, display picker, sharp mode, UDP in the host. Then GNOME and KDE.
+4. Files, display picker, sharp mode. Then GNOME
+   and KDE.
 
 The host goes first for three reasons:
 
@@ -106,10 +107,8 @@ FFmpeg adds more than 1 ms per frame over NVENC's own interface on the real card
 encoder calls NVENC directly instead ◻. Vulkan Video encoding is newer; it gets measured as well,
 since it could replace both hardware rows.
 
-**Viewer, picture.** A Wayland window (smithay-client-toolkit) with a Vulkan renderer. Decoded
-frames stay on the GPU. `presentation-time` gives the real time each frame reached the screen, and
-tearing control is available for the lowest latency. The session is drawn into a surface it is
-given, so the app UI from the toolkit decision can wrap it later.
+**Viewer.** See [LINUX_VIEWER.md](LINUX_VIEWER.md). `presentation-time` gives the real time each frame
+reached the screen, and tearing control is available for the lowest latency.
 
 **Scaling.** The host sends physical pixels: 3840×2160 at 150% is a 3840×2160 picture with
 `scale` 1.5. The viewer uses `fractional-scale-v1` and `viewporter`, so one video pixel is one

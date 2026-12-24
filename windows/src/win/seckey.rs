@@ -43,6 +43,7 @@ use crate::seckey::agent::AGENT_ANSWER_MAX;
 use crate::seckey::confirm::{Answer, Confirmer};
 use crate::seckey::driver::{Driver, Work};
 use crate::seckey::SkMsg;
+use crate::viewer::session::AtWork;
 
 /// Posted to the viewer window with a `Vec<Notice>` (`uimsg`).
 pub const WM_APP_SECKEY: u32 = WM_APP + 0x90;
@@ -98,7 +99,7 @@ static CURRENT: Mutex<Option<Arc<Link>>> = Mutex::new(None);
 /// the ClientHello didn't carry bit 17): None, and nothing runs, when ssh-agent isn't among them.
 /// `host_label`: the viewer's own record of the host (saved name or address), for the dialog and
 /// the menu. `hwnd`: the viewer window (dialog owner, notices).
-pub fn connected(sender: Sender, usable: u32, host_label: String, hwnd: isize) -> Option<Arc<Link>> {
+pub fn connected(sender: Sender, usable: u32, host_label: String, hwnd: isize, at_work: AtWork) -> Option<Arc<Link>> {
     if crate::seckey::implemented(usable) == 0 {
         return None;
     }
@@ -113,7 +114,8 @@ pub fn connected(sender: Sender, usable: u32, host_label: String, hwnd: isize) -
     let l = link.clone();
     let spawned = std::thread::Builder::new().name("glide-seckey".into()).spawn(move || {
         let _ = known.set(read_known_hosts());
-        run(l, rx, sender, hwnd)
+        run(l, rx, sender, hwnd);
+        drop(at_work); // everything has stopped
     });
     if let Err(e) = spawned {
         crate::viewer_log!("security keys: can't start the session thread: {e}");

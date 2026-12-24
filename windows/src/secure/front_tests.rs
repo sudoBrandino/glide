@@ -1,5 +1,5 @@
 use super::super::store::tests::{entry, KIM, LEE};
-use super::super::wire::{Input, Kind, Screen, ToBroker, ToViewer, Why};
+use super::super::wire::{Dropped, Input, Kind, Screen, ToBroker, ToViewer, Why};
 use super::super::SECURE;
 use super::*;
 use crate::handshake::{self, ViewerHandshake, HOST_PREAMBLE_LEN};
@@ -66,7 +66,7 @@ impl Pc {
                 Act::ReadList => self.read_list += 1,
                 Act::Open { place, account } => self.places.push((place, Some(account))),
                 Act::Shut(place) => self.places.push((place, None)),
-                a @ (Act::Memory { .. } | Act::Encode(_) | Act::Keyframe { .. }) => self.encode.push(a),
+                a @ (Act::Memory { .. } | Act::Encode(..) | Act::Keyframe { .. }) => self.encode.push(a),
             }
         }
     }
@@ -367,14 +367,15 @@ fn random_programs_and_messages() {
                     pc.did(|f, now| f.bytes(pipe, &b, now));
                 }
                 7 => pc.hears(FromService::Removed { ticket: pipe as u32, was: Was::Removed }),
-                8 => match rnd(11) {
+                8 => match rnd(12) {
                     0 => pc.did(|f, _| f.service_gone()),
                     1 => pc.did(|f, _| f.gone(pipe)),
                     2 | 3 => pc.did(|f, _| f.shut(pipe as usize % 4)),
                     6 => pc.hears(FromService::AtTheScreen { session: rnd(4) as u32 }),
                     7 => pc.hears(FromService::Memory { session: rnd(3) as u32, handle: rnd(3) as _ }),
                     8 => pc.hears(FromService::Picture { session: rnd(3) as u32, watch: rnd(20) as u32, prompt: rnd(3), width: 1366, height: 768 }),
-                    9 => pc.hears(FromService::Dropped { session: rnd(3) as u32, watch: rnd(20) as u32 }),
+                    9 => pc.hears(FromService::Dropped { session: rnd(3) as u32, watch: rnd(20) as u32, wait: rnd(3) as u16 }),
+                    11 => pc.hears(FromService::LockResult { session: rnd(3) as u32, watch: rnd(20) as u32, locked: rnd(2) == 0 }),
                     10 => pc.hears(FromService::KeyHeld { session: rnd(3) as u32, watch: rnd(20) as u32, usage: rnd(0x10000) as u16 }),
                     n => pc.signed_in(rnd(3) as u32, [Some(KIM), Some(LEE), Some(KIM), None][(n as usize + pipe as usize) % 4]),
                 },
@@ -402,12 +403,12 @@ fn pictures_go_to_the_connection_they_are_for() {
     let first = watch(&pc);
     let screen = Screen::open(Kind::Lock, 9);
     pc.hears(FromService::Screen { session: 1, watch: first, at: TICK, screen });
-    assert_eq!(pc.encode, [Act::Keyframe { session: 1, prompt: 9 }]);
-    pc.encode.clear();
+    assert_eq!(std::mem::take(&mut pc.encode), [Act::Keyframe { session: 1, watch: first, prompt: 9 }]);
+    pc.did(|f, _| f.not_encoded(1));
     pc.hears(FromService::Memory { session: 1, handle: 77 });
     pc.hears(FromService::Picture { session: 1, watch: first, prompt: 9, width: 1366, height: 768 });
     let picture = Picture { session: 1, watch: first, prompt: 9, size: (1366, 768) };
-    assert_eq!(std::mem::take(&mut pc.encode), [Act::Memory { session: 1, handle: 77 }, Act::Encode(picture)]);
+    assert_eq!(std::mem::take(&mut pc.encode), [Act::Memory { session: 1, handle: 77 }, Act::Encode(picture, false)]);
     pc.service.clear();
     pc.did(|f, _| f.copied(picture));
     assert_eq!(pc.service, [ToService::Taken { session: 1, prompt: 9 }]);
@@ -429,6 +430,35 @@ fn pictures_go_to_the_connection_they_are_for() {
     assert_eq!((pc.encode.len(), &pc.service[..]), (0, &[ToService::Taken { session: 1, prompt: 9 }][..]), "nobody reads it, so the memory is free");
 }
 
+/// The next one waits for the one before, also when nothing came of that.
+#[test]
+fn one_picture_at_a_time() {
+    let mut pc = Pc::new();
+    let (mut o, mut sealer) = pc.both(1, 1);
+    let Some(ToService::Viewer { watch, .. }) = pc.service.pop() else { panic!() };
+    pc.hears(FromService::Screen { session: 1, watch, at: TICK, screen: Screen::open(Kind::Lock, 9) });
+    pc.encode.clear();
+    pc.did(|f, _| f.not_encoded(1));
+    let picture = Picture { session: 1, watch, prompt: 9, size: (1366, 768) };
+    let new = |pc: &mut Pc| {
+        pc.hears(FromService::Picture { session: 1, watch, prompt: 9, width: 1366, height: 768 });
+        std::mem::take(&mut pc.encode)
+    };
+    assert_eq!(new(&mut pc), [Act::Encode(picture, false)]);
+    pc.did(|f, _| f.copied(picture));
+    assert_eq!(new(&mut pc), [], "the encoder has one");
+    pc.did(|f, _| f.not_encoded(1));
+    assert_eq!(std::mem::take(&mut pc.encode), [Act::Encode(picture, false)], "it couldn't be encoded");
+    assert_eq!(new(&mut pc), []);
+    pc.did(|f, now| f.encoded(picture, true, vec![1], now));
+    assert_eq!(pc.encode, [], "the viewer doesn't have it yet");
+    let behind = pc.messages(1, &mut o).into_iter().rev().find_map(|m| if let ToViewer::Challenge(c) = m { Some(c) } else { None }).unwrap();
+    // Wanted as a whole one meanwhile: one picture answers both.
+    pc.say(1, Ask::Data(sealer.seal(&ToBroker::NeedKeyframe(9).encode())));
+    pc.say(1, Ask::Data(sealer.seal(&ToBroker::Alive(behind).encode())));
+    assert_eq!(std::mem::take(&mut pc.encode), [Act::Encode(picture, true)]);
+}
+
 /// A viewer behind a connection of 40 kB a second types while the picture changes all the time. Nothing may get lost
 /// because pictures are in front of it.
 #[test]
@@ -443,7 +473,7 @@ fn a_slow_connection_loses_no_input() {
     const WAY: u64 = 100;
     let (mut down, mut free_at, mut up) = (std::collections::VecDeque::new(), 0u64, std::collections::VecDeque::new());
     let (mut newest, mut shown, mut typed, mut arrived, mut frames, mut most) = (None, None, 0, 0, 0, 0);
-    let (mut memory_free, mut encoding) = (true, false);
+    let (mut memory_free, mut encoding) = (true, std::collections::VecDeque::new());
     for step in 0..6000u64 {
         pc.now = began + Duration::from_millis(step * 10);
         let now = ms(pc.now);
@@ -451,9 +481,9 @@ fn a_slow_connection_loses_no_input() {
         if step % 25 == 0 {
             pc.hears(FromService::Screen { session: 1, watch, at: TICK, screen: Screen::open(Kind::Lock, 9) });
         }
-        // The helper has a new picture as soon as there is room for it, and it takes one step to encode.
-        if encoding {
-            encoding = false;
+        // The helper has a new picture as soon as there is room for it, and that is long before the one before is encoded.
+        if encoding.front().is_some_and(|t| *t <= now) {
+            encoding.pop_front();
             pc.did(|f, now| f.encoded(picture, true, vec![7; 60_000], now));
         }
         if memory_free && step % 10 == 0 {
@@ -461,9 +491,14 @@ fn a_slow_connection_loses_no_input() {
             pc.hears(FromService::Picture { session: 1, watch, prompt: 9, width: 1366, height: 768 });
         }
         for a in std::mem::take(&mut pc.encode) {
-            if a == Act::Encode(picture) {
-                encoding = true;
-                pc.did(|f, _| f.copied(picture));
+            match a {
+                Act::Encode(..) => {
+                    encoding.push_back(now + 150);
+                    pc.did(|f, _| f.copied(picture));
+                }
+                // It has no picture yet.
+                Act::Keyframe { .. } if frames == 0 => pc.did(|f, _| f.not_encoded(1)),
+                _ => encoding.push_back(now + 150),
             }
         }
         for m in pc.messages(1, &mut o) {
@@ -537,13 +572,13 @@ fn input_goes_to_the_service_and_a_drop_comes_back() {
     assert_eq!(pc.service, [ToService::Input { session: 1, watch, prompt: 9, at: 0, input }]);
     assert!(matches!(pc.service.pop().unwrap().sent(5), ToService::Input { at: 5, .. }));
     // About the connection before: nothing.
-    pc.hears(FromService::Dropped { session: 1, watch: watch - 1 });
+    pc.hears(FromService::Dropped { session: 1, watch: watch - 1, wait: 0 });
     pc.hears(FromService::KeyHeld { session: 1, watch: watch - 1, usage: 4 });
     assert!(pc.messages(1, &mut o).is_empty());
-    pc.hears(FromService::Dropped { session: 1, watch });
+    pc.hears(FromService::Dropped { session: 1, watch, wait: 7 });
     pc.hears(FromService::KeyHeld { session: 1, watch, usage: 4 });
     let got = pc.messages(1, &mut o);
-    let [ToViewer::InputDropped { drop, .. }, ToViewer::KeyHeld(4)] = got[..] else { panic!("{got:?}") };
+    let [ToViewer::InputDropped { drop, why: Dropped::Wait(7) }, ToViewer::KeyHeld(4)] = got[..] else { panic!("{got:?}") };
     say(&mut pc, ToBroker::Input { challenge, prompt: 9, input });
     assert_eq!(pc.service, [], "nothing behind a missing letter");
     say(&mut pc, ToBroker::DropSeen(drop));
