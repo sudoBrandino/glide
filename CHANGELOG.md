@@ -16,6 +16,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-24
+
+The Windows app has a new look, in every window. Controlling a PC from a Mac now has sound, a shared
+clipboard, a choice of the PC's monitors, and a mouse for games. Computers that run Omarchy can be
+controlled too, as a first preview. Protocol version 2 is unchanged.
+
 ### Added
 
 - Preview: Glide can share a Linux computer that runs [Omarchy](https://omarchy.org) (Arch with
@@ -1419,7 +1425,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.5...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.6...HEAD
+[0.9.6]: https://github.com/sudoBrandino/glide/compare/v0.9.5...v0.9.6
 [0.9.5]: https://github.com/sudoBrandino/glide/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/sudoBrandino/glide/compare/v0.9.3...v0.9.4
 [0.9.3]: https://github.com/sudoBrandino/glide/compare/v0.9.2...v0.9.3
