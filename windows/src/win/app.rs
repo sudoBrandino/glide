@@ -2044,8 +2044,8 @@ fn update_title(hwnd: HWND) {
             let _ = latency_tick();
         }
     }
-    // File transfer progress: keep a toast line up while transfers run (this runs every 500 ms).
-    if let Some(line) = files::progress_line() {
+    // Keep a toast line up while the connection doesn't answer, or transfers run (this runs every 500 ms).
+    if let Some(line) = sh.unsteady(now_us()).or_else(files::progress_line) {
         toast(line);
     }
 
