@@ -724,8 +724,9 @@ try {
     $before = Open-Field 60
     [IO.File]::WriteAllText("$work\pics\type", 'abc')
     $null = Wait-For { (Peek-Probe $before) -match 'typed 3 keys' }
-    Start-Sleep 1
-    Type-AtThePc 'xy'
+    Start-Sleep -Milliseconds 300
+    # One key is enough, also soon after the viewer's Ctrl+Alt+Del.
+    Type-AtThePc 'x'
     $quiet = [Diagnostics.Stopwatch]::StartNew()
     $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     $null = Wait-For $shown

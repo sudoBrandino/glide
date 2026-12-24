@@ -979,6 +979,8 @@ Left for the later parts by the security review of 2.3:
 - **Before a release:** a Mac that connects while a screen saver with a password runs. The screen is unknown then, so
   the Mac sees and does nothing until somebody at the PC ends it.
 - **Stage 3, on a real PC:** how fast Windows 11 draws the empty field, and how late its time for Glide's keys can be.
+  Whether it counts Ctrl+Alt+Del from a service as input: the two servers don't, and if it does, the next viewer waits a
+  minute for nothing.
   And whether the moving face of Windows Hello ever lets two pictures be equal: if not, the next viewer gets none.
 
 **Getting past the clock** belongs to 2.2. The password field appears after any key press, and that press

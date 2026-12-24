@@ -12,6 +12,7 @@ use crate::secure::pipe_h::{FromHelper, ToHelper};
 use crate::secure::service::{Kept, Restart, Service, LOOK_EVERY};
 use crate::secure::wire::Input;
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
+use crate::secure::watch::PastClock;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
@@ -314,7 +315,9 @@ pub fn run() -> Result<()> {
                 let mut says = service.look(session, &facts, policy, (began, tick()), seconds);
                 if let Some(how) = service.past_the_clock(session, &facts, &mut says, tick()) {
                     // First, so that it isn't taken for somebody at the PC. If this fails, the next message does too.
-                    if let Some(h) = &helper {
+                    // Windows doesn't count Ctrl+Alt+Del from a service as input: the helper would wait for it, and take
+                    // the next key of somebody at the PC for it.
+                    if let Some(h) = helper.as_ref().filter(|_| how == PastClock::AnyKey) {
                         h.tell(ToHelper::Pressing);
                     }
                     // Aside: it waits for the program that it starts.
