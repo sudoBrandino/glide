@@ -4,7 +4,8 @@ import GlideCore
 import os
 import VideoToolbox
 
-/// Hardware HEVC/H.264 encoder producing Annex-B access units.
+/// HEVC/H.264 encoder producing Annex-B access units, on the graphics hardware. Only H.264 may use the
+/// processor, where there is no such hardware (a virtual machine).
 final class VideoEncoder {
     struct Settings: Equatable {
         var width: Int
@@ -52,7 +53,9 @@ final class VideoEncoder {
         // Low-latency RC measured worse on real 4K desktop content (22 vs 18.5 ms, and ~6x fewer bits per
         // frame -> visibly softer), and ~100 ms with 4:4:4. Default to normal RC; GLIDE_LL=1 opts in.
         let lowLatency = s.chroma == .yuv420 && (s.lowLatencyRC ?? (ProcessInfo.processInfo.environment["GLIDE_LL"] == "1"))
-        var spec: [CFString: Any] = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true]
+        let hardware = s.codec == .hevc ? kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
+                                        : kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder
+        var spec: [CFString: Any] = [hardware: true]
         if lowLatency { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true }
         var sess: VTCompressionSession?
         let st = VTCompressionSessionCreate(

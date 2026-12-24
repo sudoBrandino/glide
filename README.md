@@ -131,14 +131,17 @@ PC with an NVIDIA GPU. It works well there and has had little testing elsewhere.
 
 | | Status | Needs |
 |---|---|---|
-| **Control a Mac from Windows** | Works | Mac: Apple silicon, macOS 14 or later<br>PC: Windows 10 or 11 (x64). A GPU that decodes HEVC and Microsoft's HEVC Video Extensions make the picture sharper; up to version 0.9.8 Glide needs both |
-| **Full-color sharp text** | Works | A recent NVIDIA or Intel GPU in the PC, and Microsoft's HEVC Video Extensions. Otherwise Glide sends the fast video only |
+| **Control a Mac from Windows** | Works | Mac: macOS 14 or later, Apple silicon or (from 0.9.9) Intel<br>PC: Windows 10 or 11 (x64). A GPU that decodes HEVC and Microsoft's HEVC Video Extensions make the picture sharper; up to version 0.9.8 Glide needs both |
+| **Full-color sharp text** | Works | A Mac with Apple silicon, a recent NVIDIA or Intel GPU in the PC, and Microsoft's HEVC Video Extensions. Otherwise Glide sends the fast video only |
 | **Mac without a monitor** | Works, new | Passes its self-test on real hardware; still being checked in everyday sessions |
 | **Control a PC from a Mac** | Preview | Picture, sound, keyboard, mouse, clipboard and files. No full-color sharp text yet. Tested on one Mac and one PC. [Details](docs/WINDOWS_HOST.md) |
 | **Control a Linux PC** | Early preview | [Omarchy](https://omarchy.org) only, and you build the package yourself. So far tried only in a virtual machine. [Details](docs/LINUX_HOST.md) |
 | **Away from home** | With [Tailscale](docs/TAILSCALE.md) | Glide finds your Tailscale devices by itself. It has no relay of its own for personal use |
 
-Not supported: Intel Macs, Linux as the computer you sit at, phones and tablets, and more than one viewer at a time.
+Intel Macs are new in 0.9.9 and tested only on GitHub's test machines so far.
+[What they can do](docs/INSTALL.md#before-you-start).
+
+Not supported: Linux as the computer you sit at, phones and tablets, and more than one viewer at a time.
 
 The [roadmap](docs/ROADMAP.md) lists every feature and what's next, and the
 [changelog](CHANGELOG.md) says what changed in each release.

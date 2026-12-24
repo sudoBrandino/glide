@@ -40,6 +40,9 @@ too, as a preview. Protocol version 2 is unchanged.
 
 - Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
   names and contents only when something there pastes them. Needs this version on both computers.
+- Glide runs on Intel Macs with macOS 14 or later, from the same download. They can control other computers and be
+  controlled, then in Fast mode only, as they have no encoder for full color. Not yet tried by hand on a real one.
+  [What's different](docs/INSTALL.md#before-you-start).
 - Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
   `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard, files and choosing the display, in a
   window with the same bar and menu as on Windows. Tested with a Mac, not yet with a PC.

@@ -42,4 +42,16 @@ public enum AnnexB {
             return out
         }
     }
+
+    /// `general_profile_idc` of an HEVC stream's parameter sets: 1 Main, 4 and up the extensions
+    /// with 4:4:4. Nil without one.
+    public static func hevcProfile(_ d: Data) -> UInt8? {
+        // SPS: two bytes of NAL header, one with its id and layers, then the profile's.
+        for r in nalRanges(d) where r.count > 3 {
+            let start = d.startIndex + r.lowerBound
+            let type: UInt8 = (d[start] >> 1) & 0x3F
+            if type == 33 { return d[start + 3] & 0x1F }
+        }
+        return nil
+    }
 }

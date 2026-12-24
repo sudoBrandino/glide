@@ -1077,7 +1077,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         hidden = HiddenWindow(visible: isSeen)
         gate.setVisible(hidden.decodes)
         video.beginStream()
-        let sharp = SharpSupport.shared.isAvailable
+        let sharp = MacVideo.decodesHEVC && SharpSupport.shared.isAvailable
         mode = sharp ? .hybrid : .fast
         let decoder = PictureDecoder(sharp: sharp)
         self.decoder = decoder
@@ -1239,7 +1239,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         sentViewSize = px
         sentMaxFps = fps
         gate.openHello()
-        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: udp != nil, sharp: mode == .hybrid)
+        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: udp != nil, hevc: MacVideo.decodesHEVC, sharp: mode == .hybrid)
         if case .hello(let v, var caps, let w, let h, let mode, let f, let n) = hello {
             if let p = cloud?.permissions { caps = ManagedPermissions.viewerCaps(caps, p) }
             clip.hello(caps)
