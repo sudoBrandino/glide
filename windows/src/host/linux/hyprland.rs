@@ -43,9 +43,29 @@ fn draws_cursor_in(monitors: &str, output: &str) -> Option<bool> {
     Some(m["directScanoutBlockedBy"].as_array()?.iter().any(|r| r == "SW"))
 }
 
+/// How much larger or smaller than their pictures Hyprland draws a theme's cursors on `output`: it
+/// loads them for the largest scale of all displays, rounded up.
+pub fn cursor_drawn(output: &str) -> Option<f64> {
+    cursor_drawn_in(&ask("j/monitors")?, output)
+}
+
+fn cursor_drawn_in(monitors: &str, output: &str) -> Option<f64> {
+    let all: serde_json::Value = serde_json::from_str(monitors).ok()?;
+    let scale = |m: &serde_json::Value| m["scale"].as_f64().filter(|s| *s > 0.0);
+    let own = scale(all.as_array()?.iter().find(|m| m["name"] == output)?)?;
+    Some(own / all.as_array()?.iter().filter_map(scale).fold(1.0, f64::max).ceil())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursors_are_made_for_the_largest_scale() {
+        let json = r#"[{"name":"A","scale":1.50},{"name":"B","scale":1.00}]"#;
+        assert_eq!(["A", "B", "C"].map(|n| cursor_drawn_in(json, n)), [Some(0.75), Some(0.5), None]);
+        assert_eq!(cursor_drawn_in(r#"[{"name":"A","scale":0.80}]"#, "A"), Some(0.8));
+    }
 
     #[test]
     fn reads_the_reasons() {

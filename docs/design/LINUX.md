@@ -1,10 +1,10 @@
 # Design: Glide for Linux
 
 Status: **accepted, in progress**. The host shows and controls an Omarchy desktop (shared-memory
-capture, software H.264, input, cursor, clipboard, sound, lock state); it is built with the cargo
-feature `linux-desktop`. Facts marked ✔ were read in the source or package data of the named version
-on 2026-12-23, and the Hyprland protocols were also seen on a running Omarchy 4.6.2.
-Facts marked ◻ still need a check on a real NVIDIA card ([GPU test list](#gpu-test-list)).
+capture, software H.264, input, cursor, clipboard, sound, lock state) and starts at login; it is
+built with the cargo feature `linux-desktop`. Facts marked ✔ were read in the source or package data
+of the named version on 2026-12-23, and the Hyprland protocols were also seen on a running Omarchy
+4.6.2. Facts marked ◻ still need a check on a real NVIDIA card ([GPU test list](#gpu-test-list)).
 
 Glide will run on Linux in both roles: the **host** (this computer is controlled) and the **viewer**
 (this computer controls another). Omarchy comes first, then GNOME and KDE on current Ubuntu and
@@ -63,16 +63,35 @@ to NV12 → encoder.
   capture ✔. The first version uses that and sends 8-bit SDR. How it looks: ◻.
 
 **Host, cursor.** The viewer normally draws the pointer itself, so it moves without the video's delay.
-Hyprland 0.57.2 gives the right position but an empty picture for every cursor from a theme
-([hyprwm/Hyprland#15895](https://github.com/hyprwm/Hyprland/issues/15895)) ✔. The host therefore
-starts with the cursor painted into the video and the viewer's pointer hidden. It changes over once
-the desktop has delivered a real cursor picture and doesn't draw the cursor into the screen itself,
-as Hyprland does without hardware cursors. There are never two cursors.
+For that it needs the cursor's picture. Hyprland 0.57.2 gives the right position and says when the
+cursor changes, but every picture is empty
+([hyprwm/Hyprland#15895](https://github.com/hyprwm/Hyprland/issues/15895)) ✔. The host finds the
+picture itself (`host/linux/theme.rs`):
+
+- After a change it captures a small region around the pointer, with the cursor in it. The desktop
+  paints it into that copy only.
+- It compares the region with the cursors of the installed Xcursor themes, drawn the way Hyprland
+  draws them. A cursor's opaque pixels don't depend on what is behind it, so this works over a video
+  and while the mouse moves. An answer needs every pixel to fit and enough contrast.
+- If nothing fits, the pointer stayed inside the region, and a second capture without the cursor is the
+  same, the cursor is hidden.
+- After two looks without an answer the cursor goes back into the video. That happens with cursors an
+  app draws itself, with themes that aren't on this computer, and with Hyprland's own `hyprcursor`
+  format, which Glide doesn't read.
+
+A session starts with the cursor painted into the video and the viewer's pointer hidden, and changes
+over once the picture is known. The cursor stays in the video for as long as the desktop draws it into
+the screen itself, as Hyprland does without hardware cursors. There are never two cursors.
+
+Right shapes and hotspots at scales 1, 1.25, 1.5, 1.6 and 2 ✔. Comparing takes up to 1 ms, and the
+first time up to 120 ms to read the theme ✔. The viewer has a new shape 100 to 200 ms after the change
+in the virtual machine, nearly all of it Hyprland drawing without a GPU ✔.
 
 The cause is in Hyprland's `CCursorshareSession::render` (`src/screenshare/CursorshareSession.cpp`),
-still on its main branch on 2026-12-23: it draws only a cursor that has both a buffer and a surface,
-and a theme cursor has no surface. Glide works around it and sends no fix: Hyprland accepts neither
-pull requests from people it hasn't vouched for nor any that an AI submits or describes.
+still on its main branch on 2026-12-23: it draws only a cursor that has both a buffer and a surface. A
+theme's cursor has no surface, and an app's has no buffer. Glide works around it and sends no fix:
+Hyprland accepts neither pull requests from people it hasn't vouched for nor any that an AI submits or
+describes.
 
 **Codecs.** FFmpeg's libavcodec, in both roles:
 
@@ -140,6 +159,17 @@ input from the viewer counts as activity. What the screen shows is reported with
   connects or does something (`wlr-output-power-management`). It goes to sleep again as it would for
   someone in front of it.
 
+**Displays.** The viewer picks the display it sees (PROTOCOL.md §3.5).
+
+- Names and numbers come from the monitor's EDID (`/sys/class/drm/*/edid`), so a monitor has the
+  same vendor and model numbers here as on a Windows host. A display without one, such as a virtual
+  display, has the desktop's name for it (`HEADLESS-2`).
+- Wayland has no main display that a program could ask for. Automatic is the one at the desktop's top
+  left.
+- `x` and `y` are Hyprland's own coordinates, which count scaled pixels. Viewers only sort by them.
+- Seen with a second, virtual display ✔: picking it, the pointer on it, unplugging it while it is
+  streamed (the first one is back in 0.1 s), and plugging it in again. Not yet with two real monitors.
+
 **Theme.** Omarchy keeps the current theme's colours in
 `~/.local/state/omarchy/current/theme/colors.toml` ✔. The app UI can read accent,
 background and foreground from it. That waits for the toolkit decision.
@@ -154,8 +184,16 @@ The same rules as on the other platforms:
   another owner is refused.
 - No root service and no setuid program. Capture and input are the compositor's own protocols, as
   the logged-in user.
-- Start at login is a systemd **user** service tied to the graphical session. Enabling it is the
-  same switch.
+- Start at login is a systemd **user** service tied to the graphical session
+  (`packaging/linux/glide-host.service`). Turning the host on is enabling that service: there is no
+  second switch that could disagree.
+- Pairing needs a person at both computers. `glide host pair` asks for the code the other computer
+  shows, never shows it itself, and refuses to run without a terminal. When it ends, pairing closes.
+
+**The commands**, until there is an app window: `glide host on`, `off`, `pair`, `paired`, `unpair` and
+`status`. They talk to the service over a socket in the user's runtime folder
+(`windows/src/linux/socket.rs`), with the same messages as the Windows app and its host
+(`windows/src/ipc.rs`). The app window will take their place on that socket.
 
 **Firewall.** Omarchy blocks incoming connections ✔, so the port has to be opened once. That needs
 the administrator password. The package never opens anything itself.
@@ -212,9 +250,12 @@ so it would carry an LGPL build without x264 and x265.
 
 ## Packages
 
-1. **Arch:** a `PKGBUILD` in `packaging/arch/`, and a built package with checksum on each GitHub
-   release. Arch is a rolling release, and a program built for one FFmpeg major version doesn't start
-   with the next. The package therefore depends on the exact library versions (today
+1. **Arch:** `packaging/linux/arch/PKGBUILD` (done), and later a built package with checksum on each
+   GitHub release. It is called `glide-remote-desktop`, because Arch's `glide` is a media player with
+   the same `/usr/bin/glide` ✔.
+
+   Arch is a rolling release, and a program built for one FFmpeg major version doesn't start with the
+   next. The package therefore depends on the exact library versions (today
    `libavcodec.so=63-64`, `libavutil.so=61-64` ✔), so pacman refuses the FFmpeg update instead of
    leaving Glide unable to start. A refused update also blocks the user's whole system update, so
    rebuilds must be quick: a daily CI job compares Arch's stable and testing versions with the ones the
@@ -265,6 +306,7 @@ one script, `tools/linux-gpu-check.sh`, that prints a single report.
 9. Sleep and wake, display off and on, during a session.
 10. Hardware cursor on: with the cursor painted into the picture, does moving only the cursor
     produce new pictures? Is there ever more or less than one cursor in the viewer?
+    Does the viewer get the right shapes, also with HDR on, and how long after a change?
 
 AMD and Intel need their own run of 1 to 5 on any machine with such a GPU, before Glide claims
 support for them.

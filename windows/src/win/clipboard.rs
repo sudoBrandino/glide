@@ -1,6 +1,7 @@
 //! Windows clipboard I/O for clipboard sync (docs/PROTOCOL.md §5).
 //!
-//! - UI thread: `AddClipboardFormatListener` on the viewer window; on `WM_CLIPBOARDUPDATE` read
+//! - UI thread: `AddClipboardFormatListener` on the viewer window; on `WM_CLIPBOARDUPDATE`, and
+//!   once the program that copied is done (`SETTLE_MS`), read
 //!   CF_UNICODETEXT, else the registered "PNG" format, else CF_DIB (raw bytes only, quick), and
 //!   apply received clipboards with `OpenClipboard`/`SetClipboardData` (CF_UNICODETEXT, "PNG",
 //!   CF_DIB). `EchoGuard` (sequence number + content hash) lives here, UI-thread only.
@@ -30,8 +31,12 @@ pub const WM_APP_CLIPBOARD: u32 = WM_APP + 0x50;
 const READ_TIMER: usize = 0x50;
 const APPLY_TIMER: usize = 0x51;
 const MAX_TRIES: u32 = 65;
+/// How long the clipboard must be left alone before Glide reads what a program copied. Many programs
+/// copy in two steps, promising the content and then handing it over. Whoever asks for it in between
+/// makes the program wait for itself: it hangs for a second and reports that copying failed.
+pub(crate) const SETTLE_MS: u32 = 100;
 
-const CF_UNICODETEXT: u32 = 13;
+pub(crate) const CF_UNICODETEXT: u32 = 13;
 const CF_DIB: u32 = 8;
 pub(crate) const CF_HDROP: u32 = 15;
 /// Don't copy clipboard blobs bigger than this (8K RGBA DIB ~ 133 MB).
@@ -348,7 +353,10 @@ pub fn on_clipboard_update(hwnd: HWND) {
         return;
     }
     UI.with(|u| u.borrow_mut().read_tries = 0);
-    read_and_send(hwnd);
+    // SAFETY: this thread's window; a timer that is already running starts again.
+    if unsafe { SetTimer(Some(hwnd), READ_TIMER, SETTLE_MS, None) } == 0 {
+        read_and_send(hwnd);
+    }
 }
 
 fn retry(hwnd: HWND, timer: usize, tries: u32, what: &str) {

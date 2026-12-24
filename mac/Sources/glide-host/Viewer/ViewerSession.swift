@@ -1260,8 +1260,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             case .busy: failed(gen, text, retryAfter: 5)
             case .declined, .timeout, .ok: stop(message: text)
             }
-        case let .serverHello(_, name, cfg):
+        case let .serverHello(_, sentName, cfg):
             guard phase == .authenticating else { return }
+            let name = CloudText.deviceName(sentName)
             phase = .streaming
             deadlineWork?.cancel()
             streamStart = ProcessInfo.processInfo.systemUptime
@@ -1334,7 +1335,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             } else {
                 // The connection's first: go back to the display chosen last time.
                 displays = ViewerDisplays(streamed: streamed, selected: selected, list: list)
-                viewerLog("the PC's displays: \(list.map(\.summary).joined(separator: "; "))")
+                viewerLog("the PC's displays: \((displays?.list ?? []).map(\.summary).joined(separator: "; "))")
                 let last = cloud == nil ? (try? ViewerStore.load())?.lastDisplays[target.pinKey] : nil
                 if let id = displays?.restore(last) { send(.selectDisplay(id: id)) }
             }

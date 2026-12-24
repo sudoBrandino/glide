@@ -43,6 +43,8 @@ pub struct OrgState {
 
 /// What the menu shows (enabled/checked state).
 pub struct MenuState {
+    /// What the connected host says it is.
+    pub host_type: Option<crate::protocol::HostType>,
     pub paused: bool,
     pub connected: bool,
     pub hud_on: bool,
@@ -267,7 +269,7 @@ fn show_menu(hwnd: HWND, st: &MenuState) {
     }
     if let Some(busy) = st.files {
         m.push(Item::Separator);
-        for i in crate::menu_model::file_send_items(st.connected, st.host_receives_files) {
+        for i in crate::menu_model::file_send_items(st.host_type, st.connected, st.host_receives_files) {
             if let Item::Cmd { cmd, label, checked, radio, enabled } = i {
                 m.push(Item::Cmd { cmd: cmd.id() as u16, label, checked, radio, enabled });
             }

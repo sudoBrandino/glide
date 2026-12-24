@@ -6,12 +6,14 @@ encoders it uses. It shows no picture.
   python3 tools/probe_viewer.py 127.0.0.1:7422 --pair --seconds 5 'wait:1 copy:hello wait:1'
 
 Steps, separated by spaces (_ stands for a space in texts):
-  wait:SECONDS  copy:TEXT  secret:TEXT  copy-png:FILE  clear  sound:on|off  key:USAGE  move:X,Y
+  wait:SECONDS  copy:TEXT  secret:TEXT  copy-png:FILE  clear  sound:on|off  key:USAGE[+USAGE...]  down:USAGE  up:USAGE  move:X,Y
+  button:N (0 left, 1 right, 2 middle)  press:N  release:N  wheel:DX,DY
+  display:N (of the last list, 0 = automatic)
 
 --wav FILE writes the received sound. Pairing shows the code and asks whether it matches; --yes answers
 for unattended tests of this viewer. The host still needs someone to confirm there.
 """
-import argparse, json, os, socket, struct, sys, threading, time, wave
+import argparse, hashlib, json, os, socket, struct, sys, threading, time, wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glide_noise as gn  # noqa: E402
@@ -104,21 +106,52 @@ def main():
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--no-privacy", action="store_true", help="like a viewer older than clipboard privacy")
     ap.add_argument("--wav", help="write the received sound here")
+    ap.add_argument("--cursor", action="store_true", help="also print what the host says about the cursor")
+    ap.add_argument("--video", help="write the received H.264 here")
     a = ap.parse_args()
     v = Viewer(a.host, load_key(a.key))
     v.handshake(a.pair, a.yes, "probe viewer")
-    caps = CAP_H264 | CAP_AUDIO_PCM | CAP_HOST_STATE | mh.CAP_CLIPBOARD | (0 if a.no_privacy else mh.CAP_CLIPBOARD_PRIVACY)
+    caps = CAP_H264 | CAP_AUDIO_PCM | CAP_HOST_STATE | mh.CAP_CLIPBOARD | (0 if a.no_privacy else mh.CAP_CLIPBOARD_PRIVACY) | mh.CAP_DISPLAYS
     v.send(b"\x01" + struct.pack("<HIHHBB", gn.VERSION, caps, 1920, 1080, 0, 60) + gn.pstr("probe viewer"))
     v.sock.settimeout(0.2)
     t0, stop = time.monotonic(), threading.Event()
     say = lambda what, **kw: print(json.dumps({"t": round(time.monotonic() - t0, 3), "got": what, **kw}, ensure_ascii=False), flush=True)
     seen = {"video": 0, "keyframes": 0, "audio": 0, "audio_lost": 0, "audio_samples": 0, "audio_max_frame": 0}
+    displays = []
+    # 0 = automatic; one that isn't connected has only its id.
+    place = lambda i: displays.index(i) + 1 if i in displays else i and f"id {i}"
+    shapes, video = {}, open(a.video, "wb") if a.video else None
     sound = {"cfg": None, "seq": None, "pcm": bytearray(), "gaps": [], "last": None}
 
     def on(m):
         t = m[0]
         if t == 0x02:
             say("ServerHello", w=struct.unpack_from("<H", m, len(m) - 11)[0])
+        elif t == 0x03:
+            w, h, _, _, _, scale = struct.unpack("<HHBBBf", m[1:12])
+            say("VideoConfig", w=w, h=h, scale=round(scale, 3), frames=seen["video"])
+        elif t == 0x06:
+            streamed, selected, n = struct.unpack("<IIB", m[1:10])
+            at, displays[:], out = 10, [], []
+            for _ in range(n):
+                i, flags, x, y, w, h, _, _, hz, vendor, model, serial, size = struct.unpack("<IBii5H3IH", m[at:at + 37])
+                name = m[at + 37:at + 37 + size].decode()
+                at += 37 + size
+                displays.append(i)
+                out.append(f"{name}: {w}x{h} at {x},{y}, {hz / 100} Hz, flags {flags}, {vendor:x}/{model:x}/{serial:x}")
+            say("DisplayList", streamed=place(streamed), selected=place(selected), displays=out, frames=seen["video"])
+        elif t == 0x07:
+            i, reason, wanted = struct.unpack("<IBI", m[1:10])
+            say("DisplayChanged", display=place(i), reason=reason, requested=place(wanted), frames=seen["video"])
+        elif t == 0x41 and a.cursor:
+            x, y, visible = struct.unpack("<ffB", m[1:10])
+            say("CursorPos", x=round(x, 4), y=round(y, 4), visible=bool(visible), frames=seen["video"])
+        elif t in (0x42, 0x43) and a.cursor:
+            (i,) = struct.unpack_from("<I", m, 1)
+            if t == 0x42:
+                shapes[i] = (*struct.unpack("<4H", m[5:13]), hashlib.sha256(m[13:]).hexdigest()[:16])
+            w, h, hx, hy, sha = shapes[i]
+            say("CursorShape", id=i, new=t == 0x42, w=w, h=h, hot=[hx, hy], sha256=sha, frames=seen["video"])
         elif t == 0x46:
             say("HostState", screen=m[1], access=m[2], frames=seen["video"])
         elif t == 0x47:
@@ -164,6 +197,9 @@ def main():
                     if m[0] == VIDEO_FRAME:
                         seen["video"] += 1
                         seen["keyframes"] += m[13] & 1
+                        if video:
+                            rects = 2 + 8 * struct.unpack_from("<H", m, 14)[0] if m[13] & 8 else 0
+                            video.write(m[14 + rects:])
                     else:
                         on(m)
         except (EOFError, OSError) as e:
@@ -189,10 +225,22 @@ def main():
         elif k == "sound":
             v.send(bytes([0x62, arg == "on"]))
         elif k == "key":
-            for down in (1, 0):
-                v.send(bytes([0x13]) + struct.pack("<HB", int(arg, 0), down))
+            keys = [int(x, 0) for x in arg.split("+")]
+            for u, down in [(u, 1) for u in keys] + [(u, 0) for u in reversed(keys)]:
+                v.send(bytes([0x13]) + struct.pack("<HB", u, down))
+        elif k in ("down", "up"):
+            v.send(bytes([0x13]) + struct.pack("<HB", int(arg, 0), k == "down"))
+        elif k == "display":
+            while not displays and not stop.wait(0.05):
+                pass
+            v.send(bytes([0x1A]) + struct.pack("<I", displays[int(arg) - 1] if int(arg) else 0))
         elif k == "move":
             v.send(bytes([0x10]) + struct.pack("<ff", *map(float, arg.split(","))))
+        elif k in ("button", "press", "release"):
+            for down in {"button": (1, 0), "press": (1,), "release": (0,)}[k]:
+                v.send(bytes([0x11, int(arg), down]))
+        elif k == "wheel":
+            v.send(bytes([0x12]) + struct.pack("<ff", *map(float, arg.split(","))))
         else:
             sys.exit(f"unknown step {step!r}")
     stop.wait(max(0, a.seconds - (time.monotonic() - t0)))

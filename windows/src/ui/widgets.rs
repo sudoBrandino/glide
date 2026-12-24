@@ -463,8 +463,8 @@ pub fn sheet(ctx: &Context, id: Id, width: f32, name: &str, add: impl FnOnce(&mu
     area.show(ctx, |ui| {
         ui.set_clip_rect(win);
         ui.multiply_opacity(if known.is_some() { opened } else { 0.0 });
-        // Nothing below it reacts to the pointer.
-        ui.interact(win, id.with("shade"), Sense::click_and_drag());
+        // Nothing below it reacts to the pointer. Tab passes it by.
+        ui.interact(win, id.with("shade"), Sense::CLICK | Sense::DRAG);
         ui.painter().rect_filled(win, 0.0, Color32::from_black_alpha(if c.dark { 150 } else { 82 }));
         float(ui.painter(), rect, R_SHEET, &c, 1.0);
         // One that is higher than the window scrolls.
