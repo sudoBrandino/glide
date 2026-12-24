@@ -43,10 +43,11 @@ mod probe {
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
     use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{SetHandleInformation, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT};
+    use windows::Win32::Foundation::{SetHandleInformation, ERROR_PIPE_BUSY, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT};
     use windows::Win32::Security::*;
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Memory::{VirtualProtectEx, VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_MAPPED, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
+    use windows::Win32::System::StationsAndDesktops::*;
     use windows::Win32::System::Threading::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use x25519_dalek::StaticSecret;
@@ -93,6 +94,17 @@ mod probe {
             ["pair", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder), true),
             // In the place of the set-up window: what the service tells it. The person's code is in a file `code`.
             ["window", seconds, folder] => window(Duration::from_secs(seconds.parse().unwrap()), folder),
+            // The real one: what is on it, and a picture of its desktop in FILE.
+            ["set-up", file] => on_set_up(|w| {
+                controls(w);
+                screenshot(file);
+            }),
+            // Keys for it, as from the PC's own keyboard: "_" is Space, "|" is Tab.
+            ["set-up-keys", text] => on_set_up(|_| type_here(text)),
+            // The name of the desktop on the screen.
+            ["on-screen"] => say(input_desktop()),
+            // Puts another desktop on the screen, which administrators can open, or can't.
+            ["cover", how, seconds] => cover(*how == "open", Duration::from_secs(seconds.parse().unwrap())),
             // How two pictures differ, each by its folder and its number there, or `last` for the last one.
             ["pictures", folder, n, other, m] => pictures((folder, n.parse().ok()), (other, m.parse().ok())),
             ["status"] => ask(Ask::Status),
@@ -781,7 +793,6 @@ mod probe {
         use windows::core::w;
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Gdi::{GetObjectW, BITMAP};
-        use windows::Win32::Graphics::Gdi::*;
         use windows::Win32::UI::WindowsAndMessaging::*;
         unsafe {
             let mut r = RECT::default();
@@ -798,6 +809,15 @@ mod probe {
                 GetObjectW(if icon.hbmColor.is_invalid() { icon.hbmMask } else { icon.hbmColor }.into(), size_of::<BITMAP>() as i32, Some((&raw mut b).cast()));
             }
             say(format!("the pointer: {} wide, {}", b.bmWidth, if i.hCursor == LoadCursorW(None, IDC_ARROW).unwrap() { "Windows' arrow" } else { "another one" }));
+        }
+        screenshot(file);
+    }
+
+    /// Of the desktop that this thread is on.
+    fn screenshot(file: &str) {
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
             let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
             let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
             let (screen, mut bits) = (GetDC(None), std::ptr::null_mut());
@@ -843,13 +863,98 @@ mod probe {
                 AddFontResourceW(PCWSTR(f.as_ptr()));
             }
             SystemParametersInfoW(SPI_SETCURSORS, 0, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).unwrap();
+    fn desktop_name(d: HDESK) -> String {
+        let (mut b, mut n) = ([0u16; 64], 0);
+        match unsafe { GetUserObjectInformationW(HANDLE(d.0), UOI_NAME, Some(b.as_mut_ptr().cast()), 128, Some(&mut n)) } {
+            Ok(()) => String::from_utf16_lossy(&b[..(n as usize / 2).saturating_sub(1)]),
+            Err(e) => format!("no name: {:#x}", e.code().0),
+        }
+    }
+
+    fn input_desktop() -> String {
+        match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+            Ok(d) => desktop_name(d),
+            Err(e) => format!("closed: {:#x}", e.code().0),
+        }
+    }
+
+    unsafe extern "system" fn found(name: PCWSTR, to: windows::Win32::Foundation::LPARAM) -> windows::core::BOOL {
+        unsafe { (*(to.0 as *mut Vec<String>)).push(name.to_string().unwrap()) };
+        true.into()
+    }
+
+    /// The desktops of set-up windows, by their names.
+    fn set_ups() -> Vec<String> {
+        let mut all: Vec<String> = vec![];
+        let _ = unsafe { EnumDesktopsW(Some(GetProcessWindowStation().unwrap()), Some(found), windows::Win32::Foundation::LPARAM(&raw mut all as isize)) };
+        all.retain(|n| n.starts_with("Glide-"));
+        all
+    }
+
+    fn open_desktop(name: &str) -> windows::core::Result<HDESK> {
+        let name = wide(name);
+        // Everything that it allows, and only to look.
+        unsafe { OpenDesktopW(PCWSTR(name.as_ptr()), DESKTOP_CONTROL_FLAGS(0), false, 0x0200_0000).or_else(|_| OpenDesktopW(PCWSTR(name.as_ptr()), DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS.0)) }
+    }
+
+    /// On its desktop, with its window.
+    fn on_set_up(what: impl FnOnce(windows::Win32::Foundation::HWND)) {
+        use windows::core::w;
+        let all = set_ups();
+        let [name] = &all[..] else { return say(format!("set-up windows: {}", all.len())) };
+        let d = open_desktop(name).unwrap();
+        unsafe { SetThreadDesktop(d) }.unwrap();
+        say(format!("desktop {name}"));
+        say(format!("on the screen: {}", input_desktop() == *name));
+        match unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(w!("GlideSetup"), None) } {
+            Ok(w) => what(w),
+            Err(_) => say("no window there"),
+        }
+    }
+
+    /// Its texts, boxes, buttons and field.
+    fn controls(window: windows::Win32::Foundation::HWND) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let mut last = None;
+        while let Ok(c) = unsafe { FindWindowExW(Some(window), last, None, None) } {
+            last = Some(c);
+            let (mut class, mut text) = ([0u16; 32], [0u16; 1024]);
+            unsafe {
+                let n = GetClassNameW(c, &mut class) as usize;
+                let len = SendMessageW(c, WM_GETTEXT, Some(WPARAM(text.len())), Some(LPARAM(text.as_mut_ptr() as isize))).0 as usize;
+                let (class, text) = (String::from_utf16_lossy(&class[..n]), String::from_utf16_lossy(&text[..len]));
+                let ticked = SendMessageW(c, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 == 1;
+                let off = !IsWindowEnabled(c).as_bool();
+                say(format!("{class}{}{}: {text}", if class == "Button" && ticked { " ticked" } else { "" }, if off { " off" } else { "" }));
+            }
+        }
+    }
+
+    fn cover(open: bool, time: Duration) {
+        // In the token of an administrator's ordinary programs the group only forbids, so a program of theirs can do the same.
+        let access = Access::new(if open { "D:(A;;GA;;;WD)" } else { "D:(D;;GA;;;BA)(A;;GA;;;WD)" }).unwrap();
+        let name = wide("Other");
+        unsafe {
+            let d = CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, Some(&access.attributes())).unwrap();
+            say(format!("covered: {}", SwitchDesktop(d).is_ok()));
+            let start = Instant::now();
+            let mut last = String::new();
+            while start.elapsed() < time {
+                let now = input_desktop();
+                if now != last {
+                    say(format!("on the screen: {now}"));
+                    last = now;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
 
     /// Letters as they are, whatever the keyboard layout. "$" is Enter, "~" is Esc.
     fn type_here(text: &str) {
         for c in text.encode_utf16() {
-            let special = [(b'$', VK_RETURN), (b'~', VK_ESCAPE)].into_iter().find(|(b, _)| u16::from(*b) == c).map(|(_, k)| k);
+            let special = [(b'$', VK_RETURN), (b'~', VK_ESCAPE), (b'_', VK_SPACE), (b'|', VK_TAB)].into_iter().find(|(b, _)| u16::from(*b) == c).map(|(_, k)| k);
             let key = |up| {
                 let flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
                 let ki = if let Some(k) = special { KEYBDINPUT { wVk: k, dwFlags: flags, ..Default::default() } } else { KEYBDINPUT { wScan: c, dwFlags: flags | KEYEVENTF_UNICODE, ..Default::default() } };
@@ -861,6 +966,8 @@ mod probe {
     }
 
     const KEY: &str = r"C:\secure-probe\key.txt";
+    /// The names of desktops to try.
+    const DESKTOP: &str = r"C:\secure-probe\desktop.txt";
     const MARK: &str = r"C:\secure-probe\mark.txt";
 
     fn press(session: u32) {
@@ -892,6 +999,12 @@ mod probe {
         say(format!("handed down: {marked}"));
         token(std::process::id());
         result("the set-up pipe", create(PIPE_C, PIPE_CLIENT, 0));
+        for name in std::fs::read_to_string(DESKTOP).unwrap_or_default().split_whitespace() {
+            say(match open_desktop(name) {
+                Ok(_) => "the set-up window's desktop: opened".into(),
+                Err(e) => format!("the set-up window's desktop: refused {:#x}", e.code().0),
+            });
+        }
         unsafe {
             let mut t = HANDLE::default();
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).unwrap();

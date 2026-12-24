@@ -526,19 +526,24 @@ try {
     # These machines draw the clock on the sign-in screen, where nobody has to press anything. So the probe calls
     # what the service calls, as SYSTEM and from its folder, and is started in the place of that program.
     Copy-Item "$work\secure-probe.exe" $program
-    Remove-Item "$work\key.txt" -ErrorAction SilentlyContinue
-    $out = "$work\press.txt"
-    $a = New-ScheduledTaskAction -Execute "$program\secure-probe.exe" -Argument "$out press $((Get-Process -Id $PID).SessionId)"
-    Register-ScheduledTask glidepress -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
-    Start-ScheduledTask glidepress
-    $null = Wait-For { (Test-Path $out) -and (Get-Content $out) -contains 'done' }
-    # The probe itself is one of them, and ends a moment after its last line.
-    $still = { @(Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object Path -like "$program\*") }
-    $null = Wait-For { -not @(& $still).Count } 3
-    $left = @(& $still)
-    Unregister-ScheduledTask glidepress -Confirm:$false
-    $r = @(Get-Content $out)
-    $k = @(Get-Content "$work\key.txt" -ErrorAction SilentlyContinue)
+    # What the program for the key can do, in its place: $r is what its starter says, $k what it says itself.
+    function Press-Key {
+        Remove-Item "$work\key.txt" -ErrorAction SilentlyContinue
+        $out = "$work\press.txt"
+        $a = New-ScheduledTaskAction -Execute "$program\secure-probe.exe" -Argument "$out press $((Get-Process -Id $PID).SessionId)"
+        Register-ScheduledTask glidepress -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
+        Start-ScheduledTask glidepress
+        $null = Wait-For { (Test-Path $out) -and (Get-Content $out) -contains 'done' }
+        # The probe itself is one of them, and ends a moment after its last line.
+        $still = { @(Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object Path -like "$program\*") }
+        $null = Wait-For { -not @(& $still).Count } 3
+        $left = @(& $still)
+        Unregister-ScheduledTask glidepress -Confirm:$false
+        $r = @(Get-Content $out)
+        $k = @(Get-Content "$work\key.txt" -ErrorAction SilentlyContinue)
+        $r, $k, $left
+    }
+    $r, $k, $left = Press-Key
     Check 'the program for the key starts by its full path' ($r -contains 'press: allowed' -and $k -contains "path $program\secure-probe.exe") ($r + $k)
     Check 'as the user at the screen, without the rights of an administrator' ($k -contains "account $admin" -and $k -contains 'elevated 0, administrator 0, level 0x2000')
     Check "an administrator's ordinary programs can't begin a set-up" ($k -contains 'the set-up pipe: refused 0x80070005') $k
@@ -648,6 +653,117 @@ try {
     $w.Process.Kill()
     Check 'without its window set-up ends' (Wait-For { (Probe admin 'status')[0] -like 'list: *' }) (Probe admin 'status')
     if (-not $p.Process.HasExited) { $p.Process.Kill() }
+
+    # ---- the set-up window itself, as the settings start it ----
+
+    # What the installer leaves: both services off, and nobody on the list.
+    function Set-Off { Stop-Both; Remove-Item "$data\viewers.json" -ErrorAction SilentlyContinue; foreach ($s in 'GlideSecureBroker', 'GlideSecure') { sc.exe config $s start= disabled | Out-Null } }
+    function Get-Services { (Get-Service GlideSecure, GlideSecureBroker | ForEach-Object { "$($_.Status) $($_.StartType)" }) -join ', ' }
+    function Start-SetUp { Start-Process "$program\glide-secure.exe" '--setup' -PassThru }
+    # What is in the window, once this is there, and a picture of it.
+    function Wait-Page([string]$What, [string]$Name) {
+        $found = @{ Page = @() }
+        $null = Wait-For { $found.Page = Probe admin 'set-up', "$answers\window-$Name.bmp"; $found.Page -match $What }
+        , $found.Page
+    }
+    function Press([string]$Keys) { $null = Probe admin 'set-up-keys', $Keys }
+    function Get-Screen { (Probe admin 'on-screen')[0] }
+
+    Set-Off
+    $w = Start-SetUp
+    $r = Wait-Page 'Waiting for the other computer' 'waiting'
+    Check 'the set-up window is on a desktop of its own' ($r -contains 'on the screen: true' -and $r -match 'Allow another computer') $r
+    Check 'and names the account' ($r -match "for the account $([regex]::Escape((whoami))) on") $r
+    Check 'it has turned the services on' ((Get-Services) -eq 'Running Automatic, Running Automatic') (Get-Services)
+    [IO.File]::WriteAllText("$work\desktop.txt", ($r -match '^desktop ' -replace '^desktop ')[0])
+    $null, $k, $null = Press-Key
+    Remove-Item "$work\desktop.txt"
+    Check "an administrator's ordinary programs can't open that desktop" ($k -contains "the set-up window's desktop: refused 0x80070005") $k
+    $second = Start-SetUp
+    Check 'a second window ends at once' ($second.WaitForExit(15000) -and $second.ExitCode -eq 6) $second.ExitCode
+    Check 'and leaves the first one alone' ((Wait-Page 'Waiting' 'waiting') -contains 'on the screen: true')
+
+    $p = Start-Pairing
+    $code = Get-Code $p
+    $r = Wait-Page 'What may .Mac 6. do' 'asks'
+    Check 'it names the computer that asks, and nothing is chosen' ($r -match 'What may .Mac 6. do' -and -not ($r -match 'ticked') -and $r -contains 'Button off: Continue') $r
+    # Space on the first box, past the second one to the field, and Enter.
+    Press "_||$(($code + 1) % 1000000 | ForEach-Object ToString '000000')"
+    $r = Wait-Page '^Button: Continue' 'typed'
+    Check 'with a box and a code it can go on' ($r -contains 'Button ticked: Use the lock screen' -and $r -contains 'Button: Answer administrator prompts' -and $r -contains 'Button: Continue') $r
+    Press '$'
+    $r = Wait-Page "wasn't the right code" 'wrong'
+    Check 'a wrong code' ($r -match "wasn't the right code" -and $r -match 'Waiting') $r
+    New-Item "$answers\no" | Out-Null
+    $null = Wait-For { (Peek-Probe $p) -match 'AuthResult\([1-9]' }
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+    Remove-Item "$answers\no" -ErrorAction SilentlyContinue
+
+    $p = Start-Pairing
+    $r = Wait-Page 'What may .Mac 6. do' 'asks'
+    Check 'nothing is left of the last attempt' (-not ($r -match 'ticked') -and $r -contains 'Edit: ' -and $r -contains 'Button off: Continue') $r
+    Press "_||$((Get-Code $p).ToString('000000'))`$"
+    $r = Wait-Page 'Press Ctrl\+Alt\+Del' 'compare'
+    Check 'the right one: now to the Ctrl+Alt+Del screen' ($r -match 'Press Ctrl\+Alt\+Del') $r
+    $null = Probe-System 'attention'
+    $good = Wait-For { (& $look 'compare-window') -match "^Glide's window: \d{3}" }
+    # Longer than anything else may be on the screen.
+    Start-Sleep 3
+    $r = & $look 'compare-window'
+    Check 'the code is there' ($good -and $r -match "^Glide's window: \d{3}") $r
+    Type-AtThePc '~'
+    $r = Wait-Page 'Press Ctrl\+Alt\+Del' 'compare'
+    Check 'Esc leads back to the window' ((Wait-For { (Wait-Page 'Press Ctrl' 'compare') -contains 'on the screen: true' })) $r
+    Press '~$_'
+    Check 'Esc, Enter and Space do nothing there' ((Wait-Page 'Press Ctrl' 'compare') -match 'Press Ctrl')
+    New-Item "$answers\yes" | Out-Null
+    $r = Wait-Page 'is allowed' 'done'
+    Check 'it says who is allowed what' ($r -match '.Mac 6. is allowed' -and $r -contains 'Static: It can use the lock screen of this PC.') $r
+    Check 'and that is what the file says' ((Get-Allowed).Count -eq 1 -and (Get-Allowed)[0].lock -and -not (Get-Allowed)[0].prompts) (Get-Allowed | ConvertTo-Json -Compress)
+    Press '$'
+    Check 'then the window goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 0) $w.ExitCode
+    Check "and the user's desktop is back" ((Get-Screen) -eq 'Default') (Get-Screen)
+    Check 'the services stay on' ((Get-Services) -eq 'Running Automatic, Running Automatic') (Get-Services)
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+
+    # Something else comes to the screen.
+    foreach ($how in 'open', 'closed') {
+        $w = Start-SetUp
+        $null = Wait-Page 'Waiting' 'waiting'
+        $c = Start-Probe admin 'cover', $how, '20'
+        $r = Wait-Page 'put something else on the screen' "covered-$how"
+        Check "another desktop on the screen ends set-up ($how to administrators)" ($r -match 'put something else on the screen' -and (Peek-Probe $c) -contains 'covered: true') ($r + (Peek-Probe $c))
+        Check 'and the window is back on the screen to say so' ($r -contains 'on the screen: true') $r
+        Press '$'
+        Check 'then it goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 5) $w.ExitCode
+        if (-not $c.Process.HasExited) { $c.Process.Kill() }
+        Check "the user's desktop is back" ((Get-Screen) -eq 'Default') (Get-Screen)
+    }
+
+    # The part with the window crashes.
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    Get-CimInstance Win32_Process -Filter "Name='glide-secure.exe'" | Where-Object CommandLine -like '*--setup-window' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    Check "without its window the user's desktop is back too" ($w.WaitForExit(10000) -and $w.ExitCode -eq 1 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
+
+    # Nobody was allowed: everything is as before.
+    Set-Off
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    Press '|_'
+    Check 'Cancel ends it' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
+    Check 'and the services are off again' (Wait-For { (Get-Services) -eq 'Stopped Disabled, Stopped Disabled' }) (Get-Services)
+    $policy = 'HKLM:\SOFTWARE\Policies\Glide'
+    New-Item $policy -Force | Out-Null
+    Set-ItemProperty $policy SecureScreens 0
+    $w = Start-SetUp
+    $r = Wait-Page 'manages this PC' 'policy'
+    Check 'a policy keeps them off' ($r -match "doesn't allow it" -and (Get-Services) -eq 'Stopped Disabled, Stopped Disabled') ($r + (Get-Services))
+    Remove-Item $policy
+    Press '$'
+    $null = $w.WaitForExit(10000)
+    foreach ($s in 'GlideSecure', 'GlideSecureBroker') { sc.exe config $s start= demand | Out-Null }
+    Start-Both
     Remove-ItemProperty $uac SoftwareSASGeneration
 
     # ---- the lock screen, last: the tests before it need the desktop ----

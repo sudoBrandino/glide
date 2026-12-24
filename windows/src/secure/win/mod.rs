@@ -134,7 +134,10 @@ pub fn main() -> std::process::ExitCode {
         },
         ["--key"] => key::run(),
         ["--lock"] => key::lock(),
-        ["--setup"] => window::run().map(drop),
+        ["--setup"] => match window::run() {
+            Ok(code) => return code.into(),
+            Err(e) => Err(e),
+        },
         ["--setup-window"] => match window::show() {
             Ok(allowed) => return if allowed { window::ALLOWED } else { window::NOT_ALLOWED }.into(),
             Err(e) => Err(e),

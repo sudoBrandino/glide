@@ -80,9 +80,10 @@ library!(Gdi32, "gdi32.dll", {
 /// that group only forbids.
 const ACCESS: &str = "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)";
 const ADMINISTRATORS: &str = "S-1-5-32-544";
-/// Of the second process: a computer was allowed; or not.
+/// What the programs end with: a computer was allowed; or not; or there is such a window already.
 pub const ALLOWED: u8 = 0;
 pub const NOT_ALLOWED: u8 = 5;
+pub const BUSY: u8 = 6;
 /// Windows' own prompt for an administrator has just closed when this starts, and the screen can still be there.
 const SWITCH: Duration = Duration::from_secs(10);
 /// The services may have been started just now.
@@ -161,16 +162,20 @@ fn give_back(user: User32, own: HDESK) {
     }
 }
 
-/// The first process. Its answer is whether a computer was allowed.
-pub fn run() -> Result<bool> {
+/// The first process.
+pub fn run() -> Result<u8> {
     let user = User32::load()?;
     // Whoever manages the PC has the last word: then nothing is turned on.
     let turned_on = wts::policy().allows() && super::scm::turn_on()?;
+    // Another desktop would cover the one of the window that is open, and end what goes on there.
+    if matches!(Conn::open_if_free(PIPE_C, SYSTEM_SID), Ok(None)) {
+        return Ok(BUSY);
+    }
     let allowed = on_own_desktop(user);
     if turned_on && !matches!(allowed, Ok(true)) {
         super::scm::turn_off()?;
     }
-    allowed
+    allowed.map(|yes| if yes { ALLOWED } else { NOT_ALLOWED })
 }
 
 fn on_own_desktop(user: User32) -> Result<bool> {
