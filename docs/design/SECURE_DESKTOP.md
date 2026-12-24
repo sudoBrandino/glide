@@ -52,7 +52,10 @@ threat model say so in those words.
 - **R2.** A paired computer that wasn't allowed gains nothing.
 - **R3.** Another account's session is never shown or controlled. With `HostState.screen` 4, `access`
   is always 0. A paired computer is trusted by this user, not by the other people on the PC.
-- **R4.** No network data is parsed as SYSTEM.
+- **R4.** No network data is parsed as SYSTEM. One exception: the helper draws the Mac's name in the line at the top.
+  The other computer chose that name, so it is cut to 32 characters without control and format characters before it
+  is saved, and an administrator has seen it in set-up. Drawing it with Windows' text functions is the only thing
+  that a SYSTEM process does with it.
 - **R5.** Everything privileged loads only from folders that only administrators can write.
 - **R6.** Anything unknown is refused: another program on the secure desktop, another session state, a
   version mismatch.
@@ -439,7 +442,8 @@ programs as an administrator, so it can do whatever an administrator can.
 **While it is used**, the helper shows a line at the top of the secure screen: "*Studio Mac* is
 controlling this screen through Glide". It is there from the first picture that the Mac gets, and while it isn't up,
 the helper gives no input to the window. Clicks go through it. The name is the one from the list of allowed Macs,
-so it comes from the service and not from the agent. *This computer* lists the allowed Macs and when each was last
+so it comes from the service and not from the agent. A long name is shortened with "…" until the whole sentence fits
+on the display, and before nothing recognisable is left of it, the letters get smaller. *This computer* lists the allowed Macs and when each was last
 used.
 
 **Turning it off** takes one click and no administrator: for one Mac, or altogether (R7). Uninstalling
@@ -572,7 +576,9 @@ Glide.
   software Secure Attention Sequence* allows services. By default it doesn't. Glide never changes that
   policy silently: where the lock screen asks for Ctrl+Alt+Del and the policy blocks it, the Mac says so
   and names the setting. The service calls it only while checks 1–3 pass and the Mac may use the lock
-  screen.
+  screen. Until half a second after it, keys and clicks are dropped, and the Mac hears that: Windows would lose the
+  first letters of a password while the field comes up, and Enter behind the rest would cost an attempt. A wish that
+  is older than a second counts no more.
 - **Standard Windows accounts.** The prompt asks for an administrator's password. It is typed on the
   Mac and passes through the inner connection.
 - **Administrator protection** (Windows 11) replaces the usual prompt and can ask for Windows Hello. A
@@ -587,6 +593,70 @@ Glide.
   the PC, don't sign out.
 - **Elevated windows on the normal desktop.** Controlling them is as powerful as answering prompts, and
   malware can draw over them. The picture would have to come from the helper too.
+
+- **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
+  the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
+  desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper also sends
+  Escape, which says no to a prompt but leaves the lock screen's field as it is. After a new look it goes round all
+  buttons with Shift+Tab and does the same at each: 16 stops in one go, however many there are, and the same way
+  back. So the focus is in the field again if somebody typed there, or if only the viewer's own Tabs led away from
+  it: otherwise the next Enter would press another button. None of these keys presses a button. A prompt gets Escape
+  again until it has gone, and never the round. While something else is open above the field, it waits, and the next
+  viewer gets no picture and no input until this is done. Otherwise the next person at the PC could finish the
+  password, or look at it with the eye beside the field. In a list of accounts these keys only move the focus: the
+  chosen account stays. *(Seen on Server 2025; on Windows 11 in stage 3.)* Caps Lock comes back at the same time.
+  The service gives the helper half a second for this before it ends it.
+
+  Windows takes the keys at once and draws the empty field some time later. Until then a picture would still show the
+  letters. That is so after an Enter as well, which leaves nothing to clear. So the helper says "clean" only when all of
+  this came together, one after the other, for the same window: its program answers a message without contents, half a
+  second goes by, two pictures at least 0.1 seconds apart are equal, and the program answers again. If one of them
+  fails, the check starts anew, without an end and without more keys. A busy PC gets more time that way, and a
+  program that hangs shows its old field without a change, but doesn't answer. These pictures stay in the helper's own
+  memory. All of it together is a good margin and not proof: Windows doesn't say when a field was drawn again. Each
+  new viewer waits for it, so the first picture comes about 0.7 seconds later.
+
+  Half a second is five times the longest that was measured *(VM with Windows Server 2025)*: the empty field was on the
+  screen after 96 ms at most, with four cores idle, with eight busy programs on them, and with one core idle. Programs
+  with a high priority that take all of the processor freeze the screen for longer. The helper then didn't answer the service
+  either, was ended, and nobody got a picture until there was a new one and the field was empty.
+
+  The service doesn't rely on time for this. For each new viewer it asks the helper with a number, and passes
+  on no picture until the answer to exactly this question says that the field is clean. So a picture that was on its
+  way at that moment goes nowhere, although the window has the same number for both viewers. A helper that ends
+  answers too, and the next one starts only after that one's process has ended. If the answer was no, or none came
+  because the helper hung or crashed after keys had gone to it, the service remembers that for the session. The next
+  helper then starts as if it had typed into whatever is in front, and takes the last input in that session, as Windows
+  says it, for somebody's at the PC: its viewer gets nothing until that is a minute ago and the field has been cleared.
+  So a connection that drops again and again doesn't start the minute anew. Nor does the helper itself: Windows counts
+  its keys too, but it sends none while it waits, and once its keys for clearing are out, its last word is "clean".
+  Only a crash right in between costs another minute. A prompt gets Escape then. This ends early
+  when the field itself has gone: neither of Windows' two programs runs in the unlocked session any more, the clock is
+  back (it empties the field; seen on Server 2025), or nobody is signed in there. The clock is on the normal desktop,
+  `Default`. Any other one, such as a screen saver's, says nothing about the field. Without a viewer the service looks
+  every five seconds for that, as long as it remembers something.
+
+  If a helper that was told to end is still running after ten seconds, the event log says so: no other one starts
+  until it has ended, and nobody gets a secure screen of this PC until then.
+
+  Somebody at the PC may be typing at the same time, and nothing tells their letters from the viewer's in the field.
+  So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
+  viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every look and right
+  before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count.
+  The next viewer waits that long, because it could look at their password with the eye. It gets nothing for as long
+  as somebody goes on typing. If no other viewer comes, there is no helper that could clear the field later, and the
+  letters stay with the person who is there. When they stay for this reason, or because Windows didn't take the keys,
+  the event log says so.
+
+  *Known limit:* while the viewer keeps moving the pointer, Windows' time of the last input is nearly always the
+  viewer's own, so single keys that somebody presses at the PC can be missed. So can those from right before the
+  helper started, unless the one before had left something in the field.
+- **What is typed doesn't stay in memory.** The three programs wipe every block of memory that they free, and the
+  buffers of their pipes after each message. When one of them crashes, it ends itself before Windows can write a
+  report with its memory. The installer also puts `glide-secure.exe` on Windows' list of programs that are left out of
+  error reports, for the crashes that don't come by there. *(CI in stage 2.)* What is left: the
+  paging file and the one for hibernation, copies on the stack until something else is written there, and someone who
+  can read the memory of a SYSTEM process. An administrator can do that anyway.
 
 ## Alternatives
 
@@ -700,6 +770,11 @@ Each belongs to the stage that builds what it tests; nothing goes to the next st
   to the second account from the Mac: it must be locked at once and never shown.
 - Lock screen extras: power, network, on-screen keyboard, Magnifier, "I forgot my PIN".
 - Unlock by face, fingerprint or phone just after the Mac sent input.
+- The line on Windows 11: its colours in the copied picture, with Glide's 32 widest names, at 200 %, on several
+  displays.
+- Typing slowly with Caps Lock on, with other keyboard layouts, and with *show password* open: what is on the screen,
+  and what is left when the Mac goes in the middle. Also after a Tab, below an open flyout, and with a list of
+  accounts on the screen.
 - Windows 11: whether disconnecting locks the PC, also with only `AutoAdminLogon` set, and which windows
   input methods (for example Japanese) keep on the secure screens.
 - The switch from the per-user install on a PC with years of settings.
@@ -771,12 +846,13 @@ program there, and the Mac then has neither picture nor input until that program
 
 **3. Keys must not stay held.**
 - The helper sends a key with its modifiers, press and release, in one call.
+- If Windows takes only a part of them, the helper releases what is down at once.
 - **Caps Lock** of the PC would turn a password around. The helper switches it off before a key and on again
-  before Enter or a click, or when the window goes. The ordinary Glide presses no lock key while the PC is locked.
+  before Enter or a click, or when the window or the Mac goes. The ordinary Glide presses no lock key while the PC is locked.
 - Before it accepts input for a new prompt number, it releases all modifiers. In CI a held Alt didn't
   reach the next prompt anyway, but that isn't documented.
-- If a key is still down as the screen closes, the helper names it to the broker, and the broker to the
-  Mac, through the inner connection. The Mac then sends the ordinary Glide a normal release for it. The
+- If the last key is still down as the screen closes, the helper names it to the broker, and the broker to the
+  Mac, through the inner connection. Not the keys before it. The Mac then sends the ordinary Glide a normal release for it. The
   ordinary Glide learns nothing about other keys, so nothing about a password. That a key is down now is
   something any program of the user can see.
 - The ordinary Glide repeats only releases, only for keys that this Mac pressed on the secure screen,

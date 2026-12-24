@@ -10,7 +10,8 @@ mod helper;
 pub mod io;
 mod key;
 mod lib;
-mod line;
+/// Public for the test program, which measures what it says.
+pub mod line;
 mod program;
 mod scm;
 pub mod service;
@@ -72,6 +73,27 @@ pub fn log(service: &str, text: &str) {
     }
 }
 
+/// What someone types mustn't get into a report about a crash, which Windows can send to Microsoft or keep in a folder.
+/// `wipe` clears the heap; what is in use at that moment is there all the same.
+pub fn no_reports() {
+    use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX};
+    use windows::Win32::System::ErrorReporting::{WerSetFlags, WER_FAULT_REPORTING_FLAG_NOHEAP};
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    unsafe extern "system" fn end(_: *const EXCEPTION_POINTERS) -> i32 {
+        // Before Windows asks anybody to look at it. The service manager starts it again.
+        // SAFETY: no pointers.
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0xC000_0005) };
+        1
+    }
+    // SAFETY: no pointers but the function, which is always there.
+    unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        SetUnhandledExceptionFilter(Some(end));
+        // For the ends that don't come by there. The installer keeps the program out of the reports altogether.
+        let _ = WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP);
+    }
+}
+
 /// `glide-secure.exe`: Windows starts it, once for each service, and the service starts it in the user's session.
 pub fn main() -> std::process::ExitCode {
     use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
@@ -79,6 +101,7 @@ pub fn main() -> std::process::ExitCode {
     if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) }.is_err() {
         return 3.into();
     }
+    no_reports();
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     // A handle from the service, which passes its number.
     let handle = |n: &str| n.parse::<usize>().ok().filter(|n| *n != 0).map(|n| windows::Win32::Foundation::HANDLE(n as *mut _));

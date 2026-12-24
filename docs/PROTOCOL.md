@@ -2630,6 +2630,8 @@ broker closes the inner connection.
   no `DropSeen` for it, because the broker dropped nothing. Pointer moves are left out without a message.
 - Service and helper have the same rule as the broker below: after the first input that they dropped, they drop
   everything until the broker passes `DropSeen` on. More input may already be on its way to them.
+- After `SecureAttention`, the service drops keys, clicks and the wheel in the same way until Windows has had half a
+  second to show the field. It leaves out pointer moves without a message.
 - After it dropped an input, the broker sends `InputDropped` with a new `drop` number and drops every other
   input until `DropSeen` with that number arrives. The viewer sends `DropSeen` only after the quiet pause,
   never at once. So the rest of a password, a Tab or an Enter can't arrive behind a missing letter. The

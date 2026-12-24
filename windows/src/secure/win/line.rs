@@ -4,6 +4,7 @@
 use super::lib::library;
 use super::Result;
 use crate::secure::helper::Display;
+use crate::secure::line::{fit, shortest};
 use std::ffi::c_void;
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -42,6 +43,10 @@ library!(Gdi32, "gdi32.dll", {
 const BACK: COLORREF = COLORREF(0x0050_2A10);
 const EDGE: COLORREF = COLORREF(0x00FF_C060);
 const TEXT: COLORREF = COLORREF(0x00FF_FFFF);
+/// Of the letters. The smaller ones only where the sentence wouldn't fit.
+const SIZES: [i32; 4] = [16, 13, 11, 9];
+/// Left and right of them.
+const EDGES: i32 = 20;
 
 /// What it says, and where.
 type Drawn = (String, Display, u32);
@@ -72,9 +77,13 @@ impl Line {
             unsafe { self.draw(name, d, dpi) }.map_err(|e| format!("the line at the top: {e}"))?;
             self.drawn = Some(new);
         }
-        // Another window can have come above it since.
-        // SAFETY: no pointers.
-        unsafe { (self.user.SetWindowPos)(self.window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) }.ok().map_err(|e| format!("the line at the top: {e}"))
+        if self.raise() { Ok(()) } else { Err(format!("the line at the top: {}", windows::core::Error::from_thread())) }
+    }
+
+    /// Another window can have come above it since.
+    pub fn raise(&self) -> bool {
+        // SAFETY: no pointers; any window handle may be passed.
+        unsafe { (self.user.SetWindowPos)(self.window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) }.as_bool()
     }
 
     /// Somebody at the PC can see it now, with this name.
@@ -112,17 +121,10 @@ impl Line {
             }
         }
         let px = |n: i32| (n * dpi as i32 / 96).max(1);
-        let text: Vec<u16> = format!("\u{201C}{name}\u{201D} is controlling this screen through Glide").encode_utf16().collect();
-        let mut font = LOGFONTW { lfHeight: -px(16), lfWeight: 600, lfCharSet: DEFAULT_CHARSET, lfQuality: ANTIALIASED_QUALITY, ..Default::default() };
-        for (to, c) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
-            *to = c;
-        }
         let dc = (gdi.CreateCompatibleDC)(HDC::default());
-        let font = (gdi.CreateFontIndirectW)(&font);
-        let old_font = (gdi.SelectObject)(dc, font.into());
-        let mut size = SIZE::default();
-        let measured = (gdi.GetTextExtentPoint32W)(dc, text.as_ptr(), text.len() as i32, &mut size).as_bool();
-        let (w, h, edge) = ((size.cx + 2 * px(20)).min(d.width as i32), size.cy + 2 * px(8), px(2));
+        let (text, font, old_font, size) = letters(&gdi, dc, name, d.width as i32 - 2 * px(EDGES), dpi);
+        let measured = size.cx > 0;
+        let (w, h, edge) = ((size.cx + 2 * px(EDGES)).min(d.width as i32), size.cy + 2 * px(8), px(2));
         let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
         let mut bits = std::ptr::null_mut();
         let bitmap = (gdi.CreateDIBSection)(HDC::default(), &info, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0);
@@ -134,7 +136,7 @@ impl Line {
         }
         (gdi.SetBkMode)(dc, TRANSPARENT.0 as i32);
         (gdi.SetTextColor)(dc, TEXT);
-        let written = (gdi.TextOutW)(dc, px(20), px(8), text.as_ptr(), text.len() as i32).as_bool();
+        let written = (gdi.TextOutW)(dc, px(EDGES), px(8), text.as_ptr(), text.len() as i32).as_bool();
         let _ = (gdi.GdiFlush)();
         let (at, from, size) = (POINT { x: d.x + (d.width as i32 - w) / 2, y: d.y }, POINT::default(), SIZE { cx: w, cy: h });
         let shown = if measured && written && !bitmap.is_invalid() {
@@ -148,6 +150,51 @@ impl Line {
         let _ = (gdi.DeleteObject)(font.into());
         let _ = (gdi.DeleteDC)(dc);
         shown
+    }
+}
+
+/// The text for a name in `room`, as large as it can be, with its font selected and its size. A width of 0: Windows
+/// couldn't measure it.
+unsafe fn letters(gdi: &Gdi32, dc: HDC, name: &str, room: i32, dpi: u32) -> (Vec<u16>, HFONT, HGDIOBJ, SIZE) {
+    let mut before = None;
+    for (n, size) in SIZES.into_iter().enumerate() {
+        let mut font = LOGFONTW { lfHeight: -(size * dpi as i32 / 96).max(1), lfWeight: 600, lfCharSet: DEFAULT_CHARSET, lfQuality: ANTIALIASED_QUALITY, ..Default::default() };
+        for (to, c) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()) {
+            *to = c;
+        }
+        let font = (gdi.CreateFontIndirectW)(&font);
+        let was = (gdi.SelectObject)(dc, font.into());
+        let old = *before.get_or_insert(was);
+        if n > 0 {
+            // The larger one, which isn't in use any more.
+            let _ = (gdi.DeleteObject)(was);
+        }
+        let measure = |s: &str| {
+            let (text, mut size): (Vec<u16>, _) = (s.encode_utf16().collect(), SIZE::default());
+            if (gdi.GetTextExtentPoint32W)(dc, text.as_ptr(), text.len() as i32, &mut size).as_bool() { size } else { SIZE::default() }
+        };
+        // Smaller letters before a name that nobody would know any more.
+        let last = n + 1 == SIZES.len();
+        let text = fit(name, if last { 1 } else { 3 }, room, |s| measure(s).cx).or_else(|| last.then(shortest));
+        if let Some(text) = text {
+            return (text.encode_utf16().collect(), font, old, measure(&text));
+        }
+    }
+    unreachable!("the smallest size takes the shortest text")
+}
+
+/// For the test program: what the line says for this name on a display of this width, how wide that is, and the room.
+pub fn measured(name: &str, width: i32, dpi: u32) -> Result<(String, i32, i32)> {
+    let gdi = Gdi32::load()?;
+    let room = width - 2 * EDGES * dpi as i32 / 96;
+    // SAFETY: the context is this call's own, and closed after its use.
+    unsafe {
+        let dc = (gdi.CreateCompatibleDC)(HDC::default());
+        let (text, font, old, size) = letters(&gdi, dc, name, room, dpi);
+        (gdi.SelectObject)(dc, old);
+        let _ = (gdi.DeleteObject)(font.into());
+        let _ = (gdi.DeleteDC)(dc);
+        Ok((String::from_utf16_lossy(&text), size.cx, room))
     }
 }
 

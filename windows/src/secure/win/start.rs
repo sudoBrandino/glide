@@ -11,7 +11,9 @@ use crate::secure::picture::MEMORY;
 use crate::secure::watch::PastClock;
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
+use zeroize::Zeroizing;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::SE_KERNEL_OBJECT;
@@ -25,6 +27,8 @@ use windows::Win32::System::Threading::*;
 const PATIENCE: Duration = Duration::from_secs(2);
 /// The program that presses the key has this long. It needs a few milliseconds.
 const PRESS: u32 = 1500;
+/// And the helper this long to clear up and end.
+const LAST: Duration = Duration::from_millis(500);
 
 library!(Sas, "sas.dll", {
     SendSAS: fn(BOOL),
@@ -35,12 +39,16 @@ pub struct Helper {
     pub session: Session,
     conn: Arc<Conn>,
     memory: Handle,
-    _process: Handle,
-    _job: Handle,
+    process: Handle,
+    job: Handle,
+    /// The thread that reads what it says.
+    reader: Option<JoinHandle<()>>,
 }
 
 impl Drop for Helper {
+    /// The process first: once the connection has ended, the next helper may start.
     fn drop(&mut self) {
+        self.kill(LAST.as_millis() as u32);
         self.conn.close();
     }
 }
@@ -73,7 +81,7 @@ impl Helper {
         // SAFETY: a valid handle.
         unsafe { SetHandleInformation(memory.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }.map_err(|e| format!("handle: {e}"))?;
         let c = conn.clone();
-        std::thread::Builder::new()
+        let reader = std::thread::Builder::new()
             .name("helper".into())
             .spawn(move || {
                 let mut buf = [0u8; SIZE];
@@ -84,11 +92,34 @@ impl Helper {
                 heard(None);
             })
             .map_err(|e| format!("thread: {e}"))?;
-        Ok(Helper { session, conn, memory, _process: process, _job: job })
+        Ok(Helper { session, conn, memory, process, job, reader: Some(reader) })
     }
 
     pub fn tell(&self, m: ToHelper) -> bool {
-        self.conn.write(&m.encode(), PATIENCE).is_ok()
+        self.conn.write(&*Zeroizing::new(m.encode()), PATIENCE).is_ok()
+    }
+
+    /// It isn't needed any more, or it hangs. With a last message it clears what the viewer had typed, says whether that
+    /// worked, and ends. Not for long: then it is ended.
+    pub fn end(mut self, last: Option<ToHelper>) {
+        if last.is_some_and(|m| self.conn.write(&m.encode(), LAST).is_ok()) {
+            // SAFETY: a valid handle.
+            unsafe { WaitForSingleObject(self.process.0, LAST.as_millis() as u32) };
+        }
+        self.kill(INFINITE);
+        // What it said last is still in the pipe.
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+
+    /// `wait`: so long for its end, in ms.
+    fn kill(&self, wait: u32) {
+        // SAFETY: valid handles. If it has ended already, nothing happens.
+        unsafe {
+            let _ = TerminateJobObject(self.job.0, 1);
+            WaitForSingleObject(self.process.0, wait);
+        }
     }
 
     /// Gives the broker's process a handle for reading the pictures, and returns its number there.
@@ -221,7 +252,9 @@ fn run(token: &Handle, args: &str, desktop: &str, handles: &[HANDLE]) -> Result<
             CreateProcessAsUserW(Some(token.0), PCWSTR(path.as_ptr()), Some(PWSTR(line.as_mut_ptr())), None, None, !handles.is_empty(), EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, None, None, &si.StartupInfo, &mut pi)
         });
         DeleteProcThreadAttributeList(list);
-        started.map_err(|e| format!("start {args}: {e}"))?;
+        // Not the handles behind it: they are others each time, and every reason goes to the event log once.
+        let what = args.split(' ').next().unwrap_or_default();
+        started.map_err(|e| format!("start {what}: {e}"))?;
         drop(Handle(pi.hThread));
         Ok((Handle(pi.hProcess), job))
     }
