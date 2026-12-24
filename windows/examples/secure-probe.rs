@@ -303,7 +303,9 @@ mod probe {
             // The viewer can still be writing.
             let open = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 7).open(format!("{folder}\\{n}.h264"));
             std::io::Read::read_to_end(&mut open.unwrap(), &mut data).unwrap();
-            decode(&data).unwrap()
+            let (w, h, all) = decode(&data).unwrap();
+            assert_eq!(all.len(), pictures_in(&data).len(), "pictures from {n} on");
+            (w, h, all)
         };
         let ((w, h, old), (w2, h2, new)) = (read(start), read(*files.last().unwrap()));
         assert_eq!((w, h), (w2, h2));
@@ -344,6 +346,8 @@ mod probe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
             let mft: IMFTransform = CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
+            // Otherwise it keeps some pictures back, and doesn't give all of them at the end.
+            mft.GetAttributes()?.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)?;
             let kind = MFCreateMediaType()?;
             kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
             kind.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;

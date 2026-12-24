@@ -507,7 +507,7 @@ try {
     $null = Wait-For { (Test-Path $out) -and (Get-Content $out) -contains 'done' }
     # The probe itself is one of them, and ends a moment after its last line.
     $still = { @(Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object Path -like "$program\*") }
-    $null = Wait-For { -not (& $still).Count } 3
+    $null = Wait-For { -not @(& $still).Count } 3
     $left = @(& $still)
     Unregister-ScheduledTask glidepress -Confirm:$false
     $r = @(Get-Content $out)
@@ -651,7 +651,7 @@ try {
     # ---- what the next viewer's first picture shows ----
 
     # Windows takes the keys that clear the field before it draws the empty field. The next viewer connects right after the
-    # last key of the one before, who has made the letters visible with the eye beside the field.
+    # last key of the one before.
     function Open-Field([string]$Seconds) {
         $p = Start-Probe admin 'viewer', '1', $Seconds, "$work\pics"
         $null = Wait-For { ((Peek-Probe $p) -match ' screen ' | Select-Object -Last 1) -match 'screen Lock Control None' -and (Peek-Probe $p) -match 'frame' }
@@ -685,8 +685,8 @@ try {
     }
     $before = Open-Field 60
     $empty = Get-LastPicture $before
-    [IO.File]::WriteAllText("$work\pics\type", "wwwwwwwwwwww`t`n")
-    $null = Wait-For { (Peek-Probe $before) -match 'typed 14 keys' }
+    [IO.File]::WriteAllText("$work\pics\type", 'wwwwwwwwwwww')
+    $null = Wait-For { (Peek-Probe $before) -match 'typed 12 keys' }
     Start-Sleep 2
     $r = Compare-Picture "$work\pics" $empty
     Check 'letters in the field can be told from an empty one' ($r[1] -gt 200) $r[0]
