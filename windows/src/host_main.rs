@@ -713,6 +713,7 @@ impl Late {
         }
         self.slot.stop_current();
         std::thread::sleep(Duration::from_millis(300));
+        crate::host::clipboard::secrets_gone(Duration::from_secs(2));
         std::process::exit(0);
     }
 }
@@ -1253,6 +1254,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 }
                 slot.stop_current();
                 std::thread::sleep(Duration::from_millis(300));
+                crate::host::clipboard::secrets_gone(Duration::from_secs(2));
                 return ExitCode::SUCCESS;
             }
             other => eprintln!("unknown command {other:?} (pair, paired, unpair NAME|KEY, status, tailscale, end, quit)"),

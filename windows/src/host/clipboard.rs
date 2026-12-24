@@ -7,10 +7,12 @@ use super::log;
 use crate::clipboard::{content_hash, data_hash, png_refusal, EchoGuard, LocalClip};
 use crate::net::Sender;
 use crate::protocol::{
-    ClipboardData, ClipboardPrivacy, HostMsg, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_PRIVACY, CLIP_CAPS_TEXT, CLIP_FORMAT_PNG,
+    ClipboardData, ClipboardPrivacy, HostMsg, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_PRIVACY, CLIP_CAPS_SWITCH, CLIP_CAPS_TEXT, CLIP_FORMAT_PNG,
 };
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// host.json `"clipboard": {"enabled": true, "syncConcealed": false}`, as on the Mac.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,9 +49,70 @@ pub enum Apply {
     Clear,
 }
 
+/// What the viewer chose with `ClipboardSwitch` (§5), set by the receive thread. Every change gets a
+/// number, odd while sync is on: what was read from the clipboard before a change never goes out
+/// after it, however soon the viewer turns sync on again.
+pub struct ClipSwitch(AtomicU32);
+
+impl ClipSwitch {
+    pub fn new(on: bool) -> Arc<ClipSwitch> {
+        Arc::new(ClipSwitch(AtomicU32::new(on.into())))
+    }
+
+    /// Called by the receive thread only. False = it was so already. After an off, `ClipSync` sends
+    /// nothing more; the platform's `ClipboardTask::switched` does the rest.
+    pub fn set(&self, on: bool) -> bool {
+        let new = is_on(self.now()) != on;
+        if new {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        new
+    }
+
+    fn now(&self) -> u32 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn is_on(change: u32) -> bool {
+    change % 2 == 1
+}
+
+/// How many clipboards hold a secret that a running session put there.
+static SECRETS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// One of them, at this marker.
+struct Secret(u64);
+
+impl Secret {
+    fn new(marker: u64) -> Secret {
+        *SECRETS.0.lock().unwrap() += 1;
+        Secret(marker)
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        *SECRETS.0.lock().unwrap() -= 1;
+        SECRETS.1.notify_all();
+    }
+}
+
+/// Before Glide quits: waits, at most `limit`, until the sessions that end have taken their secrets
+/// off the clipboard.
+pub fn secrets_gone(limit: Duration) {
+    let _ = SECRETS.1.wait_timeout_while(SECRETS.0.lock().unwrap(), limit, |n| *n > 0);
+}
+
 /// Clipboard sync of one session.
 pub struct ClipSync {
     tx: Sender,
+    /// None = the viewer or this platform doesn't have it: sync stays on.
+    switch: Option<Arc<ClipSwitch>>,
+    /// The change of `switch` that this follows.
+    follows: u32,
+    /// The clipboard holds this secret of the viewer's.
+    secret: Option<Secret>,
     guard: EchoGuard,
     seq: u32,
     /// Negotiated: concealed items and clears.
@@ -61,13 +124,20 @@ pub struct ClipSync {
     wayland: bool,
     /// The viewer may still hold a secret this session sent.
     sent_secret: bool,
-    /// Of what `incoming` returned, for `applied`: its hash, whether it is an image, its size.
-    incoming: Option<(u64, bool, usize)>,
+    /// Of what `incoming` returned, for `applied`.
+    incoming: Option<Incoming>,
     on_transfer: Option<OnTransfer>,
     /// The session's files, with either direction of pasting (§6.7, §6.8) negotiated or not.
     files: Option<Arc<SessionFiles>>,
     /// The viewer was told about files that are still on the clipboard.
     announced: bool,
+}
+
+struct Incoming {
+    hash: u64,
+    image: bool,
+    bytes: usize,
+    concealed: bool,
 }
 
 /// Told about content that was sent or applied, for the audit of managed sessions
@@ -77,11 +147,55 @@ pub type OnTransfer = Box<dyn Fn(bool, bool, usize) + Send>;
 impl ClipSync {
     /// `privacy`: the viewer has CAP_CLIPBOARD_PRIVACY.
     pub fn new(tx: Sender, privacy: bool, sync_concealed: bool, to_viewer: bool) -> ClipSync {
-        ClipSync { tx, guard: EchoGuard::default(), seq: 0, privacy, sync_concealed, to_viewer, wayland: false, sent_secret: false, incoming: None, on_transfer: None, files: None, announced: false }
+        ClipSync { tx, switch: None, follows: 1, secret: None, guard: EchoGuard::default(), seq: 0, privacy, sync_concealed, to_viewer, wayland: false, sent_secret: false, incoming: None, on_transfer: None, files: None, announced: false }
     }
 
     pub fn on_transfer(&mut self, f: OnTransfer) {
         self.on_transfer = Some(f);
+    }
+
+    /// The viewer can turn sync off and on, and `s` says how it starts.
+    pub fn with_switch(&mut self, s: Arc<ClipSwitch>) {
+        self.follows = s.now();
+        self.switch = Some(s);
+    }
+
+    /// Sync is on, and nothing changed about that since `switched`.
+    fn on(&self) -> bool {
+        is_on(self.follows) && self.switch.as_ref().is_none_or(|s| s.now() == self.follows)
+    }
+
+    /// The viewer turned sync off or on. `marker`: the clipboard as it is now; what was copied
+    /// meanwhile isn't sent. True = empty the clipboard if it is still at `marker`, and call `cleared`.
+    pub fn switched(&mut self, marker: u64) -> bool {
+        let Some(now) = self.switch.as_ref().map(|s| s.now()).filter(|n| *n != self.follows) else { return false };
+        // Also when it is on again already.
+        let was_on = is_on(self.follows) || now.wrapping_sub(self.follows) > 1;
+        self.follows = now;
+        self.guard.baseline(marker);
+        self.guard.forget();
+        self.announced = false;
+        self.sent_secret = false;
+        was_on && self.ended(marker)
+    }
+
+    /// The session is over: whether to empty the clipboard, which is at `marker`. Nobody is left to
+    /// clear a secret there (§5, "Secrets don't outlive the sync").
+    pub fn ended(&mut self, marker: u64) -> bool {
+        let still = self.secret.as_ref().is_some_and(|s| s.0 == marker);
+        if !still {
+            self.secret = None;
+        }
+        still
+    }
+
+    /// The clipboard was emptied as `switched` or `ended` asked, and is at `marker` (None = it couldn't be).
+    pub fn cleared(&mut self, marker: Option<u64>) {
+        self.secret = None;
+        if let Some(m) = marker {
+            log("clipboard: a secret from the viewer was removed, because its sync ended");
+            self.guard.baseline(m);
+        }
     }
 
     pub fn with_files(&mut self, files: Arc<SessionFiles>) {
@@ -110,7 +224,7 @@ impl ClipSync {
     /// isn't sent.
     pub fn start(&mut self, marker: u64) {
         self.guard.baseline(marker);
-        let formats = CLIP_CAPS_TEXT | CLIP_CAPS_PNG | if self.privacy { CLIP_CAPS_PRIVACY } else { 0 };
+        let formats = CLIP_CAPS_TEXT | CLIP_CAPS_PNG | if self.privacy { CLIP_CAPS_PRIVACY } else { 0 } | if self.switch.is_some() { CLIP_CAPS_SWITCH } else { 0 };
         let _ = self.tx.send_plaintext(&HostMsg::ClipboardCaps { formats, max_bytes: CLIPBOARD_MAX_BYTES as u32 }.encode());
         if let Some(f) = &self.files {
             f.begin(true);
@@ -121,6 +235,10 @@ impl ClipSync {
     /// and call `files`. False also where `changed` should be asked instead: this viewer can't paste
     /// them.
     pub fn changed_to_files(&mut self, marker: u64, concealed: bool) -> bool {
+        if !self.on() {
+            self.guard.baseline(marker);
+            return false;
+        }
         if self.announces().is_none() || !self.guard.changed(marker) {
             return false;
         }
@@ -135,6 +253,9 @@ impl ClipSync {
     /// The clipboard holds these files (none = they couldn't be read) at `marker`.
     pub fn files(&mut self, paths: Vec<PathBuf>, marker: u64) {
         self.guard.baseline(marker);
+        if !self.on() {
+            return;
+        }
         let Some(f) = self.announces().filter(|_| !paths.is_empty()) else { return self.withdraw() };
         f.announce(paths);
         self.announced = true;
@@ -162,6 +283,10 @@ impl ClipSync {
     /// The clipboard changed, to content marked as a secret or not. True = read it and call
     /// `local`; a secret that isn't sent is never read.
     pub fn changed(&mut self, marker: u64, concealed: bool) -> bool {
+        if !self.on() {
+            self.guard.baseline(marker);
+            return false;
+        }
         if !self.guard.changed(marker) || !self.to_viewer {
             return false;
         }
@@ -176,14 +301,16 @@ impl ClipSync {
     /// What the clipboard holds at `marker`.
     pub fn local(&mut self, clip: LocalClip, concealed: bool, marker: u64) {
         let h = if concealed { !clip.hash() } else { clip.hash() };
-        if !self.guard.should_send(h, marker) {
+        if !self.on() || !self.guard.should_send(h, marker) {
             return;
         }
         match clip.into_data(self.seq + 1, CLIPBOARD_MAX_BYTES) {
             Ok(d) => {
-                self.sent_secret = concealed;
-                self.transferred(false, d.text.is_none(), d.payload_len());
-                self.send(d, if concealed { ClipboardPrivacy::Concealed } else { ClipboardPrivacy::Ordinary });
+                let (image, bytes) = (d.text.is_none(), d.payload_len());
+                if self.send(d, if concealed { ClipboardPrivacy::Concealed } else { ClipboardPrivacy::Ordinary }) {
+                    self.sent_secret = concealed;
+                    self.transferred(false, image, bytes);
+                }
             }
             Err(e) => log(&format!("clipboard: {e}")),
         }
@@ -191,6 +318,9 @@ impl ClipSync {
 
     /// The clipboard is empty.
     pub fn emptied(&mut self, marker: u64) {
+        if !self.on() {
+            return self.guard.baseline(marker);
+        }
         if !self.guard.changed(marker) || !self.to_viewer {
             return;
         }
@@ -205,16 +335,20 @@ impl ClipSync {
         }
     }
 
-    fn send(&mut self, d: ClipboardData, privacy: ClipboardPrivacy) {
+    /// False = the viewer turned sync off before its turn came, or the connection is gone.
+    fn send(&mut self, d: ClipboardData, privacy: ClipboardPrivacy) -> bool {
         self.seq += 1;
         // Behind input and video: an image can be 16 MiB.
-        let _ = self.tx.send_bulk_plaintext(&HostMsg::ClipboardWithPrivacy(d, privacy).encode());
+        self.tx.send_bulk_plaintext_if(&HostMsg::ClipboardWithPrivacy(d, privacy).encode(), || self.on()).unwrap_or(false)
     }
 
     /// Content from the viewer: what to put on the clipboard, which is at `marker`. After doing so
     /// the platform calls `applied`. A managed session that doesn't allow content toward this
     /// computer never gets here: `stream::dispatch_permitted` drops the message.
     pub fn incoming(&mut self, d: ClipboardData, privacy: ClipboardPrivacy, marker: u64) -> Option<Apply> {
+        if !self.on() {
+            return None;
+        }
         if privacy == ClipboardPrivacy::Clear {
             // Only what this session put there.
             self.incoming = None;
@@ -236,7 +370,7 @@ impl ClipSync {
         if !self.guard.should_apply(Some(hash), marker) {
             return None;
         }
-        self.incoming = Some((hash, d.text.is_none(), d.payload_len()));
+        self.incoming = Some(Incoming { hash, image: d.text.is_none(), bytes: d.payload_len(), concealed });
         Some(Apply::Set { text: d.text, png: d.png, concealed })
     }
 
@@ -244,10 +378,12 @@ impl ClipSync {
     pub fn applied(&mut self, marker: u64) {
         self.sent_secret = false;
         self.withdraw();
+        self.secret = None;
         let hash = match self.incoming.take() {
-            Some((hash, image, bytes)) => {
-                self.transferred(true, image, bytes);
-                Some(hash)
+            Some(i) => {
+                self.secret = i.concealed.then(|| Secret::new(marker));
+                self.transferred(true, i.image, i.bytes);
+                Some(i.hash)
             }
             // A clear. What a clipboard history puts back must not return to the viewer.
             None if self.wayland => None,
@@ -454,6 +590,66 @@ pub(crate) mod tests {
         assert!(c.changed(3, false), "a clipboard history puts it back");
         c.local(text("hi"), false, 3);
         assert_eq!(p.got(), []);
+    }
+
+    #[test]
+    fn what_was_read_before_an_off_never_goes_out() {
+        let sent = Arc::new(Mutex::new(vec![]));
+        for on_again in [false, true] {
+            let (mut c, mut p) = Peer::new(true, false, true);
+            let (switch, log) = (ClipSwitch::new(true), sent.clone());
+            c.with_switch(switch.clone());
+            c.on_transfer(Box::new(move |_, _, n| log.lock().unwrap().push(n)));
+            c.start(1);
+            assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { formats: 15, .. }]));
+            assert!(c.changed(2, false));
+            assert!(switch.set(false) && !switch.set(false));
+            if on_again {
+                switch.set(true);
+            }
+            c.local(text("hi"), false, 2);
+            assert_eq!(c.incoming(data("too late"), ClipboardPrivacy::Ordinary, 2), None);
+            assert!(!c.switched(2) && !c.switched(2));
+            assert!(!c.changed(2, false), "copied before it went on again");
+            assert_eq!(p.got(), []);
+            assert_eq!(c.changed(3, false), on_again);
+        }
+        assert!(sent.lock().unwrap().is_empty(), "nothing to record");
+    }
+
+    #[test]
+    fn a_secret_does_not_outlive_the_sync() {
+        let (mut c, _p) = Peer::new(true, false, true);
+        let switch = ClipSwitch::new(true);
+        c.with_switch(switch.clone());
+        c.start(1);
+        let secret = |c: &mut ClipSync, m| {
+            assert_eq!(c.incoming(data("secret"), ClipboardPrivacy::Concealed, m), set("secret", true));
+            c.applied(m + 1);
+        };
+        secret(&mut c, 1);
+        assert!(!c.ended(3), "something was copied here since");
+        assert!(!c.ended(2), "then it isn't ours any more");
+        secret(&mut c, 3);
+        // Off and on again before this side looked.
+        switch.set(false);
+        switch.set(true);
+        assert!(c.switched(4));
+        c.cleared(Some(5));
+        assert!(!c.ended(5) && !c.changed(5, false));
+        secret(&mut c, 5);
+        assert!(c.ended(6));
+        c.cleared(None);
+        // Ordinary content in its place.
+        secret(&mut c, 7);
+        assert!(c.incoming(data("hi"), ClipboardPrivacy::Ordinary, 8).is_some());
+        c.applied(9);
+        assert!(!c.ended(9));
+        // The viewer cleared it itself.
+        secret(&mut c, 9);
+        assert_eq!(c.incoming(ClipboardData::default(), ClipboardPrivacy::Clear, 10), Some(Apply::Clear));
+        c.applied(11);
+        assert!(!c.ended(11));
     }
 
     #[test]

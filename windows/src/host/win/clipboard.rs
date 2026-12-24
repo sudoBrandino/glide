@@ -26,8 +26,10 @@ const KINDS: u32 = CLIP_CAPS_TEXT | CLIP_CAPS_PNG;
 struct Shared {
     /// The latest from the viewer, not applied yet.
     incoming: Mutex<Option<(ClipboardData, ClipboardPrivacy)>>,
+    /// The viewer turned sync off or on.
+    switched: AtomicBool,
     ended: AtomicBool,
-    /// Signals either.
+    /// Signals any of them.
     wake: Event,
 }
 
@@ -51,7 +53,7 @@ impl Clipboard {
     pub fn start(mut sync: ClipSync) -> Result<Clipboard, String> {
         // SAFETY: plain Win32 calls; the event is closed by `Event`.
         let wake = Event(unsafe { CreateEventW(None, false, false, None) }.map_err(|e| format!("event: {e}"))?);
-        let shared = Arc::new(Shared { incoming: Mutex::default(), ended: AtomicBool::new(false), wake });
+        let shared = Arc::new(Shared { incoming: Mutex::default(), switched: AtomicBool::new(false), ended: AtomicBool::new(false), wake });
         sync.start(marker());
         let s = shared.clone();
         // Never joined: a program that hands out its content late can hold the thread up.
@@ -68,6 +70,12 @@ impl Clipboard {
 }
 
 impl ClipboardTask for Clipboard {
+    const SWITCHES: bool = true;
+    fn switched(&self) {
+        *self.0.incoming.lock().unwrap() = None;
+        self.0.switched.store(true, Ordering::SeqCst);
+        self.0.wake();
+    }
     fn apply(&self, d: ClipboardData, privacy: ClipboardPrivacy) {
         *self.0.incoming.lock().unwrap() = Some((d, privacy));
         self.0.wake();
@@ -117,7 +125,13 @@ fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
     let mut look_at = Some(Instant::now());
     loop {
         if s.ended() {
+            if sync.ended(marker()) {
+                c.remove_secret(sync);
+            }
             return Ok(());
+        }
+        if s.switched.swap(false, Ordering::SeqCst) && sync.switched(marker()) {
+            c.remove_secret(sync);
         }
         // Before looking at what was copied here: of two copies at the same time, both computers end
         // up with the viewer's.
@@ -175,10 +189,27 @@ impl Desk<'_> {
         })
     }
 
+    /// Empties the clipboard, as `ClipSync::switched` or `ended` asked.
+    fn remove_secret(&self, sync: &mut ClipSync) {
+        let at = marker();
+        let opened = self.open_until(|| false);
+        // SAFETY: open if `opened`, and closed here.
+        let gone = opened.then(|| unsafe {
+            let done = marker() == at && EmptyClipboard().is_ok();
+            let _ = CloseClipboard();
+            done.then(marker)
+        });
+        sync.cleared(gone.flatten());
+    }
+
     /// False = the session is over, or another program keeps the clipboard.
     fn open(&self) -> bool {
+        self.open_until(|| self.s.ended())
+    }
+
+    fn open_until(&self, stop: impl Fn() -> bool) -> bool {
         let until = Instant::now() + OPEN_LIMIT;
-        while !self.s.ended() {
+        while !stop() {
             // SAFETY: closed by the callers, on this thread.
             if unsafe { OpenClipboard(Some(self.window.0)) }.is_ok() {
                 return true;

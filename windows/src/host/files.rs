@@ -11,7 +11,7 @@ use crate::copied::{self, Copied};
 use crate::files::{count_files, human_bytes, status, Limits, MarkFn, Notice, SendFn, Service, ServiceConfig, Transferred};
 use crate::net::Sender;
 use crate::paste::{self, End, Paste};
-use crate::protocol::{FileMsg, HostMsg, CAP_CLIPBOARD, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
+use crate::protocol::{FileMsg, HostMsg, CAP_CLIPBOARD, CAP_CLIPBOARD_SWITCH, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
 use crate::tailscale::clean_display;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -158,7 +158,9 @@ impl SessionFiles {
         };
         let record = Arc::new(record);
 
-        let pastes = s.caps & CAP_FILE_CLIP != 0 && s.caps & CAP_CLIPBOARD != 0;
+        // Without sync in the end, `begin` says so.
+        let syncs = s.caps & (CAP_CLIPBOARD | CAP_CLIPBOARD_SWITCH) != 0;
+        let pastes = s.caps & CAP_FILE_CLIP != 0 && syncs;
         let allowed = to_viewer && perms.is_none_or(|p| p.clipboard.to_viewer());
         let copied = (pastes && allowed).then(|| {
             let record = record.clone();
@@ -172,7 +174,7 @@ impl SessionFiles {
         });
         let copied = copied.and_then(|c| c.map_err(|e| log(&format!("session {id}: files: no thread for copied files: {e}"))).ok());
 
-        let announced = s.caps & CAP_VIEWER_FILE_CLIP != 0 && s.caps & CAP_CLIPBOARD != 0 && clip.enabled;
+        let announced = s.caps & CAP_VIEWER_FILE_CLIP != 0 && syncs && clip.enabled;
         let allowed = receive && perms.is_none_or(|p| p.control && p.clipboard.to_host());
         let pasting = (announced && allowed).then(|| Pasting::start(id, desk.as_ref(), o.limits, send.clone(), record.clone())).flatten();
 
@@ -213,6 +215,17 @@ impl SessionFiles {
             p.paste.set_caps(flags);
         }
         let _ = (self.send)(&FileMsg::Caps { flags, max_total_bytes: self.limits.max_total_bytes, max_files: self.limits.max_files }, false);
+    }
+
+    /// The viewer turned clipboard sync off or on (§5): off ends every paste, either way, and forgets
+    /// what was announced. Transfers that a person started go on.
+    pub fn switch(&self, on: bool) {
+        if let Some(c) = &self.copied {
+            c.switch(on);
+        }
+        if let Some(p) = &self.pasting {
+            p.paste.switch(on);
+        }
     }
 
     /// `paths` were copied here.

@@ -35,6 +35,8 @@ enum Job {
     Ack { id: u32, bytes: u64 },
     Done { id: u32, files: u32 },
     Cancel { id: u32, reason: u8 },
+    /// Clipboard sync went off: every fetch ends and every clip is forgotten.
+    Off,
     Stop,
 }
 
@@ -43,7 +45,8 @@ struct Shared {
     pasting: End,
     send: SendFn,
     jobs: mpsc::Sender<Job>,
-    last_clip: Mutex<u32>,
+    /// The number of the last clip, and whether clipboard sync is on.
+    last_clip: Mutex<(u32, bool)>,
     /// Clips whose list is on its way out. Asking again gets no second copy: lists are long, and a
     /// peer that reads slowly could make them pile up here.
     listing: Arc<Mutex<HashSet<u32>>>,
@@ -65,7 +68,7 @@ impl Copied {
             let _alive = alive;
             w.run(&rx);
         })?;
-        Ok(Copied(Arc::new(Shared { pasting, send, jobs, last_clip: Mutex::new(0), listing, ended: Mutex::new(ended) })))
+        Ok(Copied(Arc::new(Shared { pasting, send, jobs, last_clip: Mutex::new((0, true)), listing, ended: Mutex::new(ended) })))
     }
 
     /// Is `m` for this module (rather than for `files::Service`)?
@@ -82,17 +85,31 @@ impl Copied {
     pub fn announce(&self, paths: Vec<PathBuf>) {
         let items = paths.len().try_into().unwrap_or(u32::MAX);
         let mut last = self.0.last_clip.lock().unwrap();
-        *last = last.checked_add(1).unwrap_or(1);
+        if !last.1 {
+            return;
+        }
+        last.0 = last.0.checked_add(1).unwrap_or(1);
         // Before the message: the answer to it must find the clip.
-        self.job(Job::Copied(*last, paths));
-        let _ = (self.0.send)(&FileMsg::Clip { clip: *last, items }, false);
+        self.job(Job::Copied(last.0, paths));
+        let _ = (self.0.send)(&FileMsg::Clip { clip: last.0, items }, false);
+    }
+
+    /// Clipboard sync goes on or off (§5). Once this returns after an off, no announcement goes out.
+    pub fn switch(&self, on: bool) {
+        let mut last = self.0.last_clip.lock().unwrap();
+        if std::mem::replace(&mut last.1, on) && !on {
+            self.job(Job::Off);
+        }
     }
 
     /// Something else is on the clipboard now. Running pastes go on.
     pub fn withdraw(&self) {
         let mut last = self.0.last_clip.lock().unwrap();
-        *last = last.checked_add(1).unwrap_or(1);
-        let _ = (self.0.send)(&FileMsg::Clip { clip: *last, items: 0 }, false);
+        if !last.1 {
+            return;
+        }
+        last.0 = last.0.checked_add(1).unwrap_or(1);
+        let _ = (self.0.send)(&FileMsg::Clip { clip: last.0, items: 0 }, false);
     }
 
     /// A message from the other side (receive thread; returns quickly).
@@ -224,6 +241,13 @@ impl Worker {
             Job::Cancel { id, reason } => {
                 if let Some(f) = self.take(id) {
                     (self.notify)(Event::Info(format!("the other side stopped a paste ({})", status::text(reason))));
+                    self.end(f, 0);
+                }
+            }
+            Job::Off => {
+                self.clips.clear();
+                for f in std::mem::take(&mut self.fetches) {
+                    self.refuse(f.out.id, status::CANCELLED, "clipboard sync was turned off");
                     self.end(f, 0);
                 }
             }
