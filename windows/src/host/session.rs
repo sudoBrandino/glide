@@ -29,6 +29,7 @@ use super::displays::SessionDisplays;
 use super::files::{Ending, FileDesk, FileOptions, SessionFiles, SessionInfo};
 use super::input::PxRect;
 use super::log;
+use super::power::{PowerDesk, PowerOptions, SessionPower};
 use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
 use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
@@ -53,6 +54,7 @@ pub struct SessionOpts {
     pub audio: bool,
     pub files: FileOptions,
     pub udp: UdpOptions,
+    pub power: PowerOptions,
 }
 
 /// The display being streamed.
@@ -206,6 +208,10 @@ pub trait Platform {
     fn files(&self) -> Option<Arc<dyn FileDesk>> {
         None
     }
+    /// Power commands and the privacy screen; None = this platform's host has none yet.
+    fn power(&self) -> Option<Arc<dyn PowerDesk>> {
+        None
+    }
     /// As `clipboard`, for sound.
     fn sound(&self, out: AudioOut) -> Result<Option<Self::Sound>, String>;
 }
@@ -344,7 +350,7 @@ fn clamp_fps(fps: u8) -> u32 {
 /// Runs the session until the viewer leaves or `stop` is set (also by whoever finds the viewer no
 /// longer authorized).
 pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
-    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, grant, audit, .. } = a;
+    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, viewer_key, grant, audit, .. } = a;
     let perms = grant.as_ref().map(|g| g.permissions);
     // Managed session: records what was transferred.
     let audit = audit.zip(grant.map(|g| g.session_id));
@@ -449,9 +455,10 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         picks: 0,
         stats: VideoLog::new(now_us()),
     };
+    let power = platform.power().and_then(|d| SessionPower::start(id, d, opts.power, hello.codec_caps, perms, P::LOCK_USABLE, viewer_key, tx.clone(), stop.clone()));
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, clip_switch.flatten(), sound_switch, files, perms))
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, clip_switch.flatten(), sound_switch, files, power, perms))
     };
     // Last, so that it is dropped first: before the pipeline, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
@@ -521,6 +528,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     clip_switch: Option<Arc<ClipSwitch>>,
     sound: Arc<AudioSwitch>,
     files: Option<Arc<SessionFiles>>,
+    power: Option<SessionPower>,
     perms: Option<crate::cloud::Permissions>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -588,6 +596,19 @@ fn receive<I: InputSink, C: ClipboardTask>(
                         c.switched();
                     }
                     log(&format!("session {id}: the viewer turned clipboard sync {}", if on { "on" } else { "off" }));
+                }
+            }
+            Ok(Action::Power(action)) => match &power {
+                Some(p) => p.command(action),
+                None => {
+                    if ignored.insert("power") {
+                        log(&format!("session {id}: ignoring power commands (not negotiated)"));
+                    }
+                }
+            },
+            Ok(Action::Privacy(on)) => {
+                if let Some(p) = &power {
+                    p.privacy(on);
                 }
             }
             Ok(Action::File(m)) => match &files {
@@ -1136,6 +1157,7 @@ mod tests {
         files_here: Vec<std::path::PathBuf>,
         /// They are marked as a secret.
         secret_here: bool,
+        power: Option<Arc<crate::host::power::tests::FakeDesk>>,
         /// This desk can promise files, and what it was given.
         promises: bool,
         promised: Option<crate::paste::Paste>,
@@ -1215,6 +1237,9 @@ mod tests {
         }
         fn output(&self) -> Result<OutputInfo, String> {
             Ok(screen())
+        }
+        fn power(&self) -> Option<Arc<dyn PowerDesk>> {
+            self.desk().power.clone().map(|p| p as Arc<dyn PowerDesk>)
         }
         fn screen(&self) -> Screen {
             self.desk().screen.unwrap_or(Screen::Desktop)
@@ -1453,7 +1478,7 @@ mod tests {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2) = (desk.clone(), stop.clone());
-            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() } }, stop2));
+            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() }, power: PowerOptions { commands: true, privacy: true } }, stop2));
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
         }
 
@@ -1559,6 +1584,40 @@ mod tests {
         assert_eq!(desk.desk().pipelines, 2);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
+    }
+
+    #[test]
+    fn power_commands_and_the_privacy_screen() {
+        use crate::power::*;
+        use crate::protocol::CAP_POWER;
+        let (desk, power) = (Fake::default(), Arc::new(crate::host::power::tests::FakeDesk::default()));
+        desk.desk().power = Some(power.clone());
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_POWER);
+        let next = |v: &mut Viewer| loop {
+            match v.recv() {
+                m @ (HostMsg::PowerCaps(_) | HostMsg::PowerResult { .. } | HostMsg::PrivacyState { .. }) => return m,
+                _ => continue,
+            }
+        };
+        let HostMsg::PowerCaps(c) = next(&mut v) else { panic!("what is possible comes first") };
+        assert_eq!((c.actions, c.cards.len()), (0b1011, 1));
+        let result = |a: Action, status| HostMsg::PowerResult { action: a.wire(), status };
+        v.send(ClientMsg::PowerCommand { action: Action::ShutDown.wire() });
+        assert_eq!(next(&mut v), result(Action::ShutDown, STATUS_NOT_POSSIBLE));
+        v.send(ClientMsg::PowerCommand { action: 77 });
+        assert_eq!(next(&mut v), HostMsg::PowerResult { action: 77, status: STATUS_NOT_POSSIBLE });
+        v.send(ClientMsg::PowerCommand { action: Action::Restart.wire() });
+        assert_eq!(next(&mut v), result(Action::Restart, STATUS_OK));
+        v.send(ClientMsg::PowerCommand { action: Action::Lock.wire() });
+        assert_eq!(next(&mut v), result(Action::Restart, STATUS_NEEDS_PERMISSION), "accepted, but it didn't work");
+        assert_eq!(next(&mut v), result(Action::Lock, STATUS_FAILED), "too soon");
+        v.send(ClientMsg::PrivacySwitch { on: 1 });
+        assert_eq!(next(&mut v), HostMsg::PrivacyState { on: false, reason: PRIVACY_FAILED });
+        thread::sleep(Duration::from_secs(2));
+        v.send(ClientMsg::PowerCommand { action: Action::Sleep.wire() });
+        assert_eq!(next(&mut v), result(Action::Sleep, STATUS_OK));
+        v.join(); // the session ends before the network does
+        assert_eq!(*power.done.lock().unwrap(), [Action::Restart, Action::Sleep]);
     }
 
     fn two_displays() -> Fake {

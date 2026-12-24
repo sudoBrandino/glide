@@ -82,6 +82,7 @@ impl Injector {
             self.connect();
         }
         let Some(d) = self.devices.as_mut() else { return false };
+        super::curtain::note_injected();
         f(d);
         match d.flush() {
             Ok(()) => true,

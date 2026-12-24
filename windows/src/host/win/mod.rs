@@ -3,7 +3,7 @@
 //! video processor (`convert`), a Media Foundation H.264/HEVC
 //! encoder MFT (`encoder`), SendInput (`inject`), cursor polling (`cursor`), the link to the Glide
 //! app that shows its prompts and status (`agent_link`), file transfer (`files`), what the screen shows (`desktop`),
-//! ending a screen saver (`saver`) and the per-session loop (`session`).
+//! ending a screen saver (`saver`), sleep and shutting down (`power`), the privacy screen (`curtain`) and the per-session loop (`session`).
 //!
 //! Limits of a normal user process (see docs/WINDOWS_HOST.md): the secure desktop (UAC
 //! prompts, the lock and sign-in screens) can be neither captured nor injected into. While it is
@@ -14,12 +14,14 @@
 pub mod capture;
 pub mod clipboard;
 pub mod convert;
+pub mod curtain;
 pub mod cursor;
 pub mod desktop;
 pub mod displays;
 pub mod encoder;
 pub mod files;
 pub mod inject;
+pub mod power;
 pub mod saver;
 pub mod session;
 pub mod sound;

@@ -5,11 +5,13 @@
 mod capture;
 pub(crate) mod clipboard;
 mod cursor;
+mod curtain;
 mod displays;
 mod encode;
 pub(crate) mod files;
 mod hyprland;
 mod inject;
+pub(crate) mod power;
 mod seat;
 mod sound;
 mod theme;
@@ -120,6 +122,10 @@ impl Platform for Linux {
 
     fn clipboard(&self, sync: crate::host::clipboard::ClipSync) -> Result<Option<clipboard::Clipboard>, String> {
         clipboard::Clipboard::start(sync).map(Some)
+    }
+
+    fn power(&self) -> Option<Arc<dyn crate::host::power::PowerDesk>> {
+        Some(Arc::new(power::Desk))
     }
 
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<sound::Sound>, String> {

@@ -1,0 +1,417 @@
+//! The privacy screen on Windows (docs/PROTOCOL.md §12.4): a black window over all displays that
+//! captures leave out, and hooks that drop what this PC's own keyboard and mouse do.
+//!
+//! What Windows doesn't let a normal program do: its Start menu, notifications and administrator
+//! prompts are drawn above every program's windows, and while a program that runs as administrator is
+//! in front, the hooks don't see the keyboard and mouse. Ctrl+Alt+Del always works.
+
+use super::{hr, power};
+use crate::host::privacy::{Curtain, Event};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+use windows::core::{w, Error, BOOL};
+use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, VK_ESCAPE};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const TEXT: &str = "In use from another computer.\nPress Esc to take it back; you'll need to sign in.";
+/// Where a policy turned locking off.
+const TEXT_NO_LOCK: &str = "In use from another computer.\nPress Esc to take it back.";
+/// `WM_APP`: the window's thread ends.
+const END: u32 = WM_APP;
+/// Other programs' windows that want to be on top, too, come above for at most this long.
+const RAISE: u32 = 100;
+/// Wider than a 4K display on every side.
+const MARGIN: i32 = 4096;
+
+/// Windows 10 version 2004: older ones show the window to the viewer as well, black.
+pub fn possible() -> bool {
+    windows_build().is_some_and(|b| b >= 19041)
+}
+
+fn windows_build() -> Option<u32> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let (mut text, mut len) = ([0u16; 16], 32u32);
+    // SAFETY: the buffer holds the 32 bytes that `len` says.
+    let r = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut len))
+    };
+    r.ok().ok()?;
+    String::from_utf16_lossy(&text).trim_end_matches('\0').parse().ok()
+}
+
+/// Black while its thread runs.
+#[derive(Default)]
+pub struct Shade {
+    up: Option<Up>,
+}
+
+struct Up {
+    hwnd: isize,
+    events: mpsc::Receiver<Event>,
+    thread: JoinHandle<()>,
+}
+
+impl Curtain for Shade {
+    fn cover(&mut self) -> Result<(), String> {
+        let (ready, answer) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
+        let run = move || show(tx, ready);
+        let thread = std::thread::Builder::new().name("glide-shade".into()).spawn(run).map_err(|e| e.to_string())?;
+        match answer.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(hwnd)) => {
+                self.up = Some(Up { hwnd, events, thread });
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            // The channel's end is gone, so the thread ends by itself if it ever gets that far.
+            Err(_) => Err("the black window didn't open".into()),
+        }
+    }
+
+    fn uncover(&mut self) {
+        if let Some(u) = self.up.take() {
+            // SAFETY: the window belongs to that thread and is gone at the latest when it ends.
+            let _ = unsafe { PostMessageW(Some(HWND(u.hwnd as _)), END, WPARAM(0), LPARAM(0)) };
+            let _ = u.thread.join();
+        }
+    }
+
+    fn event(&mut self) -> Option<Event> {
+        match self.up.as_ref()?.events.try_recv() {
+            Ok(e) => Some(e),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Event::Broken("the black window is gone".into())),
+        }
+    }
+
+    fn lock(&mut self) -> Result<(), String> {
+        power::lock().map_err(|e| hr(&e))
+    }
+
+    fn locked(&mut self) -> bool {
+        power::locked()
+    }
+}
+
+impl Drop for Shade {
+    fn drop(&mut self) {
+        self.uncover();
+    }
+}
+
+/// What the window's thread knows. Window procedures and hooks run on that thread.
+struct Local {
+    tell: mpsc::Sender<Event>,
+    /// Keys and mouse buttons whose press was dropped, so that the release is, too. A key held since
+    /// before must come up for the programs that saw it go down.
+    keys: [bool; 256],
+    buttons: u32,
+    /// The last click: when and where.
+    click: Option<(u32, POINT)>,
+    told: bool,
+}
+
+thread_local! {
+    static LOCAL: RefCell<Option<Local>> = const { RefCell::new(None) };
+}
+
+static LOCKS: AtomicBool = AtomicBool::new(true);
+
+/// All displays and [`MARGIN`]. A display that changes its size or place, as Glide's own fitted screen
+/// does when a viewer connects, is still under the window before this program hears of it.
+fn area() -> RECT {
+    // SAFETY: numbers only.
+    unsafe {
+        let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        RECT { left: x - MARGIN, top: y - MARGIN, right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN) + MARGIN, bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN) + MARGIN }
+    }
+}
+
+struct Hook(HHOOK);
+impl Drop for Hook {
+    fn drop(&mut self) {
+        // SAFETY: set by `show` and removed once.
+        let _ = unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
+struct Window(HWND);
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: made by this thread.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+/// The thread: from the window's start to its end.
+fn show(tell: mpsc::Sender<Event>, ready: mpsc::Sender<Result<isize, String>>) {
+    LOCKS.store(power::lock_allowed(), Ordering::SeqCst);
+    LOCAL.with(|l| *l.borrow_mut() = Some(Local { tell, keys: [false; 256], buttons: 0, click: None, told: false }));
+    // SAFETY: this thread makes the window, uses it and runs its messages; the hooks' procedures
+    // are functions of this program that stay as long as it runs.
+    unsafe {
+        let window = match open() {
+            Ok(w) => w,
+            Err(e) => return drop(ready.send(Err(hr(&e)))),
+        };
+        let module = GetModuleHandleW(None).ok().map(|m| m.into());
+        let hooks = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key), module, 0).map(Hook).and_then(|k| Ok((k, Hook(SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0)?))));
+        let _hooks = match hooks {
+            Ok(h) => h,
+            Err(e) => return drop(ready.send(Err(format!("this PC's keyboard and mouse can't be ignored: {}", hr(&e))))),
+        };
+        // Only now: until here nothing is seen of it.
+        if let Err(e) = SetLayeredWindowAttributes(window.0, COLORREF(0), 255, LWA_ALPHA) {
+            return drop(ready.send(Err(hr(&e))));
+        }
+        let _ = UpdateWindow(window.0);
+        if ready.send(Ok(window.0 .0 as isize)).is_err() {
+            return;
+        }
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+            if m.message == END {
+                break;
+            }
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    }
+}
+
+/// The black window, not visible yet. Clicks go through it to the desktop: the viewer's do, and this
+/// PC's own don't get that far.
+///
+/// # Safety
+/// The thread that calls it runs the window's messages.
+unsafe fn open() -> Result<Window, Error> {
+    let class = w!("GlidePrivacy");
+    let module = GetModuleHandleW(None)?;
+    let c = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: class, hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0), ..Default::default() };
+    if RegisterClassW(&c) == 0 {
+        let e = Error::from_thread();
+        if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+            return Err(e);
+        }
+    }
+    let r = area();
+    let style = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    let hwnd = CreateWindowExW(style, class, w!("Glide"), WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(module.into()), None)?;
+    let window = Window(hwnd);
+    SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA)?;
+    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    if SetTimer(Some(hwnd), 1, RAISE, None) == 0 {
+        return Err(Error::from_thread());
+    }
+    Ok(window)
+}
+
+/// Everything is still black, or put right again. Err says what isn't.
+///
+/// # Safety
+/// `hwnd` is this thread's window.
+unsafe fn check(hwnd: HWND) -> Result<(), String> {
+    let all = area();
+    SetWindowPos(hwnd, Some(HWND_TOPMOST), all.left, all.top, all.right - all.left, all.bottom - all.top, SWP_NOACTIVATE | SWP_NOREDRAW).map_err(|e| hr(&e))?;
+    let mut now = RECT::default();
+    GetWindowRect(hwnd, &mut now).map_err(|e| hr(&e))?;
+    if now != all {
+        return Err("a display isn't covered".into());
+    }
+    let mut a = 0;
+    GetWindowDisplayAffinity(hwnd, &mut a).map_err(|e| hr(&e))?;
+    if a != WDA_EXCLUDEFROMCAPTURE.0 {
+        return Err("the viewer would see the black window".into());
+    }
+    Ok(())
+}
+
+fn tell(e: Event) {
+    LOCAL.with(|l| {
+        match l.borrow_mut().as_mut() {
+            Some(l) if !l.told => {
+                l.told = true;
+                let _ = l.tell.send(e);
+            }
+            _ => {}
+        }
+    });
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER | WM_DISPLAYCHANGE => {
+            if let Err(why) = check(hwnd) {
+                tell(Event::Broken(why));
+            }
+            if msg == WM_DISPLAYCHANGE {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut origin = POINT::default();
+            let _ = ClientToScreen(hwnd, &mut origin);
+            let mut at = (dc, origin);
+            let _ = EnumDisplayMonitors(None, None, Some(write_on), LPARAM((&raw mut at) as isize));
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        // Another program's request, or Alt+F4: only this one ends it.
+        WM_CLOSE => LRESULT(0),
+        WM_DESTROY => {
+            tell(Event::Broken("the black window was closed".into()));
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The text in the middle of one display.
+unsafe extern "system" fn write_on(_: HMONITOR, _: HDC, r: *mut RECT, at: LPARAM) -> BOOL {
+    let (dc, origin) = *(at.0 as *const (HDC, POINT));
+    let (r, dpi) = (*r, GetDpiForSystem() as i32);
+    let mut r = RECT { left: r.left - origin.x, top: r.top - origin.y, right: r.right - origin.x, bottom: r.bottom - origin.y };
+    let font = CreateFontW(-20 * dpi / 96, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+    let before = SelectObject(dc, font.into());
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, COLORREF(0x00A0_A0A0));
+    let mut text: Vec<u16> = if LOCKS.load(Ordering::SeqCst) { TEXT } else { TEXT_NO_LOCK }.encode_utf16().collect();
+    let mut size = r;
+    let h = DrawTextW(dc, &mut text, &mut size, DT_CENTER | DT_CALCRECT);
+    r.top += (r.bottom - r.top - h) / 2;
+    DrawTextW(dc, &mut text, &mut r, DT_CENTER);
+    SelectObject(dc, before);
+    let _ = DeleteObject(font.into());
+    true.into()
+}
+
+/// What to do with something from this PC's own keyboard or mouse.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Pass,
+    Drop,
+    /// The way out.
+    Out,
+}
+
+impl Local {
+    fn key(&mut self, vk: u32, up: bool) -> Verdict {
+        let Some(held) = self.keys.get_mut(vk as usize) else { return Verdict::Drop };
+        match (up, std::mem::replace(held, !up)) {
+            // Pressed before the screen went black.
+            (true, false) => Verdict::Pass,
+            (false, false) if vk == u32::from(VK_ESCAPE.0) => Verdict::Out,
+            _ => Verdict::Drop,
+        }
+    }
+
+    /// `button`: its bit.
+    fn button(&mut self, button: u32, up: bool, time: u32, at: POINT, double: u32) -> Verdict {
+        let held = self.buttons & button != 0;
+        self.buttons = if up { self.buttons & !button } else { self.buttons | button };
+        if up {
+            return if held { Verdict::Drop } else { Verdict::Pass };
+        }
+        if button != 1 {
+            return Verdict::Drop;
+        }
+        let near = |p: POINT| (p.x - at.x).abs() <= 8 && (p.y - at.y).abs() <= 8;
+        if self.click.is_some_and(|(t, p)| time.wrapping_sub(t) <= double && near(p)) {
+            self.click = None;
+            return Verdict::Out;
+        }
+        self.click = Some((time, at));
+        Verdict::Drop
+    }
+}
+
+/// True = Windows forgets it.
+fn decide(f: impl FnOnce(&mut Local) -> Verdict) -> bool {
+    let v = LOCAL.with(|l| l.try_borrow_mut().ok().and_then(|mut l| l.as_mut().map(f))).unwrap_or(Verdict::Pass);
+    if v == Verdict::Out {
+        tell(Event::TakenBack);
+    }
+    v != Verdict::Pass
+}
+
+unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        // The viewer's keys (`SendInput`) are marked.
+        if !k.flags.contains(LLKHF_INJECTED) && decide(|l| l.key(k.vkCode, k.flags.contains(LLKHF_UP))) {
+            return LRESULT(1);
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let m = &*(lp.0 as *const MSLLHOOKSTRUCT);
+        let extra = 8 << (m.mouseData >> 16 & 3);
+        let what = match wp.0 as u32 {
+            WM_LBUTTONDOWN => Some((1, false)),
+            WM_LBUTTONUP => Some((1, true)),
+            WM_RBUTTONDOWN => Some((2, false)),
+            WM_RBUTTONUP => Some((2, true)),
+            WM_MBUTTONDOWN => Some((4, false)),
+            WM_MBUTTONUP => Some((4, true)),
+            WM_XBUTTONDOWN => Some((extra, false)),
+            WM_XBUTTONUP => Some((extra, true)),
+            _ => None,
+        };
+        let double = GetDoubleClickTime();
+        let own = m.flags & LLMHF_INJECTED == 0;
+        if own && decide(|l| what.map_or(Verdict::Drop, |(b, up)| l.button(b, up, m.time, m.pt, double))) {
+            return LRESULT(1);
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local() -> Local {
+        Local { tell: mpsc::channel().0, keys: [false; 256], buttons: 0, click: None, told: false }
+    }
+
+    #[test]
+    fn only_esc_is_a_way_out() {
+        let mut l = local();
+        assert_eq!(l.key(65, false), Verdict::Drop);
+        assert_eq!(l.key(65, true), Verdict::Drop);
+        assert_eq!(l.key(16, true), Verdict::Pass, "held since before");
+        assert_eq!(l.key(27, false), Verdict::Out);
+        assert_eq!(l.key(27, false), Verdict::Drop, "it repeats");
+        assert_eq!(l.key(27, true), Verdict::Drop);
+    }
+
+    #[test]
+    fn a_double_click_is_the_other() {
+        let mut l = local();
+        let p = |x, y| POINT { x, y };
+        assert_eq!(l.button(2, true, 0, p(0, 0), 500), Verdict::Pass, "held since before");
+        assert_eq!(l.button(1, false, 1000, p(10, 10), 500), Verdict::Drop);
+        assert_eq!(l.button(1, true, 1050, p(10, 10), 500), Verdict::Drop);
+        assert_eq!(l.button(1, false, 1600, p(10, 10), 500), Verdict::Drop, "too late");
+        assert_eq!(l.button(1, false, 1700, p(90, 10), 500), Verdict::Drop, "elsewhere");
+        assert_eq!(l.button(1, false, 1900, p(91, 12), 500), Verdict::Out);
+        assert_eq!(l.button(2, false, 1950, p(91, 12), 500), Verdict::Drop);
+    }
+}

@@ -72,6 +72,7 @@ pub mod paste;
 #[cfg(test)]
 mod paste_mock_tests;
 pub mod peers;
+pub mod power;
 pub mod protocol;
 pub mod reverse;
 pub mod seckey;

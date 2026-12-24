@@ -17,6 +17,8 @@
 //! - `audio`: captured sound → frames (§3.2); `clipboard`: what clipboard sync sends and applies;
 //!   `files`: file transfer of one session (§6);
 //! - `evdev`: HID usage → Linux key code;
+//! - `power`: power commands and the privacy screen of a session (§12); `privacy`: when this computer's own
+//!   screens are black;
 //! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
 //!   the viewer is told (§3.7);
 //! - `displays`: which display a session streams and what the viewer is told about it (§3.5);
@@ -40,6 +42,8 @@ pub mod hdr;
 pub mod input;
 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
 pub mod linux;
+pub mod power;
+pub mod privacy;
 pub mod screen;
 pub mod session;
 pub mod stream;
@@ -54,6 +58,20 @@ pub mod win;
 /// Default TCP port of this host (docs/WINDOWS_HOST.md: 7420 is the Windows viewer's). Linux has its
 /// own, so the two systems of a dual-boot PC keep separate pins.
 pub const DEFAULT_PORT: u16 = if cfg!(target_os = "linux") { 7422 } else { 7421 };
+
+/// Locks this computer, for the privacy screen's second process.
+pub fn lock_now() {
+    #[cfg(windows)]
+    let r = win::power::lock().map_err(|e| win::hr(&e));
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    let r = linux::power::lock();
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
+    let r = Err::<(), _>("not on this system");
+    log(&match r {
+        Ok(()) => "the host ended while this computer's screens were black; locked".to_string(),
+        Err(e) => format!("this computer couldn't be locked: {e}"),
+    });
+}
 
 /// One log line on stderr with a wall-clock time stamp (UTC, `HH:MM:SS.mmm`).
 pub fn log(line: &str) {

@@ -711,6 +711,8 @@ impl Late {
             // Ends the managed session and sends queued audit events (bounded).
             c.shutdown(Duration::from_secs(2));
         }
+        // Before the session goes: until then the viewer hears why.
+        crate::host::privacy::quit();
         self.slot.stop_current();
         std::thread::sleep(Duration::from_millis(300));
         crate::host::clipboard::secrets_gone(Duration::from_secs(2));
@@ -927,7 +929,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     let prefer_tailscale = !args.no_tailscale && cfg.prefer_tailscale.unwrap_or(true);
     let tailscale_only = args.tailscale_only || cfg.tailscale_only.unwrap_or(false);
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
-    let (clipboard, audio, files, udp) = (crate::host::clipboard::ClipOptions::from_config(&cfg), crate::host::audio::enabled_in(&cfg), crate::host::files::FileOptions::from_config(&cfg), crate::host::udp::UdpOptions::from_config(&cfg));
+    let (clipboard, audio, files, udp, power) = (crate::host::clipboard::ClipOptions::from_config(&cfg), crate::host::audio::enabled_in(&cfg), crate::host::files::FileOptions::from_config(&cfg), crate::host::udp::UdpOptions::from_config(&cfg), crate::host::power::PowerOptions::from_config(&cfg));
     let host_name = args.name.clone().or(cfg.name.clone()).unwrap_or_else(default_name);
     let console = Arc::new(ConsoleConfirm { unavailable: !can_confirm_here(), ..Default::default() });
     // What the app asks of the agent works once everything below exists.
@@ -983,7 +985,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
 
     let slot: Arc<SessionSlot> = ctx.slot.clone();
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
-    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp });
+    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, power });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {

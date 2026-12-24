@@ -21,6 +21,7 @@
 //!   `SkEnable` only from the viewer; channel data, acks and closes need some granted kind (a
 //!   close always passes: it only stops a channel). Which channel is which kind is the channel
 //!   owner's check.
+//! - Power commands and the privacy screen (PROTOCOL.md §12.5, 0xD0–0xD4) need `control`.
 //! - USB redirection (PROTOCOL.md §8.6, 0xA0–0xA4): grants carry no `usb` object yet (it comes
 //!   with the `session.usb` audit events, USB_REDIRECTION.md §8 phase U3), and a missing one
 //!   allows nothing: only `UsbDetach` and a withdrawing `UsbCaps` (`speeds` 0) pass, and only in
@@ -98,6 +99,9 @@ impl Permissions {
         if !p.file_clip(Flow::FromViewer) {
             c &= !CAP_VIEWER_FILE_CLIP;
         }
+        if !p.control {
+            c &= !CAP_POWER;
+        }
         if !p.audio {
             c &= !(CAP_AUDIO_PCM | CAP_AUDIO_OPUS);
         }
@@ -122,6 +126,8 @@ impl Permissions {
             // View only: the viewer never asks the host to change its display mode (§6.7); the
             // host still scales to the viewer's size (ViewSize is fine).
             MSG_SET_DISPLAY_PREFERENCE if viewer => p.control,
+            MSG_POWER_COMMAND | MSG_PRIVACY_SWITCH => viewer && p.control,
+            MSG_POWER_CAPS | MSG_POWER_RESULT | MSG_PRIVACY_STATE => !viewer && p.control,
             // No audio: the viewer never asks for it (turning it off is always fine).
             // Also from a view-only viewer: it only concerns what that viewer gets.
             MSG_CLIPBOARD_SWITCH => viewer && p.clipboard != Direction::Off,
@@ -384,6 +390,24 @@ mod tests {
             "view only; clipboard from this computer only; file transfer off; sound on"
         );
         assert_eq!(p(true, Direction::Both, Direction::ToHost, false).describe(), "can use the keyboard and mouse; clipboard both ways; file transfer to this computer only; sound off");
+    }
+
+    #[test]
+    fn power_needs_control() {
+        let ask = [ClientMsg::PowerCommand { action: 3 }.encode(), ClientMsg::PrivacySwitch { on: 1 }.encode()];
+        let tell = [HostMsg::PowerCaps(Default::default()).encode(), HostMsg::PowerResult { action: 3, status: 0 }.encode(), HostMsg::PrivacyState { on: true, reason: 0 }.encode()];
+        for control in [true, false] {
+            let s = p(control, Direction::Both, Direction::Both, true);
+            assert_eq!(s.filter_caps(CAP_POWER | CAP_DISPLAYS), if control { CAP_POWER | CAP_DISPLAYS } else { CAP_DISPLAYS });
+            for m in &ask {
+                assert_eq!(s.allows(Flow::FromViewer, m), control);
+                assert!(!s.allows(Flow::FromHost, m));
+            }
+            for m in &tell {
+                assert_eq!(s.allows(Flow::FromHost, m), control);
+                assert!(!s.allows(Flow::FromViewer, m));
+            }
+        }
     }
 
     #[test]
