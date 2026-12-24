@@ -6,8 +6,8 @@ up-to-date Arch Linux, Glide
 - lets your other computers control the PC ([how](#let-other-computers-in)), and
 - controls your other computers from it ([how](#control-another-computer)).
 
-Both have run only in a virtual machine and with Glide's own test programs so far: not yet with a real
-Mac or Windows PC on the other side, and not on a real graphics card.
+Both have run only in a virtual machine so far, with a real Mac on the other side: not yet with a Windows PC,
+and not on a real graphics card.
 
 ## Install
 

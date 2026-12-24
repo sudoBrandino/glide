@@ -120,7 +120,9 @@ and on Sway without a screen, against `mock_host.py` and Glide's own Linux host:
 - Clipboard both ways: text and a 5.8 MB picture. What a password manager marks as secret isn't sent.
 
 All of this was seen on Omarchy, sound included (a pure tone without a gap); only the viewer's clipboard and UDP
-ran on Sway alone so far. Not yet: a real Mac or PC, a graphics card, a touchpad, two monitors.
+ran on Sway alone at first. On 2026-12-24 it also ran from Omarchy against a real Mac, over TCP: pairing, picture,
+keyboard, clipboard both ways, sound and reconnecting. Not yet: a Windows PC, UDP with a Mac, a graphics card, a
+touchpad, two monitors.
 
 ## Open
 
