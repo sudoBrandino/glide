@@ -19,7 +19,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 ### Added
 
 - Preview: Glide can share a Linux computer that runs [Omarchy](https://omarchy.org) (Arch with
-  Hyprland): picture, keyboard, mouse, clipboard and sound. You build and install it as a package, turn
+  Hyprland): picture, keyboard, mouse, clipboard and sound. With several monitors, the other computer
+  chooses which one it sees, if it can do that for PCs. You build and install it as a package, turn
   it on with `glide host on`, and from then on it starts when you log in. So far it has run only in a
   virtual machine with a test viewer, not yet with the Mac or Windows app.
   [How to set it up, and what doesn't work yet](docs/LINUX_HOST.md).
@@ -99,6 +100,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Mac, controlling another computer: invisible characters and reversed text in that computer's name, or in
   the names of its displays, no longer appear in the window's title, the menus and the saved list, and a
   very long name is cut.
+
+### Security
+
+- Windows, controlling another computer: the names it gives itself and its monitors are cleaned of control
+  characters before Glide shows them, and cut to 128 characters. That includes computer names that
+  earlier versions saved, and those that come from Tailscale.
 
 ## [0.9.5] - 2026-12-23
 

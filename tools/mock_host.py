@@ -4550,8 +4550,8 @@ class Session:
                     src = "precise" if f["flags"] & SCROLL_PRECISE else "discrete"
                     log(f"{self.addr}: Scroll {src} dx={f['dx']:+.3f} dy={f['dy']:+.3f}")
                 elif kind == "locks":
-                    names = [n for b, n in ((LOCK_CAPS, "caps"), (LOCK_NUM, "num"), (LOCK_SCROLL, "scroll")) if f["locks"] & b]
-                    log(f"{self.addr}: LockState {'+'.join(names) or 'none'}")
+                    locks = [n for b, n in ((LOCK_CAPS, "caps"), (LOCK_NUM, "num"), (LOCK_SCROLL, "scroll")) if f["locks"] & b]
+                    log(f"{self.addr}: LockState {'+'.join(locks) or 'none'}")
                 elif kind == "consumer":
                     log(f"{self.addr}: ConsumerKey usage=0x{f['usage']:02X} {'down' if f['down'] else 'up'}")
                 else:

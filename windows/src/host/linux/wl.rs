@@ -129,16 +129,25 @@ pub fn connect() -> Result<Connection, String> {
 pub struct Output {
     pub proxy: wl_output::WlOutput,
     pub name: String,
-    mode: (i32, i32),
+    pub mode: (i32, i32),
     transform: Option<wl_output::Transform>,
     int_scale: i32,
-    logical_pos: (i32, i32),
+    pub logical_pos: (i32, i32),
     logical_size: (i32, i32),
+    /// mHz, 0 = unknown.
+    pub refresh: i32,
+    /// The monitor's name as far as the desktop knows it.
+    pub model: String,
 }
 
 impl Output {
-    fn new(proxy: wl_output::WlOutput) -> Output {
-        Output { proxy, name: String::new(), mode: (0, 0), transform: None, int_scale: 1, logical_pos: (0, 0), logical_size: (0, 0) }
+    pub fn new(proxy: wl_output::WlOutput) -> Output {
+        Output { proxy, name: String::new(), mode: (0, 0), transform: None, int_scale: 1, logical_pos: (0, 0), logical_size: (0, 0), refresh: 0, model: String::new() }
+    }
+
+    /// It has a picture.
+    pub fn is_on(&self) -> bool {
+        self.mode.0 > 0 && self.mode.1 > 0
     }
 
     /// Physical pixels, turned the way the picture is shown.
@@ -166,22 +175,59 @@ impl Output {
     }
 }
 
-/// The desktop's displays and seat, for the setup of each connection.
+/// The display to stream without a choice: the one at the desktop's top left. Wayland desktops have no
+/// main display that programs could ask for.
+pub fn main_output(outputs: &[Output]) -> Option<&Output> {
+    outputs.iter().filter(|o| o.is_on()).min_by_key(|o| ((o.logical_pos.0 as i64).pow(2) + (o.logical_pos.1 as i64).pow(2), &o.name))
+}
+
+/// The desktop's displays, as one connection sees them.
 #[derive(Default)]
 pub struct Desktop {
-    outputs: Vec<Output>,
+    pub outputs: Vec<Output>,
+    /// Something about the displays changed since `open`.
+    pub changed: bool,
+}
+
+impl Desktop {
+    pub fn open() -> Result<(Connection, GlobalList, EventQueue<Desktop>, Desktop), String> {
+        let conn = connect()?;
+        let (globals, mut q) = registry_queue_init::<Desktop>(&conn).map_err(|e| format!("no Wayland desktop: {e}"))?;
+        let qh = q.handle();
+        let xdg: Option<ZxdgOutputManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
+        let mut d = Desktop::default();
+        for g in globals.contents().clone_list().iter().filter(|g| g.interface == wl_output::WlOutput::interface().name) {
+            let o: wl_output::WlOutput = globals.registry().bind(g.name, g.version.min(4), &qh, ());
+            if let Some(x) = &xdg {
+                x.get_xdg_output(&o, &qh, o.clone());
+            }
+            d.outputs.push(Output::new(o));
+        }
+        q.roundtrip(&mut d).map_err(|e| format!("the Wayland connection ended: {e}"))?;
+        d.changed = false;
+        Ok((conn, globals, q, d))
+    }
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Desktop {
-    fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(s: &mut Self, _: &wl_registry::WlRegistry, ev: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {
+        s.changed |= match ev {
+            wl_registry::Event::Global { interface, .. } => interface == wl_output::WlOutput::interface().name,
+            // It doesn't say of what, and it is rare.
+            _ => true,
+        };
+    }
 }
 
 impl Dispatch<wl_output::WlOutput, ()> for Desktop {
     fn event(s: &mut Self, proxy: &wl_output::WlOutput, ev: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        s.changed = true;
         let Some(o) = s.outputs.iter_mut().find(|o| o.proxy == *proxy) else { return };
         match ev {
-            wl_output::Event::Mode { flags: WEnum::Value(f), width, height, .. } if f.contains(wl_output::Mode::Current) => o.mode = (width, height),
-            wl_output::Event::Geometry { transform: WEnum::Value(t), .. } => o.transform = Some(t),
+            wl_output::Event::Mode { flags: WEnum::Value(f), width, height, refresh } if f.contains(wl_output::Mode::Current) => {
+                (o.mode, o.refresh) = ((width, height), refresh);
+            }
+            wl_output::Event::Geometry { transform, model, .. } => (o.transform, o.model) = (transform.into_result().ok(), model),
             wl_output::Event::Scale { factor } => o.int_scale = factor,
             wl_output::Event::Name { name } => o.name = name,
             _ => {}
@@ -191,6 +237,7 @@ impl Dispatch<wl_output::WlOutput, ()> for Desktop {
 
 impl Dispatch<zxdg_output_v1::ZxdgOutputV1, wl_output::WlOutput> for Desktop {
     fn event(s: &mut Self, _: &zxdg_output_v1::ZxdgOutputV1, ev: zxdg_output_v1::Event, of: &wl_output::WlOutput, _: &Connection, _: &QueueHandle<Self>) {
+        s.changed = true;
         let Some(o) = s.outputs.iter_mut().find(|o| o.proxy == *of) else { return };
         match ev {
             zxdg_output_v1::Event::LogicalPosition { x, y } => o.logical_pos = (x, y),
@@ -211,33 +258,40 @@ pub struct Setup {
 }
 
 impl Setup {
-    pub fn new() -> Result<Setup, String> {
-        let conn = connect()?;
-        let (globals, mut q) = registry_queue_init::<Desktop>(&conn).map_err(|e| format!("no Wayland desktop: {e}"))?;
-        let qh = q.handle();
-        let xdg: Option<ZxdgOutputManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
-        let mut d = Desktop::default();
-        for g in globals.contents().clone_list().iter().filter(|g| g.interface == wl_output::WlOutput::interface().name) {
-            let o: wl_output::WlOutput = globals.registry().bind(g.name, g.version.min(4), &qh, ());
-            if let Some(x) = &xdg {
-                x.get_xdg_output(&o, &qh, o.clone());
-            }
-            d.outputs.push(Output::new(o));
-        }
-        q.roundtrip(&mut d).map_err(|e| format!("the Wayland connection ended: {e}"))?;
-        // The display at the desktop's top left, until the viewer can choose (display picker).
-        let output = d
-            .outputs
-            .into_iter()
-            .filter(|o| o.mode.0 > 0 && o.mode.1 > 0)
-            .min_by_key(|o| (o.logical_pos.0 as i64).pow(2) + (o.logical_pos.1 as i64).pow(2))
-            .ok_or("the desktop has no display")?;
+    /// For the display of that name, or the main one if that is None or gone.
+    pub fn new(display: Option<&str>) -> Result<Setup, String> {
+        let (conn, globals, _, d) = Desktop::open()?;
+        let named = d.outputs.iter().find(|o| o.is_on() && display == Some(&o.name));
+        let output = named.or_else(|| main_output(&d.outputs)).ok_or("the desktop has no display")?.clone();
         Ok(Setup { conn, globals, output })
+    }
+
+    /// What the desktop has: a computer without a keyboard or mouse has no such object to ask for, and
+    /// asking all the same ends the connection.
+    pub fn seat_has(&self) -> Result<wl_seat::Capability, String> {
+        let mut q = self.conn.new_event_queue();
+        let seat: wl_seat::WlSeat = self.globals.bind(&q.handle(), 1..=7, ()).map_err(|e| format!("no seat: {e}"))?;
+        let mut has = SeatHas(wl_seat::Capability::empty());
+        q.roundtrip(&mut has).map_err(|e| format!("the Wayland connection ended: {e}"))?;
+        if seat.version() >= 5 {
+            seat.release();
+        }
+        Ok(has.0)
     }
 
     /// Hyprland reports cursor positions in logical coordinates; the protocol asks for pixels.
     pub fn is_hyprland(&self) -> bool {
         self.globals.contents().with_list(|l| l.iter().any(|g| g.interface.starts_with("hyprland_")))
+    }
+}
+
+struct SeatHas(wl_seat::Capability);
+
+impl Dispatch<wl_seat::WlSeat, ()> for SeatHas {
+    fn event(s: &mut Self, _: &wl_seat::WlSeat, ev: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = ev {
+            s.0 = c;
+        }
     }
 }
 

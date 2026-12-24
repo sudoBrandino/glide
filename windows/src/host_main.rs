@@ -138,7 +138,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-/// Pairing confirmation on the console: the user types the code the Mac shows (or "no").
+/// Pairing confirmation on the console: the user types the code the other computer shows (or "no").
 #[derive(Default)]
 struct ConsoleConfirm {
     /// The waiting pairing: (its claim number `PairRequest::seq`, code, answer channel).
@@ -198,7 +198,7 @@ impl LocalConfirm for ConsoleConfirm {
             *g = Some((req.seq, req.code.clone(), tx));
         }
         eprintln!(
-            "\nPairing request from “{}” at {}\n  Mac key: {}\n  This PC: {}\nType the 6-digit code the Mac shows to allow it, or `no`:",
+            "\nPairing request from “{}” at {}\n  Its key: {}\n  This computer: {}\nType the 6-digit code it shows to allow it, or `no`:",
             req.viewer_name, req.peer, req.viewer_fingerprint, req.host_fingerprint
         );
         let r = loop {
