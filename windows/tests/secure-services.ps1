@@ -177,14 +177,19 @@ try {
     New-Item "$wer\LocalDumps\secure-probe.exe" -Force | Out-Null
     New-ItemProperty "$wer\LocalDumps\secure-probe.exe" DumpFolder -PropertyType ExpandString -Value $dumps -Force | Out-Null
     New-ItemProperty "$wer\LocalDumps\secure-probe.exe" DumpType -PropertyType DWord -Value 2 -Force | Out-Null
-    foreach ($how in 'read', 'abort') {
-        foreach ($whose in 'any', 'ours') {
+    # Ours first. Windows can take long to write a file: once it has written the later ones, ours would be there too.
+    $crashes = foreach ($whose in 'ours', 'any') {
+        foreach ($how in 'read', 'abort') {
             $p = Start-Process "$work\secure-probe.exe" -ArgumentList "$work\crash.txt", 'crash', $how, $whose -PassThru
             $null = $p.WaitForExit(20000)
-            $null = Wait-For { Get-ChildItem $dumps -Filter "*.$($p.Id).dmp" -ErrorAction SilentlyContinue } $(if ($whose -eq 'any') { 15 } else { 4 })
-            $left = @(Get-ChildItem $dumps -Filter "*.$($p.Id).dmp" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name): $($_.Length) bytes" })
-            Check "a crash ($how) of $(if ($whose -eq 'any') { 'any program leaves its memory in a file' } else { 'one like the services leaves nothing' })" (($left.Count -gt 0) -eq ($whose -eq 'any')) $left
+            @{ How = $how; Whose = $whose; Id = $p.Id }
         }
+    }
+    $left = { param($Id) @(Get-ChildItem $dumps -Filter "*.$Id.dmp" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name): $($_.Length) bytes" }) }
+    $null = Wait-For { -not ($crashes | Where-Object { $_.Whose -eq 'any' -and -not (& $left $_.Id).Count }) } 60
+    foreach ($c in $crashes) {
+        $files = & $left $c.Id
+        Check "a crash ($($c.How)) of $(if ($c.Whose -eq 'any') { 'any program leaves its memory in a file' } else { 'one like the services leaves nothing' })" (($files.Count -gt 0) -eq ($c.Whose -eq 'any')) $files
     }
     Remove-Item "$wer\LocalDumps\secure-probe.exe"
     $r = Probe admin 'line'
