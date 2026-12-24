@@ -189,7 +189,9 @@ impl Line {
         let mut bits = std::ptr::null_mut();
         let bitmap = (gdi.CreateDIBSection)(HDC::default(), &info, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0);
         let old_bitmap = (gdi.SelectObject)(dc, bitmap.into());
-        for (color, r) in [(EDGE, RECT { left: 0, top: 0, right: w, bottom: h }), (BACK, RECT { left: edge, top: 0, right: w - edge, bottom: h - edge })] {
+        // The line has the edge of the screen above it, and the code doesn't.
+        let code = matches!(says, Says::Code(..));
+        for (color, r) in [(EDGE, RECT { left: 0, top: 0, right: w, bottom: h }), (BACK, RECT { left: edge, top: if code { edge } else { 0 }, right: w - edge, bottom: h - edge })] {
             let brush = (gdi.CreateSolidBrush)(color);
             (user.FillRect)(dc, &r, brush);
             let _ = (gdi.DeleteObject)(brush.into());
@@ -199,7 +201,7 @@ impl Line {
         let written = rows.write(w, px(8));
         let _ = (gdi.GdiFlush)();
         // The code has the screen for itself.
-        let y = if matches!(says, Says::Code(..)) { d.y + ((d.height as i32 - h) / 3).max(0) } else { d.y };
+        let y = if code { d.y + ((d.height as i32 - h) / 3).max(0) } else { d.y };
         let (at, from, size) = (POINT { x: d.x + (d.width as i32 - w) / 2, y }, POINT::default(), SIZE { cx: w, cy: h });
         let shown = if measured && written && !bitmap.is_invalid() {
             (user.UpdateLayeredWindow)(self.window, HDC::default(), &at, &size, dc, &from, COLORREF(0), std::ptr::null(), ULW_OPAQUE).ok()
