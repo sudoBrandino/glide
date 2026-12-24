@@ -1,9 +1,9 @@
 //! What the service starts in the user's session: the helper, as SYSTEM on the desktop with the prompt or the
 //! lock screen, and the program that presses one key at the clock, with the user's own rights.
 
-use super::io::{connect, owner, who, Access, Conn, Handle};
+use super::io::{connect, owner, Access, Conn, Handle};
 use super::lib::library;
-use super::{wide, wts, Result, BROKER, BROKER_SID, SYSTEM_SID};
+use super::{wide, wts, Result, BROKER, BROKER_SID, SERVICE_SID, SYSTEM_SID};
 use crate::secure::broker::Session;
 use crate::secure::pipe_b::SIZE;
 use crate::secure::pipe_h::{FromHelper, ToHelper};
@@ -109,33 +109,40 @@ fn broker_process() -> Result<Handle> {
             let _ = unsafe { CloseServiceHandle(self.0) };
         }
     }
-    let (name, mut status, mut n) = (wide(BROKER), SERVICE_STATUS_PROCESS::default(), 0);
-    // SAFETY: the name ends with 0; the buffer is the structure that this question returns.
+    let name = wide(BROKER);
+    // SAFETY: the name ends with 0, and the handles are open. The buffer is the structure that this question
+    // returns. `Handle` closes the process.
     unsafe {
         let manager = Closed(OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT).map_err(|e| format!("service manager: {e}"))?);
         let service = Closed(OpenServiceW(manager.0, PCWSTR(name.as_ptr()), SERVICE_QUERY_STATUS).map_err(|e| format!("broker's service: {e}"))?);
-        let to = std::slice::from_raw_parts_mut((&raw mut status).cast::<u8>(), size_of::<SERVICE_STATUS_PROCESS>());
-        QueryServiceStatusEx(service.0, SC_STATUS_PROCESS_INFO, Some(to), &mut n).map_err(|e| format!("broker's service: {e}"))?;
-    }
-    // SAFETY: a plain open; `Handle` closes it.
-    let process = unsafe { OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, false, status.dwProcessId) }.map(Handle).map_err(|e| format!("broker's process: {e}"))?;
-    let mut token = HANDLE::default();
-    // SAFETY: a valid out pointer; `Handle` closes the token.
-    unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) }.map_err(|e| format!("broker's token: {e}"))?;
-    match who(&Handle(token))? {
-        (sid, _) if sid == BROKER_SID => Ok(process),
-        (sid, _) => Err(format!("the broker's process belongs to {sid}")),
+        let id = || {
+            let (mut status, mut n) = (SERVICE_STATUS_PROCESS::default(), 0);
+            let to = std::slice::from_raw_parts_mut((&raw mut status).cast::<u8>(), size_of::<SERVICE_STATUS_PROCESS>());
+            QueryServiceStatusEx(service.0, SC_STATUS_PROCESS_INFO, Some(to), &mut n).map_err(|e| format!("broker's service: {e}"))?;
+            Ok::<u32, String>(status.dwProcessId)
+        };
+        let before = id()?;
+        let process = OpenProcess(PROCESS_DUP_HANDLE, false, before).map(Handle).map_err(|e| format!("broker's process: {e}"))?;
+        // While the handle is open, no other process can get the number. So the same answer again means that
+        // this is the broker, not a program that got the number after the broker had ended.
+        if before == 0 || id()? != before {
+            return Err("the broker has just ended".into());
+        }
+        Ok(process)
     }
 }
 
-/// SYSTEM without any privilege but the one that every program has, in this session.
+/// SYSTEM without any privilege but the one that every program has, in this session. And without the service's
+/// own SID, which opens the broker's process.
 fn own_token(session: Session) -> Result<Handle> {
     let (mut own, mut less) = (HANDLE::default(), HANDLE::default());
     // SAFETY: valid out pointers; `Handle` closes both tokens. The session is the four bytes that are passed.
     unsafe {
         OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).map_err(|e| format!("own token: {e}"))?;
         let own = Handle(own);
-        CreateRestrictedToken(own.0, DISABLE_MAX_PRIVILEGE, None, None, None, &mut less).map_err(|e| format!("helper's token: {e}"))?;
+        let service = Access::new(&format!("O:{SERVICE_SID}G:SYD:P"))?;
+        let not = SID_AND_ATTRIBUTES { Sid: service.parts()?.0, Attributes: 0 };
+        CreateRestrictedToken(own.0, DISABLE_MAX_PRIVILEGE, Some(&[not]), None, None, &mut less).map_err(|e| format!("helper's token: {e}"))?;
         let less = Handle(less);
         SetTokenInformation(less.0, TokenSessionId, (&raw const session).cast(), 4).map_err(|e| format!("helper's session: {e}"))?;
         Ok(less)

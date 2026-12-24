@@ -24,6 +24,8 @@ pub const BROKER: &str = "GlideSecureBroker";
 /// in CI).
 pub const SYSTEM_SID: &str = "S-1-5-18";
 pub const BROKER_SID: &str = "S-1-5-80-3393030058-3183954665-2114228310-3795664430-1133536673";
+/// Beside SYSTEM, only this service's own token has it. The helper's doesn't.
+pub const SERVICE_SID: &str = "S-1-5-80-3726564568-583041103-302910595-1673256545-865338083";
 /// For the user's programs: with a number from 1 to `pipe_a::PLACES` behind it, one for each session. `io::find`
 /// knows which. And for the broker.
 pub const PIPE_A: &str = r"\\.\pipe\GlideSecureBroker";

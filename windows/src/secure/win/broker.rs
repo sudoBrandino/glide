@@ -184,6 +184,7 @@ pub fn run() -> Result<()> {
     let folder = files::folder()?;
     // First of all, before other programs can take the names. Nobody gets in yet.
     let mut places = Place::all()?;
+    super::io::close_to_others()?;
     // Whoever sends waits while it is full. This thread never sends to it.
     let (tell, events) = sync_channel(64);
     {
