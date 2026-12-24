@@ -102,7 +102,7 @@ pub struct SignInUi {
     pub note: String,
 }
 
-const ALWAYS_STARTS: &str = "While this computer can be controlled, Glide always starts at sign-in, in the notification area.";
+const ALWAYS_STARTS: &str = "While this computer can be controlled, Glide always starts at sign-in. This opens its window too.";
 /// The startup task's state when Windows decides (None: the app does).
 pub const DISABLED_BY_USER_NOTE: &str = "Turned off in Windows (Task Manager or Settings → Apps → Startup). Re-enable Glide there to start at sign-in.";
 pub const DISABLED_BY_POLICY_NOTE: &str = "Your organization doesn't let Glide start at sign-in.";
@@ -224,7 +224,7 @@ mod tests {
                     let note = if machine_run {
                         "Your installer starts Glide for everyone at sign-in."
                     } else if allow {
-                        "While this computer can be controlled, Glide always starts at sign-in, in the notification area."
+                        "While this computer can be controlled, Glide always starts at sign-in. This opens its window too."
                     } else {
                         ""
                     };

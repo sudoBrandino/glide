@@ -1,6 +1,6 @@
 //! Packet numbers and replay state last for one offer, across video epochs.
-use crate::crypto::TAG_LEN;
-use chacha20poly1305::aead::{AeadInOut, KeyInit};
+use crate::crypto::{os_rng, TAG_LEN};
+use chacha20poly1305::aead::{AeadInOut, Generate, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 
 const MARKER: u8 = 0xc1;
@@ -37,13 +37,9 @@ fn nonce(seq: u64) -> Nonce {
     n
 }
 
-/// From the operating system's generator, never all zero.
+/// A new key from the operating system's generator.
 pub fn random_key() -> [u8; 32] {
-    let mut k = [0; 32];
-    while k == [0; 32] {
-        getrandom::fill(&mut k).expect("OS random number generator unavailable");
-    }
-    k
+    chacha20poly1305::Key::generate_from_rng(&mut os_rng()).into()
 }
 
 #[derive(Debug)]

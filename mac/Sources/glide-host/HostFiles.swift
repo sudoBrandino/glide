@@ -40,6 +40,9 @@ final class SessionFiles: @unchecked Sendable {
     /// Everything sent and received, however it ended (managed sessions: the audit event).
     /// `partial`: only a part of that one file was sent.
     var onAudit: ((_ sent: Bool, _ count: Int, _ bytes: UInt64, _ names: [String], _ partial: Bool) -> Void)?
+    /// What `pull` asks, for tests.
+    var isLocked: () -> Bool = { ScreenLock.isLocked }
+    var pasteboard = NSPasteboard.general
 
     /// `send(message, onSent)`: `onSent` (chunks and clip listings) runs once the bytes left the send queue.
     init(sessionId: Int, viewerName: String, config: HostFileConfig, capsFlags: UInt32? = nil, allowSend: Bool = true,
@@ -121,8 +124,14 @@ final class SessionFiles: @unchecked Sendable {
             return
         }
         DispatchQueue.main.async { [self] in
-            let pb = NSPasteboard.general
-            let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+            // Whoever connects to a locked Mac hasn't unlocked it yet, so what was copied before the
+            // lock isn't theirs to take.
+            guard !isLocked() else {
+                log("pull: this Mac is locked, the copied files weren't sent")
+                engine.send(.pullResult(status: FileStatus.declined, detail: "The other computer is locked"), false)
+                return
+            }
+            let urls = (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
             if urls.isEmpty {
                 log("pull: no files on the pasteboard")
                 engine.send(.pullResult(status: FileStatus.nothing, detail: "No files on the Mac clipboard — copy them in Finder first"), false)

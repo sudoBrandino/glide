@@ -2,14 +2,15 @@
 //! (docs/design/SECURE_DESKTOP.md, "Who checks what"). Without I/O: `win::service` asks Windows and
 //! moves the bytes.
 //!
-//! This is its first part: which screen it is, and taking viewers off the list. There is no helper yet,
-//! so it never gives access to a secure screen.
+//! It also decides when the helper runs in the user's session, and which window's pictures may leave it.
 
-use super::broker::{Allowed, Key, Session};
+use super::broker::{display_name, Allowed, Key, Session};
+use super::helper::View;
 use super::pipe_b::{FromService, Tick, ToService, Was};
+use super::pipe_h::{FromHelper, Text, ToHelper};
 use super::store::List;
-use super::watch::{self, Facts, Notice, Policy};
-use super::wire::{Kind, Screen, Why};
+use super::watch::{self, Facts, Helper, Notice, PastClock, Policy};
+use super::wire::{Access, Input, Kind, Screen, Why};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
@@ -21,6 +22,12 @@ const GONE: Tick = 30_000;
 const LOOK_TIME: Tick = 1000;
 /// So long someone still counts as signed in while Windows gives no answer about them.
 const NO_ANSWER: Tick = 5000;
+/// What the helper saw counts for this long. In ms.
+const VIEW_AGE: Tick = 1000;
+/// A helper that says nothing for so long hangs, or never started. In ms.
+const SILENT: Tick = 5000;
+/// The key at the clock is pressed at most once in this time, whatever the broker says. In ms.
+const PRESS_AGAIN: Tick = 2000;
 /// More sessions than a PC ever has at its screen. A broker that names more is broken.
 const SESSIONS: usize = 16;
 
@@ -34,6 +41,77 @@ struct Watched {
     alive: Tick,
     /// `last_used` was written for this connection.
     noted: bool,
+    /// The helper has to look, by the last look here.
+    needs_helper: bool,
+    /// What only the service can do for the viewer. The next look decides.
+    wish: Option<Wish>,
+    /// Input was dropped, and the viewer hasn't said yet that it knows.
+    dropping: bool,
+    /// The helper has said that no secure screen is up, and nothing has spoken against it since. It belongs to this
+    /// connection, so whatever isn't known here (after a restart, for a new viewer) isn't confirmed.
+    confirmed: bool,
+    /// When something last spoke against it. What the helper saw before that doesn't count.
+    doubt: Tick,
+    /// Since when the service itself sees a secure screen, or the program for one.
+    secure_since: Option<Tick>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wish {
+    /// The sign-in field instead of the clock.
+    SignIn,
+    /// Ctrl+Alt+Del in this window.
+    Attention(u64),
+}
+
+/// The helper that runs now. There is one at most: only one session is at the PC's screen.
+struct Running {
+    session: Session,
+    /// Since when it runs, or when it last said something.
+    heard: Tick,
+    saw: Option<(Tick, View)>,
+    /// The window whose pictures it may send; 0: none. None: it has to be told, whatever it is.
+    showing: Option<u64>,
+    /// The broker still reads the picture of this window; 0: it reads none.
+    reading: u64,
+}
+
+/// When the helper may start again. One that fails at once would otherwise start every second, without end.
+pub struct Restart {
+    began: Tick,
+    next: Tick,
+    pause: Tick,
+}
+
+/// The pause from one start to the next in ms: at first, and at most. A helper that ran for the longest one
+/// before it failed starts with the first one again.
+const PAUSE: (Tick, Tick) = (1000, 30_000);
+
+impl Default for Restart {
+    fn default() -> Self {
+        Restart { began: 0, next: 0, pause: PAUSE.0 }
+    }
+}
+
+impl Restart {
+    pub fn may(&self, now: Tick) -> bool {
+        now >= self.next
+    }
+    pub fn began(&mut self, now: Tick) {
+        (self.began, self.next) = (now, now + PAUSE.0);
+    }
+    /// It couldn't start, ended or hung.
+    pub fn failed(&mut self, now: Tick) {
+        if now.saturating_sub(self.began) >= PAUSE.1 {
+            self.pause = PAUSE.0;
+        }
+        self.next = self.began + self.pause;
+        self.pause = (self.pause * 2).min(PAUSE.1);
+    }
+    /// It did its work, and isn't needed any more.
+    pub fn done(&mut self) {
+        self.pause = PAUSE.0;
+    }
 }
 
 /// What a write to the file has in it that somebody waits for.
@@ -57,11 +135,16 @@ pub struct Service {
     signed_in: BTreeMap<Session, String>,
     /// Those of them that Windows last gave no answer about, and since when.
     unanswered: BTreeMap<Session, Tick>,
+    at_the_screen: Option<Session>,
+    helper: Option<Running>,
+    to_helper: Vec<ToHelper>,
+    /// When the key at the clock was last pressed in a session. Also for a viewer that has gone since.
+    pressed: BTreeMap<Session, Tick>,
 }
 
 impl Service {
     pub fn new(list: List) -> Self {
-        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new() }
+        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new(), at_the_screen: None, helper: None, to_helper: vec![], pressed: BTreeMap::new() }
     }
 
     /// The sessions to look at now and every `LOOK_EVERY`: those with a viewer. Without one, nothing
@@ -114,6 +197,7 @@ impl Service {
         self.watched.clear();
         self.signed_in.clear();
         self.unanswered.clear();
+        self.at_the_screen = None;
         // Its removals stay, but nobody waits for the answers any more.
         self.removals.tickets.clear();
         if let Some(w) = &mut self.writing {
@@ -127,9 +211,13 @@ impl Service {
     /// None: Windows gave no answer, about this session or about all. Then what it said before counts for a few
     /// seconds more (`NO_ANSWER`): one failed question mustn't cut anyone off, and an error that never ends
     /// mustn't keep someone signed in who has gone.
-    pub fn signed_in(&mut self, now: Option<BTreeMap<Session, Option<String>>>, at: Tick) -> Vec<FromService> {
+    pub fn signed_in(&mut self, now: Option<BTreeMap<Session, Option<String>>>, at_the_screen: Option<Session>, at: Tick) -> Vec<FromService> {
         let before = std::mem::take(&mut self.signed_in);
         let since = std::mem::take(&mut self.unanswered);
+        // Forgotten only when Windows itself says that nobody is signed in there any more.
+        if let Some(now) = &now {
+            self.pressed.retain(|s, _| now.contains_key(s));
+        }
         let now = now.unwrap_or_else(|| before.keys().map(|s| (*s, None)).collect());
         for (session, account) in now {
             let account = account.or_else(|| {
@@ -140,10 +228,12 @@ impl Service {
             });
             self.signed_in.extend(account.map(|a| (session, a)));
         }
+        let here = at_the_screen.filter(|_| self.at_the_screen != at_the_screen).map(|session| FromService::AtTheScreen { session });
+        self.at_the_screen = at_the_screen;
         let now = &self.signed_in;
         let gone = before.iter().filter(|(s, a)| now.get(s) != Some(a)).map(|(s, _)| FromService::SignedIn { session: *s, account: None });
         let new = now.iter().filter(|(s, a)| before.get(s) != Some(a)).map(|(s, a)| FromService::SignedIn { session: *s, account: Some(a.clone()) });
-        gone.chain(new).collect()
+        here.into_iter().chain(gone).chain(new).collect()
     }
 
     /// Windows gave no answer about somebody: ask again soon.
@@ -157,7 +247,15 @@ impl Service {
             ToService::Hello { .. } => vec![],
             ToService::Viewer { session, watch, viewer: Some(viewer) } => {
                 if self.watched.len() < SESSIONS || self.watched.contains_key(&session) {
-                    self.watched.insert(session, Watched { watch, viewer, alive: now, noted: false });
+                    // A helper that runs goes on until the next look, which decides.
+                    let needs_helper = self.watched.get(&session).is_some_and(|w| w.needs_helper);
+                    self.watched.insert(session, Watched { watch, viewer, alive: now, noted: false, needs_helper, wish: None, dropping: false, confirmed: false, doubt: now, secure_since: None });
+                }
+                // The new viewer gets a picture from the start, after the next look.
+                if let Some(h) = self.helper.as_mut().filter(|h| h.session == session) {
+                    h.showing = None;
+                    // It starts with nothing dropped.
+                    self.to_helper.push(ToHelper::DropSeen);
                 }
                 vec![]
             }
@@ -173,6 +271,43 @@ impl Service {
                 // Nobody looks at the screen for this viewer, so the broker mustn't rely on what it heard.
                 _ => vec![unwatched(session, watch, now)],
             },
+            ToService::Taken { session, prompt } => {
+                // The answer for an earlier helper's picture has another number.
+                if let Some(h) = self.helper.as_mut().filter(|h| h.session == session && h.reading != 0 && h.reading == prompt) {
+                    h.reading = 0;
+                    self.to_helper.push(ToHelper::Taken);
+                }
+                vec![]
+            }
+            ToService::ShowSignIn { session, watch } => {
+                if let Some(w) = self.watched.get_mut(&session).filter(|w| w.watch == watch) {
+                    w.wish = Some(Wish::SignIn);
+                }
+                vec![]
+            }
+            ToService::Input { session, watch, prompt, at, input } => {
+                let Some(w) = self.watched.get_mut(&session).filter(|w| w.watch == watch && !w.dropping) else { return vec![] };
+                // The latest look found this window, and this viewer may use it. The helper checks what is in front now.
+                if prompt == 0 || !self.helper.as_ref().is_some_and(|h| h.session == session && h.showing == Some(prompt)) {
+                    w.dropping = true;
+                    return vec![FromService::Dropped { session, watch }];
+                }
+                if input == Input::SecureAttention {
+                    w.wish = Some(Wish::Attention(prompt));
+                } else {
+                    self.to_helper.push(ToHelper::Input { prompt, at, input });
+                }
+                vec![]
+            }
+            ToService::DropSeen { session, watch } => {
+                if let Some(w) = self.watched.get_mut(&session).filter(|w| w.watch == watch) {
+                    w.dropping = false;
+                    if self.helper.as_ref().is_some_and(|h| h.session == session) {
+                        self.to_helper.push(ToHelper::DropSeen);
+                    }
+                }
+                vec![]
+            }
             ToService::Remove { ticket, account, viewer } => {
                 let gone = self.list.remove(&account, viewer.as_ref());
                 self.unsaved |= !gone.is_empty();
@@ -196,6 +331,10 @@ impl Service {
     /// Windows announced something. Until the next look, which the caller does right away, the screen
     /// isn't the desktop.
     pub fn notice(&mut self, session: Session, n: Notice, now: Tick) -> Vec<FromService> {
+        // A secure screen can have come and gone between two looks.
+        if let Some(w) = self.watched.get_mut(&session) {
+            (w.confirmed, w.doubt) = (false, now);
+        }
         self.report(session, watch::after(n), now).into_iter().collect()
     }
 
@@ -211,19 +350,145 @@ impl Service {
         }
         // The list counts for the account that Windows names for this session, whatever account the
         // program at the broker's pipe had.
-        let allowed = watch::served(session, f).filter(|a| self.list.find(&w.viewer, a).is_some());
-        if let (Some(account), false) = (allowed, w.noted) {
+        let allowed = watch::served(session, f).and_then(|a| Some((a, self.list.find(&w.viewer, a)?)));
+        if let (Some((account, _)), false) = (allowed, w.noted) {
             w.noted = true;
             self.list.used(account, &w.viewer, seconds);
             // Only for the list of viewers in the settings: no reason to refuse anything.
             self.unsaved = true;
         }
-        let screen = match watch::screen(session, f, policy) {
+        // For whoever sits at the PC.
+        let name = allowed.and_then(|(a, _)| self.list.name(&w.viewer, a)).map(|n| Text::new(&display_name(n)));
+        let saw = self.helper.as_ref().filter(|h| h.session == session).and_then(|h| h.saw).filter(|(t, _)| now.saturating_sub(*t) <= VIEW_AGE);
+        let known = w.confirmed;
+        if watch::secure(f) || watch::served(session, f).is_none() {
+            (w.confirmed, w.doubt) = (false, now);
+        } else if matches!(saw, Some((t, View::Elsewhere { .. })) if t > w.doubt) {
+            w.confirmed = true;
+        }
+        w.secure_since = if watch::secure(f) { w.secure_since.or(Some(at)) } else { None };
+        // No program runs as SYSTEM in the user's session without a reason.
+        w.needs_helper = !w.confirmed && allowed.is_some() && policy.allows();
+        // How long it was elsewhere before that says nothing about the screen that has come since.
+        let view = saw.map(|(t, v)| match (v, w.secure_since) {
+            (View::Elsewhere { for_ms }, Some(since)) => View::Elsewhere { for_ms: for_ms.min(t.saturating_sub(since).try_into().unwrap_or(u32::MAX)) },
+            // Older than the last doubt. (If it were newer, the desktop would be confirmed now.)
+            (View::Elsewhere { .. }, None) => View::Unknown,
+            _ => v,
+        });
+        // The desktop without a doubt is what the service saw itself. Everything else is as old as the older look.
+        let seen_at = if known && w.confirmed { at } else { saw.map_or(at, |(t, _)| t.min(at)) };
+        let helper = if w.confirmed { Helper::NotNeeded } else { Helper::Says(view) };
+        let screen = match watch::screen(session, f, policy, allowed.map(|a| a.1).unwrap_or_default(), helper) {
             _ if now.saturating_sub(at) > LOOK_TIME => Screen::closed(Kind::Other, Why::None),
             s if s.kind == Kind::OtherSession || allowed.is_some() => s,
             _ => Screen::closed(Kind::Other, Why::None),
         };
-        self.report(session, screen, at).into_iter().collect()
+        let says = self.report(session, screen, seen_at).into_iter().collect();
+        // Behind the report: the broker has to know the number before a picture with it comes.
+        let show = if screen.access == Access::None { 0 } else { screen.prompt };
+        if let Some(h) = self.helper.as_mut().filter(|h| h.session == session && h.showing != Some(show)) {
+            h.showing = Some(show);
+            if let Some(name) = name.filter(|_| show != 0) {
+                self.to_helper.push(ToHelper::Viewer(name));
+            }
+            self.to_helper.push(ToHelper::Show(show));
+        }
+        says
+    }
+
+    /// The session that needs the helper now, if one does. Any other that runs has to stop.
+    pub fn needs_helper(&self) -> Option<Session> {
+        self.watched.iter().find(|(_, w)| w.needs_helper).map(|(s, _)| *s)
+    }
+
+    pub fn helper_started(&mut self, session: Session, now: Tick) {
+        self.helper = Some(Running { session, heard: now, saw: None, showing: None, reading: 0 });
+        self.to_helper.clear();
+    }
+
+    pub fn helper_gone(&mut self) {
+        self.helper = None;
+        self.to_helper.clear();
+    }
+
+    /// It has to be ended: it hangs.
+    pub fn helper_hangs(&self, now: Tick) -> bool {
+        self.helper.as_ref().is_some_and(|h| now.saturating_sub(h.heard) > SILENT)
+    }
+
+    /// What the helper says it sees in this session. The service looks itself before it goes to the broker.
+    pub fn view(&self, session: Session) -> Option<View> {
+        self.helper.as_ref().filter(|h| h.session == session).and_then(|h| h.saw).map(|(_, v)| v)
+    }
+
+    pub fn from_helper(&mut self, m: FromHelper, now: Tick) -> Vec<FromService> {
+        let Some(h) = &mut self.helper else { return vec![] };
+        h.heard = now;
+        match m {
+            FromHelper::Saw { at, view } => {
+                h.saw = Some((at, view));
+                vec![]
+            }
+            // The caller writes it to the event log.
+            FromHelper::Stopped(_) => vec![],
+            FromHelper::Picture { prompt, width, height } => {
+                // Only one window's pictures leave, and only for whoever is connected now.
+                match self.watched.get(&h.session).filter(|_| h.showing == Some(prompt) && prompt != 0) {
+                    Some(w) => {
+                        h.reading = prompt;
+                        vec![FromService::Picture { session: h.session, watch: w.watch, prompt, width, height }]
+                    }
+                    None => {
+                        self.to_helper.push(ToHelper::Taken);
+                        vec![]
+                    }
+                }
+            }
+            FromHelper::Dropped => {
+                let session = h.session;
+                if let Some(w) = self.watched.get_mut(&session) {
+                    w.dropping = true;
+                }
+                self.for_viewer(session, |watch| FromService::Dropped { session, watch })
+            }
+            FromHelper::KeyHeld(usage) => {
+                let session = h.session;
+                self.for_viewer(session, |watch| FromService::KeyHeld { session, watch, usage })
+            }
+        }
+    }
+
+    /// What the helper says about input is for the viewer that is connected now.
+    fn for_viewer(&self, session: Session, m: impl Fn(u32) -> FromService) -> Vec<FromService> {
+        self.watched.get(&session).map(|w| m(w.watch)).into_iter().collect()
+    }
+
+    pub fn take_to_helper(&mut self) -> Vec<ToHelper> {
+        std::mem::take(&mut self.to_helper)
+    }
+
+    /// Whether the viewer's wish counts, right after a look at `f` that reported `says`. The sign-in field: the clock
+    /// has to be there now, for this viewer. Ctrl+Alt+Del: the lock screen that it was meant for. Then the caller
+    /// does what Windows wants there.
+    pub fn past_the_clock(&mut self, session: Session, f: &Facts, says: &mut Vec<FromService>, now: Tick) -> Option<PastClock> {
+        let w = self.watched.get_mut(&session)?;
+        let wish = w.wish.take()?;
+        // `look` has just checked session, account, list, policy, permission and lock state.
+        let Some(FromService::Screen { screen, .. }) = says.first() else { return None };
+        let how = match wish {
+            Wish::SignIn => f.clock.filter(|c| screen.why == Why::Clock && *c != PastClock::AtThePc),
+            // Only where Windows lets a service send it.
+            Wish::Attention(prompt) => f.clock.filter(|c| *screen == Screen::open(Kind::Lock, prompt) && *c == PastClock::Attention),
+        };
+        let how = how.filter(|_| self.pressed.get(&session).is_none_or(|t| now.saturating_sub(*t) >= PRESS_AGAIN));
+        if how.is_some() {
+            self.pressed.insert(session, now);
+        } else if wish != Wish::SignIn {
+            w.dropping = true;
+            says.push(FromService::Dropped { session, watch: w.watch });
+        }
+        how
     }
 
     fn report(&self, session: Session, screen: Screen, at: Tick) -> Option<FromService> {
@@ -238,13 +503,25 @@ fn unwatched(session: Session, watch: u32, at: Tick) -> FromService {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::super::store::tests::{entry, KIM, LEE};
-    use super::super::watch::tests::desktop;
+    use super::super::helper::Program;
+    use super::super::watch::{tests::desktop, Programs};
     use super::*;
 
     fn with(viewer: u8) -> (Service, Tick) {
         let t = 100_000;
         let mut s = Service::new(List::with(vec![entry(1, KIM), entry(2, LEE)]));
-        s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([viewer; 32]) }, t);
+        s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([viewer; 32]) }, t - 1000);
+        (s, t)
+    }
+    /// The helper runs, and sees no secure screen.
+    fn clear(s: &mut Service, t: Tick) {
+        s.helper_started(1, t);
+        saw(s, View::Elsewhere { for_ms: 0 }, t);
+    }
+    /// The same, and it isn't needed any more.
+    fn at_the_desktop(viewer: u8) -> (Service, Tick) {
+        let (mut s, t) = with(viewer);
+        clear(&mut s, t);
         (s, t)
     }
 
@@ -258,7 +535,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_desktop_is_reported_for_the_right_viewer_and_account_only() {
-        let (mut s, t) = with(1);
+        let (mut s, t) = at_the_desktop(1);
         assert_eq!(s.sessions(), [1]);
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 99), says(Kind::Desktop));
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 100), says(Kind::Desktop), "every look, not only changes");
@@ -267,7 +544,7 @@ pub(crate) mod tests {
         s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 101);
         assert!(!s.unsaved(), "once per connection");
         assert_eq!(s.look(1, &desktop(1, LEE), Policy::default(), (t, t), 100), says(Kind::Other), "another account");
-        let (mut s, t) = with(2);
+        let (mut s, t) = at_the_desktop(2);
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 99), says(Kind::Other), "allowed for another account");
         assert_eq!(s.look(1, &desktop(3, KIM), Policy::default(), (t, t), 99), says(Kind::OtherSession));
         assert!(!s.unsaved(), "no use");
@@ -276,21 +553,134 @@ pub(crate) mod tests {
 
     #[test]
     fn a_notice_closes_the_desktop_until_the_next_look() {
-        let (mut s, t) = with(1);
+        let (mut s, t) = at_the_desktop(1);
         let f = desktop(1, KIM);
-        s.look(1, &f, Policy::default(), (t, t), 1);
+        assert_eq!(look(&mut s, &f, t), says(Kind::Desktop));
         assert_eq!(s.notice(1, Notice::Locked, t), says(Kind::Lock));
         let locked = Facts { locked: Some(true), ..f.clone() };
         assert_eq!(s.look(1, &locked, Policy::default(), (t, t), 1), says(Kind::Lock));
         assert_eq!(s.notice(1, Notice::Changed, t), says(Kind::Other), "unlocked: not the desktop before the service has looked");
-        assert_eq!(s.look(1, &f, Policy::default(), (t, t), 1), says(Kind::Desktop));
+        assert_eq!(look(&mut s, &f, t), says(Kind::Other), "nor before the helper has");
+        clear(&mut s, t + 1);
+        assert_eq!(look(&mut s, &f, t + 1), says_at(Kind::Desktop, t + 1));
         assert_eq!(s.notice(2, Notice::Locked, t), [], "a session without a viewer");
+    }
+
+    /// The four ways to a "desktop" that the helper hasn't confirmed: each of them once ended there.
+    #[test]
+    fn after_a_restart_the_desktop_needs_the_helper() {
+        // The service that saw the secure screen is gone, and this one finds nothing.
+        let (mut s, t) = with(1);
+        assert_eq!(look(&mut s, &desktop(1, KIM), t), says(Kind::Other));
+        assert_eq!(s.needs_helper(), Some(1));
+        s.helper_started(1, t);
+        saw(&mut s, View::Blocked(Why::OtherWindow), t);
+        assert_eq!(look(&mut s, &desktop(1, KIM), t), says(Kind::Other));
+    }
+
+    #[test]
+    fn every_viewer_starts_unconfirmed() {
+        for gone in 0..4 {
+            let (mut s, t) = at_the_desktop(1);
+            assert_eq!(look(&mut s, &desktop(1, KIM), t), says(Kind::Desktop));
+            let viewer = |viewer: Option<u8>| ToService::Viewer { session: 1, watch: 6, viewer: viewer.map(|v| [v; 32]) };
+            match gone {
+                0 => {} // the next one takes its place
+                1 => drop(s.from_broker(viewer(None), t)),
+                2 => s.broker_gone(),
+                _ => drop(look(&mut s, &desktop(1, KIM), t + GONE + 1)),
+            }
+            let t = t + GONE + 2;
+            s.from_broker(viewer(Some(1)), t);
+            assert_eq!(look(&mut s, &desktop(1, KIM), t), says_at(Kind::Other, t), "{gone}");
+            assert_eq!(s.needs_helper(), Some(1));
+        }
+    }
+
+    #[test]
+    fn a_lock_between_two_looks_counts() {
+        let (mut s, t) = at_the_desktop(1);
+        assert_eq!(look(&mut s, &desktop(1, KIM), t), says(Kind::Desktop));
+        for (n, at) in [(Notice::Locked, t + 1), (Notice::Changed, t + 2)] {
+            s.notice(1, n, at);
+        }
+        assert_eq!(look(&mut s, &desktop(1, KIM), t + 3), says_at(Kind::Other, t), "what the helper saw is older than that");
+        assert_eq!(s.needs_helper(), Some(1));
+        saw(&mut s, View::Elsewhere { for_ms: 0 }, t + 3);
+        assert_eq!(look(&mut s, &desktop(1, KIM), t + 4), says_at(Kind::Desktop, t + 3));
+    }
+
+    #[test]
+    fn what_the_helper_saw_before_the_secure_screen_confirms_nothing() {
+        let (mut s, t) = at_the_desktop(1);
+        // It begins at t and ends at t + 5.
+        s.look(1, &locked(), Policy::default(), (t, t + 5), 1);
+        for at in [t, t + 5] {
+            saw(&mut s, View::Elsewhere { for_ms: 9000 }, at);
+            assert_eq!(look(&mut s, &desktop(1, KIM), t + 6), says_at(Kind::Other, at));
+        }
+        saw(&mut s, View::Elsewhere { for_ms: 9000 }, t + 6);
+        assert_eq!(look(&mut s, &desktop(1, KIM), t + 6), says_at(Kind::Desktop, t + 6));
+        // The same for a prompt: that it was elsewhere for long before `consent.exe` came, says nothing.
+        let prompt = Facts { programs: Some(Programs { prompt: true, lock: false }), ..desktop(1, KIM) };
+        assert_eq!(look(&mut s, &prompt, t + 7), says_at(Kind::Prompt, t + 6));
+        saw(&mut s, View::Elsewhere { for_ms: 9000 }, t + 1006);
+        assert_eq!(look(&mut s, &prompt, t + 1007), says_at(Kind::Prompt, t + 1006));
+        saw(&mut s, View::Elsewhere { for_ms: 9000 }, t + 1007);
+        assert_eq!(look(&mut s, &prompt, t + 1008), says_at(Kind::Desktop, t + 1007));
+    }
+
+    /// Also a session that can't be served now: nobody knows what came up in it meanwhile.
+    #[test]
+    fn a_session_away_from_the_screen_is_confirmed_anew() {
+        for away in [Facts { at_the_screen: Some(2), ..desktop(1, KIM) }, Facts { account: None, ..desktop(1, KIM) }, Facts { remote: true, ..desktop(1, KIM) }] {
+            let (mut s, t) = at_the_desktop(1);
+            look(&mut s, &desktop(1, KIM), t);
+            look(&mut s, &away, t + 1);
+            assert_eq!(look(&mut s, &desktop(1, KIM), t + 2), says_at(Kind::Other, t));
+        }
+    }
+
+    /// Without the policy no helper may run. Then the service's own look has to do, or a managed PC could never be used.
+    #[test]
+    fn the_policy_leaves_the_desktop_to_the_service() {
+        let (mut s, t) = with(1);
+        let off = Policy { secure_screens: Some(0), managed: false };
+        assert_eq!(s.look(1, &desktop(1, KIM), off, (t, t), 1), says(Kind::Desktop));
+        assert_eq!(s.needs_helper(), None);
+        assert_eq!(look(&mut s, &desktop(1, KIM), t), says(Kind::Other), "when it is allowed again, the helper has to look");
+    }
+
+    #[test]
+    fn a_helper_that_fails_waits_longer_each_time() {
+        let (mut r, mut t, mut waits) = (Restart::default(), 5000, vec![]);
+        for _ in 0..8 {
+            assert!(r.may(t));
+            r.began(t);
+            r.failed(t + 10);
+            let next = (t..).step_by(500).find(|n| r.may(*n)).unwrap();
+            waits.push((next - t) / 1000);
+            t = next;
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30]);
+        // It ran for long, or did its work: from the beginning.
+        r.began(t);
+        r.failed(t + PAUSE.1);
+        assert!(r.may(t + PAUSE.1));
+        r.began(t);
+        r.failed(t + 10);
+        assert!(!r.may(t + 1999) && r.may(t + 2000));
+        r.done();
+        r.began(t);
+        assert!(!r.may(t + 999), "also after one that did its work");
+        r.failed(t + 10);
+        assert!(r.may(t + 1000));
     }
 
     /// The report carries the time from before the look, and one that took too long says nothing.
     #[test]
     fn a_slow_look_is_not_the_screen_now() {
-        let (mut s, t) = with(1);
+        let (mut s, t) = at_the_desktop(1);
         let mut look = |took| s.look(1, &desktop(1, KIM), Policy::default(), (t, t + took), 1);
         assert_eq!(look(LOOK_TIME), says(Kind::Desktop));
         assert_eq!(look(LOOK_TIME + 1), says(Kind::Other));
@@ -301,13 +691,17 @@ pub(crate) mod tests {
         let (mut s, t) = with(1);
         let is = |all: &[(Session, Option<&str>)]| Some(all.iter().map(|(s, a)| (*s, a.map(String::from))).collect::<BTreeMap<_, _>>());
         let tells = |session, account: Option<&str>| FromService::SignedIn { session, account: account.map(String::from) };
-        let (kim, lee) = (Some(KIM), Some(LEE));
-        assert_eq!(s.signed_in(is(&[(1, kim)]), t), [tells(1, kim)]);
-        assert_eq!(s.signed_in(is(&[(1, kim)]), t), []);
-        assert_eq!(s.signed_in(is(&[(1, kim), (2, lee)]), t), [tells(2, lee)]);
-        assert_eq!(s.signed_in(is(&[(1, lee), (3, kim)]), t), [tells(1, None), tells(2, None), tells(1, lee), tells(3, kim)]);
+        let (kim, lee, here) = (Some(KIM), Some(LEE), |session| FromService::AtTheScreen { session });
+        assert_eq!(s.signed_in(is(&[(1, kim)]), Some(1), t), [here(1), tells(1, kim)]);
+        assert_eq!(s.signed_in(is(&[(1, kim)]), Some(1), t), []);
+        assert_eq!(s.signed_in(is(&[(1, kim), (2, lee)]), None, t), [tells(2, lee)]);
+        // Windows doesn't say who it is: nothing changes yet, and nobody new is there.
+        assert_eq!(s.signed_in(is(&[(1, None), (2, lee), (5, None)]), Some(2), t), [here(2)]);
+        assert_eq!(s.signed_in(is(&[(1, lee), (3, kim)]), Some(2), t), [tells(1, None), tells(2, None), tells(1, lee), tells(3, kim)]);
+        // It says nothing about anyone, but who is at the screen.
+        assert_eq!(s.signed_in(None, Some(3), t), [here(3)]);
         s.broker_gone();
-        assert_eq!(s.signed_in(is(&[(3, kim)]), t), [tells(3, kim)], "a new broker knows nothing");
+        assert_eq!(s.signed_in(is(&[(3, kim)]), Some(3), t), [here(3), tells(3, kim)], "a new broker knows nothing");
     }
 
     #[test]
@@ -317,31 +711,37 @@ pub(crate) mod tests {
         // About one session, and about all of them.
         for (nothing, out) in [(is(&[(1, None), (2, Some(LEE)), (7, None)]), vec![gone(1)]), (None, vec![gone(1), gone(2)])] {
             let (mut s, t) = with(1);
-            s.signed_in(is(&[(1, Some(KIM)), (2, Some(LEE))]), t);
+            s.signed_in(is(&[(1, Some(KIM)), (2, Some(LEE))]), None, t);
             assert!(!s.unanswered());
-            assert_eq!(s.signed_in(nothing.clone(), t + 1), []);
+            assert_eq!(s.signed_in(nothing.clone(), None, t + 1), []);
             assert!(s.unanswered());
             // An answer in between: it starts from the beginning.
-            assert_eq!(s.signed_in(is(&[(1, Some(KIM)), (2, Some(LEE))]), t + NO_ANSWER), []);
+            assert_eq!(s.signed_in(is(&[(1, Some(KIM)), (2, Some(LEE))]), None, t + NO_ANSWER), []);
             assert!(!s.unanswered());
             let t = t + 2 * NO_ANSWER;
-            assert_eq!(s.signed_in(nothing.clone(), t), []);
-            assert_eq!(s.signed_in(nothing.clone(), t + NO_ANSWER - 1), []);
-            assert_eq!(s.signed_in(nothing.clone(), t + NO_ANSWER), out);
-            assert_eq!(s.signed_in(nothing, t + NO_ANSWER + 1), []);
+            assert_eq!(s.signed_in(nothing.clone(), None, t), []);
+            assert_eq!(s.signed_in(nothing.clone(), None, t + NO_ANSWER - 1), []);
+            assert_eq!(s.signed_in(nothing.clone(), None, t + NO_ANSWER), out);
+            assert_eq!(s.signed_in(nothing, None, t + NO_ANSWER + 1), []);
             assert!(!s.unanswered(), "nobody is left to ask about");
             // Signed out for sure: at once.
-            s.signed_in(is(&[(2, Some(LEE))]), t);
-            assert_eq!(s.signed_in(is(&[]), t), [gone(2)]);
+            s.signed_in(is(&[(2, Some(LEE))]), None, t);
+            assert_eq!(s.signed_in(is(&[]), None, t), [gone(2)]);
         }
     }
 
     #[test]
     fn a_new_connection_hears_the_screen_again() {
-        let (mut s, t) = with(1);
-        s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 1);
+        let (mut s, t) = at_the_desktop(1);
+        look(&mut s, &desktop(1, KIM), t);
         s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([1; 32]) }, t);
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 1), says(Kind::Desktop));
+        assert_eq!(s.needs_helper(), None, "one that was confirmed needed none");
+        clear(&mut s, t + 1);
+        assert_eq!(look(&mut s, &desktop(1, KIM), t + 1), says_at(Kind::Desktop, t + 1));
+        // One that runs isn't ended for the new viewer.
+        look(&mut s, &locked(), t + 2);
+        s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([1; 32]) }, t + 2);
+        assert_eq!(s.needs_helper(), Some(1));
     }
 
     #[test]
@@ -380,8 +780,8 @@ pub(crate) mod tests {
 
     #[test]
     fn removing_counts_at_once_and_for_one_account() {
-        let (mut s, t) = with(1);
-        s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 1);
+        let (mut s, t) = at_the_desktop(1);
+        look(&mut s, &desktop(1, KIM), t);
         s.write();
         s.written(DONE);
         let one = |account: &str| ToService::Remove { ticket: 7, account: account.into(), viewer: Some([1; 32]) };
@@ -449,5 +849,240 @@ pub(crate) mod tests {
         let (mut s, t) = with(1);
         let refused = (0..1000).filter(|n| s.from_broker(remove(*n, LEE), t) == [answer(*n, Was::NotSaved)]).count();
         assert_eq!(refused, 1000 - REMOVALS);
+    }
+
+    const LOCK: View = View::Open { program: Program::Lock, pid: 5, prompt: 9 };
+
+    fn locked() -> Facts {
+        Facts { locked: Some(true), clock: Some(PastClock::AnyKey), ..desktop(1, KIM) }
+    }
+    fn field() -> Facts {
+        Facts { programs: Some(Programs { prompt: false, lock: true }), confirmed: Some((Program::Lock, 5)), ..locked() }
+    }
+    fn look(s: &mut Service, f: &Facts, t: Tick) -> Vec<FromService> {
+        s.look(1, f, Policy::default(), (t, t), 1)
+    }
+    fn saw(s: &mut Service, view: View, t: Tick) {
+        assert_eq!(s.from_helper(FromHelper::Saw { at: t, view }, t), []);
+    }
+    fn screen_at(screen: Screen, at: Tick) -> Vec<FromService> {
+        vec![FromService::Screen { session: 1, watch: 6, at, screen }]
+    }
+
+    #[test]
+    fn the_helper_runs_only_while_it_is_needed() {
+        let (mut s, t) = at_the_desktop(1);
+        look(&mut s, &desktop(1, KIM), t);
+        assert_eq!(s.needs_helper(), None, "only the desktop");
+        look(&mut s, &locked(), t);
+        assert_eq!(s.needs_helper(), Some(1));
+        s.helper_started(1, t);
+        saw(&mut s, LOCK, t);
+        // Unlocked. What is still on the secure desktop, only the helper knows.
+        assert_eq!(look(&mut s, &desktop(1, KIM), t), says(Kind::Other));
+        assert_eq!(s.needs_helper(), Some(1));
+        let t = t + 1;
+        saw(&mut s, View::Elsewhere { for_ms: 0 }, t);
+        assert_eq!(look(&mut s, &desktop(1, KIM), t), says_at(Kind::Desktop, t));
+        assert_eq!(s.needs_helper(), None);
+        s.helper_gone();
+        assert_eq!(look(&mut s, &desktop(1, KIM), t), says_at(Kind::Desktop, t), "and it stays that way");
+        // A program on the secure desktop that nobody knows: the way back is not to connect again.
+        look(&mut s, &locked(), t);
+        s.helper_started(1, t);
+        for gap in [Some(None), None] {
+            saw(&mut s, View::Blocked(Why::OtherWindow), t);
+            assert_eq!(look(&mut s, &desktop(1, KIM), t), says_at(Kind::Other, t));
+            match gap {
+                Some(viewer) => drop(s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer }, t)),
+                None => s.broker_gone(),
+            }
+            s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([1; 32]) }, t);
+            look(&mut s, &Facts { account: None, ..desktop(1, KIM) }, t);
+            assert_eq!(look(&mut s, &desktop(1, KIM), t), says_at(Kind::Other, t));
+            assert_eq!(s.needs_helper(), Some(1));
+        }
+        let t = t + 1;
+        saw(&mut s, View::Elsewhere { for_ms: 0 }, t);
+        assert_eq!(look(&mut s, &desktop(1, KIM), t), says_at(Kind::Desktop, t));
+        s.helper_gone();
+        // Not for somebody who isn't allowed, or when the policy forbids it.
+        for (what, f, p) in [
+            ("another account", Facts { locked: Some(true), ..desktop(1, LEE) }, Policy::default()),
+            ("another session", Facts { at_the_screen: Some(2), ..locked() }, Policy::default()),
+            ("the policy", locked(), Policy { secure_screens: Some(0), managed: false }),
+        ] {
+            look(&mut s, &locked(), t);
+            assert_eq!(s.needs_helper(), Some(1));
+            s.look(1, &f, p, (t, t), 1);
+            assert_eq!(s.needs_helper(), None, "{what}");
+        }
+        look(&mut s, &locked(), t);
+        s.from_broker(ToService::Viewer { session: 1, watch: 7, viewer: None }, t);
+        assert_eq!(s.needs_helper(), None, "nobody is there any more");
+    }
+
+    #[test]
+    fn a_helper_that_says_nothing_opens_nothing() {
+        let (mut s, t) = with(1);
+        look(&mut s, &field(), t);
+        s.helper_started(1, t);
+        assert_eq!(look(&mut s, &desktop(1, KIM), t), says(Kind::Other), "it has never looked");
+        saw(&mut s, LOCK, t);
+        let see = Screen::open(Kind::Lock, 9);
+        assert_eq!(look(&mut s, &field(), t + VIEW_AGE), screen_at(see, t), "as old as what the helper saw");
+        assert_eq!(look(&mut s, &field(), t + VIEW_AGE + 1), says_at(Kind::Lock, t + VIEW_AGE + 1));
+        assert!(!s.helper_hangs(t + SILENT) && s.helper_hangs(t + SILENT + 1));
+        // One of another session says nothing about this one.
+        s.helper_started(2, t);
+        saw(&mut s, View::Elsewhere { for_ms: 0 }, t);
+        assert_eq!(look(&mut s, &desktop(1, KIM), t), says(Kind::Other));
+    }
+
+    /// The one of `with(1)`, for the line at the top.
+    fn mac() -> ToHelper {
+        ToHelper::Viewer(Text::new("Mac 1"))
+    }
+
+    #[test]
+    fn pictures_of_one_window_for_one_viewer() {
+        let (mut s, t) = with(1);
+        look(&mut s, &field(), t);
+        s.helper_started(1, t);
+        saw(&mut s, LOCK, t);
+        let picture = |prompt| FromHelper::Picture { prompt, width: 1366, height: 768 };
+        assert_eq!((s.from_helper(picture(9), t), s.take_to_helper()), (vec![], vec![ToHelper::Taken]), "nobody asked for it");
+        look(&mut s, &field(), t);
+        assert_eq!(s.take_to_helper(), [mac(), ToHelper::Show(9)]);
+        look(&mut s, &field(), t);
+        assert_eq!(s.take_to_helper(), [], "once");
+        assert_eq!(s.from_helper(picture(9), t), [FromService::Picture { session: 1, watch: 6, prompt: 9, width: 1366, height: 768 }]);
+        for other in [ToService::Taken { session: 1, prompt: 8 }, ToService::Taken { session: 2, prompt: 9 }] {
+            s.from_broker(other, t);
+            assert_eq!(s.take_to_helper(), [], "somebody else's picture");
+        }
+        s.from_broker(ToService::Taken { session: 1, prompt: 9 }, t);
+        s.from_broker(ToService::Taken { session: 1, prompt: 9 }, t);
+        assert_eq!(s.take_to_helper(), [ToHelper::Taken]);
+        // A new connection gets a whole picture of the same window.
+        s.from_broker(ToService::Viewer { session: 1, watch: 7, viewer: Some([1; 32]) }, t);
+        look(&mut s, &field(), t);
+        assert_eq!(s.take_to_helper(), [ToHelper::DropSeen, mac(), ToHelper::Show(9)]);
+        // One that may not see it: the helper hears that too, whatever it was told before.
+        s.from_broker(ToService::Viewer { session: 1, watch: 8, viewer: Some([9; 32]) }, t);
+        look(&mut s, &field(), t);
+        assert_eq!(s.take_to_helper(), [ToHelper::DropSeen, ToHelper::Show(0)]);
+        s.from_broker(ToService::Viewer { session: 1, watch: 7, viewer: Some([1; 32]) }, t);
+        look(&mut s, &field(), t);
+        assert_eq!(s.take_to_helper(), [ToHelper::DropSeen, mac(), ToHelper::Show(9)]);
+        // The service can't confirm the program any more.
+        look(&mut s, &Facts { confirmed: None, ..field() }, t);
+        assert_eq!(s.take_to_helper(), [ToHelper::Show(0)]);
+        assert_eq!((s.from_helper(picture(9), t), s.take_to_helper()), (vec![], vec![ToHelper::Taken]));
+    }
+
+    #[test]
+    fn input_goes_to_the_window_that_was_found_last() {
+        let (mut s, t) = with(1);
+        let input = Input::KeyPress { usage: 4, modifiers: 0 };
+        let give = |s: &mut Service, watch, prompt| s.from_broker(ToService::Input { session: 1, watch, prompt, at: t, input }, t);
+        let seen = |s: &mut Service, watch| drop(s.from_broker(ToService::DropSeen { session: 1, watch }, t));
+        let dropped = |watch| vec![FromService::Dropped { session: 1, watch }];
+        assert_eq!(give(&mut s, 6, 9), dropped(6), "no helper");
+        seen(&mut s, 6);
+        look(&mut s, &field(), t);
+        s.helper_started(1, t);
+        saw(&mut s, LOCK, t);
+        assert_eq!(give(&mut s, 6, 9), dropped(6), "the service hasn't looked yet");
+        look(&mut s, &field(), t);
+        s.take_to_helper();
+        // The window is there now, but more can be on its way behind the first one.
+        assert_eq!((give(&mut s, 6, 9), s.take_to_helper()), (vec![], vec![]), "nothing behind a missing letter");
+        seen(&mut s, 5);
+        assert_eq!((give(&mut s, 6, 9), s.take_to_helper()), (vec![], vec![]), "said by the connection before");
+        seen(&mut s, 6);
+        assert_eq!(give(&mut s, 6, 9), []);
+        assert_eq!(s.take_to_helper(), [ToHelper::DropSeen, ToHelper::Input { prompt: 9, at: t, input }]);
+        assert_eq!((give(&mut s, 5, 9), s.take_to_helper()), (vec![], vec![]), "the connection before");
+        // The helper drops one.
+        assert_eq!(s.from_helper(FromHelper::Dropped, t), dropped(6));
+        assert_eq!((give(&mut s, 6, 9), s.take_to_helper()), (vec![], vec![]));
+        // A new connection starts anew, but only after a look.
+        s.from_broker(ToService::Viewer { session: 1, watch: 7, viewer: Some([1; 32]) }, t);
+        assert_eq!(give(&mut s, 7, 9), dropped(7));
+        seen(&mut s, 7);
+        look(&mut s, &field(), t);
+        assert_eq!(give(&mut s, 7, 9), []);
+        assert_eq!(s.from_helper(FromHelper::KeyHeld(0x28), t), [FromService::KeyHeld { session: 1, watch: 7, usage: 0x28 }]);
+        // A viewer that may not use the lock screen.
+        s.from_broker(ToService::Viewer { session: 1, watch: 8, viewer: Some([9; 32]) }, t);
+        look(&mut s, &field(), t);
+        assert_eq!(give(&mut s, 8, 9), dropped(8));
+        s.from_broker(ToService::Viewer { session: 1, watch: 8, viewer: None }, t);
+        assert_eq!(s.from_helper(FromHelper::Dropped, t), [], "nobody to tell");
+    }
+
+    #[test]
+    fn ctrl_alt_del_only_where_windows_lets_a_service_send_it() {
+        let ask = |s: &mut Service, prompt| s.from_broker(ToService::Input { session: 1, watch: 6, prompt, at: 0, input: Input::SecureAttention }, 0);
+        for (what, clock, after, good) in [
+            ("allowed", Some(PastClock::Attention), LOCK, true),
+            ("not needed", Some(PastClock::AnyKey), LOCK, false),
+            ("only at the PC", Some(PastClock::AtThePc), LOCK, false),
+            ("Windows doesn't say", None, LOCK, false),
+            ("another window meanwhile", Some(PastClock::Attention), View::Open { program: Program::Lock, pid: 5, prompt: 10 }, false),
+        ] {
+            let (mut s, t) = with(1);
+            look(&mut s, &field(), t);
+            s.helper_started(1, t);
+            saw(&mut s, LOCK, t);
+            look(&mut s, &field(), t);
+            s.take_to_helper();
+            assert_eq!(ask(&mut s, 9), []);
+            saw(&mut s, after, t);
+            let f = Facts { clock, ..field() };
+            let mut says = look(&mut s, &f, t);
+            let how = s.past_the_clock(1, &f, &mut says, t);
+            assert_eq!(how, good.then_some(PastClock::Attention), "{what}");
+            assert_eq!(says[1..], if good { vec![] } else { vec![FromService::Dropped { session: 1, watch: 6 }] }, "{what}");
+            assert!(!s.take_to_helper().iter().any(|m| matches!(m, ToHelper::Input { .. })), "the helper never gets it");
+        }
+    }
+
+    #[test]
+    fn past_the_clock_only_when_it_is_there() {
+        let (mut s, t) = with(1);
+        let ask = |s: &mut Service, watch| drop(s.from_broker(ToService::ShowSignIn { session: 1, watch }, t));
+        let press = |s: &mut Service, f: &Facts, t| {
+            let mut says = look(s, f, t);
+            s.past_the_clock(1, f, &mut says, t)
+        };
+        look(&mut s, &locked(), t);
+        s.helper_started(1, t);
+        saw(&mut s, View::Elsewhere { for_ms: 0 }, t);
+        assert_eq!(press(&mut s, &locked(), t), None, "nobody asked");
+        ask(&mut s, 5);
+        assert_eq!(press(&mut s, &locked(), t), None, "the connection before");
+        for f in [desktop(1, KIM), Facts { clock: Some(PastClock::AtThePc), ..locked() }, Facts { clock: None, ..locked() }, Facts { account: Some(LEE.into()), ..locked() }] {
+            ask(&mut s, 6);
+            assert_eq!(press(&mut s, &f, t), None, "{f:?}");
+            assert_eq!(press(&mut s, &locked(), t), None, "a wish doesn't wait for a better moment");
+        }
+        // The answers above ended the need for a helper; it still says what it sees.
+        ask(&mut s, 6);
+        assert_eq!(press(&mut s, &locked(), t), Some(PastClock::AnyKey));
+        // Its own limit: a new connection starts the broker's again.
+        s.from_broker(ToService::Viewer { session: 1, watch: 7, viewer: Some([1; 32]) }, t);
+        ask(&mut s, 7);
+        saw(&mut s, View::Elsewhere { for_ms: 0 }, t + PRESS_AGAIN - 1);
+        assert_eq!(press(&mut s, &locked(), t + PRESS_AGAIN - 1), None);
+        ask(&mut s, 7);
+        saw(&mut s, View::Elsewhere { for_ms: 0 }, t + PRESS_AGAIN);
+        let attention = Facts { clock: Some(PastClock::Attention), ..locked() };
+        assert_eq!(press(&mut s, &attention, t + PRESS_AGAIN), Some(PastClock::Attention));
+        // The field is there already.
+        saw(&mut s, LOCK, t + 9000);
+        ask(&mut s, 7);
+        assert_eq!(press(&mut s, &field(), t + 9000), None);
     }
 }

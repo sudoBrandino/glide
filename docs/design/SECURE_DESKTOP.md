@@ -92,24 +92,49 @@ allowed list, and turns pixels into H.264 with Windows' software encoder.
 
 **Service.** Accepts connections from the broker only. It reads the policy and permissions itself instead
 of taking the broker's word. It checks the session, starts the helper, and stops it when the secure
-screen goes away, the session changes or the broker goes quiet. While no allowed Mac is at a secure
-screen, no Glide process runs as SYSTEM in the user's session.
+screen goes away, the session changes or the broker goes quiet. Its service entry lists four privileges:
+`SeTcbPrivilege` to ask for the user's token, `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege` to
+start a program with another token, and `SeChangeNotifyPrivilege`. A Glide process runs as SYSTEM in the user's
+session only while an allowed Mac is connected and the desktop isn't confirmed: for a moment after the Mac
+connects, and after that while a secure screen is up.
 
 **Which screen it is,** the service and the helper find out themselves, because the Mac opens the normal
 session on the word "desktop". While an allowed Mac is connected, the service checks at least four times a
 second whether that session is locked, and whether `consent.exe` or `LogonUI.exe` runs in it. If so, it
 starts the helper, which sees the desktop itself. The broker reports the desktop only if the service finds
-neither, or the helper sees that the normal desktop is back. What the agent says never counts for that, and
+neither and the helper has confirmed it, or if the helper sees the normal desktop beside a prompt's program. What the agent says never counts for that, and
 if a check fails, the screen counts as unknown. The service reports every look, not only changes, and the
 broker takes a report that is older than two seconds as "unknown": a service that hangs leaves no old "desktop"
-standing while a prompt opens. The age counts from before the service began to look, on a clock that both see,
+standing while a prompt opens. The age counts from before the service began to look, or from the helper's look if
+the answer rests on that and it is older, on a clock that both see,
 and a look that took more than a second says "unknown" itself. Writing to the disk has its own thread, so a slow
 disk doesn't stop the looking.
 *(CI in stage 2.)*
 
 The two program names can miss another program on the secure desktop. So the helper checks the name of the desktop
-itself before anything can be typed, and a program there that it doesn't know makes the screen unknown, never the
-desktop. *(Part 2.)*
+itself, and a program there that it doesn't know makes the screen closed, never the desktop. What the helper says
+counts for one second. How it is put together:
+
+| Service finds | Helper sees | The Mac gets |
+|---|---|---|
+| nothing, and the desktop is confirmed | isn't running | the desktop |
+| nothing, and it isn't confirmed | the normal desktop, since the last doubt | the desktop, and now it is confirmed |
+| nothing, and it isn't confirmed | anything else, or nothing yet | unknown |
+| `consent.exe` | its prompt | a prompt |
+| `consent.exe` | the normal desktop, for a second | the desktop. Windows can be set to show prompts there, and then they belong to the ordinary Glide |
+| locked | the sign-in screen | the lock screen, with a picture |
+| locked | the normal desktop | the lock screen with its clock, no picture |
+| locked or `consent.exe` | a program that isn't expected there, or the service can't confirm it | closed, without a picture |
+| nothing, but the policy forbids the feature | mustn't run | the desktop, on the service's look alone |
+
+**The desktop needs the helper's word once for each connection**, and again after every doubt. A doubt is a secure
+screen or its program, a session that can't be served at that moment, and any notice from Windows about the session:
+a lock and an unlock can both fit between two looks. Only what the helper saw after the last doubt confirms the
+desktop. The confirmation is kept in memory with the connection. So after a restart of the service, and for every new
+or returning Mac, the desktop is unconfirmed until the helper has looked, which takes a fraction of a second.
+Where the policy forbids the feature, no helper may run, and "unknown" would block ordinary sessions on such a PC.
+Only an administrator can set it.
+*(CI in stage 2.)*
 
 **A locked session never counts as the desktop**, whatever the helper sees: Windows draws the lock screen's
 clock on the normal desktop. If the broker reported the desktop then, the first keys of a password typed at
@@ -119,6 +144,11 @@ the clock would go through the ordinary Glide.
 (`SeChangeNotifyPrivilege` stays). That is tidiness, not a boundary: it still has the SYSTEM identity,
 and whoever takes it over has SYSTEM. It copies the screen with GDI at a low rate rather than Desktop
 Duplication, so no graphics driver loads into a SYSTEM process. A prompt or lock screen barely moves.
+The service starts it with the two handles that it needs and no other, in a job that ends with the service, and
+with Windows' switch against programs that hook into others. It also takes its own service SID out of the token,
+because that SID opens the broker's process (below). A helper that says nothing for five seconds is ended, and a
+new one takes its place. If helpers go on failing, the pause from one start to the next doubles, up to 30 seconds. The
+event log names each reason once.
 *(Colours with HDR on: real PC. Desktop Duplication, which Microsoft documents for this, would bring the
 graphics driver into SYSTEM, so it needs a new review first.)*
 
@@ -199,6 +229,8 @@ and pass them on later: signs of life to keep the PC unlocked, or a password wit
 - After a secure screen, the keyboard needs the same second without a key before it works on the desktop.
 - On a connection with more than about a second of delay, input is then dropped too. The Mac says that
   the connection is too slow for this screen, instead of losing keys silently.
+- Pictures don't cause that delay themselves: the broker sends the next one only when the Mac has the one before.
+  On a slow connection the Mac gets fewer pictures, and its input still arrives in time.
 
 **What malware on the PC can still do:**
 - It sees when each sealed message passes and how large it is. From that it can estimate how long a password
@@ -245,6 +277,19 @@ as one.
 A window can still change between the helper's check and the input reaching it. Prompt numbers and the
 waiting times make that hard to use, but don't exclude it.
 
+**Nothing arrives late, and nothing behind a missing letter:**
+- The broker marks each input with the time at which it passed it on, on the PC's own clock. The helper drops what
+  is older than a second when its turn comes: it waited behind something that hung.
+- Whoever drops an input, broker, service or helper, drops everything after it until the Mac has said that it
+  knows (`DropSeen`), a quiet pause later.
+- **A broker that hangs needs no extra sign of life for typing.** The Mac notices only after 15 seconds that the
+  connection is dead, and shows its last picture until then. That is safe on the PC's side: every input carries a
+  challenge that the broker itself sent at most two seconds before, by its own clock, so what waited in the pipe
+  is dropped when it goes on. If its last word was "desktop", malware gains nothing by holding the connection
+  back: it can draw a false lock screen on the real desktop anyway, and that has no lock frame either.
+- But the Mac must not lose letters without a word. So on a secure screen it sends nothing if its newest challenge
+  is older than two seconds. It says that something didn't arrive, and waits for a quiet pause.
+
 **Between processes:**
 - Who is at the other end is read from its **token**, never from a pipe's process ID, which a program can
   fake ([Project Zero](https://projectzero.google/2019/09/windows-exploitation-tricks-spoofing.html)). A
@@ -253,12 +298,13 @@ waiting times make that hard to use, but don't exclude it.
   connects without a pause can't keep the real agent out. The service tells the broker who is signed in. The
   broker also checks session and account in the client's token, and takes neither from a message. It rejects
   remote clients and limits size and rate. A session has at most four connections and one allowed Mac at a
-  time. The commands are listed below.
+  time. A connection that ends has three seconds to read what is left. The commands are listed below.
 - **The names of these pipes are 16 numbered places.** The broker takes them all when it starts, before it
   lets anybody in, and keeps them while it runs. With the session's number in the name, another user could
   take the name before that session is there. A program tries all 16: only its own lets it in, and it counts
   only if the broker's account owns it. When someone signs out, the broker cuts off everyone at that place
-  before anyone else can get it. If more than 16 are signed in, the last ones wait for a free place.
+  before anyone else can get it. If more than 16 are signed in, the last ones wait for a free place, but the
+  session at the PC's screen comes first: only that one has anything to show.
 - **When Windows gives no answer about who is signed in,** its last one counts for five seconds more. After that
   the person counts as gone, so an error that never ends keeps nobody signed in.
 - **A program that takes a name before the broker starts** only takes that place away; the others work. If all
@@ -277,6 +323,11 @@ waiting times make that hard to use, but don't exclude it.
   and the service repeats it. A report for the Mac before, or one that was on its way when the Mac changed,
   says nothing. Until the service has looked for this one, the screen is unknown.
 - The set-up window talks to the service over a third pipe that accepts elevated administrators only.
+- **The broker's process can be opened by the service alone,** and only to pass a handle to it. The broker sets that
+  itself when it starts, for the SID of the service `GlideSecure`: whoever may copy handles can take over the whole
+  process, so SYSTEM in general doesn't get this right. Administrators with the debug privilege can always do it.
+  The service learns the broker's process number from Windows' service manager, not from the pipe, and asks again
+  when it has the process open.
 - Shared memory has no name. The service hands its handle to the two processes that need it, and gives
   it an access list when creating it: the broker may only read. Without a list, a read-only handle
   [can be reopened for writing](https://projectzero.google/2014/10/did-man-with-no-name-feel-insecure.html).
@@ -326,7 +377,7 @@ What else the lock screen offers:
 | Network | use it only if `LogonUI.exe` draws it |
 | Accessibility: Magnifier, Narrator, on-screen keyboard | open the menu with a click, but nothing in it. They are programs of their own: picture and input stop while one has a window there. Someone who needs them at the PC keeps them, and the Mac waits |
 | "I forgot my PIN" | the link itself, but nothing in the window it opens, if that is another program |
-| Lock picture (clock) before the password field | seen in a VM with Windows Server 2025: it is on the *normal* desktop, and `LockApp.exe` runs. The user's programs can open that desktop, so the ordinary Glide takes it for the desktop. `Winlogon` is up for up to a second while Windows locks, and again from the password field on. The broker must not report the desktop then: a locked session never counts as one. How the Mac gets past the clock is for stage 2 to settle. *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
+| Lock picture (clock) before the password field | seen in a VM with Windows Server 2025: it is on the *normal* desktop, and `LockApp.exe` runs. The user's programs can open that desktop, so the ordinary Glide takes it for the desktop. `Winlogon` is up for up to a second while Windows locks, and again from the password field on. The broker must not report the desktop then: a locked session never counts as one. The Mac gets past it with `ShowSignIn` ([Getting past the clock](#stage-2-in-parts)). *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
 
 Rule for all of them: a window that isn't `LogonUI.exe`'s gets neither picture nor input.
 
@@ -386,8 +437,10 @@ A Mac can only be allowed by someone at the PC. A Mac that may answer prompts co
 programs as an administrator, so it can do whatever an administrator can.
 
 **While it is used**, the helper shows a line at the top of the secure screen: "*Studio Mac* is
-controlling this screen through Glide". It doesn't take clicks. *This computer* lists the allowed Macs
-and when each was last used.
+controlling this screen through Glide". It is there from the first picture that the Mac gets, and while it isn't up,
+the helper gives no input to the window. Clicks go through it. The name is the one from the list of allowed Macs,
+so it comes from the service and not from the agent. *This computer* lists the allowed Macs and when each was last
+used.
 
 **Turning it off** takes one click and no administrator: for one Mac, or altogether (R7). Uninstalling
 Glide removes the services, key and list.
@@ -718,6 +771,8 @@ program there, and the Mac then has neither picture nor input until that program
 
 **3. Keys must not stay held.**
 - The helper sends a key with its modifiers, press and release, in one call.
+- **Caps Lock** of the PC would turn a password around. The helper switches it off before a key and on again
+  before Enter or a click, or when the window goes. The ordinary Glide presses no lock key while the PC is locked.
 - Before it accepts input for a new prompt number, it releases all modifiers. In CI a held Alt didn't
   reach the next prompt anyway, but that isn't documented.
 - If a key is still down as the screen closes, the helper names it to the broker, and the broker to the
@@ -755,7 +810,7 @@ stays behind the build switch that keeps the feature out of releases.
 | Part | Contents | Needs |
 |---|---|---|
 | 2.1 | `glide-secure.exe` with service and broker: pipes and who may use them, key and list, session and lock state, machine policy, version check | |
-| 2.2 | Helper for the lock screen: picture, input, prompt numbers, window checks for `LogonUI.exe` | 2.1 |
+| 2.2 | Helper for the lock screen, in two PRs. First: which window is there, the picture, prompt numbers, the way past the clock. Then: input, with the line on the screen that names the Mac | 2.1 |
 | 2.3 | Lock again, sign-in to another account, event log | 2.2 |
 | 2.4 | Set-up window, typed code, comparison on the Ctrl+Alt+Del screen, *Remove* | 2.2 |
 | 2.5 | Agent passes the bytes on; the Mac uses its side of stage 1: blocking, lock frame, set-up, *Forget* | 2.1 |
@@ -768,11 +823,27 @@ stays behind the build switch that keeps the feature out of releases.
 2.3, 2.4, 2.5 and 2.6 don't depend on each other. Stage 3 needs all of them.
 
 **Getting past the clock** belongs to 2.2. The password field appears after any key press, and that press
-holds no secret. The clock is on the normal desktop, so the helper doesn't serve it. Planned: a request in the
-inner connection, for which the service runs a small program with the user's own rights that presses one fixed
-key, only while the session is locked. That is how it already locks. PROTOCOL.md §10.4 has no message for
-it yet; it is added and looked at by the reviewer before 2.2. Where Windows wants Ctrl+Alt+Del at that
-point, [Special cases](#special-cases) applies. *(CI and the VM first, Windows 11: real PC.)*
+holds no secret. The clock is on the normal desktop, so the helper doesn't serve it. The Mac asks with
+`ShowSignIn` ([PROTOCOL.md §10.4](../PROTOCOL.md)), which has no content. The service then runs a small program
+with the user's own rights that presses one fixed key, only while the session is locked. That is how it already
+locks.
+- The key is F24: it does nothing on a desktop, in case someone unlocks the PC in that moment. Windows takes it at
+  the clock, and the password field is there within a second. Moving the pointer isn't enough. After about 30
+  seconds without input the clock comes back *(VM with Windows Server 2025)*.
+- **What it could be misused for:** nothing that the user's programs can't do already. They can press a key at the
+  clock too. The agent can hold the message back, but not make one or change it.
+- Where Windows wants Ctrl+Alt+Del at that point, the service sends that instead, under the conditions in
+  [Special cases](#special-cases). If it may not, the Mac says so before anyone tries (`reason` 6). *(Both cases:
+  VM.)*
+- The key press alone may already sign in: Windows Hello, or an account without a password. So it counts as input
+  from the Mac, and the PC locks again when that Mac leaves. In the VM an account without a password didn't
+  sign in by itself: a *Sign in* button came up. *(Windows Hello: real PC.)*
+- The program starts by its full path in Glide's protected folder, with the user's normal token and not an
+  administrator's. It inherits no handles, runs once at a time and only for a short time. The service doesn't
+  believe its result, but asks Windows again. A program of the user can stop it or slow it down, no more. Seen in
+  the VM for an administrator's account: the full path, the limited token, and nothing left running.
+
+*(CI and the VM first, Windows 11: real PC.)*
 
 ### Later: Send Ctrl+Alt+Del
 

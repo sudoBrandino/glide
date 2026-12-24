@@ -114,6 +114,7 @@ final class Hosting {
             stop(reason: source)
             removeLoginItem()
         }
+        checkStartAtLogin()
         actions.changed()
         return problem
     }
@@ -134,6 +135,7 @@ final class Hosting {
             if Instance.launchdLabel == nil, !Instance.isLoaded(Instance.bundleID) { Instance.reviveLoginItemIfNeeded() }
             return nil
         case .onViaScript, .managed: return nil
+        case .notStarting: return Self.notStartingText
         case .needsApproval:
             return "Allow Glide in System Settings → General → Login Items, so it starts when you log in."
         case .off:
@@ -147,10 +149,40 @@ final class Hosting {
         }
     }
 
+    static let notStartingText = "macOS won't start Glide when you log in, although it's set up to. Installing the next version of Glide puts that right; until then, open Glide after you log in."
+
+    private var loginTimer: Timer?
+
+    /// The switch is on, but macOS won't start Glide at the next login. For the menu and the main
+    /// window; Settings and the setup window ask for themselves.
+    private(set) var wontStartAtLogin = false
+
+    /// Now and every hour: a Mac that nobody sits at must not lose its autostart unnoticed. The first
+    /// check waits until an installer that has just started Glide is done.
+    func watchStartAtLogin() {
+        guard loginTimer == nil, !testMode, !viewerOnly, Instance.isAppBundle else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.checkStartAtLogin() }
+        let t = Timer(timeInterval: 3600, repeats: true) { [weak self] _ in self?.checkStartAtLogin() }
+        t.tolerance = 300
+        RunLoop.main.add(t, forMode: .common)
+        loginTimer = t
+    }
+
+    func checkStartAtLogin() {
+        guard !testMode, !viewerOnly, Instance.isAppBundle, !Instance.installing.isSet else { return }
+        let item = Instance.loginItem
+        let wont = state.on && item.isStopped
+        guard wont != wontStartAtLogin else { return }
+        wontStartAtLogin = wont
+        log(wont ? "login item: macOS won't start Glide at login (\(item == .needsApproval ? "turned off in System Settings" : "off in macOS's own record"))"
+                 : "login item: macOS starts Glide at login again, or it isn't needed")
+        actions.changed()
+    }
+
     /// The switch went off: Glide no longer starts at login. When this process is the login
     /// item's own job, that waits until the app quits (removing it ends this process).
     private func removeLoginItem() {
-        guard !testMode, !viewerOnly, Instance.isAppBundle, Instance.loginItem != .managed else { return }
+        guard !testMode, !viewerOnly, Instance.isAppBundle, !Instance.hasSystemAgent else { return }
         if Instance.launchdLabel != nil {
             loginItemRemovalPending = true
             log("login item: removed when Glide quits (this copy was started at login)")
