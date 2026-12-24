@@ -122,14 +122,16 @@ impl DisplayState {
     }
 }
 
-/// What to call a display: its name, trimmed, or for one without a name (no EDID name) its
-/// 1-based place in the list, `Display 2`, so the menu, toasts and connection bar never show an
-/// empty gap. `Unnamed display` when the place isn't known (it is no longer listed).
+/// What to call a display: its name without control and direction characters, or for one without a
+/// name (no EDID name) its 1-based place in the list, `Display 2`, so the menu, toasts and connection
+/// bar never show an empty gap. `Unnamed display` when the place isn't known (it is no longer listed).
 pub fn display_name(name: &str, position: Option<usize>) -> String {
-    match (name.trim(), position) {
-        ("", Some(i)) => format!("Display {i}"),
-        ("", None) => "Unnamed display".into(),
-        (n, _) => n.to_string(),
+    // Not `util::shown_name`: it takes joined emoji apart.
+    let text = crate::cloud::api::truncate_display(&crate::tailscale::clean_display(name), 128);
+    match (text, position) {
+        (n, _) if !n.is_empty() => n,
+        (_, Some(i)) => format!("Display {i}"),
+        (_, None) => "Unnamed display".into(),
     }
 }
 
@@ -494,6 +496,7 @@ mod tests {
         assert_eq!(display_name("  DELL  ", None), "DELL", "trimmed");
         assert_eq!(display_name(" \t ", Some(2)), "Display 2");
         assert_eq!(display_name("", None), "Unnamed display");
+        assert_eq!(display_name("DELL\n\u{202e}2\u{1b}[2J", None), "DELL2[2J");
         let list = match_list();
         for blank in ["", "   "] {
             let mut d = by(&list, 1);

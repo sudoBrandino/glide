@@ -30,10 +30,16 @@ pub const LEGACY_PASSWORD_FILE: &str = "password.dpapi";
 pub struct PinnedHost {
     /// X25519 static public key, 64 hex chars.
     pub key: String,
-    /// Host name from ServerHello at pairing time (display only).
+    /// Host name from ServerHello at pairing time (display only). Cleaned when read as well:
+    /// versions up to 0.9.5 saved it as the host sent it.
+    #[serde(deserialize_with = "de_shown_name")]
     pub name: String,
     /// When it was paired (RFC 3339 UTC).
     pub paired: String,
+}
+
+fn de_shown_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(crate::util::shown_name(&String::deserialize(d)?))
 }
 
 impl PinnedHost {
@@ -1281,6 +1287,14 @@ mod tests {
         } else {
             assert_eq!(config_dir_from(env(&[("HOME", "/h")])), Some(PathBuf::from("/h/.config/glide")));
         }
+    }
+
+    #[test]
+    fn a_saved_host_name_is_only_text() {
+        let v = serde_json::json!({ "name": format!("Studio\u{1b}[2J\u{202e}\n{}", "x".repeat(500)), "key": "00", "paired": "" });
+        let p: PinnedHost = serde_json::from_value(v).unwrap();
+        assert!(p.name.starts_with("Studio[2Jxxx") && p.name.chars().count() == 128, "{:?}", p.name);
+        assert_eq!(serde_json::from_str::<PinnedHost>("{}").unwrap(), PinnedHost::default());
     }
 
     #[test]

@@ -56,7 +56,7 @@ After that, the paired computer connects whenever you are logged in.
 | `glide host unpair NAME` | Removes one |
 
 Settings, keys and pairings are in `~/.config/glide`, readable only by you. The log is
-`journalctl --user -u glide-host`.
+`journalctl --user -u glide-host`; [what it contains and how to delete it](PRIVACY.md#linux-preview).
 
 ## Update
 
@@ -90,10 +90,12 @@ The firewall rules stay. `sudo ufw status numbered` lists them with the comment 
 
 ## What works, and what doesn't yet
 
-- **Works:** picture, keyboard, mouse and cursor, clipboard, the PC's sound, and showing the other
-  computer that the PC is locked.
+- **Works:** picture, keyboard, mouse and cursor, clipboard, the PC's sound, choosing which monitor the
+  other computer sees, and showing it that the PC is locked.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
-  text mode, file transfer, choosing a monitor, UDP video, GNOME, KDE and X11.
+  text mode, file transfer, UDP video, GNOME, KDE and X11.
+- **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
+  own (some games and design programs) and with a Hyprcursor-only theme: there it is part of the picture.
 - **After a restart** nobody can connect until someone has unlocked the disk and logged in at the PC.
 - **Passwords you copy** are kept from the other computer only when the password manager marks them as
   secret.
