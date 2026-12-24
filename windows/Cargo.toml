@@ -55,7 +55,7 @@ socket2 = "0.6"
 # version can move pixels and events (docs/design/UI_TOOLKIT.md, "Updating egui").
 egui = { version = "=0.38.1", default-features = false }
 # Which characters a system font has (egui's own font reader, so nothing new).
-skrifa = { version = "0.49", default-features = false, features = ["std"] }
+skrifa = { version = "0.50", default-features = false, features = ["std"] }
 # Arabic and Hebrew names in the right order (src/ui/bidi.rs); egui lays out left to right only.
 unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data"] }
 
