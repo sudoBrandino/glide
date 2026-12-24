@@ -24,6 +24,7 @@ mod probe {
     use glide::crypto::{Opener, Sealer};
     use glide::handshake::{identity_public, ViewerHandshake, HOST_PREAMBLE_LEN};
     use glide::secure::pipe_a::{Answer, Ask, Reader, PLACES};
+    use glide::secure::picture::MEMORY;
     use glide::secure::pipe_b::ToService;
     use glide::secure::store::List;
     use glide::secure::win::io::{find, who, Access, Conn, Handle, Stop};
@@ -34,9 +35,10 @@ mod probe {
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE};
+    use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE};
     use windows::Win32::Security::*;
     use windows::Win32::Storage::FileSystem::*;
+    use windows::Win32::System::Memory::{MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE};
     use windows::Win32::System::Threading::*;
     use x25519_dalek::StaticSecret;
 
@@ -100,6 +102,7 @@ mod probe {
             ["hold", seconds] => hold(seconds.parse().unwrap()),
             ["token", pid] => token(pid.parse().unwrap()),
             ["process", pid] => process(pid.parse().unwrap()),
+            ["memory", pid] => memory(pid.parse().unwrap()),
             ["file", path] => file(path),
             _ => panic!("{args:?}?"),
         }
@@ -386,6 +389,45 @@ mod probe {
             ("end", PROCESS_TERMINATE), ("change access", PROCESS_WRITE_DAC),
         ] {
             result(what, unsafe { OpenProcess(rights, false, pid) }.map(Handle));
+        }
+    }
+
+    /// What the broker's process can do with the memory that the pictures are in. The handle there is the only one
+    /// that can be read and has this size. For an administrator who may look into other programs.
+    fn memory(pid: u32) {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtQueryInformationProcess(h: HANDLE, class: u32, info: *mut u64, len: u32, got: *mut u32) -> i32;
+            fn RtlAdjustPrivilege(privilege: u32, on: u8, thread: u8, was: *mut u8) -> i32;
+        }
+        let (mut all, mut n, mut was) = (vec![0u64; 1 << 16], 0, 0);
+        unsafe {
+            // SeDebugPrivilege.
+            assert_eq!(RtlAdjustPrivilege(20, 1, 0, &mut was), 0);
+            let p = Handle(OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION, false, pid).unwrap());
+            // ProcessHandleInformation: a head of two numbers, then five for each handle.
+            assert_eq!(NtQueryInformationProcess(p.0, 51, all.as_mut_ptr(), (all.len() * 8) as u32, &mut n), 0);
+            for e in all[2..].chunks_exact(5).take(all[0] as usize) {
+                let (theirs, access) = (HANDLE(e[0] as *mut _), e[3] as u32);
+                let copy = |rights: u32, how| {
+                    let mut h = HANDLE::default();
+                    DuplicateHandle(p.0, theirs, GetCurrentProcess(), &mut h, rights, false, how).map(|_| Handle(h))
+                };
+                let Ok(h) = copy(0, DUPLICATE_SAME_ACCESS) else { continue };
+                let map = |h: &Handle, how| {
+                    let v = MapViewOfFile(h.0, how, 0, 0, MEMORY);
+                    let r = if v.Value.is_null() { Err(windows::core::Error::from_thread()) } else { Ok(()) };
+                    let _ = UnmapViewOfFile(v);
+                    r
+                };
+                if map(&h, FILE_MAP_READ).is_err() {
+                    continue;
+                }
+                say(format!("the memory, with {access:#x}"));
+                result("write", map(&h, FILE_MAP_WRITE));
+                // The access list decides here, for this account as for the broker's.
+                result("a copy that can write", copy(FILE_MAP_WRITE.0, DUPLICATE_HANDLE_OPTIONS(0)));
+            }
         }
     }
 

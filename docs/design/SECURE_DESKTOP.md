@@ -92,7 +92,9 @@ allowed list, and turns pixels into H.264 with Windows' software encoder.
 
 **Service.** Accepts connections from the broker only. It reads the policy and permissions itself instead
 of taking the broker's word. It checks the session, starts the helper, and stops it when the secure
-screen goes away, the session changes or the broker goes quiet. While no allowed Mac is at a secure
+screen goes away, the session changes or the broker goes quiet. Its service entry lists four privileges:
+`SeTcbPrivilege` to ask for the user's token, `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege` to
+start a program with another token, and `SeChangeNotifyPrivilege`. While no allowed Mac is at a secure
 screen, no Glide process runs as SYSTEM in the user's session.
 
 **Which screen it is,** the service and the helper find out themselves, because the Mac opens the normal
@@ -108,8 +110,24 @@ disk doesn't stop the looking.
 *(CI in stage 2.)*
 
 The two program names can miss another program on the secure desktop. So the helper checks the name of the desktop
-itself before anything can be typed, and a program there that it doesn't know makes the screen unknown, never the
-desktop. *(Part 2.)*
+itself, and a program there that it doesn't know makes the screen closed, never the desktop. What the helper says
+counts for one second. How it is put together:
+
+| Service finds | Helper sees | The Mac gets |
+|---|---|---|
+| nothing, and nothing before | isn't running | the desktop |
+| nothing, but before that a prompt or the lock screen | the normal desktop | the desktop |
+| nothing, but before that a prompt or the lock screen | anything else, or nothing yet | unknown |
+| `consent.exe` | its prompt | a prompt |
+| `consent.exe` | the normal desktop, for a second | the desktop. Windows can be set to show prompts there, and then they belong to the ordinary Glide |
+| locked | the sign-in screen | the lock screen, with a picture |
+| locked | the normal desktop | the lock screen with its clock, no picture |
+| locked or `consent.exe` | a program that isn't expected there, or the service can't confirm it | closed, without a picture |
+
+So after a prompt or the lock screen, the desktop comes back only on the helper's word. This belongs to the session, not to the
+connection: a Mac that reconnects at that moment doesn't get the desktop any earlier. Without a Mac nobody looks, and
+the first look for a new one begins from the start.
+*(CI in stage 2.)*
 
 **A locked session never counts as the desktop**, whatever the helper sees: Windows draws the lock screen's
 clock on the normal desktop. If the broker reported the desktop then, the first keys of a password typed at
@@ -119,6 +137,10 @@ the clock would go through the ordinary Glide.
 (`SeChangeNotifyPrivilege` stays). That is tidiness, not a boundary: it still has the SYSTEM identity,
 and whoever takes it over has SYSTEM. It copies the screen with GDI at a low rate rather than Desktop
 Duplication, so no graphics driver loads into a SYSTEM process. A prompt or lock screen barely moves.
+The service starts it with the two handles that it needs and no other, in a job that ends with the service, and
+with Windows' switch against programs that hook into others. It also takes its own service SID out of the token,
+because that SID opens the broker's process (below). A helper that says nothing for five seconds is ended, and a
+new one takes its place.
 *(Colours with HDR on: real PC. Desktop Duplication, which Microsoft documents for this, would bring the
 graphics driver into SYSTEM, so it needs a new review first.)*
 
@@ -253,12 +275,13 @@ waiting times make that hard to use, but don't exclude it.
   connects without a pause can't keep the real agent out. The service tells the broker who is signed in. The
   broker also checks session and account in the client's token, and takes neither from a message. It rejects
   remote clients and limits size and rate. A session has at most four connections and one allowed Mac at a
-  time. The commands are listed below.
+  time. A connection that ends has three seconds to read what is left. The commands are listed below.
 - **The names of these pipes are 16 numbered places.** The broker takes them all when it starts, before it
   lets anybody in, and keeps them while it runs. With the session's number in the name, another user could
   take the name before that session is there. A program tries all 16: only its own lets it in, and it counts
   only if the broker's account owns it. When someone signs out, the broker cuts off everyone at that place
-  before anyone else can get it. If more than 16 are signed in, the last ones wait for a free place.
+  before anyone else can get it. If more than 16 are signed in, the last ones wait for a free place, but the
+  session at the PC's screen comes first: only that one has anything to show.
 - **When Windows gives no answer about who is signed in,** its last one counts for five seconds more. After that
   the person counts as gone, so an error that never ends keeps nobody signed in.
 - **A program that takes a name before the broker starts** only takes that place away; the others work. If all
@@ -277,6 +300,11 @@ waiting times make that hard to use, but don't exclude it.
   and the service repeats it. A report for the Mac before, or one that was on its way when the Mac changed,
   says nothing. Until the service has looked for this one, the screen is unknown.
 - The set-up window talks to the service over a third pipe that accepts elevated administrators only.
+- **The broker's process can be opened by the service alone,** and only to pass a handle to it. The broker sets that
+  itself when it starts, for the SID of the service `GlideSecure`: whoever may copy handles can take over the whole
+  process, so SYSTEM in general doesn't get this right. Administrators with the debug privilege can always do it.
+  The service learns the broker's process number from Windows' service manager, not from the pipe, and asks again
+  when it has the process open.
 - Shared memory has no name. The service hands its handle to the two processes that need it, and gives
   it an access list when creating it: the broker may only read. Without a list, a read-only handle
   [can be reopened for writing](https://projectzero.google/2014/10/did-man-with-no-name-feel-insecure.html).

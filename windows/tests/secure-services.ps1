@@ -468,6 +468,8 @@ try {
     Check 'rights of the helper' ($r[0] -eq 'account S-1-5-18' -and $r[1] -eq 'privileges SeChangeNotifyPrivilege') $r
     $r = Probe user 'process', $h.Id
     Check 'a user and the process of the helper' ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
+    $r = Probe admin 'memory', (Get-ServicePid GlideSecureBroker)
+    Check 'the broker can read the pictures, and not write there' ($r.Count -eq 3 -and $r[0] -eq 'the memory, with 0x4' -and $r[1] -like 'write: refused*' -and $r[2] -eq 'a copy that can write: refused 0x80070005') $r
     $null = Suspend-It $h.Id
     Check 'a helper that hangs: what it saw soon counts no more' (Wait-For { @((Peek-Probe $v) -match 'screen')[-1] -match 'screen Lock None None' } 4) (Peek-Probe $v)
     Check 'and another one takes its place' (Wait-For { (& $shown) -and (Get-Helper).Count -eq 1 -and (Get-Helper)[0].Id -ne $h.Id }) (Peek-Probe $v)
