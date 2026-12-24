@@ -31,7 +31,7 @@ use crate::identity::Identity;
 use crate::latency::Tracker;
 use crate::net::{Auth, ClockSync, Closed, ConnectError, Connection, NetEvent, PairPrompt, PairingUi, Sender};
 use crate::peers;
-use crate::protocol::{self, ClientMsg, HostMsg, Mode, VideoConfig, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
+use crate::protocol::{self, ClientMsg, HostMsg, HostType, Mode, VideoConfig, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
 use crate::render_queue::{DecoderRetry, RenderQueue, RenderReceiver, SharpRetry};
 use crate::ui::session::{Bar, Part};
 use crate::session_log::{self, Arrival, Decoded, LocalClose, SessionLog, SessionStats};
@@ -707,6 +707,11 @@ fn forwarding() -> bool {
 
 fn connected() -> bool {
     ui().shared.sender.lock().unwrap().is_some()
+}
+
+/// What the host says it is; None for hosts before 0.9.6, and before it has said it.
+pub(super) fn host_type() -> Option<HostType> {
+    *ui().shared.host_type.lock().unwrap()
 }
 
 fn host_receives_files() -> bool {
@@ -1847,7 +1852,8 @@ fn handle_key(hwnd: HWND, vk: u32, scan: u32, extended: bool, down: bool) -> boo
 
     let ctx = KeyCtx {
         forwarding: forwarding(),
-        ctrl_as_cmd: ui().ctrl_as_cmd.load(Ordering::Relaxed),
+        // Only a Mac has Command. A PC would take Ctrl+C for Win+C.
+        ctrl_as_cmd: ui().ctrl_as_cmd.load(Ordering::Relaxed) && HostType::is_mac(host_type()),
         locks_local: host_has(protocol::INPUT_CAPS_LOCKS),
     };
     // Matched on physical keys; a hotkey's action runs later on the UI thread (we may be in the LL hook).
@@ -2600,7 +2606,7 @@ fn do_action(hwnd: HWND, a: Action) {
                     install_hook();
                 }
                 sync_locks(true); // Caps Lock may have changed while Windows had the keyboard
-                toast("Keyboard captured — shortcuts go to the Mac");
+                toast(format!("Keyboard captured — shortcuts go to {}", HostType::the(host_type())));
             }
             update_title(hwnd);
         }
@@ -2619,7 +2625,7 @@ fn do_action(hwnd: HWND, a: Action) {
             } else if !connected() {
                 toast("Relative mouse: not connected");
             } else if !host_has(protocol::INPUT_CAPS_RELATIVE) {
-                toast("Relative mouse needs a newer Glide Host on the Mac");
+                toast(format!("Relative mouse needs a newer Glide on {}", HostType::the(host_type())));
             } else {
                 set_relative(hwnd, true);
             }
@@ -2642,7 +2648,7 @@ fn do_action(hwnd: HWND, a: Action) {
                 if !STATE.with(|s| s.borrow().hud_on) {
                     do_action(hwnd, Action::ToggleHud);
                 }
-                toast("Latency test on — run glide-probe --pattern-only on the Mac · Ctrl+Alt+Shift+L to stop");
+                toast(format!("Latency test on — run glide-probe --pattern-only on {} · Ctrl+Alt+Shift+L to stop", HostType::the(host_type())));
             }
             update_title(hwnd);
         }
@@ -2670,10 +2676,10 @@ fn cycle_display(step: i32) {
     }
     let st = ui().shared.displays.lock().unwrap().clone();
     match st {
-        None => toast("This Mac can't switch displays — update Glide Host"),
+        None => toast(format!("Can't switch displays — update Glide on {}", HostType::the(host_type()))),
         Some(st) => match st.cycle(step) {
             Some(id) => select_display(id, &st),
-            None => toast(format!("The Mac has one display (“{}”)", st.name(st.streamed))),
+            None => toast(format!("There is only one display (“{}”)", st.name(st.streamed))),
         },
     }
 }
@@ -2698,7 +2704,7 @@ const USB_MARK: &str = "\u{1F50C} ";
 fn select_display(id: u32, st: &DisplayState) {
     crate::viewer_log!("display: SelectDisplay {id}");
     send(ClientMsg::SelectDisplay { display_id: id });
-    toast(if id == 0 { "Switching to the Mac's main display…".to_string() } else { format!("Switching to “{}”…", st.name(id)) });
+    toast(if id == 0 { "Switching to the main display…".to_string() } else { format!("Switching to “{}”…", st.name(id)) });
 }
 
 /// Switch the stream mode (SetMode), remembered in the config and used for reconnects.
@@ -2738,6 +2744,7 @@ fn menu_state(popup: bool) -> menu_model::MenuState {
         let s = s.borrow();
         menu_model::MenuState {
             host_name: sh.host_name.lock().unwrap().clone(),
+            host_type: host_type(),
             connected: connected(),
             paused: sh.paused.load(Ordering::Relaxed),
             mode: Some(current_mode()),
@@ -2851,7 +2858,7 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
             match c {
                 Cmd::ShowDisplay(i) => match st.displays.get(i as usize) {
                     Some(d) => select_display(d.id, &st),
-                    None => toast("That Mac display is gone"),
+                    None => toast("That display is gone"),
                 },
                 _ => select_display(0, &st),
             }
@@ -3347,6 +3354,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             };
             let allow_pairing = inbound_pairing_minutes();
             let st = tray::MenuState {
+                host_type: host_type(),
                 audio: ui().shared.audio.as_ref().map(|a| a.muted()),
                 paused: ui().shared.paused.load(Ordering::Relaxed),
                 connected: connected(),

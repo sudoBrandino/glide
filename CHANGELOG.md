@@ -73,6 +73,10 @@ changed for them, not how. Delete empty subsections when the release is cut.
     same one, is gone. Every keyboard
     shortcut is the same and is still shown beside its entry.
   - The menus of the icon beside the clock match.
+- Windows, controlling a PC or a Linux computer: Ctrl+C, Ctrl+V and the other shortcuts now arrive as they
+  are. Before, Ctrl arrived as the Windows key unless you turned "Ctrl as Command" off. The Glide menu also
+  leaves out what only a Mac has (*Mac display mode*, *Send to Mac*), and texts no longer say "the Mac".
+  Needs this version on both computers.
 
 ### Fixed
 

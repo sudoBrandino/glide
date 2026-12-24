@@ -16,7 +16,7 @@ use crate::config::Config;
 use crate::files::{self, count_files, human_bytes, Limits, Notice, Service, ServiceConfig, Transferred};
 use crate::net::Sender;
 use crate::paste::{self, Paste};
-use crate::protocol::{FileMsg, FILE_CAPS_SEND};
+use crate::protocol::{FileMsg, HostType, FILE_CAPS_SEND};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -164,7 +164,7 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
     // the Mac. Elevated, drops from a normal Explorer are blocked by Windows; say so.
     if elevated() {
         crate::viewer_log!("files: running elevated: drag & drop from Explorer is blocked by Windows (UIPI); use the Glide menu's Send files…");
-        return Some("Drag & drop is disabled while Glide runs as administrator — use the Glide menu → Send files to the Mac…".into());
+        return Some("Drag & drop is disabled while Glide runs as administrator — use the Glide menu → Files → Send files…".into());
     }
     None
 }
@@ -324,7 +324,12 @@ pub fn on_drop(hdrop: HDROP) -> Option<String> {
     if let Some(refused) = send_checked(c, paths) {
         return Some(refused);
     }
-    Some(format!("Sending {what} to the Mac…"))
+    Some(format!("Sending {what} to {}…", the_host()))
+}
+
+/// "the Mac", "the other PC" or "the other computer". On the UI thread.
+fn the_host() -> &'static str {
+    HostType::the(super::app::host_type())
 }
 
 /// Ctrl+Alt+Shift+V: ask the Mac for the files copied in Finder.
@@ -334,7 +339,8 @@ pub fn pull() -> String {
         return "This host can't send files".into();
     }
     match c.service.pull() {
-        Ok(()) => "Asking the Mac for the files copied in Finder…".into(),
+        Ok(()) if HostType::is_mac(super::app::host_type()) => "Asking the Mac for the files copied in Finder…".into(),
+        Ok(()) => format!("Asking {} for the files copied there…", the_host()),
         Err(e) => format!("Can't paste files: {e}"),
     }
 }
@@ -372,7 +378,7 @@ pub fn pick_and_send(hwnd: HWND, folders: bool) -> Option<String> {
     if let Some(refused) = send_checked(c, paths) {
         return Some(refused);
     }
-    Some(format!("Sending {what} to the Mac…"))
+    Some(format!("Sending {what} to {}…", the_host()))
 }
 
 /// IFileOpenDialog with FOS_ALLOWMULTISELECT (+ FOS_PICKFOLDERS for folders), file-system items only.
@@ -390,7 +396,7 @@ fn pick(hwnd: HWND, folders: bool) -> windows::core::Result<Vec<PathBuf>> {
         }
         dlg.SetOptions(opts)?;
         let title: Vec<u16> =
-            if folders { "Send folders to the Mac" } else { "Send files to the Mac" }.encode_utf16().chain(std::iter::once(0)).collect();
+            format!("Send {} to {}", if folders { "folders" } else { "files" }, the_host()).encode_utf16().chain(std::iter::once(0)).collect();
         dlg.SetTitle(PCWSTR(title.as_ptr()))?;
         dlg.SetOkButtonLabel(w!("Send"))?;
         if let Err(e) = dlg.Show(Some(hwnd)) {
@@ -436,10 +442,11 @@ pub fn progress_line() -> Option<String> {
         .map(|p| {
             let pct = p.done.saturating_mul(100).checked_div(p.total).unwrap_or(100).min(100);
             format!(
-                "{} {} {} the Mac — {pct}% · {} of {}",
+                "{} {} {} {} — {pct}% · {} of {}",
                 if p.incoming { "Receiving" } else { "Sending" },
                 count_files(p.files),
                 if p.incoming { "from" } else { "to" },
+                the_host(),
                 human_bytes(p.done),
                 human_bytes(p.total)
             )
@@ -466,21 +473,22 @@ pub fn take_notices() -> Vec<Shown> {
             if let Notice::Received { dir, items, .. } = &n {
                 *c.last_received.lock().unwrap() = Some((dir.clone(), items.clone()));
             }
-            shown(n)
+            shown(n, the_host())
         })
         .collect()
 }
 
-fn shown(n: Notice) -> Option<Shown> {
+/// `host`: `the_host()`.
+fn shown(n: Notice, host: &str) -> Option<Shown> {
     Some(match n {
         Notice::Received { files, bytes, dir, .. } => Shown {
             log: format!("received {} ({})", count_files(files), human_bytes(bytes)),
             toast: format!("Received {} ({}) — click the Glide notification or use the tray to open the folder", count_files(files), human_bytes(bytes)),
-            balloon: Some((format!("Received {} from the Mac", count_files(files)), format!("Saved to {}. Click to show in Explorer.", dir.display()))),
+            balloon: Some((format!("Received {} from {host}", count_files(files)), format!("Saved to {}. Click to show in Explorer.", dir.display()))),
         },
         Notice::Sent { files, bytes } => Shown {
             log: format!("sent {} ({})", count_files(files), human_bytes(bytes)),
-            toast: format!("Sent {} ({}) to the Mac", count_files(files), human_bytes(bytes)),
+            toast: format!("Sent {} ({}) to {host}", count_files(files), human_bytes(bytes)),
             balloon: None,
         },
         Notice::Started { .. } | Notice::Audit { .. } => return None, // the progress line takes over
@@ -529,7 +537,7 @@ mod tests {
             Notice::Failed("secret.txt changed".into()),
             Notice::Info("Skipped 1 file: secret.lnk".into()),
         ] {
-            let s = shown(n).unwrap();
+            let s = shown(n, "the Mac").unwrap();
             assert!(!s.log.is_empty() && !s.log.contains("secret"), "{}", s.log);
         }
     }
