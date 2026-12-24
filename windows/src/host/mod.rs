@@ -44,6 +44,7 @@ pub mod screen;
 pub mod session;
 pub mod stream;
 pub mod trust;
+pub mod udp;
 pub mod video;
 
 #[cfg(windows)]

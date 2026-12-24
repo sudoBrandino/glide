@@ -59,6 +59,7 @@ First cut. It is built and unit-tested in CI. It has not yet had a live session 
 | Cursor shape and position | yes | yes |
 | Ping / Pong | yes | yes |
 | `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
+| Video over UDP on direct connections (§9), TCP as the fallback | yes | yes |
 | Choosing the display to stream (§3.5) | yes | yes |
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
 | Sound (§3.2) | yes (WASAPI) | yes |
@@ -155,6 +156,14 @@ the computer's window only when you click it, unless **Open automatically when t
 calls** is on for it. The Mac viewer uses 7421 when a target has no port. The firewall
 rules are **Glide** (`Glide.exe`, TCP 7421) and, only while reverse connect is used, **Glide
 (reverse connect)** (`Glide.exe`, TCP 7420).
+
+The picture travels over UDP, from the PC's port 7421 to a port the Mac picks for the session. A lost
+packet then costs at most one frame instead of holding up everything behind it. No firewall rule is
+needed for that on the PC: it sends first, and Windows Firewall lets the answers in. Where UDP doesn't
+get through, the picture uses the TCP connection, as before; Glide tries UDP again now and then. The
+connection details (⌃⌥⇧H) say which one is in use. Sessions through Glide Cloud always use TCP. To keep
+everything on TCP, for example while you look for a network problem, set `"udp": {"enabled": false}` in
+the PC's `host.json`, or `"udpVideo": false` in the Mac's `viewer.json`.
 
 ## Keyboard mapping
 
@@ -423,6 +432,7 @@ ordinary keys, and media keys stay with the Mac.
   "streamResolution": "display",
   "maxFrameRate": 0,
   "pinConnectionBar": false,
+  "udpVideo": true,
   "lastDisplays": {}
 }
 ```
