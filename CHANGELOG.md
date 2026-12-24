@@ -27,6 +27,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Mac, controlling a PC: ⌃⌥⇧V and ⌃⌥⇧X are session shortcuts now and are no longer sent to the PC.
 
+### Fixed
+
+- Windows viewer: closing the window right after pressing a key no longer hangs for half a second, and the
+  other computer lets go of the key at once.
+
 ### Security
 
 - PC, controlling a Mac: while the Mac is locked, Ctrl+Alt+Shift+V no longer gets the files that were copied

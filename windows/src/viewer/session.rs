@@ -427,6 +427,17 @@ impl Shared {
         *enabled = want;
     }
 
+    /// The window is closing: stops the session thread and ends the connection.
+    pub(crate) fn quit(&self) {
+        self.quit.store(true, Ordering::Relaxed);
+        self.wake_session();
+        self.abort_accept.store(true, Ordering::Relaxed);
+        let sender = self.sender.lock().unwrap().clone();
+        if let Some(s) = sender {
+            self.close_connection(s, LocalClose::Window, Some(Duration::from_millis(500)));
+        }
+    }
+
     /// Send `msg` to the current connection, if there is one.
     pub(crate) fn send(&self, msg: ClientMsg) {
         if let Some(tx) = self.input_tx.get() {
@@ -446,6 +457,8 @@ impl Shared {
     /// would get through, and the host releases everything when the connection drops anyway.
     /// With `wait`, waits up to that long for the queue to get there (only at exit, when the hook is
     /// gone), then shuts down regardless. `why` goes into the log.
+    ///
+    /// Don't hold the lock on `sender` meanwhile: the queue needs it for the input before the close.
     pub(crate) fn close_connection(&self, s: Sender, why: LocalClose, wait: Option<Duration>) {
         self.local_close.lock().unwrap().get_or_insert(why);
         let tx = self.input_tx.get().filter(|_| !s.write_stalled(STALL_SHUTDOWN));
@@ -1687,12 +1700,7 @@ mod tests {
 
         /// As closing the window does.
         fn quit(&mut self) {
-            self.shared.quit.store(true, Ordering::Relaxed);
-            self.shared.wake_session();
-            self.shared.abort_accept.store(true, Ordering::Relaxed);
-            if let Some(s) = self.shared.sender.lock().unwrap().take() {
-                self.shared.close_connection(s, LocalClose::Window, Some(Duration::from_millis(500)));
-            }
+            self.shared.quit();
             self.thread.take().unwrap().join().unwrap();
         }
     }
@@ -1786,7 +1794,7 @@ mod tests {
         });
         r.until("connected", |r| r.seen().iter().any(|s| s == "connected"));
         r.shared.send(ClientMsg::Key { hid_usage: 4, down: true });
-        r.until("the key arrives", |_| got.lock().unwrap().len() == 1);
+        // At once, with the key perhaps still in the queue.
         r.quit();
         host.join().unwrap();
         let got = got.lock().unwrap();
