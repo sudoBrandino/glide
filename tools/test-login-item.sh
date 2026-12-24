@@ -42,8 +42,22 @@ becomes() { # becomes PLIST STATUS
   for _ in $(seq 1 50); do [[ "$("$T/legacy" "$1")" == "$2" ]] && return 0; sleep 0.2; done
   return 1
 }
-# On, and still on a few seconds later.
-starts_at_login() { becomes "$1" 1 && sleep 3 && [[ "$("$T/legacy" "$1")" == 1 ]]; }
+# Makes macOS go through ~/Library/LaunchAgents once more, as it does at a login: until then it may
+# still report what it recorded for the build before.
+rescan() {
+  local other="$HOME/Library/LaunchAgents/org.example.glide-test.plist"
+  plutil -create xml1 "$other"
+  plutil -insert Label -string org.example.glide-test "$other"
+  plutil -insert ProgramArguments -array "$other"
+  plutil -insert ProgramArguments.0 -string /usr/bin/true "$other"
+  if becomes "$other" 1; then echo "     macOS looked at the folder again"
+  else echo "     macOS reports $("$T/legacy" "$other") for a new LaunchAgent next to it"; fi
+  rm -f "$other"
+  sleep 3
+}
+# On, also after macOS has looked again, and still on a few seconds later.
+starts_at_login() { becomes "$1" 1 && rescan && becomes "$1" 1 && sleep 3 && [[ "$("$T/legacy" "$1")" == 1 ]]; }
+no_warning() { ! grep "next login\|turned off in System Settings" "$T/out"; }
 file_id() { stat -f '%i %Fm' "$1"; }
 install_app() { /bin/bash "$INSTALLER" --yes --app "$1" >"$T/out" 2>&1 || { cat "$T/out"; return 1; }; }
 
@@ -51,7 +65,7 @@ install_app() { /bin/bash "$INSTALLER" --yes --app "$1" >"$T/out" 2>&1 || { cat 
 # each one is another build for macOS.
 make_app() {
   local dir="$T/$1/Glide.app"
-  mkdir -p "$dir/Contents/MacOS"
+  mkdir -p "$dir/Contents/MacOS" "$dir/Contents/Library/LaunchAgents"
   cp "$BIN" "$dir/Contents/MacOS/Glide"
   ln -s Glide "$dir/Contents/MacOS/glide-host"
   ln -s Glide "$dir/Contents/MacOS/glide-viewer"
@@ -65,6 +79,10 @@ make_app() {
   <key>CFBundleShortVersionString</key><string>$1</string>
 </dict></plist>
 PLIST
+  # The app's own login item, as in a release (tools/make-host-app.sh).
+  plutil -create xml1 "$dir/Contents/Library/LaunchAgents/$LABEL.plist"
+  plutil -insert Label -string "$LABEL" "$dir/Contents/Library/LaunchAgents/$LABEL.plist"
+  plutil -insert BundleProgram -string Contents/MacOS/Glide "$dir/Contents/Library/LaunchAgents/$LABEL.plist"
   codesign --force --sign - --identifier "$LABEL" "$dir" 2>/dev/null
 }
 make_app 99.0.1; make_app 99.0.2; make_app 99.0.3
@@ -72,10 +90,12 @@ V1="$T/99.0.1/Glide.app" V2="$T/99.0.2/Glide.app" V3="$T/99.0.3/Glide.app"
 
 echo "== install.sh"
 check "a first install" install_app "$V1"
+check "  no warning about the next login" no_warning
 show "after it" "$APP" "$PLIST"
 check "  macOS starts Glide at login" starts_at_login "$PLIST"
 check "  launchd runs it from the LaunchAgent" test "$(job_path)" == "$PLIST"
 check "an update" install_app "$V2"
+check "  no warning about the next login" no_warning
 show "after it" "$APP" "$PLIST"
 check "  macOS starts Glide at login" starts_at_login "$PLIST"
 check "  launchd runs it from the LaunchAgent" test "$(job_path)" == "$PLIST"
@@ -95,9 +115,14 @@ fi
 "$APP/Contents/MacOS/glide-host" --login-item unregister >/dev/null || true
 becomes "$PLIST" 0 || true
 check "the next version" install_app "$V3"
+check "  no warning about the next login" no_warning
 show "after it" "$APP" "$PLIST"
 check "  macOS starts Glide at login again" starts_at_login "$PLIST"
 check "  launchd runs it from the LaunchAgent" test "$(job_path)" == "$PLIST"
+# Only to know it: what a build without its own login item inside says while the LaunchAgent is on.
+ditto "$V3" "$T/bare/Glide.app"; rm -rf "$T/bare/Glide.app/Contents/Library"
+codesign --force --sign - --identifier "$LABEL" "$T/bare/Glide.app" 2>/dev/null
+show "a build without a login item of its own, LaunchAgent on" "$T/bare/Glide.app" "$PLIST"
 
 launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
 rm -rf "$APP" "$PLIST"

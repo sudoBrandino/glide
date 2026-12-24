@@ -541,7 +541,7 @@ host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on 
 | Symptom | What to do |
 |---|---|
 | macOS says *Glide* "is damaged" or "can't be opened" | The quarantine flag is still set: `xattr -dr com.apple.quarantine ~/Applications/Glide.app` ([2.1](#21-unzip-and-clear-the-quarantine-flag)) |
-| Glide isn't running after a restart | An installer of 0.5.0 to 0.9.6 may have turned off its entry in macOS's login items. Open Glide, then install a newer version with the current `install.sh`. If Glide is turned off in System Settings → General → Login Items, turn it on there |
+| Glide isn't running after a restart | An installer of 0.5.0 to 0.9.6 may have turned off its entry in macOS's login items. Open Glide, then install a newer version with the current `install.sh`; with Homebrew, `brew upgrade` to 0.9.7 or later and then run `glide-setup`. If Glide is turned off in System Settings → General → Login Items, turn it on there |
 | No menu-bar icon | Check that the agent is loaded: `launchctl print gui/$(id -u)/dev.brandino.glide.host`. Read the log for errors |
 | Black screen, or "Screen recording NOT granted" in the log | Grant Screen Recording ([2.3](#23-grant-screen-recording-and-accessibility)), then **Restart Glide**. After an update, remove and re-add the grant |
 | The picture works but the mouse and keyboard don't | Grant Accessibility to *Glide* ([2.3](#23-grant-screen-recording-and-accessibility)) |

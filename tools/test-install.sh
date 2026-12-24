@@ -245,15 +245,28 @@ check "  the login item is never unregistered next to the LaunchAgent" bash -c '
 before="$(file_id "$PLIST")"
 check "the same update again" start_run
 check "  an unchanged LaunchAgent is not written again" test "$(file_id "$PLIST")" == "$before"
+echo "# another build" >> "$STUBSRC/Contents/MacOS/Glide"
+codesign --force --sign - --identifier "$LABEL" "$STUBSRC" 2>/dev/null
+check "another build with the same LaunchAgent" start_run
+check "  the LaunchAgent is written again, so that macOS looks at the new build" test "$(file_id "$PLIST")" != "$before"
+check "  no warning about the next login" bash -c '! grep -q "next login" "$0"' "$T/out"
+before="$(file_id "$PLIST")"
+echo "# and another" >> "$STUBSRC/Contents/MacOS/Glide"
+codesign --force --sign - --identifier "$LABEL" "$STUBSRC" 2>/dev/null
 echo requiresApproval > "$STATE"
 check "an update after the user turned Glide off in System Settings" start_run
 check "  the LaunchAgent is not written again" test "$(file_id "$PLIST")" == "$before"
 check "  says where to allow it" grep -q "turned off in System Settings" "$T/out"
 echo notRegistered > "$STATE"
 before="$(file_id "$PLIST")"
-check "an update while macOS has the item off" start_run
-check "  the LaunchAgent is written again, so that macOS looks at the new build" test "$(file_id "$PLIST")" != "$before"
+check "the same build while macOS has the item off" start_run
+check "  the LaunchAgent is written again" test "$(file_id "$PLIST")" != "$before"
 check "  says that Glide won't start at login" grep -q "macOS won't start it at your next login" "$T/out"
+echo notFound > "$STATE"
+before="$(file_id "$PLIST")"
+check "the same build while macOS doesn't know the item" start_run
+check "  the LaunchAgent is written again" test "$(file_id "$PLIST")" != "$before"
+check "  says that macOS doesn't confirm the next login" grep -q "macOS doesn't confirm that it will start it at your next login" "$T/out"
 check "  no temporary plist left" test ! -e "$PLIST.new"
 kill "$CTL_PID" 2>/dev/null || true; wait "$CTL_PID" 2>/dev/null || true
 rm -rf "$APP" "$GLIDE_HOST_CONFIG_DIR/control.sock"

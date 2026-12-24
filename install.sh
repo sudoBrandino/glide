@@ -439,7 +439,8 @@ login_item_unregister() {
 
 # login_state APP: does macOS start Glide at login? enabled; requiresApproval: turned off in System Settings
 # by the user, which stays as it is; notRegistered: macOS has it off without the user having
-# chosen that. Nothing for hosts before 0.5, which don't say.
+# chosen that; notFound, unknown: macOS doesn't confirm it. Nothing for hosts before 0.5, which
+# don't say.
 login_state() { { "$1/Contents/MacOS/glide-host" --login-item status 2>/dev/null || true; } | sed -n 's/^app-login-item=//p' | head -n 1; }
 
 # Puts the plist FILE in place.
@@ -636,7 +637,7 @@ migrate_legacy_agent() {
 
 install_files() {
   step "Installing"
-  local label_x="" bin_x="" home_x="" parent="" a="" seen=":" err="" l="" old_id="" reset="" new_plist="" from="" own_item=0
+  local label_x="" bin_x="" home_x="" parent="" a="" seen=":" err="" l="" old_id="" reset="" new_plist="" from="" own_item=0 same_build=0 state=""
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
   if [[ $IN_PLACE != 1 ]]; then
     # Copy next to the destination first, then swap it in with two renames: a copy that fails
@@ -647,6 +648,8 @@ install_files() {
     STAGE="$(mktemp -d "$parent/.glide-install.XXXXXX")" || die "can't write to $parent"
     # ditto keeps the bundle's symlinks, extended attributes and code signature intact.
     ditto "$SRC_APP" "$STAGE/new" || die "could not copy the app to $parent; the installed one is unchanged"
+    # The app's signature is part of its program, so an equal program is the same build.
+    if cmp -s "$(app_bin "$STAGE/new")" "$(app_bin "$APP")"; then same_build=1; fi
   fi
   # A login item (the setup window's Start at Login) and this script's LaunchAgent would be two
   # launchd jobs with the same label: the LaunchAgent takes over. Other copies lose theirs too, so
@@ -741,10 +744,14 @@ install_files() {
 </plist>
 PLIST
   if ! plutil -lint "$new_plist" >/dev/null; then rm -f "$new_plist"; die "wrote an invalid $PLIST"; fi
-  # The same plist again is left alone: macOS counts every rewrite as a changed background item.
-  # Unless macOS has the item off by itself: written again, macOS looks at it and at the app, and a
-  # new build is turned on.
-  if [[ -f "$PLIST" ]] && cmp -s "$new_plist" "$PLIST" && [[ "$(login_state "$APP")" != notRegistered ]]; then
+  # With another build of Glide the plist is written even when it hasn't changed: macOS then looks
+  # at the new program, and what it says until then is about the old one. An app set up in place
+  # (glide-setup) counts as another build: what was there before isn't known. The same plist is left
+  # alone for the build macOS already starts at login, and when the user turned Glide off in System
+  # Settings.
+  state="$(login_state "$APP")"
+  if [[ -f "$PLIST" ]] && cmp -s "$new_plist" "$PLIST" &&
+     [[ "$state" == requiresApproval || ( $same_build == 1 && ( -z "$state" || "$state" == enabled ) ) ]]; then
     rm -f "$new_plist"
   else
     place_plist "$new_plist"
@@ -1002,10 +1009,11 @@ check_start_at_login() {
   local state="" i=""
   for i in $(seq 1 25); do
     state="$(login_state "$APP")"
-    [[ "$state" == notRegistered ]] || break
+    case "$state" in ""|enabled|requiresApproval) break ;; esac
     sleep 0.2
   done
   case "$state" in
+    ""|enabled) ;;
     requiresApproval)
       warn "Glide is turned off in System Settings, so it won't start at login."
       warn "To change that: System Settings → General → Login Items, and allow Glide there." ;;
@@ -1014,6 +1022,9 @@ check_start_at_login() {
       # macOS turns it on again with the next one.
       warn "Glide runs, but macOS won't start it at your next login. The next version of Glide puts"
       warn "that right when you install it. Until then, open Glide after you log in." ;;
+    *)
+      warn "Glide runs, but macOS doesn't confirm that it will start it at your next login. If Glide"
+      warn "isn't running then, open it." ;;
   esac
 }
 
