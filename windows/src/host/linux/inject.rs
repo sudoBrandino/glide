@@ -27,7 +27,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use xkbcommon::xkb;
 
 /// Scroll distance Wayland gives one wheel notch.
-const NOTCH: f64 = 15.0;
+pub const NOTCH: f64 = 15.0;
 /// A touchpad's scrolling is over after this long without more of it. Programs work out their own
 /// momentum from what came in the last 200 ms before the end (Chrome; GTK 150). The viewer's has
 /// been in what it sent, so the end has to come later than that.
@@ -37,9 +37,30 @@ const MODIFIERS: std::ops::RangeInclusive<u16> = 0xE0..=0xE7;
 /// A lost connection is tried again at most this often.
 const RETRY: Duration = Duration::from_secs(1);
 
+/// What takes the input on this desktop. Mistakes come out in `flush`.
+pub trait Devices: Send {
+    fn key(&mut self, usage: u16, down: bool);
+    /// A place on the streamed display, 0 to 1.
+    fn motion(&mut self, x: f32, y: f32);
+    fn button(&mut self, b: u8, down: bool);
+    /// Notches as on the wire. With a fraction it is a touchpad's.
+    fn wheel(&mut self, dx: f32, dy: f32);
+    /// How long until a touchpad's scrolling counts as over; None = there is none.
+    fn scroll_over_in(&self, _now: Instant) -> Option<Duration> {
+        None
+    }
+    fn scroll_over(&mut self) {}
+    /// Sends what is queued, without waiting for the desktop.
+    fn flush(&mut self) -> Result<(), String>;
+}
+
+/// Makes the devices for the display of that name. An empty error = not yet, which isn't worth a word.
+pub type Connect = Box<dyn Fn(&str) -> Result<Box<dyn Devices>, String> + Send>;
+
 pub struct Injector {
     held: Held,
-    devices: Option<Devices>,
+    connect_to: Connect,
+    devices: Option<Box<dyn Devices>>,
     last_try: Option<Instant>,
     last_error: Option<String>,
     active: Arc<Activity>,
@@ -48,8 +69,8 @@ pub struct Injector {
 }
 
 impl Injector {
-    pub fn new(active: Arc<Activity>, out: &OutputInfo) -> Injector {
-        let mut i = Injector { display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active };
+    pub fn new(active: Arc<Activity>, out: &OutputInfo, connect_to: Connect) -> Injector {
+        let mut i = Injector { connect_to, display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active };
         i.connect();
         i
     }
@@ -59,7 +80,7 @@ impl Injector {
             return;
         }
         self.last_try = Some(Instant::now());
-        match Devices::new(&self.display) {
+        match (self.connect_to)(&self.display) {
             Ok(d) => {
                 self.devices = Some(d);
                 self.last_error = None;
@@ -70,19 +91,19 @@ impl Injector {
 
     fn failed(&mut self, e: String) {
         self.devices = None;
-        if self.last_error.as_ref() != Some(&e) {
+        if !e.is_empty() && self.last_error.as_ref() != Some(&e) {
             log(&format!("input: {e}; the viewer's input has no effect until this works again"));
             self.last_error = Some(e);
         }
     }
 
     /// Runs `f` on the devices, then sends it. False = it didn't reach the desktop.
-    fn with(&mut self, f: impl FnOnce(&mut Devices)) -> bool {
+    fn with(&mut self, f: impl FnOnce(&mut dyn Devices)) -> bool {
         if self.devices.is_none() {
             self.connect();
         }
         let Some(d) = self.devices.as_mut() else { return false };
-        f(d);
+        f(d.as_mut());
         match d.flush() {
             Ok(()) => true,
             Err(e) => {
@@ -105,15 +126,15 @@ impl Injector {
     /// Tells programs that the touchpad's scrolling is over, once it is: otherwise what they do with
     /// it, like swiping back a page, stays half done.
     fn end_scroll(&mut self) {
-        if self.devices.as_ref().is_some_and(|d| d.scroll.over_in(Instant::now()) == Some(Duration::ZERO)) {
-            self.with(Devices::scroll_over);
+        if self.devices.as_ref().is_some_and(|d| d.scroll_over_in(Instant::now()) == Some(Duration::ZERO)) {
+            self.with(|d| d.scroll_over());
         }
     }
 
     /// Before the devices go.
     fn close(&mut self) {
         self.release_all();
-        if let Some(rest) = self.devices.as_ref().and_then(|d| d.scroll.over_in(Instant::now())) {
+        if let Some(rest) = self.devices.as_ref().and_then(|d| d.scroll_over_in(Instant::now())) {
             std::thread::sleep(rest);
             self.end_scroll();
         }
@@ -236,26 +257,33 @@ delegate_noop!(State: ZwlrVirtualPointerV1);
 struct Xkb(xkb::State);
 
 // SAFETY: xkbcommon isn't thread-safe because its reference counts aren't atomic. This state holds
-// the only references to its keymap and context (`Devices::new` drops its own before this can
+// the only references to its keymap and context (`Virtual::new` drops its own before this can
 // move to another thread), and it is used by one thread at a time (`&mut`).
 unsafe impl Send for Xkb {}
 
 /// A touchpad's scrolling that programs haven't been told the end of.
 #[derive(Default)]
-struct Scroll {
+pub struct Scroll {
     last: Option<Instant>,
     vertical: bool,
     horizontal: bool,
 }
 
 impl Scroll {
+    pub fn moved(&mut self, horizontal: bool, vertical: bool) {
+        self.last = Some(Instant::now());
+        self.horizontal |= horizontal;
+        self.vertical |= vertical;
+    }
+
     /// How long until it counts as over; None = there is none.
-    fn over_in(&self, now: Instant) -> Option<Duration> {
+    pub fn over_in(&self, now: Instant) -> Option<Duration> {
         self.last.map(|t| SCROLL_OVER.saturating_sub(now.saturating_duration_since(t)))
     }
 }
 
-struct Devices {
+/// Hyprland's way: its virtual keyboard and pointer.
+pub struct Virtual {
     conn: Connection,
     q: EventQueue<State>,
     state: State,
@@ -267,8 +295,8 @@ struct Devices {
     scroll: Scroll,
 }
 
-impl Devices {
-    fn new(display: &str) -> Result<Devices, String> {
+impl Virtual {
+    pub fn new(display: &str) -> Result<Virtual, String> {
         let s = Setup::new(Some(display))?;
         let mut q: EventQueue<State> = s.conn.new_event_queue();
         let qh = q.handle();
@@ -299,7 +327,7 @@ impl Devices {
             .flatten()
             .ok_or("the desktop's keyboard layout can't be read")?;
         let pointer = pointers.create_virtual_pointer_with_output(Some(&seat), Some(&s.output.proxy), &qh, ());
-        let mut d = Devices { conn: s.conn, q, state, keyboard, pointer, xkb: Xkb(xkb::State::new(&keymap)), mods: (0, 0, 0, 0), scroll: Scroll::default() };
+        let mut d = Virtual { conn: s.conn, q, state, keyboard, pointer, xkb: Xkb(xkb::State::new(&keymap)), mods: (0, 0, 0, 0), scroll: Scroll::default() };
         d.flush()?;
         Ok(d)
     }
@@ -307,7 +335,9 @@ impl Devices {
     fn time() -> u32 {
         (monotonic_us() / 1000) as u32
     }
+}
 
+impl Devices for Virtual {
     fn key(&mut self, usage: u16, down: bool) {
         let Some(code) = hid_to_evdev(usage) else { return };
         self.keyboard.key(Self::time(), code, down as u32);
@@ -356,16 +386,17 @@ impl Devices {
                 // 12), which Omarchy evens out there, for each program.
                 self.pointer.axis(Self::time(), axis, notches * NOTCH);
                 self.pointer.axis_source(wl_pointer::AxisSource::Finger);
-                self.scroll.last = Some(Instant::now());
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => self.scroll.vertical = true,
-                    _ => self.scroll.horizontal = true,
-                }
+                let vertical = axis == wl_pointer::Axis::VerticalScroll;
+                self.scroll.moved(!vertical, vertical);
             }
         }
         if any {
             self.pointer.frame();
         }
+    }
+
+    fn scroll_over_in(&self, now: Instant) -> Option<Duration> {
+        self.scroll.over_in(now)
     }
 
     fn scroll_over(&mut self) {
@@ -408,7 +439,7 @@ fn seat_version(seat: &wl_seat::WlSeat) -> u32 {
     wayland_client::Proxy::version(seat)
 }
 
-impl Drop for Devices {
+impl Drop for Virtual {
     fn drop(&mut self) {
         self.pointer.destroy();
         self.keyboard.destroy();

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
 use wayland_client::protocol::{wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool};
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols_plasma::output_order::v1::client::kde_output_order_v1::{self, KdeOutputOrderV1};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1};
 
 /// Now on the clock Wayland's time stamps use (CLOCK_MONOTONIC), in µs.
@@ -160,6 +161,14 @@ impl Output {
         }
     }
 
+    /// Its size as the desktop's arrangement of displays counts.
+    pub fn logical_size(&self) -> (i32, i32) {
+        match self.logical_size {
+            (w, h) if w > 0 && h > 0 => (w, h),
+            _ => self.pixels(),
+        }
+    }
+
     pub fn scale(&self) -> f32 {
         match (self.pixels().0, self.logical_size.0) {
             (px, l) if px > 0 && l > 0 => px as f32 / l as f32,
@@ -175,9 +184,12 @@ impl Output {
     }
 }
 
-/// The display to stream without a choice: the one at the desktop's top left. Wayland desktops have no
-/// main display that programs could ask for.
-pub fn main_output(outputs: &[Output]) -> Option<&Output> {
+/// The display to stream without a choice: the one the desktop calls its main one (GNOME, KDE), or the
+/// one at its top left. Wayland itself has no main display.
+pub fn main_output<'a>(outputs: &'a [Output], main: Option<&str>) -> Option<&'a Output> {
+    if let Some(o) = outputs.iter().find(|o| o.is_on() && main == Some(&o.name)) {
+        return Some(o);
+    }
     outputs.iter().filter(|o| o.is_on()).min_by_key(|o| ((o.logical_pos.0 as i64).pow(2) + (o.logical_pos.1 as i64).pow(2), &o.name))
 }
 
@@ -187,6 +199,10 @@ pub struct Desktop {
     pub outputs: Vec<Output>,
     /// Something about the displays changed since `open`.
     pub changed: bool,
+    /// The names of KDE's displays, the main one first.
+    order: Vec<String>,
+    /// The name of the main display, if the desktop has one.
+    main: Option<String>,
 }
 
 impl Desktop {
@@ -203,9 +219,28 @@ impl Desktop {
             }
             d.outputs.push(Output::new(o));
         }
+        let _order: Option<KdeOutputOrderV1> = globals.bind(&qh, 1..=1, ()).ok();
         q.roundtrip(&mut d).map_err(|e| format!("the Wayland connection ended: {e}"))?;
+        d.main = match d.order.first() {
+            None if d.outputs.len() > 1 => super::gnome::main_display(),
+            first => first.cloned(),
+        };
         d.changed = false;
         Ok((conn, globals, q, d))
+    }
+
+    /// The display to stream without a choice.
+    pub fn main(&self) -> Option<&Output> {
+        main_output(&self.outputs, self.main.as_deref())
+    }
+}
+
+impl Dispatch<KdeOutputOrderV1, ()> for Desktop {
+    fn event(s: &mut Self, _: &KdeOutputOrderV1, ev: kde_output_order_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        s.changed = true;
+        if let kde_output_order_v1::Event::Output { output_name } = ev {
+            s.order.push(output_name);
+        }
     }
 }
 
@@ -262,7 +297,7 @@ impl Setup {
     pub fn new(display: Option<&str>) -> Result<Setup, String> {
         let (conn, globals, _, d) = Desktop::open()?;
         let named = d.outputs.iter().find(|o| o.is_on() && display == Some(&o.name));
-        let output = named.or_else(|| main_output(&d.outputs)).ok_or("the desktop has no display")?.clone();
+        let output = named.or_else(|| d.main()).ok_or("the desktop has no display")?.clone();
         Ok(Setup { conn, globals, output })
     }
 

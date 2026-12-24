@@ -190,7 +190,9 @@ pub trait Platform {
     fn output(&self) -> Result<OutputInfo, String>;
     const TYPE: HostType;
     /// The stream shows the lock screen, and input reaches it: the viewer can unlock.
-    const LOCK_USABLE: bool = false;
+    fn lock_usable(&self) -> bool {
+        false
+    }
     /// What the screen shows now. Asked every `SCREEN_EVERY`.
     fn screen(&self) -> Screen {
         Screen::Desktop
@@ -403,7 +405,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         select: Mutex::default(),
         udp: Mutex::default(),
         // Before the first message is read, in case the PC is locked now.
-        no_input: AtomicBool::new(!ScreenState::new(P::LOCK_USABLE).usable(platform.screen())),
+        no_input: AtomicBool::new(!ScreenState::new(platform.lock_usable()).usable(platform.screen())),
         end: Mutex::default(),
     });
     let input = platform.input(&out);
@@ -433,7 +435,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         next_due: Instant::now(),
         last_error: None,
         keyframe_acked: 0,
-        screen: ScreenState::new(P::LOCK_USABLE),
+        screen: ScreenState::new(platform.lock_usable()),
         screen_checked: None,
         tell_screen: hello.codec_caps & crate::protocol::CAP_HOST_STATE != 0,
         capture_retry: None,

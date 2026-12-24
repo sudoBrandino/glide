@@ -1,7 +1,7 @@
 //! This desktop's displays for the viewer's display picker (PROTOCOL.md §3.5), with the names and
 //! numbers from the monitors' EDID.
 
-use super::wl::{main_output, wait, Desktop, Output};
+use super::wl::{wait, Desktop, Output};
 use crate::host::displays::{distinct_names, stable_id};
 use crate::protocol::{MacDisplay, DISPLAY_FLAG_BUILTIN, DISPLAY_FLAG_MAIN};
 use std::time::Duration;
@@ -21,8 +21,10 @@ impl Displays {
         let same = self.watch.as_mut().is_some_and(|(q, d)| wait(q, d, Duration::ZERO, None).is_ok() && !d.changed);
         if !same {
             self.watch = Desktop::open().ok().map(|(_, _, q, d)| (q, d));
-            let outputs = self.watch.as_ref().map_or(&[][..], |(_, d)| &d.outputs);
-            self.listed = describe(outputs, |name| edid(name).as_deref().and_then(Edid::read));
+            self.listed = match &self.watch {
+                Some((_, d)) => describe(&d.outputs, d.main(), |name| edid(name).as_deref().and_then(Edid::read)),
+                None => vec![],
+            };
         }
         self.listed.iter().map(|(d, _)| d.clone()).collect()
     }
@@ -36,8 +38,8 @@ impl Displays {
     }
 }
 
-fn describe(outputs: &[Output], edid: impl Fn(&str) -> Option<Edid>) -> Vec<(MacDisplay, String)> {
-    let Some(main) = main_output(outputs) else { return vec![] };
+fn describe(outputs: &[Output], main: Option<&Output>, edid: impl Fn(&str) -> Option<Edid>) -> Vec<(MacDisplay, String)> {
+    let Some(main) = main else { return vec![] };
     let mut ids = Vec::new();
     let mut out: Vec<(MacDisplay, String)> = outputs
         .iter()
@@ -127,6 +129,7 @@ impl Edid {
 
 #[cfg(test)]
 mod tests {
+    use super::super::wl::main_output;
     use super::*;
 
     fn a_monitor(vendor: [u8; 2], model: u16, serial: u32, name: &str) -> Vec<u8> {
@@ -174,7 +177,7 @@ mod tests {
         off.mode = (0, 0);
         let all = [on("DP-2", "ignored", 2560), off, on("eDP-1", "0x1234", 100), on("DP-3", "", 6000), on("HEADLESS-2", "", 9000), on("HDMI-A-1", "TV", 12_000)];
         let same = || Edid { vendor: 1, model: 2, serial: 3, name: "Twin".into() };
-        let list = describe(&all, |n| ["DP-2", "DP-3"].contains(&n).then(same));
+        let list = describe(&all, main_output(&all, None), |n| ["DP-2", "DP-3"].contains(&n).then(same));
         let got: Vec<_> = list.iter().map(|(d, n)| (n.as_str(), d.name.as_str(), d.x, d.flags, d.serial)).collect();
         assert_eq!(
             got,
@@ -189,6 +192,6 @@ mod tests {
         );
         assert_eq!((list[0].0.width, list[0].0.pixel_height, list[0].0.refresh), (2560, 1440, 5995));
         assert!(list.iter().all(|(d, _)| d.id != 0));
-        assert!(describe(&all[1..2], |_| None).is_empty());
+        assert!(describe(&all[1..2], main_output(&all[1..2], None), |_| None).is_empty());
     }
 }
