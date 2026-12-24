@@ -25,6 +25,15 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Fixed
 
+- Mac: the computer list says what each computer is. A Linux computer was called a Windows PC, with a
+  PC's icon. A computer you just added is simply a "Computer" until you connect to it for the first time.
+- Mac: when a computer doesn't answer or isn't paired yet, the advice fits a Windows PC, a Mac or a
+  Linux computer and uses the names in today's Glide. Before, it was always about "Glide Host" and the
+  Windows Firewall.
+- Mac: **Remove…** also forgets which of the computer's displays you last chose, with the display's name
+  and serial number. What earlier versions left behind is deleted when Glide starts.
+- Mac, controlling a computer whose lock screen you can see and use, such as one with Linux: Glide tells you
+  that it is the lock screen and that you can unlock it from the Mac.
 - Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold
   up the installation.
 

@@ -271,40 +271,73 @@ public enum ViewerStatusText {
         }
     }
 
-    public static func authResult(_ code: AuthCode, host: String) -> String {
+    /// What to go by for advice about a computer: what it said, else what Tailscale says it is.
+    public static func kind(of saved: SavedConnection?, target: ViewerTarget?, status: TailscaleStatus?) -> HostType {
+        let known = saved?.kind ?? .unknown
+        guard known == .unknown, let target else { return known }
+        return status?.findPeer(matching: target.host)?.os.hostType ?? .unknown
+    }
+
+    public static func authResult(_ code: AuthCode, host: String, type: HostType) -> String {
         switch code {
         case .ok: return "Paired with \(host)."
-        case .unknownViewer: return "\(host) doesn't recognize this Mac. On the PC choose Pair New Mac…; a code will appear here."
-        case .pairingClosed: return pairingClosed(host: host)
-        case .declined: return "Pairing was declined on the PC."
-        case .timeout: return "Pairing timed out (nobody confirmed the code on the PC)."
-        case .busy: return "\(host) is busy: another device asked to pair at the same time (so \(host) stopped pairing), or another session is running. If you were pairing, choose Pair New Mac… on the PC again; if that wasn't you, someone else may be trying to pair."
+        case .unknownViewer: return "\(host) doesn't recognize this Mac. \(startPairing(type)); a code will appear here."
+        case .pairingClosed: return pairingClosed(host: host, type: type)
+        case .declined: return "Pairing was declined on \(type.theOther)."
+        case .timeout: return "Pairing timed out (nobody confirmed the code on \(type.theOther))."
+        case .busy: return "\(host) is busy: another device asked to pair at the same time (so \(host) stopped pairing), or another session is running. If you were pairing, start it again. \(startPairing(type)). If that wasn't you, someone else may be trying to pair."
         }
     }
 
-    /// A tailnet presence report is independent of the PC's listener and firewall.
-    public static func setupHint(target: ViewerTarget, status: TailscaleStatus?, paired: Bool, mayPair: Bool) -> String {
+    /// How to open pairing on the other computer, in its own words. No full stop.
+    public static func startPairing(_ type: HostType) -> String {
+        switch type {
+        case .windows: return "On the PC open Glide → This computer and choose Pair a computer"
+        case .mac: return "On the Mac choose Glide → Pair New Viewer…"
+        case .linux: return "On the other computer run “glide host pair”"
+        case .unknown: return "On the other computer choose Pair a computer (Windows) or Pair New Viewer… (Mac), or run “glide host pair” (Linux)"
+        }
+    }
+
+    /// A tailnet presence report is independent of the host's listener and firewall.
+    public static func setupHint(target: ViewerTarget, status: TailscaleStatus?, paired: Bool, mayPair: Bool, type: HostType) -> String {
         let peer = status?.findPeer(matching: target.host)
-        if peer?.online == false { return "Offline on Tailscale. Wake the PC and check its Tailscale connection." }
+        if peer?.online == false { return "Offline on Tailscale. Wake \(type.theOther) and check its Tailscale connection." }
         if peer == nil && Tailscale.isTailscaleAddress(target.host) && status == nil {
             return "Tailscale is unavailable on this Mac. Check Tailscale before connecting."
         }
         let route = peer == nil ? "" : "Online on Tailscale. "
         if paired { return route + "Paired. Connect or test TCP port \(target.port)." }
         if !mayPair { return route + "Your organization has turned off local pairing." }
-        return route + "On the PC choose Glide Host → Pair New Mac, then connect and compare the codes."
+        return route + startPairing(type) + ". Then connect and compare the codes."
     }
 
-    public static func portHint(_ port: UInt16) -> String {
-        "On the PC open Glide Host → Set up Glide Host. Check the listener and Windows Firewall for TCP \(port)."
+    /// What to check on the other computer when nothing answers on `port`.
+    public static func portHint(_ port: UInt16, type: HostType) -> String {
+        switch type {
+        case .windows:
+            return "On the PC open Glide → This computer. “Allow this computer to be controlled” must be on, with port \(port), and Windows Firewall must let Glide through."
+        case .mac:
+            return "On the Mac open Glide → Settings → This Computer. “Allow this computer to be controlled” must be on, with port \(port), and the firewall must let Glide through."
+        case .linux:
+            return "On the other computer run “glide host”. It must be on, with port \(port), and the firewall must let that port through."
+        case .unknown:
+            return "On the other computer “Allow this computer to be controlled” must be on (Linux: “glide host on”), and the firewall must let port \(port) through."
+                + (port == ViewerTarget.linuxDefaultPort ? "" : " Linux uses port \(ViewerTarget.linuxDefaultPort) unless that was changed.")
+        }
     }
 
-    public static func pairingClosed(host: String) -> String {
-        "Not paired with \(host) yet, and it isn't accepting pairing. On the PC choose Pair New Mac…; a code will appear here."
+    public static func pairingClosed(host: String, type: HostType) -> String {
+        "Not paired with \(host) yet, and it isn't accepting pairing. \(startPairing(type)); a code will appear here."
     }
 
-    public static func hostKeyChanged(host: String, presented: Data) -> String {
+    /// Before Unpair, for the connection's or Tailscale computer's address.
+    public static func unpairing(_ address: String, type: HostType) -> String {
+        "This Mac forgets the key of \(address). The next connection pairs again and compares the 6-digit code. \(startPairing(type))."
+    }
+
+    public static func hostKeyChanged(host: String, presented: Data, type: HostType) -> String {
         "HOST KEY CHANGED for \(host) (now \(GlideHandshake.fingerprint(presented))). This could be an impersonation attempt. "
-            + "If you reset or reinstalled Glide on the PC, unpair it in Connections (or run glide-viewer --forget \(host)), then pair again."
+            + "If you reset or reinstalled Glide on \(type.theOther), unpair it in the computer list (or run glide-viewer --forget \(host)), then pair again."
     }
 }

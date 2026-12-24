@@ -226,6 +226,16 @@ public enum HostScreenText {
 
     /// Shown but not controllable: one line over the picture.
     public static func viewOnly(_ s: HostScreen, on host: HostType = .windows) -> String { "\(title(s, on: host)). It can only be answered at the \(host.noun)." }
+
+    /// One line over the picture for a screen the stream shows, nil when it needs no words. `control`: this
+    /// session may send input at all.
+    public static func shown(_ state: HostScreenState, on host: HostType, control: Bool) -> String? {
+        let s = state.effective
+        guard s.screen != .desktop, s.access.contains(.shown) else { return nil }
+        if !s.access.contains(.input) { return viewOnly(s.screen, on: host) }
+        guard s.screen == .lock else { return nil }
+        return "\(title(.lock, on: host))." + (control ? " Unlock it here as you would there." : "")
+    }
 }
 
 /// The card's titles (the detail line carries the specific reason).

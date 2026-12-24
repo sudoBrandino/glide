@@ -136,7 +136,8 @@ public struct SessionMenuState: Equatable, Sendable {
 
     /// What the other computer probably is, until it says so (hosts before 0.9.6 never do): its saved
     /// platform, else (typed on the command line) a PC on anything but a Mac host's own port.
-    public static func guessedType(platform: String?, port: UInt16) -> HostType {
+    public static func guessedType(platform: String?, port: UInt16, known: HostType = .unknown) -> HostType {
+        if known != .unknown { return known }
         switch platform?.lowercased() ?? "" {
         case "windows": return .windows
         case "mac", "macos": return .mac

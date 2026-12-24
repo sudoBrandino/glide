@@ -589,6 +589,28 @@ public enum HostType: UInt8, CaseIterable, Sendable {
         case .linux, .unknown: return "computer"
         }
     }
+
+    /// The same where this Mac could be meant too: "the PC", "the other computer".
+    public var theOther: String { self == .mac || self == .windows ? "the \(noun)" : "the other computer" }
+
+    /// The name it is saved under in viewer.json, as Glide Cloud and Tailscale also call it.
+    public var name: String {
+        switch self {
+        case .mac: return "mac"
+        case .windows: return "windows"
+        case .linux: return "linux"
+        case .unknown: return "unknown"
+        }
+    }
+
+    public init(name: String?) {
+        switch name?.lowercased() {
+        case "mac", "macos": self = .mac
+        case "windows": self = .windows
+        case "linux": self = .linux
+        default: self = .unknown
+        }
+    }
 }
 
 /// Host -> Client messages.
