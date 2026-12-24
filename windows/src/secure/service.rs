@@ -6,17 +6,21 @@
 //! so it never gives access to a secure screen.
 
 use super::broker::{Allowed, Key, Session};
-use super::pipe_b::{FromService, ToService, Was};
+use super::pipe_b::{FromService, Tick, ToService, Was};
 use super::store::List;
 use super::watch::{self, Facts, Notice, Policy};
 use super::wire::{Kind, Screen, Why};
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 /// How often it looks while an allowed viewer is connected. Windows' notices come on top.
 pub const LOOK_EVERY: Duration = Duration::from_millis(250);
-/// Without a sign of life for this long, the viewer counts as gone.
-const GONE: Duration = Duration::from_secs(30);
+/// Without a sign of life for this long, the viewer counts as gone. In ms.
+const GONE: Tick = 30_000;
+/// A look that took longer says nothing about the screen now. In ms.
+const LOOK_TIME: Tick = 1000;
+/// So long someone still counts as signed in while Windows gives no answer about them.
+const NO_ANSWER: Tick = 5000;
 /// More sessions than a PC ever has at its screen. A broker that names more is broken.
 const SESSIONS: usize = 16;
 
@@ -27,7 +31,7 @@ struct Watched {
     /// The broker's number for it.
     watch: u32,
     viewer: Key,
-    alive: Instant,
+    alive: Tick,
     /// `last_used` was written for this connection.
     noted: bool,
 }
@@ -35,8 +39,8 @@ struct Watched {
 /// What a write to the file has in it that somebody waits for.
 #[derive(Default)]
 struct Removals {
-    /// A viewer is off the list, and the file still has it.
-    any: bool,
+    /// These viewers are off the list of an account, and the file still has them.
+    gone: BTreeSet<(String, Key)>,
     /// The broker's numbers for the answers.
     tickets: Vec<u32>,
 }
@@ -49,11 +53,15 @@ pub struct Service {
     /// The write that is on its way, with its removals.
     writing: Option<Removals>,
     watched: HashMap<Session, Watched>,
+    /// Who is signed in, as the broker knows it.
+    signed_in: BTreeMap<Session, String>,
+    /// Those of them that Windows last gave no answer about, and since when.
+    unanswered: BTreeMap<Session, Tick>,
 }
 
 impl Service {
     pub fn new(list: List) -> Self {
-        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new() }
+        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new() }
     }
 
     /// The sessions to look at now and every `LOOK_EVERY`: those with a viewer. Without one, nothing
@@ -89,7 +97,7 @@ impl Service {
         let Some(r) = self.writing.take() else { return vec![] };
         if !ok {
             self.unsaved = true;
-            self.removals.any |= r.any;
+            self.removals.gone.extend(r.gone);
         }
         let was = if ok { Was::Removed } else { Was::NotSaved };
         let answers = r.tickets.into_iter().map(|ticket| FromService::Removed { ticket, was });
@@ -104,6 +112,8 @@ impl Service {
     /// The broker is gone, or a new one came.
     pub fn broker_gone(&mut self) {
         self.watched.clear();
+        self.signed_in.clear();
+        self.unanswered.clear();
         // Its removals stay, but nobody waits for the answers any more.
         self.removals.tickets.clear();
         if let Some(w) = &mut self.writing {
@@ -111,7 +121,37 @@ impl Service {
         }
     }
 
-    pub fn from_broker(&mut self, m: ToService, now: Instant) -> Vec<FromService> {
+    /// Who is signed in now, as Windows says. The broker hears what changed. It opens a pipe for each session
+    /// to this account only, so first come those that are gone.
+    ///
+    /// None: Windows gave no answer, about this session or about all. Then what it said before counts for a few
+    /// seconds more (`NO_ANSWER`): one failed question mustn't cut anyone off, and an error that never ends
+    /// mustn't keep someone signed in who has gone.
+    pub fn signed_in(&mut self, now: Option<BTreeMap<Session, Option<String>>>, at: Tick) -> Vec<FromService> {
+        let before = std::mem::take(&mut self.signed_in);
+        let since = std::mem::take(&mut self.unanswered);
+        let now = now.unwrap_or_else(|| before.keys().map(|s| (*s, None)).collect());
+        for (session, account) in now {
+            let account = account.or_else(|| {
+                let first = since.get(&session).copied().unwrap_or(at);
+                let account = before.get(&session).filter(|_| at.saturating_sub(first) < NO_ANSWER)?;
+                self.unanswered.insert(session, first);
+                Some(account.clone())
+            });
+            self.signed_in.extend(account.map(|a| (session, a)));
+        }
+        let now = &self.signed_in;
+        let gone = before.iter().filter(|(s, a)| now.get(s) != Some(a)).map(|(s, _)| FromService::SignedIn { session: *s, account: None });
+        let new = now.iter().filter(|(s, a)| before.get(s) != Some(a)).map(|(s, a)| FromService::SignedIn { session: *s, account: Some(a.clone()) });
+        gone.chain(new).collect()
+    }
+
+    /// Windows gave no answer about somebody: ask again soon.
+    pub fn unanswered(&self) -> bool {
+        !self.unanswered.is_empty()
+    }
+
+    pub fn from_broker(&mut self, m: ToService, now: Tick) -> Vec<FromService> {
         match m {
             // The caller has checked the version.
             ToService::Hello { .. } => vec![],
@@ -131,14 +171,15 @@ impl Service {
                     vec![]
                 }
                 // Nobody looks at the screen for this viewer, so the broker mustn't rely on what it heard.
-                _ => vec![unwatched(session, watch)],
+                _ => vec![unwatched(session, watch, now)],
             },
             ToService::Remove { ticket, account, viewer } => {
-                if self.list.remove(&account, viewer.as_ref()) {
-                    (self.unsaved, self.removals.any) = (true, true);
-                }
+                let gone = self.list.remove(&account, viewer.as_ref());
+                self.unsaved |= !gone.is_empty();
+                self.removals.gone.extend(gone.into_iter().map(|k| (account.clone(), k)));
                 let answer = |was| vec![FromService::Removed { ticket, was }];
-                if !self.removals.any && !self.writing.as_ref().is_some_and(|w| w.any) {
+                let asked = |r: &Removals| r.gone.iter().any(|(a, k)| *a == account && viewer.is_none_or(|v| v == *k));
+                if !asked(&self.removals) && !self.writing.as_ref().is_some_and(asked) {
                     return answer(Was::NotThere);
                 }
                 if self.removals.tickets.len() >= REMOVALS {
@@ -154,19 +195,19 @@ impl Service {
 
     /// Windows announced something. Until the next look, which the caller does right away, the screen
     /// isn't the desktop.
-    pub fn notice(&mut self, session: Session, n: Notice) -> Vec<FromService> {
-        self.report(session, watch::after(n)).into_iter().collect()
+    pub fn notice(&mut self, session: Session, n: Notice, now: Tick) -> Vec<FromService> {
+        self.report(session, watch::after(n), now).into_iter().collect()
     }
 
-    /// The service looked. `seconds` is the time since 1970. Every look is reported, also when nothing
-    /// changed: the broker doesn't believe an old report (`broker::SCREEN_AGE`). So nothing slow may come
-    /// between looking and reporting, and nothing is written here.
-    pub fn look(&mut self, session: Session, f: &Facts, policy: Policy, now: Instant, seconds: u64) -> Vec<FromService> {
+    /// The service looked, and began at `at`. `seconds` is the time since 1970. Every look is reported, also
+    /// when nothing changed: the broker doesn't believe an old one (`broker::SCREEN_AGE`). Nothing is written
+    /// here: the disk can be slow.
+    pub fn look(&mut self, session: Session, f: &Facts, policy: Policy, (at, now): (Tick, Tick), seconds: u64) -> Vec<FromService> {
         let Some(w) = self.watched.get_mut(&session) else { return vec![] };
-        if now.duration_since(w.alive) > GONE {
+        if now.saturating_sub(w.alive) > GONE {
             let watch = w.watch;
             self.watched.remove(&session);
-            return vec![unwatched(session, watch)];
+            return vec![unwatched(session, watch, now)];
         }
         // The list counts for the account that Windows names for this session, whatever account the
         // program at the broker's pipe had.
@@ -178,19 +219,20 @@ impl Service {
             self.unsaved = true;
         }
         let screen = match watch::screen(session, f, policy) {
+            _ if now.saturating_sub(at) > LOOK_TIME => Screen::closed(Kind::Other, Why::None),
             s if s.kind == Kind::OtherSession || allowed.is_some() => s,
             _ => Screen::closed(Kind::Other, Why::None),
         };
-        self.report(session, screen).into_iter().collect()
+        self.report(session, screen, at).into_iter().collect()
     }
 
-    fn report(&self, session: Session, screen: Screen) -> Option<FromService> {
-        self.watched.get(&session).map(|w| FromService::Screen { session, watch: w.watch, screen })
+    fn report(&self, session: Session, screen: Screen, at: Tick) -> Option<FromService> {
+        self.watched.get(&session).map(|w| FromService::Screen { session, watch: w.watch, at, screen })
     }
 }
 
-fn unwatched(session: Session, watch: u32) -> FromService {
-    FromService::Screen { session, watch, screen: Screen::closed(Kind::Other, Why::None) }
+fn unwatched(session: Session, watch: u32, at: Tick) -> FromService {
+    FromService::Screen { session, watch, at, screen: Screen::closed(Kind::Other, Why::None) }
 }
 
 #[cfg(test)]
@@ -199,67 +241,119 @@ pub(crate) mod tests {
     use super::super::watch::tests::desktop;
     use super::*;
 
-    fn with(viewer: u8) -> (Service, Instant) {
-        let t = Instant::now();
+    fn with(viewer: u8) -> (Service, Tick) {
+        let t = 100_000;
         let mut s = Service::new(List::with(vec![entry(1, KIM), entry(2, LEE)]));
         s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([viewer; 32]) }, t);
         (s, t)
     }
 
     fn says(kind: Kind) -> Vec<FromService> {
+        says_at(kind, 100_000)
+    }
+    fn says_at(kind: Kind, at: Tick) -> Vec<FromService> {
         let screen = if kind == Kind::Desktop { Screen::DESKTOP } else { Screen::closed(kind, Why::None) };
-        vec![FromService::Screen { session: 1, watch: 6, screen }]
+        vec![FromService::Screen { session: 1, watch: 6, at, screen }]
     }
 
     #[test]
     fn the_desktop_is_reported_for_the_right_viewer_and_account_only() {
         let (mut s, t) = with(1);
         assert_eq!(s.sessions(), [1]);
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 99), says(Kind::Desktop));
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 100), says(Kind::Desktop), "every look, not only changes");
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 99), says(Kind::Desktop));
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 100), says(Kind::Desktop), "every look, not only changes");
         assert_eq!(s.write().unwrap().of(KIM).next().unwrap().last_used, 99);
         assert_eq!((s.written(true), s.unsaved()), (vec![FromService::ListChanged], false));
-        s.look(1, &desktop(1, KIM), Policy::default(), t, 101);
+        s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 101);
         assert!(!s.unsaved(), "once per connection");
-        assert_eq!(s.look(1, &desktop(1, LEE), Policy::default(), t, 100), says(Kind::Other), "another account");
+        assert_eq!(s.look(1, &desktop(1, LEE), Policy::default(), (t, t), 100), says(Kind::Other), "another account");
         let (mut s, t) = with(2);
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 99), says(Kind::Other), "allowed for another account");
-        assert_eq!(s.look(1, &desktop(3, KIM), Policy::default(), t, 99), says(Kind::OtherSession));
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 99), says(Kind::Other), "allowed for another account");
+        assert_eq!(s.look(1, &desktop(3, KIM), Policy::default(), (t, t), 99), says(Kind::OtherSession));
         assert!(!s.unsaved(), "no use");
-        assert_eq!(s.look(5, &desktop(5, LEE), Policy::default(), t, 99), [], "no viewer there");
+        assert_eq!(s.look(5, &desktop(5, LEE), Policy::default(), (t, t), 99), [], "no viewer there");
     }
 
     #[test]
     fn a_notice_closes_the_desktop_until_the_next_look() {
         let (mut s, t) = with(1);
         let f = desktop(1, KIM);
-        s.look(1, &f, Policy::default(), t, 1);
-        assert_eq!(s.notice(1, Notice::Locked), says(Kind::Lock));
+        s.look(1, &f, Policy::default(), (t, t), 1);
+        assert_eq!(s.notice(1, Notice::Locked, t), says(Kind::Lock));
         let locked = Facts { locked: Some(true), ..f.clone() };
-        assert_eq!(s.look(1, &locked, Policy::default(), t, 1), says(Kind::Lock));
-        assert_eq!(s.notice(1, Notice::Changed), says(Kind::Other), "unlocked: not the desktop before the service has looked");
-        assert_eq!(s.look(1, &f, Policy::default(), t, 1), says(Kind::Desktop));
-        assert_eq!(s.notice(2, Notice::Locked), [], "a session without a viewer");
+        assert_eq!(s.look(1, &locked, Policy::default(), (t, t), 1), says(Kind::Lock));
+        assert_eq!(s.notice(1, Notice::Changed, t), says(Kind::Other), "unlocked: not the desktop before the service has looked");
+        assert_eq!(s.look(1, &f, Policy::default(), (t, t), 1), says(Kind::Desktop));
+        assert_eq!(s.notice(2, Notice::Locked, t), [], "a session without a viewer");
+    }
+
+    /// The report carries the time from before the look, and one that took too long says nothing.
+    #[test]
+    fn a_slow_look_is_not_the_screen_now() {
+        let (mut s, t) = with(1);
+        let mut look = |took| s.look(1, &desktop(1, KIM), Policy::default(), (t, t + took), 1);
+        assert_eq!(look(LOOK_TIME), says(Kind::Desktop));
+        assert_eq!(look(LOOK_TIME + 1), says(Kind::Other));
+    }
+
+    #[test]
+    fn the_broker_hears_who_comes_and_goes() {
+        let (mut s, t) = with(1);
+        let is = |all: &[(Session, Option<&str>)]| Some(all.iter().map(|(s, a)| (*s, a.map(String::from))).collect::<BTreeMap<_, _>>());
+        let tells = |session, account: Option<&str>| FromService::SignedIn { session, account: account.map(String::from) };
+        let (kim, lee) = (Some(KIM), Some(LEE));
+        assert_eq!(s.signed_in(is(&[(1, kim)]), t), [tells(1, kim)]);
+        assert_eq!(s.signed_in(is(&[(1, kim)]), t), []);
+        assert_eq!(s.signed_in(is(&[(1, kim), (2, lee)]), t), [tells(2, lee)]);
+        assert_eq!(s.signed_in(is(&[(1, lee), (3, kim)]), t), [tells(1, None), tells(2, None), tells(1, lee), tells(3, kim)]);
+        s.broker_gone();
+        assert_eq!(s.signed_in(is(&[(3, kim)]), t), [tells(3, kim)], "a new broker knows nothing");
+    }
+
+    #[test]
+    fn a_question_without_an_answer_counts_only_for_a_while() {
+        let is = |all: &[(Session, Option<&str>)]| Some(all.iter().map(|(s, a)| (*s, a.map(String::from))).collect::<BTreeMap<_, _>>());
+        let gone = |session| FromService::SignedIn { session, account: None };
+        // About one session, and about all of them.
+        for (nothing, out) in [(is(&[(1, None), (2, Some(LEE)), (7, None)]), vec![gone(1)]), (None, vec![gone(1), gone(2)])] {
+            let (mut s, t) = with(1);
+            s.signed_in(is(&[(1, Some(KIM)), (2, Some(LEE))]), t);
+            assert!(!s.unanswered());
+            assert_eq!(s.signed_in(nothing.clone(), t + 1), []);
+            assert!(s.unanswered());
+            // An answer in between: it starts from the beginning.
+            assert_eq!(s.signed_in(is(&[(1, Some(KIM)), (2, Some(LEE))]), t + NO_ANSWER), []);
+            assert!(!s.unanswered());
+            let t = t + 2 * NO_ANSWER;
+            assert_eq!(s.signed_in(nothing.clone(), t), []);
+            assert_eq!(s.signed_in(nothing.clone(), t + NO_ANSWER - 1), []);
+            assert_eq!(s.signed_in(nothing.clone(), t + NO_ANSWER), out);
+            assert_eq!(s.signed_in(nothing, t + NO_ANSWER + 1), []);
+            assert!(!s.unanswered(), "nobody is left to ask about");
+            // Signed out for sure: at once.
+            s.signed_in(is(&[(2, Some(LEE))]), t);
+            assert_eq!(s.signed_in(is(&[]), t), [gone(2)]);
+        }
     }
 
     #[test]
     fn a_new_connection_hears_the_screen_again() {
         let (mut s, t) = with(1);
-        s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
+        s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 1);
         s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([1; 32]) }, t);
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Desktop));
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 1), says(Kind::Desktop));
     }
 
     #[test]
     fn a_silent_viewer_is_not_watched_any_more() {
         let (mut s, t) = with(1);
-        let at = |n| t + Duration::from_secs(n);
+        let at = |n: Tick| t + n * 1000;
         s.from_broker(ToService::Alive { session: 1, watch: 6 }, at(20));
-        s.look(1, &desktop(1, KIM), Policy::default(), at(50), 1);
+        s.look(1, &desktop(1, KIM), Policy::default(), (at(50), at(50)), 1);
         assert_eq!(s.sessions(), [1]);
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), at(51), 1), says(Kind::Other), "the broker mustn't go on with the desktop");
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (at(51), at(51)), 1), says_at(Kind::Other, at(51)), "the broker mustn't go on with the desktop");
         assert!(s.sessions().is_empty());
-        assert_eq!(s.from_broker(ToService::Alive { session: 1, watch: 6 }, at(52)), says(Kind::Other), "too late");
+        assert_eq!(s.from_broker(ToService::Alive { session: 1, watch: 6 }, at(52)), says_at(Kind::Other, at(52)), "too late");
         s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([1; 32]) }, at(52));
         s.broker_gone();
         assert!(s.sessions().is_empty());
@@ -287,15 +381,15 @@ pub(crate) mod tests {
     #[test]
     fn removing_counts_at_once_and_for_one_account() {
         let (mut s, t) = with(1);
-        s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
+        s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 1);
         s.write();
         s.written(DONE);
         let one = |account: &str| ToService::Remove { ticket: 7, account: account.into(), viewer: Some([1; 32]) };
         assert_eq!(s.from_broker(one(LEE), t), [answer(7, Was::NotThere)]);
         assert!(!s.unsaved());
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Desktop));
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 1), says(Kind::Desktop));
         assert_eq!(s.from_broker(one(KIM), t), [], "the answer waits for the disk");
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Other), "the permission is gone already");
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 1), says(Kind::Other), "the permission is gone already");
         assert_eq!(s.write(), Some(List::with(vec![entry(2, LEE)])));
         assert_eq!(s.written(DONE), [FromService::ListChanged, answer(7, Was::Removed)]);
         assert_eq!(s.from_broker(one(KIM), t), [answer(7, Was::NotThere)]);
@@ -322,11 +416,25 @@ pub(crate) mod tests {
         assert_eq!(s.from_broker(remove(5, LEE), t), [answer(5, Was::NotThere)]);
     }
 
+    /// Somebody else's removal that waits for the disk is no reason to wait, or to say "removed".
+    #[test]
+    fn only_the_own_removals_are_waited_for() {
+        let (mut s, t) = with(1);
+        s.from_broker(remove(1, LEE), t);
+        let one = |ticket, viewer| ToService::Remove { ticket, account: LEE.into(), viewer: Some([viewer; 32]) };
+        for _ in 0..2 {
+            assert_eq!(s.from_broker(one(2, 9), t), [answer(2, Was::NotThere)]);
+            assert_eq!(s.from_broker(ToService::Remove { ticket: 3, account: KIM.into(), viewer: Some([2; 32]) }, t), [answer(3, Was::NotThere)]);
+            assert_eq!(s.from_broker(one(4, 2), t), [], "the file still has this one");
+            s.write();
+        }
+    }
+
     /// The file on its way doesn't have it yet, so that write mustn't answer for it.
     #[test]
     fn a_removal_during_a_write_waits_for_the_next() {
         let (mut s, t) = with(1);
-        s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
+        s.look(1, &desktop(1, KIM), Policy::default(), (t, t), 1);
         assert!(s.write().unwrap().of(LEE).next().is_some());
         assert_eq!(s.from_broker(remove(1, LEE), t), []);
         assert_eq!(s.last_write().unwrap().of(LEE).count(), 0, "if the service stops now");
