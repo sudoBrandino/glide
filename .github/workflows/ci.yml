@@ -296,11 +296,11 @@ jobs:
           pacman -Qi glide-remote-desktop | grep -E 'libavcodec\.so=[0-9]+-64'
           glide --version | grep -F "$(cat ../../../VERSION)"
 
-  # Rust viewer: platform-independent unit tests on Linux, plus the MinGW cross-build of the exe.
+  # Rust viewer: platform-independent unit tests on Linux, and clippy for both targets.
   rust:
     permissions:
       contents: read
-    name: Viewer (cargo test + Windows cross-build)
+    name: Viewer (cargo test + clippy)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
     runs-on: ubuntu-latest
@@ -312,7 +312,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install MinGW-w64
+      - &mingw
+        name: Install MinGW-w64
         run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -344,6 +345,33 @@ jobs:
           # Not in releases yet.
           cargo clippy --locked --lib --features secure-screens -- -D warnings
           cargo clippy --locked --lib --bin glide-secure --example secure-probe --features secure-screens --target x86_64-pc-windows-gnu -- -D warnings
+
+  # The programs releases ship. Next to the tests, not after them: the jobs that check the finished
+  # programs on Windows wait only for this one.
+  cross:
+    permissions:
+      contents: read
+    name: Windows exes (MinGW cross-build)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *mingw
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: windows
+          shared-key: cross
       # Stamped with the commit like a release (version.rs COMMIT), so `Glide.exe --version` on a
       # test PC names the build it came from.
       - name: Cross-build Glide.exe and the forwarders glide-client.exe, glide-host.exe (x86_64-pc-windows-gnu)
@@ -390,8 +418,34 @@ jobs:
           path: windows/target/x86_64-pc-windows-gnu/release/glide-host.exe
           if-no-files-found: error
           retention-days: 14
-      # Not in releases yet (docs/design/SECURE_DESKTOP.md): built after the programs above are uploaded, for
-      # the job `secure` only. The name doesn't fit the pattern that the MSI is made from.
+
+  # Not in releases yet (docs/design/SECURE_DESKTOP.md): for the job `secure` only, away from the
+  # programs that ship. The artifact's name doesn't fit the pattern that the MSI is made from.
+  cross-secure:
+    permissions:
+      contents: read
+    name: Secure screens (cross-build of the services)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *mingw
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: windows
+          shared-key: cross  # the same dependencies as the job `cross`, which saves them
+          save-if: false
       - name: Cross-build the services of secure screens and their test program
         run: |
           cargo build --locked --release --target x86_64-pc-windows-gnu --features secure-screens --bin glide-secure --example secure-probe
@@ -512,8 +566,8 @@ jobs:
     permissions:
       contents: read
     name: Exes ignore planted libraries (MinGW build)
-    needs: [changes, rust]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.rust.result == 'success' }}
+    needs: [changes, cross]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.cross.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -533,8 +587,8 @@ jobs:
     permissions:
       contents: read
     name: Secure screens (services, pipes and files on Windows)
-    needs: [changes, rust]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.rust.result == 'success' }}
+    needs: [changes, cross-secure]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.cross-secure.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -554,8 +608,8 @@ jobs:
     permissions:
       contents: read
     name: Windows MSI (build, nothing unreleased in the files)
-    needs: [changes, rust]
-    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.rust.result == 'success' }}
+    needs: [changes, cross]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.cross.result == 'success' }}
     runs-on: windows-latest
     timeout-minutes: 15
     defaults:
@@ -587,7 +641,7 @@ jobs:
     permissions:
       contents: read
     name: Windows MSIX (pack, validate, sideload smoke)
-    needs: [changes, rust]
+    needs: [changes, cross]
     if: ${{ !cancelled() && needs.changes.outputs.msix != 'false' }}
     runs-on: windows-latest
     timeout-minutes: 20
@@ -623,7 +677,7 @@ jobs:
     permissions: {}
     name: CI OK
     if: always()
-    needs: [changes, vectors, mac, rust, linux, windows, planted, secure, msi, msix]
+    needs: [changes, vectors, mac, rust, cross, cross-secure, linux, windows, planted, secure, msi, msix]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
