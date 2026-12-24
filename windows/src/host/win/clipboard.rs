@@ -8,7 +8,7 @@ use crate::host::log;
 use crate::host::session::ClipboardTask;
 use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_TEXT};
 use crate::win::audio::Event;
-use crate::win::clipboard::Formats;
+use crate::win::clipboard::{Formats, SETTLE_MS};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -113,8 +113,8 @@ impl Drop for Window {
 
 fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
     let c = Desk { window: Window::new().map_err(|e| format!("no clipboard window: {e}"))?, formats: Formats::register(), s };
-    // Something may have been copied before the window listened.
-    let mut changed = true;
+    // When to look at what was copied here. Something may have been copied before the window listened.
+    let mut look_at = Some(Instant::now());
     loop {
         if s.ended() {
             return Ok(());
@@ -125,18 +125,35 @@ fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
         if let Some((d, privacy)) = incoming {
             c.apply(sync, d, privacy);
         }
-        if std::mem::take(&mut changed) {
+        let left = look_at.map(|t| t.saturating_duration_since(Instant::now()));
+        if left == Some(Duration::ZERO) {
+            look_at = None;
             c.look(sync);
+            continue;
         }
+        // Rounded up, so that it doesn't wake just before the time.
+        let wait = left.map_or(INFINITE, |d| d.as_millis() as u32 + 1);
         // SAFETY: waits for the event or a message, and takes this thread's messages.
         unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&[s.wake.0]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            MsgWaitForMultipleObjectsEx(Some(&[s.wake.0]), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             let mut m = MSG::default();
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
-                changed |= m.message == WM_CLIPBOARDUPDATE;
+                if m.message == WM_CLIPBOARDUPDATE {
+                    look_at = Some(Instant::now() + Duration::from_millis(SETTLE_MS.into()));
+                }
                 DispatchMessageW(&m);
             }
         }
+    }
+}
+
+/// Lets other programs' messages to this thread's window through for up to `ms`. A program that empties
+/// the clipboard tells its owner and waits for that, so an owner's thread may never just sleep or work.
+fn pause(ms: u32) {
+    // SAFETY: `PeekMessageW` delivers what was sent; posted messages stay in the queue.
+    unsafe {
+        MsgWaitForMultipleObjectsEx(None, ms, QS_SENDMESSAGE, MWMO_NONE);
+        let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
     }
 }
 
@@ -147,22 +164,12 @@ struct Desk<'a> {
 }
 
 impl Desk<'_> {
-    /// Lets other programs' messages to the window through for up to `ms`. A program that empties the
-    /// clipboard tells its owner and waits for that, so this thread may never just sleep or work.
-    fn pause(&self, ms: u32) {
-        // SAFETY: `PeekMessageW` delivers what was sent; posted messages stay in the queue.
-        unsafe {
-            MsgWaitForMultipleObjectsEx(None, ms, QS_SENDMESSAGE, MWMO_NONE);
-            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
-        }
-    }
-
     /// Runs `f`, which can take a while, on another thread.
     fn aside<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
         std::thread::scope(|t| {
             let h = t.spawn(f);
             while !h.is_finished() {
-                self.pause(2);
+                pause(2);
             }
             h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
         })
@@ -180,7 +187,7 @@ impl Desk<'_> {
                 log("clipboard: another program keeps it locked; giving up on this change");
                 return false;
             }
-            self.pause(OPEN_RETRY_MS);
+            pause(OPEN_RETRY_MS);
         }
         false
     }
@@ -253,6 +260,15 @@ mod tests {
     use crate::clipboard::{dib_to_rgba, rgba_to_dib, rgba_to_png, Rgba};
     use crate::host::clipboard::tests::Peer;
     use crate::protocol::HostMsg;
+    use crate::win::clipboard::CF_UNICODETEXT;
+
+    /// Like a program that is idle: Glide can take the clipboard from it meanwhile.
+    fn rest(ms: u64) {
+        let until = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < until {
+            pause(5);
+        }
+    }
 
     /// Another program: its own window, and its own thread's clipboard access.
     struct App(Window, Formats);
@@ -266,7 +282,7 @@ mod tests {
             let until = Instant::now() + OPEN_LIMIT;
             while unsafe { OpenClipboard(Some(self.0 .0)) }.is_err() {
                 assert!(Instant::now() < until, "the clipboard stays locked");
-                std::thread::sleep(Duration::from_millis(5));
+                pause(5);
             }
         }
 
@@ -296,7 +312,7 @@ mod tests {
             let until = Instant::now() + Duration::from_secs(5);
             while self.paste() != *want {
                 assert!(Instant::now() < until, "{what}: {:?}", self.paste());
-                std::thread::sleep(Duration::from_millis(10));
+                pause(10);
             }
         }
     }
@@ -315,12 +331,12 @@ mod tests {
                 Some(m) => panic!("{m:?}"),
                 None => assert!(Instant::now() < until, "nothing was sent"),
             }
-            std::thread::sleep(Duration::from_millis(5));
+            pause(5);
         }
     }
 
     fn nothing(p: &mut Peer) {
-        std::thread::sleep(Duration::from_millis(300));
+        rest(300);
         assert_eq!(p.got(), []);
     }
 
@@ -350,6 +366,20 @@ mod tests {
         assert_eq!(next(&mut p), (image.clone(), Ordinary));
         assert_eq!(dib_to_rgba(&rgba_to_dib(&img)).unwrap().px, img.px);
 
+        // A program that promises text first, and a moment later opens the clipboard again to put it
+        // there. It doesn't answer meanwhile, so Glide must not have asked for the text yet.
+        app.open();
+        unsafe {
+            EmptyClipboard().unwrap();
+            let _ = SetClipboardData(CF_UNICODETEXT, None); // a promise returns no handle
+            CloseClipboard().unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+            OpenClipboard(Some(app.0 .0)).expect("Glide holds the clipboard while the program copies");
+            CloseClipboard().unwrap();
+        }
+        app.copy(&text("kept its promise"), Ordinary);
+        assert_eq!(next(&mut p), (text("kept its promise"), Ordinary));
+
         // Copied on the viewer: it doesn't come back.
         c.apply(text("from the Mac"), Ordinary);
         app.wait("text", &(Some(text("from the Mac")), false));
@@ -374,7 +404,7 @@ mod tests {
         app.wait("text", &(Some(text("from the Mac")), false));
         app.open();
         c.apply(text("waits for the other program"), Ordinary);
-        std::thread::sleep(Duration::from_millis(100));
+        rest(100);
         let t = Instant::now();
         unsafe { EmptyClipboard() }.unwrap();
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
@@ -384,7 +414,7 @@ mod tests {
         // The session is over: the content stays, and nothing is sent any more.
         p.got();
         drop(c);
-        std::thread::sleep(Duration::from_millis(100));
+        rest(100);
         assert_eq!(app.paste().0, Some(text("waits for the other program")));
         app.copy(&text("after the session"), Ordinary);
         nothing(&mut p);
