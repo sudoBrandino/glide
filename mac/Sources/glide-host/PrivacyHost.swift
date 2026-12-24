@@ -157,7 +157,13 @@ private final class MacCurtain: PrivacyCurtain {
         return screens.isBroken ? .broken("a display isn't covered") : nil
     }
 
-    func lock() -> String? { LockNow.lock() }
+    /// Not waited for: if macOS took its time, nothing would end the black after `lockLimit`.
+    func lock() -> String? {
+        DispatchQueue.global(qos: .userInteractive).async {
+            if let why = LockNow.lock() { log("privacy screen: this Mac couldn't be locked: \(why)") }
+        }
+        return nil
+    }
     var isLocked: Bool { ScreenLock.isLocked }
 
     /// False also if the main thread is busy for too long; what it does then later is undone by `uncover`.

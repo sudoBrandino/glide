@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{w, Error, BOOL};
 use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -32,6 +32,8 @@ fn words(touch: bool, locks: bool) -> String {
 const END: u32 = WM_APP;
 /// Other programs' windows that want to be on top, too, come above for at most this long.
 const RAISE: u32 = 100;
+/// How long the hooks can be gone. [`RAISE`] sees to it that there are messages.
+const RENEW: Duration = Duration::from_secs(1);
 /// Wider than a 4K display on every side.
 const MARGIN: i32 = 4096;
 
@@ -151,6 +153,16 @@ impl Drop for Hook {
     }
 }
 
+/// The hooks that drop what this PC's own keyboard and mouse do.
+///
+/// # Safety
+/// The thread that calls it runs messages as long as they are set.
+unsafe fn hooks() -> Result<(Hook, Hook), Error> {
+    let module = GetModuleHandleW(None).ok().map(|m| m.into());
+    let keyboard = Hook(SetWindowsHookExW(WH_KEYBOARD_LL, Some(key), module, 0)?);
+    Ok((keyboard, Hook(SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0)?)))
+}
+
 /// Touch and pen don't pass the mouse hook, and Windows lets no other program hold them back: using
 /// them is a way out instead. Registered for screens that are plugged in later, too.
 struct Touch;
@@ -219,9 +231,7 @@ fn show(tell: mpsc::Sender<Event>, ready: mpsc::Sender<Result<isize, String>>) {
             Ok(w) => w,
             Err(e) => return drop(ready.send(Err(hr(&e)))),
         };
-        let module = GetModuleHandleW(None).ok().map(|m| m.into());
-        let hooks = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key), module, 0).map(Hook).and_then(|k| Ok((k, Hook(SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0)?))));
-        let _hooks = match hooks {
+        let mut set = match hooks() {
             Ok(h) => h,
             Err(e) => return drop(ready.send(Err(format!("this PC's keyboard and mouse can't be ignored: {}", hr(&e))))),
         };
@@ -238,9 +248,20 @@ fn show(tell: mpsc::Sender<Event>, ready: mpsc::Sender<Result<isize, String>>) {
             return;
         }
         let mut m = MSG::default();
+        let mut since = Instant::now();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             if m.message == END {
                 break;
+            }
+            // Windows removes a hook that once took too long, and tells nobody: Esc would no longer be a
+            // way out. The new ones are there before the old ones go. They also come before those of
+            // programs that change keys and were started later.
+            if since.elapsed() >= RENEW {
+                since = Instant::now();
+                match hooks() {
+                    Ok(h) => drop(std::mem::replace(&mut set, h)),
+                    Err(e) => tell(Event::Broken(format!("this PC's keyboard and mouse can't be ignored any more: {}", hr(&e)))),
+                }
             }
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
