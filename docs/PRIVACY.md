@@ -132,6 +132,27 @@ upgrades a 0.7 MSI, which always had it) *Glide (reverse connect)* on TCP 7420.
 properties ([DEPLOYMENT.md](DEPLOYMENT.md)). The Mac `.pkg` for MDM installs the host's LaunchAgent
 for all users.
 
+## Linux (preview)
+
+Settings, the computer's key and the pairings are in `~/.config/glide`, readable only by you. Installing the
+package changes nothing else: Glide starts at login and listens (TCP 7422) only after you run `glide host on`,
+until `glide host off`.
+
+**What is logged, and where.** The Linux host writes no log file of its own. Its messages go to your systemd
+journal (`journalctl --user -u glide-host`), or to the terminal if you start `glide --host-agent` there
+yourself. They say when a computer connects, pairs or disconnects, with its name, address and key fingerprint,
+the size and frame rate of the picture, the sound format, and what went wrong. When something you copied
+wasn't sent, they give the reason and at most its kind and size. They never say what is on the screen, what you
+type, which keys were held, what the clipboard contains, or the names of files or windows.
+
+**How long it stays** is up to your journal's settings, not Glide's: usually until the journal reaches its size
+limit (`SystemMaxUse=` in `journald.conf`; Omarchy sets 100 MB) and the oldest entries make room. If Glide
+crashes, systemd may keep a crash dump, a copy of Glide's memory, which can contain part of what was on the screen or
+typed; `coredumpctl list` shows them, and systemd deletes them after two weeks unless you change that.
+
+**Deleting it.** The journal can't delete the entries of one program. This deletes all journal
+entries so far, of every program: `sudo journalctl --rotate --vacuum-time=1s`
+
 ## Changes to this policy
 
 Changes to this page are listed in [CHANGELOG.md](../CHANGELOG.md) and its history is in git.

@@ -1099,7 +1099,7 @@ impl Connection {
                 if version != crate::protocol::PROTOCOL_VERSION {
                     return Err(ConnectError::Protocol(format!("host speaks protocol version {version}")));
                 }
-                (host_name, config)
+                (crate::util::shown_name(&host_name), config)
             }
             Ok(HostMsg::AuthResult { code }) => return Err(ConnectError::Rejected(code)),
             Ok(other) => return Err(ConnectError::Protocol(format!("expected ServerHello, got {other:?}"))),
