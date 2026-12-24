@@ -2419,8 +2419,9 @@ stored key can pair again when the person asks for it; the key must still match.
 
 For an allowed viewer there is no AuthResult: the broker's first message is `Screen`. The handshake has to be
 complete 5 seconds after `SecureOpen`. Because every inner connection comes from an agent, there is no
-limit per address (§2.5). The broker accepts at most 10 handshakes a minute from one Windows session and 60
-in all, so one account can't use up the attempts of another.
+limit per address (§2.5). The broker accepts at most 10 handshakes a minute from one Windows session and
+160 in all, which is 10 for each of the 16 sessions that it serves at the same time. So one account can't use up
+the attempts of another.
 
 For each Windows session the broker has at most one connection of an allowed viewer, one pairing and one
 unfinished handshake. A new handshake ends an unfinished one. The connection of an allowed viewer ends for a
