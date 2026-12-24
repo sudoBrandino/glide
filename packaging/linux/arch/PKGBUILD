@@ -8,7 +8,7 @@
 # The package isn't called "glide": Arch's own package of that name is a media player, which also
 # has /usr/bin/glide, so the two can't be installed together.
 pkgname=glide-remote-desktop
-pkgver=0.9.6 # tools/version.sh sets it
+pkgver=0.9.7 # tools/version.sh sets it
 pkgrel=1
 pkgdesc='Remote desktop: let your other computers control this one'
 arch=(x86_64)
