@@ -499,6 +499,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_clipboard_kept_to_itself_gives_no_files() {
+        use crate::host::files::*;
+        use crate::protocol::{FileMsg, FILE_CAPS_RECEIVE};
+        let (c, mut p) = Peer::sync(true, false, true);
+        let caps = crate::protocol::CAP_CLIPBOARD | crate::protocol::CAP_FILES | crate::protocol::CAP_FILE_CLIP;
+        let start = |receive| {
+            let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None };
+            let clip = ClipOptions { enabled: false, ..ClipOptions::default() };
+            SessionFiles::start(Arc::new(NoDesk), &FileOptions { receive, ..FileOptions::default() }, clip, &c.tx, info)
+        };
+        assert!(start(false).is_none(), "nothing left to do");
+        let f = start(true).unwrap();
+        let _end = Ending(Some(f.clone()));
+        assert!(!f.announces());
+        f.begin(false);
+        f.on_message(FileMsg::Pull); // it asks anyway
+        assert!(matches!(
+            &p.got()[..],
+            [HostMsg::File(FileMsg::Caps { flags: FILE_CAPS_RECEIVE, .. }), HostMsg::File(FileMsg::PullResult { status: crate::files::status::DECLINED, .. })]
+        ));
+    }
+
+    #[test]
     fn copied_files_are_announced_until_something_replaces_them() {
         use crate::protocol::FileMsg;
         let clip = |clip, items| HostMsg::File(FileMsg::Clip { clip, items });
