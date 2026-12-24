@@ -289,9 +289,11 @@ impl Devices {
                 self.pointer.axis_discrete(Self::time(), axis, notches * NOTCH, notches as i32);
                 self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
             } else {
-                // A touchpad: smooth, without wheel clicks.
+                // A touchpad: smooth, without wheel clicks. Marked as one, so that the user's settings for
+                // touchpads apply. Programs turn it into very different distances (Chrome multiplies by
+                // 12), which Omarchy evens out there, for each program.
                 self.pointer.axis(Self::time(), axis, notches * NOTCH);
-                self.pointer.axis_source(wl_pointer::AxisSource::Continuous);
+                self.pointer.axis_source(wl_pointer::AxisSource::Finger);
             }
         }
         if any {
