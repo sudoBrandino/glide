@@ -313,7 +313,7 @@ you connected stays where it is, and nothing over 16 MiB is sent.
   {"syncConcealed": true}` in its `host.json`. A password that arrives keeps its mark, so it stays out
   of the clipboard history, and when the password manager clears it, it's cleared on the other side too.
 - To keep this PC's clipboard to itself, whoever connects, set `"clipboard": {"enabled": false}` in its
-  `host.json`.
+  `host.json`. Files copied on it stay there too.
 - macOS may ask on the Mac whether Glide may paste from other apps. If you say no, copies made on the
   PC still arrive, but nothing copied on the Mac is sent.
 - In a session managed by Glide Cloud, the organization decides about each direction. Its audit log

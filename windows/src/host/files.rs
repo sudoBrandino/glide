@@ -110,7 +110,9 @@ impl SessionFiles {
         let perms = s.perms.map(Permissions::effective);
         let dir = perms.map_or(Direction::Both, |p| p.files);
         let receive = o.receive && dir.to_host();
-        let flags = if receive { FILE_CAPS_RECEIVE } else { 0 } | if dir.to_viewer() { FILE_CAPS_SEND } else { 0 };
+        // A host sends only what is on its clipboard, and may be told to keep that to itself.
+        let to_viewer = dir.to_viewer() && clip.enabled;
+        let flags = if receive { FILE_CAPS_RECEIVE } else { 0 } | if to_viewer { FILE_CAPS_SEND } else { 0 };
         if s.caps & CAP_FILES == 0 || !o.enabled || flags == 0 {
             return None;
         }
@@ -131,8 +133,8 @@ impl SessionFiles {
         };
         let record = Arc::new(record);
 
-        let pastes = s.caps & CAP_FILE_CLIP != 0 && s.caps & CAP_CLIPBOARD != 0 && clip.enabled;
-        let allowed = dir.to_viewer() && perms.is_none_or(|p| p.clipboard.to_viewer());
+        let pastes = s.caps & CAP_FILE_CLIP != 0 && s.caps & CAP_CLIPBOARD != 0;
+        let allowed = to_viewer && perms.is_none_or(|p| p.clipboard.to_viewer());
         let copied = (pastes && allowed).then(|| {
             let record = record.clone();
             Copied::start(o.limits, send.clone(), move |e| match e {
@@ -163,9 +165,9 @@ impl SessionFiles {
         service.connected(send.clone(), None);
         // The viewer has no limits to tell: it declines what it won't take.
         let any = Limits { max_total_bytes: u64::MAX, max_files: u32::MAX };
-        service.set_peer_caps(if dir.to_viewer() { FILE_CAPS_RECEIVE } else { 0 }, any);
+        service.set_peer_caps(if to_viewer { FILE_CAPS_RECEIVE } else { 0 }, any);
         let flags = flags | if copied.is_some() { FILE_CAPS_CLIP } else { 0 };
-        Some(Arc::new(SessionFiles { service, copied, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer: dir.to_viewer(), sync_concealed: clip.sync_concealed, pulling: AtomicBool::new(false), id }))
+        Some(Arc::new(SessionFiles { service, copied, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer, sync_concealed: clip.sync_concealed, pulling: AtomicBool::new(false), id }))
     }
 
     /// Copied files can be announced, if clipboard sync runs.
@@ -216,7 +218,7 @@ impl SessionFiles {
             let _ = (f.send)(&FileMsg::PullResult { status, detail: detail.into() }, false);
         };
         if !self.to_viewer {
-            return answer(self, status::DECLINED, "This session doesn't allow files to the viewer");
+            return answer(self, status::DECLINED, "The other computer doesn't send files in this session");
         }
         if self.pulling.swap(true, Ordering::SeqCst) {
             return; // one answer is on its way
