@@ -59,7 +59,7 @@ final class SetupModel: ObservableObject {
     }
 
     var allDone: Bool {
-        installer == nil && inApplications && loginItem != .off && loginItem != .needsApproval
+        installer == nil && inApplications && loginItem != .off && !loginItem.isStopped
             && screen == .ok && !screenNeedsRestart && accessibility == .ok && (!paired.isEmpty || status.managed?.enrolled == true)
     }
 
@@ -292,6 +292,7 @@ struct SetupView: View {
         case .on: state = .done; detail = "Glide starts when you log in, and restarts if it quits unexpectedly."
         case .onViaScript: state = .done; detail = "Started at login by the LaunchAgent the install script set up."
         case .needsApproval: state = .todo; detail = "Allow Glide in System Settings → General → Login Items."
+        case .notStarting: state = .todo; detail = Hosting.notStartingText
         case .off: state = m.inApplications ? .todo : .waiting; detail = "So the Mac is reachable after a restart, without logging in to open it by hand."
         case .managed: state = .done; detail = "Managed by your organization: Glide starts at login for every user."
         }
@@ -299,7 +300,7 @@ struct SetupView: View {
             AnyView(Group {
                 switch m.loginItem {
                 case .off: Button("Start at Login") { m.enableLogin() }.disabled(!m.inApplications || m.busy != nil)
-                case .needsApproval: Button("Open Login Items") { SMAppServiceHelper.openLoginItems() }
+                case .needsApproval, .notStarting: Button("Open Login Items") { SMAppServiceHelper.openLoginItems() }
                 default: EmptyView()
                 }
             })

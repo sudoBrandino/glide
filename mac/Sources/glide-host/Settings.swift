@@ -847,6 +847,12 @@ struct SettingsView: View {
                             Spacer()
                             Button("Open Login Items") { SMAppServiceHelper.openLoginItems() }
                         }
+                    case .notStarting:
+                        HStack {
+                            note(Hosting.notStartingText)
+                            Spacer()
+                            Button("Open Login Items") { SMAppServiceHelper.openLoginItems() }
+                        }
                     case .off:
                         if !Instance.isAppBundle || !Instance.isInApplications || Instance.isTranslocated {
                             note("Move Glide to Applications so it can start at login; until then open it by hand after you log in.")

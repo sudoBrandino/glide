@@ -49,6 +49,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let latencyItem = NSMenuItem()
     private let detailItem = NSMenuItem()
     private let warningItem = NSMenuItem()
+    private let loginWarningItem = NSMenuItem(title: "⚠︎ Glide Won't Start at Login: Open Login Items…", action: #selector(openLoginItems), keyEquivalent: "")
     /// Last security event (rejected viewer, paired, v1 viewer).
     private let noteItem = NSMenuItem()
     /// "Managed by Example Corp" (Glide Cloud, ENTERPRISE.md).
@@ -139,6 +140,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             i.isEnabled = false
             menu.addItem(i)
         }
+        loginWarningItem.target = self
+        loginWarningItem.isHidden = true
+        menu.addItem(loginWarningItem)
         tailscaleItem.target = self
         tailscaleItem.isHidden = true
         tailscaleItem.toolTip = "Click to copy this Mac's Tailscale address"
@@ -341,6 +345,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         if !AXIsProcessTrusted() { warnings.append("Accessibility") }
         warningItem.title = "⚠︎ Missing permission: " + warnings.joined(separator: ", ")
         warningItem.isHidden = warnings.isEmpty
+        loginWarningItem.isHidden = !Hosting.shared.wontStartAtLogin
 
         if let n = s.note {
             let t = DateFormatter.localizedString(from: n.at, dateStyle: .none, timeStyle: .short)
@@ -560,6 +565,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === self.menu else { return }
         menuOpen = true
+        Hosting.shared.checkStartAtLogin()
         refresh()
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.refresh() }
         RunLoop.main.add(t, forMode: .common)
@@ -575,6 +581,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     // MARK: Actions
 
     @objc private func disconnect() { log("menu: disconnect viewer"); actions.disconnect() }
+
+    @objc private func openLoginItems() { SMAppServiceHelper.openLoginItems() }
 
     @objc private func copyTailscaleAddress() {
         guard let addr = tailscaleCopyValue else { return }
