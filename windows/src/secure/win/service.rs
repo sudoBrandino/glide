@@ -30,6 +30,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(50);
 const ASK_WHO: Duration = Duration::from_secs(5);
 /// And how soon again when Windows gave no answer.
 const ASK_AGAIN: Duration = Duration::from_secs(1);
+/// When the service stops, the helper has so long to clear up and end.
+const LAST_WORDS: Duration = Duration::from_millis(1500);
 /// So many different reasons why the helper stopped go to the event log, each of them once.
 const REASONS: usize = 16;
 
@@ -149,6 +151,8 @@ pub fn run() -> Result<()> {
     let (mut next_save, mut save_again) = (Instant::now(), SAVE_AGAIN.0);
     let (mut broker, mut next_who) = (false, Instant::now());
     let (mut helper, mut helpers, mut restart, mut said) = (None::<Helper>, 0u32, Restart::default(), BTreeSet::new());
+    // The number of the helper that is ending. The next one starts after it: only then is it known what is in the field.
+    let mut ending = None::<u32>;
     let mut stopped = |why: String| {
         if said.len() < REASONS && !said.contains(&why) {
             log(SERVICE, &format!("The helper {why}"));
@@ -166,9 +170,21 @@ pub fn run() -> Result<()> {
                 disk.save_last(list);
             }
             // Nothing that was typed stays in a field.
-            if let Some(h) = helper.take() {
-                h.end();
-                inbox.take().into_iter().for_each(|e| if let Event::Helper(_, Some(FromHelper::Left(why))) = e { still_there(why) });
+            if helper.is_some() {
+                let (last, _) = service.helper_ends();
+                let_go(helper.take(), Some(last));
+                ending = Some(helpers);
+            }
+            let until = Instant::now() + LAST_WORDS;
+            while ending.is_some() && Instant::now() < until {
+                for e in inbox.take() {
+                    match e {
+                        Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
+                        Event::Helper(n, None) if ending == Some(n) => ending = None,
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
             pipe.close();
             return Ok(());
@@ -185,8 +201,10 @@ pub fn run() -> Result<()> {
                     broker = true;
                     service.broker_gone();
                     // Its pictures go to one process of the broker.
-                    end(helper.take());
-                    service.helper_gone();
+                    if helper.is_some() {
+                        let_go(helper.take(), Some(service.helper_ends().0));
+                        ending = Some(helpers);
+                    }
                     say.clear();
                     say.push(FromService::Hello { version: VERSION });
                     next_who = Instant::now();
@@ -203,6 +221,11 @@ pub fn run() -> Result<()> {
                 }
                 // Also from one that is ending.
                 Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
+                Event::Helper(n, m) if ending == Some(n) => match m {
+                    Some(FromHelper::Clean { n, clean }) => service.last_word(n, clean),
+                    Some(_) => {}
+                    None => ending = None,
+                },
                 // One that was replaced can still have said something.
                 Event::Helper(n, _) if n != helpers || helper.is_none() => {}
                 Event::Helper(_, Some(FromHelper::Stopped(why))) => stopped(format!("stopped: {why}")),
@@ -235,6 +258,9 @@ pub fn run() -> Result<()> {
         send(&pipe, &mut say);
         if broker && Instant::now() >= next_who {
             say.extend(service.signed_in(wts::signed_in(), wts::at_the_screen(), tick()));
+            for session in service.left_over() {
+                service.looked_aside(session, &wts::facts(session, None));
+            }
             next_who = Instant::now() + if service.unanswered() { ASK_AGAIN } else { ASK_WHO };
         }
         send(&pipe, &mut say);
@@ -270,17 +296,20 @@ pub fn run() -> Result<()> {
         let need = service.needs_helper();
         if service.helper_hangs(tick()) {
             stopped("didn't answer".into());
-            helper = None;
+            let_go(helper.take(), None);
+            ending = Some(helpers);
             say.extend(service.helper_gone());
             restart.failed(tick());
         } else if let Some(h) = helper.as_ref().filter(|h| need != Some(h.session)) {
             if service.view(h.session).is_some() {
                 restart.done();
             }
-            end(helper.take());
-            say.extend(service.helper_gone());
+            let (last, news) = service.helper_ends();
+            let_go(helper.take(), Some(last));
+            ending = Some(helpers);
+            say.extend(news);
         }
-        if let (Some(session), None, true) = (need, &helper, restart.may(tick())) {
+        if let (Some(session), None, None, true) = (need, &helper, ending, restart.may(tick())) {
             restart.began(tick());
             helpers = helpers.wrapping_add(1);
             let (n, inbox) = (helpers, inbox.clone());
@@ -300,7 +329,8 @@ pub fn run() -> Result<()> {
         }
         let orders = service.take_to_helper();
         if helper.as_ref().is_some_and(|h| !orders.into_iter().all(|m| h.tell(m))) {
-            helper = None;
+            let_go(helper.take(), None);
+            ending = Some(helpers);
             say.extend(service.helper_gone());
             restart.failed(tick());
         }
@@ -323,11 +353,12 @@ fn still_there(why: Left) {
     log(SERVICE, &format!("What a computer had typed through Glide without sending it may still be in the field: {why}."));
 }
 
-/// Aside: it has a moment to clear up, and the service has to go on looking.
-fn end(helper: Option<Helper>) {
+/// Ends the helper. `last`: it is told, and has a moment to clear up. Aside, because the service has to go on looking.
+/// After its last words comes the event that it has ended.
+fn let_go(helper: Option<Helper>, last: Option<ToHelper>) {
     if let Some(h) = helper {
         // Without a thread it is ended at once.
-        let _ = std::thread::Builder::new().name("end".into()).spawn(move || h.end());
+        let _ = std::thread::Builder::new().name("end".into()).spawn(move || h.end(last));
     }
 }
 

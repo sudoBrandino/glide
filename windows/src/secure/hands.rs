@@ -134,6 +134,8 @@ pub struct Hands {
     /// done anything.
     typed: Option<Process>,
     moved: bool,
+    /// An earlier helper left something, and nobody knows in which program: it counts for the first one in front.
+    left_over: bool,
     /// So many places forward from the field, by the viewer's own Tabs. 0 also if nobody knows.
     tabs: i32,
     /// The next `clear` goes round all buttons.
@@ -245,8 +247,8 @@ impl Hands {
     /// If something else may have the focus, the field can be anywhere among the buttons. Then there is Escape as well,
     /// which says no to a prompt and closes what is open over the lock screen. On the lock screen, the next call goes
     /// round all buttons and does the same at each. It ends where it began, or in the field if only the viewer's own Tabs
-    /// led away from it: otherwise the next one's Enter would press some other button. In a list of accounts these keys may choose another one, and then
-    /// the field goes with what is in it.
+    /// led away from it: otherwise the next one's Enter would press some other button. In a list of accounts these keys move
+    /// the focus, and another account is only chosen with Enter or Space.
     ///
     /// Nothing happens while somebody uses the PC's own keyboard: the letters in the field can be theirs.
     ///
@@ -254,6 +256,9 @@ impl Hands {
     pub fn clear(&mut self, now: &Now, down: impl Fn(u16) -> bool) -> Vec<Event> {
         let mut events = vec![];
         self.asked = false;
+        if self.left_over && now.program.is_some() {
+            (self.typed, self.moved, self.left_over) = (now.program, true, false);
+        }
         if self.typed.is_some() && self.typed == now.program {
             if !self.somebody(now.at) {
                 self.tries = self.tries.saturating_add(1);
@@ -299,7 +304,16 @@ impl Hands {
     }
 
     pub fn more_to_clear(&self) -> bool {
-        self.typed.is_some()
+        self.typed.is_some() || self.left_over
+    }
+
+    /// The helper before this one couldn't clear the field, or ended without a word. Whoever sat at the PC then may still be
+    /// typing, and this one hasn't seen them: they get the whole minute.
+    pub fn left_over(&mut self, at: Tick) {
+        self.empty();
+        (self.left_over, self.here) = (true, Some(at));
+        // The one before has written it to the event log.
+        self.left = Some(Left::SomebodyIsThere);
     }
 
     /// After `clear`: why something is still in the field, if that is worth a line in the event log. Each reason once.
@@ -316,8 +330,9 @@ impl Hands {
         (self.left.replace(why) != Some(why)).then_some(why)
     }
 
-    fn empty(&mut self) {
-        (self.typed, self.moved, self.round, self.tabs, self.tries, self.left) = (None, false, false, 0, 0, None);
+    /// Also when Windows has made the field anew.
+    pub fn empty(&mut self) {
+        (self.typed, self.moved, self.left_over, self.round, self.tabs, self.tries, self.left) = (None, false, false, false, 0, 0, None);
     }
 
     /// The input is over, but the desktop is still there: puts Caps Lock back.

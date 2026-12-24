@@ -11,6 +11,7 @@ use crate::secure::picture::MEMORY;
 use crate::secure::watch::PastClock;
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use zeroize::Zeroizing;
 use windows::core::{BOOL, PCWSTR, PWSTR};
@@ -39,11 +40,15 @@ pub struct Helper {
     conn: Arc<Conn>,
     memory: Handle,
     process: Handle,
-    _job: Handle,
+    job: Handle,
+    /// The thread that reads what it says.
+    reader: Option<JoinHandle<()>>,
 }
 
 impl Drop for Helper {
+    /// The process first: once the connection has ended, the next helper may start.
     fn drop(&mut self) {
+        self.kill(LAST.as_millis() as u32);
         self.conn.close();
     }
 }
@@ -76,7 +81,7 @@ impl Helper {
         // SAFETY: a valid handle.
         unsafe { SetHandleInformation(memory.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }.map_err(|e| format!("handle: {e}"))?;
         let c = conn.clone();
-        std::thread::Builder::new()
+        let reader = std::thread::Builder::new()
             .name("helper".into())
             .spawn(move || {
                 let mut buf = [0u8; SIZE];
@@ -87,18 +92,33 @@ impl Helper {
                 heard(None);
             })
             .map_err(|e| format!("thread: {e}"))?;
-        Ok(Helper { session, conn, memory, process, _job: job })
+        Ok(Helper { session, conn, memory, process, job, reader: Some(reader) })
     }
 
     pub fn tell(&self, m: ToHelper) -> bool {
         self.conn.write(&*Zeroizing::new(m.encode()), PATIENCE).is_ok()
     }
 
-    /// It isn't needed any more: it clears what the viewer had typed, and ends. Not for long: then it is ended.
-    pub fn end(self) {
-        if self.conn.write(&ToHelper::End.encode(), LAST).is_ok() {
+    /// It isn't needed any more, or it hangs. With a last message it clears what the viewer had typed, says whether that
+    /// worked, and ends. Not for long: then it is ended.
+    pub fn end(mut self, last: Option<ToHelper>) {
+        if last.is_some_and(|m| self.conn.write(&m.encode(), LAST).is_ok()) {
             // SAFETY: a valid handle.
             unsafe { WaitForSingleObject(self.process.0, LAST.as_millis() as u32) };
+        }
+        self.kill(INFINITE);
+        // What it said last is still in the pipe.
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+
+    /// `wait`: so long for its end, in ms.
+    fn kill(&self, wait: u32) {
+        // SAFETY: valid handles. If it has ended already, nothing happens.
+        unsafe {
+            let _ = TerminateJobObject(self.job.0, 1);
+            WaitForSingleObject(self.process.0, wait);
         }
     }
 

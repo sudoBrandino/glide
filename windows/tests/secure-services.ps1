@@ -630,12 +630,18 @@ try {
     Start-Sleep 1
     Type-AtThePc 'xy'
     $quiet = [Diagnostics.Stopwatch]::StartNew()
-    $v = Start-Probe admin 'viewer', '1', '110', "$work\pics"
+    $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     $null = Wait-For $shown
-    $good = Wait-For { (Peek-Probe $v) -match 'frame' } 80
-    $s = $quiet.Elapsed.TotalSeconds
-    Check 'the next viewer sees nothing while somebody may be typing at the PC, and a minute later it does' ($good -and $s -gt 50) "$([int]$s) s"
+    Start-Sleep 2
+    Check 'the next viewer sees nothing while somebody may be typing at the PC' ((& $shown) -and -not ((Peek-Probe $v) -match 'frame')) (Peek-Probe $v)
+    # It goes, and the helper with it. The next helper hasn't typed anything itself and has never seen anybody at the PC.
     if (-not $before.Process.HasExited) { $before.Process.Kill() }
+    $h = (Get-Helper)[0].Id
+    $v.Process.Kill()
+    $v = Start-Probe admin 'viewer', '1', '110', "$work\pics"
+    $good = Wait-For { (Peek-Probe $v) -match 'frame' } 100
+    $s = $quiet.Elapsed.TotalSeconds
+    Check 'nor does one that connects again, with another helper, until a minute later' ($good -and $s -gt 50 -and (Get-Helper)[0].Id -ne $h) "$([int]$s) s"
     [IO.File]::WriteAllText("$work\pics\type", "$secret`n")
     Check 'and the field is empty then' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' } 20) ((Peek-Probe $v) -notmatch ' frame ')
 

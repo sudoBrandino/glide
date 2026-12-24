@@ -11,7 +11,7 @@ use super::{tick, Result};
 use crate::secure::hands::{Do, Hands as Rules, Now};
 use crate::secure::helper::{picture_size, Display, Helper, Look, Program, View, Window};
 use crate::secure::pipe_b::{Tick, SIZE};
-use crate::secure::pipe_h::{FromHelper, Text, ToHelper};
+use crate::secure::pipe_h::{Before, FromHelper, Text, ToHelper};
 use crate::secure::picture::MEMORY;
 use crate::secure::wire::Input;
 use std::collections::HashMap;
@@ -246,7 +246,9 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
     }
     // In the order they came: what one viewer may see and do must not mix with the next one's. Little waits here. If this
     // program can't keep up, the service notices that at the pipe.
-    let (tell, orders) = sync_channel(64);
+    // Boxed: a message that was taken out leaves its bytes in the channel, and there are passwords among them. The memory
+    // of a box is wiped when it is freed.
+    let (tell, orders) = sync_channel::<Box<ToHelper>>(64);
     {
         let conn = conn.clone();
         std::thread::Builder::new()
@@ -256,7 +258,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 while conn.read_exact(&mut *buf, None).is_ok() {
                     let m = ToHelper::decode(&buf);
                     buf.zeroize();
-                    if m.is_err() || m.is_ok_and(|m| tell.send(m).is_err()) {
+                    if m.is_err() || m.is_ok_and(|m| tell.send(Box::new(m)).is_err()) {
                         break;
                     }
                 }
@@ -278,7 +280,8 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
     // called, and whether the broker still reads the picture in the memory.
     let (mut show, mut fresh, mut name, mut reading) = (0, false, String::new(), false);
     // What the viewer before has typed is still there: the next one sees nothing and types nothing until it has gone.
-    let mut clearing = false;
+    // And the number of the service's question about that.
+    let (mut clearing, mut asked) = (false, 0);
     loop {
         let at = tick();
         let look = eyes.look();
@@ -303,6 +306,10 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 clearing = rules.more_to_clear();
                 if let Some(why) = rules.left(at, false) {
                     say(FromHelper::Left(why))?;
+                }
+                // Before the first picture.
+                if !clearing {
+                    say(FromHelper::Clean { n: asked, clean: true })?;
                 }
             }
             let now = Now { at, prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
@@ -350,7 +357,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
             Err(RecvTimeoutError::Disconnected) => return Err("the service has gone".into()),
         };
         while let Some(m) = next {
-            match m {
+            match *m {
                 ToHelper::Show(n) => {
                     (show, fresh) = (n, true);
                     rules.open(n);
@@ -359,17 +366,23 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 ToHelper::Taken => reading = false,
                 ToHelper::DropSeen => rules.seen(),
                 ToHelper::Pressing => hands.coming(),
-                ToHelper::Clear => {
-                    clear(&mut eyes, &mut helper, &mut hands, &mut rules);
+                ToHelper::Clear { n, before } => {
+                    asked = n;
+                    match before {
+                        Before::Nothing => rules.empty(),
+                        Before::Known => drop(clear(&mut eyes, &mut helper, &mut hands, &mut rules)),
+                        Before::LeftOver => rules.left_over(tick()),
+                    }
                     clearing = rules.more_to_clear();
+                    say(FromHelper::Clean { n, clean: !clearing })?;
                 }
-                ToHelper::End => {
+                ToHelper::End(n) => {
                     let stays = clear(&mut eyes, &mut helper, &mut hands, &mut rules);
                     hands.release();
                     if let Some(why) = rules.left(tick(), true).filter(|_| stays) {
                         say(FromHelper::Left(why))?;
                     }
-                    return Ok(());
+                    return say(FromHelper::Clean { n, clean: !stays });
                 }
                 ToHelper::Input { prompt, at, input } => {
                     // The viewer can have changed since the line was drawn, and another window can have come above it.
@@ -413,7 +426,7 @@ fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut 
 }
 
 /// Takes back what a viewer typed and didn't send, if its window is still in front on this desktop. Something can be open
-/// above it for a moment, so this tries for a while. True: it is still there, and so is the desktop.
+/// above it for a moment, so this tries for a while. True: it is still there, and perhaps the desktop too.
 fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules) -> bool {
     let began = Instant::now();
     loop {
@@ -428,7 +441,7 @@ fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut
             clear_once(helper, view, hands, rules);
         }
         if !rules.more_to_clear() || began.elapsed() > CLEARING {
-            return here && rules.more_to_clear();
+            return look.winlogon != Some(false) && rules.more_to_clear();
         }
         std::thread::sleep(ESCAPED);
     }

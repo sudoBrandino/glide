@@ -603,22 +603,39 @@ Glide.
   it: otherwise the next Enter would press another button. None of these keys presses a button. A prompt gets Escape
   again until it has gone, and never the round. While something else is open above the field, it waits, and the next
   viewer gets no picture and no input until this is done. Otherwise the next person at the PC could finish the
-  password, or look at it with the eye beside the field. Caps Lock comes back at the same time. The service gives
-  the helper half a second for this before it ends it. If the helper hangs or crashes, the letters stay in the
-  field, as they do when someone walks away from the keyboard, until Windows goes back to its clock.
+  password, or look at it with the eye beside the field. In a list of accounts these keys only move the focus: the
+  chosen account stays. *(Seen on Server 2025; on Windows 11 in stage 3.)* Caps Lock comes back at the same time.
+  The service gives the helper half a second for this before it ends it.
+
+  The service doesn't rely on time for any of this. For each new viewer it asks the helper with a number, and passes
+  on no picture until the answer to exactly this question says that the field is clean. So a picture that was on its
+  way at that moment goes nowhere, although the window has the same number for both viewers. A helper that ends
+  answers too, and the next one starts only after that one's process has ended. If the answer was no, or none came
+  because the helper hung or crashed after keys had gone to it, the service remembers that for the session. The next
+  helper then starts as if it had typed into whatever is in front, with somebody at the PC a moment ago: its viewer
+  gets nothing until the PC's keyboard has been quiet for a minute and the field has been cleared. A prompt gets
+  Escape then. This ends early when the field itself has gone: neither of Windows' two programs runs in the unlocked
+  session any more, the clock is back (it empties the field; seen on Server 2025), or nobody is signed in there.
+  Without a viewer the service looks every five seconds for that, as long as it remembers something.
 
   Somebody at the PC may be typing at the same time, and nothing tells their letters from the viewer's in the field.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
   viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every look and right
   before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count.
-  The next viewer waits that long, because it could look at their password with the eye. If no other viewer comes,
-  there is no helper that could clear the field later, and the letters stay with the person who is there. When they
-  stay for this reason, or because Windows didn't take the keys, the event log says so.
+  The next viewer waits that long, because it could look at their password with the eye. It gets nothing for as long
+  as somebody goes on typing. If no other viewer comes, there is no helper that could clear the field later, and the
+  letters stay with the person who is there. When they stay for this reason, or because Windows didn't take the keys,
+  the event log says so.
+
+  *Known limit:* while the viewer keeps moving the pointer, Windows' time of the last input is nearly always the
+  viewer's own, so single keys that somebody presses at the PC can be missed. So can those from right before the
+  helper started, unless the one before had left something in the field.
 - **What is typed doesn't stay in memory.** The three programs wipe every block of memory that they free, and the
   buffers of their pipes after each message. When one of them crashes, it ends itself before Windows can write a
   report with its memory. The installer also puts `glide-secure.exe` on Windows' list of programs that are left out of
-  error reports, for the crashes that don't come by there. *(CI in stage 2.)* What is left: the paging file, and
-  someone who can read the memory of a SYSTEM process. An administrator can do that anyway.
+  error reports, for the crashes that don't come by there. *(CI in stage 2.)* What is left: the
+  paging file and the one for hibernation, copies on the stack until something else is written there, and someone who
+  can read the memory of a SYSTEM process. An administrator can do that anyway.
 
 ## Alternatives
 
