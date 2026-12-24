@@ -1,7 +1,7 @@
 //! What the service starts in the user's session: the helper, as SYSTEM on the desktop with the prompt or the
 //! lock screen, and the program that presses one key at the clock, with the user's own rights.
 
-use super::io::{connect, owner, Access, Conn, Handle};
+use super::io::{connect, owner, who, Access, Conn, Handle};
 use super::lib::library;
 use super::{wide, wts, Result, BROKER, BROKER_SID, SERVICE_SID, SYSTEM_SID};
 use crate::secure::broker::Session;
@@ -173,6 +173,17 @@ fn user_token(session: Session) -> Result<Handle> {
         let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0x20 } };
         SetTokenInformation(less.0, TokenIntegrityLevel, (&raw const label).cast(), size_of_val(&label) as u32 + len).map_err(|e| format!("label: {e}"))?;
     }
+    // What it makes itself would belong to the administrators, and only they could open it. Without these rights it
+    // couldn't open its own things, and wouldn't even start.
+    let user = who(&less)?.0;
+    let own = Access::new(&format!("O:{user}G:{user}D:(A;;GA;;;SY)(A;;GA;;;{user})"))?;
+    let (sid, acl) = own.parts()?;
+    let (owner, list) = (TOKEN_OWNER { Owner: sid }, TOKEN_DEFAULT_DACL { DefaultDacl: acl as *mut _ });
+    // SAFETY: both structures point into `own`, which outlives the calls.
+    unsafe {
+        SetTokenInformation(less.0, TokenOwner, (&raw const owner).cast(), size_of_val(&owner) as u32).map_err(|e| format!("owner: {e}"))?;
+        SetTokenInformation(less.0, TokenDefaultDacl, (&raw const list).cast(), size_of_val(&list) as u32).map_err(|e| format!("access list: {e}"))?;
+    }
     Ok(less)
 }
 
@@ -228,9 +239,11 @@ pub fn past_the_clock(session: Session, how: PastClock) -> Result<()> {
         }
         PastClock::AnyKey => {
             let (process, _job) = run(&user_token(session)?, "--key", r"winsta0\default", &[])?;
-            // SAFETY: a valid handle. Afterwards the job ends it, if it is still there.
-            unsafe { WaitForSingleObject(process.0, PRESS) };
-            Ok(())
+            let mut code = 0;
+            // SAFETY: a valid handle and out pointer. Afterwards the job ends it, if it is still there.
+            let ended = unsafe { WaitForSingleObject(process.0, PRESS) == WAIT_OBJECT_0 && GetExitCodeProcess(process.0, &mut code).is_ok() };
+            // For the log only.
+            if ended && code != 0 { Err(format!("the program for the key ended with {code:#x}")) } else { Ok(()) }
         }
     }
 }
