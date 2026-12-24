@@ -105,6 +105,16 @@ import Testing
         #expect(try JSONDecoder().decode(ViewerConfig.self, from: JSONEncoder().encode(c)) == c)
     }
 
+    /// Said after three seconds without a Pong, before the viewer gives up, and gone with the next one.
+    @Test func anUnansweredConnectionIsUnsteady() {
+        #expect(ConnectionSilence.text(after: 0, on: .windows) == nil)
+        #expect(ConnectionSilence.text(after: 2.99, on: .windows) == nil)
+        #expect(ConnectionSilence.text(after: 3, on: .windows) == "Connection unsteady: no answer from the PC for 3 s")
+        #expect(ConnectionSilence.text(after: 5.9, on: .linux) == "Connection unsteady: no answer from the other computer for 5 s")
+        #expect(ConnectionSilence.text(after: 4, on: .mac) == "Connection unsteady: no answer from the Mac for 4 s")
+        #expect(ConnectionSilence.unsteady < ConnectionSilence.dead)
+    }
+
     @Test func aLockScreenThatShowsIsNamed() {
         let usable = HostScreenState(screen: .lock, access: [.shown, .input])
         #expect(HostScreenText.shown(usable, on: .linux, control: true) == "The computer is showing its lock or sign-in screen. Unlock it here as you would there.")

@@ -148,6 +148,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var streamStart = 0.0
     private var lastAppliedSize: CGSize?
     private var pingTimer: Timer?
+    private var pingTicks = 0
+    /// What the toast says while the host doesn't answer.
+    private var silenceWords: String?
     private var hostName = ""
     private var config: VideoConfig?
     private var sentViewSize: (w: Int, h: Int)?
@@ -1309,6 +1312,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             applyConfig(cfg)
         case let .pong(c, _):
             lastPong = ProcessInfo.processInfo.systemUptime
+            show(silence: nil)
             if lastPong - streamStart >= 10 { backoff.reset() }
             let now = hostTimeMicros()
             if now >= c {
@@ -1486,18 +1490,34 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     private func startPing() {
         pingTimer?.invalidate()
-        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+        pingTicks = 0
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self, self.phase == .streaming else { return }
-            if ProcessInfo.processInfo.systemUptime - Swift.max(self.lastPong, self.gate.lastPongAt) > 6 {
+            let silence = ProcessInfo.processInfo.systemUptime - Swift.max(self.lastPong, self.gate.lastPongAt)
+            if silence > ConnectionSilence.dead {
                 self.failed(self.generation, "Connection to \(self.label) timed out", retryAfter: nil)
                 return
             }
+            self.show(silence: ConnectionSilence.text(after: silence, on: self.hostType))
+            self.pingTicks += 1
+            guard self.pingTicks % 2 == 0 else { return }  // once a second
             self.sampleStats()
             self.channel?.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
         }
         RunLoop.main.add(t, forMode: .common)
         pingTimer = t
         channel?.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
+    }
+
+    /// Keeps the line up while the host doesn't answer. nil: it does, or the connection is over.
+    private func show(silence words: String?) {
+        if let words {
+            if silenceWords == nil { viewerLog("connection unsteady: no answer for \(Int(ConnectionSilence.unsteady)) s") }
+            toast.show(words, seconds: 2)
+        } else if let old = silenceWords {
+            toast.hide(old)
+        }
+        silenceWords = words
     }
 
     /// Ends attempt / session `gen` and, unless told otherwise, reconnects with backoff.
@@ -1559,6 +1579,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         deadlineWork = nil
         pingTimer?.invalidate()
         pingTimer = nil
+        show(silence: nil)
         stopCountdown()
         dismissPairingAlert()
         if phase == .streaming { channel?.send(ClientMessage.releaseAll.encoded) }

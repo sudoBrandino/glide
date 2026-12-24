@@ -47,6 +47,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
   and serial number. What earlier versions left behind is deleted when Glide starts.
 - Mac, controlling a computer whose lock screen you can see and use, such as one with Linux: Glide tells you
   that it is the lock screen and that you can unlock it from the Mac.
+- Mac: when the computer you control stops answering, for example because the network is gone, the window says
+  so after 3 seconds. Before, the picture just stood still until Glide connected again.
 - Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
 - Windows viewer: when pairing doesn't work, the message now says what to do on a PC or a Linux computer too, not
   only on a Mac.

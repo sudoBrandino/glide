@@ -202,6 +202,20 @@ public struct ViewerSessionOverlay: Equatable, Sendable {
     public static let keyboardPillText = "Keyboard released — Click to resume"
 }
 
+/// A host that leaves pings unanswered: the picture stands still. The Windows and Linux viewers say the same.
+public enum ConnectionSilence {
+    /// Seconds without a Pong until the window says so.
+    public static let unsteady = 3.0
+    /// Seconds without a Pong until the viewer gives the connection up.
+    public static let dead = 6.0
+
+    /// The line over the picture after `seconds` without a Pong. nil: nothing to say.
+    public static func text(after seconds: Double, on host: HostType) -> String? {
+        guard seconds >= unsteady else { return nil }
+        return "Connection unsteady: no answer from \(host.theOther) for \(Int(seconds)) s"
+    }
+}
+
 /// What a viewer says while the host shows a screen the stream can't, or that input can't reach.
 public enum HostScreenText {
     public static func title(_ s: HostScreen, on host: HostType = .windows) -> String {
