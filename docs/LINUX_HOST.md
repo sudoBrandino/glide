@@ -141,7 +141,8 @@ Glide also runs on GNOME and KDE Plasma 6, with their Wayland sessions. X11 sess
 `glide host` says so if your desktop doesn't work with Glide.
 
 **What this was tested with:** Ubuntu 26.04 with GNOME 50.1 and with KDE Plasma 6.6, in a virtual machine and
-with test programs on the other side. No computer with a real graphics card was tested, and no older version.
+with test programs on the other side. On Fedora 45 only GNOME 51.2, without a screen: picture, input and
+clipboard. No computer with a real graphics card was tested, and no older version.
 
 ### Install it on Ubuntu or Fedora
 
@@ -161,6 +162,8 @@ sudo install -Dm755 windows/target/release/Glide /usr/bin/glide
 sudo install -Dm644 packaging/linux/glide-host.service -t /usr/lib/systemd/user
 sudo install -Dm644 packaging/linux/dev.brandino.glide.desktop -t /usr/share/applications
 ```
+
+**Fedora's own FFmpeg doesn't work with Glide yet:** its H.264 encoder wants the picture in another form.
 
 Then log out and in once. KDE lets a program show and control the screen only if its launcher entry, the last
 of those files, says so.
