@@ -27,6 +27,17 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Mac, controlling a PC: ⌃⌥⇧V and ⌃⌥⇧X are session shortcuts now and are no longer sent to the PC.
 
+### Fixed
+
+- Mac: Glide ran after an install or update with `install.sh` or `glide-setup`, but often didn't start
+  again after the next restart or login, so the Mac couldn't be reached. The installer turned off its
+  own entry in macOS's login items. The installers of 0.5.0 to 0.9.6 can do this. Installing a newer
+  version with the current `install.sh` puts it right; you don't have to pair again. With Homebrew, use
+  the `install.sh` command from the [install guide](docs/INSTALL.md) this once instead of `glide-setup`.
+  Until then, open Glide after you log in.
+- Mac: `install.sh` checks that macOS will start Glide at the next login, and says so if it won't. If you
+  turned Glide off in System Settings, the installer leaves that as it is.
+
 ### Security
 
 - Linux: a password that came from the other computer's password manager is removed from the clipboard

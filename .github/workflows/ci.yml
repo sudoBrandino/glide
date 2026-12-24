@@ -151,7 +151,7 @@ jobs:
           python3 tools/mock_host.py --selftest                               # Python reference self-checks
       - name: Installers and packaging (shellcheck, parse the PowerShell, well-formed XML)
         run: |
-          shellcheck -x -s bash install.sh tools/install-host.sh tools/test-install.sh \
+          shellcheck -x -s bash install.sh tools/install-host.sh tools/test-install.sh tools/test-login-item.sh \
             tools/release.sh tools/signing-preflight.sh tools/version.sh tools/build-env.sh tools/mac-sign.sh \
             tools/make-host-app.sh tools/notarize.sh tools/fill-mdm-profiles.sh \
             tools/check.sh tools/pr-map.sh tools/test-release-verify.sh tools/test-mac-sign.sh \
@@ -231,6 +231,11 @@ jobs:
           BIN="$(cd mac && swift build -c release --show-bin-path 2>/dev/null || echo .build/release)"
           [ -x "$BIN/glide-host" ] || BIN=mac/.build/release
           tools/test-install.sh "$BIN/glide-host"
+      - name: Start at login after an install (real, on this throwaway Mac)
+        run: |
+          BIN="$(cd mac && swift build -c release --show-bin-path 2>/dev/null || echo "$PWD/mac/.build/release")"
+          [ -x "$BIN/glide-host" ] || BIN="$PWD/mac/.build/release"
+          tools/test-login-item.sh "$BIN/glide-host"
       - name: Tools compile / syntax check
         run: |
           swiftc -O tools/display-mode.swift -o "$RUNNER_TEMP/glide-display-mode"
