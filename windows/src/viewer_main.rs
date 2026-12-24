@@ -269,7 +269,7 @@ impl PairingUi for ConsolePairing {
             return yes;
         }
         use std::io::Write;
-        eprint!("Does the Mac show the same code? Confirm it there too. [y/N] ");
+        eprint!("Does the other computer show the same code? Confirm it there too. [y/N] ");
         let _ = std::io::stderr().flush();
         let mut s = String::new();
         let _ = std::io::stdin().read_line(&mut s);

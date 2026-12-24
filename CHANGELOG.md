@@ -48,6 +48,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Mac, controlling a computer whose lock screen you can see and use, such as one with Linux: Glide tells you
   that it is the lock screen and that you can unlock it from the Mac.
 - Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
+- Windows viewer: when pairing doesn't work, the message now says what to do on a PC or a Linux computer too, not
+  only on a Mac.
 - Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
   message is no longer cut off. Both follow when you change the window's width.
 - Controlling a PC: a screen saver no longer gets in the way. Before, it ran on until somebody ended it at the
