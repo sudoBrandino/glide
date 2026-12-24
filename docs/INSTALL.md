@@ -112,8 +112,10 @@ you).
 3. The first time, the pairing window shows the code to compare with the Mac.
 
 Glide stays in the notification area: its icon opens the window and lists your computers. To
-open it when you sign in, turn on **Open Glide when I sign in** (Settings →
-General). To let your Mac control this PC as well, see [WINDOWS_HOST.md](WINDOWS_HOST.md).
+have the window open when you sign in, turn on **Open Glide when I sign in** (Settings →
+General). While this PC can be controlled, Glide starts at sign-in anyway, without a window
+unless that switch is on. To let your Mac control this PC as well, see
+[WINDOWS_HOST.md](WINDOWS_HOST.md).
 
 **From a terminal instead.** The scripts do the same, and suit scripted or remote installs:
 

@@ -31,6 +31,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Windows viewer: closing the window right after pressing a key no longer hangs for half a second, and the
   other computer lets go of the key at once.
+- Windows: Settings and the installer said that with **Open Glide when I sign in** Glide waits in the
+  notification area. They now say what happens: its window opens.
 
 ### Security
 
