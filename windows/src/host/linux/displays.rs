@@ -1,6 +1,7 @@
 //! This desktop's displays for the viewer's display picker (PROTOCOL.md §3.5), with the names and
 //! numbers from the monitors' EDID.
 
+use super::fit::{stands_for, NO_MONITOR, OUTPUT};
 use super::wl::{main_output, wait, Desktop, Output};
 use crate::host::displays::{distinct_names, stable_id};
 use crate::protocol::{MacDisplay, DISPLAY_FLAG_BUILTIN, DISPLAY_FLAG_MAIN};
@@ -22,7 +23,7 @@ impl Displays {
         if !same {
             self.watch = Desktop::open().ok().map(|(_, _, q, d)| (q, d));
             let outputs = self.watch.as_ref().map_or(&[][..], |(_, d)| &d.outputs);
-            self.listed = describe(outputs, |name| edid(name).as_deref().and_then(Edid::read));
+            self.listed = describe(outputs, stands_for().as_deref(), |name| edid(name).as_deref().and_then(Edid::read));
         }
         self.listed.iter().map(|(d, _)| d.clone()).collect()
     }
@@ -36,15 +37,21 @@ impl Displays {
     }
 }
 
-fn describe(outputs: &[Output], edid: impl Fn(&str) -> Option<Edid>) -> Vec<(MacDisplay, String)> {
-    let Some(main) = main_output(outputs) else { return vec![] };
+/// `stood_for`: the monitor whose place Glide's own output has while that is there (`fit`). The viewer
+/// sees that monitor, in the output's size.
+fn describe(outputs: &[Output], stood_for: Option<&str>, edid: impl Fn(&str) -> Option<Edid>) -> Vec<(MacDisplay, String)> {
+    let own = outputs.iter().find(|o| o.is_on() && o.name == OUTPUT);
+    let stood_for = stood_for.filter(|s| own.is_some() && outputs.iter().any(|o| o.is_on() && o.name == *s));
+    let outputs: Vec<Output> = outputs.iter().filter(|o| o.name != NO_MONITOR && (o.name != OUTPUT || stood_for.is_none())).cloned().collect();
+    let Some(main) = main_output(&outputs) else { return vec![] };
     let mut ids = Vec::new();
     let mut out: Vec<(MacDisplay, String)> = outputs
         .iter()
         .filter(|o| o.is_on())
         .map(|o| {
             let e = edid(&o.name).unwrap_or_default();
-            let rect = o.info().rect;
+            let shown = own.filter(|_| stood_for == Some(&o.name)).unwrap_or(o);
+            let rect = shown.info().rect;
             let (w, h) = (px(rect.right), px(rect.bottom));
             let built_in = ["eDP", "LVDS", "DSI"].iter().any(|c| o.name.starts_with(c));
             let named = [&e.name, &o.model].into_iter().find(|n| !n.is_empty() && *n != "Unknown" && !n.starts_with("0x"));
@@ -58,14 +65,14 @@ fn describe(outputs: &[Output], edid: impl Fn(&str) -> Option<Edid>) -> Vec<(Mac
                 pixel_width: w,
                 pixel_height: h,
                 // The desktop gives mHz.
-                refresh: px(o.refresh / 10),
+                refresh: px(shown.refresh / 10),
                 vendor: e.vendor,
                 model: e.model,
                 serial: e.serial,
-                name: if built_in { "Built-in display".into() } else { named.unwrap_or(&o.name).clone() },
+                name: if built_in { "Built-in display" } else if o.name == OUTPUT { "Made by Glide" } else { named.unwrap_or(&o.name) }.into(),
             };
             ids.push(d.id);
-            (d, o.name.clone())
+            (d, shown.name.clone())
         })
         .collect();
     // Some makers give every monitor the same serial number: then it tells nothing.
@@ -156,6 +163,28 @@ mod tests {
         assert_eq!([&[][..], &[0; 128], &a_monitor([1, 2], 3, 4, "x")[..127]].map(Edid::read), [None, None, None]);
     }
 
+    #[test]
+    fn glides_own_output_passes_for_its_monitor() {
+        let (socket, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = wayland_client::Connection::from_socket(socket).unwrap();
+        let on = |name: &str, x| output(&conn, name, "TV", (x, 0));
+        let mut all = vec![on("DP-1", 0), on("DP-2", 2560)];
+        let before = describe(&all, None, |_| None);
+        let mut own = on(OUTPUT, 5120);
+        own.mode = (1920, 1200);
+        all.push(own);
+        let list = describe(&all, Some("DP-2"), |_| None);
+        let got: Vec<_> = list.iter().map(|(d, n)| (n.as_str(), d.id, d.x, d.width, d.name.as_str())).collect();
+        assert_eq!(got, [("DP-1", before[0].0.id, 0, 2560, "TV (1)"), (OUTPUT, before[1].0.id, 2560, 1920, "TV (2)")]);
+        // The monitor was unplugged, or there never was one.
+        for stood_for in [Some("DP-9"), None] {
+            assert_eq!(describe(&all[2..], stood_for, |_| None).iter().map(|(d, n)| (n.as_str(), d.name.as_str())).collect::<Vec<_>>(), [(OUTPUT, "Made by Glide")]);
+        }
+        // It is gone.
+        assert_eq!(describe(&all[..2], Some("DP-2"), |_| None), before);
+        assert!(describe(&[on(NO_MONITOR, 0)], None, |_| None).is_empty());
+    }
+
     /// `at` in logical pixels, 2560x1440.
     fn output(conn: &wayland_client::Connection, name: &str, model: &str, at: (i32, i32)) -> Output {
         use wayland_client::Proxy;
@@ -174,7 +203,7 @@ mod tests {
         off.mode = (0, 0);
         let all = [on("DP-2", "ignored", 2560), off, on("eDP-1", "0x1234", 100), on("DP-3", "", 6000), on("HEADLESS-2", "", 9000), on("HDMI-A-1", "TV", 12_000)];
         let same = || Edid { vendor: 1, model: 2, serial: 3, name: "Twin".into() };
-        let list = describe(&all, |n| ["DP-2", "DP-3"].contains(&n).then(same));
+        let list = describe(&all, None, |n| ["DP-2", "DP-3"].contains(&n).then(same));
         let got: Vec<_> = list.iter().map(|(d, n)| (n.as_str(), d.name.as_str(), d.x, d.flags, d.serial)).collect();
         assert_eq!(
             got,
@@ -189,6 +218,6 @@ mod tests {
         );
         assert_eq!((list[0].0.width, list[0].0.pixel_height, list[0].0.refresh), (2560, 1440, 5995));
         assert!(list.iter().all(|(d, _)| d.id != 0));
-        assert!(describe(&all[1..2], |_| None).is_empty());
+        assert!(describe(&all[1..2], None, |_| None).is_empty());
     }
 }

@@ -260,6 +260,21 @@ pub fn display_pref_name(p: u8) -> &'static str {
     }
 }
 
+/// Tells the user what they chose for the host's display.
+pub fn display_pref_note(host: Option<HostType>, p: u8) -> String {
+    if HostType::is_mac(host) {
+        return format!("Mac display: {}", display_pref_name(p));
+    }
+    let what = match p {
+        DISPLAY_PREF_AUTOMATIC => "fits this one",
+        DISPLAY_PREF_CRISP => "text at 100 %",
+        DISPLAY_PREF_SMOOTH => "text at 150 %",
+        DISPLAY_PREF_RETINA => "text at 200 %",
+        _ => "stays as it is",
+    };
+    format!("Screen of {}: {what}", HostType::the(host))
+}
+
 /// Everything the menu needs to know.
 #[derive(Debug, Clone, Default)]
 pub struct MenuState {
@@ -485,13 +500,25 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         None => "Not supported by this host".into(),
     })];
     display.push(Item::Separator);
-    for (c, label) in [
-        (Cmd::DisplayAutomatic, "&Automatic (keep Mac's resolution)"),
-        (Cmd::DisplayCrisp, "&Crisp (switch Mac to 1:1 pixels)"),
-        (Cmd::DisplayRetina, "&Retina (switch Mac to HiDPI 1:1)"),
-        (Cmd::DisplaySmooth, "&Smooth (switch Mac to HiDPI, more space)"),
-        (Cmd::DisplayManual, "&Don't change Mac's resolution"),
-    ] {
+    let mac = HostType::is_mac(s.host_type);
+    let choices = if mac {
+        [
+            (Cmd::DisplayAutomatic, "&Automatic (keep Mac's resolution)"),
+            (Cmd::DisplayCrisp, "&Crisp (switch Mac to 1:1 pixels)"),
+            (Cmd::DisplayRetina, "&Retina (switch Mac to HiDPI 1:1)"),
+            (Cmd::DisplaySmooth, "&Smooth (switch Mac to HiDPI, more space)"),
+            (Cmd::DisplayManual, "&Don't change Mac's resolution"),
+        ]
+    } else {
+        [
+            (Cmd::DisplayAutomatic, "&Automatic (fits this screen)"),
+            (Cmd::DisplayCrisp, "Fits, text at &100 %"),
+            (Cmd::DisplaySmooth, "Fits, text at 1&50 %"),
+            (Cmd::DisplayRetina, "Fits, text at &200 %"),
+            (Cmd::DisplayManual, "&Don't change it"),
+        ]
+    };
+    for (c, label) in choices {
         display.push(radio(c, label, dp.is_some() && dp == c.display_pref(), live && d.is_some()));
     }
     let send = vec![
@@ -518,9 +545,12 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         display_picker(s),
         Item::Sub { label: "&Picture".into(), enabled: true, items: picture },
     ];
-    if HostType::is_mac(s.host_type) {
+    if mac {
         v.push(Item::Sub { label: "Mac displa&y mode".into(), enabled: true, items: display });
         v.push(Item::Sub { label: "Send to &Mac".into(), enabled: live, items: send });
+    } else if d.is_some() {
+        // Only from a host that can.
+        v.push(Item::Sub { label: "Displa&y mode".into(), enabled: true, items: display });
     }
     if s.files_on {
         let mut files: Vec<Item> = file_send_items(s.host_type, live, s.file_transfer).into();
@@ -915,7 +945,23 @@ mod tests {
             assert!(!menu.contains("Mac") && !menu.contains("Command") && !system.contains("Mac"), "{menu}{system}");
             assert!(menu.contains(&format!("Send files to {the}…")) && menu.contains(&format!("Receive files copied on {the} ")), "{menu}");
             assert!(menu.contains("Natural scrolling") && menu.contains("Automatic (main display)"), "{menu}");
+            assert!(!menu.contains("Display mode"), "it can't: {menu}");
         }
+    }
+
+    #[test]
+    fn a_pc_that_can_fit_its_screen_offers_the_choices_a_mac_has() {
+        let d = DisplayInfo { preference: DISPLAY_PREF_SMOOTH, mode_w: 1920, mode_h: 1080, hidpi: false };
+        let s = MenuState { connected: true, host_type: Some(HostType::Windows), display: Some(d), ..Default::default() };
+        let m = build(&s);
+        let text = to_text(&m);
+        assert!(text.contains("\nDisplay mode ▸") && text.contains("Now: 1920×1080") && !text.contains("Mac"), "{text}");
+        for c in [Cmd::DisplayAutomatic, Cmd::DisplayCrisp, Cmd::DisplaySmooth, Cmd::DisplayRetina, Cmd::DisplayManual] {
+            assert_eq!(state(&m, c), (c == Cmd::DisplaySmooth, true), "{c:?}");
+        }
+        assert_eq!(state(&build(&MenuState { connected: false, ..s }), Cmd::DisplayCrisp), (false, false));
+        assert_eq!(display_pref_note(Some(HostType::Windows), 0), "Screen of the other PC: fits this one");
+        assert_eq!(display_pref_note(None, 1), "Mac display: crisp");
     }
 
     #[test]

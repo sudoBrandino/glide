@@ -137,17 +137,8 @@ impl HostConfig {
     /// open on Windows). The temp file is removed on any failure; `path` is either the old file
     /// or the complete new one.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-        }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
-        let tmp = write_new_private(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        let result = retry_sharing(|| std::fs::rename(&tmp, path));
-        if let Err(e) = result {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("{}: {e}", path.display()));
-        }
-        Ok(())
+        replace_private(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn is_paired(&self, key: &[u8; 32]) -> bool {
@@ -200,6 +191,17 @@ fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
         }
         return Ok(name);
     }
+}
+
+/// Replaces `path` with `bytes` in one step, or leaves it as it is (`HostConfig::save`).
+pub(super) fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = write_new_private(path, bytes)?;
+    retry_sharing(|| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Retries `op` a few times on a sharing violation or access denial (an antivirus scanner or

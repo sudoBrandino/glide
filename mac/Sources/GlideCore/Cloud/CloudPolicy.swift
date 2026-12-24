@@ -203,7 +203,7 @@ public enum ManagedPermissions {
         case let .usb(u):
             return usbAllowed(u)
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
-        case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
+        case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
         }
     }
@@ -277,7 +277,7 @@ public enum ManagedPermissions {
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: true)
         case let .usb(u): return usbAllowed(u)
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
-        case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
+        case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
         }
     }

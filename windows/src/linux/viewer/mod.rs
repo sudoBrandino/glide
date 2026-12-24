@@ -26,7 +26,7 @@ use crate::menu_model::{self, Cmd, MenuState};
 use crate::net::{Connection, PairPrompt, PairingUi, Sender};
 use crate::pointer::Phase;
 use crate::protocol::{
-    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_POINTER_INPUT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
+    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, ViewerScreen, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_POINTER_INPUT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
 };
 use crate::render_queue::RenderQueue;
 use crate::session_log::LocalClose;
@@ -424,6 +424,11 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
 fn asked_size(window: &Window, asked: StreamResolution, kind: Kind, pace: &Pace) -> Option<(u16, u16)> {
     let (w, h) = window.pixels();
     view_size::request(w, h, resolution(asked, kind)).map(|s| pace::at_most(s, pace.level().width))
+}
+
+/// The screen the window is on.
+fn own_screen(window: &Window, asked: StreamResolution) -> ViewerScreen {
+    window.screen().map_or_else(ViewerScreen::default, |(w, h, percent)| view_size::screen(w, h, percent, asked))
 }
 
 /// Clipboard sync as the setting says, and the switch in the menu.
@@ -837,7 +842,8 @@ impl View {
         }
         if let Some(mode) = c.display_pref() {
             self.send([ClientMsg::SetDisplayPreference { mode }]);
-            return self.note(&format!("Mac display: {}", menu_model::display_pref_name(mode)));
+            let host = *self.shared.host_type.lock().unwrap();
+            return self.note(&menu_model::display_pref_note(host, mode));
         }
         if let Some(keys) = menu_model::mac_shortcut(c) {
             self.send([ClientMsg::ReleaseAll]);
@@ -1040,6 +1046,8 @@ impl View {
             *self.shared.view.lock().unwrap() = (w, h, self.pace.level().fps);
         }
         self.size.observe(size, Instant::now());
+        *self.shared.screen.lock().unwrap() = own_screen(window, resolution(self.resolution, self.kind));
+        self.shared.tell_screen();
     }
 
     /// Asks for less when this computer can't keep up, and for more when it can.
@@ -1090,8 +1098,7 @@ impl View {
             Poll::Wait(d) => Some(d),
             Poll::Send((view_w, view_h)) => {
                 crate::viewer_log!("view size: {view_w}x{view_h}");
-                *self.shared.sent_view.lock().unwrap() = (view_w, view_h);
-                self.send([ClientMsg::ViewSize { view_w, view_h }]);
+                self.shared.send_view((view_w, view_h));
                 None
             }
         }

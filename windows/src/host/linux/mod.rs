@@ -8,6 +8,7 @@ mod cursor;
 mod displays;
 mod encode;
 pub(crate) mod files;
+pub mod fit;
 mod hyprland;
 mod inject;
 pub(crate) mod seat;
@@ -87,6 +88,10 @@ impl Platform for Linux {
 
     fn displays(&self) -> Option<Vec<MacDisplay>> {
         Some(self.displays.borrow_mut().list())
+    }
+
+    fn device(&self, display: Option<u32>) -> Option<String> {
+        self.displays.borrow().name(display?)
     }
 
     fn output(&self) -> Result<OutputInfo, String> {

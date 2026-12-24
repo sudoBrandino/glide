@@ -158,6 +158,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var hostName = ""
     private var config: VideoConfig?
     private var sentViewSize: (w: Int, h: Int)?
+    /// This Mac's display as the host knows it; only one that isn't a Mac is told (§3.3).
+    private var sentScreen: ViewerScreen?
+    private var hostDisplay: HostDisplay?
     private var lastKeyframeRequest = Date.distantPast
     private var scroll = ScrollAccumulator()
     /// Closed while input doesn't reach the PC's screen (PROTOCOL.md §3.7).
@@ -458,6 +461,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.inputReachesScreen = inputGate.isOpen
         s.hostType = hostType
         s.displays = displays
+        s.hostDisplay = hostDisplay
         s.fullScreen = isFullScreen
         s.keyboardReleased = keyboardReleased
         s.statsShown = statsShown
@@ -485,6 +489,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case .toggleRelativeMouse: toggleRelativeMouse()
         case .refreshPicture: refreshPicture()
         case let .display(id): selectDisplay(id)
+        case let .displayMode(p): if phase == .streaming { send(.setDisplayPreference(mode: p.wireValue)) }
         case .nextDisplay: stepDisplay(1)
         case .previousDisplay: stepDisplay(-1)
         case .sendFiles: chooseFiles()
@@ -1374,6 +1379,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             inputGate = HostInputGate()
             hostSaysType = nil
             startPads()
+            sentScreen = nil
             overlay.streamStarted()
             applyOverlay()
             applyConfig(cfg)
@@ -1425,6 +1431,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             }
             viewerLog("host type: \(t)")
             pads.hostType(t)
+            tellScreen()  // at once: the host waits a moment for it
+        case let .displayInfo(preference, w, h, hidpi):
+            guard phase == .streaming else { return }
+            hostDisplay = HostDisplay(preference: preference, width: w, height: h, hidpi: hidpi)
+            viewerLog("the host's display: \(w)x\(h), mode \(preference)")
+            renderControls()
         case let .displayList(streamed, selected, list):
             guard phase == .streaming else { return }
             if displays != nil {
@@ -1694,6 +1706,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         pairConfirmed = false
         config = nil
         displays = nil
+        hostDisplay = nil
         setRelativeMouse(false)
         pcInput = ViewerInput()
         rttText = ""
@@ -1994,10 +2007,26 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             viewerLog("frame rate -> up to \(fps) fps; sending SetMode")
             send(.setMode(mode: .fast, bitrateKbps: 0, maxFps: UInt8(clamping: fps)))
         }
-        if let s = sentViewSize, s.w == px.w, s.h == px.h { return }
+        if let s = sentViewSize, s.w == px.w, s.h == px.h { return tellScreen() }
         sentViewSize = px
         viewerLog("view size -> \(px.w)x\(px.h); sending ViewSize")
+        if tellsScreen { return tellScreen(anyway: true) }
         send(.viewSize(w: UInt16(clamping: px.w), h: UInt16(clamping: px.h)))
+    }
+
+    /// Only a host that said it's a PC or a Linux computer can fit its display to this one.
+    private var tellsScreen: Bool { hostSaysType.map { $0 != .mac } ?? false }
+
+    private func tellScreen(anyway: Bool = false) {
+        guard tellsScreen, let px = sentViewSize else { return }
+        let s = window.screen ?? NSScreen.main
+        // In full screen the window starts below the notch. A screen of the full height would be scaled down.
+        var own = screenPixels(s)
+        if let s { own.h -= Int((s.safeAreaInsets.top * s.backingScaleFactor).rounded()) }
+        let screen = resolution.screen(w: own.w, h: own.h, scale: Double(s?.backingScaleFactor ?? 1))
+        guard anyway || screen != sentScreen else { return }
+        sentScreen = screen
+        send(.viewSizeOnScreen(w: UInt16(clamping: px.w), h: UInt16(clamping: px.h), screen: screen))
     }
 
     fileprivate func windowClosing() {
