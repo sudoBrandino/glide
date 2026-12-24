@@ -3228,7 +3228,7 @@ mod tests {
             loop {
                 let m = v.opener.read_record(&mut v.s, &mut Vec::new()).unwrap();
                 if m[0] >> 4 == 0xC {
-                    return Some(Outer::decode(m).unwrap());
+                    return Some(Outer::decode(&m).unwrap());
                 }
                 if matches!(HostMsg::decode(m), Ok(HostMsg::Pong { .. })) {
                     return None;
