@@ -4,7 +4,7 @@ use super::{is, log, wide, Result, BROKER, SERVICE as MAIN};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_NOT_ACTIVE, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
+use windows::Win32::Foundation::{ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NOT_ACTIVE, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
 use windows::Win32::System::RemoteDesktop::WTSSESSION_NOTIFICATION;
 use windows::Win32::System::Services::*;
 use windows::Win32::UI::WindowsAndMessaging::WTS_SESSION_LOCK;
@@ -122,6 +122,9 @@ pub fn wait(until: Option<Instant>, mut ready: impl FnMut() -> bool) -> Told {
 
 // ---- on and off ----
 
+/// Both services have this long to stop. The helper needs up to 1.5 s of it.
+const STOPS: Duration = Duration::from_secs(10);
+
 /// Closed when dropped.
 struct Open(SC_HANDLE);
 
@@ -184,17 +187,26 @@ pub fn turn_on() -> Result<()> {
     Ok(())
 }
 
-/// Again as the installer left them.
+/// Again as the installer left them. It returns once both have stopped.
 pub fn turn_off() -> Result<()> {
     let both = both()?;
-    for s in both.iter().rev() {
+    for s in &both {
         change(s, SERVICE_DISABLED)?;
+    }
+    let until = Instant::now() + STOPS;
+    both.iter().rev().try_for_each(|s| stop(s, until))
+}
+
+fn stop(s: &Open, until: Instant) -> Result<()> {
+    loop {
         let mut status = SERVICE_STATUS::default();
         // SAFETY: a valid handle and out pointer.
         match unsafe { ControlService(s.0, SERVICE_CONTROL_STOP, &mut status) } {
-            Err(e) if !is(&e, ERROR_SERVICE_NOT_ACTIVE) => return Err(format!("services: {e}")),
-            _ => {}
+            Err(e) if is(&e, ERROR_SERVICE_NOT_ACTIVE) => return Ok(()),
+            // It is starting or stopping, or the one that needs it hasn't stopped yet.
+            Err(e) if !is(&e, ERROR_SERVICE_CANNOT_ACCEPT_CTRL) && !is(&e, ERROR_DEPENDENT_SERVICES_RUNNING) => return Err(format!("services: {e}")),
+            _ if Instant::now() >= until => return Err("services: they don't stop".into()),
+            _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
-    Ok(())
 }

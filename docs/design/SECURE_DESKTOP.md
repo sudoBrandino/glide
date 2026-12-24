@@ -425,7 +425,8 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
   - Limits: no screen reader and no on-screen keyboard runs on that desktop, and the window has colours of its own instead of
     a contrast theme.
 - **It turns both services on,** if they are off as the installer leaves them, and off again if nobody was allowed or only
-  one of them started. If a policy forbids the feature, they stay off.
+  one of them started. Set-up ends only when both have stopped: the broker needs the service, so Windows doesn't stop the
+  service before the broker has gone. If a policy forbids the feature, they stay off.
 - **The user types the 6-digit code that the Mac shows.** The window never shows a code itself. The
   broker works out its own code and the service compares the two. With malware between Mac and PC, the
   codes differ and nothing is allowed.
@@ -1018,6 +1019,12 @@ Left for the later parts by the security review of 2.3:
   only administrators and SYSTEM can write, or the old version locks before it is removed.
 - **2.6:** the installer gives the event log a larger maximum size. With Windows' own, somebody with an allowed Mac can
   push old lines out by connecting again and again.
+- **2.6:** who may read the event log must not depend on the order in which the installer writes the registry. If Windows
+  notices a new log before the rule (`CustomSD`) is there, it never uses the rule, and every user can read who was there
+  and when (measured on Server 2022: 0.3 s too late was enough every time). So the service sets the rule of the log
+  directly each time it starts, as `wevtutil sl` does (this worked 80 times out of 80), and writes nothing there if that
+  fails. It doesn't rely on what Windows says the rule is: that may be the one in the registry, not the one in use. The
+  test reads the log as a user who isn't an administrator.
 - **2.7:** the helper remembers letters in one program only. Half a password at a prompt is forgotten when the PC is
   locked in between, and the clock of that lock screen must not count as "the field has gone" for it.
 - **Before a release:** an allowed Mac that has the PC locked again and again on purpose ([Consent](#consent)).

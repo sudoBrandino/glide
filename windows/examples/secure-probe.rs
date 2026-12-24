@@ -27,6 +27,7 @@ mod probe {
     use glide::crypto::{Opener, Sealer};
     use glide::handshake::{identity_public, ViewerHandshake, HOST_PREAMBLE_LEN, VIEWER_FLAG_PAIR_REQUEST};
     use glide::secure::pipe_a::{Answer, Ask, Reader, PLACES};
+    use glide::secure::letters::readable;
     use glide::secure::picture::MEMORY;
     use glide::secure::broker::Permissions;
     use glide::secure::pipe_b::ToService;
@@ -509,14 +510,14 @@ mod probe {
         }
     }
 
-    /// The line at the top of the screen, also with names that Glide has no letters for.
+    /// The line at the top of the screen, also with names that Glide has no letters for: each of them is a dot there.
     fn line() {
         let names = ["Mac 1".to_string(), "W".repeat(32), "\u{9F8D}".repeat(32), "\u{1F600}".repeat(32), "\u{FDFD}".repeat(32), "\u{AC00}\u{0645}".repeat(16)];
         for name in &names {
             for (width, dpi) in [(640, 96), (800, 144), (1024, 96), (1024, 192), (1280, 288), (1920, 96), (1920, 192), (3840, 288)] {
                 let (said, is, room) = measured(name, width, dpi).unwrap();
                 let text = said.to_string();
-                let whole = text.ends_with("\u{201D} is controlling this screen through Glide") && text.chars().nth(1) == name.chars().next();
+                let whole = text.ends_with("\u{201D} is controlling this screen through Glide") && text.chars().nth(1) == readable(name).chars().next();
                 say(format!("{} {width} at {dpi}: {is} of {room}, {} letters", if whole && is > 0 && is <= room { "fits" } else { "DOESN'T FIT" }, text.chars().count()));
             }
         }
