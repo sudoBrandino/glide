@@ -625,8 +625,14 @@ try {
         $p
     }
     function Get-LastPicture($P) { [int]([regex]::Matches(((Peek-Probe $P) -join "`n"), ' frame (\d+) of') | Select-Object -Last 1).Groups[1].Value }
-    function Compare-Picture([string]$Folder, [int]$From) { $r = @(Probe admin 'pictures', $Folder, $From); "$r"; [int]("$r" -replace ' pixels differ.*') }
-    # Gives the viewer that came, and leaves what is to be known about its first picture in $first.
+    # What the probe says, and the number of pixels in it.
+    function Compare-Picture([string]$Folder, [int]$From) {
+        $r = "$(Probe admin 'pictures', $Folder, $From)"
+        if ($r -notmatch '^(\d+) pixels differ') { throw "the pictures can't be compared: $r" }
+        $r
+        [int]$Matches[1]
+    }
+    # Gives the viewer that came.
     function Take-Over($From, [string]$Text) {
         Remove-Item "$work\pics\next" -Recurse -Force -ErrorAction SilentlyContinue
         New-Item -ItemType Directory "$work\pics\next" | Out-Null
