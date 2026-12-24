@@ -249,6 +249,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let env = ProcessInfo.processInfo.environment
         self.noDiff = env["GLIDE_NO_DIFF"] == "1"
         self.noSharpStream = env["GLIDE_NO_SHARP_STREAM"] == "1"
+        super.init()
         CaptureCover.register(self)
     }
 
