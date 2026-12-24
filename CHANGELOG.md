@@ -18,6 +18,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
+- Preview: Glide can share a Linux computer that runs [Omarchy](https://omarchy.org) (Arch with
+  Hyprland): picture, keyboard, mouse, clipboard and sound. You build and install it as a package, turn
+  it on with `glide host on`, and from then on it starts when you log in. So far it has run only in a
+  virtual machine with a test viewer, not yet with the Mac or Windows app.
+  [How to set it up, and what doesn't work yet](docs/LINUX_HOST.md).
 - Mac, controlling a PC with several monitors: choose which one you see, under **Controls → Display** or
   with ⌃⌥⇧→ and ⌃⌥⇧←. Before, it was always the main one. The Mac remembers your choice for each
   computer. If the monitor is unplugged, you get the main one until it's back. Needs this version on

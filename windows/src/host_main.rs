@@ -3,7 +3,7 @@
 //!
 //! The Glide app starts it while "Allow this computer to be controlled" is on, and restarts it if
 //! it exits. It has no window, tray icon or dialog: its status goes to the app, and the app shows
-//! its pairing and managed-session prompts (`host::win::agent_link`). One agent per user session.
+//! its pairing and managed-session prompts (`host::agent_link`). One agent per user session.
 //!
 //! Usage: Glide.exe --host-agent [--port N] [--bind ADDR] [--pair] [--name NAME] [--bitrate KBPS] [--test-mode]
 //!        Glide.exe --host-agent --paired | --unpair NAME|KEY | --identity | --firewall-status | --version
@@ -148,23 +148,29 @@ struct ConsoleConfirm {
     unavailable: bool,
 }
 
+/// What a typed line says about a pairing `code`: the right six digits, others or `no`, or (None)
+/// neither.
+pub(crate) fn typed_answer(line: &str, code: &str) -> Option<bool> {
+    let digits = |s: &str| s.chars().filter(char::is_ascii_digit).collect::<String>();
+    let typed = digits(line);
+    if line.trim().eq_ignore_ascii_case("no") {
+        return Some(false);
+    }
+    if typed.len() != 6 {
+        return None;
+    }
+    Some(typed == digits(code))
+}
+
 impl ConsoleConfirm {
     /// A console line while a pairing waits. Returns true if it was consumed as the answer.
     fn answer(&self, line: &str) -> bool {
         let mut g = self.pending.lock().unwrap();
         let Some((_, code, tx)) = g.as_ref() else { return false };
-        let typed: String = line.chars().filter(|c| c.is_ascii_digit()).collect();
-        let want: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-        let ok = if line.trim().eq_ignore_ascii_case("no") {
-            false
-        } else if typed.len() == 6 {
-            if typed != want {
-                eprintln!("The code doesn't match: declining.");
-            }
-            typed == want
-        } else {
-            return false;
-        };
+        let Some(ok) = typed_answer(line, code) else { return false };
+        if !ok && !line.trim().eq_ignore_ascii_case("no") {
+            eprintln!("The code doesn't match: declining.");
+        }
         let _ = tx.send(ok);
         *g = None;
         true
@@ -303,6 +309,19 @@ fn tailscale_check(bound: &[std::net::SocketAddr], want: Result<Vec<String>, Str
     }
 }
 
+/// `TcpListener::bind`, but `[::]` is IPv6 only everywhere, as Windows has it: elsewhere it would
+/// claim IPv4 too, which `0.0.0.0` has already.
+fn listen(addr: &str) -> std::io::Result<TcpListener> {
+    let v6 = addr.parse::<std::net::SocketAddr>().ok().filter(|a| cfg!(unix) && a.is_ipv6() && a.ip().is_unspecified());
+    let Some(a) = v6 else { return TcpListener::bind(addr) };
+    let s = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+    s.set_only_v6(true)?;
+    s.set_reuse_address(true)?; // as std does on Unix: a restarted host gets its port back at once
+    s.bind(&a.into())?;
+    s.listen(128)?;
+    Ok(s.into())
+}
+
 impl Lan {
     /// Binds and serves every address (once; empty Ok = already listening). Returns what it
     /// listens on, or why nothing is listening (never Ok with nothing bound). The lock is held
@@ -333,7 +352,7 @@ impl Lan {
         let mut listeners = Vec::new();
         let mut names = Vec::new();
         for a in &addrs {
-            match TcpListener::bind(a) {
+            match listen(a) {
                 Ok(l) => {
                     listeners.push(l);
                     names.push(a.clone());
@@ -436,7 +455,7 @@ impl Lan {
     }
 
     /// This PC's Tailscale address for the tray (None while LAN mode is off).
-    #[cfg_attr(not(windows), allow(dead_code))] // the tray is Windows-only
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     fn tailscale_address(&self) -> Option<String> {
         if self.ctx.lan_allowed() {
             self.ts_addr.lock().unwrap().clone()
@@ -490,12 +509,11 @@ fn cli_lan_allowed(dir: &std::path::Path) -> bool {
     settings::cached_policy(managed::load().as_ref(), Some(&st)).0
 }
 
-/// Managed-mode prompt where there is no dialog (non-Windows builds): every request needing
-/// approval is declined.
-#[cfg(not(windows))]
+/// Managed-mode prompt where there is no app: every request needing approval is declined.
+#[cfg(not(any(windows, target_os = "linux")))]
 struct NoPrompt;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl crate::cloud::host::HostUi for NoPrompt {
     fn approve(&self, _o: &crate::cloud::api::SessionOffer, _cancel: Arc<AtomicBool>) -> crate::cloud::host::Approval {
         crate::cloud::host::Approval::Decline
@@ -517,7 +535,7 @@ fn default_name() -> String {
 
 fn print_paired(list: &[crate::host::trust::PairedViewer]) {
     if list.is_empty() {
-        println!("No paired Macs. Run `glide-host --pair` and connect from the Mac.");
+        println!("{}", if cfg!(target_os = "linux") { "No paired computers. Pair one with: glide host pair" } else { "No paired Macs. Run `glide-host --pair` and connect from the Mac." });
     }
     for v in list {
         println!("{}  {}  paired {}  key {}", v.name, v.fingerprint(), v.paired, v.key);
@@ -614,6 +632,15 @@ fn console_input() -> bool {
     }
 }
 
+/// Someone can type a pairing code here. On Linux only at a terminal, so that no script can confirm.
+fn can_confirm_here() -> bool {
+    if cfg!(target_os = "linux") && !cfg!(feature = "test-hooks") {
+        std::io::IsTerminal::is_terminal(&std::io::stdin())
+    } else {
+        console_input()
+    }
+}
+
 /// `--firewall-status`: the read-only firewall check (as in This computer), printed.
 fn firewall_status(port: u16) -> ExitCode {
     #[cfg(windows)]
@@ -640,7 +667,7 @@ fn firewall_status(port: u16) -> ExitCode {
 }
 
 /// What the app's requests act on, once the agent has started serving.
-#[cfg_attr(not(windows), allow(dead_code))] // the app link is Windows-only
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))] // no app link there
 struct Late {
     ctx: Arc<HostCtx>,
     lan: Arc<Lan>,
@@ -651,7 +678,7 @@ struct Late {
     fingerprint: String,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 impl Late {
     /// For Settings → This computer and the tray menu.
     fn status(&self, port: u16, host_name: &str) -> crate::ipc::AgentStatus {
@@ -679,7 +706,7 @@ impl Late {
     }
 
     fn quit(&self) -> ! {
-        log("quitting (asked by Glide)");
+        log("quitting");
         if let Some(c) = &self.cloud {
             // Ends the managed session and sends queued audit events (bounded).
             c.shutdown(Duration::from_secs(2));
@@ -691,9 +718,9 @@ impl Late {
 }
 
 /// The link to the app: status, prompts, and what the app asks for.
-#[cfg(windows)]
-fn start_link(late: Arc<std::sync::OnceLock<Late>>, port: u16, host_name: String) -> Arc<crate::host::win::agent_link::AppLink> {
-    use crate::host::win::agent_link::{AppLink, Handlers};
+#[cfg(any(windows, target_os = "linux"))]
+fn start_link(late: Arc<std::sync::OnceLock<Late>>, port: u16, host_name: String) -> Arc<crate::host::agent_link::AppLink> {
+    use crate::host::agent_link::{AppLink, Handlers};
     let (l1, l2, l3, l4, l5) = (late.clone(), late.clone(), late.clone(), late.clone(), late);
     AppLink::start(Handlers {
         open_pairing: Box::new(move || {
@@ -821,7 +848,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             }
         };
         if removed.is_empty() {
-            eprintln!("glide-host: no paired Mac named or keyed {what:?}");
+            eprintln!("glide-host: no paired computer named or keyed {what:?}");
             return ExitCode::FAILURE;
         }
         for v in removed {
@@ -867,6 +894,18 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         Ok(m) => m,
         Err(code) => return code,
     };
+    #[cfg(target_os = "linux")]
+    let _single = match crate::linux::socket::only_one(&dir.join("host-agent.lock")) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            eprintln!("glide-host: another host agent already runs for this user");
+            return ExitCode::from(crate::ipc::AGENT_ALREADY_RUNNING);
+        }
+        Err(e) => {
+            eprintln!("glide-host: {e}");
+            return config_error;
+        }
+    };
     let console_input = console_input();
     #[cfg(windows)]
     crate::win::console::ignore_ctrl_c();
@@ -889,14 +928,22 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
     let (clipboard, audio) = (crate::host::clipboard::ClipOptions::from_config(&cfg), crate::host::audio::enabled_in(&cfg));
     let host_name = args.name.clone().or(cfg.name.clone()).unwrap_or_else(default_name);
-    let console = Arc::new(ConsoleConfirm { unavailable: !console_input, ..Default::default() });
+    let console = Arc::new(ConsoleConfirm { unavailable: !can_confirm_here(), ..Default::default() });
     // What the app asks of the agent works once everything below exists.
     let late: Arc<std::sync::OnceLock<Late>> = Arc::new(std::sync::OnceLock::new());
-    #[cfg(windows)]
+    #[cfg(target_os = "linux")]
+    {
+        let late = late.clone();
+        crate::linux::on_end(move || match late.get() {
+            Some(l) => l.quit(),
+            None => std::process::exit(0),
+        });
+    }
+    #[cfg(any(windows, target_os = "linux"))]
     let link = start_link(late.clone(), port, host_name.clone());
-    #[cfg(windows)]
-    let confirm: Arc<dyn LocalConfirm> = Arc::new(crate::host::win::agent_link::PipeConfirm { link: link.clone(), fallback: console.clone() });
-    #[cfg(not(windows))]
+    #[cfg(any(windows, target_os = "linux"))]
+    let confirm: Arc<dyn LocalConfirm> = Arc::new(crate::host::agent_link::PipeConfirm { link: link.clone(), fallback: console.clone() });
+    #[cfg(not(any(windows, target_os = "linux")))]
     let confirm: Arc<dyn LocalConfirm> = console.clone();
     let fp = identity.fingerprint();
     let ctx = Arc::new(HostCtx::new(identity, TrustStore::new(Some(cfg_path.clone()), cfg), confirm));
@@ -1017,9 +1064,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             };
             log(&format!("managed by Glide Cloud at {}", m.cloud_url));
             let st = store::Store::new(&dir, enroll::Kind::Host.file(), store::platform_seal());
-            #[cfg(windows)]
-            let ui: Arc<dyn chost::HostUi> = Arc::new(crate::host::win::agent_link::PipeCloudPrompt { link: link.clone() });
-            #[cfg(not(windows))]
+            #[cfg(any(windows, target_os = "linux"))]
+            let ui: Arc<dyn chost::HostUi> = Arc::new(crate::host::agent_link::PipeCloudPrompt { link: link.clone() });
+            #[cfg(not(any(windows, target_os = "linux")))]
             let ui: Arc<dyn chost::HostUi> = Arc::new(NoPrompt);
             let hooks = chost::HostHooks {
                 busy: Box::new({
@@ -1091,7 +1138,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 ));
                 let lan_ip = if tailscale_only { None } else { crate::setup::local_ipv4_toward(None) };
                 let summary = crate::tailscale::format_this_pc_summary(&ts_probe, lan_ip, &host_name, Some(port));
-                log(&format!("connect from your Mac: {summary}"));
+                log(&format!("connect from {}: {summary}", if cfg!(target_os = "linux") { "the other computer" } else { "your Mac" }));
             }
             Err(e) if tailscale_only => lan.note_err(format!("{e}; retrying every minute")),
             Err(e) => {
@@ -1102,7 +1149,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         let paired = ctx.trust.list();
         if paired.is_empty() && !args.pair {
             let typed = if console_input { ", type `pair` here" } else { "" };
-            log(&format!("no paired Mac yet: choose Pair New Mac… in the tray menu{typed} (or start with --pair), then connect from the Mac"));
+            log(&if cfg!(target_os = "linux") {
+                "no paired computer yet: run `glide host pair` in a terminal, then connect from the other computer".into()
+            } else {
+                format!("no paired Mac yet: choose Pair New Mac… in the tray menu{typed} (or start with --pair), then connect from the Mac")
+            });
         }
     } else {
         log(&format!("glide-host {} “{host_name}” (key {fp}): LAN connections are off; managed sessions only", env!("CARGO_PKG_VERSION")));
@@ -1141,7 +1192,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         crate::setup::local_ipv4_toward(None).map(|ip| ip.to_string()).unwrap_or_else(|| host_name.clone())
     };
     let _ = late.set(Late { ctx: ctx.clone(), lan: lan.clone(), cloud: cloud.clone(), slot: slot.clone(), local_address, explicit_bind, fingerprint: fp.clone() });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     link.push_status(true);
 
     // Console commands (and typed pairing codes), when there is a console (or input from the caller).
@@ -1239,6 +1290,19 @@ mod tests {
         assert!(p(&["--port", "x"]).is_err());
         assert!(p(&["--bogus"]).is_err());
         assert_eq!(p(&["--help"]), Err(String::new()));
+    }
+
+    #[test]
+    fn listens_on_ipv4_and_ipv6_with_one_port() {
+        let v4 = listen("0.0.0.0:0").unwrap();
+        let port = v4.local_addr().unwrap().port();
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            return; // no IPv6 on this computer
+        }
+        let v6 = listen(&format!("[::]:{port}")).unwrap();
+        assert_eq!(v6.local_addr().unwrap().port(), port);
+        std::net::TcpStream::connect(("::1", port)).unwrap();
+        v6.accept().unwrap();
     }
 
     #[test]
