@@ -32,6 +32,15 @@ changed for them, not how. Delete empty subsections when the release is cut.
   follows what the network can carry, and where UDP doesn't get through, the picture uses TCP as before.
   Needs this version on both computers.
 - Mac, controlling a PC: ⌃⌥⇧V and ⌃⌥⇧X are session shortcuts now and are no longer sent to the PC.
+- Turning clipboard sync off or on during a session works at once on both computers, from a Mac or a PC.
+  Before, the computer you control kept sending what was copied there until the next connection, and
+  turning it on could mean connecting again. Needs this version on both computers.
+
+### Security
+
+- A password that clipboard sync brought from the other computer is taken off the clipboard when the
+  session ends, when you turn the sync off, and when Glide quits. Before, it stayed until something else was
+  copied.
 
 ## [0.9.6] - 2026-12-24
 

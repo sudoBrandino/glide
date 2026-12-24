@@ -8,9 +8,42 @@ import Testing
 @Suite struct ViewerClipboardTests {
     static let all = ClipboardData.capsText | ClipboardData.capsPNG | ClipboardData.capsPrivacy
 
-    @Test func asksOnlyWhileItIsOn() {
-        #expect(ViewerHello.caps(clipboard: true, files: true, udp: true).isSuperset(of: [.clipboard, .clipboardPrivacy]))
-        #expect(ViewerHello.caps(clipboard: false, files: true, udp: true).isDisjoint(with: [.clipboard, .clipboardPrivacy]))
+    static let withSwitch = all | ClipboardData.capsSwitch
+
+    @Test func theHelloSaysWhetherItIsOnAndThatItCanChange() {
+        for on in [true, false] {
+            let c = ViewerHello.caps(clipboard: on, files: true, udp: true)
+            #expect(c.isSuperset(of: [.clipboardPrivacy, .clipboardSwitch]) && c.contains(.clipboard) == on)
+        }
+    }
+
+    @Test func theOtherComputerIsToldOnlyWhatItDoesNotKnow() {
+        var c = ViewerClipboard(on: true)
+        c.hello(ViewerHello.caps(clipboard: true, files: true, udp: true))
+        #expect(c.toTell() == nil, "nothing was negotiated yet")
+        #expect(c.set(false, streaming: true) == .none)
+        #expect(c.offered(formats: Self.withSwitch, maxBytes: 100) == nil)
+        #expect(c.toTell() == false && c.toTell() == nil, "it changed since the hello")
+        guard case .start = c.set(true, streaming: true) else { Issue.record("no reconnect needed"); return }
+        #expect(c.toTell() == true && c.toTell() == nil)
+        c.ended()
+        #expect(c.set(false, streaming: false) == .none && c.toTell() == nil)
+
+        // Off from the start.
+        c.hello(ViewerHello.caps(clipboard: false, files: true, udp: true))
+        #expect(c.offered(formats: Self.withSwitch, maxBytes: 100) == nil && c.toTell() == nil)
+        #expect(c.checked(streaming: true, allowed: true) == false)
+        guard case let .start(offer) = c.set(true, streaming: true) else { Issue.record("no reconnect needed"); return }
+        #expect(offer.privacy && c.toTell() == true)
+
+        // An older Glide isn't told.
+        c.hello(ViewerHello.caps(clipboard: true, files: true, udp: true))
+        #expect(c.offered(formats: Self.all, maxBytes: 100) != nil)
+        #expect(c.set(false, streaming: true) == .stop && c.toTell() == nil)
+
+        // A managed session without the clipboard: the hello asked for nothing.
+        c.hello(ManagedPermissions.viewerCaps(ViewerHello.caps(clipboard: false, files: true, udp: true), .none))
+        #expect(c.offered(formats: Self.withSwitch, maxBytes: 100) == nil && c.toTell() == nil)
     }
 
     @Test func theSettingFollowsTheConnection() {
@@ -30,6 +63,7 @@ import Testing
         #expect(c.set(false, streaming: false) == .none && c.set(true, streaming: false) == .none)
     }
 
+    /// To an older Glide, which only looks at the hello.
     @Test func turningItOnReconnectsOnlyIfThisConnectionNeverAsked() {
         var c = ViewerClipboard(on: false)
         c.hello(ViewerHello.caps(clipboard: false, files: true, udp: true))
@@ -69,9 +103,9 @@ import Testing
         var keyboard = true
         var takesFiles = true
 
-        init(_ peer: ClipboardSync.Peer, privacy: Bool = true, secrets: Bool = false, send: Bool = true, receive: Bool = true) {
+        init(_ peer: ClipboardSync.Peer, on: Bool = true, switches: Bool = false, privacy: Bool = true, secrets: Bool = false, send: Bool = true, receive: Bool = true) {
             pasteboard.clearContents()
-            sync = ClipboardSync(peer: peer, privacyNegotiated: privacy, syncConcealed: secrets, allowSend: send, allowReceive: receive,
+            sync = ClipboardSync(peer: peer, on: on, switches: switches, privacyNegotiated: privacy, syncConcealed: secrets, allowSend: send, allowReceive: receive,
                                  pasteboard: pasteboard) { [weak self] c in MainActor.assumeIsolated { self?.sent.append(c) } }
             sync.onTransfer = { [weak self] toHost, image, bytes in
                 MainActor.assumeIsolated { self?.transfers.append("\(toHost ? "to host" : "to viewer") \(image ? "image" : "text") \(bytes)") }
@@ -96,6 +130,8 @@ import Testing
             pasteboard.clearContents()
             pasteboard.writeObjects([i])
         }
+
+        var text: String? { pasteboard.string(forType: .string) }
 
         func close() { sync.stop(); pasteboard.releaseGlobally() }
     }
@@ -220,5 +256,134 @@ import Testing
         mac.sync.stop()
         #expect(try await Self.wait { mac.files.last == "gone" })
         #expect(older.files.isEmpty && older.sent.isEmpty)
+    }
+
+    // MARK: On and off during a session (`ClipboardSwitch`), and secrets
+
+    @Test @MainActor func theViewerTurnsThisMacsClipboardOffAndOn() async throws {
+        let mac = End(.viewer(id: 1), switches: true)
+        defer { mac.close() }
+        try await Self.settle()
+        mac.copy("one")
+        #expect(try await Self.wait { mac.sent.count == 1 })
+        #expect(mac.sync.turn(on: false) && !mac.sync.turn(on: false))
+        mac.copy("two")
+        mac.copyFiles("a.txt")
+        mac.sync.apply(ClipboardData(seq: 1, text: "too late"))
+        try await Self.settle()
+        mac.copy("three")
+        try await Self.settle()
+        #expect(mac.sent.count == 1 && mac.files.isEmpty && mac.text == "three")
+
+        #expect(mac.sync.turn(on: true))
+        try await Self.settle()
+        #expect(mac.sent.count == 1, "what was copied meanwhile stays here")
+        mac.copy("one")
+        #expect(try await Self.wait { mac.sent.count == 2 })
+        #expect(mac.sent.last?.text == "one", "the same as before the off")
+        mac.sync.apply(ClipboardData(seq: 2, text: "from the viewer"))
+        #expect(try await Self.wait { mac.text == "from the viewer" })
+        #expect(mac.transfers.count == 3, "only what was really sent and applied")
+    }
+
+    @Test @MainActor func offFromTheStart() async throws {
+        let mac = End(.viewer(id: 1), on: false, switches: true)
+        defer { mac.close() }
+        try await Self.settle()
+        mac.copy("mine")
+        mac.sync.apply(ClipboardData(seq: 1, text: "theirs"))
+        try await Self.settle()
+        #expect(mac.sent.isEmpty && mac.text == "mine")
+        #expect(mac.sync.turn(on: true))
+        try await Self.settle()
+        mac.copy("now")
+        #expect(try await Self.wait { mac.sent.map(\.text) == ["now"] })
+    }
+
+    /// An image is converted before it goes out, and what arrives is prepared before it is applied.
+    @Test @MainActor func whatWaitsWhenSyncGoesOffNeverGoesOut() async throws {
+        let mac = End(.viewer(id: 1), switches: true)
+        defer { mac.close() }
+        try await Self.settle()
+        let rep = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64, bitsPerSample: 8, samplesPerPixel: 4,
+                                                hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        mac.pasteboard.clearContents()
+        mac.pasteboard.setData(try #require(rep.tiffRepresentation), forType: .tiff)
+        mac.sync.look()
+        #expect(mac.sync.turn(on: false) && mac.sync.turn(on: true), "off and soon on again")
+        try await Self.settle()
+        #expect(mac.sent.isEmpty && mac.transfers.isEmpty)
+
+        mac.sync.apply(ClipboardData(seq: 1, text: "on its way"))
+        #expect(mac.sync.turn(on: false) && mac.sync.turn(on: true))
+        try await Self.settle()
+        #expect(mac.text == nil && mac.transfers.isEmpty)
+    }
+
+    @Test @MainActor func aSecretDoesNotOutliveTheSync() async throws {
+        func withSecret(_ peer: ClipboardSync.Peer) async throws -> End {
+            let e = End(peer, switches: true)
+            try await Self.settle()
+            e.sync.apply(ClipboardData(seq: 1, text: "secret", privacy: .concealed))
+            #expect(try await Self.wait { e.text == "secret" })
+            return e
+        }
+        let host = Self.all | ClipboardData.capsSwitch
+        // The viewer turned it off, the session ended (from either end), Glide quits.
+        let off = try await withSecret(.viewer(id: 1))
+        #expect(off.sync.turn(on: false))
+        #expect(try await Self.wait { off.text == nil })
+        for peer in [ClipboardSync.Peer.viewer(id: 2), .host(formats: host, maxBytes: 1000)] {
+            let e = try await withSecret(peer)
+            e.sync.stop()
+            #expect(e.text == nil)
+            e.pasteboard.releaseGlobally()
+        }
+        let quits = try await withSecret(.viewer(id: 3))
+        ClipboardSync.removeSecrets()
+        #expect(quits.text == nil)
+        try await Self.settle()
+        #expect(quits.sent.isEmpty, "and that is no clear for the other computer")
+
+        // Ordinary content stays, and what was copied over the secret is not Glide's.
+        let replaced = try await withSecret(.viewer(id: 4))
+        replaced.copy("mine")
+        replaced.sync.stop()
+        #expect(replaced.text == "mine")
+        quits.sync.apply(ClipboardData(seq: 2, text: "ordinary"))
+        #expect(try await Self.wait { quits.text == "ordinary" })
+        quits.sync.stop()
+        #expect(quits.text == "ordinary")
+        for e in [off, quits, replaced] { e.close() }
+    }
+
+    /// The viewer's sync went off: nobody can read the files copied before (§6.7).
+    @Test func copiedFilesAreForgotten() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("a.txt")
+        try Data("content".utf8).write(to: file)
+        let host = FileClipHost(limits: FileLimits())
+        let sent = Messages()
+        host.send = { m, _ in sent.add(m) }
+        host.canSendBulk = { false }  // the fetch stays open
+        host.announce([file])
+        host.handle(.clipList(clip: 1))
+        host.handle(.clipFetch(id: 0xC000_0001, clip: 1, first: 0))
+        host.revoke()
+        host.handle(.clipList(clip: 1))
+        host.queue.sync {}
+        let ends = sent.all.compactMap { m -> UInt8? in if case let .cancel(_, reason, _) = m { return reason } else { return nil } }
+        #expect(ends == [FileStatus.cancelled])
+        guard case let .clipListing(1, status, _, _, _)? = sent.all.last else { Issue.record("\(sent.all)"); return }
+        #expect(status == FileStatus.nothing)
+    }
+
+    final class Messages: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list: [FileMessage] = []
+        var all: [FileMessage] { lock.withLock { list } }
+        func add(_ m: FileMessage) { lock.withLock { list.append(m) } }
     }
 }

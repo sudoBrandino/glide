@@ -190,6 +190,8 @@ public enum ManagedPermissions {
             return true
         case .clipboard:
             return hostAcceptsClipboard(p)
+        case .clipboardSwitch:
+            return effective(p).clipboard != .off  // only concerns what this viewer gets and sends
         case let .file(f):
             return hostAcceptsFile(f, p)
         case .audioEnable:
@@ -259,6 +261,7 @@ public enum ManagedPermissions {
             return p.control
         case .releaseAll: return true
         case .clipboard: return p.control && p.clipboard.toHostAllowed
+        case .clipboardSwitch: return effective(p).clipboard != .off
         case let .file(f): return fileAllowed(f, p, fromViewer: true)
         // No audio: the viewer never asks for it; turning it off is always fine (like Windows).
         case let .audioEnable(on): return p.audio || !on
@@ -289,7 +292,7 @@ public enum ManagedPermissions {
     public static func viewerCaps(_ caps: CodecCaps, _ p: CloudPermissions) -> CodecCaps {
         var c = caps
         func usable(_ d: DataDirection) -> Bool { d.toViewerAllowed || (p.control && d.toHostAllowed) }
-        if !usable(p.clipboard) { c.remove(.clipboard); c.remove(.clipboardPrivacy) }  // privacy means nothing without clipboard
+        if !usable(p.clipboard) { c.subtract([.clipboard, .clipboardPrivacy, .clipboardSwitch]) }  // the others mean nothing without clipboard
         if !usable(p.files) { c.remove(.files) }
         if !hostSendsCopiedFiles(p) { c.remove(.fileClip) }
         if !viewerSendsCopiedFiles(p) { c.remove(.viewerFileClip) }
