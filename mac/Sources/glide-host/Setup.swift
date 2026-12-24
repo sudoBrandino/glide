@@ -388,7 +388,7 @@ struct SetupView: View {
                 EmptyView()
             })
         }
-        if open { detail = "Pairing is open for 2 minutes. Open Glide on the PC: both screens show the same code; confirm on both." }
+        if open { detail = "Pairing is open for 2 minutes. Open Glide on the PC: both screens show the same code; confirm on both." + PairingAnnouncement.why(s) }
         else if m.paired.isEmpty { detail = "The PC proves who it is once, with a code shown on both screens. After that it connects on its own." }
         else { detail = "Paired: " + m.paired.map(\.name).joined(separator: ", ") + "." }
         return AnyView(Row(state: m.paired.isEmpty ? (open ? .waiting : .todo) : .done, title: "Pair the PC", detail: detail) {

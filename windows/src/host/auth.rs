@@ -158,7 +158,9 @@ impl LogBudget {
 pub struct HostCtx {
     pub identity: Identity,
     pub trust: TrustStore,
-    pub window: PairingWindow,
+    pub window: Arc<PairingWindow>,
+    /// Announces this computer while `window` is open (unset: never).
+    pub announcer: std::sync::OnceLock<Arc<super::announce::Announcer>>,
     pub backoff: Mutex<Backoff>,
     pub confirm: Arc<dyn LocalConfirm>,
     pub preauth_timeout: Duration,
@@ -188,7 +190,8 @@ impl HostCtx {
         HostCtx {
             identity,
             trust,
-            window: PairingWindow::default(),
+            window: Arc::default(),
+            announcer: std::sync::OnceLock::new(),
             backoff: Mutex::new(Backoff::default()),
             confirm,
             preauth_timeout: PREAUTH_TIMEOUT,
@@ -214,6 +217,9 @@ impl HostCtx {
         }
         self.window.open(Instant::now(), duration);
         self.backoff.lock().unwrap().reset();
+        if let Some(a) = self.announcer.get() {
+            a.follow(&self.window);
+        }
         true
     }
 

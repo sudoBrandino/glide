@@ -54,6 +54,8 @@ not with `sudo`.
    minutes. That computer shows six digits. Type them on the PC, and confirm on the other computer.
    The PC doesn't show the digits itself, so pairing over the network needs
    somebody who sees both screens.
+   For those 2 minutes the PC announces its name in the local network, so that a device can offer it. That
+   needs Avahi (`avahi-publish-service`). Without it, only typing the address works.
 
 After that, the paired computer connects whenever you are logged in.
 

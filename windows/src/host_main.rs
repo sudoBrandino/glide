@@ -1013,6 +1013,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         None => vec![format!("0.0.0.0:{port}"), format!("[::]:{port}")],
     };
     let explicit_bind = bind.is_some() && !tailscale_only;
+    #[cfg(any(windows, target_os = "linux"))]
+    if !args.test_mode && crate::host::announce::reachable_nearby(tailscale_only, bind.as_deref()) {
+        let _ = ctx.announcer.set(crate::host::announce::Announcer::new(crate::host::announce::system(&host_name, port)));
+    }
     // Managed mode (Glide Cloud, docs/ENTERPRISE.md): the organization's policy, if any.
     let managed = crate::cloud::managed::load();
     if let Some(e) = managed.as_ref().and_then(|m| m.cloud_url_error.as_ref()) {

@@ -229,6 +229,13 @@ Rules:
 The host's **pairing window** opens for **2 minutes** from the menu (*Pair New Viewer…*) or
 `glide-host --pair`; one successful pairing closes it; only one pairing runs at a time.
 
+- **Announcement.** While the window is open, a host that the local network can reach announces the DNS-SD
+  service `_glide._tcp` in `local.` over multicast DNS: the instance name is the computer's name, the port is
+  the one it listens on, and the TXT record is empty. It stops when the window closes, for whatever reason,
+  and is never sent outside it. A host that listens on Tailscale or on itself only doesn't announce, and one
+  whose system can't, or isn't allowed to, pairs without it. A viewer uses what it finds as an address to
+  offer and nothing more: it isn't authenticated, and never replaces a pin or the code comparison.
+
 - **Contention.** A second pair request while a pairing runs gets AuthResult 5, and the window
   closes. The pairing in progress stops too: AuthResult 2, and the key is never pinned, even if
   both users already confirmed. One of two devices pairing at once may be an impostor that

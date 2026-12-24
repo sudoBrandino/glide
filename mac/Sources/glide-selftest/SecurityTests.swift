@@ -192,6 +192,16 @@ func pairingLogicTests() {
     v = PairingVote(); v.local = false
     check(v.outcome == .declinedHere, "vote: Mac no")
 
+    var an = PairingAnnouncementState()
+    check(an.step(open: false, port: 7420, tailscaleOnly: false) == nil, "announcement: silent while the window is closed")
+    check(an.step(open: true, port: nil, tailscaleOnly: false) == nil, "announcement: silent while not listening")
+    check(an.step(open: true, port: 7420, tailscaleOnly: true) == nil, "announcement: silent on Tailscale only")
+    check(an.step(open: true, port: 7420, tailscaleOnly: false) == .start(port: 7420)
+        && an.step(open: true, port: 7420, tailscaleOnly: false) == nil, "announcement: starts once")
+    check(an.step(open: true, port: 7430, tailscaleOnly: false) == .start(port: 7430), "announcement: follows the port")
+    check(an.step(open: false, port: 7430, tailscaleOnly: false) == .stop && an.port == nil
+        && an.step(open: false, port: 7430, tailscaleOnly: false) == nil, "announcement: ends with the window")
+
     let t0 = Date(timeIntervalSince1970: 1_000_000)
     let w = PairingWindow()
     check(w.claim(1, now: t0) == .closed, "window: closed by default")

@@ -94,6 +94,23 @@ public struct PairingVote: Equatable {
     }
 }
 
+/// Whether this computer is announced in the local network (`_glide._tcp`): only while the pairing window is
+/// open, and only where the local network reaches it.
+public struct PairingAnnouncementState: Equatable {
+    public enum Change: Equatable { case start(port: UInt16), stop }
+    /// Announced now, with this port.
+    public private(set) var port: UInt16?
+    public init() {}
+
+    /// `port`: where this computer listens (nil = it doesn't). Returns what to do; nil = nothing changed.
+    public mutating func step(open: Bool, port listening: UInt16?, tailscaleOnly: Bool) -> Change? {
+        let want = open && !tailscaleOnly ? listening : nil
+        guard want != port else { return nil }
+        port = want
+        return want.map { .start(port: $0) } ?? .stop
+    }
+}
+
 /// The host's pairing window ("Pair New Viewer…", 2 minutes) and its single pairing slot.
 /// Thread-safe. Times are passed in so tests can drive them.
 public final class PairingWindow: @unchecked Sendable {
