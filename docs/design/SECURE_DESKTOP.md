@@ -462,7 +462,8 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   the key at the clock, an unlock in the next five minutes counts, whether or not the Mac is still there. If it
   isn't, the PC is locked again at once. That can hit somebody at the PC too: once when a Mac just went, but **again and
   again** if an allowed Mac does it on purpose. It connects after each lock, clicks and goes. The person at the PC then
-  has about half a minute at a time. That is enough to take the Mac off the list (*Forget*), and that ends it.
+  has half a minute at a time at most: if the Mac has been gone for that long, the PC locks at once. That is enough to
+  take the Mac off the list (*Forget*), and that ends it.
 - The note survives a restart of the service, but not of the PC. It is cleared when the session is locked.
 - **Only input that really goes out counts:** the service has seen this session's lock screen open for this Mac, and
   passes the input on to the helper. What the broker asks for otherwise leaves no mark, whatever session it names.
@@ -618,27 +619,31 @@ Glide.
 
 - **Guessing.** Windows' own limit on wrong passwords locks the account for everybody, also at the PC, and many PCs
   have none. So the service slows down the Mac: three tries are free, then it takes no keys or clicks from there for 5
-  seconds, then for 10 and 20, and from the sixth try on for 15 minutes each time. Each pause is in the event log, but
-  not when Windows just takes long to unlock: it is written at the next input or after 30 seconds. The person at the
-  PC never waits. A try is Enter, a click, or Space on a button after something was typed: what Windows makes of it, a
+  seconds, then for 10 and 15, and from the sixth try on for 15 minutes each time. Each pause is in the event log, but
+  not when Windows just takes long to unlock: it is written at the next input or after 30 seconds. The person at the PC
+  never waits. A try is Enter, a click, or Space on a button after something was typed: what Windows makes of it, a
   service can't see. Enter with an empty field is one too, because the lock screen sends it off and Windows counts a
-  wrong password *(VM)*. Only the Enter right after a try is free: it closes the message. A click without a letter
-  before it isn't counted, because it can be anywhere (see the points before a release). The count belongs to the Windows session and is in the service, so connecting again doesn't help,
-  and neither does another broker or helper. It ends with the service itself, which only an administrator can restart.
-  An unlock ends the pause and takes its own try off the count, and once in 15 minutes two slips before it as well.
-  Not all: it can be the unlock of another account than the one that was tried, again and again. One more is forgotten
-  every 15 minutes. A PIN is sent off without Enter, so it isn't counted; the PC's security chip limits those tries
-  itself. A prompt that asks for a password counts as well, but nothing there says that it was right (2.7).
+  wrong password *(VM)*. Only the Enter right after a try is free: it closes the message. It counts again after 20
+  seconds, after Ctrl+Alt+Del and for a new viewer, because the message can be gone then. A click without a letter
+  before it isn't counted, because it can be anywhere (see the points before a release). The count belongs to the
+  Windows session and is in the service, so connecting again doesn't help, and neither does another broker or helper. It
+  ends with the service itself, which only an administrator can restart. An unlock ends the pause and takes its own try
+  off the count, and once in 15 minutes two slips before it as well. Not all: it can be the unlock of another account
+  than the one that was tried, again and again. One more is forgotten every 15 minutes. A PIN is sent off without Enter,
+  so it isn't counted; the PC's security chip limits those tries itself. A prompt that asks for a password counts as
+  well, but nothing there says that it was right (2.7).
 
   **Why the jump to 15 minutes:** new Windows 11 PCs lock an account for ten minutes after ten wrong
   passwords, and count from the start again ten minutes after the last one
-  ([Microsoft](https://learn.microsoft.com/windows/security/identity-protection/account-lockout-policy)). A Mac alone
-  gets no further than six in a row. But an unlock says nothing about the account that was tried: it can be somebody
-  at the PC with their own password. So the service also counts as Windows does, all tries less than ten minutes apart,
-  and an unlock takes nothing off that count. From the eighth on, the pause is always 15 minutes. The unlock that
-  follows ends it only if every try before was followed by one too. That is somebody whose connection drops all the
-  time, and who knows the password. So Windows counts eight at most. It could count ten only if somebody at the PC
-  unlocked it after each of the first nine, every time within ten minutes.
+  ([Microsoft](https://learn.microsoft.com/windows/security/identity-protection/account-lockout-policy)). A Mac that
+  only has wrong passwords and doesn't click gets no further than six in a row. But an unlock says nothing about the
+  account that was tried: it can be somebody at the PC with their own password. So the service also counts as Windows
+  does, all tries less than ten minutes apart, and an unlock takes nothing off that count. From the eighth on, the pause
+  is always 15 minutes. The unlock that follows ends it only if every try before was followed by one too. That is
+  somebody whose connection drops all the time, and who knows the password. So Windows counts eight at most, apart from
+  clicks and as long as not every try is followed by an unlock. It could count ten only if the PC was unlocked after
+  each of the first nine, every time within ten minutes. The Mac can do the first seven of these unlocks itself, with a
+  PIN or another account's password. After the eighth and the ninth it has to be somebody at the PC.
 - **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
   the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
   desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper also sends
@@ -663,8 +668,9 @@ Glide.
 
   Half a second is five times the longest that was measured *(VM with Windows Server 2025)*: the empty field was on the
   screen after 96 ms at most, with four cores idle, with eight busy programs on them, and with one core idle. Programs
-  with a high priority that take all of the processor freeze the screen for longer. The helper then didn't answer the service
-  either, was ended, and nobody got a picture until there was a new one and the field was empty.
+  with a high priority that take all of the processor freeze the screen for longer. Only one run like that got as far as
+  a second viewer: the helper didn't answer the service either and was ended, and the first picture came from a new one,
+  with an empty field. One run is no proof.
 
   The service doesn't rely on time for this. For each new viewer it asks the helper with a number, and passes
   on no picture until the answer to exactly this question says that the field is clean. So a picture that was on its
@@ -675,11 +681,14 @@ Glide.
   says it, for somebody's at the PC: its viewer gets nothing until that is a minute ago and the field has been cleared.
   So a connection that drops again and again doesn't start the minute anew. Nor does the helper itself: Windows counts
   its keys too, but it sends none while it waits, and once its keys for clearing are out, its last word is "clean".
-  Only a crash right in between costs another minute. A prompt gets Escape then. This ends early
-  when the field itself has gone: neither of Windows' two programs runs in the unlocked session any more, the clock is
-  back (it empties the field; seen on Server 2025), or nobody is signed in there. The clock is on the normal desktop,
-  `Default`. Any other one, such as a screen saver's, says nothing about the field. Without a viewer the service looks
-  every five seconds for that, as long as it remembers something.
+  A crash right in between costs another minute. So does a PC that is so slow that Windows' time for these keys is more
+  than 0.04 seconds after they were sent: they then look like somebody's at the PC. That can repeat as long as it is
+  that slow. It shows nobody anything, but the next viewer waits, and the event log names a cause that isn't one. *(Seen
+  once in the VM; Windows 11: stage 3.)* A prompt gets Escape then. This ends early when the field itself has gone:
+  neither of Windows' two programs runs in the unlocked session any more, the clock is back (it empties the field; seen
+  on Server 2025), or nobody is signed in there. The clock is on the normal desktop, `Default`. Any other one, such as a
+  screen saver's, says nothing about the field. Without a viewer the service looks every five seconds for that, as long
+  as it remembers something.
 
   If a helper that was told to end is still running after ten seconds, the event log says so: no other one starts
   until it has ended, and nobody gets a secure screen of this PC until then.
@@ -949,6 +958,9 @@ stays behind the build switch that keeps the feature out of releases.
 Left for the later parts by the security review of 2.3:
 - **2.5:** a Mac that gets no picture because somebody may be typing at the PC, or because the field isn't clean yet,
   has to say so. Now it only looks as if nothing happened.
+- **2.4 or later:** the event log gets a line when the wait for the empty field to be drawn takes more than ten seconds.
+  And the first new time from Windows after Glide's own keys counts as Glide's, so that a slow PC doesn't look like
+  somebody at the keyboard.
 - **2.6:** an upgrade that deletes the service's registry entry deletes the notes under it: a PC that was unlocked from
   away would stay open, and letters in a field would be forgotten. Either the notes go to a key of their own that
   only administrators and SYSTEM can write, or the old version locks before it is removed.
@@ -959,11 +971,15 @@ Left for the later parts by the security review of 2.3:
 - **Before a release:** an allowed Mac that has the PC locked again and again on purpose ([Consent](#consent)).
   Refusing it for 15 minutes after two such locks in a row covers only a Mac that has gone when the PC is unlocked. One
   that stays until then looks just like somebody with a bad connection, who must not be refused.
-- **Before a release:** clicks on the arrow of an empty field. Windows counts each as a wrong password, and the service
-  can't tell them from a click anywhere else. So a Mac that is allowed to unlock can still lock the account for ten
-  minutes on purpose. To see that, the service has to ask Windows for its own count.
+- **Before a release:** clicks on the arrow of an empty field. Windows most likely counts each as a wrong password, as
+  it does with Enter, and the service can't tell them from a click anywhere else. The same goes for Space on the arrow
+  right after a try. So a Mac that is allowed to unlock can still lock the account for ten minutes on purpose. To see
+  that, the service has to ask Windows for its own count. For Microsoft and domain accounts that may not be there to
+  read, so there has to be another way as well, such as only a few such clicks in ten minutes.
 - **Before a release:** a Mac that connects while a screen saver with a password runs. The screen is unknown then, so
   the Mac sees and does nothing until somebody at the PC ends it.
+- **Stage 3, on a real PC:** how fast Windows 11 draws the empty field, and how late its time for Glide's keys can be.
+  And whether the moving face of Windows Hello ever lets two pictures be equal: if not, the next viewer gets none.
 
 **Getting past the clock** belongs to 2.2. The password field appears after any key press, and that press
 holds no secret. The clock is on the normal desktop, so the helper doesn't serve it. The Mac asks with

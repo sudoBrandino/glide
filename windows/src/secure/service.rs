@@ -369,6 +369,8 @@ impl Service {
                     self.log.extend(before.and_then(|mut w| w.end_use()));
                     self.again.alive(session, now);
                 }
+                // The keys that clear the field for it can close the message about a wrong password as well.
+                self.guesses.message_gone(session);
                 // The new viewer gets a picture from the start, after the next look.
                 if let Some(h) = self.helper.as_mut().filter(|h| h.session == session) {
                     h.showing = None;
@@ -432,6 +434,7 @@ impl Service {
                     u.input = true;
                 }
                 if input == Input::SecureAttention {
+                    self.guesses.message_gone(session);
                     w.wish = Some(Wish::Attention(prompt, at));
                 } else {
                     if let Some(h) = self.helper.as_mut().filter(|_| matches!(input, Input::KeyPress { .. })) {
@@ -1700,6 +1703,59 @@ pub(crate) mod tests {
         s.lock_state(1, seen(false), t);
         s.take_to_helper();
         assert_eq!((give(&mut s, 7, 4), s.take_to_helper().len()), (vec![], 1));
+    }
+
+    /// Enter after a wrong password closes Windows' message, and isn't a try. When something else has closed it, the same
+    /// Enter sends off an empty field, and Windows counts that.
+    #[test]
+    fn closing_the_message_another_way_hides_no_try() {
+        let letter = Input::KeyPress { usage: 4, modifiers: 0 };
+        let arrow = Input::Click { x: 1, y: 1, button: super::super::wire::Button::Left };
+        let enter = Input::KeyPress { usage: 0x28, modifiers: 0 };
+        for ctrl_alt_del in [false, true] {
+            let (mut s, mut t, f) = before_the_field();
+            let mut watch = 6;
+            // What Windows counts: wrong ones, each less than ten minutes after the one before.
+            let (mut last, mut count, mut most) = (t, 0, 0);
+            for _ in 0..20 {
+                for input in [letter, arrow, enter] {
+                    if input == enter && ctrl_alt_del {
+                        s.from_broker(ToService::Input { session: 1, watch, prompt: 9, at: t, input: Input::SecureAttention }, t);
+                        let mut says = look(&mut s, &f, t);
+                        s.past_the_clock(1, &f, &mut says, t);
+                        t += FIELD_COMES;
+                    } else if input == enter {
+                        watch += 1;
+                        s.from_broker(ToService::Viewer { session: 1, watch, viewer: Some([1; 32]) }, t);
+                        t += 1000;
+                    }
+                    // Until it goes out.
+                    loop {
+                        s.from_broker(ToService::Alive { session: 1, watch }, t);
+                        s.lock_state(1, Seen { at_the_screen: true, locked: Some(true) }, t);
+                        saw(&mut s, LOCK, t);
+                        for m in s.take_to_helper() {
+                            if let ToHelper::Clear { n, .. } = m {
+                                s.from_helper(FromHelper::Clean { n, clean: true }, t);
+                            }
+                        }
+                        look(&mut s, &f, t);
+                        s.from_broker(ToService::DropSeen { session: 1, watch }, t);
+                        match s.from_broker(ToService::Input { session: 1, watch, prompt: 9, at: t, input }, t)[..] {
+                            [] => break,
+                            [FromService::Dropped { wait, .. }] if wait > 0 => t += Tick::from(wait) * 1000,
+                            ref other => panic!("{other:?}"),
+                        }
+                    }
+                    assert!(s.take_to_helper().iter().any(|m| matches!(m, ToHelper::Input { .. })));
+                    if input != letter {
+                        count = if t - last >= 600_000 { 1 } else { count + 1 };
+                        (last, most) = (t, most.max(count));
+                    }
+                }
+            }
+            assert_eq!(most, 6, "Ctrl+Alt+Del: {ctrl_alt_del}");
+        }
     }
 
     /// A viewer that sends its third one and goes at once.

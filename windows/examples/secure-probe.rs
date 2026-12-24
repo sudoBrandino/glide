@@ -87,8 +87,8 @@ mod probe {
             // in a file `type`, where ^ is Ctrl+Alt+Del. `type-wrong`: for a window that isn't there. While there is a file
             // `wait`, it doesn't connect. After typing, it removes the one in FOLDER\next: another viewer comes right then.
             ["viewer", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder)),
-            // What has changed on the screen from the picture with this number to the last one in FOLDER.
-            ["pictures", folder, from] => pictures(folder, from.parse().unwrap()),
+            // How two pictures differ, each by its folder and its number there, or `last` for the last one.
+            ["pictures", folder, n, other, m] => pictures((folder, n.parse().ok()), (other, m.parse().ok())),
             ["status"] => ask(Ask::Status),
             ["remove", n] => ask(Ask::Remove(public(n))),
             ["remove-all"] => ask(Ask::RemoveAll),
@@ -294,28 +294,30 @@ mod probe {
         });
     }
 
-    fn pictures(folder: &str, from: u32) {
-        let mut files: Vec<u32> = std::fs::read_dir(folder).unwrap().filter_map(|f| f.unwrap().file_name().to_str()?.strip_suffix(".h264")?.parse().ok()).collect();
-        files.sort();
-        let start = *files.iter().rfind(|n| **n <= from).unwrap();
-        let read = |n: u32| {
-            let mut data = vec![];
-            // The viewer can still be writing.
-            let open = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 7).open(format!("{folder}\\{n}.h264"));
-            std::io::Read::read_to_end(&mut open.unwrap(), &mut data).unwrap();
-            let (w, h, all) = decode(&data).unwrap();
-            assert_eq!(all.len(), pictures_in(&data).len(), "pictures from {n} on");
-            (w, h, all)
-        };
-        let ((w, h, old), (w2, h2, new)) = (read(start), read(*files.last().unwrap()));
+    /// Compares two pictures, each by its folder and its number there. No number: the last one.
+    fn pictures(a: (&str, Option<u32>), b: (&str, Option<u32>)) {
+        let ((w, h, a), (w2, h2, b)) = (picture(a.0, a.1), picture(b.0, b.1));
         assert_eq!((w, h), (w2, h2));
-        assert!(old.len() > (from - start) as usize, "picture {from}: only {} from {start} on", old.len());
-        let (a, b) = (&old[(from - start) as usize], new.last().unwrap());
         let (mut n, mut l, mut t, mut r, mut u) = (0, w, h, 0, 0);
         for i in (0..w * h).filter(|i| a[*i].abs_diff(b[*i]) > 40) {
             (n, l, t, r, u) = (n + 1, l.min(i % w), t.min(i / w), r.max(i % w), u.max(i / w));
         }
-        say(format!("{n} pixels differ, from {l},{t} to {r},{u} of {w}x{h}, {} pictures since", old.len() - 1 - (from - start) as usize + if start == *files.last().unwrap() { 0 } else { new.len() }));
+        say(format!("{n} pixels differ, from {l},{t} to {r},{u} of {w}x{h}"));
+    }
+
+    fn picture(folder: &str, number: Option<u32>) -> (usize, usize, Vec<u8>) {
+        let mut files: Vec<u32> = std::fs::read_dir(folder).unwrap().filter_map(|f| f.unwrap().file_name().to_str()?.strip_suffix(".h264")?.parse().ok()).collect();
+        files.sort();
+        let start = *files.iter().rfind(|n| number.is_none_or(|m| **n <= m)).unwrap();
+        let mut data = vec![];
+        // The viewer can still be writing.
+        let open = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 7).open(format!("{folder}\\{start}.h264"));
+        std::io::Read::read_to_end(&mut open.unwrap(), &mut data).unwrap();
+        let (w, h, mut all) = decode(&data).unwrap();
+        assert_eq!(all.len(), pictures_in(&data).len(), "pictures from {start} on");
+        let i = number.map_or(all.len() - 1, |m| (m - start) as usize);
+        assert!(all.len() > i, "picture {number:?}: only {} from {start} on", all.len());
+        (w, h, all.swap_remove(i))
     }
 
     /// The pictures of a stream one by one, each with what belongs before it. The decoder wants them like that.

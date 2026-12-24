@@ -664,9 +664,10 @@ try {
         $p
     }
     function Get-LastPicture($P) { [int]([regex]::Matches(((Peek-Probe $P) -join "`n"), ' frame (\d+) of') | Select-Object -Last 1).Groups[1].Value }
-    # What the probe says, and the number of pixels in it.
-    function Compare-Picture([string]$Folder, [int]$From) {
-        $r = "$(Probe admin 'pictures', $Folder, $From)"
+    # The kept picture with this number, and another one: what the probe says, and the number of pixels in it.
+    $kept = "$work\pics\kept"
+    function Compare-Picture([string]$Number, [string]$Folder, [string]$Other) {
+        $r = "$(Probe admin 'pictures', $kept, $Number, $Folder, $Other)"
         if ($r -notmatch '^(\d+) pixels differ') { throw "the pictures can't be compared: $r" }
         $r
         [int]$Matches[1]
@@ -690,19 +691,24 @@ try {
     [IO.File]::WriteAllText("$work\pics\type", 'wwwwwwwwwwww')
     $null = Wait-For { (Peek-Probe $before) -match 'typed 12 keys' }
     Start-Sleep 2
-    $r = Compare-Picture "$work\pics" $empty
+    # The last one shows the letters.
+    New-Item -ItemType Directory $kept | Out-Null
+    Copy-Item "$work\pics\*.h264" $kept
+    $r = Compare-Picture $empty $kept 'last'
     Check 'letters in the field can be told from an empty one' ($r[1] -gt 200) $r[0]
     # Without another letter: this starts the other viewer.
     $v = Take-Over $before ''
-    $r = Compare-Picture "$work\pics\next" 1
+    $r = Compare-Picture $empty "$work\pics\next" 1
     Check 'the first picture of the next viewer shows the empty field' ($r[1] -lt 200) $r[0]
-    # And right after an Enter, which leaves nothing to clear. The screen moves until Windows has said no.
+    # And right after an Enter, which leaves nothing to clear. Windows draws the answer to it faster than the next viewer
+    # can be there, so this holds without the wait too. That the wait comes then as well, only the tests without Windows
+    # show.
     if (-not $v.Process.HasExited) { $v.Process.Kill() }
     $before = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     $null = Wait-For { (& $shown) -and (Peek-Probe $before) -match 'frame' }
     $v = Take-Over $before "wwwwwwwwwwww`n"
-    $r = Compare-Picture "$work\pics\next" 1
-    Check 'nor what one sent off just before' ($r[1] -lt 200) $r[0]
+    $r = Compare-Picture 'last' "$work\pics\next" 1
+    Check "after an Enter it doesn't show the letters either (that says nothing about the wait)" ($r[1] -gt 200) $r[0]
     # Past the message about the wrong one.
     [IO.File]::WriteAllText("$work\pics\next\type", "`n")
     Start-Sleep 3
@@ -800,17 +806,13 @@ try {
     $v = Start-Probe admin 'viewer', '1', '150', "$work\pics"
     $null = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
     Start-Sleep 1
+    # Windows' message about the third one can have gone when another viewer comes. So this Enter counts as a try.
     [IO.File]::WriteAllText("$work\pics\type", "`n")
     $null = Wait-For { (Peek-Probe $v) -match 'typed 1 keys' }
-    Start-Sleep 1
-    [IO.File]::WriteAllText("$work\pics\type", "wrong`n")
-    $null = Wait-For { (Peek-Probe $v) -match 'typed 6 keys' }
     Start-Sleep 3
     [IO.File]::WriteAllText("$work\pics\type", "`n")
     Check 'connecting again to a new broker and a new helper: the count goes on' (Wait-For { ((Get-Log) -join ' ') -match 'has sent 4 passwords to session \d+ through Glide without unlocking it. It has to wait for 10 seconds' } 5) (Get-Log)
     Start-Sleep 11
-    [IO.File]::WriteAllText("$work\pics\type", "`n")
-    Start-Sleep 2
 
     # ---- locking fails: the session is disconnected ----
 

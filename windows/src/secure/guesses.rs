@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 const FREE: u32 = 3;
 /// The first pauses, in ms, and the one after each further try. New Windows 11 PCs lock an account for everybody after ten
 /// wrong passwords, and forget them ten minutes after the last one. So no more than six in a row come from away (eight, if
-/// somebody unlocks with another account's password in between), and whoever sits at the PC has the others left.
-const PAUSES: [Tick; 3] = [5000, 10_000, 20_000];
+/// somebody unlocks with another account's password in between), and whoever sits at the PC has the others left. All of them
+/// are shorter than `MESSAGE`: the Enter that closes the message then has time after the pause.
+const PAUSES: [Tick; 3] = [5000, 10_000, 15_000];
 const LONGEST: Tick = 900_000;
 /// Windows' count for an account goes on as long as less than this lies between two wrong passwords. In ms.
 const ROW: Tick = 600_000;
@@ -115,6 +116,14 @@ impl Guesses {
         Ok(())
     }
 
+    /// Another viewer has come, or Ctrl+Alt+Del goes out. Both can close the message, and the next Enter then sends off
+    /// an empty field.
+    pub fn message_gone(&mut self, session: Session) {
+        if let Some(e) = self.sessions.get_mut(&session) {
+            e.message = false;
+        }
+    }
+
     /// Whether Windows says that this session is locked.
     pub fn look(&mut self, session: Session, locked: Option<bool>, now: Tick) {
         let Some(e) = self.sessions.get_mut(&session) else { return };
@@ -192,7 +201,7 @@ mod tests {
         let mut g = locked();
         let mut now = T;
         let pauses: Vec<u16> = (0..12).map(|_| { let p = guess(&mut g, now); now += p as Tick * 1000; p }).collect();
-        assert_eq!(pauses, [0, 0, 5, 10, 20, 900, 900, 900, 900, 900, 900, 900]);
+        assert_eq!(pauses, [0, 0, 5, 10, 15, 900, 900, 900, 900, 900, 900, 900]);
         assert_eq!(g.take_news()[..2], [(1, 3, 5), (1, 4, 10)]);
         assert_eq!(g.take_news(), []);
         // It ends to the millisecond, and says how long it still takes.
@@ -310,6 +319,15 @@ mod tests {
         let mut g = Guesses::default();
         [T, T, T + 1, T + 1 + MESSAGE].iter().for_each(|at| g.input(1, &ENTER, *at).unwrap());
         assert_eq!(g.sessions[&1].tries, 3);
+        // Closing the message costs nothing, also after a pause.
+        let mut g = locked();
+        let mut now = T;
+        for n in 1..=5 {
+            [key(4), ENTER].iter().for_each(|i| g.input(1, i, now).unwrap());
+            now = g.sessions[&1].until.max(now) + 2000;
+            g.input(1, &ENTER, now).unwrap();
+            assert_eq!(g.sessions[&1].tries, n);
+        }
         // At a prompt.
         let mut g = Guesses::default();
         g.input(1, &Input::Pointer { x: 1, y: 1 }, T).unwrap();
