@@ -13,6 +13,7 @@
 //! Notices from the service threads are queued and handled on the UI thread (WM_APP_FILES).
 
 use crate::config::Config;
+use crate::files::kept::{Who, PAUSED};
 use crate::files::{self, count_files, human_bytes, Limits, Notice, Service, ServiceConfig, Transferred};
 use crate::net::Sender;
 use crate::paste::{self, Paste};
@@ -221,7 +222,7 @@ fn send_checked(c: &Ctx, paths: Vec<PathBuf>) -> Option<String> {
 }
 
 /// Session thread: a connection is up.
-pub fn connected(sender: Sender) {
+pub fn connected(sender: Sender, host_key: [u8; 32]) {
     let Some(c) = ctx() else { return };
     let send: files::SendFn = Arc::new(move |m: &FileMsg, bulk: bool| {
         let pt = m.encode();
@@ -233,12 +234,23 @@ pub fn connected(sender: Sender) {
     });
     let session = super::managed::active().map(|a| a.session_id);
     c.paste.connected(send.clone(), session.clone());
-    c.service.connected(send, session);
+    // A managed session goes on only with what the same signed-in user's session left, never with a direct
+    // connection's. Without a user the session's own id: that matches nothing.
+    let who = Who { key: host_key, user: session.as_ref().map(|s| super::managed::user_id().unwrap_or_else(|| s.clone())) };
+    c.service.connected_to(send, session, Some(who));
 }
 
-pub fn disconnected() {
+/// The connection is gone. Transfers go on when it is back, if the host can (§6.9).
+pub fn lost() {
     if let Some(c) = ctx() {
         c.paste.disconnected();
+        c.service.lost();
+    }
+}
+
+/// The user disconnected or quits: transfers end, also those that wait for the connection.
+pub fn left() {
+    if let Some(c) = ctx() {
         c.service.disconnected();
     }
 }
@@ -263,6 +275,7 @@ pub(super) fn switch_copied(on: bool) {
 /// UI thread, at exit: nothing may stay on the clipboard that only this process can deliver.
 pub(super) fn shutdown() {
     let Some(c) = ctx() else { return };
+    c.service.disconnected();
     c.paste.disconnected();
     if let Some(p) = c.placer.get() {
         p.stop();
@@ -485,7 +498,9 @@ fn shown(n: Notice, host: &str) -> Option<Shown> {
             toast: format!("Sent {} ({}) to {host}", count_files(files), human_bytes(bytes)),
             balloon: None,
         },
-        Notice::Started { .. } | Notice::Audit { .. } => return None, // the progress line takes over
+        // The progress line takes over.
+        Notice::Started { .. } | Notice::GoesOn { .. } | Notice::Audit { .. } => return None,
+        Notice::Paused => Shown { log: "transfers wait for the connection".into(), toast: PAUSED.into(), balloon: None },
         Notice::Failed(m) => {
             Shown { log: "a transfer failed; the reason was shown".into(), toast: m.clone(), balloon: Some(("Glide file transfer".into(), m)) }
         }

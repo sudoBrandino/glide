@@ -150,6 +150,10 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   [WINDOWS_HOST.md](WINDOWS_HOST.md#file-transfer).
 - Progress shows as a line at the bottom of the viewer; **Ctrl+Alt+Shift+X** (or the tray menu, or
   the Mac menu's *Cancel File Transfer*) cancels.
+- **If the connection is lost,** a transfer waits up to 30 minutes and goes on where it was once Glide is
+  connected again. Disconnecting, quitting Glide, cancelling, or changing the file that is being sent ends it.
+  Files that were copied on the other computer go on once that computer is unlocked. Needs this on both
+  computers; with an older version there, send the files again.
 - Safety: received names are sanitized (no `..`, absolute paths, drive letters, device names,
   `:` streams, trailing dots, control or bidi characters), nothing is ever overwritten
   (`a (2).txt`, `Photos (2)`), each file is written to a temp file and renamed only after its

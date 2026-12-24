@@ -8,10 +8,11 @@ use super::log;
 use crate::cloud::audit::AuditQueue;
 use crate::cloud::{Direction, Permissions};
 use crate::copied::{self, Copied, LOCKED};
+use crate::files::kept::{Kept, Who};
 use crate::files::{self, count_files, human_bytes, status, Limits, MarkFn, Notice, SendFn, Service, ServiceConfig, Transferred};
 use crate::net::Sender;
 use crate::paste::{self, End, Paste};
-use crate::protocol::{FileMsg, HostMsg, CAP_CLIPBOARD, CAP_CLIPBOARD_SWITCH, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
+use crate::protocol::{FileMsg, HostMsg, CAP_CLIPBOARD, CAP_CLIPBOARD_SWITCH, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND};
 use crate::tailscale::clean_display;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,6 +103,8 @@ pub struct SessionInfo {
     /// Managed sessions only.
     pub perms: Option<Permissions>,
     pub audit: Option<(Arc<AuditQueue>, String)>,
+    /// Whose transfers these are, for the next session (§6.9).
+    pub who: Who,
 }
 
 /// Files copied on the viewer's computer, for programs here.
@@ -131,8 +134,9 @@ pub struct SessionFiles {
 }
 
 impl SessionFiles {
-    /// None = not negotiated, turned off here, or not allowed in this session.
-    pub fn start(desk: Arc<dyn FileDesk>, o: &FileOptions, clip: ClipOptions, tx: &Sender, s: SessionInfo) -> Option<Arc<SessionFiles>> {
+    /// None = not negotiated, turned off here, or not allowed in this session. `kept`: what the session before
+    /// left there may go on.
+    pub fn start(desk: Arc<dyn FileDesk>, o: &FileOptions, clip: ClipOptions, tx: &Sender, s: SessionInfo, kept: Kept) -> Option<Arc<SessionFiles>> {
         let perms = s.perms.map(Permissions::effective);
         let dir = perms.map_or(Direction::Both, |p| p.files);
         let receive = o.receive && dir.to_host();
@@ -151,7 +155,7 @@ impl SessionFiles {
                 tx.send_plaintext(&pt)
             }
         });
-        let (id, viewer, audit) = (s.id, s.viewer, s.audit);
+        let (id, viewer, audit, who) = (s.id, s.viewer, s.audit, s.who);
         let record = move |sent: bool, t: &Transferred| {
             if let Some((q, session)) = &audit {
                 q.files(session, sent, t.files, t.bytes, &t.names, t.partial);
@@ -182,12 +186,16 @@ impl SessionFiles {
 
         let cfg = ServiceConfig { download_dir: desk.download_dir(o.download_dir.as_deref()), limits: o.limits, receive, mark: desk.mark(), host_role: true };
         let d = desk.clone();
-        let service = Service::start(cfg, move |n| {
+        let service = Service::start_with(cfg, kept, move |n| {
             let line = match &n {
                 Notice::Audit { sent, what, .. } => return record(*sent, what),
                 Notice::Received { files, bytes, .. } => format!("received {} ({})", count_files(*files), human_bytes(*bytes)),
                 Notice::Sent { files, bytes } => format!("the viewer saved {} ({})", count_files(*files), human_bytes(*bytes)),
                 Notice::Started { incoming, files, bytes } => format!("{} {} ({})", if *incoming { "receiving" } else { "sending" }, count_files(*files), human_bytes(*bytes)),
+                Notice::Paused => return log(&format!("session {id}: files: the connection is gone, transfers wait for the viewer to come back")),
+                Notice::GoesOn { incoming, files, bytes } => {
+                    return log(&format!("session {id}: files: a transfer goes on: {} {} ({})", if *incoming { "receiving" } else { "sending" }, count_files(*files), human_bytes(*bytes)))
+                }
                 Notice::Failed(why) if why == files::KEPT => "this computer is locked, the copied files weren't sent".into(),
                 // Their text can name a file, which no log may: the notice on this computer has it.
                 Notice::Failed(_) => "a transfer failed (this computer's notice says why)".into(),
@@ -196,11 +204,13 @@ impl SessionFiles {
             log(&format!("session {id}: files: {line}"));
             d.notice(&viewer, &n);
         });
-        service.connected(send.clone(), None);
+        let d = desk.clone();
+        service.set_locked(Arc::new(move || d.locked()));
+        service.connected_to(send.clone(), None, Some(who));
         // The viewer has no limits to tell: it declines what it won't take.
         let any = Limits { max_total_bytes: u64::MAX, max_files: u32::MAX };
         service.set_peer_caps(if to_viewer { FILE_CAPS_RECEIVE } else { 0 }, any);
-        let flags = flags | if copied.is_some() { FILE_CAPS_CLIP } else { 0 } | if pasting.is_some() { FILE_CAPS_PASTE } else { 0 };
+        let flags = flags | FILE_CAPS_RESUME | if copied.is_some() { FILE_CAPS_CLIP } else { 0 } | if pasting.is_some() { FILE_CAPS_PASTE } else { 0 };
         Some(Arc::new(SessionFiles { service, pasting, copied, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer, sync_concealed: clip.sync_concealed, pulling: AtomicBool::new(false), id }))
     }
 
@@ -305,9 +315,14 @@ impl SessionFiles {
         }
     }
 
-    /// The connection is closed. Waits until what was sent and received is in the audit record.
-    fn stop(&self) {
-        self.service.disconnected();
+    /// The connection is closed. Waits until what was sent and received is in the audit record. `lost`: not on
+    /// purpose, so transfers may go on in the next session.
+    fn stop(&self, lost: bool) {
+        if lost {
+            self.service.lost();
+        } else {
+            self.service.disconnected();
+        }
         if let Some(p) = &self.pasting {
             // First, so that no program is left waiting for the viewer.
             p.paste.disconnected();
@@ -356,12 +371,16 @@ impl Pasting {
 }
 
 /// Ends the session's transfers when dropped.
-pub struct Ending(pub Option<Arc<SessionFiles>>);
+pub struct Ending {
+    pub files: Option<Arc<SessionFiles>>,
+    /// Whether the connection was lost. Else this computer ended the session.
+    pub lost: Box<dyn Fn() -> bool>,
+}
 
 impl Drop for Ending {
     fn drop(&mut self) {
-        if let Some(f) = &self.0 {
-            f.stop();
+        if let Some(f) = &self.files {
+            f.stop((self.lost)());
         }
     }
 }

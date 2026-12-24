@@ -159,6 +159,13 @@ impl Permissions {
                     p.files.to_host()
                 }
             }
+            // Only the viewer asks, only the host answers (§6.9). The host can always say no.
+            MSG_FILE_RESUME | MSG_FILE_RESUME_AT => {
+                let Some(id) = pt.get(1..5) else { return false };
+                let to_viewer = u32::from_le_bytes([id[0], id[1], id[2], id[3]]) & FILE_HOST_ID_BIT != 0;
+                let granted = if to_viewer { p.files.to_viewer() } else { p.files.to_host() };
+                viewer == (ty == MSG_FILE_RESUME) && (granted || (!viewer && pt.get(5).is_some_and(|&s| s != 0)))
+            }
             MSG_FILE_PULL if viewer => p.files.to_viewer(),
             MSG_FILE_CLIP => p.file_clip(flow) || pt.get(5..9) == Some(&[0, 0, 0, 0][..]),
             MSG_FILE_CLIP_LISTING => p.file_clip(flow) || pt.get(5).is_some_and(|&s| s != 0),
@@ -315,6 +322,16 @@ mod tests {
         assert!(to_viewer.allows(Flow::FromHost, &h(FileMsg::PullResult { status: 0, detail: String::new() })));
         assert!(to_host.allows(Flow::FromHost, &h(FileMsg::PullResult { status: 11, detail: String::new() })));
         assert!(!to_host.allows(Flow::FromHost, &h(FileMsg::PullResult { status: 0, detail: String::new() })));
+        // Going on after a lost connection is judged like the transfer itself (§6.9).
+        let resume = |id| FileMsg::Resume { id, offer: [1; 32], index: 0, offset: 0 };
+        let at = |id, status| FileMsg::ResumeAt { id, status, detail: String::new(), index: 0, offset: 0 };
+        for (s, yes, no) in [(&to_host, viewer_id, host_id), (&to_viewer, host_id, viewer_id)] {
+            assert!(s.allows(Flow::FromViewer, &c(resume(yes))) && s.allows(Flow::FromHost, &h(at(yes, 0))));
+            assert!(!s.allows(Flow::FromViewer, &c(resume(no))) && !s.allows(Flow::FromHost, &h(at(no, 0))));
+            assert!(s.allows(Flow::FromHost, &h(at(no, 1))), "the host can always say no");
+            assert!(!s.allows(Flow::FromHost, &h(resume(yes))) && !s.allows(Flow::FromViewer, &c(at(yes, 0))), "the wrong side");
+        }
+        assert!(!to_host.allows(Flow::FromViewer, &[MSG_FILE_RESUME, 1, 0]), "truncated");
         // Off: not even FileCaps; truncated messages are refused.
         let off = p(true, Direction::Off, Direction::Off, false);
         assert!(!off.allows(Flow::FromHost, &h(FileMsg::Caps { flags: 3, max_total_bytes: 1, max_files: 1 })));

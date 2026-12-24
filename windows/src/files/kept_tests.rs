@@ -1,0 +1,506 @@
+//! Going on after a lost connection (docs/PROTOCOL.md §6.9): a viewer and the sessions of a host, whose
+//! connection breaks at a chosen place.
+
+use super::kept::{Kept, Who, KEEP_FOR, LOST};
+use super::*;
+use crate::protocol::{ClientMsg, HostMsg};
+
+const HOST: Who = Who { key: [7; 32], user: None };
+const VIEWER: Who = Who { key: [9; 32], user: None };
+const CAPS: u32 = FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_RESUME;
+const BIG: usize = 3 << 20;
+
+/// What breaks the connection: this many bytes of file data went over, or everything but the word that
+/// all arrived.
+#[derive(Clone, Copy, PartialEq)]
+enum Break {
+    Never,
+    After(u64),
+    BeforeDone,
+}
+
+#[derive(Default)]
+struct Line {
+    down: AtomicBool,
+    data: AtomicU64,
+}
+
+struct Rig {
+    dir: PathBuf,
+    viewer: Service,
+    said: mpsc::Receiver<Notice>,
+    host_said: (mpsc::Sender<Notice>, mpsc::Receiver<Notice>),
+    kept: Kept,
+    locked: Arc<AtomicBool>,
+}
+
+struct Session {
+    host: Service,
+    line: Arc<Line>,
+}
+
+impl Rig {
+    fn new(name: &str) -> Rig {
+        Rig::keeping(name, KEEP_FOR)
+    }
+
+    fn keeping(name: &str, keep_for: Duration) -> Rig {
+        let dir = std::env::temp_dir().join(format!("glide-kept-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for d in ["viewer", "host", "from/folder"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let (tx, said) = mpsc::channel();
+        let viewer = Service::start_with(config(&dir.join("viewer"), false), Kept::for_at_most(keep_for), move |n| drop(tx.send(n)));
+        Rig { viewer, said, host_said: mpsc::channel(), kept: Kept::for_at_most(keep_for), locked: Arc::default(), dir }
+    }
+
+    /// Three files, one of them empty and one big, and what they are called.
+    fn files(&self) -> Vec<PathBuf> {
+        let from = self.dir.join("from");
+        fs::write(from.join("first.bin"), data(300_000, 1)).unwrap();
+        fs::write(from.join("folder/big.bin"), data(BIG, 2)).unwrap();
+        fs::write(from.join("folder/empty"), "").unwrap();
+        vec![from.join("first.bin"), from.join("folder")]
+    }
+
+    fn arrived(&self, at: &str) -> bool {
+        let d = self.dir.join(at);
+        let same = |n: &str| fs::read(d.join(n)).ok() == fs::read(self.dir.join("from").join(n)).ok();
+        let names = |d: &Path| fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<std::collections::BTreeSet<_>>();
+        names(&d) == ["first.bin", "folder"].map(String::from).into() && same("first.bin") && same("folder/big.bin") && same("folder/empty")
+    }
+
+    fn half_files(&self, at: &str) -> usize {
+        fs::read_dir(self.dir.join(at).join(STAGING_DIR)).map_or(0, |d| d.count())
+    }
+
+    fn connect(&self, cut: Break) -> Session {
+        self.connect_as(cut, CAPS, HOST)
+    }
+
+    fn connect_as(&self, cut: Break, caps: u32, host_is: Who) -> Session {
+        let tx = self.host_said.0.clone();
+        let host = Service::start_with(config(&self.dir.join("host"), true), self.kept.clone(), move |n| drop(tx.send(n)));
+        let locked = self.locked.clone();
+        host.set_locked(Arc::new(move || locked.load(Ordering::SeqCst)));
+        let line = Arc::new(Line::default());
+        host.connected_to(wire(&line, cut, self.viewer.clone(), true), None, Some(VIEWER));
+        host.set_peer_caps(FILE_CAPS_RECEIVE, Limits::default());
+        self.viewer.connected_to(wire(&line, cut, host.clone(), false), None, Some(host_is));
+        self.viewer.on_message(FileMsg::Caps { flags: caps, max_total_bytes: 8 << 30, max_files: 10_000 });
+        Session { host, line }
+    }
+
+    /// Waits until the line broke, and tells both ends.
+    fn lose(&self, s: Session) {
+        eventually("the line breaks", || s.line.down.load(Ordering::SeqCst));
+        self.hang_up(s, true);
+    }
+
+    fn hang_up(&self, s: Session, lost: bool) {
+        s.line.down.store(true, Ordering::SeqCst);
+        if lost {
+            self.viewer.lost();
+            s.host.lost();
+        } else {
+            self.viewer.disconnected();
+            s.host.disconnected();
+        }
+        s.host.settle(Duration::from_secs(10));
+        s.host.stop();
+    }
+
+    fn send(&self, s: &Session, to_host: bool) {
+        if to_host {
+            self.viewer.send_paths(self.files());
+        } else {
+            let locked = self.locked.clone();
+            s.host.send_copied(self.files(), Arc::new(move || locked.load(Ordering::SeqCst)));
+        }
+    }
+
+    fn says(&self, what: &str, f: impl Fn(&Notice) -> bool) -> Notice {
+        next(&self.said, what, f)
+    }
+
+    fn done(&self, to_host: bool) {
+        self.says("done", |n| matches!(n, Notice::Sent { files: 3, .. } if to_host) || matches!(n, Notice::Received { files: 3, .. } if !to_host));
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.viewer.disconnected();
+        self.viewer.settle(Duration::from_secs(5));
+        self.viewer.stop();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn next(rx: &mpsc::Receiver<Notice>, what: &str, f: impl Fn(&Notice) -> bool) -> Notice {
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut seen = Vec::new();
+    loop {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(n) if f(&n) => return n,
+            Ok(n) => seen.push(n),
+            Err(_) => panic!("{what} never came, only {seen:?}"),
+        }
+    }
+}
+
+fn eventually(what: &str, cond: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while !cond() {
+        assert!(Instant::now() < end, "timed out waiting for: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn config(dir: &Path, host_role: bool) -> ServiceConfig {
+    ServiceConfig { download_dir: dir.into(), limits: Limits::default(), receive: true, mark: |_, _| Ok(()), host_role }
+}
+
+fn data(n: usize, seed: u8) -> Vec<u8> {
+    (0..n).map(|i| (i / 7) as u8 ^ (i >> 11) as u8 ^ seed).collect()
+}
+
+/// One direction of the connection, through the real encoding.
+fn wire(line: &Arc<Line>, cut: Break, to: Service, from_host: bool) -> SendFn {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let l = line.clone();
+    std::thread::spawn(move || {
+        for bytes in rx {
+            if l.down.load(Ordering::SeqCst) {
+                return;
+            }
+            let m = if from_host {
+                let HostMsg::File(m) = HostMsg::decode(bytes).unwrap() else { unreachable!() };
+                m
+            } else {
+                let ClientMsg::File(m) = ClientMsg::decode(&bytes).unwrap() else { unreachable!() };
+                m
+            };
+            to.on_message(m);
+        }
+    });
+    let (tx, line) = (Mutex::new(tx), line.clone());
+    Arc::new(move |m: &FileMsg, _| {
+        let gone = || io::Error::from(io::ErrorKind::BrokenPipe);
+        let at = match m {
+            FileMsg::Chunk { data, .. } => line.data.fetch_add(data.len() as u64, Ordering::SeqCst) + data.len() as u64,
+            _ => 0,
+        };
+        let breaks = match cut {
+            Break::Never => false,
+            Break::After(n) => at > n,
+            Break::BeforeDone => matches!(m, FileMsg::Done { .. }),
+        };
+        if breaks {
+            line.down.store(true, Ordering::SeqCst);
+        }
+        if line.down.load(Ordering::SeqCst) {
+            return Err(gone());
+        }
+        tx.lock().unwrap().send(m.encode()).map_err(|_| gone())
+    })
+}
+
+#[test]
+fn a_transfer_goes_on_where_it_was() {
+    let total = (300_000 + BIG) as u64;
+    for to_host in [true, false] {
+        // In the first file, right before the second, in the middle of the second.
+        for (i, cut) in [100_000, 300_000, 2_000_000].into_iter().enumerate() {
+            let r = Rig::new(&format!("on-{to_host}-{i}"));
+            let at = if to_host { "host" } else { "viewer" };
+            let s = r.connect(Break::After(cut));
+            r.send(&s, to_host);
+            r.lose(s);
+            r.says("paused", |n| *n == Notice::Paused);
+            assert!(!r.arrived(at));
+            let s = r.connect(Break::Never);
+            r.says("goes on", |n| matches!(n, Notice::GoesOn { incoming, files: 3, .. } if *incoming != to_host));
+            r.done(to_host);
+            eventually("everything is there", || r.arrived(at));
+            // What had arrived isn't sent again, but for what was on its way.
+            let again = s.line.data.load(Ordering::SeqCst);
+            assert!(again <= total - cut + 2 * FILE_SEND_WINDOW, "{to_host} {cut}: {again} of {total}");
+            assert!(!r.viewer.busy() && !r.kept.any());
+            r.hang_up(s, false);
+        }
+    }
+}
+
+#[test]
+fn it_can_be_lost_again_and_again() {
+    for to_host in [true, false] {
+        let r = Rig::new(&format!("again-{to_host}"));
+        let s = r.connect(Break::After(400_000));
+        r.send(&s, to_host);
+        r.lose(s);
+        for _ in 0..3 {
+            let s = r.connect(Break::After(700_000));
+            r.lose(s);
+        }
+        let s = r.connect(Break::Never);
+        r.done(to_host);
+        eventually("everything is there", || r.arrived(if to_host { "host" } else { "viewer" }));
+        r.hang_up(s, false);
+    }
+}
+
+#[test]
+fn only_the_word_that_it_arrived_was_lost() {
+    let r = Rig::new("done");
+    let s = r.connect(Break::BeforeDone);
+    r.send(&s, true);
+    r.lose(s);
+    assert!(r.arrived("host"));
+    let s = r.connect(Break::Never);
+    r.done(true);
+    assert_eq!(s.line.data.load(Ordering::SeqCst), 0);
+    assert!(r.arrived("host"));
+    r.hang_up(s, false);
+}
+
+/// Its numbers start again, so the same file can have the number that it had before.
+#[test]
+fn a_viewer_that_was_started_again() {
+    let mut r = Rig::new("restarted");
+    let s = r.connect(Break::Never);
+    r.send(&s, true);
+    r.done(true);
+    r.hang_up(s, true);
+    let (tx, said) = mpsc::channel();
+    r.viewer.stop();
+    r.viewer = Service::start(config(&r.dir.join("viewer"), false), move |n| drop(tx.send(n)));
+    r.said = said;
+    let s = r.connect(Break::After(2_000_000));
+    r.viewer.send_paths(r.files());
+    r.lose(s);
+    let s = r.connect(Break::Never);
+    r.done(true);
+    assert!(s.line.data.load(Ordering::SeqCst) > 0, "the second copy goes on");
+    eventually("it is there", || r.dir.join("host/folder (2)/big.bin").exists());
+    r.hang_up(s, false);
+}
+
+#[test]
+fn a_locked_host_keeps_its_files_until_it_is_unlocked() {
+    let r = Rig::new("locked");
+    let s = r.connect(Break::After(2_000_000));
+    r.send(&s, false);
+    r.lose(s);
+    r.locked.store(true, Ordering::SeqCst);
+    let s = r.connect(Break::Never);
+    r.says("why it waits", |n| *n == Notice::Info(LOCKED.into()));
+    std::thread::sleep(ASK_AGAIN * 5);
+    assert_eq!(s.line.data.load(Ordering::SeqCst), 0, "a locked host sends nothing");
+    assert_eq!(r.half_files("viewer"), 1);
+    assert!(r.viewer.busy());
+    // The connection may go meanwhile, too.
+    r.hang_up(s, true);
+    let s = r.connect(Break::Never);
+    r.locked.store(false, Ordering::SeqCst);
+    r.done(false);
+    eventually("everything is there", || r.arrived("viewer"));
+    r.hang_up(s, false);
+}
+
+#[test]
+fn a_host_that_forgot_ends_it() {
+    for to_host in [true, false] {
+        let mut r = Rig::new(&format!("forgot-{to_host}"));
+        let s = r.connect(Break::After(2_000_000));
+        r.send(&s, to_host);
+        r.lose(s);
+        r.kept.forget(None);
+        r.kept = Kept::default(); // it was started again
+        let s = r.connect(Break::Never);
+        r.says("it is over", |n| *n == Notice::Failed(LOST.into()));
+        eventually("the half file is gone", || r.half_files("viewer") + r.half_files("host") == 0);
+        assert!(!r.viewer.busy());
+        // New ones work as ever.
+        r.send(&s, to_host);
+        r.says("done", |n| matches!(n, Notice::Sent { .. } | Notice::Received { .. }));
+        r.hang_up(s, false);
+    }
+}
+
+#[test]
+fn an_older_host_is_never_asked() {
+    for to_host in [true, false] {
+        let r = Rig::new(&format!("older-{to_host}"));
+        let s = r.connect_as(Break::After(2_000_000), CAPS & !FILE_CAPS_RESUME, HOST);
+        r.send(&s, to_host);
+        r.lose(s);
+        r.says("it is over", |n| *n == Notice::Failed(LOST.into()));
+        if !to_host {
+            eventually("the half file is gone", || r.half_files("viewer") == 0);
+        }
+        // It got older in between: the viewer gives up what it kept.
+        let r = Rig::new(&format!("downgraded-{to_host}"));
+        let s = r.connect(Break::After(2_000_000));
+        r.send(&s, to_host);
+        r.lose(s);
+        let s = r.connect_as(Break::Never, CAPS & !FILE_CAPS_RESUME, HOST);
+        r.says("it is over", |n| *n == Notice::Failed(LOST.into()));
+        r.hang_up(s, false);
+    }
+}
+
+#[test]
+fn another_computer_gets_nothing_of_it() {
+    let r = Rig::new("other");
+    let s = r.connect(Break::After(2_000_000));
+    r.viewer.send_paths(r.files());
+    r.viewer.send_paths(vec![r.dir.join("from/first.bin")]); // waits its turn
+    r.lose(s);
+    let other = Who { key: [8; 32], user: None };
+    let s = r.connect_as(Break::Never, CAPS, other);
+    r.says("what waited is dropped", |n| *n == Notice::Failed(LOST.into()));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(s.line.data.load(Ordering::SeqCst), 0);
+    r.hang_up(s, true);
+    // It isn't lost for the computer it was for.
+    let s = r.connect(Break::Never);
+    r.done(true);
+    r.hang_up(s, false);
+    // The same viewer in a managed session, or with another user, is another one.
+    let as_user = |u: &str| Who { user: Some(u.into()), ..VIEWER };
+    assert!(as_user("a") != VIEWER && as_user("a") != as_user("b"));
+}
+
+#[test]
+fn a_file_that_changed_meanwhile_does_not_go_on() {
+    for to_host in [true, false] {
+        let r = Rig::new(&format!("changed-{to_host}"));
+        let s = r.connect(Break::After(2_000_000));
+        r.send(&s, to_host);
+        r.lose(s);
+        // As long as before.
+        fs::write(r.dir.join("from/folder/big.bin"), data(BIG, 3)).unwrap();
+        let later = SystemTime::now() + Duration::from_secs(5);
+        File::options().write(true).open(r.dir.join("from/folder/big.bin")).unwrap().set_modified(later).unwrap();
+        let s = r.connect(Break::Never);
+        r.says("it failed", |n| matches!(n, Notice::Failed(_)));
+        eventually("the half file is gone", || r.half_files("viewer") + r.half_files("host") == 0);
+        assert!(!r.dir.join("host/folder").exists() && !r.dir.join("viewer/folder").exists());
+        r.hang_up(s, false);
+    }
+}
+
+#[test]
+fn what_the_user_ends_does_not_come_back() {
+    for to_host in [true, false] {
+        for cancel in [true, false] {
+            let r = Rig::new(&format!("ended-{to_host}-{cancel}"));
+            let s = r.connect(Break::After(2_000_000));
+            r.send(&s, to_host);
+            r.lose(s);
+            assert!(r.viewer.busy());
+            if cancel {
+                assert!(r.viewer.cancel_all());
+            } else {
+                r.viewer.disconnected();
+                r.says("it is over", |n| *n == Notice::Failed(LOST.into()));
+            }
+            eventually("nothing waits", || !r.viewer.busy() && r.half_files("viewer") == 0);
+            let s = r.connect(Break::Never);
+            // The next one to the host ends what it kept.
+            r.viewer.send_paths(vec![r.dir.join("from/first.bin")]);
+            r.says("sent", |n| matches!(n, Notice::Sent { files: 1, .. }));
+            assert_eq!(r.half_files("host"), 0);
+            assert_eq!(s.line.data.load(Ordering::SeqCst), 300_000);
+            r.hang_up(s, false);
+        }
+    }
+}
+
+#[test]
+fn a_host_that_ends_the_session_keeps_nothing() {
+    let r = Rig::new("host-ends");
+    let s = r.connect(Break::After(2_000_000));
+    r.send(&s, true);
+    eventually("the line breaks", || s.line.down.load(Ordering::SeqCst));
+    r.viewer.lost();
+    s.host.disconnected();
+    s.host.settle(Duration::from_secs(10));
+    s.host.stop();
+    eventually("nothing is kept", || !r.kept.any() && r.half_files("host") == 0);
+}
+
+#[test]
+fn it_waits_only_so_long() {
+    for to_host in [true, false] {
+        let r = Rig::keeping(&format!("late-{to_host}"), Duration::from_millis(300));
+        let s = r.connect(Break::After(2_000_000));
+        r.send(&s, to_host);
+        r.lose(s);
+        r.says("it is over", |n| *n == Notice::Failed(LOST.into()));
+        eventually("nothing is kept", || !r.viewer.busy() && !r.kept.any() && r.half_files("viewer") + r.half_files("host") == 0);
+    }
+}
+
+#[test]
+fn what_waited_in_the_queue_goes_on_too() {
+    let r = Rig::new("queue");
+    let s = r.connect(Break::After(2_000_000));
+    r.viewer.send_paths(r.files());
+    fs::write(r.dir.join("from/second.txt"), "second").unwrap();
+    r.viewer.send_paths(vec![r.dir.join("from/second.txt")]);
+    r.lose(s);
+    let s = r.connect(Break::Never);
+    r.done(true);
+    r.says("the second", |n| matches!(n, Notice::Sent { files: 1, bytes: 6 }));
+    assert_eq!(fs::read(r.dir.join("host/second.txt")).unwrap(), b"second");
+    r.hang_up(s, false);
+}
+
+#[test]
+fn each_connection_records_what_went_over_in_it() {
+    for to_host in [true, false] {
+        let r = Rig::new(&format!("audit-{to_host}"));
+        let s = r.connect(Break::After(2_000_000));
+        r.send(&s, to_host);
+        r.lose(s);
+        let s = r.connect(Break::Never);
+        r.done(to_host);
+        r.hang_up(s, false);
+        let of = |rx: &mpsc::Receiver<Notice>| -> Vec<(u32, u64, bool)> {
+            rx.try_iter().filter_map(|n| if let Notice::Audit { what, .. } = n { Some((what.files, what.bytes, what.partial)) } else { None }).collect()
+        };
+        let host = of(&r.host_said.1);
+        let whole: Vec<_> = host.iter().filter(|w| !w.2).copied().collect();
+        assert_eq!(whole, [(1, 300_000, false), (2, BIG as u64, false)], "{host:?}");
+        // The half one counts too, on the side that gave it away.
+        assert_eq!(host.iter().filter(|w| w.2).count(), usize::from(!to_host), "{host:?}");
+    }
+}
+
+#[test]
+fn leftovers_are_swept_later_than_anything_waits() {
+    assert!(STALE_PART_AGE > KEEP_FOR);
+}
+
+#[test]
+fn a_position_that_cannot_be() {
+    let dir = std::env::temp_dir().join(format!("glide-kept-position-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    for (n, len) in [("a", 10), ("b", 20)] {
+        fs::write(dir.join(n), data(len, 0)).unwrap();
+    }
+    let mut og = Outgoing::new(1, collect(&[dir.join("a"), dir.join("b")], &Limits::default()).unwrap());
+    assert!(!og.go_on(0, 1), "nothing was sent yet");
+    while !matches!(og.next_msg().unwrap(), Some(FileMsg::Chunk { index: 1, .. })) {}
+    for (index, offset) in [(0, 11), (1, 21), (2, 0), (2, 1), (3, 0), (u32::MAX, 0), (0, u64::MAX)] {
+        assert!(!og.go_on(index, offset), "{index} {offset}");
+    }
+    assert!(og.go_on(1, 5) && og.sent == 15);
+    let Some(FileMsg::Chunk { index: 1, offset: 5, data: rest, .. }) = og.next_msg().unwrap() else { panic!() };
+    assert_eq!(rest, data(20, 0)[5..]);
+    assert!(matches!(og.next_msg().unwrap(), Some(FileMsg::End { index: 1, sha256, .. }) if sha256 == <[u8; 32]>::from(Sha256::digest(data(20, 0)))));
+    fs::remove_dir_all(&dir).unwrap();
+}

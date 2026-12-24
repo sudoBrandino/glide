@@ -506,6 +506,7 @@ final class Server: @unchecked Sendable {
 
     /// Paired viewers were removed: end their sessions.
     func endSessions(of keys: [Data]) {
+        for k in keys { SessionFiles.kept.forget(FilePeer(key: k)) }
         for s in sessions.all where s.viewerKey.map(keys.contains) == true {
             log("server: ending session \(s.id) (viewer unpaired)")
             s.end()
@@ -596,7 +597,7 @@ final class Server: @unchecked Sendable {
                 if s.relaySessionId == nil { s.refuseBusy() } else { s.end() }
                 return
             }
-            if let old = r.replaced { log("server: session \(s.id) replaces session \(old.id)"); old.end() }
+            if let old = r.replaced { log("server: session \(s.id) replaces session \(old.id)"); old.end(lost: true) }
             onAuth?(s)
         }
         s.onEnd = { [weak self] ended in
@@ -641,6 +642,7 @@ final class Server: @unchecked Sendable {
         HostStatus.shared.update { $0.paused = p; if p { $0.dialDetail = nil } }
         log("server: \(p ? "paused" : "resumed")")
         if p {
+            SessionFiles.kept.forget()
             // A managed session still opening its relay (no Session yet) ends too, and frees the slot.
             if Thread.isMainThread { ManagedHost.shared.pausedByHostUser() } else { DispatchQueue.main.async { ManagedHost.shared.pausedByHostUser() } }
             // A managed session ended by pausing is ended by the person at this Mac: reported to
@@ -681,6 +683,7 @@ final class Server: @unchecked Sendable {
         lock.unlock()
         log("server: hosting \(on ? "on" : "off")")
         guard !on else { return }
+        SessionFiles.kept.forget()
         stopListening()
         closeUdpSockets()
         HostStatus.shared.update { $0.dialTarget = nil; $0.dialDetail = nil; $0.listenPort = nil; $0.serverError = nil }

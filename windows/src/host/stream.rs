@@ -177,7 +177,7 @@ pub fn dispatch_permitted(pt: &[u8], perms: Option<&crate::cloud::Permissions>) 
             use crate::protocol::*;
             return Ok(Action::Ignore(match pt.first().copied() {
                 Some(MSG_CLIPBOARD | MSG_CLIPBOARD_SWITCH) => "clipboard (not allowed in this session)",
-                Some(MSG_FILE_CAPS..=MSG_FILE_CLIP_FETCH) => "file transfer (not allowed in this session)",
+                Some(MSG_FILE_CAPS..=MSG_FILE_RESUME_AT) => "file transfer (not allowed in this session)",
                 Some(MSG_SET_DISPLAY_PREFERENCE) => "SetDisplayPreference (view-only session)",
                 Some(MSG_PAD_CAPS..=MSG_PAD_RESULT) => "game controllers (view-only session)",
                 Some(MSG_AUDIO_ENABLE) => "AudioEnable (no audio in this session)",
@@ -262,6 +262,8 @@ impl RecordReader {
 /// `None`, `managed_busy` is true), so "busy" means the same thing on both paths.
 #[derive(Default)]
 pub struct SessionSlot {
+    /// File transfers that wait for their viewer to come back (§6.9).
+    pub kept: crate::files::kept::Kept,
     state: Mutex<SlotState>,
     freed: Condvar,
 }
@@ -273,6 +275,8 @@ struct SlotState {
     holder_managed: bool,
     /// A managed session was accepted and owns the slot until `release_managed`.
     reserved: bool,
+    /// The last session that a newer one replaced.
+    replaced: Option<u64>,
 }
 
 impl SlotState {
@@ -295,7 +299,9 @@ impl SessionSlot {
                 return None;
             }
             let Some((old, stop)) = g.current.clone() else { break };
-            if !stop.swap(true, Ordering::SeqCst) {
+            if !stop.load(Ordering::SeqCst) {
+                g.replaced = Some(old); // before it can see that it has to stop
+                stop.store(true, Ordering::SeqCst);
                 super::log(&format!("session {id} replaces session {old}"));
             }
             let now = std::time::Instant::now();
@@ -309,6 +315,11 @@ impl SessionSlot {
         g.current = Some((id, stop.clone()));
         g.holder_managed = false;
         Some(stop)
+    }
+
+    /// Session `id` had to stop only because a newer one took the slot.
+    pub fn was_replaced(&self, id: u64) -> bool {
+        self.state.lock().unwrap().replaced == Some(id)
     }
 
     /// The cloud agent accepted a managed session: reserve the slot for it. False (nothing
@@ -360,8 +371,9 @@ impl SessionSlot {
         }
     }
 
-    /// Stops the current session (if any) without taking the slot.
+    /// Stops the current session (if any) without taking the slot. No file transfer goes on after it.
     pub fn stop_current(&self) {
+        self.kept.forget(None);
         if let Some((_, s)) = &self.state.lock().unwrap().current {
             s.store(true, Ordering::SeqCst);
         }

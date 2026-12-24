@@ -3647,7 +3647,7 @@ impl Platform for Win {
         let usb = usb::connected(conn.sender.clone(), sk.usb, sk.host_label.clone(), conn.host_key.to_vec(), self.hwnd, ui().shared.at_work());
         let seckey = seckey::connected(conn.sender.clone(), sk.usable, sk.host_label, self.hwnd, ui().shared.at_work());
         ui().pads.iter().for_each(|p| p.connected());
-        Arc::new(WinExtras { sender: conn.sender.clone(), usb, seckey })
+        Arc::new(WinExtras { sender: conn.sender.clone(), host_key: conn.host_key, usb, seckey })
     }
 
     /// The DisableUSBRedirection policy turns it off whatever Settings say.
@@ -3679,11 +3679,15 @@ impl Platform for Win {
     fn managed_active(&self) -> bool {
         super::managed::active().is_some()
     }
+    fn left(&self) {
+        files::left();
+    }
 }
 
 /// Clipboard, files, security keys and USB devices of one connection.
 struct WinExtras {
     sender: Sender,
+    host_key: [u8; 32],
     usb: Option<Arc<usb::Link>>,
     seckey: Option<Arc<seckey::Link>>,
 }
@@ -3713,14 +3717,14 @@ impl Extras for WinExtras {
     }
 
     fn ready(&self) {
-        files::connected(self.sender.clone());
+        files::connected(self.sender.clone(), self.host_key);
         ui().pads.iter().for_each(|p| p.ready());
     }
 
     fn ended(&self, deliberate: bool) {
         ui().pads.iter().for_each(|p| p.disconnected());
         clipboard::disable();
-        files::disconnected();
+        files::lost();
         seckey::disconnected();
         usb::disconnected(deliberate);
     }

@@ -42,24 +42,39 @@ final class SessionFiles: @unchecked Sendable {
     var onAudit: ((_ sent: Bool, _ count: Int, _ bytes: UInt64, _ names: [String], _ partial: Bool) -> Void)?
     /// What `pull` and `copied` ask, for tests.
     var isLocked: () -> Bool = { ScreenLock.isLocked }
+    /// Transfers that wait for their viewer to come back (PROTOCOL.md §6.9).
+    static let kept: KeptTransfers = {
+        let k = KeptTransfers()
+        k.onOver = { incoming in
+            glideFilesLog("files: a transfer didn't go on")
+            // This Mac never hears whether an older viewer got everything, and nobody here asked for it.
+            guard incoming else { return }
+            HostStatus.shared.addTransfer(.init(incoming: true, files: 0, bytes: 0, items: [], ok: false, text: "The connection was lost", date: Date()))
+            HostStatus.shared.update { _ in }
+        }
+        return k
+    }()
     var pasteboard = NSPasteboard.general
 
     /// `send(message, onSent)`: `onSent` (chunks and clip listings) runs once the bytes left the send queue.
-    init(sessionId: Int, viewerName: String, config: HostFileConfig, capsFlags: UInt32? = nil, allowSend: Bool = true,
+    /// `peer`: whose transfers these are, for the next session. nil = none goes on.
+    init(sessionId: Int, viewerName: String, config: HostFileConfig, peer: FilePeer? = nil, capsFlags: UInt32? = nil, allowSend: Bool = true,
          send: @escaping (FileMessage, (() -> Void)?) -> Void, backlog: @escaping () -> Int) {
         self.sessionId = sessionId
         self.viewerName = viewerName
         self.config = config
         let flags = capsFlags ?? ((config.receive ? FileMessage.capsReceive : 0) | FileMessage.capsSend)
-        self.capsFlags = flags
+        self.capsFlags = flags | (peer != nil ? FileMessage.capsResume : 0)
         self.allowSend = allowSend
-        engine = FileTransferEngine(config: .init(downloadDir: config.downloadDir, limits: config.limits, receive: config.receive, hostRole: true))
+        engine = FileTransferEngine(config: .init(downloadDir: config.downloadDir, limits: config.limits, receive: config.receive, hostRole: true, kept: Self.kept))
         copied = flags & FileMessage.capsClip != 0 ? FileClipHost(limits: config.limits) : nil
         engine.send = { [weak e = engine] m, bulk in send(m, bulk ? { e?.kick() } : nil) }
         engine.canSendBulk = { backlog() < SessionFiles.bulkBacklogLimit }
         // The viewer advertises no limits of its own: it declines what it won't take.
         engine.peerLimits = FileLimits(maxTotalBytes: .max, maxFiles: .max)
         engine.onEvent = { [weak self] e in self?.on(e) }
+        if let peer { engine.identify(peer) }
+        engine.withheldCopied = { [weak self] in self?.withheldCopied() ?? Self.locked }
         if let c = copied {
             c.send = { [weak c] m, bulk in
                 if case let .clipListing(clip, _, _, _, _) = m {
@@ -111,11 +126,12 @@ final class SessionFiles: @unchecked Sendable {
 
     /// `done` runs once `onAudit` was told of everything. Until then this object stays, though the
     /// session lets go of it.
-    func stop(_ done: (() -> Void)? = nil) {
+    /// `lost`: transfers may go on in the next session.
+    func stop(lost: Bool = false, _ done: (() -> Void)? = nil) {
         let pastes = DispatchGroup()
         pastes.enter()
         if let copied { copied.stop { pastes.leave() } } else { pastes.leave() }
-        engine.stop { pastes.notify(queue: self.engine.queue) { withExtendedLifetime(self) { done?() } } }
+        engine.stop(lost: lost) { pastes.notify(queue: self.engine.queue) { withExtendedLifetime(self) { done?() } } }
     }
 
     private static let locked = "The other computer is locked"
@@ -142,12 +158,15 @@ final class SessionFiles: @unchecked Sendable {
             }
             log("pull: sending \(urls.count) copied item(s)")
             engine.send(.pullResult(status: FileStatus.ok, detail: ""), false)
-            engine.sendItems(urls, withheld: { [weak self] in
-                guard self?.isLocked() ?? true else { return nil }
-                self?.log("pull: this Mac was locked, the rest of the copied files wasn't sent")
-                return Self.locked
-            })
+            engine.sendItems(urls, withheld: engine.withheldCopied)
         }
+    }
+
+    /// Why no further file is sent that was copied here.
+    private func withheldCopied() -> String? {
+        guard isLocked() else { return nil }
+        log("pull: this Mac is locked, the rest of the copied files isn't sent now")
+        return Self.locked
     }
 
     private func on(_ e: FileClipHost.Event) {
@@ -185,6 +204,8 @@ final class SessionFiles: @unchecked Sendable {
             log(Self.failedText)
             HostStatus.shared.addTransfer(.init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
         case .info: log("a note about a transfer (not logged: it can name files)")
+        case .paused: log("the connection is gone, transfers wait for the viewer to come back")
+        case let .goesOn(incoming, files, bytes): log("a transfer goes on: \(incoming ? "receiving" : "sending") \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
         }
         HostStatus.shared.update { _ in }  // refresh the menu
     }

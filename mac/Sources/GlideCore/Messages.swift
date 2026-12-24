@@ -119,6 +119,10 @@ public enum FileMessage: Equatable, Sendable {
     case clipListing(clip: UInt32, status: UInt8, detail: String, totalBytes: UInt64, files: [FileEntry])
     /// 0x7D C->H: send the listed files from index `first` on, as transfer `id`.
     case clipFetch(id: UInt32, clip: UInt32, first: UInt32)
+    /// 0x7E C->H (§6.9): go on with transfer `id`, whose offer had this SHA-256.
+    case resume(id: UInt32, offer: Data, index: UInt32, offset: UInt64)
+    /// 0x7F H->C: status 0 = it goes on, at this position.
+    case resumeAt(id: UInt32, status: UInt8, detail: String, index: UInt32, offset: UInt64)
 
     public static let capsReceive: UInt32 = 1 << 0
     public static let capsSend: UInt32 = 1 << 1
@@ -126,6 +130,8 @@ public enum FileMessage: Equatable, Sendable {
     public static let capsClip: UInt32 = 1 << 2
     /// The host can paste the viewer's copied files (§6.8).
     public static let capsPaste: UInt32 = 1 << 3
+    /// The host goes on with transfers after a lost connection (§6.9).
+    public static let capsResume: UInt32 = 1 << 4
     /// Largest FileChunk payload.
     public static let chunkMax = 256 * 1024
     /// A sender keeps at most this many chunk bytes unacknowledged (protocol maximum).
@@ -182,6 +188,8 @@ public enum FileMessage: Equatable, Sendable {
         case let .clipListing(clip, st, d, total, files):
             w.u8(0x7C); w.u32(clip); w.u8(st); w.str(d); w.u64(total); Self.writeEntries(files, &w)
         case let .clipFetch(id, clip, first): w.u8(0x7D); w.u32(id); w.u32(clip); w.u32(first)
+        case let .resume(id, offer, idx, off): w.u8(0x7E); w.u32(id); w.bytes(offer); w.u32(idx); w.u64(off)
+        case let .resumeAt(id, st, d, idx, off): w.u8(0x7F); w.u32(id); w.u8(st); w.str(d); w.u32(idx); w.u64(off)
         }
     }
 
@@ -202,6 +210,8 @@ public enum FileMessage: Equatable, Sendable {
         case .clipList: cap = 5
         case let .clipListing(_, _, d, _, files): cap = 16 + min(d.utf8.count, Int(UInt16.max)) + Self.entriesSize(files)
         case .clipFetch: cap = 13
+        case let .resume(_, offer, _, _): cap = 17 + offer.count
+        case let .resumeAt(_, _, d, _, _): cap = 20 + min(d.utf8.count, Int(UInt16.max))
         }
         var w = ByteWriter(capacity: cap)
         write(&w)
@@ -228,6 +238,8 @@ public enum FileMessage: Equatable, Sendable {
             let clip = try r.u32(), status = try r.u8(), detail = try r.str(), total = try r.u64()
             return .clipListing(clip: clip, status: status, detail: detail, totalBytes: total, files: try readEntries(&r))
         case 0x7D: return .clipFetch(id: try r.u32(), clip: try r.u32(), first: try r.u32())
+        case 0x7E: return .resume(id: try r.u32(), offer: try r.bytes(32), index: try r.u32(), offset: try r.u64())
+        case 0x7F: return .resumeAt(id: try r.u32(), status: try r.u8(), detail: try r.str(), index: try r.u32(), offset: try r.u64())
         default: throw WireError.unknownMessage(t)
         }
     }
@@ -541,7 +553,7 @@ public enum ClientMessage {
         case 0x52: return .clipboardSwitch(on: try r.u8())
         case 0x62: return .audioEnable(try r.u8() != 0)
         case 0x0A: return .pairConfirm(try r.u8() != 0)
-        case 0x70...0x7D: return .file(try FileMessage.read(type: t, &r))
+        case 0x70...0x7F: return .file(try FileMessage.read(type: t, &r))
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
         case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d, anyCloseReason: true))
@@ -806,7 +818,7 @@ public enum HostMessage {
         case 0x51: return .clipboardCaps(formats: try r.u32(), maxBytes: try r.u32())
         case 0x60: return .audioConfig(try AudioConfig.read(&r))
         case 0x61: return .audioFrame(seq: try r.u32(), captureTimeUs: try r.u64(), pcm: r.restSlice())
-        case 0x70...0x7D: return .file(try FileMessage.read(type: t, &r))
+        case 0x70...0x7F: return .file(try FileMessage.read(type: t, &r))
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
         case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d))

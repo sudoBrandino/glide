@@ -66,6 +66,11 @@ pub fn agent() -> Option<&'static Arc<ViewerAgent>> {
     AGENT.get()
 }
 
+/// The id of the signed-in user.
+pub fn user_id() -> Option<String> {
+    agent()?.signed_in().map(|u| u.id).filter(|i| !i.is_empty())
+}
+
 pub fn managed() -> bool {
     AGENT.get().is_some()
 }
