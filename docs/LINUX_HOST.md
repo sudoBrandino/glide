@@ -1,9 +1,13 @@
-# Controlling a Linux PC
+# Glide on Linux
 
-**Preview.** Glide lets your other computers control a Linux PC that runs
-[Omarchy](https://omarchy.org) (4.6 or later), or Hyprland on an up-to-date Arch Linux. It has run
-only in a virtual machine so far, with Glide's test viewer: not yet with the Mac or Windows app, and
-not on a real graphics card. Using Linux to control *another* computer isn't possible yet.
+**Preview.** On a Linux PC that runs [Omarchy](https://omarchy.org) (4.6 or later), or Hyprland on an
+up-to-date Arch Linux, Glide
+
+- lets your other computers control the PC ([how](#let-other-computers-in)), and
+- controls your other computers from it ([how](#control-another-computer)).
+
+Both have run only in a virtual machine so far, with a real Mac on the other side: not yet with a Windows PC,
+and not on a real graphics card.
 
 ## Install
 
@@ -27,7 +31,7 @@ player). Both have a program named `glide`, so pacman offers to remove that one 
 
 ## Let other computers in
 
-Glide is off after installing: nothing listens. Run these in a terminal on the PC, as yourself and
+Letting others in is off after installing: nothing listens. Run these in a terminal on the PC, as yourself and
 not with `sudo`.
 
 1. **Turn it on.** This also starts Glide each time you log in.
@@ -63,6 +67,41 @@ After that, the paired computer connects whenever you are logged in.
 
 Settings, keys and pairings are in `~/.config/glide`, readable only by you. The log is
 `journalctl --user -u glide-host`; [what it contains and how to delete it](PRIVACY.md#linux-preview).
+
+## Control another computer
+
+This needs Glide 0.9.8 or later on this PC. Allow it on the other computer first: in Glide's settings on a
+Mac or a Windows PC, or [as above](#let-other-computers-in) on Linux. Then, in a terminal here:
+
+```sh
+glide connect ADDRESS
+```
+
+The address is the other computer's name or IP address. Only a Mac needs nothing more: add `:7421` for a
+Windows PC and `:7422` for a Linux PC. If both computers are on Tailscale, Glide uses that by itself.
+
+**The first time,** let the other computer accept a new one: **Glide → Pair New Viewer…** on a Mac,
+**This computer → Pair a computer** on a Windows PC, `glide host pair` on Linux. Both sides then show, or
+ask for, the same six digits. Confirm only if they match.
+
+The window belongs to the other computer: while it has the keyboard, Super+1 or Super+W go there too. Move
+the mouse to the middle of the window's upper edge for the bar with the menu, full screen and close.
+
+| Keys | What they do |
+|---|---|
+| Ctrl+Alt+Shift+K | Hand the keyboard back to this PC, or take it again |
+| Ctrl+Alt+Shift+Space | Open the menu |
+| Ctrl+Alt+Shift+F | Full screen |
+| Ctrl+Alt+Shift+A | Sound off or on |
+| Ctrl+Alt+Shift+H | Show frame rate, bandwidth and delays |
+| Ctrl+Alt+Shift+← or → | Show another of its displays |
+
+On a Mac, Ctrl acts as Command, so Ctrl+C copies as usual. The menu turns that off. What you copy on one
+computer can be pasted on the other; **Clipboard sync** in the menu turns that off, and
+`--no-clipboard` for one connection.
+
+**If Glide says HOST KEY CHANGED,** the other computer isn't the one you paired. If you reinstalled Glide
+there, `glide forget ADDRESS` lets you pair again. Otherwise somebody may be pretending to be it.
 
 ## Update
 
@@ -100,6 +139,8 @@ The firewall rules stay. `sudo ufw status numbered` lists them with the comment 
 
 ## What works, and what doesn't yet
 
+When this PC is controlled:
+
 - **Works:** picture, keyboard, mouse and cursor, clipboard, the PC's sound, choosing which monitor the
   other computer sees, and showing it that the PC is locked.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
@@ -109,3 +150,14 @@ The firewall rules stay. `sudo ufw status numbered` lists them with the comment 
 - **After a restart** nobody can connect until someone has unlocked the disk and logged in at the PC.
 - **Passwords you copy** are kept from the other computer only when the password manager marks them as
   secret.
+
+When it controls another computer:
+
+- **Works:** picture, keyboard, mouse and cursor, sound, clipboard, choosing the display, full screen and
+  reconnecting by itself.
+- **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
+  Without that, the processor does it, and Glide asks for at most 1920 pixels across and 60 frames a second.
+- **Not yet:** a list of your computers and a settings window, sharp text mode, file transfer, the relative
+  mouse for games, security keys and USB devices.
+- **After you close the window,** Glide keeps running as long as what you copied on the other computer is on
+  the clipboard: on Wayland it would be gone otherwise. Ctrl+C in the terminal ends it.

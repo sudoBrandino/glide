@@ -1034,11 +1034,16 @@ Item formats (each at most once; a receiver uses the first and skips duplicates)
 
 A negotiated sender emits a clear when its system clipboard becomes empty (no formats at all).
 A clipboard with only unsupported formats, private content that isn't sent, and a read failure
-do not mean clear. macOS confirms an empty pasteboard on the next poll before sending a clear,
+do not mean clear, except after a concealed item (below). macOS confirms an empty pasteboard on the next poll before sending a clear,
 because another app's copy empties the pasteboard and then fills it at the same change count.
 On Wayland the clipboard also becomes empty when the app that the content was copied in closes. A
 Linux host therefore sends a clear only if the last item it sent was concealed and the viewer may
-still hold it. Ordinary content stays on the viewer. Privacy metadata is excluded from the content byte limit.
+still hold it. Ordinary content stays on the viewer.
+If the last item a negotiated sender sent was concealed and the receiver may still hold it, the sender
+also sends a clear when anything that it doesn't send takes that item's place (sync or private content
+turned off meanwhile, an unsupported format, too large, unreadable), and before it announces copied
+files (§6.7) that do.
+Privacy metadata is excluded from the content byte limit.
 A concealed receiver publishes its privacy markers along with the content. macOS uses
 `org.nspasteboard.ConcealedType`. Windows installs the monitor exclusion plus DWORD zero for
 history and cloud upload while holding the clipboard lock, before adding text or image data.
