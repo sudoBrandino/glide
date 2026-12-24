@@ -183,9 +183,16 @@ pub fn sender(stream: &TcpStream, sealer: Sealer) -> std::io::Result<Sender> {
 pub struct RecordReader {
     buf: Vec<u8>,
     filled: usize,
+    /// When the last bytes came, of whatever message.
+    heard: Option<std::time::Instant>,
 }
 
 impl RecordReader {
+    /// How long nothing at all has come. A message still on its way over a slow line isn't silence.
+    pub fn silent_for(&self) -> Duration {
+        self.heard.map_or(Duration::ZERO, |t| t.elapsed())
+    }
+
     /// The next record's plaintext; `Ok(None)` when the read timed out (state kept, call again).
     pub fn poll<R: Read>(&mut self, r: &mut R, opener: &mut Opener) -> Result<Option<Vec<u8>>, CryptoError> {
         loop {
@@ -211,7 +218,10 @@ impl RecordReader {
             }
             match r.read(&mut self.buf[self.filled..want]) {
                 Ok(0) => return Err(CryptoError::Io(std::io::ErrorKind::UnexpectedEof.into())),
-                Ok(k) => self.filled += k,
+                Ok(k) => {
+                    self.filled += k;
+                    self.heard = Some(std::time::Instant::now());
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(None),
                 Err(e) => return Err(CryptoError::Io(e)),

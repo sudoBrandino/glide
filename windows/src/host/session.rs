@@ -133,6 +133,9 @@ pub trait InputSink: Send {
     fn recover(&mut self) {}
     /// Asked every `SCREEN_EVERY`: repeats releases that didn't get through, if there are any.
     fn retry_due(&mut self) {}
+    /// Nothing has come from the viewer for `VIEWER_SILENT`; asked again and again while that lasts.
+    /// For a computer that repeats held keys by itself: they would go on typing.
+    fn viewer_silent(&mut self) {}
     /// The session is over: releases everything the viewer held.
     fn finish(&mut self);
 }
@@ -201,6 +204,9 @@ pub trait Platform {
 const MAX_QUEUED: usize = 2;
 /// A ViewSize is applied once no other one followed for this long.
 const VIEW_DEBOUNCE: Duration = Duration::from_millis(350);
+/// The viewer's connection may be gone when nothing has come for this long: viewers send a Ping at
+/// least once a second.
+pub const VIEWER_SILENT: Duration = Duration::from_secs(2);
 /// How often the loop checks what the screen shows.
 const SCREEN_EVERY: Duration = Duration::from_millis(250);
 /// How often the loop looks for displays that were plugged in, unplugged or rearranged.
@@ -500,7 +506,13 @@ fn receive<I: InputSink, C: ClipboardTask>(
     while !stop.load(Ordering::SeqCst) {
         let pt = match reader.poll(&mut r, &mut opener) {
             Ok(Some(pt)) => pt,
-            Ok(None) => continue, // read timeout: check the stop flag; framing progress is kept
+            // Read timeout: check the stop flag; framing progress is kept.
+            Ok(None) => {
+                if reader.silent_for() >= VIEWER_SILENT {
+                    input.lock().unwrap_or_else(|e| e.into_inner()).viewer_silent();
+                }
+                continue;
+            }
             Err(e) => {
                 if !stop.load(Ordering::SeqCst) {
                     log(&format!("session {id}: connection closed: {e}"));
@@ -1045,6 +1057,7 @@ mod tests {
         screen: Option<Screen>,
         recovered: u32,
         retries: u32,
+        silent: u32,
         /// The next `acquire` panics.
         broken: bool,
         /// What `displays` lists; empty = no choice.
@@ -1247,6 +1260,9 @@ mod tests {
         }
         fn retry_due(&mut self) {
             self.desk().retries += 1;
+        }
+        fn viewer_silent(&mut self) {
+            self.desk().silent += 1;
         }
         fn finish(&mut self) {
             self.desk().finished = true;
@@ -2134,6 +2150,27 @@ mod tests {
         v.join();
         let d = desk.desk();
         assert!(d.finished && d.cursor_stopped);
+    }
+
+    /// A large message on a slow line isn't silence, although nothing of it can be used yet.
+    #[test]
+    fn only_a_viewer_that_sends_nothing_at_all_counts_as_silent() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        let large = ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("x".repeat(1000)), png: None });
+        let large = v.sealer.seal(&large.encode());
+        let start = Instant::now();
+        for part in large.chunks(large.len() / 10 + 1) {
+            v.s.write_all(part).unwrap();
+            thread::sleep(Duration::from_millis(300));
+        }
+        assert!(start.elapsed() > VIEWER_SILENT);
+        assert_eq!(desk.desk().silent, 0);
+        desk.wait("silence", |d| d.silent > 0);
+        assert!(start.elapsed() > VIEWER_SILENT * 2, "too soon after the last bytes");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
     }
 
     #[test]
