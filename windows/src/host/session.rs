@@ -211,6 +211,9 @@ struct Control {
     fps: AtomicU32,
     /// SelectDisplay messages to answer.
     select: Mutex<Vec<u32>>,
+    /// The viewer can't use the screen this computer shows: nothing it presses or types is passed on.
+    /// Most such screens refuse input themselves, but at the clock of the lock screen Windows takes it.
+    no_input: AtomicBool,
 }
 
 /// SelectDisplay messages waiting for the video loop; a viewer sending more is flooding.
@@ -349,6 +352,8 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         bitrate: AtomicU32::new(opts.bitrate_kbps.unwrap_or(0)),
         fps: AtomicU32::new(fps),
         select: Mutex::default(),
+        // Before the first message is read, in case the PC is locked now.
+        no_input: AtomicBool::new(!ScreenState::new(P::LOCK_USABLE).usable(platform.screen())),
     });
     let input = platform.input(&out);
     if hello.codec_caps & crate::protocol::CAP_INPUT_EXT != 0 && input.caps() != 0 {
@@ -461,7 +466,13 @@ fn receive<I: InputSink, C: ClipboardTask>(
             }
         };
         match dispatch_permitted(&pt, perms.as_ref()) {
-            Ok(Action::Input(ev)) => input.lock().unwrap_or_else(|e| e.into_inner()).handle(&ev),
+            Ok(Action::Input(ev)) => {
+                let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
+                // Read with `input` locked: `check_screen` sets it that way, before it releases what is held.
+                if ev.only_releases() || !control.no_input.load(Ordering::SeqCst) {
+                    input.handle(&ev);
+                }
+            }
             Ok(Action::Pong { client_time_us }) => {
                 let _ = tx.send_plaintext(&HostMsg::Pong { client_time_us, host_time_us: now_us() }.encode());
             }
@@ -618,6 +629,10 @@ impl<P: Platform> Video<P> {
         let msg = self.screen.observe(shows, now);
         if shows != before {
             log(&format!("session {}: this PC shows {}", self.id, shows.describe()));
+            {
+                let _input = input.lock().unwrap_or_else(|e| e.into_inner());
+                self.control.no_input.store(!self.screen.usable(shows), Ordering::SeqCst);
+            }
             if shows == Screen::Desktop {
                 self.capture_retry = None;
                 // Also when capture never stopped: what was held then is released now.
@@ -1276,6 +1291,35 @@ mod tests {
         desk.desk().screen = None;
         assert!(matches!(v.recv(), HostMsg::HostState { screen: HOST_SCREEN_DESKTOP, .. }));
         assert_eq!(desk.desk().recovered, 1, "input is retried once the desktop is back");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    /// Windows would take input at the clock, so the host itself has to refuse it: this viewer doesn't
+    /// know `HostState`, and one that does may have sent a key before it heard.
+    #[test]
+    fn nothing_typed_at_the_lock_screen_arrives() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        v.frame();
+        let mut want = vec![InputEvent::ReleaseAll];
+        // As Windows locks: at first it isn't clear which screen that is. It can be unclear later too.
+        for (usage, s) in [(4, Screen::Protected), (5, Screen::LockClock), (6, Screen::Lock), (7, Screen::Protected), (8, Screen::LockClock)] {
+            desk.desk().screen = Some(s);
+            let n = desk.desk().retries;
+            desk.wait("two more looks at the screen", |d| d.retries >= n + 2);
+            v.send(ClientMsg::Key { hid_usage: usage, down: true });
+            v.send(ClientMsg::MouseButton { button: 0, down: true });
+            v.send(ClientMsg::Key { hid_usage: usage, down: false });
+            want.push(InputEvent::Key { usage, down: false });
+            desk.wait("the release", |d| d.input.last() == want.last());
+            assert_eq!(desk.desk().input, want, "{s:?}");
+        }
+        desk.desk().screen = None;
+        desk.wait("the desktop", |d| d.recovered == 1);
+        v.send(ClientMsg::Key { hid_usage: 4, down: true });
+        desk.wait("the next key", |d| d.input.last() == Some(&InputEvent::Key { usage: 4, down: true }));
         v.stop.store(true, Ordering::SeqCst);
         v.join();
     }
