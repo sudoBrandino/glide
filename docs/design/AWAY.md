@@ -80,8 +80,8 @@ from it, each with its own label. No new secret has to be stored or handed over,
 the pair secret and the server's name. Only the two computers can compute it. To anyone else it is noise, and
 guessing one is hopeless. A different server sees different numbers.
 
-**Ring and answer** are sealed with the pair secret. They carry random numbers for this call's keys and the
-sender's network addresses. The server sees neither.
+**Ring and answer** are sealed with the pair secret and carry only random numbers for this call's keys. The two exchange
+their network addresses afterwards, inside the tunnel.
 
 **The tunnel** numbers, encrypts and authenticates every packet with keys of this call. The same packets go
 through the server or directly, so moving between the two loses nothing. If the direct path goes silent for
@@ -93,8 +93,13 @@ that happens to have the same address in a café network fails the key check, as
 
 **Handing over the link.** After `ServerHello` the host says in the encrypted session where it can be reached
 (`AwayServer`, PROTOCOL.md §3.9), and the viewer keeps that **for this computer only**. If the host has no server
-and hasn't turned this off, a viewer that has one offers its own. Never in managed sessions. A link that
+and hasn't turned this off, a viewer that has one offers its own. Never in managed or view-only sessions. A link that
 somebody typed is never replaced by one from the other side.
+
+**Nobody becomes reachable unnoticed.** When a computer takes a link from the other side, it says so on its own screen: a notice
+that stays until somebody has seen it, with the server's name, who it came from, and a button to turn it off. Settings
+shows the same for as long as it is on. **Off is a choice that stays**: the computer then answers "off", and no viewer can turn it
+on again, only a person at the settings (or whoever can edit the config file).
 
 ## The server
 
@@ -147,11 +152,45 @@ could change that, so this list is what to assume about a server run by someone 
 |---|---|---|
 | Stranger on the internet | Open connections, guess keys, send UDP to the STUN port | Use the relay, list or find computers: 128-bit key first, refused after 10 wrong ones. STUN answers are never larger than the question, so they are no use for flooding others |
 | Someone who has the link but isn't paired | Use the server's capacity within its limits | Reach, see or find a computer: no box number, no pair secret. Never reaches Glide's own handshake |
-| Whoever runs the server, or took it over | Everything in the list above; block or delay; play an old ring again | Read, change or start a session, or put itself in between: ring, answer and tunnel are sealed with the pair secret, and inside runs Glide's handshake with pinned keys. A replayed ring makes a host send a few small packets to the old address and time out |
+| Whoever runs the server, or took it over | Everything in the list above; block or delay; replay or invent rings | Read, change or start a session, or put itself in between: ring, answer and tunnel are sealed with the pair secret, and inside runs Glide's handshake with pinned keys. Rings can't be used against others, see below |
 | Network in between (Wi-Fi, provider) | See that a meeting point is used, sizes and times, block it | The same as today: read or change nothing |
 | A paired computer that was taken over | What it can do today. As a host: name another server **for itself**. As a viewer: give a server to a host that has none | Send your viewers to its server for *other* computers: a link from a host counts only for that host |
 | A removed (unpaired) viewer | Still compute its old box number | Ring it: the host stopped waiting there |
 | A program on the computer itself | What it can do today | The loopback sockets inside the app accept only the app's own ends, as for Glide Cloud |
+
+### Same key, second use
+
+The pair secret comes from the X25519 keys that Noise uses. That is safe here, for these reasons:
+
+- **Another input.** Noise XX mixes `ee`, `es` and `se`: always at least one fresh key. The pair secret is the product of the two *long-term*
+  keys, which XX never computes for itself.
+- **Another function.** The product is never used or sent as it is. It goes into HKDF-SHA256 with the salt `glide away pair v1` and both public keys. Noise puts its
+  products into HKDF with a running chain key as the salt, which starts from the protocol's name. The outputs of the two are
+  independent, as HKDF with different salts is meant to be used, and learning one says nothing about the other.
+- **No oracle.** Somebody can start a handshake with a host and give a paired viewer's public key as their "fresh" key. The host then computes
+  the same product as `es`. All that comes back is a sealed message whose key also depends on `ee`, for which they'd need the
+  viewer's private key. In the other direction, a ring is opened with a key that no handshake produces.
+- **Labels.** Every key made from the pair secret has its own label (`box`, `ring`, `answer`, `tunnel v2h`, `tunnel h2v`), so a sealed ring never
+  opens as an answer, and nothing sent one way opens in the other. The origin is in the box, the box in the ring's tag, `n_v` in the
+  answer's tag, and both random numbers in the tunnel's keys.
+- **Zero.** A public key of low order makes the product all zero, the same for everybody. All implementations check for it and refuse the
+  pair. Pairing refuses such keys already, and the vectors hold them.
+- Glide Cloud's enrollment uses the same key with a server's key and its own label. The same reasons hold.
+
+What it costs: whoever steals one computer's private key can compute its pair secrets, past ones too. That thief can already pretend to be the
+computer today. What they'd gain from recorded traffic is the tunnel's bookkeeping and addresses, not the session, which has forward secrecy of its own.
+
+### A hostile server and rings
+
+Could someone who runs a server use the hosts connected to it to flood somebody else? The rules (AWAY_PROTOCOL.md §2, §4.3):
+
+- A ring names no address. The only thing it can cause is one answer, back to the server.
+- The host sends UDP to an address only after a packet arrived that needs this call's keys. Those depend on a random number the host has just made,
+  so an old ring gets nowhere.
+- Addresses come from the paired computer, inside the tunnel. Until one has answered, it gets at most 36 packets of 58 bytes in 10 s, never on a
+  port under 1024 and never in the ranges listed there.
+- The server names the STUN servers. A host asks at most 4, three small questions each, and only during a real call, on public addresses.
+- Rings are limited per viewer and in total, and at most 2 tunnels wait for their first packet.
 
 ### What gets better, what gets worse
 
@@ -164,6 +203,43 @@ could change that, so this list is what to assume about a server run by someone 
   fuzzed.
 - **Forward secrecy:** the session has it, as today. The outer layer doesn't: whoever records everything and later
   steals a private key could read the addresses in rings and the tunnel's bookkeeping, not the session.
+
+## The tunnel
+
+The riskiest part, because it replaces TCP. Rules first, then how it is checked.
+
+**Packet size.** Always at most 1200 bytes of UDP payload, 1248 with IPv6 and UDP headers. Every IPv6 path must carry 1280, and practically every IPv4 path and VPN does. There
+is no search for larger packets in v1. A path that carries less is noticed: only a full-size `Ping` that was answered proves a path, so such a path is never
+used, and the session stays on the server.
+
+**How fast.** TCP finds a link's limit by filling the router's queue until it overflows. With a home upload that adds 100 ms and more to every key press. So the
+tunnel goes by delay: it grows while the round trip stays near its lowest, and steps back when a queue builds up. If another program fills the queue all the time,
+the lowest round trip of the last 10 s rises too, and the tunnel holds its place instead of giving up everything.
+
+**Loss** means "too fast" only if going slower helps. Wi-Fi and mobile links lose a few percent whatever the speed. After a cut the tunnel looks whether the loss went down; if not, it
+stops reacting to that much of it for 10 s, then checks again. Without this, 5% loss would push any TCP-like sender to a crawl; without the check, the tunnel would crush TCP connections
+on links with short queues.
+
+**Retransmission** has limits: a lost piece is sent again at most once per round trip, silence doubles the waiting time up to 1 s, and after 10 s without any packet from
+the other side the tunnel ends. Nothing is sent again for a tunnel that is over.
+
+**Memory** has limits: 4 MiB of unacknowledged data to send, 4 MiB of received data not yet passed on, 64 gaps in the list of received packets, 12 addresses, 512 KiB waiting for the
+server's connection. When a buffer is full, the app's own socket fills up, and the host's normal handling of a slow connection takes over (it skips pictures).
+
+**Beside UDP video** (two senders on one path): video has its own speed control, which steps back at 25 ms of queueing and grows only under 8 ms. If the tunnel aimed at 15 to 30 ms, a file copy would push the video down
+to its floor. So while video datagrams go out on the path, the tunnel yields: it grows only under 4 ms and shrinks above 8 ms. Video takes what it needs, files take the rest, and keys and sound are
+so small that they always fit into the smallest window.
+
+**Checked in the simulated network, against a TCP model (CUBIC) on the same link:**
+
+| Case | Must hold |
+|---|---|
+| Clean link, 5 to 100 Mbit/s, 10 to 100 ms | at least 90% of TCP's speed, and no more than 40 ms of queueing |
+| Beside one TCP stream, long and short queue | TCP keeps at least 30% of the link; the tunnel at least 10% |
+| 5% loss, 200 ms | every byte arrives, at 2 Mbit/s or more on a 20 Mbit/s link |
+| Reordering by 20 ms | every byte arrives, at least half the clean speed |
+| Path change in the middle of a file (direct lost, relay, another direct path) | every byte arrives, no more than 3.5 s of standstill |
+| File beside UDP video | video keeps at least 80% of its bitrate |
 
 ## Direct or not
 
