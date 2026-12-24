@@ -94,17 +94,19 @@ allowed list, and turns pixels into H.264 with Windows' software encoder.
 of taking the broker's word. It checks the session, starts the helper, and stops it when the secure
 screen goes away, the session changes or the broker goes quiet. Its service entry lists four privileges:
 `SeTcbPrivilege` to ask for the user's token, `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege` to
-start a program with another token, and `SeChangeNotifyPrivilege`. While no allowed Mac is at a secure
-screen, no Glide process runs as SYSTEM in the user's session.
+start a program with another token, and `SeChangeNotifyPrivilege`. A Glide process runs as SYSTEM in the user's
+session only while an allowed Mac is connected and the desktop isn't confirmed: for a moment after the Mac
+connects, and after that while a secure screen is up.
 
 **Which screen it is,** the service and the helper find out themselves, because the Mac opens the normal
 session on the word "desktop". While an allowed Mac is connected, the service checks at least four times a
 second whether that session is locked, and whether `consent.exe` or `LogonUI.exe` runs in it. If so, it
 starts the helper, which sees the desktop itself. The broker reports the desktop only if the service finds
-neither, or the helper sees that the normal desktop is back. What the agent says never counts for that, and
+neither and the helper has confirmed it, or if the helper sees the normal desktop beside a prompt's program. What the agent says never counts for that, and
 if a check fails, the screen counts as unknown. The service reports every look, not only changes, and the
 broker takes a report that is older than two seconds as "unknown": a service that hangs leaves no old "desktop"
-standing while a prompt opens. The age counts from before the service began to look, on a clock that both see,
+standing while a prompt opens. The age counts from before the service began to look, or from the helper's look if
+the answer rests on that and it is older, on a clock that both see,
 and a look that took more than a second says "unknown" itself. Writing to the disk has its own thread, so a slow
 disk doesn't stop the looking.
 *(CI in stage 2.)*
@@ -115,18 +117,23 @@ counts for one second. How it is put together:
 
 | Service finds | Helper sees | The Mac gets |
 |---|---|---|
-| nothing, and nothing before | isn't running | the desktop |
-| nothing, but before that a prompt or the lock screen | the normal desktop | the desktop |
-| nothing, but before that a prompt or the lock screen | anything else, or nothing yet | unknown |
+| nothing, and the desktop is confirmed | isn't running | the desktop |
+| nothing, and it isn't confirmed | the normal desktop, since the last doubt | the desktop, and now it is confirmed |
+| nothing, and it isn't confirmed | anything else, or nothing yet | unknown |
 | `consent.exe` | its prompt | a prompt |
 | `consent.exe` | the normal desktop, for a second | the desktop. Windows can be set to show prompts there, and then they belong to the ordinary Glide |
 | locked | the sign-in screen | the lock screen, with a picture |
 | locked | the normal desktop | the lock screen with its clock, no picture |
 | locked or `consent.exe` | a program that isn't expected there, or the service can't confirm it | closed, without a picture |
+| nothing, but the policy forbids the feature | mustn't run | the desktop, on the service's look alone |
 
-So after a prompt or the lock screen, the desktop comes back only on the helper's word. This belongs to the session, not to the
-connection: a Mac that reconnects at that moment doesn't get the desktop any earlier. Without a Mac nobody looks, and
-the first look for a new one begins from the start.
+**The desktop needs the helper's word once for each connection**, and again after every doubt. A doubt is a secure
+screen or its program, a session that can't be served at that moment, and any notice from Windows about the session:
+a lock and an unlock can both fit between two looks. Only what the helper saw after the last doubt confirms the
+desktop. The confirmation is kept in memory with the connection. So after a restart of the service, and for every new
+or returning Mac, the desktop is unconfirmed until the helper has looked, which takes a fraction of a second.
+Where the policy forbids the feature, no helper may run, and "unknown" would block ordinary sessions on such a PC.
+Only an administrator can set it.
 *(CI in stage 2.)*
 
 **A locked session never counts as the desktop**, whatever the helper sees: Windows draws the lock screen's
@@ -140,7 +147,8 @@ Duplication, so no graphics driver loads into a SYSTEM process. A prompt or lock
 The service starts it with the two handles that it needs and no other, in a job that ends with the service, and
 with Windows' switch against programs that hook into others. It also takes its own service SID out of the token,
 because that SID opens the broker's process (below). A helper that says nothing for five seconds is ended, and a
-new one takes its place.
+new one takes its place. If helpers go on failing, the pause from one start to the next doubles, up to 30 seconds. The
+event log names each reason once.
 *(Colours with HDR on: real PC. Desktop Duplication, which Microsoft documents for this, would bring the
 graphics driver into SYSTEM, so it needs a new review first.)*
 

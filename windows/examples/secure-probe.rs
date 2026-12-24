@@ -110,6 +110,8 @@ mod probe {
             ["memory", pid] => memory(pid.parse().unwrap()),
             ["file", path] => file(path),
             // As SYSTEM, from the services' folder: starts this program as the one that presses the key at the clock.
+            // As SYSTEM: with the token of each of these processes.
+            ["as", broker, pids @ ..] => pids.iter().for_each(|p| copy_handles_as(p.parse().unwrap(), broker.parse().unwrap())),
             ["press", session] => press(session.parse().unwrap()),
             _ => panic!("{args:?}?"),
         }
@@ -399,18 +401,40 @@ mod probe {
         }
     }
 
-    /// What the broker's process can do with the memory that the pictures are in: it has a view of it and no handle.
-    /// A view can get more rights only if the handle that it was made with had them. For an administrator who may
-    /// look into other programs.
-    fn memory(pid: u32) {
+    /// Whether the token of a process opens the broker's process for copying handles.
+    fn copy_handles_as(pid: u32, broker: u32) {
+        unsafe {
+            debug();
+            let p = Handle(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap());
+            let (mut t, mut own) = (HANDLE::default(), HANDLE::default());
+            OpenProcessToken(p.0, TOKEN_QUERY | TOKEN_DUPLICATE, &mut t).unwrap();
+            let t = Handle(t);
+            DuplicateTokenEx(t.0, TOKEN_QUERY | TOKEN_IMPERSONATE, None, SecurityImpersonation, TokenImpersonation, &mut own).unwrap();
+            let own = Handle(own);
+            SetThreadToken(None, Some(own.0)).unwrap();
+            let opened = OpenProcess(PROCESS_DUP_HANDLE, false, broker).map(Handle);
+            RevertToSelf().unwrap();
+            result("copy handles", opened);
+        }
+    }
+
+    /// SeDebugPrivilege, which administrators and SYSTEM have but don't use on their own.
+    unsafe fn debug() {
         #[link(name = "ntdll")]
         unsafe extern "system" {
             fn RtlAdjustPrivilege(privilege: u32, on: u8, thread: u8, was: *mut u8) -> i32;
         }
-        let (mut was, mut at) = (0, 0usize);
+        let mut was = 0;
+        assert_eq!(unsafe { RtlAdjustPrivilege(20, 1, 0, &mut was) }, 0);
+    }
+
+    /// What the broker's process can do with the memory that the pictures are in: it has a view of it and no handle.
+    /// A view can get more rights only if the handle that it was made with had them. For an administrator who may
+    /// look into other programs.
+    fn memory(pid: u32) {
+        let mut at = 0usize;
         unsafe {
-            // SeDebugPrivilege.
-            assert_eq!(RtlAdjustPrivilege(20, 1, 0, &mut was), 0);
+            debug();
             let p = Handle(OpenProcess(PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, false, pid).unwrap());
             let mut m = MEMORY_BASIC_INFORMATION::default();
             while VirtualQueryEx(p.0, Some(at as *const _), &mut m, size_of_val(&m)) != 0 {
