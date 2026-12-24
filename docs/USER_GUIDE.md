@@ -9,6 +9,7 @@ direction, a Mac controlling a PC, is a preview with its own page:
 [Session controls](WINDOWS_HOST.md#session-controls) there.
 
 - [Pairing and security](#security)
+- [Every display at once](#every-display-at-once)
 - [The Mac's menu bar, settings and display mode](#host-menu-bar-and-display-mode)
 - [The Windows viewer](#the-windows-viewer)
 - [Game controllers, touch and pen](#game-controllers-touch-and-pen)
@@ -92,6 +93,27 @@ Glide.exe --viewer --connection "Studio Mac"  :: use a saved connection (and mak
   (config `connections` / `active_connection`); tray → *Connect to* switches between them, and
   `--list-connections` prints them.
 - The viewer keeps its window open across disconnects and reconnects on its own.
+
+## Every display at once
+
+If the other computer has several displays, you can see them all. Open Glide's menu in the session window,
+then *Display*, then *Show all displays*. It works in every direction between Mac, Windows and Linux, and needs
+Glide v1.x on both computers. With only one display there, or an older Glide, the menu doesn't have it. Nor does it for a Linux desktop where
+somebody has to choose at the computer what is shown, since that is one display.
+
+- **Each display gets its own window.** You can move and resize them as you like. The pointer goes from one
+  to the next, and you can drag things from one display to another. Sound, clipboard and files work as before.
+- **Full screen** is for all windows together. Each display goes to a monitor of yours, and neighbours stay
+  neighbours. If you have fewer monitors than the other computer, the rest stay windows.
+- **Close a window** and only that display stops. To get it back, choose the display in the same menu. Closing
+  the last window ends the session.
+- **If the network or the other computer gets busy,** the display you're working on stays smooth, and the others
+  get fewer pictures per second.
+- **A display that is plugged in** gets a window, and one that is unplugged loses it.
+- Glide remembers your choice for each computer. Turn *Show all displays* off to go back to one window.
+
+A display that can't be shown says so in its own window, and the others go on. Usually the graphics card has
+no room for another picture then. In a session through Glide Cloud, the choice isn't remembered.
 
 See [`windows/README.md`](../windows/README.md) for every flag, `--probe`, `--bench` and the test
 hooks.

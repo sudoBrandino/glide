@@ -53,6 +53,11 @@ costs nothing. On Linux a decoder that fails makes way for the next kind in its 
 fails on the graphics card is given up for the session, as with one display, but not while it works in another
 window: then the card has no room for one more, and only the new window says so.
 
+On a Mac each window also counts its own pictures that wait for the decoder (`VideoBacklog`). With one display a full
+count holds the connection back, which tells the host to send less. With several that would stop the other displays
+as well, so there the window that is behind leaves pictures out until its next keyframe instead. Sharp mode is one
+setting for the session. If the sharp layer fails in an extra window, only that window goes on without it.
+
 Where the processor decodes, each picture is at most 1920 pixels wide and each window has a pace of its own
 (`pace.rs`): one that can't keep up asks for smaller pictures for itself. The rate holds for the whole session,
 so the slowest window decides it. When a window opens and there are too few cores for all of them, they start

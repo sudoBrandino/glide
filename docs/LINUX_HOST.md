@@ -329,7 +329,8 @@ When this PC is controlled:
 
 - **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound,
   [game controllers, touch and pen](#game-controllers-touch-and-pen) once you allow them, choosing which monitor the
-  other computer sees, a screen that fits it, and showing it that the PC is locked.
+  other computer sees or [showing all of them](USER_GUIDE.md#every-display-at-once), a screen that fits it, and showing
+  it that the PC is locked.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
   text mode, and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
@@ -342,7 +343,8 @@ When this PC is controlled:
 
 When it controls another computer:
 
-- **Works:** picture, keyboard, mouse and cursor, game controllers, touch and pen, sound, clipboard, files, choosing the display, full screen,
+- **Works:** picture, keyboard, mouse and cursor, game controllers, touch and pen, sound, clipboard, files, choosing the display or
+  [showing all of them](USER_GUIDE.md#every-display-at-once), full screen,
   reconnecting by itself, and saying so while the other computer shows its lock screen or a prompt that can't be
   answered from here.
 - **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
