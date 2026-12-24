@@ -8,7 +8,7 @@
 //! - a code that has to be typed is never shown, and "Pair" needs all of it.
 
 use super::icons::{self, Icon};
-use super::theme::{Palette, Type, H_CONTROL, R_CARD, R_CONTROL};
+use super::theme::{Palette, Type, H_CONTROL, R_CARD, R_CONTROL, R_SHEET};
 use super::widgets::{self as w, Button, Kind};
 use egui::accesskit::Role;
 use egui::{pos2, vec2, Align2, Color32, Id, Key, Modifiers, Rect, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, WidgetInfo};
@@ -68,6 +68,7 @@ pub struct Prompt {
 #[derive(Default)]
 pub struct Shown {
     pub prompt: Prompt,
+    floating: bool,
     armed: bool,
     /// What was armed when the last frame was drawn: keys pressed before the buttons changed
     /// don't count for them.
@@ -110,6 +111,12 @@ impl Shown {
         Shown { prompt, ..Default::default() }
     }
 
+    /// Over a picture instead of in a window of its own: round, with an edge, and without room for a
+    /// title bar.
+    pub fn floating(prompt: Prompt) -> Shown {
+        Shown { floating: true, ..Shown::new(prompt) }
+    }
+
     /// Whether the answers count now. `false` also takes the keyboard back to the safe one.
     pub fn arm(&mut self, on: bool) {
         self.armed = on;
@@ -145,13 +152,18 @@ impl Shown {
     pub fn ui(&mut self, ui: &mut Ui) -> Option<Answer> {
         let c = Palette::of(ui.ctx());
         let win = ui.max_rect();
-        ui.painter().rect_filled(win, 0.0, c.bg);
+        let top = if self.floating { PAD } else { TOP };
+        if self.floating {
+            ui.painter().rect(win, R_SHEET, c.bg, Stroke::new(1.0, c.border_strong), StrokeKind::Inside);
+        } else {
+            ui.painter().rect_filled(win, 0.0, c.bg);
+        }
         let ready = !self.prompt.guarded || (self.armed && self.ready);
         let allowed = ready && self.complete();
         let mut answer = None;
 
         // What there is to read scrolls when the screen is too low for it; the buttons stay.
-        let room = Rect::from_min_max(pos2(win.left(), win.top() + TOP), pos2(win.right(), win.bottom() - FOOT));
+        let room = Rect::from_min_max(pos2(win.left(), win.top() + top), pos2(win.right(), win.bottom() - FOOT));
         let mut child = ui.new_child(UiBuilder::new().id_salt("prompt").max_rect(room));
         child.shrink_clip_rect(room);
         let mut typed_enter = false;
@@ -165,7 +177,7 @@ impl Shown {
                 used
             })
             .inner;
-        let height = (TOP + used + FOOT).ceil();
+        let height = (top + used + FOOT).ceil();
         if height != self.height {
             self.height = height;
             ui.ctx().request_repaint();

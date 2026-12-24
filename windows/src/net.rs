@@ -566,6 +566,15 @@ pub enum ConnectError {
     InboundPairingClosed { peer: String },
 }
 
+/// How to let the other computer accept a new one, and how to forget the one that was paired.
+#[cfg(not(target_os = "linux"))]
+const HOW: (&str, &str) = ("On the Mac choose Glide → Pair New Viewer…", "use the tray menu: Forget host (unpair), then pair again");
+#[cfg(target_os = "linux")]
+const HOW: (&str, &str) = (
+    "There, choose Glide → Pair New Viewer… (Mac) or This computer → Pair a computer (Windows), or run “glide host pair” (Linux)",
+    "run “glide forget ADDRESS” in a terminal, then pair again",
+);
+
 impl ConnectError {
     /// The attempt got an answer, not a connection failure: the host's AuthResult, or a pairing
     /// that reached the code prompt and was declined / cancelled / timed out / broke off. Retrying
@@ -598,14 +607,15 @@ impl ConnectError {
             ConnectError::Refused { status: 3, .. } => format!("{host} is rate-limiting this PC after failed attempts; retrying"),
             ConnectError::Refused { status, .. } => format!("{host} refused the connection (status {status})"),
             ConnectError::HostKeyChanged { presented, .. } => format!(
-                "HOST KEY CHANGED for {host} (now {}). This could be an impersonation attempt. If you reset or reinstalled Glide, use the tray menu: Forget host (unpair), then pair again",
-                crate::handshake::fingerprint(presented)
+                "HOST KEY CHANGED for {host} (now {}). This could be an impersonation attempt. If you reset or reinstalled Glide, {}",
+                crate::handshake::fingerprint(presented),
+                HOW.1
             ),
             ConnectError::Rejected(AUTH_UNKNOWN_VIEWER) => {
-                format!("{host} doesn't recognize this PC. On the Mac choose Glide → Pair New Viewer…; a code will appear here")
+                format!("{host} doesn't recognize this PC. {}; a code will appear here", HOW.0)
             }
             ConnectError::Rejected(AUTH_PAIRING_CLOSED) | ConnectError::HostPairingClosed => {
-                format!("Not paired with {host} yet, and the Mac isn't accepting pairing. On the Mac choose Glide → Pair New Viewer…; a code will appear here")
+                format!("Not paired with {host} yet, and {} isn't accepting pairing. {}; a code will appear here", if cfg!(target_os = "linux") { "it" } else { "the Mac" }, HOW.0)
             }
             ConnectError::InboundPairingClosed { peer } => format!(
                 "A Mac at {peer} asked to pair, but this PC accepts pairing from the Mac only in the first {} minutes after Glide starts. To allow it, choose “Allow the Mac to pair” in the tray icon menu",
@@ -1689,7 +1699,7 @@ pub(crate) mod tests {
         let e = r.err().unwrap();
         assert!(matches!(e, ConnectError::HostKeyChanged { presented, .. } if presented == host.public()));
         assert!(e.user_message("mac").contains("HOST KEY CHANGED"));
-        assert!(e.user_message("mac").contains("If you reset or reinstalled Glide, use the tray menu"), "{}", e.user_message("mac"));
+        assert!(e.user_message("mac").contains(&format!("If you reset or reinstalled Glide, {}", HOW.1)), "{}", e.user_message("mac"));
         assert!(matches!(out, Outcome::Closed(_)));
         // v1 host: reads 54 bytes and hangs up
         let mut cfg = HostCfg::new(host.clone());

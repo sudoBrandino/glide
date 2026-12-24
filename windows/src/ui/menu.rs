@@ -7,7 +7,7 @@
 
 use super::icons;
 use super::surface::keyboard_used;
-use super::theme::{Palette, Type};
+use super::theme::{Palette, Type, R_CONTROL};
 use super::widgets::{ease, line, paragraph, text, text_in, wrapped_height};
 use crate::menu_model::Item;
 use egui::accesskit::Role;
@@ -36,6 +36,10 @@ pub struct Menu<C> {
     /// Bring that row into view.
     follow: bool,
     size: Vec2,
+    /// How wide it may be.
+    most: f32,
+    /// How round its corners are. A window's are the desktop's business.
+    round: f32,
 }
 
 /// The label without its `&`, the letter it marks and where, and the shortcut after the tab.
@@ -83,7 +87,47 @@ impl<C: Copy> Menu<C> {
     /// `keyboard`: opened with it, so the first item is chosen already.
     pub fn new(items: Vec<Item<C>>, keyboard: bool) -> Menu<C> {
         let at = items.iter().position(enabled).filter(|_| keyboard).map(|i| i as i32);
-        Menu { items, path: Vec::new(), at, follow: false, size: Vec2::ZERO }
+        Menu { items, path: Vec::new(), at, follow: false, size: Vec2::ZERO, most: f32::INFINITY, round: 0.0 }
+    }
+
+    /// Over a picture instead of in a window of its own.
+    pub fn floating(items: Vec<Item<C>>, keyboard: bool) -> Menu<C> {
+        Menu { round: R_CONTROL, ..Menu::new(items, keyboard) }
+    }
+
+    /// At most this wide, as it is over a small window. Whether that changed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn within(&mut self, most: f32) -> bool {
+        let changed = self.most != most;
+        if changed {
+            (self.most, self.size.x) = (most, 0.0);
+        }
+        changed
+    }
+
+    /// What it is about has changed while it is open: `items` instead, in the same submenu if that is
+    /// still there.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn renew(&mut self, items: Vec<Item<C>>) {
+        let mut names = Vec::new();
+        let mut level = &self.items;
+        for &i in &self.path {
+            let Some(Item::Sub { label, items, .. }) = level.get(i) else { break };
+            names.push(label.clone());
+            level = items;
+        }
+        self.items = items;
+        self.size.x = 0.0;
+        self.path.clear();
+        for name in names {
+            let Some(i) = self.level().1.iter().position(|i| matches!(i, Item::Sub { label, enabled: true, .. } if *label == name)) else {
+                self.at = None;
+                break;
+            };
+            self.path.push(i);
+        }
+        let level = self.level().1;
+        self.at = self.at.filter(|&i| usize::try_from(i).map_or(true, |i| level.get(i).is_some_and(enabled)));
     }
 
     /// In points, once it was drawn. It changes with the submenu that is open.
@@ -136,7 +180,7 @@ impl<C: Copy> Menu<C> {
         let c = Palette::of(ui.ctx());
         let ctx = ui.ctx().clone();
         if self.size.x == 0.0 {
-            self.size.x = self.width(ui);
+            self.size.x = self.width(ui).min(self.most);
         }
         let mut done = self.keys(ui);
 
@@ -161,7 +205,7 @@ impl<C: Copy> Menu<C> {
         let mut back = false;
         let fill = if c.dark && !c.contrast { c.surface.lerp_to_gamma(c.subtle, 0.55) } else { c.surface };
         let window = ctx.content_rect();
-        ui.painter().rect_filled(window, 0.0, fill);
+        ui.painter().rect_filled(window, self.round, fill);
         let moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO);
         let me = Id::NULL.with(("menu", &self.path));
         // A submenu slides in a little.
@@ -282,7 +326,7 @@ impl<C: Copy> Menu<C> {
         });
         // Always, though Windows 11 draws an edge in the same color where it rounds the window: it
         // can accept that and then draw neither (a virtual machine without a graphics card).
-        ui.painter().rect_stroke(window, 0.0, Stroke::new(1.0, edge(&c)), StrokeKind::Inside);
+        ui.painter().rect_stroke(window, self.round, Stroke::new(1.0, edge(&c)), StrokeKind::Inside);
         self.at = at;
         self.follow = false;
         self.size.y = height;

@@ -36,7 +36,7 @@ use crate::util::{letterbox, now_us, present_rect};
 use crate::view_size;
 use crate::viewer::session::{
     hello_for, hello_name, run_connection, session_thread, set_status, short_error, sk_usable, start_input_thread, usb_usable, Event, Extras,
-    ManagedRun, Platform, RenderCmd, Session, Shared, SkSetup, Sound, Start,
+    ManagedRun, Platform, RenderCmd, Session, Shared, SkSetup, Sound, Start, FINISH_LIMIT,
 };
 pub use crate::viewer::session::{Connector, Target};
 use std::cell::RefCell;
@@ -2022,7 +2022,7 @@ fn update_title(hwnd: HWND) {
     let kb_released = STATE.with(|s| s.borrow().kb_released);
     let hud_on = STATE.with(|s| s.borrow().hud_on);
     if hud_on {
-        update_hud(sh, &host_name, &status, kb_released);
+        update_hud(sh, kb_released);
     } else {
         // Hidden: tell the render thread once, then leave it alone.
         let was_shown = STATE.with(|s| s.borrow_mut().hud_sent.replace(false)).unwrap_or(true);
@@ -2075,51 +2075,11 @@ fn update_title(hwnd: HWND) {
 }
 
 /// Build the HUD lines and hand them to the render thread (which re-rasterizes only on change).
-fn update_hud(sh: &Shared, host_name: &str, status: &Option<String>, kb_released: bool) {
-    let now = hud::Counters {
-        t_us: now_us(),
-        decoded: sh.stats.decoded.load(Ordering::Relaxed),
-        presented: sh.stats.presented.load(Ordering::Relaxed),
-        bytes: sh.stats.bytes.load(Ordering::Relaxed),
-        decode_us: sh.stats.decode_us_total.load(Ordering::Relaxed),
-    };
+fn update_hud(sh: &Shared, kb_released: bool) {
+    let now = sh.counters();
     let prev = STATE.with(|s| s.borrow_mut().stats_last.replace(now));
-    let cfg = *sh.config.lock().unwrap();
-    let (vw, vh, _) = *sh.view.lock().unwrap();
-    // Outside the literal below: its `sh.clock` guard temporary lives until the end of the
-    // statement, and latency_tick() locks `sh.clock` too.
-    let latency = latency_tick();
-    let info = hud::HudInfo {
-        host_name: host_name.to_string(),
-        status: status.clone(),
-        video: (cfg.width, cfg.height),
-        udp_video: sh.stats.udp_video.load(Ordering::Relaxed),
-        codec: cfg.codec.name().to_string(),
-        chroma: cfg.chroma_name().to_string(),
-        decoder: sh.decoder_desc.lock().unwrap().clone(),
-        rates: prev.map(|p| hud::rates(&p, &now)).unwrap_or_default(),
-        rtt_ms: sh.clock.lock().unwrap().as_ref().and_then(|c| c.lock().unwrap().last_rtt_ms),
-        mode: Some(current_mode()),
-        showing_sharp: sh.stats.showing_sharp.load(Ordering::Relaxed) == 1,
-        sharp_frames: sh.stats.sharp.load(Ordering::Relaxed),
-        rect_frames: sh.stats.rect_frames.load(Ordering::Relaxed),
-        decode_errors: sh.stats.decode_errors.load(Ordering::Relaxed),
-        view: (vw, vh),
-        keyboard_captured: !kb_released,
-        audio: audio_hud(),
-        latency,
-        latency_test: sh.latency_test.load(Ordering::Relaxed),
-        mac_display: {
-            // "DELL U2723QE · 1920×1080 Retina (automatic)": which Mac display (§3.5) and its mode (§3.3).
-            let name = sh.displays.lock().unwrap().as_ref().map(|d| d.name(d.streamed));
-            let mode = sh.display_info.lock().unwrap().map(|d| format!("{} ({})", d.describe(), menu_model::display_pref_name(d.preference)));
-            match (name, mode) {
-                (Some(n), Some(m)) => Some(format!("{n} · {m}")),
-                (n, m) => n.or(m),
-            }
-            .filter(|_| status.is_none())
-        },
-    };
+    let rates = prev.map(|p| hud::rates(&p, &now)).unwrap_or_default();
+    let info = sh.hud_info(rates, audio_hud(), latency_tick(), !kb_released);
     let lines = hud::lines(&info);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
@@ -2133,30 +2093,7 @@ fn update_hud(sh: &Shared, host_name: &str, status: &Option<String>, kb_released
 /// test mode log it every 10 s. Returns the HUD summary once the host sends FrameTiming.
 fn latency_tick() -> Option<crate::latency::Summary> {
     let sh = &ui().shared;
-    let clock = sh.clock.lock().unwrap().clone();
-    let mut l = sh.latency.lock().unwrap();
-    match &clock {
-        Some(c) => {
-            let c = c.lock().unwrap();
-            l.tick(now_us(), c.offset_us.is_some().then_some(&*c));
-            // Only the latency test report reads it.
-            if sh.latency_test.load(Ordering::Relaxed) {
-                *sh.clock_info.lock().unwrap() = format!(
-                    "{{\"min_rtt_ms\":{},\"drift_ppm\":{:.2},\"window_samples\":{}}}",
-                    crate::util::json_opt(c.min_rtt_us().map(|u| u as f64 / 1000.0)),
-                    c.drift_ppm(),
-                    c.window_samples()
-                );
-            }
-        }
-        None => l.tick(now_us(), None),
-    }
-    if !l.host_timing_seen {
-        return None;
-    }
-    let summary = l.summary();
-    let report = l.report();
-    drop(l);
+    let (summary, report) = sh.latency_tick()?;
     let (send_report, log) = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let due = |t: &mut Option<Instant>, every: u64| {
@@ -3515,6 +3452,8 @@ impl Platform for Win {
             Event::Cursor => WM_APP_CURSOR,
             Event::InputCaps => WM_APP_INPUTCAPS,
             Event::Displays => WM_APP_DISPLAYS,
+            // Read when it is needed.
+            Event::HostType => return,
             Event::PairingNotSaved(text) => {
                 let _ = super::uimsg::post(self.hwnd, WM_APP_CONFIG_WARNING, text);
                 return;
@@ -3544,8 +3483,8 @@ impl Platform for Win {
     }
 
     fn connected(&self, conn: &Connection, sk: SkSetup) -> Arc<dyn Extras> {
-        let usb = usb::connected(conn.sender.clone(), sk.usb, sk.host_label.clone(), conn.host_key.to_vec(), self.hwnd);
-        let seckey = seckey::connected(conn.sender.clone(), sk.usable, sk.host_label, self.hwnd);
+        let usb = usb::connected(conn.sender.clone(), sk.usb, sk.host_label.clone(), conn.host_key.to_vec(), self.hwnd, ui().shared.at_work());
+        let seckey = seckey::connected(conn.sender.clone(), sk.usable, sk.host_label, self.hwnd, ui().shared.at_work());
         Arc::new(WinExtras { sender: conn.sender.clone(), usb, seckey })
     }
 
@@ -3960,6 +3899,8 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         a.shutdown();
     }
     let _ = rt.join();
+    // The process ends right after this. Without waiting, the log lacked how the session ended.
+    shared.finish_work(FINISH_LIMIT);
     if shared.latency_test.load(Ordering::Relaxed) {
         if let Some(p) = write_latency_report() {
             crate::viewer_log!("latency report written to {p}");

@@ -9,7 +9,7 @@
 
 use super::d3d::Gpu;
 use super::decoder::FrameTex;
-use crate::ui::session::{Bar, Panels, Picture};
+use crate::ui::session::{turn, Bar, Panels, Picture, SPINS, SPIN_STEP};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, Owned, Result};
 use windows::Win32::Foundation::{HANDLE, HWND, RECT};
@@ -493,7 +493,7 @@ impl Renderer {
             return Ok(None);
         };
         self.motion = super::ui_window::motion();
-        let p = self.panels.bar(bar, scale);
+        let p = self.panels.bar(bar, scale, self.size.0);
         let size = (p.inner[2], p.inner[3]);
         let panel = self.upload(&p)?;
         match &mut self.bar {
@@ -549,9 +549,7 @@ impl Renderer {
     }
 
     fn spin(&mut self, since: Instant, scale: f32) -> Result<Panel> {
-        let t = since.elapsed();
-        // Waiting for hours is no reason to draw for hours.
-        let turn = (self.motion && t < SPINS).then(|| (t.as_secs_f32() * 1.1).fract());
+        let turn = turn(since.elapsed()).filter(|_| self.motion);
         let p = self.panels.spinner(turn, scale);
         self.upload(&p)
     }
@@ -896,9 +894,6 @@ struct Panel {
 
 /// How long the bar takes to come and go.
 const SLIDE: Duration = Duration::from_millis(140);
-/// The circle turns this long after a new status, at this pace.
-const SPINS: Duration = Duration::from_secs(60);
-const SPIN_STEP: Duration = Duration::from_millis(33);
 
 struct BarPanel {
     panel: Panel,
