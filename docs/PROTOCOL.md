@@ -1390,7 +1390,7 @@ reads. Here the controlled computer asks, so the viewer gives away less by itsel
 A host that can't put a promise on its clipboard doesn't set bit 3. The viewer then sends copied files as
 an ordinary transfer into the host's download folder when the user asks for it.
 
-**Status:** the Windows host and the Mac viewer since 0.9.7.
+**Status:** the Windows host and the Mac viewer since 0.9.8.
 
 ### Reference bytes
 
