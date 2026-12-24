@@ -65,6 +65,7 @@ thread_local! {
 
 /// The main window, once, before the others.
 pub(super) fn add(hwnd: HWND, source: Source, tx: Arc<RenderQueue<RenderCmd>>) {
+    let touch = VIEWS.with(|l| l.borrow().first().map(|v| v.touch.beside())).unwrap_or_default();
     let v = View {
         hwnd,
         source,
@@ -74,7 +75,7 @@ pub(super) fn add(hwnd: HWND, source: Source, tx: Arc<RenderQueue<RenderCmd>>) {
         fullscreen: None,
         normal_rect: None,
         last_move: None,
-        touch: Pointers::default(),
+        touch,
         touched: None,
         title: String::new(),
         stats_last: None,
@@ -210,6 +211,10 @@ fn open(shared: &Arc<Shared>, side: &Arc<Side>) -> Result<(), String> {
 
 /// A window beside the main one goes, once nothing draws in it any more.
 fn close(hwnd: HWND) {
+    // A button held in it: its release would never come.
+    if unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() } == hwnd {
+        app::release_all();
+    }
     // First: it lets go of the keyboard and what is held, as any window that loses it.
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     let Some(v) = VIEWS.with(|l| {

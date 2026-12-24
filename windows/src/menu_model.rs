@@ -514,8 +514,13 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         Some(d) => format!("Now: {}", d.describe()),
         None => "Not supported by this host".into(),
     })];
-    display.push(Item::Separator);
     let mac = HostType::is_mac(s.host_type);
+    // §13: a PC fits its screen to this one, or shows every display as it is.
+    let own_size = !mac && s.all_displays == Some(true);
+    if own_size {
+        display.push(Item::Info("With all displays shown, each keeps its own".into()));
+    }
+    display.push(Item::Separator);
     let choices = if mac {
         [
             (Cmd::DisplayAutomatic, "&Automatic (keep Mac's resolution)"),
@@ -534,7 +539,7 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         ]
     };
     for (c, label) in choices {
-        display.push(radio(c, label, dp.is_some() && dp == c.display_pref(), live && d.is_some()));
+        display.push(radio(c, label, dp.is_some() && dp == c.display_pref(), live && d.is_some() && !own_size));
     }
     let send = vec![
         cmd(Cmd::SendSpotlight, "&Spotlight\tCmd+Space", false, live),
@@ -981,6 +986,11 @@ mod tests {
         assert!(text.contains("\nDisplay mode ▸") && text.contains("Now: 1920×1080") && !text.contains("Mac"), "{text}");
         for c in [Cmd::DisplayAutomatic, Cmd::DisplayCrisp, Cmd::DisplaySmooth, Cmd::DisplayRetina, Cmd::DisplayManual] {
             assert_eq!(state(&m, c), (c == Cmd::DisplaySmooth, true), "{c:?}");
+        }
+        // Not while every display is shown; a Mac takes the choice for the one the main window shows.
+        for (host_type, all_displays, can) in [(HostType::Windows, true, false), (HostType::Windows, false, true), (HostType::Mac, true, true)] {
+            let m = build(&MenuState { host_type: Some(host_type), all_displays: Some(all_displays), ..s.clone() });
+            assert_eq!((state(&m, Cmd::DisplayCrisp).1, to_text(&m).contains("each keeps its own")), (can, !can), "{host_type:?}");
         }
         assert_eq!(state(&build(&MenuState { connected: false, ..s }), Cmd::DisplayCrisp), (false, false));
         assert_eq!(display_pref_note(Some(HostType::Windows), 0), "Screen of the other PC: fits this one");

@@ -170,6 +170,11 @@ impl Panes {
         self.on
     }
 
+    /// One display is shown and no others are about to be: the host may fit that one to this screen (§3.3).
+    pub(crate) fn shows_one(&self) -> bool {
+        !self.on || self.list.is_some() && self.main_open && self.single()
+    }
+
     pub(crate) fn main_open(&self) -> bool {
         self.main_open
     }
@@ -569,11 +574,31 @@ mod tests {
         r.run();
         assert_eq!((r.displays(), r.p.single()), (vec![1], true));
         // One display, or a host that can't: nothing is different.
-        assert!(!Rig::new(&[1], true).p.possible());
+        let one = Rig::new(&[1], true).p;
+        assert!(!one.possible() && one.shows_one());
         let mut p = Panes::default();
         p.turn(true);
         p.on_displays(1, &desk(&[1, 2]));
         assert!(p.single() && !p.possible() && p.next((1, 1), Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn whether_only_one_display_is_shown() {
+        let mut p = Panes::default();
+        assert!(p.shows_one());
+        // Until the displays are known there may be more.
+        p.turn(true);
+        assert!(!p.shows_one());
+        let mut r = Rig::new(&[1, 2], true);
+        assert!(!r.p.shows_one());
+        // Only the other one is left.
+        r.p.close(&Pane::Main);
+        assert!(!r.p.shows_one());
+        r.p.show(1);
+        r.p.close(&r.pane(2));
+        assert!(r.p.shows_one());
+        r.p.lost();
+        assert!(!r.p.shows_one());
     }
 
     #[test]

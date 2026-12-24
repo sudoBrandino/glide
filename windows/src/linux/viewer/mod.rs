@@ -5,6 +5,7 @@ mod ask;
 mod bar;
 mod contacts;
 mod files;
+mod focus;
 mod focused_clipboard;
 mod keys;
 mod menu;
@@ -45,11 +46,13 @@ use crate::viewer::{joysticks, pads};
 use crate::viewer::session::{self, Extras, Platform, RenderCmd, Session, Shared, SkSetup, Source, Start};
 use ask::{Question, Request};
 use files::Files;
+use focus::Focus;
 use focused_clipboard::{Focused, Windows};
 use menu::OpenMenu;
 use keys::{Key, Keyboard, Outcome};
 pub use picture::{steps, SCALE_ONE};
 use sound::Sound;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -101,6 +104,8 @@ enum News {
     /// Whether the pairing codes match.
     Pair(Request),
     File(Notice),
+    /// To say in the window in use.
+    Note(String),
 }
 
 /// Sends news and wakes the window's thread for them.
@@ -365,8 +370,8 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let (resolution, natural_scrolling, pinned, stats) = (config.stream_resolution(), config.natural_scrolling, config.bar_pinned, config.hud);
     let (tx, rx) = RenderQueue::channel();
     let pads = sticks.map(|(wake, source)| {
-        let (to, note) = (shared.clone(), tx.clone());
-        Arc::new(pads::start(play, wake, source, move |m| to.send(m), move |t| note.send(RenderCmd::Toast(t.into()))))
+        let (to, note) = (shared.clone(), post.clone());
+        Arc::new(pads::start(play, wake, source, move |m| to.send(m), move |t| note.send(News::Note(t.into()))))
     });
     let desk = Arc::new(Desk {
         pads: pads.clone(),
@@ -403,7 +408,8 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         playing: None,
 
         wheel: WheelState::default(),
-        focused: None,
+        focus: Focus::default(),
+        released: Cell::new(false),
         ours: 0,
         held: 0,
         pinned,
@@ -489,8 +495,9 @@ struct View {
     playing: Option<(bool, Instant)>,
 
     wheel: WheelState,
-    /// The window with the keyboard.
-    focused: Option<u32>,
+    focus: Focus,
+    /// The host was told to let go of everything.
+    released: Cell<bool>,
     /// Mouse buttons that went down on something of Glide's own, and those held on the other computer
     /// (bits by the protocol's numbers).
     ours: u8,
@@ -521,7 +528,10 @@ impl View {
     }
 
     fn send(&self, m: impl IntoIterator<Item = ClientMsg>) {
-        m.into_iter().for_each(|m| self.shared.send(m));
+        for m in m {
+            self.released.set(self.released.get() || matches!(m, ClientMsg::ReleaseAll));
+            self.shared.send(m);
+        }
     }
 
     fn note(&self, text: &str) {
@@ -535,16 +545,22 @@ impl View {
         }
         loop {
             let now = Instant::now();
-            let mut until = self.keyboard.repeat_in(now).map_or(TICK, |d| d.min(TICK));
+            let mut until = [self.keyboard.repeat_in(now), self.focus.due_in(now)].into_iter().flatten().fold(TICK, Duration::min);
             for w in &mut *wins {
                 let due = [self.check_size(w, now), w.question.as_ref().and_then(|q| q.due_in(now)), w.menu.as_ref().and_then(|m| m.due_in(now)), w.touch.due_in(now)];
                 until = due.into_iter().flatten().fold(until, Duration::min);
             }
             Window::wait(wins.iter_mut().map(|w| &mut w.window), until, wake)?;
-            for w in &mut *wins {
-                for e in w.window.take_events() {
-                    self.on_event(w, e)?;
+            for i in 0..wins.len() {
+                for e in wins[i].window.take_events() {
+                    self.on_event(&mut wins[i], e)?;
+                    self.let_all_go(wins)?;
                 }
+            }
+            if self.focus.is_over(Instant::now()) {
+                (self.ours, self.held) = (0, 0);
+                let release = self.keyboard.on_focus(false);
+                self.send(release);
             }
             while let Ok(n) = news.try_recv() {
                 self.on_news(wins, n)?;
@@ -554,11 +570,14 @@ impl View {
                 self.look_at_menu(w)?;
                 self.look_at_touch(w)?;
             }
+            self.let_all_go(wins)?;
             self.look_at_pads(wins);
             for w in &mut *wins {
                 if !std::mem::take(&mut w.closing) {
                     continue;
                 }
+                // While its stream is still there to say so.
+                self.let_go(w)?;
                 if !self.shared.panes(|p| p.close(&w.source.pane)) {
                     return Ok(());
                 }
@@ -575,7 +594,7 @@ impl View {
             }
             self.come_to_front(wins);
             let repeat = self.keyboard.repeat(Instant::now());
-            if let Some(w) = wins.iter_mut().find(|w| Some(w.id) == self.focused) {
+            if let Some(w) = wins.iter_mut().find(|w| Some(w.id) == self.focus.window) {
                 self.key(w, repeat);
             }
             let on_processor = wins.iter().filter(|w| !w.hidden && !w.kind.is_card()).count();
@@ -593,7 +612,8 @@ impl View {
     /// that the windows are alive, too.
     fn look_at_pads(&mut self, wins: &[Win]) {
         let Some(p) = &self.pads else { return };
-        let on = self.keyboard.captured && wins.iter().any(|w| Some(w.id) == self.focused && !w.taken());
+        let was = self.playing.is_some_and(|(on, _)| on);
+        let on = self.keyboard.captured && self.focus.plays(was, |id| wins.iter().any(|w| w.id == id && !w.taken()));
         if self.playing.is_none_or(|(was, told)| was != on || told.elapsed() >= pads::FOCUS_EVERY) {
             self.playing = Some((on, Instant::now()));
             p.focus(on);
@@ -652,7 +672,12 @@ impl View {
         Ok(())
     }
 
-    /// The host lets go of everything: what still touches means nothing until it was lifted.
+    /// The host may just have been told to let go of everything: that counts for all windows.
+    fn let_all_go(&mut self, wins: &mut [Win]) -> Result<(), String> {
+        if self.released.take() { wins.iter_mut().try_for_each(|w| self.let_go(w)) } else { Ok(()) }
+    }
+
+    /// What still touches means nothing until it was lifted.
     fn let_go(&mut self, w: &mut Win) -> Result<(), String> {
         let mut todo = vec![];
         w.touch.release(&mut todo);
@@ -696,7 +721,7 @@ impl View {
             self.next_id += 1;
             match Win::open(id, s, &self.shared, "Glide", wins[0].kind, self.pinned, self.post.clone()) {
                 Ok(mut w) => {
-                    w.touch.set_host(self.keyboard.host_caps);
+                    w.touch = wins[0].touch.beside();
                     wins.push(w);
                 }
                 Err(e) => {
@@ -707,7 +732,15 @@ impl View {
             }
         }
         let other = wins.len() != before || wins[0].hidden == main;
-        wins[0].hide(!main)?;
+        if let Err(e) = wins[0].hide(!main) {
+            // As for any other window: the rest goes on, and the menu can open it again.
+            crate::viewer_log!("the main window doesn't come back: {e}");
+            wins[0].hide(true)?;
+            if !self.shared.panes(|p| p.close(&Pane::Main)) {
+                return Err(e);
+            }
+            self.note("A display’s window couldn’t be opened");
+        }
         wins.retain(|w| match &w.source.pane {
             Pane::Side(s) => sides.iter().any(|x| Arc::ptr_eq(x, s)),
             Pane::Main => true,
@@ -716,8 +749,9 @@ impl View {
             self.desk.clipboards.lock().unwrap().current.iter().for_each(Clipboard::look_again);
         }
         // The one in use is gone: what was held there is let go of.
-        if self.focused.is_some_and(|id| !wins.iter().any(|w| w.id == id && !w.hidden)) {
-            (self.focused, self.ours, self.held) = (None, 0, 0);
+        if self.focus.window.is_some_and(|id| !wins.iter().any(|w| w.id == id && !w.hidden)) {
+            self.focus.lost();
+            (self.ours, self.held) = (0, 0);
             let release = self.keyboard.on_focus(false);
             self.send(release);
         }
@@ -752,7 +786,7 @@ impl View {
 
     fn come_to_front(&mut self, wins: &mut [Win]) {
         let Some(pane) = self.front.take() else { return };
-        let token = wins.iter_mut().find(|w| Some(w.id) == self.focused && w.source.pane != pane).and_then(|w| w.window.token());
+        let token = wins.iter_mut().find(|w| Some(w.id) == self.focus.window && w.source.pane != pane).and_then(|w| w.window.token());
         if let (Some(t), Some(w)) = (token, wins.iter().find(|w| w.source.pane == pane)) {
             w.window.activate(t);
         }
@@ -776,7 +810,7 @@ impl View {
         }
         w.bar.hold(false, Instant::now());
         w.look = true;
-        if w.question.is_none() && self.focused == Some(w.id) {
+        if w.question.is_none() && self.focus.window == Some(w.id) {
             let locks = self.keyboard.on_focus(true);
             self.send(locks);
         }
@@ -1112,7 +1146,7 @@ impl View {
     fn ask_pairing(&mut self, w: &mut Win, r: Request) {
         let release = self.keyboard.on_focus(false);
         self.send(release);
-        w.question = Some(Question::new(r, self.focused == Some(w.id), Instant::now()));
+        w.question = Some(Question::new(r, self.focus.window == Some(w.id), Instant::now()));
         if self.close_menu(w).is_err() {
             crate::viewer_log!("the menu couldn't be closed");
         }
@@ -1133,7 +1167,7 @@ impl View {
         if look.and_then(|l| l.answer) == Some(false) {
             return Err("Not paired.".into());
         }
-        let locks = self.keyboard.on_focus(self.focused.is_some());
+        let locks = self.keyboard.on_focus(self.focus.window.is_some());
         self.send(locks);
         w.look = true;
         Ok(())
@@ -1233,16 +1267,15 @@ impl View {
         }
     }
 
-    /// The keyboard came to a window, or left it. Between two of Glide's own the desktop may tell the new
-    /// one first.
-    fn on_focus(&mut self, w: &mut Win, on: bool) -> Result<(), String> {
-        if !on && self.focused != Some(w.id) {
-            return Ok(());
-        }
-        let before = std::mem::replace(&mut self.focused, on.then_some(w.id));
-        (self.ours, self.held) = (0, 0);
-        if !on {
-            self.let_go(w)?;
+    /// The keyboard came to a window, or left it. From one of Glide's windows to the next a finger stays
+    /// down and controllers play on; held keys and buttons are let go of.
+    fn on_focus(&mut self, w: &mut Win, on: bool) {
+        let held = self.held != 0 || self.keyboard.holds();
+        let ends = if on { self.focus.came(w.id, held) } else { self.focus.went(w.id, held, Instant::now()) };
+        if ends {
+            (self.ours, self.held) = (0, 0);
+            let release = self.keyboard.on_focus(false);
+            self.send(release);
         }
         if let Some(f) = &self.desk.files {
             f.copied.set_keyboard(on);
@@ -1254,17 +1287,10 @@ impl View {
         if on {
             self.tx = w.tx.clone();
             self.shared.panes(|p| p.focus(w.source.pane.clone()));
-            if before.is_some_and(|id| id != w.id) {
-                let release = self.keyboard.on_focus(false);
-                self.send(release);
-            }
-        }
-        // While something of Glide's own is open in it, that has the keys.
-        if !on || !w.taken() {
-            let m = self.keyboard.on_focus(on);
+            // While something of Glide's own is open in it, that has the keys.
+            let m = self.keyboard.on_focus(!w.taken());
             self.send(m);
         }
-        Ok(())
     }
 
     fn on_event(&mut self, w: &mut Win, e: Event) -> Result<(), String> {
@@ -1306,9 +1332,9 @@ impl View {
                 self.observe_size(w);
                 w.look = true;
             }
-            Event::Focus(on) => self.on_focus(w, on)?,
+            Event::Focus(on) => self.on_focus(w, on),
             // It went to another window of Glide's meanwhile.
-            Event::Key(..) if self.focused != Some(w.id) => {}
+            Event::Key(..) if self.focus.window != Some(w.id) => {}
             Event::Key(Key { sym: 0xFF0D | 0xFF8D, .. }, true) if self.idle() && !self.keyboard.modifier_held() => self.pause(false),
             Event::Key(key, down) => {
                 let out = self.keyboard.on_key(key, down, Instant::now());
@@ -1447,6 +1473,7 @@ impl View {
                 let i = wins.iter().position(|w| !w.hidden).unwrap_or(0);
                 self.ask_pairing(&mut wins[i], r);
             }
+            News::Note(text) => self.note(&text),
             News::File(n) => {
                 if let Some((text, log)) = files::told(n, self.host_type()) {
                     crate::viewer_log!("files: {log}");

@@ -555,6 +555,8 @@ impl Shared {
             }
         }
         panes.cards(session.as_deref(), host);
+        drop(panes);
+        self.tell_screen();
         r
     }
 
@@ -740,22 +742,26 @@ impl Shared {
     }
 
     /// Tells the host this view size. One that isn't a Mac hears of the screen too, to fit its display
-    /// to it.
+    /// to it, once only one display is shown (§13).
     pub(crate) fn send_view(&self, (view_w, view_h): (u16, u16)) {
         *self.sent_view.lock().unwrap() = (view_w, view_h);
-        let screen = *self.screen.lock().unwrap();
-        self.send(if HostType::is_mac(*self.host_type.lock().unwrap()) || screen.w == 0 {
-            ClientMsg::ViewSize { view_w, view_h }
-        } else {
-            *self.sent_screen.lock().unwrap() = screen;
-            ClientMsg::ViewSizeOnScreen { view_w, view_h, screen }
+        self.send(match self.screen_to_fit() {
+            None => ClientMsg::ViewSize { view_w, view_h },
+            Some(screen) => {
+                *self.sent_screen.lock().unwrap() = screen;
+                ClientMsg::ViewSizeOnScreen { view_w, view_h, screen }
+            }
         });
     }
 
-    /// Tells a host that isn't a Mac of the screen, if it doesn't know this one.
+    fn screen_to_fit(&self) -> Option<ViewerScreen> {
+        let can = !HostType::is_mac(*self.host_type.lock().unwrap()) && self.panes.lock().unwrap().shows_one();
+        Some(*self.screen.lock().unwrap()).filter(|s| can && s.w != 0)
+    }
+
+    /// Tells the host of the screen it may fit its display to, if it doesn't know this one.
     pub(crate) fn tell_screen(&self) {
-        let screen = *self.screen.lock().unwrap();
-        if !HostType::is_mac(*self.host_type.lock().unwrap()) && screen.w != 0 && screen != *self.sent_screen.lock().unwrap() {
+        if self.screen_to_fit().is_some_and(|s| s != *self.sent_screen.lock().unwrap()) {
             let sent = *self.sent_view.lock().unwrap();
             self.send_view(sent);
         }
@@ -2480,6 +2486,35 @@ mod tests {
         }
     }
 
+    /// §13: with every display shown none of them is fitted, not even for a moment.
+    #[test]
+    fn a_host_hears_of_this_screen_once_one_display_is_shown() {
+        let mut r = Rig::new(true, false);
+        r.shared.show_all_displays(true, &r.desk.store);
+        *r.shared.view.lock().unwrap() = (800, 600, 60);
+        let screen = ViewerScreen { w: 1920, h: 1080, scale: 125 };
+        *r.shared.screen.lock().unwrap() = screen;
+        r.start();
+        let (s, _) = r.host.accept().unwrap();
+        serve_with(s, &r.cfg(true), |mut s, mut seal, mut open| {
+            let list = |ids: &[u32]| HostMsg::DisplayList {
+                streamed: 1,
+                selected: 0,
+                displays: ids.iter().map(|&id| protocol::MacDisplay { id, name: format!("Display {id}"), ..Default::default() }).collect(),
+            };
+            send(&mut s, &mut seal, &[HostMsg::HostType(HostType::Windows)]);
+            s.write_all(&seal.seal(&crate::streams::Msg::Caps { max: 3 }.encode())).unwrap();
+            send(&mut s, &mut seal, &[list(&[1, 2])]);
+            r.until("the other display", |r| !r.shared.panes.lock().unwrap().single());
+            r.shared.send_view((1000, 700));
+            send(&mut s, &mut seal, &[list(&[1])]);
+            r.until("one display", |r| r.shared.panes.lock().unwrap().single() && *r.shared.sent_screen.lock().unwrap() == screen);
+            r.quit();
+            let got: Vec<_> = rest(&mut s, &mut open).into_iter().filter(|m| matches!(m, ClientMsg::ViewSize { .. } | ClientMsg::ViewSizeOnScreen { .. })).collect();
+            assert_eq!(got, [ClientMsg::ViewSize { view_w: 1000, view_h: 700 }, ClientMsg::ViewSizeOnScreen { view_w: 1000, view_h: 700, screen }]);
+        });
+    }
+
     /// §3.7: a message instead of a stopped picture, and nothing typed at it arrives, then or later.
     #[test]
     fn a_screen_that_takes_no_input_gets_none() {
@@ -2702,7 +2737,7 @@ mod tests {
         let server = Server::start(|t| t);
         let mut r = Rig::new(true, false);
         if let ClientMsg::ClientHello { codec_caps, .. } = &mut r.session.as_mut().unwrap().connector.hello {
-            *codec_caps = protocol::CAP_H264_420 | protocol::CAP_UDP_VIDEO;
+            *codec_caps = protocol::CAP_H264_420 | protocol::CAP_UDP_VIDEO | protocol::CAP_DISPLAYS | crate::streams::CAP_STREAMS;
         }
         settings::set(&r.dir.join(settings::FILE), &server.link).unwrap();
         let theirs = r.dir.join("host").join(settings::FILE);
@@ -2758,6 +2793,19 @@ mod tests {
             r.until("video over UDP", |r| r.shared.stats.udp_video.load(Ordering::Relaxed));
             let before = r.shared.stats.bytes.load(Ordering::Relaxed);
             r.until("pictures", |r| r.shared.stats.bytes.load(Ordering::Relaxed) > before + 90);
+        }
+        // Another display comes too, and leaves the one UDP path through the tunnel to the main one.
+        r.shared.panes(|p| p.turn(true));
+        r.until("a window for the other display", |r| r.shared.panes(|p| p.sides().len()) == 1);
+        let side = r.shared.panes(|p| p.sides()).remove(0);
+        let _rx = side.receiver().unwrap();
+        *side.feed.view.lock().unwrap() = (1280, 720, 60);
+        r.shared.panes(|_| ());
+        r.until("its picture", |_| side.feed.stats.bytes.load(Ordering::Relaxed) > 0);
+        if has_a_network() {
+            let before = r.shared.stats.bytes.load(Ordering::Relaxed);
+            r.until("more pictures", |r| r.shared.stats.bytes.load(Ordering::Relaxed) > before + 900);
+            assert!(r.shared.stats.udp_video.load(Ordering::Relaxed) && !side.feed.stats.udp_video.load(Ordering::Relaxed));
         }
         assert_eq!(learned(&r), Some(server.link.to_string()));
         // Turned off at the viewer's computer: the session ends.

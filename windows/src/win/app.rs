@@ -1808,7 +1808,7 @@ impl LatencyTest {
 
 // ------------------------------------------------------------------ input
 
-fn release_all() {
+pub(super) fn release_all() {
     views::all().into_iter().for_each(let_go);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
@@ -2698,6 +2698,7 @@ fn do_action(hwnd: HWND, a: Action) {
                 remove_hook();
                 // Modifiers of the hotkey itself (and anything else held) were forwarded as downs.
                 send(ClientMsg::ReleaseAll);
+                views::all().into_iter().for_each(let_go);
                 toast("Keyboard released — shortcuts go to Windows · Ctrl+Alt+Shift+K to recapture");
             } else {
                 if STATE.with(|s| s.borrow().focused.is_some()) {
@@ -3976,6 +3977,8 @@ pub(super) fn end_session() {
 /// The user closes one window, or it can't show anything. False = it was the last one.
 fn end_window(hwnd: HWND) -> bool {
     let sh = &ui().shared;
+    // While its stream is still there to say so.
+    let_go(hwnd);
     let more = views::source(hwnd).is_some_and(|s| sh.panes(|p| p.close(&s.pane)));
     if more {
         views::follow(sh);
@@ -4314,8 +4317,10 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         p
     });
     let pads = super::pads::source().inspect_err(|e| crate::viewer_log!("no game controllers: {e}")).ok().map(|(wake, source)| {
-        let (to, note) = (shared.clone(), render_tx.clone());
-        pads::start(opts.store.config.controllers, wake, source, move |m| to.send(m), move |t| note.send(RenderCmd::Toast(t.into())))
+        let to = shared.clone();
+        // Not before `UI` is set: the host has to say something first.
+        let note = |t: &str| if UI.get().is_some() { toast(t) };
+        pads::start(opts.store.config.controllers, wake, source, move |m| to.send(m), note)
     });
     let _ = UI.set(UiCtx {
         pads,

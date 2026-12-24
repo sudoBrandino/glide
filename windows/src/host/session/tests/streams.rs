@@ -667,13 +667,15 @@ fn a_real_viewer_shows_them_all() {
         assert_eq!(width, 1280);
         assert!(pictures[0].0, "it starts with a keyframe");
     }
-    for r in rx.iter().chain([&main_rx]) {
-        r.recv_batch(&mut Vec::new(), Some(Duration::ZERO));
-    }
+    // One more keyframe can come late: the first one over UDP.
     desk.desk().others.get_mut(&3).unwrap().pictures.push(9001);
-    let (_, pictures) = shown(&rx[1], 1);
-    assert!(!pictures.last().unwrap().0);
-    assert!(!rx[0].recv_batch(&mut Vec::new(), Some(Duration::from_millis(50))));
+    let new = 9001u64.to_be_bytes();
+    while shown(&rx[1], 1).1.iter().all(|p| p.1 != new) {}
+    for r in [&rx[0], &main_rx] {
+        let mut batch = Vec::new();
+        r.recv_batch(&mut batch, Some(Duration::from_millis(50)));
+        assert!(!batch.iter().any(|c| matches!(c, RenderCmd::Frame { data, .. } if *data == new)), "only to its own window");
+    }
 
     // The pointer goes from one to the next, also during a drag.
     let at = |i: usize| Source { shared: shared.clone(), pane: Pane::Side(sides[i].clone()) };
