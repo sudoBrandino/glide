@@ -12,6 +12,7 @@ use crate::secure::watch::PastClock;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Duration;
+use zeroize::Zeroizing;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::SE_KERNEL_OBJECT;
@@ -25,6 +26,8 @@ use windows::Win32::System::Threading::*;
 const PATIENCE: Duration = Duration::from_secs(2);
 /// The program that presses the key has this long. It needs a few milliseconds.
 const PRESS: u32 = 1500;
+/// And the helper this long to clear up and end.
+const LAST: Duration = Duration::from_millis(500);
 
 library!(Sas, "sas.dll", {
     SendSAS: fn(BOOL),
@@ -35,7 +38,7 @@ pub struct Helper {
     pub session: Session,
     conn: Arc<Conn>,
     memory: Handle,
-    _process: Handle,
+    process: Handle,
     _job: Handle,
 }
 
@@ -84,11 +87,19 @@ impl Helper {
                 heard(None);
             })
             .map_err(|e| format!("thread: {e}"))?;
-        Ok(Helper { session, conn, memory, _process: process, _job: job })
+        Ok(Helper { session, conn, memory, process, _job: job })
     }
 
     pub fn tell(&self, m: ToHelper) -> bool {
-        self.conn.write(&m.encode(), PATIENCE).is_ok()
+        self.conn.write(&*Zeroizing::new(m.encode()), PATIENCE).is_ok()
+    }
+
+    /// It isn't needed any more: it clears what the viewer had typed, and ends. Not for long: then it is ended.
+    pub fn end(self) {
+        if self.conn.write(&ToHelper::End.encode(), LAST).is_ok() {
+            // SAFETY: a valid handle.
+            unsafe { WaitForSingleObject(self.process.0, LAST.as_millis() as u32) };
+        }
     }
 
     /// Gives the broker's process a handle for reading the pictures, and returns its number there.
@@ -221,7 +232,9 @@ fn run(token: &Handle, args: &str, desktop: &str, handles: &[HANDLE]) -> Result<
             CreateProcessAsUserW(Some(token.0), PCWSTR(path.as_ptr()), Some(PWSTR(line.as_mut_ptr())), None, None, !handles.is_empty(), EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, None, None, &si.StartupInfo, &mut pi)
         });
         DeleteProcThreadAttributeList(list);
-        started.map_err(|e| format!("start {args}: {e}"))?;
+        // Not the handles behind it: they are others each time, and every reason goes to the event log once.
+        let what = args.split(' ').next().unwrap_or_default();
+        started.map_err(|e| format!("start {what}: {e}"))?;
         drop(Handle(pi.hThread));
         Ok((Handle(pi.hProcess), job))
     }

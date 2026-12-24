@@ -66,7 +66,7 @@ impl Pc {
                 Act::ReadList => self.read_list += 1,
                 Act::Open { place, account } => self.places.push((place, Some(account))),
                 Act::Shut(place) => self.places.push((place, None)),
-                a @ (Act::Memory { .. } | Act::Encode(_) | Act::Keyframe { .. }) => self.encode.push(a),
+                a @ (Act::Memory { .. } | Act::Encode(..) | Act::Keyframe { .. }) => self.encode.push(a),
             }
         }
     }
@@ -402,12 +402,12 @@ fn pictures_go_to_the_connection_they_are_for() {
     let first = watch(&pc);
     let screen = Screen::open(Kind::Lock, 9);
     pc.hears(FromService::Screen { session: 1, watch: first, at: TICK, screen });
-    assert_eq!(pc.encode, [Act::Keyframe { session: 1, prompt: 9 }]);
-    pc.encode.clear();
+    assert_eq!(std::mem::take(&mut pc.encode), [Act::Keyframe { session: 1, watch: first, prompt: 9 }]);
+    pc.did(|f, _| f.not_encoded(1));
     pc.hears(FromService::Memory { session: 1, handle: 77 });
     pc.hears(FromService::Picture { session: 1, watch: first, prompt: 9, width: 1366, height: 768 });
     let picture = Picture { session: 1, watch: first, prompt: 9, size: (1366, 768) };
-    assert_eq!(std::mem::take(&mut pc.encode), [Act::Memory { session: 1, handle: 77 }, Act::Encode(picture)]);
+    assert_eq!(std::mem::take(&mut pc.encode), [Act::Memory { session: 1, handle: 77 }, Act::Encode(picture, false)]);
     pc.service.clear();
     pc.did(|f, _| f.copied(picture));
     assert_eq!(pc.service, [ToService::Taken { session: 1, prompt: 9 }]);
@@ -429,6 +429,35 @@ fn pictures_go_to_the_connection_they_are_for() {
     assert_eq!((pc.encode.len(), &pc.service[..]), (0, &[ToService::Taken { session: 1, prompt: 9 }][..]), "nobody reads it, so the memory is free");
 }
 
+/// The next one waits for the one before, also when nothing came of that.
+#[test]
+fn one_picture_at_a_time() {
+    let mut pc = Pc::new();
+    let (mut o, mut sealer) = pc.both(1, 1);
+    let Some(ToService::Viewer { watch, .. }) = pc.service.pop() else { panic!() };
+    pc.hears(FromService::Screen { session: 1, watch, at: TICK, screen: Screen::open(Kind::Lock, 9) });
+    pc.encode.clear();
+    pc.did(|f, _| f.not_encoded(1));
+    let picture = Picture { session: 1, watch, prompt: 9, size: (1366, 768) };
+    let new = |pc: &mut Pc| {
+        pc.hears(FromService::Picture { session: 1, watch, prompt: 9, width: 1366, height: 768 });
+        std::mem::take(&mut pc.encode)
+    };
+    assert_eq!(new(&mut pc), [Act::Encode(picture, false)]);
+    pc.did(|f, _| f.copied(picture));
+    assert_eq!(new(&mut pc), [], "the encoder has one");
+    pc.did(|f, _| f.not_encoded(1));
+    assert_eq!(std::mem::take(&mut pc.encode), [Act::Encode(picture, false)], "it couldn't be encoded");
+    assert_eq!(new(&mut pc), []);
+    pc.did(|f, now| f.encoded(picture, true, vec![1], now));
+    assert_eq!(pc.encode, [], "the viewer doesn't have it yet");
+    let behind = pc.messages(1, &mut o).into_iter().rev().find_map(|m| if let ToViewer::Challenge(c) = m { Some(c) } else { None }).unwrap();
+    // Wanted as a whole one meanwhile: one picture answers both.
+    pc.say(1, Ask::Data(sealer.seal(&ToBroker::NeedKeyframe(9).encode())));
+    pc.say(1, Ask::Data(sealer.seal(&ToBroker::Alive(behind).encode())));
+    assert_eq!(std::mem::take(&mut pc.encode), [Act::Encode(picture, true)]);
+}
+
 /// A viewer behind a connection of 40 kB a second types while the picture changes all the time. Nothing may get lost
 /// because pictures are in front of it.
 #[test]
@@ -443,7 +472,7 @@ fn a_slow_connection_loses_no_input() {
     const WAY: u64 = 100;
     let (mut down, mut free_at, mut up) = (std::collections::VecDeque::new(), 0u64, std::collections::VecDeque::new());
     let (mut newest, mut shown, mut typed, mut arrived, mut frames, mut most) = (None, None, 0, 0, 0, 0);
-    let (mut memory_free, mut encoding) = (true, false);
+    let (mut memory_free, mut encoding) = (true, std::collections::VecDeque::new());
     for step in 0..6000u64 {
         pc.now = began + Duration::from_millis(step * 10);
         let now = ms(pc.now);
@@ -451,9 +480,9 @@ fn a_slow_connection_loses_no_input() {
         if step % 25 == 0 {
             pc.hears(FromService::Screen { session: 1, watch, at: TICK, screen: Screen::open(Kind::Lock, 9) });
         }
-        // The helper has a new picture as soon as there is room for it, and it takes one step to encode.
-        if encoding {
-            encoding = false;
+        // The helper has a new picture as soon as there is room for it, and that is long before the one before is encoded.
+        if encoding.front().is_some_and(|t| *t <= now) {
+            encoding.pop_front();
             pc.did(|f, now| f.encoded(picture, true, vec![7; 60_000], now));
         }
         if memory_free && step % 10 == 0 {
@@ -461,9 +490,14 @@ fn a_slow_connection_loses_no_input() {
             pc.hears(FromService::Picture { session: 1, watch, prompt: 9, width: 1366, height: 768 });
         }
         for a in std::mem::take(&mut pc.encode) {
-            if a == Act::Encode(picture) {
-                encoding = true;
-                pc.did(|f, _| f.copied(picture));
+            match a {
+                Act::Encode(..) => {
+                    encoding.push_back(now + 150);
+                    pc.did(|f, _| f.copied(picture));
+                }
+                // It has no picture yet.
+                Act::Keyframe { .. } if frames == 0 => pc.did(|f, _| f.not_encoded(1)),
+                _ => encoding.push_back(now + 150),
             }
         }
         for m in pc.messages(1, &mut o) {

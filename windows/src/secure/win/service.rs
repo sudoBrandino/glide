@@ -8,13 +8,14 @@ use crate::secure::helper::View;
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::pipe_h::FromHelper;
 use crate::secure::service::{Restart, Service, LOOK_EVERY};
+use crate::secure::wire::Input;
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The broker has this long for its first message, and to take all that the service has to say at once.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -163,6 +164,10 @@ pub fn run() -> Result<()> {
             if let Some(list) = service.last_write() {
                 disk.save_last(list);
             }
+            // Nothing that was typed stays in a field.
+            if let Some(h) = helper.take() {
+                h.end();
+            }
             pipe.close();
             return Ok(());
         }
@@ -178,7 +183,7 @@ pub fn run() -> Result<()> {
                     broker = true;
                     service.broker_gone();
                     // Its pictures go to one process of the broker.
-                    helper = None;
+                    end(helper.take());
                     service.helper_gone();
                     say.clear();
                     say.push(FromService::Hello { version: VERSION });
@@ -191,7 +196,7 @@ pub fn run() -> Result<()> {
                 }
                 Event::Message(m) => {
                     soon |= matches!(m, ToService::Viewer { .. });
-                    soon |= matches!(m, ToService::ShowSignIn { .. });
+                    soon |= matches!(m, ToService::ShowSignIn { .. } | ToService::Input { input: Input::SecureAttention, .. });
                     say.extend(service.from_broker(m, tick()));
                 }
                 // One that was replaced can still have said something.
@@ -199,7 +204,7 @@ pub fn run() -> Result<()> {
                 Event::Helper(_, Some(FromHelper::Stopped(why))) => stopped(format!("stopped: {why}")),
                 Event::Helper(_, None) => {
                     helper = None;
-                    service.helper_gone();
+                    say.extend(service.helper_gone());
                     restart.failed(tick());
                     soon = true;
                 }
@@ -258,14 +263,14 @@ pub fn run() -> Result<()> {
         if service.helper_hangs(tick()) {
             stopped("didn't answer".into());
             helper = None;
-            service.helper_gone();
+            say.extend(service.helper_gone());
             restart.failed(tick());
         } else if let Some(h) = helper.as_ref().filter(|h| need != Some(h.session)) {
             if service.view(h.session).is_some() {
                 restart.done();
             }
-            helper = None;
-            service.helper_gone();
+            end(helper.take());
+            say.extend(service.helper_gone());
         }
         if let (Some(session), None, true) = (need, &helper, restart.may(tick())) {
             restart.began(tick());
@@ -288,9 +293,10 @@ pub fn run() -> Result<()> {
         let orders = service.take_to_helper();
         if helper.as_ref().is_some_and(|h| !orders.into_iter().all(|m| h.tell(m))) {
             helper = None;
-            service.helper_gone();
+            say.extend(service.helper_gone());
             restart.failed(tick());
         }
+        send(&pipe, &mut say);
         if Instant::now() >= next_save {
             // There is room: this is the only write.
             if let Some(list) = service.write() {
@@ -300,8 +306,19 @@ pub fn run() -> Result<()> {
     }
 }
 
+/// Aside: it has a moment to clear up, and the service has to go on looking.
+fn end(helper: Option<Helper>) {
+    if let Some(h) = helper {
+        // Without a thread it is ended at once.
+        let _ = std::thread::Builder::new().name("end".into()).spawn(move || h.end());
+    }
+}
+
 /// A broker that doesn't take a message is as good as gone: it would go on with an old screen.
 fn send(pipe: &Conn, say: &mut Vec<FromService>) {
+    if say.is_empty() {
+        return;
+    }
     let all: Vec<u8> = say.drain(..).flat_map(|m| m.encode()).collect();
     if pipe.write(&all, PATIENCE).is_err() {
         pipe.next_client();
@@ -341,8 +358,12 @@ fn serve(pipe: &Conn, inbox: &Inbox) {
 
 /// Ok: the broker went away.
 fn messages(pipe: &Conn, inbox: &Inbox) -> Result<()> {
-    let mut buf = [0u8; SIZE];
-    let mut read = |wait| pipe.read_exact(&mut buf, wait).map(|_| ToService::decode(&buf));
+    let mut buf = Zeroizing::new([0u8; SIZE]);
+    let mut read = |wait| {
+        let m = pipe.read_exact(&mut *buf, wait).map(|_| ToService::decode(&buf));
+        buf.zeroize();
+        m
+    };
     match read(Some(PATIENCE)) {
         Ok(Ok(ToService::Hello { version: VERSION })) => {}
         Ok(Ok(ToService::Hello { version })) => {

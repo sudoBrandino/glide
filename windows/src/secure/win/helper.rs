@@ -17,8 +17,9 @@ use crate::secure::wire::Input;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use zeroize::{Zeroize, Zeroizing};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::*;
@@ -64,22 +65,6 @@ library!(Gdi32, "gdi32.dll", {
     StretchBlt: fn(HDC, i32, i32, i32, i32, HDC, i32, i32, i32, i32, ROP_CODE) -> BOOL,
     GdiFlush: fn() -> BOOL,
 });
-
-/// What the service said last.
-#[derive(Default)]
-struct Orders {
-    /// The window whose pictures it wants, and that it wants a whole one now.
-    show: u64,
-    fresh: bool,
-    /// What the viewer is called.
-    name: String,
-    /// The memory holds a picture that the broker still reads.
-    reading: bool,
-}
-
-fn lock(o: &Mutex<Orders>) -> MutexGuard<'_, Orders> {
-    o.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 struct Eyes {
     user: User32,
@@ -255,29 +240,20 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
     if shared.is_null() {
         return Err(format!("memory: {}", windows::core::Error::from_thread()));
     }
-    let orders = Arc::new(Mutex::new(Orders::default()));
-    // Little waits here. If this program can't keep up, the service notices that at the pipe.
-    let (tell, input) = sync_channel(64);
+    // In the order they came: what one viewer may see and do must not mix with the next one's. Little waits here. If this
+    // program can't keep up, the service notices that at the pipe.
+    let (tell, orders) = sync_channel(64);
     {
-        let (conn, orders) = (conn.clone(), orders.clone());
+        let conn = conn.clone();
         std::thread::Builder::new()
             .name("orders".into())
             .spawn(move || {
-                let mut buf = [0u8; SIZE];
-                while conn.read_exact(&mut buf, None).is_ok() {
-                    match ToHelper::decode(&buf) {
-                        Ok(ToHelper::Show(n)) => {
-                            let mut o = lock(&orders);
-                            (o.show, o.fresh) = (n, true);
-                        }
-                        Ok(ToHelper::Viewer(name)) => lock(&orders).name = name.to_string(),
-                        Ok(ToHelper::Taken) => lock(&orders).reading = false,
-                        Ok(m @ (ToHelper::Input { .. } | ToHelper::DropSeen)) => {
-                            if tell.send(m).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                let mut buf = Zeroizing::new([0u8; SIZE]);
+                while conn.read_exact(&mut *buf, None).is_ok() {
+                    let m = ToHelper::decode(&buf);
+                    buf.zeroize();
+                    if m.is_err() || m.is_ok_and(|m| tell.send(m).is_err()) {
+                        break;
                     }
                 }
                 // Without the service there is nothing to do here, and nobody who would stop it.
@@ -294,6 +270,9 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
     let mut helper = Helper::new(random);
     let (mut hands, mut rules, mut line) = (Hands::new()?, Rules::default(), Line::new()?);
     let (mut said, mut canvas, mut last_picture) = (None::<(View, Instant)>, None::<Canvas>, None::<Instant>);
+    // What the service said last: the window whose pictures it wants, whether it wants a whole one now, what the viewer is
+    // called, and whether the broker still reads the picture in the memory.
+    let (mut show, mut fresh, mut name, mut reading) = (0, false, String::new(), false);
     loop {
         let at = tick();
         let look = eyes.look();
@@ -301,14 +280,13 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
         match view {
             // Before the service hears that the desktop is back: then it ends this program.
             View::Elsewhere { .. } => {
-                for usage in hands.take_held() {
+                if let Some(usage) = hands.take_held() {
                     say(FromHelper::KeyHeld(usage))?;
                 }
             }
             _ => hands.release(),
         }
         rules.menu(&look, at).into_iter().for_each(|w| hands.close(w));
-        rules.open(lock(&orders).show);
         if look.winlogon == Some(true) {
             let now = Now { at, prompt: helper.prompt().map(|p| p.0), hits: true, line: true, caps: hands.caps() };
             hands.send(&rules.rest(&now), &Display::default());
@@ -319,7 +297,6 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
             say(FromHelper::Saw { at, view })?;
             said = Some((view, Instant::now()));
         }
-        let (show, fresh, reading, name) = { let o = lock(&orders); (o.show, o.fresh, o.reading, o.name.clone()) };
         // Whoever sits at the PC sees who else does, before that one gets a picture or can type.
         line.answer();
         match (helper.prompt(), look.front) {
@@ -344,33 +321,41 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 let old = unsafe { std::slice::from_raw_parts_mut(shared, new.len()) };
                 if fresh || *old != *new {
                     old.copy_from_slice(new);
-                    let mut o = lock(&orders);
-                    o.reading = true;
-                    // Another order can have come meanwhile. Then the next picture is a whole one too.
-                    o.fresh &= o.show != show;
-                    drop(o);
+                    (reading, fresh) = (true, false);
                     say(FromHelper::Picture { prompt, width: size.0, height: size.1 })?;
                 }
             }
         }
         // Input doesn't wait for the next look: it gets one of its own.
-        let mut next = match input.recv_timeout(LOOK) {
+        let mut next = match orders.recv_timeout(LOOK) {
             Ok(m) => Some(m),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Err("the service has gone".into()),
         };
         while let Some(m) = next {
             match m {
+                ToHelper::Show(n) => {
+                    (show, fresh) = (n, true);
+                    rules.open(n);
+                }
+                ToHelper::Viewer(n) => name = n.to_string(),
+                ToHelper::Taken => reading = false,
+                ToHelper::DropSeen => rules.seen(),
+                ToHelper::Clear => clear(&mut eyes, &mut helper, &hands, &mut rules),
+                ToHelper::End => {
+                    clear(&mut eyes, &mut helper, &hands, &mut rules);
+                    hands.release();
+                    return Ok(());
+                }
                 ToHelper::Input { prompt, at, input } => {
-                    // The viewer can have changed since the line was drawn.
-                    let named = { let o = lock(&orders); rules.open(o.show); line.names(&o.name) };
+                    // The viewer can have changed since the line was drawn, and another window can have come above it.
+                    let named = line.names(&name) && line.raise();
                     if !give(&mut eyes, &mut helper, &mut hands, &mut rules, named, prompt, at, input) {
                         say(FromHelper::Dropped)?;
                     }
                 }
-                _ => rules.seen(),
             }
-            next = input.try_recv().ok();
+            next = orders.try_recv().ok();
         }
     }
 }
@@ -397,6 +382,18 @@ fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut 
             taken
         }
     }
+}
+
+/// Takes back what a viewer typed and didn't send, if its window is still in front on this desktop.
+fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &Hands, rules: &mut Rules) {
+    let look = eyes.look();
+    // Input would go nowhere: Windows gives none to a desktop from a program on another.
+    if look.winlogon != Some(true) {
+        return;
+    }
+    let prompt = if let View::Open { prompt, .. } = helper.look(&look, tick()) { Some(prompt) } else { None };
+    let now = Now { at: tick(), prompt, hits: true, line: true, caps: hands.caps() };
+    hands.send(&rules.clear(&now, |k| hands.down(k)), &Display::default());
 }
 
 fn random() -> u64 {

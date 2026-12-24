@@ -5,7 +5,7 @@ use super::lib::library;
 use super::Result;
 use crate::hid::EXT;
 use crate::host::input::{hid_to_key, to_absolute, to_pixel, KeyCode, PxRect};
-use crate::secure::hands::Event;
+use crate::secure::hands::{undo, Event};
 use crate::secure::helper::Display;
 use crate::secure::wire::{Button, Input};
 use windows::core::BOOL;
@@ -62,21 +62,33 @@ impl Hands {
         vk != 0 && unsafe { (self.user.GetAsyncKeyState)(vk as i32) } < 0
     }
 
-    /// In one call, so nothing gets between them. False: Windows didn't take all of it.
+    /// In one call, so nothing gets between them. False: Windows didn't take all of it. Then nothing stays down.
     pub fn send(&self, events: &[Event], d: &Display) -> bool {
+        let taken = self.put(events, d);
+        if taken < events.len() {
+            self.put(&undo(&events[..taken]), d);
+        }
+        taken >= events.len()
+    }
+
+    fn put(&self, events: &[Event], d: &Display) -> usize {
+        if events.is_empty() {
+            return 0;
+        }
         // SAFETY: no pointers.
         let metric = |m| unsafe { (self.user.GetSystemMetrics)(m) };
         let (left, top) = (metric(SM_XVIRTUALSCREEN), metric(SM_YVIRTUALSCREEN));
         let all = PxRect { left, top, right: left + metric(SM_CXVIRTUALSCREEN), bottom: top + metric(SM_CYVIRTUALSCREEN) };
         let events: Vec<INPUT> = events.iter().map(|e| event(e, d, all)).collect();
         // SAFETY: a list of complete events, its length, and the size of one.
-        events.is_empty() || unsafe { (self.user.SendInput)(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) } as usize == events.len()
+        unsafe { (self.user.SendInput)(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) as usize }
     }
 
     /// After a key press was sent. Windows takes press and release at once, so normally nothing is down any more.
     pub fn sent(&mut self, input: &Input) {
         if let Input::KeyPress { usage, .. } = *input {
-            if self.down(usage) && !self.held.contains(&usage) {
+            self.held = self.held.iter().copied().filter(|k| *k != usage && self.down(*k)).collect();
+            if self.down(usage) {
                 self.held.push(usage);
             }
         }
@@ -91,9 +103,10 @@ impl Hands {
         self.held = held;
     }
 
-    /// The desktop has gone: what was still down there.
-    pub fn take_held(&mut self) -> Vec<u16> {
-        std::mem::take(&mut self.held)
+    /// The desktop has gone: the last key, if it was still down there. Not the ones before it, which would say more
+    /// about a password than the ordinary session needs.
+    pub fn take_held(&mut self) -> Option<u16> {
+        std::mem::take(&mut self.held).pop()
     }
 
     /// Asks a window to close, as a click on its X does.

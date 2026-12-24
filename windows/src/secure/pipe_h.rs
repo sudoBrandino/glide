@@ -52,6 +52,10 @@ pub enum ToHelper {
     DropSeen,
     /// What the viewer is called, for the line at the top of the screen. Comes before `Show`.
     Viewer(Text),
+    /// Another viewer comes: what the one before typed and didn't send must not stay in the field.
+    Clear,
+    /// The same, and then it ends.
+    End,
 }
 
 impl FromHelper {
@@ -126,6 +130,8 @@ impl ToHelper {
             ToHelper::Input { prompt, at, ref input } => Put::new(3).u64(prompt).u64(at).input(input),
             ToHelper::DropSeen => Put::new(4),
             ToHelper::Viewer(name) => Put::new(5).bytes(&name.0),
+            ToHelper::Clear => Put::new(6),
+            ToHelper::End => Put::new(7),
         }
         .0
     }
@@ -138,6 +144,8 @@ impl ToHelper {
             3 => ToHelper::Input { prompt: t.u64(), at: t.u64(), input: t.input()? },
             4 => ToHelper::DropSeen,
             5 => ToHelper::Viewer(Text(t.bytes())),
+            6 => ToHelper::Clear,
+            7 => ToHelper::End,
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -164,7 +172,7 @@ mod tests {
         }
         assert_eq!(Text::new("no room").to_string(), "no room");
         assert_eq!(Text::new(&"é".repeat(300)).to_string(), "é".repeat(100));
-        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken, ToHelper::DropSeen, ToHelper::Viewer(Text::new("Studio Mac")), ToHelper::Input { prompt: 9, at: 7, input: Input::KeyPress { usage: 4, modifiers: 8 } }] {
+        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken, ToHelper::DropSeen, ToHelper::Clear, ToHelper::End, ToHelper::Viewer(Text::new("Studio Mac")), ToHelper::Input { prompt: 9, at: 7, input: Input::KeyPress { usage: 4, modifiers: 8 } }] {
             assert_eq!(ToHelper::decode(&m.encode()), Ok(m));
         }
         for m in [

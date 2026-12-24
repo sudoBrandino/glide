@@ -32,8 +32,9 @@ mod probe {
     use glide::secure::store::List;
     use glide::secure::win::io::{find, who, Access, Conn, Handle, Stop};
     use glide::secure::watch::PastClock;
+    use glide::secure::win::line::measured;
     use glide::secure::win::start::past_the_clock;
-    use glide::secure::win::{BROKER_SID, PIPE_A, PIPE_CLIENT, SYSTEM_SID};
+    use glide::secure::win::{no_reports, BROKER_SID, PIPE_A, PIPE_CLIENT, SYSTEM_SID};
     use glide::secure::wire::{Access as May, Input, ToBroker, ToViewer, MOD_SHIFT};
     use glide::secure::SECURE;
     use std::io::Write;
@@ -110,6 +111,9 @@ mod probe {
             ["process", pid] => process(pid.parse().unwrap()),
             ["memory", pid] => memory(pid.parse().unwrap()),
             ["file", path] => file(path),
+            ["line"] => line(),
+            // Crashes, as the services would or as any other program.
+            ["crash", how, whose] => crash(how, *whose == "ours"),
             // As SYSTEM, from the services' folder: starts this program as the one that presses the key at the clock.
             // As SYSTEM: with the token of each of these processes.
             ["as", broker, pids @ ..] => pids.iter().for_each(|p| copy_handles_as(p.parse().unwrap(), broker.parse().unwrap())),
@@ -275,6 +279,31 @@ mod probe {
             }
             start.elapsed().as_secs() < seconds
         });
+    }
+
+    /// The line at the top of the screen, with Windows' own letters: also where Segoe UI has none.
+    fn line() {
+        let names = ["Mac 1".to_string(), "W".repeat(32), "\u{9F8D}".repeat(32), "\u{1F600}".repeat(32), "\u{FDFD}".repeat(32), "\u{AC00}\u{0645}".repeat(16)];
+        for name in &names {
+            for (width, dpi) in [(640, 96), (800, 144), (1024, 96), (1024, 192), (1280, 288), (1920, 96), (1920, 192), (3840, 288)] {
+                let (text, is, room) = measured(name, width, dpi).unwrap();
+                let whole = text.ends_with("\u{201D} is controlling this screen through Glide") && text.chars().nth(1) == name.chars().next();
+                say(format!("{} {width} at {dpi}: {is} of {room}, {} letters", if whole && is > 0 && is <= room { "fits" } else { "DOESN'T FIT" }, text.chars().count()));
+            }
+        }
+    }
+
+    fn crash(how: &str, ours: bool) {
+        if ours {
+            no_reports();
+        }
+        say("crashes");
+        match how {
+            // SAFETY: none, on purpose.
+            "read" => say(unsafe { std::ptr::read_volatile(8 as *const u8) }),
+            "abort" => std::process::abort(),
+            _ => panic!("{how}?"),
+        }
     }
 
     /// On an American keyboard; digits on the keypad.

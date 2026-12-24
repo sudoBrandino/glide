@@ -15,7 +15,7 @@ use super::pipe_a::{Answer, Ask, Budget, Reader, FIRST_MESSAGE, OTHER_VERSION, P
 use super::pipe_b::{FromService, Tick, ToService, Was};
 use super::store::List;
 use super::wire::{Kind, Screen, Why};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 use x25519_dalek::StaticSecret;
 
@@ -36,10 +36,10 @@ pub enum Act {
     Shut(usize),
     /// Pictures of this session come through this memory from now on. The handle is ours.
     Memory { session: Session, handle: u64 },
-    /// Copy this picture out of it, call `copied`, encode it and call `encoded`.
-    Encode(Picture),
-    /// Encode the latest picture of this window again, as a whole one.
-    Keyframe { session: Session, prompt: u64 },
+    /// Copy this picture out of it, call `copied`, encode it (true: as a whole one) and call `encoded`, or `not_encoded`.
+    Encode(Picture, bool),
+    /// Encode the latest picture of this window again, as a whole one, and call one of the two as well.
+    Keyframe { session: Session, watch: u32, prompt: u64 },
 }
 
 /// A picture in the shared memory, and the connection that it is for.
@@ -88,15 +88,16 @@ pub struct Front {
     places: Vec<Place>,
     numbers: u32,
     /// The next picture of a session, still in the shared memory, and the window that a whole one is wanted of. Both
-    /// wait while the viewer doesn't have the one before.
+    /// wait while the one before is being encoded, or the viewer doesn't have it yet.
     next_picture: BTreeMap<Session, Picture>,
     whole: BTreeMap<Session, u64>,
+    encoding: BTreeSet<Session>,
 }
 
 impl Front {
     pub fn new(identity: StaticSecret, list: List, places: usize) -> Front {
         let places = (0..places).map(|_| Place::Free).collect();
-        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), at_the_screen: None, places, numbers: 0, next_picture: BTreeMap::new(), whole: BTreeMap::new() }
+        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), at_the_screen: None, places, numbers: 0, next_picture: BTreeMap::new(), whole: BTreeMap::new(), encoding: BTreeSet::new() }
     }
 
     /// A program connected at this place. Session and account come from its token. False: it doesn't belong
@@ -296,9 +297,18 @@ impl Front {
     /// A picture was encoded. Meanwhile the connection it was for can have ended: then nobody gets it.
     pub fn encoded(&mut self, p: Picture, keyframe: bool, data: Vec<u8>, now: Instant) -> Vec<Act> {
         let mut acts = vec![];
+        self.encoding.remove(&p.session);
         if self.watches.get(&p.session) == Some(&p.watch) {
             self.broker.frame(p.session, p.prompt, p.size, keyframe, data, now);
         }
+        self.pass_on(&mut acts);
+        acts
+    }
+
+    /// Nothing comes of the last `Encode` or `Keyframe` of this session.
+    pub fn not_encoded(&mut self, session: Session) -> Vec<Act> {
+        let mut acts = vec![];
+        self.encoding.remove(&session);
         self.pass_on(&mut acts);
         acts
     }
@@ -334,25 +344,29 @@ impl Front {
         }
     }
 
-    /// Gives out the next picture where the viewer has the one before.
+    /// Gives out the next picture where the viewer has the one before. One at a time, so that what someone types never
+    /// waits behind more than one.
     fn pictures(&mut self, acts: &mut Vec<Act>) {
-        let (broker, watches) = (&self.broker, &self.watches);
-        self.whole.retain(|session, prompt| {
-            let wait = broker.picture_on_its_way(*session);
-            if !wait {
-                acts.push(Act::Keyframe { session: *session, prompt: *prompt });
-            }
-            wait
-        });
+        let (broker, watches, encoding, whole) = (&self.broker, &self.watches, &mut self.encoding, &mut self.whole);
         self.next_picture.retain(|session, p| {
             if watches.get(session) != Some(&p.watch) {
                 // For the viewer before. The helper waits for this answer.
                 acts.push(Act::Service(ToService::Taken { session: *session, prompt: p.prompt }));
                 return false;
             }
-            let wait = broker.picture_on_its_way(*session);
+            let wait = broker.picture_on_its_way(*session) || encoding.contains(session);
             if !wait {
-                acts.push(Act::Encode(*p));
+                acts.push(Act::Encode(*p, whole.remove(session).is_some_and(|prompt| prompt == p.prompt)));
+                encoding.insert(*session);
+            }
+            wait
+        });
+        whole.retain(|session, prompt| {
+            let wait = broker.picture_on_its_way(*session) || encoding.contains(session);
+            if !wait {
+                let watch = watches.get(session).copied().unwrap_or_default();
+                acts.push(Act::Keyframe { session: *session, watch, prompt: *prompt });
+                encoding.insert(*session);
             }
             wait
         });

@@ -146,6 +146,27 @@ try {
     $sid = [regex]::Match((sc.exe showsid GlideSecureBroker) -join "`n", 'S-1-5-80-[\d-]+').Value
     Check "the broker's SID" ($sid -eq $names[0]) $sid
 
+    # ---- what a crash leaves behind ----
+
+    # Windows is told to keep everything of a program that crashes. The services' programs hold a password for moments.
+    $wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
+    $dumps = "$work\dumps"
+    New-Item "$wer\LocalDumps\secure-probe.exe" -Force | Out-Null
+    New-ItemProperty "$wer\LocalDumps\secure-probe.exe" DumpFolder -PropertyType ExpandString -Value $dumps -Force | Out-Null
+    New-ItemProperty "$wer\LocalDumps\secure-probe.exe" DumpType -PropertyType DWord -Value 2 -Force | Out-Null
+    foreach ($how in 'read', 'abort') {
+        foreach ($whose in 'any', 'ours') {
+            $p = Start-Process "$work\secure-probe.exe" -ArgumentList "$work\crash.txt", 'crash', $how, $whose -PassThru
+            $null = $p.WaitForExit(20000)
+            $null = Wait-For { Get-ChildItem $dumps -Filter "*.$($p.Id).dmp" -ErrorAction SilentlyContinue } $(if ($whose -eq 'any') { 15 } else { 4 })
+            $left = @(Get-ChildItem $dumps -Filter "*.$($p.Id).dmp" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name): $($_.Length) bytes" })
+            Check "a crash ($how) of $(if ($whose -eq 'any') { 'any program leaves its memory in a file' } else { 'one like the services leaves nothing' })" (($left.Count -gt 0) -eq ($whose -eq 'any')) $left
+        }
+    }
+    Remove-Item "$wer\LocalDumps\secure-probe.exe"
+    $r = Probe admin 'line'
+    Check 'the sentence about who controls the screen fits, whatever the name and the display' ($r.Count -eq 48 -and @($r -like 'fits *').Count -eq 48) $r
+
     # ---- files ----
 
     Start-Both
@@ -519,6 +540,7 @@ try {
     $h = (Get-Helper)[0]
     taskkill.exe /f /pid $h.Id | Out-Null
     Check 'the same when it was killed' ((Wait-For { (Get-Helper).Count -eq 1 -and (Get-Helper)[0].Id -ne $h.Id }) -and (Wait-For $shown)) (Peek-Probe $v)
+    Check 'and the viewer heard both times that what it typed may be lost' (@((Peek-Probe $v) -match 'dropped OtherPrompt').Count -eq 2) (Peek-Probe $v)
     # The sign-in screen covers everything, but a second viewer without permission must not get it.
     $v2 = Start-Probe admin 'viewer', '2', '6', "$work\pics"
     $r = Read-Probe $v2
@@ -543,10 +565,30 @@ try {
     Check 'Ctrl+Alt+Del is dropped while Windows lets no service send it' (Wait-For { @((Peek-Probe $v) -match 'dropped OtherPrompt').Count -eq 2 }) (Peek-Probe $v)
     Set-ItemProperty $uac SoftwareSASGeneration 1
     $before = @((Peek-Probe $v) -match ' frame ').Count
-    [IO.File]::WriteAllText("$work\pics\type", '^')
+    # And what is typed before the field is there is dropped as a whole: Enter behind half a password costs an attempt.
+    [IO.File]::WriteAllText("$work\pics\type", "^ab`n")
     Check 'and brings up the password field when Windows does' (Wait-For { @((Peek-Probe $v) -match ' frame ').Count -gt $before }) (Peek-Probe $v)
-    Start-Sleep 3
+    Check 'keys right behind it are dropped' (Wait-For { @((Peek-Probe $v) -match 'dropped OtherPrompt').Count -eq 3 }) (Peek-Probe $v)
+    Start-Sleep 2
     Check 'the PC is still locked' (& $shown) (Peek-Probe $v)
+    # Half a password stays for nobody: neither after the viewer has gone, nor for one that takes its place. If anything
+    # were left, the password below would be wrong.
+    [IO.File]::WriteAllText("$work\pics\type", 'abc')
+    $null = Wait-For { (Peek-Probe $v) -match 'typed 3 keys' }
+    Check 'Caps Lock is off while someone types from away' (-not [Win.Nt]::CapsLock())
+    Start-Sleep 1
+    $v.Process.Kill()
+    Check 'the helper goes with the viewer' (Wait-For { -not (Get-Helper).Count } 5)
+    Check 'and Caps Lock is back' ([Win.Nt]::CapsLock())
+    $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
+    $null = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
+    [IO.File]::WriteAllText("$work\pics\type", 'def')
+    $null = Wait-For { (Peek-Probe $v) -match 'typed 3 keys' }
+    $h = (Get-Helper)[0].Id
+    $before = $v
+    $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
+    Check 'another viewer takes over, with the same helper' ((Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }) -and (Get-Helper)[0].Id -eq $h) (Peek-Probe $v)
+    if (-not $before.Process.HasExited) { $before.Process.Kill() }
     [IO.File]::WriteAllText("$work\pics\type", "$secret`n")
     $good = Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' } 20
     Check 'the password unlocks the PC, with capital letters and digits' $good ((Peek-Probe $v) -notmatch ' frame ')
