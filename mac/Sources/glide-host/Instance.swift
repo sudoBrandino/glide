@@ -363,15 +363,18 @@ enum Instance {
     /// Not when the install script's LaunchAgent starts the host (registering would add a second
     /// job under the same label), and not from a copy outside Applications (the login item would
     /// then point at a download or a translocated copy).
-    static func reviveLoginItemIfNeeded() {
+    /// False when macOS refused it: the login item is off then.
+    static func reviveLoginItemIfNeeded() -> Bool {
         guard launchdLabel == nil, isAppBundle, isInApplications, !isTranslocated, !hasSystemAgent, !hasScriptAgent,
-              loginService.status == .enabled else { return }
+              loginService.status == .enabled else { return true }
         log("login item: on, but not running; registering it again (it starts and takes over from this copy)")
         do {
             try loginService.unregister()
             try loginService.register()
+            return true
         } catch {
             log("login item: re-registering failed: \(error.localizedDescription)")
+            return loginService.status != .notRegistered && loginService.status != .notFound
         }
     }
 

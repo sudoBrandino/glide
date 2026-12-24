@@ -499,7 +499,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         } else if let target = testTarget {
             setupHint.stringValue = ViewerStatusText.setupHint(target: target, status: tailscaleStatus,
                 paired: config.pinnedKey(for: target) != nil,
-                mayPair: ViewerLANGate.mayPair(managedSession: false, policy: ManagedViewer.shared.policy))
+                mayPair: ViewerLANGate.mayPair(managedSession: false, policy: ManagedViewer.shared.policy), type: selectedKind)
         } else {
             setupHint.stringValue = lanBlocked ? "Your organization has turned off direct connections."
                 : items.isEmpty ? "" : "Select a computer to connect to."
@@ -512,6 +512,13 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         if let r = selectedRow, r.supported { return saved(r)?.target }
         guard let ts = tailscaleStatus else { return nil }
         return selectedTailscale?.hostTarget(magicDNSEnabled: ts.magicDNSEnabled)
+    }
+
+    /// What the selected computer is, as far as it's known.
+    private var selectedKind: HostType {
+        if let p = selectedTailscale { return p.os.hostType }
+        let c = selectedRow.flatMap(saved)
+        return ViewerStatusText.kind(of: c, target: c?.target, status: tailscaleStatus)
     }
 
     private func cancelTest() {
@@ -547,8 +554,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
                 return
             }
             self.setupHint.stringValue = reachable
-                ? "TCP port \(target.port) answered on \(target.host). Choose Connect to verify the PC’s identity."
-                : "No response on port \(target.port). " + ViewerStatusText.portHint(target.port)
+                ? "TCP port \(target.port) answered on \(target.host). Choose Connect to verify that it is the right computer."
+                : "No response on port \(target.port). " + ViewerStatusText.portHint(target.port, type: self.selectedKind)
             self.setupHint.toolTip = self.setupHint.stringValue
         }
         connection.stateUpdateHandler = { state in
@@ -590,7 +597,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         let lanBlocked = ManagedViewer.shared.lanBlockedReason
         switch items[i] {
         case let .row(r):
-            var look = ComputerRowLook.saved(r, platform: saved(r)?.platform, lanBlocked: lanBlocked)
+            var look = ComputerRowLook.saved(r, kind: saved(r)?.kind ?? .unknown, lanBlocked: lanBlocked)
             if let online = presence[r.id], lanBlocked == nil {
                 look.subtitle += online ? " · Online on Tailscale" : " · Offline on Tailscale"
                 look.toolTip = look.subtitle
@@ -910,7 +917,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
            config.pinnedKey(for: target) != nil, window.attachedSheet == nil {
             let alert = NSAlert()
             alert.messageText = "Unpair “\(p.displayName)”?"
-            alert.informativeText = "This Mac forgets the PC's key for \(target.display). The next connection pairs again: choose Pair New Mac… on the PC and compare the 6-digit code."
+            alert.informativeText = ViewerStatusText.unpairing(target.display, type: selectedKind)
             alert.addButton(withTitle: "Unpair")
             alert.addButton(withTitle: "Cancel")
             alert.buttons[0].hasDestructiveAction = true
@@ -926,7 +933,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         guard let r = selectedRow, r.paired, window.attachedSheet == nil else { return }
         let alert = NSAlert()
         alert.messageText = "Unpair “\(r.name)”?"
-        alert.informativeText = "This Mac forgets the PC's key for \(r.address). The next connection pairs again: choose Pair New Mac… on the PC and compare the 6-digit code."
+        alert.informativeText = ViewerStatusText.unpairing(r.address, type: selectedKind)
         alert.addButton(withTitle: "Unpair")
         alert.addButton(withTitle: "Cancel")
         alert.buttons[0].hasDestructiveAction = true
@@ -1107,7 +1114,7 @@ final class ConnectionListContentView: NSView {
 struct ComputerRowLook: Equatable {
     enum Tone: Equatable { case normal, good, muted, bad }
 
-    /// SF Symbol for the computer: "pc" for a Windows PC, "desktopcomputer" for a Mac.
+    /// SF Symbol for the computer.
     var symbol: String
     /// What the symbol stands for, for VoiceOver ("Windows PC").
     var kind: String
@@ -1125,10 +1132,12 @@ struct ComputerRowLook: Equatable {
     var dimmed = false
     var toolTip: String?
 
-    static func icon(platform: String?) -> (symbol: String, kind: String) {
-        switch platform?.lowercased() {
-        case "mac", "macos": return ("desktopcomputer", "Mac")
-        default: return ("pc", "Windows PC")
+    static func icon(_ kind: HostType) -> (symbol: String, kind: String) {
+        switch kind {
+        case .mac: return ("desktopcomputer", "Mac")
+        case .windows: return ("pc", "Windows PC")
+        case .linux: return ("terminal", "Linux computer")
+        case .unknown: return ("display", "Computer")
         }
     }
 
@@ -1141,8 +1150,8 @@ struct ComputerRowLook: Equatable {
         }
     }
 
-    static func saved(_ r: ConnectionRow, platform: String?, lanBlocked: String?) -> ComputerRowLook {
-        let (symbol, kind) = Self.icon(platform: platform)
+    static func saved(_ r: ConnectionRow, kind: HostType, lanBlocked: String?) -> ComputerRowLook {
+        let (symbol, kind) = Self.icon(kind)
         var look = ComputerRowLook(symbol: symbol, kind: kind, title: r.name, subtitle: r.address, favorite: r.favorite,
                                    badge: r.status, badgeSymbol: nil, badgeTone: .muted,
                                    detail: lastUsedText(r.lastUsed), detailTone: .muted)
@@ -1194,8 +1203,9 @@ struct ComputerRowLook: Equatable {
     }
 
     static func cloud(_ h: CloudHost) -> ComputerRowLook {
-        let (symbol, kind) = Self.icon(platform: h.platform)
-        let platform = h.platform == "macos" ? "Mac" : h.platform == "windows" ? "PC" : h.platform
+        let type = HostType(name: h.platform)
+        let (symbol, kind) = Self.icon(type)
+        let platform = type == .linux ? "Linux" : type == .unknown ? h.platform : type.noun
         return ComputerRowLook(symbol: symbol, kind: kind, title: h.name, subtitle: "Glide Cloud · \(platform)",
                                badge: h.permissions.summary + (h.approval == .required ? " · asks first" : ""),
                                badgeSymbol: "building.2", badgeTone: .muted,

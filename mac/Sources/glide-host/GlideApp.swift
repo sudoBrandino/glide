@@ -48,6 +48,8 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         log("viewer: this Mac's viewer key is \(GlideHandshake.fingerprint(identity.publicKey.rawRepresentation))")
         // Managed mode (docs/ENTERPRISE.md): enrollment and sign-in from the managed settings.
         ManagedViewer.shared.prepare(identity: identity)
+        // What versions up to 0.9.7 left of removed computers.
+        if var c = try? ViewerStore.load(), c.forgetRemovedDisplays() { ViewerStore.update { _ in } }
         let hosting = Hosting.shared
         hosting.actions = .init(
             openApp: { [weak self] in self?.showList() },
@@ -219,10 +221,12 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             TailscaleCache.shared.refresh()
             return Tailscale.resolveDial(target: target, status: TailscaleCache.shared.current).candidates
         } : nil
+        let saved = config.connections.first { $0.id == connectionID }
+        let kind = ViewerStatusText.kind(of: saved, target: target, status: TailscaleCache.shared.current)
         let s = ViewerSession(target: target, dialCandidates: candidates, connectionID: connectionID, label: label, identity: identity,
                               remap: config.remapModifiers && !options.noRemap, forcePair: forcePair,
                               fullscreen: options.fullscreen || config.startFullScreen, settings: config,
-                              platform: config.connections.first { $0.id == connectionID }?.platform)
+                              platform: saved?.platform, kind: kind)
         start(s, key: key)
     }
 
@@ -239,7 +243,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         let target = ViewerTarget(host: "relay:" + host.id, port: 0)
         let s = ViewerSession(target: target, connectionID: nil, label: CloudText.name(host.name, fallback: "the computer"), identity: identity,
                               remap: cfg.remapModifiers && !options.noRemap, forcePair: false,
-                              fullscreen: options.fullscreen || cfg.startFullScreen, settings: cfg, platform: host.platform, cloud: CloudConnector(host: host, viewOnly: viewOnly))
+                              fullscreen: options.fullscreen || cfg.startFullScreen, settings: cfg, platform: host.platform, kind: HostType(name: host.platform), cloud: CloudConnector(host: host, viewOnly: viewOnly))
         start(s, key: key)
     }
 

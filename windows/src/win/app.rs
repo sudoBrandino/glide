@@ -2771,7 +2771,7 @@ fn forget_host(hwnd: HWND) {
         ui().shared.reconnect.store(true, Ordering::Relaxed);
         close_connection(s, LocalClose::ForgetHost, None);
     }
-    toast(format!("Forgot “{name}” — pair again from the Mac (Pair New Viewer…)"));
+    toast(format!("Forgot “{name}” — to connect again, pair again"));
 }
 
 /// "Open Glide" (tray).

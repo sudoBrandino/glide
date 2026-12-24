@@ -14,6 +14,8 @@ public struct ViewerTarget: Equatable, Hashable, Sendable {
     public static let defaultPort: UInt16 = 7421
     /// A Mac host's default port (PROTOCOL.md conventions).
     public static let macDefaultPort: UInt16 = 7420
+    /// A Linux host's default port (docs/LINUX_HOST.md).
+    public static let linuxDefaultPort: UInt16 = 7422
 
     public init(host: String, port: UInt16) { self.host = host; self.port = port }
 
@@ -58,8 +60,11 @@ public struct ViewerTarget: Equatable, Hashable, Sendable {
 public struct SavedConnection: Codable, Equatable, Sendable {
     public var id: String
     public var name: String
-    /// The host's OS: "windows" or "mac".
+    /// "windows" or "mac": decides the port of an address without one, and so the pin's key. "windows" is
+    /// also what a computer gets that was only typed in: `kind` says what it is.
     public var platform: String
+    /// What the computer said it is, in its last session (PROTOCOL.md §3.8). nil: it never did.
+    public var system: HostType?
     /// `HOST[:PORT]` in one string.
     public var address: String
     public var group: String?
@@ -68,13 +73,13 @@ public struct SavedConnection: Codable, Equatable, Sendable {
     public var lastConnected: String?
 
     public init(id: String = UUID().uuidString, name: String, platform: String = "windows", address: String,
-                group: String? = nil, favorite: Bool = false, lastConnected: String? = nil) {
-        self.id = id; self.name = name; self.platform = platform; self.address = address
+                group: String? = nil, favorite: Bool = false, lastConnected: String? = nil, system: HostType? = nil) {
+        self.id = id; self.name = name; self.platform = platform; self.address = address; self.system = system
         self.group = group; self.favorite = favorite; self.lastConnected = lastConnected
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, platform, address, group, favorite, lastConnected
+        case id, name, platform, system, address, group, favorite, lastConnected
         /// Early drafts kept the port separately; folded into `address` when read.
         case port
     }
@@ -84,6 +89,7 @@ public struct SavedConnection: Codable, Equatable, Sendable {
         let decodedID = try c.decodeIfPresent(String.self, forKey: .id)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? "windows"
+        system = try c.decodeIfPresent(String.self, forKey: .system).map { HostType(name: $0) }
         var addr = try c.decodeIfPresent(String.self, forKey: .address) ?? ""
         // (Parsed with default port 0, an address without an explicit port has port 0.)
         if let port = try c.decodeIfPresent(UInt16.self, forKey: .port), port != 0,
@@ -113,10 +119,19 @@ public struct SavedConnection: Codable, Equatable, Sendable {
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
         try c.encode(platform, forKey: .platform)
+        try c.encodeIfPresent(system?.name, forKey: .system)
         try c.encode(address, forKey: .address)
         try c.encodeIfPresent(group, forKey: .group)
         try c.encode(favorite, forKey: .favorite)
         try c.encodeIfPresent(lastConnected, forKey: .lastConnected)
+    }
+
+    /// What kind of computer it is, as far as this Mac knows. One that was connected to and never said
+    /// is a Windows PC with Glide 0.9.5 or older; one that was only typed in can be anything.
+    public var kind: HostType {
+        if let system { return system }
+        let p = HostType(name: platform)
+        return p == .windows && lastConnected == nil ? .unknown : p
     }
 
     /// The target to dial, with the platform's default port.
@@ -131,10 +146,14 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
     public var name: String
     /// When it was paired (ISO 8601 UTC).
     public var paired: String
+    /// Its names on the local network, for when its address changes (`FindAgain`).
+    public var networkNames: [String]?
+    /// Where it was found the last time when the saved address wasn't its own: tried first.
+    public var foundAt: String?
 
     public init(key: String, name: String, paired: String) { self.key = key; self.name = CloudText.deviceName(name); self.paired = paired }
 
-    enum CodingKeys: String, CodingKey { case key, name, paired }
+    enum CodingKeys: String, CodingKey { case key, name, paired, networkNames, foundAt }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -142,6 +161,8 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
         // Versions up to 0.9.5 saved it as it came.
         name = CloudText.deviceName(try c.decodeIfPresent(String.self, forKey: .name) ?? "")
         paired = try c.decodeIfPresent(String.self, forKey: .paired) ?? ""
+        networkNames = try c.decodeIfPresent([String].self, forKey: .networkNames)
+        foundAt = try c.decodeIfPresent(String.self, forKey: .foundAt)
     }
 
     public var keyData: Data? {
@@ -236,6 +257,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         try c.encode(clipboard, forKey: .clipboard)
         try c.encode(clipboardSecrets, forKey: .clipboardSecrets)
         try c.encode(files, forKey: .files)
+        try c.encode(udpVideo, forKey: .udpVideo)
         try c.encode(lastDisplays, forKey: .lastDisplays)
     }
 
@@ -256,11 +278,32 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         pinnedHosts[t.pinKey] = p
     }
 
+    /// Keeps where the computer pinned for `t` can be found (`FindAgain`). Only for `key`. `dns`: what the
+    /// network calls it; nil: not known (yet), what was known stays.
+    public mutating func rememberPlace(_ t: ViewerTarget, key: Data, hostName: String, dns: String?, peer: String?) {
+        guard var p = pinnedHosts[t.pinKey], p.keyData == key, FindAgain.applies(t.host) else { return }
+        let known = dns ?? p.networkNames?.first { !$0.hasSuffix(".local") }
+        let names = FindAgain.names(hostName: hostName, dns: known)
+        if !names.isEmpty { p.networkNames = names }
+        p.foundAt = FindAgain.foundAt(target: t, peer: peer, before: p.foundAt)
+        if p != pinnedHosts[t.pinKey] { pinnedHosts[t.pinKey] = p }
+    }
+
     /// Removes the pin for `t`. Returns whether there was one.
     @discardableResult
     public mutating func forget(_ t: ViewerTarget) -> Bool {
         lastDisplays[t.pinKey] = nil
         return pinnedHosts.removeValue(forKey: t.pinKey) != nil
+    }
+
+    /// Forgets the displays of computers that are neither saved nor paired. Versions up to 0.9.7 kept
+    /// them when a connection was removed. Returns whether there were any.
+    @discardableResult
+    public mutating func forgetRemovedDisplays() -> Bool {
+        let known = Set(pinnedHosts.keys).union(connections.compactMap { $0.target?.pinKey })
+        let kept = lastDisplays.filter { known.contains($0.key) }
+        defer { lastDisplays = kept }
+        return kept.count != lastDisplays.count
     }
 
     /// The saved connection with this name (case-insensitive).
@@ -288,6 +331,12 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     public mutating func markConnected(id: String?, target t: ViewerTarget, at date: Date) {
         guard let i = connectionIndex(id: id, target: t) else { return }
         connections[i].lastConnected = ViewerConfig.timestamp(date)
+    }
+
+    /// Records what the computer says it is on the matching saved connection (if any).
+    public mutating func markSystem(_ type: HostType, id: String?, target t: ViewerTarget) {
+        guard let i = connectionIndex(id: id, target: t) else { return }
+        connections[i].system = type
     }
 
     @discardableResult

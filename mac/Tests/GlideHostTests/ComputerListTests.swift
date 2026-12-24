@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import GlideCore
 import Testing
 @testable import glide_host
@@ -12,8 +12,9 @@ import Testing
     }
 
     @Test func unpairedWindowsPC() throws {
-        let r = try #require(rows([SavedConnection(name: "Gaming PC", address: "192.168.1.20")]).first)
-        let look = ComputerRowLook.saved(r, platform: "windows", lanBlocked: nil)
+        let pc = SavedConnection(name: "Gaming PC", address: "192.168.1.20", system: .windows)
+        let r = try #require(rows([pc]).first)
+        let look = ComputerRowLook.saved(r, kind: pc.kind, lanBlocked: nil)
         #expect(look.symbol == "pc")
         #expect(look.kind == "Windows PC")
         #expect(look.title == "Gaming PC")
@@ -24,12 +25,20 @@ import Testing
         #expect(!look.dimmed)
     }
 
+    /// Every computer that was typed in got a PC's icon and was called one.
+    @Test func eachKindHasItsIconAndName() {
+        let looks = HostType.allCases.map { ComputerRowLook.icon($0) }
+        #expect(looks.map(\.kind) == ["Computer", "Mac", "Windows PC", "Linux computer"])
+        #expect(Set(looks.map(\.symbol)).count == looks.count)
+        for l in looks { #expect(NSImage(systemSymbolName: l.symbol, accessibilityDescription: nil) != nil) }
+    }
+
     @Test func macFavoriteRecentlyUsed() throws {
         let now = Date()
         let used = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3 * 3600))
         let r = try #require(rows([SavedConnection(name: "Studio", platform: "mac", address: "studio.local", favorite: true,
                                                    lastConnected: used)], now: now).first)
-        let look = ComputerRowLook.saved(r, platform: "mac", lanBlocked: nil)
+        let look = ComputerRowLook.saved(r, kind: .mac, lanBlocked: nil)
         #expect(look.symbol == "desktopcomputer")
         #expect(look.favorite)
         #expect(look.detail == "Last used 3 hours ago")
@@ -37,14 +46,14 @@ import Testing
 
     @Test func unsupportedIsDimmedAndRed() throws {
         let r = try #require(rows([SavedConnection(name: "Box", platform: "linux", address: "box.local")]).first)
-        let look = ComputerRowLook.saved(r, platform: "linux", lanBlocked: nil)
+        let look = ComputerRowLook.saved(r, kind: .linux, lanBlocked: nil)
         #expect(look.badgeTone == .bad)
         #expect(look.dimmed)
     }
 
     @Test func lanBlockedWins() throws {
         let r = try #require(rows([SavedConnection(name: "Gaming PC", address: "192.168.1.20")]).first)
-        let look = ComputerRowLook.saved(r, platform: "windows", lanBlocked: "turned off by your organization")
+        let look = ComputerRowLook.saved(r, kind: .windows, lanBlocked: "turned off by your organization")
         #expect(look.badge == "LAN turned off by your organization")
         #expect(look.badgeTone == .bad)
         #expect(look.dimmed)
@@ -76,7 +85,7 @@ import Testing
         let byIP = PickerContents(config: config, status: status, filter: "100.64.0.22")
         let row = try #require(byIP.saved.first)
         #expect(row.id == pc.id && row.favorite && row.paired)
-        #expect(ComputerRowLook.saved(row, platform: pc.platform, lanBlocked: nil).badge == "Paired with Desk")
+        #expect(ComputerRowLook.saved(row, kind: pc.kind, lanBlocked: nil).badge == "Paired with Desk")
         #expect(byIP.discovered.isEmpty)
         let separate = PickerContents(config: ViewerConfig(connections: [other]), status: status, filter: "")
         #expect(separate.discovered == [peer])

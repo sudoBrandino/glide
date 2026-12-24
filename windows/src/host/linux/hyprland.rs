@@ -23,7 +23,13 @@ fn ask(request: &str) -> Option<String> {
 
 /// The session is locked. None = it didn't say.
 pub fn locked() -> Option<bool> {
-    locked_in(&ask("j/locked")?)
+    lock_answer().ok()
+}
+
+/// The session is locked, or why Hyprland didn't say.
+pub fn lock_answer() -> Result<bool, &'static str> {
+    let answer = ask("j/locked").ok_or("Hyprland doesn't answer whether the screen is locked")?;
+    locked_in(&answer).ok_or("Hyprland's answer doesn't say whether the screen is locked")
 }
 
 /// Hyprland is this desktop.

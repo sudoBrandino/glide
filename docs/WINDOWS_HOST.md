@@ -81,7 +81,7 @@ other can't handle.
 - **Secure desktop:** administrator (UAC) prompts and the lock and sign-in screens can't be seen or
   controlled: that needs a service running as SYSTEM. While the PC shows one, the computer
   that controls it says so instead of leaving a stopped picture, and sends no input
-  ([PROTOCOL.md](PROTOCOL.md) §3.7; the PC and a Mac from 0.9.5, the Windows and Linux viewers after 0.9.7). The picture and input come back by themselves when the desktop does. Before
+  ([PROTOCOL.md](PROTOCOL.md) §3.7; the PC and a Mac from 0.9.5, the Windows and Linux viewers from 0.9.8). The picture and input come back by themselves when the desktop does. Before
   Glide on the PC opens such a prompt itself (**Repair**, USB sharing) while the PC is being
   controlled, it says that someone has to be at the PC.
 - **The clock of the lock screen:** Windows draws it on the normal desktop, so the stream shows it. The
@@ -203,16 +203,18 @@ and `glide-viewer --forget HOST[:PORT]` unpairs from the command line.
 
 **The computer list** (Connection → Computers, ⌘0) lists the saved connections with their address,
 pairing state ("Paired with GAMING-PC", "Not paired yet") and when each was last used, grouped by
-group with favorites first. Type in the search field to filter by name, address or group.
+group with favorites first. Type in the search field to filter by name, address or group. The icon shows
+whether it is a Mac, a Windows PC or a Linux computer. The computer says so when you connect, so one that you
+just added has a neutral icon.
 
 | Action | How | What it does |
 |---|---|---|
 | Connect | Return, double-click, **Connect** | Opens a session window; several can be open at once, and connecting to a computer that already has one brings it forward |
-| Add | **Add…**, Connection → Add Computer… (⌘N) | Name, address, port (blank = 7421), group, favorite |
+| Add | **Add…**, Connection → Add Computer… (⌘N) | Name, address, port (blank = 7421; a Linux computer needs 7422), group, favorite |
 | Edit | **Edit…**, right-click | Same form. A blank name becomes the address; names are unique (case-insensitive) |
 | Duplicate | **Duplicate**, right-click | A copy named "NAME (copy)", never used |
-| Remove | **Remove…**, Delete key, right-click | Asks first. Also forgets the pinned PC key, unless another saved connection uses the same address |
-| Unpair | **Unpair…**, right-click | Asks first. Forgets the pinned PC key; the next connection pairs again with a 6-digit code |
+| Remove | **Remove…**, Delete key, right-click | Asks first. Also forgets the computer's pinned key and the display you last chose on it, unless another saved connection uses the same address |
+| Unpair | **Unpair…**, right-click | Asks first. Forgets the computer's pinned key and the display you last chose on it; the next connection pairs again with a 6-digit code |
 
 These follow the same rules as the computer list in the Windows Glide window. An address that doesn't
 parse, or a connection whose `platform` this viewer doesn't know, is listed but can't be opened.
@@ -251,8 +253,8 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 The names and the order follow the Windows viewer's menu. The menu only lists what works with the
 computer you're connected to: a view-only managed session has nothing about input, and *Send to PC*
-needs a Windows PC. From Glide 0.9.7 on, the other computer says what it is; an older one is taken for
-a PC unless it was saved as a Mac or uses a Mac's port. The limits are for a slow or metered connection. They apply to every session, and are
+needs a Windows PC. From Glide 0.9.7 on, the other computer says what it is, and the Mac remembers it for
+saved computers; an older one is taken for a PC unless it was saved as a Mac or uses a Mac's port. The limits are for a slow or metered connection. They apply to every session, and are
 remembered. They work with a PC on Glide 0.9.4 or earlier too. The Connection and View menus in the
 menu bar have the same items.
 
@@ -334,6 +336,9 @@ you connected stays where it is, and nothing over 16 MiB is sent.
   of the clipboard history, and when the password manager clears it, it's cleared on the other side too.
   It is also taken off the other computer's clipboard when the session ends, when you turn the sync off,
   and when Glide quits there.
+- While one of the two computers is locked, or runs a screen saver that asks for a password, nothing that a
+  program copies on it is sent, also not after unlocking. What you copied before stays on the other
+  computer, and what is copied there still arrives.
 - To keep this PC's clipboard to itself, whoever connects, set `"clipboard": {"enabled": false}` in its
   `host.json`. Files copied on it stay there too.
 - macOS may ask on the Mac whether Glide may paste from other apps. If you say no, copies made on the
@@ -357,8 +362,10 @@ Files and folders go both ways over the session's encrypted connection.
 - The title bar and the connection bar show how far a transfer is. ⌃⌥⇧X cancels it.
 - Nothing is overwritten: a second `a.txt` becomes `a (2).txt`. Every file is checked after it arrives, and
   marked as downloaded from the internet. Glide never opens received files.
-- While the PC is locked, ⌃⌥⇧V gets nothing: what was copied before the lock stays there until someone
-  unlocks the PC. A transfer that already runs goes on, and the PC still takes files.
+- While the PC is locked, or a screen saver that asks for a password runs, the files copied there stay there
+  until someone unlocks the PC: ⌃⌥⇧V gets nothing, and pasting them on a Windows PC doesn't work either. That
+  also goes for a computer that was connected when they were copied. If the PC is locked while files are on their
+  way, the file it is at still arrives, and the next one isn't started. The PC still takes files.
 - Files copied by a program that marks them as private aren't sent, unless `"clipboard":
   {"syncConcealed": true}` is in the PC's `host.json`.
 - To turn it off on the Mac: Settings → General → **Exchange files with the other computer**. On the PC, set
@@ -382,6 +389,8 @@ a Mac.
   has begun can finish after that.
 - The session shows what is being sent, and ⌃⌥⇧X cancels it. After that the PC gets nothing more of those
   files until you copy something again.
+- While the Mac is locked, the PC can't start to paste its files. A paste that runs when the Mac locks goes on
+  until all its files are there.
 - It needs clipboard sync and file exchange on both computers. In a session managed by Glide Cloud, it needs
   control, and both the clipboard and files allowed toward the PC.
 - The PC's limits (`maxTotalBytes`, `maxFiles`) and the Mac's own hold for one copy. A pasted file is marked as
@@ -437,6 +446,21 @@ ordinary keys, and media keys stay with the Mac.
 | Config | `%APPDATA%\Glide\host.json` | `~/Library/Application Support/Glide/viewer.json` |
 | Identity key | `%APPDATA%\Glide\host-identity.dpapi` (DPAPI, current user) | `~/Library/Application Support/Glide/viewer-key` (64 hex chars, mode 0600) |
 | Pins | `host.json` `pairedViewers` | `viewer.json` `pinnedHosts` |
+
+## When a computer's address changes
+
+Routers now and then give a computer a new address. Every viewer (Mac, Windows, Linux) finds a paired
+computer again by itself. After a session it keeps, with the pin, the names that computer has on your
+network: its own name (`studio.local`) and what your router's DNS calls its address (`studio.lan`). If the
+saved address doesn't answer, or another computer has it now, the viewer tries those names. Only the
+pinned key decides that it is the same computer; if none of them leads to it, you see what the saved
+address said, as before. The new address is tried first the next time.
+
+Only for a saved private address (such as `192.168.1.20`) of a computer you have paired with. Tailscale
+addresses don't change, and a name you saved is looked up each time anyway. It can't work when the network
+has no name for the computer: `.local` names don't cross into another subnet, and not every router's DNS
+knows its computers. A computer with letters outside A to Z in its name has no `.local` name here. The
+first session after this update is what fills in the names. Glide announces nothing and scans nothing.
 
 ## Saved connections
 

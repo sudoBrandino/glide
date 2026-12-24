@@ -22,7 +22,7 @@ import GlideCore
 //
 // Files: ~/Library/Application Support/Glide/viewer.json (connections, pinnedHosts,
 // remapModifiers, startFullScreen) and viewer-key (this Mac's identity, 64 hex chars, mode 0600).
-// First connection to a PC: open "Pair New Mac…" on the PC, then compare the 6-digit code shown
+// First connection to a PC: start pairing in Glide there, then compare the 6-digit code shown
 // on both screens. With Accessibility permission, system shortcuts (⌘Tab, ⌘Space) go to the PC
 // while the session window is focused.
 // Session shortcuts are never sent to the PC: ⌃⌥⇧Q disconnect, ⌃⌥⇧F full screen, ⌃⌥⇧K release

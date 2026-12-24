@@ -86,16 +86,16 @@ public enum ViewerShortcut: String, CaseIterable, Sendable {
         switch self {
         case .disconnect: return "End the session and go back to your connections"
         case .toggleFullScreen: return "Enter or leave full screen"
-        case .releaseKeyboard: return "Stop sending keys to the PC (⌘Tab etc. work on the Mac) until you click the session"
+        case .releaseKeyboard: return "Stop sending keys to the other computer (⌘Tab etc. work on the Mac) until you click the session"
         case .reconnect: return "Drop the connection and dial again"
         case .stats: return "Show or hide frame rate, delay and bandwidth"
-        case .refreshPicture: return "Ask the PC for a whole new picture"
+        case .refreshPicture: return "Ask the other computer for a whole new picture"
         case .openMenu: return "Open the session's Controls menu at the pointer"
-        case .nextDisplay: return "Show the PC's next display to the right"
-        case .previousDisplay: return "Show the PC's next display to the left"
+        case .nextDisplay: return "Show the other computer's next display to the right"
+        case .previousDisplay: return "Show the other computer's next display to the left"
         case .relativeMouse: return "For games and 3D apps: hide this Mac's pointer and send only its movement"
-        case .mute: return "Mute the PC's sound on this Mac, or turn it on again"
-        case .getFiles: return "Save the files copied on the PC to this Mac's download folder"
+        case .mute: return "Mute the other computer's sound on this Mac, or turn it on again"
+        case .getFiles: return "Save the files copied on the other computer to this Mac's download folder"
         case .cancelFiles: return "Stop the file transfers of this session"
         }
     }

@@ -5,6 +5,7 @@ import AppKit
 final class ToastView: NSVisualEffectView {
     private let label = NSTextField(wrappingLabelWithString: "")
     private var hideWork: DispatchWorkItem?
+    private(set) var text = ""
 
     init() {
         super.init(frame: .zero)
@@ -38,6 +39,7 @@ final class ToastView: NSVisualEffectView {
     func show(_ text: String, seconds: TimeInterval) {
         label.stringValue = text
         hideWork?.cancel()
+        self.text = text
         isHidden = false
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.15
@@ -56,5 +58,12 @@ final class ToastView: NSVisualEffectView {
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    /// Ends `text` early, if it is what shows.
+    func hide(_ text: String) {
+        guard self.text == text, let work = hideWork else { return }
+        work.perform()
+        work.cancel()
     }
 }

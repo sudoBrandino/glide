@@ -10,13 +10,14 @@
 
 use crate::host::log;
 use crate::host::screen::Screen;
+use crate::lock::Lock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 use windows::core::{s, w, Error, BOOL, PWSTR};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SESSION, WTS_INFO_CLASS, WTS_PROCESS_INFOW, WTS_SESSIONSTATE_LOCK,
+    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SESSION, WTS_INFO_CLASS, WTS_PROCESS_INFOW, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
 };
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
@@ -116,20 +117,48 @@ fn wts() -> Result<Wts, Error> {
     Ok(*WTS.get_or_init(|| f))
 }
 
+/// Whether this PC is locked, for what may be taken from it: its files and its clipboard. A screen saver
+/// that asks for a password counts.
+pub fn lock() -> Lock {
+    // The saver first: if it ends meanwhile, what comes after it is seen below.
+    if super::saver::asks_for_password() {
+        return Lock::Locked;
+    }
+    match screen() {
+        s if s.locked() => Lock::Locked,
+        // A moment ago Windows switched to a screen of its own.
+        Screen::Protected => Lock::Unknown("Windows shows a protected screen, and it isn't clear whether that is the lock screen"),
+        _ => match lock_state() {
+            Some(true) => Lock::Locked,
+            Some(false) => Lock::Open,
+            None => Lock::Unknown("Windows doesn't say whether this PC is locked"),
+        },
+    }
+}
+
 /// Whether this session is locked. If Windows doesn't say, it counts as not locked: a viewer must not
 /// lose its input at the desktop over a question that failed.
 pub(super) fn locked() -> bool {
-    let Ok(wts) = wts() else { return false };
+    lock_state() == Some(true)
+}
+
+/// None: Windows doesn't say whether this session is locked.
+fn lock_state() -> Option<bool> {
+    let wts = wts().ok()?;
     let (mut p, mut len) = (PWSTR::null(), 0u32);
     // SAFETY: no handle means this PC; valid out pointers. The buffer holds `len` bytes and is read
     // only if that is the whole structure, whose level 1 is the only one; then it is freed.
     unsafe {
         if (wts.query)(HANDLE::default(), WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut p, &mut len).ok().is_err() || p.is_null() {
-            return false;
+            return None;
         }
         let info = (len as usize >= std::mem::size_of::<WTSINFOEXW>()).then(|| p.0.cast::<WTSINFOEXW>().read_unaligned());
         (wts.free)(p.0.cast());
-        info.is_some_and(|i| i.Level == 1 && i.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32)
+        match info.filter(|i| i.Level == 1)?.Data.WTSInfoExLevel1.SessionFlags as u32 {
+            WTS_SESSIONSTATE_LOCK => Some(true),
+            WTS_SESSIONSTATE_UNLOCK => Some(false),
+            _ => None,
+        }
     }
 }
 

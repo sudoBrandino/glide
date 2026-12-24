@@ -79,6 +79,7 @@ import Testing
         #expect(SessionMenuState.guessedType(platform: nil, port: 7421) == .windows)
         #expect(SessionMenuState.guessedType(platform: "", port: 7420) == .mac)
         #expect(SessionMenuState.guessedType(platform: "amiga", port: 7421) == .unknown)
+        #expect(SessionMenuState.guessedType(platform: "windows", port: 7421, known: .linux) == .linux)
     }
 
     @Test func reconnectingDisablesWhatNeedsAStream() {
@@ -312,7 +313,7 @@ private final class TestBar {
 
         // The session's window is made here but never shown.
         let session = ViewerSession(target: ViewerTarget(host: "127.0.0.1", port: 7421), connectionID: nil, label: "PC", identity: .init(),
-                                    remap: true, forcePair: false, fullscreen: false, settings: ViewerConfig(), platform: "windows")
+                                    remap: true, forcePair: false, fullscreen: false, settings: ViewerConfig(), platform: "windows", kind: .windows)
         let layers = try #require(session.window.contentView).subviews
         let bar = try #require(layers.firstIndex { $0 is ConnectionBarView }), card = try #require(layers.firstIndex { $0 is SessionCardView })
         #expect(bar > card)

@@ -18,6 +18,26 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ### Added
 
+- When your router gives a paired computer a new address, Glide finds it again by the name it has on your
+  network, on Mac, Windows and Linux. The pairing decides that it is the right one. Nothing to set up:
+  connect once with this version. [How it works](docs/WINDOWS_HOST.md#when-a-computers-address-changes).
+
+### Fixed
+
+- Mac: after you turned "Allow this computer to be controlled" off, quit Glide, and turned it on again, macOS
+  could refuse to start Glide at the next login ("Operation not permitted"). Glide now tries again by itself
+  until macOS accepts it.
+- Mac: Glide also warns in its menu and main window when nothing is set up to start it at login although this
+  Mac may be controlled.
+
+## [0.9.8] - 2026-12-24
+
+Controlling a PC from a Mac gets a steadier picture, because it now travels over UDP, and files copied in Finder
+can be pasted into any folder on the PC. A Linux computer that runs Omarchy can now control your other computers
+too, as a preview. Protocol version 2 is unchanged.
+
+### Added
+
 - Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
   names and contents only when something there pastes them. Needs this version on both computers.
 - Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
@@ -25,8 +45,7 @@ changed for them, not how. Delete empty subsections when the release is cut.
   window with the same bar and menu as on Windows. Tested with a Mac, not yet with a PC.
   [How to use it, and what doesn't work yet](docs/LINUX_HOST.md#control-another-computer).
 - Preview: a Linux computer being controlled takes files and folders, and gives those copied in its file
-  manager. Received ones go to `Glide` in the Downloads folder. While the computer is locked, nobody can fetch
-  them.
+  manager. Received ones go to `Glide` in the Downloads folder.
   [More about files](docs/LINUX_HOST.md#files).
 - Preview: the picture of a Linux computer being controlled travels over UDP too, if the viewer can do that, and
   its bitrate follows what the network can carry. The firewall needs no new rule.
@@ -43,29 +62,39 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Turning clipboard sync off or on during a session works at once on both computers, from a Mac or a PC.
   Before, the computer you control kept sending what was copied there until the next connection, and
   turning it on could mean connecting again. Needs this version on both computers.
-
-### Fixed
-
-- Windows and Linux viewer: when the other computer stops answering, for example because the network is gone,
-  the window says so after 3 seconds. Before, the picture just stood still for up to 15 seconds.
-- Linux computer being controlled: scrolling with a touchpad follows that computer's touchpad settings. On
-  Omarchy, pages in Chrome moved almost four times as far as on a Mac; now it's one and a half times.
-- Linux computer being controlled: a key held down while the viewer disconnects no longer stays pressed. Before,
-  a program there could go on typing the letter.
-- Linux computer being controlled: when the network goes away while a key is held down, that computer releases
-  the key after about 2 seconds. Before, programs could go on typing or deleting for more than half a minute.
-- Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
-- Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
-  message is no longer cut off. Both follow when you change the window's width.
-- Windows viewer: the log says how a session went when you end it by closing the window, too.
-- Controlling a PC: a screen saver no longer gets in the way. Before, it ran on until somebody ended it at the
-  PC. Now it ends when you move the mouse, click or press a key. If it asks for a password, the PC is locked
-  then, as always.
-- Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold
-  up the installation.
 - The log of a PC or Linux computer being controlled (`host.log`) now says once a minute how the picture is
   doing: frames per second, bitrate, delay and what was skipped. At the end it says whether the other
   computer disconnected or the connection was lost.
+
+### Fixed
+
+- When the computer you control stops answering, for example because the network is gone, the window says so after
+  3 seconds. Before, the picture just stood still, for up to 6 seconds on a Mac and 15 on Windows and Linux.
+- Controlling a PC: a screen saver no longer gets in the way. Before, it ran on until somebody ended it at the
+  PC. Now it ends when you move the mouse, click or press a key. If it asks for a password, the PC is locked
+  then, as always.
+- Mac: the computer list says what each computer is. A Linux computer was called a Windows PC, with a
+  PC's icon. A computer you just added is simply a "Computer" until you connect to it for the first time.
+- Mac: when a computer doesn't answer or isn't paired yet, the advice fits a Windows PC, a Mac or a
+  Linux computer and uses the names in today's Glide. Before, it was always about "Glide Host" and the
+  Windows Firewall.
+- Mac: **Remove…** also forgets which of the computer's displays you last chose, with the display's name
+  and serial number. What earlier versions left behind is deleted when Glide starts.
+- Mac, controlling a computer whose lock screen you can see and use, such as one with Linux: Glide tells you
+  that it is the lock screen and that you can unlock it from the Mac.
+- Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold
+  up the installation.
+- Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
+- Windows viewer: when pairing doesn't work, the message now says what to do on a PC or a Linux computer too, not
+  only on a Mac.
+- Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
+  message is no longer cut off. Both follow when you change the window's width.
+- Windows viewer: the log says how a session went when you end it by closing the window, too.
+- Linux computer being controlled: scrolling with a touchpad follows that computer's touchpad settings. On
+  Omarchy, pages in Chrome moved almost four times as far as on a Mac; now it's one and a half times.
+- Linux computer being controlled: a key held down when the connection ends no longer stays pressed. When the
+  network goes away, that computer releases it after about 2 seconds. Before, programs could go on typing or
+  deleting for more than half a minute.
 
 ### Security
 
@@ -75,6 +104,12 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - With passwords included in clipboard sync: when something that isn't sent takes the password's place, for
   example an image that is too large, the password now goes from the other computer's clipboard too. Before,
   it stayed until the next copy.
+- While a computer is locked, or runs a screen saver that asks for a password, a computer that controls it can no
+  longer paste files copied there, even if they were copied before. A file that is on its way then still arrives,
+  the next one isn't started. After unlocking, pasting works again. On Linux this needs Hyprland, as in Omarchy.
+- Text and pictures that a program copies while a computer is locked, or runs a screen saver that asks for a
+  password, now stay on that computer, also after it is unlocked. That goes for both computers. On Linux this
+  needs Hyprland, as in Omarchy.
 
 ## [0.9.7] - 2026-12-24
 
@@ -1514,7 +1549,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.7...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.8...HEAD
+[0.9.8]: https://github.com/sudoBrandino/glide/compare/v0.9.7...v0.9.8
 [0.9.7]: https://github.com/sudoBrandino/glide/compare/v0.9.5...v0.9.7
 [0.9.5]: https://github.com/sudoBrandino/glide/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/sudoBrandino/glide/compare/v0.9.3...v0.9.4

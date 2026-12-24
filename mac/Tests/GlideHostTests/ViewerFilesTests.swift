@@ -81,6 +81,24 @@ import Testing
         #expect(p.audited.map(\.1) == [.init(files: 1, bytes: 12, names: ["album"]), .init(files: 1, bytes: 11, names: ["note.txt"])])
     }
 
+    /// The PC is locked while it sends the first of two files that were asked for.
+    @Test func lockedInTheMiddle() async throws {
+        let p = try Pair()
+        try Data("the second".utf8).write(to: p.url("pc/z.txt"))
+        p.caps(Self.both)
+        var asked = 0
+        p.host.sendItems([p.url("pc/note.txt"), p.url("pc/z.txt")], withheld: {
+            asked += 1  // before the offer, before the first file, before the second
+            return asked > 2 ? "The other computer is locked" : nil
+        })
+        let end = try await p.notice { if case .failed = $0 { return true } else { return false } }
+        #expect(end == .failed("Gaming PC stopped sending files (The other computer is locked)"))
+        #expect(p.text("mac/in/note.txt") == "from the PC", "what arrived stays")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: p.url("mac/in").path).filter { !$0.hasPrefix(".") } == ["note.txt"])
+        #expect(p.audited.map(\.1) == [.init(files: 1, bytes: 11, names: ["note.txt"])])
+        #expect(p.viewer.state?.busy == false)
+    }
+
     @Test func nothingCopiedThere() async throws {
         let p = try Pair()
         p.caps(Self.both)

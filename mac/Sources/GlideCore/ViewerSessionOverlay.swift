@@ -202,6 +202,20 @@ public struct ViewerSessionOverlay: Equatable, Sendable {
     public static let keyboardPillText = "Keyboard released — Click to resume"
 }
 
+/// A host that leaves pings unanswered: the picture stands still. The Windows and Linux viewers say the same.
+public enum ConnectionSilence {
+    /// Seconds without a Pong until the window says so.
+    public static let unsteady = 3.0
+    /// Seconds without a Pong until the viewer gives the connection up.
+    public static let dead = 6.0
+
+    /// The line over the picture after `seconds` without a Pong. nil: nothing to say.
+    public static func text(after seconds: Double, on host: HostType) -> String? {
+        guard seconds >= unsteady else { return nil }
+        return "Connection unsteady: no answer from \(host.theOther) for \(Int(seconds)) s"
+    }
+}
+
 /// What a viewer says while the host shows a screen the stream can't, or that input can't reach.
 public enum HostScreenText {
     public static func title(_ s: HostScreen, on host: HostType = .windows) -> String {
@@ -226,6 +240,18 @@ public enum HostScreenText {
 
     /// Shown but not controllable: one line over the picture.
     public static func viewOnly(_ s: HostScreen, on host: HostType = .windows) -> String { "\(title(s, on: host)). It can only be answered at the \(host.noun)." }
+
+    /// One line over the picture for a screen the stream shows, nil when it needs no words. `control`: this
+    /// session may send input at all.
+    public static func shown(_ state: HostScreenState, on host: HostType, control: Bool) -> String? {
+        let s = state.effective
+        guard s.screen != .desktop, s.access.contains(.shown) else { return nil }
+        if !s.access.contains(.input) { return viewOnly(s.screen, on: host) }
+        guard s.screen == .lock else { return nil }
+        // A Windows PC's own lock screen takes no input from away: nothing invites a password there.
+        let here = control && (host == .mac || host == .linux)
+        return "\(title(.lock, on: host))." + (here ? " Unlock it here as you would there." : "")
+    }
 }
 
 /// The card's titles (the detail line carries the specific reason).
