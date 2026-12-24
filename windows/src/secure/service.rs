@@ -1278,6 +1278,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// A screen saver that comes over the lock screen leaves the letters in its field. Its desktop isn't the clock.
+    #[test]
+    fn another_desktop_over_the_field_doesnt_clean_it() {
+        let (mut s, t) = with(1);
+        helper_at_the_field(&mut s, 6, t);
+        says_clean(&mut s, true, t);
+        press(&mut s, 6, t);
+        s.take_to_helper();
+        for _ in 0..3 {
+            saw(&mut s, View::Unknown, t);
+            look(&mut s, &locked(), t);
+            assert!(!s.take_to_helper().iter().any(|m| matches!(m, ToHelper::Clear { .. })));
+        }
+        s.helper_gone();
+        assert_eq!(s.left_over, [1].into());
+    }
+
     #[test]
     fn input_goes_to_the_window_that_was_found_last() {
         let (mut s, t) = with(1);

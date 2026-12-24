@@ -607,16 +607,30 @@ Glide.
   chosen account stays. *(Seen on Server 2025; on Windows 11 in stage 3.)* Caps Lock comes back at the same time.
   The service gives the helper half a second for this before it ends it.
 
-  The service doesn't rely on time for any of this. For each new viewer it asks the helper with a number, and passes
+  Windows takes the keys at once and draws the empty field some time later. Until then a picture would still show the
+  letters. That is so after an Enter as well, which leaves nothing to clear. So the helper says "clean" only when all of
+  this came together, one after the other, for the same window: its program answers a message without contents, half a
+  second goes by, two pictures at least 0.1 seconds apart are equal, and the program answers again. If one of them
+  fails, the check starts anew, without an end and without more keys. A busy PC gets more time that way, and a
+  program that hangs shows its old field without a change, but doesn't answer. These pictures stay in the helper's own
+  memory. All of it together is a good margin and not proof: Windows doesn't say when a field was drawn again. Each
+  new viewer waits for it, so the first picture comes about 0.7 seconds later.
+
+  The service doesn't rely on time for this. For each new viewer it asks the helper with a number, and passes
   on no picture until the answer to exactly this question says that the field is clean. So a picture that was on its
   way at that moment goes nowhere, although the window has the same number for both viewers. A helper that ends
   answers too, and the next one starts only after that one's process has ended. If the answer was no, or none came
   because the helper hung or crashed after keys had gone to it, the service remembers that for the session. The next
-  helper then starts as if it had typed into whatever is in front, with somebody at the PC a moment ago: its viewer
-  gets nothing until the PC's keyboard has been quiet for a minute and the field has been cleared. A prompt gets
-  Escape then. This ends early when the field itself has gone: neither of Windows' two programs runs in the unlocked
-  session any more, the clock is back (it empties the field; seen on Server 2025), or nobody is signed in there.
-  Without a viewer the service looks every five seconds for that, as long as it remembers something.
+  helper then starts as if it had typed into whatever is in front, and takes the last input in that session, as Windows
+  says it, for somebody's at the PC: its viewer gets nothing until that is a minute ago and the field has been cleared.
+  So a connection that drops again and again doesn't start the minute anew. A prompt gets Escape then. This ends early
+  when the field itself has gone: neither of Windows' two programs runs in the unlocked session any more, the clock is
+  back (it empties the field; seen on Server 2025), or nobody is signed in there. The clock is on the normal desktop,
+  `Default`. Any other one, such as a screen saver's, says nothing about the field. Without a viewer the service looks
+  every five seconds for that, as long as it remembers something.
+
+  If a helper that was told to end is still running after ten seconds, the event log says so: no other one starts
+  until it has ended, and nobody gets a secure screen of this PC until then.
 
   Somebody at the PC may be typing at the same time, and nothing tells their letters from the viewer's in the field.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the

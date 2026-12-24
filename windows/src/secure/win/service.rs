@@ -32,8 +32,23 @@ const ASK_WHO: Duration = Duration::from_secs(5);
 const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// When the service stops, the helper has so long to clear up and end.
 const LAST_WORDS: Duration = Duration::from_millis(1500);
+/// A helper that hasn't ended after so long is stuck in Windows. Then the event log says why no other one starts.
+const STUCK: Duration = Duration::from_secs(10);
 /// So many different reasons why the helper stopped go to the event log, each of them once.
 const REASONS: usize = 16;
+
+/// A helper that was told to end, by its number.
+struct Ending {
+    n: u32,
+    /// When the event log gets a line about it. None: it has one.
+    late: Option<Instant>,
+}
+
+impl Ending {
+    fn new(n: u32) -> Ending {
+        Ending { n, late: Some(Instant::now() + STUCK) }
+    }
+}
 
 /// The folder that the list is kept in. One write at a time, and none after `save_last`: an older list that
 /// was still waiting for its turn would bring a viewer back.
@@ -152,7 +167,7 @@ pub fn run() -> Result<()> {
     let (mut broker, mut next_who) = (false, Instant::now());
     let (mut helper, mut helpers, mut restart, mut said) = (None::<Helper>, 0u32, Restart::default(), BTreeSet::new());
     // The number of the helper that is ending. The next one starts after it: only then is it known what is in the field.
-    let mut ending = None::<u32>;
+    let mut ending = None::<Ending>;
     let mut stopped = |why: String| {
         if said.len() < REASONS && !said.contains(&why) {
             log(SERVICE, &format!("The helper {why}"));
@@ -163,7 +178,8 @@ pub fn run() -> Result<()> {
         let look = (!service.sessions().is_empty()).then_some(next_look);
         let save = service.unsaved().then_some(next_save);
         let who = broker.then_some(next_who);
-        let told = scm::wait(look.into_iter().chain(save).chain(who).min(), || !inbox.is_empty());
+        let late = ending.as_ref().and_then(|e| e.late);
+        let told = scm::wait(look.into_iter().chain(save).chain(who).chain(late).min(), || !inbox.is_empty());
         if told.stop {
             // The last chance for a removal that isn't in the file yet.
             if let Some(list) = service.last_write() {
@@ -173,14 +189,14 @@ pub fn run() -> Result<()> {
             if helper.is_some() {
                 let (last, _) = service.helper_ends();
                 let_go(helper.take(), Some(last));
-                ending = Some(helpers);
+                ending = Some(Ending::new(helpers));
             }
             let until = Instant::now() + LAST_WORDS;
             while ending.is_some() && Instant::now() < until {
                 for e in inbox.take() {
                     match e {
                         Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
-                        Event::Helper(n, None) if ending == Some(n) => ending = None,
+                        Event::Helper(n, None) if ending.as_ref().is_some_and(|e| e.n == n) => ending = None,
                         _ => {}
                     }
                 }
@@ -203,7 +219,7 @@ pub fn run() -> Result<()> {
                     // Its pictures go to one process of the broker.
                     if helper.is_some() {
                         let_go(helper.take(), Some(service.helper_ends().0));
-                        ending = Some(helpers);
+                        ending = Some(Ending::new(helpers));
                     }
                     say.clear();
                     say.push(FromService::Hello { version: VERSION });
@@ -221,7 +237,7 @@ pub fn run() -> Result<()> {
                 }
                 // Also from one that is ending.
                 Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
-                Event::Helper(n, m) if ending == Some(n) => match m {
+                Event::Helper(n, m) if ending.as_ref().is_some_and(|e| e.n == n) => match m {
                     Some(FromHelper::Clean { n, clean }) => service.last_word(n, clean),
                     Some(_) => {}
                     None => ending = None,
@@ -293,11 +309,15 @@ pub fn run() -> Result<()> {
             last_look = Some(Instant::now());
             next_look = Instant::now() + LOOK_EVERY;
         }
+        if let Some(e) = ending.as_mut().filter(|e| e.late.is_some_and(|t| Instant::now() >= t)) {
+            e.late = None;
+            log(SERVICE, "A helper that was told to end is still running. Until it ends, or the PC restarts, no computer can see or use the lock screen and administrator prompts here through Glide.");
+        }
         let need = service.needs_helper();
         if service.helper_hangs(tick()) {
             stopped("didn't answer".into());
             let_go(helper.take(), None);
-            ending = Some(helpers);
+            ending = Some(Ending::new(helpers));
             say.extend(service.helper_gone());
             restart.failed(tick());
         } else if let Some(h) = helper.as_ref().filter(|h| need != Some(h.session)) {
@@ -306,10 +326,10 @@ pub fn run() -> Result<()> {
             }
             let (last, news) = service.helper_ends();
             let_go(helper.take(), Some(last));
-            ending = Some(helpers);
+            ending = Some(Ending::new(helpers));
             say.extend(news);
         }
-        if let (Some(session), None, None, true) = (need, &helper, ending, restart.may(tick())) {
+        if let (Some(session), None, None, true) = (need, &helper, &ending, restart.may(tick())) {
             restart.began(tick());
             helpers = helpers.wrapping_add(1);
             let (n, inbox) = (helpers, inbox.clone());
@@ -330,7 +350,7 @@ pub fn run() -> Result<()> {
         let orders = service.take_to_helper();
         if helper.as_ref().is_some_and(|h| !orders.into_iter().all(|m| h.tell(m))) {
             let_go(helper.take(), None);
-            ending = Some(helpers);
+            ending = Some(Ending::new(helpers));
             say.extend(service.helper_gone());
             restart.failed(tick());
         }

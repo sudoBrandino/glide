@@ -609,10 +609,10 @@ try {
     Check 'and Caps Lock is on, as before' ([Win.Nt]::CapsLock())
     Check 'what was typed from away was cleared each time' (-not ((Get-Log) -match 'may still be in the field'))
 
-    # ---- somebody at the PC types their own password when the viewer's connection ends ----
+    # ---- what the next viewer's first picture shows ----
 
-    # The next viewer could look at them with the eye beside the field. So it gets nothing until nobody has pressed a key
-    # at the PC for a minute, and then the field is empty: otherwise its password would be wrong.
+    # Windows takes the keys that clear the field before it draws the empty field. The next viewer connects right after the
+    # last key of the one before, who has made the letters visible with the eye beside the field.
     rundll32.exe user32.dll,LockWorkStation
     if (-not $v.Process.HasExited) { $v.Process.Kill() }
     function Open-Field([string]$Seconds) {
@@ -624,6 +624,52 @@ try {
         Start-Sleep 2
         $p
     }
+    function Get-LastPicture($P) { [int]([regex]::Matches(((Peek-Probe $P) -join "`n"), ' frame (\d+) of') | Select-Object -Last 1).Groups[1].Value }
+    function Compare-Picture([string]$Folder, [int]$From) { $r = @(Probe admin 'pictures', $Folder, $From); "$r"; [int]("$r" -replace ' pixels differ.*') }
+    # Gives the viewer that came, and leaves what is to be known about its first picture in $first.
+    function Take-Over($From, [string]$Text) {
+        Remove-Item "$work\pics\next" -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory "$work\pics\next" | Out-Null
+        New-Item "$work\pics\next\wait" | Out-Null
+        $p = Start-Probe admin 'viewer', '1', '60', "$work\pics\next"
+        Start-Sleep 1
+        [IO.File]::WriteAllText("$work\pics\type", $Text)
+        $null = Wait-For { (& $shown) -and (Peek-Probe $p) -match 'frame' }
+        # Until the screen has come to rest, after a wrong password too.
+        Start-Sleep 5
+        if (-not $From.Process.HasExited) { $From.Process.Kill() }
+        $p
+    }
+    $before = Open-Field 60
+    $empty = Get-LastPicture $before
+    [IO.File]::WriteAllText("$work\pics\type", "wwwwwwwwwwww`t`n")
+    $null = Wait-For { (Peek-Probe $before) -match 'typed 14 keys' }
+    Start-Sleep 2
+    $r = Compare-Picture "$work\pics" $empty
+    Check 'letters in the field can be told from an empty one' ($r[1] -gt 200) $r[0]
+    # Without another letter: this starts the other viewer.
+    $v = Take-Over $before ''
+    $r = Compare-Picture "$work\pics\next" 1
+    Check 'the first picture of the next viewer shows the empty field' ($r[1] -lt 200) $r[0]
+    # And right after an Enter, which leaves nothing to clear. The screen moves until Windows has said no.
+    if (-not $v.Process.HasExited) { $v.Process.Kill() }
+    $before = Start-Probe admin 'viewer', '1', '60', "$work\pics"
+    $null = Wait-For { (& $shown) -and (Peek-Probe $before) -match 'frame' }
+    $v = Take-Over $before "wwwwwwwwwwww`n"
+    $r = Compare-Picture "$work\pics\next" 1
+    Check 'nor what one sent off just before' ($r[1] -lt 200) $r[0]
+    # Past the message about the wrong one.
+    [IO.File]::WriteAllText("$work\pics\next\type", "`n")
+    Start-Sleep 3
+    [IO.File]::WriteAllText("$work\pics\next\type", "$secret`n")
+    Check 'and then the right password unlocks the PC' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' } 20) ((Peek-Probe $v) -notmatch ' frame ')
+
+    # ---- somebody at the PC types their own password when the viewer's connection ends ----
+
+    # The next viewer could look at them with the eye beside the field. So it gets nothing until nobody has pressed a key
+    # at the PC for a minute, and then the field is empty: otherwise its password would be wrong.
+    rundll32.exe user32.dll,LockWorkStation
+    if (-not $v.Process.HasExited) { $v.Process.Kill() }
     $before = Open-Field 60
     [IO.File]::WriteAllText("$work\pics\type", 'abc')
     $null = Wait-For { (Peek-Probe $before) -match 'typed 3 keys' }

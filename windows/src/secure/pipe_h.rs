@@ -71,7 +71,7 @@ pub enum ToHelper {
     /// What the viewer is called, for the line at the top of the screen. Comes before `Show`.
     Viewer(Text),
     /// Another viewer comes: what the one before typed and didn't send must not stay in the field. The answer is `Clean`
-    /// with the same number.
+    /// with the same number, once the field has been drawn without it. That can take as long as it wants.
     Clear { n: u32, before: Before },
     /// The same with `Known`, and then it ends.
     End(u32),
