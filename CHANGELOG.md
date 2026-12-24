@@ -16,6 +16,21 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
+  `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard and choosing the display, in a window
+  with the same bar and menu as on Windows. So far it has run only against Glide's own test programs, not yet
+  against a real Mac or PC.
+  [How to use it, and what doesn't work yet](docs/LINUX_HOST.md#control-another-computer).
+
+### Fixed
+
+- Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
+- Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
+  message is no longer cut off.
+- Windows viewer: the log says how a session went when you end it by closing the window, too.
+
 ## [0.9.7] - 2026-12-24
 
 The Windows app has a new look, in every window. Controlling a PC from a Mac now has sound, a shared

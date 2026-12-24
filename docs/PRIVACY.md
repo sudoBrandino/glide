@@ -161,7 +161,7 @@ for all users.
 
 ## Linux (preview)
 
-Settings, the computer's key and the pairings are in `~/.config/glide`, readable only by you. Installing the
+Settings, the computer's keys and the pairings are in `~/.config/glide`, readable only by you. Installing the
 package changes nothing else: Glide starts at login and listens (TCP 7422) only after you run `glide host on`,
 until `glide host off`.
 
@@ -171,6 +171,10 @@ yourself. They say when a computer connects, pairs or disconnects, with its name
 the size and frame rate of the picture, the sound format, and what went wrong. When something you copied
 wasn't sent, they give the reason and at most its kind and size. They never say what is on the screen, what you
 type, which keys were held, what the clipboard contains, or the names of files or windows.
+
+`glide connect`, which controls another computer, writes its messages only to the terminal it runs in and keeps
+no log. They say the same kind of things, with a summary of the picture's speed and delays, and follow the same
+limits.
 
 **How long it stays** is up to your journal's settings, not Glide's: usually until the journal reaches its size
 limit (`SystemMaxUse=` in `journald.conf`; Omarchy sets 100 MB) and the oldest entries make room. If Glide
