@@ -16,6 +16,13 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Changed
+
+- Mac, controlling a PC: the picture travels over UDP now, as it already does when a PC controls a Mac, so
+  a lost packet no longer freezes it for a moment. That helps most over Wi-Fi and Tailscale. The bitrate
+  follows what the network can carry, and where UDP doesn't get through, the picture uses TCP as before.
+  Needs this version on both computers.
+
 ### Fixed
 
 - Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold

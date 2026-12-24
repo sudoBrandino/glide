@@ -1127,6 +1127,24 @@ impl Connection {
         })
     }
 
+    /// A connection whose handshake a test did, to a viewer that takes video over UDP.
+    #[cfg(test)]
+    pub(crate) fn after_handshake(stream: TcpStream, sealer: Sealer, opener: Opener) -> Connection {
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        Connection {
+            sender: Sender::new(stream, sealer, WRITE_TIMEOUT).unwrap(),
+            host_name: String::new(),
+            config: VideoConfig { width: 0, height: 0, codec: crate::protocol::Codec::H264, chroma: 0, color: 0, scale: 1.0 },
+            clock: Arc::new(Mutex::new(ClockSync::default())),
+            host_key: [0; 32],
+            paired: false,
+            udp_video: true,
+            reader: Some((reader, opener)),
+            stop: StopFlag::new(),
+            inbound_filter: None,
+        }
+    }
+
     /// Managed session (docs/ENTERPRISE.md §6.3): enforce `perms` on what this viewer sends and
     /// what it accepts. Call before `spawn_receiver`.
     pub fn restrict(&mut self, perms: crate::cloud::Permissions) {
