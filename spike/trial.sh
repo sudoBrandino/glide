@@ -1,54 +1,36 @@
 #!/bin/bash
-# Second trial, two questions: what can another account read through a mount of its own, and what does Finder need?
+# Third trial: Finder's helper asks as root. How little does root need, and does another account gain anything by it?
 cd "$(dirname "$0")" || exit 1
 say() { printf '\n=== %s\n' "$*"; }
-run() { local t=$1 r; shift; perl -e 'alarm shift; exec @ARGV or die' "$t" "$@" 2>&1 | head -8; r=${PIPESTATUS[0]}; printf '   [%s] exit %s\n' "$*" "$r"; }
+run() { local t=$1 r; shift; perl -e 'alarm shift; exec @ARGV or die' "$t" "$@" 2>&1 | head -6; r=${PIPESTATUS[0]}; printf '   [%s] exit %s\n' "$(printf '%s' "$*" | cut -c1-150)" "$r"; }
 say "$(sw_vers -productVersion) $(uname -m), $(id -un)"
-swiftc -O NfsServer.swift main.swift -o nfstest 2>/dev/null || exit 1
-D=$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)glide.XXXX"); mkdir "$D/m"
-./nfstest "$D" > server.log 2>&1 & P=$!; sleep 1
-B=vers=3,ro,nosuid,nodev,soft,intr,nolocks,rsize=131072,readahead=1,port=$D/s,mountport=$D/s,proto=ticotsord
-O=$B,nobrowse,nfc,acregmin=60,acdirmin=60
-run 20 mount_nfs -o "$O" "<$D/s>:/" "$D/m"
-run 5 cat "$D/m/1/hello.txt"
-
-say "another account, through its own mount"
+swiftc -O NfsServer.swift main.swift -o nfstest 2>err.txt || { cat err.txt; exit 1; }
+T=$HOME/Desktop/drop; mkdir -p "$T" "$HOME/plain"; echo hello > "$HOME/plain/hello.txt"
 sudo sysadminctl -addUser glideother -password "$(uuidgen)" 2>&1 | tail -1
-X=/tmp/othermount; sudo -n -u glideother mkdir "$X"
 as() { run 10 sudo -n -u glideother "$@"; }
-as mount_nfs -o "$O" "<$D/s>:/" "$X"; mount | grep "$X"
-look() { as ls -la "$X"; as ls -la "$X/1"; as cat "$X/1/hello.txt"; as stat "$X/1/hello.txt"; as cp "$X/1/big.bin" /tmp/otherbig; }
-echo "-- first look"; look
-echo "-- its owner"; sudo -n chmod 755 "$X" 2>&1; run 10 ls "$X/1"; run 10 cat "$X/1/hello.txt"
-echo "-- after the owner has read there (cached)"; look
-echo "-- root"; run 10 sudo -n ls "$X/1"; run 10 sudo -n cat "$X/1/hello.txt"
-echo "-- the server"; grep -n "user" server.log
-run 20 sudo -n umount -f "$X"
-
-say "Finder: which copies work"
-T=$HOME/Desktop/drop; mkdir -p "$T" "$HOME/plain" "$D/plain"; echo hello > "$HOME/plain/hello.txt"; cp "$HOME/plain/hello.txt" "$D/plain/hello.txt"
-finder() { echo "-- $1"; rm -rf "$T"/*; local b; b=$(date '+%Y-%m-%d %H:%M:%S')
+finder() { echo "-- Finder: $1"; rm -rf "$T"/*; local b; b=$(date '+%Y-%m-%d %H:%M:%S')
   run 60 osascript -e "with timeout of 50 seconds" -e "tell application \"Finder\" to duplicate (POSIX file \"$2\" as alias) to (POSIX file \"$T\" as alias)" -e "end timeout"
-  find "$T" -type f | head -3
-  /usr/bin/log show --start "$b" --style compact --predicate '(process == "Finder" OR process == "DesktopServicesHelper" OR process == "tccd" OR process == "kernel" OR process == "sandboxd") AND (eventMessage CONTAINS[c] "error" OR eventMessage CONTAINS[c] "deny" OR eventMessage CONTAINS "8067" OR eventMessage CONTAINS[c] "nfs")' 2>/dev/null | cut -c1-300 | tail -n +2 | head -14; }
-finder "control: a file in the home folder" "$HOME/plain/hello.txt"
-finder "control: a file in the temporary folder" "$D/plain/hello.txt"
-hdiutil create -quiet -srcfolder "$HOME/plain" -format UDRO "$D/c.dmg"; mkdir "$D/dmg"; hdiutil attach -quiet -nobrowse -readonly -mountpoint "$D/dmg" "$D/c.dmg"
-finder "control: a read-only disk image" "$D/dmg/hello.txt"
-finder "the mount" "$D/m/1/hello.txt"
-finder "the mount, a folder" "$D/m/1/Ordner ü"
-C="$HOME/Library/Caches/glide-m"; V="$HOME/glide-v"; mkdir -p "$C" "$V" "$D/n" "$D/w"
-run 20 mount_nfs -o "$O" "<$D/s>:/" "$C"; finder "mounted in Caches" "$C/1/hello.txt"
-run 20 mount_nfs -o "$O" "<$D/s>:/" "$V"; finder "mounted in the home folder" "$V/1/hello.txt"
-run 20 mount_nfs -o "$B,nfc" "<$D/s>:/" "$D/n"; finder "without nobrowse" "$D/n/1/hello.txt"
-run 20 mount_nfs -o "$B,nobrowse,noowners" "<$D/s>:/" "$D/w"; finder "without nfc" "$D/w/1/hello.txt"
-echo "-- NSFileManager and NSWorkspace"
-cat > fm.swift <<'S'
-import Foundation
-let a = CommandLine.arguments
-do { try FileManager.default.copyItem(atPath: a[1], toPath: a[2]); print("copied") } catch { print("failed: \(error)") }
-S
-swiftc fm.swift -o fm && run 30 ./fm "$D/m/1/hello.txt" "$HOME/fm.txt"
-say "the server"; grep -v "+131072\|number" server.log | tail -60
-for m in "$D/w" "$D/n" "$V" "$C" "$D/m"; do run 20 umount -f "$m"; done; hdiutil detach -quiet "$D/dmg"
-kill $P; rm -rf "$D"
+  find "$T" ! -name .DS_Store -mindepth 1 -exec ls -ld {} + | head -4
+  /usr/bin/log show --start "$b" --style compact --predicate '(process == "Finder" OR process == "DesktopServicesHelper") AND (eventMessage CONTAINS[c] "error" OR eventMessage CONTAINS "errno")' 2>/dev/null | grep -v "cache_delete\|synapse" | cut -c1-260 | tail -n +2 | tail -5; }
+finder "control, the home folder" "$HOME/plain/hello.txt"
+for L in 0 1 2 3; do
+  say "root level $L"
+  D=$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)glide.XXXX"); mkdir "$D/m"
+  O=vers=3,ro,nosuid,nodev,soft,intr,nolocks,rsize=131072,readahead=1,port=$D/s,mountport=$D/s,proto=ticotsord,nobrowse,nfc,acregmin=60,acdirmin=60
+  ROOT_LEVEL=$L ./nfstest "$D" > "server$L.log" 2>&1 & P=$!; sleep 1
+  run 20 mount_nfs -o "$O" "<$D/s>:/" "$D/m"
+  finder "a file" "$D/m/1/hello.txt"
+  if [ -s "$T/hello.txt" ]; then cmp "$T/hello.txt" "$HOME/plain/hello.txt" && echo "same contents"; fi
+  finder "a folder" "$D/m/1/Ordner ü"
+  finder "a file with the downloaded mark" "$D/m/1/marked.txt"; xattr -l "$T/marked.txt" 2>&1 | head -2
+  echo "-- what root asked for until here"; grep -o "root: .*" "server$L.log" | sort | uniq -c
+  X=/tmp/other$L; sudo -n -u glideother mkdir "$X"
+  as mount_nfs -o "$O" "<$D/s>:/" "$X"
+  echo "-- root in the other account's mount, then that account"
+  run 10 sudo -n ls "$X/1"; run 10 sudo -n stat -f %z "$X/1/hello.txt"; run 10 sudo -n cat "$X/1/hello.txt"
+  sudo -n chmod 755 "$X" 2>/dev/null; run 10 cat "$X/1/hello.txt"
+  as ls "$X"; as ls "$X/1"; as stat -f %z "$X/1/hello.txt"; as cat "$X/1/hello.txt"; as cp "$X/1/big.bin" /tmp/otherbig
+  echo "-- the other account in the user's own mount"; as ls "$D/m/1"; as cat "$D/m/1/hello.txt"
+  run 20 sudo -n umount -f "$X"; run 20 umount -f "$D/m"; kill $P; rm -rf "$D"
+done
+say "end"

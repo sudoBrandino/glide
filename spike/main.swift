@@ -88,5 +88,7 @@ let s = try NfsSocket(in: URL(fileURLWithPath: CommandLine.arguments[1]), NfsAns
     let k = "program \(prog) procedure \(proc) from user \(uid.map(String.init) ?? "none")"
     if t.out.withLock({ seen.insert(k).inserted }) { t.log(k) }
 })
+NfsAnswers.note = { t.log($0) }
+t.log("root level \(NfsAnswers.rootLevel)")
 t.log("ready at \(s.path)")
 dispatchMain()

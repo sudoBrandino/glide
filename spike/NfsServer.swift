@@ -66,6 +66,12 @@ final class NfsAnswers: @unchecked Sendable {
     static let nfs: UInt32 = 100_003, mount: UInt32 = 100_005
     static let readMax: UInt32 = 128 << 10
     static let root: UInt64 = 1
+    /// Trial only. What root gets: 0 nothing, 1 attributes and names it already knows, 2 also lists, 3 also contents.
+    static let rootLevel = Int(ProcessInfo.processInfo.environment["ROOT_LEVEL"] ?? "0") ?? 0
+    nonisolated(unsafe) static var note: ((String) -> Void)?
+    static func rootMay(_ proc: UInt32) -> Bool {
+        switch proc { case 1, 3, 4, 18, 19, 20: rootLevel >= 1; case 16, 17: rootLevel >= 2; case 6: rootLevel >= 3; default: false }
+    }
 
     private let files: NfsFiles
     private let uid: UInt32, gid: UInt32
@@ -100,14 +106,15 @@ final class NfsAnswers: @unchecked Sendable {
             guard prog == Self.nfs || prog == Self.mount else { reply(accepted(1)); return true }
             guard vers == 3 else { reply(accepted(2) { $0.u32(3); $0.u32(3) }); return true }
             watch?(prog, proc, flavor == 1 ? try? Self.user(cred) : nil)
-            let who = flavor == 1 ? try? Self.user(cred) : nil, mine = who == uid
+            let who = flavor == 1 ? try? Self.user(cred) : nil, mine = who == uid, rooted = who == 0 && Self.rootMay(proc)
+            if who == 0 && prog == Self.nfs { Self.note?("root: procedure \(proc)") }
             if prog == Self.mount {
                 guard let w = mounting(proc, mine || who == 0) else { reply(accepted(3)); return true }
                 reply(accepted(0) { $0.add(w) })
             } else if proc == 6 {
-                try read(&r, mine) { w in reply(accepted(0) { $0.add(w) }) }
+                try read(&r, mine || rooted) { w in reply(accepted(0) { $0.add(w) }) }
             } else {
-                guard let w = try nfs(proc, &r, mine) else { reply(accepted(3)); return true }
+                guard let w = try nfs(proc, &r, mine || rooted) else { reply(accepted(3)); return true }
                 reply(accepted(0) { $0.add(w) })
             }
         } catch {
