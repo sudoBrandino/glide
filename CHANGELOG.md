@@ -36,6 +36,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
   Homebrew `brew upgrade` and then `glide-setup` once. You don't have to pair again.
 - Mac: `install.sh` checks that macOS will start Glide at the next login, and says so if it won't. If you
   turned Glide off in System Settings, the installer leaves that as it is.
+- Windows viewer: closing the window right after pressing a key no longer hangs for half a second, and the
+  other computer lets go of the key at once.
 
 ### Security
 
