@@ -852,6 +852,8 @@ struct SettingsView: View {
                     case .off:
                         if !Instance.isAppBundle || !Instance.isInApplications || Instance.isTranslocated {
                             note("Move Glide to Applications so it can start at login; until then open it by hand after you log in.")
+                        } else {
+                            note(Hosting.refusedText)
                         }
                     case .onViaScript:
                         note("Started at login by the LaunchAgent the install script set up.")

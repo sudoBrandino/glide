@@ -1,9 +1,8 @@
 //! The Linux half of the host's file transfer (`host::files`): the files copied in a file manager, and
 //! where received ones go.
 
-use super::{clipboard, gnome_clipboard, hyprland, lock};
+use super::{clipboard, gnome_clipboard};
 use crate::host::files::{FileDesk, OnClipboard};
-use crate::host::log;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -31,20 +30,8 @@ impl FileDesk for Desk {
     }
 
     fn locked(&self) -> bool {
-        let ask = || hyprland::locked().or_else(lock::locked_now);
-        locked(super::screen().locked(), hyprland::is_here() || lock::can_tell(), || ask().or_else(ask))
+        super::lock().is_locked("files")
     }
-}
-
-/// Hyprland, GNOME and KDE can always tell, so their silence is no reason to give files away. Other
-/// desktops can't.
-fn locked(screen: bool, can_tell: bool, answer: impl FnOnce() -> Option<bool>) -> bool {
-    screen
-        || can_tell
-            && answer().unwrap_or_else(|| {
-                log("files: the desktop doesn't say whether the screen is locked, so it counts as locked");
-                true
-            })
 }
 
 fn home() -> PathBuf {
@@ -117,19 +104,6 @@ mod tests {
         assert_eq!(listed(b"file:///tmp/%FF")[0].as_os_str().as_encoded_bytes(), b"/tmp/\xff", "a name that isn't UTF-8");
         for none in ["", "# a comment\r\n", "https://example.org/a.png\r\n", "file://elsewhere.example/a", "file:///a%", "file:///a%zz", "file:///a%00b", "file://", "/tmp/x"] {
             assert_eq!(p(none), Vec::<PathBuf>::new(), "{none}");
-        }
-    }
-
-    #[test]
-    fn no_files_while_hyprland_is_locked_or_silent() {
-        for (screen, hyprland, answer, want) in [
-            (true, false, None, true),
-            (false, false, None, false),
-            (false, true, Some(false), false),
-            (false, true, Some(true), true),
-            (false, true, None, true),
-        ] {
-            assert_eq!(locked(screen, hyprland, || answer), want, "{screen} {hyprland} {answer:?}");
         }
     }
 

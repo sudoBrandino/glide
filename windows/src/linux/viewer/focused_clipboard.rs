@@ -7,7 +7,8 @@
 use crate::host::linux::clipboard::{is_own, paste, read, Board, Copied, PNG, READ_LIMIT, TEXT};
 use crate::host::linux::files::FILE_LISTS;
 use crate::host::linux::gnome_clipboard;
-use crate::host::linux::wl::{wait, wait_until, Wake};
+use crate::host::linux::lock::Saw;
+use crate::host::linux::wl::{take_arrived, wait, wait_until, Wake};
 use crate::protocol::CLIPBOARD_MAX_BYTES;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::PipeReader;
@@ -47,6 +48,9 @@ struct State {
     known: Option<Vec<u64>>,
     /// See `Board::unknown`.
     unknown: bool,
+    /// The computer was locked since `known`; and since what was `known` before.
+    locked: bool,
+    was_locked: bool,
     /// With the number of the last event, which taking the clipboard over needs.
     focused: Option<u32>,
     /// Glide's, not on the clipboard yet: the window hasn't had the keyboard since.
@@ -64,6 +68,7 @@ pub struct Focused {
     manager: wl_data_device_manager::WlDataDeviceManager,
     device: wl_data_device::WlDataDevice,
     seat: wl_seat::WlSeat,
+    saw: Option<Saw>,
 }
 
 impl Focused {
@@ -81,7 +86,7 @@ impl Focused {
             let sync = conn.display().sync(&qh, ());
             wait_until(&mut q, &mut st, START, "clipboard", |_| !sync.is_alive())?;
         }
-        Ok(Focused { q, st, conn: conn.clone(), manager, device, seat })
+        Ok(Focused { q, st, conn: conn.clone(), manager, device, seat, saw: Saw::new() })
     }
 
     fn flush(&self) -> Result<(), String> {
@@ -104,13 +109,17 @@ impl Focused {
         if !std::mem::take(&mut self.st.told) {
             return;
         }
+        self.st.locked |= self.saw.as_ref().is_some_and(Saw::locked);
         let types = self.st.types.clone().unwrap_or_default();
         let now = if is_own(&types) { Some(Vec::new()) } else { self.sums(&types) };
         if is_new(self.st.known.as_deref(), now.as_deref()) {
             self.st.changes += 1;
         }
         match now {
-            Some(now) => self.st.known = Some(now),
+            Some(now) => {
+                self.st.known = Some(now);
+                self.st.was_locked = std::mem::take(&mut self.st.locked);
+            }
             None => self.st.unknown = true,
         }
     }
@@ -186,6 +195,16 @@ impl Board for Focused {
 
     fn unknown(&mut self) -> bool {
         std::mem::take(&mut self.st.unknown)
+    }
+
+    fn was_locked(&mut self) -> bool {
+        std::mem::take(&mut self.st.was_locked)
+    }
+
+    fn arrived(&mut self) -> Result<(), String> {
+        take_arrived(&mut self.q, &mut self.st)?;
+        self.look();
+        Ok(())
     }
 
     fn wait(&mut self, wake: &Wake) -> Result<(), String> {

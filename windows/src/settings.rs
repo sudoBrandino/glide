@@ -530,7 +530,7 @@ mod tests {
     use crate::config::PinnedHost;
 
     fn pin(name: &str) -> PinnedHost {
-        PinnedHost { key: "ab".repeat(32), name: name.into(), paired: "2026-11-06T13:05:09Z".into() }
+        PinnedHost { key: "ab".repeat(32), name: name.into(), paired: "2026-11-06T13:05:09Z".into(), ..Default::default() }
     }
 
     fn base() -> Config {

@@ -7,7 +7,7 @@
 //! holds that content.
 
 use super::files::{listed, FILE_LISTS};
-use super::wl::{connect, wait, wait_until, Wake};
+use super::wl::{connect, take_arrived, wait, wait_until, Wake};
 use crate::clipboard::{png_trim, to_wire_text, LocalClip};
 use crate::host::clipboard::{Apply, ClipSync};
 use crate::host::files::OnClipboard;
@@ -56,6 +56,12 @@ pub trait Board: Send {
     fn unknown(&mut self) -> bool {
         false
     }
+    /// This computer was locked since the content before this one, which the desktop reported only now.
+    fn was_locked(&mut self) -> bool {
+        false
+    }
+    /// Takes in what the desktop has reported so far, without waiting.
+    fn arrived(&mut self) -> Result<(), String>;
     /// Waits for a change, a paste or `wake`. Err = the desktop is gone.
     fn wait(&mut self, wake: &Wake) -> Result<(), String>;
 }
@@ -132,6 +138,7 @@ impl Clipboard {
             .spawn(move || {
                 let mut last_error = String::new();
                 loop {
+                    let had = board.is_ok();
                     let e = match &mut board {
                         Ok(b) => match run(b.as_mut(), &s, &w, &mut sync) {
                             Err(e) => e,
@@ -153,6 +160,10 @@ impl Clipboard {
                             break Ok(b);
                         }
                     };
+                    // What was copied meanwhile stays here: GNOME ends this one when it locks.
+                    if let Some(b) = board.as_ref().ok().filter(|_| had) {
+                        sync.locked_meanwhile(marker(b.as_ref()));
+                    }
                 }
             })
             .map_err(|e| format!("thread: {e}"))?;
@@ -383,6 +394,10 @@ impl Board for Link {
         }
         wait(&mut self.q, &mut self.state, IDLE, Some(wake))
     }
+
+    fn arrived(&mut self) -> Result<(), String> {
+        take_arrived(&mut self.q, &mut self.state)
+    }
 }
 
 /// Runs until the session has ended and the clipboard holds nothing of it any more, or the desktop is
@@ -405,7 +420,17 @@ fn run(board: &mut dyn Board, shared: &Shared, wake: &Wake, sync: &mut ClipSync)
             }
             if seen != board.changes() {
                 seen = board.changes();
+                if board.was_locked() && sync.locked_meanwhile(marker(board)) {
+                    continue;
+                }
+                let watch = sync.watch();
                 changed(board, shared, sync)?;
+                if watch.is_some_and(|w| w.was_locked()) {
+                    board.arrived()?;
+                    if sync.locked_meanwhile(marker(board)) {
+                        seen = board.changes();
+                    }
+                }
                 continue; // it may have changed again meanwhile
             }
         }
@@ -443,6 +468,9 @@ fn apply(board: &mut dyn Board, sync: &mut ClipSync, d: ClipboardData, privacy: 
 /// The clipboard's content changed: sends it if the viewer should have it.
 fn changed(board: &dyn Board, shared: &Shared, sync: &mut ClipSync) -> Result<(), String> {
     let marker = marker(board);
+    if !sync.may_look(marker) {
+        return Ok(());
+    }
     let Some(types) = board.types() else {
         sync.emptied(marker);
         return Ok(());
@@ -586,6 +614,58 @@ mod tests {
         assert_eq!(own_marker(&v(&["text/plain", "application/x-glide-copy-x"])), None);
     }
 
+    #[test]
+    fn what_was_copied_while_locked_stays_here_when_it_is_noticed_later() {
+        use crate::host::clipboard::tests::Peer;
+        // A desktop that reports a copy only after the unlocking, as GNOME does to a window.
+        struct Late<'a>(u64, bool, &'a Shared);
+        impl Board for Late<'_> {
+            fn changes(&self) -> u64 {
+                self.0
+            }
+            fn types(&self) -> Option<Vec<String>> {
+                Some(vec![TEXT[0].into()])
+            }
+            fn ask(&self, _: &str) -> Result<PipeReader, String> {
+                let (r, mut w) = std::io::pipe().unwrap();
+                w.write_all(b"new").unwrap();
+                Ok(r)
+            }
+            fn clear(&mut self) -> Result<(), String> {
+                panic!("it isn't Glide's")
+            }
+            fn set(&mut self, _: Vec<String>, _: Copied, _: bool) -> Result<(), String> {
+                panic!("nothing came")
+            }
+            fn stays(&self) -> bool {
+                false
+            }
+            fn was_locked(&mut self) -> bool {
+                self.1
+            }
+            fn arrived(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn wait(&mut self, _: &Wake) -> Result<(), String> {
+                self.2.ended.store(self.0 == 3, Ordering::SeqCst);
+                self.0 = 3;
+                Ok(())
+            }
+        }
+        for (locked, secret) in [(false, false), (true, false), (true, true)] {
+            let (mut sync, mut peer) = Peer::new(true, true, true);
+            sync.start(1);
+            assert!(sync.changed(2, secret));
+            sync.local(LocalClip::Text("copied".into()), secret, 2);
+            peer.got();
+            let shared = Shared::default();
+            run(&mut Late(2, locked, &shared), &shared, &Wake::new().unwrap(), &mut sync).unwrap();
+            let got = peer.got();
+            let cleared = matches!(&got[..], [HostMsg::ClipboardWithPrivacy(_, ClipboardPrivacy::Clear)]);
+            assert_eq!((cleared, got.len()), (secret, if locked && !secret { 0 } else { 1 }), "{locked} {secret}: {got:?}");
+        }
+    }
+
     /// A board where something that can't be read replaces what was there.
     struct Unread<'a>(bool, &'a Shared);
 
@@ -612,6 +692,9 @@ mod tests {
             // Asked a second time: that was all.
             self.1.ended.store(!self.0, Ordering::SeqCst);
             std::mem::take(&mut self.0)
+        }
+        fn arrived(&mut self) -> Result<(), String> {
+            Ok(())
         }
         fn wait(&mut self, _: &Wake) -> Result<(), String> {
             Ok(())

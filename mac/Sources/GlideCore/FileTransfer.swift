@@ -467,6 +467,8 @@ public final class FileOutgoing {
     public var fileCount: Int { files.count }
     /// Files before this one were sent (or skipped by `first`).
     public var filesSent: Int { idx }
+    /// `next` would open another file now.
+    public var startsFile: Bool { fd < 0 && idx < files.count }
     public var offer: FileMessage { .offer(id: id, totalBytes: total, files: files.map(\.entry)) }
 
     /// What has been sent so far: the files whose contents are out completely, and the one that was
@@ -588,8 +590,11 @@ public final class FileTransferEngine: @unchecked Sendable {
     /// Limits the peer accepts (nil: unknown).
     public var peerLimits: FileLimits?
 
-    var pending: [[URL]] = []
+    /// Asked before a transfer is offered and before each of its files: why it may not go on.
+    public typealias Withheld = () -> String?
+    var pending: [(urls: [URL], withheld: Withheld?)] = []
     var out: FileOutgoing?
+    var outWithheld: Withheld?
     /// `out` was reported (`Event.transferred`).
     var outReported = false
     var phase: Phase = .offered
@@ -676,10 +681,12 @@ public final class FileTransferEngine: @unchecked Sendable {
         queue.async { [self] in if !stopped { handleOnQueue(m) } }
     }
 
-    public func sendItems(_ urls: [URL]) {
+    /// `withheld`: for files that the other side asked for (`FilePull`), asked on `queue`. The file that
+    /// is on its way when it gives a reason may finish, the next one isn't started.
+    public func sendItems(_ urls: [URL], withheld: Withheld? = nil) {
         queue.async { [self] in
             guard !stopped, !urls.isEmpty else { return }
-            pending.append(urls)
+            pending.append((urls, withheld))
             startNext()
         }
     }
@@ -820,7 +827,7 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     func startNext() {
         guard out == nil, !stopped, !pending.isEmpty else { return }
-        let urls = pending.removeFirst()
+        let (urls, withheld) = pending.removeFirst()
         guard let peer = peerLimits else {
             onEvent(.failed("\(peerCapitalized) doesn't accept files"))
             return startNext()
@@ -832,11 +839,16 @@ public final class FileTransferEngine: @unchecked Sendable {
         }
         if !c.skipped.isEmpty { onEvent(.info("Skipped \(FileOffers.fileText(c.skipped.count)) (links or special files): \(c.skipped.joined(separator: ", "))")) }
         if c.files.isEmpty { onEvent(.failed("Nothing to send (only empty folders or links)")); return startNext() }
+        if let why = withheld?() {
+            // It was told that an offer follows. There is no transfer yet that could be cancelled.
+            send(.pullResult(status: FileStatus.declined, detail: why), false)
+            return startNext()
+        }
         let id = nextId
         // Bit 30 stays clear: with it set, an id names a paste (§6.7, §6.8).
         nextId = (config.hostRole ? FileMessage.hostIdBit : 0) | max(1, (nextId + 1) & (FileMessage.hostFetchIdBit - 1))
         let o = FileOutgoing(id: id, c)
-        out = o; outReported = false; phase = .offered; acked = 0
+        out = o; outWithheld = withheld; outReported = false; phase = .offered; acked = 0
         publishProgress()
         send(o.offer, false)
         armTimeout(60, "\(config.peer) didn't answer")
@@ -913,6 +925,10 @@ public final class FileTransferEngine: @unchecked Sendable {
                     queue.asyncAfter(deadline: .now() + .milliseconds(3)) { [weak self] in self?.pumpScheduled = false; self?.pump() }
                 }
                 return
+            }
+            if o.startsFile, let why = outWithheld?() {
+                send(.cancel(id: o.id, reason: FileStatus.declined, detail: why), false)
+                return finishOut(.info("the rest wasn't sent: \(why)"))  // nobody here did anything: no notice
             }
             do {
                 guard let m = try o.next() else {

@@ -81,12 +81,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// Dial candidates for the next attempt (Tailscale.resolveDial: maybe the peer's Tailscale
     /// IPv4, then `target`); nil = just `target`.
     private let candidatesProvider: (() -> [ViewerTarget])?
-    /// This attempt's candidates; `target` is always last.
+    /// This attempt's candidates (`FindAgain.candidates`): Tailscale's, where the computer was found the
+    /// last time, `target`, and its names on the network.
     private var dialCandidates: [ViewerTarget] = []
+    /// Which of them is `target`.
+    private var savedIndex = 0
+    /// What to say when none of the names after `target` leads to the computer: `target`'s own failure.
+    private var savedFailure: (() -> Void)?
     /// Which of them this attempt is on.
     private var candidateIndex = 0
-    /// A substituted Tailscale address failed before authenticating: dial only `target` for the
-    /// rest of this session.
+    /// An address tried before `target` failed before authenticating: not tried again in this session.
     private var skipSubstitutes = false
     let connectionID: String?
     /// What the user called it (saved connection name, else the address).
@@ -639,6 +643,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         }
         f.onLog = { viewerLog("files: \($0)") }
         f.beforeListing = { [weak self] list in DispatchQueue.main.async { self?.clipSync?.look(); list() } }
+        f.isLocked = { ScreenLock.isLocked }
         let name = label
         f.onNotice = { [weak self] n in
             switch n {
@@ -892,24 +897,45 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             stop(message: "LAN connections are \(why). Connect through your organization's list instead.")
             return
         }
-        var cands = skipSubstitutes ? [] : (candidatesProvider?() ?? [])
-        if cands.last != target { cands.removeAll { $0 == target }; cands.append(target) }
-        dialCandidates = cands
+        let pin = (try? ViewerStore.load())?.pinnedHosts[target.pinKey]
+        (dialCandidates, savedIndex) = FindAgain.candidates(candidatesProvider?() ?? [], target: target, pin: pin, skipBefore: skipSubstitutes)
+        savedFailure = nil
         connectCandidate(index: 0, gen: gen)
     }
 
-    /// A pre-auth failure (handshake, wrong key, refusal, close, timeout) while on a Tailscale
-    /// address substituted for `target`: not reported (only `target` itself can show "host key
-    /// changed"); remember it and go on with `target`. Returns false when on `target` already.
+    /// A pre-auth failure (handshake, wrong key, refusal, close, timeout) while on an address other than
+    /// `target`: not reported (only `target` itself can show "host key changed"). Before `target`:
+    /// remember it and go on with `target`. After it: go on with the next name. Returns false when on
+    /// `target` itself.
     private func fallBackFromSubstitute(_ gen: Int, _ why: String) -> Bool {
-        guard gen == generation, cloud == nil, phase != .streaming, phase != .stopped,
-              candidateIndex < dialCandidates.count - 1 else { return false }
+        guard gen == generation, cloud == nil, phase != .streaming, phase != .stopped, candidateIndex != savedIndex else { return false }
+        guard candidateIndex < savedIndex else { return lookElsewhere(gen, why, orElse: {}) }
         viewerLog("\(why) via \(dialCandidates[candidateIndex].display); trying \(target.display)")
         skipSubstitutes = true
-        let last = dialCandidates.count - 1
         drop(why)
         phase = .connecting
-        connectCandidate(index: last, gen: generation)
+        connectCandidate(index: savedIndex, gen: generation)
+        return true
+    }
+
+    /// `target` didn't answer, or another computer has its address now, or one of the names didn't lead to
+    /// the computer: dial its next name on the network (`FindAgain`). `orElse`: reports `target`'s failure,
+    /// once no name is left. Returns false when there is nothing to try.
+    private func lookElsewhere(_ gen: Int, _ why: String, orElse report: @escaping () -> Void) -> Bool {
+        guard gen == generation, cloud == nil, candidateIndex >= savedIndex, savedIndex + 1 < dialCandidates.count else { return false }
+        if candidateIndex == savedIndex { savedFailure = report }
+        let next = candidateIndex + 1
+        guard next < dialCandidates.count else {
+            viewerLog("\(why); not found by name")
+            let f = savedFailure
+            savedFailure = nil
+            f?()
+            return true
+        }
+        viewerLog("\(why); looking for it as \(dialCandidates[next].display)")
+        drop(why)
+        phase = .connecting
+        connectCandidate(index: next, gen: generation)
         return true
     }
 
@@ -922,13 +948,13 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         candidateIndex = index
         let cand = dialCandidates[index]
         let viaTS = Tailscale.isTailscaleAddress(cand.host) && cand.host.lowercased() != target.host.lowercased()
-        showBusy(SessionCardText.connecting(label), detail: viaTS ? "via Tailscale (\(cand.host))" : "")
+        showBusy(SessionCardText.connecting(label), detail: index > savedIndex ? "Looking for it as \(cand.host)" : viaTS ? "via Tailscale (\(cand.host))" : "")
         guard let port = NWEndpoint.Port(rawValue: cand.port) else { stop(message: "Bad port \(cand.port)"); return }
         let conn = NWConnection(host: NWEndpoint.Host(cand.host), port: port, using: SecureChannel.tcpParameters())
         attach(conn, gen: gen)
         let ch = channel
         let label = self.label
-        let hasFallback = index + 1 < dialCandidates.count
+        let hasFallback = index < savedIndex
         let isCurrent: () -> Bool = { [weak self] in
             guard let self else { return false }
             return self.generation == gen && self.phase == .connecting && self.channel === ch
@@ -942,7 +968,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 self.channel = nil
                 self.connectCandidate(index: index + 1, gen: gen)
             } else {
-                self.failed(gen, msg + "\n" + ViewerStatusText.portHint(cand.port, type: self.adviceType), retryAfter: nil)
+                let report = { [weak self] in
+                    guard let self else { return }
+                    self.failed(self.generation, msg + "\n" + ViewerStatusText.portHint(cand.port, type: self.adviceType), retryAfter: nil)
+                }
+                if !self.lookElsewhere(gen, msg, orElse: report) { report() }
             }
         }
         conn.stateUpdateHandler = { [weak self] st in
@@ -957,7 +987,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 break
             }
         }
-        if hasFallback {
+        if dialCandidates.count > savedIndex + 1 || hasFallback {
             deadlineWork?.cancel()
             let w = DispatchWorkItem { fallbackOrFail("Timed out connecting to \(cand.display)") }
             deadlineWork = w
@@ -1111,8 +1141,13 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             case SecureChannel.ViewerFailure.hostKeyChanged(_, let presented) where cloud != nil:
                 stop(message: "The computer presented a key (\(GlideHandshake.fingerprint(presented))) that isn't the one Glide Cloud named. Not connecting.")
             case SecureChannel.ViewerFailure.hostKeyChanged(_, let presented):
-                stop(message: ViewerStatusText.hostKeyChanged(host: target.display, presented: presented, type: adviceType))
-                showAlert("Host key changed", ViewerStatusText.hostKeyChanged(host: target.display, presented: presented, type: adviceType))
+                // Often another computer that got the address: the one that is meant may have a new one.
+                let report = { [weak self] in
+                    guard let self else { return }
+                    self.stop(message: ViewerStatusText.hostKeyChanged(host: self.target.display, presented: presented, type: self.adviceType))
+                    self.showAlert("Host key changed", ViewerStatusText.hostKeyChanged(host: self.target.display, presented: presented, type: self.adviceType))
+                }
+                if !lookElsewhere(gen, "Another computer answers at \(target.display)", orElse: report) { report() }
             case SecureChannel.ViewerFailure.hostPairingClosed:
                 failed(gen, ViewerStatusText.pairingClosed(host: label, type: adviceType), retryAfter: 3)
             case SecureChannel.ViewerFailure.hostIsV1:
@@ -1138,6 +1173,21 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 sendHello(ch)
             }
             ch.startReceiving()
+        }
+    }
+
+    /// Keeps where this computer is now and what it is called on the network (`FindAgain`). The lookup of
+    /// the name can be slow: in the background.
+    private func rememberPlace(key: Data, hostName: String) {
+        guard FindAgain.applies(target.host) else { return }
+        let t = target, peer = channel?.connection.currentPath?.remoteEndpoint.flatMap(Session.hostString)
+        ViewerStore.update { $0.rememberPlace(t, key: key, hostName: hostName, dns: nil, peer: peer) }
+        guard let peer, FindAgain.applies(peer) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            guard let dns = FindAgain.reverseLookup(peer) else { return }
+            DispatchQueue.main.async {
+                ViewerStore.update { $0.rememberPlace(t, key: key, hostName: hostName, dns: dns, peer: peer) }
+            }
         }
     }
 
@@ -1270,7 +1320,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 return
             }
             let text = ViewerStatusText.authResult(code, host: label, type: adviceType)
-            if code != .ok, fallBackFromSubstitute(gen, text) { return }
+            // Under one of its names (after `target`) it is the computer itself that said no.
+            if code != .ok, candidateIndex < savedIndex, fallBackFromSubstitute(gen, text) { return }
             if cloud != nil {
                 cloud?.reportError("handshake_failed", "the host refused the session (\(code))")
                 stop(message: "\(label) refused the managed session (\(code)).")
@@ -1300,6 +1351,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                     c.markConnected(id: id, target: t, at: Date())
                     if let key { c.renamePin(t, key: key, name: name) }
                 }
+                if let key { rememberPlace(key: key, hostName: name) }
             }
             viewerLog("connected to '\(name)': \(cfg.width)x\(cfg.height) \(cfg.codec)")
             hasStreamed = true

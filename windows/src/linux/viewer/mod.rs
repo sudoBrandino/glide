@@ -268,7 +268,7 @@ impl Extras for Beside {
         match m {
             // Only hosts that were told that it is on send this; it may have been turned off since.
             HostMsg::ClipboardCaps { formats, max_bytes } if all.current.is_none() => {
-                let mut sync = ClipSync::of_viewer(self.sender.clone(), formats, max_bytes, all.sharing.secrets);
+                let mut sync = ClipSync::of_viewer(self.sender.clone(), Box::new(crate::host::linux::lock), formats, max_bytes, all.sharing.secrets);
                 sync.set_sharing(all.sharing.on, all.sharing.secrets);
                 let window = self.window.clone();
                 all.current = Clipboard::start_on(sync, Box::new(move || open_clipboard(&window)), false).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();

@@ -84,7 +84,7 @@ pub(super) fn write_shortcut_with_args(lnk: PathBuf, target: PathBuf, args: Stri
     .unwrap_or_else(|| Err("shortcut thread failed".into()))
 }
 
-pub(super) fn registry_string(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<String> {
+pub(crate) fn registry_string(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<String> {
     unsafe {
         let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_SUBKEY_WOW6464KEY;
         let mut len = 0;
@@ -100,7 +100,7 @@ pub(super) fn registry_string(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<S
 }
 
 /// A REG_DWORD value (64-bit registry view), or None.
-pub(super) fn registry_dword(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<u32> {
+pub(crate) fn registry_dword(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<u32> {
     unsafe {
         let mut v = 0u32;
         let mut len = std::mem::size_of::<u32>() as u32;

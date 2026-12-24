@@ -177,6 +177,19 @@ impl Sender {
         }
     }
 
+    /// Bulk messages wait until this is dropped.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> impl Drop {
+        struct Hold(Arc<AtomicUsize>);
+        impl Drop for Hold {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.urgent.fetch_add(1, Ordering::SeqCst);
+        Hold(self.urgent.clone())
+    }
+
     /// Close the connection. Never waits for a writer: later sends fail at once, and the socket
     /// is shut down so a blocked write (and the peer) see it.
     pub fn shutdown(&self) {
@@ -931,7 +944,7 @@ pub fn try_substitutes<T>(
                 Ok(v) => return Some(Ok(v)),
                 Err(e) if e.is_final() => return Some(Err(e)),
                 Err(e) => {
-                    eprintln!("{cand} (Tailscale for {target}) failed before authenticating ({e}); using {target} from now on");
+                    eprintln!("{cand} (tried first for {target}) failed before authenticating ({e}); using {target} from now on");
                     *skip_substitute = true;
                 }
             }
@@ -957,6 +970,11 @@ pub fn dial_candidates<T>(
 }
 
 impl Connection {
+    /// The address this session is connected to.
+    pub fn peer(&self) -> Option<std::net::SocketAddr> {
+        self.reader.as_ref().and_then(|(r, _)| r.get_ref().peer_addr().ok())
+    }
+
     /// Connect, handshake (pairing if needed), send `hello`, and wait for `ServerHello`.
     pub fn connect(addr: &str, auth: &Auth, hello: &ClientMsg) -> Result<Connection, ConnectError> {
         Self::from_stream(tcp_connect(addr, Duration::from_secs(5))?, auth, hello)

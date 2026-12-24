@@ -80,6 +80,9 @@ security step.** Decline any pairing prompt you didn't start.
   can't reach anything else on the Mac. Every read is shown in the session with its size and a Cancel
   that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on the
   Mac before controlling a PC you don't trust.
+- **What a clipboard history puts back.** What is copied on a locked computer isn't sent, also not after
+  unlocking (PROTOCOL.md §5). If a clipboard manager there puts such an item on the clipboard again once
+  the computer is unlocked, that is a new copy, and clipboard sync sends it.
 - **A stolen key.** Copying `host-key` or the viewer's `identity.dpapi` (with the user's DPAPI
   secrets) allows impersonation. Unpair (Mac: *Paired Viewers ▸ Remove…*; viewer: *Forget host*)
   and re-pair to rotate.

@@ -16,7 +16,7 @@ pub(crate) mod gnome_clipboard;
 mod hyprland;
 mod inject;
 mod kde;
-mod lock;
+pub(crate) mod lock;
 mod portal;
 mod seat;
 mod sound;
@@ -25,6 +25,7 @@ pub(crate) mod wl;
 
 use super::screen::Screen;
 use super::session::{CursorTask, EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform, VIEWER_SILENT};
+use crate::lock::Lock;
 use crate::net::Sender;
 use crate::protocol::{Codec, HostType, MacDisplay};
 use crate::util::now_us;
@@ -166,6 +167,10 @@ impl Platform for Linux {
         screen_of(seat::shows_someone_else(), || self.lock.locked().or_else(hyprland::locked))
     }
 
+    fn lock(&self) -> crate::lock::Ask {
+        Box::new(lock)
+    }
+
     fn files(&self) -> Option<Arc<dyn crate::host::files::FileDesk>> {
         Some(Arc::new(files::Desk))
     }
@@ -242,9 +247,26 @@ impl CursorTask for Cursor {
     }
 }
 
-/// What this computer shows now, asked without a session.
-fn screen() -> Screen {
-    screen_of(seat::shows_someone_else(), || hyprland::locked().or_else(lock::locked_now))
+/// Whether this computer is locked, for what may be taken from it: its files and its clipboard. The one
+/// place where a desktop answers that.
+pub fn lock() -> Lock {
+    lock_of(seat::shows_someone_else(), || match hyprland::is_here() {
+        true => Some(hyprland::lock_answer().or_else(|_| hyprland::lock_answer())),
+        false => lock::answer(),
+    })
+}
+
+/// Hyprland, GNOME and KDE can always tell, so their silence is no reason to give anything away. Other
+/// desktops can't: None.
+fn lock_of(someone_else: bool, answer: impl FnOnce() -> Option<Result<bool, &'static str>>) -> Lock {
+    if someone_else {
+        return Lock::Locked;
+    }
+    match answer() {
+        None | Some(Ok(false)) => Lock::Open,
+        Some(Ok(true)) => Lock::Locked,
+        Some(Err(why)) => Lock::Unknown(why),
+    }
 }
 
 /// Without an answer about the lock (another desktop), it counts as not locked.
@@ -336,5 +358,20 @@ mod tests {
         for (someone_else, answer, locked) in [(false, Some(true), true), (false, Some(false), false), (false, None, false), (true, Some(false), true), (true, None, true)] {
             assert_eq!(screen_of(someone_else, || answer).locked(), locked, "{someone_else} {answer:?}");
         }
+    }
+
+    #[test]
+    fn nothing_is_taken_while_the_desktop_is_locked_or_silent() {
+        for (someone_else, answer, want) in [
+            (true, None, Lock::Locked),
+            (true, Some(Ok(false)), Lock::Locked),
+            (false, None, Lock::Open),
+            (false, Some(Ok(false)), Lock::Open),
+            (false, Some(Ok(true)), Lock::Locked),
+            (false, Some(Err("no")), Lock::Unknown("no")),
+        ] {
+            assert_eq!(lock_of(someone_else, || answer), want, "{someone_else} {answer:?}");
+        }
+        assert_eq!([Lock::Open, Lock::Locked, Lock::Unknown("no")].map(|l| l.is_locked("files")), [false, true, true]);
     }
 }

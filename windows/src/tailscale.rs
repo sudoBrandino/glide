@@ -1337,7 +1337,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.pinned_hosts.insert(
             "studio-mac.tail9876.ts.net:7420".into(),
-            PinnedHost { key: "ab".repeat(32), name: "Studio Mac".into(), paired: "2026-12-01T00:00:00Z".into() },
+            PinnedHost { key: "ab".repeat(32), name: "Studio Mac".into(), paired: "2026-12-01T00:00:00Z".into(), ..Default::default() },
         );
         let now = UNIX_EPOCH + Duration::from_secs(crate::connections::parse_rfc3339("2026-12-05T14:00:00Z").unwrap() as u64);
         let rows = peer_rows(&st, &cfg, "", true, now);

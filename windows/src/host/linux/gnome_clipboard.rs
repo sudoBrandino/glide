@@ -15,7 +15,7 @@ use crate::protocol::CLIPBOARD_MAX_BYTES;
 use std::cell::Cell;
 use std::io::PipeReader;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -52,7 +52,9 @@ impl Shell {
     pub fn new() -> Result<Shell, String> {
         let bus = Bus::session()?;
         let (path,): (Path,) = bus.call(REMOTE, REMOTE_PATH, REMOTE, "CreateSession", ())?;
-        let seen = Arc::new(Mutex::new(Seen::default()));
+        // The next one goes on counting: `ClipSync` must not take its content for the last one's.
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        let seen = Arc::new(Mutex::new(Seen { changes: OPENED.fetch_add(1 << 32, Ordering::Relaxed), ..Seen::default() }));
         let rule = |signal| MatchRule::new_signal(REMOTE_SESSION, signal).with_path(path.clone());
         let failed = |e: dbus::Error| e.to_string();
         let s = seen.clone();
@@ -160,6 +162,10 @@ impl Board for Shell {
             return Ok(());
         }
         wait_fd(self.bus.socket(), IDLE, wake)
+    }
+
+    fn arrived(&mut self) -> Result<(), String> {
+        self.bus.read()
     }
 }
 

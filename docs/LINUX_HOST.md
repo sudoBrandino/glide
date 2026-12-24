@@ -84,9 +84,10 @@ connection as the picture:
   Nothing is overwritten, every file is checked after it arrives, and Glide never opens one or makes it
   executable. Linux has no mark for downloaded files, so nothing warns you when you open one.
 - **From this PC:** copy them in the file manager here, then paste them on a Windows PC, or press ⌃⌥⇧V on a Mac.
-- **While this PC is locked,** nobody can fetch the files copied here. A computer that was already connected when
-  you copied them can still paste them. On other desktops than Hyprland, GNOME and KDE, Glide can't tell that
-  the screen is locked.
+- **While this PC is locked,** nobody can fetch or paste the files copied here, whenever they were copied. A file
+  that is on its way then still arrives, the next one isn't started. Text and pictures that a program copies
+  here meanwhile aren't sent either, also not after unlocking. On other desktops than Hyprland, GNOME and KDE,
+  Glide can't tell that the screen is locked.
 - **To turn it off,** or to choose another folder, edit `~/.config/glide/host.json` and restart the host with
   `systemctl --user try-restart glide-host`: `"files": {"enabled": false}`, `"files": {"receive": false}` to
   send only, `"files": {"downloadDir": "~/Received"}`.
@@ -123,7 +124,7 @@ the mouse to the middle of the window's upper edge for the bar with the menu, fu
 
 On a Mac, Ctrl acts as Command, so Ctrl+C copies as usual. The menu turns that off. What you copy on one
 computer can be pasted on the other; **Clipboard sync** in the menu turns that off, and
-`--no-clipboard` for one connection.
+`--no-clipboard` for one connection. What a program copies on a computer while it is locked stays there.
 
 **Files and folders:** drag them from a file manager onto the window, or copy them and choose **Files → Send
 files copied here** in the menu. The other computer saves them. Hyprland and Sway don't pass on drags from

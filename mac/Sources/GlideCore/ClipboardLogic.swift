@@ -19,6 +19,73 @@ public func fnv1a64(_ d: Data, seed: UInt64 = 0xcbf2_9ce4_8422_2325) -> UInt64 {
     return h
 }
 
+/// A locked Mac sends nothing of what is copied on it (PROTOCOL.md §5), whichever end of the session it is.
+/// Asked at every poll.
+public struct ClipboardLockGate {
+    public enum Step: Equatable {
+        /// What is there may be looked at and sent.
+        case look
+        /// It stays here for good.
+        case keep
+        /// macOS didn't say whether the Mac is locked: ask at the next poll, and leave the change until then.
+        case ask
+    }
+
+    /// Polls without an answer (about 2 s) after which a Mac counts as locked for the change that waits.
+    public static let tries = 8
+
+    private var wasLocked = false
+    private var unanswered = 0
+
+    public init() {}
+
+    /// `locked`: nil = macOS doesn't say. `changed`: there is something new on the pasteboard. What was
+    /// copied since the last poll stays here too if the Mac was locked then.
+    public mutating func poll(locked: Bool?, changed: Bool) -> Step {
+        guard let locked else {
+            guard changed else { return .look }
+            unanswered += 1
+            guard unanswered > Self.tries else { return .ask }
+            unanswered = 0
+            return .keep
+        }
+        unanswered = 0
+        defer { wasLocked = locked }
+        return changed && (locked || wasLocked) ? .keep : .look
+    }
+}
+
+/// Asks while the pasteboard is being read, which macOS can hold up for as long as it asks the user for
+/// permission. The next look comes only afterwards, and the Mac may have been locked and unlocked by then.
+public final class ClipboardLockWatch: @unchecked Sendable {
+    private let every: TimeInterval
+    private let ask: () -> Bool?
+    private let state = NSLock()
+    private var over = false, locked = false
+
+    /// `ask` is called on another thread. nil = macOS doesn't say.
+    public init(every: TimeInterval = 0.25, ask: @escaping () -> Bool?) {
+        (self.every, self.ask) = (every, ask)
+        next()
+    }
+
+    private func next() {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + every) { [self] in
+            guard !state.withLock({ over }) else { return }
+            if ask() == true { return state.withLock { locked = true } }
+            next()
+        }
+    }
+
+    /// The reading is over. true = the Mac was locked meanwhile.
+    public func end() -> Bool {
+        state.withLock {
+            over = true
+            return locked
+        }
+    }
+}
+
 /// Echo suppression (PROTOCOL.md §5): a change marker for our own writes plus a hash of the last
 /// content sent or applied. Not thread-safe; use it from one queue (the host uses the main thread).
 public struct ClipboardEchoGuard {
@@ -47,6 +114,9 @@ public struct ClipboardEchoGuard {
 
     /// Record the marker as of session start (the current clipboard is not sent).
     public mutating func baseline(marker: Int) { lastMarker = marker }
+
+    /// What `changed` would say, without taking note of it.
+    public func isNews(marker: Int) -> Bool { marker != lastMarker && marker != ownMarker }
 
     /// Called on every poll with the OS change marker. True when the clipboard changed since the
     /// last call and the change is not our own `didApply` write.

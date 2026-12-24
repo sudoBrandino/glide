@@ -58,7 +58,7 @@ impl Lock {
             *w = None;
         }
         if w.is_none() {
-            *w = watch(saver).ok();
+            *w = watch(saver, false).ok();
         }
         w.as_ref().map(|(_, on)| on.load(Ordering::SeqCst))
     }
@@ -93,31 +93,59 @@ impl Lock {
     }
 }
 
-/// The same without a session.
-pub fn locked_now() -> Option<bool> {
-    let bus = Bus::session().ok()?;
-    let saver = [GNOME, KDE].into_iter().find(|s| bus.has(s.0))?;
-    Lock { saver: Some(saver), ..Lock::default() }.locked()
+/// The same without a session. None = neither GNOME nor KDE runs here. Err = it runs, but doesn't say.
+pub fn answer() -> Option<Result<bool, &'static str>> {
+    // Either was here once: then a session bus that is out of reach is no answer.
+    static HERE: AtomicBool = AtomicBool::new(false);
+    let saver = Bus::session().ok().and_then(|b| here(&b));
+    if saver.is_some() {
+        HERE.store(true, Ordering::Relaxed);
+    }
+    if !HERE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let locked = saver.and_then(|s| Lock { saver: Some(s), ..Lock::default() }.locked());
+    Some(locked.ok_or("the desktop doesn't say whether the screen is locked"))
 }
 
-/// GNOME or KDE runs here, which can tell.
-pub fn can_tell() -> bool {
-    Bus::session().is_ok_and(|bus| [GNOME, KDE].iter().any(|s| bus.has(s.0)))
+/// The screen saver that locks this desktop. GNOME starts the program behind the name only when somebody
+/// asks it, and KDE's name belongs to other programs on other desktops.
+fn here(bus: &Bus) -> Option<Saver> {
+    [("org.gnome.Shell", GNOME), ("org.kde.screensaver", KDE)].into_iter().find(|(name, _)| bus.has(name)).map(|(_, s)| s)
 }
 
-fn watch(Saver(name, path): Saver) -> Result<(Bus, Arc<AtomicBool>), String> {
+/// Notices that GNOME's screen saver was on, also when it is over: for a clipboard that only looks now and
+/// then. It counts as locked, with a password or without: afterwards nobody can tell.
+pub struct Saw(Bus, Arc<AtomicBool>);
+
+impl Saw {
+    /// None = another desktop.
+    pub fn new() -> Option<Saw> {
+        let saver = here(&Bus::session().ok()?).filter(|s| *s == GNOME)?;
+        let (bus, on) = watch(saver, true).inspect_err(|e| crate::host::log(&format!("clipboard: {e}"))).ok()?;
+        Some(Saw(bus, on))
+    }
+
+    /// Since this was asked last. Also when GNOME can't be heard any more.
+    pub fn locked(&self) -> bool {
+        self.0.read().is_err() || !self.0.0.channel().is_connected() || self.1.swap(false, Ordering::SeqCst)
+    }
+}
+
+/// The connection, and whether the screen saver is on. `ever`: once it was, that stays.
+fn watch(Saver(name, path): Saver, ever: bool) -> Result<(Bus, Arc<AtomicBool>), String> {
     let bus = Bus::session()?;
     let on = Arc::new(AtomicBool::new(false));
     let o = on.clone();
     let rule = MatchRule::new_signal(name, "ActiveChanged").with_path(Path::new(path)?);
     bus.0
         .add_match(rule, move |(now,): (bool,), _, _| {
-            o.store(now, Ordering::SeqCst);
+            o.store(now || ever && o.load(Ordering::SeqCst), Ordering::SeqCst);
             true
         })
         .map_err(|e| e.to_string())?;
     let (now,): (bool,) = bus.call(name, path, name, "GetActive", ())?;
-    on.store(now, Ordering::SeqCst);
+    on.fetch_or(now, Ordering::SeqCst);
     Ok((bus, on))
 }
 

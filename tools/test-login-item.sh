@@ -42,8 +42,28 @@ app_state() { "$1/Contents/MacOS/glide-host" --login-item status | sed -n 's/^ap
 job_path() { launchctl print "$DOMAIN/$LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*path = //p' | head -n 1; }
 show() { echo "     $1: app says $(app_state "$2"), plist $( [[ -f "$3" ]] && "$T/legacy" "$3" || echo none ), job from $(job_path)"; }
 # macOS notices a changed folder a moment later.
-becomes() { # becomes PLIST STATUS
-  for _ in $(seq 1 50); do [[ "$("$T/legacy" "$1")" == "$2" ]] && return 0; sleep 0.2; done
+becomes() { # becomes PLIST STATUS; says what macOS reported instead
+  local now="" seen=""
+  for _ in $(seq 1 50); do
+    now="$("$T/legacy" "$1")"
+    [[ "$now" == "$2" ]] && return 0
+    [[ "$seen" == *"$now" ]] || seen="${seen:+$seen, then }$now"
+    sleep 0.2
+  done
+  echo "     macOS reported $seen, not $2"
+  return 1
+}
+# Turns a LaunchAgent off in macOS's record, as the installers of 0.5.0 to 0.9.6 did by accident. Only
+# prepares a test: macOS may still be going through the folder, and once turned the entry on again
+# meanwhile. Then it is turned off again, and the log says so.
+turn_off() { # turn_off APP PLIST
+  local try=""
+  for try in 1 2 3; do
+    # It can say that it isn't allowed to, and turn the entry off all the same.
+    "$1/Contents/MacOS/glide-host" --login-item unregister 2>&1 | sed 's/^/     /' || true
+    if becomes "$2" 0 && sleep 3 && [[ "$("$T/legacy" "$2")" == 0 ]]; then return 0; fi
+    echo "     off didn't last (try $try): macOS reports $("$T/legacy" "$2")"
+  done
   return 1
 }
 # Makes macOS go through ~/Library/LaunchAgents once more, as it does at a login: until then it may
@@ -190,8 +210,7 @@ check "  macOS starts Glide at login" starts_at_login "$AGENT"
 check "an update whose scripts run right after its files are there" pkg "$V1" 0
 show "after it" "$SYSAPP" "$AGENT"
 check "  macOS starts Glide at login" starts_at_login "$AGENT"
-"$SYSAPP/Contents/MacOS/glide-host" --login-item unregister >/dev/null || true
-check "turned off, as the .pkg of 0.5.0 to 0.9.6 can do" becomes "$AGENT" 0
+check "turned off, as the .pkg of 0.5.0 to 0.9.6 can do" turn_off "$SYSAPP" "$AGENT"
 check "an update" pkg "$V3"
 show "after it" "$SYSAPP" "$AGENT"
 check "  macOS starts Glide at login again" starts_at_login "$AGENT"
@@ -253,15 +272,14 @@ check "the next version" install_app "$V2"
 check "  macOS starts Glide at login" starts_at_login "$PLIST"
 
 echo "== turned off by an earlier installer (0.5.0 to 0.9.6)"
-"$APP/Contents/MacOS/glide-host" --login-item unregister || true
-show "after --login-item unregister" "$APP" "$PLIST"
-check "that call turns the LaunchAgent off" becomes "$PLIST" 0
+check "--login-item unregister turns the LaunchAgent off" turn_off "$APP" "$PLIST"
 check "the same version again" install_app "$V2"
 if [[ "$("$T/legacy" "$PLIST")" == 0 ]]; then
   check "  says that Glide won't start at login" grep -q "macOS won't start it at your next login" "$T/out"
+else
+  echo "NOT TESTED: the warning about the next login (macOS reports $("$T/legacy" "$PLIST") now)"
 fi
-"$APP/Contents/MacOS/glide-host" --login-item unregister >/dev/null || true
-becomes "$PLIST" 0 || true
+check "off once more" turn_off "$APP" "$PLIST"
 check "the next version" install_app "$V3"
 check "  no warning about the next login" no_warning
 show "after it" "$APP" "$PLIST"

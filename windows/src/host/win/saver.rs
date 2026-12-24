@@ -6,16 +6,18 @@
 use super::desktop::locked;
 use crate::host::input::Front;
 use crate::host::log;
+use crate::win::setup::{registry_dword, registry_string};
 use std::time::{Duration, Instant};
-use windows::core::Error;
+use windows::core::{w, Error, BOOL};
 use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS,
     DESKTOP_JOURNALPLAYBACK, DESKTOP_READOBJECTS, HDESK, UOI_NAME,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_F24};
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SystemParametersInfoW, SPI_GETSCREENSAVESECURE};
 
 const SAVER: &str = "Screen-saver";
 const NORMAL: &str = "Default";
@@ -52,6 +54,29 @@ pub fn settled() -> Front {
         std::thread::sleep(FORGETS);
     }
     front()
+}
+
+/// A screen saver is running that asks for a password. The PC is as good as locked then, but Windows
+/// calls it locked only once the saver has ended.
+pub fn asks_for_password() -> bool {
+    // One that can't be opened isn't a saver's: `desktop::screen` says what it is.
+    let Ok(d) = Desktop::with_input(DESKTOP_READOBJECTS) else { return false };
+    d.name().map_or(true, |n| n == SAVER && is_secure())
+}
+
+/// Whether Windows asks for the password after a screen saver. If it doesn't say, or if the setting,
+/// the user's registry and the organization's rules don't agree, it does.
+fn is_secure() -> bool {
+    let mut asks = BOOL(0);
+    // SAFETY: this setting is written to a BOOL.
+    let known = unsafe { SystemParametersInfoW(SPI_GETSCREENSAVESECURE, 0, Some((&mut asks as *mut BOOL).cast()), Default::default()) }.is_ok();
+    let on = |key| registry_string(HKEY_CURRENT_USER, key, w!("ScreenSaverIsSecure")).is_some_and(|v| v.trim() == "1");
+    !known
+        || asks.as_bool()
+        || on(w!("Control Panel\\Desktop"))
+        || on(w!("Software\\Policies\\Microsoft\\Windows\\Control Panel\\Desktop"))
+        // The organization locks PCs that nobody uses.
+        || registry_dword(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System"), w!("InactivityTimeoutSecs")).is_some_and(|s| s > 0)
 }
 
 /// Ends the screen saver that is running, for a viewer that used the mouse or keyboard. Returns at
@@ -209,6 +234,11 @@ mod tests {
         (unsafe { GetAsyncKeyState(i32::from(vk.0)) }) as u16 & 0x8000 != 0
     }
 
+    /// Nobody may fetch the files copied on this PC now.
+    fn files_stay() -> bool {
+        crate::host::files::FileDesk::locked(&crate::host::win::files::Desk)
+    }
+
     fn injector() -> Injector {
         Injector::new(PxRect { left: 0, top: 0, right: 800, bottom: 600 })
     }
@@ -356,6 +386,7 @@ mod tests {
             inj.retry_due();
             std::thread::sleep(Duration::from_secs(1));
             assert_eq!(front(), Front::ScreenSaver, "it goes on");
+            assert!(!files_stay(), "this one asks for no password");
             let t = Instant::now();
             inj.handle(&ev);
             assert!(becomes(Front::Desktop), "{ev:?} ended it: {:?}", front());
@@ -443,8 +474,11 @@ mod tests {
         assert!(!locked());
 
         inj.handle(&key(F13, true));
+        assert!(!files_stay());
         start(BLANK, true);
+        assert!(!locked() && files_stay(), "Windows doesn't call it locked yet");
         std::thread::sleep(Duration::from_secs(8));
+        assert!(!locked() && files_stay());
         inj.handle(&key(F14, true));
         assert!(within(Duration::from_secs(10), || screen().locked()), "{:?}", screen());
         // The viewer types on: nothing reaches the lock screen's clock.
@@ -454,6 +488,7 @@ mod tests {
             assert_ne!(front(), Front::Desktop, "never open in between");
             std::thread::sleep(Duration::from_millis(50));
         }
+        assert!(files_stay());
         println!("then the PC shows {}", screen().describe());
         assert!(matches!(screen(), Screen::LockClock | Screen::Lock));
         assert_eq!(Watch::counts(), (0, 0));

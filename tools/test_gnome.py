@@ -25,6 +25,9 @@ MANAGER = """<node><interface name="org.gnome.SessionManager">
 <method name="Inhibit"><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="u" direction="out"/></method>
 <method name="Uninhibit"><arg type="u" direction="in"/></method>
 <property name="InhibitedActions" type="u" access="read"/></interface></node>"""
+# And its screen saver.
+SAVER = """<node><interface name="org.gnome.ScreenSaver"><method name="GetActive"><arg type="b" direction="out"/></method>
+<signal name="ActiveChanged"><arg type="b"/></signal></interface></node>"""
 IDLE = 8
 
 
@@ -67,6 +70,7 @@ class Desktop:
         threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
         self.version = wait("GNOME Shell", lambda: self.get("ShellVersion"), 40)
         self.be_session_manager()
+        self.be_screen_saver()
         self.keyboard()
 
     def keyboard(self):
@@ -126,6 +130,21 @@ class Desktop:
         if on:
             self.keyboard()  # it went too
 
+    def own(self, name):
+        r = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", GLib.Variant("(su)", (name, 4)))
+        assert r[0] == 1, f"{name} is taken"
+
+    def be_screen_saver(self):
+        self.locked = False
+        self.bus.register_object("/org/gnome/ScreenSaver", Gio.DBusNodeInfo.new_for_xml(SAVER).interfaces[0],
+                                 lambda *a: a[-1].return_value(GLib.Variant("(b)", (self.locked,))), None, None)
+        self.own("org.gnome.ScreenSaver")
+
+    def lock(self, on):
+        """Only what GNOME says about it: see `sharing`."""
+        self.locked = on
+        self.bus.emit_signal(None, "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver", "ActiveChanged", GLib.Variant("(b)", (on,)))
+
     def be_session_manager(self):
         """`awake` has who keeps GNOME from becoming idle. As in GNOME, that ends with their connection."""
         def on_call(_c, sender, _p, _i, method, args, call):
@@ -146,7 +165,7 @@ class Desktop:
         self.bus.register_object("/org/gnome/SessionManager", Gio.DBusNodeInfo.new_for_xml(MANAGER).interfaces[0], on_call,
                                  lambda *_: GLib.Variant("u", IDLE if self.awake else 0), None)
         self.bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", None, None, Gio.DBusSignalFlags.NONE, on_owner)
-        self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", GLib.Variant("(su)", ("org.gnome.SessionManager", 0)))
+        self.own("org.gnome.SessionManager")
 
     def copied(self):
         """The text on the clipboard, None = nothing."""
@@ -243,14 +262,20 @@ class Tests:
         self.d.sharing(True)
         wait("the marked text gone", lambda: self.d.copied() is None)
 
+    def viewer(self, *more):
+        """Glide's own viewer, and a computer that it controls: returns that, the viewer and the computer's log."""
+        before = len(self.d.log("mock"))
+        log = lambda: self.d.log("mock")[before:]
+        mock = self.d.start("mock", sys.executable, "-u", f"{HERE}/mock_host.py", "--bind", "127.0.0.1", "--port", str(self.mock_port), "--no-audio", "--pair", "60", "--pair-confirm", "yes",
+                            "--latency-pattern", "--key-file", f"{self.d.dir}/mock.key", "--paired-file", f"{self.d.dir}/mock.paired", *more)
+        wait("the mock host", lambda: "listening" in log())
+        return mock, self.d.start("viewer", self.glide, "connect", f"127.0.0.1:{self.mock_port}", env={"GLIDE_PAIR_CONFIRM": "yes", "GLIDE_CONFIG_DIR": f"{self.d.dir}/viewer"}), log
+
     def test_marked_text_goes_from_a_window_in_the_background(self):
         """The viewer: GNOME gives the clipboard only to the window in front."""
-        mock = self.d.start("mock", sys.executable, "-u", f"{HERE}/mock_host.py", "--bind", "127.0.0.1", "--port", str(self.mock_port), "--no-audio", "--pair", "60", "--pair-confirm", "yes",
-                            "--latency-pattern", "--key-file", f"{self.d.dir}/mock.key", "--paired-file", f"{self.d.dir}/mock.paired", "--clip-text", "marked", "--clip-concealed")
-        wait("the mock host", lambda: "listening" in self.d.log("mock"))
-        v = self.d.start("viewer", self.glide, "connect", f"127.0.0.1:{self.mock_port}", env={"GLIDE_PAIR_CONFIRM": "yes", "GLIDE_CONFIG_DIR": f"{self.d.dir}/viewer"})
+        mock, v, log = self.viewer("--clip-text", "marked", "--clip-concealed")
         try:
-            wait("the clipboard sent", lambda: "Clipboard -> client" in self.d.log("mock"), 20)
+            wait("the clipboard sent", lambda: "Clipboard -> client" in log(), 20)
             wait("the marked text", lambda: self.d.allow() or self.d.copied() == "marked", 20)
             self.overview(True)
             time.sleep(0.5)
@@ -259,8 +284,45 @@ class Tests:
             assert v.poll() is None, "the viewer ended by itself"
         finally:
             self.end(mock)
-            v.terminate()
+            self.end(v)
             self.overview(False)
+
+    def test_a_locked_computer_sends_nothing(self):
+        p, out = self.connected()
+        self.d.copy("open")
+        wait("the host's text", lambda: '"open"' in out())
+        self.d.lock(True)
+        self.d.copy("while locked")
+        time.sleep(1)
+        self.d.lock(False)
+        time.sleep(1)
+        self.d.copy("open again")
+        wait("the host's text", lambda: '"open again"' in out())
+        assert "while locked" not in out(), out()
+        self.end(p)
+
+    def test_a_viewer_that_was_locked_sends_nothing_either(self):
+        """GNOME shows its window what was copied only after the unlocking."""
+        mock, v, log = self.viewer()
+        try:
+            got = lambda: re.findall(r"Clipboard <- client .* bytes '(.*?)'", log())
+            wait("the session", lambda: "clipboard sync negotiated" in log(), 20)
+            time.sleep(1)  # until its window is there
+            self.d.allow()
+            self.d.copy("open")
+            wait("the viewer's text", lambda: "open" in got())
+            v.send_signal(signal.SIGSTOP)
+            self.d.lock(True)
+            self.d.copy("while locked")
+            self.d.lock(False)
+            v.send_signal(signal.SIGCONT)
+            time.sleep(1.5)
+            self.d.copy("open again")
+            wait("the viewer's text", lambda: "open again" in got())
+            assert "while locked" not in got(), got()
+        finally:
+            self.end(mock)
+            self.end(v)
 
     def overview(self, on):
         self.d.bus.call_sync("org.gnome.Shell", "/org/gnome/Shell", "org.freedesktop.DBus.Properties", "Set",
