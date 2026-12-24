@@ -16,6 +16,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 ## [Unreleased]
 
+### Security
+
+- Linux: a password that came from the other computer's password manager is removed from the clipboard
+  when the connection ends, if it is still there. Until now it stayed until something else was copied.
+
 ## [0.9.6] - 2026-12-24
 
 The Windows app has a new look, in every window. Controlling a PC from a Mac now has sound, a shared
