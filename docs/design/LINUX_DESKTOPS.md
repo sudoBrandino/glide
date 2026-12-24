@@ -1,0 +1,86 @@
+# Design: Glide on GNOME and KDE
+
+Status: **in progress**, 2026-12-24. Background: [LINUX.md](LINUX.md) and [LINUX_VIEWER.md](LINUX_VIEWER.md).
+✔ = seen on a running desktop (GNOME Shell 50 and KWin 6.6 of Ubuntu 26.04, KWin 6.8 of Fedora 45, without a
+screen) or read in its shipped code. ◻ = still to be checked.
+
+Hyprland keeps the code it has. GNOME and KDE get their own way to capture and to type, behind the same
+three interfaces: a picture source, input devices, a cursor.
+
+## Which way on which desktop
+
+| Desktop | Picture and cursor | Mouse and keyboard | Clipboard | Asks somebody? |
+|---|---|---|---|---|
+| Hyprland | `ext-image-copy-capture` | virtual keyboard and pointer | `ext-data-control` | no |
+| GNOME 47 and later | `org.gnome.Mutter.ScreenCast` over PipeWire | `org.gnome.Mutter.RemoteDesktop` | the same | no |
+| KDE Plasma 6.4 and later | `zkde_screencast` over PipeWire ✔ | `org_kde_kwin_fake_input` ✔ | `ext-data-control` ✔ | no |
+| Others with the portal | ScreenCast portal over PipeWire | RemoteDesktop portal | none | once |
+| Everything else, X11 included | – | – | – | says that it can't |
+
+**Why not the portals first?** They are the official door for programs, and on GNOME and KDE they show a
+question that somebody at the computer has to answer. A *restore token* avoids the question the next time, but
+it works only once: each start hands out the next one. If Glide or the computer stops in between, or a monitor
+was changed, the question is back, and nobody is there to answer it. For a computer that you reach from far
+away that is the wrong way to fail.
+
+**What Glide uses instead** is what the desktops' own remote desktop programs use (GNOME Remote Desktop, KRdp).
+Consent stays where it is on Hyprland: the host is off until its user runs `glide host on`, and each computer is
+paired with a code that is compared at both.
+
+- **GNOME** offers it on the session bus to every program of the user that isn't in a sandbox. While it is
+  used, GNOME shows its orange screen sharing sign in the top bar, whose menu can end it.
+- **KDE** gives it only to programs whose launcher entry asks for it by name (`X-KDE-Wayland-Interfaces`) ✔.
+  So it needs Glide's package, with `dev.brandino.glide.desktop`. A Glide that was only built and copied
+  somewhere gets the portal.
+
+Both are the desktops' own interfaces and can change with a new version. Then the portal takes over, with its
+question, and the log says why.
+
+## Choosing at run time
+
+Once per session, by what the desktop offers and not by its name: the capture protocol → KDE's → GNOME's → the
+portal. `XDG_CURRENT_DESKTOP` is only used for the words. If none works, the host says so in one sentence, in
+its log and in `glide host`, with what to do: "GNOME on X11 can't be shown. Choose “GNOME” instead of “GNOME on
+Xorg” when you sign in."
+
+## The stream
+
+- **Pictures:** PipeWire, shared memory, 4 bytes a pixel. The same encoder as on Hyprland. Pictures that stay
+  on the graphics card (dmabuf) come with the graphics card's encoder.
+- **Cursor:** both desktops send its position and its picture beside the video, so the viewer draws it, without
+  the picture's delay, from the first moment. None of the search that Hyprland needs.
+- **Displays:** names, sizes and scales come over Wayland as on Hyprland. The main display is the one the
+  desktop says is.
+- **Sound:** as it is. Ubuntu and Fedora use PipeWire too.
+
+## Locked, asleep, restarted
+
+| | Hyprland | KDE | GNOME |
+|---|---|---|---|
+| Locked | shown, can be unlocked | ◻ | **not shown**: GNOME ends every session when it locks and starts none until it is unlocked ✔ |
+| Nobody signed in after a restart | not reachable | not reachable | not reachable |
+| Automatic sign-in turned on | reachable | reachable | reachable |
+
+- On GNOME the viewer is told that the computer is locked and that this can't be done from here, and the picture
+  comes back by itself after somebody unlocked it.
+- While somebody is connected, Glide keeps GNOME from locking by itself: that would end the session in the
+  middle. Afterwards the desktop's own time starts again.
+- For a GNOME computer that has to be reached at any time, its owner turns off the automatic lock. The guide
+  says so, and what that means for somebody who stands in front of it.
+- A sign-in screen belongs to the system, not to the user. Showing it needs a service with more rights. That is
+  not part of this.
+
+## The viewer
+
+It runs on both desktops with few additions:
+
+- **GNOME draws no title bar** for programs ✔. Glide draws its own there: name, minimize, maximize, close,
+  moving and resizing at the edges.
+- **GNOME has no `ext-data-control`** ✔. There the clipboard goes through the window, which works while it has
+  the keyboard. What was copied on the other computer meanwhile arrives when the window is active again.
+- **Shortcuts:** KDE hands them over at once. GNOME asks the user the first time and remembers the answer.
+
+## Not in this version
+
+X11 sessions (GNOME 50 has none any more, and KDE is ending its own), the desktops' virtual monitors for a
+computer without a screen, and Plasma or GNOME sessions that are started only for a remote user.
