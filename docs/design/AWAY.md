@@ -187,8 +187,10 @@ Could someone who runs a server use the hosts connected to it to flood somebody 
 - A ring names no address. The only thing it can cause is one answer, back to the server.
 - The host sends UDP to an address only after a packet arrived that needs this call's keys. Those depend on a random number the host has just made,
   so an old ring gets nowhere.
-- Addresses come from the paired computer, inside the tunnel. Until one has answered, it gets at most 36 packets of 58 bytes in 10 s, never on a
+- Addresses come from the paired computer, inside the tunnel. Until one has answered, it gets at most 36 packets of 62 bytes in 10 s, never on a
   port under 1024 and never in the ranges listed there.
+- An answer counts only with the 64 random bits of the question. A paired computer gone bad can forge the source of its packets, but it can't make
+  somebody else's address look as if it had answered, so the session is never sent there.
 - The server names the STUN servers. A host asks at most 4, three small questions each, and only during a real call, on public addresses.
 - Rings are limited per viewer and in total, and at most 2 tunnels wait for their first packet.
 

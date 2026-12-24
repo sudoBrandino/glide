@@ -1,0 +1,28 @@
+# The meeting point behind Caddy, which gets and renews the certificate by itself.
+# How to set it up: ../README.md
+services:
+  meet:
+    build:
+      context: ../..
+      dockerfile: meet/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./config.toml:/etc/glide-meet/config.toml:ro
+    ports:
+      - "3478:3478/udp"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${GLIDE_MEET_HOST:?set it to your name, like meet.example.org} --to meet:8080
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - caddy:/data
+
+volumes:
+  caddy:

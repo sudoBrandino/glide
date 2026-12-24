@@ -145,8 +145,8 @@ fn meeting_messages() {
 fn frame<'a>(f: &Value, data: &'a mut Vec<u8>) -> Frame<'a> {
     match s(&f["type"]) {
         "pad" => Frame::Pad(num(&f["len"]) as usize),
-        "ping" => Frame::Ping(num(&f["id"]) as u32),
-        "pong" => Frame::Pong(num(&f["id"]) as u32),
+        "ping" => Frame::Ping(num(&f["id"])),
+        "pong" => Frame::Pong(num(&f["id"])),
         "stream" => {
             *data = b(&f["data"]);
             Frame::Stream { offset: num(&f["offset"]), data }

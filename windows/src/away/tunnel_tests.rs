@@ -13,10 +13,16 @@ fn a(s: &str) -> SocketAddr {
 }
 /// The key that the viewer's tunnel of `pair_of_tunnels` seals with, for packets it would never send.
 fn viewer_key() -> PacketKey {
+    PacketKey::new(&keys().v2h)
+}
+fn host_key() -> PacketKey {
+    PacketKey::new(&keys().h2v)
+}
+fn keys() -> super::keys::TunnelKeys {
     use super::keys::Pair;
     use crate::identity::Identity;
     let (h, v) = (Identity::from_bytes([1; 32]), Identity::from_bytes([2; 32]));
-    PacketKey::new(&Pair::host(&h, &v.public()).unwrap().tunnel(&[3; 16], &[4; 16]).v2h)
+    Pair::host(&h, &v.public()).unwrap().tunnel(&[3; 16], &[4; 16])
 }
 fn plain(frames: &[Frame]) -> Vec<u8> {
     let mut p = Vec::new();
@@ -164,7 +170,7 @@ fn a_paired_computer_gone_bad_cannot_aim_much_at_others() {
         let mut list: Vec<_> = (0..6).map(|i| SocketAddr::new(IpAddr::from([8, 8, (n >> 8) as u8, n as u8]), 2000 + i)).collect();
         list.push(a("127.0.0.1:5000"));
         list.push(a("8.8.4.4:53"));
-        say(&mut h, now, &[Frame::Addresses(list), Frame::Ping(n)]);
+        say(&mut h, now, &[Frame::Addresses(list), Frame::Ping(n.into())]);
         n += 1;
         for (way, p) in drain(&mut h, now) {
             if let Way::Direct(to) = way {
@@ -176,8 +182,42 @@ fn a_paired_computer_gone_bad_cannot_aim_much_at_others() {
         now += 50 * MS;
     }
     assert!(sent.len() <= 64, "{} addresses", sent.len());
-    // 36 packets of 58 bytes in 10 s, and one every 5 s while nothing takes its place.
-    assert!(sent.values().all(|(n, bytes)| *n <= 36 + 24 && *bytes <= 58 * 60), "{sent:?}");
+    // 36 packets of 62 bytes in 10 s, and one every 5 s while nothing takes its place.
+    assert!(sent.values().all(|(n, bytes)| *n <= 36 + 24 && *bytes <= 62 * 60), "{sent:?}");
+}
+
+#[test]
+fn a_forged_source_proves_nothing() {
+    let [_, mut h] = pair_of_tunnels(true, 0);
+    let (key, victim) = (viewer_key(), a("8.8.8.8:4000"));
+    let (mut now, mut seq) = (0, 0);
+    let mut say = |h: &mut Tunnel, now, from, frames: &[Frame]| {
+        h.received(now, from, &mut key.seal(seq, &plain(frames)));
+        seq += 1;
+    };
+    say(&mut h, now, Way::Relay, &[Frame::Addresses(vec![victim])]);
+    let mut seen = Vec::new();
+    while now < 20 * S {
+        h.write(&[1; 1000]);
+        for (way, mut p) in drain(&mut h, now) {
+            let open = host_key().open(&mut p).unwrap();
+            for f in super::wire::frames(open) {
+                match f {
+                    Frame::Ping(id) => seen.push(id),
+                    Frame::Stream { .. } => assert_eq!(way, Way::Relay),
+                    _ => {}
+                }
+            }
+        }
+        // Valid packets that claim to come from the victim, with guessed answers.
+        let last = seen.last().copied().unwrap_or(0);
+        let guesses = [0, 1, now, last.wrapping_add(1), last.wrapping_sub(1)].map(Frame::Pong);
+        say(&mut h, now, Way::Direct(victim), &guesses);
+        now += 50 * MS;
+    }
+    assert!(h.direct().is_none() && seen.len() > 30);
+    seen.sort_unstable();
+    assert!(seen.windows(2).all(|w| w[1] - w[0] > 1 << 20), "ids aren't random");
 }
 
 #[test]
@@ -218,8 +258,8 @@ fn random_frames_never_panic() {
                 let near = [0, 1, 1175, BUFFER - 1, BUFFER, u64::MAX, (1 << 63) - 2][pick(7) as usize];
                 let data = vec![7; 1 + pick(200) as usize];
                 let f = match pick(9) {
-                    0 => Frame::Ping(pick(9) as u32),
-                    1 => Frame::Pong(pick(40) as u32),
+                    0 => Frame::Ping(pick(9)),
+                    1 => Frame::Pong(pick(40)),
                     2 | 3 => Frame::Stream { offset: pick(20_000), data: &data },
                     4 => Frame::Stream { offset: near, data: &data },
                     5 => Frame::Ack { largest: pick(seq + 3), delay_us: pick(1 << 32) as u32, credit: near, ranges: vec![(0, 1 + pick(4) as u32), (1 + pick(3) as u32, 1)] },

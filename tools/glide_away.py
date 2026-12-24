@@ -232,7 +232,7 @@ def enc_frame(f):
     if t == "pad":
         return bytes(1 + f["len"])
     if t in ("ping", "pong"):
-        return struct.pack("<BI", 1 if t == "ping" else 2, f["id"])
+        return struct.pack("<BQ", 1 if t == "ping" else 2, f["id"])
     if t == "stream":
         d = bytes.fromhex(f["data"])
         return struct.pack("<BQH", 3, f["offset"], len(d)) + d
@@ -267,7 +267,7 @@ def dec_frames(b):
                 out.append({"type": "pad", "len": r.left()})
                 break
             if t in (1, 2):
-                f = {"type": "ping" if t == 1 else "pong", "id": r.num("I")}
+                f = {"type": "ping" if t == 1 else "pong", "id": r.num("Q")}
             elif t == 3:
                 f = {"type": "stream", "offset": r.num("Q")}
                 n = r.num("H")
@@ -405,7 +405,7 @@ def vectors():
     ]
     full = bytes(range(256)) * 5
     frames = [
-        [{"type": "ping", "id": 1}], [{"type": "pong", "id": 0xFFFFFFFF}, {"type": "pad", "len": 10}],
+        [{"type": "ping", "id": 1}], [{"type": "pong", "id": 0xFFFFFFFFFFFFFFFF}, {"type": "pad", "len": 10}],
         [{"type": "stream", "offset": 1 << 40, "data": "68656c6c6f"}, {"type": "finish", "length": (1 << 40) + 5}],
         [{"type": "ack", "largest": 100, "delay_us": 250, "credit": 4 << 20, "ranges": [[0, 3], [2, 5], [1, 1]]},
          {"type": "stream", "offset": 0, "data": full[:1100].hex()}],
@@ -413,7 +413,7 @@ def vectors():
         [{"type": "addresses", "list": ["192.168.1.20:50000", "[2606:4700::1111]:50001"]}, {"type": "close", "reason": 1}],
     ]
     bad_frames = [
-        ("unknown type after a good one", "010100000008"), ("cut ping", "01010000"), ("empty stream", "03" + "00" * 10),
+        ("unknown type after a good one", "01" + "01" + "00" * 7 + "08"), ("cut ping", "01" + "01" + "00" * 6), ("empty stream", "03" + "00" * 10),
         ("stream longer than the packet", "03" + "00" * 8 + "0500" + "00" * 4), ("stream end too large", "03" + "ff" * 7 + "7f" + "0100" + "00"),
         ("ack without ranges", "05" + "00" * 21), ("ack of nothing", "05" + "00" * 20 + "01" + "00" * 8),
         ("ack first skip", "05" + "0a" + "00" * 19 + "01" + "01000000" + "01000000"),

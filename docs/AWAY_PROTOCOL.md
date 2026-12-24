@@ -117,8 +117,8 @@ A packet holds one or more frames, back to back. An unknown or malformed frame d
 | type | name | body |
 |----|----|----|
 | `0x00` | Pad | everything after it is ignored |
-| `0x01` | Ping | `u32 id` |
-| `0x02` | Pong | `u32 id` |
+| `0x01` | Ping | `u64 id`: random, from the system's generator, new for each `Ping` |
+| `0x02` | Pong | `u64 id` of the `Ping` |
 | `0x03` | Stream | `u64 offset`, `u16 len` (≥ 1), bytes |
 | `0x04` | Finish | `u64 length`: the stream ends there |
 | `0x05` | Ack | `u64 largest`, `u32 delay_us`, `u64 credit`, `u8 n` (1–32), n × (`u32 skip`, `u32 count`) |
@@ -143,15 +143,16 @@ connection to the server ends. A **direct** path is a pair of one local UDP sock
    replays a ring can't.
 2. Then each side opens one UDP socket for IPv4 and one for IPv6, if it has them, sends its own addresses on them as `Addresses`,
    asks the STUN servers for its outside address (RFC 8489 Binding, up to 3 tries each) and sends what it learns in another `Addresses`.
-3. Each side sends a small `Ping` (no padding, 30 bytes) to every address of the other: every 100 ms for 2 s, every 500 ms until 10 s
+3. Each side sends a small `Ping` (no padding, 34 bytes) to every address of the other: every 100 ms for 2 s, every 500 ms until 10 s
    have passed, then every 5 s. It also pings an address that a valid packet came from. It keeps at most 8 addresses that it was
    told and 4 that it found, and drops further ones.
 4. A `Ping` is answered with a `Pong` where it came from. When a `Pong` with the right `id` comes from the address its `Ping` went to, the
    side sends one more `Ping` there, padded to 1200 bytes (again every 250 ms, up to 4 times). Its `Pong` **proves** the path for that side:
-   it works both ways and carries full packets.
+   it works both ways and carries full packets. Nothing else does, however valid: the source of a packet can be forged, and only
+   somebody who receives at that address knows the `id`.
 5. Each side chooses for itself where it sends: a proven direct path before the relay, the fastest of several. The two may
    differ for a while.
-6. On the chosen direct path a side pings every 500 ms. When nothing valid has arrived on it for 2.5 s, the path is no longer
+6. On the chosen direct path a side pings every 500 ms. When no `Pong` to one of them has arrived on it for 2.5 s, the path is no longer
    proven, the side goes back to the relay, and starts again at 2.
 7. A tunnel on which nothing arrives for 10 s, or without any path for 10 s, is over.
 
@@ -159,7 +160,8 @@ connection to the server ends. A **direct** path is a pair of one local UDP sock
 (`169.254.0.0/16`, `fe80::/10`), documentation and reserved ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `240.0.0.0/4`,
 `2001:db8::/32`), IPv4 inside IPv6 (`::ffff:0:0/96`, `64:ff9b::/96`). Private ranges are allowed, since both computers may be in the same network.
 A STUN server is asked only on a public address, unless the meeting point itself was reached on a private or loopback one. So the most a paired
-computer gone bad can make another one send to a stranger is 36 packets of 58 bytes in 10 s for each address.
+computer gone bad can make another one send to a stranger is 36 packets of 62 bytes in 10 s for each address, and it takes at most 64 addresses
+over a tunnel's life.
 
 ### 4.4 Sending (policy)
 

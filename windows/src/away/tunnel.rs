@@ -19,6 +19,8 @@ const MAX_GAPS: usize = 64;
 const MAX_PIECES: usize = 4096;
 const ACK_AFTER: Us = 5 * MS;
 const SILENCE: Us = 10 * SECOND;
+/// A proven path that isn't used answers a ping every 5 s.
+const DEAD_STANDBY: Us = 16 * SECOND;
 const DEAD_PATH: Us = 2500 * MS;
 const ACTIVE_PING: Us = 500 * MS;
 const RELAY_PING: Us = 3 * SECOND;
@@ -63,10 +65,11 @@ struct Path {
     told: bool,
     /// Pinged since, for the rhythm of §4.3.
     since: Us,
+    /// The last answer to a ping. Other packets don't count: their source can be forged.
     heard: Us,
     /// Full packets pass both ways. Always true for the server.
     proven: bool,
-    pings: VecDeque<(u32, Us, bool)>,
+    pings: VecDeque<(u64, Us, bool)>,
     next_ping: Us,
     full_left: u8,
     rtt: Us,
@@ -94,10 +97,9 @@ pub struct Tunnel {
     paths: Vec<Path>,
     active: Option<u32>,
     path_ids: u32,
-    ping_ids: u32,
     /// The path that the last acknowledgement came by.
     acks_by: u32,
-    pongs: VecDeque<(Way, u32)>,
+    pongs: VecDeque<(Way, u64)>,
 
     sent: BTreeMap<u64, Sent>,
     /// Given up on, in case they arrive after all.
@@ -146,6 +148,13 @@ pub struct Tunnel {
     farewells: u8,
 }
 
+/// Unpredictable, so that only who gets a ping can answer it.
+fn random_id() -> u64 {
+    let mut b = [0; 8];
+    getrandom::fill(&mut b).expect("OS random number generator unavailable");
+    u64::from_le_bytes(b)
+}
+
 impl Tunnel {
     pub fn new(now: Us, setup: &Setup, keys: &TunnelKeys) -> Tunnel {
         let (seal, open) = if setup.viewer { (&keys.v2h, &keys.h2v) } else { (&keys.h2v, &keys.v2h) };
@@ -159,7 +168,6 @@ impl Tunnel {
             paths: Vec::new(),
             active: None,
             path_ids: 0,
-            ping_ids: 0,
             acks_by: 0,
             pongs: VecDeque::new(),
             sent: BTreeMap::new(),
@@ -413,8 +421,7 @@ impl Tunnel {
 
     /// The path that a valid packet came by; a new one if nobody named the address before.
     fn path_from(&mut self, now: Us, from: Way) -> Option<u32> {
-        if let Some(p) = self.paths.iter_mut().find(|p| p.way == from) {
-            p.heard = now;
+        if let Some(p) = self.paths.iter().find(|p| p.way == from) {
             return Some(p.id);
         }
         let Way::Direct(a) = from else { return None };
@@ -449,12 +456,13 @@ impl Tunnel {
         }
     }
 
-    fn pong(&mut self, now: Us, path: Option<u32>, id: u32) {
+    fn pong(&mut self, now: Us, path: Option<u32>, id: u64) {
         let fresh = self.path_ids;
         let Some(p) = path.and_then(|id| self.path(id)) else { return };
         let Some(i) = p.pings.iter().position(|x| x.0 == id) else { return };
         let (_, at, full) = p.pings.remove(i).expect("just found");
         let rtt = now.saturating_sub(at).max(1);
+        p.heard = now;
         p.rtt = if p.rtt == Us::MAX { rtt } else { (3 * p.rtt + rtt) / 4 };
         if p.way == Way::Relay {
             return;
@@ -660,7 +668,7 @@ impl Tunnel {
             return self.close(Over::Silent);
         }
         // A direct path that went quiet.
-        let quiet = |p: &Path, active| p.proven && p.way != Way::Relay && now >= p.heard + if active { DEAD_PATH } else { SILENCE };
+        let quiet = |p: &Path, active| p.proven && p.way != Way::Relay && now >= p.heard + if active { DEAD_PATH } else { DEAD_STANDBY };
         let active = self.active;
         if self.paths.iter().any(|p| quiet(p, Some(p.id) == active)) {
             for p in &mut self.paths {
@@ -710,7 +718,7 @@ impl Tunnel {
     }
 
     fn ping(&mut self, now: Us) -> Option<(Way, Vec<u8>)> {
-        let (active, awake, id) = (self.active, self.awake, self.ping_ids);
+        let (active, awake, id) = (self.active, self.awake, random_id());
         let p = self.paths.iter_mut().find(|p| now >= p.next_ping)?;
         let full = p.full_left > 0 && !p.proven;
         p.next_ping = now
@@ -735,11 +743,10 @@ impl Tunnel {
             p.pings.pop_front();
         }
         p.pings.push_back((id, now, full));
-        self.ping_ids += 1;
         let way = p.way;
         let mut frames = vec![Frame::Ping(id)];
         if full {
-            frames.push(Frame::Pad(ROOM - 6));
+            frames.push(Frame::Pad(ROOM - 10));
         }
         Some((way, self.packet(&frames)))
     }
@@ -848,7 +855,7 @@ impl Tunnel {
         for p in &self.paths {
             at = at.min(p.next_ping);
             if p.proven && p.way != Way::Relay {
-                at = at.min(p.heard + if Some(p.id) == self.active { DEAD_PATH } else { SILENCE });
+                at = at.min(p.heard + if Some(p.id) == self.active { DEAD_PATH } else { DEAD_STANDBY });
             }
         }
         if let Some(i) = self.paths.iter().position(|p| Some(p.id) == self.active) {

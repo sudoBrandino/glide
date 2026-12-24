@@ -184,8 +184,8 @@ pub type Ranges = Vec<(u32, u32)>;
 pub enum Frame<'a> {
     /// This many zero bytes after the type.
     Pad(usize),
-    Ping(u32),
-    Pong(u32),
+    Ping(u64),
+    Pong(u64),
     Stream { offset: u64, data: &'a [u8] },
     Finish(u64),
     Ack { largest: u64, delay_us: u32, credit: u64, ranges: Ranges },
@@ -252,8 +252,8 @@ impl<'a> Frames<'a> {
         let r = &mut self.0;
         Some(match r.u8()? {
             0x00 => Frame::Pad(std::mem::take(&mut r.0).len()),
-            0x01 => Frame::Ping(r.u32()?),
-            0x02 => Frame::Pong(r.u32()?),
+            0x01 => Frame::Ping(r.u64()?),
+            0x02 => Frame::Pong(r.u64()?),
             0x03 => {
                 let (offset, n) = (r.u64()?, r.u16()?);
                 let data = r.take(n.into())?;
