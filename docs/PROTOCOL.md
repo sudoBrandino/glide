@@ -1581,7 +1581,8 @@ pasting program reads a file's data, never when something lists the clipboard's 
 the names. The viewer asks clipboard history and clipboard managers to skip the promise, and marks
 every file as coming from the internet, unless the drive can't store that. (On Windows the promise
 lists `<file>:Zone.Identifier` with `[ZoneTransfer]\r\nZoneId=3\r\n` after each file: the shell applies
-the `ZoneIdentifier` clipboard format to the first entry only.) Folders without files are not
+the `ZoneIdentifier` clipboard format to the first entry only. Linux has no such mark. There the promise is a
+list of paths in a file system that fetches on read, and asking for that list is what asks for the names.) Folders without files are not
 transferred, as in §6.4.
 
 ### 6.8 Pasting the viewer's files on the host (v1.15)
@@ -1640,7 +1641,8 @@ reads. Here the controlled computer asks, so the viewer gives away less by itsel
 A host that can't put a promise on its clipboard doesn't set bit 3. The viewer then sends copied files as
 an ordinary transfer into the host's download folder when the user asks for it.
 
-**Status:** the Windows host and the Mac viewer since 0.9.8, the Windows and Linux viewers since 0.9.9.
+**Status:** the Windows host and the Mac viewer since 0.9.8, the Linux host and the Windows and Linux viewers
+since 0.9.9.
 
 ### Reference bytes
 

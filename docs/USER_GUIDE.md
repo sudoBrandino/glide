@@ -144,9 +144,10 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
 - **Mac → PC, into any folder:** copy files or folders in Finder (Cmd+C), then press **Ctrl+V** in
   Windows Explorer. Their contents are sent only when you paste. Needs clipboard sync on, and
   Glide 0.9.4 or later on both computers.
-- **Into any folder of a Windows PC that you control:** copy files or folders on your own computer, in
+- **Into any folder of a Windows or Linux PC that you control:** copy files or folders on your own computer, in
   Explorer, Finder or a Linux file manager, then paste them there. That PC gets their names and contents only
   when something there pastes them. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-mac-files-on-the-pc).
+- **From the computer you control into any folder of a Linux PC:** the same way round.
 - **While a computer is locked,** nothing that a program copies on it reaches the other one, neither files nor
   text or pictures, also not after unlocking. What you copy on the other computer still arrives.
 - **A Mac that controls a PC** sends and gets files too, by drag, from the Controls menu or with ⌃⌥⇧V: see

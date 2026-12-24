@@ -375,6 +375,10 @@ jobs:
         run: |
           python3 -m pip install --only-binary=:all: --require-hashes -r ../tools/requirements.txt
           cargo test --locked --lib paste_mock -- --ignored
+      - name: Files of the other computer in a mounted folder (Linux)
+        run: |
+          command -v fusermount3 || sudo apt-get install -y -qq fuse3
+          cargo test --locked --lib promised -- --ignored
       - name: cargo clippy (Linux, and the Windows target for src/win)
         # Lint levels are in Cargo.toml [lints]. `cargo fmt --check` isn't enforced yet: the tree
         # predates rustfmt and CONTRIBUTING asks to format only touched code.

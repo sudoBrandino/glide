@@ -69,7 +69,7 @@ security step.** Decline any pairing prompt you didn't start.
   everything a viewer would, and can send the viewer hostile video, cursor images, clipboard data
   and files. If the PC is compromised, the attacker holds a paired viewer key: full control of
   the Mac. Pairing authenticates *machines*, not the person at them.
-- **Files you copied and brought along into a session.** When you control a Windows PC, files copied on
+- **Files you copied and brought along into a session.** When you control a Windows or Linux PC, files copied on
   your own computer can be pasted on it (PROTOCOL.md §6.8). A compromised PC doesn't have to wait for a paste: it
   can read every copy that was announced to it. A copy is announced only while the session window has the
   keyboard. Files copied while another window is in front wait until you return to the session, and are
@@ -80,6 +80,10 @@ security step.** Decline any pairing prompt you didn't start.
   can't reach anything else on your computer. Every read is shown in the session with its size and a Cancel
   that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on
   your computer before controlling a PC you don't trust.
+- **Files offered on Linux.** There, copied files of the other computer are paths in a read-only file system of
+  Glide's under `$XDG_RUNTIME_DIR/glide`. The kernel lets only programs of the same user in, not even root. Any
+  program of that user can read them while they are offered, as it could read the clipboard, and a clipboard
+  manager that ignores the mark for secrets learns their names.
 - **What a clipboard history puts back.** What is copied on a locked computer isn't sent, also not after
   unlocking (PROTOCOL.md §5). If a clipboard manager there puts such an item on the clipboard again once
   the computer is unlocked, that is a new copy, and clipboard sync sends it.

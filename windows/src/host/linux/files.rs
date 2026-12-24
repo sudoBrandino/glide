@@ -1,13 +1,23 @@
 //! The Linux half of the host's file transfer (`host::files`): the files copied in a file manager, and
 //! where received ones go.
 
-use super::clipboard;
-use crate::host::files::{FileDesk, OnClipboard};
+use super::clipboard::{self, Placer};
+use crate::host::files::{FileDesk, OnClipboard, Promise};
+use crate::paste::Paste;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 pub struct Desk;
+
+impl Promise for Placer {
+    fn changed(&self) {
+        Placer::changed(self);
+    }
+    fn stop(&self) {
+        Placer::stop(self);
+    }
+}
 
 impl FileDesk for Desk {
     fn download_dir(&self, configured: Option<&str>) -> PathBuf {
@@ -24,6 +34,10 @@ impl FileDesk for Desk {
 
     fn copied(&self) -> Result<OnClipboard, String> {
         clipboard::copied_files()
+    }
+
+    fn promise(&self, paste: Paste) -> Option<Result<Box<dyn Promise>, String>> {
+        Some(Placer::start(paste).map(|p| Box::new(p) as Box<dyn Promise>))
     }
 
     fn locked(&self) -> bool {
