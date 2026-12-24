@@ -653,6 +653,8 @@ try {
     # Windows takes the keys that clear the field before it draws the empty field. The next viewer connects right after the
     # last key of the one before.
     function Open-Field([string]$Seconds) {
+        # Viewers before this one count their pictures from 1 too.
+        Remove-Item "$work\pics\*.h264" -Force -ErrorAction SilentlyContinue
         $p = Start-Probe admin 'viewer', '1', $Seconds, "$work\pics"
         $null = Wait-For { ((Peek-Probe $p) -match ' screen ' | Select-Object -Last 1) -match 'screen Lock Control None' -and (Peek-Probe $p) -match 'frame' }
         $n = @((Peek-Probe $p) -match ' frame ').Count
