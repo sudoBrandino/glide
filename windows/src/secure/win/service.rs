@@ -7,7 +7,7 @@ use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::service::{Service, LOOK_EVERY};
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,18 +20,28 @@ const WAITING: usize = 16;
 /// How soon it tries again to write the list, if nobody asks before.
 const SAVE_AGAIN: Duration = Duration::from_secs(10);
 
-/// Where the list is kept. One write at a time.
-struct Disk(Mutex<PathBuf>);
+/// The folder that the list is kept in. One write at a time, and none after `save_last`: an older list that
+/// was still waiting for its turn would bring a viewer back.
+struct Disk(Mutex<Option<PathBuf>>);
 
 impl Disk {
     fn save(&self, list: &List) -> bool {
-        let folder = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        match files::write(&folder, files::LIST, &list.encode()) {
-            Ok(()) => true,
-            Err(e) => {
-                log(SERVICE, &format!("The list of allowed computers couldn't be saved: {e}"));
-                false
-            }
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).as_deref().is_some_and(|folder| save(folder, list))
+    }
+
+    fn save_last(&self, list: &List) {
+        if let Some(folder) = self.0.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            save(&folder, list);
+        }
+    }
+}
+
+fn save(folder: &Path, list: &List) -> bool {
+    match files::write(folder, files::LIST, &list.encode()) {
+        Ok(()) => true,
+        Err(e) => {
+            log(SERVICE, &format!("The list of allowed computers couldn't be saved: {e}"));
+            false
         }
     }
 }
@@ -73,7 +83,7 @@ impl Inbox {
 }
 
 /// The broker's key is made once, at the first start.
-fn prepare(folder: &std::path::Path) -> Result<List> {
+fn prepare(folder: &Path) -> Result<List> {
     files::prepare(folder)?;
     match files::read(folder, files::KEY, KEY_FILE_LEN)? {
         Some(mut file) => {
@@ -102,7 +112,7 @@ fn prepare(folder: &std::path::Path) -> Result<List> {
 pub fn run() -> Result<()> {
     let folder = files::folder()?;
     let mut service = Service::new(prepare(&folder)?);
-    let disk = Arc::new(Disk(Mutex::new(folder)));
+    let disk = Arc::new(Disk(Mutex::new(Some(folder))));
     // SYSTEM is the owner explicitly: otherwise it would be the administrators. The broker checks it.
     let access = Access::new(&format!("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;{:#x};;;{BROKER_SID})", super::PIPE_CLIENT))?;
     // The one instance is never closed, so the name can't be taken while the service runs.
@@ -133,7 +143,7 @@ pub fn run() -> Result<()> {
         if told.stop {
             // The last chance for a removal that isn't in the file yet.
             if let Some(list) = service.last_write() {
-                disk.save(list);
+                disk.save_last(list);
             }
             pipe.close();
             pipe.next_client();
