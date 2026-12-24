@@ -591,12 +591,6 @@ try {
     $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     Check 'another viewer takes over, with the same helper' ((Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }) -and (Get-Helper)[0].Id -eq $h) (Peek-Probe $v)
     if (-not $before.Process.HasExited) { $before.Process.Kill() }
-    # Ctrl+Alt+Del would be dropped at the password field.
-    $frames = @((Peek-Probe $v) -match ' frame ').Count
-    [IO.File]::WriteAllText("$work\pics\type", '^')
-    $good = Wait-For { @((Peek-Probe $v) -match ' frame ').Count -gt $frames }
-    Start-Sleep 1
-    Check 'the lock screen is back at its start, for whoever left the field' ($good -and -not ((Peek-Probe $v) -match 'dropped')) (Peek-Probe $v)
     [IO.File]::WriteAllText("$work\pics\type", "$secret`n")
     $good = Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' } 20
     Check 'the password unlocks the PC, with capital letters and digits' $good ((Peek-Probe $v) -notmatch ' frame ')

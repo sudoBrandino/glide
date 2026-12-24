@@ -35,6 +35,8 @@ const SAY: Duration = Duration::from_millis(200);
 const PICTURE: Duration = Duration::from_millis(100);
 /// The service has this long to take a message.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// So long after Escape, what it closes is gone. Shorter than the service waits for the end of this program.
+const ESCAPED: Duration = Duration::from_millis(150);
 
 type EachWindow = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
 
@@ -386,14 +388,20 @@ fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut 
 
 /// Takes back what a viewer typed and didn't send, if its window is still in front on this desktop.
 fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &Hands, rules: &mut Rules) {
-    let look = eyes.look();
-    // Input would go nowhere: Windows gives none to a desktop from a program on another.
-    if look.winlogon != Some(true) {
-        return;
+    let mut now = || {
+        let look = eyes.look();
+        let prompt = if let View::Open { prompt, .. } = helper.look(&look, tick()) { Some(prompt) } else { None };
+        // Otherwise input would go nowhere: Windows gives none to a desktop from a program on another.
+        (look.winlogon == Some(true)).then(|| Now { at: tick(), prompt, hits: true, line: true, caps: hands.caps() })
+    };
+    let Some(first) = now() else { return };
+    hands.send(&rules.clear(&first, |k| hands.down(k)), &Display::default());
+    if rules.more_to_clear() {
+        std::thread::sleep(ESCAPED);
+        if let Some(then) = now() {
+            hands.send(&rules.clear_all(&then), &Display::default());
+        }
     }
-    let prompt = if let View::Open { prompt, .. } = helper.look(&look, tick()) { Some(prompt) } else { None };
-    let now = Now { at: tick(), prompt, hits: true, line: true, caps: hands.caps() };
-    hands.send(&rules.clear(&now, |k| hands.down(k)), &Display::default());
 }
 
 fn random() -> u64 {

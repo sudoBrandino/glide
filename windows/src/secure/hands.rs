@@ -22,6 +22,8 @@ const BACKSPACE: u16 = 0x2A;
 const TAB: u16 = 0x2B;
 const HOME: u16 = 0x4A;
 const END: u16 = 0x4D;
+/// More than the lock screen has places for the keyboard. Server 2025 has six.
+const STOPS: usize = 16;
 
 /// One event for Windows. All those of one input go out in one call, so nothing gets between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,8 @@ pub struct Hands {
     /// focus there since: then an Enter can have done anything.
     typed: u64,
     moved: bool,
+    /// The window that `clear_all` is for.
+    everywhere: u64,
     /// The last input: on the helper's clock, and as Windows writes the time a process began.
     last: Option<(Tick, u64)>,
 }
@@ -148,22 +152,42 @@ impl Hands {
 
     /// The viewer goes, or another one comes. What it typed last must not stay for whoever is next: half a password in
     /// the field, or all of it with an eye beside it that shows it. Only in the window that got it, while that is in
-    /// front. By keys that are the same on every keyboard layout, unlike Ctrl+A. If something else may have the focus,
-    /// Escape follows: it takes the lock screen back to its start and says no to a prompt.
+    /// front. By keys that are the same on every keyboard layout, unlike Ctrl+A.
+    ///
+    /// If something else may have the focus, this is only Escape, which says no to a prompt and closes what is open over
+    /// the lock screen. `clear_all` has to follow after a new look.
     pub fn clear(&mut self, now: &Now, down: impl Fn(u16) -> bool) -> Vec<Event> {
         let typed = std::mem::take(&mut self.typed);
         let mut events = vec![];
         if typed != 0 && now.prompt == Some(typed) {
             let key = |usage, down| hid_to_key(usage).map(|k| Event::Key(k, down));
             events.extend(MODIFIERS.filter(|m| down(*m)).filter_map(|m| key(m, false)));
-            events.extend([key(END, true), key(END, false), key(0xE1, true), key(HOME, true), key(HOME, false), key(0xE1, false), key(BACKSPACE, true), key(BACKSPACE, false)].into_iter().flatten());
             if self.moved {
                 events.extend([key(ESCAPE, true), key(ESCAPE, false)].into_iter().flatten());
+                self.everywhere = typed;
+            } else {
+                events.extend(empty());
             }
         }
         self.moved = false;
         events.extend(self.caps_back(now));
         events
+    }
+
+    /// Whether `clear_all` has to follow.
+    pub fn more_to_clear(&self) -> bool {
+        self.everywhere != 0
+    }
+
+    /// The field can be anywhere among the buttons: goes round all of them, and empties each. On a button these keys do
+    /// nothing. In a list of accounts they may choose another one, and then the field goes with what is in it.
+    pub fn clear_all(&mut self, now: &Now) -> Vec<Event> {
+        let typed = std::mem::take(&mut self.everywhere);
+        if typed == 0 || now.prompt != Some(typed) {
+            return vec![];
+        }
+        let back = || [(0xE1, true), (TAB, true), (TAB, false), (0xE1, false)].into_iter().filter_map(|(u, down)| Some(Event::Key(hid_to_key(u)?, down)));
+        (0..STOPS).flat_map(|_| back().chain(empty())).collect()
     }
 
     /// The input is over, but the desktop is still there: puts Caps Lock back.
@@ -203,6 +227,11 @@ impl Hands {
         }
         all
     }
+}
+
+/// Empties the field that has the focus.
+fn empty() -> impl Iterator<Item = Event> {
+    [(END, true), (END, false), (0xE1, true), (HOME, true), (HOME, false), (0xE1, false), (BACKSPACE, true), (BACKSPACE, false)].into_iter().filter_map(|(u, down)| Some(Event::Key(hid_to_key(u)?, down)))
 }
 
 /// Whether this key writes into a field, or takes something out of it. Everything else can lead away from it.
@@ -408,7 +437,18 @@ mod tests {
             ("before it was typed", vec![key(TAB), click, A], false),
             ("after an Enter in the field", vec![key(TAB), A, ENTER_KEY, A], false),
         ] {
-            assert_eq!(typed(&inputs).clear(&now(T), up), if away { [cleared(), press(ESCAPE)].concat() } else { cleared() }, "{what}");
+            let mut h = typed(&inputs);
+            assert_eq!(h.clear(&now(T), up), if away { press(ESCAPE) } else { cleared() }, "{what}");
+            assert_eq!(h.more_to_clear(), away);
+            let round = if away { [vec![shift(true)], press(TAB), vec![shift(false)], cleared()].concat().repeat(STOPS) } else { vec![] };
+            assert_eq!(h.clear_all(&now(T)), round, "{what}");
+            assert_eq!((h.clear_all(&now(T)), h.clear(&now(T), up)), (vec![], vec![]), "once");
+        }
+        // Escape was enough: the prompt has gone.
+        for prompt in [Some(8), None] {
+            let mut h = typed(&[A, click]);
+            h.clear(&now(T), up);
+            assert_eq!(h.clear_all(&Now { prompt, ..now(T) }), []);
         }
         // Also after the service has taken the window away, after a drop, and with a key held at the PC.
         let mut h = typed(&[A]);
