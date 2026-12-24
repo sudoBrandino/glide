@@ -166,6 +166,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var pcInput = ViewerInput()
     /// The relative mouse is on (⌃⌥⇧G). `updatePointerLock` applies it.
     private var relativeMouse = false
+    /// The pen of a graphics tablet (§3.10), and this Mac's game controllers (§11).
+    private var viewerPen = ViewerPen()
+    private var penTimer: Timer?
+    /// It touches on the PC.
+    private var penDown = false
+    private let pads: SessionPads
     /// The PC's displays, once it named them in this connection.
     private var displays: ViewerDisplays?
     private var pendingPair: SecureChannel.ViewerConnected?
@@ -238,6 +244,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         clipSecrets = settings.clipboardSecrets
         filesOn = settings.files
         udpVideo = settings.udpVideo
+        pads = SessionPads(on: settings.controllers)
         knownType = kind
         guessedType = SessionMenuState.guessedType(platform: platform, port: target.port, known: kind)
         keys = KeyCapture(remap: remap)
@@ -308,6 +315,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         window.delegate = self
         video.input = self
         keys.sink = self
+        pads.note = { [weak self] text in DispatchQueue.main.async { self?.toast.show(text, seconds: 4) } }
         card.onAction = { [weak self] a in self?.cardAction(a) }
         titlebarButton.onClick = { [weak self] v in self?.showControls(under: v) }
         barView.perform = { [weak self] c in self?.perform(c) }
@@ -500,6 +508,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         applyClipboard(cfg)
         filesOn = cfg.files  // from the next connection
         udpVideo = cfg.udpVideo
+        pads.turn(cfg.controllers)
         if bar.pinned != cfg.pinConnectionBar {
             bar.pinned = cfg.pinConnectionBar
             if !bar.pinned { bar.reveal(now: ProcessInfo.processInfo.systemUptime) }
@@ -517,12 +526,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         releaseAll()
         menuOpen = true
         updatePointerLock()
+        lookAtPads()
         bar.hold()
         let menu = SessionMenuBuilder.menu(SessionMenu.build(menuState)) { [weak self] c in self?.perform(c) }
         controlsMenu = menu
         menu.popUp(positioning: nil, at: p, in: v)
         menuOpen = false
         updatePointerLock()
+        lookAtPads()
         syncLocks()
         bar.release(now: ProcessInfo.processInfo.systemUptime)
         barChanged()
@@ -1362,6 +1373,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             video.active = true
             inputGate = HostInputGate()
             hostSaysType = nil
+            startPads()
             overlay.streamStarted()
             applyOverlay()
             applyConfig(cfg)
@@ -1412,6 +1424,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 ViewerStore.update { $0.markSystem(t, id: id, target: to) }
             }
             viewerLog("host type: \(t)")
+            pads.hostType(t)
         case let .displayList(streamed, selected, list):
             guard phase == .streaming else { return }
             if displays != nil {
@@ -1438,6 +1451,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             pcInput.caps = c
             syncLocks()
             renderControls()
+        case let .pad(m):
+            guard phase == .streaming else { return }
+            pads.host(m)
         case .audioConfig:
             renderControls()
         default:
@@ -1474,7 +1490,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         if inputGate.setOpen(s.access.contains(.input)) {
             channel?.send(ClientMessage.releaseAll.encoded)
             scroll.reset()
+            viewerPen.release()
+            if penDown { keys.mouseButton(0, down: false) }
+            penDown = false
         }
+        lookAtPads()
         updatePointerLock()
         syncLocks()
         overlay.hostScreenChanged(s, on: hostType)
@@ -1565,6 +1585,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 return
             }
             self.show(silence: ConnectionSilence.text(after: silence, on: self.hostType))
+            self.lookAtPads()
             self.pingTicks += 1
             guard self.pingTicks % 2 == 0 else { return }  // once a second
             self.sampleStats()
@@ -1649,6 +1670,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         stopCountdown()
         dismissPairingAlert()
         if phase == .streaming { channel?.send(ClientMessage.releaseAll.encoded) }
+        pads.restart(sending: nil)
+        viewerPen = ViewerPen()
+        penDown = false
         gate.close()
         overlay.streamEnded(frameOnScreen: video.endStream(keepLastFrame: keepLastFrame))
         decoder?.invalidate()
@@ -1714,6 +1738,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         releaseAll()
         if released { setRelativeMouse(false) }
         keyboardReleased = released
+        lookAtPads()
         syncLocks()
         overlay.keyboardReleased = released
         updateTitle()
@@ -1810,7 +1835,53 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         scroll.reset()
         keys.reset()
         inputGate.forgetHeld()
+        viewerPen.release()
+        penDown = false
+        lookAtPads()
     }
+
+    // MARK: Pen and game controllers (§3.10, §11)
+
+    func pen(_ p: PenState, onControls: Bool) -> Bool {
+        guard phase == .streaming else { return false }
+        let takes = pcInput.caps.contains(.pen) && inputGate.isOpen && !onControls && !menuOpen
+        let r = viewerPen.pen(p, takes: takes, at: ProcessInfo.processInfo.systemUptime)
+        sendPen(r.send)
+        if viewerPen.held, penTimer == nil {
+            let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] t in
+                guard let self, self.viewerPen.held else { t.invalidate(); self?.penTimer = nil; return }
+                self.sendPen(self.viewerPen.tick(at: ProcessInfo.processInfo.systemUptime))
+            }
+            RunLoop.main.add(t, forMode: .common)
+            penTimer = t
+        }
+        return !r.isMouse
+    }
+
+    func penLeft() { sendPen(viewerPen.left()) }
+
+    private func sendPen(_ states: [PenState]) {
+        for p in states {
+            // Held-back modifiers apply to its touch as to a click.
+            if p.touches != penDown { keys.mouseButton(0, down: p.touches) }
+            penDown = p.touches
+            send(.pen(p))
+        }
+    }
+
+    /// They don't go through the main thread, so what they send doesn't either.
+    private func startPads() {
+        guard let ch = channel else { return }
+        let permissions = cloud?.permissions
+        pads.restart { [weak ch] m in
+            if let p = permissions, !ManagedPermissions.viewerMaySend(m, p) { return }
+            ch?.send(m.encoded)
+        }
+        lookAtPads()
+    }
+
+    /// Controllers play on the other computer while the keyboard types there. Said again twice a second.
+    private func lookAtPads() { pads.focus(capturingKeys && inputGate.isOpen) }
 
     var capturingKeys: Bool {
         phase == .streaming && window.isKeyWindow && NSApp.isActive && window.attachedSheet == nil && !keyboardReleased && !menuOpen
@@ -1904,6 +1975,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     fileprivate func windowBecameKey() {
         // Coming back to the session (a click on it, ⌘Tab) ends "keyboard released".
         if keyboardReleased && phase == .streaming { setKeyboardReleased(false) }
+        lookAtPads()
         clipSync?.look()  // files copied in another app can be pasted there from now on
         // Modifiers already held when the window became key (⌘ still down after ⌘Tab, Shift
         // held while clicking in) produced no event here: send them now.
@@ -1936,6 +2008,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         barTimer?.invalidate()
         barTimer = nil
         keys.stop()
+        pads.stop()
+        penTimer?.invalidate()
+        penTimer = nil
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         let end = onEnd
