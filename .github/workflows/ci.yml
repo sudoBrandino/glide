@@ -126,7 +126,9 @@ jobs:
       - run: |
           python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
       - name: Version consistency (VERSION, Cargo.toml, Version.swift) and changelog entry
-        run: tools/release.sh check
+        run: |
+          python3 tools/changelog.py --selftest
+          tools/release.sh check
       - name: Regenerate and compare
         run: |
           python3 tools/glide_noise.py                                # official Noise vectors

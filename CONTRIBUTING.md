@@ -90,7 +90,9 @@ Never edit a vectors file by hand to make a test pass.
   placeholder addresses such as `192.168.1.50` in examples and tests.
 - Changes to capture, encode, decode or present paths should say how you measured them
   (see [`docs/LATENCY.md`](docs/LATENCY.md)).
-- Add a line for user-visible changes under `[Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md).
+- Describe user-visible changes in a file of your own, `changelog.d/<short-name>.md`
+  ([`changelog.d/README.md`](changelog.d/README.md)). Don't edit `CHANGELOG.md`: two pull requests that do
+  always collide.
 - Pull requests are squash-merged.
 
 ## Versions and releases
@@ -106,9 +108,10 @@ tools/version.sh set 0.3.0     # update VERSION and every copy
 
 To cut a release (maintainers):
 
-1. On `main`, set the version (`tools/version.sh set X.Y.Z`), move the `[Unreleased]` entries
-   in `CHANGELOG.md` under a new `## [X.Y.Z] - YYYY-MM-DD` heading, update the links at the
-   bottom, and merge that through a pull request.
+1. On `main`, set the version (`tools/version.sh set X.Y.Z`), run `tools/release.sh fold`, which puts
+   the entries of `changelog.d/` under `[Unreleased]` in `CHANGELOG.md`, move them under a new
+   `## [X.Y.Z] - YYYY-MM-DD` heading, update the links at the bottom, and merge that through a
+   pull request.
 2. Optionally build locally first: `tools/release.sh` writes both zips, `RELEASE_NOTES.md` and
    `SHA256SUMS` to `dist/release/X.Y.Z/`. It runs the host selftest and `cargo test` first, and
    reads `.dev/build.env` like the other packaging scripts. Leave `GLIDE_BUNDLE_ID` at its default
