@@ -300,7 +300,7 @@ struct SetupView: View {
             AnyView(Group {
                 switch m.loginItem {
                 case .off: Button("Start at Login") { m.enableLogin() }.disabled(!m.inApplications || m.busy != nil)
-                case .needsApproval, .notStarting: Button("Open Login Items") { SMAppServiceHelper.openLoginItems() }
+                case .needsApproval: Button("Open Login Items") { SMAppServiceHelper.openLoginItems() }
                 default: EmptyView()
                 }
             })

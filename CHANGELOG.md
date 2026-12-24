@@ -37,8 +37,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Mac: `install.sh` checks that macOS will start Glide at the next login, and says so if it won't. If you
   turned Glide off in System Settings, the installer leaves that as it is.
 - Mac: when "Allow this computer to be controlled" is on but macOS won't start Glide at login, Glide now
-  says so in its menu, its main window and Settings, with a button to the right page of System Settings.
-  Until now it said that it starts at login.
+  says so in its menu, its main window and Settings. If you turned Glide off in System Settings, there is
+  a button to the right page. Until now it said that it starts at login.
 - Windows viewer: closing the window right after pressing a key no longer hangs for half a second, and the
   other computer lets go of the key at once.
 - Windows: Settings and the installer said that with **Open Glide when I sign in** Glide waits in the

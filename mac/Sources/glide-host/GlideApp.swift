@@ -156,7 +156,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         if let v = s.viewer { return ("\(v.cloudUser?.label ?? v.name) is connected.", "Settings…") }
         if Hosting.permissionsMissing { return ("Can be controlled, but a permission is missing.", "Fix…") }
         if let e = s.serverError { return ("\(e)", "Settings…") }
-        if h.wontStartAtLogin { return ("Can be controlled, but Glide won't start when you log in.", "Fix…") }
+        if h.wontStartAtLogin { return ("Can be controlled, but Glide won't start when you log in.", "Settings…") }
         let n = s.pairedViewers.count
         return ("Ready. \(n == 0 ? "No device is paired yet." : "\(n) paired device\(n == 1 ? "" : "s") can connect.")", "Settings…")
     }

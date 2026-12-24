@@ -49,7 +49,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let latencyItem = NSMenuItem()
     private let detailItem = NSMenuItem()
     private let warningItem = NSMenuItem()
-    private let loginWarningItem = NSMenuItem(title: "⚠︎ Glide Won't Start at Login: Open Login Items…", action: #selector(openLoginItems), keyEquivalent: "")
+    /// Opens Settings → This Computer, which says why.
+    private let loginWarningItem = NSMenuItem(title: "⚠︎ Glide Won't Start at Login…", action: #selector(showLoginState), keyEquivalent: "")
     /// Last security event (rejected viewer, paired, v1 viewer).
     private let noteItem = NSMenuItem()
     /// "Managed by Example Corp" (Glide Cloud, ENTERPRISE.md).
@@ -582,7 +583,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     @objc private func disconnect() { log("menu: disconnect viewer"); actions.disconnect() }
 
-    @objc private func openLoginItems() { SMAppServiceHelper.openLoginItems() }
+    @objc private func showLoginState() { Hosting.shared.actions.showSettings(.thisComputer) }
 
     @objc private func copyTailscaleAddress() {
         guard let addr = tailscaleCopyValue else { return }
