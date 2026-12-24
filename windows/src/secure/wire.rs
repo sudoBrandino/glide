@@ -125,6 +125,8 @@ pub enum Dropped {
     OtherPrompt,
     /// Too many tries without an unlock: the next one counts in so many seconds.
     Wait(u16),
+    /// A reason that a newer PC has. What it means is unknown here, but the input is lost all the same.
+    Other(u8),
 }
 
 impl Dropped {
@@ -134,6 +136,7 @@ impl Dropped {
             Dropped::TooEarly => 1,
             Dropped::OtherPrompt => 2,
             Dropped::Wait(_) => 3,
+            Dropped::Other(reason) => reason,
         }
     }
 }
@@ -456,7 +459,8 @@ impl ToViewer {
                     1 => Dropped::TooEarly,
                     2 => Dropped::OtherPrompt,
                     3 => Dropped::Wait(f.u16()?),
-                    _ => return Err(Malformed("unknown reason")),
+                    // More can follow it, for those who know it.
+                    reason => return Ok(ToViewer::InputDropped { drop, why: Dropped::Other(reason) }),
                 };
                 ToViewer::InputDropped { drop, why }
             }
@@ -532,6 +536,16 @@ mod tests {
                 }
                 assert!(ToViewer::decode(&[&b[..], &[0]].concat()).is_err(), "{m:?} with a byte too many");
             }
+        }
+    }
+
+    /// The connection mustn't end because the PC is newer than the viewer.
+    #[test]
+    fn a_new_reason_for_dropped_input() {
+        for reason in 4..=u8::MAX {
+            let m = ToViewer::InputDropped { drop: 7, why: Dropped::Other(reason) };
+            assert_eq!(ToViewer::decode(&m.encode()).as_ref(), Ok(&m));
+            assert_eq!(ToViewer::decode(&[&m.encode()[..], b"more"].concat()), Ok(m));
         }
     }
 

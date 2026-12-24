@@ -607,14 +607,16 @@ Glide.
 
 - **Guessing.** Windows' own limit on wrong passwords locks the account for everybody, also at the PC, and many PCs
   have none. So the service slows down the Mac: three tries are free, then it takes no keys or clicks from there for
-  5 seconds, and for twice as long after each further try, at most 15 minutes. Each pause is in the event log. The
-  person at the PC never waits. A try is Enter, a click, or Space on a button after something was typed: what Windows
-  makes of it, a service can't see. The count belongs to the Windows session, so connecting again doesn't help. An
-  unlock ends the pause and takes its own try off the count, and once in 15 minutes two slips before it as well. Not
-  all: it can be the unlock of another account than the one that was tried, again and again. One more is forgotten
-  every 15 minutes. A PIN is sent off without Enter, so it isn't
-  counted; the PC's security chip limits those tries itself. A prompt that asks for a password counts as well, but
-  nothing there says that it was right (2.7).
+  5 seconds, and for twice as long after each further try, at most 15 minutes. Each pause is in the event log, but
+  not when Windows just takes long to unlock: it is written at the next input or after 30 seconds. The person at the
+  PC never waits. A try is Enter, a click, or Space on a button after something was typed: what Windows makes of it,
+  a service can't see. The count belongs to the Windows session and is in the service, so connecting again doesn't
+  help, and neither does another broker or helper. It ends with the service itself, which only an administrator can
+  restart. An unlock ends the pause and takes its own try off the count, and once in 15 minutes two slips before it
+  as well. Not all: it can be the unlock of another account than the one that was tried, again and again. One more
+  is forgotten every 15 minutes. A PIN is sent off without Enter, so it isn't counted; the PC's security chip limits
+  those tries itself. A prompt that asks for a password counts as well, but nothing there says that it was right
+  (2.7).
 - **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
   the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
   desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper also sends

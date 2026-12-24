@@ -482,6 +482,17 @@ private func secureSessionTests() {
     r.type(6)
     check(r.arrived() == [.keyPress(usage: 6, modifiers: [])] && SecureScreensText.notice(r.s, pc: "PC") == nil, "secure: and it goes on")
 
+    // A newer PC has a reason that this Mac doesn't know: a general text, and it goes on.
+    r = .atPrompt(5)
+    r.type(4)
+    r.broker!.raw(Data([0x24, 1, 0, 0, 0, 200, 9, 9, 9]))
+    r.pump()
+    _ = r.broker!.take()
+    check(r.s.waitLeft == nil && SecureScreensText.notice(r.s, pc: "PC")!.contains("type it again"), "secure: an unknown reason only says that input was lost")
+    r.pass(1.1)
+    r.type(6)
+    check(r.arrived() == [.keyPress(usage: 6, modifiers: [])], "secure: and the connection stays")
+
     // The PC's part for secure screens goes quiet: the Mac still has the last screen.
     r = .atPrompt(5)
     r.pass(0.5)
@@ -757,5 +768,5 @@ private func securePhaseTests(_ phases: [String: [[String: Any]]], _ messages: [
             n += 1
         }
     }
-    check(wrong.isEmpty && n == 100, "secure vectors: every message in every phase \(wrong)")
+    check(wrong.isEmpty && n == 105, "secure vectors: every message in every phase \(wrong)")
 }

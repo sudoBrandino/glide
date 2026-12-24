@@ -719,7 +719,24 @@ try {
     [IO.File]::WriteAllText("$work\pics\type", "`n")
     Check 'after three wrong passwords nothing more is taken for some seconds' (Wait-For { (Peek-Probe $v) -match 'dropped Wait\([1-5]\)' } 4) (Peek-Probe $v)
     Check 'the event log says so' (((Get-Log) -join ' ') -match 'has sent 3 passwords to session \d+ through Glide without unlocking it') (Get-Log)
-    Start-Sleep 6
+    # Another connection, another helper and another broker don't get around it: the next one is the fourth.
+    $v.Process.Kill()
+    $null = Wait-For { -not (Get-Helper).Count } 5
+    $before = Get-ServicePid GlideSecureBroker
+    taskkill.exe /f /pid $before | Out-Null
+    $null = Wait-For { (Get-ServicePid GlideSecureBroker) -notin 0, $before -and (Test-Up) } 20
+    $v = Start-Probe admin 'viewer', '1', '150', "$work\pics"
+    $null = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
+    Start-Sleep 1
+    [IO.File]::WriteAllText("$work\pics\type", "`n")
+    $null = Wait-For { (Peek-Probe $v) -match 'typed 1 keys' }
+    Start-Sleep 1
+    [IO.File]::WriteAllText("$work\pics\type", "wrong`n")
+    $null = Wait-For { (Peek-Probe $v) -match 'typed 6 keys' }
+    Start-Sleep 3
+    [IO.File]::WriteAllText("$work\pics\type", "`n")
+    Check 'connecting again to a new broker and a new helper: the count goes on' (Wait-For { ((Get-Log) -join ' ') -match 'has sent 4 passwords to session \d+ through Glide without unlocking it. It has to wait for 10 seconds' } 5) (Get-Log)
+    Start-Sleep 11
     [IO.File]::WriteAllText("$work\pics\type", "`n")
     Start-Sleep 2
 
@@ -727,6 +744,8 @@ try {
 
     [IO.File]::WriteAllText("$work\pics\type", "$secret`n")
     Check 'unlocked once more' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' } 20) ((Peek-Probe $v) -notmatch ' frame ')
+    Start-Sleep 1
+    Check "the right one isn't reported as a wrong one" (-not (((Get-Log) -join ' ') -match 'has sent 5 passwords')) (Get-Log)
     Set-ItemProperty $policies DisableLockWorkstation 1
     # So that Windows doesn't sign in again by itself.
     Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' AutoAdminLogon '0'

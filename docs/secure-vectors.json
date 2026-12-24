@@ -506,6 +506,14 @@
     "bytes": "240a000000038403"
    },
    {
+    "name": "InputDropped",
+    "fields": {
+     "drop": 11,
+     "reason": 4
+    },
+    "bytes": "240b00000004"
+   },
+   {
     "name": "KeyHeld",
     "fields": {
      "usage": 226
@@ -839,7 +847,7 @@
     "bytes": "02000102030405060708090a0b0c0d0e0f"
    },
    {
-    "why": "unknown reason",
+    "why": "too many tries, without the seconds",
     "bytes": "240100000003"
    },
    {
@@ -1261,6 +1269,10 @@
    {
     "why": "InputDropped, a byte too long",
     "bytes": "240a00000003840300"
+   },
+   {
+    "why": "InputDropped, a byte short",
+    "bytes": "240b000000"
    },
    {
     "why": "KeyHeld, a byte short",

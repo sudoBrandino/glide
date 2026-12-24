@@ -2478,7 +2478,7 @@ Broker → viewer:
 | `0x21` | Screen | `u64 prompt`, `u8 screen` (0–4, meaning as in §3.7), `u8 access` (0, 1 or 3, bits as in §3.7), `u8 reason` |
 | `0x22` | ScreenVideo | `u16 width`, `u16 height` — even, at most 3840 × 2160 (a larger display is scaled down). H.264 4:2:0, BT.709 limited. The next `Frame` is a keyframe |
 | `0x23` | Frame | `u64 prompt`, `u32 frame_id`, `u8 flags` (bit0 keyframe), then Annex-B bytes. The first one of every prompt number is a keyframe |
-| `0x24` | InputDropped | `u32 drop`, `u8 reason` — 0 too old, 1 too early, 2 another prompt, 3 too many tries without an unlock; then `u16 seconds` follows |
+| `0x24` | InputDropped | `u32 drop`, `u8 reason` — 0 too old, 1 too early, 2 another prompt, 3 too many tries without an unlock; then `u16 seconds` follows. A viewer takes a reason that it doesn't know as well, ignores what follows it, and only says that input was lost |
 | `0x25` | KeyHeld | `u16 hid_usage` — this key was still down when the screen closed |
 | `0x26` | LockResult | `u8 state` — 0 the PC was locked again, 1 it couldn't be locked |
 

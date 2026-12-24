@@ -62,6 +62,8 @@ public enum SecureFromBroker: Equatable, Sendable {
         case tooOld, tooEarly, otherPrompt
         /// Too many tries without an unlock: the next one counts in so many seconds.
         case wait(UInt16)
+        /// A reason that a newer PC has. What it means is unknown here, but the input is lost all the same.
+        case other(UInt8)
 
         public var reason: UInt8 {
             switch self {
@@ -69,6 +71,7 @@ public enum SecureFromBroker: Equatable, Sendable {
             case .tooEarly: return 1
             case .otherPrompt: return 2
             case .wait: return 3
+            case let .other(reason): return reason
             }
         }
     }
@@ -130,7 +133,8 @@ public enum SecureFromBroker: Equatable, Sendable {
             case 1: m = .inputDropped(drop: drop, why: .tooEarly)
             case 2: m = .inputDropped(drop: drop, why: .otherPrompt)
             case 3: m = .inputDropped(drop: drop, why: .wait(try r.u16()))
-            default: throw WireError.malformed("unknown reason")
+            // More can follow it, for those who know it.
+            case let reason: return .inputDropped(drop: drop, why: .other(reason))
             }
         case 0x25: m = .keyHeld(try r.u16())
         case 0x26: m = .lockResult(locked: !(try r.flag()))

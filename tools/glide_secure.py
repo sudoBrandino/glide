@@ -130,6 +130,8 @@ def messages():
          frame(p, 2, 0, bytes.fromhex("0000000141"))),
         ("InputDropped", {"drop": 9, "reason": 2}, b"\x24" + struct.pack("<IB", 9, 2)),
         ("InputDropped", {"drop": 10, "reason": 3, "seconds": 900}, b"\x24" + struct.pack("<IBH", 10, 3, 900)),
+        # One that nobody knows yet: a viewer takes it, and ignores what follows.
+        ("InputDropped", {"drop": 11, "reason": 4}, b"\x24" + struct.pack("<IB", 11, 4)),
         ("KeyHeld", {"usage": 0xE2}, b"\x25" + struct.pack("<H", 0xE2)),
         ("LockResult", {"state": 0}, b"\x26\x00"),
         ("LockResult", {"state": 1}, b"\x26\x01"),
@@ -146,7 +148,7 @@ def messages():
             b[at] = 1
             bad_to_broker.append((f"unused byte {at} of input {kind}", inp(kind, bytes(b))))
     bad_to_viewer = [("empty", b""), ("a message for the other side", b"\x30" + c), ("an outer message", b"\x02" + c),
-                     ("unknown reason", b"\x24" + struct.pack("<IB", 1, 3)), ("LockResult 2", b"\x26\x02"),
+                     ("too many tries, without the seconds", b"\x24" + struct.pack("<IB", 1, 3)), ("LockResult 2", b"\x26\x02"),
                      ("a frame without a prompt", frame(0, 1, 1, b"\0\0\0\1")), ("a frame without data", frame(p, 1, 1, b"")),
                      ("unknown frame flag", frame(p, 1, 2, b"\0\0\0\1")), ("unknown frame flag", frame(p, 1, 3, b"\0\0\0\1"))]
     bad_to_viewer += [(f"picture of {w} x {h}", b"\x22" + struct.pack("<HH", w, h)) for w, h in
@@ -164,9 +166,11 @@ def messages():
                       for k, a, pr in ((0, 3, 0), (1, 0, 0), (2, 1, 1), (2, 3, 1), (3, 0, 0), (4, 0, 0))]
     # Every message with a fixed size: one byte less and one more.
     for ok, bad in ((to_broker, bad_to_broker), (to_viewer, bad_to_viewer)):
-        for name, _, b in ok:
+        for name, fields, b in ok:
             if name != "Frame":
-                bad += [(name + ", a byte short", b[:-1]), (name + ", a byte too long", b + b"\0")]
+                bad.append((name + ", a byte short", b[:-1]))
+                if name != "InputDropped" or fields["reason"] < 4:
+                    bad.append((name + ", a byte too long", b + b"\0"))
     good_list = lambda l: [{"name": n, "fields": f, "bytes": b.hex()} for n, f, b in l]  # noqa: E731
     bad_list = lambda l: [{"why": n, "bytes": b.hex()} for n, b in l]  # noqa: E731
     return {"to_broker": good_list(to_broker), "to_viewer": good_list(to_viewer),

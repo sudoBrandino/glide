@@ -13,6 +13,9 @@ const FREE: u32 = 3;
 /// The first pause. Each further try doubles it, up to the longest one. In ms.
 const FIRST: Tick = 5000;
 const LONGEST: Tick = 900_000;
+/// If the PC is still locked after so long, Windows has said no. Until then the event log doesn't count a try as a wrong
+/// one, unless the next input shows it earlier. In ms.
+const ANSWER: Tick = 30_000;
 /// One try is forgotten in this time. In ms.
 const FORGET: Tick = LONGEST;
 
@@ -29,6 +32,8 @@ struct Entry {
     /// When an unlock last took off more than its own try.
     forgiven: Option<Tick>,
     locked: Option<bool>,
+    /// For the event log: tries, and the pause in seconds.
+    news: Option<(u32, u16)>,
 }
 
 #[derive(Debug, Default)]
@@ -45,6 +50,7 @@ impl Guesses {
         if matches!(input, Input::Pointer { .. } | Input::Wheel { .. }) {
             return Ok(());
         }
+        self.news.extend(e.news.take().map(|(n, pause)| (session, n, pause)));
         if now < e.until {
             return Err((e.until - now).div_ceil(1000).try_into().unwrap_or(u16::MAX));
         }
@@ -72,7 +78,7 @@ impl Guesses {
         if let Some(n) = e.tries.checked_sub(FREE) {
             let pause = FIRST.saturating_mul(1 << n.min(20)).min(LONGEST);
             e.until = now + pause;
-            self.news.push((session, e.tries, (pause / 1000) as u16));
+            e.news = Some((e.tries, (pause / 1000) as u16));
         }
         Ok(())
     }
@@ -85,7 +91,9 @@ impl Guesses {
             if e.tries > off && e.forgiven.is_none_or(|t| now.saturating_sub(t) >= FORGET) {
                 (off, e.forgiven) = (FREE, Some(now));
             }
-            (e.tries, e.until, e.typed, e.moved) = (e.tries.saturating_sub(off), 0, false, false);
+            (e.tries, e.until, e.typed, e.moved, e.news) = (e.tries.saturating_sub(off), 0, false, false, None);
+        } else if now.saturating_sub(e.since) >= ANSWER {
+            self.news.extend(e.news.take().map(|(n, pause)| (session, n, pause)));
         }
         e.locked = locked.or(e.locked);
     }
@@ -221,6 +229,46 @@ mod tests {
             assert_eq!((guess(&mut g, now), guess(&mut g, now)), (0, 0), "{hour}");
             guess(&mut g, now);
             g.look(1, Some(false), now);
+        }
+    }
+
+    /// Windows can take its time with the right one, for example while it asks a server.
+    #[test]
+    fn a_right_password_isnt_reported_as_a_wrong_one() {
+        for slow in [0, 4_000, 6_000, ANSWER - 1] {
+            let mut g = locked();
+            for _ in 0..2 {
+                guess(&mut g, T);
+            }
+            g.input(1, &key(4), T).unwrap();
+            g.input(1, &ENTER, T).unwrap();
+            for at in (0..slow).step_by(250) {
+                g.look(1, Some(true), T + at);
+                assert_eq!(g.take_news(), [], "{slow}: after {at}");
+            }
+            g.look(1, Some(false), T + slow);
+            assert_eq!((g.take_news(), g.sessions[&1].tries), (vec![], 0), "{slow}");
+            g.look(1, Some(true), T + slow + 1);
+            g.look(1, Some(true), T + slow + 2 * ANSWER);
+            assert_eq!((g.take_news(), guess(&mut g, T + slow + 2 * ANSWER)), (vec![], 0), "{slow}: the next time");
+        }
+        // A wrong one is, at the next input or when the time is up. Once.
+        for asks in [true, false] {
+            let mut g = locked();
+            for _ in 0..2 {
+                guess(&mut g, T);
+            }
+            g.input(1, &key(4), T).unwrap();
+            g.input(1, &ENTER, T).unwrap();
+            assert_eq!(g.take_news(), []);
+            if asks {
+                assert!(g.input(1, &key(4), T + 1).is_err());
+            } else {
+                g.look(1, Some(true), T + ANSWER);
+            }
+            assert_eq!(g.take_news(), [(1, 3, 5)], "{asks}");
+            g.look(1, Some(true), T + 2 * ANSWER);
+            assert_eq!(g.take_news(), [], "{asks}");
         }
     }
 

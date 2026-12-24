@@ -1523,14 +1523,33 @@ pub(crate) mod tests {
             assert_eq!((give(&mut s, 6, 4), give(&mut s, 6, 0x28), s.take_to_helper().len()), (vec![], vec![], 2), "{n}");
             s.lock_state(1, seen(true), t);
         }
-        assert_eq!(s.take_log().last().unwrap(), "A computer has sent 3 passwords to session 1 through Glide without unlocking it. It has to wait for 5 seconds now. The PC's own keyboard doesn't.");
+        let waits = |s: &mut Service| s.take_log().into_iter().find(|l| l.contains("has to wait"));
+        assert_eq!(waits(&mut s), None, "Windows can still unlock it");
         let dropped = |watch| vec![FromService::Dropped { session: 1, watch, wait: 5 }];
         assert_eq!(give(&mut s, 6, 4), dropped(6));
+        assert_eq!(waits(&mut s).unwrap(), "A computer has sent 3 passwords to session 1 through Glide without unlocking it. It has to wait for 5 seconds now. The PC's own keyboard doesn't.");
         assert_eq!((give(&mut s, 6, 0x28), s.take_to_helper()), (vec![], vec![]), "nothing behind it");
         // Another connection, or the same Mac again, doesn't get around it.
-        s.from_broker(ToService::Viewer { session: 1, watch: 7, viewer: Some([1; 32]) }, t);
+        let again = |s: &mut Service, watch| {
+            s.from_broker(ToService::Viewer { session: 1, watch, viewer: Some([1; 32]) }, t);
+            look(s, &f, t);
+            assert_eq!(give(s, watch, 4), dropped(watch));
+        };
+        again(&mut s, 7);
+        // Nor another helper, or another broker. Neither has a part in this count.
+        s.helper_gone();
+        s.helper_started(1, t);
+        saw(&mut s, LOCK, t);
+        again(&mut s, 8);
+        s.broker_gone();
+        s.helper_gone();
+        for who in [None, Some([(1, Some(KIM.to_string()))].into())] {
+            s.signed_in(who, Some(1), t);
+        }
         look(&mut s, &f, t);
-        assert_eq!(give(&mut s, 7, 4), dropped(7));
+        s.helper_started(1, t);
+        saw(&mut s, LOCK, t);
+        again(&mut s, 7);
         // Someone unlocks the PC.
         s.from_broker(ToService::DropSeen { session: 1, watch: 7 }, t);
         s.lock_state(1, seen(false), t);
