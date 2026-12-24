@@ -195,7 +195,7 @@ fn every_session_has_a_place_of_its_own() {
     pc.signed_in(1, Some(KIM));
     assert_eq!(pc.opened(), [(1, Some(LEE.into()))], "once each");
     for (place, session, account) in [(1, 1, KIM), (0, 2, LEE), (0, 1, LEE), (0, 2, KIM), (1, 2, KIM), (2, 1, KIM), (9, 1, KIM)] {
-        assert!(!pc.f.connected(50, place, session, account, pc.now), "{place} {session} {account}");
+        assert!(!pc.f.connected(50, place, session, account, pc.now), "{place} {session}");
     }
     assert!(pc.f.connected(50, 1, 2, LEE, pc.now));
     // Lee fills the places of the own session, and Kim's programs still get in.

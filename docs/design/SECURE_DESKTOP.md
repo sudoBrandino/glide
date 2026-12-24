@@ -259,6 +259,8 @@ waiting times make that hard to use, but don't exclude it.
   take the name before that session is there. A program tries all 16: only its own lets it in, and it counts
   only if the broker's account owns it. When someone signs out, the broker cuts off everyone at that place
   before anyone else can get it. If more than 16 are signed in, the last ones wait for a free place.
+- **When Windows gives no answer about who is signed in,** its last one counts for five seconds more. After that
+  the person counts as gone, so an error that never ends keeps nobody signed in.
 - **A program that takes a name before the broker starts** only takes that place away; the others work. If all
   16 are taken, the broker doesn't start, so any user of the PC can switch the feature off this way until
   that program ends. Nobody gets access through it, and the event log names the reason.

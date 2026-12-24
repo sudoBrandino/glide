@@ -23,6 +23,8 @@ const SAVE_AGAIN: (Duration, Duration) = (Duration::from_millis(100), Duration::
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
 /// How often it asks who is signed in. Windows' notices come on top.
 const ASK_WHO: Duration = Duration::from_secs(5);
+/// And how soon again when Windows gave no answer.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
 
 /// The folder that the list is kept in. One write at a time, and none after `save_last`: an older list that
 /// was still waiting for its turn would bring a viewer back.
@@ -188,9 +190,8 @@ pub fn run() -> Result<()> {
         // Before the next question to Windows, which can take its time: a locked screen mustn't wait for it.
         send(&pipe, &mut say);
         if broker && Instant::now() >= next_who {
-            // Without an answer from Windows, nothing changes.
-            say.extend(wts::signed_in().map(|now| service.signed_in(now)).into_iter().flatten());
-            next_who = Instant::now() + ASK_WHO;
+            say.extend(service.signed_in(wts::signed_in(), tick()));
+            next_who = Instant::now() + if service.unanswered() { ASK_AGAIN } else { ASK_WHO };
         }
         send(&pipe, &mut say);
         if soon {

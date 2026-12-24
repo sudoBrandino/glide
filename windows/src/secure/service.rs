@@ -19,6 +19,8 @@ pub const LOOK_EVERY: Duration = Duration::from_millis(250);
 const GONE: Tick = 30_000;
 /// A look that took longer says nothing about the screen now. In ms.
 const LOOK_TIME: Tick = 1000;
+/// So long someone still counts as signed in while Windows gives no answer about them.
+const NO_ANSWER: Tick = 5000;
 /// More sessions than a PC ever has at its screen. A broker that names more is broken.
 const SESSIONS: usize = 16;
 
@@ -53,11 +55,13 @@ pub struct Service {
     watched: HashMap<Session, Watched>,
     /// Who is signed in, as the broker knows it.
     signed_in: BTreeMap<Session, String>,
+    /// Those of them that Windows last gave no answer about, and since when.
+    unanswered: BTreeMap<Session, Tick>,
 }
 
 impl Service {
     pub fn new(list: List) -> Self {
-        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new() }
+        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new() }
     }
 
     /// The sessions to look at now and every `LOOK_EVERY`: those with a viewer. Without one, nothing
@@ -109,6 +113,7 @@ impl Service {
     pub fn broker_gone(&mut self) {
         self.watched.clear();
         self.signed_in.clear();
+        self.unanswered.clear();
         // Its removals stay, but nobody waits for the answers any more.
         self.removals.tickets.clear();
         if let Some(w) = &mut self.writing {
@@ -118,12 +123,32 @@ impl Service {
 
     /// Who is signed in now, as Windows says. The broker hears what changed. It opens a pipe for each session
     /// to this account only, so first come those that are gone.
-    pub fn signed_in(&mut self, now: BTreeMap<Session, String>) -> Vec<FromService> {
-        let before = std::mem::replace(&mut self.signed_in, now);
+    ///
+    /// None: Windows gave no answer, about this session or about all. Then what it said before counts for a few
+    /// seconds more (`NO_ANSWER`): one failed question mustn't cut anyone off, and an error that never ends
+    /// mustn't keep someone signed in who has gone.
+    pub fn signed_in(&mut self, now: Option<BTreeMap<Session, Option<String>>>, at: Tick) -> Vec<FromService> {
+        let before = std::mem::take(&mut self.signed_in);
+        let since = std::mem::take(&mut self.unanswered);
+        let now = now.unwrap_or_else(|| before.keys().map(|s| (*s, None)).collect());
+        for (session, account) in now {
+            let account = account.or_else(|| {
+                let first = since.get(&session).copied().unwrap_or(at);
+                let account = before.get(&session).filter(|_| at.saturating_sub(first) < NO_ANSWER)?;
+                self.unanswered.insert(session, first);
+                Some(account.clone())
+            });
+            self.signed_in.extend(account.map(|a| (session, a)));
+        }
         let now = &self.signed_in;
         let gone = before.iter().filter(|(s, a)| now.get(s) != Some(a)).map(|(s, _)| FromService::SignedIn { session: *s, account: None });
         let new = now.iter().filter(|(s, a)| before.get(s) != Some(a)).map(|(s, a)| FromService::SignedIn { session: *s, account: Some(a.clone()) });
         gone.chain(new).collect()
+    }
+
+    /// Windows gave no answer about somebody: ask again soon.
+    pub fn unanswered(&self) -> bool {
+        !self.unanswered.is_empty()
     }
 
     pub fn from_broker(&mut self, m: ToService, now: Tick) -> Vec<FromService> {
@@ -273,15 +298,42 @@ pub(crate) mod tests {
 
     #[test]
     fn the_broker_hears_who_comes_and_goes() {
-        let (mut s, _) = with(1);
-        let is = |all: &[(Session, &str)]| all.iter().map(|(s, a)| (*s, a.to_string())).collect::<BTreeMap<_, _>>();
+        let (mut s, t) = with(1);
+        let is = |all: &[(Session, Option<&str>)]| Some(all.iter().map(|(s, a)| (*s, a.map(String::from))).collect::<BTreeMap<_, _>>());
         let tells = |session, account: Option<&str>| FromService::SignedIn { session, account: account.map(String::from) };
-        assert_eq!(s.signed_in(is(&[(1, KIM)])), [tells(1, Some(KIM))]);
-        assert_eq!(s.signed_in(is(&[(1, KIM)])), []);
-        assert_eq!(s.signed_in(is(&[(1, KIM), (2, LEE)])), [tells(2, Some(LEE))]);
-        assert_eq!(s.signed_in(is(&[(1, LEE), (3, KIM)])), [tells(1, None), tells(2, None), tells(1, Some(LEE)), tells(3, Some(KIM))]);
+        let (kim, lee) = (Some(KIM), Some(LEE));
+        assert_eq!(s.signed_in(is(&[(1, kim)]), t), [tells(1, kim)]);
+        assert_eq!(s.signed_in(is(&[(1, kim)]), t), []);
+        assert_eq!(s.signed_in(is(&[(1, kim), (2, lee)]), t), [tells(2, lee)]);
+        assert_eq!(s.signed_in(is(&[(1, lee), (3, kim)]), t), [tells(1, None), tells(2, None), tells(1, lee), tells(3, kim)]);
         s.broker_gone();
-        assert_eq!(s.signed_in(is(&[(3, KIM)])), [tells(3, Some(KIM))], "a new broker knows nothing");
+        assert_eq!(s.signed_in(is(&[(3, kim)]), t), [tells(3, kim)], "a new broker knows nothing");
+    }
+
+    #[test]
+    fn a_question_without_an_answer_counts_only_for_a_while() {
+        let is = |all: &[(Session, Option<&str>)]| Some(all.iter().map(|(s, a)| (*s, a.map(String::from))).collect::<BTreeMap<_, _>>());
+        let gone = |session| FromService::SignedIn { session, account: None };
+        // About one session, and about all of them.
+        for (nothing, out) in [(is(&[(1, None), (2, Some(LEE)), (7, None)]), vec![gone(1)]), (None, vec![gone(1), gone(2)])] {
+            let (mut s, t) = with(1);
+            s.signed_in(is(&[(1, Some(KIM)), (2, Some(LEE))]), t);
+            assert!(!s.unanswered());
+            assert_eq!(s.signed_in(nothing.clone(), t + 1), []);
+            assert!(s.unanswered());
+            // An answer in between: it starts from the beginning.
+            assert_eq!(s.signed_in(is(&[(1, Some(KIM)), (2, Some(LEE))]), t + NO_ANSWER), []);
+            assert!(!s.unanswered());
+            let t = t + 2 * NO_ANSWER;
+            assert_eq!(s.signed_in(nothing.clone(), t), []);
+            assert_eq!(s.signed_in(nothing.clone(), t + NO_ANSWER - 1), []);
+            assert_eq!(s.signed_in(nothing.clone(), t + NO_ANSWER), out);
+            assert_eq!(s.signed_in(nothing, t + NO_ANSWER + 1), []);
+            assert!(!s.unanswered(), "nobody is left to ask about");
+            // Signed out for sure: at once.
+            s.signed_in(is(&[(2, Some(LEE))]), t);
+            assert_eq!(s.signed_in(is(&[]), t), [gone(2)]);
+        }
     }
 
     #[test]
