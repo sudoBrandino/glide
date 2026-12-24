@@ -199,7 +199,10 @@ Reference bytes: `AuthResult{1}` = `08 01`, `PairConfirm{1}` = `0a 01`, `PairRev
 - **Viewer pins:** `config.json` `"pinned_hosts": {target: {"key", "name", "paired"}}` where
   `target` is `host:port` (lowercase, default port added) when the viewer knows the host's address
   (for connections in both directions), or `listen:PORT` in listen-only mode; with an address and
-  no pin under it, a `listen:PORT` pin is used and copied to the address. Tray *Forget host
+  no pin under it, a `listen:PORT` pin is used and copied to the address. Optional, next to the key:
+  `network_names` and `found_at` (Mac: `networkNames`, `foundAt`), where else to dial a computer whose
+  address changed ([WINDOWS_HOST.md](WINDOWS_HOST.md#when-a-computers-address-changes)). They are hints for
+  dialing only: the key pinned for `target` must match there too, and rule 1 applies. Tray *Forget host
   (unpair)…* or `--forget-host` removes it.
 
 Rules:

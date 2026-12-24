@@ -59,7 +59,7 @@ final class SetupModel: ObservableObject {
     }
 
     var allDone: Bool {
-        installer == nil && inApplications && loginItem != .off && !loginItem.isStopped
+        installer == nil && inApplications && loginItem.startsGlide
             && screen == .ok && !screenNeedsRestart && accessibility == .ok && (!paired.isEmpty || status.managed?.enrolled == true)
     }
 
