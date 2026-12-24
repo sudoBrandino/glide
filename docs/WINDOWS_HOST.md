@@ -78,9 +78,9 @@ other can't handle.
 ## Known limits on the Windows host
 
 - **Secure desktop:** administrator (UAC) prompts and the lock and sign-in screens can't be seen or
-  controlled: that needs a service running as SYSTEM. While the PC shows one, the Mac says so
-  instead of leaving a stopped picture, and sends no input ([PROTOCOL.md](PROTOCOL.md) §3.7, both
-  sides from 0.9.5). The picture and input come back by themselves when the desktop does. Before
+  controlled: that needs a service running as SYSTEM. While the PC shows one, the computer
+  that controls it says so instead of leaving a stopped picture, and sends no input
+  ([PROTOCOL.md](PROTOCOL.md) §3.7; the PC and a Mac from 0.9.5, the Windows and Linux viewers after 0.9.7). The picture and input come back by themselves when the desktop does. Before
   Glide on the PC opens such a prompt itself (**Repair**, USB sharing) while the PC is being
   controlled, it says that someone has to be at the PC.
 - **The clock of the lock screen:** Windows draws it on the normal desktop, so the stream shows it. The

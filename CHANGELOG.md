@@ -28,6 +28,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
   [More about files](docs/LINUX_HOST.md#files).
 - Preview: the picture of a Linux computer being controlled travels over UDP too, if the viewer can do that, and
   its bitrate follows what the network can carry. The firewall needs no new rule.
+- Windows and Linux, controlling a PC or a Linux computer: while that computer shows an administrator prompt, its
+  lock screen or another user's desktop, Glide says so instead of leaving a stopped picture. What you type
+  meanwhile isn't sent, so it can't end up in another window later. Controlling a PC from a Mac already did this.
 
 ### Changed
 
