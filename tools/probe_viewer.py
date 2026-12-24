@@ -154,6 +154,8 @@ def main():
             say("CursorShape", id=i, new=t == 0x42, w=w, h=h, hot=[hx, hy], sha256=sha, frames=seen["video"])
         elif t == 0x46:
             say("HostState", screen=m[1], access=m[2], frames=seen["video"])
+        elif t == 0x47:
+            say("HostType", type={1: "mac", 2: "windows", 3: "linux"}.get(m[1], "unknown"))
         elif t == 0x51:
             f, n = struct.unpack("<II", m[1:9])
             say("ClipboardCaps", formats=f, max_bytes=n)

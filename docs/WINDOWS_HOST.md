@@ -224,7 +224,8 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 The names and the order follow the Windows viewer's menu. The menu only lists what works with the
 computer you're connected to: a view-only managed session has nothing about input, and *Send to PC*
-needs a PC. The limits are for a slow or metered connection. They apply to every session, and are
+needs a Windows PC. From Glide 0.9.6 on, the other computer says what it is; an older one is taken for
+a PC unless it was saved as a Mac or uses a Mac's port. The limits are for a slow or metered connection. They apply to every session, and are
 remembered. They work with a PC on Glide 0.9.4 or earlier too. The Connection and View menus in the
 menu bar have the same items.
 

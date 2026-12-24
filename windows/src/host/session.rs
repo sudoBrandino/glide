@@ -30,7 +30,7 @@ use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use crate::net::Sender;
-use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
 use crate::util::now_us;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -162,6 +162,7 @@ pub trait Platform {
     }
     /// The display that would be streamed now without a choice. Quick: it runs before ServerHello.
     fn output(&self) -> Result<OutputInfo, String>;
+    const TYPE: HostType;
     /// The stream shows the lock screen, and input reaches it: the viewer can unlock.
     const LOCK_USABLE: bool = false;
     /// What the screen shows now. Asked every `SCREEN_EVERY`.
@@ -326,6 +327,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     if let Err(e) = tx.send_plaintext(&hello_msg.encode()) {
         return log(&format!("session {id}: ServerHello failed: {e}"));
     }
+    let _ = tx.send_plaintext(&HostMsg::HostType(P::TYPE).encode());
     log(&format!(
         "session {id}: streaming to “{viewer_name}”: {} {ew}x{eh} (display {nw}x{nh}, scale {}), up to {fps} fps",
         codec.name(),
@@ -916,6 +918,7 @@ mod tests {
         type Cursor = FakeCursor;
         type Clipboard = FakeClipboard;
         type Sound = ();
+        const TYPE: HostType = HostType::Linux;
         fn hevc_available(&self) -> bool {
             self.desk().hevc
         }
@@ -1089,10 +1092,15 @@ mod tests {
         }
 
         fn config(&mut self) -> (u32, u32, Codec) {
-            match self.recv() {
-                HostMsg::ServerHello { config: c, .. } | HostMsg::VideoConfig(c) => (c.width as u32, c.height as u32, c.codec),
+            let c = match self.recv() {
+                HostMsg::ServerHello { config, .. } => {
+                    assert_eq!(self.recv(), HostMsg::HostType(HostType::Linux), "the first message after ServerHello");
+                    config
+                }
+                HostMsg::VideoConfig(c) => c,
                 m => panic!("expected a configuration, got {m:?}"),
-            }
+            };
+            (c.width as u32, c.height as u32, c.codec)
         }
 
         fn join(&mut self) {
@@ -1342,7 +1350,7 @@ mod tests {
         let desk = Fake::default();
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_CLIPBOARD);
         v.config();
-        assert!(matches!(v.recv(), HostMsg::ClipboardCaps { formats: 3, .. }), "right after ServerHello");
+        assert!(matches!(v.recv(), HostMsg::ClipboardCaps { formats: 3, .. }), "before the first frame");
         v.send(copy("hi"));
         desk.wait("copied text", |d| d.copied == ["hi"]);
         v.stop.store(true, Ordering::SeqCst);

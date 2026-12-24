@@ -70,6 +70,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Mac, controlling a PC: Caps Lock on the PC no longer ends up the opposite of the Mac's, and the keypad
   types digits even if Num Lock was off on the PC. Needs this version on both computers.
+- Mac, controlling another computer: Glide now knows whether that is Windows, a Mac or Linux and names it that
+  way. *Send to PC* is there only for a Windows PC. Needs this version on both computers; an older one is
+  still taken for a PC unless it was saved as a Mac or uses a Mac's port.
 - Windows: when an administrator prompt or the lock screen appears while you hold a key, the PC lets go of
   that key by itself, also if the other computer's message about it never arrives.
 - When a PC you control shows an administrator prompt or its lock screen, the other computer now says

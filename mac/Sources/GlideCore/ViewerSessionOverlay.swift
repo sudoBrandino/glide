@@ -141,11 +141,11 @@ public struct ViewerSessionOverlay: Equatable, Sendable {
 
     /// The host's screen changed (§3.7). Only this shows and clears the message while streaming: a
     /// frame sent earlier may still arrive after it.
-    public mutating func hostScreenChanged(_ state: HostScreenState) {
+    public mutating func hostScreenChanged(_ state: HostScreenState, on host: HostType = .windows) {
         guard streaming else { return }
         let s = state.effective
         card = s.access.contains(.shown) ? .hidden
-            : .hostScreen(title: HostScreenText.title(s.screen), detail: HostScreenText.detail(s.screen))
+            : .hostScreen(title: HostScreenText.title(s.screen, on: host), detail: HostScreenText.detail(s.screen, on: host))
     }
 
     /// The connection was dropped. `frameOnScreen`: the video view kept a frame (dimmed).
@@ -204,28 +204,28 @@ public struct ViewerSessionOverlay: Equatable, Sendable {
 
 /// What a viewer says while the host shows a screen the stream can't, or that input can't reach.
 public enum HostScreenText {
-    public static func title(_ s: HostScreen) -> String {
+    public static func title(_ s: HostScreen, on host: HostType = .windows) -> String {
         switch s {
         case .desktop: return ""
-        case .adminPrompt: return "The PC is asking for an administrator's approval"
-        case .lock: return "The PC is showing its lock or sign-in screen"
-        case .protected: return "The PC is showing a protected screen"
-        case .otherSession: return "The PC switched to another user"
+        case .adminPrompt: return "The \(host.noun) is asking for an administrator's approval"
+        case .lock: return "The \(host.noun) is showing its lock or sign-in screen"
+        case .protected: return "The \(host.noun) is showing a protected screen"
+        case .otherSession: return "The \(host.noun) switched to another user"
         }
     }
 
-    public static func detail(_ s: HostScreen) -> String {
+    public static func detail(_ s: HostScreen, on host: HostType = .windows) -> String {
         switch s {
         case .desktop: return ""
-        case .adminPrompt: return "For now, this prompt can only be answered at the PC. The picture comes back when it closes."
-        case .lock: return "For now, it can only be unlocked at the PC. The picture comes back when it is."
-        case .protected: return "For now, it can only be used at the PC. The picture comes back when it closes."
-        case .otherSession: return "Your account is still signed in, but it isn't the one on the PC's screen. The picture comes back when someone at the PC switches back to it."
+        case .adminPrompt: return "For now, this prompt can only be answered at the \(host.noun). The picture comes back when it closes."
+        case .lock: return "For now, it can only be unlocked at the \(host.noun). The picture comes back when it is."
+        case .protected: return "For now, it can only be used at the \(host.noun). The picture comes back when it closes."
+        case .otherSession: return "Your account is still signed in, but it isn't the one on the \(host.noun)'s screen. The picture comes back when someone at the \(host.noun) switches back to it."
         }
     }
 
     /// Shown but not controllable: one line over the picture.
-    public static func viewOnly(_ s: HostScreen) -> String { "\(title(s)). It can only be answered at the PC." }
+    public static func viewOnly(_ s: HostScreen, on host: HostType = .windows) -> String { "\(title(s, on: host)). It can only be answered at the \(host.noun)." }
 }
 
 /// The card's titles (the detail line carries the specific reason).
