@@ -263,6 +263,12 @@ impl Held {
             self.buttons.contains(&b)
         }
     }
+    pub fn holds(&self, r: Release) -> bool {
+        match r {
+            Release::Key(k) => self.keys.contains(&k),
+            Release::Button(b) => self.buttons.contains(&b),
+        }
+    }
     /// The result of injecting release `r`: done (forgotten) or pending (retried later).
     pub fn released(&mut self, r: Release, injected: bool) {
         match (r, injected) {
@@ -326,6 +332,57 @@ impl Held {
     }
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
+    }
+}
+
+/// Who has a Windows PC's input, as far as `SaverGate` needs to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Front {
+    /// The normal desktop of a PC that isn't locked.
+    Desktop,
+    ScreenSaver,
+    /// The lock screen, its clock, an administrator prompt, or something unknown.
+    Other,
+}
+
+/// Keeps the viewer's input from a screen saver, and says when to end the saver. From the first
+/// input that Windows refuses because of one, nothing gets past here until the normal desktop is
+/// back. If the saver asked for a password, that is after somebody signed in.
+#[derive(Debug, Default)]
+pub struct SaverGate {
+    closed: bool,
+    tries: u32,
+    last: Option<Instant>,
+}
+
+impl SaverGate {
+    /// A saver that is still there after this long is told once more.
+    pub const AGAIN: Duration = Duration::from_secs(5);
+
+    pub fn closed(&self) -> bool {
+        self.closed
+    }
+    /// The viewer used the mouse or keyboard, and `front` has the input. Some = end the screen
+    /// saver now, for this many times.
+    pub fn used(&mut self, front: Front, now: Instant) -> Option<u32> {
+        if front != Front::ScreenSaver {
+            return None;
+        }
+        self.closed = true;
+        if self.last.is_some_and(|t| now.duration_since(t) < Self::AGAIN) {
+            return None;
+        }
+        self.last = Some(now);
+        self.tries += 1;
+        Some(self.tries)
+    }
+    /// Opens again once the desktop is back; whether it did just now.
+    pub fn look(&mut self, front: Front) -> bool {
+        let back = self.closed && front == Front::Desktop;
+        if back {
+            *self = SaverGate::default();
+        }
+        back
     }
 }
 
@@ -907,5 +964,33 @@ mod tests {
         assert!(!normalize(99, 50, out).2);
         let (x, y, _) = normalize(199, 49, out);
         assert_eq!(to_pixel(x, y, out), (199, 49));
+    }
+
+    #[test]
+    fn a_screen_saver_gets_one_key_and_then_another_after_a_while() {
+        let (mut g, t) = (SaverGate::default(), Instant::now());
+        let ms = Duration::from_millis;
+        assert_eq!((g.used(Front::Desktop, t), g.used(Front::Other, t)), (None, None));
+        assert!(!g.closed(), "input refused by anything else is none of its business");
+        assert_eq!(g.used(Front::ScreenSaver, t), Some(1));
+        assert!(g.closed());
+        assert_eq!(g.used(Front::ScreenSaver, t + ms(10)), None);
+        assert_eq!(g.used(Front::ScreenSaver, t + ms(4990)), None);
+        assert_eq!(g.used(Front::ScreenSaver, t + ms(5000)), Some(2), "it is still there");
+        assert_eq!(g.used(Front::ScreenSaver, t + ms(5010)), None);
+        assert!(!g.look(Front::ScreenSaver));
+        assert!(g.look(Front::Desktop));
+        assert!(!g.closed() && !g.look(Front::Desktop));
+        assert_eq!(g.used(Front::ScreenSaver, t + ms(5020)), Some(1), "the next one gets its own");
+    }
+
+    #[test]
+    fn a_screen_saver_with_a_password_keeps_input_away_until_somebody_signed_in() {
+        let (mut g, t) = (SaverGate::default(), Instant::now());
+        assert_eq!(g.used(Front::ScreenSaver, t), Some(1));
+        assert!(!g.look(Front::Other), "the lock screen");
+        assert_eq!(g.used(Front::Other, t + SaverGate::AGAIN), None, "and it gets no key");
+        assert!(g.closed());
+        assert!(g.look(Front::Desktop));
     }
 }

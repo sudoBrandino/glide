@@ -261,6 +261,7 @@ author doesn't have. Start with [CONTRIBUTING.md](CONTRIBUTING.md); everyone tak
 - **Something's broken?** [Open an issue](https://github.com/sudoBrandino/glide/issues/new/choose).
 - **A question or an idea?** [Start a discussion](https://github.com/sudoBrandino/glide/discussions).
 - **A security problem?** Report it [privately](SECURITY.md), not in an issue.
+- **News?** Follow [@getglidedev on X](https://x.com/getglidedev).
 
 ## Signing and privacy
 
