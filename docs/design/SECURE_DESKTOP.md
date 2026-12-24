@@ -617,8 +617,8 @@ Glide.
   new viewer waits for it, so the first picture comes about 0.7 seconds later.
 
   Half a second is five times the longest that was measured *(VM with Windows Server 2025)*: the empty field was on the
-  screen after 96 ms at most, with four cores and with one, also with eight busy programs on it. Only programs with a
-  high priority that take all of the processor freeze the screen for longer. The helper then didn't answer the service
+  screen after 96 ms at most, with four cores idle, with eight busy programs on them, and with one core idle. Programs
+  with a high priority that take all of the processor freeze the screen for longer. The helper then didn't answer the service
   either, was ended, and nobody got a picture until there was a new one and the field was empty.
 
   The service doesn't rely on time for this. For each new viewer it asks the helper with a number, and passes
