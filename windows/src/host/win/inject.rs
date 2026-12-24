@@ -5,8 +5,10 @@
 //!
 //! SendInput is blocked by UIPI for windows of elevated processes when the host isn't elevated,
 //! and does nothing while the secure desktop (UAC, lock screen) is up; failures are logged
-//! (rate-limited) and the session continues. UIPI blocks silently: SendInput counts the event as
-//! injected all the same. So a release only counts as done if no elevated window was in the way and
+//! (rate-limited) and the session continues. A screen saver refuses input too: it is ended, and
+//! gets nothing from the viewer (`input::SaverGate`, `saver`).
+//!
+//! UIPI blocks silently: SendInput counts the event as injected all the same. So a release only counts as done if no elevated window was in the way and
 //! the key or button then reads as up (`inject_releases`). Any other stays held and pending
 //! (`input::Held`) and is retried with the next input event, when capture recovers, and a few times
 //! a second otherwise (`retry_releases`, `retry_due`). Releases still pending when the session ends are logged and handed to a
@@ -17,9 +19,10 @@
 //! (`input::LockKeys`) if that has to wait for the desktop, however long.
 
 use crate::host::input::{
-    back_inside, consumer_vk, describe, hid_to_key, to_absolute, to_pixel, Held, KeyCode, Leftover, LockKeys, PxRect, Release, WheelAccumulator,
+    back_inside, consumer_vk, describe, hid_to_key, to_absolute, to_pixel, Held, KeyCode, Leftover, LockKeys, PxRect, Release, SaverGate, WheelAccumulator,
 };
 use super::desktop::locked;
+use super::saver;
 use crate::host::log;
 use crate::host::session::{InputSink, OutputInfo};
 use crate::host::stream::InputEvent;
@@ -43,6 +46,7 @@ pub struct Injector {
     wheel_x: WheelAccumulator,
     wheel_y: WheelAccumulator,
     locks: LockKeys,
+    saver: SaverGate,
     /// The captured output in virtual-desktop pixels.
     pub output: PxRect,
     failures: u32,
@@ -298,6 +302,7 @@ impl Injector {
         Injector {
             held,
             locks,
+            saver: SaverGate::default(),
             wheel_x: WheelAccumulator::default(),
             wheel_y: WheelAccumulator::default(),
             output,
@@ -314,9 +319,67 @@ impl Injector {
         }
         let n = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) } as usize;
         if n < inputs.len() {
-            self.failed(&format!("SendInput injected {n} of {} events ({})", inputs.len(), windows::core::Error::from_thread().message()));
+            let error = windows::core::Error::from_thread().message();
+            self.end_saver();
+            if self.saver.closed() {
+                return 0;
+            }
+            self.failed(&format!("SendInput injected {n} of {} events ({})", inputs.len(), error));
         }
         n.min(inputs.len())
+    }
+
+    /// For input that a screen saver may have refused, not for releases: a viewer that only
+    /// connects or lets go leaves it running.
+    fn end_saver(&mut self) {
+        if let Some(time) = self.saver.used(saver::front(), Instant::now()) {
+            saver::end(time);
+        }
+    }
+
+    /// Whether input gets past the screen saver, if there was one. Once the desktop is back, what
+    /// the viewer let go of meanwhile is released first.
+    fn past_saver(&mut self) -> bool {
+        if self.saver.closed() && self.saver.look(saver::front()) {
+            self.retry_releases();
+        }
+        !self.saver.closed()
+    }
+
+    /// Input while a screen saver is there, or the lock screen after it. None of it is passed on,
+    /// also not later, except that keys and buttons held since before are released then.
+    fn at_saver(&mut self, ev: &InputEvent) {
+        match *ev {
+            InputEvent::Key { usage, down: false } => self.release_later(Release::Key(usage)),
+            InputEvent::MouseButton { button, down: false } => self.release_later(Release::Button(button)),
+            InputEvent::ReleaseAll => {
+                self.wheel_x.reset();
+                self.wheel_y.reset();
+                for r in self.held.all() {
+                    self.release_later(r);
+                }
+            }
+            InputEvent::Locks(want) => self.locks.follow(want),
+            InputEvent::Consumer { down: false, .. } => {}
+            InputEvent::Key { .. } | InputEvent::MouseButton { .. } | InputEvent::MouseMove { .. } | InputEvent::MouseDelta { .. } | InputEvent::Wheel { .. } | InputEvent::Consumer { .. } => {
+                self.end_saver()
+            }
+        }
+    }
+
+    fn release_later(&mut self, r: Release) {
+        if self.held.holds(r) {
+            self.held.released(r, false);
+        }
+    }
+
+    /// Presses a key or button. One that a screen saver refused was never down, so nothing is left
+    /// to release.
+    fn press(&mut self, r: Release, input: INPUT, held_before: bool) {
+        self.send(&[input]);
+        if self.saver.closed() && !held_before {
+            self.held.released(r, true);
+        }
     }
 
     /// Counts input that didn't arrive; logs `what` at most every 10 s.
@@ -342,7 +405,7 @@ impl Injector {
 
     /// Retries pending releases, at most every `RETRY_EVERY`.
     pub fn retry_due(&mut self) {
-        if self.held.has_pending() && self.last_retry.is_none_or(|t| t.elapsed() >= RETRY_EVERY) {
+        if self.past_saver() && self.held.has_pending() && self.last_retry.is_none_or(|t| t.elapsed() >= RETRY_EVERY) {
             self.retry_releases();
         }
     }
@@ -360,6 +423,9 @@ impl Injector {
     }
 
     pub fn handle(&mut self, ev: &InputEvent) {
+        if !self.past_saver() {
+            return self.at_saver(ev);
+        }
         self.retry_due();
         press_locks(&mut self.locks);
         match *ev {
@@ -369,10 +435,11 @@ impl Injector {
                 self.send(&[mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
             }
             InputEvent::MouseButton { button, down } => {
+                let before = self.held.holds(Release::Button(button));
                 if self.held.button(button, down) {
                     if down {
                         if let Some(i) = button_input(button, true) {
-                            self.send(&[i]);
+                            self.press(Release::Button(button), i, before);
                         }
                     } else {
                         self.release(&[Release::Button(button)]);
@@ -383,7 +450,9 @@ impl Injector {
                 // Like a mouse on this PC: programs that read the motion itself (games, 3D) get
                 // the counts, the pointer moves by this PC's pointer speed.
                 self.send(&[mouse(dx as i32, dy as i32, 0, MOUSEEVENTF_MOVE)]);
-                self.keep_pointer_inside();
+                if !self.saver.closed() {
+                    self.keep_pointer_inside();
+                }
             }
             // Windows programs get the same messages from a wheel and a touchpad, in finer steps.
             InputEvent::Wheel { dx, dy, precise: _ } => {
@@ -400,9 +469,10 @@ impl Injector {
             }
             InputEvent::Key { usage, down } => {
                 let Some(code) = hid_to_key(usage) else { return };
+                let before = self.held.holds(Release::Key(usage));
                 if self.held.key(usage, down) {
                     if down {
-                        self.send(&[key_input(code, true)]);
+                        self.press(Release::Key(usage), key_input(code, true), before);
                     } else {
                         self.release(&[Release::Key(usage)]);
                     }
@@ -483,12 +553,17 @@ impl InputSink for Injector {
         self.recover();
     }
     fn recover(&mut self) {
+        if !self.past_saver() {
+            return;
+        }
         self.retry_releases();
         press_locks(&mut self.locks);
     }
     fn retry_due(&mut self) {
         Injector::retry_due(self);
-        press_locks(&mut self.locks);
+        if !self.saver.closed() {
+            press_locks(&mut self.locks);
+        }
     }
     fn finish(&mut self) {
         Injector::finish(self);
