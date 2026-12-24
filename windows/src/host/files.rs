@@ -77,6 +77,8 @@ pub trait FileDesk: Send + Sync {
     fn download_dir(&self, configured: Option<&str>) -> PathBuf;
     /// The files on the clipboard now. May take a while.
     fn copied(&self) -> Result<OnClipboard, String>;
+    /// This computer is locked now (`Screen::locked`). False if that can't be told.
+    fn locked(&self) -> bool;
     /// Marks received files as downloaded (§6.6).
     fn mark(&self) -> MarkFn {
         crate::files::mark_downloaded
@@ -254,6 +256,13 @@ impl SessionFiles {
         }
         let f = self.clone();
         let started = std::thread::Builder::new().name("glide-files-pull".into()).spawn(move || {
+            // Whoever connects to a locked computer sees nothing and can't type, so what was copied
+            // before the lock isn't theirs to take either.
+            if f.desk.locked() {
+                f.pulling.store(false, Ordering::SeqCst);
+                log(&format!("session {}: files: this computer is locked, the copied files weren't sent", f.id));
+                return answer(&f, status::DECLINED, "The other computer is locked");
+            }
             let mut copied = f.desk.copied();
             if let Ok(c) = &mut copied {
                 c.paths.retain(|p| p.symlink_metadata().is_ok());
