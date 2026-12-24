@@ -542,5 +542,3 @@ fn numbers_beside_video() {
         println!("video {mbit:5} {wanted:5} | {:5.1} {:5.1} {:5.1} / {:5.1} ms", n.mbit(n.video.as_ref().unwrap().arrived, 29 * S), n.mbit(n.got, 30 * S), w.0 / w.1 / 1e3, w.2 / 1e3);
     }
 }
-
-

@@ -105,6 +105,9 @@ private func prepare(_ fd: Int32) {
 
 /// A UDP socket on a port that the system chose.
 final class AwayUdp {
+    /// Only for tests: opens no port to the network, and so there is no direct way either.
+    nonisolated(unsafe) static var onlyLoopback = false
+
     let port: UInt16
     private let fd: Int32
     private let source: DispatchSourceRead
@@ -117,7 +120,8 @@ final class AwayUdp {
         if v6 { _ = option(fd, Int32(IPPROTO_IPV6), IPV6_V6ONLY, 1) }
         // The system has an upper limit, and may refuse what is above it.
         for name in [SO_SNDBUF, SO_RCVBUF] { _ = [4 << 20, 1 << 20, 256 << 10].first { option(fd, SOL_SOCKET, name, $0) } }
-        let at = AwayAddress(ip: v6 ? "::" : loopback ? "127.0.0.1" : "0.0.0.0", port: 0)!
+        let here = loopback || Self.onlyLoopback
+        let at = AwayAddress(ip: v6 ? here ? "::1" : "::" : here ? "127.0.0.1" : "0.0.0.0", port: 0)!
         guard at.withSockaddr({ bind(fd, $0, $1) }) == 0, let own = AwayAddress.from({ getsockname(fd, $0, $1) }).1 else { close(fd); return nil }
         self.fd = fd
         port = own.port
