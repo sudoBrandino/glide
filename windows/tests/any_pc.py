@@ -4,6 +4,7 @@ tools/mock_host.py on a Windows without a graphics card and without Microsoft's 
 
 - it asks for H.264 only, and for no more than the processor decodes; the picture has the right colors;
 - the next start knows what works without trying again;
+- the picture comes back after the graphics device was lost (GLIDE_LOSE_DEVICE);
 - a viewer that wrongly believes in HEVC (GLIDE_CLAIM_HEVC) connects again for H.264 by itself, and tries
   HEVC again when the person connects again, but not after it failed twice.
 
@@ -91,6 +92,10 @@ def main():
 
     said, _ = session(exe, d, port)
     check(re.search(r"decoders: .*, known in", said), "the next start doesn't try again")
+
+    said, hellos = session(exe, d, port, GLIDE_LOSE_DEVICE="4")
+    check(said.count("graphics device: rebuilt") == 4, "the picture comes back after the graphics device was lost")
+    check(len(hellos) == 1, "in the same session: the processor decodes, so it isn't the codec's fault")
 
     d = tempfile.mkdtemp(prefix="glide-any-pc-")
     said, hellos = session(exe, d, port, GLIDE_CLAIM_HEVC="1", GLIDE_TEST_ACTIONS="reconnect", GLIDE_TEST_ACTIONS_MS="4000")

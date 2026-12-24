@@ -729,8 +729,9 @@ fn device_lost(gpu: &Gpu) -> Option<String> {
 
 /// The base decoder fails at what the host sends: do without what failed, until the person starts a
 /// new session (`use_all_again`).
+/// `failures`: what this counts for (`decoding::went`).
 /// Only a stream without HEVC needs a new connection, which the session thread makes at once.
-fn use_less(shared: &Shared, next: Next) {
+fn use_less(shared: &Shared, next: Next, failures: u32) {
     let Some(part) = next.gives_up() else { return };
     let has_less = {
         let mut f = ui().found.lock().unwrap();
@@ -754,7 +755,7 @@ fn use_less(shared: &Shared, next: Next) {
     // A Glide Cloud session can't be dialed again from here: `run_managed` tells the person to connect
     // again, and that must work then.
     let managed = super::managed::active().is_some();
-    super::decoders::went(vec![part], if managed { HOPELESS } else { 1 });
+    super::decoders::went(vec![part], if managed { HOPELESS } else { failures });
     if next == Next::Processor {
         return; // `check_pace` asks for what the processor can do
     }
@@ -840,10 +841,10 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                         gone.replace(why);
                     }
                     if let Some(t) = *WOKE.lock().unwrap() {
-                        watch.disturbed(t);
+                        watch.woke(t);
                     }
                     let next = watch.failed((c.codec, c.chroma == 1), card, fault, Instant::now());
-                    use_less(&shared, next);
+                    use_less(&shared, next, 1);
                     if next == Next::Processor {
                         continue;
                     }
@@ -942,6 +943,9 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
     let mut frame_plan: Vec<FramePlan> = Vec::new();
 
     let dump = crate::util::test_hook("GLIDE_DUMP_FRAME");
+    // GLIDE_LOSE_DEVICE=N (test hook): acts N times as if the graphics device were lost, every 60 pictures.
+    let mut lose: u32 = crate::util::test_hook("GLIDE_LOSE_DEVICE").and_then(|n| n.parse().ok()).unwrap_or(0);
+    let mut seen = 0u32;
     let finish = |renderer: &Renderer| {
         if let Some(p) = &dump {
             match renderer.dump_bmp(p) {
@@ -958,6 +962,19 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             crate::viewer_log!("graphics device lost ({why}); rebuilding the renderer and decoders");
             direct_src = None;
             held = HeldPicture::default(); // it was on the lost device
+            if let Some(t) = *WOKE.lock().unwrap() {
+                watch.woke(t);
+            }
+            let next = watch.device_lost(Instant::now());
+            if next != Next::Again {
+                crate::viewer_log!("graphics device: lost again and again while decoding {}", cfg.codec.name());
+                // The next session shouldn't go through that again: it rests at once.
+                use_less(&shared, next, HOPELESS);
+            }
+            if next == Next::H264 {
+                // Nothing more of this stream: the new connection sends its own configuration.
+                (cfg.width, cfg.height, sharp_cfg) = (0, 0, None);
+            }
             drop(dec.take());
             drop(sdec.take());
             sdec_retry = SharpRetry::default();
@@ -1026,7 +1043,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 // `use_less` takes away what this stream needs and the card can't do.
                 *ui().found.lock().unwrap() = Found { hevc: new.hevc || no_hevc, hevc444: new.hevc444 || no_444, ..new };
                 if no_hevc || no_444 {
-                    use_less(&shared, if no_hevc { Next::H264 } else { Next::Fast });
+                    use_less(&shared, if no_hevc { Next::H264 } else { Next::Fast }, 1);
                 }
             }
             if cfg.width > 0 && cfg.height > 0 {
@@ -1262,6 +1279,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     };
                     let prev_sc = d.stream_changes;
                     let t0 = now_us();
+                    watch.feeds(d.codec, d.d3d, Instant::now());
                     let res = d.decode(&data, true);
                     let sc_changed = d.stream_changes != prev_sc;
                     match res {
@@ -1354,6 +1372,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     need_key = false;
                     let prev_sc = d.stream_changes;
                     let t0 = now_us();
+                    watch.feeds(d.codec, d.d3d, Instant::now());
                     let res = d.decode_opt(&data, keyframe, copy_output).and_then(|n| {
                         if watch.took(n > 0, Instant::now()) {
                             return Err(windows::core::Error::new(E_FAIL, "it takes the video but shows nothing"));
@@ -1376,6 +1395,13 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     match res {
                         Ok(n) => {
                             let t1 = now_us();
+                            if lose > 0 && n > 0 {
+                                seen += 1;
+                                if seen.is_multiple_of(60) {
+                                    lose -= 1;
+                                    lost = Some("test hook".into());
+                                }
+                            }
                             desc_dirty |= sc_changed;
                             shared.stats.decode_us_total.fetch_add(t1 - t0, Ordering::Relaxed);
                             if n > 0 {
@@ -1441,10 +1467,10 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                             }
                             crate::viewer_log!("decode error: {e}; requesting keyframe");
                             if let Some(t) = *WOKE.lock().unwrap() {
-                                watch.disturbed(t);
+                                watch.woke(t);
                             }
                             let next = watch.failed((cfg.codec, cfg.chroma == 1), found().h264_card, Fault::Decoding, Instant::now());
-                            use_less(&shared, next);
+                            use_less(&shared, next, 1);
                             if direct_src == Some(DirectSrc::Base) {
                                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
                             }

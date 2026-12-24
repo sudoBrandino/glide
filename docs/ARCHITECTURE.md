@@ -301,6 +301,7 @@ nothing of Windows in it) runs these threads:
   processor (H.264), `fast` mode (the sharp layer), or a new connection that asks for H.264. Failures on
   a lost graphics device, or in the first ten seconds after it came back or the PC woke up, don't count.
   The next session the person starts tries the better codec again; after two failures in a row it rests for a day.
+  So does a codec that was being decoded when the graphics device was lost three times within two minutes.
 - Decoding runs in hardware through D3D11 (`MFT_MESSAGE_SET_D3D_MANAGER`) in low-latency mode,
   or on the processor, whose pictures are uploaded into textures. Then the viewer asks for at most
   1920 pixels in width and 60 fps, and `pace.rs` lowers that if the processor falls behind.

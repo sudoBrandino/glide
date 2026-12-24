@@ -258,6 +258,11 @@ pub struct Watch {
     shown: u32,
     /// The graphics device was replaced, or the PC woke up.
     disturbed: Option<Instant>,
+    woke: Option<Instant>,
+    /// What was given to a decoder last: its codec, whether the graphics card decodes it, and when.
+    fed: Option<(Codec, bool, Instant)>,
+    /// The graphics device was lost while the card decoded this.
+    crashes: Vec<(Codec, Instant)>,
 }
 
 impl Watch {
@@ -265,6 +270,11 @@ impl Watch {
     const SOON: Duration = Duration::from_secs(10);
     /// A graphics driver that has just come back may need this long until it decodes again.
     const SETTLES: Duration = Duration::from_secs(10);
+    /// So many lost devices in this time, all with the same codec: it crashes the driver.
+    const CRASHES: usize = 3;
+    const CRASHES_IN: Duration = Duration::from_secs(120);
+    /// Windows takes a few seconds to notice that the graphics card hangs.
+    const HANGS: Duration = Duration::from_secs(5);
     /// A decoder may keep a picture or two back at first, but not this many for this long.
     const SILENT_UNITS: u32 = 10;
     const SILENT_FOR: Duration = Duration::from_secs(1);
@@ -298,6 +308,35 @@ impl Watch {
     /// The graphics device was replaced, or the PC woke up: failures that follow don't count.
     pub fn disturbed(&mut self, at: Instant) {
         self.disturbed = self.disturbed.max(Some(at));
+    }
+
+    /// The PC woke up. Devices lost around that time say nothing about the codec.
+    pub fn woke(&mut self, at: Instant) {
+        self.disturbed(at);
+        self.woke = Some(at);
+        self.crashes.retain(|&(_, t)| t > at || at.duration_since(t) >= Self::SETTLES);
+    }
+
+    /// A decoder is about to get a picture. `card`: the graphics card decodes it.
+    pub fn feeds(&mut self, codec: Codec, card: bool, now: Instant) {
+        self.fed = Some((codec, card, now));
+    }
+
+    /// The graphics device was lost. Once is a driver update or a game. Again and again with the same
+    /// codec, it is the codec, and the whole screen goes dark each time: do without it.
+    pub fn device_lost(&mut self, now: Instant) -> Next {
+        let ago = |t: Instant| now.saturating_duration_since(t);
+        let Some((codec, card, fed)) = self.fed.take() else { return Next::Again };
+        if !card || ago(fed) > Self::HANGS || self.woke.is_some_and(|t| ago(t) < Self::SETTLES) {
+            return Next::Again;
+        }
+        self.crashes.retain(|&(c, t)| c == codec && ago(t) < Self::CRASHES_IN);
+        self.crashes.push((codec, now));
+        if self.crashes.len() < Self::CRASHES {
+            return Next::Again;
+        }
+        self.crashes.clear();
+        if codec == Codec::H264 { Next::Processor } else { Next::H264 }
     }
 
     /// It failed. `full`: 4:4:4. `card`: H.264 is decoded on the graphics card. One that couldn't be
@@ -485,6 +524,49 @@ mod tests {
         w.disturbed(t + s(20));
         assert_eq!(w.failed(hevc, true, Fault::Making, t + s(29)), Next::Again);
         assert_eq!(w.failed(hevc, true, Fault::Making, t + s(30)), Next::H264);
+    }
+
+    #[test]
+    fn a_codec_that_keeps_crashing_the_driver_gives_way() {
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        // Decodes `codec` from `at` on; a second later the device is lost.
+        let crash = |w: &mut Watch, codec, at| {
+            w.feeds(codec, true, t + s(at));
+            w.device_lost(t + s(at + 1))
+        };
+        let mut w = Watch::default();
+        assert_eq!([0, 30, 60].map(|at| crash(&mut w, Codec::Hevc, at)), [Next::Again, Next::Again, Next::H264]);
+        assert_eq!([70, 80, 90].map(|at| crash(&mut w, Codec::H264, at)), [Next::Again, Next::Again, Next::Processor]);
+        // Rebuilding the device in between, as always, doesn't hide it.
+        let mut w = Watch::default();
+        let rebuilt = [0, 5, 10].map(|at| {
+            let next = crash(&mut w, Codec::Hevc, at);
+            w.disturbed(t + s(at + 2));
+            next
+        });
+        assert_eq!(rebuilt, [Next::Again, Next::Again, Next::H264]);
+        // Too rare, or not the same codec.
+        let mut w = Watch::default();
+        assert!([0, 70, 140, 210].iter().all(|&at| crash(&mut w, Codec::Hevc, at) == Next::Again));
+        let mut w = Watch::default();
+        assert!([Codec::Hevc, Codec::Hevc, Codec::H264, Codec::Hevc].iter().zip([0, 5, 10, 15]).all(|(&c, at)| crash(&mut w, c, at) == Next::Again));
+        // Nothing was being decoded, or not on the card.
+        let mut w = Watch::default();
+        w.feeds(Codec::Hevc, true, t);
+        assert!((6..20).all(|i| w.device_lost(t + s(i)) == Next::Again));
+        for i in 20..30 {
+            w.feeds(Codec::H264, false, t + s(i));
+            assert_eq!(w.device_lost(t + s(i)), Next::Again);
+        }
+        // Around waking up: before Glide hears of it, and after.
+        let mut w = Watch::default();
+        assert_eq!(crash(&mut w, Codec::Hevc, 0), Next::Again);
+        assert_eq!(crash(&mut w, Codec::Hevc, 38), Next::Again);
+        w.woke(t + s(40));
+        assert_eq!(crash(&mut w, Codec::Hevc, 41), Next::Again);
+        assert_eq!(crash(&mut w, Codec::Hevc, 60), Next::Again, "the second that counts");
+        assert_eq!(crash(&mut w, Codec::Hevc, 70), Next::H264);
     }
 
     #[test]
