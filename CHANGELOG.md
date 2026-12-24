@@ -49,6 +49,8 @@ changed for them, not how. Delete empty subsections when the release is cut.
   Omarchy, pages in Chrome moved almost four times as far as on a Mac; now it's one and a half times.
 - Linux computer being controlled: a key held down while the viewer disconnects no longer stays pressed. Before,
   a program there could go on typing the letter.
+- Linux computer being controlled: when the network goes away while a key is held down, that computer releases
+  the key after about 2 seconds. Before, programs could go on typing or deleting for more than half a minute.
 - Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
 - Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
   message is no longer cut off. Both follow when you change the window's width.
