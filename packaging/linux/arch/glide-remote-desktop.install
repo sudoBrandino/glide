@@ -1,0 +1,17 @@
+post_install() {
+  cat <<'END'
+Glide is installed and off: nobody can connect. To let your other computers control this one, run
+this as yourself, not as root:
+
+  glide host on
+END
+}
+
+post_upgrade() {
+  cat <<'END'
+A Glide host that is running keeps the old version until you log in again, or run this (it ends the
+current connection):
+
+  systemctl --user try-restart glide-host.service
+END
+}
