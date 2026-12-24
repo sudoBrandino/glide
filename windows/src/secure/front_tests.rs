@@ -1,5 +1,5 @@
 use super::super::store::tests::{entry, KIM, LEE};
-use super::super::wire::{Access, Kind, Screen, ToBroker, ToViewer, Why};
+use super::super::wire::{Input, Kind, Screen, ToBroker, ToViewer, Why};
 use super::super::SECURE;
 use super::*;
 use crate::handshake::{self, ViewerHandshake, HOST_PREAMBLE_LEN};
@@ -86,6 +86,9 @@ impl Pc {
     }
     /// A viewer through the whole handshake, over the pipe.
     fn viewer(&mut self, pipe: Pipe, key: u8) -> Opener {
+        self.both(pipe, key).0
+    }
+    fn both(&mut self, pipe: Pipe, key: u8) -> (Opener, Sealer) {
         self.program(pipe, Ask::Carry);
         let mut hs = ViewerHandshake::with_suite(&SECURE, secret(key), "Studio Mac", None, None);
         self.say(pipe, Ask::Data(hs.first_flight()));
@@ -93,9 +96,9 @@ impl Pc {
         let version = SECURE.parse_host_preamble(b[..HOST_PREAMBLE_LEN].try_into().unwrap()).unwrap();
         hs.read_msg2(&b[HOST_PREAMBLE_LEN + 2..], version).unwrap();
         let m3 = hs.write_msg3(0);
-        let opener = Opener::new(hs.finish().recv_key());
+        let e = hs.finish();
         self.say(pipe, Ask::Data(m3));
-        opener
+        (Opener::new(e.recv_key()), Sealer::new(e.send_key()))
     }
     fn screens(&mut self, pipe: Pipe, o: &mut Opener) -> Vec<Kind> {
         self.messages(pipe, o).into_iter().filter_map(|m| if let ToViewer::Screen(s) = m { Some(s.kind) } else { None }).collect()
@@ -364,13 +367,15 @@ fn random_programs_and_messages() {
                     pc.did(|f, now| f.bytes(pipe, &b, now));
                 }
                 7 => pc.hears(FromService::Removed { ticket: pipe as u32, was: Was::Removed }),
-                8 => match rnd(9) {
+                8 => match rnd(11) {
                     0 => pc.did(|f, _| f.service_gone()),
                     1 => pc.did(|f, _| f.gone(pipe)),
                     2 | 3 => pc.did(|f, _| f.shut(pipe as usize % 4)),
                     6 => pc.hears(FromService::AtTheScreen { session: rnd(4) as u32 }),
                     7 => pc.hears(FromService::Memory { session: rnd(3) as u32, handle: rnd(3) as _ }),
                     8 => pc.hears(FromService::Picture { session: rnd(3) as u32, watch: rnd(20) as u32, prompt: rnd(3), width: 1366, height: 768 }),
+                    9 => pc.hears(FromService::Dropped { session: rnd(3) as u32, watch: rnd(20) as u32 }),
+                    10 => pc.hears(FromService::KeyHeld { session: rnd(3) as u32, watch: rnd(20) as u32, usage: rnd(0x10000) as u16 }),
                     n => pc.signed_in(rnd(3) as u32, [Some(KIM), Some(LEE), Some(KIM), None][(n as usize + pipe as usize) % 4]),
                 },
                 _ => {
@@ -395,7 +400,7 @@ fn pictures_go_to_the_connection_they_are_for() {
     let mut o = pc.viewer(1, 1);
     let watch = |pc: &Pc| pc.service.iter().rev().find_map(|m| if let ToService::Viewer { watch, viewer: Some(_), .. } = m { Some(*watch) } else { None }).unwrap();
     let first = watch(&pc);
-    let screen = Screen { access: Access::See, ..Screen::open(Kind::Lock, 9) };
+    let screen = Screen::open(Kind::Lock, 9);
     pc.hears(FromService::Screen { session: 1, watch: first, at: TICK, screen });
     assert_eq!(pc.encode, [Act::Keyframe { session: 1, prompt: 9 }]);
     pc.encode.clear();
@@ -406,7 +411,7 @@ fn pictures_go_to_the_connection_they_are_for() {
     pc.service.clear();
     pc.did(|f, _| f.copied(picture));
     assert_eq!(pc.service, [ToService::Taken { session: 1, prompt: 9 }]);
-    pc.did(|f, _| f.encoded(picture, true, vec![1, 2, 3]));
+    pc.did(|f, now| f.encoded(picture, true, vec![1, 2, 3], now));
     let got = pc.messages(1, &mut o);
     assert!(got.contains(&ToViewer::ScreenVideo { width: 1366, height: 768 }));
     assert!(got.iter().any(|m| matches!(m, ToViewer::Frame { prompt: 9, keyframe: true, data, .. } if *data == [1, 2, 3])));
@@ -418,26 +423,129 @@ fn pictures_go_to_the_connection_they_are_for() {
     pc.hears(FromService::Screen { session: 1, watch: second, at: TICK, screen });
     pc.encode.clear();
     pc.service.clear();
-    pc.did(|f, _| f.encoded(picture, true, vec![1, 2, 3]));
+    pc.did(|f, now| f.encoded(picture, true, vec![1, 2, 3], now));
     assert!(!pc.messages(2, &mut o).iter().any(|m| matches!(m, ToViewer::Frame { .. })));
     pc.hears(FromService::Picture { session: 1, watch: first, prompt: 9, width: 1366, height: 768 });
     assert_eq!((pc.encode.len(), &pc.service[..]), (0, &[ToService::Taken { session: 1, prompt: 9 }][..]), "nobody reads it, so the memory is free");
 }
 
+/// A viewer behind a connection of 40 kB a second types while the picture changes all the time. Nothing may get lost
+/// because pictures are in front of it.
+#[test]
+fn a_slow_connection_loses_no_input() {
+    let mut pc = Pc::new();
+    let (mut o, mut sealer) = pc.both(1, 1);
+    let Some(ToService::Viewer { watch, .. }) = pc.service.pop() else { panic!() };
+    let picture = Picture { session: 1, watch, prompt: 9, size: (1366, 768) };
+    let began = pc.now;
+    let ms = |t: Instant| t.duration_since(began).as_millis() as u64;
+    // Each way takes this long, and the way to the viewer lets through 40 bytes a ms.
+    const WAY: u64 = 100;
+    let (mut down, mut free_at, mut up) = (std::collections::VecDeque::new(), 0u64, std::collections::VecDeque::new());
+    let (mut newest, mut shown, mut typed, mut arrived, mut frames, mut most) = (None, None, 0, 0, 0, 0);
+    let (mut memory_free, mut encoding) = (true, false);
+    for step in 0..6000u64 {
+        pc.now = began + Duration::from_millis(step * 10);
+        let now = ms(pc.now);
+        pc.did(|f, now| f.tick(now));
+        if step % 25 == 0 {
+            pc.hears(FromService::Screen { session: 1, watch, at: TICK, screen: Screen::open(Kind::Lock, 9) });
+        }
+        // The helper has a new picture as soon as there is room for it, and it takes one step to encode.
+        if encoding {
+            encoding = false;
+            pc.did(|f, now| f.encoded(picture, true, vec![7; 60_000], now));
+        }
+        if memory_free && step % 10 == 0 {
+            memory_free = false;
+            pc.hears(FromService::Picture { session: 1, watch, prompt: 9, width: 1366, height: 768 });
+        }
+        for a in std::mem::take(&mut pc.encode) {
+            if a == Act::Encode(picture) {
+                encoding = true;
+                pc.did(|f, _| f.copied(picture));
+            }
+        }
+        for m in pc.messages(1, &mut o) {
+            free_at = free_at.max(now) + m.encode().len() as u64 / 40;
+            down.push_back((free_at + WAY, m));
+        }
+        most = most.max(down.iter().filter(|(_, m)| matches!(m, ToViewer::Frame { .. })).count());
+        while down.front().is_some_and(|(t, _)| *t <= now) {
+            match down.pop_front().unwrap().1 {
+                ToViewer::Challenge(c) => {
+                    newest = Some(c);
+                    up.push_back((now + WAY, ToBroker::Alive(c)));
+                }
+                ToViewer::Frame { frame_id, .. } => {
+                    frames += 1;
+                    if shown.is_none() {
+                        shown = Some(now);
+                        up.push_back((now + WAY, ToBroker::Shown { prompt: 9, frame_id }));
+                    }
+                }
+                ToViewer::InputDropped { why, .. } => panic!("lost at {now} ms: {why:?}"),
+                _ => {}
+            }
+        }
+        if let (Some(challenge), true) = (newest, step % 15 == 0 && shown.is_some_and(|t| now >= t + 1000)) {
+            typed += 1;
+            up.push_back((now + WAY, ToBroker::Input { challenge, prompt: 9, input: Input::KeyPress { usage: 4, modifiers: 0 } }));
+        }
+        while up.front().is_some_and(|(t, _)| *t <= now) {
+            let m = up.pop_front().unwrap().1;
+            pc.say(1, Ask::Data(sealer.seal(&m.encode())));
+        }
+        for m in std::mem::take(&mut pc.service) {
+            match m {
+                ToService::Input { .. } => arrived += 1,
+                ToService::Taken { .. } => memory_free = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(typed > 350 && typed - arrived <= 1, "{typed} typed, {arrived} arrived");
+    assert!(frames > 30, "the picture goes on: {frames}");
+    assert_eq!(most, 1, "pictures on their way at once");
+}
+
 #[test]
 fn the_wish_for_the_sign_in_field_carries_the_number_of_the_connection() {
     let mut pc = Pc::new();
-    pc.program(1, Ask::Carry);
-    let mut hs = ViewerHandshake::with_suite(&SECURE, secret(1), "Studio Mac", None, None);
-    pc.say(1, Ask::Data(hs.first_flight()));
-    let b = pc.data(1);
-    let version = SECURE.parse_host_preamble(b[..HOST_PREAMBLE_LEN].try_into().unwrap()).unwrap();
-    hs.read_msg2(&b[HOST_PREAMBLE_LEN + 2..], version).unwrap();
-    let m3 = hs.write_msg3(0);
-    let mut sealer = Sealer::new(hs.finish().send_key());
-    pc.say(1, Ask::Data(m3));
+    let (_, mut sealer) = pc.both(1, 1);
     let Some(ToService::Viewer { watch, .. }) = pc.service.pop() else { panic!() };
     pc.hears(FromService::Screen { session: 1, watch, at: TICK, screen: Screen::closed(Kind::Lock, Why::Clock) });
     pc.say(1, Ask::Data(sealer.seal(&ToBroker::ShowSignIn.encode())));
     assert_eq!(pc.service, [ToService::ShowSignIn { session: 1, watch }]);
+}
+
+#[test]
+fn input_goes_to_the_service_and_a_drop_comes_back() {
+    let mut pc = Pc::new();
+    let (mut o, mut sealer) = pc.both(1, 1);
+    let Some(ToService::Viewer { watch, .. }) = pc.service.pop() else { panic!() };
+    pc.hears(FromService::Screen { session: 1, watch, at: TICK, screen: Screen::open(Kind::Lock, 9) });
+    pc.did(|f, now| f.encoded(Picture { session: 1, watch, prompt: 9, size: (1366, 768) }, true, vec![1], now));
+    let got = pc.messages(1, &mut o);
+    let challenge = got.iter().rev().find_map(|m| if let ToViewer::Challenge(c) = m { Some(*c) } else { None }).unwrap();
+    let frame_id = got.iter().find_map(|m| if let ToViewer::Frame { frame_id, .. } = m { Some(*frame_id) } else { None }).unwrap();
+    let mut say = |pc: &mut Pc, m: ToBroker| pc.say(1, Ask::Data(sealer.seal(&m.encode())));
+    say(&mut pc, ToBroker::Shown { prompt: 9, frame_id });
+    pc.now += Duration::from_millis(600);
+    let input = Input::KeyPress { usage: 4, modifiers: 0 };
+    say(&mut pc, ToBroker::Input { challenge, prompt: 9, input });
+    assert_eq!(pc.service, [ToService::Input { session: 1, watch, prompt: 9, at: 0, input }]);
+    assert!(matches!(pc.service.pop().unwrap().sent(5), ToService::Input { at: 5, .. }));
+    // About the connection before: nothing.
+    pc.hears(FromService::Dropped { session: 1, watch: watch - 1 });
+    pc.hears(FromService::KeyHeld { session: 1, watch: watch - 1, usage: 4 });
+    assert!(pc.messages(1, &mut o).is_empty());
+    pc.hears(FromService::Dropped { session: 1, watch });
+    pc.hears(FromService::KeyHeld { session: 1, watch, usage: 4 });
+    let got = pc.messages(1, &mut o);
+    let [ToViewer::InputDropped { drop, .. }, ToViewer::KeyHeld(4)] = got[..] else { panic!("{got:?}") };
+    say(&mut pc, ToBroker::Input { challenge, prompt: 9, input });
+    assert_eq!(pc.service, [], "nothing behind a missing letter");
+    say(&mut pc, ToBroker::DropSeen(drop));
+    assert_eq!(pc.service, [ToService::DropSeen { session: 1, watch }]);
 }

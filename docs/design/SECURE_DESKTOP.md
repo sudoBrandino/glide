@@ -229,6 +229,8 @@ and pass them on later: signs of life to keep the PC unlocked, or a password wit
 - After a secure screen, the keyboard needs the same second without a key before it works on the desktop.
 - On a connection with more than about a second of delay, input is then dropped too. The Mac says that
   the connection is too slow for this screen, instead of losing keys silently.
+- Pictures don't cause that delay themselves: the broker sends the next one only when the Mac has the one before.
+  On a slow connection the Mac gets fewer pictures, and its input still arrives in time.
 
 **What malware on the PC can still do:**
 - It sees when each sealed message passes and how large it is. From that it can estimate how long a password
@@ -274,6 +276,19 @@ as one.
 
 A window can still change between the helper's check and the input reaching it. Prompt numbers and the
 waiting times make that hard to use, but don't exclude it.
+
+**Nothing arrives late, and nothing behind a missing letter:**
+- The broker marks each input with the time at which it passed it on, on the PC's own clock. The helper drops what
+  is older than a second when its turn comes: it waited behind something that hung.
+- Whoever drops an input, broker, service or helper, drops everything after it until the Mac has said that it
+  knows (`DropSeen`), a quiet pause later.
+- **A broker that hangs needs no extra sign of life for typing.** The Mac notices only after 15 seconds that the
+  connection is dead, and shows its last picture until then. That is safe on the PC's side: every input carries a
+  challenge that the broker itself sent at most two seconds before, by its own clock, so what waited in the pipe
+  is dropped when it goes on. If its last word was "desktop", malware gains nothing by holding the connection
+  back: it can draw a false lock screen on the real desktop anyway, and that has no lock frame either.
+- But the Mac must not lose letters without a word. So on a secure screen it sends nothing if its newest challenge
+  is older than two seconds. It says that something didn't arrive, and waits for a quiet pause.
 
 **Between processes:**
 - Who is at the other end is read from its **token**, never from a pipe's process ID, which a program can
@@ -422,8 +437,10 @@ A Mac can only be allowed by someone at the PC. A Mac that may answer prompts co
 programs as an administrator, so it can do whatever an administrator can.
 
 **While it is used**, the helper shows a line at the top of the secure screen: "*Studio Mac* is
-controlling this screen through Glide". It doesn't take clicks. *This computer* lists the allowed Macs
-and when each was last used.
+controlling this screen through Glide". It is there from the first picture that the Mac gets, and while it isn't up,
+the helper gives no input to the window. Clicks go through it. The name is the one from the list of allowed Macs,
+so it comes from the service and not from the agent. *This computer* lists the allowed Macs and when each was last
+used.
 
 **Turning it off** takes one click and no administrator: for one Mac, or altogether (R7). Uninstalling
 Glide removes the services, key and list.
@@ -754,6 +771,8 @@ program there, and the Mac then has neither picture nor input until that program
 
 **3. Keys must not stay held.**
 - The helper sends a key with its modifiers, press and release, in one call.
+- **Caps Lock** of the PC would turn a password around. The helper switches it off before a key and on again
+  before Enter or a click, or when the window goes. The ordinary Glide presses no lock key while the PC is locked.
 - Before it accepts input for a new prompt number, it releases all modifiers. In CI a held Alt didn't
   reach the next prompt anyway, but that isn't documented.
 - If a key is still down as the screen closes, the helper names it to the broker, and the broker to the
@@ -791,7 +810,7 @@ stays behind the build switch that keeps the feature out of releases.
 | Part | Contents | Needs |
 |---|---|---|
 | 2.1 | `glide-secure.exe` with service and broker: pipes and who may use them, key and list, session and lock state, machine policy, version check | |
-| 2.2 | Helper for the lock screen, in two PRs. First: which window is there, the picture, prompt numbers, the way past the clock. Then: input | 2.1 |
+| 2.2 | Helper for the lock screen, in two PRs. First: which window is there, the picture, prompt numbers, the way past the clock. Then: input, with the line on the screen that names the Mac | 2.1 |
 | 2.3 | Lock again, sign-in to another account, event log | 2.2 |
 | 2.4 | Set-up window, typed code, comparison on the Ctrl+Alt+Del screen, *Remove* | 2.2 |
 | 2.5 | Agent passes the bytes on; the Mac uses its side of stage 1: blocking, lock frame, set-up, *Forget* | 2.1 |

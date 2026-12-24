@@ -267,7 +267,7 @@ pub fn run() -> Result<()> {
                 vec![]
             }
             Some(Event::Encoder(Done::Copied(p))) => front.copied(p),
-            Some(Event::Encoder(Done::Encoded(p, whole, data))) => front.encoded(p, whole, data),
+            Some(Event::Encoder(Done::Encoded(p, whole, data))) => front.encoded(p, whole, data, now),
             Some(Event::Bytes(pipe, b)) => front.bytes(pipe, &b, now),
             Some(Event::Gone(pipe)) => {
                 programs.remove(&pipe);
@@ -330,7 +330,7 @@ fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Pro
                 }
             }
             Act::Service(m) => {
-                if service.as_ref().is_some_and(|c| c.write(&m.encode(), PATIENCE).is_err()) {
+                if service.as_ref().is_some_and(|c| c.write(&m.clone().sent(tick()).encode(), PATIENCE).is_err()) {
                     if let Some(c) = service.take() {
                         c.close();
                     }

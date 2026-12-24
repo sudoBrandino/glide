@@ -133,6 +133,11 @@ impl List {
         }
     }
 
+    /// What a viewer calls itself.
+    pub fn name(&self, viewer: &Key, account: &str) -> Option<&str> {
+        self.position(viewer, account).map(|i| self.0[i].name.as_str())
+    }
+
     fn position(&self, viewer: &Key, account: &str) -> Option<usize> {
         self.0.iter().position(|e| e.viewer == *viewer && e.account == account)
     }

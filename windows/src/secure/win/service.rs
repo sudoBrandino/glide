@@ -238,8 +238,8 @@ pub fn run() -> Result<()> {
                 let began = tick();
                 let named = service.view(session).and_then(|v| if let View::Open { program, pid, .. } = v { Some((program, pid)) } else { None });
                 let (facts, policy) = (wts::facts(session, named), wts::policy());
-                let says = service.look(session, &facts, policy, (began, tick()), seconds);
-                if let Some(how) = service.past_the_clock(session, &facts, says.first(), tick()) {
+                let mut says = service.look(session, &facts, policy, (began, tick()), seconds);
+                if let Some(how) = service.past_the_clock(session, &facts, &mut says, tick()) {
                     // Aside: it waits for the program that it starts.
                     let press = move || {
                         if let Err(e) = past_the_clock(session, how) {

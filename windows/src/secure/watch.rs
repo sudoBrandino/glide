@@ -4,7 +4,7 @@
 
 use super::broker::Permissions;
 use super::helper::{Program, View, AWAY};
-use super::wire::{Access, Kind, Screen, Why};
+use super::wire::{Kind, Screen, Why};
 
 /// What the service found out about one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,7 +130,7 @@ pub fn screen(session: u32, f: &Facts, policy: Policy, may: Permissions, helper:
         (_, View::Blocked(why)) => Screen::closed(kind, why),
         (_, View::Open { program, pid, .. }) if f.confirmed != Some((program, pid)) => unknown,
         (Kind::Lock, View::Open { program: Program::Lock, prompt, .. }) if locked => {
-            if may.lock { Screen { access: Access::See, ..Screen::open(kind, prompt) } } else { Screen::closed(kind, Why::NotAllowed) }
+            if may.lock { Screen::open(kind, prompt) } else { Screen::closed(kind, Why::NotAllowed) }
         }
         // Prompts come with their own part.
         _ => Screen::closed(kind, Why::None),
@@ -155,6 +155,7 @@ pub fn after(n: Notice) -> Screen {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::wire::Access;
     use super::*;
 
     pub(crate) fn desktop(session: u32, account: &str) -> Facts {
@@ -233,7 +234,7 @@ pub(crate) mod tests {
         let open = View::Open { program: Program::Lock, pid: 5, prompt: 9 };
         let locked = Facts { locked: Some(true), programs: run(false, true), confirmed: Some((Program::Lock, 5)), ..desktop(1, "S") };
         let see = |f: &Facts, may, v| screen(1, f, Policy::default(), may, Helper::Says(Some(v)));
-        assert_eq!(see(&locked, LOCK, open), Screen { access: Access::See, ..Screen::open(Kind::Lock, 9) }, "input comes with the next part");
+        assert_eq!(see(&locked, LOCK, open), Screen::open(Kind::Lock, 9));
         assert_eq!(see(&locked, Permissions { prompts: true, lock: false }, open), Screen::closed(Kind::Lock, Why::NotAllowed));
         for why in [Why::OtherWindow, Why::AccessibilityMenu] {
             assert_eq!(see(&locked, LOCK, View::Blocked(why)), Screen::closed(Kind::Lock, why));
