@@ -309,6 +309,9 @@ waiting times make that hard to use, but don't exclude it.
   only if the broker's account owns it. When someone signs out, the broker cuts off everyone at that place
   before anyone else can get it. If more than 16 are signed in, the last ones wait for a free place, but the
   session at the PC's screen comes first: only that one has anything to show.
+- **An account that is signed in twice can open the pipes of both sessions.** The broker ends a connection from the
+  wrong one without a word. Its first answer therefore tells a program that it found its own, also before it carries
+  anything; until then the program goes on looking.
 - **When Windows gives no answer about who is signed in,** its last one counts for five seconds more. After that
   the person counts as gone, so an error that never ends keeps nobody signed in.
 - **A program that takes a name before the broker starts** only takes that place away; the others work. If all
@@ -352,7 +355,7 @@ waiting times make that hard to use, but don't exclude it.
 
 | Command | Effect |
 |---|---|
-| `Open`, `Data`, `Close` | carries sealed bytes between the Mac and the broker |
+| `Carry`, `Data`, closing the pipe | carries sealed bytes between the Mac and the broker |
 | `Status` | the caller's own account only: the allowed Macs, their permissions, when each was last used, version |
 | `Remove(Mac)`, `RemoveAll` | takes a Mac, or all of them, off the list of the caller's own account |
 

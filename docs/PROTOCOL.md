@@ -2676,7 +2676,8 @@ delay, drop or end them, but not read, change or forge them. Every rule below as
 ### 10.1 Outer messages
 
 ClientHello `codec_caps` bit **23** = `SECURE_SCREENS`. A host with a broker answers such a viewer with
-`SecureCaps` after `ServerHello`. Managed sessions (Glide Cloud) and view-only ones don't use this section.
+`SecureCaps` after `ServerHello`, or later if the PC is set up while the session runs, and again when the flags
+change. Managed sessions (Glide Cloud) and view-only ones don't use this section.
 Whether a session is one of those is decided by what the viewer itself knows, never by what the host says.
 
 | dir | type | name | payload |
