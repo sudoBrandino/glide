@@ -295,9 +295,12 @@ nothing of Windows in it) runs these threads:
 - HEVC comes from the HEVC Video Extension. H.264 is built in.
 - `win/decoders.rs` tries both with the embedded clips and remembers the result in `decoders.json` until
   Windows, a driver, the extension or Glide changes. The viewer claims only what worked, so the host
-  picks a codec this PC decodes.
+  picks a codec this PC decodes. If a clip fails twice although the driver says that the card can do it,
+  the result counts only for this start: Glide tries again while nobody is connected, or at its next start.
 - `decoding.rs` decides what comes next when a decoder fails during a session: once more, then the
-  processor (H.264), `fast` mode (the sharp layer), or a new connection that asks for H.264.
+  processor (H.264), `fast` mode (the sharp layer), or a new connection that asks for H.264. Failures on
+  a lost graphics device, or in the first ten seconds after it came back or the PC woke up, don't count.
+  The next session the person starts tries the better codec again; after two failures in a row it rests for a day.
 - Decoding runs in hardware through D3D11 (`MFT_MESSAGE_SET_D3D_MANAGER`) in low-latency mode,
   or on the processor, whose pictures are uploaded into textures. Then the viewer asks for at most
   1920 pixels in width and 60 fps, and `pace.rs` lowers that if the processor falls behind.

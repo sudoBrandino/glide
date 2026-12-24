@@ -19,7 +19,7 @@ use super::scanout::ScanoutClock;
 use super::{connbar as cbar, menu, placement, prompt, seckey, touch, tray, usb};
 use crate::menu_model::{self, Cmd};
 use crate::config::{self, Store};
-use crate::decoding::{Found, Next, Watch, PROCESSOR_WIDTH};
+use crate::decoding::{Fault, Found, Next, Part as VideoPart, Watch, HOPELESS, PROCESSOR_WIDTH};
 use crate::displays::{self, DisplayState};
 use crate::hid;
 use crate::hotkeys::{self, Action};
@@ -246,6 +246,31 @@ fn found() -> Found {
     *ui().found.lock().unwrap()
 }
 
+/// The mode before a decoder failed and `use_less` chose Fast.
+static MODE_BEFORE: Mutex<Option<Mode>> = Mutex::new(None);
+
+/// The PC woke up at this time: its graphics driver may need a moment (`Watch::disturbed`).
+static WOKE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The person starts a new session: what failed in the last one gets another chance, unless it keeps
+/// failing (`decoding::went`). On the UI thread.
+fn use_all_again() {
+    let new = super::decoders::known();
+    let old = std::mem::replace(&mut *ui().found.lock().unwrap(), new);
+    let before = MODE_BEFORE.lock().unwrap().take();
+    if new == old {
+        return;
+    }
+    crate::viewer_log!("decoder: a new session, trying again what works here: {new:?}");
+    if let Some(m) = before.filter(|_| new.sharp()) {
+        ui().shared.mode.store(m as u8, Ordering::Relaxed);
+    }
+    if old.on_processor() && !new.on_processor() {
+        STATE.with(|s| s.borrow_mut().pace = None);
+        check_view(HWND(ui().hwnd.load(Ordering::Relaxed) as *mut _));
+    }
+}
+
 /// The config of a process without a viewer (the app): the file itself, read for each use, as
 /// session windows change it too.
 fn store_on_disk() -> Store {
@@ -317,7 +342,7 @@ pub(super) fn viewer_fingerprint() -> String {
 /// playback is running, and what this PC decodes.
 pub(super) fn settings_running() -> (crate::settings::Running, Found) {
     let Some(ui) = UI.get() else {
-        return (crate::settings::Running { pins: Vec::new(), audio: true }, super::decoders::found());
+        return (crate::settings::Running { pins: Vec::new(), audio: true }, super::decoders::known());
     };
     let sh = &ui.shared;
     let pins = std::iter::once(sh.pin_target.clone()).chain(sh.pin_fallback.clone()).collect();
@@ -702,17 +727,18 @@ fn device_lost(gpu: &Gpu) -> Option<String> {
     unsafe { gpu.device.GetDeviceRemovedReason() }.err().map(|e| e.to_string())
 }
 
-/// The base decoder fails at what the host sends: do without what failed, for as long as Glide runs.
+/// The base decoder fails at what the host sends: do without what failed, until the person starts a
+/// new session (`use_all_again`).
 /// Only a stream without HEVC needs a new connection, which the session thread makes at once.
 fn use_less(shared: &Shared, next: Next) {
+    let Some(part) = next.gives_up() else { return };
     let has_less = {
         let mut f = ui().found.lock().unwrap();
         let before = *f;
-        match next {
-            Next::Again => {}
-            Next::Processor => f.h264_card = false,
-            Next::Fast => f.hevc444 = false,
-            Next::H264 => f.hevc = false,
+        match part {
+            VideoPart::H264Card => f.h264_card = false,
+            VideoPart::Hevc444 => f.hevc444 = false,
+            VideoPart::Hevc => f.hevc = false,
         }
         *f != before
     };
@@ -725,21 +751,22 @@ fn use_less(shared: &Shared, next: Next) {
         Next::Fast => "4:4:4 fails; asking for Fast mode",
         _ => "HEVC fails; connecting again for H.264",
     });
+    // A Glide Cloud session can't be dialed again from here: `run_managed` tells the person to connect
+    // again, and that must work then.
+    let managed = super::managed::active().is_some();
+    super::decoders::went(vec![part], if managed { HOPELESS } else { 1 });
     if next == Next::Processor {
         return; // `check_pace` asks for what the processor can do
     }
+    MODE_BEFORE.lock().unwrap().get_or_insert(current_mode());
     shared.mode.store(Mode::Fast as u8, Ordering::Relaxed);
     let sender = shared.sender.lock().unwrap().clone();
-    if next == Next::H264 {
-        super::decoders::hevc_went(false);
-    }
     let Some(s) = sender else { return };
     if next == Next::Fast {
         let _ = s.send(&ClientMsg::SetMode { mode: Mode::Fast as u8, bitrate_kbps: 0, max_fps: 0 });
         return;
     }
-    // A Glide Cloud session can't be dialed again from here: `run_managed` says what to do.
-    if super::managed::active().is_none() {
+    if !managed {
         shared.reconnect.store(true, Ordering::Relaxed);
         toast("This PC can’t show that kind of video. Switching to another…");
     }
@@ -795,6 +822,8 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         }
     };
     let mut watch = Watch::default();
+    // The device turned out to be lost when a decoder couldn't be made on it: why.
+    let gone: RefCell<Option<String>> = RefCell::default();
     let new_decoder = |gpu: &Gpu, c: &VideoConfig, watch: &mut Watch| -> Option<Decoder> {
         loop {
             let card = found().h264_card;
@@ -805,7 +834,15 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 }
                 Err(e) => {
                     crate::viewer_log!("decoder create failed ({} {}): {e}", c.codec.name(), c.chroma_name());
-                    let next = watch.failed((c.codec, c.chroma == 1), card, false, Instant::now());
+                    let why = device_lost(gpu);
+                    let fault = if why.is_some() { Fault::Device } else { Fault::Making };
+                    if why.is_some() {
+                        gone.replace(why);
+                    }
+                    if let Some(t) = *WOKE.lock().unwrap() {
+                        watch.disturbed(t);
+                    }
+                    let next = watch.failed((c.codec, c.chroma == 1), card, fault, Instant::now());
                     use_less(&shared, next);
                     if next == Next::Processor {
                         continue;
@@ -828,6 +865,9 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             Err(e) => {
                 let wait = wait.unwrap_or_default().as_secs();
                 crate::viewer_log!("sharp decoder create failed ({} {}): {e}; retrying in {wait}s", c.codec.name(), c.chroma_name());
+                if let Some(why) = device_lost(gpu) {
+                    gone.replace(Some(why));
+                }
                 None
             }
         }
@@ -852,6 +892,8 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
     let mut recovered = false;
     let mut last_rebuild: Option<Instant> = None;
     const MIN_REBUILD: Duration = Duration::from_secs(1);
+    // While a driver is replaced, Windows draws in software. Wait this long for the card.
+    const CARD_BACK: Duration = Duration::from_secs(60);
     // Dirty rects by access unit, matched to the decoder's output (see `RectQueue`).
     let mut rect_q = RectQueue::default();
     // Latency instrumentation: present -> scan-out from DXGI frame statistics, and (test mode)
@@ -909,7 +951,8 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
         }
     };
     loop {
-        if let Some(why) = lost.take() {
+        if let Some(why) = lost.take().or_else(|| gone.take()) {
+            gone.take(); // the same device
             // Everything on the old device is dead: decoders, renderer (swap chain, canvas,
             // panels), readbacks. Rebuild it all, backing off while the driver comes back.
             crate::viewer_log!("graphics device lost ({why}); rebuilding the renderer and decoders");
@@ -920,6 +963,7 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
             sdec_retry = SharpRetry::default();
             lt = LatencyTest::default();
             scan = ScanoutClock::new();
+            let (old_card, had_card, since) = ((gpu.vendor_id, gpu.device_id), !gpu.is_software(), Instant::now());
             drop(renderer);
             drop(gpu);
             let mut backoff = [250u64, 1000, 5000].into_iter().map(Duration::from_millis);
@@ -951,6 +995,9 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                     }
                 }
                 let made = Gpu::new().and_then(|g| {
+                    if had_card && g.is_software() && since.elapsed() < CARD_BACK {
+                        return Err(windows::core::Error::new(E_FAIL, "the graphics card isn't back yet"));
+                    }
                     let (w, h) = client_size(hwnd);
                     Renderer::new(&g, hwnd, w, h, tearing).map(|r| (g, r))
                 });
@@ -968,6 +1015,20 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                 }
             }
             last_rebuild = Some(Instant::now());
+            if (gpu.vendor_id, gpu.device_id) == old_card {
+                watch.disturbed(Instant::now());
+            } else {
+                // Another card (an external one was unplugged): what worked on the last one says nothing.
+                crate::viewer_log!("graphics device: now {}", gpu.adapter_name);
+                let new = super::decoders::look_again();
+                let hevc = cfg.width > 0 && cfg.codec == protocol::Codec::Hevc;
+                let (no_hevc, no_444) = (hevc && !new.hevc, hevc && cfg.chroma == 1 && !new.hevc444);
+                // `use_less` takes away what this stream needs and the card can't do.
+                *ui().found.lock().unwrap() = Found { hevc: new.hevc || no_hevc, hevc444: new.hevc444 || no_444, ..new };
+                if no_hevc || no_444 {
+                    use_less(&shared, if no_hevc { Next::H264 } else { Next::Fast });
+                }
+            }
             if cfg.width > 0 && cfg.height > 0 {
                 reset_canvas(&mut renderer, &cfg);
             }
@@ -1299,8 +1360,13 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                         }
                         Ok(n)
                     });
-                    if d.codec == protocol::Codec::Hevc && watch.proven() {
-                        super::decoders::hevc_went(true);
+                    if watch.proven() {
+                        match (d.codec, cfg.chroma == 1) {
+                            (protocol::Codec::H264, _) if d.d3d => super::decoders::went(vec![VideoPart::H264Card], 0),
+                            (protocol::Codec::H264, _) => {}
+                            (_, true) => super::decoders::went(vec![VideoPart::Hevc, VideoPart::Hevc444], 0),
+                            (_, false) => super::decoders::went(vec![VideoPart::Hevc], 0),
+                        }
                     }
                     let sc_changed = d.stream_changes != prev_sc;
                     // What this access unit changes, for whichever output shows it. A superseded
@@ -1374,7 +1440,10 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
                                 continue;
                             }
                             crate::viewer_log!("decode error: {e}; requesting keyframe");
-                            let next = watch.failed((cfg.codec, cfg.chroma == 1), found().h264_card, true, Instant::now());
+                            if let Some(t) = *WOKE.lock().unwrap() {
+                                watch.disturbed(t);
+                            }
+                            let next = watch.failed((cfg.codec, cfg.chroma == 1), found().h264_card, Fault::Decoding, Instant::now());
                             use_less(&shared, next);
                             if direct_src == Some(DirectSrc::Base) {
                                 sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
@@ -2599,6 +2668,7 @@ fn switch_mode(hwnd: HWND, next: Mode, persist: bool) {
         return;
     }
     sh.mode.store(next as u8, Ordering::Relaxed);
+    MODE_BEFORE.lock().unwrap().take(); // this is the choice now
     sh.stats.showing_sharp.store(0, Ordering::Relaxed);
     if persist {
         ui().store.lock().unwrap().update(|c| c.set_mode(next));
@@ -2806,6 +2876,7 @@ fn set_paused(hwnd: HWND, paused: bool) {
 /// Leave the paused state (Connect, Enter / click, the reconnect hotkey or menu item). The first
 /// resume after a paused start opens the inbound pairing window that startup deferred.
 fn resume(sh: &Shared) {
+    use_all_again();
     sh.paused.store(false, Ordering::Relaxed);
     sh.wake_session();
     if sh.open_pairing_on_connect.swap(false, Ordering::Relaxed) {
@@ -3102,6 +3173,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_ENTERSIZEMOVE => {
             // A resize drag: no ViewSize until it ends (the host rebuilds its display each time).
             STATE.with(|s| s.borrow_mut().view_debounce.set_dragging(true));
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_POWERBROADCAST => {
+            if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+                *WOKE.lock().unwrap() = Some(Instant::now());
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOVE | WM_DISPLAYCHANGE | WM_EXITSIZEMOVE => {
@@ -3629,6 +3706,7 @@ fn post(hwnd_raw: isize, m: u32) {
 /// managed session can start (`managed::start`).
 pub(super) fn begin_managed() {
     let sh = &ui().shared;
+    use_all_again();
     sh.abort_accept.store(true, Ordering::Relaxed);
     if let Some(s) = sh.sender.lock().unwrap().clone() {
         sh.reconnect.store(true, Ordering::Relaxed);
@@ -4122,6 +4200,9 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             post(hwnd_raw, WM_APP_CLOSED);
         }));
     }
+
+    let idle = || !connected() && super::managed::active().is_none();
+    super::decoders::settle_doubt(idle, |f| *ui().found.lock().unwrap() = f);
 
     // --- render thread
     let init = client_size(hwnd);

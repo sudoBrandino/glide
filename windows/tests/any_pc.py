@@ -4,7 +4,8 @@ tools/mock_host.py on a Windows without a graphics card and without Microsoft's 
 
 - it asks for H.264 only, and for no more than the processor decodes; the picture has the right colors;
 - the next start knows what works without trying again;
-- a viewer that wrongly believes in HEVC (GLIDE_CLAIM_HEVC) connects again for H.264 by itself.
+- a viewer that wrongly believes in HEVC (GLIDE_CLAIM_HEVC) connects again for H.264 by itself, and tries
+  HEVC again when the person connects again, but not after it failed twice.
 
   python any_pc.py path/to/Glide.exe      (a build with --features test-hooks)
 """
@@ -91,9 +92,13 @@ def main():
     said, _ = session(exe, d, port)
     check(re.search(r"decoders: .*, known in", said), "the next start doesn't try again")
 
+    d = tempfile.mkdtemp(prefix="glide-any-pc-")
+    said, hellos = session(exe, d, port, GLIDE_CLAIM_HEVC="1", GLIDE_TEST_ACTIONS="reconnect", GLIDE_TEST_ACTIONS_MS="4000")
+    asked = [bool(caps & HEVC) for caps, _, _ in hellos]
+    check(asked[:2] == [True, False], "a viewer that believes in HEVC asks for it, and connects once more, for H.264")
+    check(asked[2:] == [True, False], f"the person connects again: the same once more (HEVC asked for: {asked})")
     said, hellos = session(exe, d, port, GLIDE_CLAIM_HEVC="1")
-    check(hellos and hellos[0][0] & HEVC, "a viewer that believes in HEVC asks for it")
-    check(len(hellos) == 2 and not hellos[1][0] & HEVC, "and connects once more, for H.264")
+    check(len(hellos) == 1 and not hellos[0][0] & HEVC, "after two failures it asks for H.264 at once")
     if failed:
         sys.exit(f"{len(failed)} failed")
 

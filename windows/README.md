@@ -619,7 +619,7 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
   - `GLIDE_TEST_ACTIONS=mode,keyframe,hud,fullscreen,keyboard,reconnect,pullfiles,cancelfiles` fires those hotkey actions one at a time, every `GLIDE_TEST_ACTIONS_MS` (default 1500 ms).
   - `GLIDE_TEST_SEND_FILES=C:\a.bin;C:\folder` sends these to the host once it sent `FileCaps` (drag & drop can't be scripted over SSH). Point `download_dir` into a test folder (config in `GLIDE_CONFIG_DIR`).
   - `GLIDE_PAIR_CONFIRM=yes|no` answers the pairing dialog once its confirm button is enabled (about 1.3 s; and the `--bench` console prompt); `GLIDE_PROMPT_DUMP=x.bmp` captures the dialog first.
-  - `GLIDE_CLAIM_HEVC=1` asks for HEVC 4:2:0 and 4:4:4 on a PC that can't decode them, to test the way back to H.264 (`tests/any_pc.py`).
+  - `GLIDE_CLAIM_HEVC=1` makes the clips for HEVC 4:2:0 and 4:4:4 count as decoded where nothing is known yet, to test the way back to H.264 (`tests/any_pc.py`).
   - `GLIDE_NO_TRAY=1` skips a `--viewer` window's tray icon.
 
 ## The host agent: control this PC from a Mac

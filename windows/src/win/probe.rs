@@ -5,7 +5,7 @@
 use super::d3d::Gpu;
 use super::decoder::{codec_subtype, enum_decoders, Decoder, FrameTex, OutFormat};
 use crate::annexb::{hevc_sps_info, split_access_units};
-use crate::decoding::Found;
+use crate::decoding::{self, Says, Tried};
 use crate::protocol::Codec;
 use crate::util::json_str;
 use windows::core::{Interface, GUID};
@@ -241,18 +241,34 @@ fn test_clip(gpu: &Gpu, clip: &Clip) -> ClipResult {
 }
 
 /// What of the embedded clips this PC decodes, for the ClientHello (`decoders::found`).
-pub fn find(gpu: &Gpu) -> Found {
-    let plays = |name| CLIPS.iter().find(|c| c.name == name).is_some_and(|c| test_clip(gpu, c).ok_gpu);
-    let decoders = |codec| enum_decoders(&codec_subtype(codec), MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER).map_or(0, |v| v.len());
-    let has_hevc = decoders(Codec::Hevc) > 0;
-    let hevc = has_hevc && plays("hevc_main_420_8");
-    Found { h264_card: plays("h264_420_8"), hevc, hevc444: hevc && plays("hevc_rext_444_8"), addon_missing: !has_hevc && card_has_hevc(gpu) }
+pub fn find(gpu: &Gpu) -> Tried {
+    let profiles = card_profiles(gpu);
+    let can = |is: fn(&str) -> bool| profiles.as_ref().map(|p| p.iter().any(|p| is(profile_name(p))));
+    let says = Says {
+        addon: enum_decoders(&codec_subtype(Codec::Hevc), MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER).is_ok_and(|v| !v.is_empty()),
+        h264: can(|n| n.starts_with("H264_VLD")),
+        hevc: can(|n| n == "HEVC_VLD_Main"),
+        hevc444: can(is_hevc_444_profile),
+    };
+    decoding::try_out(says, |clip| {
+        let name = match clip {
+            decoding::Clip::H264 => "h264_420_8",
+            decoding::Clip::Hevc => "hevc_main_420_8",
+            decoding::Clip::Hevc444 => "hevc_rext_444_8",
+        };
+        CLIPS.iter().find(|c| c.name == name).is_some_and(|c| test_clip(gpu, c).ok_gpu)
+    })
 }
 
-/// The graphics card decodes HEVC, whether or not Windows has the add-on that uses it.
-fn card_has_hevc(gpu: &Gpu) -> bool {
-    let main = g(0x5b11d51b_2f4c_4452_bcc3_09f2a1160cc0);
-    gpu.device.cast::<ID3D11VideoDevice>().is_ok_and(|d| unsafe { d.CheckVideoDecoderFormat(&main, DXGI_FORMAT_NV12) }.is_ok_and(|b| b.as_bool()))
+/// What the driver says it decodes, whether or not Windows has a decoder that uses it. None: no answer.
+fn card_profiles(gpu: &Gpu) -> Option<Vec<GUID>> {
+    if gpu.is_software() {
+        // It decodes nothing. With a graphics card in the PC, that isn't the whole answer.
+        return (!super::decoders::has_card()).then(Vec::new);
+    }
+    let d = gpu.device.cast::<ID3D11VideoDevice>().ok()?;
+    let all: Option<Vec<_>> = unsafe { (0..d.GetVideoDecoderProfileCount()).map(|i| d.GetVideoDecoderProfile(i).ok()).collect() };
+    all.filter(|p| !p.is_empty())
 }
 
 pub fn run_json() -> String {
@@ -387,7 +403,7 @@ pub fn run_json() -> String {
     j.push(']');
     j.push_str(&format!(
         ",\"claims\":{},\"hevc444_decode\":{ok444_gpu},\"hevc444_decode_any_path\":{ok444_any},\"verdict\":{}}}",
-        serde_json::to_string(&find(&gpu)).unwrap_or_default(),
+        serde_json::to_string(&find(&gpu).found).unwrap_or_default(),
         json_str(if ok444_gpu {
             "HEVC 4:4:4 (8-bit RExt) decodes on the GPU via Media Foundation + D3D11: sharp mode supported"
         } else if ok444_any {

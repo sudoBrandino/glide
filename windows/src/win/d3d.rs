@@ -98,6 +98,9 @@ pub fn compile_hlsl(src: &str, name: &str, entry: &str, target: &str) -> Result<
     }
 }
 
+/// The vendor of the adapters that Windows itself draws with, in software.
+pub const MICROSOFT: u32 = 0x1414;
+
 pub struct Gpu {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
@@ -168,6 +171,11 @@ impl Gpu {
                 feature_level: fl.0 as u32,
             })
         }
+    }
+
+    /// Windows draws in software: there is no graphics card, or its driver is just being replaced.
+    pub fn is_software(&self) -> bool {
+        self.vendor_id == MICROSOFT
     }
 
     pub fn factory(&self) -> Result<IDXGIFactory2> {
