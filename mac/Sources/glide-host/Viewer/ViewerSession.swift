@@ -123,6 +123,13 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var clipSecrets: Bool
     /// While the connection syncs the clipboard.
     private var clipSync: ClipboardSync?
+    /// One for each connection that asked for file transfer.
+    private var files: ViewerFiles?
+    private var filesOn: Bool
+    /// The transfer shown in the title and the connection bar.
+    private var shownTransfer: String?
+    /// The files received last (Show Received Files).
+    private var receivedItems: [URL] = []
     private var gate = StreamGate()
     private var generation = 0
     private(set) var phase: Phase = .idle
@@ -209,6 +216,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         muted = settings.muteSound
         clip = ViewerClipboard(on: settings.clipboard)
         clipSecrets = settings.clipboardSecrets
+        filesOn = settings.files
         guessedType = SessionMenuState.guessedType(platform: platform, port: target.port)
         keys = KeyCapture(remap: remap)
 
@@ -400,6 +408,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             t += " — via Glide Cloud"
             if c.permissions?.control == false { t += " (view only)" }
         }
+        if let p = shownTransfer { t += " — \(p)" }
         if !rttText.isEmpty { t += " — \(rttText)" }
         if keyboardReleased { t += " — keyboard released" }
         window.title = t
@@ -424,6 +433,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.statsShown = statsShown
         s.muted = soundMuted
         s.clipboard = clip.checked(streaming: phase == .streaming, allowed: clipboardAllowed)
+        s.files = phase == .streaming ? files?.state : nil
         s.barPinned = bar.pinned
         s.mapsModifiers = keys.remap
         s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
@@ -447,6 +457,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .display(id): selectDisplay(id)
         case .nextDisplay: stepDisplay(1)
         case .previousDisplay: stepDisplay(-1)
+        case .sendFiles: chooseFiles()
+        case .getFiles: getFiles()
+        case .cancelFiles: cancelFiles()
+        case .showReceivedFiles: showReceivedFiles()
         case .reconnect: reconnect(nil)
         // Not from inside the button or menu that asked for it: closing the window removes them.
         case .disconnect: DispatchQueue.main.async { [weak self] in self?.close() }
@@ -462,6 +476,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         frameRate = cfg.maxFrameRate
         sendStreamLimitsIfChanged()
         applyClipboard(cfg)
+        filesOn = cfg.files  // from the next connection
         if bar.pinned != cfg.pinConnectionBar {
             bar.pinned = cfg.pinConnectionBar
             if !bar.pinned { bar.reveal(now: ProcessInfo.processInfo.systemUptime) }
@@ -569,6 +584,122 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         clipSync = nil
     }
 
+    // MARK: Files (PROTOCOL.md §6)
+
+    /// The transfers of one connection. Video, sound and input go first: a chunk is only sent while
+    /// next to nothing else waits for the network.
+    private func makeFiles(_ ch: SecureChannel) -> ViewerFiles {
+        let settings = HostFileConfig(HostConfig.load().files)  // this Mac's download folder and limits
+        var backlog = LinkBacklog(targetUs: 50_000)
+        let f = ViewerFiles(.init(downloadDir: settings.downloadDir, limits: settings.limits, peer: label, permissions: cloud?.permissions),
+                            send: { [weak ch] m, onSent in
+                                guard let ch else { onSent?(); return }
+                                ch.send(ClientMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } })
+                            },
+                            canSendBulk: { [weak ch] in
+                                guard let ch else { return false }
+                                let unacked = ch.socketUnackedBytes, inFlight = ch.bytesInFlight
+                                backlog.sample(nowUs: hostTimeMicros(), processedTotal: ch.bytesProcessedTotal, unacked: unacked)
+                                return !backlog.backedUp(pending: unacked + inFlight)
+                            })
+        if let sid = cloud?.sessionId {
+            f.onAudit = { sent, t in
+                ManagedViewer.shared.audit?.files(sent: sent, sessionId: sid, count: t.files, bytes: t.bytes, names: t.names, partial: t.partial)
+            }
+        }
+        let name = label
+        f.onNotice = { [weak self] n in
+            switch n {
+            case let .received(files, bytes, items):
+                HostStatus.shared.addTransfer(.init(incoming: true, files: files, bytes: bytes, items: items, ok: true, text: nil, date: Date()))
+                HostNotifier.shared.received(files: files, bytes: bytes, items: items, from: name)
+            case let .sent(files, bytes):
+                HostStatus.shared.addTransfer(.init(incoming: false, files: files, bytes: bytes, items: [], ok: true, text: nil, date: Date()))
+            case let .failed(why):
+                HostStatus.shared.addTransfer(.init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
+            case .started, .info: break
+            }
+            DispatchQueue.main.async { self?.filesNotice(n) }
+        }
+        return f
+    }
+
+    private func filesNotice(_ n: ViewerFiles.Notice) {
+        viewerLog("files: \(n.logText)")
+        let text: String
+        switch n {
+        case let .started(incoming, files, bytes):
+            text = incoming ? "Receiving \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes))) from \(label)…"
+                : "Sending \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes))) to \(label)…"
+        case let .received(files, _, items):
+            receivedItems = items
+            let dir = items.first?.deletingLastPathComponent().path ?? ""
+            text = "Received \(FileOffers.fileText(files)) in \((dir as NSString).abbreviatingWithTildeInPath)"
+        case let .sent(files, _): text = "Sent \(FileOffers.fileText(files)) to \(label)"
+        case let .failed(why): text = why
+        case let .info(m): text = m
+        }
+        toast.show(text, seconds: 4)
+        updateTransfer()
+    }
+
+    /// Progress in the title and the connection bar.
+    private func updateTransfer() {
+        let p = files?.state?.progress
+        guard p != shownTransfer else { return }
+        shownTransfer = p
+        updateTitle()
+    }
+
+    private func chooseFiles() {
+        guard files?.state?.sends == true, window.attachedSheet == nil else { return }
+        let p = NSOpenPanel()
+        p.canChooseDirectories = true
+        p.allowsMultipleSelection = true
+        p.prompt = "Send"
+        p.message = "Choose files or folders to send to \(hostName.isEmpty ? label : hostName)."
+        p.beginSheetModal(for: window) { [weak self] r in
+            if r == .OK { self?.filesDropped(p.urls) }
+        }
+    }
+
+    func filesDragged(count: Int) -> Bool {
+        guard phase == .streaming else { return false }
+        guard files?.state?.sends == true else {
+            toast.show("\(label) doesn't accept files from this session", seconds: 3)
+            return false
+        }
+        toast.show("Drop to send \(count == 1 ? "it" : "\(count) items") to \(label)", seconds: 2)
+        return true
+    }
+
+    func filesDropped(_ urls: [URL]) {
+        guard phase == .streaming, let files else { return }
+        files.send(urls)
+    }
+
+    /// The files copied on the other computer (⌃⌥⇧V).
+    private func getFiles() {
+        guard phase == .streaming else { return }
+        guard let files, files.state?.gets == true else {
+            toast.show("\(label) doesn't send files in this session", seconds: 3)
+            return
+        }
+        toast.show("Getting the files copied on \(label)…", seconds: 2)
+        files.get()
+    }
+
+    private func cancelFiles() { files?.cancelAll() }
+
+    private func showReceivedFiles() {
+        if receivedItems.contains(where: { FileManager.default.fileExists(atPath: $0.path) }) { return HostNotifier.reveal(receivedItems) }
+        guard let dir = files?.downloadDir, FileManager.default.fileExists(atPath: dir.path) else {
+            toast.show("No files received yet", seconds: 2)
+            return
+        }
+        NSWorkspace.shared.open(dir)
+    }
+
     /// Ask for a whole new picture.
     private func requestKeyframe() {
         lastKeyframeRequest = Date()  // frames that come before it are no news (`decodeError`)
@@ -588,6 +719,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         rates = lastSample.timeUs == 0 ? SessionRates() : SessionRates.between(lastSample, now)
         lastSample = now
         sound?.update()
+        updateTransfer()
         renderControls()
         if let line = sessionLog?.periodIfDue(atUs: now.timeUs, logState(bytes: now.bytes)) { viewerLog(line) }
     }
@@ -847,6 +979,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let sound = SoundPlayer(muted: muted)
         self.sound?.end()
         self.sound = sound
+        files?.stop()
+        let files = filesOn ? makeFiles(ch) : nil
+        self.files = files
         let videoView = self.video
         let meter = SessionMeter()
         self.meter = meter
@@ -868,7 +1003,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         ch.onMessage = { [weak self, weak ch] d in
             guard let ch else { return }
             meter.received(bytes: d.count)
-            self?.received(d, gen: gen, channel: ch, decoder: decoder, sound: sound, gate: gate, permissions: perms, log: sessionLog)
+            self?.received(d, gen: gen, channel: ch, decoder: decoder, sound: sound, files: files, gate: gate, permissions: perms, log: sessionLog)
         }
         ch.onClose = { [weak self] err in DispatchQueue.main.async { self?.closed(gen, err) } }
     }
@@ -959,7 +1094,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         sentViewSize = px
         sentMaxFps = fps
         gate.openHello()
-        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on)
+        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil)
         if case .hello(let v, var caps, let w, let h, let mode, let f, let n) = hello {
             if let p = cloud?.permissions { caps = ManagedPermissions.viewerCaps(caps, p) }
             clip.hello(caps)
@@ -982,7 +1117,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     /// Channel callback, on `net`. Video frames are handed off asynchronously to `VideoDecoder`'s
     /// serial decode queue so `net` never blocks; non-video messages go to the main thread.
-    private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: VideoDecoder, sound: SoundPlayer, gate: StreamGate,
+    private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: VideoDecoder, sound: SoundPlayer, files: ViewerFiles?, gate: StreamGate,
                           permissions: CloudPermissions?, log: SessionLog) {
         let m: HostMessage
         do { m = try HostMessage.decode(d) }
@@ -1009,6 +1144,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .audioFrame(seq, captureUs, pcm):
             guard gate.isStreaming else { return }
             sound.frame(seq: seq, captureUs: captureUs, pcm: pcm)
+            return
+        case let .file(f):
+            guard gate.isStreaming else { return }
+            files?.handle(f)
             return
         case let .audioConfig(c):
             guard gate.isStreaming else { return }
@@ -1381,6 +1520,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         decoder = nil
         sound?.end()
         sound = nil
+        files?.stop()
+        files = nil
+        shownTransfer = nil
         stopClipboard()
         clip.ended()
         channel?.close()
@@ -1574,6 +1716,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             case .releaseKeyboard: self.setKeyboardReleased(true)
             case .stats: self.toggleStats()
             case .mute: self.toggleMute()
+            case .getFiles: self.getFiles()
+            case .cancelFiles: self.cancelFiles()
             case .refreshPicture: self.refreshPicture()
             case .openMenu: self.showSessionMenu()
             case .nextDisplay: self.stepDisplay(1)

@@ -32,6 +32,12 @@ impl Screen {
         }
     }
 
+    /// The computer is locked, or someone else is at its screen: nothing that was copied before may
+    /// be taken from it. An administrator prompt doesn't lock it.
+    pub fn locked(self) -> bool {
+        matches!(self, Screen::Lock | Screen::LockClock | Screen::OtherSession)
+    }
+
     /// For the log: "this PC shows …".
     pub fn describe(self) -> &'static str {
         match self {

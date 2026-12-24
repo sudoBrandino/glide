@@ -31,6 +31,8 @@ const GONE: Duration = Duration::from_secs(30);
 const INPUT_AGE: Duration = Duration::from_secs(2);
 /// Input counts from this long after the viewer showed the prompt.
 const AFTER_SHOWN: Duration = Duration::from_millis(500);
+/// `ShowSignIn` counts at most once in this time.
+const SIGN_IN_AGAIN: Duration = Duration::from_secs(2);
 /// A screen counts for this long after the service looked. It looks several times a second: when it hangs,
 /// nobody knows the screen, and an old "desktop" could hide a prompt.
 pub const SCREEN_AGE: Duration = Duration::from_secs(2);
@@ -90,6 +92,8 @@ pub enum Out {
     /// The viewer knows that input was dropped: the helper may accept input again.
     DropSeen(Session),
     Keyframe { session: Session, prompt: u64 },
+    /// Get past the clock of the lock screen. The service checks first that it is there.
+    ShowSignIn(Session),
 }
 
 enum Phase {
@@ -138,6 +142,8 @@ struct Running {
     /// Input was dropped, and the viewer hasn't said yet that it knows.
     dropping: Option<u32>,
     drops: u32,
+    /// The latest `ShowSignIn` that counted.
+    sign_in: Option<Instant>,
 }
 
 struct Link {
@@ -581,6 +587,7 @@ impl<A: Allowed> Broker<A> {
             Kind::Other | Kind::OtherSession => false,
         };
         let screen = match real.access {
+            Access::None if real.why.is_clock() && !permitted => Screen::closed(real.kind, Why::NotAllowed),
             Access::None => real,
             _ if permitted => real,
             _ => Screen::closed(real.kind, Why::NotAllowed),
@@ -680,6 +687,13 @@ impl<A: Allowed> Broker<A> {
                     self.out.push(Out::Keyframe { session, prompt });
                 }
             }
+            // Not an error at any other screen: it may have changed on the way.
+            (Phase::Running(r, _), ToBroker::ShowSignIn) => {
+                if r.screen.is_some_and(|s| s.why == Why::Clock) && r.sign_in.is_none_or(|t| now.duration_since(t) >= SIGN_IN_AGAIN) {
+                    r.sign_in = Some(now);
+                    self.out.push(Out::ShowSignIn(session));
+                }
+            }
             _ => return Err(End::Protocol),
         }
         Ok(())
@@ -700,6 +714,7 @@ impl Running {
             shown: None,
             dropping: None,
             drops: 0,
+            sign_in: None,
         }
     }
 

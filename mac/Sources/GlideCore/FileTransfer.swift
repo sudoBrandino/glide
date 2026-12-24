@@ -542,19 +542,22 @@ public final class FileTransferEngine: @unchecked Sendable {
         public var downloadDir: URL
         public var limits: FileLimits
         public var receive: Bool
-        /// Our transfer ids get bit 31 (the host); the viewer role is for tests.
+        /// Our transfer ids get bit 31 (the host).
         public var hostRole: Bool
         /// Quarantine hook (tests); nil: `Quarantine` (files through their descriptor).
         public var mark: ((String) -> Void)?
-        public init(downloadDir: URL, limits: FileLimits = FileLimits(), receive: Bool = true, hostRole: Bool = true, mark: ((String) -> Void)? = nil) {
-            self.downloadDir = downloadDir; self.limits = limits; self.receive = receive; self.hostRole = hostRole; self.mark = mark
+        /// The other side's name in messages for the person here.
+        public var peer: String
+        public init(downloadDir: URL, limits: FileLimits = FileLimits(), receive: Bool = true, hostRole: Bool = true, peer: String = "the viewer",
+                    mark: ((String) -> Void)? = nil) {
+            self.downloadDir = downloadDir; self.limits = limits; self.receive = receive; self.hostRole = hostRole; self.peer = peer; self.mark = mark
         }
     }
 
     public enum Event {
         case started(incoming: Bool, files: Int, bytes: UInt64)
         case received(files: Int, bytes: UInt64, dir: URL, items: [URL])
-        /// The viewer verified and saved them.
+        /// The other side verified and saved them.
         case sent(files: Int, bytes: UInt64)
         /// For the audit log, not the user: what was sent or received, however the transfer ended
         /// and whatever the peer said about it.
@@ -613,6 +616,15 @@ public final class FileTransferEngine: @unchecked Sendable {
         if let o = out { p.append(Progress(incoming: false, files: o.fileCount, done: acked, total: o.total)) }
         if let i = inc { p.append(Progress(incoming: true, files: i.fileCount, done: i.received, total: i.total)) }
         lock.lock(); progressSnapshot = p; lock.unlock()
+    }
+
+    /// `config.peer` at the start of a sentence.
+    var peerCapitalized: String { config.peer.prefix(1).uppercased() + config.peer.dropFirst() }
+
+    /// Why the other side stopped, in its words if it gave any: one short line, safe to show and log.
+    func said(_ reason: UInt8, _ detail: String) -> String {
+        let d = LogText.oneLine(detail, max: 300).trimmingCharacters(in: .whitespaces)
+        return d.isEmpty ? FileStatus.text(reason) : d
     }
 
     func ours(_ id: UInt32) -> Bool { id != 0 && FileOffers.isHostId(id) == config.hostRole }
@@ -718,10 +730,10 @@ public final class FileTransferEngine: @unchecked Sendable {
         case let .cancel(id, reason, detail) where !ours(id):
             guard let i = inc, i.id == id else { return }
             endIncoming(i); publishProgress()
-            onEvent(.failed("The viewer stopped sending files (\(detail.isEmpty ? FileStatus.text(reason) : detail))"))
+            onEvent(.failed("\(peerCapitalized) stopped sending files (\(said(reason, detail)))"))
         case let .cancel(id, reason, detail):
             guard let o = out, o.id == id else { return }
-            finishOut(.failed("File transfer stopped by the viewer (\(detail.isEmpty ? FileStatus.text(reason) : detail))"))
+            finishOut(.failed("File transfer stopped by \(config.peer) (\(said(reason, detail)))"))
         case let .answer(id, st, detail):
             guard let o = out, o.id == id, phase == .offered else { return }
             if st == FileStatus.ok {
@@ -731,7 +743,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                 onEvent(.started(incoming: false, files: o.fileCount, bytes: o.total))
                 pump()
             } else {
-                finishOut(.failed("Files not sent: the viewer declined (\(FileStatus.text(st))\(detail.isEmpty ? "" : " — " + detail))"))
+                finishOut(.failed("Files not sent: \(config.peer) declined (\(FileStatus.text(st))\(detail.isEmpty ? "" : " — " + said(st, detail)))"))
             }
         case let .ack(id, n):
             guard let o = out, o.id == id else { return }
@@ -744,7 +756,7 @@ public final class FileTransferEngine: @unchecked Sendable {
             guard let o = out, o.id == id else { return }
             guard o.filesSent == o.fileCount else {
                 send(.cancel(id: id, reason: FileStatus.protocolError, detail: "not everything was sent yet"), false)
-                return finishOut(.failed("File transfer stopped: the viewer confirmed it too early"))
+                return finishOut(.failed("File transfer stopped: \(config.peer) confirmed it too early"))
             }
             finishOut(.sent(files: o.fileCount, bytes: o.total))
         case .pull, .pullResult: break  // handled by the session (pasteboard) / viewer
@@ -754,7 +766,7 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     func onOffer(id: UInt32, total: UInt64, files: [FileEntry]) {
         let answer = { (st: UInt8, d: String) in self.send(.answer(id: id, status: st, detail: d), false) }
-        guard config.receive else { return answer(FileStatus.declined, "receiving files is turned off on this Mac") }
+        guard config.receive else { return answer(FileStatus.declined, "receiving files is turned off on that Mac") }
         guard inc == nil else { return answer(FileStatus.busy, "another transfer is in progress") }
         // No incoming transfer is active: a new one starts with a clean flow-control state (never
         // cleared while one runs, so an offer can't re-arm a sender that ignored the window).
@@ -762,7 +774,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         switch FileOffers.validate(id: id, total: total, files: files, limits: config.limits, fromHost: !config.hostRole) {
         case let .failure(f):
             answer(f.status, f.detail)
-            onEvent(.failed("Refused files from the viewer: \(f.detail)"))
+            onEvent(.failed("Refused files from \(config.peer): \(f.detail)"))
         case let .success(rel):
             do {
                 inc = try FileIncoming(id: id, root: config.downloadDir, entries: files, rel: rel, mark: config.mark)
@@ -810,7 +822,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         guard out == nil, !stopped, !pending.isEmpty else { return }
         let urls = pending.removeFirst()
         guard let peer = peerLimits else {
-            onEvent(.failed("The viewer doesn't accept files"))
+            onEvent(.failed("\(peerCapitalized) doesn't accept files"))
             return startNext()
         }
         let c: FileCollection
@@ -827,7 +839,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         out = o; outReported = false; phase = .offered; acked = 0
         publishProgress()
         send(o.offer, false)
-        armTimeout(60, "the viewer didn't answer")
+        armTimeout(60, "\(config.peer) didn't answer")
     }
 
     func armTimeout(_ s: Double, _ why: String) {
@@ -871,7 +883,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         if o.sent <= acked { lastProgress = .now(); return scheduleStallCheck(id, after: stallTimeout) }
         stallCheckId = nil
         send(.cancel(id: o.id, reason: FileStatus.cancelled, detail: "timed out"), false)
-        finishOut(.failed("File transfer timed out (the viewer stopped acknowledging)"))
+        finishOut(.failed("File transfer timed out (\(config.peer) stopped acknowledging)"))
     }
 
     func finishOut(_ e: Event) {
@@ -904,9 +916,9 @@ public final class FileTransferEngine: @unchecked Sendable {
             }
             do {
                 guard let m = try o.next() else {
-                    reportOut()  // everything is out, whether or not the viewer ever says it is done
+                    reportOut()  // everything is out, whether or not the other side ever says it is done
                     phase = .waitDone
-                    armTimeout(120, "no confirmation from the viewer")
+                    armTimeout(120, "no confirmation from \(config.peer)")
                     return
                 }
                 if case .chunk = m { send(m, true) } else { send(m, false) }

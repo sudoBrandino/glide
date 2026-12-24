@@ -9,16 +9,15 @@ import Testing
     static let all = ClipboardData.capsText | ClipboardData.capsPNG | ClipboardData.capsPrivacy
 
     @Test func asksOnlyWhileItIsOn() {
-        #expect(ViewerHello.caps(clipboard: true).isSuperset(of: [.clipboard, .clipboardPrivacy]))
-        #expect(ViewerHello.caps(clipboard: false).isDisjoint(with: [.clipboard, .clipboardPrivacy]))
-        #expect(ViewerHello.caps(clipboard: true).isDisjoint(with: [.files, .fileClip]))
+        #expect(ViewerHello.caps(clipboard: true, files: true).isSuperset(of: [.clipboard, .clipboardPrivacy]))
+        #expect(ViewerHello.caps(clipboard: false, files: true).isDisjoint(with: [.clipboard, .clipboardPrivacy]))
     }
 
     @Test func theSettingFollowsTheConnection() {
         var c = ViewerClipboard(on: true)
         #expect(c.checked(streaming: false, allowed: true) == true)
         #expect(c.offered(formats: 7, maxBytes: 100) == nil, "an answer nobody asked for")
-        c.hello(ViewerHello.caps(clipboard: true))
+        c.hello(ViewerHello.caps(clipboard: true, files: true))
         #expect(c.checked(streaming: true, allowed: true) == nil, "an older Glide has none")
         let offer = c.offered(formats: Self.all, maxBytes: .max)
         #expect(offer?.maxBytes == ClipboardData.maxBytes && offer?.privacy == true)
@@ -33,11 +32,11 @@ import Testing
 
     @Test func turningItOnReconnectsOnlyIfThisConnectionNeverAsked() {
         var c = ViewerClipboard(on: false)
-        c.hello(ViewerHello.caps(clipboard: false))
+        c.hello(ViewerHello.caps(clipboard: false, files: true))
         #expect(c.checked(streaming: true, allowed: true) == false)
         #expect(c.set(true, streaming: true) == .reconnect)
         var old = ViewerClipboard(on: true)
-        old.hello(ViewerHello.caps(clipboard: true))
+        old.hello(ViewerHello.caps(clipboard: true, files: true))
         #expect(old.set(false, streaming: true) == .none && old.set(true, streaming: true) == .none, "asked, and there is none")
     }
 

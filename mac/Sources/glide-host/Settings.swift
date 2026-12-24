@@ -635,6 +635,9 @@ struct SettingsView: View {
                     .disabled(v == nil)
                 toggle("Also sync passwords from password managers", v?.clipboardSecrets ?? false) { on in m.setViewer("the clipboard setting") { $0.clipboardSecrets = on } }
                     .disabled(v == nil || v?.clipboard == false)
+                toggle("Exchange files with the other computer", v?.files ?? true) { on in m.setViewer("the file transfer setting") { $0.files = on } }
+                    .disabled(v == nil)
+                note("Drop files on the session to send them. What you receive is saved in the folder chosen under Sharing. Applies from the next connection.")
                 toggle("Prefer Tailscale when connecting", v?.preferTailscale ?? false) { on in m.setViewer("the Tailscale preference") { $0.preferTailscale = on } }
                     .disabled(v == nil)
                 note("Resolve Tailscale MagicDNS names and prefer Tailscale addresses, with the LAN as fallback. Key pinning still applies.")
