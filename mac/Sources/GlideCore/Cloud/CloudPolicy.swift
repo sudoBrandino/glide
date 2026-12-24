@@ -200,6 +200,8 @@ public enum ManagedPermissions {
             return securityKeyAllowed(k, p, fromViewer: true)
         case let .usb(u):
             return usbAllowed(u)
+        case .awayServer:
+            return false  // a managed computer is reached through its organization only
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
         case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
@@ -267,6 +269,7 @@ public enum ManagedPermissions {
         case let .audioEnable(on): return p.audio || !on
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: true)
         case let .usb(u): return usbAllowed(u)
+        case .awayServer: return false
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
         case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
@@ -282,6 +285,7 @@ public enum ManagedPermissions {
         case let .file(f): return fileAllowed(f, p, fromViewer: false)
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: false)
         case let .usb(u): return usbAllowed(u)
+        case .awayServer: return false
         case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
              .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .hostState, .hostType, .udp:
             return true

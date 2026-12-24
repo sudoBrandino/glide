@@ -327,6 +327,7 @@ final class Hosting {
         if !testMode {
             if managedStarted { ManagedHost.shared.device?.start() } else { ManagedHost.shared.start(server: server); managedStarted = true }
         }
+        if !testMode, let identity { HostAway.shared.start(identity: identity, server: server) }
         HostStatus.shared.update { $0.hostingOn = true }
     }
 
@@ -340,6 +341,7 @@ final class Hosting {
         log("hosting: off (\(reason))")
         let pairing = PairingController.shared
         if pairing.window.isOpen() || pairing.pendingCode != nil { pairing.cancelWindow(source: "hosting turned off") }
+        HostAway.shared.stop()
         server.setEnabled(false)
         tailscaleTimer?.cancel(); tailscaleTimer = nil
         Power.release(sleepAssertion); sleepAssertion = nil

@@ -190,6 +190,9 @@ final class HostNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked
     static let shared = HostNotifier()
     static let category = "glide.files.received"
     static let revealAction = "reveal"
+    /// Another computer gave this Mac a server (HostAway.swift).
+    static let serverCategory = "glide.away.given"
+    static let turnOffAction = "turn-off"
     private var ready = false
 
     /// UNUserNotificationCenter raises if the process has no app bundle.
@@ -202,7 +205,26 @@ final class HostNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked
         let c = UNUserNotificationCenter.current()
         c.delegate = self
         let reveal = UNNotificationAction(identifier: Self.revealAction, title: "Show in Finder", options: [.foreground])
-        c.setNotificationCategories([UNNotificationCategory(identifier: Self.category, actions: [reveal], intentIdentifiers: [])])
+        let off = UNNotificationAction(identifier: Self.turnOffAction, title: "Turn Off", options: [])
+        c.setNotificationCategories([UNNotificationCategory(identifier: Self.category, actions: [reveal], intentIdentifiers: []),
+                                     UNNotificationCategory(identifier: Self.serverCategory, actions: [off], intentIdentifiers: [])])
+    }
+
+    /// The menu says the same until somebody has seen it.
+    func givenServer(_ text: String) {
+        guard available else { return }
+        DispatchQueue.main.async { [self] in
+            setUp()
+            let c = UNUserNotificationCenter.current()
+            c.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                guard granted else { return }
+                let content = UNMutableNotificationContent()
+                content.title = "This Mac can be reached from anywhere"
+                content.body = text
+                content.categoryIdentifier = Self.serverCategory
+                c.add(UNNotificationRequest(identifier: Self.serverCategory, content: content, trigger: nil))
+            }
+        }
     }
 
     func received(files: Int, bytes: UInt64, items: [URL], from viewer: String) {
@@ -235,6 +257,16 @@ final class HostNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
+        if response.notification.request.content.categoryIdentifier == Self.serverCategory {
+            DispatchQueue.main.async {
+                switch response.actionIdentifier {
+                case Self.turnOffAction: HostAway.shared.turnOff()
+                case UNNotificationDefaultActionIdentifier: Hosting.shared.actions.showSettings(.thisComputer)
+                default: break
+                }
+            }
+            return completionHandler()
+        }
         let paths = response.notification.request.content.userInfo["paths"] as? [String] ?? []
         if response.actionIdentifier != UNNotificationDismissActionIdentifier {
             DispatchQueue.main.async { Self.reveal(paths.map { URL(fileURLWithPath: $0) }) }

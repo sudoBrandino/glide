@@ -93,6 +93,10 @@ final class HostStatus: @unchecked Sendable {
         var tailscale: TailscaleStatus?
         /// Host listener is bound to Tailscale only (`--tailscale-only` / `tailscale.bindOnly`).
         var tailscaleOnly = false
+        /// Whether paired computers can reach this one from anywhere (HostAway.swift).
+        var away = AwayReach.off
+        /// Another computer gave this Mac a server for that, and nobody has seen it yet.
+        var awayNotice: HostAway.Notice?
 
         var phase: Phase {
             if paused { return .paused }
@@ -175,6 +179,8 @@ final class HostStatus: @unchecked Sendable {
     func managedSession(id: Int, grant g: SessionGrant) {
         updateViewer(id) { $0.cloudUser = g.user; $0.cloudSessionId = g.sessionId; $0.permissions = g.permissions; $0.address = "Glide Cloud" }
     }
+
+    func awaySession(id: Int) { updateViewer(id) { $0.address = "from anywhere" } }
 
     func sessionEnded(id: Int) { update { s in if s.viewer?.sessionId == id { s.viewer = nil } } }
     func viewSize(id: Int, w: Int, h: Int) { updateViewer(id) { $0.viewW = w; $0.viewH = h } }

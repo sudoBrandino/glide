@@ -423,6 +423,8 @@ public enum ClientMessage {
     case usb(USBMessage)
     /// §9 (0xB0–0xB3): the viewer's UdpAnswer and UdpClose (the host ignores the other types from a viewer).
     case udp(UdpPathMessage)
+    /// §3.9, only after the host's own `awayServer`.
+    case awayServer(AwayServer)
 
     public var encoded: Data {
         switch self {
@@ -430,6 +432,7 @@ public enum ClientMessage {
         case let .securityKey(m): return m.encoded
         case let .usb(m): return m.encoded
         case let .udp(m): return m.encoded
+        case let .awayServer(m): return m.encoded
         case let .clipboard(c):
             var w = ByteWriter(capacity: 1 + c.encodedSize)
             w.u8(0x50); c.write(&w)
@@ -534,6 +537,7 @@ public enum ClientMessage {
                                                 renderUs: try r.u32(), scanoutUs: try r.u32(), totalUs: try r.u32(), groundTruthUs: try r.u32()))
         case 0x16: return .setDisplayPreference(mode: try r.u8())
         case 0x1A: return .selectDisplay(id: try r.u32())
+        case AwayServer.messageType: return .awayServer(try AwayServer.read(&r))
         case 0x17: return .scroll(precise: try r.u8() & 1 != 0, dx: try inputF32(&r, limit: maxWheelNotches), dy: try inputF32(&r, limit: maxWheelNotches))
         case 0x18: return .mouseDelta(dx: Int16(bitPattern: try r.u16()), dy: Int16(bitPattern: try r.u16()))
         case 0x19:
@@ -631,6 +635,51 @@ public enum HostType: UInt8, CaseIterable, Sendable {
     }
 }
 
+/// The meeting point where the sender can be reached from anywhere (PROTOCOL.md §3.9,
+/// docs/AWAY_PROTOCOL.md). Both directions.
+public enum AwayServer: Equatable, Sendable, CustomDebugStringConvertible {
+    case none
+    /// Its link, not checked yet. It holds an access key: never log it.
+    case at(String)
+    /// Its user turned this off.
+    case off
+
+    public static let messageType: UInt8 = 0x48
+    static let maxLink = 512
+
+    public var debugDescription: String {
+        switch self {
+        case .none: return "none"
+        case .at: return "at(…)"
+        case .off: return "off"
+        }
+    }
+
+    public var encoded: Data {
+        var w = ByteWriter()
+        w.u8(Self.messageType)
+        switch self {
+        case .none: w.u8(0)
+        case let .at(link): w.u8(1); w.str(link)
+        case .off: w.u8(2)
+        }
+        return w.data
+    }
+
+    /// A state this version doesn't know, or a link that is none, counts as an unknown message: ignored.
+    static func read(_ r: inout ByteReader) throws -> AwayServer {
+        switch try? r.u8() {
+        case 0: return .none
+        case 1:
+            // `str` would replace bytes that aren't UTF-8.
+            if let n = try? r.u16(), n <= maxLink, let b = try? r.bytes(Int(n)), let link = String(data: b, encoding: .utf8) { return .at(link) }
+        case 2: return .off
+        default: break
+        }
+        throw WireError.unknownMessage(messageType)
+    }
+}
+
 /// Host -> Client messages.
 public enum HostMessage {
     /// Auth phase result (§2.4); nonzero closes the connection.
@@ -667,6 +716,8 @@ public enum HostMessage {
     case hostState(HostScreenState)
     /// §3.8, to every viewer: the first message after ServerHello.
     case hostType(HostType)
+    /// §3.9, to every viewer, right after `hostType`.
+    case awayServer(AwayServer)
     /// §7 (0x90–0x95), only to viewers with caps bit 17.
     case securityKey(SecurityKeyMessage)
     /// §8 (0xA0–0xA4), only to viewers with caps bit 18.
@@ -746,6 +797,8 @@ public enum HostMessage {
             var w = ByteWriter(capacity: 3); w.u8(0x46); w.u8(s.screen.rawValue); w.u8(s.access.rawValue); return w.data
         case let .hostType(t):
             var w = ByteWriter(capacity: 2); w.u8(0x47); w.u8(t.rawValue); return w.data
+        case let .awayServer(m):
+            return m.encoded
         }
     }
 
@@ -795,6 +848,7 @@ public enum HostMessage {
         case 0x44: return .inputCaps(InputCaps(rawValue: try r.u32()))
         case 0x46: return .hostState(HostScreenState(screen: HostScreen(rawValue: try r.u8()) ?? .protected, access: HostScreenAccess(rawValue: try r.u8())))
         case 0x47: return .hostType(HostType(rawValue: try r.u8()) ?? .unknown)
+        case AwayServer.messageType: return .awayServer(try AwayServer.read(&r))
         default: throw WireError.unknownMessage(t)
         }
     }

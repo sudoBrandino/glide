@@ -146,10 +146,12 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
     public var name: String
     /// When it was paired (ISO 8601 UTC).
     public var paired: String
+    /// The link of the server through which it can be reached from anywhere, as it said itself.
+    public var away: String?
 
     public init(key: String, name: String, paired: String) { self.key = key; self.name = CloudText.deviceName(name); self.paired = paired }
 
-    enum CodingKeys: String, CodingKey { case key, name, paired }
+    enum CodingKeys: String, CodingKey { case key, name, paired, away }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -157,6 +159,7 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
         // Versions up to 0.9.5 saved it as it came.
         name = CloudText.deviceName(try c.decodeIfPresent(String.self, forKey: .name) ?? "")
         paired = try c.decodeIfPresent(String.self, forKey: .paired) ?? ""
+        away = try c.decodeIfPresent(String.self, forKey: .away)
     }
 
     public var keyData: Data? {
@@ -270,6 +273,15 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         guard var p = pinnedHosts[t.pinKey], p.keyData == key, p.name != name, !name.isEmpty else { return }
         p.name = name
         pinnedHosts[t.pinKey] = p
+    }
+
+    /// Where the computer `t` with this key can be reached from anywhere (nil = nowhere). True if that is new.
+    @discardableResult
+    public mutating func setAway(_ t: ViewerTarget, key: Data, _ link: String?) -> Bool {
+        guard var p = pinnedHosts[t.pinKey], p.keyData == key, p.away != link else { return false }
+        p.away = link
+        pinnedHosts[t.pinKey] = p
+        return true
     }
 
     /// Removes the pin for `t`. Returns whether there was one.
