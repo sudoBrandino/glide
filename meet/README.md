@@ -15,12 +15,14 @@ your screen or your files: it can't read a session, change it or start one. What
 git clone https://github.com/sudoBrandino/glide && cd glide/meet/docker
 docker compose build meet
 docker compose run --rm --no-deps meet init https://meet.example.org --docker > config.toml
+chmod 644 config.toml
 echo GLIDE_MEET_HOST=meet.example.org > .env
 docker compose up -d
 docker compose exec meet /glide-meet link
 ```
 
-The last line prints the link. Paste it into Glide's settings on **one** of your computers. The others get it the
+The program runs in its container as a user of its own, without any rights, so it can only read a `config.toml` that everybody
+may read. The last line prints the link. Paste it into Glide's settings on **one** of your computers. The others get it the
 next time they are connected.
 
 Treat the link like a password for your server. Somebody who has it can't reach your computers, but can use your

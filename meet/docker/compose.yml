@@ -2,9 +2,7 @@
 # How to set it up: ../README.md
 services:
   meet:
-    build:
-      context: ../..
-      dockerfile: meet/Dockerfile
+    build: ..
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

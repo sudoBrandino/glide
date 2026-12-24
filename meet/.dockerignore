@@ -1,1 +1,5 @@
-target/
+# Only what the build needs: not `target`, and not docker/config.toml with its keys.
+*
+!Cargo.toml
+!Cargo.lock
+!src
