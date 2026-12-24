@@ -27,4 +27,13 @@ import Testing
         #expect(StartAtLogin.Item.notStarting.isStopped && StartAtLogin.Item.needsApproval.isStopped)
         for i in [StartAtLogin.Item.on, .onViaScript, .managed, .off] { #expect(!i.isStopped) }
     }
+
+    @Test func theLogSaysWhatMacOSSays() {
+        #expect(StartAtLogin.summary(systemAgent: nil, scriptAgent: nil, own: .on) == "on (the app's own login item)")
+        #expect(StartAtLogin.summary(systemAgent: nil, scriptAgent: .off, own: .on) == "off in macOS's own record (the install script's LaunchAgent)")
+        #expect(StartAtLogin.summary(systemAgent: .turnedOffByUser, scriptAgent: .on, own: .on)
+            == "turned off in System Settings, or not allowed there yet (the organization's LaunchAgent)")
+        // `item` counts this one as on: the plist is there. The log says that macOS didn't answer.
+        #expect(StartAtLogin.summary(systemAgent: nil, scriptAgent: .unknown, own: .off) == "unknown, macOS doesn't say (the install script's LaunchAgent)")
+    }
 }

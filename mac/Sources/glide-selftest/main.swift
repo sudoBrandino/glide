@@ -183,6 +183,13 @@ func clipboardTests() throws {
         check(f == 3 && m == 16 << 20, "ClipboardCaps decode")
     } else { check(false, "ClipboardCaps decode") }
 
+    // ClipboardSwitch (bit 24, formats bit 3).
+    check(ClientMessage.clipboardSwitch(on: 0).encoded.hex == "5200" && ClientMessage.clipboardSwitch(on: 1).encoded.hex == "5201"
+          && HostMessage.clipboardCaps(formats: 15, maxBytes: UInt32(ClipboardData.maxBytes)).encoded.hex == "510f00000000000001"
+          && ClipboardData.capsSwitch == 8 && CodecCaps.clipboardSwitch.rawValue == 0x100_0000, "ClipboardSwitch reference bytes")
+    if case let .clipboardSwitch(on) = try ClientMessage.decode(Data([0x52, 7])) { check(on == 7, "ClipboardSwitch: an unknown value arrives, to be ignored") }
+    else { check(false, "ClipboardSwitch decode") }
+
     // Round trips.
     let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3])
     for c in [ClipboardData(seq: 7, text: "héllo — 世界 🎉\nline2"), ClipboardData(seq: 8, png: png),

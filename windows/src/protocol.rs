@@ -44,6 +44,9 @@ pub const CAP_HOST_STATE: u32 = 1 << 21;
 /// The viewer announces files copied on its computer, to paste on the host (§6.8). Means nothing
 /// without `CAP_CLIPBOARD` and `CAP_FILES`.
 pub const CAP_VIEWER_FILE_CLIP: u32 = 1 << 22;
+/// The viewer sends `ClipboardSwitch` (§5). Where a negotiation asks for `CAP_CLIPBOARD`, this does too;
+/// `CAP_CLIPBOARD` then says whether sync starts on.
+pub const CAP_CLIPBOARD_SWITCH: u32 = 1 << 24;
 
 /// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
 pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
@@ -180,6 +183,7 @@ impl HostType {
 }
 
 pub const MSG_CLIPBOARD_CAPS: u8 = 0x51;
+pub const MSG_CLIPBOARD_SWITCH: u8 = 0x52;
 /// Per-frame host pipeline timestamps (§3.4), host -> client.
 pub const MSG_FRAME_TIMING: u8 = 0x81;
 
@@ -189,6 +193,8 @@ pub const CLIP_FORMAT_PNG: u8 = 2;
 /// `ClipboardCaps.formats` bits.
 pub const CLIP_CAPS_TEXT: u32 = 1 << 0;
 pub const CLIP_CAPS_PNG: u32 = 1 << 1;
+/// The host follows `ClipboardSwitch`.
+pub const CLIP_CAPS_SWITCH: u32 = 1 << 3;
 /// Max total item payload of one Clipboard message (CLIPBOARD_MAX).
 pub const CLIPBOARD_MAX_BYTES: usize = 16 << 20;
 pub const MSG_AUDIO_CONFIG: u8 = 0x60;
@@ -696,6 +702,8 @@ pub enum ClientMsg {
     ClipboardWithPrivacy(ClipboardData, ClipboardPrivacy),
     /// Start (true) / stop (false, muted) audio.
     AudioEnable { enabled: bool },
+    /// Clipboard sync on (1) or off (0) for this session (§5); other values mean nothing.
+    ClipboardSwitch { on: u8 },
     /// Pairing: the user compared the codes (§2.4).
     PairConfirm { matched: bool },
     /// File transfer (§6).
@@ -1014,6 +1022,7 @@ impl ClientMsg {
                 c.write(&mut w, privacy);
                 w.finish()
             }
+            ClientMsg::ClipboardSwitch { on } => Writer::new(MSG_CLIPBOARD_SWITCH).u8(*on).finish(),
             ClientMsg::AudioEnable { enabled } => Writer::new(MSG_AUDIO_ENABLE).u8(*enabled as u8).finish(),
             ClientMsg::PairConfirm { matched } => Writer::new(MSG_PAIR_CONFIRM).u8(*matched as u8).finish(),
             ClientMsg::File(m) => m.encode(),
@@ -1068,6 +1077,7 @@ impl ClientMsg {
                 (c, ClipboardPrivacy::Ordinary) => ClientMsg::Clipboard(c),
                 (c, p) => ClientMsg::ClipboardWithPrivacy(c, p),
             },
+            MSG_CLIPBOARD_SWITCH => ClientMsg::ClipboardSwitch { on: r.u8()? },
             MSG_AUDIO_ENABLE => ClientMsg::AudioEnable { enabled: r.u8()? != 0 },
             MSG_PAIR_CONFIRM => ClientMsg::PairConfirm { matched: r.u8()? != 0 },
             t if FileMsg::is_file_type(t) => ClientMsg::File(FileMsg::read(t, &mut r)?),
@@ -1596,6 +1606,14 @@ mod tests {
         assert_eq!(crate::util::hex(&caps.encode()), "510300000000000001");
         assert_eq!(HostMsg::decode(caps.encode()).unwrap(), caps);
         assert_eq!(CAP_CLIPBOARD, 0x100);
+        // The switch (v1.16).
+        for (on, bytes) in [(0, [0x52, 0]), (1, [0x52, 1])] {
+            assert_eq!(ClientMsg::ClipboardSwitch { on }.encode(), bytes);
+            assert_eq!(ClientMsg::decode(&bytes).unwrap(), ClientMsg::ClipboardSwitch { on });
+        }
+        let with_switch = HostMsg::ClipboardCaps { formats: CLIP_CAPS_TEXT | CLIP_CAPS_PNG | CLIP_CAPS_PRIVACY | CLIP_CAPS_SWITCH, max_bytes: CLIPBOARD_MAX_BYTES as u32 };
+        assert_eq!(with_switch.encode(), [0x51, 0x0f, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(CAP_CLIPBOARD_SWITCH, 0x100_0000);
     }
 
     #[test]

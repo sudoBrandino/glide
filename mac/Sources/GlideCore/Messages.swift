@@ -46,6 +46,9 @@ public struct CodecCaps: OptionSet, Sendable {
     /// The viewer announces files copied on its Mac, to paste on the host (§6.8). Means nothing
     /// without `clipboard` and `files`.
     public static let viewerFileClip = CodecCaps(rawValue: 1 << 22)
+    /// The viewer sends `ClipboardSwitch` (§5). Where a negotiation asks for `clipboard`, this does
+    /// too; `clipboard` then says whether sync starts on.
+    public static let clipboardSwitch = CodecCaps(rawValue: 1 << 24)
     /// USB redirection (§8): the viewer understands UsbCaps and the device-channel messages.
     public static let usb = CodecCaps(rawValue: 1 << 18)
 }
@@ -234,6 +237,8 @@ public struct ClipboardData: Equatable, Sendable {
     public static let capsText: UInt32 = 1 << 0
     public static let capsPNG: UInt32 = 1 << 1
     public static let capsPrivacy: UInt32 = 1 << 2
+    /// The host follows `ClipboardSwitch`. Only to viewers with `CodecCaps.clipboardSwitch`.
+    public static let capsSwitch: UInt32 = 1 << 3
     public enum Privacy: UInt8, Sendable { case ordinary = 0, concealed = 1, clear = 2 }
     public var privacy: Privacy
     /// Max total item payload (CLIPBOARD_MAX).
@@ -391,6 +396,9 @@ public enum ClientMessage {
     case setMode(mode: StreamMode, bitrateKbps: UInt32, maxFps: UInt8)
     case ping(clientTimeUs: UInt64)
     case clipboard(ClipboardData)
+    /// Clipboard sync on (1) or off (0) for this session, only to a host with `capsSwitch` (§5). It
+    /// ignores any other value.
+    case clipboardSwitch(on: UInt8)
     case audioEnable(Bool)
     /// Pairing (§2.4): the user compared the codes (true = they match).
     case pairConfirm(Bool)
@@ -426,6 +434,7 @@ public enum ClientMessage {
             var w = ByteWriter(capacity: 1 + c.encodedSize)
             w.u8(0x50); c.write(&w)
             return w.data
+        case let .clipboardSwitch(on): return Data([0x52, on])
         case let .hello(version, caps, vw, vh, mode, fps, name):
             var w = ByteWriter(capacity: 15 + min(name.utf8.count, Int(UInt16.max)))
             w.u8(0x01); w.u16(version); w.u32(caps.rawValue); w.u16(vw); w.u16(vh); w.u8(mode.rawValue); w.u8(fps); w.str(name)
@@ -511,6 +520,7 @@ public enum ClientMessage {
         case 0x21: return .setMode(mode: StreamMode(rawValue: try r.u8()) ?? .fast, bitrateKbps: try r.u32(), maxFps: try r.u8())
         case 0x30: return .ping(clientTimeUs: try r.u64())
         case 0x50: return .clipboard(try ClipboardData.read(&r))
+        case 0x52: return .clipboardSwitch(on: try r.u8())
         case 0x62: return .audioEnable(try r.u8() != 0)
         case 0x0A: return .pairConfirm(try r.u8() != 0)
         case 0x70...0x7D: return .file(try FileMessage.read(type: t, &r))

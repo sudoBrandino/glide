@@ -137,6 +137,7 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
         }
         ctx.notify(n);
     });
+    paste.switch(super::clipboard::is_active());
     let _ = CTX.set(Ctx {
         service,
         paste: paste.clone(),
@@ -251,10 +252,11 @@ pub(super) fn settle(wait: std::time::Duration) {
     }
 }
 
-/// Clipboard sync was switched off: files copied on the Mac leave the clipboard.
-pub(super) fn withdraw_copied() {
+/// Clipboard sync was switched: when off, files copied on the Mac leave the clipboard, and a paste of
+/// them ends.
+pub(super) fn switch_copied(on: bool) {
     if let Some(c) = ctx() {
-        c.paste.withdraw();
+        c.paste.switch(on);
     }
 }
 

@@ -26,8 +26,10 @@ const KINDS: u32 = CLIP_CAPS_TEXT | CLIP_CAPS_PNG;
 struct Shared {
     /// The latest from the viewer, not applied yet.
     incoming: Mutex<Option<(ClipboardData, ClipboardPrivacy)>>,
+    /// The viewer turned sync off or on.
+    switched: AtomicBool,
     ended: AtomicBool,
-    /// Signals either.
+    /// Signals any of them.
     wake: Event,
 }
 
@@ -51,7 +53,7 @@ impl Clipboard {
     pub fn start(mut sync: ClipSync) -> Result<Clipboard, String> {
         // SAFETY: plain Win32 calls; the event is closed by `Event`.
         let wake = Event(unsafe { CreateEventW(None, false, false, None) }.map_err(|e| format!("event: {e}"))?);
-        let shared = Arc::new(Shared { incoming: Mutex::default(), ended: AtomicBool::new(false), wake });
+        let shared = Arc::new(Shared { incoming: Mutex::default(), switched: AtomicBool::new(false), ended: AtomicBool::new(false), wake });
         sync.start(marker());
         let s = shared.clone();
         // Never joined: a program that hands out its content late can hold the thread up.
@@ -68,6 +70,12 @@ impl Clipboard {
 }
 
 impl ClipboardTask for Clipboard {
+    const SWITCHES: bool = true;
+    fn switched(&self) {
+        *self.0.incoming.lock().unwrap() = None;
+        self.0.switched.store(true, Ordering::SeqCst);
+        self.0.wake();
+    }
     fn apply(&self, d: ClipboardData, privacy: ClipboardPrivacy) {
         *self.0.incoming.lock().unwrap() = Some((d, privacy));
         self.0.wake();
@@ -117,7 +125,13 @@ fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
     let mut look_at = Some(Instant::now());
     loop {
         if s.ended() {
+            if sync.ended(marker()) {
+                c.remove_secret(sync);
+            }
             return Ok(());
+        }
+        if s.switched.swap(false, Ordering::SeqCst) && sync.switched(marker()) {
+            c.remove_secret(sync);
         }
         // Before looking at what was copied here: of two copies at the same time, both computers end
         // up with the viewer's.
@@ -175,10 +189,27 @@ impl Desk<'_> {
         })
     }
 
+    /// Empties the clipboard, as `ClipSync::switched` or `ended` asked.
+    fn remove_secret(&self, sync: &mut ClipSync) {
+        let at = marker();
+        let opened = self.open_until(|| false);
+        // SAFETY: open if `opened`, and closed here.
+        let gone = opened.then(|| unsafe {
+            let done = marker() == at && EmptyClipboard().is_ok();
+            let _ = CloseClipboard();
+            done.then(marker)
+        });
+        sync.cleared(gone.flatten());
+    }
+
     /// False = the session is over, or another program keeps the clipboard.
     fn open(&self) -> bool {
+        self.open_until(|| self.s.ended())
+    }
+
+    fn open_until(&self, stop: impl Fn() -> bool) -> bool {
         let until = Instant::now() + OPEN_LIMIT;
-        while !self.s.ended() {
+        while !stop() {
             // SAFETY: closed by the callers, on this thread.
             if unsafe { OpenClipboard(Some(self.window.0)) }.is_ok() {
                 return true;
@@ -275,7 +306,7 @@ impl Desk<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::clipboard::{dib_to_rgba, rgba_to_dib, rgba_to_png, Rgba};
     use crate::host::clipboard::tests::Peer;
@@ -291,10 +322,10 @@ mod tests {
     }
 
     /// Another program: its own window, and its own thread's clipboard access.
-    struct App(Window, Formats);
+    pub(crate) struct App(Window, Formats);
 
     impl App {
-        fn new() -> App {
+        pub(crate) fn new() -> App {
             App(Window::new().unwrap(), Formats::register())
         }
 
@@ -306,10 +337,26 @@ mod tests {
             }
         }
 
-        fn copy(&self, d: &ClipboardData, privacy: ClipboardPrivacy) {
+        pub(crate) fn copy(&self, d: &ClipboardData, privacy: ClipboardPrivacy) {
             let p = prepare_with_privacy(d, privacy).unwrap();
             self.open();
             assert!(unsafe { self.1.write_and_close(self.0 .0, &p) }.unwrap().0);
+        }
+
+        /// As Explorer copies them (DROPFILES).
+        pub(crate) fn copy_files(&self, paths: &[std::path::PathBuf]) {
+            use std::os::windows::ffi::OsStrExt;
+            let mut drop = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+            for f in paths {
+                drop.extend(f.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
+            }
+            drop.extend([0, 0]);
+            self.open();
+            unsafe {
+                EmptyClipboard().unwrap();
+                assert!(crate::win::clipboard::set_global(crate::win::clipboard::CF_HDROP, &drop));
+                CloseClipboard().unwrap();
+            }
         }
 
         fn clear(&self) {
@@ -321,7 +368,7 @@ mod tests {
         }
 
         /// The content, and whether it is marked as a secret.
-        fn paste(&self) -> (Option<ClipboardData>, bool) {
+        pub(crate) fn paste(&self) -> (Option<ClipboardData>, bool) {
             self.open();
             let (c, private) = unsafe { (self.1.content(KINDS, CLIPBOARD_MAX_BYTES), self.1.private().is_some()) };
             unsafe { CloseClipboard() }.unwrap();
@@ -337,7 +384,7 @@ mod tests {
         }
     }
 
-    fn text(s: &str) -> ClipboardData {
+    pub(crate) fn text(s: &str) -> ClipboardData {
         ClipboardData { seq: 0, text: Some(s.into()), png: None }
     }
 
@@ -366,7 +413,6 @@ mod tests {
     fn announces_copied_files() {
         use crate::host::files::{FileDesk, OnClipboard};
         use crate::protocol::FileMsg;
-        use std::os::windows::ffi::OsStrExt;
         let app = App::new();
         let (mut sync, mut p) = Peer::new(true, false, true);
         let _files = crate::host::clipboard::tests::with_files(&mut sync);
@@ -374,19 +420,8 @@ mod tests {
         assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { .. }, HostMsg::File(FileMsg::Caps { .. })]));
         nothing(&mut p);
 
-        // As Explorer copies them (DROPFILES).
         let paths: Vec<std::path::PathBuf> = [r"C:\Windows\notepad.exe", r"C:\Übung ✓\a b.txt"].map(Into::into).into();
-        let mut drop = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
-        for f in &paths {
-            drop.extend(f.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
-        }
-        drop.extend([0, 0]);
-        app.open();
-        unsafe {
-            EmptyClipboard().unwrap();
-            assert!(crate::win::clipboard::set_global(crate::win::clipboard::CF_HDROP, &drop));
-            CloseClipboard().unwrap();
-        }
+        app.copy_files(&paths);
         let next = |p: &mut Peer| {
             let until = Instant::now() + Duration::from_secs(5);
             loop {
@@ -462,6 +497,56 @@ mod tests {
         placer.get().unwrap().stop();
         assert_eq!(app.paste().0, Some(text("mine")));
         assert_eq!(*asked.lock().unwrap(), [], "nothing was pasted, so nothing was asked for");
+    }
+
+    /// See `syncs_with_the_real_clipboard`.
+    #[test]
+    #[ignore = "uses the real clipboard"]
+    fn a_secret_goes_when_sync_ends() {
+        use crate::host::clipboard::ClipSwitch;
+        use ClipboardPrivacy::*;
+        let app = App::new();
+        let (mut sync, mut p) = Peer::new(true, true, true);
+        let switch = ClipSwitch::new(true);
+        sync.with_switch(switch.clone());
+        let c = Clipboard::start(sync).unwrap();
+        let turn = |on| {
+            assert!(switch.set(on));
+            c.switched();
+        };
+        assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { formats: 15, .. }]));
+        c.apply(text("secret"), Concealed);
+        app.wait("secret", &(Some(text("secret")), true));
+        turn(false);
+        app.wait("off", &(None, false));
+        // Nothing goes out or comes in, and what was copied meanwhile isn't sent afterwards.
+        app.copy(&text("mine"), Ordinary);
+        c.apply(text("too late"), Ordinary);
+        nothing(&mut p);
+        turn(true);
+        nothing(&mut p);
+        assert_eq!(app.paste(), (Some(text("mine")), false));
+        app.copy(&text("mine"), Ordinary);
+        assert_eq!(next(&mut p), (text("mine"), Ordinary));
+        // Ordinary content stays.
+        c.apply(text("from the Mac"), Ordinary);
+        app.wait("text", &(Some(text("from the Mac")), false));
+        turn(false);
+        nothing(&mut p);
+        assert_eq!(app.paste().0, Some(text("from the Mac")));
+        turn(true);
+        // A secret of another program is not Glide's to remove.
+        app.copy(&text("a local secret"), Concealed);
+        assert_eq!(next(&mut p), (text("a local secret"), Concealed));
+        turn(false);
+        nothing(&mut p);
+        assert_eq!(app.paste(), (Some(text("a local secret")), true));
+        turn(true);
+        c.apply(text("secret"), Concealed);
+        app.wait("secret again", &(Some(text("secret")), true));
+        drop(c);
+        app.wait("the session is over", &(None, false));
+        crate::host::clipboard::secrets_gone(Duration::from_secs(5));
     }
 
     /// Replaces what is on this PC's clipboard, so it is ignored elsewhere than in CI.

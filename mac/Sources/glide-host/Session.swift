@@ -695,12 +695,14 @@ final class Session: @unchecked Sendable {
             let perms = permissions
             let clipSend = perms.map(ManagedPermissions.hostSendsClipboard) ?? true
             let clipRecv = perms.map(ManagedPermissions.hostAcceptsClipboard) ?? true
-            if caps.contains(.clipboard) && !settings.clipboardEnabled {
+            // A viewer that can switch it during the session also gets it while it is off there (§5).
+            let syncs = caps.contains(.clipboard) || caps.contains(.clipboardSwitch)
+            if syncs && !settings.clipboardEnabled {
                 log("session \(id): clipboard sync off on this host (Settings → Sharing)")
-            } else if caps.contains(.clipboard) && !clipSend && !clipRecv {
+            } else if syncs && !clipSend && !clipRecv {
                 log("session \(id): clipboard sync not allowed for this managed session")
-            } else if caps.contains(.clipboard) {
-                let c = ClipboardSync(peer: .viewer(id: id), privacyNegotiated: caps.contains(.clipboardPrivacy), syncConcealed: settings.clipboardSyncConcealed, allowSend: clipSend, allowReceive: clipRecv) { [weak self] c in self?.send(.clipboard(c)) }
+            } else if syncs {
+                let c = ClipboardSync(peer: .viewer(id: id), on: caps.contains(.clipboard), switches: caps.contains(.clipboardSwitch), privacyNegotiated: caps.contains(.clipboardPrivacy), syncConcealed: settings.clipboardSyncConcealed, allowSend: clipSend, allowReceive: clipRecv) { [weak self] c in self?.send(.clipboard(c)) }
                 if let g = grant, let audit {
                     c.onTransfer = { toHost, image, bytes in audit.clipboard(sessionId: g.sessionId, toHost: toHost, image: image, bytes: bytes) }
                 }
@@ -817,6 +819,9 @@ final class Session: @unchecked Sendable {
             audio?.setEnabled(on)
             if audio != nil { HostStatus.shared.audio(id: id, on ? "on" : "muted") }
         case let .clipboard(c): clipboard?.apply(c)
+        case let .clipboardSwitch(on):
+            guard on <= 1, let c = clipboard, c.switches, c.turn(on: on == 1) else { return }
+            if on == 0 { files?.copied?.revoke() }
         case let .file(m): files?.handle(m)  // nil unless negotiated in this authenticated session
         case let .securityKey(m): securityKeys?.receive(m)  // nil unless the viewer set caps bit 17 (§7.7)
         case let .usb(m): usb?.receive(m)  // nil unless the viewer set caps bit 18 (§8.1)
@@ -984,8 +989,9 @@ final class Session: @unchecked Sendable {
                 self.send(.hostType(.mac))
                 if let sharpCfg { self.send(.sharpLayerConfig(sharpCfg)) }
                 if let clip = self.clipboard {
-                    // Only to viewers with caps bit 8 (PROTOCOL.md §5), and only after ServerHello.
-                    self.send(.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG | (clip.privacyNegotiated ? ClipboardData.capsPrivacy : 0), maxBytes: UInt32(ClipboardData.maxBytes)))
+                    // Only to viewers with caps bit 8 or 24 (PROTOCOL.md §5), and only after ServerHello.
+                    self.send(.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG | (clip.privacyNegotiated ? ClipboardData.capsPrivacy : 0)
+                        | (clip.switches ? ClipboardData.capsSwitch : 0), maxBytes: UInt32(ClipboardData.maxBytes)))
                 }
                 // Only to viewers with caps bit 11 (PROTOCOL.md §6), after ServerHello.
                 if let f = self.files { self.send(.file(f.caps)) }

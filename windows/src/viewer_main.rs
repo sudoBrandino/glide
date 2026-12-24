@@ -654,15 +654,15 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             caps |= protocol::CAP_HEVC_444;
         }
         // Clipboard sync (§5) needs the viewer window; the headless bench never advertises it.
-        // The GUI viewer drops the bit from each ClientHello while sync is switched off (menu).
+        // The GUI viewer drops the clipboard bit from each ClientHello while sync is switched off
+        // (menu), and says that it can be switched during the session.
         if args.bench.is_none() {
-            caps |= protocol::CAP_CLIPBOARD;
+            caps |= protocol::CAP_CLIPBOARD | protocol::CAP_CLIPBOARD_SWITCH;
         }
         // File transfer (§6): GUI viewer only (drag & drop, hotkeys, notifications).
         if store.config.file_transfer && args.bench.is_none() {
             caps |= protocol::CAP_FILES;
-            // Files copied on the Mac paste in Explorer (§6.7). Like the clipboard bit, dropped
-            // while clipboard sync is off.
+            // Files copied on the Mac paste in Explorer (§6.7).
             if store.config.file_receive {
                 caps |= protocol::CAP_FILE_CLIP;
             }

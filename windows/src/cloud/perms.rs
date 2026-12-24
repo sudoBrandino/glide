@@ -81,13 +81,13 @@ impl Permissions {
     }
 
     /// Codec caps the viewer advertises in ClientHello for this session (features the session
-    /// doesn't allow at all are not negotiated). Clipboard privacy (bit 16) goes with clipboard
-    /// (bit 8): it means nothing without it.
+    /// doesn't allow at all are not negotiated). Clipboard privacy (bit 16) and its switch (bit 24)
+    /// go with clipboard (bit 8).
     pub fn filter_caps(self, caps: u32) -> u32 {
         let p = self.effective();
         let mut c = caps;
         if p.clipboard == Direction::Off {
-            c &= !(CAP_CLIPBOARD | CAP_CLIPBOARD_PRIVACY);
+            c &= !(CAP_CLIPBOARD | CAP_CLIPBOARD_PRIVACY | CAP_CLIPBOARD_SWITCH);
         }
         if p.files == Direction::Off {
             c &= !CAP_FILES;
@@ -123,6 +123,8 @@ impl Permissions {
             // host still scales to the viewer's size (ViewSize is fine).
             MSG_SET_DISPLAY_PREFERENCE if viewer => p.control,
             // No audio: the viewer never asks for it (turning it off is always fine).
+            // Also from a view-only viewer: it only concerns what that viewer gets.
+            MSG_CLIPBOARD_SWITCH => viewer && p.clipboard != Direction::Off,
             MSG_AUDIO_ENABLE if viewer => p.audio || pt.get(1) == Some(&0),
             MSG_CLIPBOARD => {
                 if viewer {
@@ -367,6 +369,13 @@ mod tests {
         assert_eq!(Permissions::default().filter_caps(all), CAP_HEVC_420 | CAP_DISPLAYS);
         // View only with to_viewer clipboard keeps the clipboard cap (host → viewer still allowed).
         assert_eq!(p(false, Direction::ToHost, Direction::Both, true).filter_caps(all), all & !CAP_CLIPBOARD);
+        let switch = [crate::protocol::MSG_CLIPBOARD_SWITCH, 1];
+        for (clipboard, ok) in [(Direction::Off, false), (Direction::ToHost, false), (Direction::ToViewer, true), (Direction::Both, true)] {
+            let view = p(false, clipboard, Direction::Both, true);
+            assert_eq!(view.filter_caps(all | CAP_CLIPBOARD_SWITCH), if ok { all | CAP_CLIPBOARD_SWITCH } else { all & !CAP_CLIPBOARD }, "{clipboard:?}");
+            assert_eq!(view.allows(Flow::FromViewer, &switch), ok, "{clipboard:?}");
+            assert!(!view.allows(Flow::FromHost, &switch));
+        }
         let priv_ = all | CAP_CLIPBOARD_PRIVACY;
         assert_eq!(p(false, Direction::ToHost, Direction::Both, true).filter_caps(priv_), all & !CAP_CLIPBOARD, "privacy goes with clipboard");
         assert_eq!(p(true, Direction::Both, Direction::Both, true).filter_caps(priv_), priv_, "kept with clipboard");

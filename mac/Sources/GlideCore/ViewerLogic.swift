@@ -155,13 +155,13 @@ public struct ScrollAccumulator {
 
 /// The viewer's ClientHello (PROTOCOL.md §3): HEVC 4:2:0 and H.264, the features the viewer has, fast mode.
 public enum ViewerHello {
-    /// `clipboard`: whether clipboard sync is on, and with it the privacy marks (PROTOCOL.md §5).
-    /// `files`: whether file transfer is on (§6). With both, files copied here can be pasted there (§6.8). `udp`: whether the video may come over UDP (§9).
+    /// `clipboard`: whether clipboard sync is on. It can go on later in the session, so the rest of it is
+    /// asked for either way (PROTOCOL.md §5). `files`: whether file transfer is on (§6), and with it
+    /// pasting files copied here on the other computer (§6.8). `udp`: whether the video may come over UDP (§9).
     public static func caps(clipboard: Bool, files: Bool, udp: Bool) -> CodecCaps {
-        var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState]
-        if clipboard { c.formUnion([.clipboard, .clipboardPrivacy]) }
-        if files { c.insert(.files) }
-        if clipboard && files { c.insert(.viewerFileClip) }
+        var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState, .clipboardPrivacy, .clipboardSwitch]
+        if clipboard { c.insert(.clipboard) }
+        if files { c.formUnion([.files, .viewerFileClip]) }
         if udp { c.insert(.udpVideo) }
         return c
     }
@@ -178,6 +178,8 @@ public struct ViewerClipboard: Equatable, Sendable {
         public var formats: UInt32
         public var maxBytes: Int
         public var privacy: Bool { formats & ClipboardData.capsPrivacy != 0 }
+        /// It follows `ClipboardSwitch`.
+        public var switches: Bool { formats & ClipboardData.capsSwitch != 0 }
     }
 
     /// What a change of the setting takes.
@@ -185,25 +187,42 @@ public struct ViewerClipboard: Equatable, Sendable {
 
     /// The setting (viewer.json `clipboard`).
     public private(set) var on: Bool
-    /// This connection's ClientHello asked for it.
+    /// This connection's ClientHello said that it is on. All that an older Glide looks at.
     public private(set) var asked = false
+    /// It said that this viewer can switch it.
+    private var switches = false
+    /// What the other computer takes the setting for.
+    private var told = false
     /// The other computer's `ClipboardCaps`.
     public private(set) var offer: Offer?
 
     public init(on: Bool) { self.on = on }
 
     /// `caps`: what this connection's ClientHello says, with a managed session's permissions applied.
-    public mutating func hello(_ caps: CodecCaps) { asked = caps.contains(.clipboard); offer = nil }
+    public mutating func hello(_ caps: CodecCaps) {
+        asked = caps.contains(.clipboard)
+        switches = caps.contains(.clipboardSwitch)
+        told = asked
+        offer = nil
+    }
 
     /// The host's answer. nil = nothing to start (it is off here, or this connection didn't ask).
     public mutating func offered(formats: UInt32, maxBytes: UInt32) -> Offer? {
-        guard asked else { return nil }
+        guard asked || switches else { return nil }
         let o = Offer(formats: formats, maxBytes: min(Int(maxBytes), ClipboardData.maxBytes))
         offer = o
         return on ? o : nil
     }
 
-    public mutating func ended() { asked = false; offer = nil }
+    /// Call after `offered` and `set`: what `ClipboardSwitch` has to say now. nil = the other computer
+    /// knows, or is too old to be told.
+    public mutating func toTell() -> Bool? {
+        guard let offer, offer.switches, told != on else { return nil }
+        told = on
+        return on
+    }
+
+    public mutating func ended() { asked = false; switches = false; offer = nil }
 
     /// `streaming`: a session runs, and it may be connected again to change what was negotiated.
     public mutating func set(_ on: Bool, streaming: Bool) -> Change {

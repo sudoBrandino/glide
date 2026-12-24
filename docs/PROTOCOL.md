@@ -381,6 +381,7 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x21` | SetMode | `u8 mode` (0 fast, 1 sharp), `u32 bitrate_kbps` (0 = auto), `u8 max_fps` (0 = keep) |
 | `0x30` | Ping | `u64 client_time_us` |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only after the host sent `ClipboardCaps`) |
+| `0x52` | ClipboardSwitch | `u8 on` — clipboard sync on or off for this session, see §5 (only after a `ClipboardCaps` with bit 3) |
 | `0x62` | AudioEnable | `u8 enabled` — see §3.2 |
 | `0x70`–`0x7F` | File transfer | see §6 (only after the host sent `FileCaps`; `0x7B` and `0x7D` only after it set `FileCaps` bit 2, §6.7; `0x7A` and `0x7C` only after it set bit 3, §6.8) |
 | `0x80` | LatencyEnable | `u8 flags` — see §3.4 |
@@ -396,7 +397,8 @@ sync (§5), `9` audio PCM, `10` audio Opus (reserved) (§3.2), `11` file transfe
 extensions (§3.6), `13` display selection (§3.5), `14–15` viewer keyboard geometry (a 2-bit
 field, §3.6), `16` clipboard privacy (§5), `17` security keys (§7), `18` USB redirection (§8, specified, not
 implemented), `19` UDP video transport (§9), `20` pasting the host's copied files (§6.7), `21` host screen state
-(§3.7), `22` pasting the viewer's copied files on the host (§6.8), `23` secure screens (§10, specified, not implemented). Hosts ignore bits
+(§3.7), `22` pasting the viewer's copied files on the host (§6.8), `23` secure screens (§10, specified, not implemented),
+`24` clipboard switch (§5). Hosts ignore bits
 they don't know;
 codec selection looks at bits 0–7 only.
 `mode`: `0` fast (4:2:0 only), `1` sharp (4:4:4 every frame), `2` **hybrid** (4:2:0 while the screen
@@ -1060,6 +1062,75 @@ Limits: the sum of item `len`s is at most **16 MiB** (`CLIPBOARD_MAX`, also boun
 `max_bytes`). A sender never truncates: content over the limit is not sent and the sender logs a
 line saying so (a partial paste is worse than none). A receiver ignores (and logs) a message over
 its limit.
+
+### `0x52` ClipboardSwitch (viewer → host, v1.16)
+
+The user can turn clipboard sync off and on during a session. With this message the host stops
+sending what the viewer would only throw away, and turning sync on takes no new connection.
+
+`u8 on`: `1` on, `0` off. The host ignores any other value.
+
+**Negotiation.** `codec_caps` bit **24** = `CLIPBOARD_SWITCH`: the viewer implements this section. It
+sets the bit whether sync is on or off there, and bit 8 only if sync is on. To such a viewer the host
+sends `ClipboardCaps` even without bit 8, and sets bit 3 of `formats`: "this session's sync starts as
+your bit 8 says, and I follow `ClipboardSwitch`". Wherever this section, §6.7 and §6.8 ask for bit 8
+in a negotiation, bit 24 does as well: the viewer sets bits 16, 20 and 22 by what it can do, also while
+its sync is off, and the host answers them as if it were on. Otherwise sync turned on later would have
+no privacy marks. If they weren't negotiated, no marked content is sent after a switch either (step 4
+above). The host never sets bit 3 for a viewer without bit 24, and the viewer never sends `0x52`
+without bit 3.
+
+So a viewer whose sync is off gets nothing from the first moment, whatever the host's version. An
+older host sees no bit 8 and has no clipboard sync in that session: turning it on takes a new
+connection, and turning it off only makes the viewer ignore what still arrives, both as before.
+
+**When it is sent.** Whenever the user's choice changes, and right after a `ClipboardCaps` with bit 3
+if the choice changed since `ClientHello`. The switch belongs to one connection. After a reconnect the
+new `ClientHello` carries the current choice.
+
+**Off** holds from the moment the host reads the message:
+
+1. The host sends no `Clipboard` and no `FileClip`. It discards those that wait to be sent; one that
+   is already partly sent is completed.
+2. It ends every fetch of §6.7 and §6.8 (`FileCancel`, reason 7), forgets the clips of both
+   directions, and takes a promise of the viewer's files off its own clipboard if it is still there.
+   Until sync is on again it answers a `FileClipList` with `status` 11 and refuses every fetch.
+3. It ignores a `Clipboard` or a `FileClip` that arrives.
+
+The viewer does the same on its side when the user turns sync off, before it sends the message.
+It drops what was already on its way, as it always did, without applying it. Text and images that were
+synced earlier stay on both clipboards, but not concealed ones: see "Secrets don't outlive the sync".
+
+**On** sends nothing by itself, as with connecting: only what is copied from then on. Both sides keep
+following their own clipboard's change marker while sync is off, so that what was copied meanwhile
+isn't taken for a new copy, and forget the content hash (guard 2 below) when it goes on, so that
+copying the same thing again is sent. The one exception: if the last item the host sent before Off was
+concealed and something else has replaced it since, the host sends a clear. The viewer removed that item
+at Off, unless it was still on its way.
+
+Off and soon On again: what the host sent before it read Off can reach a viewer that is on again, which
+then applies it. That is accepted, because the user wants sync at both moments. A list or a fetch for a
+clip from before Off gets `status` 11 or a `FileCancel` with reason 11, and the user sees the usual
+message that the files are no longer there.
+
+**What it doesn't change.** Transfers the user starts (§6.4, and `FilePull`) go on: they are file
+transfer, not clipboard sync. The message grants nothing. The host's own switch, a view-only viewer's
+limits and a managed session's permissions apply as before; where they allow no clipboard, there is no
+`ClipboardCaps` and so no switch. In a managed session without a clipboard permission the viewer
+clears bit 24 along with bit 8. The audit records what was really sent, so nothing while sync is off.
+A view-only viewer may send the message: it only concerns what that viewer gets.
+
+Reference bytes: off `52 00`, on `52 01`; `ClipboardCaps{text, PNG, privacy, switch, 16 MiB}` =
+`51 0f000000 00000001`.
+
+### Secrets don't outlive the sync
+
+A concealed item is removed from the receiver's clipboard by the sender's clear. After sync has gone off,
+or the session has ended, no clear can arrive any more. So at that moment each side empties its own
+clipboard if it still holds a concealed item that this session last wrote there (the check of a clear:
+the OS change marker is unchanged). This holds however the session ends, a lost connection included, and
+when Glide quits; only a crash can leave the item. Ordinary content stays. The rule needs no
+negotiation: each side applies it to its own clipboard.
 
 ### Sender rules
 

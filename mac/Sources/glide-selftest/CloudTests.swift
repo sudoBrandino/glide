@@ -487,6 +487,13 @@ func permissionTests() {
     check(ManagedPermissions.hostFileCapsFlags(nil, receiveSetting: true, copiedFiles: true) == 7 && ManagedPermissions.hostFileCapsFlags(nil, receiveSetting: true) == 3,
           "copied files are announced only to a viewer that can paste them")
     let privCaps: CodecCaps = [.hevc420, .clipboard, .clipboardPrivacy]
+    let switchCaps: CodecCaps = [.hevc420, .clipboardPrivacy, .clipboardSwitch]
+    for (clipboard, control, ok) in [(DataDirection.off, true, false), (.both, true, true), (.toHost, true, true), (.toHost, false, false), (.toViewer, false, true)] {
+        let p = CloudPermissions(control: control, clipboard: clipboard, files: .off, audio: false)
+        check(ManagedPermissions.viewerCaps(switchCaps, p) == (ok ? switchCaps : [.hevc420])
+              && ManagedPermissions.hostAccepts(.clipboardSwitch(on: 1), p) == ok && ManagedPermissions.viewerMaySend(.clipboardSwitch(on: 1), p) == ok,
+              "permissions: switching the clipboard with control \(control), clipboard \(clipboard)")
+    }
     check(ManagedPermissions.viewerCaps(privCaps, .none) == [.hevc420] && ManagedPermissions.viewerCaps(privCaps, .full) == privCaps,
           "permissions: clipboard privacy goes with clipboard")
     check(CloudPermissions.full.summary == "Full control · clipboard both ways · files both ways · audio" && CloudPermissions.none.summary == "View only",

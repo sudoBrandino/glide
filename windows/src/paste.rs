@@ -493,6 +493,8 @@ struct State {
     session: Option<String>,
     /// The Mac's FileCaps had bit 2.
     negotiated: bool,
+    /// Clipboard sync is off: announcements count for nothing.
+    off: bool,
     current: Option<u32>,
     clips: VecDeque<(u32, ListingState)>,
     /// Cancelled in Glide: the rest of that paste fails too, until the clip is pasted again.
@@ -699,9 +701,20 @@ impl Paste {
         st.current.map(|c| (st.gen, c))
     }
 
-    /// Take back the announcement: clipboard sync was switched off.
-    pub fn withdraw(&self) {
+    /// Clipboard sync goes on or off (§5). Off ends every paste and forgets what was announced.
+    pub fn switch(&self, on: bool) {
         self.sh.with(|st| {
+            st.off = !on;
+            if on {
+                return;
+            }
+            // A program that already has the list gets no further file of it.
+            st.cancelled.extend(st.clips.drain(..).map(|c| c.0));
+            for i in (0..st.fetches.len()).rev() {
+                st.fetches[i].queue.clear();
+                st.fail(i, PasteError::Cancelled, Some(status::CANCELLED));
+            }
+            st.wake();
             if st.current.take().is_some() {
                 st.events.push(Event::Changed);
             }
@@ -727,6 +740,7 @@ impl Paste {
         let receive = self.sh.cfg.lock().unwrap().receive;
         self.sh.with(|st| match m {
             _ if !st.negotiated => {}
+            FileMsg::Clip { .. } if st.off => {}
             FileMsg::Clip { clip, items } => {
                 let new = (items > 0 && receive).then_some(clip);
                 if let Some(c) = new {
@@ -1770,8 +1784,9 @@ pub(crate) mod tests {
         clip(4, 0);
         assert_eq!(changes(), 0, "nothing to withdraw");
         clip(5, 1);
-        p.withdraw();
+        p.switch(false);
         assert_eq!((p.current(), changes()), (None, 2));
+        p.switch(true);
         clip(6, 1);
         p.disconnected();
         assert_eq!((p.current(), changes()), (None, 2));

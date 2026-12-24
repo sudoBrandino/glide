@@ -156,6 +156,8 @@ final class Hosting {
     /// The switch is on, but macOS won't start Glide at the next login. For the menu and the main
     /// window; Settings and the setup window ask for themselves.
     private(set) var wontStartAtLogin = false
+    /// What the log says about start at login: once per start of Glide, and when it changes.
+    private var loggedStartAtLogin: String?
 
     /// Now and every hour: a Mac that nobody sits at must not lose its autostart unnoticed. The first
     /// check waits until an installer that has just started Glide is done.
@@ -170,12 +172,14 @@ final class Hosting {
 
     func checkStartAtLogin() {
         guard !testMode, !viewerOnly, Instance.isAppBundle, !Instance.installing.isSet else { return }
-        let item = Instance.loginItem
-        let wont = state.on && item.isStopped
+        let now = Instance.loginItemSummary + (state.on ? "" : ", not needed: this Mac can't be controlled")
+        if now != loggedStartAtLogin {
+            log("login item: start at login is \(now)")
+            loggedStartAtLogin = now
+        }
+        let wont = state.on && Instance.loginItem.isStopped
         guard wont != wontStartAtLogin else { return }
         wontStartAtLogin = wont
-        log(wont ? "login item: macOS won't start Glide at login (\(item == .needsApproval ? "turned off in System Settings" : "off in macOS's own record"))"
-                 : "login item: macOS starts Glide at login again, or it isn't needed")
         actions.changed()
     }
 

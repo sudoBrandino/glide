@@ -128,7 +128,7 @@ import Testing
         #expect(!ViewerHello.caps(clipboard: true, files: false, udp: true).contains(.files))
         #expect(!ViewerHello.caps(clipboard: true, files: true, udp: true).contains(.fileClip), "pasting the PC's files isn't there yet")
         #expect(ViewerHello.caps(clipboard: true, files: true, udp: true).contains(.viewerFileClip))
-        #expect(!ViewerHello.caps(clipboard: false, files: true, udp: true).contains(.viewerFileClip))
+        #expect(ViewerHello.caps(clipboard: false, files: true, udp: true).contains(.viewerFileClip), "sync may go on later")
         #expect(!ViewerHello.caps(clipboard: true, files: false, udp: true).contains(.viewerFileClip))
         #expect(try JSONDecoder().decode(ViewerConfig.self, from: Data("{}".utf8)).files)
         #expect(try !JSONDecoder().decode(ViewerConfig.self, from: JSONEncoder().encode(ViewerConfig(files: false))).files)

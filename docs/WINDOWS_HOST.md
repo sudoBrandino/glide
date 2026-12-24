@@ -323,13 +323,17 @@ Copy on one computer, paste on the other: text and images, both ways. What was o
 you connected stays where it is, and nothing over 16 MiB is sent.
 
 - **Clipboard Sync** in the Controls menu turns it off, or on again, for every session. The same setting
-  is in Settings → General: **Sync the clipboard with the other computer**. If you turn it off during a
-  session, the Mac at once sends nothing more and throws away what still arrives. The PC only learns of it
-  at the next connection, so until then it keeps sending what is copied there.
+  is in Settings → General: **Sync the clipboard with the other computer**. It works at once, on both
+  computers: neither sends its clipboard any more, and pasting files that were copied on the other computer
+  ends. Files you send or get yourself go on. After you turn it on again, only what you copy from then on
+  is synced. If the PC has Glide 0.9.6 or older, it keeps sending until the next connection, and the Mac
+  throws that away.
 - What a password manager marks as private isn't sent. **Also sync passwords from password managers**
   in Settings → General changes that for this Mac. The PC has its own switch: `"clipboard":
   {"syncConcealed": true}` in its `host.json`. A password that arrives keeps its mark, so it stays out
   of the clipboard history, and when the password manager clears it, it's cleared on the other side too.
+  It is also taken off the other computer's clipboard when the session ends, when you turn the sync off,
+  and when Glide quits there.
 - To keep this PC's clipboard to itself, whoever connects, set `"clipboard": {"enabled": false}` in its
   `host.json`. Files copied on it stay there too.
 - macOS may ask on the Mac whether Glide may paste from other apps. If you say no, copies made on the

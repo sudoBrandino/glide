@@ -583,9 +583,9 @@ jobs:
       - name: Paste copied files through the real clipboard and shell (PROTOCOL.md §6.7)
         timeout-minutes: 6
         run: cargo test --locked --lib win::paste -- --ignored --test-threads=1 --nocapture
-      - name: Sync a PC's real clipboard with a viewer (PROTOCOL.md §5)
+      - name: Sync a PC's real clipboard, as host and as viewer (PROTOCOL.md §5)
         timeout-minutes: 3
-        run: cargo test --locked --lib host::win::clipboard -- --ignored --test-threads=1 --nocapture
+        run: cargo test --locked --lib win::clipboard -- --ignored --test-threads=1 --nocapture
       - name: Firewall Repair without administrator rights of its own (#129)
         shell: pwsh
         run: |

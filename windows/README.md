@@ -230,7 +230,7 @@ back.
   (`Store::update_or_undo`), and the window says so.
 - **Applied at once** to the session the window belongs to: connection details, connection bar,
   picture quality (sent to the Mac like the menu does), Ctrl→Command, natural scrolling, mute,
-  clipboard sharing (it reconnects when the connection didn't negotiate it), private items, allowed
+  clipboard sharing (it reconnects if the host is too old to switch it), private items, allowed
   addresses (checked on the next connection), forgotten displays. Changed in the app, a setting
   reaches windows that are open already when they connect again; the window says so.
 - **After a restart** of the session: turning the Mac's sound on or off, the settings about files, the
@@ -420,7 +420,7 @@ is created on first run and rewritten when settings change. Most of it is in the
     - Input ▸ Ctrl as Command (Win as Control), Natural scrolling, Relative mouse (games, 3D), Release keyboard. The first two are saved
       (`ctrl_as_cmd`, `natural_scrolling`).
     - Directly in the menu: Use this PC's security keys on *host*, Clipboard sync, Mute audio, Fullscreen, Pin connection bar, Reconnect, Disconnect/Connect, Computers…, Settings….
-  - **Clipboard sync** can be switched at runtime and is saved as `"clipboard"`. Off means the clipboard listener is removed and nothing is sent or applied; the next ClientHello also stops advertising clipboard support. Turning it on during a session that started with it off reconnects once, to negotiate it.
+  - **Clipboard sync** can be switched at runtime and is saved as `"clipboard"`. Off means the clipboard listener is removed and nothing is sent or applied; the host is told (`ClipboardSwitch`, PROTOCOL.md §5) and sends nothing either. A host without caps bit 24 only learns of it from the next ClientHello, so turning it on in a session with such a host that started with it off reconnects once.
   - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Stream resolution ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
 - **Stats HUD** (off by default): a small translucent panel in the top-left corner. It shows:
   - host name;
@@ -449,7 +449,7 @@ is created on first run and rewritten when settings change. Most of it is in the
 - Modifier remap (on by default; turn it off with `--no-ctrl-as-cmd`): Ctrl → Command, Win → Control, Alt → Option. Only for a Mac: a host that says it is a PC or a Linux computer gets the keys as they are.
 - When a key is held, its typematic repeats are sent as repeated `Key down=1` messages.
 - **Clipboard sync** (PROTOCOL.md §5; off with `--no-clipboard`): text and images, both directions,
-  while connected to a host that answers caps bit 8 with `ClipboardCaps`.
+  while connected to a host that answers caps bit 8 or 24 with `ClipboardCaps`.
   - Only changes made while connected are sent; connecting doesn't push either clipboard.
   - PC → Mac: CF_UNICODETEXT (CRLF → LF) if there is text, else the registered "PNG" format, else
     CF_DIB converted to PNG on a worker thread. Mac → PC: CF_UNICODETEXT (LF → CRLF), or
@@ -462,6 +462,8 @@ is created on first run and rewritten when settings change. Most of it is in the
     `"clipboard_sync_secrets": true` (Settings → Clipboard) is set.
   - Echo suppression: our own writes are recognized by `GetClipboardSequenceNumber()` / clipboard
     owner, plus a content hash, so nothing ping-pongs.
+  - A private item from the host is removed from this clipboard when sync goes off, the connection ends
+    or Glide quits, if it is still there: no clear can arrive any more.
 
 - **File transfer** (PROTOCOL.md §6; off with config `"file_transfer": false`), while connected to
   a host that sent `FileCaps`:
@@ -572,7 +574,8 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
   echo suppression, external changes) on hidden windows and prints one line per check. Session 0
   has its own clipboard, so running it over SSH doesn't touch the desktop user's clipboard.
 - `cargo test --lib win::paste -- --ignored --test-threads=1` (Windows, in CI too) pastes from a fake Mac
-  through the real clipboard and the shell's own *Paste*. It replaces your clipboard.
+  through the real clipboard and the shell's own *Paste*. It replaces your clipboard. So does
+  `cargo test --lib win::clipboard -- --ignored --test-threads=1`: clipboard sync as host and as viewer.
 - Checking a paste in Explorer on a real PC, with this version on both computers and a session open
   (about 15 minutes):
   1. In Finder, copy a folder with a few files in subfolders and one file over 2 GB. Wait 10 s: the
