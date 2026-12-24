@@ -95,9 +95,10 @@ profile only allows a *standard* user to switch it on. At the first start, Glide
 then the Mac can enroll and be listed, but sessions show no picture. Accessibility (remote input)
 is granted by the profile.
 
-The pkg's postinstall starts the host for whoever is logged in, removes per-user LaunchAgents left
-by earlier personal installs (including the label `io.github.sudobrandino.glide.host` of releases up to 0.4.x) and
-turns off the app's own login item, so exactly one host runs. It also removes `Glide Host.app`
+The pkg's preinstall turns off the login item of a Glide that users installed themselves, for whoever is
+logged in. Its postinstall starts the host for whoever is logged in and removes per-user LaunchAgents left
+by earlier personal installs (including the label `io.github.sudobrandino.glide.host` of releases up to 0.4.x), so
+exactly one host runs. It also removes `Glide Host.app`
 and `Glide Viewer.app` of releases up to 0.7 (checked by bundle id). Settings and pairings in
 `~/Library/Application Support/Glide` are kept. Its log is in `/var/log/install.log`.
 

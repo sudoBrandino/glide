@@ -1,0 +1,49 @@
+#!/bin/bash
+# preinstall of the Glide .pkg (tools/release.sh pkg). Runs as root before the payload is in place.
+# It turns off the login item an app installed earlier registered for itself (Start at Login, or
+# "Allow this computer to be controlled" in Glide): the system-wide LaunchAgent in the package starts
+# Glide instead, and the login item could start the earlier copy.
+#
+# This has to happen now. macOS keeps one record for the login item and for the LaunchAgent (same
+# label), so once the LaunchAgent is there, turning off the one turns off the other. For the same
+# reason nothing happens when a LaunchAgent is there already: the record is that one's. An item the
+# user turned off in System Settings stays as it is.
+#
+# Only for users who are logged in now; launchd starts one job per label for the others too. It never
+# stops the installation. Output goes to /var/log/install.log.
+#
+# Arguments from Installer: $1 package path, $2 destination, $3 target volume.
+set -u
+
+# shellcheck source=packaging/macos/scripts/host/common.sh
+. "$(dirname "$0")/common.sh"
+
+main() {
+  [[ "${3:-/}" == "/" && ! -e "$AGENT" ]] || exit 0
+  local uid="" user="" home="" app="" status="" out=""
+  for uid in $(gui_uids); do
+    user="$(id -un "$uid" 2>/dev/null)" || continue
+    home="$(home_of "$user")"
+    [[ -n "$home" && -d "$home" ]] || continue
+    # install.sh's LaunchAgent: postinstall removes it.
+    [[ ! -e "$home/Library/LaunchAgents/$LABEL.plist" ]] || continue
+    for app in "$APP" "$home/Applications/Glide.app" "/Applications/Glide Host.app" "$home/Applications/Glide Host.app"; do
+      [[ -x "$app/Contents/MacOS/glide-host" ]] || continue
+      [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)" == "$LABEL" ]] || continue
+      status="$(with_timeout 15 launchctl asuser "$uid" sudo -u "$user" "$app/Contents/MacOS/glide-host" --login-item status 2>/dev/null)"
+      grep -qx 'app-login-item=enabled' <<<"$status" || continue
+      # Turning it off stops the Glide it started.
+      if user_has_live_session "$uid" "$user" "$home"; then
+        log "Glide has a live session for $user; leaving its login item on"
+      elif out="$(with_timeout 15 launchctl asuser "$uid" sudo -u "$user" "$app/Contents/MacOS/glide-host" --login-item unregister 2>&1)"; then
+        log "turned off the login item of $app for $user"
+      else
+        log "could not turn off the login item of $app for $user: $(head -n 1 <<<"$out")"
+      fi
+      break   # one record per label, whichever copy is asked
+    done
+  done
+  exit 0
+}
+
+main "$@"

@@ -39,6 +39,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Mac: when "Allow this computer to be controlled" is on but macOS won't start Glide at login, Glide now
   says so in its menu, its main window and Settings. If you turned Glide off in System Settings, there is
   a button to the right page. Until now it said that it starts at login.
+- Mac `.pkg`: the package could turn off its own entry in macOS's login items in the same way, for users
+  who were logged in during the installation. The packages of 0.5.0 to 0.9.6 can do this. It now turns off
+  the login item of an earlier Glide before it installs its own.
 - Windows viewer: closing the window right after pressing a key no longer hangs for half a second, and the
   other computer lets go of the key at once.
 - Windows: Settings and the installer said that with **Open Glide when I sign in** Glide waits in the
