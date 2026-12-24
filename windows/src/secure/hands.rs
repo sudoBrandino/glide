@@ -66,8 +66,8 @@ pub struct Hands {
     caps: bool,
     /// The last time that it was pressed here, and the state it has since.
     pressed: Option<(Tick, bool)>,
-    /// The window with text in it that no Enter has followed yet; 0: none. And whether something else may have the focus
-    /// there since.
+    /// The window with text in it that no Enter has sent off yet; 0: none. And whether something else may have the
+    /// focus there since: then an Enter can have done anything.
     typed: u64,
     moved: bool,
     /// The last input: on the helper's clock, and as Windows writes the time a process began.
@@ -111,12 +111,15 @@ impl Hands {
         match input {
             Input::KeyPress { usage, modifiers } => {
                 let Some(key) = key(usage) else { return Do::Nothing };
-                if ENTER.contains(&usage) {
+                // Alt with a letter can be the short way to a button.
+                let plain = modifiers & (MOD_ALT | MOD_CTRL) == 0;
+                if text(usage) {
+                    (self.typed, self.moved) = (prompt, self.moved && self.typed == prompt || !plain);
+                } else if ENTER.contains(&usage) && plain && !self.moved {
                     self.typed = 0;
-                } else if text(usage) {
-                    (self.typed, self.moved) = (prompt, self.moved && self.typed == prompt);
-                } else {
-                    self.moved |= !matches!(usage, HOME | END);
+                } else if !ENTER.contains(&usage) {
+                    // Enter on the eye beside the field only shows what is in it.
+                    self.moved |= !matches!(usage, HOME | END) || !plain;
                 }
                 if ENTER.contains(&usage) {
                     // It can be the last one that this desktop gets.
@@ -204,7 +207,7 @@ impl Hands {
 
 /// Whether this key writes into a field, or takes something out of it. Everything else can lead away from it.
 fn text(usage: u16) -> bool {
-    !matches!(usage, ESCAPE | TAB | 0x3A..=0x52 | 0x58 | 0x65..=0x84) || usage == 0x4C
+    !ENTER.contains(&usage) && !matches!(usage, ESCAPE | TAB | 0x3A..=0x52 | 0x65..=0x84) || usage == 0x4C
 }
 
 /// Windows took only these events of a list: what ends the keys and buttons that are down after them.
@@ -396,9 +399,14 @@ mod tests {
             ("a click", vec![A, click], true),
             ("an arrow", vec![A, key(0x51)], true),
             ("and typed on there", vec![A, key(TAB), A], true),
+            ("Enter on the eye", vec![A, key(TAB), ENTER_KEY], true),
+            ("Alt and a letter", vec![A, Input::KeyPress { usage: 0x05, modifiers: MOD_ALT }], true),
+            ("Ctrl and Tab", vec![A, Input::KeyPress { usage: TAB, modifiers: MOD_CTRL }], true),
+            ("after Tab and Enter", vec![A, key(TAB), ENTER_KEY, A], true),
+            ("other letters", vec![A, Input::KeyPress { usage: 0x05, modifiers: MOD_ALTGR | MOD_SHIFT }], false),
             ("in the field", vec![A, key(HOME), A, key(END), key(BACKSPACE), key(0x4C)], false),
             ("before it was typed", vec![key(TAB), click, A], false),
-            ("for the last password", vec![A, key(TAB), A, ENTER_KEY, A], false),
+            ("after an Enter in the field", vec![key(TAB), A, ENTER_KEY, A], false),
         ] {
             assert_eq!(typed(&inputs).clear(&now(T), up), if away { [cleared(), press(ESCAPE)].concat() } else { cleared() }, "{what}");
         }
