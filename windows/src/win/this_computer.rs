@@ -14,7 +14,7 @@
 use super::glide_app as app;
 use crate::firewall::{AppCheck, Repaired};
 use crate::ui::computers::Tone;
-use crate::ui::settings::{Firewall, Host, Paired};
+use crate::ui::settings::{Anywhere, Firewall, Host, Paired};
 use crate::win::firewall as fw;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -144,6 +144,16 @@ fn copy_key(v: &app::View) -> Option<String> {
     v.status.as_ref().filter(|_| v.allow).map(|s| s.key.trim().to_string()).filter(|k| !k.is_empty())
 }
 
+/// None: an organization manages this computer, and it uses no server of the user's.
+pub(super) fn anywhere(v: &app::View) -> Option<Anywhere> {
+    let s = v.status.as_ref();
+    if s.is_some_and(|s| s.cloud_status.is_some()) {
+        return None;
+    }
+    let a = crate::away::settings::current(&crate::away::settings::path()?);
+    Some(Anywhere::of(&a, v.allow, s.and_then(|s| s.away.as_ref())))
+}
+
 impl ThisComputer {
     pub fn new() -> Option<ThisComputer> {
         Some(ThisComputer { exe: std::env::current_exe().ok()?, pending: RefCell::default(), repairable: Cell::new(false), firewall: RefCell::default() })
@@ -173,6 +183,7 @@ impl ThisComputer {
                     Paired { key: p.key.clone(), name, day, fingerprint }
                 })
                 .collect(),
+            anywhere: anywhere(&v),
             // While nothing listens there is nothing to let in.
             firewall: (v.allow || app::firewall_ports().1.is_some()).then(|| Firewall { text, tone, busy, can_repair: self.repairable.get() }),
         }
@@ -180,6 +191,11 @@ impl ThisComputer {
 
     pub fn allow(&self, on: bool) -> Result<(), String> {
         app::set_allow(on)
+    }
+
+    /// Changes `away.json`. The host agent sees it within a few seconds.
+    pub fn anywhere(&self, f: impl FnOnce(&std::path::Path) -> Result<(), String>) -> Result<(), String> {
+        f(&crate::away::settings::path().ok_or("Glide has no folder for its settings.")?)
     }
 
     /// End the access of the paired computer with this key.

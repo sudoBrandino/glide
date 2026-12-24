@@ -720,6 +720,11 @@ impl Late {
     }
 }
 
+#[cfg(target_os = "linux")]
+use crate::linux::host_command::tell_about_server;
+#[cfg(not(target_os = "linux"))]
+fn tell_about_server(_: &str, _: &str) {}
+
 /// The link to the app: status, prompts, and what the app asks for.
 #[cfg(any(windows, target_os = "linux"))]
 fn start_link(late: Arc<std::sync::OnceLock<Late>>, port: u16, host_name: String) -> Arc<crate::host::agent_link::AppLink> {
@@ -984,10 +989,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     }
 
     // Not on a managed computer: its organization decides how it is reached (docs/ENTERPRISE.md).
-    let handover = crate::away::settings::path().filter(|_| managed.is_none()).map(|path| crate::away::settings::Handover { path, closed: tailscale_only || explicit_bind });
+    let handover = crate::away::settings::path().filter(|_| managed.is_none()).map(|path| crate::away::settings::Handover { path, closed: tailscale_only || explicit_bind, tell: tell_about_server });
     let slot: Arc<SessionSlot> = ctx.slot.clone();
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
-    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, handover });
+    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, handover: handover.clone() });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {
@@ -1058,11 +1063,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     // From anywhere, through a meeting point (docs/AWAY_PROTOCOL.md).
     let away = handover.as_ref().and_then(|h| {
         use crate::away::host::{Agent, Hooks};
-        let (path, ctx1, ctx2, on_authed) = (h.path.clone(), ctx.clone(), ctx.clone(), on_authed.clone());
+        let (h, ctx1, ctx2, on_authed) = (h.clone(), ctx.clone(), ctx.clone(), on_authed.clone());
         #[cfg(any(windows, target_os = "linux"))]
         let link = link.clone();
         let hooks = Hooks {
-            link: Box::new(move || crate::away::settings::current(&path).link()),
+            link: Box::new(move || h.link()),
             viewers: Box::new(move || if ctx1.lan_allowed() { ctx1.trust.list().iter().filter_map(|v| v.key_bytes()).collect() } else { Vec::new() }),
             session: Box::new(move |stream, tunnel, viewer| {
                 // A failed handshake is logged there.
@@ -1261,7 +1266,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                     }
                     None => println!("not managed (no Glide Cloud policy)"),
                 }
-                println!("from anywhere: {}", away.as_ref().and_then(|a| a.reach().in_words()).unwrap_or_else(|| "off".into()));
+                println!("from anywhere: {}", away.as_ref().and_then(|a| a.reach().in_words()).map_or_else(|| "off".into(), |w| w.text));
             }
             "tailscale" | "peers" if !ctx.lan_allowed() => println!("LAN connections are turned off by policy, and Tailscale connections with them."),
             "tailscale" | "peers" => {

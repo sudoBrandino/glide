@@ -83,6 +83,10 @@ pub(crate) trait Platform: Send + Sync {
     fn lan_allowed(&self) -> bool {
         true
     }
+    /// Paired computers may be called through a meeting point. Not where an organization manages this one.
+    fn elsewhere_allowed(&self) -> bool {
+        true
+    }
     /// A new computer may be paired.
     fn pairing_allowed(&self) -> bool {
         true
@@ -1160,7 +1164,7 @@ fn dial(
         }
     };
     let given_up = || shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed);
-    elsewhere.dial(s.platform.store(), shared.pin_fallback.as_deref(), auth, hello, given_up, home)
+    elsewhere.dial(s.platform.store(), s.platform.elsewhere_allowed(), shared.pin_fallback.as_deref(), auth, hello, given_up, home)
 }
 
 /// Accept one admitted peer (listen mode: wait forever; both mode: up to `wait`). `refused`
@@ -1506,6 +1510,9 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 platform.post(Event::HostType);
             }
             NetEvent::Msg(HostMsg::AwayServer(m)) => {
+                if !platform.elsewhere_allowed() {
+                    return;
+                }
                 if let Some(own) = super::elsewhere::heard(platform.store(), &shared.pin_target, shared.pin_fallback.as_deref(), &m) {
                     crate::viewer_log!("offering this computer's meeting point to the host");
                     let _ = sender.send(&ClientMsg::AwayServer(own));
@@ -2276,7 +2283,7 @@ mod tests {
         }
         settings::set(&r.dir.join(settings::FILE), &server.link).unwrap();
         let theirs = r.dir.join("host").join(settings::FILE);
-        let handover = settings::Handover { path: theirs.clone(), closed: false };
+        let handover = settings::Handover { path: theirs.clone(), closed: false, tell: |_, _| {} };
         let ctx = Arc::new(HostCtx::new(r.host_id.clone(), TrustStore::new(None, HostConfig::default()), Arc::new(Nobody)));
         ctx.trust.add("pc", &r.viewer_id.public()).unwrap();
         r.start();

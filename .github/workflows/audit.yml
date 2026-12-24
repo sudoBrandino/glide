@@ -1,6 +1,6 @@
 name: Rust advisories
 
-# cargo audit over windows/Cargo.lock (RustSec advisories, yanked crates). It runs on pull requests
+# cargo audit over windows/Cargo.lock and meet/Cargo.lock (RustSec advisories, yanked crates). It runs on pull requests
 # and pushes that change the dependency set, so a lockfile change can't land with a known
 # advisory, and daily and by hand, so a newly published advisory shows up without blocking
 # unrelated pull requests (fix it with a precise `cargo update -p <crate>`).
@@ -14,11 +14,15 @@ on:
     paths:
       - windows/Cargo.lock
       - windows/Cargo.toml
+      - meet/Cargo.lock
+      - meet/Cargo.toml
       - .github/workflows/audit.yml
   pull_request:
     paths:
       - windows/Cargo.lock
       - windows/Cargo.toml
+      - meet/Cargo.lock
+      - meet/Cargo.toml
       - .github/workflows/audit.yml
   schedule:
     - cron: "37 5 * * *"
@@ -57,4 +61,6 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$d.tgz" -C "$RUNNER_TEMP" --strip-components=1 "$d/cargo-audit"
           "$RUNNER_TEMP/cargo-audit" --version
       - name: cargo audit
-        run: '"$RUNNER_TEMP/cargo-audit" audit --file windows/Cargo.lock'
+        run: |
+          "$RUNNER_TEMP/cargo-audit" audit --file windows/Cargo.lock
+          "$RUNNER_TEMP/cargo-audit" audit --file meet/Cargo.lock

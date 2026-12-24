@@ -14,7 +14,8 @@ set -euo pipefail
 # --areas: true unless every path is outside the area. Markdown other than CHANGELOG.md (which the
 # version check reads), brand/, site/ and the issue and discussion forms are outside both. No paths
 # at all fails open (both true).
-#   mac  is skipped only when every path is Windows-only: windows/, packaging/windows/, install.ps1
+#   mac  is skipped only when every path is Windows-only or the server's: windows/, packaging/windows/, install.ps1,
+#        meet/ (the Mac doesn't build it; the viewer's tests run it, so it counts as rust)
 #   rust (the Linux and Windows viewer jobs) is skipped only when every path is Mac-only: mac/,
 #        packaging/{macos,mdm,homebrew}/, install.sh
 areas() {
@@ -27,7 +28,7 @@ areas() {
       *.md|brand/*|site/*|.github/ISSUE_TEMPLATE/*|.github/DISCUSSION_TEMPLATE/*) continue ;;
     esac
     case "$p" in
-      windows/*|packaging/windows/*|install.ps1) ;;
+      windows/*|packaging/windows/*|install.ps1|meet/*) ;;
       *) mac=true ;;
     esac
     case "$p" in
@@ -75,6 +76,7 @@ Crypto / Noise	(^|/)(noise|crypto)\.(rs|swift)$|^tools/glide_noise\.py$|^docs/no
 Auth / pairing / trust / identity	(^|/)(auth|trust|trustcli|pairing|identity|signin)\.(rs|swift)$
 File transfer	(^|/)(files|filetransfer|filenames|hostfiles)\.(rs|swift)$
 Clipboard privacy	(^|/)(clipboard|clipboardlogic|clipboardsync)\.(rs|swift)$|^docs/clipboard-privacy-vectors\.json$
+Meeting point / tunnel	^meet/src/|^windows/src/away/|^mac/sources/glidecore/away/
 Cloud policy / grants / relay	^windows/src/cloud/|^windows/src/win/managed\.rs$|^mac/sources/glidecore/cloud/|^mac/sources/glide-host/(viewer/)?cloud(host|viewer)\.swift$|^packaging/mdm/
 Protocol spec / threat model	^docs/(protocol|threat_model|enterprise)\.md$|^security\.md$
 Test vectors	^docs/[^/]*vectors[^/]*\.json$|^tools/(gen_vectors|mock_host)\.py$

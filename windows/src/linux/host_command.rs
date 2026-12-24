@@ -2,6 +2,8 @@
 //! computers. The app window will offer the same; both use the link in `linux::socket`.
 
 use super::socket::{self, Conn};
+use crate::away::link::Link;
+use crate::away::settings::{self as away, Away};
 use crate::host::trust::{config_dir, HostConfig, CONFIG_FILE};
 use crate::host_main::typed_answer;
 use crate::ipc::{AgentStatus, Msg, Role, VERSION};
@@ -18,11 +20,13 @@ pub const USAGE: &str = "usage: glide host [status]
        glide host pair
        glide host paired
        glide host unpair NAME|KEY
+       glide host anywhere [LINK | off]
 
   on      let paired computers see and control this one, now and whenever you log in
   off     stop that; nothing listens any more
   pair    pair another computer: confirm it here with the 6-digit code it shows
-  paired  list the paired computers";
+  paired  list the paired computers
+  anywhere  reach paired computers away from home too, through the Glide server with this link";
 
 /// `println!` that doesn't mind when nobody reads on (`glide host | head -1`).
 macro_rules! say {
@@ -40,6 +44,9 @@ pub fn main(args: &[String]) -> ExitCode {
         ["pair"] => pair(),
         ["paired"] => return crate::host_main::main(vec!["--paired".into()]),
         ["unpair", who] => return crate::host_main::main(vec!["--unpair".into(), who.into()]),
+        ["anywhere"] => anywhere(),
+        ["anywhere", "off"] => anywhere_off(),
+        ["anywhere", link] => anywhere_through(link),
         ["--help" | "-h"] => {
             say!("{USAGE}");
             Ok(())
@@ -153,12 +160,77 @@ fn status() -> Result<(), String> {
         if let Ok(s) = Agent::wait(Duration::from_secs(3)).and_then(|mut a| a.status(Duration::from_secs(3))) {
             say!("{}", address(&s));
             say!("Key: {}", s.key);
+            if let Some(a) = &s.away {
+                say!("{}", a.text);
+            }
             if s.host_session != crate::ipc::HostSession::None {
                 say!("Somebody is connected right now.");
             }
         }
     }
     say!("Paired computers: {}", config()?.paired_viewers.len());
+    let a = away::load(&away_file()?)?;
+    if a.unseen {
+        say!("\n{}", news(&a));
+    }
+    Ok(())
+}
+
+fn away_file() -> Result<std::path::PathBuf, String> {
+    away::path().ok_or("$HOME is not set".into())
+}
+
+/// Another computer gave this one a server, and nobody here has seen that yet.
+fn news(a: &Away) -> String {
+    format!(
+        "New: “{}” gave this computer its server, {}. Your paired computers can now reach this one\nover the internet, and nobody else can. To turn that off: glide host anywhere off",
+        a.from.as_deref().unwrap_or("A paired computer"),
+        a.link().map(|l| l.name()).unwrap_or_default()
+    )
+}
+
+/// On the desktop, until somebody closes it. `glide host` says it too, for a desktop without notices.
+pub fn tell_about_server(server: &str, from: &str) {
+    let plain = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let text = format!("“{}” gave it the server {}. Only paired computers can connect. To turn it off: glide host anywhere off", plain(from), plain(server));
+    let shown = Command::new("notify-send")
+        .args(["--app-name=Glide", "--urgency=critical", "--", "This computer can now be reached from anywhere", &text])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut c) = shown {
+        std::thread::spawn(move || c.wait());
+    }
+}
+
+fn anywhere() -> Result<(), String> {
+    let path = away_file()?;
+    let a = away::load(&path)?;
+    match a.link() {
+        _ if a.unseen => {
+            say!("{}", news(&a));
+            away::seen(&path)?;
+        }
+        Some(l) => {
+            let from = a.from.map(|f| format!(", which “{f}” gave to this computer")).unwrap_or_default();
+            say!("Paired computers reach each other from anywhere through {}{from}.\nTurn it off with: glide host anywhere off", l.name());
+        }
+        None => say!("Off: paired computers reach this one only at its address.\nWith a Glide server: glide host anywhere LINK"),
+    }
+    Ok(())
+}
+
+fn anywhere_through(link: &str) -> Result<(), String> {
+    let l = Link::parse(link).ok_or("This isn't the link of a Glide server. It looks like https://meet.example.org/#KEY.")?;
+    away::set(&away_file()?, &l)?;
+    say!("Paired computers now reach each other from anywhere through {}. They get the link by themselves\nthe next time they connect at home.", l.name());
+    Ok(())
+}
+
+fn anywhere_off() -> Result<(), String> {
+    away::turn_off(&away_file()?)?;
+    say!("Off. No other computer can turn it on again, only you: glide host anywhere LINK");
     Ok(())
 }
 

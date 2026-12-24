@@ -83,7 +83,7 @@ jobs:
               all="$(diff_rc)"
               changelog="$(diff_rc CHANGELOG.md)"
               not_windows="$(diff_rc . "${neither[@]}" ':!windows/' \
-                ':!packaging/windows/' ':!packaging/linux/' ':!install.ps1')"
+                ':!packaging/windows/' ':!packaging/linux/' ':!install.ps1' ':!meet/')"
               not_mac="$(diff_rc . "${neither[@]}" ':!mac/' ':!packaging/macos/' \
                 ':!packaging/mdm/' ':!packaging/homebrew/' ':!install.sh')"
               msix_diff="$(diff_rc packaging/windows/msix/ packaging/windows/build-msix.ps1 \
@@ -338,8 +338,15 @@ jobs:
       # push gained from it, and 3 GB for each pull request pushed main's out of the 10 GB there are.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: windows
+          workspaces: |
+            windows
+            meet
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: The meeting point server (cargo test + clippy)
+        working-directory: meet
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
       - name: cargo test
         # Includes the seeded fuzz tests (src/fuzz_tests.rs); GLIDE_FUZZ_SEED reproduces a failure.
         run: |

@@ -1403,6 +1403,7 @@ fn on_activation(a: Activation) {
 fn update_tray() {
     let v = view();
     super::connections::update_sharing(&v);
+    announce(&v);
     let tip = match (&v.status, v.allow) {
         (_, false) => "Glide".to_string(),
         (None, true) if state().blocked.is_some() => "Glide — this computer can't be controlled".to_string(),
@@ -1415,6 +1416,18 @@ fn update_tray() {
     TRAY.with(|t| {
         if let Some(t) = t.borrow().as_ref() {
             t.set_tip(&tip);
+        }
+    });
+}
+
+/// Another computer gave this one a meeting point: said once here, and in the windows until it was read.
+fn announce(v: &View) {
+    thread_local!(static SAID: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    let news = super::this_computer::anywhere(v).filter(|a| a.unseen);
+    let Some((server, from)) = news.and_then(|a| a.server.zip(a.from)) else { return SAID.with(|s| s.set(false)) };
+    TRAY.with(|t| {
+        if let Some(t) = t.borrow().as_ref().filter(|_| !SAID.with(|s| s.replace(true))) {
+            t.notify("This PC can now be reached from anywhere", &format!("“{from}” gave it the server {server}. Only paired computers can connect. Settings → This computer turns it off."));
         }
     });
 }

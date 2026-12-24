@@ -357,7 +357,7 @@ impl Tunnel {
     /// A packet has arrived; what it says is only looked at when its tag is right.
     pub fn received(&mut self, now: Us, from: Way, packet: &mut [u8]) {
         let Some(seq) = PacketKey::claimed(packet) else { return };
-        if self.over.is_some() || !self.replay.check(seq) {
+        if self.over.is_some() || seq == u64::MAX || !self.replay.check(seq) {
             return;
         }
         let Some(plain) = self.open.open(packet) else { return };

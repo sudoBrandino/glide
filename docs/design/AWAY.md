@@ -1,6 +1,6 @@
 # Design: reaching your own computer from anywhere
 
-Status: **proposal, being built for v1.** Needs its own security review before it merges.
+Status: **built, for v1.** Needs its own security review before it merges.
 The wire format is in [AWAY_PROTOCOL.md](../AWAY_PROTOCOL.md), how to run a server in
 [meet/README.md](../../meet/README.md).
 
@@ -93,7 +93,8 @@ that happens to have the same address in a café network fails the key check, as
 
 **Handing over the link.** After `ServerHello` the host says in the encrypted session where it can be reached
 (`AwayServer`, PROTOCOL.md §3.9), and the viewer keeps that **for this computer only**. If the host has no server
-and hasn't turned this off, a viewer that has one offers its own. Never in managed or view-only sessions. A link that
+and hasn't turned this off, a viewer that has one offers its own. A viewer offers only a server that a person set on it, never one it learned. A host that listens
+only on Tailscale or on one address counts as turned off here. Never in managed or view-only sessions. A link that
 somebody typed is never replaced by one from the other side.
 
 **Nobody becomes reachable unnoticed.** When a computer takes a link from the other side, it says so on its own screen: a notice
@@ -111,7 +112,7 @@ Limits, all in the config, with these defaults:
 | Limit | Default |
 |---|---|
 | Connections in all / per address | 2000 / 32 |
-| Wrong keys per address before it is refused for 10 minutes | 10 |
+| New connections per address, each minute | 60 |
 | Boxes per connection | 64 |
 | Rings per connection / per address, each minute | 12 / 30 |
 | Calls at once per connection | 4 |
@@ -150,7 +151,7 @@ could change that, so this list is what to assume about a server run by someone 
 
 | Who | Can | Can't, and why |
 |---|---|---|
-| Stranger on the internet | Open connections, guess keys, send UDP to the STUN port | Use the relay, list or find computers: 128-bit key first, refused after 10 wrong ones. STUN answers are never larger than the question, so they are no use for flooding others |
+| Stranger on the internet | Open connections, guess keys, send UDP to the STUN port | Use the relay, list or find computers: a 128-bit key comes first, and an address gets 60 tries a minute. There is no longer ban for wrong keys: one device with an old link would lock out a whole home, and such a key can't be guessed. STUN answers are never larger than the question, so they are no use for flooding others |
 | Someone who has the link but isn't paired | Use the server's capacity within its limits | Reach, see or find a computer: no box number, no pair secret. Never reaches Glide's own handshake |
 | Whoever runs the server, or took it over | Everything in the list above; block or delay; replay or invent rings | Read, change or start a session, or put itself in between: ring, answer and tunnel are sealed with the pair secret, and inside runs Glide's handshake with pinned keys. Rings can't be used against others, see below |
 | Network in between (Wi-Fi, provider) | See that a meeting point is used, sizes and times, block it | The same as today: read or change nothing |
@@ -216,32 +217,35 @@ used, and the session stays on the server.
 
 **How fast.** TCP finds a link's limit by filling the router's queue until it overflows. With a home upload that adds 100 ms and more to every key press. So the
 tunnel goes by delay: it grows while the round trip stays near its lowest, and steps back when a queue builds up. If another program fills the queue all the time,
-the lowest round trip of the last 10 s rises too, and the tunnel holds its place instead of giving up everything.
+slowing down doesn't make it shorter. The tunnel notices that after four tries and then behaves like TCP for 10 s, so it gets a share instead of giving up everything. Every
+8 s it lets its own queue run empty once, to see the real lowest round trip again.
 
 **Loss** means "too fast" only if going slower helps. Wi-Fi and mobile links lose a few percent whatever the speed. After a cut the tunnel looks whether the loss went down; if not, it
-stops reacting to that much of it for 10 s, then checks again. Without this, 5% loss would push any TCP-like sender to a crawl; without the check, the tunnel would crush TCP connections
+stops reacting to that much of it for 10 s, then checks again. If it did, the window grows back on TCP's own curve. Without this, 5% loss would push any TCP-like sender to a crawl; without the check, the tunnel would crush TCP connections
 on links with short queues.
 
 **Retransmission** has limits: a lost piece is sent again at most once per round trip, silence doubles the waiting time up to 1 s, and after 10 s without any packet from
 the other side the tunnel ends. Nothing is sent again for a tunnel that is over.
 
 **Memory** has limits: 4 MiB of unacknowledged data to send, 4 MiB of received data not yet passed on, 64 gaps in the list of received packets, 12 addresses, 512 KiB waiting for the
-server's connection. When a buffer is full, the app's own socket fills up, and the host's normal handling of a slow connection takes over (it skips pictures).
+server's connection. What the app has to send stays in its own socket until it is nearly due (32 KiB or a quarter of the window ahead), so keys don't wait behind a file. When a buffer is full, the app's own socket fills up, and the host's normal handling of a slow connection takes over (it skips pictures).
 
-**Beside UDP video** (two senders on one path): video has its own speed control, which steps back at 25 ms of queueing and grows only under 8 ms. If the tunnel aimed at 15 to 30 ms, a file copy would push the video down
-to its floor. So while video datagrams go out on the path, the tunnel yields: it grows only under 4 ms and shrinks above 8 ms. Video takes what it needs, files take the rest, and keys and sound are
+**Beside UDP video** (two senders on one path): video has its own speed control, which steps back at 25 ms of queueing and grows only under 8 ms. If the tunnel kept to its usual 10 to 20 ms, a file copy would keep the video from ever
+growing. So while video datagrams go out on the path, the tunnel yields: it grows only under 4 ms and shrinks above 8 ms. Video takes what it needs, files take the rest, and keys and sound are
 so small that they always fit into the smallest window.
 
 **Checked in the simulated network, against a TCP model (CUBIC) on the same link:**
 
-| Case | Must hold |
-|---|---|
-| Clean link, 5 to 100 Mbit/s, 10 to 100 ms | at least 90% of TCP's speed, and no more than 40 ms of queueing |
-| Beside one TCP stream, long and short queue | TCP keeps at least 30% of the link; the tunnel at least 10% |
-| 5% loss, 200 ms | every byte arrives, at 2 Mbit/s or more on a 20 Mbit/s link |
-| Reordering by 20 ms | every byte arrives, at least half the clean speed |
-| Path change in the middle of a file (direct lost, relay, another direct path) | every byte arrives, no more than 3.5 s of standstill |
-| File beside UDP video | video keeps at least 80% of its bitrate |
+| Case | Must hold (tests) | Measured |
+|---|---|---|
+| Clean link, 5 to 20 Mbit/s, 10 to 100 ms round trip | at least 90% of TCP's speed, on average under 40 ms in the queue | about 97%, 10 to 20 ms |
+| Beside one TCP stream, on 10 Mbit/s | TCP keeps over half of the link (over a quarter when the queue holds only 20 ms); the tunnel gets at least 8% | |
+| 5% loss, 200 ms, 20 Mbit/s | every byte arrives, at 2 Mbit/s or more | 16 Mbit/s; TCP 0.4 |
+| Reordering by 20 ms, 20 Mbit/s | every byte arrives, at 10 Mbit/s or more | 19 Mbit/s |
+| Path change in the middle of a file (direct lost, relay, another direct path) | every byte arrives, no more than 3.5 s of standstill | |
+| File beside UDP video | video keeps at least 90% of its bitrate, and the file gets half of the rest | video keeps all of it |
+
+A simulation isn't a home network. How the tunnel does on real Wi-Fi, mobile networks and DSL uploads is the first thing to test outside.
 
 ## Direct or not
 
@@ -293,6 +297,6 @@ abused for. That is a decision about money, so it is left open.
   delay, and routers of the four usual kinds. Repeatable, no root, no real network.
 - The Swift and Rust sides are checked against the same test vectors (`docs/away-vectors.json`, made by
   `tools/glide_away.py`).
-- End to end on localhost: the real server, a real host and a real viewer through it, over sockets that a small
-  in-process router stands between.
+- End to end on one computer, with real sockets: the real server, host session and viewer session. One test pairs at home,
+  hands the link over, and reaches the host from away, with the picture on the direct path.
 - Not testable here: real home routers, mobile networks, WinHTTP and URLSession against a real certificate.

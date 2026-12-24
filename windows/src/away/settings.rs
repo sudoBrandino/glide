@@ -36,14 +36,6 @@ impl Away {
     pub fn link(&self) -> Option<Link> {
         self.server.as_deref().filter(|_| !self.off).and_then(Link::parse)
     }
-    /// What this computer says as the host (PROTOCOL.md §3.9).
-    pub fn says(&self) -> AwayServer {
-        match self.link() {
-            _ if self.off => AwayServer::Off,
-            Some(l) => AwayServer::At(l.to_string()),
-            None => AwayServer::None,
-        }
-    }
     /// What this computer offers, as the viewer, to a host that has none: only a server that a person
     /// chose here, not one that another computer gave to it.
     pub fn offers(&self) -> Option<Link> {
@@ -126,13 +118,23 @@ pub struct Handover {
     pub path: PathBuf,
     /// Connections are limited to some networks on purpose: only a person here may set a server.
     pub closed: bool,
+    /// Tells the person at this computer about a server that another one gave: its name, and whose it is.
+    /// The Windows app does it by itself, from the file.
+    pub tell: fn(&str, &str),
 }
 
 impl Handover {
+    /// The server that this host waits at. While `closed`, one that another computer gave doesn't count,
+    /// also when that was before.
+    pub fn link(&self) -> Option<Link> {
+        let a = current(&self.path);
+        if self.closed { a.offers() } else { a.link() }
+    }
     pub fn says(&self) -> AwayServer {
-        match current(&self.path).says() {
-            AwayServer::None if self.closed => AwayServer::Off,
-            s => s,
+        match (self.link(), current(&self.path).off || self.closed) {
+            (Some(l), _) => AwayServer::At(l.to_string()),
+            (None, true) => AwayServer::Off,
+            (None, false) => AwayServer::None,
         }
     }
     /// The viewer said `AwayServer`.
@@ -140,7 +142,11 @@ impl Handover {
         let AwayServer::At(text) = m else { return };
         let Some(link) = Link::parse(text).filter(|_| !self.closed) else { return };
         match take(&self.path, &link, viewer) {
-            Ok(true) => crate::host::log(&format!("away: paired computers can now reach this one from anywhere through {}, given by “{}”", link.name(), crate::util::shown_name(viewer))),
+            Ok(true) => {
+                let viewer = crate::util::shown_name(viewer);
+                crate::host::log(&format!("away: paired computers can now reach this one from anywhere through {}, given by “{viewer}”", link.name()));
+                (self.tell)(&link.name(), &viewer);
+            }
             Ok(false) => {}
             Err(e) => crate::host::log(&format!("away: can't save the server from “{}”: {e}", crate::util::shown_name(viewer))),
         }
@@ -158,7 +164,7 @@ mod tests {
         let p = dir.join(FILE);
         let link = |h: &str| Link::parse(&format!("https://{h}/#{}", "A".repeat(26))).unwrap();
         let (a, b) = (link("a.example"), link("b.example"));
-        let h = Handover { path: p.clone(), closed: false };
+        let h = Handover { path: p.clone(), closed: false, tell: |_, _| {} };
         let at = |l: &Link| AwayServer::At(l.to_string());
         assert_eq!(h.says(), AwayServer::None);
         Handover { closed: true, ..h.clone() }.heard(&at(&a), "Mac");
@@ -173,6 +179,8 @@ mod tests {
         assert_eq!((h.says(), now.offers()), (at(&a), None), "said to its viewers, offered to no other host");
         h.heard(&at(&b), "Other");
         assert_eq!(h.says(), at(&a), "the first one stays");
+        let closed = Handover { closed: true, ..h.clone() };
+        assert_eq!((closed.link(), closed.says()), (None, AwayServer::Off), "limited to some networks since then");
         seen(&p).unwrap();
         assert!(!load(&p).unwrap().unseen);
         turn_off(&p).unwrap();
@@ -180,6 +188,7 @@ mod tests {
         assert_eq!((h.says(), load(&p).unwrap().link()), (AwayServer::Off, None), "off stays off");
         set(&p, &b).unwrap();
         assert_eq!((h.says(), load(&p).unwrap().offers()), (at(&b), Some(b.clone())));
+        assert_eq!((closed.link(), closed.says()), (Some(b.clone()), at(&b)), "a person here chose it");
         h.heard(&at(&a), "Mac");
         assert_eq!(h.says(), at(&b), "a typed one is never replaced");
         assert!(!format!("{:?}", load(&p).unwrap()).contains("AAAA"));

@@ -100,6 +100,7 @@ impl Elsewhere {
     pub fn dial(
         &mut self,
         store: &Mutex<Store>,
+        allowed: bool,
         fallback: Option<&str>,
         auth: &Auth,
         hello: &ClientMsg,
@@ -107,7 +108,7 @@ impl Elsewhere {
         home: impl FnOnce(&Turn) -> Result<Connection, ConnectError> + Send + 'static,
     ) -> Result<Connection, ConnectError> {
         let turn = Arc::new(Turn::default());
-        let host = auth.pinned.filter(|_| !auth.request_pairing);
+        let host = auth.pinned.filter(|_| allowed && !auth.request_pairing);
         let Some((host, (link, learned))) = host.zip(server(store, &auth.target, fallback)) else { return home(&turn) };
         if self.link.as_ref() != Some(&link) {
             *self = Elsewhere { link: Some(link.clone()), ..Default::default() };

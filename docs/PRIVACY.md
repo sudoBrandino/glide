@@ -7,11 +7,12 @@ wrong and that is a bug: please report it ([SECURITY.md](../SECURITY.md)).
 
 **In short:** this program will not transfer any information to other networked systems unless
 specifically requested by the user or the person installing or operating it. In normal use Glide
-talks only to the computers you pair it with. The one exception is
+talks only to the computers you pair it with. There are two exceptions, both off until somebody sets them up:
+a [meeting point](#meeting-point-only-if-you-set-one), a server you choose to reach your computers from anywhere, and
 [managed mode](#managed-mode-glide-cloud), which only an organization's administrator can turn on.
 
 Glide has no telemetry, analytics, crash reporting, advertising or automatic update checks, and it
-does not announce itself on the network (no Bonjour/mDNS, no broadcast discovery, no STUN). There
+does not announce itself on the network (no Bonjour/mDNS, no broadcast discovery). There
 is no Glide account.
 
 ## What Glide sends, and to whom
@@ -43,6 +44,35 @@ between your computers, or, when a direct path isn't possible, through one of Ta
 relays or a peer relay (another device in your tailnet set up to forward traffic). Glide's own encryption still covers it end to end. Tailscale's
 [privacy policy](https://tailscale.com/privacy-policy) applies to your use of Tailscale. See
 [TAILSCALE.md](TAILSCALE.md).
+
+### Meeting point (only if you set one)
+
+To reach your computers from anywhere without Tailscale, you can give Glide the link of a meeting point: a small server
+that you or somebody you know runs ([its README](../meet/README.md)). Glide has none built in, and its maintainers
+run none. Without a link, nothing in this section happens.
+
+You enter the link on one computer. Computers paired with it take it over the next time they are connected. A computer that is now
+reachable through a server it got this way says so, with the server's name and the computer it came from, until you have
+seen it, and has a button to turn it off. Off stays off until you turn it on there yourself.
+
+| What | Sent to | When | How to stop it |
+|---|---|---|---|
+| The server's access key, and a number for each paired computer that means nothing elsewhere | the meeting point, over HTTPS | all the time, on a computer that can be controlled; on the one you control from, while it looks for a computer | remove the link or turn it off (This computer → **From anywhere**; on Linux `glide host anywhere off`) |
+| A few empty questions, to learn its own internet address (STUN) | the address servers that the meeting point names, normally itself | at the start of each connection through it | the same |
+| Both computers' addresses, also those inside your home network | the other computer, encrypted so that the server can't read them | at the start of each connection through it | the same |
+| The session, end to end encrypted | the other computer directly; through the meeting point where no direct way exists | while such a session runs | the same, or end the session |
+
+**What the server learns:** the internet addresses of your computers, when each is connected (so when it is on), which numbers belong
+to one computer, which connection called which number, when and for how long. While a session goes through it, also how many bytes go which
+way and when, which shows when keys are pressed, not which. It doesn't learn names, keys, addresses inside your network or anything from
+the session. [The full list](design/AWAY.md#what-the-server-learns). `glide-meet` keeps none of it on
+disk; somebody who runs another version could.
+
+At home, computers still connect directly, and nothing of the session goes through the server. But a computer that can be controlled stays connected to
+it, so that it can be reached.
+
+The link is in `away.json` next to Glide's other settings, readable only by you. A server that a computer you control told this one about is in the list of
+saved computers.
 
 ### Installing and updating
 

@@ -66,8 +66,8 @@ since home computers' clocks can be wrong.
 ### 3.1 Connecting
 
 `GET /v1/meet` with `Upgrade: websocket` and `Authorization: Bearer KEY` (canonical: 26 capitals). A wrong or
-missing key gets `401`, whatever else the request says; an address with too many of them, or too many connections,
-gets `429`. `GET /` answers with a short text for people. Everything else is `404`.
+missing key gets `401`, whatever else the request says; an address with too many connections, or too many attempts in a
+minute, gets `429`. `GET /` answers with a short text for people. Everything else is `404`.
 
 Messages are binary frames, one message each. A text frame `ping` is answered with the text frame `pong`; apps send
 one every 25 s and give up on the connection when nothing arrived for 60 s. Any malformed message closes the
@@ -142,7 +142,8 @@ connection to the server ends. A **direct** path is a pair of one local UDP sock
    tunnel packet has arrived.** Its keys depend on the fresh `n_h`, so only a viewer that is really there can make one; a server that
    replays a ring can't.
 2. Then each side opens one UDP socket for IPv4 and one for IPv6, if it has them, sends its own addresses on them as `Addresses`,
-   asks the STUN servers for its outside address (RFC 8489 Binding, up to 3 tries each) and sends what it learns in another `Addresses`.
+   asks the STUN servers for its outside address (RFC 8489 Binding, up to 3 tries each) and sends what it learns in another `Addresses`. A
+   question is padded with `SOFTWARE` to 48 bytes: `glide-meet` never answers with more bytes than it was asked with.
 3. Each side sends a small `Ping` (no padding, 34 bytes) to every address of the other: every 100 ms for 2 s, every 500 ms until 10 s
    have passed, then every 5 s. It also pings an address that a valid packet came from. It keeps at most 8 addresses that it was
    told and 4 that it found, and drops further ones.
@@ -167,15 +168,24 @@ over a tunnel's life.
 
 What Glide's apps do; the receiver doesn't depend on it. The reasons are in design/AWAY.md, "The tunnel".
 
-- **Lost:** a packet counts as lost when one sent three or more later on the same path was acknowledged and `srtt / 8` (at least 1 ms) has
-  passed since. When nothing is acknowledged for `srtt + 4 · rttvar + 10 ms`, the oldest unacknowledged data goes out again, then after twice as long,
-  up to 1 s.
+- **Lost:** a packet counts as lost when three or more sent later on the same path were acknowledged and it is `srtt` plus some slack old, or
+  when fewer were and it is older by twice the slack. The slack is `srtt / 8`, at least 1 ms, and grows when packets that were given up on
+  still arrive: then this path reorders that much. When nothing is acknowledged for `srtt + 4 · rttvar + 10 ms`, the oldest
+  unacknowledged data goes out again, then after twice as long, up to 1 s.
 - **Window** per path, judged once per round trip: queueing is the smallest round trip of that round minus the lowest of the last 10 s. Under
-  15 ms the window doubles at the start and later grows by an eighth of itself at most; above 30 ms it shrinks by 15%. While UDP video goes out on the same path the
-  limits are 4 and 8 ms.
-- **Loss** shrinks the window by 30% when it is over 2% (and more than chance) above the *background loss*. That starts at 0. If a round after such a cut
-  loses at least half as much as the one before, the cut didn't help: that loss becomes the background (at most 10%), for 10 s.
-- The window is never under 4 packets. Packets are spread over the round trip (at 1.25 times the rate), in bursts of at most 10.
+  10 ms the window doubles at the start and later grows, slower the nearer it comes to 10 ms; above 20 ms it shrinks by 10 to 30%, by how much too
+  long the queue is. While UDP video goes out on the same path the limits are 4 and 8 ms. When the lowest round trip hasn't been seen for 8 s, the window is
+  halved for one round trip, so that the queue runs empty.
+- **Somebody else's queue:** when four slowdowns in a row didn't make the queue shorter, it isn't the tunnel's. For 10 s the window then follows the curve that TCP uses (CUBIC,
+  RFC 9438) and reacts to loss only.
+- **Loss** shrinks the window by 30% when it is 0.3% (and more than chance) above the *background loss*. That starts at 0. If a round after such a cut
+  loses at least half as much as the one before, the cut didn't help: that loss becomes the background (at most 10%), for 10 s. If it did help, the window grows back
+  on TCP's curve.
+- The window is never under 4 packets. Packets are spread over the round trip (at 1.25 times the rate), in bursts of 2 to 10.
+- **No more than needed waits in front:** a side takes only as much from its app as it can send soon (a quarter of the window, at least 32 KiB), so
+  that a key press doesn't queue behind a file.
+- **Pings** on the relay path while nothing else goes there: every 3 s; the viewer every 250 ms until the host was heard. A direct path that isn't in use is
+  dropped after 16 s without an answer.
 - Through the server, at most `relay_kbps`.
 
 ### 4.5 UDP video on the direct path
@@ -197,4 +207,6 @@ and §9.7's fallback puts the video back into the tunnel.
 - **The viewer** needs a pinned host key. It dials the known address first and rings only if that hasn't connected within
   700 ms, or has failed. Whichever connects first is used. A failed key check at the known address is reported only
   if the other way fails too.
+- **Limited to some networks.** A host that listens only on Tailscale or on one named address says "off" and never takes a server
+  from a viewer. It uses one only if a person set it there.
 - **Handing over the link:** `AwayServer`, PROTOCOL.md §3.9.

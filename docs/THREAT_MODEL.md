@@ -30,6 +30,7 @@ mechanism is specified in [`PROTOCOL.md`](PROTOCOL.md) §1–2; how to report a 
 | Unpaired peer that can reach the port | Open TCP connections, send anything | Before the handshake: at most 1 KiB per handshake message, a 5 s deadline, a cap on pending sessions (total and per address or /64; a pairing in progress, dialed and relay sessions are never evicted, and a rate-limited peer can't push anyone out), and a per-address backoff (1 s doubling to 60 s; a whole IPv6 /64 once 8 of its addresses fail within 10 minutes, except link-local addresses and ones that completed a session in the last 24 hours). Until authenticated: 64 KiB records. An unknown key is refused unless the user opened the pairing window *and* confirms the code on both screens |
 | Paired viewer | Full control of the Mac (by design) | Can't go beyond the protocol: file names are sanitized, files land only in the download folder and never overwrite anything, clipboard and image sizes are capped, malformed messages are dropped |
 | Compromised or malicious host | Send the viewer arbitrary video, cursor images, clipboard content, audio and files | Treated as untrusted input by the viewer: same size caps and name sanitizing, bounded caches; received files get Mark-of-the-Web (not on drives that can't store it, and a paste cancelled right after a file can leave that one without) and are never opened; files copied on the host reach the PC only when a program there reads them from the clipboard (a paste, or any local program that asks for the contents; nothing on the host's side can start it), with the same name rules, and a file whose SHA-256 doesn't match fails the paste; it can't make the viewer send input it didn't produce. It can still drop files into `Downloads\Glide` without a prompt (`file_receive`, on by default) and keep the viewer busy |
+| Meeting point, if one is set, and whoever runs it or has its link | See both computers' internet addresses, when they are connected, and sizes and timing of what it carries; block or delay; invent or replay calls | It holds no key of either computer. Only a paired viewer's call opens, and inside runs the same handshake with pinned keys. See [below](#meeting-point) |
 | Another local user on either machine | Read world-readable files, connect to local sockets | Key files and the host's control socket are owner-only (0600 / 0700, DPAPI on Windows) |
 | Code running as the same user | Everything that user can do | Out of scope: it can read the key files, use the control socket, or simply replace the app |
 
@@ -112,8 +113,8 @@ Glide is built for a **trusted LAN**. The cryptography doesn't depend on the net
 exposure does: the host listens on all interfaces (TCP 7420 on the Mac, 7421 for the Windows
 host), and its pre-auth defences limit load rather than prevent it. On Tailscale, `--tailscale-only`
 (host.json `tailscale.bindOnly` on the Mac, `tailscaleOnly` on Windows) binds the host to its
-Tailscale address only and listens on nothing while Tailscale is down ([TAILSCALE.md](TAILSCALE.md)). Don't forward the port to the internet. To reach a Mac remotely,
-use a VPN (WireGuard, Tailscale and so on) and treat it as part of the LAN.
+Tailscale address only and listens on nothing while Tailscale is down ([TAILSCALE.md](TAILSCALE.md)). Don't forward the port to the internet. To reach a computer remotely,
+use a VPN (WireGuard, Tailscale and so on) and treat it as part of the LAN, or a [meeting point](#meeting-point).
 
 ## Dial-out mode (host → viewer)
 
@@ -146,6 +147,23 @@ The host redials every 2 s (backing off to 60 s while it is refused), doesn't di
 that dialed in is connected, and doesn't dial at all while it has no paired viewer and its pairing
 window is closed. Its own dialed sessions never count against the inbound rate limiter. It sends nothing about
 itself beyond what any host sends to a connecting viewer.
+
+## Meeting point
+
+With the link of a meeting point set, paired computers reach each other over the internet ([AWAY_PROTOCOL.md](AWAY_PROTOCOL.md); the full threat
+model is in [design/AWAY.md](design/AWAY.md#threat-model)). Off until somebody sets a link. In short:
+
+- **Trust stays with pairing.** The host dials out to the server and listens on nothing new. A call from anyone but a paired
+  viewer can't be opened, so a stranger doesn't even reach Glide's handshake this way. Then the usual handshake runs, with the pinned keys. There is no
+  pairing over this path.
+- **The server is untrusted.** It can refuse, delay, or see what is listed under [What the server learns](design/AWAY.md#what-the-server-learns). It can't
+  read, change or start a session, or use hosts to flood somebody else.
+- **What gets worse:** a stolen paired viewer can now reach the host from anywhere. *Remove* on the host ends that at once.
+- **Handing the link over** (PROTOCOL.md §3.9). A paired viewer can give a host that has no server its own. The host then says so on its screen until
+  somebody has seen it, with a button to turn it off, and no viewer can turn it on again. A host limited to Tailscale or to one address takes none from
+  others. A host's link counts only for that host, so a compromised host can't send your viewers elsewhere for other
+  computers.
+- **Managed computers** don't use one.
 
 ## Managed mode (Glide Cloud)
 
@@ -412,6 +430,10 @@ because the user approved something of Glide's.
   device), checked before usbipd sees them; and usbipd's own replies, parsed to track what is
   pending. The video decoder is the largest parsing surface that Glide
   doesn't control. Its exposure is limited to a host the viewer has paired with.
+
+- **Both, with a meeting point set:** what the server sends (WebSocket messages over HTTPS, with a limit), answers of STUN servers, rings, and tunnel
+  packets from the internet. Nothing in a ring or a tunnel packet is read before its tag has been checked, and every
+  buffer has a limit (AWAY_PROTOCOL.md).
 
 Both sides' decoders are fuzzed in CI: `cargo test` (`windows/src/fuzz_tests.rs`) and
 `glide-selftest` (`FuzzTests.swift`) mutate every message in the test vectors with fixed seeds.

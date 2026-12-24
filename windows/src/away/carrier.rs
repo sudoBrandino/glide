@@ -166,7 +166,7 @@ impl Carrier {
             app_port: AtomicU16::new(0),
             done: StopFlag::new(),
         });
-        let started = c.spawn("timer", Self::keep_time).and_then(|()| c.spawn("in", Self::from_app)).and_then(|()| c.spawn("out", Self::to_app));
+        let started = c.spawn("timer", Self::keep_time).and_then(|()| c.spawn("in", Self::read_app)).and_then(|()| c.spawn("out", Self::to_app));
         if let Err(e) = started {
             c.close();
             return Err(e);
@@ -215,7 +215,7 @@ impl Carrier {
         #[cfg(windows)]
         let _ = crate::win::udp_wait::ignore_icmp_resets(&s);
         if self.shuttle.set(s).is_ok() {
-            self.spawn("video", Self::from_session)?;
+            self.spawn("video", Self::carry_video)?;
         }
         self.shuttle.get().expect("just set").local_addr()
     }
@@ -300,7 +300,7 @@ impl Carrier {
         }
     }
 
-    fn from_app(self: &Arc<Self>) {
+    fn read_app(self: &Arc<Self>) {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = match (&self.app).read(&mut buf) {
@@ -366,7 +366,7 @@ impl Carrier {
     }
 
     /// Reads one of the two UDP sockets.
-    fn from_network(&self, v6: bool) {
+    fn read_network(&self, v6: bool) {
         let Some(u) = self.udp.get() else { return };
         let Some(s) = (if v6 { &u.v6 } else { &u.v4 }) else { return };
         let mut buf = vec![0u8; 2048];
@@ -408,7 +408,7 @@ impl Carrier {
     }
 
     /// The session's video datagrams, on their way out.
-    fn from_session(self: &Arc<Self>) {
+    fn carry_video(self: &Arc<Self>) {
         let Some(s) = self.shuttle.get() else { return };
         let mut buf = vec![0u8; 2048];
         while !self.done.is_stopped() {
@@ -452,7 +452,7 @@ impl Carrier {
                 let udp = Udp { v4: udp_socket(Ipv4Addr::UNSPECIFIED.into()).ok(), v6: udp_socket(Ipv6Addr::UNSPECIFIED.into()).ok() };
                 let _ = self.udp.set(udp);
                 for v6 in [false, true] {
-                    if self.spawn("udp", move |c| c.from_network(v6)).is_err() {
+                    if self.spawn("udp", move |c| c.read_network(v6)).is_err() {
                         return self.done.stop();
                     }
                 }

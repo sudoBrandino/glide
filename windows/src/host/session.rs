@@ -1511,6 +1511,7 @@ pub(crate) mod tests {
     }
 
     /// A session with a desktop where something moves all the time.
+    #[cfg(unix)]
     pub(crate) fn run_busy(a: Authed, handover: Option<crate::away::settings::Handover>, stop: Arc<AtomicBool>) {
         let desk = Fake::default();
         let (d, s) = (desk.clone(), stop.clone());
@@ -2559,7 +2560,7 @@ pub(crate) mod tests {
         let dir = crate::cloud::store::temp_dir("session-handover");
         let path = dir.join(settings::FILE);
         let at = |h: &str| AwayServer::At(Link::parse(&format!("https://{h}/#{}", "A".repeat(26))).unwrap().to_string());
-        let handover = Some(settings::Handover { path: path.clone(), closed: false });
+        let handover = Some(settings::Handover { path: path.clone(), closed: false, tell: |_, _| {} });
         let desk = Fake::default();
         let mut v = Viewer::handing(&desk, CAP_H264_420, None, None, handover.clone());
         v.config();
@@ -2571,7 +2572,7 @@ pub(crate) mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         let now = settings::load(&path).unwrap();
-        assert_eq!((now.says(), now.from.as_deref(), now.unseen), (at("a.example"), Some("test"), true));
+        assert_eq!((now.link().map(|l| AwayServer::At(l.to_string())), now.from.as_deref(), now.unseen), (Some(at("a.example")), Some("test"), true));
         drop(v.s);
         v.host.take().unwrap().join().unwrap();
         // A managed session: nothing is said, nothing is taken.

@@ -70,6 +70,11 @@ pub enum Action {
     Remove(String),
     CopyAddress,
     CopyKey,
+    /// Use this link to a meeting point; answer a mistake with [`Settings::refused_link`].
+    Anywhere(String),
+    AnywhereOff,
+    /// The notice about it was read.
+    AnywhereSeen,
     CheckFirewall,
     /// Say what it will do ([`Settings::ask`]), then `RepairNow`.
     RepairFirewall,
@@ -104,6 +109,34 @@ pub struct Firewall {
     pub can_repair: bool,
 }
 
+pub const NO_LINK: &str = "This isn’t the link of a Glide server. It looks like https://meet.example.org/#KEY.";
+
+/// How paired computers reach each other from anywhere (`crate::away::settings`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Anywhere {
+    /// The meeting point's name. None: there is none.
+    pub server: Option<String>,
+    /// The computer that it came from, when nobody typed it here.
+    pub from: Option<String>,
+    /// Nobody here has seen that yet.
+    pub unseen: bool,
+    pub status: (String, Tone),
+}
+
+impl Anywhere {
+    /// `allow`: this computer can be controlled; `agent`: what its host says.
+    pub fn of(a: &crate::away::settings::Away, allow: bool, agent: Option<&crate::ipc::AwayStatus>) -> Anywhere {
+        let server = a.link().map(|l| l.name());
+        let status = match agent {
+            _ if server.is_none() => Default::default(),
+            _ if !allow => ("Used to reach your other computers. This one can’t be controlled.".into(), Tone::Idle),
+            None => ("Connecting to the server…".into(), Tone::Idle),
+            Some(s) => (s.text.clone(), if s.ready { Tone::Good } else { Tone::Attention }),
+        };
+        Anywhere { from: a.from.clone().filter(|_| server.is_some()), unseen: a.unseen && server.is_some(), server, status }
+    }
+}
+
 /// This computer, as one that can be controlled.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Host {
@@ -121,6 +154,8 @@ pub struct Host {
     pub can_pair: bool,
     /// Why not, or what to do.
     pub pairing_note: String,
+    /// None: not shown (an organization manages this computer).
+    pub anywhere: Option<Anywhere>,
     /// None: not shown (nothing listens).
     pub firewall: Option<Firewall>,
 }
@@ -162,6 +197,8 @@ pub struct Settings {
     typed: Draft,
     /// What `Action::Save` was said for, until the answer.
     sent: Option<Draft>,
+    /// The meeting point's link while it is typed, what is wrong with it, and what was last sent on.
+    link: (String, Option<String>, String),
 }
 
 const SIDE: f32 = 224.0;
@@ -172,7 +209,7 @@ fn id(s: &'static str) -> Id {
 
 impl Settings {
     pub fn new(facts: Facts, draft: Draft, place: Place) -> Settings {
-        Settings { facts, typed: draft.clone(), draft, place, error: None, toast: None, fresh_toast: false, ask: None, copied: None, sent: None }
+        Settings { facts, typed: draft.clone(), draft, place, error: None, toast: None, fresh_toast: false, ask: None, copied: None, sent: None, link: Default::default() }
     }
 
     pub fn places(&self) -> Vec<Place> {
@@ -200,6 +237,16 @@ impl Settings {
         self.sent = None;
         self.error = Some((field, why));
         self.place = Place::of(field);
+    }
+
+    /// The typed link is in use, or there is none any more.
+    pub fn link_taken(&mut self) {
+        self.link = Default::default();
+    }
+
+    /// It isn't a link to a meeting point.
+    pub fn refused_link(&mut self, why: String) {
+        self.link.1 = Some(why);
     }
 
     /// Nothing was saved: show what holds.
@@ -355,6 +402,29 @@ impl Settings {
     fn this_computer(&mut self, p: &mut Page, out: &mut Vec<Action>) {
         let Some(h) = self.facts.host.clone() else { return };
         let c = p.colors();
+        // Another computer turned something on here: said until somebody has read it.
+        if let Some((server, from)) = h.anywhere.as_ref().filter(|a| a.unseen).and_then(|a| a.server.as_ref().zip(a.from.as_ref())) {
+            let mut card = Card::new(p);
+            let text = format!("“{from}” gave this computer its server, {server}. Your paired computers can now reach this one over the internet, and nobody else can.");
+            card.row(80.0, |ui, r| {
+                icons::INFO.draw(ui.painter(), pos2(r.left() + 10.0, r.top() + 11.0), 19.0, tone(&c, Tone::Attention));
+                let (x, width) = (r.left() + 32.0, r.width() - 32.0);
+                w::text_in(ui.painter(), pos2(x, r.top() + 11.0), Align2::LEFT_CENTER, "This computer can now be reached from anywhere", Type::Strong, c.text, width);
+                let y = r.top() + 24.0 + w::paragraph(ui, id("anywhere-new"), pos2(x, r.top() + 24.0), &text, Type::Body, c.muted, width) + 12.0;
+                let ok = Button::new("OK", Kind::Primary);
+                let ok_at = Rect::from_min_size(pos2(x, y), vec2(ok.width(ui.painter()).max(88.0), 34.0));
+                if ok.show(ui, id("anywhere-seen"), ok_at).clicked() {
+                    out.push(Action::AnywhereSeen);
+                }
+                let off = Button::new("Turn off", Kind::Secondary);
+                let off_at = Rect::from_min_size(pos2(ok_at.right() + 10.0, y), vec2(off.width(ui.painter()).max(88.0), 34.0));
+                if off.show(ui, id("anywhere-no"), off_at).clicked() {
+                    out.push(Action::AnywhereOff);
+                }
+                y + 34.0 - r.top()
+            });
+            card.end();
+        }
         // Whether it can be controlled, and what others type to reach it.
         let mut card = Card::new(p);
         let mut on = h.allow;
@@ -432,6 +502,10 @@ impl Settings {
         });
         card.end();
 
+        if let Some(a) = &h.anywhere {
+            self.anywhere(p, a, out);
+        }
+
         if let Some(f) = &h.firewall {
             p.title("Windows Firewall");
             let mut card = Card::new(p);
@@ -460,6 +534,26 @@ impl Settings {
             });
             card.end();
         }
+    }
+
+    fn anywhere(&mut self, p: &mut Page, a: &Anywhere, out: &mut Vec<Action>) {
+        p.title("From anywhere");
+        let mut card = Card::new(p);
+        if let Some(server) = &a.server {
+            let from = a.from.as_ref().map(|f| format!(" “{f}” gave it to this computer.")).unwrap_or_default();
+            if card.button("anywhere-off", &format!("Through {server}"), &format!("{}{from}", a.status.0), "Turn off", true) {
+                out.push(Action::AnywhereOff);
+            }
+        } else {
+            let about = "Paste the link of your Glide server. Your paired computers then reach each other away from home too.";
+            let (text, error, sent) = &mut self.link;
+            if card.field("anywhere", "Server link", about, text, sent, 600, 300.0, error.as_deref()) {
+                *error = None;
+                sent.clone_from(text);
+                out.push(Action::Anywhere(text.trim().to_string()));
+            }
+        }
+        card.end();
     }
 
     fn general(&mut self, p: &mut Page, out: &mut Vec<Action>) {
@@ -900,6 +994,7 @@ mod tests {
                     Paired { key: "b".into(), name: "Studio Mac".into(), day: "2026-11-02".into(), fingerprint: "41d7 e6b9 0a3c 88f2".into() },
                 ],
                 can_pair: true,
+                anywhere: Some(Anywhere { server: Some("meet.example.org".into()), from: None, unseen: false, status: ("Paired computers can reach this one from anywhere.".into(), Tone::Good) }),
                 pairing_note: "Opens pairing for two minutes. Both screens show the same code.".into(),
                 firewall: Some(Firewall { text: "Windows Firewall lets Glide in on private networks.".into(), tone: Tone::Good, ..Default::default() }),
                 ..Default::default()
@@ -970,6 +1065,17 @@ mod tests {
                     show("off", size, v);
                     let mut v = view(Place::ThisComputer);
                     let h = v.facts.host.as_mut().unwrap();
+                    h.paired.truncate(1);
+                    let a = h.anywhere.as_mut().unwrap();
+                    (a.from, a.unseen) = (Some("MacBook Pro".into()), true);
+                    show("anywhere-new", (880.0, 900.0), v);
+                    let mut v = view(Place::ThisComputer);
+                    v.facts.host.as_mut().unwrap().anywhere = Some(Anywhere::default());
+                    v.link.0 = "meet.example.org".into();
+                    v.refused_link(NO_LINK.into());
+                    show("anywhere-none", (880.0, 900.0), v);
+                    let mut v = view(Place::ThisComputer);
+                    let h = v.facts.host.as_mut().unwrap();
                     h.paired.clear();
                     h.pairing_left = Some(95);
                     h.pairing_note = "Open Glide on the other computer, choose this PC, then type the code it shows here.".into();
@@ -1021,6 +1127,36 @@ mod tests {
         // A mistake shows where it is.
         v.refused(Field::ListenPort, "No.".into());
         assert_eq!(v.place, Place::Advanced);
+    }
+
+    #[test]
+    fn a_server_is_typed_turned_off_and_announced() {
+        let mut w = Window::new(DARK, (880.0, 900.0), 1.0);
+        let mut v = view(Place::ThisComputer);
+        w.settle(|ui| drop(v.ui(ui)));
+        let at = w.place(id("anywhere-off"));
+        assert_eq!(click(&mut w, &mut v, at.center()), vec![Action::AnywhereOff]);
+        let a = v.facts.host.as_mut().unwrap().anywhere.as_mut().unwrap();
+        (a.from, a.unseen) = (Some("MacBook Pro".into()), true);
+        w.settle(|ui| drop(v.ui(ui)));
+        let (seen, no) = (w.place(id("anywhere-seen")), w.place(id("anywhere-no")));
+        assert_eq!(click(&mut w, &mut v, seen.center()), vec![Action::AnywhereSeen]);
+        assert_eq!(click(&mut w, &mut v, no.center()), vec![Action::AnywhereOff]);
+        v.facts.host.as_mut().unwrap().anywhere = Some(Anywhere::default());
+        w.settle(|ui| drop(v.ui(ui)));
+        let at = w.place(id("anywhere"));
+        click(&mut w, &mut v, at.center());
+        w.frame(0.05, vec![Event::Text(" https://a.example/#K ".into())], |ui| assert_eq!(v.ui(ui), vec![]));
+        assert_eq!(press(&mut w, &mut v, Key::Enter, Modifiers::NONE), vec![Action::Anywhere("https://a.example/#K".into())]);
+        // What it shows comes from the file and from what the host says.
+        let link = crate::away::link::Link::parse(&format!("https://a.example/#{}", "A".repeat(26))).unwrap();
+        let mut a = crate::away::settings::Away { server: Some(link.to_string()), from: Some("Mac".into()), unseen: true, ..Default::default() };
+        let ready = crate::ipc::AwayStatus { ready: true, text: "Yes.".into() };
+        let shown = Anywhere::of(&a, true, Some(&ready));
+        assert_eq!((shown.server.as_deref(), shown.from.as_deref(), shown.unseen, shown.status), (Some("a.example"), Some("Mac"), true, ("Yes.".into(), Tone::Good)));
+        assert_eq!(Anywhere::of(&a, false, None).status.1, Tone::Idle);
+        a.off = true;
+        assert_eq!(Anywhere::of(&a, true, Some(&ready)), Anywhere::default());
     }
 
     #[test]

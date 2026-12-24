@@ -10,7 +10,7 @@
 #   tools/check.sh --base REF      compare against REF instead of origin/main
 #
 # Fast gates: tools/release.sh check, shellcheck + bash -n, tools/test-mac-sign.sh (macOS), the Python vector checks, cargo clippy
-# (native and x86_64-pc-windows-gnu) and cargo test. Areas come from `tools/pr-map.sh --areas`,
+# (native and x86_64-pc-windows-gnu) and cargo test, also for the meeting point server. Areas come from `tools/pr-map.sh --areas`,
 # the same rule that decides CI's jobs.
 #
 # It never runs install.sh, tools/test-install.sh, launchctl or glide-host --selftest-ui: those
@@ -131,6 +131,7 @@ vector_check() {
 
 clippy_native() { cd windows && cargo clippy --locked --all-targets -- -D warnings; }
 clippy_windows() { cd windows && cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings; }
+meet_check() { cd meet && cargo test --locked && cargo clippy --locked --all-targets -- -D warnings; }
 cargo_test() { cd windows && cargo test --locked && cargo test --locked --lib paste_mock -- --ignored; }  # the second needs the Python deps
 cargo_build_windows() { cd windows && cargo build --locked --release --target x86_64-pc-windows-gnu; }
 
@@ -181,10 +182,11 @@ elif ! python3 -I -c 'import cryptography' 2>/dev/null; then
 else gate "vectors (Python reference)" vector_check; fi
 
 if [ "$rust" = false ]; then
-  for g in "cargo clippy (native)" "cargo clippy (windows-gnu)" "cargo test"; do skip "$g" "no viewer changes"; done
+  for g in "meeting point server" "cargo clippy (native)" "cargo clippy (windows-gnu)" "cargo test"; do skip "$g" "no viewer changes"; done
 elif ! need cargo; then
   record FAIL "cargo" "cargo not on PATH"; failed=1
 else
+  gate "meeting point server" meet_check
   gate "cargo clippy (native)" clippy_native
   gate "cargo clippy (windows-gnu)" clippy_windows
   gate "cargo test" cargo_test

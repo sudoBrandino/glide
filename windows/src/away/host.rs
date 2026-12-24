@@ -43,14 +43,15 @@ pub enum Reach {
 
 impl Reach {
     /// None = no server.
-    pub fn in_words(&self) -> Option<String> {
-        Some(match self {
+    pub fn in_words(&self) -> Option<crate::ipc::AwayStatus> {
+        let text = match self {
             Reach::Off => return None,
-            Reach::NotNeeded => "Waiting for a paired computer".into(),
+            Reach::NotNeeded => "It is used once a computer is paired.".into(),
             Reach::Connecting => "Connecting to the server…".into(),
-            Reach::Ready => "Ready: paired computers can reach this one from anywhere".into(),
-            Reach::Failed(e) => format!("Not reachable from anywhere: {e}"),
-        })
+            Reach::Ready => "Paired computers can reach this one from anywhere.".into(),
+            Reach::Failed(e) => format!("Not reachable from anywhere right now: {e}."),
+        };
+        Some(crate::ipc::AwayStatus { ready: *self == Reach::Ready, text })
     }
 }
 
