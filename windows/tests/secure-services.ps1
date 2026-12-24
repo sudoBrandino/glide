@@ -117,6 +117,17 @@ function Start-Both { Start-Service GlideSecureBroker; if (-not (Wait-For { Test
 function Stop-Both { Stop-Service GlideSecure -Force; if (-not (Wait-For { (Get-Service GlideSecure).Status -eq 'Stopped' -and (Get-Service GlideSecureBroker).Status -eq 'Stopped' })) { throw 'the services do not stop' } }
 function Get-Log { @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $begin } -ErrorAction SilentlyContinue | Where-Object ProviderName -like 'GlideSecure*' | Sort-Object TimeCreated | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.ProviderName): $($_.Properties[0].Value)" }) }
 function Show-Log { '--- event log'; Get-Log; sc.exe query GlideSecure; sc.exe query GlideSecureBroker }
+# Keys at the lock screen, as from the PC's own keyboard. `$ is Enter.
+function Type-AtThePc([string]$Text) {
+    $out = "$work\at-the-pc.txt"
+    Remove-Item $out -ErrorAction SilentlyContinue
+    $a = New-ScheduledTaskAction -Execute "$work\secure-probe.exe" -Argument "$out at-the-pc $((Get-Process -Id $PID).SessionId) $Text"
+    Register-ScheduledTask glidehere -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
+    Start-ScheduledTask glidehere
+    $null = Wait-For { (Test-Path $out) -and (Get-Content $out) -contains 'done' }
+    Unregister-ScheduledTask glidehere -Confirm:$false
+    Check 'keys are pressed at the PC' ((Get-Content $out) -contains 'typed: 0') (Get-Content $out)
+}
 # A process that hangs.
 Add-Type -Namespace Win -Name Nt -MemberDefinition @'
 [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
@@ -596,6 +607,31 @@ try {
     Check 'the password unlocks the PC, with capital letters and digits' $good ((Peek-Probe $v) -notmatch ' frame ')
     Check 'then there is no helper any more' (Wait-For { -not (Get-Helper).Count } 5)
     Check 'and Caps Lock is on, as before' ([Win.Nt]::CapsLock())
+    Check 'what was typed from away was cleared each time' (-not ((Get-Log) -match 'may still be in the field'))
+
+    # ---- somebody at the PC types their own password when the viewer's connection ends ----
+
+    # Their letters stay, so that they can finish it. The viewer's first letter happens to be the right one: if
+    # anything were missing or cleared, the PC would stay locked.
+    rundll32.exe user32.dll,LockWorkStation
+    $null = Wait-For $shown
+    if (-not $v.Process.HasExited) { $v.Process.Kill() }
+    $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
+    $null = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
+    $before = @((Peek-Probe $v) -match ' frame ').Count
+    [IO.File]::WriteAllText("$work\pics\type", '^')
+    $null = Wait-For { @((Peek-Probe $v) -match ' frame ').Count -gt $before }
+    Start-Sleep 2
+    [IO.File]::WriteAllText("$work\pics\type", $secret.Substring(0, 1))
+    $null = Wait-For { (Peek-Probe $v) -match 'typed 1 keys' -and @((Peek-Probe $v) -match 'typed 1 keys').Count -eq 2 }
+    Start-Sleep 1
+    Type-AtThePc $secret.Substring(1, 4)
+    $v.Process.Kill()
+    Check 'the helper goes while somebody types at the PC' (Wait-For { -not (Get-Helper).Count } 5)
+    Check 'it leaves the field alone, and says so' (Wait-For { (Get-Log) -match 'may still be in the field: somebody' } 5) (Get-Log)
+    Type-AtThePc "$($secret.Substring(5))`$"
+    $v = Start-Probe admin 'viewer', '1', '20', "$work\pics"
+    Check 'and they finish their password' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' }) (Peek-Probe $v)
     if (-not $v.Process.HasExited) { $v.Process.Kill() }
 }
 catch { $problems.Add("$_"); "$_"; $_.ScriptStackTrace }

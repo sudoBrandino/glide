@@ -1,9 +1,8 @@
 //! What the helper does with input from the viewer (docs/PROTOCOL.md §10.5): which of it counts, and what it becomes.
 //! Without Windows calls: `win::hands` asks Windows and sends the events.
 
-use super::helper::{Look, Program};
+use super::helper::{Look, Process, Program};
 use super::pipe_b::Tick;
-use super::helper::Process;
 use super::wire::{Button, Input, MOD_ALT, MOD_ALTGR, MOD_CTRL, MOD_SHIFT};
 use crate::hid::HID_CAPSLOCK;
 use crate::host::input::{hid_to_key, KeyCode};
@@ -25,6 +24,14 @@ const HOME: u16 = 0x4A;
 const END: u16 = 0x4D;
 /// More than the lock screen has places for the keyboard. Server 2025 has six.
 const STOPS: usize = 16;
+/// So often the field is tried, one look after the other, before the letters stay in it.
+const TRIES: u8 = 20;
+/// Whoever pressed something at the PC so shortly before the first letter may have begun a password. In ms.
+const THEIRS: Tick = 60_000;
+/// Windows' clock for the last input may be so much later than the end of the call that sent it. In ms.
+const OURS: u32 = 40;
+/// The service's own key for the clock comes at most so long after it said so. In ms.
+const SOON: u32 = 5_000;
 
 /// One event for Windows. All those of one input go out in one call, so nothing gets between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +67,57 @@ pub enum Do {
     Send(Vec<Event>),
 }
 
+/// Why letters stay in the field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Left {
+    SomebodyIsThere = 1,
+    DidntWork = 2,
+}
+
+/// Tells whether somebody at the PC pressed something, without reading any key: Windows says when the last input was, but
+/// not from whom. Times are its 32-bit milliseconds.
+#[derive(Debug)]
+pub struct AtThePc {
+    input: u32,
+    pointer: (i32, i32),
+    /// The end of the last call that sent input from here.
+    sent: Option<u32>,
+    /// Since when the service's own key is on its way.
+    coming: Option<u32>,
+}
+
+impl AtThePc {
+    pub fn new(input: u32, pointer: (i32, i32)) -> AtThePc {
+        AtThePc { input, pointer, sent: None, coming: None }
+    }
+
+    pub fn sent(&mut self, at: u32) {
+        self.sent = Some(at);
+    }
+
+    /// The service is about to press a key itself, to bring up the password field.
+    pub fn coming(&mut self, at: u32) {
+        self.coming = Some(at);
+    }
+
+    /// To be asked at every look, and before input is sent. A mouse that only moves doesn't count: a bump of the table is
+    /// enough for that.
+    pub fn pressed(&mut self, input: u32, pointer: (i32, i32)) -> bool {
+        let changed = input != self.input && pointer == self.pointer;
+        (self.input, self.pointer) = (input, pointer);
+        if !changed || self.sent.is_some_and(|t| input.wrapping_sub(t) as i32 <= OURS as i32) {
+            return false;
+        }
+        let service = self.coming.take().is_some_and(|t| input.wrapping_sub(t) <= SOON);
+        if service {
+            // Its release follows at once.
+            self.sent = Some(input);
+        }
+        !service
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Hands {
     /// The window that the service lets input go to; 0: none.
@@ -78,6 +136,12 @@ pub struct Hands {
     moved: bool,
     /// The next `clear` goes round all buttons.
     round: bool,
+    /// So often `clear` has tried it, and whether the last one gave keys for that.
+    tries: u8,
+    asked: bool,
+    left: Option<Left>,
+    /// When somebody at the PC last pressed something, if the letters in the field can be theirs.
+    here: Option<Tick>,
     /// The last input: on the helper's clock, and as Windows writes the time a process began.
     last: Option<(Tick, u64)>,
 }
@@ -124,9 +188,13 @@ impl Hands {
                 self.round = false;
                 if text(usage) {
                     self.moved = self.moved && self.typed == now.program || !plain;
+                    if self.typed.is_none() {
+                        self.here = self.here.filter(|t| now.at.saturating_sub(*t) < THEIRS);
+                    }
                     self.typed = now.program;
                 } else if ENTER.contains(&usage) && plain && !self.moved {
-                    self.typed = None;
+                    // It takes everything in the field, whoever typed it.
+                    (self.typed, self.here) = (None, None);
                 } else if !ENTER.contains(&usage) {
                     // Enter on the eye beside the field only shows what is in it.
                     self.moved |= !matches!(usage, HOME | END) || !plain;
@@ -156,41 +224,78 @@ impl Hands {
         Do::Send(events)
     }
 
+    /// Somebody at the PC pressed a key or a button on this desktop.
+    pub fn pressed_here(&mut self, at: Tick) {
+        self.here = Some(at);
+    }
+
     /// The viewer goes, or another one comes. What it typed last must not stay for whoever is next: half a password in
     /// the field, or all of it with an eye beside it that shows it. Only in the program that got it, while that is in
-    /// front. By keys that are the same on every keyboard layout, unlike Ctrl+A.
+    /// front. By keys that are the same on every keyboard layout, unlike Ctrl+A, and that press no button.
     ///
     /// If something else may have the focus, the field can be anywhere among the buttons. Then there is Escape as well,
-    /// which says no to a prompt and closes what is open over the lock screen. The next call goes round all buttons and
-    /// does the same at each. There these keys do nothing. In a list of accounts they may choose another one, and then
+    /// which says no to a prompt and closes what is open over the lock screen. On the lock screen, the next call goes
+    /// round all buttons and does the same at each. In a list of accounts these keys may choose another one, and then
     /// the field goes with what is in it.
     ///
-    /// To be called again after a new look, as long as there is `more_to_clear`.
+    /// Nothing happens if somebody at the PC pressed anything since shortly before the first letter: the letters in the
+    /// field can be theirs.
+    ///
+    /// `cleared` has to follow, and then the next call after a new look, as long as there is `more_to_clear`.
     pub fn clear(&mut self, now: &Now, down: impl Fn(u16) -> bool) -> Vec<Event> {
         let mut events = vec![];
-        if self.typed.is_some() && self.typed == now.program {
-            events.extend(MODIFIERS.filter(|m| down(*m)).flat_map(|m| keys(&[(m, false)])));
-            if self.round {
-                events.extend((0..STOPS).flat_map(|_| [keys(&[(0xE1, true), (TAB, true), (TAB, false), (0xE1, false)]), keys(EMPTY)]).flatten());
+        self.asked = false;
+        if self.typed.is_some() && self.here.is_some() {
+            self.leave(Some(Left::SomebodyIsThere));
+        } else if self.typed.is_some() && self.typed == now.program {
+            self.tries += 1;
+            if self.tries > TRIES {
+                self.leave(Some(Left::DidntWork));
             } else {
-                events.extend(keys(EMPTY));
-            }
-            if self.moved && !self.round {
-                events.extend(keys(&[(ESCAPE, true), (ESCAPE, false)]));
-                self.round = true;
-            } else {
-                self.typed = None;
+                self.asked = true;
+                events.extend(MODIFIERS.filter(|m| down(*m)).flat_map(|m| keys(&[(m, false)])));
+                if self.round {
+                    events.extend((0..STOPS).flat_map(|_| [keys(&[(0xE1, true), (TAB, true), (TAB, false), (0xE1, false)]), keys(EMPTY)]).flatten());
+                } else {
+                    events.extend(keys(EMPTY));
+                    if self.moved {
+                        events.extend(keys(&[(ESCAPE, true), (ESCAPE, false)]));
+                    }
+                }
             }
         } else if now.program.is_some() {
             // It has ended, and the field with it.
-            self.typed = None;
+            self.leave(None);
         }
         events.extend(self.caps_back(now));
         events
     }
 
+    /// Whether Windows took all that `clear` gave, and whether that was on the lock screen.
+    pub fn cleared(&mut self, taken: bool, lock: bool) {
+        if !std::mem::take(&mut self.asked) || !taken {
+            return;
+        }
+        if !self.moved || self.round {
+            self.leave(None);
+        } else {
+            // A prompt gets Escape again until it has gone.
+            self.round = lock;
+        }
+    }
+
     pub fn more_to_clear(&self) -> bool {
         self.typed.is_some()
+    }
+
+    /// Why something that was typed is still in the field. Once.
+    pub fn take_left(&mut self) -> Option<Left> {
+        self.left.take()
+    }
+
+    fn leave(&mut self, why: Option<Left>) {
+        self.left = why.or(self.left);
+        (self.typed, self.moved, self.round, self.tries) = (None, false, false, 0);
     }
 
     /// The input is over, but the desktop is still there: puts Caps Lock back.
@@ -416,9 +521,14 @@ mod tests {
             inputs.iter().for_each(|i| drop(send(&mut h, *i, now(T))));
             h
         };
+        let clear = |h: &mut Hands, now: &Now| {
+            let events = h.clear(now, up);
+            h.cleared(true, true);
+            events
+        };
         let mut h = typed(&[A]);
-        assert_eq!(h.clear(&now(T), up), cleared());
-        assert_eq!((h.more_to_clear(), h.clear(&now(T), up)), (false, vec![]), "once");
+        assert_eq!(clear(&mut h, &now(T)), cleared());
+        assert_eq!((h.more_to_clear(), clear(&mut h, &now(T)), h.take_left()), (false, vec![], None), "once");
         for (what, inputs, program, more) in [
             ("nothing was typed", vec![click, key(TAB)], Some((70, 1)), false),
             ("Enter took it", vec![A, ENTER_KEY], Some((70, 1)), false),
@@ -427,9 +537,9 @@ mod tests {
             ("the desktop, or something above it", vec![A], None, true),
         ] {
             let mut h = typed(&inputs);
-            assert_eq!((h.clear(&Now { program, ..now(T) }, up), h.more_to_clear()), (vec![], more), "{what}");
+            assert_eq!((clear(&mut h, &Now { program, ..now(T) }), h.more_to_clear()), (vec![], more), "{what}");
             // Its window has another number after that.
-            assert_eq!(h.clear(&Now { prompt: Some(8), ..now(T) }, up), if more { cleared() } else { vec![] }, "{what}");
+            assert_eq!(clear(&mut h, &Now { prompt: Some(8), ..now(T) }), if more { cleared() } else { vec![] }, "{what}");
         }
         // The focus can be elsewhere: on the eye, on another field, on another account.
         for (what, inputs, away) in [
@@ -447,21 +557,21 @@ mod tests {
             ("after an Enter in the field", vec![key(TAB), A, ENTER_KEY, A], false),
         ] {
             let mut h = typed(&inputs);
-            assert_eq!(h.clear(&now(T), up), if away { [cleared(), press(ESCAPE)].concat() } else { cleared() }, "{what}");
+            assert_eq!(clear(&mut h, &now(T)), if away { [cleared(), press(ESCAPE)].concat() } else { cleared() }, "{what}");
             assert_eq!(h.more_to_clear(), away, "{what}");
             let round = if away { [vec![shift(true)], press(TAB), vec![shift(false)], cleared()].concat().repeat(STOPS) } else { vec![] };
-            assert_eq!((h.clear(&now(T), up), h.more_to_clear()), (round, false), "{what}");
+            assert_eq!((clear(&mut h, &now(T)), h.more_to_clear()), (round, false), "{what}");
         }
         // Escape was enough: the prompt has gone.
         let mut h = typed(&[A, click]);
-        h.clear(&now(T), up);
-        assert_eq!(h.clear(&Now { program: None, ..now(T) }, up), []);
-        assert_eq!((h.clear(&Now { program: Some((71, 1)), ..now(T) }, up), h.more_to_clear()), (vec![], false));
+        clear(&mut h, &now(T));
+        assert_eq!(clear(&mut h, &Now { program: None, ..now(T) }), []);
+        assert_eq!((clear(&mut h, &Now { program: Some((71, 1)), ..now(T) }), h.more_to_clear()), (vec![], false));
         // Another viewer types before the round: its letters have to be cleared from the start again.
         let mut h = typed(&[A, click]);
-        h.clear(&now(T), up);
+        clear(&mut h, &now(T));
         send(&mut h, A, now(T));
-        assert_eq!(h.clear(&now(T), up), [cleared(), press(ESCAPE)].concat());
+        assert_eq!(clear(&mut h, &now(T)), [cleared(), press(ESCAPE)].concat());
         // Also after the service has taken the window away, after a drop, and with a key held at the PC.
         let mut h = typed(&[A]);
         h.open(0);
@@ -473,6 +583,100 @@ mod tests {
             send(&mut h, A, Now { caps: true, ..now(T) });
             assert_eq!(h.clear(&Now { program, ..now(T + SETTLE) }, up), [first, press(HID_CAPSLOCK)].concat());
         }
+    }
+
+    /// Whatever has the focus, no button is pressed, and it comes to an end by itself.
+    #[test]
+    fn clearing_presses_nothing_and_ends() {
+        let click = Input::Click { x: 1, y: 2, button: Button::Left };
+        let tab = Input::KeyPress { usage: TAB, modifiers: 0 };
+        let allowed = [END, HOME, BACKSPACE, TAB, ESCAPE, 0xE1].map(|u| hid_to_key(u).unwrap());
+        for (inputs, lock, taken, looks, left) in [
+            (vec![A], true, true, 1, None),
+            (vec![A], false, true, 1, None),
+            (vec![A, click], true, true, 2, None),
+            (vec![A, tab, A], true, true, 2, None),
+            // A prompt that Escape doesn't close, for example another page of it. It never gets the round.
+            (vec![A, tab, A], false, true, TRIES as usize + 1, Some(Left::DidntWork)),
+            // Windows takes nothing.
+            (vec![A], true, false, TRIES as usize + 1, Some(Left::DidntWork)),
+        ] {
+            let mut h = hands();
+            inputs.iter().for_each(|i| drop(send(&mut h, *i, now(T))));
+            let mut n = 0;
+            while h.more_to_clear() {
+                let events = h.clear(&now(T), |_| false);
+                assert!(events.iter().all(|e| matches!(e, Event::Key(k, _) if allowed.contains(k))), "{events:?}");
+                let back = events.iter().any(|e| matches!(e, Event::Key(k, _) if *k == hid_to_key(TAB).unwrap()));
+                assert!(lock || !back, "only Escape for a prompt");
+                h.cleared(taken, lock);
+                n += 1;
+            }
+            assert_eq!((n, h.take_left(), h.take_left()), (looks, left, None), "{inputs:?} {lock} {taken}");
+        }
+    }
+
+    #[test]
+    fn letters_of_somebody_at_the_pc_stay() {
+        let enter_here = |h: &mut Hands| h.pressed_here(T);
+        // Before the viewer's first letter, between, after the last one, and between two steps.
+        for when in 0..4 {
+            let mut h = hands();
+            for n in 0..3 {
+                if when == n {
+                    enter_here(&mut h);
+                }
+                if n < 2 {
+                    send(&mut h, A, now(T));
+                }
+            }
+            if when == 3 {
+                send(&mut h, Input::KeyPress { usage: TAB, modifiers: 0 }, now(T));
+                h.clear(&now(T), |_| false);
+                h.cleared(true, true);
+                enter_here(&mut h);
+            }
+            assert_eq!(h.clear(&now(T), |_| false), [], "{when}");
+            assert_eq!((h.more_to_clear(), h.take_left()), (false, Some(Left::SomebodyIsThere)), "{when}");
+        }
+        // Caps Lock comes back all the same.
+        let mut h = hands();
+        send(&mut h, A, Now { caps: true, ..now(T) });
+        h.pressed_here(T);
+        assert_eq!(h.clear(&now(T + SETTLE), |_| false), press(HID_CAPSLOCK));
+        // Long before, or sent off with an Enter: those letters are gone.
+        let mut h = hands();
+        h.pressed_here(T - THEIRS);
+        send(&mut h, A, now(T));
+        assert_ne!(h.clear(&now(T), |_| false), []);
+        let mut h = hands();
+        h.pressed_here(T);
+        for i in [A, ENTER_KEY, A] {
+            send(&mut h, i, now(T));
+        }
+        assert_ne!(h.clear(&now(T), |_| false), []);
+    }
+
+    #[test]
+    fn who_pressed_something() {
+        let at = (5, 5);
+        let mut p = AtThePc::new(1000, at);
+        assert!(!p.pressed(1000, at), "nothing new");
+        assert!(p.pressed(1016, at), "a key here");
+        assert!(!p.pressed(1016, at), "once");
+        assert!(!p.pressed(1050, (6, 5)), "the mouse moves");
+        p.sent(2000);
+        assert!(!p.pressed(1990, at) && !p.pressed(2000 + OURS, at), "from away");
+        assert!(p.pressed(2001 + OURS, at), "a key here, later");
+        // The service's key for the clock: this one, and no other.
+        p.coming(3000);
+        assert!(!p.pressed(3100, at) && !p.pressed(3110, at) && p.pressed(3200, at));
+        p.coming(4000);
+        assert!(p.pressed(4001 + SOON, at), "it never came");
+        // Windows' clock starts again after 49 days.
+        let mut p = AtThePc::new(u32::MAX - 100, at);
+        p.sent(u32::MAX - 5);
+        assert!(!p.pressed(10, at) && p.pressed(500, at));
     }
 
     #[test]

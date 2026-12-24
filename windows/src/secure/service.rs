@@ -453,8 +453,8 @@ impl Service {
                 h.saw = Some((at, view));
                 vec![]
             }
-            // The caller writes it to the event log.
-            FromHelper::Stopped(_) => vec![],
+            // The caller writes them to the event log.
+            FromHelper::Stopped(_) | FromHelper::Left(_) => vec![],
             FromHelper::Picture { prompt, width, height } => {
                 // Only one window's pictures leave, and only for whoever is connected now.
                 match self.watched.get(&h.session).filter(|_| h.showing == Some(prompt) && prompt != 0) {

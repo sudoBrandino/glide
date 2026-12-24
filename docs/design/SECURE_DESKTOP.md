@@ -598,11 +598,19 @@ Glide.
   the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
   desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper also sends
   Escape, which says no to a prompt but leaves the lock screen's field as it is. After a new look it goes round all
-  buttons with Shift+Tab and does the same at each. While something else is open above the field, it waits, and the
-  next viewer gets no picture and no input until this is done. Otherwise the next person at the PC could finish the
+  buttons with Shift+Tab and does the same at each: 16 stops in one go, however many there are. None of these keys
+  presses a button. A prompt gets Escape again until it has gone, and never the round. While something else is open
+  above the field, it waits, and the next viewer gets no picture and no input until this is done. After 20 tries
+  without success it gives up. Otherwise the next person at the PC could finish the
   password, or look at it with the eye beside the field. Caps Lock comes back at the same time. The service gives the
   helper half a second for this before it ends it. If the helper hangs or crashes, the letters stay in the field, as
   they do when someone walks away from the keyboard, until Windows goes back to its clock.
+
+  Somebody at the PC may be typing at the same time, and nothing tells their letters from the viewer's in the field. So
+  the helper clears nothing if somebody pressed a key or a mouse button there since a minute before the viewer's first
+  letter, unless the viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every
+  look and right before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves
+  doesn't count. When letters stay for this reason, or because Windows didn't take the keys, the event log says so.
 - **What is typed doesn't stay in memory.** The three programs wipe every block of memory that they free, and the
   buffers of their pipes after each message. When one of them crashes, it ends itself before Windows can write a
   report with its memory. The installer also puts `glide-secure.exe` on Windows' list of programs that are left out of

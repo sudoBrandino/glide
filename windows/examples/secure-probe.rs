@@ -40,12 +40,13 @@ mod probe {
     use std::io::Write;
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
-    use windows::core::PCWSTR;
+    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{SetHandleInformation, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT};
     use windows::Win32::Security::*;
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Memory::{VirtualProtectEx, VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_MAPPED, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
     use windows::Win32::System::Threading::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
     use x25519_dalek::StaticSecret;
 
     pub static OUT: OnceLock<std::fs::File> = OnceLock::new();
@@ -118,6 +119,9 @@ mod probe {
             // As SYSTEM: with the token of each of these processes.
             ["as", broker, pids @ ..] => pids.iter().for_each(|p| copy_handles_as(p.parse().unwrap(), broker.parse().unwrap())),
             ["press", session] => press(session.parse().unwrap()),
+            // As SYSTEM: somebody at the PC types this at the lock screen. The second one is what the first one starts there.
+            ["at-the-pc", session, text] => at_the_pc(session.parse().unwrap(), text),
+            ["type-here", text] => type_here(text),
             _ => panic!("{args:?}?"),
         }
     }
@@ -521,6 +525,39 @@ mod probe {
                 }
                 at = m.BaseAddress as usize + m.RegionSize;
             }
+        }
+    }
+
+    fn at_the_pc(session: u32, text: &str) {
+        let (mut own, mut there) = (HANDLE::default(), HANDLE::default());
+        let exe = std::env::current_exe().unwrap();
+        let mut line = wide(&format!("\"{}\" C:\\secure-probe\\typed-here.txt type-here {text}", exe.display()));
+        let mut desktop = wide(r"winsta0\Winlogon");
+        unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();
+            DuplicateTokenEx(own, TOKEN_ALL_ACCESS, None, SecurityImpersonation, TokenPrimary, &mut there).unwrap();
+            SetTokenInformation(there, TokenSessionId, (&raw const session).cast(), 4).unwrap();
+            let si = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: PWSTR(desktop.as_mut_ptr()), ..Default::default() };
+            let mut pi = PROCESS_INFORMATION::default();
+            CreateProcessAsUserW(Some(there), None, Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_NO_WINDOW, None, None, &si, &mut pi).unwrap();
+            WaitForSingleObject(pi.hProcess, 10_000);
+            let mut code = 9;
+            GetExitCodeProcess(pi.hProcess, &mut code).unwrap();
+            say(format!("typed: {code}"));
+        }
+    }
+
+    /// Letters as they are, whatever the keyboard layout. "$" is Enter.
+    fn type_here(text: &str) {
+        for c in text.encode_utf16() {
+            let enter = c == u16::from(b'$');
+            let key = |up| {
+                let flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+                let ki = if enter { KEYBDINPUT { wVk: VK_RETURN, dwFlags: flags, ..Default::default() } } else { KEYBDINPUT { wScan: c, dwFlags: flags | KEYEVENTF_UNICODE, ..Default::default() } };
+                INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
+            };
+            assert_eq!(unsafe { SendInput(&[key(false), key(true)], size_of::<INPUT>() as i32) }, 2);
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 

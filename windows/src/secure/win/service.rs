@@ -6,7 +6,8 @@ use super::start::{past_the_clock, Helper};
 use super::{files, log, scm, tick, wts, Result, BROKER_SID, PIPE_B, SERVICE};
 use crate::secure::helper::View;
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
-use crate::secure::pipe_h::FromHelper;
+use crate::secure::hands::Left;
+use crate::secure::pipe_h::{FromHelper, ToHelper};
 use crate::secure::service::{Restart, Service, LOOK_EVERY};
 use crate::secure::wire::Input;
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
@@ -167,6 +168,7 @@ pub fn run() -> Result<()> {
             // Nothing that was typed stays in a field.
             if let Some(h) = helper.take() {
                 h.end();
+                inbox.take().into_iter().for_each(|e| if let Event::Helper(_, Some(FromHelper::Left(why))) = e { still_there(why) });
             }
             pipe.close();
             return Ok(());
@@ -199,6 +201,8 @@ pub fn run() -> Result<()> {
                     soon |= matches!(m, ToService::ShowSignIn { .. } | ToService::Input { input: Input::SecureAttention, .. });
                     say.extend(service.from_broker(m, tick()));
                 }
+                // Also from one that is ending.
+                Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
                 // One that was replaced can still have said something.
                 Event::Helper(n, _) if n != helpers || helper.is_none() => {}
                 Event::Helper(_, Some(FromHelper::Stopped(why))) => stopped(format!("stopped: {why}")),
@@ -245,6 +249,10 @@ pub fn run() -> Result<()> {
                 let (facts, policy) = (wts::facts(session, named), wts::policy());
                 let mut says = service.look(session, &facts, policy, (began, tick()), seconds);
                 if let Some(how) = service.past_the_clock(session, &facts, &mut says, tick()) {
+                    // First, so that it isn't taken for somebody at the PC. If this fails, the next message does too.
+                    if let Some(h) = &helper {
+                        h.tell(ToHelper::Pressing);
+                    }
                     // Aside: it waits for the program that it starts.
                     let press = move || {
                         if let Err(e) = past_the_clock(session, how) {
@@ -304,6 +312,15 @@ pub fn run() -> Result<()> {
             }
         }
     }
+}
+
+/// Something that was typed through Glide couldn't be taken back.
+fn still_there(why: Left) {
+    let why = match why {
+        Left::SomebodyIsThere => "somebody was using the PC's own keyboard or mouse, and it could have been theirs",
+        Left::DidntWork => "Windows didn't let Glide clear it",
+    };
+    log(SERVICE, &format!("What a computer had typed through Glide without sending it may still be in the field: {why}."));
 }
 
 /// Aside: it has a moment to clear up, and the service has to go on looking.

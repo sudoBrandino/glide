@@ -2,10 +2,10 @@
 //! `secure::hands`; here Windows is asked and gets it.
 
 use super::lib::library;
-use super::Result;
+use super::{tick, Result};
 use crate::hid::EXT;
 use crate::host::input::{hid_to_key, to_absolute, to_pixel, KeyCode, PxRect};
-use crate::secure::hands::{undo, Event};
+use crate::secure::hands::{undo, AtThePc, Event};
 use crate::secure::helper::Display;
 use crate::secure::wire::{Button, Input};
 use windows::core::BOOL;
@@ -23,17 +23,38 @@ library!(User32, "user32.dll", {
     WindowFromPoint: fn(POINT) -> HWND,
     GetWindowThreadProcessId: fn(HWND, *mut u32) -> u32,
     PostMessageW: fn(HWND, u32, WPARAM, LPARAM) -> BOOL,
+    GetLastInputInfo: fn(*mut LASTINPUTINFO) -> BOOL,
+    GetCursorPos: fn(*mut POINT) -> BOOL,
 });
 
 pub struct Hands {
     user: User32,
     /// Keys that were still down after they had been pressed and released here.
     held: Vec<u16>,
+    pc: AtThePc,
+    /// The last look saw this desktop.
+    here: bool,
 }
 
 impl Hands {
     pub fn new() -> Result<Hands> {
-        Ok(Hands { user: User32::load()?, held: vec![] })
+        Ok(Hands { user: User32::load()?, held: vec![], pc: AtThePc::new(0, (0, 0)), here: false })
+    }
+
+    /// Whether somebody at the PC has pressed something on this desktop since the last question. `here`: it gets the
+    /// input now. What was pressed before it came doesn't count.
+    pub fn at_the_pc(&mut self, here: bool) -> bool {
+        let (mut last, mut p) = (LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 }, POINT::default());
+        // SAFETY: valid out pointers, and the size of the first.
+        let known = unsafe { (self.user.GetCursorPos)(&mut p).as_bool() & (self.user.GetLastInputInfo)(&mut last).as_bool() };
+        let pressed = self.pc.pressed(last.dwTime, (p.x, p.y));
+        // If Windows doesn't say, it can be somebody.
+        std::mem::replace(&mut self.here, here) && here && (pressed || !known)
+    }
+
+    /// The service is about to press a key.
+    pub fn coming(&mut self) {
+        self.pc.coming(tick() as u32);
     }
 
     /// Whether the window under this point belongs to the program. True for input that has no point.
@@ -63,7 +84,7 @@ impl Hands {
     }
 
     /// In one call, so nothing gets between them. False: Windows didn't take all of it. Then nothing stays down.
-    pub fn send(&self, events: &[Event], d: &Display) -> bool {
+    pub fn send(&mut self, events: &[Event], d: &Display) -> bool {
         let taken = self.put(events, d);
         if taken < events.len() {
             self.put(&undo(&events[..taken]), d);
@@ -71,7 +92,7 @@ impl Hands {
         taken >= events.len()
     }
 
-    fn put(&self, events: &[Event], d: &Display) -> usize {
+    fn put(&mut self, events: &[Event], d: &Display) -> usize {
         if events.is_empty() {
             return 0;
         }
@@ -81,7 +102,9 @@ impl Hands {
         let all = PxRect { left, top, right: left + metric(SM_CXVIRTUALSCREEN), bottom: top + metric(SM_CYVIRTUALSCREEN) };
         let events: Vec<INPUT> = events.iter().map(|e| event(e, d, all)).collect();
         // SAFETY: a list of complete events, its length, and the size of one.
-        unsafe { (self.user.SendInput)(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) as usize }
+        let taken = unsafe { (self.user.SendInput)(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) as usize };
+        self.pc.sent(tick() as u32);
+        taken
     }
 
     /// After a key press was sent. Windows takes press and release at once, so normally nothing is down any more.

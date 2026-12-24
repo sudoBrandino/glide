@@ -8,8 +8,8 @@ use super::lib::library;
 use super::line::Line;
 use super::program::{identify, Found};
 use super::{tick, Result};
-use crate::secure::hands::{Do, Hands as Rules, Now};
-use crate::secure::helper::{picture_size, Display, Helper, Look, View, Window};
+use crate::secure::hands::{Do, Hands as Rules, Left, Now};
+use crate::secure::helper::{picture_size, Display, Helper, Look, Program, View, Window};
 use crate::secure::pipe_b::{Tick, SIZE};
 use crate::secure::pipe_h::{FromHelper, Text, ToHelper};
 use crate::secure::picture::MEMORY;
@@ -293,14 +293,20 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
             _ => hands.release(),
         }
         rules.menu(&look, at).into_iter().for_each(|w| hands.close(w));
+        if hands.at_the_pc(look.winlogon == Some(true)) {
+            rules.pressed_here(at);
+        }
         if look.winlogon == Some(true) {
-            let now = Now { at, prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
             // Something was open above the field when the viewer changed, and may have gone now.
             if clearing {
-                hands.send(&rules.clear(&now, |k| hands.down(k)), &Display::default());
+                clear_once(&helper, view, &mut hands, &mut rules);
                 clearing = rules.more_to_clear();
             }
+            let now = Now { at, prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
             hands.send(&rules.rest(&now), &Display::default());
+        }
+        if let Some(why) = rules.take_left() {
+            say(FromHelper::Left(why))?;
         }
         // How long it has been elsewhere changes all the time, and isn't news.
         let news = |v: &View| std::mem::discriminant(v) != std::mem::discriminant(&view) || (*v != view && !matches!(view, View::Elsewhere { .. }));
@@ -352,13 +358,17 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 ToHelper::Viewer(n) => name = n.to_string(),
                 ToHelper::Taken => reading = false,
                 ToHelper::DropSeen => rules.seen(),
+                ToHelper::Pressing => hands.coming(),
                 ToHelper::Clear => {
-                    clear(&mut eyes, &mut helper, &hands, &mut rules);
+                    clear(&mut eyes, &mut helper, &mut hands, &mut rules);
                     clearing = rules.more_to_clear();
                 }
                 ToHelper::End => {
-                    clear(&mut eyes, &mut helper, &hands, &mut rules);
+                    let stays = clear(&mut eyes, &mut helper, &mut hands, &mut rules);
                     hands.release();
+                    if let Some(why) = rules.take_left().or(stays.then_some(Left::DidntWork)) {
+                        say(FromHelper::Left(why))?;
+                    }
                     return Ok(());
                 }
                 ToHelper::Input { prompt, at, input } => {
@@ -377,7 +387,11 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
 /// Looks again, and gives the input to the window in front, if it is the one that it was meant for. False: the
 /// viewer has to hear that it was dropped.
 fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules, line: bool, prompt: u64, at: Tick, input: Input) -> bool {
-    let view = helper.look(&eyes.look(), tick());
+    let look = eyes.look();
+    let view = helper.look(&look, tick());
+    if hands.at_the_pc(look.winlogon == Some(true)) {
+        rules.pressed_here(tick());
+    }
     let (pid, front) = match view {
         View::Open { pid, prompt, .. } => (pid, Some(prompt)),
         _ => (0, None),
@@ -399,22 +413,33 @@ fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut 
 }
 
 /// Takes back what a viewer typed and didn't send, if its window is still in front on this desktop. Something can be open
-/// above it for a moment, so this tries for a while.
-fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &Hands, rules: &mut Rules) {
+/// above it for a moment, so this tries for a while. True: it is still there, and so is the desktop.
+fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules) -> bool {
     let began = Instant::now();
     loop {
         let look = eyes.look();
-        helper.look(&look, tick());
+        let view = helper.look(&look, tick());
+        let here = look.winlogon == Some(true);
+        if hands.at_the_pc(here) {
+            rules.pressed_here(tick());
+        }
         // Otherwise input would go nowhere: Windows gives none to a desktop from a program on another.
-        if look.winlogon == Some(true) {
-            let now = Now { at: tick(), prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
-            hands.send(&rules.clear(&now, |k| hands.down(k)), &Display::default());
+        if here {
+            clear_once(helper, view, hands, rules);
         }
         if !rules.more_to_clear() || began.elapsed() > CLEARING {
-            return;
+            return here && rules.more_to_clear();
         }
         std::thread::sleep(ESCAPED);
     }
+}
+
+/// Right after a look, and the question whether somebody at the PC pressed something.
+fn clear_once<R: FnMut() -> u64>(helper: &Helper<R>, view: View, hands: &mut Hands, rules: &mut Rules) {
+    let now = Now { at: tick(), prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
+    let events = rules.clear(&now, |k| hands.down(k));
+    let taken = hands.send(&events, &Display::default());
+    rules.cleared(taken, matches!(view, View::Open { program: Program::Lock, .. }));
 }
 
 fn random() -> u64 {
