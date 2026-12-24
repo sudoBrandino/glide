@@ -34,6 +34,21 @@ pub enum Act {
     Open { place: usize, account: String },
     /// Nobody can use it any more. `shut` when the last connection is gone.
     Shut(usize),
+    /// Pictures of this session come through this memory from now on. The handle is ours.
+    Memory { session: Session, handle: u64 },
+    /// Copy this picture out of it, call `copied`, encode it and call `encoded`.
+    Encode(Picture),
+    /// Encode the latest picture of this window again, as a whole one.
+    Keyframe { session: Session, prompt: u64 },
+}
+
+/// A picture in the shared memory, and the connection that it is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Picture {
+    pub session: Session,
+    pub watch: u32,
+    pub prompt: u64,
+    pub size: (u16, u16),
 }
 
 enum Place {
@@ -68,6 +83,8 @@ pub struct Front {
     watches: BTreeMap<Session, u32>,
     /// Who is signed in, from the service. Without the service nobody is, so nothing runs.
     signed_in: BTreeMap<Session, String>,
+    /// The session at the PC's screen, from the service too.
+    at_the_screen: Option<Session>,
     places: Vec<Place>,
     numbers: u32,
 }
@@ -75,7 +92,7 @@ pub struct Front {
 impl Front {
     pub fn new(identity: StaticSecret, list: List, places: usize) -> Front {
         let places = (0..places).map(|_| Place::Free).collect();
-        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), places, numbers: 0 }
+        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), at_the_screen: None, places, numbers: 0 }
     }
 
     /// A program connected at this place. Session and account come from its token. False: it doesn't belong
@@ -155,6 +172,7 @@ impl Front {
         for (session, _) in std::mem::take(&mut self.signed_in) {
             self.leave(session, &mut acts);
         }
+        self.at_the_screen = None;
         // What the old service said about the screens doesn't count any more.
         self.broker.forget_screens();
         self.pass_on(&mut acts);
@@ -184,16 +202,31 @@ impl Front {
         }
     }
 
-    /// Gives everyone who is signed in a place, if there is one.
+    /// Gives everyone who is signed in a place, if there is one. The session at the screen comes first, also
+    /// when that costs another its place: nothing can be shown there anyway.
     fn settle(&mut self, acts: &mut Vec<Act>) {
-        for (session, account) in &self.signed_in {
-            if self.places.iter().any(|p| matches!(p, Place::For(s, _) if s == session)) {
+        let here = self.at_the_screen;
+        let mut waiting: Vec<Session> = self.signed_in.keys().copied().filter(|s| self.place(*s).is_none()).collect();
+        waiting.sort_by_key(|s| (Some(*s) != here, *s));
+        for session in waiting {
+            let account = self.signed_in[&session].clone();
+            if let Some(i) = self.places.iter().position(|p| matches!(p, Place::Free)) {
+                self.places[i] = Place::For(session, account.clone());
+                acts.push(Act::Open { place: i, account });
                 continue;
             }
-            let Some((i, p)) = self.places.iter_mut().enumerate().find(|(_, p)| matches!(p, Place::Free)) else { return };
-            *p = Place::For(*session, account.clone());
-            acts.push(Act::Open { place: i, account: account.clone() });
+            // One that is about to be free is enough.
+            if Some(session) == here && !self.places.iter().any(|p| matches!(p, Place::Closing)) {
+                if let Some(other) = self.places.iter().filter_map(|p| if let Place::For(s, _) = p { Some(*s) } else { None }).max() {
+                    self.leave(other, acts);
+                }
+            }
+            return;
         }
+    }
+
+    fn place(&self, session: Session) -> Option<usize> {
+        self.places.iter().position(|p| matches!(p, Place::For(s, _) if *s == session))
     }
 
     /// `tick` is the same moment as `now`, on the clock that the service uses.
@@ -209,6 +242,10 @@ impl Front {
                     self.settle(&mut acts);
                 }
             }
+            FromService::AtTheScreen { session } => {
+                self.at_the_screen = Some(session);
+                self.settle(&mut acts);
+            }
             FromService::Screen { session, watch, at, screen } if self.watches.get(&session) == Some(&watch) => {
                 // From before this PC's clock began, as a program sees it: older than anything that counts.
                 match now.checked_sub(Duration::from_millis(tick.saturating_sub(at))) {
@@ -219,6 +256,14 @@ impl Front {
             // Meant for the viewer before.
             FromService::Screen { .. } => {}
             FromService::ListChanged => acts.push(Act::ReadList),
+            FromService::Memory { session, handle } => acts.push(Act::Memory { session, handle }),
+            FromService::Picture { session, watch, prompt, width, height } => {
+                if self.watches.get(&session) == Some(&watch) {
+                    acts.push(Act::Encode(Picture { session, watch, prompt, size: (width, height) }));
+                } else {
+                    acts.push(Act::Service(ToService::Taken { session, prompt }));
+                }
+            }
             FromService::Removed { ticket, was } => {
                 let asked = self.programs.iter().find(|(_, p)| matches!(p.used_for, Use::Remove(t) if t == ticket)).map(|(p, _)| *p);
                 if let Some(pipe) = asked {
@@ -230,6 +275,21 @@ impl Front {
                     self.end(pipe, answer, &mut acts);
                 }
             }
+        }
+        self.pass_on(&mut acts);
+        acts
+    }
+
+    /// Nobody reads the shared memory any more.
+    pub fn copied(&mut self, p: Picture) -> Vec<Act> {
+        vec![Act::Service(ToService::Taken { session: p.session, prompt: p.prompt })]
+    }
+
+    /// A picture was encoded. Meanwhile the connection it was for can have ended: then nobody gets it.
+    pub fn encoded(&mut self, p: Picture, keyframe: bool, data: Vec<u8>) -> Vec<Act> {
+        let mut acts = vec![];
+        if self.watches.get(&p.session) == Some(&p.watch) {
+            self.broker.frame(p.session, p.prompt, p.size, keyframe, data);
         }
         self.pass_on(&mut acts);
         acts
@@ -283,10 +343,14 @@ impl Front {
                     let watch = self.watches.get(&session).copied().unwrap_or_default();
                     acts.push(Act::Service(ToService::Alive { session, watch }));
                 }
-                // Nothing opens a set-up window yet, and without a helper there is no prompt number, so
-                // no picture and no input.
+                Out::Keyframe { session, prompt } => acts.push(Act::Keyframe { session, prompt }),
+                Out::ShowSignIn(session) => {
+                    let watch = self.watches.get(&session).copied().unwrap_or_default();
+                    acts.push(Act::Service(ToService::ShowSignIn { session, watch }));
+                }
+                // Nothing opens a set-up window yet, and no screen is reported as one that takes input.
                 Out::Pairing { .. } | Out::ShowCode { .. } | Out::Allow { .. } | Out::PairingFailed(_) | Out::CloseWindow => {}
-                Out::Input { .. } | Out::DropSeen(_) | Out::Keyframe { .. } | Out::ShowSignIn(_) => {}
+                Out::Input { .. } | Out::DropSeen(_) => {}
             }
         }
     }

@@ -6,6 +6,7 @@
 //! which can only reduce access. It looks up session, account, policy and permission itself.
 
 use super::broker::{Key, Session};
+use super::helper::picture_size;
 use super::store::{is_sid, MAX_SID};
 use super::wire::{Access, Kind, Malformed, Screen, Why};
 
@@ -25,6 +26,10 @@ pub enum ToService {
     Alive { session: Session, watch: u32 },
     /// A program of this account wants it off the account's list; None = all of them.
     Remove { ticket: u32, account: String, viewer: Option<Key> },
+    /// The broker has copied this window's picture out of the shared memory: the next one may go there.
+    Taken { session: Session, prompt: u64 },
+    /// The viewer wants the sign-in field instead of the clock. The service checks everything itself.
+    ShowSignIn { session: Session, watch: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +38,9 @@ pub enum FromService {
     /// This account is signed in to the session now; None = nobody any more. After `Hello` all of them,
     /// then every change.
     SignedIn { session: Session, account: Option<String> },
+    /// The session at the PC's screen: only that one can have a prompt or a lock screen to show, so it gets a pipe
+    /// first.
+    AtTheScreen { session: Session },
     /// Which screen it shows. It counts only for the `Viewer` message with this `watch`: the answer to
     /// an earlier one can still be on its way when the viewer changes. `at` is from before the service
     /// looked, so however long that and the way here took, the broker knows how old it is.
@@ -40,6 +48,11 @@ pub enum FromService {
     /// Key or list changed: read them again.
     ListChanged,
     Removed { ticket: u32, was: Was },
+    /// The pictures of this session come through this memory from now on. The handle is the broker's already,
+    /// for reading only.
+    Memory { session: Session, handle: u64 },
+    /// A new picture is in it, and nobody writes there before `Taken`.
+    Picture { session: Session, watch: u32, prompt: u64, width: u16, height: u16 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,59 +64,67 @@ pub enum Was {
     NotSaved = 2,
 }
 
-struct Put([u8; SIZE], usize);
+pub(super) struct Put(pub(super) [u8; SIZE], usize);
 
 impl Put {
-    fn new(kind: u8) -> Put {
+    pub(super) fn new(kind: u8) -> Put {
         let mut b = [0; SIZE];
         b[0] = kind;
         Put(b, 1)
     }
-    fn bytes(mut self, b: &[u8]) -> Put {
+    pub(super) fn bytes(mut self, b: &[u8]) -> Put {
         self.0[self.1..self.1 + b.len()].copy_from_slice(b);
         self.1 += b.len();
         self
     }
-    fn u32(self, n: u32) -> Put {
+    pub(super) fn u32(self, n: u32) -> Put {
         self.bytes(&n.to_le_bytes())
     }
-    fn u64(self, n: u64) -> Put {
+    pub(super) fn u64(self, n: u64) -> Put {
         self.bytes(&n.to_le_bytes())
     }
-    fn account(self, a: &str) -> Put {
+    pub(super) fn size(self, width: u16, height: u16) -> Put {
+        self.bytes(&width.to_le_bytes()).bytes(&height.to_le_bytes())
+    }
+    pub(super) fn account(self, a: &str) -> Put {
         let a = if is_sid(a) { a } else { "" };
         self.bytes(&[a.len() as u8]).bytes(a.as_bytes())
     }
-    fn key(self, k: &Option<Key>) -> Put {
+    pub(super) fn key(self, k: &Option<Key>) -> Put {
         self.bytes(&[k.is_some() as u8]).bytes(&k.unwrap_or_default())
     }
 }
 
-struct Take<'a>(&'a [u8]);
+pub(super) struct Take<'a>(pub(super) &'a [u8]);
 
 impl Take<'_> {
-    fn bytes<const N: usize>(&mut self) -> [u8; N] {
+    pub(super) fn bytes<const N: usize>(&mut self) -> [u8; N] {
         let (a, rest) = self.0.split_first_chunk::<N>().expect("every message fits in SIZE");
         self.0 = rest;
         *a
     }
-    fn u8(&mut self) -> u8 {
+    pub(super) fn u8(&mut self) -> u8 {
         self.bytes::<1>()[0]
     }
-    fn u32(&mut self) -> u32 {
+    pub(super) fn u32(&mut self) -> u32 {
         u32::from_le_bytes(self.bytes())
     }
-    fn u64(&mut self) -> u64 {
+    pub(super) fn u64(&mut self) -> u64 {
         u64::from_le_bytes(self.bytes())
     }
-    fn flag(&mut self) -> Result<bool, Malformed> {
+    pub(super) fn flag(&mut self) -> Result<bool, Malformed> {
         match self.u8() {
             0 => Ok(false),
             1 => Ok(true),
             _ => Err(Malformed("not 0 or 1")),
         }
     }
-    fn key(&mut self) -> Result<Option<Key>, Malformed> {
+    /// Of a picture: only what `helper::picture_size` can give.
+    pub(super) fn size(&mut self) -> Result<(u16, u16), Malformed> {
+        let (w, h) = (u16::from_le_bytes(self.bytes()), u16::from_le_bytes(self.bytes()));
+        if picture_size(w.into(), h.into()) == (w, h) { Ok((w, h)) } else { Err(Malformed("size")) }
+    }
+    pub(super) fn key(&mut self) -> Result<Option<Key>, Malformed> {
         let (there, k) = (self.flag()?, self.bytes::<32>());
         match (there, k == [0; 32]) {
             (true, false) => Ok(Some(k)),
@@ -111,7 +132,7 @@ impl Take<'_> {
             _ => Err(Malformed("key")),
         }
     }
-    fn account(&mut self) -> Result<String, Malformed> {
+    pub(super) fn account(&mut self) -> Result<String, Malformed> {
         let len = self.u8() as usize;
         if len > MAX_SID {
             return Err(Malformed("account"));
@@ -120,7 +141,7 @@ impl Take<'_> {
         self.0 = rest;
         std::str::from_utf8(a).ok().filter(|a| is_sid(a)).map(String::from).ok_or(Malformed("account"))
     }
-    fn end(&self) -> Result<(), Malformed> {
+    pub(super) fn end(&self) -> Result<(), Malformed> {
         if self.0.iter().all(|b| *b == 0) {
             Ok(())
         } else {
@@ -136,6 +157,8 @@ impl ToService {
             ToService::Viewer { session, watch, viewer } => Put::new(2).u32(*session).u32(*watch).key(viewer),
             ToService::Alive { session, watch } => Put::new(3).u32(*session).u32(*watch),
             ToService::Remove { ticket, account, viewer } => Put::new(4).u32(*ticket).key(viewer).account(account),
+            ToService::Taken { session, prompt } => Put::new(5).u32(*session).u64(*prompt),
+            ToService::ShowSignIn { session, watch } => Put::new(6).u32(*session).u32(*watch),
         }
         .0
     }
@@ -147,6 +170,8 @@ impl ToService {
             2 => ToService::Viewer { session: t.u32(), watch: t.u32(), viewer: t.key()? },
             3 => ToService::Alive { session: t.u32(), watch: t.u32() },
             4 => ToService::Remove { ticket: t.u32(), viewer: t.key()?, account: t.account()? },
+            5 => ToService::Taken { session: t.u32(), prompt: t.u64() },
+            6 => ToService::ShowSignIn { session: t.u32(), watch: t.u32() },
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -167,6 +192,9 @@ impl FromService {
             }
             FromService::ListChanged => Put::new(4),
             FromService::Removed { ticket, was } => Put::new(5).u32(*ticket).bytes(&[*was as u8]),
+            FromService::Memory { session, handle } => Put::new(6).u32(*session).u64(*handle),
+            FromService::AtTheScreen { session } => Put::new(8).u32(*session),
+            FromService::Picture { session, watch, prompt, width, height } => Put::new(7).u32(*session).u32(*watch).u64(*prompt).size(*width, *height),
         }
         .0
     }
@@ -213,6 +241,13 @@ impl FromService {
                 };
                 FromService::Removed { ticket, was }
             }
+            6 => FromService::Memory { session: t.u32(), handle: t.u64() },
+            8 => FromService::AtTheScreen { session: t.u32() },
+            7 => {
+                let (session, watch, prompt) = (t.u32(), t.u32(), t.u64());
+                let (width, height) = t.size()?;
+                FromService::Picture { session, watch, prompt, width, height }
+            }
             _ => return Err(Malformed("unknown type")),
         };
         t.end()?;
@@ -236,6 +271,8 @@ mod tests {
             ToService::Alive { session: u32::MAX, watch: 6 },
             ToService::Remove { ticket: 9, account: KIM.into(), viewer: Some([1; 32]) },
             ToService::Remove { ticket: 9, account: longest.clone(), viewer: None },
+            ToService::Taken { session: 3, prompt: 6 },
+            ToService::ShowSignIn { session: 3, watch: 6 },
         ] {
             assert_eq!(ToService::decode(&m.encode()), Ok(m));
         }
@@ -243,11 +280,14 @@ mod tests {
             FromService::Hello { version: 1 },
             FromService::SignedIn { session: 3, account: Some(longest) },
             FromService::SignedIn { session: 3, account: None },
+            FromService::AtTheScreen { session: 3 },
             FromService::Screen { session: 1, watch: 6, at: 5, screen: Screen::DESKTOP },
             FromService::Screen { session: 1, watch: 6, at: u64::MAX, screen: Screen::open(Kind::Lock, 77) },
             FromService::Screen { session: 1, watch: 6, at: 0, screen: Screen::closed(Kind::Prompt, Why::Policy) },
             FromService::ListChanged,
             FromService::Removed { ticket: 4, was: Was::NotSaved },
+            FromService::Memory { session: 3, handle: 0x1234 },
+            FromService::Picture { session: 3, watch: 6, prompt: 77, width: 3840, height: 2160 },
         ] {
             assert_eq!(FromService::decode(&m.encode()), Ok(m));
         }
@@ -264,7 +304,7 @@ mod tests {
         let (mut to, mut from) = (0, 0);
         for i in 0..200_000 {
             let mut m = [0u8; SIZE];
-            m[0] = byte() % 7;
+            m[0] = byte() % 9;
             for _ in 0..i % 4 {
                 let at = byte() as usize % if i % 3 == 0 { SIZE } else { 20 };
                 m[at] = byte() % 6;

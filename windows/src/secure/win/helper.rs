@@ -1,0 +1,321 @@
+//! The helper: `glide-secure.exe --helper`, started by the service as SYSTEM on the desktop with the prompt or
+//! the lock screen, and ended by it. It looks which window is there and copies the picture of the display that
+//! has it. It takes no messages but the service's.
+
+use super::io::{Conn, Handle};
+use super::lib::library;
+use super::program::{identify, Found};
+use super::{tick, Result};
+use crate::secure::helper::{picture_size, Display, Helper, Look, View, Window};
+use crate::secure::pipe_b::SIZE;
+use crate::secure::pipe_h::{FromHelper, ToHelper};
+use crate::secure::picture::MEMORY;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Memory::{MapViewOfFile, FILE_MAP_WRITE};
+use windows::Win32::System::StationsAndDesktops::{DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, HDESK, UOI_NAME, USER_OBJECT_INFORMATION_INDEX};
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+
+/// How often it looks. The service hears of a change at once, and otherwise every `SAY`.
+const LOOK: Duration = Duration::from_millis(50);
+const SAY: Duration = Duration::from_millis(200);
+/// Time between two pictures. A prompt or a lock screen barely moves.
+const PICTURE: Duration = Duration::from_millis(100);
+/// The service has this long to take a message.
+const PATIENCE: Duration = Duration::from_secs(2);
+
+type EachWindow = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
+
+library!(User32, "user32.dll", {
+    OpenInputDesktop: fn(DESKTOP_CONTROL_FLAGS, BOOL, DESKTOP_ACCESS_FLAGS) -> HDESK,
+    CloseDesktop: fn(HDESK) -> BOOL,
+    GetUserObjectInformationW: fn(HANDLE, USER_OBJECT_INFORMATION_INDEX, *mut c_void, u32, *mut u32) -> BOOL,
+    EnumDesktopWindows: fn(HDESK, EachWindow, LPARAM) -> BOOL,
+    IsWindowVisible: fn(HWND) -> BOOL,
+    GetWindowRect: fn(HWND, *mut RECT) -> BOOL,
+    GetWindowThreadProcessId: fn(HWND, *mut u32) -> u32,
+    GetForegroundWindow: fn() -> HWND,
+    MonitorFromWindow: fn(HWND, MONITOR_FROM_FLAGS) -> HMONITOR,
+    GetMonitorInfoW: fn(HMONITOR, *mut MONITORINFO) -> BOOL,
+    SetProcessDpiAwarenessContext: fn(DPI_AWARENESS_CONTEXT) -> BOOL,
+    GetDC: fn(HWND) -> HDC,
+    ReleaseDC: fn(HWND, HDC) -> i32,
+});
+
+library!(Gdi32, "gdi32.dll", {
+    CreateCompatibleDC: fn(HDC) -> HDC,
+    DeleteDC: fn(HDC) -> BOOL,
+    CreateDIBSection: fn(HDC, *const BITMAPINFO, DIB_USAGE, *mut *mut c_void, HANDLE, u32) -> HBITMAP,
+    SelectObject: fn(HDC, HGDIOBJ) -> HGDIOBJ,
+    DeleteObject: fn(HGDIOBJ) -> BOOL,
+    BitBlt: fn(HDC, i32, i32, i32, i32, HDC, i32, i32, ROP_CODE) -> BOOL,
+    SetStretchBltMode: fn(HDC, STRETCH_BLT_MODE) -> i32,
+    StretchBlt: fn(HDC, i32, i32, i32, i32, HDC, i32, i32, i32, i32, ROP_CODE) -> BOOL,
+    GdiFlush: fn() -> BOOL,
+});
+
+/// What the service said last.
+#[derive(Default)]
+struct Orders {
+    /// The window whose pictures it wants, and that it wants a whole one now.
+    show: u64,
+    fresh: bool,
+    /// The memory holds a picture that the broker still reads.
+    reading: bool,
+}
+
+fn lock(o: &Mutex<Orders>) -> MutexGuard<'_, Orders> {
+    o.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct Eyes {
+    user: User32,
+    session: u32,
+    /// The programs that had a window at the last look.
+    programs: HashMap<u32, Found>,
+}
+
+unsafe extern "system" fn collect(w: HWND, to: LPARAM) -> BOOL {
+    // SAFETY: `Eyes::windows` passes its own list, which lives until the last call.
+    unsafe { (*(to.0 as *mut Vec<HWND>)).push(w) };
+    true.into()
+}
+
+impl Eyes {
+    fn look(&mut self) -> Look {
+        let winlogon = self.input_is_here();
+        if winlogon != Some(true) {
+            return Look { winlogon, ..Look::default() };
+        }
+        // SAFETY: no arguments, and any window handle may be passed, also one that is gone.
+        let front = unsafe { (self.user.GetForegroundWindow)() };
+        let (mut windows, mut named) = (vec![], HashMap::new());
+        for w in self.windows() {
+            let mut pid = 0;
+            // SAFETY: a valid out pointer.
+            if unsafe { (self.user.GetWindowThreadProcessId)(w, &mut pid) } == 0 {
+                continue; // it has just gone
+            }
+            if let Some(f) = self.programs.remove(&pid).or_else(|| identify(pid, self.session)) {
+                named.entry(pid).or_insert(f);
+            }
+            let (began, program) = named.get(&pid).map_or((0, None), |f| (f.began, f.program));
+            windows.push((Window { id: w.0 as u64, pid, began }, program));
+        }
+        self.programs = named;
+        let front = windows.iter().find(|(w, _)| w.id == front.0 as u64).and_then(|(w, _)| Some((*w, self.display(front)?)));
+        Look { winlogon, windows, front }
+    }
+
+    /// Whether the desktop that this program was started on has the input. Its name is asked for, not assumed.
+    fn input_is_here(&self) -> Option<bool> {
+        let (mut name, mut n) = ([0u16; 64], 0);
+        // SAFETY: the buffer has the size that is passed, and the desktop is closed after its use.
+        unsafe {
+            let d = (self.user.OpenInputDesktop)(DESKTOP_CONTROL_FLAGS(0), false.into(), DESKTOP_READOBJECTS);
+            if d.is_invalid() {
+                return None;
+            }
+            let known = (self.user.GetUserObjectInformationW)(HANDLE(d.0), UOI_NAME, name.as_mut_ptr().cast(), size_of_val(&name) as u32, &mut n);
+            let _ = (self.user.CloseDesktop)(d);
+            known.ok().ok()?;
+        }
+        let len = name.iter().position(|c| *c == 0)?;
+        Some(String::from_utf16_lossy(&name[..len]).eq_ignore_ascii_case("Winlogon"))
+    }
+
+    /// All that can be seen on this desktop.
+    fn windows(&self) -> Vec<HWND> {
+        let mut all: Vec<HWND> = vec![];
+        // SAFETY: `collect` runs only during this call, and gets the list that lives longer.
+        if !unsafe { (self.user.EnumDesktopWindows)(HDESK::default(), collect, LPARAM(&raw mut all as isize)) }.as_bool() {
+            // Perhaps not all: a window that is missing could be another program's. With none, nobody knows the screen.
+            return vec![];
+        }
+        all.retain(|w| {
+            let mut r = RECT::default();
+            // SAFETY: a valid out pointer. If the size can't be found out, the window counts.
+            unsafe { (self.user.IsWindowVisible)(*w).as_bool() && (!(self.user.GetWindowRect)(*w, &mut r).as_bool() || (r.right > r.left && r.bottom > r.top)) }
+        });
+        all
+    }
+
+    fn display(&self, w: HWND) -> Option<Display> {
+        let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: a valid structure with its size.
+        unsafe {
+            let m = (self.user.MonitorFromWindow)(w, MONITOR_DEFAULTTONULL);
+            (!m.is_invalid() && (self.user.GetMonitorInfoW)(m, &mut i).as_bool()).then_some(())?;
+        }
+        let r = i.rcMonitor;
+        Some(Display { x: r.left, y: r.top, width: r.right.abs_diff(r.left), height: r.bottom.abs_diff(r.top) })
+    }
+}
+
+/// A picture in this process: 4 bytes for each pixel, the top row first.
+struct Canvas {
+    gdi: Gdi32,
+    dc: HDC,
+    bitmap: HBITMAP,
+    bits: *const u8,
+    size: (u16, u16),
+}
+
+impl Canvas {
+    fn new(gdi: Gdi32, size: (u16, u16)) -> Result<Canvas> {
+        let head = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size.0.into(),
+            biHeight: -i32::from(size.1),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let info = BITMAPINFO { bmiHeader: head, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        // SAFETY: a complete header and a valid out pointer. `drop` frees both objects.
+        unsafe {
+            let dc = (gdi.CreateCompatibleDC)(HDC::default());
+            let bitmap = (gdi.CreateDIBSection)(HDC::default(), &info, DIB_RGB_COLORS, &mut bits, HANDLE::default(), 0);
+            let c = Canvas { gdi, dc, bitmap, bits: bits.cast(), size };
+            if dc.is_invalid() || bitmap.is_invalid() || bits.is_null() || (gdi.SelectObject)(dc, bitmap.into()).is_invalid() {
+                return Err("no room for a picture".into());
+            }
+            Ok(c)
+        }
+    }
+
+    fn copy(&mut self, user: &User32, d: &Display) -> bool {
+        let (w, h) = (i32::from(self.size.0), i32::from(self.size.1));
+        // Layered windows too, as in any screenshot.
+        let how = ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
+        // SAFETY: both contexts are valid until the end; the screen's is given back.
+        unsafe {
+            let screen = (user.GetDC)(HWND::default());
+            if screen.is_invalid() {
+                return false;
+            }
+            let ok = if (self.size.0.into(), self.size.1.into()) == (d.width, d.height) {
+                (self.gdi.BitBlt)(self.dc, 0, 0, w, h, screen, d.x, d.y, how)
+            } else {
+                (self.gdi.SetStretchBltMode)(self.dc, HALFTONE);
+                (self.gdi.StretchBlt)(self.dc, 0, 0, w, h, screen, d.x, d.y, d.width as i32, d.height as i32, how)
+            };
+            (user.ReleaseDC)(HWND::default(), screen);
+            ok.as_bool() && (self.gdi.GdiFlush)().as_bool()
+        }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: the bitmap has exactly this many bytes, and nothing draws while they are read.
+        unsafe { std::slice::from_raw_parts(self.bits, usize::from(self.size.0) * usize::from(self.size.1) * 4) }
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        // SAFETY: made in `new`. The context goes first, so the bitmap isn't in use.
+        unsafe {
+            let _ = (self.gdi.DeleteDC)(self.dc);
+            let _ = (self.gdi.DeleteObject)(self.bitmap.into());
+        }
+    }
+}
+
+/// `pipe` and `memory` were inherited from the service.
+pub fn run(pipe: HANDLE, memory: HANDLE) -> Result<()> {
+    let (conn, memory) = (Arc::new(Conn::new(Handle(pipe))?), Handle(memory));
+    let user = User32::load()?;
+    let gdi = Gdi32::load()?;
+    // Without it, Windows would give sizes and places of a smaller, invented screen.
+    // SAFETY: no pointers.
+    let _ = unsafe { (user.SetProcessDpiAwarenessContext)(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    // SAFETY: the memory has this size, and stays until the process ends.
+    let shared = unsafe { MapViewOfFile(memory.0, FILE_MAP_WRITE, 0, 0, MEMORY) }.Value.cast::<u8>();
+    if shared.is_null() {
+        return Err(format!("memory: {}", windows::core::Error::from_thread()));
+    }
+    let orders = Arc::new(Mutex::new(Orders::default()));
+    {
+        let (conn, orders) = (conn.clone(), orders.clone());
+        std::thread::Builder::new()
+            .name("orders".into())
+            .spawn(move || {
+                let mut buf = [0u8; SIZE];
+                while conn.read_exact(&mut buf, None).is_ok() {
+                    match ToHelper::decode(&buf) {
+                        Ok(ToHelper::Show(n)) => {
+                            let mut o = lock(&orders);
+                            (o.show, o.fresh) = (n, true);
+                        }
+                        Ok(ToHelper::Taken) => lock(&orders).reading = false,
+                        Err(_) => break,
+                    }
+                }
+                // Without the service there is nothing to do here, and nobody who would stop it.
+                std::process::exit(0);
+            })
+            .map_err(|e| format!("thread: {e}"))?;
+    }
+    let say = |m: FromHelper| conn.write(&m.encode(), PATIENCE).map_err(|e| e.to_string());
+
+    let mut session = 0;
+    // SAFETY: a valid out pointer.
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.map_err(|e| format!("session: {e}"))?;
+    let mut eyes = Eyes { user, session, programs: HashMap::new() };
+    let mut helper = Helper::new(random);
+    let (mut said, mut canvas, mut last_picture) = (None::<(View, Instant)>, None::<Canvas>, None::<Instant>);
+    loop {
+        let at = tick();
+        let view = helper.look(&eyes.look(), at);
+        // How long it has been elsewhere changes all the time, and isn't news.
+        let news = |v: &View| std::mem::discriminant(v) != std::mem::discriminant(&view) || (*v != view && !matches!(view, View::Elsewhere { .. }));
+        if said.as_ref().is_none_or(|(v, t)| news(v) || t.elapsed() >= SAY) {
+            say(FromHelper::Saw { at, view })?;
+            said = Some((view, Instant::now()));
+        }
+        let (show, fresh, reading) = { let o = lock(&orders); (o.show, o.fresh, o.reading) };
+        let due = fresh || last_picture.is_none_or(|t| t.elapsed() >= PICTURE);
+        if let Some((prompt, display)) = helper.prompt().filter(|(n, _)| *n == show && due && !reading) {
+            last_picture = Some(Instant::now());
+            let size = picture_size(display.width, display.height);
+            if canvas.as_ref().is_none_or(|c| c.size != size) {
+                canvas = Some(Canvas::new(gdi, size)?);
+            }
+            let c = canvas.as_mut().expect("made above");
+            let copied = c.copy(&user, &display);
+            // Only a picture of this window and no other: it was the same before and after.
+            helper.look(&eyes.look(), tick());
+            if copied && helper.prompt() == Some((prompt, display)) {
+                let new = c.bytes();
+                // SAFETY: `picture_size` keeps every picture within the memory. Nobody else writes there, and
+                // the broker doesn't read now.
+                let old = unsafe { std::slice::from_raw_parts_mut(shared, new.len()) };
+                if fresh || *old != *new {
+                    old.copy_from_slice(new);
+                    let mut o = lock(&orders);
+                    o.reading = true;
+                    // Another order can have come meanwhile. Then the next picture is a whole one too.
+                    o.fresh &= o.show != show;
+                    drop(o);
+                    say(FromHelper::Picture { prompt, width: size.0, height: size.1 })?;
+                }
+            }
+        }
+        std::thread::sleep(LOOK);
+    }
+}
+
+fn random() -> u64 {
+    let mut b = [0u8; 8];
+    // Without random numbers somebody could guess the next one: better none at all.
+    getrandom::fill(&mut b).expect("random numbers");
+    u64::from_le_bytes(b)
+}

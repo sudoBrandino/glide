@@ -1,6 +1,7 @@
 //! `GlideSecureBroker`: the process between the user's programs and the service. It has its own account
 //! without privileges, and a write-restricted token.
 
+use super::encode::{self, Done, Work};
 use super::io::{Access, Conn, Name, Stop, INSTANCES};
 use super::{files, log, scm, tick, Result, BROKER, BROKER_SID, PIPE_A, PIPE_B, PIPE_CLIENT, SYSTEM_SID};
 use crate::secure::broker::Session;
@@ -23,6 +24,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const WAITING: usize = 256;
 /// A program has this long to read its last answer.
 const GRACE: Duration = Duration::from_secs(1);
+/// After its last answer was given out, everything that still waits for a program has this long.
+const LAST: Duration = Duration::from_secs(3);
 /// How soon it tries again to read a list that couldn't be read.
 const READ_AGAIN: Duration = Duration::from_secs(1);
 
@@ -36,6 +39,7 @@ enum Event {
     Shut(usize),
     Bytes(Pipe, Vec<u8>),
     Gone(Pipe),
+    Encoder(Done),
     Failed(String),
     Stop,
 }
@@ -47,6 +51,8 @@ struct Program {
     conn: Arc<Conn>,
     /// None in it: that was the last answer.
     write: SyncSender<Option<Vec<u8>>>,
+    /// Then the connection ends, whatever it hasn't read yet: its place can be another account's next.
+    until: Option<Instant>,
 }
 
 fn thread(name: &str, f: impl FnOnce() + Send + 'static) -> Result<()> {
@@ -182,6 +188,7 @@ pub fn run() -> Result<()> {
     let folder = files::folder()?;
     // First of all, before other programs can take the names. Nobody gets in yet.
     let mut places = Place::all()?;
+    super::io::close_to_others()?;
     // Whoever sends waits while it is full. This thread never sends to it.
     let (tell, events) = sync_channel(64);
     {
@@ -209,6 +216,11 @@ pub fn run() -> Result<()> {
     let public = crate::handshake::identity_public(&identity);
     let mut lists = Lists { folder: &folder, again: None, said: String::new() };
     let mut front = Front::new(identity, lists.read(), places.len());
+
+    let pictures = {
+        let tell = tell.clone();
+        encode::start(move |d| tell.send(Event::Encoder(d)).is_ok(), |e| log(BROKER, e))?
+    };
 
     let mut programs: HashMap<Pipe, Program> = HashMap::new();
     // Places that wait for the last program to go.
@@ -254,6 +266,8 @@ pub fn run() -> Result<()> {
                 }
                 vec![]
             }
+            Some(Event::Encoder(Done::Copied(p))) => front.copied(p),
+            Some(Event::Encoder(Done::Encoded(p, whole, data))) => front.encoded(p, whole, data),
             Some(Event::Bytes(pipe, b)) => front.bytes(pipe, &b, now),
             Some(Event::Gone(pipe)) => {
                 programs.remove(&pipe);
@@ -273,6 +287,7 @@ pub fn run() -> Result<()> {
         });
         if now >= next_tick {
             acts.extend(front.tick(now));
+            programs.values().filter(|p| p.until.is_some_and(|t| now >= t)).for_each(|p| p.conn.close());
             if lists.again.is_some_and(|t| now >= t) {
                 acts.extend(front.list(lists.read(), now));
             }
@@ -284,6 +299,9 @@ pub fn run() -> Result<()> {
                 match a {
                     Act::Open { place, account } => places[*place].open(*place, account, &tell)?,
                     Act::Shut(place) => places[*place].shut()?,
+                    Act::Memory { session, handle } => drop(pictures.send(Work::Memory { session: *session, handle: *handle })),
+                    Act::Encode(p) => drop(pictures.send(Work::Encode(*p))),
+                    Act::Keyframe { session, prompt } => drop(pictures.send(Work::Keyframe { session: *session, prompt: *prompt })),
                     _ => {}
                 }
             }
@@ -304,8 +322,11 @@ fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Pro
                 }
             }
             Act::Close(pipe) => {
-                if programs.get(&pipe).is_some_and(|p| p.write.try_send(None).is_err()) {
-                    programs[&pipe].conn.close();
+                if let Some(p) = programs.get_mut(&pipe) {
+                    p.until = Some(Instant::now() + LAST);
+                    if p.write.try_send(None).is_err() {
+                        p.conn.close();
+                    }
                 }
             }
             Act::Service(m) => {
@@ -317,7 +338,8 @@ fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Pro
                 }
             }
             Act::ReadList => more.extend(front.list(lists.read(), Instant::now())),
-            Act::Open { .. } | Act::Shut(_) => {}
+            // Done above.
+            Act::Open { .. } | Act::Shut(_) | Act::Memory { .. } | Act::Encode(_) | Act::Keyframe { .. } => {}
         }
     }
     more
@@ -346,7 +368,7 @@ fn start(conn: Arc<Conn>, place: usize, session: Session, pipe: Pipe, tell: &Syn
         conn.close();
         return Err(e);
     }
-    Ok(Program { place, session, conn, write })
+    Ok(Program { place, session, conn, write, until: None })
 }
 
 fn writer(c: &Conn, queue: &Receiver<Option<Vec<u8>>>) {

@@ -23,9 +23,14 @@ fn file_access() -> String {
     format!("O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{BROKER_SID})")
 }
 
-/// `Data` beside this program. An error if the program isn't in the one folder it may run from: any other
-/// could be one that users can write to.
+/// `Data` beside this program.
 pub fn folder() -> Result<PathBuf> {
+    Ok(program()?.with_file_name("Data"))
+}
+
+/// This program's own path. An error if it isn't in the one folder it may run from: any other could be one that
+/// users can write to.
+pub fn program() -> Result<PathBuf> {
     let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
     let (mut buf, mut len) = ([0u16; 260], 520u32);
     let (key, name) = (wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion"), wide("ProgramFilesDir"));
@@ -39,7 +44,7 @@ pub fn folder() -> Result<PathBuf> {
     if !own.as_os_str().eq_ignore_ascii_case(right.as_os_str()) {
         return Err(format!("it runs from {}, not from {}", own.display(), right.display()));
     }
-    Ok(right.join("Data"))
+    Ok(exe)
 }
 
 fn open(path: &Path, rights: u32, how: FILE_CREATION_DISPOSITION, flags: FILE_FLAGS_AND_ATTRIBUTES, access: Option<&Access>) -> windows::core::Result<Handle> {

@@ -46,7 +46,8 @@ $userSid = (Get-LocalUser glidetest).SID.Value
 # As the MSI will set them up.
 sc.exe create GlideSecure binPath= "`"$program\glide-secure.exe`" --service" start= demand | Out-Null
 sc.exe sidtype GlideSecure unrestricted | Out-Null
-sc.exe privs GlideSecure SeTcbPrivilege/SeChangeNotifyPrivilege | Out-Null
+# The last two are for the programs that it starts in the user's session.
+sc.exe privs GlideSecure SeTcbPrivilege/SeChangeNotifyPrivilege/SeAssignPrimaryTokenPrivilege/SeIncreaseQuotaPrivilege | Out-Null
 sc.exe create GlideSecureBroker binPath= "`"$program\glide-secure.exe`" --broker" obj= 'NT SERVICE\GlideSecureBroker' start= demand depend= GlideSecure | Out-Null
 sc.exe sidtype GlideSecureBroker restricted | Out-Null
 sc.exe privs GlideSecureBroker SeChangeNotifyPrivilege | Out-Null
@@ -130,6 +131,8 @@ function Suspend-It([int]$Id) {
 }
 function Resume-It($Handle) { if ([Win.Nt]::NtResumeProcess($Handle) -ne 0) { throw "can't resume it" } }
 # Not from WMI: that asks the service itself, which takes minutes while a service hangs.
+# What the service started in the user's session.
+function Get-Helper { , @(Get-Process glide-secure -ErrorAction SilentlyContinue | Where-Object SessionId -ne 0) }
 function Get-ServicePid([string]$Name) { [int][regex]::Match((sc.exe queryex $Name) -join "`n", 'PID\s+: (\d+)').Groups[1].Value }
 
 try {
@@ -164,7 +167,7 @@ try {
     $r = Probe admin 'token', (Get-ServicePid GlideSecureBroker)
     Check 'rights of the broker' ($r[0] -eq "account $brokerSid" -and $r[1] -eq 'privileges SeChangeNotifyPrivilege' -and $r[2] -match '^restricting SIDs [1-9]') $r
     $r = Probe admin 'token', (Get-ServicePid GlideSecure)
-    Check 'rights of the service' ($r[0] -eq 'account S-1-5-18' -and (($r[1] -split ' ' | Select-Object -Skip 1 | Sort-Object) -join ' ') -eq 'SeChangeNotifyPrivilege SeTcbPrivilege') $r
+    Check 'rights of the service' ($r[0] -eq 'account S-1-5-18' -and (($r[1] -split ' ' | Select-Object -Skip 1 | Sort-Object) -join ' ') -eq 'SeAssignPrimaryTokenPrivilege SeChangeNotifyPrivilege SeIncreaseQuotaPrivilege SeTcbPrivilege') $r
     foreach ($s in 'GlideSecure', 'GlideSecureBroker') {
         $r = Probe user 'process', (Get-ServicePid $s)
         Check "a user and the process of $s" ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
@@ -285,9 +288,17 @@ try {
             Check 'the machine policy forbids' (Wait-For { (Peek-Probe $v) -match 'screen Prompt None Policy' }) (Peek-Probe $v)
             Remove-Item 'HKLM:\SOFTWARE\Policies\Glide'
         }
-        Start-Sleep 1
+        if ($secure) {
+            Start-Sleep 3
+            $h = Get-Helper
+            Check 'one helper, in the session at the screen' ($h.Count -eq 1 -and $h[0].SessionId -eq (Get-Process -Id $PID).SessionId) @($h | ForEach-Object { "$($_.Id) in $($_.SessionId)" })
+            Check 'the prompt stays closed: no picture, no input' ((Peek-Probe $v)[-1] -match 'screen Prompt None' -and -not ((Peek-Probe $v) -match 'frame')) (Peek-Probe $v)
+        } else {
+            Check 'a prompt on the normal desktop is part of the desktop' ((Wait-For { (Peek-Probe $v)[-1] -match 'screen Desktop' }) -and (Get-Process consent -ErrorAction SilentlyContinue)) (Peek-Probe $v)
+        }
         taskkill.exe /f /im consent.exe | Out-Null
         Check 'the desktop is back after the prompt' (Wait-For { (Peek-Probe $v)[-1] -match 'screen Desktop' }) (Peek-Probe $v)
+        Check 'and the helper is gone' (Wait-For { -not (Get-Helper).Count } 5)
         $v.Process.Kill(); if (-not $asker.HasExited) { $asker.Kill() }
     }
 
@@ -431,19 +442,73 @@ try {
     Start-Session
     Check 'signing in again opens one' (Wait-For { (Probe there 'status')[0] -like 'list:*' })
 
+    # ---- the program that presses a key at the clock ----
+
+    # These machines draw the clock on the sign-in screen, where nobody has to press anything. So the probe calls
+    # what the service calls, as SYSTEM and from its folder, and is started in the place of that program.
+    Copy-Item "$work\secure-probe.exe" $program
+    Remove-Item "$work\key.txt" -ErrorAction SilentlyContinue
+    $out = "$work\press.txt"
+    $a = New-ScheduledTaskAction -Execute "$program\secure-probe.exe" -Argument "$out press $((Get-Process -Id $PID).SessionId)"
+    Register-ScheduledTask glidepress -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
+    Start-ScheduledTask glidepress
+    $null = Wait-For { (Test-Path $out) -and (Get-Content $out) -contains 'done' }
+    $left = @(Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object Path -like "$program\*")
+    Unregister-ScheduledTask glidepress -Confirm:$false
+    $r = @(Get-Content $out)
+    $k = @(Get-Content "$work\key.txt" -ErrorAction SilentlyContinue)
+    Check 'the program for the key starts by its full path' ($r -contains 'press: allowed' -and $k -contains "path $program\secure-probe.exe") ($r + $k)
+    Check 'as the user at the screen, without the rights of an administrator' ($k -contains "account $admin" -and $k -contains 'elevated 0, administrator 0, level 0x2000')
+    Check 'it is handed no handles down' ($r -contains 'a handle to hand down: true' -and $k -contains 'handed down: false')
+    Check 'it starts nothing itself' ($k -contains 'starts another program: false')
+    $ms = [int][regex]::Match($r -join "`n", 'ms (\d+)').Groups[1].Value
+    Check 'it is ended when it takes too long' ($ms -ge 1400 -and $ms -le 4000 -and -not $left.Count -and $k -notcontains 'still there') "$ms ms, left: $($left.Count)"
+    Remove-Item "$program\secure-probe.exe"
+
     # ---- the lock screen, last: nobody can unlock it here ----
 
     Stop-Both
-    $list = @{ version = 1; viewers = @(, (& $line $one $admin 1)) } | ConvertTo-Json -Depth 4
+    $no = & $line $two $admin 2
+    $no.lock = $false
+    $list = @{ version = 1; viewers = @((& $line $one $admin 1), $no) } | ConvertTo-Json -Depth 4
     [IO.File]::WriteAllText("$data\viewers.json", $list)
     Start-Both
-    $v = Start-Probe admin 'viewer', '1', '14'
+    New-Item -ItemType Directory "$work\pics" | Out-Null
+    $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     $null = Wait-For { (Peek-Probe $v) -match 'Desktop' }
+    Check 'no helper at the desktop' (-not (Get-Helper).Count)
+    $shown = { @((Peek-Probe $v) -match ' screen ')[-1] -match 'screen Lock See None' }
     rundll32.exe user32.dll,LockWorkStation
-    $r = Read-Probe $v
-    $screens = @($r -match 'screen')
-    $locked = ($screens | Select-String 'screen Lock None None' | Select-Object -First 1)
-    Check 'locking is noticed, and the desktop never comes back' ($locked -and -not (@($screens | Select-Object -Skip $locked.LineNumber) -match 'Desktop')) $r
+    $good = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
+    $r = Peek-Probe $v
+    $screens = @($r -match ' screen ' -replace '^\d+ ')
+    # Server has its clock on the sign-in screen itself, so there is a picture of it at once.
+    Check 'locking is noticed at once, and then the lock screen is shown, without input' ($good -and ($screens -join ', ') -match 'screen Desktop Control None, screen Lock None None, screen Lock See None$') $r
+    $first = [IO.File]::Open("$work\pics\1.h264", 'Open', 'Read', 'ReadWrite'); $b = [byte[]]::new(64); $null = $first.Read($b, 0, 64); $first.Dispose()
+    Check 'the first picture is a whole one, with everything a decoder needs' ("$b" -match '^0 0 0 1 (9 \d+ 0 0 0 1 )?(39|103) ' -and @($r -match 'frame')[0] -match 'frame 1 of .* whole$') "$b"
+    $h = (Get-Helper)[0]
+    $r = Probe admin 'token', $h.Id
+    Check 'rights of the helper' ($r[0] -eq 'account S-1-5-18' -and $r[1] -eq 'privileges SeChangeNotifyPrivilege') $r
+    $r = Probe user 'process', $h.Id
+    Check 'a user and the process of the helper' ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
+    $r = Probe admin 'memory', (Get-ServicePid GlideSecureBroker)
+    Check 'the broker can read the pictures, and not write there' ($r.Count -eq 2 -and $r[0] -eq 'the memory: 0x2, made with 0x2' -and $r[1] -like 'write: refused*') $r
+    $null = Suspend-It $h.Id
+    Check 'a helper that hangs: what it saw soon counts no more' (Wait-For { @((Peek-Probe $v) -match ' screen ')[-1] -match 'screen Lock None None' } 4) (Peek-Probe $v)
+    Check 'and another one takes its place' (Wait-For { (& $shown) -and (Get-Helper).Count -eq 1 -and (Get-Helper)[0].Id -ne $h.Id }) (Peek-Probe $v)
+    $h = (Get-Helper)[0]
+    taskkill.exe /f /pid $h.Id | Out-Null
+    Check 'the same when it was killed' ((Wait-For { (Get-Helper).Count -eq 1 -and (Get-Helper)[0].Id -ne $h.Id }) -and (Wait-For $shown)) (Peek-Probe $v)
+    # The sign-in screen covers everything, but a second viewer without permission must not get it.
+    $v2 = Start-Probe admin 'viewer', '2', '6', "$work\pics"
+    $r = Read-Probe $v2
+    Check 'a viewer that is not allowed to see the lock screen' (($r -match 'screen Lock None NotAllowed') -and -not ($r -match 'See|frame')) $r
+    $null = $v.Process.WaitForExit(5000)
+    $r = Peek-Probe $v
+    $locked = ($r | Select-String 'screen Lock' | Select-Object -First 1)
+    Check 'the desktop never came back' ($locked -and -not (@($r | Select-Object -Skip $locked.LineNumber) -match 'Desktop')) $r
+    if (-not $v.Process.HasExited) { $v.Process.Kill() }
+    Check 'without a viewer there is no helper' (Wait-For { -not (Get-Helper).Count } 5)
 }
 catch { $problems.Add("$_"); "$_"; $_.ScriptStackTrace }
 Show-Log

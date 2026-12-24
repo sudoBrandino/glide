@@ -9,6 +9,9 @@ fn main() {}
 #[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--key"] {
+        return probe::key();
+    }
     let (out, rest) = args.split_first().expect("OUT COMMAND");
     probe::OUT.set(std::fs::File::create(out).unwrap()).unwrap();
     std::panic::set_hook(Box::new(|p| {
@@ -24,9 +27,12 @@ mod probe {
     use glide::crypto::{Opener, Sealer};
     use glide::handshake::{identity_public, ViewerHandshake, HOST_PREAMBLE_LEN};
     use glide::secure::pipe_a::{Answer, Ask, Reader, PLACES};
+    use glide::secure::picture::MEMORY;
     use glide::secure::pipe_b::ToService;
     use glide::secure::store::List;
     use glide::secure::win::io::{find, who, Access, Conn, Handle, Stop};
+    use glide::secure::watch::PastClock;
+    use glide::secure::win::start::past_the_clock;
     use glide::secure::win::{BROKER_SID, PIPE_A, PIPE_CLIENT, SYSTEM_SID};
     use glide::secure::wire::{ToBroker, ToViewer};
     use glide::secure::SECURE;
@@ -34,9 +40,10 @@ mod probe {
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE};
+    use windows::Win32::Foundation::{SetHandleInformation, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT};
     use windows::Win32::Security::*;
     use windows::Win32::Storage::FileSystem::*;
+    use windows::Win32::System::Memory::{VirtualProtectEx, VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_MAPPED, PAGE_PROTECTION_FLAGS, PAGE_READWRITE};
     use windows::Win32::System::Threading::*;
     use x25519_dalek::StaticSecret;
 
@@ -73,7 +80,9 @@ mod probe {
             ["public", n] => say(hex(&public(n))),
             // Reads a list as the services do.
             ["list", file] => say(format!("{:?}", List::decode(&std::fs::read(file).unwrap()))),
-            ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap()),
+            ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap(), None),
+            // Writes the pictures to FOLDER, and asks for the sign-in field when a file `ask` is there.
+            ["viewer", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder)),
             ["status"] => ask(Ask::Status),
             ["remove", n] => ask(Ask::Remove(public(n))),
             ["remove-all"] => ask(Ask::RemoveAll),
@@ -98,7 +107,10 @@ mod probe {
             ["hold", seconds] => hold(seconds.parse().unwrap()),
             ["token", pid] => token(pid.parse().unwrap()),
             ["process", pid] => process(pid.parse().unwrap()),
+            ["memory", pid] => memory(pid.parse().unwrap()),
             ["file", path] => file(path),
+            // As SYSTEM, from the services' folder: starts this program as the one that presses the key at the clock.
+            ["press", session] => press(session.parse().unwrap()),
             _ => panic!("{args:?}?"),
         }
     }
@@ -177,14 +189,14 @@ mod probe {
     }
 
     /// A Mac: the whole inner connection. It says what the broker tells it, with the time in ms.
-    fn viewer(n: &str, seconds: u64) {
+    fn viewer(n: &str, seconds: u64, folder: Option<&str>) {
         let (c, start) = (find().unwrap(), Instant::now());
         let send = |b: &[u8]| c.write(&Ask::Data(b.to_vec()).encode(), SHORT).is_ok();
         c.write(&Ask::Carry.encode(), SHORT).unwrap();
         let mut hs = Some(ViewerHandshake::with_suite(&SECURE, secret(n), &format!("Mac {n}"), None, None));
         send(&hs.as_mut().unwrap().first_flight());
         let mut keys: Option<(Opener, Sealer)> = None;
-        let mut data = vec![];
+        let (mut data, mut stream) = (vec![], None::<std::fs::File>);
         answers(&c, Duration::from_secs(8), |a| {
             let Answer::Data(d) = a else {
                 say(format!("{} {a:?}", start.elapsed().as_millis()));
@@ -211,8 +223,21 @@ mod probe {
                 match ToViewer::decode(&m).unwrap() {
                     ToViewer::Challenge(ch) => drop(send(&sealer.seal(&ToBroker::Alive(ch).encode()))),
                     ToViewer::Screen(s) => say(format!("{} screen {:?} {:?} {:?}", start.elapsed().as_millis(), s.kind, s.access, s.why)),
+                    ToViewer::Frame { prompt, frame_id, keyframe, data } => {
+                        say(format!("{} frame {frame_id} of {prompt:x}: {} bytes{}", start.elapsed().as_millis(), data.len(), if keyframe { ", whole" } else { "" }));
+                        if let (true, Some(f)) = (keyframe, folder) {
+                            stream = Some(std::fs::File::create(format!("{f}\\{frame_id}.h264")).unwrap());
+                        }
+                        if let Some(f) = &mut stream {
+                            f.write_all(&data).unwrap();
+                        }
+                    }
                     m => say(format!("{} {m:?}", start.elapsed().as_millis())),
                 }
+            }
+            if folder.is_some_and(|f| std::fs::remove_file(format!("{f}\\ask")).is_ok()) {
+                say(format!("{} asks for the sign-in field", start.elapsed().as_millis()));
+                send(&sealer.seal(&ToBroker::ShowSignIn.encode()));
             }
             start.elapsed().as_secs() < seconds
         });
@@ -372,6 +397,82 @@ mod probe {
         ] {
             result(what, unsafe { OpenProcess(rights, false, pid) }.map(Handle));
         }
+    }
+
+    /// What the broker's process can do with the memory that the pictures are in: it has a view of it and no handle.
+    /// A view can get more rights only if the handle that it was made with had them. For an administrator who may
+    /// look into other programs.
+    fn memory(pid: u32) {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlAdjustPrivilege(privilege: u32, on: u8, thread: u8, was: *mut u8) -> i32;
+        }
+        let (mut was, mut at) = (0, 0usize);
+        unsafe {
+            // SeDebugPrivilege.
+            assert_eq!(RtlAdjustPrivilege(20, 1, 0, &mut was), 0);
+            let p = Handle(OpenProcess(PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, false, pid).unwrap());
+            let mut m = MEMORY_BASIC_INFORMATION::default();
+            while VirtualQueryEx(p.0, Some(at as *const _), &mut m, size_of_val(&m)) != 0 {
+                if m.Type == MEM_MAPPED && m.RegionSize == MEMORY {
+                    say(format!("the memory: {:#x}, made with {:#x}", m.Protect.0, m.AllocationProtect.0));
+                    let mut old = PAGE_PROTECTION_FLAGS::default();
+                    result("write", VirtualProtectEx(p.0, m.BaseAddress, 4096, PAGE_READWRITE, &mut old));
+                }
+                at = m.BaseAddress as usize + m.RegionSize;
+            }
+        }
+    }
+
+    const KEY: &str = r"C:\secure-probe\key.txt";
+    const MARK: &str = r"C:\secure-probe\mark.txt";
+
+    fn press(session: u32) {
+        let mark = std::fs::File::create(MARK).unwrap();
+        let handle = HANDLE(std::os::windows::io::AsRawHandle::as_raw_handle(&mark));
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }.unwrap();
+        // To know that the search finds one.
+        say(format!("a handle to hand down: {}", marked()));
+        let start = Instant::now();
+        result("press", past_the_clock(session, PastClock::AnyKey).map_err(|e| windows::core::Error::new(windows::core::HRESULT(-1), e)));
+        say(format!("ms {}", start.elapsed().as_millis()));
+    }
+
+    /// Has this process a handle to the file MARK?
+    fn marked() -> bool {
+        (4..0x4000).step_by(4).map(|n| HANDLE(n as *mut _)).any(|h| {
+            let mut name = [0u16; 260];
+            let n = unsafe { if GetFileType(h) == FILE_TYPE_DISK { GetFinalPathNameByHandleW(h, &mut name, GETFINALPATHNAMEBYHANDLE_FLAGS(0)) } else { 0 } };
+            String::from_utf16_lossy(&name[..(n as usize).min(260)]).ends_with(MARK)
+        })
+    }
+
+    /// In the place of the program that presses the key: what was it given? It stays until it is ended.
+    pub fn key() {
+        // Before it opens anything itself.
+        let marked = marked();
+        OUT.set(std::fs::File::create(KEY).unwrap()).unwrap();
+        say(format!("path {}", std::env::current_exe().unwrap().display()));
+        say(format!("handed down: {marked}"));
+        token(std::process::id());
+        unsafe {
+            let mut t = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).unwrap();
+            let (t, mut elevated, mut buf, mut n) = (Handle(t), TOKEN_ELEVATION::default(), [0u64; 16], 0);
+            GetTokenInformation(t.0, TokenElevation, Some((&raw mut elevated).cast()), 4, &mut n).unwrap();
+            GetTokenInformation(t.0, TokenIntegrityLevel, Some(buf.as_mut_ptr().cast()), 128, &mut n).unwrap();
+            let label = (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let level = *GetSidSubAuthority(label, *GetSidSubAuthorityCount(label) as u32 - 1);
+            let (mut sid, mut len, mut admin) = ([0u64; 9], 72, windows::core::BOOL(1));
+            let sid = PSID(sid.as_mut_ptr().cast());
+            CreateWellKnownSid(WinBuiltinAdministratorsSid, None, Some(sid), &mut len).unwrap();
+            CheckTokenMembership(None, sid, &mut admin).unwrap();
+            say(format!("elevated {}, administrator {}, level {level:#x}", elevated.TokenIsElevated, admin.0));
+        }
+        say(format!("starts another program: {}", std::process::Command::new(r"C:\Windows\System32\whoami.exe").status().is_ok()));
+        say("done");
+        std::thread::sleep(Duration::from_secs(60));
+        say("still there");
     }
 
     fn file(path: &str) {
