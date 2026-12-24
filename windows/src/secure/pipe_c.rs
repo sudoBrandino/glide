@@ -76,7 +76,7 @@ pub enum Closed {
     TimedOut = 8,
     /// Something that is neither the window nor Windows' own Ctrl+Alt+Del screen was on the screen.
     Covered = 9,
-    /// The codes weren't confirmed, or the list couldn't be written, while the window wasn't on the screen.
+    /// The codes weren't confirmed, or the list couldn't be written, after something else was on the screen.
     NotConfirmed = 10,
     NotSaved = 11,
     /// The window wanted that.

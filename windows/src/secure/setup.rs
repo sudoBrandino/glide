@@ -65,6 +65,9 @@ struct Window {
     away: Option<Away>,
     /// When the helper last saw Windows' own desktop, before the window says that it isn't there any more.
     own: Option<Tick>,
+    /// Something else was on the screen while codes were compared. Then no other computer may ask any more: what was there can
+    /// have shown a code for that.
+    was_away: bool,
 }
 
 struct Away {
@@ -100,7 +103,7 @@ pub struct Setup {
 impl Setup {
     /// A window of an administrator, in this session with this account. `label` is what the person calls the account.
     pub fn open(&mut self, session: Session, account: &str, label: &str, by: &str, list: &List, now: Tick) {
-        self.window = Some(Window { session, account: account.into(), by: by.into(), attempt: None, failed: 0, idle: now, away: None, own: None });
+        self.window = Some(Window { session, account: account.into(), by: by.into(), attempt: None, failed: 0, idle: now, away: None, own: None, was_away: false });
         // Whoever is allowed already could connect again as soon as the services were on.
         let mine = list.of(account).count();
         self.to_window = vec![ToWindow::Ready { account: Text::new(label), mine: mine as u32, others: (list.count() - mine) as u32 }];
@@ -163,6 +166,7 @@ impl Setup {
             (None, true) => false,
             (None, false) => {
                 let own = w.own.is_some_and(|t| now.saturating_sub(t) <= EARLIER);
+                w.was_away = true;
                 w.away = Some(Away { since: now, seen: now, own, foreign: None, first: false });
                 !compares
             }
@@ -340,8 +344,7 @@ impl Setup {
         let Some(w) = &mut self.window else { return };
         let Some(a) = w.attempt.take() else { return };
         (w.failed, w.idle) = (w.failed + 1, now);
-        // Another one could ask while nobody sees the window.
-        let away = w.away.is_some().then(|| w.by.clone());
+        let away = w.was_away.then(|| w.by.clone());
         self.to_window.push(ToWindow::Failed { n: a.n, why });
         // The broker counts too. This one counts for a broker that somebody has taken over.
         let too_many = (w.failed >= FAILURES).then(|| format!("Set-up by {} was closed: too many attempts failed.", w.by));

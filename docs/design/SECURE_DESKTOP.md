@@ -423,8 +423,8 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
     until the service answers, and after that the service does.
   - **While the codes are compared,** the helper has to see `Winlogon` before the window is back. If it saw anything else
     before that, or for more than a second after it, or nobody could tell for ten seconds, set-up is over. If the window can
-    open the other desktop itself, it is over at once. An attempt that fails while the window isn't on the screen ends set-up:
-    otherwise another computer could ask before the person has seen that.
+    open the other desktop itself, it is over at once. Once the window was off the screen, an attempt that
+    fails ends set-up: what was there can have shown a code for another computer that asks next.
   - Space and Enter count only once both were up while the window was on the screen. Somebody can still hold one that was
     meant for what was there before.
   - The window is a process of its own. The one that made the desktop waits for it and then puts the user's desktop

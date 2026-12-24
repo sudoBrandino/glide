@@ -639,19 +639,31 @@ fn before_the_code_nothing_may_be_on_the_screen() {
     }
 }
 
-/// It fails while the person looks at the Ctrl+Alt+Del screen: no other computer can ask then before they have seen that.
+/// Something else was on the screen, and the codes weren't confirmed: no other computer can ask then, also if the window is
+/// back. A program could have shown a code for that one.
 #[test]
-fn a_failure_behind_another_screen_ends_it() {
+fn a_failure_after_another_screen_ends_it() {
+    for back in [false, true] {
+        let mut pc = Pc::new(List::default());
+        let mut v = pc.compares();
+        pc.screen(false);
+        pc.now += 100;
+        pc.sees(pc.now, OPEN);
+        if back {
+            pc.screen(true);
+        }
+        pc.confirms(&mut v, false);
+        assert_eq!(pc.told(), [failed(1, Failure::NotConfirmed), ToWindow::Closed(Closed::NotConfirmed)]);
+        assert_eq!(pc.log, [format!("Set-up by {ADMIN} was closed: it failed while the codes were compared.")]);
+        let mut other = pc.connects(6, 2, VIEWER_FLAG_PAIR_REQUEST);
+        assert_eq!((pc.hears(&mut other), pc.told(), pc.service.window()), (vec![], vec![], None));
+    }
+    // The window was there all the time: another try.
     let mut pc = Pc::new(List::default());
     let mut v = pc.compares();
-    pc.screen(false);
-    pc.now += 100;
-    pc.sees(pc.now, OPEN);
     pc.confirms(&mut v, false);
-    assert_eq!(pc.told(), [failed(1, Failure::NotConfirmed), ToWindow::Closed(Closed::NotConfirmed)]);
-    assert_eq!(pc.log, [format!("Set-up by {ADMIN} was closed: it failed while the codes were compared.")]);
-    let mut other = pc.connects(6, 2, VIEWER_FLAG_PAIR_REQUEST);
-    assert_eq!((pc.hears(&mut other), pc.told(), pc.service.window()), (vec![], vec![], None));
+    assert_eq!(pc.told(), [failed(1, Failure::NotConfirmed)]);
+    pc.asks(6, 2);
 }
 
 /// *Cancel* and the last word cross each other: what is first counts, and the window hears which one that was.
