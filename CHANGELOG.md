@@ -35,6 +35,9 @@ changed for them, not how. Delete empty subsections when the release is cut.
 - Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
 - Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
   message is no longer cut off. Both follow when you change the window's width.
+- Controlling a PC: a screen saver no longer gets in the way. Before, it ran on until somebody ended it at the
+  PC. Now it ends when you move the mouse, click or press a key. If it asks for a password, the PC is locked
+  then, as always.
 - Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold
   up the installation.
 
