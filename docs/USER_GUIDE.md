@@ -11,6 +11,7 @@ direction, a Mac controlling a PC, is a preview with its own page:
 - [Pairing and security](#security)
 - [The Mac's menu bar, settings and display mode](#host-menu-bar-and-display-mode)
 - [The Windows viewer](#the-windows-viewer)
+- [Wake, lock, restart and hide the screen](#wake-lock-restart-and-hide-the-screen)
 - [File transfer](#file-transfer)
 - [Which side connects](#network-model)
 - [Mac permissions, configuration file and flags](#mac-reference)
@@ -62,7 +63,7 @@ info row.
 key remapping, full screen, Tailscale preference, session shortcuts and the log (General); *Allow
 this computer to be controlled*, its status, permissions, addresses, Tailscale, paired viewers with
 Pair New Viewer… and the setup checklist (This Computer); display mode and virtual display
-(Display); clipboard, audio and file transfer with the received-files folder (Sharing); and the
+(Display); clipboard, audio, power commands, hiding the screen and file transfer with the received-files folder (Sharing); and the
 PC's address for reverse connect, listening, Tailscale-only, the config folder and Reset Settings,
 which keeps paired viewers, this Mac's key and the switch (Advanced).
 `glide-host --settings-preview OUT.png --tab NAME` renders a tab without a server.
@@ -94,6 +95,64 @@ Glide.exe --viewer --connection "Studio Mac"  :: use a saved connection (and mak
 
 See [`windows/README.md`](../windows/README.md) for every flag, `--probe`, `--bench` and the test
 hooks.
+
+## Wake, lock, restart and hide the screen
+
+This works the same way from a Mac, a Windows PC and a Linux computer, and for all three as the computer being
+controlled. Both need the same recent version of Glide. A view-only session has none of it.
+
+### Wake a sleeping computer
+
+Connect as usual. If the computer doesn't answer for 2 seconds, Glide wakes it and connects as soon as it is up.
+In the computer list, **Wake** in its menu (on a Mac: the **…** button) does only the first part.
+
+Glide learns what it needs the first time you're connected, so there is nothing to set up in Glide. It works only
+in the same network, and waking is something the sleeping computer has to allow:
+
+- **Mac:** System Settings → Energy (on a MacBook: Battery → Options) → **Wake for network access**.
+- **Windows:** in the network card's properties in Device Manager, on the **Power Management** tab, allow it to wake
+  the computer.
+- **Linux:** `sudo ethtool NAME` should say `Wake-on: g` for the network card.
+- **All PCs:** many have a switch in the firmware (BIOS), often called *Wake on LAN*. After a shutdown, instead of
+  sleep, it often works only with that, or not at all.
+
+A network cable is the reliable way. Many computers can't be woken over Wi-Fi. Glide says so when it had no luck.
+
+### Lock, sleep, sign out, restart, shut down
+
+They are under **Power** in the session's menu. Sign out, restart and shut down ask you first. Programs over there
+are asked to close; one with unsaved work can stop it, and you see its question.
+
+After a restart, Glide waits up to 10 minutes and connects again by itself. That needs Glide to start there without
+help: if the disk or the account asks for a password first, somebody has to type it at the computer.
+
+A **Mac** asks once, on its own screen, whether Glide may control *loginwindow*. Allow it there, or later in System
+Settings → Privacy & Security → **Automation**. On **Linux**, only what the system allows without a password is in
+the menu.
+
+### Hide the screen
+
+**Hide the screen of …** in the session's menu makes that computer's own screens black. You still see and use
+everything. **Choose it again** to show the desktop there.
+
+Somebody at the computer can always take it back:
+
+| Computer | How to take it back there | What it can't hide or stop |
+|---|---|---|
+| Mac | Esc or a double-click | The mouse pointer can stay visible |
+| Windows (10 version 2004 or later) | Esc or a double-click, or touching the screen | The Start menu, notifications, administrator prompts and the on-screen keyboard show above the black. While a program that runs as administrator is in front, the keyboard and mouse there work, too |
+| Linux with Hyprland or Sway | Any key, or moving the mouse | The black can't show a text. While you type or move the mouse yourself, use at the computer isn't noticed until you pause for a moment. Not on GNOME or KDE |
+
+Taking it back locks the computer first, so whoever does it has to sign in. The same happens when your connection
+ends, unless you are back within 10 seconds, and when Glide quits or crashes there. A computer without a password,
+or a Linux computer without a screen locker (hyprlock, swaylock), can't be protected that way: Glide tells you
+before it starts.
+
+### Turn it off
+
+On the computer being controlled: **Settings → Sharing** on a Mac, **This computer** in Glide's settings on Windows,
+`~/.config/glide/host.json` on Linux. There is one switch for the power commands and waking, and one for hiding the
+screen. Both apply at once.
 
 ## File transfer
 
@@ -223,10 +282,12 @@ only takes effect after the host restarts. The LaunchAgent restarts it on its ow
 | `files` | File transfer: `enabled`, `receive`, `downloadDir` (see *File transfer* above) |
 | `tailscale` | `{"preferTailscale": true, "bindOnly": false}`. `preferTailscale` lists and dials Tailscale addresses first; `bindOnly: true` accepts connections only on this Mac's Tailscale addresses (`--tailscale-only`; see docs/TAILSCALE.md) |
 | `udp` | `{"enabled": true}`. Video over UDP on port 7420, with TCP as the fallback. `false` keeps everything on TCP |
+| `power` | `{"enabled": true}`. `false`: viewers can't lock, sleep, sign out, restart or shut down this Mac, and aren't told how to wake it |
+| `privacyScreen` | `{"enabled": true}`. `false`: viewers can't make this Mac's screens black |
 | `securityKeys` | `{"enabled": false}`. Experimental: `true` lets a connected PC lend this Mac its SSH agent (the keys of a YubiKey plugged into the PC), once the PC turns it on for the session. Settings → Sharing → *Let a connected PC lend its security keys (SSH)*; see docs/SECURITY_KEYS.md, *Using SSH agent forwarding* |
 
 Every key is optional, and **Settings…** in the menu bar (⌘,) edits all of them except the v1
-leftovers. Display mode, turning the virtual display on or off, `securityKeys` and the login item apply at
+leftovers. Display mode, turning the virtual display on or off, `power`, `privacyScreen`, `securityKeys` and the login item apply at
 once; clipboard, audio, file transfer and the virtual display's `whenMonitorAttached` and
 `makeMain` apply from the next connection; `listen` after a restart.
 

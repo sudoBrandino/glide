@@ -21,6 +21,8 @@ is no Glide account.
 | What | Sent to | When | How to stop it |
 |---|---|---|---|
 | Screen video, the sound the computer plays, cursor, clipboard (if on), files you transfer | the viewer you paired | while a session runs | end the session, or quit Glide |
+| The addresses of the computer's network cards, so that the other one can wake it later | the viewer you paired | when a session starts | turn off the power commands (Mac: Settings → Sharing; Windows: This computer) |
+| Wake packets with the address of the network card | your own network, for every device in it to see | when you press **Wake**, or connect to a computer that doesn't answer | don't connect |
 | Keyboard and mouse input, clipboard (if on), files you transfer, the viewer's screen size | the host you connect to | while a session runs | disconnect |
 | The handshake: public keys and the viewer's name. The 6-digit code you compare is worked out on each computer, not sent | the other computer | when you connect or pair | don't connect |
 | A plain TCP connection attempt, no data | the address you typed | when you press **Test** | don't press Test |
@@ -110,6 +112,10 @@ Mac, `%APPDATA%\Glide` on Windows) and logs (`~/Library/Logs/glide-host.log`,
 Microsoft Store version keeps its files in its own app folder, which Windows removes with the app).
 Glide never uploads logs.
 
+For each computer you have paired with, the settings also hold the hardware (MAC) and IP addresses of its network
+cards, to wake it. They are deleted when you remove the computer or its pairing, and never stored for sessions through
+Glide Cloud.
+
 Logs hold connection events with the other computers' names, addresses and key fingerprints, the names
 of displays and sound devices, the folders Glide itself uses, and in managed mode the
 address of the organization's Glide Cloud and the name and user ID of the person who connects. For a file
@@ -149,6 +155,9 @@ Glide changes your system's configuration only as part of something you choose. 
 | `install.ps1`: the same allow rules, scoped to Glide's ports, plus, if Tailscale is on a Public network, a *(Tailscale)* rule limited to the Tailscale adapter and tailnet addresses. It removes the program's Block rules and its earlier rules of the same name, and inbound rules for a same-named Glide exe in another folder (an older copy, or a second installation) | you answer yes | it asks first, then UAC |
 | Removes the "downloaded from the internet" mark from Glide's own files (macOS quarantine flag, Windows Mark of the Web) | `install.sh`, the Homebrew cask and `install.ps1`, as they install | documented in [INSTALL.md](INSTALL.md); no separate prompt |
 | A virtual display and display mode changes (Mac host) | during a session | on by default; the virtual display goes about 10 seconds after the session ends (on a Mac with no monitor it stays, as the only display, and you can choose to keep it always). The monitor's own mode is put back unless you chose to keep it. See [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md) |
+| Makes the computer's own screens black and, on a Mac or PC, ignores its keyboard and mouse | the person who controls it chooses that in the session | the black screen says so, and how to end it (not on Linux, where it can't show text). It ends with the session, and the computer locks |
+| Locks, puts to sleep, signs out, restarts or shuts down the computer | the person who controls it chooses that in the session | that person is asked first, except for lock and sleep |
+| Permission to control *loginwindow* (Mac, Automation) | the first sign-out, restart or shutdown from a session | macOS's own permission prompt |
 | Keeps the Mac awake while the host runs, and its display on during a session | while the host runs | listed in `pmset -g assertions` |
 
 The MSI, which administrators use to deploy Glide with Intune, ConfigMgr or Group Policy, has no

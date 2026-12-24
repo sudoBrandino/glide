@@ -2839,7 +2839,8 @@ somebody changes a setting on the host. The latest one counts.
 
 - `actions`: one bit per action. `0` lock, `1` sleep, `2` sign out, `3` restart, `4` shut down. The number of the
   bit is also the `action` in the other messages. The host sets only bits that work there without a question at the
-  computer.
+  computer. The exception is a Mac: macOS asks once, the first time a viewer wants to sign out, restart or shut
+  down, whether Glide may do that. Until somebody allows it, the answer is status 4.
 - `flags`: bit 0: the viewer can use the lock screen (§3.7), so it can unlock what it locked.
 - `privacy`: bit 0: the host can hide its screen (§12.4). Bit 1: its own keyboard and mouse are ignored meanwhile.
   Bit 2: some parts of the system can still show on it. Bit 3: any use of its keyboard or mouse ends it.
@@ -2945,7 +2946,7 @@ behind the black is unlocked, so only the viewer who hid it gets it back unlocke
 | host | how | limits |
 |----|----|----|
 | Mac | a black window above everything, left out of the capture. An event tap ignores the Mac's own keyboard and mouse | the pointer stays visible. While a password field has the keyboard, macOS hides key presses from Glide: they reach that field, and only the double-click is a way out |
-| Windows 10 (2004) and newer | a black window above everything, left out of the capture. Input hooks ignore the PC's own keyboard and mouse; using a touch screen or a pen takes it back, like Esc | Windows draws the Start menu, notifications and administrator prompts above every normal window: they can show (bit 2). While an app that runs as administrator is in front, Windows keeps the hooks from seeing the keys. Ctrl+Alt+Del always works |
+| Windows 10 (2004) and newer | a black window above everything, left out of the capture. Input hooks ignore the PC's own keyboard and mouse; using a touch screen or a pen takes it back, like Esc | Windows draws the Start menu, notifications, administrator prompts and its on-screen keyboard above every normal window: they can show (bit 2). While an app that runs as administrator is in front, Windows keeps the hooks from seeing the keys. Ctrl+Alt+Del always works |
 | Linux with `wlr-gamma-control` and `ext-idle-notify` (Hyprland, Sway) | black color tables in the graphics card, which captures don't contain | ignoring the keyboard and mouse needs rights Glide doesn't have: any use is the way out (bit 3). A black color table can't show text. Locking needs a screen locker, such as hyprlock or swaylock |
 
 Left out: older Windows, where the cover would also be black for the viewer; turning the monitor off through its cable,

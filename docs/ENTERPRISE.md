@@ -263,7 +263,9 @@ The host's offer (§6.4) and the `POST /v1/sessions` response carry the same **p
 ```
 
 - `control: false` = view only: the host drops all input messages and refuses the viewer's file
-  offers and clipboard pushes.
+  offers and clipboard pushes. The power commands and the privacy screen need `control`, too
+  ([PROTOCOL.md](PROTOCOL.md) §12.5). A managed session never learns the host's network cards, so it can't
+  wake it.
 - `clipboard`, `files`: `"both"`, `"to_host"`, `"to_viewer"` or `"off"`, from the data's point of
   view (`to_host` = viewer → host). Each side enforces both what it sends and what it accepts, so
   a modified peer can't get around the other side's check.

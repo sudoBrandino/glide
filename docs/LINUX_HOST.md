@@ -91,6 +91,19 @@ connection as the picture:
   `systemctl --user try-restart glide-host`: `"files": {"enabled": false}`, `"files": {"receive": false}` to
   send only, `"files": {"downloadDir": "~/Received"}`.
 
+### Power and hiding the screen
+
+The computer that controls this PC can lock it, put it to sleep, log out, restart and shut it down, and make its
+monitors black while it works here. [How that works](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) is the same
+for every computer. On Linux:
+
+- Only what the system allows without a password is offered. Locking needs hyprlock or swaylock.
+- Hiding the screen needs Hyprland, Sway or another desktop with `wlr-gamma-control` and `ext-idle-notify`. Any key
+  or mouse movement at this PC takes it back and locks it. A black monitor can't show a text that says so. While a
+  color filter such as hyprsunset runs, it can't start: only one program can use the monitors' color tables.
+- To turn it off, set `"power": {"enabled": false}` or `"privacyScreen": {"enabled": false}` in
+  `~/.config/glide/host.json`. Both apply at once.
+
 ## Control another computer
 
 This needs Glide 0.9.8 or later on this PC. Allow it on the other computer first: in Glide's settings on a
@@ -174,7 +187,7 @@ The firewall rules stay. `sudo ufw status numbered` lists them with the comment 
 When this PC is controlled:
 
 - **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound, choosing which monitor the
-  other computer sees, and showing it that the PC is locked.
+  other computer sees, showing it that the PC is locked, power commands, and hiding this PC's screen.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
   text mode, GNOME, KDE and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
@@ -186,7 +199,7 @@ When this PC is controlled:
 When it controls another computer:
 
 - **Works:** picture, keyboard, mouse and cursor, sound, clipboard, files, choosing the display, full screen,
-  reconnecting by itself, and saying so while the other computer shows its lock screen or a prompt that can't be
+  reconnecting by itself, waking a computer that sleeps, power commands, hiding its screen, and saying so while the other computer shows its lock screen or a prompt that can't be
   answered from here.
 - **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
   Without that, the processor does it, and Glide asks for at most 1920 pixels across and 60 frames a second.
