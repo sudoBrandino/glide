@@ -305,12 +305,32 @@ mod probe {
         };
         let ((w, h, old), (w2, h2, new)) = (read(start), read(*files.last().unwrap()));
         assert_eq!((w, h), (w2, h2));
+        assert!(old.len() > (from - start) as usize, "picture {from}: only {} from {start} on", old.len());
         let (a, b) = (&old[(from - start) as usize], new.last().unwrap());
         let (mut n, mut l, mut t, mut r, mut u) = (0, w, h, 0, 0);
         for i in (0..w * h).filter(|i| a[*i].abs_diff(b[*i]) > 40) {
             (n, l, t, r, u) = (n + 1, l.min(i % w), t.min(i / w), r.max(i % w), u.max(i / w));
         }
         say(format!("{n} pixels differ, from {l},{t} to {r},{u} of {w}x{h}, {} pictures since", old.len() - 1 - (from - start) as usize + if start == *files.last().unwrap() { 0 } else { new.len() }));
+    }
+
+    /// The pictures of a stream one by one, each with what belongs before it. The decoder wants them like that.
+    fn pictures_in(data: &[u8]) -> Vec<&[u8]> {
+        let starts: Vec<usize> = data.windows(4).enumerate().filter(|(_, w)| w[..3] == [0, 0, 1]).map(|(i, _)| i).collect();
+        let (mut all, mut begin, mut has) = (vec![], 0, false);
+        for i in starts {
+            // A part of a picture, and whether it is the first one of it. Anything else belongs to the next picture.
+            let part = matches!(data[i + 3] & 31, 1 | 5);
+            if has && (!part || data.get(i + 4).is_some_and(|b| b & 0x80 != 0)) {
+                // A longer mark has one more zero.
+                let end = if data[i - 1] == 0 { i - 1 } else { i };
+                all.push(&data[begin..end]);
+                (begin, has) = (end, false);
+            }
+            has |= part;
+        }
+        all.push(&data[begin..]);
+        all
     }
 
     /// The brightness of every picture of a stream.
@@ -340,20 +360,36 @@ mod probe {
                 }
             };
             let mut size = set()?;
-            let (sample, buffer) = (MFCreateSample()?, MFCreateMemoryBuffer(data.len() as u32)?);
-            let mut to = std::ptr::null_mut();
-            buffer.Lock(&mut to, None, None)?;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
-            buffer.Unlock()?;
-            buffer.SetCurrentLength(data.len() as u32)?;
-            sample.AddBuffer(&buffer)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            mft.ProcessInput(0, &sample, 0)?;
-            mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
-            mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
-            let mut all = vec![];
+            let (mut all, mut time) = (vec![], 0);
+            let mut left = pictures_in(data).into_iter();
+            let mut next = left.next();
             loop {
+                if let Some(data) = next {
+                    let (sample, buffer) = (MFCreateSample()?, MFCreateMemoryBuffer(data.len() as u32)?);
+                    let mut to = std::ptr::null_mut();
+                    buffer.Lock(&mut to, None, None)?;
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), to, data.len());
+                    buffer.Unlock()?;
+                    buffer.SetCurrentLength(data.len() as u32)?;
+                    sample.AddBuffer(&buffer)?;
+                    sample.SetSampleTime(time)?;
+                    sample.SetSampleDuration(1_000_000)?;
+                    match mft.ProcessInput(0, &sample, 0) {
+                        // First it wants to give something back.
+                        Err(e) if e.code() == MF_E_NOTACCEPTING => {}
+                        r => {
+                            r?;
+                            time += 1_000_000;
+                            next = left.next();
+                            if next.is_none() {
+                                mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+                                mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)?;
+                            }
+                        }
+                    }
+                }
                 let sample = MFCreateSample()?;
                 sample.AddBuffer(&MFCreateMemoryBuffer(mft.GetOutputStreamInfo(0)?.cbSize)?)?;
                 let mut out = [MFT_OUTPUT_DATA_BUFFER { pSample: std::mem::ManuallyDrop::new(Some(sample)), ..Default::default() }];
@@ -362,6 +398,7 @@ mod probe {
                 let sample = std::mem::ManuallyDrop::take(&mut o.pSample).unwrap();
                 drop(std::mem::ManuallyDrop::take(&mut o.pEvents));
                 match result {
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT && next.is_some() => continue,
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok((size.0, size.1, all)),
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                         size = set()?;
