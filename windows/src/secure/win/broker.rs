@@ -2,7 +2,7 @@
 //! without privileges, and a write-restricted token.
 
 use super::io::{Access, Conn, Stop};
-use super::{files, log, scm, Result, BROKER, BROKER_SID, INSTANCES, PIPE_A, PIPE_B, PIPE_CLIENT, SYSTEM_SID};
+use super::{files, log, scm, Result, BROKER, BROKER_SID, PIPE_A, PIPE_B, PIPE_CLIENT, SYSTEM_SID};
 use crate::secure::broker::Session;
 use crate::secure::front::{Act, Front, Pipe};
 use crate::secure::pipe_a::{IN_ALL, PER_SESSION};
@@ -23,6 +23,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const WAITING: usize = 256;
 /// A program has this long to read its last answer.
 const GRACE: Duration = Duration::from_secs(1);
+/// Windows' limit. The real ones are the front's, and nobody else can create an instance.
+const INSTANCES: u32 = 255;
 
 enum Event {
     /// The service is there and has the same version.
@@ -98,10 +100,7 @@ pub fn run() -> Result<()> {
     front.service(true);
     // Signed-in users of this PC, and not over the network. Only the broker creates instances.
     let access = Access::new(&format!("O:{BROKER_SID}G:{BROKER_SID}D:P(D;;GA;;;NU)(A;;GA;;;{BROKER_SID})(A;;{PIPE_CLIENT:#x};;;IU)S:(ML;;NW;;;ME)"))?;
-    let (first, left) = Conn::first(PIPE_A, &access, INSTANCES, BROKER_SID)?;
-    if left {
-        log(BROKER, "A program still has a connection to the broker that ran before.");
-    }
+    let first = Conn::serve(PIPE_A, &access, INSTANCES, true)?;
     {
         let tell = tell.clone();
         thread("accept", move || {
@@ -121,11 +120,7 @@ pub fn run() -> Result<()> {
         let now = Instant::now();
         let mut acts = match e {
             None => vec![],
-            Some(Event::Stop) => {
-                // Nobody keeps the name of the pipe alive.
-                programs.values().for_each(|p| p.conn.next_client());
-                return Ok(());
-            }
+            Some(Event::Stop) => return Ok(()),
             Some(Event::Failed(e)) => return Err(e),
             Some(Event::Service(c)) => {
                 // Someone deleted the key, and the service made a new one: start again with it.

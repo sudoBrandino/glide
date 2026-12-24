@@ -2,7 +2,7 @@
 //! but messages of one fixed size from it.
 
 use super::io::{Access, Conn, Stop};
-use super::{files, log, scm, wts, Result, BROKER_SID, INSTANCES, PIPE_B, SERVICE, SYSTEM_SID};
+use super::{files, log, scm, wts, Result, BROKER_SID, PIPE_B, SERVICE};
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::service::{Service, LOOK_EVERY};
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
@@ -116,11 +116,7 @@ pub fn run() -> Result<()> {
     // SYSTEM is the owner explicitly: otherwise it would be the administrators. The broker checks it.
     let access = Access::new(&format!("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;{:#x};;;{BROKER_SID})", super::PIPE_CLIENT))?;
     // The one instance is never closed, so the name can't be taken while the service runs.
-    let (pipe, left) = Conn::first(PIPE_B, &access, INSTANCES, SYSTEM_SID)?;
-    if left {
-        log(SERVICE, "A program still has a connection to the service that ran before.");
-    }
-    let pipe = Arc::new(pipe);
+    let pipe = Arc::new(Conn::serve(PIPE_B, &access, 1, true)?);
     let inbox = Arc::new(Inbox::default());
     {
         let (pipe, inbox) = (pipe.clone(), inbox.clone());
@@ -146,7 +142,6 @@ pub fn run() -> Result<()> {
                 disk.save_last(list);
             }
             pipe.close();
-            pipe.next_client();
             return Ok(());
         }
         let mut say = vec![];

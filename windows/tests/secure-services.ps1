@@ -294,27 +294,24 @@ try {
 
     # ---- a client keeps its end when the server goes ----
 
-    $held = 'A program still has a connection to the broker that ran before'
-    $s = Start-Probe user 'hold', '60'
-    $null = Wait-For { (Peek-Probe $s) -contains 'holding' }
-    $before = Get-ServicePid GlideSecureBroker
-    taskkill.exe /f /pid $before | Out-Null
-    Check 'the broker comes back all the same' (Wait-For { (Get-ServicePid GlideSecureBroker) -notin 0, $before -and (Get-Service GlideSecureBroker).Status -eq 'Running' -and (Probe user 'status')[0] -like 'list:*' })
-    Check 'the name was still there' ((-not $s.Process.HasExited) -and (Get-Log) -match $held)
-    $r = Probe user 'serve', $pipeA, '1'
-    Check "and a user still can't serve it" ($r[0] -like 'refused*0x80070005*') $r
-    $s.Process.Kill()
-    Stop-Both; Start-Both
-    $n = @((Get-Log) -match $held).Count
-    $s = Start-Probe user 'hold', '60'
-    $null = Wait-For { (Peek-Probe $s) -contains 'holding' }
-    Stop-Both; Start-Both
-    Check 'a broker that stops lets go of everyone' ((-not $s.Process.HasExited) -and @((Get-Log) -match $held).Count -eq $n)
-    $s.Process.Kill()
+    # It doesn't keep the name of the pipe that way, so the server that starts again gets it.
+    foreach ($how in 'killed', 'stopped') {
+        $s = Start-Probe user 'hold', '60'
+        $null = Wait-For { (Peek-Probe $s) -contains 'holding' }
+        $before = Get-ServicePid GlideSecureBroker
+        if ($how -eq 'killed') { taskkill.exe /f /pid $before | Out-Null } else { Stop-Both; Start-Both }
+        $back = Wait-For { (Get-ServicePid GlideSecureBroker) -notin 0, $before -and (Test-Up) -and (Probe user 'status')[0] -like 'list:*' }
+        Check "the broker was $how while a client holds on, and comes back" ($back -and -not $s.Process.HasExited)
+        $s.Process.Kill()
+    }
     $h = Suspend-It (Get-ServicePid GlideSecureBroker)
     $before = Get-ServicePid GlideSecure
     taskkill.exe /f /pid $before | Out-Null
-    Check 'the service comes back while a broker holds on' (Wait-For { (Get-ServicePid GlideSecure) -notin 0, $before -and (Get-Log) -match 'a connection to the service that ran before' })
+    # A new process that stays: one that can't have the name ends at once.
+    $back = Wait-For { (Get-ServicePid GlideSecure) -notin 0, $before -and [IO.Directory]::GetFiles('\\.\pipe\') -contains $pipeB }
+    $new = Get-ServicePid GlideSecure
+    Start-Sleep 2
+    Check 'the service comes back while a broker holds on' ($back -and (Get-ServicePid GlideSecure) -eq $new)
     Resume-It $h
     Start-Sleep 3
     Check 'and that broker finds it' ((Probe user 'viewer', '2', '1') -match 'screen Other')

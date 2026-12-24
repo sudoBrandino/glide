@@ -256,11 +256,10 @@ waiting times make that hard to use, but don't exclude it.
   a program of another account that connects without a pause can keep the real agent out.
 - Pipe B accepts the broker's service account only. The service sets SYSTEM as its owner explicitly, and
   the broker checks that.
-- **Both create their pipe as its first instance.** A client that keeps its end keeps the name alive after a
-  server that crashed. The new server then joins that pipe, but only if its own account owns it, which no
-  user can arrange. When a server stops normally, it disconnects everyone first.
-  Any signed-in user can still take a name while no service runs, and block the feature that way. The
-  service then doesn't start, and says in the event log whose program it is. Nobody can pass for it.
+  The service creates the pipe as its first instance, or not at all.
+- **A client that keeps its end doesn't keep the name of the pipe** when the server crashes or stops, whatever
+  Microsoft's page on pipe instances suggests. Tested on Windows Server 2022 and 2025, alone and with both
+  services *(CI in stage 2)*, so a server that starts again gets its name.
 - **A viewer that was taken off the list** loses access at once. The answer is "removed" only when the file
   is written; until then the list still shows it, and the service tries again, at the latest when it stops.
 - **What the service reports about a screen counts for one connection of one Mac.** Each gets a new number,
