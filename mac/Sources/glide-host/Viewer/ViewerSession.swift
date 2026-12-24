@@ -1481,7 +1481,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let a = NSAlert()
         a.messageText = q.title
         a.informativeText = q.text
-        a.addButton(withTitle: q.yes).hasDestructiveAction = q.danger
+        let yes = a.addButton(withTitle: q.yes)
+        yes.hasDestructiveAction = q.danger
+        if q.danger { yes.keyEquivalent = "" }  // Return, meant for the other computer, must not say yes
         a.addButton(withTitle: "Cancel")
         powerAlert = a
         a.beginSheetModal(for: window) { [weak self] r in

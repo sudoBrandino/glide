@@ -1,10 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Hardened-runtime entitlements for Glide.app (tools/make-host-app.sh). Deliberately empty:
-  every hardened-runtime exception stays off.
+  Hardened-runtime entitlements for Glide.app (tools/make-host-app.sh). Only one: every
+  hardened-runtime exception stays off.
 
-  What the host does, and why none of it needs an entitlement:
+  com.apple.security.automation.apple-events: sign out, restart and shut down from a viewer are Apple
+  Events to macOS' loginwindow (mac/Sources/glide-host/PowerDesk.swift), the only app Glide sends any.
+  It only lets Glide ask: macOS then asks at the Mac, and lists the answer in Privacy & Security →
+  Automation.
+
+  What else the host does, and why none of it needs an entitlement:
   - Screen and system-audio capture (ScreenCaptureKit, SCStream with capturesAudio): gated by the
     Screen Recording privacy permission (TCC), not by an entitlement. System audio comes through
     SCStream, not the microphone, so com.apple.security.device.audio-input is not needed.
@@ -18,12 +23,15 @@
     entitlements; macOS 15+ asks for Local Network access using NSLocalNetworkUsageDescription.
   - Login item (SMAppService), clipboard, files in ~/Downloads, spawning /usr/bin/open: no
     entitlement.
-  - No JIT, no unsigned executable memory, no DYLD_* variables, no debugger attachment, no Apple
-    Events: the matching com.apple.security.cs.* / automation.apple-events stay off.
+  - No JIT, no unsigned executable memory, no DYLD_* variables, no debugger attachment: the
+    matching com.apple.security.cs.* stay off.
 
   App Sandbox is not used: a sandboxed app can't post events to other apps or run as the
   per-user LaunchAgent the installers set up.
 -->
 <plist version="1.0">
-<dict/>
+<dict>
+  <key>com.apple.security.automation.apple-events</key>
+  <true/>
+</dict>
 </plist>

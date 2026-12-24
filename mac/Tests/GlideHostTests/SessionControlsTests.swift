@@ -68,6 +68,21 @@ import Testing
         #expect(all.contains(.toggleStats) && all.contains(.resolution(.max2560)) && all.contains(.disconnect))
     }
 
+    @Test func powerAndThePrivacyScreenOnlyIfOffered() {
+        #expect(SessionMenu.submenu(.power, state()) == nil)
+        let offered = state { $0.power = PowerMenu(actions: [(.lock, false), (.restart, true)], hidden: true) }
+        let items = SessionMenu.build(offered)
+        #expect(item(.power(.lock), items)?.title == "Lock")
+        #expect(item(.power(.restart), items)?.title == "Restart…")
+        #expect(item(.power(.sleep), items) == nil)
+        #expect(item(.togglePrivacyScreen, items)?.checked == true)
+        var watching = offered
+        watching.control = false
+        let all = commands(SessionMenu.build(watching))
+        #expect(!all.contains(.power(.lock)) && !all.contains(.togglePrivacyScreen))
+        #expect(item(.togglePrivacyScreen, SessionMenu.build(state { $0.power = PowerMenu(actions: [], hidden: nil) })) == nil)
+    }
+
     @Test func pcShortcutsOnlyForAPC() {
         #expect(SessionMenu.submenu(.sendToPC, state { $0.hostType = .mac }) == nil)
         #expect(SessionMenu.submenu(.sendToPC, state { $0.hostType = .linux }) == nil)

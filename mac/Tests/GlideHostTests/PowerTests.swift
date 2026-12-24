@@ -1,0 +1,112 @@
+import Foundation
+import GlideCore
+import Testing
+@testable import glide_host
+
+// MARK: Power commands and the privacy screen of a session (PROTOCOL.md §12). Nothing here reaches the system.
+
+private final class FakeDesk: PowerDesk {
+    private let lock = NSLock()
+    private var stored: [PowerAction] = []
+    var done: [PowerAction] { lock.withLock { stored } }
+    var actions: UInt8 { PowerAction.lock.bit | PowerAction.sleep.bit | PowerAction.restart.bit }
+    func act(_ a: PowerAction) -> UInt8? {
+        lock.withLock { stored.append(a) }
+        return a == .restart ? PowerStatus.needsPermission : nil
+    }
+    var privacy: PrivacyFeatures { [.available, .locks] }
+    var cards: [PowerCard] { [PowerCard(mac: [2, 0, 0, 0, 0, 1], kind: PowerCard.wired, ip: IPv4("192.168.1.50")!)] }
+}
+
+private final class FakeCurtain: PrivacyCurtain {
+    private let mutex = NSLock()
+    private var black = false, locked = false, taken = false
+    var isBlack: Bool { mutex.withLock { black } }
+    func takeBack() { mutex.withLock { taken = true } }
+    func cover() -> String? { mutex.withLock { black = true }; return nil }
+    func uncover() { mutex.withLock { black = false } }
+    func event() -> PrivacyEvent? { mutex.withLock { taken ? .takenBack : nil } }
+    func lock() -> String? { mutex.withLock { locked = true }; return nil }
+    var isLocked: Bool { mutex.withLock { locked } }
+}
+
+private final class Sent {
+    private let lock = NSLock()
+    private var stored: [Data] = []
+    var all: [Data] { lock.withLock { stored } }
+    func add(_ m: HostMessage) { lock.withLock { stored.append(m.encoded) } }
+
+    func has(_ m: HostMessage) async -> Bool {
+        for _ in 0..<500 {
+            if all.contains(m.encoded) { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return false
+    }
+}
+
+@Suite struct HostPowerTests {
+    private let desk = FakeDesk(), curtain = FakeCurtain(), sent = Sent()
+
+    private func session(_ host: PrivacyHost, relayed: Bool = false, commands: Bool = true, hiding: Bool = true, end: @escaping () -> Void = {}) -> SessionPower {
+        let s = SessionPower(id: 1, viewer: Data([1]), desk: desk, hider: host, relayed: relayed, commands: commands, hiding: hiding, send: sent.add, endSession: end)
+        s.start()
+        return s
+    }
+
+    private func privacyHost() -> PrivacyHost { PrivacyHost(curtain: curtain, startGuard: { nil }) }
+
+    @Test func offersWhatIsAllowed() async {
+        _ = session(privacyHost())
+        #expect(await sent.has(.powerCaps(PowerCaps(actions: desk.actions, flags: PowerCaps.unlocks, privacy: desk.privacy, cards: desk.cards))))
+        _ = session(privacyHost(), relayed: true, hiding: false)
+        #expect(await sent.has(.powerCaps(PowerCaps(actions: desk.actions, flags: PowerCaps.unlocks))))
+    }
+
+    @Test func answersCommands() async {
+        let ended = Sent()
+        let s = session(privacyHost(), end: { ended.add(.powerResult(action: 9, status: 9)) })
+        s.command(PowerAction.shutDown.rawValue)
+        #expect(await sent.has(.powerResult(action: PowerAction.shutDown.rawValue, status: PowerStatus.notPossible)))
+        s.command(PowerAction.restart.rawValue)
+        s.command(PowerAction.lock.rawValue)
+        #expect(await sent.has(.powerResult(action: PowerAction.restart.rawValue, status: PowerStatus.needsPermission)))
+        #expect(await sent.has(.powerResult(action: PowerAction.lock.rawValue, status: PowerStatus.failed)))  // too soon
+        #expect(desk.done == [.restart])
+        #expect(ended.all.isEmpty)
+        s.allow(commands: false, hiding: true)
+        s.command(PowerAction.lock.rawValue)
+        #expect(await sent.has(.powerResult(action: PowerAction.lock.rawValue, status: PowerStatus.notAllowed)))
+    }
+
+    @Test func takingItBackLocksFirst() async {
+        let s = session(privacyHost())
+        s.hide(true)
+        #expect(await sent.has(.privacyState(on: true, reason: PrivacyReason.asked)))
+        #expect(curtain.isBlack)
+        curtain.takeBack()
+        #expect(await sent.has(.privacyState(on: false, reason: PrivacyReason.endedLocally)))
+        #expect(curtain.isLocked && !curtain.isBlack)
+    }
+
+    @Test func anotherViewerFindsALockedMac() async {
+        let host = privacyHost()
+        host.claim(viewer: Data([2]), able: true)
+        #expect(!curtain.isLocked)
+        session(host).hide(true)
+        #expect(await sent.has(.privacyState(on: true, reason: PrivacyReason.asked)))
+        host.claim(viewer: Data([1]), able: true)
+        #expect(!curtain.isLocked && curtain.isBlack)
+        host.claim(viewer: Data([2]), able: true)
+        #expect(curtain.isLocked && !curtain.isBlack)
+    }
+
+    @Test func turnedOffInTheSettings() async {
+        let s = session(privacyHost())
+        s.hide(true)
+        #expect(await sent.has(.privacyState(on: true, reason: PrivacyReason.asked)))
+        s.allow(commands: true, hiding: false)
+        #expect(await sent.has(.privacyState(on: false, reason: PrivacyReason.notAllowed)))
+        #expect(curtain.isLocked && !curtain.isBlack)
+    }
+}
