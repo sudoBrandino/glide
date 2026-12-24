@@ -226,6 +226,9 @@ impl Desk<'_> {
     /// The clipboard may have changed.
     fn look(&self, sync: &mut ClipSync) {
         if !self.open() {
+            if sync.changed(marker(), false) {
+                sync.unsent();
+            }
             return;
         }
         let at = marker();
@@ -251,7 +254,7 @@ impl Desk<'_> {
                 Err(())
             } else {
                 let private = self.formats.private().is_some();
-                Ok(sync.changed(at, private).then(|| self.formats.content(KINDS, CLIPBOARD_MAX_BYTES)).flatten().map(|c| (c, private)))
+                Ok(sync.changed(at, private).then(|| (self.formats.content(KINDS, CLIPBOARD_MAX_BYTES), private)))
             };
             // Programs that hand out their content only when it's read change the marker by that.
             let at = marker();
@@ -260,7 +263,8 @@ impl Desk<'_> {
         };
         match read {
             Err(()) => sync.emptied(at),
-            Ok((Some((clip, private)), at)) => self.aside(|| sync.local(clip, private, at)),
+            Ok((Some((Some(clip), private)), at)) => self.aside(|| sync.local(clip, private, at)),
+            Ok((Some((None, _)), _)) => sync.unsent(),
             Ok((None, _)) => {}
         }
     }

@@ -125,6 +125,9 @@ pub fn paused_status(t: PausedTarget) -> String {
         PausedTarget::Mac(_) => "Not connected — press Enter or click here to connect".to_string(),
         PausedTarget::Listen(port) => format!("Not connected — press Enter or click here to let the computer connect (port {port})"),
     };
+    if cfg!(target_os = "linux") {
+        return first; // no list of computers yet
+    }
     format!("{first}\nOther computers: Computers… in the Glide menu (Ctrl+Alt+Shift+Space) or the tray icon")
 }
 
@@ -226,9 +229,9 @@ mod tests {
     #[test]
     fn paused_text() {
         let s = paused_status(PausedTarget::Mac("Studio Mac"));
-        assert!(s.starts_with("Not connected — press Enter or click here to connect to Studio Mac\n"), "{s}");
-        assert!(s.contains("Computers…"), "{s}");
-        assert!(paused_status(PausedTarget::Mac("  ")).starts_with("Not connected — press Enter or click here to connect\n"));
+        assert_eq!(s.lines().next(), Some("Not connected — press Enter or click here to connect to Studio Mac"));
+        assert_eq!(s.contains("Computers…"), !cfg!(target_os = "linux"), "{s}");
+        assert_eq!(paused_status(PausedTarget::Mac("  ")).lines().next(), Some("Not connected — press Enter or click here to connect"));
         assert!(paused_status(PausedTarget::Listen(7420)).contains("let the computer connect (port 7420)"));
     }
 

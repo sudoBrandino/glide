@@ -5,8 +5,9 @@
 
 use crate::config::Store;
 use crate::displays::{self, DisplayState};
+use crate::hud;
 use crate::input;
-use crate::latency::Tracker;
+use crate::latency::{Summary, Tracker};
 use crate::menu_model;
 use crate::identity::Identity;
 use crate::net::{Auth, ClockSync, Closed, ConnectError, Connection, NetEvent, PairingUi, Sender};
@@ -31,11 +32,19 @@ pub(crate) enum Event {
     Cursor,
     /// The host's InputCaps arrived (§3.6).
     InputCaps,
+    /// The host said what it is (§3.8, `Shared::host_type`).
+    HostType,
     /// DisplayList or DisplayChanged arrived (§3.5).
     Displays,
     /// Paired, but the pairing couldn't be saved: the text for the user.
     PairingNotSaved(String),
 }
+
+/// Something still works on a connection for as long as this is kept (`Shared::at_work`).
+pub(crate) type AtWork = Arc<()>;
+
+/// How long the program waits for that when it ends. Longer than it takes on a working connection.
+pub(crate) const FINISH_LIMIT: Duration = Duration::from_secs(1);
 
 /// One managed session (Glide Cloud), ready to run. Returns true on quit.
 pub(crate) type ManagedRun = Box<dyn FnOnce(&Session) -> bool + Send>;
@@ -46,6 +55,10 @@ pub(crate) trait Platform: Send + Sync {
     fn store(&self) -> &Mutex<Store>;
     /// Compares the pairing code with the user.
     fn pairing(&self) -> Arc<dyn PairingUi>;
+    /// The capabilities of the next ClientHello, where what this computer can decode has changed.
+    fn codec_caps(&self, caps: u32) -> u32 {
+        caps
+    }
     /// The keyboard's shape (`CAP_KEYBOARD_*`), or 0 when it isn't known.
     fn keyboard_caps(&self) -> u32;
     /// Clipboard sync is on now.
@@ -297,6 +310,8 @@ pub(crate) struct Shared {
     /// Wakes `sleep_or_quit` (session thread) on quit, pause/resume and managed-session progress.
     /// Wake-up generation for `sleep_or_quit` (bumped by every `wake_session`).
     pub(crate) session_wake: (Mutex<u64>, Condvar),
+    /// Held by everything that works on a connection, until it is done with it (`finish_work`).
+    at_work: AtWork,
     /// To the "glide-input" thread (`start_input_thread`).
     ///
     /// Messages from the UI thread go through this queue, so neither the UI thread nor, on Windows,
@@ -378,6 +393,7 @@ impl Shared {
             input_caps: AtomicU32::new(0),
             host_type: Mutex::new(None),
             session_wake: (Mutex::new(0), Condvar::new()),
+            at_work: AtWork::default(),
             input_tx: OnceLock::new(),
         }
     }
@@ -385,6 +401,73 @@ impl Shared {
     /// Per-frame latency tracking is wanted: the HUD is visible or the latency test runs.
     pub(crate) fn latency_active(&self) -> bool {
         self.hud_on.load(Ordering::Relaxed) || self.latency_test.load(Ordering::Relaxed)
+    }
+
+    /// What the stats overlay's rates are made of.
+    pub(crate) fn counters(&self) -> hud::Counters {
+        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let st = &self.stats;
+        hud::Counters { t_us: now_us(), decoded: n(&st.decoded), presented: n(&st.presented), bytes: n(&st.bytes), decode_us: n(&st.decode_us_total) }
+    }
+
+    /// What the stats overlay says.
+    pub(crate) fn hud_info(&self, rates: hud::Rates, audio: Option<hud::AudioHud>, latency: Option<Summary>, keyboard_captured: bool) -> hud::HudInfo {
+        let cfg = *self.config.lock().unwrap();
+        let (vw, vh, _) = *self.view.lock().unwrap();
+        let (host_name, status) = (self.host_name.lock().unwrap().clone(), self.status.lock().unwrap().clone());
+        // "DELL U2723QE · 1920×1080 Retina (automatic)": which display (§3.5) and its mode (§3.3).
+        let name = self.displays.lock().unwrap().as_ref().map(|d| d.name(d.streamed));
+        let mode = self.display_info.lock().unwrap().map(|d| format!("{} ({})", d.describe(), menu_model::display_pref_name(d.preference)));
+        let display = match (name, mode) {
+            (Some(n), Some(m)) => Some(format!("{n} · {m}")),
+            (n, m) => n.or(m),
+        };
+        hud::HudInfo {
+            host_name,
+            video: (cfg.width, cfg.height),
+            udp_video: self.stats.udp_video.load(Ordering::Relaxed),
+            codec: cfg.codec.name().to_string(),
+            chroma: cfg.chroma_name().to_string(),
+            decoder: self.decoder_desc.lock().unwrap().clone(),
+            rates,
+            rtt_ms: self.clock.lock().unwrap().as_ref().and_then(|c| c.lock().unwrap().last_rtt_ms),
+            mode: Some(Mode::from_u8(self.mode.load(Ordering::Relaxed))),
+            showing_sharp: self.stats.showing_sharp.load(Ordering::Relaxed) == 1,
+            sharp_frames: self.stats.sharp.load(Ordering::Relaxed),
+            rect_frames: self.stats.rect_frames.load(Ordering::Relaxed),
+            decode_errors: self.stats.decode_errors.load(Ordering::Relaxed),
+            view: (vw, vh),
+            keyboard_captured,
+            audio,
+            latency,
+            latency_test: self.latency_test.load(Ordering::Relaxed),
+            display: display.filter(|_| status.is_none()),
+            status,
+        }
+    }
+
+    /// Finalize latency records. The overlay's summary and what the host is told, once the host
+    /// sends FrameTiming.
+    pub(crate) fn latency_tick(&self) -> Option<(Summary, protocol::LatencyReport)> {
+        let clock = self.clock.lock().unwrap().clone();
+        let mut l = self.latency.lock().unwrap();
+        match &clock {
+            Some(c) => {
+                let c = c.lock().unwrap();
+                l.tick(now_us(), c.offset_us.is_some().then_some(&*c));
+                // Only the latency test report reads it.
+                if self.latency_test.load(Ordering::Relaxed) {
+                    *self.clock_info.lock().unwrap() = format!(
+                        "{{\"min_rtt_ms\":{},\"drift_ppm\":{:.2},\"window_samples\":{}}}",
+                        crate::util::json_opt(c.min_rtt_us().map(|u| u as f64 / 1000.0)),
+                        c.drift_ppm(),
+                        c.window_samples()
+                    );
+                }
+            }
+            None => l.tick(now_us(), None),
+        }
+        l.host_timing_seen.then(|| (l.summary(), l.report()))
     }
 
     /// Wake the session thread out of `sleep_or_quit`. Call after changing what it waits on.
@@ -435,6 +518,19 @@ impl Shared {
         let sender = self.sender.lock().unwrap().clone();
         if let Some(s) = sender {
             self.close_connection(s, LocalClose::Window, Some(Duration::from_millis(500)));
+        }
+    }
+
+    pub(crate) fn at_work(&self) -> AtWork {
+        self.at_work.clone()
+    }
+
+    /// After `quit`, before the program ends: gives the threads that end the connection time to do it
+    /// and to write how it went into the log. An attempt to connect is simply left behind.
+    pub(crate) fn finish_work(&self, limit: Duration) {
+        let until = Instant::now() + limit;
+        while Arc::strong_count(&self.at_work) > 1 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -928,6 +1024,11 @@ pub(crate) fn session_thread(mut s: Session) {
             // Like the Mac's window, one successful pairing closes this PC's inbound window.
             shared.inbound_pairing.lock().unwrap().close(Instant::now());
         }
+        if shared.paused.load(Ordering::Relaxed) {
+            // Disconnect, while this was being connected.
+            crate::viewer_log!("disconnected by the user while connecting");
+            continue;
+        }
         record_last_use(s.platform.store(), &shared.pin_target);
         ever_connected = true;
         *last_refused.borrow_mut() = None;
@@ -1100,7 +1201,7 @@ pub(crate) fn hello_for(s: &Session) -> ClientMsg {
             let codec_caps = crate::usb::viewer_caps(codec_caps, usb_on(s), None);
             ClientMsg::ClientHello {
                 version: *version,
-                codec_caps: codec_caps | s.platform.keyboard_caps(),
+                codec_caps: s.platform.codec_caps(codec_caps) | s.platform.keyboard_caps(),
                 view_w: w,
                 view_h: h,
                 // The mode may have been changed with Ctrl+Alt+Shift+M since startup.
@@ -1176,6 +1277,7 @@ fn sk_host_label(s: &Session) -> String {
 /// Run one authenticated connection until it closes. Returns the close reason, or None on quit.
 pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> Option<String> {
     let (shared, tx) = (&s.shared, &s.tx);
+    let _at_work = shared.at_work();
     let sound = s.platform.sound();
     shared.stats.udp_video.store(false, Ordering::Relaxed);
     let cfg = conn.config;
@@ -1328,6 +1430,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
             NetEvent::Msg(HostMsg::HostType(t)) => {
                 crate::viewer_log!("host type: {t:?}");
                 *shared.host_type.lock().unwrap() = Some(t);
+                platform.post(Event::HostType);
             }
             NetEvent::Msg(HostMsg::InputCaps { flags }) => {
                 crate::viewer_log!("host input extensions: {flags:#x}");
@@ -1433,12 +1536,16 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     // Per-frame host timestamps for the latency breakdown (§3.4), only while the HUD or the
     // latency test shows them; older hosts ignore this.
     shared.sync_latency_enable();
-    // LAN mode may have been turned off while this connection was dialing or authenticating; the
-    // policy callback found no sender to close then. Checked after publishing the sender, so a
-    // change from now on finds it instead (managed sessions are exempt: `active` is set first).
-    if !s.platform.managed_active() && !s.platform.lan_allowed() {
-        crate::viewer_log!("LAN mode was turned off by your organization while connecting; closing");
-        shared.close_connection(conn.sender.clone(), LocalClose::Policy, None);
+    // LAN mode may have been turned off, or Disconnect used, while this connection was dialing or
+    // authenticating; neither found a sender to close then. Checked after publishing the sender, so
+    // a change from now on finds it instead (managed sessions are exempt: `active` is set first).
+    if !s.platform.managed_active() {
+        if !s.platform.lan_allowed() {
+            crate::viewer_log!("LAN mode was turned off by your organization while connecting; closing");
+            shared.close_connection(conn.sender.clone(), LocalClose::Policy, None);
+        } else if shared.paused.load(Ordering::Relaxed) {
+            shared.close_connection(conn.sender.clone(), LocalClose::Disconnect, None);
+        }
     }
     extras.ready();
     set_status(s, None);
@@ -1569,6 +1676,7 @@ mod tests {
                 Event::Disconnected => "disconnected",
                 Event::Cursor => "cursor",
                 Event::InputCaps => "input caps",
+                Event::HostType => "host type",
                 Event::Displays => "displays",
                 Event::PairingNotSaved(_) => "pairing not saved",
             };
@@ -1739,7 +1847,7 @@ mod tests {
                     HostMsg::ClipboardCaps { formats: 1, max_bytes: 1000 },
                 ],
             );
-            r.until("the messages arrive", |r| r.seen().len() == 5);
+            r.until("the messages arrive", |r| r.seen().len() == 6);
             assert_eq!(*r.shared.host_type.lock().unwrap(), Some(protocol::HostType::Linux));
             assert_eq!(r.shared.input_caps.load(Ordering::Relaxed), 5);
             assert_eq!(r.shared.cursor.lock().unwrap().current, Some(7));
@@ -1757,9 +1865,9 @@ mod tests {
         // The messages and "ready"/"connected" come from two threads, so only their parts have an order.
         let seen = r.seen();
         let of = |names: &[&str]| seen.iter().filter(|s| names.contains(&s.as_str())).cloned().collect::<Vec<_>>();
-        assert_eq!(of(&["input caps", "cursor", "beside: clipboard caps"]), ["input caps", "cursor", "beside: clipboard caps"]);
+        assert_eq!(of(&["host type", "input caps", "cursor", "beside: clipboard caps"]), ["host type", "input caps", "cursor", "beside: clipboard caps"]);
         assert_eq!(of(&["beside: ready", "connected"]), ["beside: ready", "connected"]);
-        assert_eq!(seen[5..], ["beside: ended, deliberate false", "disconnected"]);
+        assert_eq!(seen[6..], ["beside: ended, deliberate false", "disconnected"]);
         // It dials again by itself, and what the last host said is forgotten.
         let (s, _) = r.host.accept().unwrap();
         serve_with(s, &r.cfg(true), |mut s, _, _| {
@@ -1794,7 +1902,13 @@ mod tests {
         });
         r.until("connected", |r| r.seen().iter().any(|s| s == "connected"));
         r.shared.send(ClientMsg::Key { hid_usage: 4, down: true });
-        // At once, with the key perhaps still in the queue.
+        // At once, with the key perhaps still in the queue. The program waits until the session's end
+        // is told and logged, and no longer.
+        r.shared.quit();
+        let start = Instant::now();
+        r.shared.finish_work(Duration::from_secs(10));
+        assert!(start.elapsed() < Duration::from_secs(5), "it was done long before");
+        assert_eq!(r.seen().last().unwrap(), "disconnected");
         r.quit();
         host.join().unwrap();
         let got = got.lock().unwrap();
@@ -1888,6 +2002,27 @@ mod tests {
         r.desk.lan.store(true, Ordering::SeqCst);
         r.shared.wake_session();
         r.until("it dials", |r| r.host.accept().is_ok());
+        r.quit();
+    }
+
+    #[test]
+    fn disconnect_counts_while_connecting() {
+        let mut r = Rig::new(true, false);
+        r.start();
+        // It has dialed and waits for the host.
+        let (s, _) = r.host.accept().unwrap();
+        let start = Instant::now();
+        r.shared.finish_work(Duration::from_secs(10));
+        assert!(start.elapsed() < Duration::from_secs(5), "no connection yet: nothing to wait for");
+        r.shared.paused.store(true, Ordering::Relaxed);
+        r.shared.wake_session();
+        serve_with(s, &r.cfg(true), |mut s, _, mut open| {
+            let sent = rest(&mut s, &mut open);
+            assert!(!sent.iter().any(|m| matches!(m, ClientMsg::Key { .. } | ClientMsg::MouseMove { .. })), "{sent:?}");
+        });
+        r.until("it stays disconnected", |r| r.status() == Some(crate::signin::paused_status(crate::signin::PausedTarget::Mac("Studio"))));
+        assert!(r.shared.sender.lock().unwrap().is_none());
+        assert!(r.seen().is_empty(), "{:?}", r.seen());
         r.quit();
     }
 

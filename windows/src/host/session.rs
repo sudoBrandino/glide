@@ -1752,8 +1752,8 @@ mod tests {
         // Off when it connects.
         let desk = Fake::default();
         desk.desk().copied_here = Some("before".into());
-        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_CLIPBOARD_SWITCH);
-        assert_eq!(clip_messages(&mut v), ["caps 11"]);
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_CLIPBOARD_SWITCH | CAP_CLIPBOARD_PRIVACY);
+        assert_eq!(clip_messages(&mut v), ["caps 15"]);
         desk.copy_text("while off");
         v.send(copy("ignored", ClipboardPrivacy::Ordinary));
         assert_eq!(clip_messages(&mut v), none);

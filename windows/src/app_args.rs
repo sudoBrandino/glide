@@ -59,11 +59,19 @@ pub enum Role {
 }
 
 #[cfg(target_os = "linux")]
-pub const USAGE: &str = "usage: glide host [on | off | pair | paired | unpair NAME|KEY]
+pub const USAGE: &str = "usage: glide connect ADDRESS [options]
+       glide forget ADDRESS
+       glide host [on | off | pair | paired | unpair NAME|KEY]
        glide --host-agent [options]
        glide --viewer --bench [options]
        glide --version
 
+  connect ADDRESS   see and control another computer, in a window. Its address is a name or an IP
+                    address, with :PORT unless that is 7420 (a Mac's)
+    --no-clipboard  don't share the clipboard with it
+    --no-audio      don't play its sound
+    --no-tailscale  use the address as it is, not the computer's Tailscale address
+  forget ADDRESS    unpair: the next connection to it pairs again
   host              let other computers control this one: show, turn on or off, pair (glide host --help)
   --host-agent      the host itself, in this terminal instead of as a service
   --viewer --bench  measure decoding";
@@ -96,6 +104,16 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
         HOST_AGENT_FLAG => return Ok(Role::HostAgent(argv[1..].to_vec())),
         #[cfg(target_os = "linux")]
         "host" => return Ok(Role::HostCommand(argv[1..].to_vec())),
+        #[cfg(target_os = "linux")]
+        "connect" => return connect(&argv[1..]),
+        #[cfg(target_os = "linux")]
+        "forget" => {
+            return match &argv[1..] {
+                [a] if matches!(a.as_str(), "--help" | "-h") => Ok(Role::Help),
+                [a] if !a.starts_with('-') && !a.trim().is_empty() => Ok(Role::Viewer(vec!["--no-listen".into(), "--forget-host".into(), a.trim().into()])),
+                _ => Err("forget which computer? glide forget ADDRESS, as you connect to it".into()),
+            }
+        }
         SESSIONS_FLAG if argv.len() == 1 => return Ok(Role::Sessions),
         SESSIONS_FLAG => return Err(format!("{SESSIONS_FLAG} takes no other options")),
         _ => {}
@@ -118,6 +136,24 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
         }
     }
     Ok(Role::App(l))
+}
+
+/// `glide connect ADDRESS [options]`: the viewer, which only dials.
+#[cfg(target_os = "linux")]
+fn connect(args: &[String]) -> Result<Role, String> {
+    let mut address = None;
+    let mut viewer = vec!["--no-listen".to_string()];
+    for a in args {
+        match a.as_str() {
+            "--help" | "-h" => return Ok(Role::Help),
+            "--no-clipboard" | "--no-audio" | "--no-tailscale" => viewer.push(a.clone()),
+            o if o.starts_with('-') => return Err(format!("unknown option {o}")),
+            _ if address.is_none() && !a.trim().is_empty() => address = Some(a.trim().to_string()),
+            _ => return Err(format!("one address at a time, not “{a}” too")),
+        }
+    }
+    viewer.push(address.ok_or("connect to which computer? glide connect ADDRESS")?);
+    Ok(Role::Viewer(viewer))
 }
 
 /// What the running app does with a launch: the first instance's own, or one a second instance
@@ -223,6 +259,18 @@ mod tests {
         assert!(role(&v(&["mac.local"])).is_err());
         #[cfg(target_os = "linux")]
         assert_eq!(role(&v(&["host", "on"])).unwrap(), Role::HostCommand(v(&["on"])));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn connect_command() {
+        assert_eq!(role(&v(&["connect", "studio.local"])).unwrap(), Role::Viewer(v(&["--no-listen", "studio.local"])));
+        assert_eq!(role(&v(&["connect", "--no-audio", " 10.0.0.5:7422 "])).unwrap(), Role::Viewer(v(&["--no-listen", "--no-audio", "10.0.0.5:7422"])));
+        assert_eq!(role(&v(&["connect", "--help"])).unwrap(), Role::Help);
+        assert_eq!(role(&v(&["forget", "10.0.0.5:7422"])).unwrap(), Role::Viewer(v(&["--no-listen", "--forget-host", "10.0.0.5:7422"])));
+        for bad in [&["connect"][..], &["connect", ""], &["connect", "a", "b"], &["connect", "a", "--bench"], &["connect", "a", "--forget-host"], &["forget"], &["forget", ""], &["forget", "a", "b"], &["forget", "--all"]] {
+            assert!(role(&v(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

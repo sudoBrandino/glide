@@ -20,6 +20,11 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
   names and contents only when something there pastes them. Needs this version on both computers.
+- Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
+  `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard and choosing the display, in a window
+  with the same bar and menu as on Windows. So far it has run only against Glide's own test programs, not yet
+  against a real Mac or PC.
+  [How to use it, and what doesn't work yet](docs/LINUX_HOST.md#control-another-computer).
 
 ### Changed
 
@@ -35,12 +40,19 @@ changed for them, not how. Delete empty subsections when the release is cut.
 
 - Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold
   up the installation.
+- Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
+- Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
+  message is no longer cut off. Both follow when you change the window's width.
+- Windows viewer: the log says how a session went when you end it by closing the window, too.
 
 ### Security
 
 - A password that clipboard sync brought from the other computer is taken off the clipboard when the
   session ends, when you turn the sync off, and when Glide quits. Before, it stayed until something else was
   copied.
+- With passwords included in clipboard sync: when something that isn't sent takes the password's place, for
+  example an image that is too large, the password now goes from the other computer's clipboard too. Before,
+  it stayed until the next copy.
 
 ## [0.9.7] - 2026-12-24
 

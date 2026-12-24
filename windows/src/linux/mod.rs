@@ -1,10 +1,12 @@
 //! Linux outside the host's desktop session (docs/design/LINUX.md): `glide host …`, the link between
-//! Glide's processes, and the viewer's decoder (so far only for `--bench`).
+//! Glide's processes, and the viewer's window.
 
 #[cfg(feature = "linux-desktop")]
 pub mod decode;
 pub mod host_command;
 pub mod socket;
+#[cfg(feature = "linux-desktop")]
+pub mod viewer;
 
 use std::mem::MaybeUninit;
 

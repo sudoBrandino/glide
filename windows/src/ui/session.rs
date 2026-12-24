@@ -10,6 +10,7 @@ use super::theme::{Palette, Type, DARK, R_CARD};
 use super::widgets::{line, text, text_in, wrapped_rows};
 use egui::epaint::Shadow;
 use egui::{pos2, vec2, Align2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use std::time::Duration;
 
 /// A picture, premultiplied BGRA. `inner`: where the panel itself is in it, without its shadow
 /// and what hangs from it (left, top, width, height).
@@ -38,6 +39,8 @@ pub struct Bar {
     pub connected: bool,
     pub pinned: bool,
     pub fullscreen: bool,
+    /// Its window never has buttons of its own, and this desktop has nowhere to minimize it to.
+    pub frameless: bool,
     /// This PC's security keys work on the other computer now.
     pub keys: bool,
     /// How many of this PC's USB devices are attached to the other computer.
@@ -58,6 +61,8 @@ const LABEL_MOST: f32 = 460.0;
 /// larger is cut off, before there is any memory for it.
 const CHARS: usize = 300;
 const ROWS: usize = 4;
+/// How wide the text on the card may be.
+const CARD_TEXT: f32 = 400.0;
 const LINES: usize = 24;
 const MOST: (usize, usize) = (8192, 4096);
 
@@ -74,8 +79,10 @@ fn one_line(s: &str) -> String {
 
 impl Bar {
     /// The buttons, from the left. A window has its own to minimize and close it.
-    pub fn buttons(fullscreen: bool) -> &'static [Part] {
-        if fullscreen {
+    pub fn buttons(&self) -> &'static [Part] {
+        if self.frameless {
+            &[Part::Fullscreen, Part::Close]
+        } else if self.fullscreen {
             &[Part::Minimize, Part::Fullscreen, Part::Close]
         } else {
             &[Part::Fullscreen]
@@ -83,9 +90,9 @@ impl Bar {
     }
 
     /// What is at `x` pixels from the left edge of a bar `w` pixels wide.
-    pub fn part_at(fullscreen: bool, w: i32, x: i32, scale: f32) -> Part {
+    pub fn part_at(&self, w: i32, x: i32, scale: f32) -> Part {
         let from_right = (w - 1 - x) as f32 / scale;
-        let all = Bar::buttons(fullscreen);
+        let all = self.buttons();
         let i = (from_right.max(0.0) / BUTTON) as usize;
         if i < all.len() { all[all.len() - 1 - i] } else { Part::Menu }
     }
@@ -142,6 +149,16 @@ pub fn status(s: &str) -> Status {
     Status { busy: head.ends_with('…'), head: head.to_string(), rest }
 }
 
+/// The circle on the card turns this long after a new status, at this pace: waiting for hours is no
+/// reason to draw for hours.
+pub const SPINS: Duration = Duration::from_secs(60);
+pub const SPIN_STEP: Duration = Duration::from_millis(33);
+
+/// How far around it is after `t`, for [`Panels::spinner`]. None: it stands still.
+pub fn turn(t: Duration) -> Option<f32> {
+    (t < SPINS).then(|| (t.as_secs_f32() * 1.1).fract())
+}
+
 /// Draws them. One for as long as the window is there: it holds the fonts.
 pub struct Panels {
     surface: Surface,
@@ -168,15 +185,18 @@ impl Panels {
         Picture { pixels: self.surface.pixels().to_vec(), w: w as u32, h: h as u32, inner: [r(inner.left()), r(inner.top()), r(inner.width()).min(w as u32), r(inner.height()).min(h as u32)] }
     }
 
-    pub fn bar(&mut self, b: &Bar, scale: f32) -> Picture {
+    /// `most`: how wide the window is, in pixels. The name gives way, so that the buttons stay in it.
+    pub fn bar(&mut self, b: &Bar, scale: f32, most: u32) -> Picture {
         let label = one_line(&b.label);
         self.picture(scale, |p, c| {
-            let g = line(p, &label, Type::Label, c.text, LABEL_MOST);
             let marks: Vec<Icon> = b.keys.then_some(icons::KEY).into_iter().chain((b.usb > 0).then_some(icons::USB)).collect();
             let count = (b.usb > 1).then(|| b.usb.to_string());
             let count_w = count.as_ref().map_or(0.0, |t| line(p, t, Type::Caption, c.muted, 60.0).size().x + 4.0);
-            let name_w = 16.0 + 8.0 + 9.0 + marks.len() as f32 * 21.0 + count_w + g.size().x + if b.pinned { 20.0 } else { 0.0 } + 6.0 + 16.0 + 12.0;
-            let buttons = Bar::buttons(b.fullscreen);
+            let buttons = b.buttons();
+            let beside = 16.0 + 8.0 + 9.0 + marks.len() as f32 * 21.0 + count_w + if b.pinned { 20.0 } else { 0.0 } + 6.0 + 16.0 + 12.0;
+            let room = most as f32 / scale - 2.0 * AROUND - BUTTON * buttons.len() as f32 - beside;
+            let g = line(p, &label, Type::Label, c.text, room.clamp(24.0, LABEL_MOST));
+            let name_w = beside + g.size().x;
             let w = (name_w + BUTTON * buttons.len() as f32).ceil();
             let r = Rect::from_min_size(pos2(AROUND, 0.0), vec2(w, HEIGHT));
             // It hangs from the edge: only the lower corners are round.
@@ -253,11 +273,13 @@ impl Panels {
     /// (its center, in pixels). `most`: how wide it may be, in pixels.
     pub fn status(&mut self, s: &str, scale: f32, most: u32) -> (Picture, Option<(u32, u32)>) {
         let s = status(s);
-        let room = (most as f32 / scale - 2.0 * AROUND - 118.0).clamp(120.0, 400.0);
+        let room = (most as f32 / scale - 2.0 * AROUND - 118.0).clamp(120.0, CARD_TEXT);
         let mark = pos2(AROUND + 24.0 + 22.0, AROUND + 22.0 + 22.0);
         let picture = self.picture(scale, |p, c| {
-            let head = wrapped_rows(p, &s.head, Type::Heading, c.text, room, ROWS);
-            let rest: Vec<_> = s.rest.iter().map(|t| wrapped_rows(p, t, Type::Body, c.muted, room, ROWS)).collect();
+            // A narrow card is taller: what to do about it stands at the end.
+            let rows = if room < CARD_TEXT { ((ROWS + 2) as f32 * CARD_TEXT / room).ceil() as usize } else { ROWS };
+            let head = wrapped_rows(p, &s.head, Type::Heading, c.text, room, rows);
+            let rest: Vec<_> = s.rest.iter().map(|t| wrapped_rows(p, t, Type::Body, c.muted, room, rows)).collect();
             let wide = rest.iter().map(|g| g.size().x).fold(head.size().x, f32::max);
             let text_h = head.size().y + rest.iter().map(|g| g.size().y + 4.0).sum::<f32>();
             let r = Rect::from_min_size(Pos2::ZERO + Vec2::splat(AROUND), vec2(24.0 + 44.0 + 18.0 + wide + 32.0, 44.0 + text_h.max(44.0)).ceil());
@@ -365,10 +387,10 @@ mod tests {
         let mut p = Panels::default();
         let numbers: Vec<String> = ["Glide · Studio Mac", " 60 fps   decode 3.1 ms   rtt 2.4 ms", "24.6 Mbps UDP   3840x2160 HEVC 4:2:0", "mode hybrid [4:4:4]   sharp 12   rects 311", "view 2560x1440   Direct3D 11", "audio 58 ms   underruns 0"].map(String::from).into();
         for scale in [1.0, 1.5] {
-            save(&format!("session-bar-{scale}"), &p.bar(&bar(), scale));
-            save(&format!("session-bar-menu-{scale}"), &p.bar(&Bar { label: "Studio Mac".into(), connected: true, hover: Some(Part::Menu), ..Default::default() }, scale));
-            save(&format!("session-bar-tip-{scale}"), &p.bar(&Bar { hover: Some(Part::Fullscreen), keys: false, usb: 0, ..bar() }, scale));
-            save(&format!("session-bar-close-{scale}"), &p.bar(&Bar { hover: Some(Part::Close), ..bar() }, scale));
+            save(&format!("session-bar-{scale}"), &p.bar(&bar(), scale, 3840));
+            save(&format!("session-bar-menu-{scale}"), &p.bar(&Bar { label: "Studio Mac".into(), connected: true, hover: Some(Part::Menu), ..Default::default() }, scale, 3840));
+            save(&format!("session-bar-tip-{scale}"), &p.bar(&Bar { hover: Some(Part::Fullscreen), keys: false, usb: 0, ..bar() }, scale, 3840));
+            save(&format!("session-bar-close-{scale}"), &p.bar(&Bar { hover: Some(Part::Close), ..bar() }, scale, 3840));
             for (n, s) in [
                 ("connecting", "Connecting to studio.example.ts.net:7420…"),
                 ("again", "The Mac closed the connection — Reconnecting to Studio Mac… (the Mac can also connect to this PC)"),
@@ -405,7 +427,7 @@ mod tests {
         for name in ["\n".repeat(65_535), "\r\n\u{2028}".repeat(13_107), "a ".repeat(32_767), "W".repeat(65_535), "x\n".repeat(32_767)] {
             let lines = vec![name.clone(); 1000];
             for (what, p) in [
-                ("bar", p.bar(&Bar { label: name.clone(), ..bar() }, 3.0)),
+                ("bar", p.bar(&Bar { label: name.clone(), ..bar() }, 3.0, 3840)),
                 ("note", p.note(&format!("Connected to {name}"), 3.0, 3840)),
                 ("status", p.status(&format!("{name} — Reconnecting to {name}… ({name})\n{name}"), 3.0, 3840).0),
                 ("stats", p.stats(&lines, 3.0, 3840)),
@@ -430,11 +452,40 @@ mod tests {
     fn the_bar_knows_its_buttons() {
         let mut p = Panels::default();
         for scale in [1.0, 1.25, 1.5, 2.0] {
-            let w = p.bar(&bar(), scale).inner[2] as i32;
-            let at = |fullscreen, points: f32| Bar::part_at(fullscreen, w, w - (points * scale) as i32, scale);
+            let w = p.bar(&bar(), scale, 3840).inner[2] as i32;
+            let at = |fullscreen, points: f32| Bar { fullscreen, ..Bar::default() }.part_at(w, w - (points * scale) as i32, scale);
             assert_eq!([5.0, 41.0, 45.0, 90.0, 130.0].map(|x| at(true, x)), [Part::Close, Part::Close, Part::Fullscreen, Part::Minimize, Part::Menu]);
             assert_eq!([5.0, 45.0].map(|x| at(false, x)), [Part::Fullscreen, Part::Menu]);
-            assert_eq!(Bar::part_at(true, w, 0, scale), Part::Menu);
+            assert_eq!(bar().part_at(w, 0, scale), Part::Menu);
+        }
+    }
+
+    /// A narrow window shortens the name, never the buttons.
+    #[test]
+    fn the_bar_fits_its_window() {
+        let mut p = Panels::default();
+        let b = Bar { label: "Studio Mac · DELL U2723QE (2/3)".into(), connected: true, frameless: true, ..Default::default() };
+        for scale in [1.0, 1.5, 1.6, 2.0] {
+            let px = |points: f32| (points * scale) as u32;
+            let wide = p.bar(&b, scale, px(1280.0));
+            assert_eq!(p.bar(&b, scale, px(4000.0)).w, wide.w);
+            for window in [320.0, 381.0] {
+                let narrow = p.bar(&b, scale, px(window));
+                assert!(narrow.w <= px(window) + 2 && narrow.w < wide.w, "{scale}: {} of {}", narrow.w, px(window));
+                assert_eq!(b.part_at(narrow.inner[2] as i32, narrow.inner[2] as i32 - 5, scale), Part::Close);
+            }
+        }
+    }
+
+    /// In a narrow window it has as much to say as in a wide one.
+    #[test]
+    fn the_card_says_it_all() {
+        let mut p = Panels::default();
+        let long = "HOST KEY CHANGED for studio-mac (now 8d66 e64c 4be5 188d). This could be an impersonation attempt. If you reset or reinstalled Glide, run “glide forget ADDRESS” in a terminal, then pair again";
+        for window in [320, 381, 1280] {
+            // Its last letter is there: without it the card looks different.
+            let mut card = |s: &str| p.status(&format!("{s} — Reconnecting to studio-mac…"), 1.0, window).0.pixels;
+            assert!(card(long) != card(&long[..long.len() - 1]), "{window}");
         }
     }
 
@@ -445,8 +496,8 @@ mod tests {
         let mut p = Panels::default();
         let long = "W".repeat(5000);
         let all = [
-            p.bar(&bar(), 1.5),
-            p.bar(&Bar { label: long.clone(), ..bar() }, 3.0),
+            p.bar(&bar(), 1.5, 3840),
+            p.bar(&Bar { label: long.clone(), ..bar() }, 3.0, 3840),
             p.status(&long, 3.0, 3840).0,
             p.note("Mute on", 1.0, 1920),
             p.stats(&[long.clone(), long], 3.0, 3840),

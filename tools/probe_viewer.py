@@ -207,7 +207,7 @@ def main():
                 say("end", why=str(e))
                 stop.set()
 
-    th = threading.Thread(target=receive)
+    th = threading.Thread(target=receive, daemon=True)  # an unknown step ends the program
     th.start()
     seq = 0
     for step in a.steps.split():
