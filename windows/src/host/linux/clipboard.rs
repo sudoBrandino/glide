@@ -52,6 +52,10 @@ pub trait Board: Send {
     fn set(&mut self, types: Vec<String>, content: Copied, secret: bool) -> Result<(), String>;
     /// Ordinary content of Glide's is there, and would be gone without this object.
     fn stays(&self) -> bool;
+    /// Something else may be there since this was asked last, which can't be read and isn't a change.
+    fn unknown(&mut self) -> bool {
+        false
+    }
     /// Waits for a change, a paste or `wake`. Err = the desktop is gone.
     fn wait(&mut self, wake: &Wake) -> Result<(), String>;
 }
@@ -396,6 +400,9 @@ fn run(board: &mut dyn Board, shared: &Shared, wake: &Wake, sync: &mut ClipSync)
             if let Some((d, privacy)) = shared.incoming.lock().unwrap().take() {
                 apply(board, sync, d, privacy)?;
             }
+            if board.unknown() {
+                sync.unsent();
+            }
             if seen != board.changes() {
                 seen = board.changes();
                 changed(board, shared, sync)?;
@@ -570,12 +577,62 @@ fn write(mut data: &[u8], fd: OwnedFd) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::HostMsg;
 
     #[test]
     fn own_content_is_recognised() {
         let v = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(own_marker(&v(&["text/plain", "application/x-glide-copy-7"])), Some(7 | OWN_MARKER));
         assert_eq!(own_marker(&v(&["text/plain", "application/x-glide-copy-x"])), None);
+    }
+
+    /// A board where something that can't be read replaces what was there.
+    struct Unread<'a>(bool, &'a Shared);
+
+    impl Board for Unread<'_> {
+        fn changes(&self) -> u64 {
+            2
+        }
+        fn types(&self) -> Option<Vec<String>> {
+            Some(vec![TEXT[0].into()])
+        }
+        fn ask(&self, _: &str) -> Result<PipeReader, String> {
+            panic!("nobody may read it")
+        }
+        fn clear(&mut self) -> Result<(), String> {
+            panic!("it isn't Glide's")
+        }
+        fn set(&mut self, _: Vec<String>, _: Copied, _: bool) -> Result<(), String> {
+            panic!("nothing came")
+        }
+        fn stays(&self) -> bool {
+            false
+        }
+        fn unknown(&mut self) -> bool {
+            // Asked a second time: that was all.
+            self.1.ended.store(!self.0, Ordering::SeqCst);
+            std::mem::take(&mut self.0)
+        }
+        fn wait(&mut self, _: &Wake) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_secret_goes_from_the_other_computer_when_something_unreadable_replaced_it() {
+        use crate::host::clipboard::tests::Peer;
+        for secret in [true, false] {
+            let (mut sync, mut peer) = Peer::new(true, true, true);
+            sync.start(1);
+            assert!(sync.changed(2, secret));
+            sync.local(LocalClip::Text("copied".into()), secret, 2);
+            peer.got();
+            let shared = Shared::default();
+            run(&mut Unread(true, &shared), &shared, &Wake::new().unwrap(), &mut sync).unwrap();
+            let got = peer.got();
+            let cleared = matches!(&got[..], [HostMsg::ClipboardWithPrivacy(_, ClipboardPrivacy::Clear)]);
+            assert_eq!((cleared, got.is_empty()), (secret, !secret), "{got:?}");
+        }
     }
 
     /// What copied and dropped files are both read with.

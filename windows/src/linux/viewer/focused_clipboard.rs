@@ -42,9 +42,11 @@ struct State {
     /// The desktop has told what is there. It does whenever the window gets the keyboard, so that alone
     /// isn't a change.
     told: bool,
-    /// What `offer` was when it was looked at last (`Focused::look`). None = not known: the next isn't
-    /// sent, as it can be from before this connection or from while sync was off.
+    /// What `offer` was when it could be looked at last (`Focused::look`). None = it never could: the
+    /// next isn't sent, as it can be from before this connection.
     known: Option<Vec<u64>>,
+    /// See `Board::unknown`.
+    unknown: bool,
     /// With the number of the last event, which taking the clipboard over needs.
     focused: Option<u32>,
     /// Glide's, not on the clipboard yet: the window hasn't had the keyboard since.
@@ -107,7 +109,10 @@ impl Focused {
         if is_new(self.st.known.as_deref(), now.as_deref()) {
             self.st.changes += 1;
         }
-        self.st.known = now;
+        match now {
+            Some(now) => self.st.known = Some(now),
+            None => self.st.unknown = true,
+        }
     }
 
     /// Of each form that Glide reads. None = the app didn't hand it over.
@@ -177,6 +182,10 @@ impl Board for Focused {
     /// GNOME keeps a copy.
     fn stays(&self) -> bool {
         false
+    }
+
+    fn unknown(&mut self) -> bool {
+        std::mem::take(&mut self.st.unknown)
     }
 
     fn wait(&mut self, wake: &Wake) -> Result<(), String> {

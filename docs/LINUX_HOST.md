@@ -152,7 +152,7 @@ current [Rust](https://rustup.rs):
 # Ubuntu 26.04
 sudo apt install git clang pkg-config libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libxkbcommon-dev libdbus-1-dev
 # Fedora 45
-sudo dnf install git clang pkgconf ffmpeg-free-devel pipewire-devel libxkbcommon-devel dbus-devel
+sudo dnf install git clang pkgconf libavcodec-free-devel libavutil-free-devel libswscale-free-devel pipewire-devel libxkbcommon-devel dbus-devel
 
 git clone https://github.com/sudoBrandino/glide.git
 cd glide
