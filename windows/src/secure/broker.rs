@@ -30,8 +30,8 @@ const GONE: Duration = Duration::from_secs(30);
 const INPUT_AGE: Duration = Duration::from_secs(2);
 /// Input counts from this long after the viewer showed the prompt.
 const AFTER_SHOWN: Duration = Duration::from_millis(500);
-/// A screen counts for this long after the service reported it. It reports several times a second: when it
-/// hangs, nobody knows the screen, and an old "desktop" could hide a prompt.
+/// A screen counts for this long after the service looked. It looks several times a second: when it hangs,
+/// nobody knows the screen, and an old "desktop" could hide a prompt.
 pub const SCREEN_AGE: Duration = Duration::from_secs(2);
 
 /// One inner connection. Never used again.
@@ -159,7 +159,7 @@ pub struct Broker<A> {
     allowed: A,
     links: HashMap<Conn, Link>,
     window: Option<Window>,
-    /// The latest screen of each session, as the service reported it, and when.
+    /// The latest screen of each session, as the service reported it, and when it looked.
     screens: HashMap<Session, (Screen, Instant)>,
     handshakes: VecDeque<(Instant, Session)>,
     out: Vec<Out>,
@@ -273,10 +273,11 @@ impl<A: Allowed> Broker<A> {
     }
 
     /// What the service and the helper see in this session. Never what the agent says.
-    pub fn screen(&mut self, session: Session, screen: Screen, now: Instant) {
+    /// `at`: when they began to look.
+    pub fn screen(&mut self, session: Session, screen: Screen, at: Instant, now: Instant) {
         // A bug on our side must not open anything.
         let screen = if screen.is_valid() { screen } else { Screen::closed(Kind::Other, Why::None) };
-        self.screens.insert(session, (screen, now));
+        self.screens.insert(session, (screen, at));
         self.show_screen(session, now);
     }
 

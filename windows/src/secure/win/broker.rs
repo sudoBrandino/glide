@@ -1,17 +1,17 @@
 //! `GlideSecureBroker`: the process between the user's programs and the service. It has its own account
 //! without privileges, and a write-restricted token.
 
-use super::io::{Access, Conn, Stop};
-use super::{files, log, scm, Result, BROKER, BROKER_SID, PIPE_A, PIPE_B, PIPE_CLIENT, SYSTEM_SID};
+use super::io::{Access, Conn, Name, Stop, INSTANCES};
+use super::{files, log, scm, tick, Result, BROKER, BROKER_SID, PIPE_A, PIPE_B, PIPE_CLIENT, SYSTEM_SID};
 use crate::secure::broker::Session;
 use crate::secure::front::{Act, Front, Pipe};
-use crate::secure::pipe_a::{IN_ALL, PER_SESSION};
+use crate::secure::pipe_a::{PER_SESSION, PLACES};
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::store::{decode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use x25519_dalek::StaticSecret;
 use zeroize::Zeroize;
@@ -23,15 +23,17 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const WAITING: usize = 256;
 /// A program has this long to read its last answer.
 const GRACE: Duration = Duration::from_secs(1);
-/// Windows' limit. The real ones are the front's, and nobody else can create an instance.
-const INSTANCES: u32 = 255;
+/// How soon it tries again to read a list that couldn't be read.
+const READ_AGAIN: Duration = Duration::from_secs(1);
 
 enum Event {
     /// The service is there and has the same version.
     Service(Arc<Conn>),
     ServiceGone,
     FromService(FromService),
-    Connected { conn: Conn, session: Session, account: String },
+    Connected { place: usize, conn: Arc<Conn>, session: Session, account: String },
+    /// Nobody waits for programs at this place any more.
+    Shut(usize),
     Bytes(Pipe, Vec<u8>),
     Gone(Pipe),
     Failed(String),
@@ -40,6 +42,7 @@ enum Event {
 
 /// In the list until its thread says `Gone`, also after its last answer: only then is its place free.
 struct Program {
+    place: usize,
     session: Session,
     conn: Arc<Conn>,
     /// None in it: that was the last answer.
@@ -60,17 +63,125 @@ fn read_key(folder: &Path) -> Result<StaticSecret> {
     Ok(secret)
 }
 
-/// A list that can't be read allows nobody.
-fn read_list(folder: &Path) -> List {
-    let list = files::read(folder, files::LIST, MAX_LIST).and_then(|f| f.map_or(Ok(List::default()), |f| List::decode(&f).map_err(String::from)));
-    list.unwrap_or_else(|e| {
-        log(BROKER, &format!("The list of allowed computers can't be read, so none is allowed: {e}"));
-        List::default()
-    })
+/// The list of allowed viewers, as the service wrote it.
+struct Lists<'a> {
+    folder: &'a Path,
+    /// It couldn't be read. Then it is read again at this time.
+    again: Option<Instant>,
+    said: String,
+}
+
+impl Lists<'_> {
+    /// A list that can't be read allows nobody.
+    fn read(&mut self) -> List {
+        let list = files::read(self.folder, files::LIST, MAX_LIST).and_then(|f| f.map_or(Ok(List::default()), |f| List::decode(&f).map_err(String::from)));
+        self.again = list.is_err().then(|| Instant::now() + READ_AGAIN);
+        match list {
+            Ok(list) => {
+                self.said.clear();
+                list
+            }
+            Err(e) => {
+                // Once for each reason.
+                if e != self.said {
+                    log(BROKER, &format!("The list of allowed computers can't be read, so none is allowed: {e}"));
+                    self.said = e;
+                }
+                List::default()
+            }
+        }
+    }
+}
+
+/// One of the pipes for the user's programs (`front` says for whom). The name is the broker's while it runs.
+struct Place {
+    pipe: String,
+    name: Name,
+    door: Option<Arc<Door>>,
+}
+
+/// What waits for the next program, or None when nobody should come any more.
+struct Door(Mutex<Option<Arc<Conn>>>);
+
+/// Who may use a place: programs of this account, on this PC, and not from a sandbox. Only the broker creates
+/// instances. None: nobody.
+fn access(account: Option<&str>) -> Result<Access> {
+    let who = account.map_or(String::new(), |a| format!("(A;;{PIPE_CLIENT:#x};;;{a})"));
+    Access::new(&format!("O:{BROKER_SID}G:{BROKER_SID}D:P(D;;GA;;;NU)(A;;GA;;;{BROKER_SID}){who}S:(ML;;NW;;;ME)"))
+}
+
+impl Place {
+    /// All of them. Another program can have taken a name before the broker started: then the feature works
+    /// at the other places.
+    fn all() -> Result<Vec<Place>> {
+        let (nobody, mut places) = (access(None)?, vec![]);
+        for n in 1..=PLACES {
+            let pipe = format!("{PIPE_A}{n}");
+            match Name::take(&pipe, &nobody) {
+                Ok(name) => places.push(Place { pipe, name, door: None }),
+                Err(e) => log(BROKER, &e),
+            }
+        }
+        if places.is_empty() { Err("other programs have the names of all its pipes".into()) } else { Ok(places) }
+    }
+
+    fn open(&mut self, place: usize, account: &str, tell: &SyncSender<Event>) -> Result<()> {
+        let access = access(Some(account))?;
+        let door = Arc::new(Door(Mutex::new(Some(Arc::new(Conn::serve(&self.pipe, &access, INSTANCES, false)?)))));
+        self.name.allow(&access)?;
+        self.door = Some(door.clone());
+        let (pipe, tell) = (self.pipe.clone(), tell.clone());
+        thread("accept", move || {
+            let end = door.accept(&pipe, &access, |conn, session, account| tell.send(Event::Connected { place, conn, session, account }).is_ok());
+            let _ = tell.send(end.map_or_else(Event::Failed, |_| Event::Shut(place)));
+        })
+    }
+
+    /// Nobody gets in from here on.
+    fn shut(&mut self) -> Result<()> {
+        self.name.allow(&access(None)?)?;
+        if let Some(waiting) = self.door.take().and_then(|d| d.lock().take()) {
+            waiting.close();
+        }
+        Ok(())
+    }
+}
+
+impl Door {
+    fn lock(&self) -> MutexGuard<'_, Option<Arc<Conn>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Ok when it is shut.
+    fn accept(&self, pipe: &str, access: &Access, mut came: impl FnMut(Arc<Conn>, Session, String) -> bool) -> Result<()> {
+        loop {
+            let Some(conn) = self.lock().clone() else { return Ok(()) };
+            let there = conn.accept();
+            // The next one, unless it was shut meanwhile. Then this program came too late.
+            match &mut *self.lock() {
+                Some(next) => *next = Arc::new(Conn::serve(pipe, access, INSTANCES, false)?),
+                None => {
+                    conn.next_client();
+                    return Ok(());
+                }
+            }
+            // Without a token that can be read, nobody can say whose program it is.
+            match there.map_err(|e| e.to_string()).and_then(|_| conn.client()) {
+                Ok((account, session)) => {
+                    if !came(conn, session, account) {
+                        return Ok(());
+                    }
+                }
+                Err(_) => conn.next_client(),
+            }
+        }
+    }
 }
 
 pub fn run() -> Result<()> {
     let folder = files::folder()?;
+    // First of all, before other programs can take the names. Nobody gets in yet.
+    let mut places = Place::all()?;
     // Whoever sends waits while it is full. This thread never sends to it.
     let (tell, events) = sync_channel(64);
     {
@@ -96,20 +207,12 @@ pub fn run() -> Result<()> {
     };
     let identity = read_key(&folder)?;
     let public = crate::handshake::identity_public(&identity);
-    let mut front = Front::new(identity, read_list(&folder));
-    front.service(true);
-    // Signed-in users of this PC, and not over the network. Only the broker creates instances.
-    let access = Access::new(&format!("O:{BROKER_SID}G:{BROKER_SID}D:P(D;;GA;;;NU)(A;;GA;;;{BROKER_SID})(A;;{PIPE_CLIENT:#x};;;IU)S:(ML;;NW;;;ME)"))?;
-    let first = Conn::serve(PIPE_A, &access, INSTANCES, true)?;
-    {
-        let tell = tell.clone();
-        thread("accept", move || {
-            let e = accept(first, &access, &tell);
-            let _ = tell.send(Event::Failed(e));
-        })?;
-    }
+    let mut lists = Lists { folder: &folder, again: None, said: String::new() };
+    let mut front = Front::new(identity, lists.read(), places.len());
 
     let mut programs: HashMap<Pipe, Program> = HashMap::new();
+    // Places that wait for the last program to go.
+    let mut closing = vec![];
     let (mut last, mut next_tick) = (0, Instant::now() + TICK);
     loop {
         let e = match events.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
@@ -128,19 +231,18 @@ pub fn run() -> Result<()> {
                     return Err("the key has changed".into());
                 }
                 service = Some(c);
-                front.service(true);
-                front.list(read_list(&folder), now)
+                front.list(lists.read(), now)
             }
             Some(Event::ServiceGone) => {
                 service = None;
-                front.service(false)
+                front.service_gone()
             }
-            Some(Event::FromService(m)) => front.from_service(m, now),
-            Some(Event::Connected { conn, session, account }) => {
+            Some(Event::FromService(m)) => front.from_service(m, now, tick()),
+            Some(Event::Connected { place, conn, session, account }) => {
                 last += 1;
-                let room = programs.len() < IN_ALL && programs.values().filter(|p| p.session == session).count() < PER_SESSION;
-                if room && front.connected(last, session, &account, now) {
-                    match start(conn, session, last, &tell) {
+                let room = programs.values().filter(|p| p.session == session).count() < PER_SESSION;
+                if room && front.connected(last, place, session, &account, now) {
+                    match start(conn, place, session, last, &tell) {
                         Ok(p) => drop(programs.insert(last, p)),
                         Err(e) => {
                             log(BROKER, &e);
@@ -157,19 +259,41 @@ pub fn run() -> Result<()> {
                 programs.remove(&pipe);
                 front.gone(pipe)
             }
+            Some(Event::Shut(place)) => {
+                closing.push(place);
+                vec![]
+            }
         };
+        closing.retain(|place| {
+            let last = programs.values().any(|p| p.place == *place);
+            if !last {
+                acts.extend(front.shut(*place));
+            }
+            last
+        });
         if now >= next_tick {
             acts.extend(front.tick(now));
+            if lists.again.is_some_and(|t| now >= t) {
+                acts.extend(front.list(lists.read(), now));
+            }
             next_tick = now + TICK;
         }
         while !acts.is_empty() {
-            acts = carry_out(acts, &mut front, &mut programs, &mut service, &folder);
+            // First the places: whatever fails there ends the broker, and Windows starts it again.
+            for a in &acts {
+                match a {
+                    Act::Open { place, account } => places[*place].open(*place, account, &tell)?,
+                    Act::Shut(place) => places[*place].shut()?,
+                    _ => {}
+                }
+            }
+            acts = carry_out(acts, &mut front, &mut programs, &mut service, &mut lists);
         }
     }
 }
 
 /// It returns what follows from it.
-fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Program>, service: &mut Option<Arc<Conn>>, folder: &Path) -> Vec<Act> {
+fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Program>, service: &mut Option<Arc<Conn>>, lists: &mut Lists) -> Vec<Act> {
     let mut more = vec![];
     for a in acts {
         match a {
@@ -189,18 +313,18 @@ fn carry_out(acts: Vec<Act>, front: &mut Front, programs: &mut HashMap<Pipe, Pro
                     if let Some(c) = service.take() {
                         c.close();
                     }
-                    more.extend(front.service(false));
+                    more.extend(front.service_gone());
                 }
             }
-            Act::ReadList => more.extend(front.list(read_list(folder), Instant::now())),
+            Act::ReadList => more.extend(front.list(lists.read(), Instant::now())),
+            Act::Open { .. } | Act::Shut(_) => {}
         }
     }
     more
 }
 
 /// Two threads for a program that connected: one reads, one writes. Both end when the pipe does.
-fn start(conn: Conn, session: Session, pipe: Pipe, tell: &SyncSender<Event>) -> Result<Program> {
-    let conn = Arc::new(conn);
+fn start(conn: Arc<Conn>, place: usize, session: Session, pipe: Pipe, tell: &SyncSender<Event>) -> Result<Program> {
     let (write, queue) = sync_channel(WAITING);
     let (c, tell) = (conn.clone(), tell.clone());
     thread("read", move || {
@@ -222,7 +346,7 @@ fn start(conn: Conn, session: Session, pipe: Pipe, tell: &SyncSender<Event>) -> 
         conn.close();
         return Err(e);
     }
-    Ok(Program { session, conn, write })
+    Ok(Program { place, session, conn, write })
 }
 
 fn writer(c: &Conn, queue: &Receiver<Option<Vec<u8>>>) {
@@ -233,33 +357,6 @@ fn writer(c: &Conn, queue: &Receiver<Option<Vec<u8>>>) {
     }
     // The reading thread ends the connection.
     c.close();
-}
-
-/// Never returns while everything is well.
-fn accept(first: Conn, access: &Access, tell: &SyncSender<Event>) -> String {
-    let mut conn = first;
-    loop {
-        if conn.accept().is_err() {
-            conn.next_client();
-            std::thread::sleep(Duration::from_millis(10));
-            continue;
-        }
-        // Without a token that can be read, nobody can say whose program it is.
-        let Ok((account, session)) = conn.client() else {
-            conn.next_client();
-            continue;
-        };
-        // One instance always stays here. As long as there is one, nobody else can take the name.
-        match Conn::serve(PIPE_A, access, INSTANCES, false) {
-            Ok(next) => {
-                let conn = std::mem::replace(&mut conn, next);
-                if tell.send(Event::Connected { conn, session, account }).is_err() {
-                    return "no more events".into();
-                }
-            }
-            Err(_) => conn.next_client(),
-        }
-    }
 }
 
 /// Keeps the connection to the service, and tries again when it is gone.

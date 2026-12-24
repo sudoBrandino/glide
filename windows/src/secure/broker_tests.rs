@@ -73,7 +73,7 @@ impl Pc {
         while self.now < end {
             self.now = (self.now + ms(100)).min(end);
             if let Some((s, _)) = self.b.screens.get(&7).copied().filter(|_| !self.hangs) {
-                self.b.screen(7, s, self.now);
+                self.b.screen(7, s, self.now, self.now);
             }
             self.b.tick(self.now);
         }
@@ -166,7 +166,7 @@ impl Pc {
     }
 
     fn screen(&mut self, s: Screen) {
-        self.b.screen(7, s, self.now);
+        self.b.screen(7, s, self.now, self.now);
         self.collect();
     }
 
@@ -248,7 +248,7 @@ fn a_screen_that_nobody_checked_is_never_the_desktop() {
     let mut v = pc.connect(1, 7, KIM, false).unwrap();
     assert_eq!(pc.read(&mut v)[0], ToViewer::Screen(Screen::closed(Kind::Other, Why::None)));
     // Another session's desktop says nothing about this one, and an impossible report opens nothing.
-    pc.b.screen(8, Screen::DESKTOP, pc.now);
+    pc.b.screen(8, Screen::DESKTOP, pc.now, pc.now);
     pc.screen(Screen { prompt: 0, kind: Kind::Prompt, access: Access::Control, why: Why::None });
     assert_eq!(pc.news(&mut v), []);
 }

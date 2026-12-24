@@ -4,6 +4,7 @@
 use super::io::{who, Handle};
 use super::{is, ok, wide};
 use crate::secure::watch::{Facts, Policy, Programs};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::core::{s, w, Error, BOOL, PCWSTR, PWSTR};
@@ -12,17 +13,20 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, REG_DWORD, REG_ROUTINE_FLAGS, REG_VALUE_TYPE, RRF_NOEXPAND, RRF_RT_ANY, RRF_SUBKEY_WOW6464KEY};
 use windows::Win32::System::RemoteDesktop::{
     WTSActive, WTSClientProtocolType, WTSGetActiveConsoleSessionId, WTSSessionInfoEx, WTSINFOEXW, WTS_INFO_CLASS, WTS_PROCESS_INFOW, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
+    WTS_SESSION_INFOW,
 };
 
 /// Loaded from System32 when needed, as in `host::win::desktop`: a program that is linked to
 /// wtsapi32.dll makes Windows look for sspicli.dll in the program's own folder.
 #[derive(Clone, Copy)]
 struct Wts {
+    sessions: ListSessions,
     list: ListPrograms,
     query: QuerySession,
     token: QueryToken,
     free: FreeMemory,
 }
+type ListSessions = unsafe extern "system" fn(HANDLE, u32, u32, *mut *mut WTS_SESSION_INFOW, *mut u32) -> BOOL;
 type ListPrograms = unsafe extern "system" fn(HANDLE, u32, u32, *mut *mut WTS_PROCESS_INFOW, *mut u32) -> BOOL;
 type QuerySession = unsafe extern "system" fn(HANDLE, u32, WTS_INFO_CLASS, *mut PWSTR, *mut u32) -> BOOL;
 type QueryToken = unsafe extern "system" fn(u32, *mut HANDLE) -> BOOL;
@@ -33,11 +37,12 @@ fn wts() -> Option<Wts> {
     // SAFETY: the library is never unloaded, and the functions have the types Windows documents for them.
     *WTS.get_or_init(|| unsafe {
         let lib = LoadLibraryExW(w!("wtsapi32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        let sessions: ListSessions = std::mem::transmute(GetProcAddress(lib, s!("WTSEnumerateSessionsW"))?);
         let list: ListPrograms = std::mem::transmute(GetProcAddress(lib, s!("WTSEnumerateProcessesW"))?);
         let query: QuerySession = std::mem::transmute(GetProcAddress(lib, s!("WTSQuerySessionInformationW"))?);
         let token: QueryToken = std::mem::transmute(GetProcAddress(lib, s!("WTSQueryUserToken"))?);
         let free: FreeMemory = std::mem::transmute(GetProcAddress(lib, s!("WTSFreeMemory"))?);
-        Some(Wts { list, query, token, free })
+        Some(Wts { sessions, list, query, token, free })
     })
 }
 
@@ -85,6 +90,23 @@ fn account(wts: &Wts, session: u32) -> Option<String> {
     let token = unsafe { (wts.token)(session, &mut token) }.as_bool().then(|| Handle(token))?;
     // The session is asked for again: it is the token's that counts.
     who(&token).ok().filter(|(_, s)| *s == session).map(|(sid, _)| sid)
+}
+
+/// Everyone who is signed in, at the screen or not. None: Windows didn't say.
+pub fn signed_in() -> Option<BTreeMap<u32, String>> {
+    let wts = wts()?;
+    let (mut list, mut n) = (std::ptr::null_mut::<WTS_SESSION_INFOW>(), 0u32);
+    // SAFETY: valid out pointers. Windows returns `n` entries, and the list is freed after they were read.
+    let sessions: Vec<u32> = unsafe {
+        if !(wts.sessions)(HANDLE::default(), 0, 1, &mut list, &mut n).as_bool() || list.is_null() {
+            return None;
+        }
+        let all = std::slice::from_raw_parts(list, n as usize).iter().map(|s| s.SessionId).collect();
+        (wts.free)(list.cast());
+        all
+    };
+    // The services' session, and those where nobody is signed in, have no user.
+    Some(sessions.into_iter().filter_map(|s| Some((s, account(&wts, s)?))).collect())
 }
 
 pub fn facts(session: u32) -> Facts {
