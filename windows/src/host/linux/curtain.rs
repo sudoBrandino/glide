@@ -214,6 +214,13 @@ impl Cover {
     /// Ok(true) = somebody uses this computer.
     fn look(&mut self) -> Result<bool, String> {
         wait(&mut self.q, &mut self.state, Duration::ZERO, None)?;
+        // First: that somebody is here counts, whatever else is wrong.
+        let viewer = Duration::from_micros(now_us().saturating_sub(INJECTED.load(Ordering::SeqCst)));
+        let used = self.watch.see(self.state.idle, viewer.min(self.since.elapsed()), Instant::now());
+        HELD.store(self.watch.held.is_some(), Ordering::SeqCst);
+        if used {
+            return Ok(true);
+        }
         self.displays.dispatch_pending(&mut self.desktop).map_err(|e| e.to_string())?;
         if self.desktop.changed {
             // Maybe only Glide's own: the desktop's list as it is now tells.
@@ -225,10 +232,7 @@ impl Cover {
         }
         self.state.whole()?;
         let _ = self.conn.flush();
-        let viewer = Duration::from_micros(now_us().saturating_sub(INJECTED.load(Ordering::SeqCst)));
-        let used = self.watch.see(self.state.idle, viewer.min(self.since.elapsed()), Instant::now());
-        HELD.store(self.watch.held.is_some(), Ordering::SeqCst);
-        Ok(used)
+        Ok(false)
     }
 }
 

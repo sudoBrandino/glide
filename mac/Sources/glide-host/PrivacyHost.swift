@@ -24,8 +24,8 @@ final class PrivacyHost {
     func turnOff() { run { m, now in m.turnOff(now: now) } }
     /// Its owner doesn't allow it any more. What was hidden is locked before it shows.
     func forbid() { run { m, now in m.forbid(now: now) } }
-    func began(viewer: Data, session: Int, tell: @escaping PrivacyMachine.Tell) {
-        run { m, now in m.began(viewer: viewer, session: session, now: now, tell: tell) }
+    func began(viewer: Data, session: Int, note: @escaping PrivacyMachine.Note, tell: @escaping PrivacyMachine.Tell) {
+        run { m, now in m.began(viewer: viewer, session: session, now: now, note: note, tell: tell) }
     }
     func ended(session: Int) { run { m, now in m.ended(session: session, now: now) } }
 

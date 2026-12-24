@@ -126,9 +126,12 @@ private func hostPowerTests() {
     check(locked.chosen(.lock, on: "PC").question?.text.contains("can't unlock it from here") == true && locked.menu?.hidden == nil, "power: lock asks when it can't be unlocked from here")
 
     func sends(_ m: ClientMessage?, _ hex: String) -> Bool { m?.encoded.hex == hex }
+    let needsSomebody = { (p: HostPower) in p.chosen(.restart, on: "Studio").question?.text.contains("will probably have to sign in at that computer before Glide works there again") == true }
+    check(!needsSomebody(p), "power: a restart brings Glide back")
     let hide = p.choseHiding(on: "Studio")
     check(hide.question == nil && sends(p.confirmed(hide.chosen), "d301"), "privacy: starts at once where nothing can go wrong")
     check(p.privacy(on: true, reason: 0, on: .mac)?.contains("black now") == true && p.menu?.hidden == true, "privacy: the viewer says that it is on")
+    check(needsSomebody(p), "power: but not behind a hidden screen")
     let restart = p.chosen(.restart, on: "Studio").chosen
     p.connected()
     p.offered(full)
@@ -230,6 +233,32 @@ private func privacyMachineTests() {
         check(r.c.black && other == ["08", "10"], "privacy screen: for ten minutes")
     }
 
+    let ways: [(String, UInt8, (Rig) -> Void)] = [
+        ("locked in the same moment", PrivacyReason.endedLocally, { $0.c.isLocked = true }),
+        ("the viewer asks for the desktop", PrivacyReason.endedLocally, { $0.m.turnOff(now: 1) }),
+        ("quitting", PrivacyReason.locked, { $0.m.finish(now: 1) }), ("the settings", PrivacyReason.notAllowed, { $0.m.forbid(now: 1) }),
+        ("another viewer", PrivacyReason.locked, { _ = $0.m.claim(viewer: Data([2]), able: true, now: 1) }),
+    ]
+    for (what, reason, end) in ways {
+        r = Rig(); r.on(); r.c.next = .takenBack
+        end(r)
+        r.m.tick(now: 1); r.m.tick(now: 1.1)
+        check(r.m.isOff && r.c.isLocked, "privacy screen: taken back, and at the same time: \(what)")
+        r.c.isLocked = false; r.m.turnOn(viewer: a, now: 2)
+        check(r.told == ["0\(reason)", "08"], "privacy screen: left alone all the same: \(what)")
+    }
+    r = Rig(); r.on(); r.c.locks = false; r.m.finish(now: 1); r.m.tick(now: 1.1)
+    r.c.next = .takenBack; r.m.tick(now: 2); r.m.tick(now: 6); r.m.turnOn(viewer: a, now: 7)
+    check(r.told == ["04", "08"], "privacy screen: also when it was taken back while it locked")
+
+    r = Rig()
+    var notes: [String] = [], second: [String] = []
+    r.m.began(viewer: a, session: 1, now: 0, note: { on, x in notes.append("\(on ? 1 : 0)\(x)") }) { _, _ in }
+    r.m.turnOn(viewer: a, now: 0); r.m.turnOn(viewer: a, now: 0); r.m.ended(session: 1, now: 1)
+    r.m.began(viewer: a, session: 2, now: 2, note: { on, x in second.append("\(on ? 1 : 0)\(x)") }) { _, _ in }
+    r.m.ended(session: 2, now: 3); r.m.tick(now: 13); r.m.tick(now: 13.1)
+    check(r.m.isOff && notes == ["10", "05"] && second.isEmpty, "privacy screen: an organization hears why it ended, also without the viewer")
+
     r = Rig(); r.on(); r.c.next = .takenBack; r.c.locks = false
     r.m.tick(now: 1)
     check(r.c.black && r.c.asked == 1 && r.told.isEmpty, "privacy screen: taking it back locks first")
@@ -320,10 +349,11 @@ private func privacyGuardTests() {
         try? pipe.fileHandleForWriting.write(contentsOf: Data(said.utf8))
         if !open { try? pipe.fileHandleForWriting.close() }
         defer { try? pipe.fileHandleForWriting.close() }
-        return PrivacyGuard.listen(hung: 0.1, gone: 0.05) { (try? pipe.fileHandleForReading.read(upToCount: 1))?.first }
+        return PrivacyGuard.listen(first: 0.15, hung: 0.1, gone: 0.05) { (try? pipe.fileHandleForReading.read(upToCount: 1))?.first }
     }
     check(end("bbg.") == .over, "privacy guard: told that it is over")
     check(end("") == .died && end("bg") == .died && end("x", open: true) == .died, "privacy guard: notices the end of the host")
+    check(end("", open: true) == .hangs, "privacy guard: notices a host that hangs before the screens are black")
     check(end("bb", open: true) == .hangs && end("bg", open: true) == .hangs, "privacy guard: notices a host that hangs")
 
     let words: [(String, PasswordAfterLock?)] = [

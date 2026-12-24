@@ -177,7 +177,7 @@ impl SessionPower {
                     match screen {
                         None if w.caps.hides_screen() => {
                             let p = privacy::host(|| w.desk.curtain());
-                            p.began(viewer, id, w.tells());
+                            p.began(viewer, id, w.tells(), w.notes());
                             screen = Some(p);
                         }
                         Some(p) if !o.privacy => p.forbid(),
@@ -251,13 +251,14 @@ struct Worker {
 
 impl Worker {
     fn tells(&self) -> privacy::Tell {
-        let (out, audit, was) = (self.out.clone(), self.audit.clone(), AtomicBool::new(false));
-        Arc::new(move |on, reason| {
-            out.send(HostMsg::PrivacyState { on, reason });
-            if let Some((q, session)) = audit.as_ref().filter(|_| was.swap(on, Ordering::SeqCst) != on) {
-                q.privacy_screen(session, (!on).then(|| privacy_audit_name(reason)));
-            }
-        })
+        let out = self.out.clone();
+        Arc::new(move |on, reason| out.send(HostMsg::PrivacyState { on, reason }))
+    }
+
+    /// For the organization. It outlives the session.
+    fn notes(&self) -> Option<privacy::Note> {
+        let (q, session) = self.audit.clone()?;
+        Some(Arc::new(move |on, reason| q.privacy_screen(&session, (!on).then(|| privacy_audit_name(reason)))))
     }
 
     fn command(&mut self, wire: u8) {

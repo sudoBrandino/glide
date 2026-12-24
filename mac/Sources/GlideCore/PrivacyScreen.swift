@@ -66,6 +66,9 @@ public struct PrivacyMachine {
 
     /// Tells the viewer (`PrivacyState`).
     public typealias Tell = (_ on: Bool, _ reason: UInt8) -> Void
+    /// The same for the host's organization, once when the screens go black and once when that is over, also
+    /// if the session ended before.
+    public typealias Note = (_ on: Bool, _ reason: UInt8) -> Void
 
     private enum State {
         case off
@@ -84,7 +87,9 @@ public struct PrivacyMachine {
     private let die: () -> Void
     private var state = State.off
     /// The session that runs now, if its viewer knows the privacy screen.
-    private var session: (id: Int, tell: Tell)?
+    private var session: (id: Int, tell: Tell, note: Note)?
+    /// Of the session that made the screens black.
+    private var note: Note?
     /// When somebody at the computer last took it back.
     private var takenBack: TimeInterval?
     /// Since when it runs.
@@ -132,6 +137,8 @@ public struct PrivacyMachine {
             } else {
                 log("privacy screen: this Mac's screens are black")
                 state = .on(viewer: viewer, alone: nil)
+                note = session?.note
+                note?(true, PrivacyReason.asked)
                 tell(true, PrivacyReason.asked)
             }
         }
@@ -160,15 +167,16 @@ public struct PrivacyMachine {
 
     /// The viewer who asked for it wants the desktop back on the screens.
     public mutating func turnOff(now: TimeInterval) {
-        if case .on = state { show(PrivacyReason.asked, now) }
+        guard case .on = state else { return }
+        if event(now) == .takenBack { lock(PrivacyReason.endedLocally, now) } else { show(PrivacyReason.asked, now) }
     }
 
     /// Turned off in this Mac's settings.
     public mutating func forbid(now: TimeInterval) { lock(PrivacyReason.notAllowed, now) }
 
     /// A session of `viewer` offers it.
-    public mutating func began(viewer: Data, session id: Int, now: TimeInterval, tell: @escaping Tell) {
-        session = (id, tell)
+    public mutating func began(viewer: Data, session id: Int, now: TimeInterval, note: @escaping Note = { _, _ in }, tell: @escaping Tell) {
+        session = (id, tell, note)
         guard case let .on(v, _) = state else { return }
         if v == viewer {
             state = .on(viewer: v, alone: nil)
@@ -206,13 +214,13 @@ public struct PrivacyMachine {
         switch state {
         case .off: break
         case let .on(_, alone):
+            let event = event(now)
             // Locked by the viewer, a timeout or a policy: the lock protects the desktop now, and whoever
             // signs in at the computer must not end up in front of a black screen.
-            if curtain.isLocked { return show(PrivacyReason.locked, now) }
-            switch curtain.event() {
+            if curtain.isLocked { return show(event == .takenBack ? PrivacyReason.endedLocally : PrivacyReason.locked, now) }
+            switch event {
             case .takenBack:
                 log("privacy screen: somebody at this Mac takes it back; locking")
-                takenBack = now
                 lock(PrivacyReason.endedLocally, now)
             case let .broken(why):
                 log("privacy screen: \(why); locking")
@@ -228,6 +236,7 @@ public struct PrivacyMachine {
             }
         case let .locking(since, tries, reason):
             _ = guarded(now)
+            _ = event(now)
             if curtain.isLocked {
                 show(reason, now)
             } else if now - since >= Self.lockLimit {
@@ -240,6 +249,14 @@ public struct PrivacyMachine {
             }
         case .going: seeItGone(now)
         }
+    }
+
+    /// What happened at the Mac. That somebody takes it back is remembered here, whatever else ends the
+    /// privacy screen in the same moment.
+    private mutating func event(_ now: TimeInterval) -> PrivacyEvent? {
+        let e = curtain.event()
+        if e == .takenBack { takenBack = now }
+        return e
     }
 
     /// Locks, and shows the screens when that is done.
@@ -263,6 +280,8 @@ public struct PrivacyMachine {
             watcher = nil
             state = .off
             log("privacy screen: ended (reason \(reason))")
+            note?(false, reason)
+            note = nil
             tell(false, reason)
         } else if now - since >= Self.giveUp {
             log("privacy screen: the black doesn't go away; ending Glide")
@@ -349,6 +368,8 @@ public enum PrivacyGuard {
     /// It says this once it watches.
     public static let ready = UInt8(ascii: "+")
     public static let beats = UInt8(ascii: "b"), going = UInt8(ascii: "g"), over = UInt8(ascii: ".")
+    /// The first time it may take longer: until the screens are black, which can be more than ten seconds.
+    public static let first: TimeInterval = 20
     /// It hasn't heard `beats` for so long: the first one hangs.
     public static let hung: TimeInterval = 10
     /// The black has to be gone by then, or the second process ends the one that draws it.
@@ -364,7 +385,7 @@ public enum PrivacyGuard {
     }
 
     /// `next`: the next byte, nil at the end of the pipe. It runs on a thread of its own.
-    public static func listen(hung: TimeInterval = hung, gone: TimeInterval = gone, next: @escaping () -> UInt8?) -> End {
+    public static func listen(first: TimeInterval = first, hung: TimeInterval = hung, gone: TimeInterval = gone, next: @escaping () -> UInt8?) -> End {
         final class Heard: @unchecked Sendable {
             let lock = NSLock(), more = DispatchSemaphore(value: 0)
             var all: [UInt8?] = []
@@ -378,10 +399,9 @@ public enum PrivacyGuard {
                 if b == nil { return }
             }
         }
-        var limit: TimeInterval?
+        var limit = first
         while true {
-            let until = limit.map { DispatchTime.now() + $0 } ?? .distantFuture
-            guard heard.more.wait(timeout: until) == .success else { return .hangs }
+            guard heard.more.wait(timeout: .now() + limit) == .success else { return .hangs }
             switch heard.lock.withLock({ heard.all.removeFirst() }) {
             case beats: limit = hung
             case Self.going: limit = gone

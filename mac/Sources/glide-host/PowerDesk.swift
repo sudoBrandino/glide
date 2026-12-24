@@ -105,13 +105,7 @@ final class SessionPower {
         if !knownToHider, c.hidesScreen {
             knownToHider = true
             let send = send, audit = audit
-            var was = false  // on the privacy screen's queue
-            hider.began(viewer: viewer, session: id) { on, reason in
-                send(.privacyState(on: on, reason: reason))
-                guard on != was else { return }
-                was = on
-                audit(on ? .hidden : .shown(reason: reason))
-            }
+            hider.began(viewer: viewer, session: id, note: { audit($0 ? .hidden : .shown(reason: $1)) }) { send(.privacyState(on: $0, reason: $1)) }
         } else if knownToHider, !allowed.hiding {
             hider.forbid()
         }

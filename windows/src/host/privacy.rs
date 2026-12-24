@@ -22,6 +22,8 @@ const LOCK_AGAIN: Duration = Duration::from_millis(1500);
 const TICK: Duration = Duration::from_millis(100);
 /// How often the second process hears that this one still works.
 const BEAT: Duration = Duration::from_secs(1);
+/// The first time it may take longer: until the screens are black, which can be more than ten seconds.
+const FIRST: Duration = Duration::from_secs(20);
 /// It hasn't heard that for so long: this one hangs.
 const HUNG: Duration = Duration::from_secs(10);
 /// The black has to be gone by then, or the second process ends the one that draws it.
@@ -60,7 +62,16 @@ pub trait Curtain: Send {
 
 /// Tells the viewer (`PrivacyState`). It must not wait for the network: Esc would have to wait as well.
 pub type Tell = Arc<dyn Fn(bool, u8) + Send + Sync>;
+/// The same for the host's organization, once when the screens go black and once when that is over, also
+/// if the session ended before.
+pub type Note = Arc<dyn Fn(bool, u8) + Send + Sync>;
 type ViewerKey = [u8; 32];
+
+struct Session {
+    id: u64,
+    tell: Tell,
+    note: Option<Note>,
+}
 
 /// The second process, seen from here. Nothing in it waits.
 trait Guard: Send {
@@ -88,7 +99,9 @@ struct Machine {
     curtain: Box<dyn Curtain>,
     state: State,
     /// The session that runs now, if its viewer knows the privacy screen.
-    session: Option<(u64, Tell)>,
+    session: Option<Session>,
+    /// Of the session that made the screens black.
+    note: Option<Note>,
     /// When somebody at the computer last took it back.
     taken_back: Option<Instant>,
     start_guard: StartGuard,
@@ -101,9 +114,19 @@ struct Machine {
 
 impl Machine {
     fn tell(&self, on: bool, reason: u8) {
-        if let Some((_, tell)) = &self.session {
-            tell(on, reason);
+        if let Some(s) = &self.session {
+            (s.tell)(on, reason);
         }
+    }
+
+    /// What happened at the computer. That somebody takes it back is remembered here, whatever else ends
+    /// the privacy screen in the same moment.
+    fn event(&mut self, now: Instant) -> Option<Event> {
+        let e = self.curtain.event();
+        if e == Some(Event::TakenBack) {
+            self.taken_back = Some(now);
+        }
+        e
     }
 
     fn turn_on(&mut self, viewer: ViewerKey, now: Instant) {
@@ -128,6 +151,10 @@ impl Machine {
             Ok(()) => {
                 log("privacy screen: this computer's screens are black");
                 self.state = State::On { viewer, alone: None };
+                self.note = self.session.as_ref().and_then(|s| s.note.clone());
+                if let Some(n) = &self.note {
+                    n(true, PRIVACY_ASKED);
+                }
                 self.tell(true, PRIVACY_ASKED);
             }
             Err(e) => {
@@ -166,12 +193,15 @@ impl Machine {
     /// The viewer who asked for it wants the desktop back on the screens.
     fn turn_off(&mut self, now: Instant) {
         if let State::On { .. } = self.state {
+            if self.event(now) == Some(Event::TakenBack) {
+                return self.lock(PRIVACY_ENDED_LOCALLY, now);
+            }
             self.show(PRIVACY_ASKED, now);
         }
     }
 
-    fn began(&mut self, viewer: ViewerKey, session: u64, tell: Tell, now: Instant) {
-        self.session = Some((session, tell));
+    fn began(&mut self, viewer: ViewerKey, session: Session, now: Instant) {
+        self.session = Some(session);
         match &mut self.state {
             State::On { viewer: v, alone } if *v == viewer => {
                 *alone = None;
@@ -198,7 +228,7 @@ impl Machine {
 
     /// The late end of an older session changes nothing for the one there is now.
     fn ended(&mut self, session: u64, now: Instant) {
-        if self.session.as_ref().is_none_or(|(id, _)| *id != session) {
+        if self.session.as_ref().is_none_or(|s| s.id != session) {
             return;
         }
         self.session = None;
@@ -232,6 +262,9 @@ impl Machine {
             }
             self.state = State::Off;
             log(&format!("privacy screen: ended ({})", reason_text(reason)));
+            if let Some(n) = self.note.take() {
+                n(false, reason);
+            }
             self.tell(false, reason);
         } else if now.saturating_duration_since(since) >= GIVE_UP {
             log("privacy screen: the black doesn't go away; ending Glide's host");
@@ -243,15 +276,15 @@ impl Machine {
         match self.state {
             State::Off => {}
             State::On { alone, .. } => {
+                let event = self.event(now);
                 // Locked by the viewer, a timeout or a policy: the lock protects the desktop now, and
                 // whoever signs in at the computer must not end up in front of a black screen.
                 if self.curtain.locked() {
-                    return self.show(PRIVACY_LOCKED, now);
+                    return self.show(if event == Some(Event::TakenBack) { PRIVACY_ENDED_LOCALLY } else { PRIVACY_LOCKED }, now);
                 }
-                match self.curtain.event() {
+                match event {
                     Some(Event::TakenBack) => {
                         log("privacy screen: somebody at this computer takes it back; locking");
-                        self.taken_back = Some(now);
                         self.lock(PRIVACY_ENDED_LOCALLY, now);
                     }
                     Some(Event::Broken(why)) => {
@@ -271,6 +304,7 @@ impl Machine {
             }
             State::Locking { since, tries, reason } => {
                 let _ = self.guarded(now);
+                let _ = self.event(now);
                 let waited = now.saturating_duration_since(since);
                 if self.curtain.locked() {
                     self.show(reason, now);
@@ -326,7 +360,7 @@ enum Cmd {
     Off,
     /// Turned off in this computer's settings.
     Forbid,
-    Began(ViewerKey, u64, Tell),
+    Began(ViewerKey, Session),
     Ended(u64),
     /// Answers when the session may start.
     Claim(ViewerKey, bool, mpsc::Sender<()>),
@@ -365,7 +399,7 @@ impl Privacy {
     fn start(curtain: Box<dyn Curtain>, start_guard: StartGuard) -> Privacy {
         let (tx, rx) = mpsc::channel();
         let run = move || {
-            let mut m = Machine { curtain, state: State::Off, session: None, taken_back: None, start_guard, guard: None, beaten: None, die: || std::process::abort() };
+            let mut m = Machine { curtain, state: State::Off, session: None, note: None, taken_back: None, start_guard, guard: None, beaten: None, die: || std::process::abort() };
             let mut waiting: Vec<mpsc::Sender<()>> = Vec::new();
             loop {
                 let cmd = if m.off() { rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected) } else { rx.recv_timeout(TICK) };
@@ -374,7 +408,7 @@ impl Privacy {
                     Ok(Cmd::On(v)) => m.turn_on(v, now),
                     Ok(Cmd::Off) => m.turn_off(now),
                     Ok(Cmd::Forbid) => m.lock(PRIVACY_NOT_ALLOWED, now),
-                    Ok(Cmd::Began(v, id, t)) => m.began(v, id, t, now),
+                    Ok(Cmd::Began(v, s)) => m.began(v, s, now),
                     Ok(Cmd::Ended(id)) => m.ended(id, now),
                     Ok(Cmd::Claim(v, able, done)) => {
                         if !m.claim(v, able, now) {
@@ -412,8 +446,8 @@ impl Privacy {
     }
 
     /// A session began. If it is that of the viewer who made the screens black, they stay so.
-    pub fn began(&self, viewer: ViewerKey, session: u64, tell: Tell) {
-        self.send(Cmd::Began(viewer, session, tell));
+    pub fn began(&self, viewer: ViewerKey, id: u64, tell: Tell, note: Option<Note>) {
+        self.send(Cmd::Began(viewer, Session { id, tell, note }));
     }
 
     fn claim(&self, viewer: ViewerKey, able: bool) {
@@ -539,16 +573,12 @@ enum End {
 }
 
 /// `heard`: what the host says, one by one; its end is the end of the host.
-fn listen(heard: &mpsc::Receiver<u8>, hung: Duration, gone: Duration) -> End {
-    let mut limit = None;
+fn listen(heard: &mpsc::Receiver<u8>, first: Duration, hung: Duration, gone: Duration) -> End {
+    let mut limit = first;
     loop {
-        let m = match limit {
-            Some(t) => heard.recv_timeout(t),
-            None => heard.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-        };
-        match m {
-            Ok(BEATS) => limit = Some(hung),
-            Ok(GOING) => limit = Some(gone),
+        match heard.recv_timeout(limit) {
+            Ok(BEATS) => limit = hung,
+            Ok(GOING) => limit = gone,
             Ok(OVER) => return End::Over,
             Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => return End::Died,
             Err(mpsc::RecvTimeoutError::Timeout) => return End::Hangs,
@@ -580,7 +610,7 @@ pub fn guard_main(lock: fn(u32), locked: fn() -> bool) {
     if out.write_all(&[READY]).and_then(|()| out.flush()).is_err() {
         return;
     }
-    let end = listen(&heard, HUNG, GONE);
+    let end = listen(&heard, FIRST, HUNG, GONE);
     if end == End::Over {
         return;
     }
@@ -726,7 +756,7 @@ mod tests {
     }
 
     fn off(desk: &Arc<Mutex<Desk>>) -> Machine {
-        Machine { curtain: Box::new(Fake(desk.clone())), state: State::Off, session: None, taken_back: None, start_guard: guards(desk), guard: None, beaten: None, die: || panic!("dies") }
+        Machine { curtain: Box::new(Fake(desk.clone())), state: State::Off, session: None, note: None, taken_back: None, start_guard: guards(desk), guard: None, beaten: None, die: || panic!("dies") }
     }
 
     type Told = Arc<Mutex<Vec<(bool, u8)>>>;
@@ -737,12 +767,16 @@ mod tests {
         (t, Arc::new(move |on, why| t2.lock().unwrap().push((on, why))))
     }
 
+    fn session(id: u64, tell: Tell) -> Session {
+        Session { id, tell, note: None }
+    }
+
     fn machine(locks: bool) -> (Machine, Arc<Mutex<Desk>>, Told, Instant) {
         let desk = Arc::new(Mutex::new(Desk { locks, ..Default::default() }));
         let now = Instant::now();
         let mut m = off(&desk);
         let (t, tell) = told();
-        m.began([1; 32], 1, tell, now);
+        m.began([1; 32], session(1, tell), now);
         m.turn_on([1; 32], now);
         (m, desk, t, now)
     }
@@ -789,7 +823,7 @@ mod tests {
         m.ended(1, now);
         m.tick(now + GRACE - SEC);
         let (again, tell) = told();
-        m.began([1; 32], 2, tell, now + GRACE - SEC);
+        m.began([1; 32], session(2, tell), now + GRACE - SEC);
         m.ended(1, now + GRACE); // late
         m.tick(now + GRACE * 3);
         assert!(desk.lock().unwrap().black);
@@ -812,7 +846,7 @@ mod tests {
         let (mut m, desk, _, now) = machine(true);
         m.ended(1, now);
         let (other, tell) = told();
-        m.began([2; 32], 2, tell, now);
+        m.began([2; 32], session(2, tell), now);
         m.tick(now);
         assert_eq!(desk.lock().unwrap().log, ["black", "lock", "shown"]);
         assert_eq!(*other.lock().unwrap(), [(false, PRIVACY_LOCKED)]);
@@ -874,7 +908,7 @@ mod tests {
         let desk = Arc::new(Mutex::new(Desk { fails: true, ..Default::default() }));
         let mut m = off(&desk);
         let (t, tell) = told();
-        m.began([1; 32], 1, tell, Instant::now());
+        m.began([1; 32], session(1, tell), Instant::now());
         m.turn_on([1; 32], Instant::now());
         assert_eq!(*t.lock().unwrap(), [(false, PRIVACY_FAILED)]);
         assert!(m.off());
@@ -904,13 +938,68 @@ mod tests {
             m.turn_on([1; 32], now + LOCK_LIMIT);
             let (other, tell) = told();
             m.ended(1, now);
-            m.began([2; 32], 2, tell, now + LOCK_LIMIT);
+            m.began([2; 32], session(2, tell), now + LOCK_LIMIT);
             m.turn_on([2; 32], now + LEFT_ALONE - SEC);
             assert!(!desk.lock().unwrap().black);
             assert_eq!((t.lock().unwrap().clone(), other.lock().unwrap().clone()), (vec![(false, PRIVACY_TAKEN_BACK)], vec![(false, PRIVACY_TAKEN_BACK)]));
             m.turn_on([2; 32], now + LEFT_ALONE);
             assert!(desk.lock().unwrap().black);
         }
+    }
+
+    #[test]
+    fn whoever_took_it_back_is_left_alone_whatever_ended_it() {
+        type Ends = fn(&mut Machine, Instant);
+        let ways: [(&str, Ends, u8); 5] = [
+            ("locked in the same moment", |m, _| m.curtain.lock(0), PRIVACY_ENDED_LOCALLY),
+            ("the viewer asks for the desktop", |m, now| m.turn_off(now), PRIVACY_ENDED_LOCALLY),
+            ("quitting", |m, now| m.lock(PRIVACY_LOCKED, now), PRIVACY_LOCKED),
+            ("the settings", |m, now| m.lock(PRIVACY_NOT_ALLOWED, now), PRIVACY_NOT_ALLOWED),
+            ("another viewer", |m, now| assert!(!m.claim([2; 32], true, now)), PRIVACY_LOCKED),
+        ];
+        for (what, end, reason) in ways {
+            let (mut m, desk, t, now) = machine(true);
+            desk.lock().unwrap().event = Some(Event::TakenBack);
+            end(&mut m, now);
+            m.tick(now);
+            m.tick(now);
+            assert!(m.off() && desk.lock().unwrap().locked, "{what}");
+            desk.lock().unwrap().locked = false;
+            m.turn_on([1; 32], now + SEC);
+            assert_eq!(t.lock().unwrap()[1..], [(false, reason), (false, PRIVACY_TAKEN_BACK)], "{what}");
+        }
+        // While it still locks.
+        let (mut m, desk, t, now) = machine(false);
+        m.lock(PRIVACY_LOCKED, now);
+        m.tick(now + TICK);
+        desk.lock().unwrap().event = Some(Event::TakenBack);
+        m.tick(now + SEC);
+        m.tick(now + LOCK_LIMIT);
+        m.turn_on([1; 32], now + LOCK_LIMIT);
+        assert_eq!(t.lock().unwrap()[1..], [(false, PRIVACY_NOT_LOCKED), (false, PRIVACY_TAKEN_BACK)]);
+    }
+
+    #[test]
+    fn an_organization_hears_why_it_ended_without_the_viewer() {
+        let desk = Arc::new(Mutex::new(Desk { locks: true, ..Default::default() }));
+        let now = Instant::now();
+        let mut m = off(&desk);
+        let ((_, tell), (noted, note)) = (told(), told());
+        m.began([1; 32], Session { id: 1, tell, note: Some(note) }, now);
+        m.turn_on([1; 32], now);
+        m.turn_on([1; 32], now);
+        m.ended(1, now);
+        // It comes back for a moment: that is another session, but still the same black.
+        let ((_, tell), (second, note)) = (told(), told());
+        m.began([1; 32], Session { id: 2, tell, note: Some(note) }, now);
+        m.ended(2, now);
+        m.tick(now + GRACE);
+        m.tick(now + GRACE);
+        assert!(m.off());
+        assert_eq!((noted.lock().unwrap().clone(), second.lock().unwrap().len()), (vec![(true, PRIVACY_ASKED), (false, PRIVACY_LOCKED)], 0));
+        // Refused, or not possible: nothing was hidden.
+        m.turn_on([1; 32], now + GRACE);
+        assert_eq!(noted.lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -928,7 +1017,7 @@ mod tests {
         let mut m = off(&desk);
         let (t, tell) = told();
         let now = Instant::now();
-        m.began([1; 32], 1, tell, now);
+        m.began([1; 32], session(1, tell), now);
         m.turn_on([1; 32], now);
         assert_eq!(*t.lock().unwrap(), [(false, PRIVACY_NO_GUARD)]);
         assert!(m.off() && desk.lock().unwrap().log.is_empty());
@@ -1004,12 +1093,13 @@ mod tests {
             let (tx, heard) = mpsc::channel();
             said.iter().for_each(|b| tx.send(*b).unwrap());
             let _open = open.then_some(tx);
-            listen(&heard, ms(60), ms(20))
+            listen(&heard, ms(80), ms(60), ms(20))
         };
         assert_eq!(after(&[BEATS, GOING, OVER], true), End::Over);
         assert_eq!(after(&[], false), End::Died, "the host is gone");
         assert_eq!(after(&[BEATS, GOING], false), End::Died);
         assert_eq!(after(b"x", true), End::Died);
+        assert_eq!(after(&[], true), End::Hangs, "never a word");
         assert_eq!(after(&[BEATS], true), End::Hangs, "no word any more");
         assert_eq!(after(&[BEATS, GOING], true), End::Hangs, "the black is still there");
     }

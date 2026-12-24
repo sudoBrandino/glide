@@ -124,7 +124,8 @@ They are under **Power** in the session's menu. Sign out, restart and shut down 
 are asked to close; one with unsaved work can stop it, and you see its question.
 
 After a restart, Glide waits up to 10 minutes and connects again by itself. That needs Glide to start there without
-help: if the disk or the account asks for a password first, somebody has to type it at the computer.
+help: if the disk or the account asks for a password first, somebody has to type it at the computer. That is likely if
+the screen there is hidden when you restart, because the computer locks first.
 
 A **Mac** asks once, on its own screen, whether Glide may control *loginwindow*. Allow it there, or later in System
 Settings → Privacy & Security → **Automation**. On **Linux**, only what the system allows without a password is in

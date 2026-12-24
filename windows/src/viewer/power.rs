@@ -80,7 +80,15 @@ impl HostPower {
         let (title, text, yes) = match a {
             Action::Lock => (format!("Lock “{host}”?"), "You can't unlock it from here. Somebody has to sign in at that computer before you can use it again.".to_string(), "Lock"),
             Action::SignOut => (format!("Sign out of “{host}”?"), format!("{unsaved} Glide stops there with everything else, until somebody signs in at that computer again."), "Sign out"),
-            Action::Restart => (format!("Restart “{host}”?"), format!("{unsaved}\n\nGlide connects again when it's back. If that computer asks for a password when it starts, somebody may have to sign in there first."), "Restart"),
+            Action::Restart => {
+                // It locks before it restarts, and a locked computer rarely signs anybody in by itself.
+                let back = if self.hidden {
+                    "Its screen is hidden, so it locks first. Somebody will probably have to sign in at that computer before Glide works there again."
+                } else {
+                    "Glide connects again when it's back. If that computer asks for a password when it starts, somebody may have to sign in there first."
+                };
+                (format!("Restart “{host}”?"), format!("{unsaved}\n\n{back}"), "Restart")
+            }
             Action::ShutDown => {
                 let back = if c.cards.is_empty() { "Somebody has to switch it on again." } else { "Afterwards, somebody may have to switch it on again: not every computer can be woken when it is off." };
                 (format!("Shut down “{host}”?"), format!("{unsaved}\n\n{back}"), "Shut down")
@@ -383,6 +391,17 @@ mod tests {
             assert_eq!(h.question(a, "Studio").map(|q| q.danger), matches!(a, Action::SignOut | Action::Restart | Action::ShutDown).then_some(true), "{a:?}");
         }
         assert!(host(caps(0b11111, 0, 0)).question(Action::Lock, "Studio").unwrap().text.contains("can't unlock it from here"));
+    }
+
+    #[test]
+    fn a_restart_behind_a_hidden_screen_needs_somebody_there() {
+        let mut h = host(caps(0b11111, UNLOCKS, PRIVACY_AVAILABLE | PRIVACY_LOCKS));
+        let says = |h: &HostPower| h.chosen(Cmd::PowerRestart, "Studio").0.unwrap().text.contains("will probably have to sign in at that computer before Glide works there again");
+        assert!(!says(&h));
+        h.privacy(true, 0, None);
+        assert!(says(&h));
+        h.privacy(false, PRIVACY_ASKED, None);
+        assert!(!says(&h));
     }
 
     #[test]

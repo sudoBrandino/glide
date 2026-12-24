@@ -359,7 +359,8 @@ somebody who prepares the computer, opens it up or runs programs on it.
   static key, not the same name or address.
 - **The way out can't be taken away.** Input from the viewer never counts as the way out, and nothing the viewer
   sends, or doesn't read, can switch it off or hold it up. After somebody took the screen back, no viewer can hide it
-  again for 10 minutes, and a viewer never does so by itself. If the computer can't be locked within 5 seconds, although Glide tried in every way it
+  again for 10 minutes, and a viewer never does so by itself. A restart of Glide or of the computer, which a viewer may
+  ask for, ends these 10 minutes. If the computer can't be locked within 5 seconds, although Glide tried in every way it
   has, the black goes away all the same: a person at the computer isn't shut out of it. The viewer is told clearly
   that the computer is not locked. That is why it is told before the start if the computer has no password or no
   screen locker. A Mac that is set never to ask for a password after locking doesn't hide its screen at all.
@@ -369,7 +370,8 @@ somebody who prepares the computer, opens it up or runs programs on it.
   nothing is hidden; if it ends, it is started again, or the computer is locked. If both processes are killed at the
   same time, nothing locks. That takes a program of the same user, which could unhide the desktop anyway.
 - **If Glide hangs** while the screens are black, that second process locks the computer and then ends Glide's host,
-  so nobody is left in front of a black screen.
+  so nobody is left in front of a black screen. On Windows, the same happens if only the thread that draws the black and
+  watches for the way out hangs.
 - **What still shows:** on Windows the Start menu, notifications, administrator prompts and the on-screen keyboard;
   on a Mac the pointer. The viewer says so before it starts.
 - **What still works at the host:** on Windows, the keyboard and mouse while a program that runs as administrator is

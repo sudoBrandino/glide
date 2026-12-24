@@ -9,7 +9,7 @@ use super::inject::FROM_VIEWER;
 use super::{desktop, hr, power};
 use crate::host::privacy::{in_background, Curtain, Event};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -17,6 +17,7 @@ use windows::core::{s, w, Error, BOOL, HRESULT};
 use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::{GetRawInputData, GetRawInputDeviceInfoW, RegisterRawInputDevices, HRAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_DEVICENAME, RID_HEADER};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetDoubleClickTime, VK_ESCAPE};
@@ -35,6 +36,8 @@ const END: u32 = WM_APP;
 const RAISE: u32 = 100;
 /// How long the hooks can be gone. [`RAISE`] sees to it that there are messages.
 const RENEW: Duration = Duration::from_secs(1);
+/// The window's thread did nothing for so long: it hangs, and no way out would be noticed. In milliseconds.
+const HANGS: u64 = 3000;
 /// Locking leads to the same screen a moment before Windows says that it is locked.
 const ASKS: Duration = Duration::from_millis(500);
 /// Wider than a 4K display on every side.
@@ -88,8 +91,12 @@ impl Curtain for Shade {
                 let _ = thread.join();
                 Err(e)
             }
-            // The channel's end is gone, so the thread ends by itself if it ever gets that far.
-            Err(_) => Err("the black window didn't open".into()),
+            // The channel's end is gone, so the thread ends by itself if it ever gets that far. The window
+            // may be on the screens already: until the thread has ended, the black isn't gone.
+            Err(_) => {
+                self.going = Some(thread);
+                Err("the black window didn't open".into())
+            }
         }
     }
 
@@ -116,8 +123,15 @@ impl Curtain for Shade {
             Err(mpsc::TryRecvError::Empty) => {
                 // The hooks don't see these keys, and while a program that runs as administrator is in
                 // front, no others either.
+                // Should Glide ever send Ctrl+Alt+Del for the viewer (docs/design/SECURE_DESKTOP.md, "Later:
+                // Send Ctrl+Alt+Del"), whoever sends it has to say so first, and this one screen, from then
+                // until it's gone, must not count here: the viewer would end the privacy screen and shut
+                // everybody out of it for ten minutes. On a locked PC there is no black, so nothing to do.
                 self.asks = desktop::asks_for_windows().then(|| self.asks.unwrap_or_else(Instant::now));
-                self.asks.is_some_and(|t| t.elapsed() >= ASKS).then_some(Event::TakenBack)
+                if self.asks.is_some_and(|t| t.elapsed() >= ASKS) {
+                    return Some(Event::TakenBack);
+                }
+                hangs(tick(), WORKED.load(Ordering::SeqCst)).then(|| Event::Broken("the black window doesn't answer".into()))
             }
             Err(mpsc::TryRecvError::Disconnected) => Some(Event::Broken("the black window is gone".into())),
         }
@@ -147,7 +161,9 @@ struct Local {
     buttons: u32,
     /// The last click: when and where.
     click: Option<(u32, POINT)>,
-    told: bool,
+    /// Said already: that something is wrong, and that somebody takes the PC back. The second one counts
+    /// after the first, too.
+    told: [bool; 2],
 }
 
 thread_local! {
@@ -156,6 +172,23 @@ thread_local! {
 
 static LOCKS: AtomicBool = AtomicBool::new(true);
 static TOUCH: AtomicBool = AtomicBool::new(false);
+/// When the window's thread last did something, as [`tick`] says.
+static WORKED: AtomicU64 = AtomicU64::new(0);
+
+fn tick() -> u64 {
+    // SAFETY: no arguments.
+    unsafe { GetTickCount64() }
+}
+
+/// The window's thread works. Its hooks say so, too: while there is a lot of input, Windows calls them
+/// one after the other and the thread gets no message.
+fn works() {
+    WORKED.store(tick(), Ordering::SeqCst);
+}
+
+fn hangs(now: u64, worked: u64) -> bool {
+    now.saturating_sub(worked) >= HANGS
+}
 
 /// All displays and [`MARGIN`]. A display that changes its size or place, as Glide's own fitted screen
 /// does when a viewer connects, is still under the window before this program hears of it.
@@ -245,7 +278,8 @@ fn show(tell: mpsc::Sender<Event>, ready: mpsc::Sender<Result<isize, String>>) {
     LOCKS.store(power::lock_allowed(), Ordering::SeqCst);
     // SAFETY: a number only.
     TOUCH.store(unsafe { GetSystemMetrics(SM_DIGITIZER) } != 0, Ordering::SeqCst);
-    LOCAL.with(|l| *l.borrow_mut() = Some(Local { tell, keys: [false; 256], buttons: 0, click: None, told: false }));
+    LOCAL.with(|l| *l.borrow_mut() = Some(Local { tell, keys: [false; 256], buttons: 0, click: None, told: [false; 2] }));
+    works();
     // SAFETY: this thread makes the window, uses it and runs its messages; the hooks' procedures
     // are functions of this program that stay as long as it runs.
     unsafe {
@@ -266,12 +300,14 @@ fn show(tell: mpsc::Sender<Event>, ready: mpsc::Sender<Result<isize, String>>) {
             return drop(ready.send(Err(hr(&e))));
         }
         let _ = UpdateWindow(window.0);
+        works();
         if ready.send(Ok(window.0 .0 as isize)).is_err() {
             return;
         }
         let mut m = MSG::default();
         let mut since = Instant::now();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+            works();
             if m.message == END {
                 break;
             }
@@ -363,12 +399,10 @@ fn cloaked(hwnd: HWND) -> bool {
 
 fn tell(e: Event) {
     LOCAL.with(|l| {
-        match l.borrow_mut().as_mut() {
-            Some(l) if !l.told => {
-                l.told = true;
+        if let Some(l) = l.borrow_mut().as_mut() {
+            if !std::mem::replace(&mut l.told[usize::from(e == Event::TakenBack)], true) {
                 let _ = l.tell.send(e);
             }
-            _ => {}
         }
     });
 }
@@ -437,12 +471,18 @@ enum By {
     /// Another program: one that changes keys, the on-screen keyboard, or one that the viewer uses. It
     /// works, but the way out counts from there, too.
     Program,
+    /// Also what Windows makes of a touch or a pen, for programs that only know a mouse: [`Touch`] sees
+    /// whether that was this PC's own or the viewer's.
     Viewer,
 }
+
+/// The mark on that (`MI_WP_SIGNATURE`); the last byte says more.
+const FROM_TOUCH: u32 = 0xFF51_5700;
 
 impl By {
     fn of(injected: bool, extra: usize) -> By {
         match (injected, extra) {
+            (_, e) if e as u32 & 0xFFFF_FF00 == FROM_TOUCH => By::Viewer,
             (true, FROM_VIEWER) => By::Viewer,
             (true, _) => By::Program,
             _ => By::Here,
@@ -508,6 +548,7 @@ fn decide(f: impl FnOnce(&mut Local) -> Verdict) -> bool {
 }
 
 unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    works();
     if code == HC_ACTION as i32 {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         let from = By::of(k.flags.contains(LLKHF_INJECTED), k.dwExtraInfo);
@@ -519,6 +560,7 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 }
 
 unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    works();
     if code == HC_ACTION as i32 {
         let m = &*(lp.0 as *const MSLLHOOKSTRUCT);
         let extra = 8 << (m.mouseData >> 16 & 3);
@@ -548,7 +590,24 @@ mod tests {
     use super::*;
 
     fn local() -> Local {
-        Local { tell: mpsc::channel().0, keys: [false; 256], buttons: 0, click: None, told: false }
+        Local { tell: mpsc::channel().0, keys: [false; 256], buttons: 0, click: None, told: [false; 2] }
+    }
+
+    #[test]
+    fn a_window_that_does_nothing_hangs() {
+        assert!(!hangs(10_000, 10_000) && !hangs(12_999, 10_000) && hangs(13_000, 10_000));
+        assert!(!hangs(9_999, 10_000), "it worked just now");
+    }
+
+    #[test]
+    fn taking_it_back_is_heard_after_something_went_wrong() {
+        let (tx, rx) = mpsc::channel();
+        LOCAL.with(|l| *l.borrow_mut() = Some(Local { tell: tx, ..local() }));
+        for e in [Event::Broken("a".into()), Event::Broken("b".into()), Event::TakenBack, Event::TakenBack, Event::Broken("c".into())] {
+            tell(e);
+        }
+        LOCAL.with(|l| *l.borrow_mut() = None);
+        assert_eq!(rx.iter().collect::<Vec<_>>(), [Event::Broken("a".into()), Event::TakenBack]);
     }
 
     #[test]
@@ -590,6 +649,8 @@ mod tests {
     #[test]
     fn what_a_program_presses_works_and_can_be_the_way_out() {
         assert!(By::of(true, FROM_VIEWER) == By::Viewer && By::of(true, 0) == By::Program && By::of(false, FROM_VIEWER) == By::Here);
+        // The viewer's finger and pen. This PC's own are seen elsewhere.
+        assert!([0xFF51_5780, 0xFF51_5703].iter().all(|e| By::of(true, *e) == By::Viewer && By::of(false, *e) == By::Viewer));
         let mut l = local();
         let p = POINT { x: 10, y: 10 };
         for from in [By::Viewer, By::Program] {

@@ -107,7 +107,10 @@ public struct HostPower: Sendable {
         case .signOut:
             return PowerQuestion(title: "Sign out of “\(name)”?", text: "\(unsaved) Glide stops there with everything else, until somebody signs in at that computer again.", yes: "Sign Out", danger: true)
         case .restart:
-            return PowerQuestion(title: "Restart “\(name)”?", text: "\(unsaved)\n\nGlide connects again when it's back. If that computer asks for a password when it starts, somebody may have to sign in there first.", yes: "Restart", danger: true)
+            // It locks before it restarts, and a locked computer rarely signs anybody in by itself.
+            let back = hidden ? "Its screen is hidden, so it locks first. Somebody will probably have to sign in at that computer before Glide works there again."
+                : "Glide connects again when it's back. If that computer asks for a password when it starts, somebody may have to sign in there first."
+            return PowerQuestion(title: "Restart “\(name)”?", text: "\(unsaved)\n\n\(back)", yes: "Restart", danger: true)
         case .shutDown:
             let back = c.cards.isEmpty ? "Somebody has to switch it on again."
                 : "Afterwards, somebody may have to switch it on again: not every computer can be woken when it is off."
