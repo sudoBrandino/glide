@@ -10,7 +10,7 @@
 use super::broker::{Key, Permissions, Session};
 use super::helper::View;
 use super::pipe_b::{FromService, Tick};
-use super::pipe_c::{Closed, Failure, ToWindow};
+use super::pipe_c::{Closed, Failure, ToWindow, SHOWN};
 use super::pipe_h::Text;
 use super::store::{Entry, List};
 
@@ -84,9 +84,12 @@ pub struct Setup {
 
 impl Setup {
     /// A window of an administrator, in this session with this account. `label` is what the person calls the account.
-    pub fn open(&mut self, session: Session, account: &str, label: &str, by: &str, now: Tick) {
+    pub fn open(&mut self, session: Session, account: &str, label: &str, by: &str, list: &List, now: Tick) {
         self.window = Some(Window { session, account: account.into(), by: by.into(), attempt: None, failed: 0, idle: now, away: None });
-        self.to_window = vec![ToWindow::Ready { account: Text::new(label) }];
+        // Whoever is allowed already could connect again as soon as the services were on.
+        let mine = list.of(account).count();
+        self.to_window = vec![ToWindow::Ready { account: Text::new(label), mine: mine as u32, others: (list.count() - mine) as u32 }];
+        self.to_window.extend(list.of(account).take(SHOWN).map(|e| ToWindow::Has { name: Text::new(&e.name) }));
         self.to_broker.push(FromService::Window { session: Some(session) });
     }
 

@@ -14,8 +14,9 @@ pub const STRONG: &[u8] = include_bytes!("../../assets/fonts/Inter-600.ttf");
 pub fn readable(name: &str) -> String {
     let map = FontRef::new(STRONG).ok().map(|f| f.charmap());
     let there = |c: char| !c.is_control() && map.as_ref().is_some_and(|m| m.map(c).is_some_and(|g| g.to_u32() != 0));
-    // What only joins or changes the signs beside it: with those gone, it is nothing.
-    let joins = |c: &char| matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FE00}'..='\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}');
+    // What only joins or changes the signs beside it: with those gone, it is nothing. A stack of marks would reach into the
+    // row with the code.
+    let joins = |c: &char| matches!(c, '\u{0300}'..='\u{036F}' | '\u{0483}'..='\u{0489}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FE00}'..='\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}');
     name.chars().filter(|c| !joins(c)).map(|c| if there(c) { c } else { MISSING }).collect()
 }
 
@@ -129,6 +130,9 @@ mod tests {
             ("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} home", "\u{2022}\u{2022}\u{2022} home"),
             ("\u{1F44B}\u{1F3FD}", "\u{2022}"),
             ("a\nb\0", "a\u{2022}b\u{2022}"),
+            // Marks above and below: as many as fit in a name, and one that belongs there.
+            ("Mac\u{30A}\u{30A}\u{30A}\u{316}\u{316}\u{489} 2", "Mac 2"),
+            ("Jo\u{308}rg", "Jorg"),
             ("", ""),
         ] {
             assert_eq!(readable(name), shown, "{name}");
@@ -139,6 +143,10 @@ mod tests {
         for font in [REGULAR, STRONG] {
             let map = FontRef::new(font).unwrap().charmap();
             assert!(left.len() > 1000 && left.iter().all(|c| map.map(*c).is_some_and(|g| g.to_u32() != 0)));
+            // Each has a place of its own in the row: none is drawn over the one before.
+            let widths = FontRef::new(font).unwrap().glyph_metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+            let none: Vec<char> = left.iter().copied().filter(|c| widths.advance_width(map.map(*c).unwrap()).unwrap() <= 0.0).collect();
+            assert!(none.is_empty(), "{none:?}");
         }
     }
 

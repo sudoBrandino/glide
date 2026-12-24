@@ -144,5 +144,15 @@ pub fn main() -> std::process::ExitCode {
         },
         _ => return 2.into(),
     };
-    if started.is_ok() { 0 } else { 1 }.into()
+    match started {
+        Ok(()) => 0.into(),
+        Err(e) => {
+            // The services have told theirs themselves. An administrator may not write to the service's own log, so set-up
+            // uses the common one.
+            if args[0].starts_with("--setup") {
+                log(BROKER, &format!("Set-up: {e}"));
+            }
+            1.into()
+        }
+    }
 }

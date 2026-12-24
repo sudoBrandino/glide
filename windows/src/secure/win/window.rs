@@ -8,16 +8,14 @@ use super::io::{security, Access, Conn};
 use super::letters::{Font, Letters, Weight};
 use super::lib::library;
 use super::line::shown_name;
-use super::{failed, files, scm, start, wide, wts, Result, BROKER, PIPE_C, SYSTEM_SID};
+use super::{failed, files, log, scm, start, wide, wts, Result, BROKER, PIPE_C, SYSTEM_SID};
 use crate::secure::letters::readable;
-use crate::secure::pages::{Over, Page, Pages, Part, Tick};
+use crate::secure::pages::{Look, Over, Page, Pages, Part, Tick, Watch};
 use crate::secure::pipe_b::SIZE;
 use crate::secure::pipe_c::{Closed, FromWindow, ToWindow, VERSION};
 use crate::secure::pointer;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
-use std::os::windows::fs::OpenOptionsExt;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,7 +24,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::Authorization::SE_WINDOW_OBJECT;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
-use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::{GetCurrentThreadId, GetExitCodeProcess, WaitForSingleObject, INFINITE};
@@ -44,6 +41,7 @@ library!(User32, "user32.dll", {
     GetUserObjectInformationW: fn(HANDLE, USER_OBJECT_INFORMATION_INDEX, *mut c_void, u32, *mut u32) -> BOOL,
     RegisterClassW: fn(*const WNDCLASSW) -> u16,
     DefWindowProcW: fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    CallWindowProcW: fn(isize, HWND, u32, WPARAM, LPARAM) -> LRESULT,
     CreateWindowExW: fn(WINDOW_EX_STYLE, PCWSTR, PCWSTR, WINDOW_STYLE, i32, i32, i32, i32, HWND, HMENU, HINSTANCE, *const c_void) -> HWND,
     DestroyWindow: fn(HWND) -> BOOL,
     SetWindowPos: fn(HWND, HWND, i32, i32, i32, i32, SET_WINDOW_POS_FLAGS) -> BOOL,
@@ -101,11 +99,16 @@ pub const BROKER_RUNS: u8 = 8;
 const SWITCH: Duration = Duration::from_secs(10);
 /// The services may have been started just now.
 const CONNECT: Duration = Duration::from_secs(15);
+/// One that hangs takes the connection and says nothing.
+const READY: Duration = Duration::from_secs(20);
 const PATIENCE: Duration = Duration::from_secs(2);
 /// How often it looks what is on the screen, in ms.
 const LOOK: u32 = 100;
 /// When nothing more can come, the window closes by itself after so long: nobody can use the PC from away meanwhile.
 const LINGER: Duration = Duration::from_secs(300);
+/// And after so long when the user's desktop is there again: then nobody can read any more why it is over. Not while Windows'
+/// own one is there: the person can come back from it.
+const UNREAD: Duration = Duration::from_secs(3);
 
 // ---- the desktop ----
 
@@ -148,26 +151,49 @@ fn input(user: User32) -> Option<String> {
     }
 }
 
-/// Puts the user's desktop on the screen again. While Windows' own one is there, nobody can: then it waits for that. If this
-/// desktop went before, nobody knows where Windows would go back to.
-fn give_back(user: User32, own: HDESK) {
-    loop {
-        if on_screen(user, own) {
-            // SAFETY: the name ends with 0, and the desktop is closed after its use.
-            unsafe {
-                let d = (user.OpenDesktopW)(w!("Default"), DESKTOP_CONTROL_FLAGS(0), false.into(), DESKTOP_SWITCHDESKTOP.0);
-                let done = !d.is_invalid() && (user.SwitchDesktop)(d).as_bool();
-                if !d.is_invalid() {
-                    let _ = (user.CloseDesktop)(d);
-                }
-                if done {
-                    return;
-                }
-            }
-        } else if input(user).is_some() {
-            return;
+/// Something is on the screen that is neither this desktop nor Windows' own.
+fn elsewhere(user: User32, own_name: &str) -> bool {
+    input(user).is_some_and(|n| n != own_name && !n.eq_ignore_ascii_case("Winlogon"))
+}
+
+/// Puts the user's desktop on the screen, if this one is there. False: something else is, which nobody can open, or Windows
+/// refuses. Then it is worth another try.
+fn give_back(user: User32, own: HDESK) -> bool {
+    if !on_screen(user, own) {
+        return input(user).is_some();
+    }
+    // SAFETY: the name ends with 0, and the desktop is closed after its use.
+    unsafe {
+        let d = (user.OpenDesktopW)(w!("Default"), DESKTOP_CONTROL_FLAGS(0), false.into(), DESKTOP_SWITCHDESKTOP.0);
+        if d.is_invalid() {
+            return false;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let done = (user.SwitchDesktop)(d).as_bool();
+        let _ = (user.CloseDesktop)(d);
+        done
+    }
+}
+
+/// The desktop that the first process makes. Closed when dropped.
+struct Desktop {
+    user: User32,
+    d: HDESK,
+}
+
+impl Desktop {
+    /// While Windows' own desktop is on the screen, nobody can put another one there. So this waits, for as long as it takes:
+    /// if this desktop went before, nobody knows where Windows would go back to.
+    fn give_back(self) {
+        while !give_back(self.user, self.d) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        // SAFETY: this process made it, and nothing here uses it any more.
+        let _ = unsafe { (self.user.CloseDesktop)(self.d) };
     }
 }
 
@@ -176,47 +202,48 @@ pub fn run() -> Result<u8> {
     let user = User32::load()?;
     // Another desktop would cover the one of the window that is open, and end what goes on there. And only one of them may
     // turn the services on and off.
-    let Some(_alone) = alone()? else { return Ok(BUSY) };
-    // Whoever manages the PC has the last word: then nothing is turned on.
-    let turn_on = wts::policy().allows() && scm::are_off()?;
-    let allowed = if turn_on { scm::turn_on() } else { Ok(()) }.and_then(|()| on_own_desktop(user));
-    // Also when only one of them could be turned on.
-    if turn_on && !matches!(allowed, Ok(true)) {
-        return match scm::turn_off()? {
-            None => allowed.map(|_| NOT_ALLOWED),
-            Some(BROKER) => Ok(BROKER_RUNS),
-            Some(_) => Ok(SERVICE_RUNS),
-        };
+    let Some(alone) = files::alone(&files::program()?.with_file_name("set-up.lock"))? else { return Ok(BUSY) };
+    // Whoever manages the PC has the last word: then nothing is started. Services that are on can have stopped.
+    let allows = wts::policy().allows();
+    let off = allows && scm::are_off()?;
+    let (allowed, desktop) = match if allows { scm::start_both(off) } else { Ok(()) } {
+        Ok(()) => on_own_desktop(user),
+        Err(e) => (Err(e), None),
+    };
+    // Mostly the window has done that. Not if it crashed.
+    let back = desktop.as_ref().is_none_or(|d| give_back(user, d.d));
+    // Before anything that another program can make last: it can keep the screen for as long as it likes. Also when only one
+    // of them could be started. If somebody was allowed before, all stays as it was.
+    let runs = if off && !matches!(allowed, Ok(true)) { scm::turn_off() } else { Ok(None) };
+    drop(alone);
+    if let Some(d) = desktop.filter(|_| !back) {
+        d.give_back();
     }
-    allowed.map(|yes| if yes { ALLOWED } else { NOT_ALLOWED })
-}
-
-/// Until this is dropped, no other one gets it. None: another one has it. Only administrators can write in the program's
-/// folder, so nobody else can keep it.
-fn alone() -> Result<Option<File>> {
-    let file = files::program()?.with_file_name("set-up.lock");
-    let mut how = OpenOptions::new();
-    // Windows deletes it, whatever ends this program.
-    how.create(true).truncate(true).write(true).access_mode(GENERIC_WRITE.0 | DELETE.0).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0);
-    match how.open(&file) {
-        Ok(f) => Ok(Some(f)),
-        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => Ok(None),
-        Err(e) => Err(format!("{}: {e}", file.display())),
+    match (allowed?, runs?) {
+        (true, _) => Ok(ALLOWED),
+        (_, None) => Ok(NOT_ALLOWED),
+        (_, Some(BROKER)) => Ok(BROKER_RUNS),
+        (_, Some(_)) => Ok(SERVICE_RUNS),
     }
 }
 
-fn on_own_desktop(user: User32) -> Result<bool> {
-    let mut n = [0u8; 16];
-    getrandom::fill(&mut n).map_err(|e| format!("random numbers: {e}"))?;
-    let name = format!("Glide-{:032x}", u128::from_le_bytes(n));
-    let access = Access::new(ACCESS)?;
-    let wname = wide(&name);
-    // SAFETY: name and access list outlive the call.
-    let own = unsafe { (user.CreateDesktopW)(PCWSTR(wname.as_ptr()), PCWSTR::null(), std::ptr::null(), DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, &access.attributes()) };
-    if own.is_invalid() {
-        return Err(failed("a desktop"));
-    }
-    let ended = check(user, own).and_then(|_| start::run(None, "--setup-window", &format!(r"winsta0\{name}"), &[])).and_then(|(process, _job)| {
+/// Whether a computer was allowed, and the desktop, which can still be on the screen.
+fn on_own_desktop(user: User32) -> (Result<bool>, Option<Desktop>) {
+    let made = || {
+        let mut n = [0u8; 16];
+        getrandom::fill(&mut n).map_err(|e| format!("random numbers: {e}"))?;
+        let name = format!("Glide-{:032x}", u128::from_le_bytes(n));
+        let access = Access::new(ACCESS)?;
+        let wname = wide(&name);
+        // SAFETY: name and access list outlive the call.
+        let d = unsafe { (user.CreateDesktopW)(PCWSTR(wname.as_ptr()), PCWSTR::null(), std::ptr::null(), DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, &access.attributes()) };
+        if d.is_invalid() { Err(failed("a desktop")) } else { Ok((name, Desktop { user, d })) }
+    };
+    let (name, desktop) = match made() {
+        Ok(d) => d,
+        Err(e) => return (Err(e), None),
+    };
+    let ended = check(user, desktop.d).and_then(|_| start::run(None, "--setup-window", &format!(r"winsta0\{name}"), &[])).and_then(|(process, _job)| {
         let mut code = 0;
         // SAFETY: a valid handle and out pointer.
         unsafe {
@@ -229,17 +256,14 @@ fn on_own_desktop(user: User32) -> Result<bool> {
             _ => Err(format!("the window ended with {code:#x}")),
         }
     });
-    give_back(user, own);
-    // SAFETY: this call made it, and nothing here uses it any more.
-    let _ = unsafe { (user.CloseDesktop)(own) };
-    ended
+    (ended, Some(desktop))
 }
 
 // ---- the pipe ----
 
 enum Heard {
     Open(Arc<Conn>),
-    Says(ToWindow),
+    Says(Box<ToWindow>),
     Over(Over),
 }
 
@@ -252,7 +276,10 @@ fn talk(heard: impl Fn(Heard)) -> Over {
             // One window at a time.
             Ok(None) => return Over::Closed(Closed::Busy),
             Err(_) if start.elapsed() < CONNECT => std::thread::sleep(Duration::from_millis(100)),
-            Err(_) => return Over::NoService,
+            Err(e) => {
+                log(BROKER, &format!("Set-up: {e}"));
+                return Over::NoService;
+            }
         }
     };
     if c.write(&FromWindow::Hello { version: VERSION }.encode(), PATIENCE).is_err() {
@@ -263,7 +290,7 @@ fn talk(heard: impl Fn(Heard)) -> Over {
     while c.read_exact(&mut buf, None).is_ok() {
         match ToWindow::decode(&buf) {
             Ok(ToWindow::Hello { version }) if version != VERSION => return Over::Closed(Closed::Version),
-            Ok(m) => heard(Heard::Says(m)),
+            Ok(m) => heard(Heard::Says(Box::new(m))),
             Err(_) => return Over::Closed(Closed::Version),
         }
     }
@@ -391,6 +418,18 @@ thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(vec![]) };
 }
 
+thread_local! {
+    /// Windows' own procedure for the field.
+    static EDIT: Cell<isize> = const { Cell::new(0) };
+}
+
+/// The field for the code, without its menu: that has the session's letters, and while it is open nothing here goes on.
+unsafe extern "system" fn edit(window: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (Some(c), false) = (CANVAS.get(), m == WM_CONTEXTMENU) else { return LRESULT(0) };
+    // SAFETY: Windows gave this procedure for this window, and passes the message.
+    unsafe { (c.user.CallWindowProcW)(EDIT.get(), window, m, wp, lp) }
+}
+
 unsafe extern "system" fn procedure(window: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let Some(c) = CANVAS.get() else { return LRESULT(0) };
     let push = |e| EVENTS.with_borrow_mut(|v| v.push(e));
@@ -405,6 +444,8 @@ unsafe extern "system" fn procedure(window: HWND, m: u32, wp: WPARAM, lp: LPARAM
                 }
                 push(Event::Command(id, what));
             }
+            // Alt, F10 or Alt+Space, for a menu that isn't there: Windows would wait for its end.
+            WM_SYSCOMMAND if [SC_KEYMENU, SC_MOUSEMENU].contains(&(wp.0 as u32 & 0xFFF0)) => {}
             WM_CLOSE => push(Event::Command(CLOSE, 0)),
             WM_PAINT => {
                 let mut p = PAINTSTRUCT::default();
@@ -573,6 +614,7 @@ impl Ui {
             if let Some(h) = self.control(CODE) {
                 // With the space that the other computer shows.
                 (user.SendMessageW)(h, EM_LIMITTEXT, WPARAM(7), LPARAM(0));
+                EDIT.set((user.SetWindowLongPtrW)(h, GWLP_WNDPROC, edit as *const () as isize));
             }
             let _ = (user.InvalidateRect)(self.window, std::ptr::null(), true.into());
             // Not on *Cancel*: a key that was meant for the Ctrl+Alt+Del screen mustn't end it.
@@ -621,6 +663,13 @@ impl Ui {
             y += px(12);
             match t {
                 Part::Own(t) => items.push(words(t, PLAIN, 0, &mut y)),
+                Part::Names(what, names) => {
+                    items.push(words(what, PLAIN, 0, &mut y));
+                    for n in names {
+                        y += px(2);
+                        items.push(words(&readable(n), STRONG, 0, &mut y));
+                    }
+                }
                 Part::Name(what, name) => {
                     items.push(words(what, PLAIN, 0, &mut y));
                     y += px(2);
@@ -691,6 +740,7 @@ pub fn show() -> Result<bool> {
         pages.stop(Over::Closed(Closed::Policy));
     }
     let result = messages(&mut ui, &mut pages, own, &own_name, from);
+    // Not now? The process that waits for this one tries again.
     give_back(user, own);
     result.map(|_| pages.allowed())
 }
@@ -716,14 +766,23 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
     if unsafe { (user.SetTimer)(ui.window, 1, LOOK, std::ptr::null()) } == 0 {
         return Err(failed("a timer"));
     }
-    let (mut conn, mut mine, mut over): (Option<Arc<Conn>>, bool, Option<Instant>) = (None, true, None);
+    let (start, mut watch) = (Instant::now(), Watch::default());
+    let (mut conn, mut over, mut unread): (Option<Arc<Conn>>, Option<Instant>, Option<Instant>) = (None, None, None);
     loop {
         ui.show(pages.page())?;
         if pages.over() && over.is_none() {
             over = Some(Instant::now());
+            if pages.allowed() {
+                scm::keep_on()?;
+            }
             // Whatever isn't finished is undone.
             if let Some(c) = conn.take() {
                 c.close();
+            }
+            if !pages.allowed() {
+                // Not only when somebody has read this page. The process that waits for this one makes sure of it, and says
+                // which one doesn't stop.
+                std::thread::spawn(|| scm::are_off().and_then(|off| if off { scm::turn_off().map(drop) } else { Ok(()) }).map_err(|e| log(BROKER, &format!("Set-up: {e}"))));
             }
             if pages.covered() {
                 // For the reason, and so that nobody goes on with something false.
@@ -731,7 +790,9 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
                 let _ = unsafe { (user.SwitchDesktop)(own) };
             }
         }
-        if over.is_some_and(|t| t.elapsed() > LINGER) {
+        let left = over.is_some() && !on_screen(user, own) && elsewhere(user, own_name);
+        unread = if left { unread.or(Some(Instant::now())) } else { None };
+        if over.is_some_and(|t| t.elapsed() > LINGER) || unread.is_some_and(|t| t.elapsed() > UNREAD) {
             return Ok(());
         }
         let mut m = MSG::default();
@@ -755,10 +816,10 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
                 (user.DispatchMessageW)(&m);
             }
         }
-        let mut say = vec![];
+        let (mut say, mut close) = (vec![], false);
         for e in EVENTS.with_borrow_mut(std::mem::take) {
             match e {
-                Event::Command(CLOSE, CLICKED | AGAIN) => return Ok(()),
+                Event::Command(CLOSE, CLICKED | AGAIN) => close = true,
                 Event::Command(CONTINUE, CLICKED | AGAIN) => say.extend(pages.go_on()),
                 Event::Command(USE_LOCK, CLICKED | AGAIN) => pages.tick(Tick::Lock),
                 Event::Command(USE_PROMPTS, CLICKED | AGAIN) => pages.tick(Tick::Prompts),
@@ -774,18 +835,29 @@ fn messages(ui: &mut Ui, pages: &mut Pages, own: HDESK, own_name: &str, from: Re
         for h in from.try_iter() {
             match h {
                 Heard::Open(c) => conn = Some(c),
-                Heard::Says(m) => pages.told(m, |name| shown_name(name, ui.width, ui.dpi)),
+                Heard::Says(m) => pages.told(*m, |name| shown_name(name, ui.width, ui.dpi)),
                 Heard::Over(why) => pages.stop(why),
             }
         }
+        if pages.allowed() && over.is_none() {
+            // The page that says so comes first, also if *Cancel* was clicked a moment ago.
+            continue;
+        }
+        if close {
+            return Ok(());
+        }
         if !pages.over() {
             let now = on_screen(user, own);
-            if now != mine {
-                mine = now;
-                say.push(FromWindow::Screen { mine });
+            match watch.look(now, pages.ready(), Instant::now()) {
+                Look::Nothing => {}
+                Look::Tell(m) => say.push(m),
+                Look::Covered => pages.stop(Over::Closed(Closed::Covered)),
+            }
+            if !pages.ready() && start.elapsed() > READY {
+                pages.stop(Over::NoService);
             }
             // One that it can open is neither Windows' own nor, a moment later, this one.
-            if !now && input(user).is_some_and(|n| n != own_name && !n.eq_ignore_ascii_case("Winlogon")) {
+            if !now && elsewhere(user, own_name) {
                 pages.stop(Over::Closed(Closed::Covered));
             }
         }

@@ -131,6 +131,9 @@ pub fn security(h: HANDLE, kind: SE_OBJECT_TYPE) -> Result<(String, Vec<String>)
                 let mut ace = std::ptr::null_mut();
                 GetAce(acl, i, &mut ace).map_err(|e| format!("access list: {e}"))?;
                 let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+                if ace.is_null() {
+                    return Err("an entry that isn't there".to_string());
+                }
                 // ACCESS_ALLOWED_ACE_TYPE
                 if (*ace).Header.AceType != 0 {
                     return Err(format!("an entry of the kind {}", (*ace).Header.AceType));

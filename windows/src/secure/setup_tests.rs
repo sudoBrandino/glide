@@ -204,7 +204,7 @@ fn failed(n: u32, why: Failure) -> ToWindow {
 #[test]
 fn a_viewer_gets_on_the_list() {
     let mut pc = Pc::new(List::default());
-    assert_eq!(pc.opens(), [ToWindow::Ready { account: Text::new("PC\\Kim") }]);
+    assert_eq!(pc.opens(), [ToWindow::Ready { account: Text::new("PC\\Kim"), mine: 0, others: 0 }]);
     let (mut v, n) = pc.asks(5, 1);
     assert_eq!((pc.service.needs_helper(), &pc.file), (None, &List::default()), "nothing before the code");
     pc.types(n, v.code);
@@ -423,10 +423,19 @@ fn the_service_counts_failures_itself() {
     assert_eq!((pc.service.window(), pc.file), (None, List::default()));
 }
 
+#[test]
+fn it_says_who_is_allowed_already() {
+    let named = |n: u8, account| Entry { name: format!("Mac {n}"), ..entry(n, account) };
+    let mut pc = Pc::new(List::with(vec![named(1, LEE), named(2, KIM), named(3, KIM), named(4, KIM), named(5, KIM)]));
+    let has = |n: u8| ToWindow::Has { name: Text::new(&format!("Mac {n}")) };
+    // Another account's are only counted.
+    assert_eq!(pc.opens(), [ToWindow::Ready { account: Text::new("PC\\Kim"), mine: 4, others: 1 }, has(2), has(3), has(4)]);
+}
+
 /// The rules alone, up to where the file has been written and only the broker's last word is missing.
 fn saved(list: &mut List) -> Setup {
     let mut s = Setup::default();
-    s.open(1, KIM, "PC\\Kim", ADMIN, 0);
+    s.open(1, KIM, "PC\\Kim", ADMIN, &List::default(), 0);
     s.asks(7, 1, public(1), 5, "Studio Mac".into(), 0);
     s.typed(1, 5, LOCK, list, 0);
     s.allow(7, list, 0);
@@ -471,7 +480,7 @@ fn no_attempt_lasts_for_ever() {
     }];
     for (i, step) in steps.into_iter().enumerate() {
         let (mut s, mut list) = (Setup::default(), List::default());
-        s.open(1, KIM, "PC\\Kim", ADMIN, 1000);
+        s.open(1, KIM, "PC\\Kim", ADMIN, &List::default(), 1000);
         s.asks(7, 1, public(1), 5, "Studio Mac".into(), 1000);
         step(&mut s, &mut list);
         s.take_to_window();
@@ -486,7 +495,7 @@ fn no_attempt_lasts_for_ever() {
 #[test]
 fn nothing_is_done_before_it_is_written() {
     let (mut s, mut list) = (Setup::default(), List::default());
-    s.open(1, KIM, "PC\\Kim", ADMIN, 0);
+    s.open(1, KIM, "PC\\Kim", ADMIN, &List::default(), 0);
     s.asks(7, 1, public(1), 5, "Studio Mac".into(), 0);
     s.typed(1, 5, LOCK, &mut list, 0);
     s.allow(7, &mut list, 0);

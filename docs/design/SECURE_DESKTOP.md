@@ -415,19 +415,28 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
   - An administrator's program can't open `Winlogon`, so it can't tell it from a desktop that a program closed to
     administrators *(CI, Server 2022 and 2025)*. The window only says that its own desktop is off the screen. The service
     then starts the helper, which can tell. If it is anything else for more than a second, or nobody could tell for ten
-    seconds, set-up is over. If the window can open the other desktop itself, it is over at once.
+    seconds, set-up is over. If the window can open the other desktop itself, it is over at once. Until the service answers,
+    nobody can look, so then the window itself ends set-up after a second.
   - The window is a process of its own. The one that made the desktop waits for it and then puts the user's desktop
     on the screen again, also after a crash. While the Ctrl+Alt+Del screen is up, it waits with that.
   - Esc doesn't close the window, because Esc is the way back from the Ctrl+Alt+Del screen, and somebody can press it twice.
-  - When set-up is over, the window closes by itself after five minutes. Until then the PC can't be used from away.
-  - One at a time: while it is open, a file beside the program is locked, which only administrators can write. A second one
-    ends before it changes anything.
+  - When set-up is over, the window closes by itself after five minutes, or as soon as the user's desktop is back on the
+    screen. Until then the PC can't be used from away.
+  - One at a time: while it is open, a file beside the program is locked, which only administrators and SYSTEM can open. A
+    second one ends before it changes anything.
+  - The field for the code has no menu. Windows' own one would stop every check while it is open.
   - Limits: no screen reader and no on-screen keyboard runs on that desktop, and the window has colours of its own instead of
     a contrast theme.
-- **It turns both services on,** if they are off as the installer leaves them, and off again if nobody was allowed or only
-  one of them started. Set-up ends when both have stopped: the broker needs the service, so Windows doesn't stop the
+- **It starts both services** if they are off, as the installer leaves them. They start with Windows only once a computer is
+  allowed: a set-up that is interrupted, for example by a power cut, leaves nothing on after the next start. If nobody was
+  allowed or only one of them started, it turns them off again as soon as set-up is over, before anything that a program can
+  make last. Services that are on but have stopped are started too, and *Cancel* changes nothing about them.
+  Set-up ends when both have stopped: the broker needs the service, so Windows doesn't stop the
   service before the broker has gone. After ten seconds it gives up, and Glide's settings name the service that still runs
   and say to restart the PC. Neither of them starts with Windows then. If a policy forbids the feature, they stay off.
+- **It says who is allowed already,** before anybody asks and again at the end: up to three names for this account, and how many
+  there are for others. Old entries can still be in the list when the services were off, and they count again as soon as those run.
+- **What goes wrong** in set-up is in Windows' common event log (Application).
 - **The user types the 6-digit code that the Mac shows.** The window never shows a code itself. The
   broker works out its own code and the service compares the two. With malware between Mac and PC, the
   codes differ and nothing is allowed.
@@ -475,7 +484,8 @@ The user's programs can't draw there, but they can change what everything in the
   the protected desktop then draws with too *(CI, Server 2022 and 2025)*. So Glide brings its own letters. Windows finds a font only by its name, and
   Glide gives it a random one each time. If Windows takes another font all the same, nothing is shown. Glide's font has
   Latin, Greek and Cyrillic letters. Any other letter in a name is shown as "•": a font of the session never gets into a
-  process that runs as SYSTEM, because Windows would also lay out the letters with it.
+  process that runs as SYSTEM, because Windows would also lay out the letters with it. Marks that go above or below another
+  letter are left out: a stack of them would reach into the row with the code.
 - **The pointer** can be as large as the whole code, with another one on it *(CI, Server 2022; the machine with 2025 has no
   pointer)*. So during the comparison everything around the
   code is covered by a window that shows no pointer. Clicks do nothing there; Esc leads back.

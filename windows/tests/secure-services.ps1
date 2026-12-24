@@ -688,7 +688,9 @@ try {
     $r = Wait-Page 'Waiting for the other computer' 'waiting'
     Check 'the set-up window is on a desktop of its own' ($r -contains 'on the screen: true' -and $r -match 'Allow another computer') $r
     Check 'and names the account' ($r -contains 'Static: Account on this PC:' -and $r -contains "Static: $(whoami)") $r
-    Check 'it has turned the services on' ((Get-Services) -eq 'Running Automatic, Running Automatic') (Get-Services)
+    Check 'it has started the services, but not for the next start of Windows' ((Get-Services) -eq 'Running Manual, Running Manual') (Get-Services)
+    $r = (Get-Acl "$program\set-up.lock").Access.IdentityReference.Value
+    Check 'nobody but administrators and SYSTEM can keep the next window away' (-not ($r | Where-Object { $_ -notin 'NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators' }) -and $r) $r
     Start-Sleep 1
     $r = Wait-Page 'Waiting' 'first'
     [IO.File]::WriteAllText("$work\desktop.txt", ($r -match '^desktop ' -replace '^desktop ')[0])
@@ -700,7 +702,7 @@ try {
     Check "an administrator's ordinary programs can't open that desktop" ($k -contains "the set-up window's desktop: refused 0x80070005") $k
     $second = Start-SetUp
     Check 'a second window ends at once' ($second.WaitForExit(15000) -and $second.ExitCode -eq 6) $second.ExitCode
-    Check 'and leaves the first one alone' ((Wait-Page 'Waiting' 'waiting') -contains 'on the screen: true' -and (Get-Services) -eq 'Running Automatic, Running Automatic') (Get-Services)
+    Check 'and leaves the first one alone' ((Wait-Page 'Waiting' 'waiting') -contains 'on the screen: true' -and (Get-Services) -eq 'Running Manual, Running Manual') (Get-Services)
 
     $p = Start-Pairing
     $code = Get-Code $p
@@ -717,6 +719,14 @@ try {
     $null = Wait-For { (Peek-Probe $p) -match 'AuthResult\([1-9]' }
     if (-not $p.Process.HasExited) { $p.Process.Kill() }
     Remove-Item "$answers\no" -ErrorAction SilentlyContinue
+
+    # The field for the code has the keys, and somebody asks for its menu. While that was open, the window saw nothing.
+    $p = Start-Pairing
+    $null = Wait-Page 'What may this computer do' 'asks'
+    Press '||^'
+    $p.Process.Kill()
+    $r = Wait-Page 'stopped asking' 'menu'
+    Check 'the field has no menu that would stop the window' ($r -match 'stopped asking') $r
 
     $p = Start-Pairing
     $r = Wait-Page 'What may this computer do' 'asks'
@@ -735,16 +745,44 @@ try {
     Check 'Esc leads back to the window' ((Wait-For { (Wait-Page 'Press Ctrl' 'compare') -contains 'on the screen: true' })) $r
     Press '~$_'
     Check 'Esc, Enter and Space do nothing there' ((Wait-Page 'Press Ctrl' 'compare') -match 'Press Ctrl')
+    # The person confirms at the viewer while the PC still shows the Ctrl+Alt+Del screen, and takes their time.
+    $null = Probe-System 'attention'
+    $null = Wait-For { (& $look 'compare-window') -match "^Glide's window: \d{3}" }
     New-Item "$answers\yes" | Out-Null
+    Check 'confirmed while the code is on the screen' (Wait-For { (Get-Allowed).Count -eq 1 }) (Get-Allowed | ConvertTo-Json -Compress)
+    Start-Sleep 5
+    Type-AtThePc '~'
     $r = Wait-Page 'This computer is allowed' 'done'
+    Check 'the window is still there to say so' ((Wait-For { (Wait-Page 'is allowed' 'done') -contains 'on the screen: true' })) $r
     Check 'it says who is allowed what' ($r -contains 'Static: Mac 6' -and $r -contains 'Static: It can use the lock screen of this PC.') $r
     Check 'and that is what the file says' ((Get-Allowed).Count -eq 1 -and (Get-Allowed)[0].lock -and -not (Get-Allowed)[0].prompts) (Get-Allowed | ConvertTo-Json -Compress)
     Press '$'
     Check 'then the window goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 0) $w.ExitCode
     Check "and the user's desktop is back" ((Get-Screen) -eq 'Default') (Get-Screen)
     Check 'nothing keeps the next window away' (-not (Test-Path "$program\set-up.lock"))
-    Check 'the services stay on' ((Get-Services) -eq 'Running Automatic, Running Automatic') (Get-Services)
+    Check 'the services stay on, also after a restart' ((Get-Services) -eq 'Running Automatic, Running Automatic') (Get-Services)
     if (-not $p.Process.HasExited) { $p.Process.Kill() }
+
+    # Somebody is allowed, but the services have stopped.
+    Stop-Both
+    $w = Start-SetUp
+    $r = Wait-Page 'Waiting' 'again'
+    Check 'the next set-up starts them, and says who is allowed already' ($r -contains 'Static: Already allowed for this account:' -and $r -contains 'Static: Mac 6' -and (Get-Services) -eq 'Running Automatic, Running Automatic') ($r + (Get-Services))
+    Press '|$'
+    Check 'after Cancel all is as before' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5 -and (Get-Services) -eq 'Running Automatic, Running Automatic' -and (Get-Allowed).Count -eq 1) "$($w.ExitCode) $(Get-Services) $((Get-Allowed).Count)"
+
+    # The service hangs, so nobody can look what is on the screen.
+    $h = Suspend-It (Get-ServicePid GlideSecure)
+    $w = Start-SetUp
+    $null = Wait-Page 'One moment' 'moment'
+    $c = Start-Probe admin 'cover', 'closed', '20'
+    $r = Wait-Page 'put something else on the screen' 'covered-early'
+    Check 'another desktop ends set-up before the service answers, too' ($r -match 'put something else on the screen' -and (Peek-Probe $c) -contains 'covered: true') ($r + (Peek-Probe $c))
+    Resume-It $h
+    Press '$'
+    Check 'then the window goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 5) $w.ExitCode
+    if (-not $c.Process.HasExited) { $c.Process.Kill() }
+    Check 'the services are up again' (Wait-For { Test-Up }) (Get-Services)
 
     # Something else comes to the screen.
     foreach ($how in 'open', 'closed') {
@@ -765,10 +803,25 @@ try {
     $null = Wait-Page 'Waiting' 'waiting'
     Get-CimInstance Win32_Process -Filter "Name='glide-secure.exe'" | Where-Object CommandLine -like '*--setup-window' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
     Check "without its window the user's desktop is back too" ($w.WaitForExit(10000) -and $w.ExitCode -eq 1 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
+    Check 'and the event log says why' ((Get-Log) -match 'Set-up: the window ended with') ((Get-Log) -match 'Set-up')
 
-    # Nobody was allowed: everything is as before. Meanwhile a program has changed letters and pointer for everybody.
+    # A program keeps its own desktop on the screen, for as long as it likes. Nothing of Glide waits for that.
+    Set-Off
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $c = Start-Probe admin 'cover', 'keep', '60'
+    $good = Wait-For { (Get-Services) -eq 'Stopped Disabled, Stopped Disabled' } 30
+    Check 'the services are off while a program keeps the screen' ($good -and (Get-Screen) -like 'closed*' -and -not $c.Process.HasExited) "$(Get-Services), $(Get-Screen)"
+    if (-not $c.Process.HasExited) { $c.Process.Kill() }
+    # Windows chooses what comes then: the window, or the user's desktop, and then the window goes by itself.
+    if (-not $w.WaitForExit(6000)) { Press '$' }
+    Check "after that the user's desktop is back" ($w.WaitForExit(10000) -and $w.ExitCode -eq 5 -and (Wait-For { (Get-Screen) -eq 'Default' })) "$($w.ExitCode) $(Get-Screen)"
+
+    # Nobody was allowed: the services go off again, also if a set-up before was interrupted. Meanwhile a program has changed letters and pointer for everybody.
     Set-Off
     Remove-Item "$answers\end"
+    foreach ($s in 'GlideSecure', 'GlideSecureBroker') { sc.exe config $s start= demand | Out-Null }
+    Start-Both
     $c = Start-Probe admin 'change', '700', $answers
     $null = Wait-For { (Peek-Probe $c) -contains 'changed' }
     $w = Start-SetUp
@@ -802,6 +855,16 @@ try {
         # It gets the request to stop only now. Until it has, Windows refuses another one.
         Check 'once it goes on, it stops by itself' (Wait-For { (Get-Service $hangs[0]).Status -eq 'Stopped' }) (Get-Services)
     }
+    Set-Off
+    # One of them can't be changed: the other one goes off all the same.
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $rights = ((sc.exe sdshow GlideSecure) -join '').Trim()
+    sc.exe sdset GlideSecure ($rights -replace '^D:', 'D:(D;;DC;;;BA)') | Out-Null
+    Press '|$'
+    Check 'set-up turns off what it can, and names the other service' ($w.WaitForExit(25000) -and $w.ExitCode -eq 7 -and (Get-Services) -eq 'Running Manual, Stopped Disabled') "$($w.ExitCode) $(Get-Services)"
+    Check 'and the event log says why' ((Get-Log) -match 'Set-up: GlideSecure: ') ((Get-Log) -match 'Set-up')
+    sc.exe sdset GlideSecure $rights | Out-Null
     Set-Off
     $policy = 'HKLM:\SOFTWARE\Policies\Glide'
     New-Item $policy -Force | Out-Null

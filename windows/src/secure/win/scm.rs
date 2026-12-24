@@ -138,16 +138,22 @@ impl Drop for Open {
     }
 }
 
-/// Both services, the one that the broker needs first. For an administrator.
+fn manager() -> Result<Open> {
+    // SAFETY: no names: this PC, and its one database. `Open` closes the handle.
+    unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.map(Open).map_err(|e| format!("services: {e}"))
+}
+
+/// For an administrator.
+fn open(manager: &Open, name: &str) -> Result<Open> {
+    let (wname, rights) = (wide(name), SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP);
+    // SAFETY: the name ends with 0 and outlives the call.
+    unsafe { OpenServiceW(manager.0, PCWSTR(wname.as_ptr()), rights) }.map(Open).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Both services, the one that the broker needs first.
 fn both() -> Result<[Open; 2]> {
-    // SAFETY: no names: this PC, and its one database. `Open` closes the handles.
-    let manager = Open(unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.map_err(|e| format!("services: {e}"))?);
-    let open = |name: &str| {
-        let (wname, rights) = (wide(name), SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP);
-        // SAFETY: the name ends with 0 and outlives the call.
-        unsafe { OpenServiceW(manager.0, PCWSTR(wname.as_ptr()), rights) }.map(Open).map_err(|e| format!("{name}: {e}"))
-    };
-    Ok([open(MAIN)?, open(BROKER)?])
+    let m = manager()?;
+    Ok([open(&m, MAIN)?, open(&m, BROKER)?])
 }
 
 fn change(s: &Open, how: SERVICE_START_TYPE) -> Result<()> {
@@ -155,29 +161,30 @@ fn change(s: &Open, how: SERVICE_START_TYPE) -> Result<()> {
     unsafe { ChangeServiceConfigW(s.0, ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE), how, SERVICE_ERROR(SERVICE_NO_CHANGE), None, None, None, None, None, None, None) }.map_err(|e| format!("services: {e}"))
 }
 
-fn disabled(s: &Open) -> Result<bool> {
+fn automatic(s: &Open) -> Result<bool> {
     // Windows' own limit for the answer. u64 for the alignment.
     let (mut buf, mut len) = (vec![0u64; 1024], 0);
     // SAFETY: the buffer has the size that is passed, and begins with the structure afterwards.
     unsafe {
         let c = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
         QueryServiceConfigW(s.0, Some(c), 8192, &mut len).map_err(|e| format!("services: {e}"))?;
-        Ok((*c).dwStartType == SERVICE_DISABLED)
+        Ok((*c).dwStartType == SERVICE_AUTO_START)
     }
 }
 
-/// As the installer leaves them.
+/// Nobody has been allowed. They are disabled then, as the installer leaves them, or a set-up that was interrupted has left
+/// them running.
 pub fn are_off() -> Result<bool> {
     let [a, b] = both()?;
-    Ok(disabled(&a)? || disabled(&b)?)
+    Ok(!automatic(&a)? || !automatic(&b)?)
 }
 
-/// From now on they start with Windows, if they were off. They run in any case.
-pub fn turn_on() -> Result<()> {
+/// For set-up. If they were off, they still don't start with Windows: whatever interrupts set-up, that stays so.
+pub fn start_both(off: bool) -> Result<()> {
     let both = both()?;
-    for s in &both {
-        if disabled(s)? {
-            change(s, SERVICE_AUTO_START)?;
+    if off {
+        for s in &both {
+            change(s, SERVICE_DEMAND_START)?;
         }
     }
     for s in &both {
@@ -190,25 +197,50 @@ pub fn turn_on() -> Result<()> {
     Ok(())
 }
 
-/// Again as the installer left them. It returns once both have stopped, or gives up and says which one still runs.
+/// Somebody is allowed: from now on they start with Windows.
+pub fn keep_on() -> Result<()> {
+    both()?.iter().try_for_each(|s| change(s, SERVICE_AUTO_START))
+}
+
+/// As the installer left them. It returns once both have stopped, or gives up and says which one still runs.
 pub fn turn_off() -> Result<Option<&'static str>> {
-    let both = both()?;
-    // Both first: whatever happens then, neither of them starts with Windows again.
-    for s in &both {
-        change(s, SERVICE_DISABLED)?;
-    }
+    let m = manager()?;
+    let mut problems = vec![];
+    // Both first, and each for itself: whatever happens then, neither of them starts with Windows again.
+    let each = [MAIN, BROKER].map(|name| {
+        let s = open(&m, name).inspect(|s| {
+            if let Err(e) = change(s, SERVICE_DISABLED) {
+                problems.push(format!("{name}: {e}"));
+            }
+        });
+        s.map_err(|e| problems.push(e)).ok()
+    });
     // On a thread of its own: Windows waits up to 30 s for a service that doesn't answer. The broker needs the other one,
     // so it has to go first.
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || both.iter().rev().all(|s| tx.send(stop(s)).is_ok()));
+    std::thread::spawn(move || each.iter().rev().all(|s| tx.send(s.as_ref().map_or(Err(String::new()), stop)).is_ok()));
     let until = Instant::now() + STOPS;
+    let mut runs = None;
     for name in [BROKER, MAIN] {
-        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(end) => end.map_err(|e| format!("{name}: {e}"))?,
-            Err(_) => return Ok(Some(name)),
+        let end = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+        if let Ok(Err(e)) = &end {
+            if !e.is_empty() {
+                problems.push(format!("{name}: {e}"));
+            }
+        }
+        if !matches!(end, Ok(Ok(()))) {
+            runs = runs.or(Some(name));
         }
     }
-    Ok(None)
+    match (runs, problems.join("; ")) {
+        (None, e) if !e.is_empty() => Err(e),
+        (runs, e) => {
+            if !e.is_empty() {
+                log(BROKER, &format!("Set-up: {e}"));
+            }
+            Ok(runs)
+        }
+    }
 }
 
 /// Until it has stopped, however long that takes.

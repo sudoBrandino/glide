@@ -117,6 +117,21 @@ pub fn read(folder: &Path, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+/// For one program at a time, until this is dropped. None: another one has it. Nobody but administrators and SYSTEM may open
+/// the file: whoever could read one that was left behind after a power cut could keep all others away.
+pub fn alone(path: &Path) -> Result<Option<Handle>> {
+    let access = Access::new("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?;
+    let (name, sa) = (wide(&path.to_string_lossy()), access.attributes());
+    // Windows deletes it, whatever ends this program.
+    let flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT;
+    // SAFETY: name and access list outlive the call.
+    match unsafe { CreateFileW(PCWSTR(name.as_ptr()), GENERIC_WRITE.0 | DELETE.0, FILE_SHARE_NONE, Some(&sa), OPEN_ALWAYS, flags, None) } {
+        Ok(h) => Ok(Some(Handle(h))),
+        Err(e) if is(&e, ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 /// How long it waits for somebody who reads the old file.
 const READERS: Duration = Duration::from_millis(100);
 

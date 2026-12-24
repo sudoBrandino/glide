@@ -3,6 +3,7 @@
 
 use super::broker::Permissions;
 use super::pipe_c::{Closed, Failure, FromWindow, ToWindow};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Step {
@@ -31,6 +32,10 @@ pub enum Over {
 pub struct Pages {
     step: Step,
     account: String,
+    /// Who is allowed already: some names, how many they are, and how many for other accounts.
+    already: Vec<String>,
+    mine: u32,
+    others: u32,
     may: Permissions,
     /// What they chose for the one that is allowed now.
     given: Permissions,
@@ -61,6 +66,8 @@ pub enum Part {
     /// A name that came from elsewhere, with what it is. It gets a place of its own: in a sentence, it could change what
     /// that says.
     Name(&'static str, String),
+    /// Several of them, below each other.
+    Names(&'static str, Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +95,7 @@ const PROMPTS_MEANS: &str = "Whoever uses that computer can then install softwar
 impl Default for Pages {
     fn default() -> Pages {
         let none = Permissions::default();
-        Pages { step: Step::Opening, account: String::new(), may: none, given: none, code: String::new(), n: 0 }
+        Pages { step: Step::Opening, account: String::new(), already: vec![], mine: 0, others: 0, may: none, given: none, code: String::new(), n: 0 }
     }
 }
 
@@ -100,7 +107,11 @@ impl Pages {
         }
         match m {
             ToWindow::Hello { .. } => {}
-            ToWindow::Ready { account } => (self.account, self.step) = (account.to_string(), Step::Waiting(None)),
+            ToWindow::Ready { account, mine, others } => {
+                (self.account, self.step) = (account.to_string(), Step::Waiting(None));
+                (self.mine, self.others) = (mine, others);
+            }
+            ToWindow::Has { name } => self.already.push(shown(&name.to_string())),
             ToWindow::Asks { n, name } => {
                 // What was chosen or typed for one computer never counts for another.
                 (self.may, self.code) = (Permissions::default(), String::new());
@@ -119,6 +130,11 @@ impl Pages {
         if !self.over() {
             self.step = Step::Over(why);
         }
+    }
+
+    /// The service has said that set-up is open, and hears what the window says.
+    pub fn ready(&self) -> bool {
+        self.step != Step::Opening
     }
 
     /// Nothing more comes: only *Close* is left.
@@ -153,14 +169,14 @@ impl Pages {
 
     /// The person clicks *Continue*. That counts once for each attempt.
     pub fn go_on(&mut self) -> Option<FromWindow> {
-        let (Step::Asks { n, name }, Some(code)) = (&self.step, self.ready()) else { return None };
+        let (Step::Asks { n, name }, Some(code)) = (&self.step, self.whole_code()) else { return None };
         let m = FromWindow::Typed { n: *n, code, may: self.may };
         (self.given, self.step) = (self.may, Step::Sent { name: name.clone() });
         Some(m)
     }
 
     /// The code, once all is filled in: six digits, with or without the space that the other computer shows.
-    fn ready(&self) -> Option<u32> {
+    fn whole_code(&self) -> Option<u32> {
         let digits: String = self.code.chars().filter(|c| !c.is_whitespace()).collect();
         let whole = digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit());
         digits.parse().ok().filter(|_| whole && (self.may.lock || self.may.prompts))
@@ -173,6 +189,23 @@ impl Pages {
         }
     }
 
+    /// Who could use this PC from away before this set-up. If there is anybody, the person has to know.
+    fn before(&self) -> Vec<Part> {
+        let mut parts = vec![];
+        if !self.already.is_empty() {
+            parts.push(Part::Names("Already allowed for this account:", self.already.clone()));
+        }
+        let more = self.mine.saturating_sub(self.already.len() as u32);
+        let words = |n: u32, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(one.to_string()),
+            n => Some(format!("{n} {many}")),
+        };
+        parts.extend(words(more, "And one more.", "more.").map(Part::Own));
+        parts.extend(words(self.others, "One computer is allowed for another account on this PC.", "computers are allowed for other accounts on this PC.").map(Part::Own));
+        parts
+    }
+
     pub fn page(&self) -> Page {
         let own = |t: &str| Part::Own(t.into());
         let page = |title, text| Page { attempt: self.n, title, notice: None, text, choices: None, code: None, go_on: None, close: if self.over() { "Close" } else { "Cancel" } };
@@ -180,24 +213,22 @@ impl Pages {
         let computer = |name: &String| Part::Name("Computer:", name.clone());
         match &self.step {
             Step::Opening => page("Administrator prompts and lock screen", vec![own("One moment\u{2026}")]),
-            Step::Waiting(failed) => Page {
-                notice: failed.map(failure),
-                ..page(
-                    "Allow another computer",
-                    vec![
-                        own("Another computer can use this PC's lock screen and answer its administrator prompts through Glide, if you allow it here."),
-                        own("On the other computer, connect to this PC with Glide and choose \u{201C}Administrator prompts and lock screen\u{2026}\u{201D} there. It shows a code, which you type here."),
-                        account,
-                        own("Waiting for the other computer\u{2026}"),
-                    ],
-                )
-            },
+            Step::Waiting(failed) => {
+                let mut text = vec![
+                    own("Another computer can use this PC's lock screen and answer its administrator prompts through Glide, if you allow it here."),
+                    own("On the other computer, connect to this PC with Glide and choose \u{201C}Administrator prompts and lock screen\u{2026}\u{201D} there. It shows a code, which you type here."),
+                    account,
+                ];
+                text.extend(self.before());
+                text.push(own("Waiting for the other computer\u{2026}"));
+                Page { notice: failed.map(failure), ..page("Allow another computer", text) }
+            }
             Step::Asks { name, .. } | Step::Sent { name } => {
                 let sent = matches!(self.step, Step::Sent { .. });
                 Page {
                     choices: Some([Choice { label: LOCK, means: LOCK_MEANS, on: self.may.lock }, Choice { label: PROMPTS, means: PROMPTS_MEANS, on: self.may.prompts }]),
                     code: Some("Type the code that the other computer is showing:"),
-                    go_on: Some(!sent && self.ready().is_some()),
+                    go_on: Some(!sent && self.whole_code().is_some()),
                     ..page("What may this computer do?", vec![computer(name), account, own("Any computer can call itself that. If yours isn't showing a code right now, click Cancel.")])
                 }
             }
@@ -211,9 +242,8 @@ impl Pages {
                     own("Do you see Windows' menu or a clock instead, or does the code come only after you pressed Esc? Then another program is imitating Glide. Answer \u{201C}Doesn't match\u{201D} on the other computer, even if the codes are the same."),
                 ],
             ),
-            Step::Done { name } => page(
-                "This computer is allowed",
-                vec![
+            Step::Done { name } => {
+                let mut text = vec![
                     computer(name),
                     account,
                     own(match (self.given.lock, self.given.prompts) {
@@ -221,11 +251,49 @@ impl Pages {
                         (true, false) => "It can use the lock screen of this PC.",
                         _ => "It can answer administrator prompts on this PC.",
                     }),
-                    own("You can take that back at any time in Glide's settings on this PC."),
-                ],
-            ),
+                ];
+                // Again: a computer that asks at once leaves nobody time to read it before.
+                text.extend(self.before());
+                text.push(own("You can take that back at any time in Glide's settings on this PC."));
+                page("This computer is allowed", text)
+            }
             Step::Over(why) => page(if *why == Over::Closed(Closed::Policy) { "Turned off on this PC" } else { "Nothing was allowed" }, vec![own(over(*why))]),
         }
+    }
+}
+
+/// What the window finds out about the screen, and what the service knows of it. An administrator's program can't tell Windows'
+/// own desktop from one that a program closed to administrators. Only the service can, through its helper.
+#[derive(Default)]
+pub struct Watch {
+    /// The service has heard that something else is there.
+    told: bool,
+    away: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    Nothing,
+    Tell(FromWindow),
+    /// Set-up has to end.
+    Covered,
+}
+
+/// So long something else may be there while the service can't look. A program could show its own false set-up meanwhile.
+const UNKNOWN: Duration = Duration::from_secs(1);
+
+impl Watch {
+    /// `mine`: the window's own desktop is on the screen. `ready`: the service hears what the window says.
+    pub fn look(&mut self, mine: bool, ready: bool, now: Instant) -> Look {
+        self.away = if mine { None } else { self.away.or(Some(now)) };
+        if !ready {
+            return if self.away.is_some_and(|t| now.duration_since(t) > UNKNOWN) { Look::Covered } else { Look::Nothing };
+        }
+        if self.told != mine {
+            return Look::Nothing;
+        }
+        self.told = !mine;
+        Look::Tell(FromWindow::Screen { mine })
     }
 }
 
@@ -271,7 +339,7 @@ mod tests {
 
     fn open() -> Pages {
         let mut p = Pages::default();
-        p.told(ToWindow::Ready { account: Text::new("PC\\Kim") }, |_| unreachable!());
+        p.told(ToWindow::Ready { account: Text::new("PC\\Kim"), mine: 0, others: 0 }, |_| unreachable!());
         p
     }
 
@@ -314,6 +382,52 @@ mod tests {
         assert!(p.over() && p.allowed() && p.page().close == "Close");
     }
 
+    /// One name, and so many in all.
+    fn with(mine: u32, others: u32) -> Pages {
+        let mut p = Pages::default();
+        p.told(ToWindow::Ready { account: Text::new("PC\\Kim"), mine, others }, |_| unreachable!());
+        p.told(ToWindow::Has { name: Text::new("Old Mac") }, |name| name.to_uppercase());
+        p
+    }
+
+    #[test]
+    fn who_is_allowed_already_is_there_before_and_after() {
+        let names = Part::Names("Already allowed for this account:", vec!["OLD MAC".into()]);
+        let own = |p: &Pages, t: &str| says(p, Part::Own(t.into()));
+        let mut p = with(3, 1);
+        assert!(says(&p, names.clone()) && own(&p, "2 more.") && own(&p, "One computer is allowed for another account on this PC."));
+        asks(&mut p, 1);
+        p.tick(Tick::Lock);
+        p.type_code("123456");
+        p.go_on().unwrap();
+        p.told(ToWindow::Compare { n: 1 }, |_| unreachable!());
+        p.told(ToWindow::Done { n: 1 }, |_| unreachable!());
+        assert!(p.allowed() && says(&p, names) && own(&p, "2 more."));
+        // Nobody: nothing about it.
+        assert!(open().before().is_empty());
+        assert_eq!(with(1, 0).before().len(), 1);
+    }
+
+    /// Whatever is on the screen before the service answers must not be forgotten.
+    #[test]
+    fn something_else_on_the_screen_is_told_or_ends_it() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let (gone, back) = (Look::Tell(FromWindow::Screen { mine: false }), Look::Tell(FromWindow::Screen { mine: true }));
+        // The service is there: at once, and once.
+        let mut w = Watch::default();
+        assert_eq!([w.look(true, true, at(0)), w.look(false, true, at(100)), w.look(false, true, at(5000)), w.look(true, true, at(5100)), w.look(true, true, at(5200))], [Look::Nothing, gone, Look::Nothing, back, Look::Nothing]);
+        // It answers while something else is there: then it hears that.
+        let mut w = Watch::default();
+        assert_eq!([w.look(false, false, at(0)), w.look(false, false, at(900)), w.look(false, true, at(950)), w.look(false, true, at(1100))], [Look::Nothing, Look::Nothing, gone, Look::Nothing]);
+        // It doesn't answer for so long: nobody could say what is there.
+        let mut w = Watch::default();
+        assert_eq!([w.look(false, false, at(0)), w.look(false, false, at(1000)), w.look(false, false, at(1001))], [Look::Nothing, Look::Nothing, Look::Covered]);
+        // Back in time.
+        let mut w = Watch::default();
+        assert_eq!([w.look(false, false, at(0)), w.look(true, false, at(900)), w.look(false, false, at(1000)), w.look(false, false, at(2000)), w.look(true, true, at(2050))], [Look::Nothing; 5]);
+    }
+
     #[test]
     fn only_six_digits_are_a_code() {
         let mut p = open();
@@ -321,7 +435,7 @@ mod tests {
         p.tick(Tick::Lock);
         for (text, code) in [("", None), ("12345", None), ("1234567", None), ("+12345", None), ("12a456", None), ("\u{0661}23456", None), ("000 007", Some(7)), (" 999999 ", Some(999_999))] {
             p.type_code(text);
-            assert_eq!(p.ready(), code, "{text:?}");
+            assert_eq!(p.whole_code(), code, "{text:?}");
         }
     }
 
@@ -354,7 +468,7 @@ mod tests {
             for t in &page.text {
                 all += match t {
                     Part::Own(t) => t,
-                    Part::Name(label, _) => label,
+                    Part::Name(label, _) | Part::Names(label, _) => label,
                 };
             }
             page.choices.iter().flatten().for_each(|c| all += &format!("{}{}", c.label, c.means));
@@ -362,6 +476,9 @@ mod tests {
         };
         let mut p = Pages::default();
         add(&p);
+        for (mine, others) in [(2, 1), (9, 7)] {
+            add(&with(mine, others));
+        }
         p = open();
         for why in [Failure::WrongCode, Failure::NotTyped, Failure::NotConfirmed, Failure::NotSaved] {
             asks(&mut p, 1);

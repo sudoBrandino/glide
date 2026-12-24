@@ -344,7 +344,7 @@ impl Service {
             _ if !policy.allows() => self.setup.refuse(Closed::Policy),
             None => self.setup.refuse(Closed::NotAtThePc),
             _ if !broker => self.setup.refuse(Closed::NoBroker),
-            Some(account) => self.setup.open(session, account, label, by, now),
+            Some(account) => self.setup.open(session, account, label, by, &self.list, now),
         }
         self.setup_says()
     }

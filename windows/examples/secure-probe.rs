@@ -101,12 +101,12 @@ mod probe {
                 pointer();
                 screenshot(file);
             }),
-            // Keys for it, as from the PC's own keyboard: "_" is Space, "|" is Tab.
+            // Keys for it, as from the PC's own keyboard: "_" is Space, "|" is Tab, "^" opens the menu of what has the keys.
             ["set-up-keys", text] => on_set_up(|_| type_here(text)),
             // The name of the desktop on the screen.
             ["on-screen"] => say(input_desktop()),
-            // Puts another desktop on the screen, which administrators can open, or can't.
-            ["cover", how, seconds] => cover(*how == "open", Duration::from_secs(seconds.parse().unwrap())),
+            // Puts another desktop on the screen, which administrators can open, or can't ("closed"). "keep": and again and again.
+            ["cover", how, seconds] => cover(*how == "open", *how == "keep", Duration::from_secs(seconds.parse().unwrap())),
             // How two pictures differ, each by its folder and its number there, or `last` for the last one.
             ["pictures", folder, n, other, m] => pictures((folder, n.parse().ok()), (other, m.parse().ok())),
             ["status"] => ask(Ask::Status),
@@ -360,7 +360,7 @@ mod probe {
                     last.store(n, std::sync::atomic::Ordering::SeqCst);
                 }
                 say(match m {
-                    ToWindow::Ready { account } => format!("ready for {account}"),
+                    ToWindow::Ready { account, .. } => format!("ready for {account}"),
                     ToWindow::Asks { n, name } => format!("{n} asks: {name}"),
                     m => format!("{m:?}"),
                 });
@@ -944,7 +944,7 @@ mod probe {
         }
     }
 
-    fn cover(open: bool, time: Duration) {
+    fn cover(open: bool, keep: bool, time: Duration) {
         // In the token of an administrator's ordinary programs the group only forbids, so a program of theirs can do the same.
         let access = Access::new(if open { "D:(A;;GA;;;WD)" } else { "D:(D;;GA;;;BA)(A;;GA;;;WD)" }).unwrap();
         let name = wide("Other");
@@ -959,6 +959,9 @@ mod probe {
                     say(format!("on the screen: {now}"));
                     last = now;
                 }
+                if keep {
+                    let _ = SwitchDesktop(d);
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -967,7 +970,7 @@ mod probe {
     /// Letters as they are, whatever the keyboard layout. "$" is Enter, "~" is Esc.
     fn type_here(text: &str) {
         for c in text.encode_utf16() {
-            let special = [(b'$', VK_RETURN), (b'~', VK_ESCAPE), (b'_', VK_SPACE), (b'|', VK_TAB)].into_iter().find(|(b, _)| u16::from(*b) == c).map(|(_, k)| k);
+            let special = [(b'$', VK_RETURN), (b'~', VK_ESCAPE), (b'_', VK_SPACE), (b'|', VK_TAB), (b'^', VK_APPS)].into_iter().find(|(b, _)| u16::from(*b) == c).map(|(_, k)| k);
             let key = |up| {
                 let flags = if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
                 let ki = if let Some(k) = special { KEYBDINPUT { wVk: k, dwFlags: flags, ..Default::default() } } else { KEYBDINPUT { wScan: c, dwFlags: flags | KEYEVENTF_UNICODE, ..Default::default() } };
