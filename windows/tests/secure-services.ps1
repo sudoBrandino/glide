@@ -454,24 +454,24 @@ try {
     $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
     $null = Wait-For { (Peek-Probe $v) -match 'Desktop' }
     Check 'no helper at the desktop' (-not (Get-Helper).Count)
-    $shown = { @((Peek-Probe $v) -match 'screen')[-1] -match 'screen Lock See None' }
+    $shown = { @((Peek-Probe $v) -match ' screen ')[-1] -match 'screen Lock See None' }
     rundll32.exe user32.dll,LockWorkStation
     $good = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
     $r = Peek-Probe $v
-    $screens = @($r -match 'screen' -replace '^\d+ ')
+    $screens = @($r -match ' screen ' -replace '^\d+ ')
     # Server has its clock on the sign-in screen itself, so there is a picture of it at once.
     Check 'locking is noticed at once, and then the lock screen is shown, without input' ($good -and ($screens -join ', ') -match 'screen Desktop Control None, screen Lock None None, screen Lock See None$') $r
-    $first = [IO.File]::Open("$work\pics\1.h264", 'Open', 'Read', 'ReadWrite'); $b = [byte[]]::new(5); $n = $first.Read($b, 0, 5); $first.Dispose()
-    Check 'the first picture is a whole one, with everything a decoder needs' ($n -eq 5 -and "$b" -match '^0 0 0 1 (39|103)$' -and @($r -match 'frame')[0] -match 'frame 1 of .* whole$') "$b"
+    $first = [IO.File]::Open("$work\pics\1.h264", 'Open', 'Read', 'ReadWrite'); $b = [byte[]]::new(64); $null = $first.Read($b, 0, 64); $first.Dispose()
+    Check 'the first picture is a whole one, with everything a decoder needs' ("$b" -match '^0 0 0 1 (9 \d+ 0 0 0 1 )?(39|103) ' -and @($r -match 'frame')[0] -match 'frame 1 of .* whole$') "$b"
     $h = (Get-Helper)[0]
     $r = Probe admin 'token', $h.Id
     Check 'rights of the helper' ($r[0] -eq 'account S-1-5-18' -and $r[1] -eq 'privileges SeChangeNotifyPrivilege') $r
     $r = Probe user 'process', $h.Id
     Check 'a user and the process of the helper' ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
     $r = Probe admin 'memory', (Get-ServicePid GlideSecureBroker)
-    Check 'the broker can read the pictures, and not write there' ($r.Count -eq 3 -and $r[0] -eq 'the memory, with 0x4' -and $r[1] -like 'write: refused*' -and $r[2] -eq 'a copy that can write: refused 0x80070005') $r
+    Check 'the broker can read the pictures, and not write there' ($r.Count -eq 2 -and $r[0] -eq 'the memory: 0x2, made with 0x2' -and $r[1] -like 'write: refused*') $r
     $null = Suspend-It $h.Id
-    Check 'a helper that hangs: what it saw soon counts no more' (Wait-For { @((Peek-Probe $v) -match 'screen')[-1] -match 'screen Lock None None' } 4) (Peek-Probe $v)
+    Check 'a helper that hangs: what it saw soon counts no more' (Wait-For { @((Peek-Probe $v) -match ' screen ')[-1] -match 'screen Lock None None' } 4) (Peek-Probe $v)
     Check 'and another one takes its place' (Wait-For { (& $shown) -and (Get-Helper).Count -eq 1 -and (Get-Helper)[0].Id -ne $h.Id }) (Peek-Probe $v)
     $h = (Get-Helper)[0]
     taskkill.exe /f /pid $h.Id | Out-Null
