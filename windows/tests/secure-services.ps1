@@ -48,8 +48,13 @@ $userSid = (Get-LocalUser glidetest).SID.Value
 # The service's own event log: only SYSTEM writes there, only administrators may read it and clear it.
 $log = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Glide Secure'
 New-Item $log -Force | Out-Null
-Set-ItemProperty $log CustomSD 'O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)'
+$rule = 'O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)'
+Set-ItemProperty $log CustomSD $rule
 New-Item "$log\GlideSecure" -Force | Out-Null
+# If Windows notices the log before the rule is there, it never uses the rule, and every user can read the log. So it is
+# told the rule itself too.
+wevtutil.exe sl 'Glide Secure' "/ca:$rule"
+if ($LASTEXITCODE) { throw "the rule of the event log: $LASTEXITCODE" }
 sc.exe create GlideSecure binPath= "`"$program\glide-secure.exe`" --service" start= demand | Out-Null
 sc.exe sidtype GlideSecure unrestricted | Out-Null
 # The last two are for the programs that it starts in the user's session.
@@ -237,9 +242,11 @@ try {
     # Nor does a standard user read who was there and when.
     $o = "$work\log.txt"
     $p = Start-Process cmd.exe -ArgumentList "/c wevtutil.exe qe `"Glide Secure`" /c:1 > $o 2>&1" -Credential $user -WorkingDirectory $work -PassThru
+    $null = $p.Handle
     $null = $p.WaitForExit(20000)
     $r = @(Get-Content $o | Where-Object { $_ }); Remove-Item $o
-    Check "a user can't read the event log" ($r -match 'Access is denied') $r
+    # The log is empty here, so an answer without any text would mean that the user may read it.
+    Check "a user can't read the event log" ($p.ExitCode -eq 5 -and $r -match 'Access is denied') (@("code $($p.ExitCode)") + $r)
     wevtutil.exe qe 'Glide Secure' /c:1 | Out-Null
     Check 'an administrator can' ($LASTEXITCODE -eq 0)
     Check 'both still run' (Test-Up)
@@ -815,12 +822,16 @@ try {
     $empty = Get-LastPicture $before
     [IO.File]::WriteAllText("$work\pics\type", 'wwwwwwwwwwww')
     $null = Wait-For { (Peek-Probe $before) -match 'typed 12 keys' }
-    Start-Sleep 2
-    # The last one shows the letters.
+    # Windows has taken the keys then, but draws the letters a moment later.
     New-Item -ItemType Directory $kept | Out-Null
-    Copy-Item "$work\pics\*.h264" $kept
-    $r = Compare-Picture $empty $kept 'last'
-    Check 'letters in the field can be told from an empty one' ($r[1] -gt 200) $r[0]
+    $last = @{}
+    $good = Wait-For {
+        Copy-Item "$work\pics\*.h264" $kept -Force
+        # The last one may not be complete yet.
+        try { $last.R = Compare-Picture $empty $kept 'last' } catch { $last.R = "$_", 0 }
+        $last.R[1] -gt 200
+    }
+    Check 'letters in the field can be told from an empty one' $good $last.R[0]
     # Without another letter: this starts the other viewer.
     $v = Take-Over $before ''
     $r = Compare-Picture $empty "$work\pics\next" 1
