@@ -100,9 +100,9 @@ final class NfsAnswers: @unchecked Sendable {
             guard prog == Self.nfs || prog == Self.mount else { reply(accepted(1)); return true }
             guard vers == 3 else { reply(accepted(2) { $0.u32(3); $0.u32(3) }); return true }
             watch?(prog, proc, flavor == 1 ? try? Self.user(cred) : nil)
-            let mine = flavor == 1 && (try? Self.user(cred)) == uid
+            let who = flavor == 1 ? try? Self.user(cred) : nil, mine = who == uid
             if prog == Self.mount {
-                guard let w = mounting(proc, mine) else { reply(accepted(3)); return true }
+                guard let w = mounting(proc, mine || who == 0) else { reply(accepted(3)); return true }
                 reply(accepted(0) { $0.add(w) })
             } else if proc == 6 {
                 try read(&r, mine) { w in reply(accepted(0) { $0.add(w) }) }
@@ -123,12 +123,14 @@ final class NfsAnswers: @unchecked Sendable {
         return try r.u32()
     }
 
-    private func mounting(_ proc: UInt32, _ mine: Bool) -> XdrWriter? {
+    /// macOS itself asks as root for the start of a mount, whoever mounts. The answer has no name and no file in it,
+    /// and what comes after it is answered to `uid` only.
+    private func mounting(_ proc: UInt32, _ allowed: Bool) -> XdrWriter? {
         var w = XdrWriter()
         switch proc {
         case 0, 3, 4: break
         case 1:
-            guard mine else { w.u32(NfsStatus.access.rawValue); break }
+            guard allowed else { w.u32(NfsStatus.access.rawValue); break }
             w.u32(0); w.bytes(handle(Self.root)); w.u32(1); w.u32(1)
         case 2, 5: w.flag(false)
         default: return nil
