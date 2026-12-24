@@ -26,6 +26,10 @@ pub const PIPE_B: &str = r"\\.\pipe\GlideSecureService";
 /// another instance of the pipe, which `GENERIC_WRITE` in an access list includes.
 pub const PIPE_CLIENT: u32 = 0x0012_019B;
 
+/// Of each pipe: Windows' limit. The real ones are the front's for pipe A, and one at a time for pipe B. It
+/// leaves room for connections that clients still hold after a crash. Nobody else can create an instance.
+const INSTANCES: u32 = 255;
+
 type Result<T> = std::result::Result<T, String>;
 
 fn wide(s: &str) -> Vec<u16> {

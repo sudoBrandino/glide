@@ -165,6 +165,22 @@ impl Conn {
         Conn::new(Handle(h))
     }
 
+    /// The first instance of a pipe, for a server that starts. The name can still be there: a client of a
+    /// server that crashed keeps it alive by keeping its end. Then this is another instance of the same pipe,
+    /// but only if `by`, the server's own account, owns it. Nobody else can make that account the owner, so
+    /// the access list is ours as well. True: it was like that.
+    pub fn first(name: &str, access: &Access, instances: u32, by: &str) -> Result<(Conn, bool)> {
+        let e = match Conn::serve(name, access, instances, true) {
+            Ok(c) => return Ok((c, false)),
+            Err(e) => e,
+        };
+        let c = Conn::serve(name, access, instances, false).map_err(|_| format!("{e}. Another program has the name"))?;
+        match owner(&c.h, SE_KERNEL_OBJECT)? {
+            o if o == by => Ok((c, true)),
+            o => Err(format!("{e}. A program of {o} has the name")),
+        }
+    }
+
     /// Connects to a pipe that this account must own: anyone can create one with the name while the real
     /// one isn't there. The other side may only learn who we are, not act as us.
     pub fn open(name: &str, by: &str) -> Result<Conn> {
@@ -243,12 +259,13 @@ impl Conn {
         Ok(())
     }
 
-    /// All of it. `wait` is for each part that the other side takes.
+    /// All of it, in this time.
     pub fn write(&self, mut bytes: &[u8], wait: Duration) -> std::result::Result<(), Stop> {
         let _one = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let until = Instant::now() + wait;
         while !bytes.is_empty() {
             // SAFETY: as in `read`.
-            let n = self.run(Some(wait), true, |ov| unsafe { WriteFile(self.h.0, Some(bytes), None, Some(ov)) }.map(|_| false))?;
+            let n = self.run(Some(until.saturating_duration_since(Instant::now())), true, |ov| unsafe { WriteFile(self.h.0, Some(bytes), None, Some(ov)) }.map(|_| false))?;
             if n == 0 {
                 return Err(Stop::Gone("nothing written".into()));
             }

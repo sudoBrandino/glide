@@ -33,6 +33,8 @@ struct Pc {
     /// What came out besides the bytes for viewers.
     out: Vec<Out>,
     bytes: HashMap<Conn, Vec<u8>>,
+    /// The service says nothing more, though it is still there.
+    hangs: bool,
 }
 
 /// One inner connection, seen from the viewer.
@@ -53,7 +55,7 @@ impl Pc {
     fn new() -> Pc {
         let mut list = List::default();
         list.0.insert((public(1), KIM.into()), BOTH);
-        Pc { b: Broker::new(secret(100), list), now: Instant::now(), next: 1, out: vec![], bytes: HashMap::new() }
+        Pc { b: Broker::new(secret(100), list), now: Instant::now(), next: 1, out: vec![], bytes: HashMap::new(), hangs: false }
     }
 
     fn collect(&mut self) {
@@ -65,11 +67,14 @@ impl Pc {
         }
     }
 
-    /// Lets time pass in small steps, as the real timer does.
+    /// Lets time pass in small steps, as the real timer does. The service goes on reporting its screen.
     fn pass(&mut self, d: Duration) {
         let end = self.now + d;
         while self.now < end {
             self.now = (self.now + ms(100)).min(end);
+            if let Some((s, _)) = self.b.screens.get(&7).copied().filter(|_| !self.hangs) {
+                self.b.screen(7, s, self.now);
+            }
             self.b.tick(self.now);
         }
         self.collect();
@@ -246,6 +251,33 @@ fn a_screen_that_nobody_checked_is_never_the_desktop() {
     pc.b.screen(8, Screen::DESKTOP, pc.now);
     pc.screen(Screen { prompt: 0, kind: Kind::Prompt, access: Access::Control, why: Why::None });
     assert_eq!(pc.news(&mut v), []);
+}
+
+#[test]
+fn a_service_that_hangs_leaves_no_old_screen_standing() {
+    let (mut pc, mut v) = Pc::at_prompt(5);
+    pc.see(&mut v, 5);
+    pc.input(&mut v, 5, YES);
+    assert_eq!(pc.arrived(), [(5, YES)]);
+    let unknown = ToViewer::Screen(Screen::closed(Kind::Other, Why::None));
+    for real in [Screen::DESKTOP, Screen::open(Kind::Prompt, 6)] {
+        pc.hangs = false;
+        pc.screen(real);
+        pc.pass(ms(5000));
+        assert_eq!(pc.news(&mut v), [ToViewer::Screen(real)], "it goes on reporting");
+        pc.hangs = true;
+        pc.pass(SCREEN_AGE);
+        assert_eq!(pc.news(&mut v), []);
+        pc.pass(ms(100));
+        assert_eq!(pc.news(&mut v), std::slice::from_ref(&unknown));
+        pc.input(&mut v, real.prompt, YES);
+        assert_eq!(pc.arrived(), []);
+        pc.pass(ms(5000));
+        pc.read(&mut v);
+    }
+    // It works again: the same screen, told anew.
+    pc.screen(Screen::DESKTOP);
+    assert!(pc.news(&mut v).contains(&ToViewer::Screen(Screen::DESKTOP)));
 }
 
 #[test]

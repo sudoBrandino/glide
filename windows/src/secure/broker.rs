@@ -30,6 +30,9 @@ const GONE: Duration = Duration::from_secs(30);
 const INPUT_AGE: Duration = Duration::from_secs(2);
 /// Input counts from this long after the viewer showed the prompt.
 const AFTER_SHOWN: Duration = Duration::from_millis(500);
+/// A screen counts for this long after the service reported it. It reports several times a second: when it
+/// hangs, nobody knows the screen, and an old "desktop" could hide a prompt.
+pub const SCREEN_AGE: Duration = Duration::from_secs(2);
 
 /// One inner connection. Never used again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -156,8 +159,8 @@ pub struct Broker<A> {
     allowed: A,
     links: HashMap<Conn, Link>,
     window: Option<Window>,
-    /// The latest screen of each session, as the service reported it.
-    screens: HashMap<Session, Screen>,
+    /// The latest screen of each session, as the service reported it, and when.
+    screens: HashMap<Session, (Screen, Instant)>,
     handshakes: VecDeque<(Instant, Session)>,
     out: Vec<Out>,
 }
@@ -273,7 +276,7 @@ impl<A: Allowed> Broker<A> {
     pub fn screen(&mut self, session: Session, screen: Screen, now: Instant) {
         // A bug on our side must not open anything.
         let screen = if screen.is_valid() { screen } else { Screen::closed(Kind::Other, Why::None) };
-        self.screens.insert(session, screen);
+        self.screens.insert(session, (screen, now));
         self.show_screen(session, now);
     }
 
@@ -332,6 +335,7 @@ impl<A: Allowed> Broker<A> {
     pub fn tick(&mut self, now: Instant) {
         for conn in self.find(|_| true) {
             let Some(l) = self.links.get_mut(&conn) else { continue };
+            let session = l.session;
             match &mut l.phase {
                 Phase::Running(r, _) => {
                     if now.duration_since(r.alive) > GONE {
@@ -342,6 +346,7 @@ impl<A: Allowed> Broker<A> {
                     if r.challenges.back().is_none_or(|(_, t)| now.duration_since(*t) >= every) {
                         self.challenge(conn, now);
                     }
+                    self.show_screen(session, now);
                 }
                 Phase::Pairing(p, _) if now >= l.until => match p.step {
                     Step::Typing => self.refuse(conn, 4),
@@ -560,10 +565,11 @@ impl<A: Allowed> Broker<A> {
         self.challenge(conn, now);
     }
 
-    /// Tells the viewer which screen it is, if that changed.
+    /// Tells the viewer which screen it is, if that changed or is too old.
     fn show_screen(&mut self, session: Session, now: Instant) {
-        // Nothing reported yet means unknown, never the desktop.
-        let real = self.screens.get(&session).copied().unwrap_or(Screen::closed(Kind::Other, Why::None));
+        // Nothing reported yet, or not lately, means unknown, never the desktop.
+        let real = self.screens.get(&session).filter(|(_, at)| now.duration_since(*at) <= SCREEN_AGE);
+        let real = real.map_or(Screen::closed(Kind::Other, Why::None), |(s, _)| *s);
         let Some(conn) = self.running(session) else { return };
         let Some(r) = self.run_mut(conn) else { return };
         let permitted = match real.kind {

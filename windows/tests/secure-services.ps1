@@ -78,6 +78,19 @@ function Start-Both { Start-Service GlideSecureBroker; if (-not (Wait-For { Test
 function Stop-Both { Stop-Service GlideSecure -Force; if (-not (Wait-For { (Get-Service GlideSecure).Status -eq 'Stopped' -and (Get-Service GlideSecureBroker).Status -eq 'Stopped' })) { throw 'the services do not stop' } }
 function Get-Log { @(Get-WinEvent -FilterHashtable @{ LogName = 'Application'; StartTime = $begin } -ErrorAction SilentlyContinue | Where-Object ProviderName -like 'GlideSecure*' | Sort-Object TimeCreated | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.ProviderName): $($_.Properties[0].Value)" }) }
 function Show-Log { '--- event log'; Get-Log; sc.exe query GlideSecure; sc.exe query GlideSecureBroker }
+# A process that hangs.
+Add-Type -Namespace Win -Name Nt -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr process);
+[DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr process);
+'@
+[Diagnostics.Process]::EnterDebugMode()
+function Suspend-It([int]$Id) {
+    $h = [Win.Nt]::OpenProcess(0x800, $false, $Id)
+    if ($h -eq [IntPtr]::Zero -or [Win.Nt]::NtSuspendProcess($h) -ne 0) { throw "can't suspend $Id" }
+    $h
+}
+function Resume-It($Handle) { if ([Win.Nt]::NtResumeProcess($Handle) -ne 0) { throw "can't resume it" } }
 function Get-ServicePid([string]$Name) { (Get-CimInstance Win32_Service -Filter "Name='$Name'").ProcessId }
 
 try {
@@ -117,6 +130,15 @@ try {
         $r = Probe user 'process', (Get-ServicePid $s)
         Check "a user and the process of $s" ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
     }
+
+    foreach ($c in 'stop GlideSecure', 'stop GlideSecureBroker', 'config GlideSecure start= disabled', 'config GlideSecureBroker obj= LocalSystem', 'delete GlideSecure') {
+        $o = "$work\sc.txt"
+        $p = Start-Process cmd.exe -ArgumentList "/c sc.exe $c > $o 2>&1" -Credential $user -WorkingDirectory $work -PassThru
+        $null = $p.WaitForExit(20000)
+        $r = @(Get-Content $o | Where-Object { $_ }); Remove-Item $o
+        Check "a user: sc $c" ($r -match 'FAILED 5:') $r
+    }
+    Check 'both still run' (Test-Up)
 
     # ---- pipes: who gets in ----
 
@@ -159,9 +181,9 @@ try {
     $r = Probe user 'status'
     Check 'an empty list' ($r[0] -eq 'list: ') $r
     Stop-Both
-    $one, $two, $three = 1..3 | ForEach-Object { (Probe admin 'public', "$_")[0] }
+    $one, $two, $three, $four, $five = 1..5 | ForEach-Object { (Probe admin 'public', "$_")[0] }
     $line = { param($key, $sid, $n) @{ key = $key; account = $sid; name = "Mac $n"; prompts = $true; lock = $true; last_used = 0 } }
-    $list = @{ version = 1; viewers = @((& $line $one $admin 1), (& $line $two $userSid 2), (& $line $three $admin 3)) } | ConvertTo-Json -Depth 4
+    $list = @{ version = 1; viewers = @((& $line $one $admin 1), (& $line $two $userSid 2), (& $line $three $admin 3), (& $line $four $admin 4), (& $line $five $admin 5)) } | ConvertTo-Json -Depth 4
     # Written by an administrator, so that is the owner: neither side takes it.
     [IO.File]::WriteAllText("$data\viewers.json", $list)
     Start-Service GlideSecure -ErrorAction SilentlyContinue
@@ -171,7 +193,7 @@ try {
     $r = Probe user 'status'
     Check "a user sees its own account's viewers" ($r[0] -eq "list: Mac 2 $two") $r
     $r = Probe admin 'status'
-    Check "an administrator sees its own account's viewers" ($r[0] -eq "list: Mac 1 $one, Mac 3 $three") $r
+    Check "an administrator sees its own account's viewers" ($r[0] -eq "list: Mac 1 $one, Mac 3 $three, Mac 4 $four, Mac 5 $five") $r
 
     # ---- viewers ----
 
@@ -208,12 +230,46 @@ try {
         $v.Process.Kill(); if (-not $asker.HasExited) { $asker.Kill() }
     }
 
+    # ---- a service that hangs while a prompt opens ----
+
+    $v = Start-Probe admin 'viewer', '1', '30'
+    $null = Wait-For { (Peek-Probe $v) -match 'Desktop' }
+    $h = Suspend-It (Get-ServicePid GlideSecure)
+    $asker = Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', 'Start-Process cmd.exe -ArgumentList /c,exit -Verb RunAs' -Credential $user -WorkingDirectory $work -PassThru
+    Check 'the desktop it reported last soon counts no more' (Wait-For { (Peek-Probe $v)[-1] -match 'screen Other None None' } 4) (Peek-Probe $v)
+    $null = Wait-For { Get-Process consent -ErrorAction SilentlyContinue }
+    Start-Sleep 1
+    Check 'nor while the prompt is there' ((Get-Process consent -ErrorAction SilentlyContinue) -and (Peek-Probe $v)[-1] -match 'screen Other None None') (Peek-Probe $v)
+    Resume-It $h
+    Check 'it goes on, and names the prompt' (Wait-For { (Peek-Probe $v)[-1] -match 'screen Prompt' }) (Peek-Probe $v)
+    taskkill.exe /f /im consent.exe | Out-Null
+    Check 'and the desktop after it' (Wait-For { (Peek-Probe $v)[-1] -match 'screen Desktop' }) (Peek-Probe $v)
+    $v.Process.Kill(); if (-not $asker.HasExited) { $asker.Kill() }
+
     # ---- taking viewers off the list ----
 
     # Also for a new minute: the broker takes ten handshakes a minute from one session.
     Stop-Both; Start-Both
     $r = Probe user 'remove', '1'
     Check "a user can't remove another account's viewer" ($r[0] -eq 'Removed(false)') $r
+    # Someone reads the list and lets nobody replace it.
+    $f = [IO.File]::Open("$data\viewers.json", 'Open', 'Read', 'Read')
+    $r = Probe admin 'remove', '4'
+    Check "a removal that can't be saved doesn't succeed" ($r[0] -eq 'Refused') $r
+    $r = Probe admin 'status'
+    Check 'and the viewer is still shown' ($r[0] -match "Mac 4 $four") $r
+    $f.Dispose()
+    Check 'it is saved later, and then shown' (Wait-For { (Probe admin 'status')[0] -eq "list: Mac 1 $one, Mac 3 $three, Mac 5 $five" }) (Probe admin 'status')
+    $f = [IO.File]::Open("$data\viewers.json", 'Open', 'Read', 'Read')
+    $r = Probe admin 'remove', '5'
+    Check "another one that can't be saved" ($r[0] -eq 'Refused') $r
+    # The service now waits for some seconds before it tries again.
+    Start-Sleep 4
+    $still = (Get-Content "$data\viewers.json" -Raw) -match $five
+    $f.Dispose()
+    Stop-Both
+    Check 'it is saved when the service stops' ($still -and (Get-Content "$data\viewers.json" -Raw) -notmatch $five)
+    Start-Both
     $v = Start-Probe admin 'viewer', '1', '30'
     $null = Wait-For { (Peek-Probe $v) -match 'Desktop' }
     $r = Probe admin 'remove', '3'
@@ -244,6 +300,33 @@ try {
     taskkill.exe /f /pid $before | Out-Null
     Check 'the broker comes back' (Wait-For { (Get-ServicePid GlideSecureBroker) -notin 0, $before -and (Test-Up) })
     Check 'and the service takes it' ((Probe user 'viewer', '2', '1') -match 'screen Other')
+
+    # ---- a client keeps its end when the server goes ----
+
+    $held = 'A program still has a connection to the broker that ran before'
+    $s = Start-Probe user 'hold', '60'
+    $null = Wait-For { (Peek-Probe $s) -contains 'holding' }
+    $before = Get-ServicePid GlideSecureBroker
+    taskkill.exe /f /pid $before | Out-Null
+    Check 'the broker comes back all the same' (Wait-For { (Get-ServicePid GlideSecureBroker) -notin 0, $before -and (Get-Service GlideSecureBroker).Status -eq 'Running' -and (Probe user 'status')[0] -like 'list:*' })
+    Check 'the name was still there' ((-not $s.Process.HasExited) -and (Get-Log) -match $held)
+    $r = Probe user 'serve', $pipeA, '1'
+    Check "and a user still can't serve it" ($r[0] -like 'refused*0x80070005*') $r
+    $s.Process.Kill()
+    Stop-Both; Start-Both
+    $n = @((Get-Log) -match $held).Count
+    $s = Start-Probe user 'hold', '60'
+    $null = Wait-For { (Peek-Probe $s) -contains 'holding' }
+    Stop-Both; Start-Both
+    Check 'a broker that stops lets go of everyone' ((-not $s.Process.HasExited) -and @((Get-Log) -match $held).Count -eq $n)
+    $s.Process.Kill()
+    $h = Suspend-It (Get-ServicePid GlideSecureBroker)
+    $before = Get-ServicePid GlideSecure
+    taskkill.exe /f /pid $before | Out-Null
+    Check 'the service comes back while a broker holds on' (Wait-For { (Get-ServicePid GlideSecure) -notin 0, $before -and (Get-Log) -match 'a connection to the service that ran before' })
+    Resume-It $h
+    Start-Sleep 3
+    Check 'and that broker finds it' ((Probe user 'viewer', '2', '1') -match 'screen Other')
 
     # ---- the names of the pipes were taken first ----
 

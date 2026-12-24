@@ -30,7 +30,6 @@ struct Watched {
     watch: u32,
     viewer: Key,
     alive: Instant,
-    told: Option<Screen>,
     /// `last_used` was written for this connection.
     noted: bool,
 }
@@ -38,14 +37,16 @@ struct Watched {
 pub struct Service<S> {
     list: List,
     file: S,
-    /// The file has something else than `list`: writing it failed.
+    /// The file has something else than `list`.
     unsaved: bool,
+    /// It still has a viewer that was taken off the list: writing it failed.
+    still_there: bool,
     watched: HashMap<Session, Watched>,
 }
 
 impl<S: Save> Service<S> {
     pub fn new(list: List, file: S) -> Self {
-        Service { list, file, unsaved: false, watched: HashMap::new() }
+        Service { list, file, unsaved: false, still_there: false, watched: HashMap::new() }
     }
 
     /// The sessions to look at now and every `LOOK_EVERY`: those with a viewer. Without one, nothing
@@ -56,15 +57,18 @@ impl<S: Save> Service<S> {
         v
     }
 
-    /// Whether the file still has to be written. The caller then calls `save` again every now and then:
-    /// a viewer that was taken off the list must not be on it again after the next start.
+    /// Whether the file still has to be written. The caller then calls `save` again every now and then, and
+    /// before the service stops: a viewer that was taken off the list must not be on it again after that.
     pub fn unsaved(&self) -> bool {
         self.unsaved
     }
 
-    pub fn save(&mut self) -> bool {
+    /// The broker reads the file, so it hears of every new one, and only then. Until a removal is in the
+    /// file, it goes on showing the viewer as allowed, which is what the PC would do after a restart.
+    pub fn save(&mut self) -> Option<FromService> {
         self.unsaved = !self.file.save(&self.list);
-        !self.unsaved
+        self.still_there &= self.unsaved;
+        (!self.unsaved).then_some(FromService::ListChanged)
     }
 
     /// The broker is gone, or a new one came.
@@ -78,7 +82,7 @@ impl<S: Save> Service<S> {
             ToService::Hello { .. } => vec![],
             ToService::Viewer { session, watch, viewer: Some(viewer) } => {
                 if self.watched.len() < SESSIONS || self.watched.contains_key(&session) {
-                    self.watched.insert(session, Watched { watch, viewer, alive: now, told: None, noted: false });
+                    self.watched.insert(session, Watched { watch, viewer, alive: now, noted: false });
                 }
                 vec![]
             }
@@ -96,12 +100,13 @@ impl<S: Save> Service<S> {
             },
             ToService::Remove { ticket, account, viewer } => {
                 let removed = self.list.remove(&account, viewer.as_ref());
-                let was = match removed || self.unsaved {
-                    false => Was::NotThere,
-                    true if !self.save() => Was::NotSaved,
-                    true => Was::Removed,
-                };
-                vec![FromService::ListChanged, FromService::Removed { ticket, was }]
+                self.still_there |= removed;
+                if !self.still_there {
+                    return vec![FromService::Removed { ticket, was: Was::NotThere }];
+                }
+                let new = self.save();
+                let was = if new.is_some() { Was::Removed } else { Was::NotSaved };
+                new.into_iter().chain([FromService::Removed { ticket, was }]).collect()
             }
         }
     }
@@ -109,10 +114,12 @@ impl<S: Save> Service<S> {
     /// Windows announced something. Until the next look, which the caller does right away, the screen
     /// isn't the desktop.
     pub fn notice(&mut self, session: Session, n: Notice) -> Vec<FromService> {
-        self.tell(session, watch::after(n)).into_iter().collect()
+        self.report(session, watch::after(n)).into_iter().collect()
     }
 
-    /// The service looked. `seconds` is the time since 1970.
+    /// The service looked. `seconds` is the time since 1970. Every look is reported, also when nothing
+    /// changed: the broker doesn't believe an old report (`broker::SCREEN_AGE`). So nothing slow may come
+    /// between looking and reporting, and nothing is written here.
     pub fn look(&mut self, session: Session, f: &Facts, policy: Policy, now: Instant, seconds: u64) -> Vec<FromService> {
         let Some(w) = self.watched.get_mut(&session) else { return vec![] };
         if now.duration_since(w.alive) > GONE {
@@ -127,18 +134,17 @@ impl<S: Save> Service<S> {
             w.noted = true;
             self.list.used(account, &w.viewer, seconds);
             // Only for the list of viewers in the settings: no reason to refuse anything.
-            self.save();
+            self.unsaved = true;
         }
         let screen = match watch::screen(session, f, policy) {
             s if s.kind == Kind::OtherSession || allowed.is_some() => s,
             _ => Screen::closed(Kind::Other, Why::None),
         };
-        self.tell(session, screen).into_iter().collect()
+        self.report(session, screen).into_iter().collect()
     }
 
-    fn tell(&mut self, session: Session, screen: Screen) -> Option<FromService> {
-        let w = self.watched.get_mut(&session)?;
-        (w.told.replace(screen) != Some(screen)).then_some(FromService::Screen { session, watch: w.watch, screen })
+    fn report(&self, session: Session, screen: Screen) -> Option<FromService> {
+        self.watched.get(&session).map(|w| FromService::Screen { session, watch: w.watch, screen })
     }
 }
 
@@ -185,8 +191,11 @@ pub(crate) mod tests {
         let (mut s, disk, t) = with(1);
         assert_eq!(s.sessions(), [1]);
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 99), says(Kind::Desktop));
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 100), [], "only changes");
-        assert_eq!(disk.saved.borrow().len(), 1, "last use, once per connection");
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 100), says(Kind::Desktop), "every look, not only changes");
+        assert!(disk.saved.borrow().is_empty(), "reported before anything is written");
+        assert_eq!((s.unsaved(), s.save(), s.unsaved()), (true, Some(FromService::ListChanged), false), "last use");
+        s.look(1, &desktop(1, KIM), Policy::default(), t, 101);
+        assert!(!s.unsaved(), "once per connection");
         assert_eq!(s.look(1, &desktop(1, LEE), Policy::default(), t, 100), says(Kind::Other), "another account");
         let (mut s, disk, t) = with(2);
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 99), says(Kind::Other), "allowed for another account");
@@ -202,7 +211,7 @@ pub(crate) mod tests {
         s.look(1, &f, Policy::default(), t, 1);
         assert_eq!(s.notice(1, Notice::Locked), says(Kind::Lock));
         let locked = Facts { locked: Some(true), ..f.clone() };
-        assert_eq!(s.look(1, &locked, Policy::default(), t, 1), []);
+        assert_eq!(s.look(1, &locked, Policy::default(), t, 1), says(Kind::Lock));
         assert_eq!(s.notice(1, Notice::Changed), says(Kind::Other), "unlocked: not the desktop before the service has looked");
         assert_eq!(s.look(1, &f, Policy::default(), t, 1), says(Kind::Desktop));
         assert_eq!(s.notice(2, Notice::Locked), [], "a session without a viewer");
@@ -245,9 +254,13 @@ pub(crate) mod tests {
         let (mut s, disk, t) = with(1);
         s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
         let remove = |account: &str, viewer| ToService::Remove { ticket: 7, account: account.into(), viewer };
-        let answer = |was| [FromService::ListChanged, FromService::Removed { ticket: 7, was }];
+        // The broker reads the file again only when there is a new one.
+        let answer = |was| match was {
+            Was::Removed => vec![FromService::ListChanged, FromService::Removed { ticket: 7, was }],
+            _ => vec![FromService::Removed { ticket: 7, was }],
+        };
         assert_eq!(s.from_broker(remove(LEE, Some([1; 32])), t), answer(Was::NotThere));
-        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), []);
+        assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Desktop));
         assert_eq!(s.from_broker(remove(KIM, Some([1; 32])), t), answer(Was::Removed));
         assert_eq!(disk.saved.borrow().last(), Some(&List::with(vec![entry(2, LEE)])));
         assert_eq!(s.look(1, &desktop(1, KIM), Policy::default(), t, 1), says(Kind::Other), "also before the broker reacts");
@@ -259,5 +272,23 @@ pub(crate) mod tests {
         assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::Removed));
         assert_eq!((s.unsaved(), disk.saved.borrow().last()), (false, Some(&List::default())));
         assert_eq!(s.from_broker(remove(LEE, None), t), answer(Was::NotThere));
+    }
+
+    /// Whatever saves the list next saves the removal too, and the broker has to hear of it.
+    #[test]
+    fn a_removal_that_was_saved_late_is_told() {
+        for by_a_new_viewer in [false, true] {
+            let (mut s, disk, t) = with(1);
+            *disk.full.borrow_mut() = true;
+            let remove = ToService::Remove { ticket: 7, account: LEE.into(), viewer: None };
+            assert_eq!(s.from_broker(remove, t), [FromService::Removed { ticket: 7, was: Was::NotSaved }]);
+            assert_eq!((s.save(), s.unsaved()), (None, true), "still full");
+            *disk.full.borrow_mut() = false;
+            if by_a_new_viewer {
+                s.look(1, &desktop(1, KIM), Policy::default(), t, 1);
+            }
+            assert_eq!((s.save(), s.unsaved()), (Some(FromService::ListChanged), false));
+            assert!(disk.saved.borrow().last().unwrap().of(LEE).next().is_none());
+        }
     }
 }

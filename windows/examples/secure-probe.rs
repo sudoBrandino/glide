@@ -84,6 +84,7 @@ mod probe {
             ["serve", pipe, seconds, access] => serve(pipe, seconds.parse().unwrap(), access),
             ["crowd", n] => crowd(n.parse().unwrap()),
             ["junk"] => junk(),
+            ["hold", seconds] => hold(seconds.parse().unwrap()),
             ["token", pid] => token(pid.parse().unwrap()),
             ["process", pid] => process(pid.parse().unwrap()),
             ["file", path] => file(path),
@@ -256,6 +257,14 @@ mod probe {
         open(Duration::from_millis(10));
         say(format!("open later: {}", open(Duration::from_millis(100))));
         std::thread::sleep(Duration::from_secs(8));
+    }
+
+    /// Keeps its end of a connection, whatever the broker does with the other one.
+    fn hold(seconds: u64) {
+        let c = Conn::open(PIPE_A, BROKER_SID).unwrap();
+        c.write(&Ask::Carry.encode(), SHORT).unwrap();
+        say("holding");
+        std::thread::sleep(Duration::from_secs(seconds));
     }
 
     /// As much as it can.

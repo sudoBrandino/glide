@@ -100,7 +100,12 @@ session on the word "desktop". While an allowed Mac is connected, the service ch
 second whether that session is locked, and whether `consent.exe` or `LogonUI.exe` runs in it. If so, it
 starts the helper, which sees the desktop itself. The broker reports the desktop only if the service finds
 neither, or the helper sees that the normal desktop is back. What the agent says never counts for that, and
-if a check fails, the screen counts as unknown. *(CI in stage 2.)*
+if a check fails, the screen counts as unknown. The service reports every look, not only changes, and the
+broker takes a report that is older than two seconds as "unknown": a service that hangs, for example on a
+full or busy disk, leaves no old "desktop" standing while a prompt opens. *(CI in stage 2.)*
+
+The two program names can miss a program that shows something else on the secure desktop. So the helper checks
+the name of the desktop itself before anything can be typed. *(Part 2.)*
 
 **A locked session never counts as the desktop**, whatever the helper sees: Windows draws the lock screen's
 clock on the normal desktop. If the broker reported the desktop then, the first keys of a password typed at
@@ -245,9 +250,17 @@ waiting times make that hard to use, but don't exclude it.
   not from the message. Its commands are listed below.
   The broker always keeps one instance, so nobody can take the name while it runs, and it cuts off whoever
   doesn't leave. Programs check that the broker's account owns the pipe before they believe it.
+  *Before a release:* one pipe for each session, open to that session's account only. With one pipe for all,
+  a program of another account that connects without a pause can keep the real agent out.
 - Pipe B accepts the broker's service account only. The service sets SYSTEM as its owner explicitly, and
   the broker checks that.
-  The service creates the pipe as its first instance, or not at all.
+- **Both create their pipe as its first instance.** A client that keeps its end keeps the name alive after a
+  server that crashed. The new server then joins that pipe, but only if its own account owns it, which no
+  user can arrange. When a server stops normally, it disconnects everyone first.
+  Any signed-in user can still take a name while no service runs, and block the feature that way. The
+  service then doesn't start, and says in the event log whose program it is. Nobody can pass for it.
+- **A viewer that was taken off the list** loses access at once. The answer is "removed" only when the file
+  is written; until then the list still shows it, and the service tries again, at the latest when it stops.
 - **What the service reports about a screen counts for one connection of one Mac.** Each gets a new number,
   and the service repeats it. A report for the Mac before, or one that was on its way when the Mac changed,
   says nothing. Until the service has looked for this one, the screen is unknown.

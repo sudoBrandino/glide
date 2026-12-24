@@ -2,7 +2,7 @@
 //! but messages of one fixed size from it.
 
 use super::io::{Access, Conn, Stop};
-use super::{files, log, scm, wts, Result, BROKER_SID, PIPE_B, SERVICE};
+use super::{files, log, scm, wts, Result, BROKER_SID, PIPE_B, SERVICE, SYSTEM_SID};
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::service::{Save, Service, LOOK_EVERY};
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
@@ -12,12 +12,14 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroize;
 
-/// The broker has this long for its first message, and to take what the service writes.
+/// The broker has this long for its first message, and to take all that the service has to say at once.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Messages that wait for the service. The broker waits when there are more.
 const WAITING: usize = 16;
-/// How soon it tries again to write the list.
-const SAVE_AGAIN: Duration = Duration::from_secs(10);
+/// How soon it tries again to write the list: each time after twice as long, up to the second.
+const SAVE_AGAIN: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(10));
+/// At least so long between two looks, whatever the broker says.
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
 
 struct Disk(PathBuf);
 
@@ -100,70 +102,91 @@ pub fn run() -> Result<()> {
     // SYSTEM is the owner explicitly: otherwise it would be the administrators. The broker checks it.
     let access = Access::new(&format!("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;{:#x};;;{BROKER_SID})", super::PIPE_CLIENT))?;
     // The one instance is never closed, so the name can't be taken while the service runs.
-    let pipe = Arc::new(Conn::serve(PIPE_B, &access, 1, true)?);
+    let (pipe, left) = Conn::first(PIPE_B, &access, super::INSTANCES, SYSTEM_SID)?;
+    if left {
+        log(SERVICE, "A program still has a connection to the service that ran before.");
+    }
+    let pipe = Arc::new(pipe);
     let inbox = Arc::new(Inbox::default());
     {
         let (pipe, inbox) = (pipe.clone(), inbox.clone());
         std::thread::Builder::new().name("pipe".into()).spawn(move || serve(&pipe, &inbox)).map_err(|e| format!("thread: {e}"))?;
     }
 
-    let (mut next_look, mut next_save) = (Instant::now(), Instant::now());
+    let (mut next_look, mut last_look) = (Instant::now(), None::<Instant>);
+    let (mut next_save, mut save_again) = (Instant::now(), SAVE_AGAIN.0);
+    let mut broker = false;
     loop {
         let look = (!service.sessions().is_empty()).then_some(next_look);
         let save = service.unsaved().then_some(next_save);
         let told = scm::wait(look.into_iter().chain(save).min(), || !inbox.is_empty());
         if told.stop {
+            // The last chance for a removal that couldn't be written yet.
+            if service.unsaved() {
+                service.save();
+            }
             pipe.close();
+            pipe.next_client();
             return Ok(());
         }
-        let mut say = vec![];
-        let mut look = Instant::now() >= next_look;
+        let (mut say, mut soon) = (vec![], false);
         // First what Windows says: the screen isn't the desktop from here on.
         for (session, notice) in told.notices {
             say.extend(service.notice(session, notice));
-            look = true;
+            soon = true;
         }
+        // Before anything that writes to the disk, which can take long.
+        send(&pipe, &mut say);
         for e in inbox.take() {
             match e {
                 Event::Connected => {
+                    broker = true;
                     service.broker_gone();
                     say.clear();
                     say.push(FromService::Hello { version: VERSION });
                 }
                 Event::Gone => {
+                    broker = false;
                     service.broker_gone();
                     say.clear();
                 }
                 Event::Message(m) => {
-                    look |= matches!(m, ToService::Viewer { .. });
+                    soon |= matches!(m, ToService::Viewer { .. });
                     say.extend(service.from_broker(m, Instant::now()));
                 }
             }
         }
         send(&pipe, &mut say);
-        if look {
+        if soon {
+            next_look = last_look.map_or(Instant::now(), |t| next_look.min(t + LOOK_AGAIN));
+        }
+        if Instant::now() >= next_look {
             let policy = wts::policy();
             let seconds = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             for session in service.sessions() {
                 say.extend(service.look(session, &wts::facts(session), policy, Instant::now(), seconds));
             }
             send(&pipe, &mut say);
+            last_look = Some(Instant::now());
             next_look = Instant::now() + LOOK_EVERY;
         }
-        if service.unsaved() && Instant::now() >= next_save {
-            service.save();
-            next_save = Instant::now() + SAVE_AGAIN;
+        if !service.unsaved() {
+            (next_save, save_again) = (Instant::now() + SAVE_AGAIN.0, SAVE_AGAIN.0);
+        } else if Instant::now() >= next_save {
+            // A new broker reads the file anyway, and hears "hello" first.
+            say.extend(service.save().filter(|_| broker));
+            send(&pipe, &mut say);
+            save_again = (save_again * 2).min(SAVE_AGAIN.1);
+            next_save = Instant::now() + save_again;
         }
     }
 }
 
 /// A broker that doesn't take a message is as good as gone: it would go on with an old screen.
 fn send(pipe: &Conn, say: &mut Vec<FromService>) {
-    for m in say.drain(..) {
-        if pipe.write(&m.encode(), PATIENCE).is_err() {
-            pipe.next_client();
-            return;
-        }
+    let all: Vec<u8> = say.drain(..).flat_map(|m| m.encode()).collect();
+    if pipe.write(&all, PATIENCE).is_err() {
+        pipe.next_client();
     }
 }
 
