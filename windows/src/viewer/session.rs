@@ -948,7 +948,7 @@ pub(crate) fn session_thread(mut s: Session) {
             }
             (None, Target::Connect(addr)) => {
                 let ts = cached_tailscale(s, &mut ts_cache);
-                match dial(addr, Duration::from_secs(5), &auth, &hello, ts, connector.prefer_tailscale, &mut skip_substitute) {
+                match dial(addr, Duration::from_secs(5), &auth, &hello, ts, connector.prefer_tailscale, &mut skip_substitute, &Place::of(s)) {
                     Ok(conn) => Attempt::Connected { conn, inbound: false },
                     Err(e) => Attempt::DialFailed(e),
                 }
@@ -1092,7 +1092,11 @@ pub(crate) fn session_thread(mut s: Session) {
         ever_connected = true;
         *last_refused.borrow_mut() = None;
         let sk = SkSetup { usable: sk_usable(s, &connector.hello, None), usb: usb_usable(s, &hello, None), host_label: sk_host_label(s) };
+        let place = if inbound { None } else { PlaceLookup::start(s, &conn) };
         let reason = run_connection(s, conn, sk);
+        if let Some(p) = place {
+            p.keep(s);
+        }
         match reason {
             None => return, // quitting
             Some(_) => {
@@ -1128,6 +1132,9 @@ fn cached_tailscale<'a>(s: &Session, cache: &'a mut Option<(Instant, Option<crat
 
 /// TCP connect (within `timeout`, the peer's Tailscale address first when enabled, then the
 /// saved address) + handshake (`net::dial_candidates`).
+///
+/// Where the computer was found the last time comes before the saved address, its names on the
+/// network after it (`find_again`): only the saved address's own failure is reported.
 fn dial(
     addr: &str,
     timeout: Duration,
@@ -1136,9 +1143,83 @@ fn dial(
     ts: Option<&crate::tailscale::Status>,
     prefer_tailscale: bool,
     skip_substitute: &mut bool,
+    place: &Place,
 ) -> Result<Connection, ConnectError> {
-    let res = crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, prefer_tailscale);
-    crate::net::dial_candidates(&res.candidates, timeout, skip_substitute, |s| Connection::from_stream(s, auth, hello))
+    let candidates = place.candidates(crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, prefer_tailscale).candidates, auth);
+    let mut handshake = |s| Connection::from_stream(s, auth, hello);
+    let saved = crate::net::dial_candidates(&candidates, timeout, skip_substitute, &mut handshake);
+    match saved {
+        Err(e) if crate::find_again::worth_looking(&e) => crate::find_again::try_names(addr, &place.names, auth.pinned, crate::find_again::NAME_TIMEOUT, &mut handshake).unwrap_or(Err(e)),
+        other => other,
+    }
+}
+
+/// What the pin of the computer dialed says about where it may be (config `network_names`, `found_at`).
+#[derive(Default)]
+struct Place {
+    names: Vec<String>,
+    found_at: Option<String>,
+}
+
+impl Place {
+    fn of(s: &Session) -> Place {
+        let st = s.platform.store().lock().unwrap();
+        let pin = st.config.pinned_hosts.get(&s.shared.pin_target);
+        pin.map(|p| Place { names: p.network_names.clone(), found_at: p.found_at.clone() }).unwrap_or_default()
+    }
+
+    /// `candidates` with the last known place just before the saved address (the last one).
+    fn candidates(&self, mut candidates: Vec<String>, auth: &Auth) -> Vec<String> {
+        if let (Some(at), Some(_), Some(saved)) = (&self.found_at, auth.pinned, candidates.last()) {
+            if crate::find_again::applies(saved) && crate::find_again::applies(at) && at != saved {
+                candidates.insert(candidates.len() - 1, at.clone());
+            }
+        }
+        candidates
+    }
+}
+
+/// After connecting to a computer whose address can change: keep where it is now, and look up its name
+/// on the network meanwhile (a slow lookup must not hold up the session). The names are kept when the
+/// session ends (`PlaceLookup::keep`).
+struct PlaceLookup {
+    dns: std::sync::mpsc::Receiver<Option<String>>,
+    host_name: String,
+    key: [u8; 32],
+    found_at: Option<String>,
+}
+
+impl PlaceLookup {
+    fn start(s: &Session, conn: &Connection) -> Option<PlaceLookup> {
+        let target = &s.shared.pin_target;
+        let peer = conn.peer()?;
+        if !crate::find_again::applies(target) {
+            return None;
+        }
+        let before = Place::of(s);
+        let found_at = crate::find_again::found_at(target, Some(peer), before.found_at.as_deref());
+        // Its own name at once; what DNS said before stays until the lookup is done.
+        let mut names = before.names;
+        for n in crate::find_again::names(&conn.host_name, None) {
+            names.retain(|o| !o.ends_with(".local"));
+            names.push(n);
+        }
+        s.platform.store().lock().unwrap().remember_place(target, &conn.host_key, names, found_at.clone());
+        let ip = crate::peers::canonical(peer.ip());
+        let (tx, dns) = std::sync::mpsc::channel();
+        if crate::find_again::applies(&crate::tailscale::format_host_port(&ip.to_string(), peer.port())) {
+            let _ = std::thread::Builder::new().name("glide-name".into()).spawn(move || tx.send(crate::find_again::reverse_lookup(ip)));
+        }
+        Some(PlaceLookup { dns, host_name: conn.host_name.clone(), key: conn.host_key, found_at })
+    }
+
+    fn keep(self, s: &Session) {
+        // Nothing yet (or connected through Tailscale): what is known stays.
+        if let Ok(Some(dns)) = self.dns.try_recv() {
+            let names = crate::find_again::names(&self.host_name, Some(&dns));
+            s.platform.store().lock().unwrap().remember_place(&s.shared.pin_target, &self.key, names, self.found_at);
+        }
+    }
 }
 
 /// Accept one admitted peer (listen mode: wait forever; both mode: up to `wait`). `refused`
@@ -1206,24 +1287,34 @@ fn both_round(
             other => return other,
         }
     }
-    let res = crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, s.connector.prefer_tailscale);
+    let place = Place::of(s);
+    let candidates = place.candidates(crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, s.connector.prefer_tailscale).candidates, auth);
     let mut handshake = |s| Connection::from_stream(s, auth, hello);
-    match crate::net::try_substitutes(&res.candidates, BOTH_DIAL_TIMEOUT, skip_substitute, &mut handshake) {
+    match crate::net::try_substitutes(&candidates, BOTH_DIAL_TIMEOUT, skip_substitute, &mut handshake) {
         Some(Ok(conn)) => return Attempt::Connected { conn, inbound: false },
         Some(Err(e)) => return Attempt::DialFailed(e),
         None => {}
     }
-    let target = res.candidates.last().map(String::as_str).unwrap_or(addr);
-    let no_answer = match crate::net::tcp_connect(target, BOTH_DIAL_TIMEOUT) {
-        Ok(stream) => {
-            return match Connection::from_stream(stream, auth, hello) {
-                Ok(conn) => Attempt::Connected { conn, inbound: false },
-                Err(e) => Attempt::DialFailed(e),
-            }
-        }
-        Err(e @ ConnectError::Resolve(_)) => return Attempt::DialFailed(e),
+    let target = candidates.last().map(String::as_str).unwrap_or(addr);
+    let (saved, answered) = match crate::net::tcp_connect(target, BOTH_DIAL_TIMEOUT) {
+        Ok(stream) => (handshake(stream), true),
+        Err(e) => (Err(e), false),
+    };
+    let e = match saved {
+        Ok(conn) => return Attempt::Connected { conn, inbound: false },
         Err(e) => e,
     };
+    if crate::find_again::worth_looking(&e) {
+        match crate::find_again::try_names(target, &place.names, auth.pinned, BOTH_DIAL_TIMEOUT, &mut handshake) {
+            Some(Ok(conn)) => return Attempt::Connected { conn, inbound: false },
+            Some(Err(e)) => return Attempt::DialFailed(e),
+            None => {}
+        }
+    }
+    if answered || matches!(e, ConnectError::Resolve(_)) {
+        return Attempt::DialFailed(e);
+    }
+    let no_answer = e;
     match listener {
         Some(l) => match accept_round(s, l, auth, hello, backoff, Some(BOTH_ACCEPT_WAIT), refused) {
             Attempt::Again if !shared.paused.load(Ordering::Relaxed) => Attempt::NoAnswer(no_answer),
