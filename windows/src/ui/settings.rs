@@ -74,6 +74,10 @@ pub enum Action {
     /// Say what it will do ([`Settings::ask`]), then `RepairNow`.
     RepairFirewall,
     RepairNow,
+    /// Open the set-up window for administrator prompts and the lock screen. Windows asks for an administrator.
+    AllowSecure,
+    /// End that for a computer (after asking): its key.
+    RemoveSecure(String),
     Close,
 }
 
@@ -104,6 +108,26 @@ pub struct Firewall {
     pub can_repair: bool,
 }
 
+/// A computer that may use the secure screens.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Allowed {
+    pub key: String,
+    pub name: String,
+    /// What it may do.
+    pub may: String,
+}
+
+/// Administrator prompts and the lock screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Secure {
+    pub allowed: Vec<Allowed>,
+    /// How it stands, above the note.
+    pub head: String,
+    /// What it is, or what is wrong.
+    pub note: String,
+    pub can_set_up: bool,
+}
+
 /// This computer, as one that can be controlled.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Host {
@@ -121,6 +145,8 @@ pub struct Host {
     pub can_pair: bool,
     /// Why not, or what to do.
     pub pairing_note: String,
+    /// None: not shown (no release has it yet, or it isn't installed).
+    pub secure: Option<Secure>,
     /// None: not shown (nothing listens).
     pub firewall: Option<Firewall>,
 }
@@ -431,6 +457,38 @@ impl Settings {
             22.0 + w::paragraph(ui, id("pairing-note"), pos2(r.left(), r.top() + 21.0), &h.pairing_note, Type::Caption, c.muted, room)
         });
         card.end();
+
+        if let Some(s) = &h.secure {
+            p.title("Administrator prompts and lock screen");
+            let mut card = Card::new(p);
+            for d in &s.allowed {
+                card.row(40.0, |ui, r| {
+                    let mid = r.top() + 20.0;
+                    icons::SHIELD.draw(ui.painter(), pos2(r.left() + 11.0, mid), 21.0, if c.contrast { c.text } else { c.muted });
+                    let b = Button::new("Remove", Kind::Secondary);
+                    let bw = b.width(ui.painter());
+                    let room = r.width() - bw - 48.0;
+                    ui.interact(Rect::from_min_size(r.min, vec2(room, 40.0)), id("allowed").with(&d.key), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::ListItem, true, format!("{}: {}", d.name, d.may)));
+                    w::text_in(ui.painter(), pos2(r.left() + 36.0, mid - 9.0), Align2::LEFT_CENTER, &d.name, Type::Strong, c.text, room);
+                    w::text_in(ui.painter(), pos2(r.left() + 36.0, mid + 10.0), Align2::LEFT_CENTER, &d.may, Type::Caption, c.muted, room);
+                    if b.show(ui, id("remove-allowed").with(&d.key), Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0))).clicked() {
+                        self.ask = Some(Ask {
+                            title: format!("Remove {} here?", d.name),
+                            text: "It can’t use this PC’s lock screen or answer its administrator prompts any more. If it is still paired, it can control the rest of this PC as before.".into(),
+                            button: "Remove".into(),
+                            danger: true,
+                            then: Some(Action::RemoveSecure(d.key.clone())),
+                        });
+                    }
+                    40.0
+                });
+                card.line();
+            }
+            if card.button("set-up-secure", &s.head, &s.note, "Set up…", s.can_set_up) {
+                out.push(Action::AllowSecure);
+            }
+            card.end();
+        }
 
         if let Some(f) = &h.firewall {
             p.title("Windows Firewall");
@@ -976,6 +1034,14 @@ mod tests {
                     h.firewall = Some(Firewall { text: "Windows Firewall keeps other computers out. Repair allows Glide on private networks.".into(), tone: Tone::Attention, can_repair: true, ..Default::default() });
                     v.say("Saved. Computers you connect to from now on use it.".into(), false);
                     show("pairing", size, v);
+                    for (what, secure) in [
+                        ("secure", Secure { allowed: vec![Allowed { key: "a".into(), name: "MacBook Pro".into(), may: "Lock screen and administrator prompts".into() }], head: "Allow another computer".into(), note: "It can then use this PC’s lock screen or answer its administrator prompts. You allow it here at the PC, and Windows asks for an administrator.".into(), can_set_up: true }),
+                        ("secure-open", Secure { head: "No computer is allowed yet".into(), note: "The set-up window is open.".into(), ..Default::default() }),
+                    ] {
+                        let mut v = view(Place::ThisComputer);
+                        v.facts.host.as_mut().unwrap().secure = Some(secure);
+                        show(what, (880.0, 1000.0), v);
+                    }
                 });
             }
         });

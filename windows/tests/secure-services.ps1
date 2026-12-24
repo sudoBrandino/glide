@@ -718,6 +718,7 @@ try {
     function Stop-Window { Get-CimInstance Win32_Process -Filter "Name='glide-secure.exe'" | Where-Object CommandLine -like '*--setup-window' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force } }
 
     Set-Off
+    Check 'the settings show that it is off, to a user too' ((Probe admin 'settings')[0] -eq 'Ok(Off)' -and (Probe user 'settings')[0] -eq 'Ok(Off)') ((Probe admin 'settings') + (Probe user 'settings'))
     $w = Start-SetUp
     $r = Wait-Page 'Waiting for the other computer' 'waiting'
     Check 'the set-up window is on a desktop of its own' ($r -contains 'on the screen: true' -and $r -match 'Allow another computer') $r
@@ -733,6 +734,7 @@ try {
     Remove-Item "$work\desktop.txt"
     # Windows can keep a program's file a little longer than its process.
     Check 'the test program is gone from the folder' (Wait-For { Remove-Item "$program\secure-probe.exe" -ErrorAction SilentlyContinue; -not (Test-Path "$program\secure-probe.exe") })
+    Check 'the settings show that it is open' ((Probe admin 'settings') -contains 'on, set-up open: true') (Probe admin 'settings')
     Check "an administrator's ordinary programs can't open that desktop" ($k -contains "the set-up window's desktop: refused 0x80070005") $k
     $second = Start-SetUp
     Check 'a second window ends at once' ($second.WaitForExit(15000) -and $second.ExitCode -eq 6) $second.ExitCode
@@ -831,6 +833,21 @@ try {
     Press '$'
     Check 'then the window goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 5) $w.ExitCode
     Check 'the services are up again' (Wait-For { Test-Up }) (Get-Services)
+
+    # What the settings show then, and their *Remove*.
+    $r = Probe admin 'settings'
+    Check 'the settings show who is allowed what' ($r[0] -eq 'on, set-up open: false' -and $r[1] -match '^Mac 6: .*prompts: false, lock: true') $r
+    $r = Probe there 'settings'
+    Check 'and another account sees nothing of it' ($r.Count -eq 1 -and $r[0] -eq 'on, set-up open: false') $r
+    # The broker starts again and can't read the list.
+    $good = [IO.File]::ReadAllText("$data\viewers.json")
+    [IO.File]::WriteAllText("$data\viewers.json", 'x')
+    Stop-Process -Id (Get-ServicePid GlideSecureBroker) -Force
+    Check 'a list that nobody can read is no empty one' (Wait-For { (Probe admin 'settings')[0] -match 'Err.*Refused' }) (Probe admin 'settings')
+    [IO.File]::WriteAllText("$data\viewers.json", $good)
+    Check 'and it is there again as soon as the broker can read it' (Wait-For { (Probe admin 'settings') -match '^Mac 6: ' }) (Probe admin 'settings')
+    $r = Probe admin 'settings-remove', '6'
+    Check 'they can take it back' ($r[0] -eq 'Ok(())' -and -not (Get-Allowed).Count -and (Probe admin 'settings').Count -eq 1) ($r + (Probe admin 'settings'))
 
     # Something else comes to the screen.
     foreach ($how in 'open', 'closed') {
@@ -998,6 +1015,7 @@ try {
     $w = Start-SetUp
     $r = Wait-Page 'manages this PC' 'policy'
     Check 'a policy keeps them off' ($r -match "doesn't allow it" -and (Get-Services) -eq 'Stopped Disabled, Stopped Disabled') ($r + (Get-Services))
+    Check 'and the settings say so' ((Probe admin 'settings')[0] -eq 'Ok(Policy)') (Probe admin 'settings')
     Remove-Item $policy
     Press '$'
     $null = $w.WaitForExit(10000)

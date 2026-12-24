@@ -187,11 +187,11 @@ pub fn is_sid(s: &str) -> bool {
 
 pub const MAX_SID: usize = 184;
 
-fn hex(k: &Key) -> String {
+pub fn hex(k: &Key) -> String {
     k.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex(s: &str) -> Option<Key> {
+pub fn unhex(s: &str) -> Option<Key> {
     let b = s.as_bytes();
     if b.len() != 64 || !b.iter().all(u8::is_ascii_hexdigit) {
         return None;

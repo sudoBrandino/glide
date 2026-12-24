@@ -16,6 +16,7 @@ pub mod line;
 mod program;
 mod scm;
 pub mod service;
+pub mod settings;
 /// Public for the test program, which takes the place of the one that presses the key.
 pub mod start;
 mod window;
