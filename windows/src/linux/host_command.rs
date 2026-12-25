@@ -4,7 +4,7 @@
 use super::socket::{self, Conn};
 use crate::host::trust::{config_dir, HostConfig, CONFIG_FILE};
 use crate::host_main::typed_answer;
-use crate::ipc::{AgentStatus, Msg, Role, VERSION};
+use crate::ipc::{AgentStatus, HostSession, Msg, Role, VERSION};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -18,11 +18,13 @@ pub const USAGE: &str = "usage: glide host [status]
        glide host pair
        glide host paired
        glide host unpair NAME|KEY
+       glide host files on | off
 
   on      let paired computers see and control this one, now and whenever you log in
   off     stop that; nothing listens any more
   pair    pair another computer: confirm it here with the 6-digit code it shows
-  paired  list the paired computers";
+  paired  list the paired computers
+  files   whether paired computers can look through the folders here and copy files";
 
 /// `println!` that doesn't mind when nobody reads on (`glide host | head -1`).
 macro_rules! say {
@@ -40,6 +42,7 @@ pub fn main(args: &[String]) -> ExitCode {
         ["pair"] => pair(),
         ["paired"] => return crate::host_main::main(vec!["--paired".into()]),
         ["unpair", who] => return crate::host_main::main(vec!["--unpair".into(), who.into()]),
+        ["files", on @ ("on" | "off")] => files(on == "on"),
         ["--help" | "-h"] => {
             say!("{USAGE}");
             Ok(())
@@ -135,6 +138,12 @@ fn off() -> Result<(), String> {
     Ok(())
 }
 
+fn files(on: bool) -> Result<(), String> {
+    crate::host::trust::set_files_shown(&config_dir().ok_or("$HOME is not set")?.join(CONFIG_FILE), on)?;
+    say!("{}", if on { "Paired computers can look through the folders here and copy files both ways." } else { "Paired computers can't look through the folders here any more." });
+    Ok(())
+}
+
 fn status() -> Result<(), String> {
     let (on, service) = (is_on(), is_running());
     let by_hand = !service && runs_by_hand(config_dir().as_deref())?;
@@ -153,7 +162,10 @@ fn status() -> Result<(), String> {
         if let Ok(s) = Agent::wait(Duration::from_secs(3)).and_then(|mut a| a.status(Duration::from_secs(3))) {
             say!("{}", address(&s));
             say!("Key: {}", s.key);
-            if s.host_session != crate::ipc::HostSession::None {
+            for f in &s.files_open {
+                say!("{} is looking at files here.", f.name);
+            }
+            if !matches!(s.host_session, HostSession::None | HostSession::Files) {
                 say!("Somebody is connected right now.");
             }
         }

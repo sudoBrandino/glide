@@ -110,6 +110,7 @@ pub(super) fn update_sharing(v: &super::glide_app::View) {
         (None, true) if v.agent_note.as_deref() == Some("Starting…") => ("Getting this PC ready…", Tone::Idle),
         (None, true) => ("Controlling this PC doesn’t work", Tone::Attention),
         (Some(s), true) if s.cloud_session.is_some() => ("This PC is being controlled", Tone::Good),
+        (Some(s), true) if !s.files_open.is_empty() => ("This PC’s files are open on another computer", Tone::Good),
         (Some(s), true) if s.pairing_left.is_some() => ("A new device can pair now", Tone::Good),
         (Some(s), true) if !s.lan_allowed => ("Managed by your organization", Tone::Idle),
         (Some(s), true) if s.listening.is_empty() => ("This PC can’t be reached yet", Tone::Attention),

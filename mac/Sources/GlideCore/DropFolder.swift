@@ -4,6 +4,43 @@ import Foundation
 struct FileItems {
     var urls: [URL] = []
     var held: DropFolder?
+    /// Tells the host where they go, with the transfer's id, right before they are offered (§15.4). The folder has
+    /// a number on this connection only, so these aren't offered again on another one.
+    var into: ((UInt32) -> Void)?
+    /// Host: what the viewer picked instead of `urls`, by numbers of this connection.
+    var pick: FilePick?
+    /// Means something on this connection only.
+    var onlyHere: Bool { into != nil || pick != nil }
+}
+
+/// What the viewer picked in its window with the files of this Mac (§15.4).
+public struct FilePick {
+    public struct Item {
+        public var url: URL
+        /// For the other side: a link's own name, not its target's.
+        public var name: String
+    }
+    public var items: [Item]
+    /// Asked before the folders are read and again right before the offer. Throws a `FileFailure`: nothing may be sent now.
+    public var ready: () throws -> Void
+    /// May what is in this folder be sent? Asked for each one on the way. May throw like `ready`.
+    public var enter: (URL) throws -> Bool
+    /// The same for each file, once it is open. Throws a `FileFailure`: nothing may be sent any more.
+    public var may: (Int32) throws -> Bool
+    /// Told right before the offer: a status, what to say, and the id of the transfer. Or why there is no offer.
+    public var tell: (UInt8, String, UInt32) -> Void
+}
+
+/// An open folder that a transfer goes into.
+public struct FileTarget {
+    /// A path that leads to it whatever happens to its name.
+    public var dir: URL
+    /// Where the person finds it.
+    public var shown: URL
+    /// It is open for as long as this lives.
+    public var open: AnyObject?
+    /// Asked before each file. Throws a `FileFailure`: nothing more may go into it.
+    public var still: () throws -> Void
 }
 
 /// Dropped files that aren't on this Mac's disk (a mail, a picture in Photos, one on a web page) are written

@@ -307,6 +307,8 @@ impl Window {
                 }
                 Ok(())
             }),
+            Action::ShowFiles(on) => self.host(|x| x.show_files(on)),
+            Action::EndFiles(id) => super::glide_app::end_files(id),
             Action::Pairing(open) => super::glide_app::pairing(open),
             Action::Remove(key) => self.host(|x| x.remove(&key)),
             Action::CheckFirewall => self.host(|x| {

@@ -53,17 +53,22 @@ struct Ctx {
 
 static CTX: OnceLock<Ctx> = OnceLock::new();
 
-/// `<Downloads>\Glide` (the user's real Downloads folder, even if relocated).
-pub(crate) fn default_download_dir() -> PathBuf {
+/// A folder of the user, wherever they moved it.
+pub(crate) fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    // SAFETY: the string is Windows' until it is freed, after it was copied.
     let known = unsafe {
-        SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), None).ok().map(|p| {
+        SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok().map(|p| {
             let s = p.to_string().unwrap_or_default();
             CoTaskMemFree(Some(p.0 as *const _));
             PathBuf::from(s)
         })
     };
-    let downloads = known
-        .filter(|p| !p.as_os_str().is_empty())
+    known.filter(|p| !p.as_os_str().is_empty())
+}
+
+/// `<Downloads>\Glide` (the user's real Downloads folder, even if relocated).
+pub(crate) fn default_download_dir() -> PathBuf {
+    let downloads = known_folder(&FOLDERID_Downloads)
         .or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("Downloads")));
     files::default_download_dir(downloads).unwrap_or_else(|| PathBuf::from("Glide"))
 }
@@ -194,7 +199,7 @@ impl Ctx {
 /// Any thread.
 fn on_notice(n: Notice) {
     let Some(ctx) = CTX.get() else { return };
-    if let Notice::Audit { session, sent, what } = n {
+    if let Notice::Audit { session, sent, what, .. } = n {
         return audit(session, sent, &what);
     }
     ctx.notify(n);

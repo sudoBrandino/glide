@@ -68,6 +68,12 @@ impl Permissions {
         self.effective().file_clip(Flow::FromViewer)
     }
 
+    /// May the viewer look through the host's files (§15)?
+    pub fn folders(self) -> bool {
+        let p = self.effective();
+        p.control && p.files != Direction::Off
+    }
+
     /// One line for prompts and status: what the session allows, from the host's point of view.
     pub fn describe(self) -> String {
         let p = self.effective();
@@ -176,6 +182,13 @@ impl Permissions {
             MSG_FILE_CLIP_LISTING => p.file_clip(flow) || pt.get(5).is_some_and(|&s| s != 0),
             // Asking is for the files of the other side.
             MSG_FILE_CLIP_LIST | MSG_FILE_CLIP_FETCH => p.file_clip(if viewer { Flow::FromHost } else { Flow::FromViewer }),
+            // Looking through files (§15) needs control, and files in the direction it is about. The host can
+            // always say no.
+            MSG_FILES_HELLO | MSG_FOLDER_OPEN => viewer && p.folders(),
+            MSG_FILES_GET => viewer && p.folders() && p.files.to_viewer(),
+            MSG_FILES_PUT | MSG_FOLDER_NEW => viewer && p.folders() && p.files.to_host(),
+            MSG_FOLDER_LISTING => !viewer && p.folders(),
+            MSG_FILES_RESULT => !viewer && (p.folders() || pt.get(5).is_some_and(|&s| s != 0)),
             MSG_SK_CAPS..=MSG_SK_CLOSE => {
                 let granted = p.security_keys.kinds();
                 match ty {
@@ -212,7 +225,7 @@ pub fn filter(perms: Permissions, flow: Flow) -> PlainFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{ClientMsg, ClipboardData, FileMsg, HostMsg};
+    use crate::protocol::{ClientMsg, ClipboardData, FileMsg, FolderMsg, HostMsg};
 
     fn p(control: bool, clipboard: Direction, files: Direction, audio: bool) -> Permissions {
         Permissions { control, clipboard, files, audio, security_keys: Default::default() }
@@ -405,6 +418,31 @@ mod tests {
             assert!(s.allows(Flow::FromViewer, &clip(0)) && s.allows(Flow::FromViewer, &listing(11)), "{what}: nothing is given away");
             let chunk = c(FileMsg::Chunk { id, index: 0, offset: 0, data: vec![1] });
             assert_eq!(s.allows(Flow::FromViewer, &chunk), control && files.to_host(), "{what}");
+        }
+    }
+
+    #[test]
+    fn looking_through_files_needs_control_and_the_direction() {
+        let result = |status| HostMsg::Folder(FolderMsg::Result { request: 1, status, detail: String::new(), id: 0 }).encode();
+        let listing = HostMsg::Folder(FolderMsg::Listing { request: 1, status: 0, detail: String::new(), more: false, entries: vec![] }).encode();
+        for control in [true, false] {
+            for files in [Direction::Off, Direction::ToHost, Direction::ToViewer, Direction::Both] {
+                let (s, what) = (p(control, Direction::Both, files, true), format!("control {control}, files {files:?}"));
+                let any = control && files != Direction::Off;
+                let c = |m: FolderMsg| s.allows(Flow::FromViewer, &ClientMsg::Folder(m).encode());
+                assert_eq!(s.folders(), any, "{what}");
+                assert_eq!(s.allows(Flow::FromViewer, &ClientMsg::FilesHello { version: 2, flags: 0, client_name: "v".into() }.encode()), any, "{what}");
+                assert_eq!(c(FolderMsg::Open { request: 1, folder: 0, flags: 0 }), any, "{what}");
+                assert_eq!(c(FolderMsg::Get { request: 1, ids: vec![1] }), control && files.to_viewer(), "{what}");
+                assert_eq!(c(FolderMsg::Put { request: 1, folder: 1, transfer: 1 }), control && files.to_host(), "{what}");
+                assert_eq!(c(FolderMsg::New { request: 1, folder: 1, name: "n".into() }), control && files.to_host(), "{what}");
+                assert_eq!(s.allows(Flow::FromHost, &listing), any, "{what}");
+                assert_eq!(s.allows(Flow::FromHost, &result(0)), any, "{what}");
+                assert!(s.allows(Flow::FromHost, &result(1)), "{what}: the host can always say no");
+                // Each side sends only its own.
+                assert!(!s.allows(Flow::FromViewer, &listing) && !s.allows(Flow::FromViewer, &result(1)), "{what}");
+                assert!(!s.allows(Flow::FromHost, &ClientMsg::Folder(FolderMsg::Open { request: 1, folder: 0, flags: 0 }).encode()), "{what}");
+            }
         }
     }
 

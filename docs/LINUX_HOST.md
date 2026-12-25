@@ -103,6 +103,9 @@ connection as the picture:
   manager here. Only a paste gets the contents. Needs clipboard sync, Glide 0.9.9 or later on both computers, and
   the package `fuse3`, which comes with Glide.
 - **From this PC:** copy them in the file manager here, then paste them on a Windows PC, or press ⌃⌥⇧V on a Mac.
+- **In a window on a Mac:** paired computers can open the folders of this PC without its screen, get files and put files
+  there. A notification says who does, with a button to disconnect them (`notify-send` from `libnotify` shows it). Turn
+  it off with `glide host files off`. [More](USER_GUIDE.md#files-window).
 - **While this PC is locked,** nobody can fetch or paste the files copied here, whenever they were copied. A file
   that is on its way then still arrives, the next one isn't started. Text and pictures that a program copies
   here meanwhile aren't sent either, also not after unlocking. On other desktops than Hyprland, Glide can't

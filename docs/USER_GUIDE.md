@@ -154,6 +154,11 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   text or pictures, also not after unlocking. What you copy on the other computer still arrives.
 - **A Mac that controls a PC** sends and gets files too, by drag, from the Controls menu or with ⌃⌥⇧V: see
   [WINDOWS_HOST.md](WINDOWS_HOST.md#file-transfer).
+- **A window with the files of another computer** (Mac, Windows or Linux), on a Mac: right-click a paired computer in the list and
+  choose *Show Files*, or *Files ▸ Show Files on the PC* (or *Mac*) in a session's Controls menu. Its screen isn't needed.
+  Double-click folders to open them; drag files out to get them and in to put them there, or use the buttons.
+  Nothing is overwritten. It needs this version on both computers. More:
+  [The files of this computer in a window](#files-window).
 - Progress shows as a line at the bottom of the viewer; **Ctrl+Alt+Shift+X** (or the tray menu, or
   the Mac menu's *Cancel File Transfer*) cancels.
 - **If the connection is lost,** a transfer waits up to 30 minutes and goes on where it was once Glide is
@@ -163,13 +168,39 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
 - Safety: received names are sanitized (no `..`, absolute paths, drive letters, device names,
   `:` streams, trailing dots, control or bidi characters), nothing is ever overwritten
   (`a (2).txt`, `Photos (2)`), each file is written to a temp file and renamed only after its
-  SHA-256 verifies, files are marked as downloaded (macOS quarantine, Windows Mark-of-the-Web),
+  SHA-256 verifies (in a synced folder, a program such as Dropbox may upload that temp file while it is
+  still arriving; OneDrive doesn't), files are marked as downloaded (macOS quarantine, Windows Mark-of-the-Web),
   and nothing received is ever opened automatically. Symlinks and special files are never sent.
 - Chunks only use spare capacity: the host pauses them while video is backed up, and on the viewer
   an input event never waits behind more than one 256 KiB chunk.
-- Settings: host.json `"files": {"enabled": true, "receive": true, "downloadDir": "~/Downloads/Glide",
+- Settings: host.json `"files": {"enabled": true, "receive": true, "folders": true, "downloadDir": "~/Downloads/Glide",
   "maxTotalBytes": 8589934592, "maxFiles": 10000}`; viewer config.json `file_transfer`,
   `file_receive`, `download_dir`, `file_max_total_bytes`, `file_max_files`.
+
+### The files of this computer in a window
+<a id="files-window"></a>
+
+Your computer shows its files to every computer that is paired with it, unless you turn that off. They see
+your home folder and the drives, with everything your own account can open there. They can get files and put files in any
+of these folders.
+
+- **You see it:** while a computer has them open, Glide's icon in the notification area, its tray menu and Settings →
+  This computer say who it is, with *Disconnect*. On Linux a notification does, and `glide host`. Windows shows a
+  notification with *Disconnect* each time a computer opens such a window (not when it is back within 5 minutes after a
+  lost connection). Afterwards it stays as a note
+  that this computer looked at files. After three in 5 minutes the others are told together. Another one says when files were put on this computer and how many, with *Show*. If notifications are
+  turned off, or no program on your Linux desktop shows them (`notify-send`), only the icon, Settings and `glide host` say it.
+  A Mac does the same as Windows, with its menu-bar icon and menu.
+- **Turn it off:** Settings → This computer → *Show files to paired computers*; on a Mac Settings → Sharing; on Linux `glide host files off`. It counts
+  at once, also for a window that is open. Sending files in a session keeps working.
+- **While this computer is locked,** or its sign-in screen shows, nothing is listed, sent or saved.
+- **Left out:** Glide's own settings and keys, links to other places, and drives on the network. Files that are only in
+  the cloud (OneDrive, iCloud Drive) are listed, and are fetched only when somebody gets them.
+- **On a Mac,** macOS asks you once whether Glide may see the Desktop, Documents, Downloads or a disk. Until you allow it,
+  the other computer is told that it has no access. What other apps keep for themselves (`Containers` and
+  `Group Containers` in the Library folder) can't be opened.
+- **Good to know:** a computer that you paired can also put a file where the system starts programs from. It could do
+  the same with the screen, but there you would see it. Pair only computers you trust as much as this one.
 
 **Display mode** (`"display"` in `~/Library/Application Support/Glide/host.json`, or the menu):
 

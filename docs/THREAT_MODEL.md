@@ -80,6 +80,15 @@ security step.** Decline any pairing prompt you didn't start.
   can't reach anything else on your computer. Every read is shown in the session with its size and a Cancel
   that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on
   your computer before controlling a PC you don't trust.
+- **The file window.** A computer paired with control can look through the folders of a computer that it may control, get files and
+  put files there, also without its screen ([PROTOCOL.md §15](PROTOCOL.md)). That is no more than it can do with the
+  keyboard, but it is less visible, and a file can be put where the system starts programs from. There is no list of
+  forbidden folders, because it would only look safe. Instead that computer shows who has its files open, with Disconnect, notes
+  every transfer in its log, shows a notification for each new window and for files that arrived (after three in 5 minutes, one for
+  the others together), and has a switch that counts at once. Notifications can be off, or missing on a Linux desktop: then only the sign says it. Locked, it shows
+  nothing.
+  Glide's own keys and settings are never listed, sent or replaced. The other way round, a compromised PC can only fill
+  the folder chosen on the viewer with what the viewer picked, under the names that were shown.
 - **Files offered on Linux.** There, copied files of the other computer are paths in a read-only file system of
   Glide's under `$XDG_RUNTIME_DIR/glide`. The kernel lets only programs of the same user in, not even root. Any
   program of that user can read them while they are offered, as it could read the clipboard, and a clipboard

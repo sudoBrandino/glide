@@ -60,6 +60,10 @@ public final class FileIncoming {
     var dirFD: Int32 = -1
     /// The staging folder (`stagingName` in `root`, O_NOFOLLOW) holding the temp file.
     var stagingFD: Int32 = -1
+    /// What was written down for it (`Unfinished`).
+    private var noted: String?
+    /// `root` is a path through this folder, which stays open (§15.4).
+    let target: FileTarget?
     var tmp = ""
     var dir = ""
     var written: UInt64 = 0
@@ -74,16 +78,18 @@ public final class FileIncoming {
     /// Quarantines a created folder, or a received file (its temp path, before the rename).
     /// nil: `Quarantine.mark`, and files are marked through their descriptor instead.
     var mark: ((String) -> Void)?
+    /// Whoever asked for it: what was saved, or nil if it didn't arrive completely. Runs once.
+    var onEnd: (([URL]?) -> Void)?
     /// Completed files (paths), for the fallback flush when the volume can't be synced at once.
     var completed: [String] = []
     /// Flushes the volume holding `root` (test hook).
     public var syncVolume: (Int32) -> Int32 = { fsync_volume_np($0, SYNC_VOLUME_WAIT) }
-    /// The random part of temp names (test hook).
-    public var tempToken: () -> UInt64 = { UInt64.random(in: .min ... .max) }
+    /// The last part of temp names: this process's tag, then random bits (test hook).
+    public var tempToken: () -> UInt64 = { UInt64(Unfinished.shared.tag) << 32 | UInt64(UInt32.random(in: .min ... .max)) }
 
-    public init(id: UInt32, root: URL, entries: [FileEntry], rel: [[String]], mark: ((String) -> Void)? = nil) throws {
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        self.id = id; self.root = root; self.entries = entries; self.rel = rel; self.mark = mark
+    public init(id: UInt32, root: URL, entries: [FileEntry], rel: [[String]], mark: ((String) -> Void)? = nil, target: FileTarget? = nil) throws {
+        if target == nil { try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
+        self.id = id; self.root = root; self.target = target; self.entries = entries; self.rel = rel; self.mark = mark
         var last: [String: Int] = [:]
         for (i, r) in rel.enumerated() where r.count > 1 { last[r[0]] = i }
         topLast = last
@@ -91,20 +97,23 @@ public final class FileIncoming {
         Self.sweepStaleTemps(in: root)
     }
 
-    /// Temp files are `.glide-<id>-<index>-<random>.part` in `root/<stagingName>`: a folder only
+    /// Temp files are `.glide-<id>-<index>-<random>.tmp` in `root/<stagingName>`: a folder only
     /// the receiver writes to, so cleaning it up can never touch a received or a user's file,
-    /// whatever it is named. Removed again once empty.
-    static let tempPrefix = ".glide-", tempSuffix = ".part"
+    /// whatever it is named. Removed again once empty. `.tmp`: iCloud Drive and OneDrive leave such files alone,
+    /// and take the finished one when it gets its name.
+    static let tempPrefix = ".glide-", tempSuffix = ".tmp"
+    /// Until 0.9.8.
+    static let oldTempSuffix = ".part"
     public static let stagingName = ".glide-staging"
     /// A temp file untouched this long belongs to a transfer that died (crash, power loss): live
     /// transfers write continuously and time out after 60–120 s without progress.
     static let staleTempAge: TimeInterval = 3600
 
-    /// Our temp file names: exactly `.glide-<8 hex>-<index>-<16 hex>.part`, or the older
-    /// `.glide-<8 hex>-<index>.part`.
+    /// Our temp file names: exactly `.glide-<8 hex>-<index>-<16 hex>.tmp`, or an older one, with `.part` and
+    /// without the last number.
     static func isTempName(_ name: String) -> Bool {
-        guard name.hasPrefix(tempPrefix), name.hasSuffix(tempSuffix) else { return false }
-        let parts = name.dropFirst(tempPrefix.count).dropLast(tempSuffix.count).split(separator: "-", omittingEmptySubsequences: false)
+        guard name.hasPrefix(tempPrefix), let suffix = [tempSuffix, oldTempSuffix].first(where: name.hasSuffix) else { return false }
+        let parts = name.dropFirst(tempPrefix.count).dropLast(suffix.count).split(separator: "-", omittingEmptySubsequences: false)
         func hex(_ s: Substring, _ n: Int) -> Bool { s.count == n && s.allSatisfy(\.isHexDigit) }
         func index(_ s: Substring) -> Bool { !s.isEmpty && s.count <= 10 && s.allSatisfy { $0 >= "0" && $0 <= "9" } }
         switch parts.count {
@@ -114,10 +123,24 @@ public final class FileIncoming {
         }
     }
 
+    /// The process that a temp file belongs to (`Unfinished.tag`). nil: made before there were tags, or not ours.
+    static func tag(ofTemp name: String) -> UInt32? {
+        let parts = name.split(separator: "-", omittingEmptySubsequences: false)
+        return isTempName(name) && parts.count == 4 ? UInt32(parts[3].prefix(8), radix: 16) : nil
+    }
+
     /// Removes stale temp files from `root`'s staging folder only (never anything in `root`
     /// itself or elsewhere): regular files with our name pattern that nobody wrote to for an
     /// hour. Then removes the staging folder if that left it empty.
     static func sweepStaleTemps(in root: URL, now: Date = Date()) {
+        sweep(in: root) { _, st in
+            let mtime = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1e9
+            return now.timeIntervalSince1970 - mtime >= staleTempAge
+        }
+    }
+
+    /// The same for the temp files that `stale` picks.
+    static func sweep(in root: URL, stale: (String, stat) -> Bool) {
         let rfd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard rfd >= 0 else { return }
         defer { Darwin.close(rfd) }
@@ -139,8 +162,7 @@ public final class FileIncoming {
         for name in names where isTempName(name) {
             var st = stat()
             guard fstatat(sfd, name, &st, AT_SYMLINK_NOFOLLOW) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
-            let mtime = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1e9
-            if now.timeIntervalSince1970 - mtime >= staleTempAge { _ = unlinkat(sfd, name, 0) }
+            if stale(name, st) { _ = unlinkat(sfd, name, 0) }
         }
         _ = unlinkat(rfd, stagingName, AT_REMOVEDIR)  // only succeeds when empty
     }
@@ -156,14 +178,47 @@ public final class FileIncoming {
         for _ in 0 ..< 2 {
             if mkdirat(rfd, Self.stagingName, 0o700) != 0, errno != EEXIST { throw errnoText("cannot create the staging folder") }
             let s = openat(rfd, Self.stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            if s >= 0 { stagingFD = s; return }
+            if s >= 0 {
+                guard Self.isSafe(staging: s, in: rfd) else {
+                    Darwin.close(s)
+                    throw FileFailure(FileStatus.io, "\(Self.stagingName) belongs to somebody else")
+                }
+                stagingFD = s
+                if noted == nil, let real = realpath((target?.shown ?? root).path, nil) {
+                    noted = String(cString: real)
+                    free(real)
+                    Unfinished.shared.begin(noted!)
+                }
+                return
+            }
             if errno != ENOENT { throw errnoText("cannot open the staging folder") }
         }
         throw errnoText("cannot open the staging folder")
     }
 
-    /// Closes the staging folder and removes it if it is empty.
+    /// In a folder that others can write to, the staging folder could be theirs, and so would be what is in it.
+    private static func isSafe(staging s: Int32, in root: Int32) -> Bool {
+        var a = stat(), b = stat()
+        guard fstat(s, &a) == 0, fstat(root, &b) == 0 else { return false }
+        if a.st_uid == geteuid(), a.st_mode & 0o022 != 0, fchmod(s, 0o700) == 0, fstat(s, &a) != 0 { return false }
+        let of = { (x: stat) in Access(uid: x.st_uid, gid: x.st_gid, mode: UInt32(x.st_mode) & 0o7777) }
+        return isSafe(me: geteuid(), staging: of(a), root: of(b))
+    }
+
+    struct Access: Equatable { var uid: UInt32, gid: UInt32, mode: UInt32 }
+
+    /// Only the user may be able to change it. A volume without permissions of its own (exFAT, some network
+    /// volumes) gives every folder the same ones: there it may be as open as the folder that the files end up
+    /// in, because whoever can change that one can change the finished files as well. Not in a folder like
+    /// /Users/Shared, where each user's things are safe from the others.
+    static func isSafe(me: UInt32, staging: Access, root: Access) -> Bool {
+        (staging.uid == me && staging.mode & 0o022 == 0) || (staging == root && root.mode & 0o1000 == 0)
+    }
+
+    /// Closes the staging folder and removes it if it is empty. Not after each file: iCloud Drive and the like would
+    /// see it come and go a thousand times.
     func closeStaging() {
+        defer { if let n = noted { noted = nil; Unfinished.shared.end(n) } }
         guard stagingFD >= 0 else { return }
         Darwin.close(stagingFD); stagingFD = -1
         let rfd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
@@ -219,6 +274,7 @@ public final class FileIncoming {
 
     func open(_ index: Int) throws {
         closeFiles()
+        try target?.still()
         dir = try dirFor(index)
         // The download folder itself may be a symlink (the user's choice); folders this transfer
         // created are opened without following one.
@@ -226,10 +282,13 @@ public final class FileIncoming {
         if dirFD < 0 { throw errnoText("cannot open folder") }
         try openStaging()
         // Random bits: a leftover never collides with ours for long.
+        var again = true
         for _ in 0 ..< 8 {
             let name = String(format: "%@%08x-%d-%016llx%@", Self.tempPrefix, id, index, tempToken(), Self.tempSuffix)
             let f = openat(stagingFD, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
             if f >= 0 { fd = f; tmp = name; break }
+            // Somebody deleted the folder between two files.
+            if errno == ENOENT, again { again = false; closeStaging(); try openStaging(); continue }
             if errno != EEXIST { throw errnoText("cannot create file") }
         }
         if fd < 0 { throw FileFailure(FileStatus.io, "cannot create file: no free temporary name") }
@@ -237,14 +296,12 @@ public final class FileIncoming {
         hash = SHA256()
     }
 
-    /// Closes the temp file and folders, removing the temp file if it is still ours, and the
-    /// staging folder if that left it empty.
+    /// Closes the temp file and its folder, removing the temp file if it is still ours.
     func closeFiles() {
         if fd >= 0 { Darwin.close(fd); fd = -1 }
         if !tmp.isEmpty, stagingFD >= 0 { _ = unlinkat(stagingFD, tmp, 0) }
         tmp = ""
         if dirFD >= 0 { Darwin.close(dirFD); dirFD = -1 }
-        closeStaging()
     }
 
     func checkIndex(_ index: UInt32) throws {
@@ -280,7 +337,8 @@ public final class FileIncoming {
         if fd < 0 { try open(Int(index)) }  // empty file
         let e = entries[Int(index)]
         let digest = Data(hash.finalize())
-        defer { closeFiles() }
+        var more = false
+        defer { closeFiles(); if !more { closeStaging() } }
         guard written == e.size, digest == sha256 else {
             throw FileFailure(FileStatus.verify, "'\(e.path)' does not match its SHA-256 / size")
         }
@@ -310,6 +368,7 @@ public final class FileIncoming {
                 completed.append(url.path)
                 if rel[Int(index)].count == 1 { saved.append(url) }
                 next += 1
+                more = !allDone
                 return url
             }
             if errno != EEXIST || n >= 9999 { throw errnoText("cannot save file") }
@@ -336,6 +395,12 @@ public final class FileIncoming {
         _ = fsync(rfd)
     }
 
+    /// Where the person finds what was saved.
+    var shown: (dir: URL, items: [URL]) {
+        guard let t = target else { return (root, saved) }
+        return (t.shown, saved.map { t.shown.appendingPathComponent($0.lastPathComponent, isDirectory: $0.hasDirectoryPath) })
+    }
+
     /// What has arrived since it was asked last, and stays on disk: the completed files.
     func takeTransferred() -> FileTransferred? {
         let from = told
@@ -349,7 +414,9 @@ public final class FileIncoming {
     /// files didn't all arrive are renamed "<name> (incomplete)", so a cut-off folder doesn't pass
     /// for a complete one under its real name; finished folders keep theirs. Never replaces anything.
     public func abort() {
+        defer { onEnd?(nil); onEnd = nil }
         closeFiles()
+        closeStaging()
         guard !allDone else { return }
         for (top, made) in tops where (topLast[top] ?? Int.max) >= Int(next) {
             let from = root.appendingPathComponent(made).path
@@ -383,11 +450,20 @@ public struct FileCollection {
 }
 
 public enum FileCollector {
+    static func items(_ urls: [URL]) -> [FilePick.Item] {
+        urls.map { FilePick.Item(url: $0, name: $0.lastPathComponent.precomposedStringWithCanonicalMapping) }
+    }
+
     static func mtimeMs(_ st: stat) -> Int64 { Int64(st.st_mtimespec.tv_sec) * 1000 + Int64(st.st_mtimespec.tv_nsec) / 1_000_000 }
 
     /// Picked/copied items -> the files to send, folders recursively with relative paths
     /// (names in NFC). Symlinks and special files are refused, never followed.
     public static func collect(_ urls: [URL], limits: FileLimits) -> Result<FileCollection, FileFailure> {
+        collect(items(urls), limits: limits) { _ in true }
+    }
+
+    /// `enter`: may what is in this folder be sent?
+    static func collect(_ items: [FilePick.Item], limits: FileLimits, enter: (URL) throws -> Bool) -> Result<FileCollection, FileFailure> {
         var out = FileCollection()
         func add(_ url: URL, _ rel: String, _ st: stat) -> FileFailure? {
             out.total += UInt64(st.st_size)
@@ -397,6 +473,9 @@ public enum FileCollector {
             return nil
         }
         func walk(_ dir: URL, _ rel: String, _ depth: Int) -> FileFailure? {
+            do {
+                guard try enter(dir) else { out.skipped.append("\(rel) (not available)"); return nil }
+            } catch { return error as? FileFailure ?? FileFailure(FileStatus.io, "\(error)") }
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else {
                 out.skipped.append("\(rel) (can't read)"); return nil
             }
@@ -416,8 +495,8 @@ public enum FileCollector {
             }
             return nil
         }
-        for url in urls {
-            let name = url.lastPathComponent.precomposedStringWithCanonicalMapping
+        for item in items {
+            let url = item.url, name = item.name
             var st = stat()
             guard !name.isEmpty, name != "/", lstat(url.path, &st) == 0 else { out.skipped.append("\(name.isEmpty || name == "/" ? "an item" : name) (missing)"); continue }
             switch st.st_mode & S_IFMT {
@@ -472,6 +551,8 @@ public final class FileOutgoing {
     var skip: UInt64 = 0
     /// Where the files are, if nobody else needs them.
     var held: DropFolder?
+    /// `FilePick.may`.
+    var may: ((Int32) throws -> Bool)?
 
     /// Starts with file `first` of `c`.
     public init(id: UInt32, _ c: FileCollection, first: Int = 0, strict: Bool = false) {
@@ -539,6 +620,7 @@ public final class FileOutgoing {
             if strict, errno == ENOENT || errno == ELOOP || errno == ENOTDIR { throw changed("is gone") }
             throw errnoText("cannot read '\(f.entry.path)'")
         }
+        if let may, try !may(fd) { throw FileFailure(FileStatus.noAccess, "'\(f.entry.path)' is not where it was") }
         var st = stat()
         guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, UInt64(st.st_size) == f.entry.size, sameTime(st) else { throw changed("changed") }
     }
@@ -613,6 +695,10 @@ public final class FileTransferEngine: @unchecked Sendable {
         /// What earlier connections left there goes on, and what this one leaves is kept, once
         /// `identify` named the other side (§6.9).
         public var kept: KeptTransfers
+        /// Viewer, for a connection that is only for files: a transfer that nobody here asked for (`want`) is refused.
+        public var onlyWanted = false
+        /// Free space where files go. nil: nobody knows.
+        public var room: (URL) -> UInt64? = HostDisks.room
         public init(downloadDir: URL, limits: FileLimits = FileLimits(), receive: Bool = true, hostRole: Bool = true, peer: String = "the viewer",
                     mark: ((String) -> Void)? = nil, kept: KeptTransfers = KeptTransfers()) {
             self.downloadDir = downloadDir; self.limits = limits; self.receive = receive; self.hostRole = hostRole; self.peer = peer; self.mark = mark
@@ -628,6 +714,9 @@ public final class FileTransferEngine: @unchecked Sendable {
         /// For the audit log, not the user: what was sent or received, however the transfer ended
         /// and whatever the peer said about it.
         case transferred(incoming: Bool, FileTransferred)
+        /// For the person here: files that arrived and stay, however the transfer ended. `dir` and `items` are where
+        /// they find them. Those of a transfer that went on after a lost connection come in parts.
+        case arrived(files: Int, bytes: UInt64, dir: URL, items: [URL])
         case failed(String)
         case info(String)
         /// The connection is gone; the transfers go on once it is back (§6.9).
@@ -665,8 +754,61 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     /// Asked before a transfer is offered and before each of its files: why it may not go on.
     public typealias Withheld = () -> String?
-    var pending: [(items: FileItems, withheld: Withheld?)] = []
-    var out: FileOutgoing? { didSet { if out == nil { outItems = FileItems() } } }
+    var pending: [(items: FileItems, withheld: Withheld?)] = [] { didSet { noteBusy() } }
+    /// The first of `pending` is being read, not on `queue`: macOS may ask the person here first, and a large folder
+    /// takes a while. It stays until that has returned, also if it isn't wanted any more.
+    private var reading: Reading? { didSet { noteBusy() } }
+    private final class Reading: @unchecked Sendable {
+        private let lock = NSLock()
+        private var overValue = false
+        /// Nobody waits for it any more.
+        var over: Bool { get { lock.withLock { overValue } } set { lock.withLock { overValue = newValue } } }
+    }
+    /// Host: so many of the viewer's picks wait at most.
+    static let picksMax = 32
+    /// Where the transfers go that the person here asked for in the file window (§15.4), by the number of the offer
+    /// that follows. Before the host's answer it is only known by the question.
+    var places: [UInt32: Place] = [:]
+    private var wanted: [UInt32: Place] = [:]
+    struct Place {
+        var dir: URL
+        var only: Asked
+        var done: (([URL]?) -> Void)?
+    }
+
+    /// What was asked for, by name, and whether it is a folder. The chosen folder can be any, for example the home
+    /// folder, so nothing else may arrive there, whatever the host offers.
+    public struct Asked: Equatable, Sendable {
+        /// How many files have this name. (Two names can become the same once they are safe.)
+        private var files: [String: Int] = [:]
+        private var folders: Set<String> = []
+        public init(_ things: [(name: String, isFolder: Bool)]) {
+            for t in things {
+                let n = FileNames.sanitizeComponent(t.name)
+                if t.isFolder { folders.insert(n) } else { files[n, default: 0] += 1 }
+            }
+        }
+        /// `paths`: of all files in the offer, made safe. Each file that was asked for may come once, and a folder with
+        /// whatever is in it.
+        func covers(_ paths: [[String]]) -> Bool {
+            var left = files
+            return paths.allSatisfy { p in
+                guard let first = p.first else { return false }
+                if p.count > 1 { return folders.contains(first) }
+                guard let n = left[first], n > 0 else { return false }
+                left[first] = n - 1
+                return true
+            }
+        }
+    }
+    /// Opens the folder that a transfer goes into, or throws a `FileFailure`. May take a while.
+    public typealias OpenTarget = () throws -> FileTarget
+    /// Host: `FilesPut`s that wait for their offer. A sender runs one transfer at a time.
+    var puts: [(id: UInt32, open: OpenTarget)] = []
+    static let putsMax = 4
+    /// The offer whose folder is being opened. It stays until that has returned. `over`: it isn't wanted any more.
+    private var opening: (id: UInt32, over: Bool)? { didSet { noteBusy() } }
+    var out: FileOutgoing? { didSet { if out == nil { outItems = FileItems() }; noteBusy() } }
     var outWithheld: Withheld?
     /// Why what was copied here may not go on now (a locked Mac): asked for a kept transfer of such files
     /// and before each of its files. Without it they never go on.
@@ -682,7 +824,7 @@ public final class FileTransferEngine: @unchecked Sendable {
     var acked: UInt64 = 0
     var outTimer: DispatchWorkItem?
     var pumpScheduled = false
-    var inc: FileIncoming?
+    var inc: FileIncoming? { didSet { noteBusy() } }
     var stopped = false
     let kept: KeptTransfers
     /// The other side. nil = nothing goes on after this connection.
@@ -698,6 +840,8 @@ public final class FileTransferEngine: @unchecked Sendable {
     var toldWhy = false
     let lock = NSLock()
     var progressSnapshot: [Progress] = []
+    /// Under `lock`: `queue` has something to do with files, and what was handed to it before it could say so.
+    private var busyValue = false, handed = 0
 
     public init(config: Config) {
         self.config = config
@@ -718,7 +862,20 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     /// Thread-safe snapshot of active transfers.
     public var progress: [Progress] { lock.lock(); defer { lock.unlock() }; return progressSnapshot }
-    public var busy: Bool { queue.sync { out != nil || inc != nil || !pending.isEmpty } }
+    /// Files are on their way, or about to be. Any thread; waits for nothing.
+    public var busy: Bool { lock.withLock { busyValue || handed > 0 || pendingOffers > 0 } }
+
+    /// On `queue`, after each change.
+    private func noteBusy() {
+        let b = out != nil || inc != nil || opening != nil || reading != nil || !pending.isEmpty
+        lock.withLock { busyValue = b }
+    }
+
+    /// Runs `f` on `queue`. Until it has, this is busy.
+    private func hand(_ f: @escaping () -> Void) {
+        lock.withLock { handed += 1 }
+        queue.async { [self] in f(); lock.withLock { handed -= 1 } }
+    }
 
     /// Something waits to go on. Any thread.
     var waits: Bool { who.map(kept.waits) ?? false }
@@ -790,19 +947,69 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     /// `withheld`: for files that the other side asked for (`FilePull`), asked on `queue`. The file that
     /// is on its way when it gives a reason may finish, the next one isn't started.
-    public func sendItems(_ urls: [URL], held: DropFolder? = nil, withheld: Withheld? = nil) {
-        queue.async { [self] in
+    public func sendItems(_ urls: [URL], held: DropFolder? = nil, withheld: Withheld? = nil, into: ((UInt32) -> Void)? = nil) {
+        hand { [self] in
             guard !stopped, !urls.isEmpty else { return }
-            pending.append((FileItems(urls: urls, held: held), withheld))
+            pending.append((FileItems(urls: urls, held: held, into: into), withheld))
             startNext()
+        }
+    }
+
+    /// Viewer: what the question `request` asks the host for goes into this folder and not where received files always
+    /// go. Refused if there is anything else in it than `only`. `done` runs once, on any queue: with what was saved, or
+    /// nil if not all of it arrived. Call it before the question is sent, and `answered` with the host's answer.
+    public func want(_ request: UInt32, into dir: URL, only: Asked, done: (([URL]?) -> Void)? = nil) {
+        queue.async { [self] in
+            guard !stopped else { done?(nil); return }
+            wanted.updateValue(Place(dir: dir, only: only, done: done), forKey: request)?.done?(nil)
+        }
+    }
+
+    /// Viewer: the host's answer to a question. `id`: the transfer that it offers next, 0 if it won't. Call it for all
+    /// answers, in the order in which they and the `FileMessage`s arrive: the offer comes right after its answer.
+    public func answered(_ request: UInt32, id: UInt32) {
+        queue.async { [self] in
+            guard let p = wanted.removeValue(forKey: request) else { return }
+            guard !stopped, id != 0, !ours(id) else { p.done?(nil); return }
+            places.updateValue(p, forKey: id)?.done?(nil)
+        }
+    }
+
+    /// Nobody waits any more for what was asked for. If it still comes, it is refused.
+    private func unwant() -> Bool {
+        let any = !places.isEmpty || !wanted.isEmpty
+        let nothing = { (p: Place) -> Place in p.done?(nil); return Place(dir: p.dir, only: Asked([]), done: nil) }
+        places = places.mapValues(nothing); wanted = wanted.mapValues(nothing)
+        return any
+    }
+
+    /// Host: sends what the viewer picked. While `withheld` gives a reason, no further file of it is started.
+    public func sendPicked(_ pick: FilePick, withheld: Withheld?) {
+        hand { [self] in
+            guard !stopped else { return }
+            guard pending.count < Self.picksMax else { return pick.tell(FileStatus.busy, "", 0) }
+            pending.append((FileItems(pick: pick), withheld))
+            startNext()
+        }
+    }
+
+    /// Host: the offer `id`, which comes next, goes into the folder that `open` opens, and nowhere if it throws.
+    public func put(_ id: UInt32, _ open: @escaping OpenTarget) {
+        queue.async { [self] in
+            guard !stopped else { return }
+            puts.removeAll { $0.id == id }
+            if puts.count == Self.putsMax { puts.removeFirst() }
+            puts.append((id, open))
         }
     }
 
     /// Cancel everything. Calls `done(true)` if anything was active.
     public func cancelAll(_ done: ((Bool) -> Void)? = nil) {
         queue.async { [self] in
-            let any = out != nil || inc != nil || !pending.isEmpty
+            let any = [unwant(), out != nil, inc != nil, opening?.over == false, !pending.isEmpty].contains(true)
             pending.removeAll()
+            reading?.over = true
+            if let (id, over) = opening, !over { opening = (id, true); send(.answer(id: id, status: FileStatus.declined, detail: "cancelled by the user"), false) }
             if let o = out { send(.cancel(id: o.id, reason: FileStatus.cancelled, detail: "cancelled by the user"), false); finishOut(.failed("File transfer cancelled")) }
             if let i = inc { send(.cancel(id: i.id, reason: FileStatus.cancelled, detail: "cancelled by the user"), false); endIncoming(i); onEvent(.failed("File transfer cancelled")) }
             // The host drops its half too. (A host's viewers may still come back.)
@@ -824,12 +1031,19 @@ public final class FileTransferEngine: @unchecked Sendable {
             guard !stopped else { return }
             stopped = true
             outTimer?.cancel(); askTimer?.cancel()
-            var had = out != nil || inc != nil || (!config.hostRole && !pending.isEmpty)
+            // The folder they were for has a number on this connection only.
+            let homeless = pending.contains { $0.items.into != nil } || (phase == .offered && out != nil && outItems.into != nil)
+            pending.removeAll { $0.items.onlyHere }
+            _ = unwant()
+            places = [:]; wanted = [:]; puts.removeAll(); opening = nil
+            reading?.over = true; reading = nil
+            kept.asks.forget(self)
+            var had = (out != nil && !(phase == .offered && outItems.onlyHere)) || inc != nil || (!config.hostRole && !pending.isEmpty)
             reportOut()
             if lost, let who, config.hostRole || peerFlags & FileMessage.capsResume != 0 {
                 if let o = out {
                     if phase == .offered {
-                        pending.insert((outItems, nil), at: 0)  // offered anew
+                        if !outItems.onlyHere { pending.insert((outItems, nil), at: 0) }  // offered anew
                     } else {
                         o.pause()
                         kept.put(KeptTransfers.Out(who: who, og: o, copied: outWithheld != nil, until: outUntil ?? kept.deadline), epoch: epoch)
@@ -842,11 +1056,12 @@ public final class FileTransferEngine: @unchecked Sendable {
                 // (What a host was asked for, the viewer asks for again.)
                 if !config.hostRole { kept.put(waiting: pending.map(\.items), for: who, epoch: epoch) }
                 if had { onEvent(.paused) }
+                if homeless { onEvent(.failed(KeptTransfers.lost)) }
             } else {
                 if let i = inc { endIncoming(i) }
                 // A viewer has one host at a time. A host's other viewers may still come back.
                 if let who { had = !kept.forget(config.hostRole ? who : nil).isEmpty || had }
-                if had { onEvent(.failed(KeptTransfers.lost)) }
+                if had || homeless { onEvent(.failed(KeptTransfers.lost)) }
             }
             out = nil; inc = nil
             pending.removeAll()
@@ -872,6 +1087,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         case let .end(id, index, sha):
             guard let i = inc, i.id == id else { return }
             step(i) { try i.end(index: index, sha256: sha) }
+        case let .cancel(id, _, _) where id == opening?.id: opening = (id, true)
         case let .cancel(id, reason, detail) where !ours(id):
             guard let i = inc, i.id == id else {
                 if let who, let k = kept.takeIn(who, where: { $0.id == id }) { kept.over(k) }
@@ -917,13 +1133,17 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     func onOffer(id: UInt32, total: UInt64, files: [FileEntry]) {
         let answer = { (st: UInt8, d: String) in self.send(.answer(id: id, status: st, detail: d), false) }
+        let place = places.removeValue(forKey: id)
+        let put = puts.firstIndex { $0.id == id }.map { puts.remove(at: $0).open }
+        var taken = false
+        defer { if !taken { place?.done?(nil) } }
         if config.hostRole, let who {
             // The viewer would have asked for the old one first.
             if let k = kept.takeIn(who) { kept.over(k) }
             kept.offered(who, id: id)
         }
         guard config.receive else { return answer(FileStatus.declined, "receiving files is turned off on that Mac") }
-        guard inc == nil else { return answer(FileStatus.busy, "another transfer is in progress") }
+        guard inc == nil, opening == nil else { return answer(FileStatus.busy, "another transfer is in progress") }
         // No incoming transfer is active: a new one starts with a clean flow-control state (never
         // cleared while one runs, so an offer can't re-arm a sender that ignored the window).
         lock.lock(); overflowed = false; lock.unlock()
@@ -932,16 +1152,57 @@ public final class FileTransferEngine: @unchecked Sendable {
             answer(f.status, f.detail)
             onEvent(.failed("Refused files from \(config.peer): \(f.detail)"))
         case let .success(rel):
-            do {
-                inc = try FileIncoming(id: id, root: config.downloadDir, entries: files, rel: rel, mark: config.mark)
-                answer(FileStatus.ok, "")
-                publishProgress()
-                onEvent(.started(incoming: true, files: files.count, bytes: total))
-            } catch {
-                answer(FileStatus.io, "cannot create the download folder: \(error.localizedDescription)")
-                onEvent(.failed("Cannot save files to \(config.downloadDir.path): \(error.localizedDescription)"))
+            if place.map({ !$0.only.covers(rel) }) ?? config.onlyWanted {
+                answer(FileStatus.protocolError, "not what was asked for")
+                return onEvent(.failed("Refused files from \(config.peer): they aren't what was asked for"))
+            }
+            guard let put else {
+                taken = begin(id, total, files, rel, dir: place?.dir ?? config.downloadDir)
+                if taken { inc?.onEnd = place?.done }
+                return
+            }
+            // Not on this queue: macOS may ask the person here first, and nobody may be there. An earlier connection of
+            // the same viewer can still wait for that.
+            guard let returned = kept.asks.enter(.open, who) else { return answer(FileStatus.busy, "another transfer is in progress") }
+            opening = (id, false)
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                let target = Result { try put() }
+                returned()
+                queue.async { [self] in
+                    guard !stopped, let o = opening else { return }
+                    defer { opening = nil }  // last, so that it is busy all the time
+                    guard !o.over else { return }
+                    switch target {
+                    case let .success(t): _ = begin(id, total, files, rel, dir: t.dir, target: t)
+                    case let .failure(e):
+                        let f = e as? FileFailure ?? FileFailure(FileStatus.io, "\(e)")
+                        answer(f.status, f.detail)
+                    }
+                }
             }
         }
+    }
+
+    /// Accepts an offer. False: it was refused.
+    private func begin(_ id: UInt32, _ total: UInt64, _ files: [FileEntry], _ rel: [[String]], dir: URL, target: FileTarget? = nil) -> Bool {
+        let answer = { (st: UInt8, d: String) in self.send(.answer(id: id, status: st, detail: d), false) }
+        if let free = config.room(dir), free < total {
+            let why = "not enough free space (\(FileOffers.byteText(total)) needed, \(FileOffers.byteText(free)) free)"
+            answer(FileStatus.noSpace, why)
+            onEvent(.failed("Cannot receive files: \(why)"))
+            return false
+        }
+        do {
+            inc = try FileIncoming(id: id, root: dir, entries: files, rel: rel, mark: config.mark, target: target)
+        } catch {
+            answer(FileStatus.io, "cannot create the download folder: \(error.localizedDescription)")
+            onEvent(.failed("Cannot save files to \((target?.shown ?? dir).path): \(error.localizedDescription)"))
+            return false
+        }
+        answer(FileStatus.ok, "")
+        publishProgress()
+        onEvent(.started(incoming: true, files: files.count, bytes: total))
+        return true
     }
 
     func step(_ i: FileIncoming, _ f: () throws -> URL?) {
@@ -953,9 +1214,12 @@ public final class FileTransferEngine: @unchecked Sendable {
                 // Before it is said: the answer to a `resume` that comes if it gets lost.
                 if config.hostRole, let who { kept.finish(who, id: i.id, offer: i.fingerprint, files: i.fileCount) }
                 send(.done(id: i.id, files: UInt32(i.fileCount)), false)
+                let end = i.onEnd
+                i.onEnd = nil
                 endIncoming(i)
                 publishProgress()
-                onEvent(.received(files: i.fileCount, bytes: i.total, dir: i.root, items: i.saved))
+                onEvent(.received(files: i.fileCount, bytes: i.total, dir: i.shown.dir, items: i.shown.items))
+                end?(i.saved)
             } else {
                 publishProgress()
             }
@@ -978,7 +1242,9 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     /// Reports what arrived on this connection.
     func reportIncoming(_ i: FileIncoming) {
-        if let t = i.takeTransferred() { onEvent(.transferred(incoming: true, t)) }
+        guard let t = i.takeTransferred() else { return }
+        onEvent(.transferred(incoming: true, t))
+        onEvent(.arrived(files: t.files, bytes: t.bytes, dir: i.shown.dir, items: i.shown.items))
     }
 
     // MARK: Going on after a lost connection (§6.9)
@@ -1008,7 +1274,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                 kept.over(k)
             }
         }
-        pending.insert(contentsOf: kept.takeWaiting(who).map { ($0, nil) }, at: 0)
+        pending.insert(contentsOf: kept.takeWaiting(who).map { ($0, nil) }, at: reading == nil ? 0 : min(1, pending.count))
         publishProgress()
         startNext()
     }
@@ -1049,7 +1315,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                 return answer(kept.others(who) ? FileStatus.later : FileStatus.nothing, "", 0, 0)
             }
             // Going on is a new request, so what is allowed now counts.
-            guard config.send, config.sendCopied || !k.copied else {
+            guard config.send, config.sendCopied || !k.copied || k.og.may != nil else {
                 answer(FileStatus.declined, "", 0, 0)
                 return kept.over(k)
             }
@@ -1125,31 +1391,69 @@ public final class FileTransferEngine: @unchecked Sendable {
     }
 
     func startNext() {
-        guard out == nil, !stopped, !pending.isEmpty else { return }
+        guard out == nil, reading == nil, !stopped, let (items, withheld) = pending.first else { return }
         // What an earlier connection left goes first.
         if !config.hostRole, let who, kept.hasOut(who) { return }
-        let (items, withheld) = pending.removeFirst()
-        guard let peer = peerLimits else {
-            onEvent(.failed("\(peerCapitalized) doesn't accept files"))
-            return startNext()
+        guard let peer = peerLimits else { return notSent(items, FileStatus.declined, "", "\(peerCapitalized) doesn't accept files") }
+        if let f = Self.notReady(items) { return notSent(items, f.status, f.detail, f.detail) }
+        // An earlier connection of the same computer can still wait for an answer of the person here.
+        let again = { [weak self] () -> Void in self?.queue.async { self?.startNext() } }
+        guard let returned = kept.asks.enter(.read, who, by: self, again: again) else { return }
+        let r = Reading(), limits = config.limits.min(peer)
+        reading = r
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let c = FileCollector.collect(items.pick?.items ?? FileCollector.items(items.urls), limits: limits) { dir in
+                guard !r.over else { throw FileFailure(FileStatus.cancelled, "") }
+                return try items.pick?.enter(dir) ?? true
+            }
+            returned()
+            queue.async { [self] in
+                guard !stopped else { return }
+                reading = nil
+                // Something else goes on meanwhile: read again after it, as it can be long until then.
+                guard !r.over, out == nil else { return startNext() }
+                offer(items, withheld, c)
+            }
         }
-        let c: FileCollection
-        switch FileCollector.collect(items.urls, limits: config.limits.min(peer)) {
-        case let .failure(f): onEvent(.failed("Files not sent: \(f.detail)")); return startNext()
+    }
+
+    private static func notReady(_ items: FileItems) -> FileFailure? {
+        do { try items.pick?.ready(); return nil } catch { return error as? FileFailure ?? FileFailure(FileStatus.io, "\(error)") }
+    }
+
+    /// The first of `pending` isn't sent. The one who picked the files is told, not the one at this computer.
+    private func notSent(_ items: FileItems, _ status: UInt8, _ why: String, _ note: String) {
+        pending.removeFirst()
+        if let pick = items.pick { pick.tell(status, why, 0) } else { onEvent(.failed(note)) }
+        startNext()
+    }
+
+    /// Offers the first of `pending`, which was read.
+    private func offer(_ items: FileItems, _ withheld: Withheld?, _ read: Result<FileCollection, FileFailure>) {
+        let pick = items.pick, c: FileCollection
+        switch read {
+        case let .failure(f): return notSent(items, f.status, f.detail, "Files not sent: \(f.detail)")
         case let .success(x): c = x
         }
-        if !c.skipped.isEmpty { onEvent(.info("Skipped \(FileOffers.fileText(c.skipped.count)) (links or special files): \(c.skipped.joined(separator: ", "))")) }
-        if c.files.isEmpty { onEvent(.failed("Nothing to send (only empty folders or links)")); return startNext() }
-        if let why = withheld?() {
+        if !c.skipped.isEmpty, pick == nil { onEvent(.info("Skipped \(FileOffers.fileText(c.skipped.count)) (links or special files): \(c.skipped.joined(separator: ", "))")) }
+        let nothing = "Nothing to send (only empty folders or links)"
+        if c.files.isEmpty { return notSent(items, FileStatus.nothing, nothing, nothing) }
+        // Large folders take a while to read.
+        if let f = Self.notReady(items) { return notSent(items, f.status, f.detail, f.detail) }
+        if pick == nil, let why = withheld?() {
             // It was told that an offer follows. There is no transfer yet that could be cancelled.
             send(.pullResult(status: FileStatus.declined, detail: why), false)
+            pending.removeFirst()
             return startNext()
         }
         let id = (config.hostRole ? FileMessage.hostIdBit : 0) | kept.nextId()
         let o = FileOutgoing(id: id, c)
-        o.held = items.held
+        o.held = items.held; o.may = pick?.may
         out = o; outItems = items; outUntil = nil; outWithheld = withheld; outReported = false; phase = .offered; acked = 0
+        pending.removeFirst()
         publishProgress()
+        items.into?(id)
+        pick?.tell(FileStatus.ok, c.skipped.isEmpty ? "" : "\(FileOffers.fileText(c.skipped.count)) left out (links, special files, or not available)", id)
         send(o.offer, false)
         armTimeout(60, "\(config.peer) didn't answer")
     }

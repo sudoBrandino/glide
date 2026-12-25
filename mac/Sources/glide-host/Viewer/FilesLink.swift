@@ -1,0 +1,347 @@
+import AppKit
+import CryptoKit
+import Foundation
+import GlideCore
+import Network
+
+extension ViewerFiles {
+    /// The transfers of the connection `ch`. What is urgent goes first: a chunk is only sent while next to
+    /// nothing else waits for the network.
+    static func over(_ ch: SecureChannel, peer: String, permissions: CloudPermissions? = nil, kept: KeptTransfers, onlyWanted: Bool = false) -> ViewerFiles {
+        let settings = HostFileConfig(HostConfig.load().files)  // this Mac's download folder and limits
+        var backlog = LinkBacklog(targetUs: 50_000)
+        var o = ViewerFiles.Options(downloadDir: settings.downloadDir, limits: settings.limits, peer: peer, permissions: permissions, kept: kept)
+        o.onlyWanted = onlyWanted
+        return ViewerFiles(o,
+                           send: { [weak ch] m, onSent in
+                               guard let ch else { onSent?(); return }
+                               ch.send(ClientMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } })
+                           },
+                           canSendBulk: { [weak ch] in
+                               guard let ch else { return false }
+                               let unacked = ch.socketUnackedBytes, inFlight = ch.bytesInFlight
+                               backlog.sample(nowUs: hostTimeMicros(), processedTotal: ch.bytesProcessedTotal, unacked: unacked)
+                               return !backlog.backedUp(pending: unacked + inFlight)
+                           })
+    }
+
+    /// Recent Transfers, and a notification for files that arrived.
+    static func record(_ n: Notice, from name: String) {
+        switch n {
+        case let .received(files, bytes, items):
+            HostStatus.shared.addTransfer(.init(incoming: true, files: files, bytes: bytes, items: items, ok: true, text: nil, date: Date()))
+            HostNotifier.shared.received(files: files, bytes: bytes, items: items, from: name)
+        case let .sent(files, bytes):
+            HostStatus.shared.addTransfer(.init(incoming: false, files: files, bytes: bytes, items: [], ok: true, text: nil, date: Date()))
+        case let .failed(why):
+            HostStatus.shared.addTransfer(.init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
+        case .started, .info, .paused, .goesOn: break
+        }
+    }
+}
+
+/// A connection to a paired computer for its files only: no picture, sound or input, and the screen session that may
+/// run beside it isn't touched (PROTOCOL.md §15.1). It never pairs. Main thread, except where it says otherwise.
+final class FilesLink {
+    enum State: Equatable {
+        case connecting
+        case open
+        /// The connection is gone or didn't come about. It is tried again.
+        case waiting(String)
+        /// Not tried again by itself.
+        case stopped(String)
+    }
+
+    private(set) var state = State.connecting { didSet { if state != oldValue { onState(state) } } }
+    var onState: (State) -> Void = { _ in }
+    var onFolder: (FolderMessage) -> Void = { _ in }
+    var onNotice: (ViewerFiles.Notice) -> Void = { _ in }
+    /// While a connection is there.
+    private(set) var files: ViewerFiles?
+    let kept = KeptTransfers()
+
+    /// The host lets a connection go after 60 s of silence, and this end a host that doesn't answer.
+    private static let pingEvery: TimeInterval = 5, dead: TimeInterval = 20
+
+    private let target: ViewerTarget
+    private let label: String
+    private let identity: Curve25519.KeyAgreement.PrivateKey
+    private let candidates: () -> [ViewerTarget]
+    private let net = DispatchQueue(label: "glide.viewer.files", qos: .userInitiated)
+    private var channel: SecureChannel?
+    /// Events of an earlier attempt don't count.
+    private var attempt = 0
+    private var dial: [ViewerTarget] = [], at = 0, saved = 0
+    private var savedFailure: (() -> Void)?
+    private var backoff = ReconnectBackoff()
+    private var timer: DispatchWorkItem?
+    private var ping: Timer?
+    private var greeted = false, helloSent = false
+    private let lastPong = Stamp()
+    private var policy: NSObjectProtocol?
+
+    /// Written on `net`, read on the main thread.
+    private final class Stamp: @unchecked Sendable {
+        private let lock = NSLock()
+        private var t: TimeInterval = 0
+        func now() { lock.withLock { t = ProcessInfo.processInfo.systemUptime } }
+        var age: TimeInterval { ProcessInfo.processInfo.systemUptime - lock.withLock { t } }
+    }
+
+    /// Used on `net` only: nothing but an answer to our hello is listened to first.
+    private final class Door: @unchecked Sendable { var helloSent = false, open = false }
+    private var door = Door()
+
+    init(target: ViewerTarget, label: String, identity: Curve25519.KeyAgreement.PrivateKey, candidates: (() -> [ViewerTarget])?) {
+        self.target = target; self.label = label; self.identity = identity; self.candidates = candidates ?? { [] }
+        kept.onOver = { [weak self] _ in
+            let n = ViewerFiles.Notice.failed("File transfer interrupted: connection lost")
+            ViewerFiles.record(n, from: label)
+            DispatchQueue.main.async { self?.onNotice(n) }
+        }
+        policy = NotificationCenter.default.addObserver(forName: ManagedViewer.changed, object: nil, queue: .main) { [weak self] _ in self?.recheck() }
+    }
+
+    deinit { policy.map(NotificationCenter.default.removeObserver) }
+
+    func start() {
+        backoff.reset()
+        connect()
+    }
+
+    /// On purpose: nothing goes on later, and no half file stays.
+    func end() {
+        drop(lost: false)
+        kept.forget()
+        state = .stopped("")
+    }
+
+    /// Why this Mac exchanges no files now: the organization's policy (ENTERPRISE.md §6.7) or the person's own setting.
+    private var turnedOff: String? {
+        if let why = ManagedViewer.shared.lanBlockedReason { return "LAN connections are \(why)." }
+        if (try? ViewerStore.load())?.files == false { return "Exchanging files is turned off in this Mac's Glide settings." }
+        return nil
+    }
+
+    /// The policy or a setting may have changed. What is no longer allowed ends at once, with everything on its way.
+    func recheck() {
+        if case .stopped = state { return }
+        guard let why = turnedOff else { return }
+        stop(why)
+        kept.forget()
+    }
+
+    /// To the connection that is there now, and never to a later one. The closure can be called on any thread.
+    var sender: (FolderMessage) -> Void {
+        guard state == .open, let ch = channel else { return { _ in } }
+        return { [weak ch] m in ch?.send(ClientMessage.folder(m).encoded) }
+    }
+
+    // MARK: Connecting
+
+    private func connect() {
+        drop(lost: true)
+        if let why = turnedOff {
+            stop(why)
+            kept.forget()
+            return
+        }
+        let pin = (try? ViewerStore.load())?.pinnedHosts[target.pinKey]
+        guard pin?.keyData != nil else { return stop("This Mac isn't paired with \(label) yet. Connect to it once first.") }
+        (dial, saved) = FindAgain.candidates(candidates(), target: target, pin: pin, skipBefore: false)
+        savedFailure = nil
+        state = .connecting
+        dial(0)
+    }
+
+    private func dial(_ i: Int) {
+        drop(lost: true)
+        at = i; greeted = false; helloSent = false
+        let now = attempt, to = dial[i]
+        guard let port = NWEndpoint.Port(rawValue: to.port) else { return stop("Bad port \(to.port)") }
+        let conn = NWConnection(host: NWEndpoint.Host(to.host), port: port, using: SecureChannel.tcpParameters())
+        let ch = SecureChannel(connection: conn, queue: net)
+        ch.maxRecordBytes = SecureChannel.preAuthMaxRecord
+        channel = ch
+        let door = Door()
+        self.door = door
+        let f = ViewerFiles.over(ch, peer: label, kept: kept, onlyWanted: true), name = label
+        f.onLog = { viewerLog("files: \($0)") }
+        f.onNotice = { [weak self] n in
+            ViewerFiles.record(n, from: name)
+            DispatchQueue.main.async { self?.onNotice(n) }
+        }
+        files = f
+        ch.onMessage = { [weak self, weak ch] d in if let ch { self?.received(d, now, ch, door, f) } }
+        ch.onClose = { [weak self] e in DispatchQueue.main.async { self?.closed(now, e) } }
+        conn.stateUpdateHandler = { [weak self] st in
+            switch st {
+            case .ready: DispatchQueue.main.async { self?.connected(now) }
+            case let .failed(e), let .waiting(e): DispatchQueue.main.async { self?.failed(now, "Can't reach \(name) (\(e))", other: true) }
+            default: break
+            }
+        }
+        after(dial.count > 1 ? 4 : 10, now) { $0.failed(now, "Timed out connecting to \(name)", other: true) }
+        conn.start(queue: net)
+    }
+
+    private func after(_ s: TimeInterval, _ now: Int, _ f: @escaping (FilesLink) -> Void) {
+        timer?.cancel()
+        let w = DispatchWorkItem { [weak self] in if let self, self.attempt == now { f(self) } }
+        timer = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: w)
+    }
+
+    private func connected(_ now: Int) {
+        guard now == attempt, state == .connecting, let ch = channel else { return }
+        let name = label
+        after(5, now) { $0.failed(now, "\(name) doesn't answer", other: true) }
+        guard let pin = (try? ViewerStore.load())?.pinnedKey(for: target) else { return stop("This Mac isn't paired with \(label) any more.") }
+        ch.performHandshake(identity: identity, name: Host.current().localizedName ?? "Mac", pinned: pin, requestPairing: false, requireOpenPairingWindow: true) { [weak self] r in
+            DispatchQueue.main.async { self?.shaken(now, r) }
+        }
+    }
+
+    private func shaken(_ now: Int, _ r: Result<SecureChannel.ViewerConnected, Error>) {
+        guard now == attempt, let ch = channel else { return }
+        switch r {
+        case let .success(c):
+            // A computer that wants to pair doesn't know this Mac. That needs the person, in a normal session.
+            guard !c.pairing else { return stop(ViewerStatusText.authResult(.unknownViewer, host: label, type: .unknown)) }
+            let hello = ClientMessage.filesHello(version: 2, flags: 0, name: Host.current().localizedName ?? "Mac").encoded, door = door
+            helloSent = true
+            net.async { door.helloSent = true; ch.send(hello) }
+            ch.startReceiving()
+        case let .failure(e):
+            switch e {
+            case let SecureChannel.ViewerFailure.hostKeyChanged(_, presented):
+                // Often another computer that got the address.
+                let text = ViewerStatusText.hostKeyChanged(host: target.display, presented: presented, type: .unknown)
+                if !tryNext(orElse: { [weak self] in self?.stop(text) }) { stop(text) }
+            case let GlideHandshake.HandshakeError.status(version, st):
+                let text = ViewerStatusText.refused(status: st, version: version, host: label)
+                st == GlideHandshake.statusUnsupportedVersion ? stop(text) : failed(now, text, other: false)
+            default: failed(now, "\(label) didn't accept the connection (\(e))", other: true)
+            }
+        }
+    }
+
+    /// On `net`.
+    private func received(_ d: Data, _ now: Int, _ ch: SecureChannel, _ door: Door, _ files: ViewerFiles) {
+        guard let m = try? HostMessage.decode(d) else { return }
+        switch m {
+        case let .serverHello(_, name, _):
+            guard door.helloSent, !door.open else { return ch.close() }
+            door.open = true
+            ch.maxRecordBytes = RecordCipher.maxRecord
+            lastPong.now()
+            DispatchQueue.main.async { [weak self] in self?.greeted(now, CloudText.deviceName(name)) }
+        case let .authResult(code): DispatchQueue.main.async { [weak self] in self?.refused(now, code) }
+        case .pong: lastPong.now()
+        case let .file(f):
+            guard door.open else { return }
+            files.handle(f)
+            if case .caps = f { DispatchQueue.main.async { [weak self] in self?.ready(now) } }
+        case let .folder(f):
+            if case let .result(0, status, detail, _) = f {
+                let why = LogText.oneLine(detail, max: 300)
+                DispatchQueue.main.async { [weak self] in self?.notNow(now, status, why) }
+            } else if door.open {
+                files.heard(f)  // not by way of the main thread: the offer can be the next message
+                DispatchQueue.main.async { [weak self] in if let self, self.attempt == now { self.onFolder(f) } }
+            }
+        default: break
+        }
+    }
+
+    private func greeted(_ now: Int, _ name: String) {
+        guard now == attempt, let key = (try? ViewerStore.load())?.pinnedKey(for: target) else { return }
+        greeted = true
+        files?.identify(FilePeer(key: key))
+        viewerLog("files: connected to \(label) for its files")
+        ping = Timer.scheduledTimer(withTimeInterval: Self.pingEvery, repeats: true) { [weak self] _ in self?.sendPing() }
+        sendPing()
+    }
+
+    private func sendPing() {
+        guard lastPong.age < Self.dead else { return failed(attempt, "\(label) doesn't answer any more", other: false) }
+        channel?.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
+    }
+
+    private func ready(_ now: Int) {
+        guard now == attempt, state != .open else { return }
+        guard files?.state?.shows == true else { return stop("\(label) doesn't show its files to this Mac.") }
+        timer?.cancel()
+        backoff.reset()
+        state = .open
+    }
+
+    // MARK: Not connecting
+
+    private func refused(_ now: Int, _ code: AuthCode) {
+        guard now == attempt else { return }
+        let text = ViewerStatusText.authResult(code, host: label, type: .unknown)
+        code == .busy ? failed(now, text, other: false) : stop(text)
+    }
+
+    /// The host says why it shows no files.
+    private func notNow(_ now: Int, _ status: UInt8, _ detail: String) {
+        guard now == attempt else { return }
+        let why = detail.isEmpty ? FileStatus.text(status) : detail
+        let text = status == FileStatus.cancelled ? "Someone at \(label) closed its files." : "\(label) doesn't show its files: \(why)"
+        status == FileStatus.later || status == FileStatus.busy ? failed(now, text, other: false) : stop(text)
+    }
+
+    private func closed(_ now: Int, _ e: Error?) {
+        guard now == attempt else { return }
+        // It let us in, and left at a message that it doesn't know (§15.1).
+        if state == .connecting, helloSent, !greeted {
+            return stop("\(label) closed the connection. Its files need a newer Glide there.")
+        }
+        failed(now, state == .open ? "Connection to \(label) lost" : "\(label) closed the connection", other: false)
+    }
+
+    /// `other`: another of its addresses may work.
+    private func failed(_ now: Int, _ why: String, other: Bool) {
+        guard now == attempt else { return }
+        let report = { [weak self] in
+            guard let self else { return }
+            self.drop(lost: true)
+            let s = self.backoff.next()
+            viewerLog("files: \(why); trying again in \(s) s")
+            self.state = .waiting(why)
+            self.after(s, self.attempt) { $0.connect() }
+        }
+        if !(other && state == .connecting && tryNext(orElse: report)) { report() }
+    }
+
+    /// The next address. The saved one's failure is what gets reported, once none is left (like `ViewerSession`).
+    private func tryNext(orElse report: @escaping () -> Void) -> Bool {
+        if at == saved { savedFailure = report }
+        guard at + 1 < dial.count else {
+            guard let f = savedFailure, at > saved else { return false }
+            savedFailure = nil
+            f()
+            return true
+        }
+        dial(at + 1)
+        return true
+    }
+
+    private func stop(_ why: String) {
+        drop(lost: false)
+        viewerLog("files: \(why)")
+        state = .stopped(why)
+    }
+
+    private func drop(lost: Bool) {
+        files?.stop(lost: lost)
+        files = nil
+        attempt += 1
+        timer?.cancel(); timer = nil
+        ping?.invalidate(); ping = nil
+        channel?.onClose = nil
+        channel?.close()
+        channel = nil
+    }
+}

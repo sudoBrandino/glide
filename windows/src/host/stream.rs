@@ -100,6 +100,8 @@ pub enum Action {
     File(crate::protocol::FileMsg),
     /// About a game controller (§11); only from a viewer that was told it can, otherwise it is ignored.
     Pad(PadMsg),
+    /// The file window (§15); only from a viewer whose `FileCaps` had bit 5.
+    Folder(crate::protocol::FolderMsg),
     /// About the UDP path (§9); only from a viewer that was offered one, otherwise it is ignored.
     Udp(super::udp::FromViewer),
     /// Valid but unused here (not negotiated or not implemented); logged at most once per type.
@@ -157,6 +159,8 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::ClipboardSwitch { on: on @ (0 | 1) } => Action::ClipboardSwitch(on == 1),
         ClientMsg::ClipboardSwitch { .. } => Action::Ignore("ClipboardSwitch with an unknown value"),
         ClientMsg::File(m) => Action::File(m),
+        ClientMsg::Folder(m) => Action::Folder(m),
+        ClientMsg::FilesHello { .. } => Action::Ignore("FilesHello after the hello"),
         ClientMsg::LatencyEnable { .. } => Action::Ignore("LatencyEnable"),
         ClientMsg::LatencyReport(_) => Action::Ignore("LatencyReport"),
         ClientMsg::SetDisplayPreference { mode } if super::fit::is_pref(mode) => Action::DisplayPreference(mode),
@@ -186,6 +190,7 @@ pub fn dispatch_permitted(pt: &[u8], perms: Option<&crate::cloud::Permissions>) 
             return Ok(Action::Ignore(match pt.first().copied() {
                 Some(MSG_CLIPBOARD | MSG_CLIPBOARD_SWITCH) => "clipboard (not allowed in this session)",
                 Some(MSG_FILE_CAPS..=MSG_FILE_RESUME_AT) => "file transfer (not allowed in this session)",
+                Some(MSG_FOLDER_OPEN..=MSG_FILES_HELLO) => "looking through files (not allowed in this session)",
                 Some(MSG_SET_DISPLAY_PREFERENCE) => "SetDisplayPreference (view-only session)",
                 Some(MSG_PAD_CAPS..=MSG_PAD_RESULT) => "game controllers (view-only session)",
                 Some(MSG_AUDIO_ENABLE) => "AudioEnable (no audio in this session)",
@@ -272,6 +277,8 @@ impl RecordReader {
 pub struct SessionSlot {
     /// File transfers that wait for their viewer to come back (§6.9).
     pub kept: crate::files::kept::Kept,
+    /// The same for the connections that are only for files (§15.1). Apart, as each sort numbers its own transfers.
+    pub files_kept: crate::files::kept::Kept,
     state: Mutex<SlotState>,
     freed: Condvar,
 }
@@ -285,11 +292,40 @@ struct SlotState {
     reserved: bool,
     /// The last session that a newer one replaced.
     replaced: Option<u64>,
+    /// Connections for files only. They take nothing from the one that has the screen.
+    files: Vec<FilesSession>,
+    /// The newest one of each viewer that waits for an earlier one to leave.
+    door: std::collections::HashMap<[u8; 32], u64>,
 }
+
+struct FilesSession {
+    id: u64,
+    viewer: [u8; 32],
+    stop: Arc<AtomicBool>,
+    replaced: bool,
+    /// Why it was ended here, for its viewer.
+    ended: Option<&'static str>,
+    /// Is a transfer running?
+    moving: Box<dyn Fn() -> bool + Send>,
+    /// Whose it is, once it shows files.
+    name: Option<String>,
+}
+
+const ENDED_BY_PERSON: &str = "it was ended on that computer";
+const ENDED_BY_MANAGED: &str = "somebody from the organization connected to that computer";
+
+/// Connections for files only, one for each viewer.
+const FILES_SESSIONS_MAX: usize = 4;
 
 impl SlotState {
     fn managed_busy(&self) -> bool {
         self.reserved || (self.current.is_some() && self.holder_managed)
+    }
+
+    /// No managed session can start: somebody has the screen, or copies files without it. A connection for files
+    /// that only is open doesn't count.
+    fn taken(&self) -> bool {
+        self.current.is_some() || self.reserved || self.files.iter().any(|f| (f.moving)())
     }
 }
 
@@ -327,15 +363,104 @@ impl SessionSlot {
 
     /// Session `id` had to stop only because a newer one took the slot.
     pub fn was_replaced(&self, id: u64) -> bool {
-        self.state.lock().unwrap().replaced == Some(id)
+        let g = self.state.lock().unwrap();
+        g.replaced == Some(id) || g.files.iter().any(|f| f.id == id && f.replaced)
+    }
+
+    /// A place for connection `id` of `viewer` that is only for files. It ends an earlier one of the same viewer and
+    /// waits at most `wait` for that. None: that one is still there, or a newer one is there or waits; there are too many; or a
+    /// managed session has this computer.
+    pub fn enter_files(&self, id: u64, viewer: [u8; 32], wait: Duration) -> Option<Arc<AtomicBool>> {
+        let deadline = std::time::Instant::now() + wait;
+        let mut g = self.state.lock().unwrap();
+        if g.door.get(&viewer).is_some_and(|newest| *newest > id) {
+            return None;
+        }
+        if g.door.insert(viewer, id).is_some() {
+            self.freed.notify_all(); // that one gives up
+        }
+        // Again after each wait: one viewer never has two places.
+        let free = loop {
+            if g.door.get(&viewer) != Some(&id) {
+                return None;
+            }
+            let (mut there, mut newer) = (false, false);
+            for f in g.files.iter_mut().filter(|f| f.viewer == viewer) {
+                if f.id > id {
+                    newer = true;
+                    break;
+                }
+                f.replaced |= !f.stop.swap(true, Ordering::SeqCst);
+                there = true;
+            }
+            if newer || !there {
+                break !newer;
+            }
+            // What it had to go on with later is there once it has left.
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero()) else { break false };
+            g = self.freed.wait_timeout(g, left).unwrap().0;
+        };
+        g.door.remove(&viewer);
+        if !free {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        if g.managed_busy() || g.files.len() >= FILES_SESSIONS_MAX {
+            return None;
+        }
+        g.files.push(FilesSession { id, viewer, stop: stop.clone(), replaced: false, ended: None, moving: Box::new(|| false), name: None });
+        Some(stop)
+    }
+
+    /// Connection `id` shows the files here to `name`.
+    pub fn show_files(&self, id: u64, name: &str) {
+        if let Some(f) = self.state.lock().unwrap().files.iter_mut().find(|f| f.id == id) {
+            f.name = Some(name.into());
+        }
+    }
+
+    /// How to tell whether connection `id`, which is only for files, is copying some.
+    pub fn files_moving(&self, id: u64, moving: Box<dyn Fn() -> bool + Send>) {
+        if let Some(f) = self.state.lock().unwrap().files.iter_mut().find(|f| f.id == id) {
+            f.moving = moving;
+        }
+    }
+
+    /// Who has the files here open, without the screen.
+    pub fn files_open(&self) -> Vec<(u64, String)> {
+        self.state.lock().unwrap().files.iter().filter(|f| !f.stop.load(Ordering::SeqCst)).filter_map(|f| Some((f.id, f.name.clone()?))).collect()
+    }
+
+    /// The person here ends connection `id`, which is only for files.
+    pub fn end_files(&self, id: u64) {
+        if let Some(f) = self.state.lock().unwrap().files.iter_mut().find(|f| f.id == id) {
+            f.ended.get_or_insert(ENDED_BY_PERSON); // before it can see that it has to stop
+            f.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Why connection `id`, which is only for files, was ended here.
+    pub fn was_ended(&self, id: u64) -> Option<&'static str> {
+        self.state.lock().unwrap().files.iter().find(|f| f.id == id)?.ended
+    }
+
+    /// Somebody has the screen, or a managed session is about to.
+    pub fn screen_busy(&self) -> bool {
+        let g = self.state.lock().unwrap();
+        g.current.is_some() || g.reserved
     }
 
     /// The cloud agent accepted a managed session: reserve the slot for it. False (nothing
-    /// changes) while any session holds the slot or another managed session has it reserved.
+    /// changes) while any session holds the slot, another managed session has it reserved, or files are
+    /// copied without the screen. It ends the connections for files that are only open.
     pub fn reserve_managed(&self) -> bool {
         let mut g = self.state.lock().unwrap();
-        if g.current.is_some() || g.reserved {
+        if g.taken() {
             return false;
+        }
+        for f in &mut g.files {
+            f.ended.get_or_insert(ENDED_BY_MANAGED);
+            f.stop.store(true, Ordering::SeqCst);
         }
         g.reserved = true;
         true
@@ -359,10 +484,9 @@ impl SessionSlot {
         Some(stop)
     }
 
-    /// A session holds the slot, or a managed session has reserved it.
+    /// A session holds the slot, a managed session has reserved it, or files are copied without the screen.
     pub fn busy(&self) -> bool {
-        let g = self.state.lock().unwrap();
-        g.current.is_some() || g.reserved
+        self.state.lock().unwrap().taken()
     }
 
     /// A managed session holds or has reserved the slot: LAN viewers are refused (busy).
@@ -375,14 +499,18 @@ impl SessionSlot {
         if g.current.as_ref().is_some_and(|(c, _)| *c == id) {
             g.current = None;
             g.holder_managed = false;
-            self.freed.notify_all();
         }
+        g.files.retain(|f| f.id != id);
+        self.freed.notify_all();
     }
 
-    /// Stops the current session (if any) without taking the slot. No file transfer goes on after it.
+    /// Stops the current session (if any) without taking the slot, and those for files. No file transfer goes on after
+    /// it.
     pub fn stop_current(&self) {
         self.kept.forget(None);
-        if let Some((_, s)) = &self.state.lock().unwrap().current {
+        self.files_kept.forget(None);
+        let g = self.state.lock().unwrap();
+        for s in g.current.iter().map(|c| &c.1).chain(g.files.iter().map(|f| &f.stop)) {
             s.store(true, Ordering::SeqCst);
         }
     }
@@ -669,6 +797,100 @@ mod tests {
             t.join().unwrap();
         }
         assert!(slot.state.lock().unwrap().current.is_none());
+    }
+
+    /// Connections for files leave the screen alone: one for each viewer, four in all, and all end with a stop.
+    #[test]
+    fn files_have_places_of_their_own() {
+        let (slot, wait, now) = (SessionSlot::default(), Duration::from_secs(5), Duration::ZERO);
+        let on = |s: &Arc<AtomicBool>| !s.load(Ordering::SeqCst);
+        let screen = slot.enter(1, wait).unwrap();
+        let files: Vec<_> = (0..4u8).map(|i| slot.enter_files(10 + i as u64, [i; 32], wait).unwrap()).collect();
+        assert!(on(&screen) && files.iter().all(on));
+        assert!(slot.enter_files(20, [9; 32], now).is_none(), "a fifth viewer");
+        let screen2 = {
+            slot.leave(1);
+            slot.enter(2, wait).unwrap()
+        };
+        assert!(on(&screen2) && files.iter().all(on), "a new screen session ends none of them");
+        // The same viewer again.
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                while on(&files[0]) {
+                    std::thread::yield_now();
+                }
+                assert!(slot.was_replaced(10));
+                slot.leave(10);
+            });
+            assert!(on(&slot.enter_files(30, [0; 32], wait).unwrap()));
+        });
+        assert!(files[1..].iter().all(on) && !slot.was_replaced(11) && on(&screen2));
+        // One that doesn't leave keeps its place, and the viewer gets no second one.
+        assert!(slot.enter_files(31, [0; 32], now).is_none() && slot.enter_files(29, [0; 32], now).is_none());
+        // Who shows files is known, and one of them can be ended.
+        assert!(slot.files_open().is_empty());
+        slot.show_files(11, "Mac");
+        slot.show_files(12, "PC");
+        assert_eq!(slot.files_open(), [(11, "Mac".to_string()), (12, "PC".to_string())]);
+        slot.end_files(11);
+        assert!(!on(&files[1]) && on(&files[2]) && on(&screen2));
+        assert!(slot.was_ended(11) == Some(ENDED_BY_PERSON) && !slot.was_replaced(11) && slot.was_ended(12).is_none());
+        assert_eq!(slot.files_open(), [(12, "PC".to_string())]);
+        // A managed session waits for no window that is only open, but for what is copied.
+        slot.leave(2);
+        let copies = Arc::new(AtomicBool::new(true));
+        slot.files_moving(12, Box::new({ let c = copies.clone(); move || c.load(Ordering::SeqCst) }));
+        assert!(slot.busy() && !slot.reserve_managed() && on(&files[2]) && on(&files[3]));
+        copies.store(false, Ordering::SeqCst);
+        assert!(!slot.busy() && on(&files[2]), "asking ends nothing");
+        assert!(slot.reserve_managed() && !on(&files[2]) && !on(&files[3]));
+        assert_eq!((slot.was_ended(12), slot.was_ended(11)), (Some(ENDED_BY_MANAGED), Some(ENDED_BY_PERSON)));
+        for id in [11, 12, 13, 30] {
+            slot.leave(id);
+        }
+        assert!(slot.enter_files(40, [1; 32], now).is_none());
+        slot.release_managed();
+        let last = slot.enter_files(41, [1; 32], now).unwrap();
+        slot.stop_current();
+        assert!(!on(&last) && !slot.was_replaced(41));
+    }
+
+    /// One viewer that connects many times at once has one place, and the others can still come in.
+    #[test]
+    fn a_viewer_never_has_two_places_for_files() {
+        let slot = SessionSlot::default();
+        let on = |s: &Arc<AtomicBool>| !s.load(Ordering::SeqCst);
+        let first = slot.enter_files(1, [1; 32], Duration::ZERO).unwrap();
+        let got = Mutex::new(Vec::new());
+        std::thread::scope(|t| {
+            for id in 2..10 {
+                let (slot, got) = (&slot, &got);
+                t.spawn(move || {
+                    let r = slot.enter_files(id, [1; 32], Duration::from_secs(20));
+                    if let Some(stop) = r {
+                        got.lock().unwrap().push((id, stop.clone()));
+                        while on(&stop) && id != 9 {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        if id != 9 {
+                            slot.leave(id);
+                        }
+                    }
+                });
+            }
+            // The newest waits, the others gave up for it.
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            while slot.state.lock().unwrap().door.get(&[1; 32]) != Some(&9) {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!on(&first) && got.lock().unwrap().is_empty());
+            assert!(slot.enter_files(8, [1; 32], Duration::from_secs(20)).is_none(), "an earlier one doesn't wait");
+            slot.leave(1);
+        });
+        assert_eq!(got.lock().unwrap().iter().filter(|(_, s)| on(s)).map(|(id, _)| *id).collect::<Vec<_>>(), [9]);
+        assert!(slot.state.lock().unwrap().files.len() == 1 && slot.state.lock().unwrap().door.is_empty());
+        assert!(slot.enter_files(20, [2; 32], Duration::ZERO).is_some());
     }
 
     /// A reader that returns the script's chunks in order (`Err` = that error kind).

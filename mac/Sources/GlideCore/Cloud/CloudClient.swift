@@ -72,7 +72,7 @@ public enum CloudError: Error, Equatable, CustomStringConvertible {
         case "not_allowed": return "You are not allowed to connect to this computer."
         case "host_offline": return "The computer is not connected to Glide Cloud right now."
         case "denied_by_host": return "The person at the computer declined the session."
-        case "host_busy": return "The computer is busy with another session."
+        case "host_busy": return "The computer is in a session already, or somebody is copying files from or to it. Try again later."
         case "host_no_answer": return "The computer didn't answer in time."
         case "update_required": return "Glide needs an update before it can connect."
         default: return description

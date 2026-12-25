@@ -38,6 +38,7 @@ pub mod session_link;
 pub mod settings;
 pub mod setup;
 pub mod this_computer;
+pub mod toast;
 pub mod touch;
 pub mod tray;
 pub mod usb;

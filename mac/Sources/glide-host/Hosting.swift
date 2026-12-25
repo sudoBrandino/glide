@@ -405,7 +405,8 @@ final class Hosting {
             cancelPairing: { pairing.cancelWindow(source: "menu") },
             removeViewer: { [weak self] v in self?.removeViewer(v, via: "menu") },
             sendFiles: { [weak self] in self?.server?.current?.sendFiles($0) ?? false },
-            cancelFiles: { [weak self] in self?.server?.current?.cancelFiles() },
+            cancelFiles: { [weak self] in self?.server?.cancelFiles() },
+            endFiles: { [weak self] in self?.server?.endFiles(id: $0) },
             selectDisplay: { [weak self] in self?.server?.current?.selectDisplay($0, by: .host) },
             showSetup: { [weak self] in self?.actions.showSetup() },
             showSettings: { [weak self] in self?.actions.showSettings(nil) },
@@ -416,6 +417,7 @@ final class Hosting {
             quit: { [weak self] in self?.actions.quit() }),
             showStatusItem: false)
         HostNotifier.shared.setUp()
+        HostNotifier.shared.onDisconnect = { [weak self] in self?.server?.endFiles(id: $0) }
         return menu
     }
 

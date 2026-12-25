@@ -246,6 +246,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var screenWords: String?
     /// Commands the app carries out: windows of its own, and the settings every session shares.
     var onAppCommand: ((SessionCommand) -> Void)?
+    /// Opens the window with the other computer's files, which has a connection of its own (PROTOCOL.md §15.1).
+    /// nil: not for this session.
+    var onShowFiles: (() -> Void)?
     /// Managed session (ENTERPRISE.md §5.3): the cloud connector, else nil for a LAN connection.
     /// It never reconnects on its own: every attempt is a new session request (and approval).
     let cloud: CloudConnector?
@@ -491,6 +494,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.clipboard = clip.checked(streaming: phase == .streaming, allowed: clipboardAllowed)
         s.files = phase == .streaming ? files?.state : nil
         if PromisedDrop.isBusy(self) { s.files?.busy = true }
+        if onShowFiles == nil { s.files?.shows = false }
         s.barPinned = bar.pinned
         s.mapsModifiers = keys.remap
         s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
@@ -515,6 +519,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .displayMode(p): if phase == .streaming { send(.setDisplayPreference(mode: p.wireValue)) }
         case .nextDisplay: stepDisplay(1)
         case .previousDisplay: stepDisplay(-1)
+        case .showFiles: onShowFiles?()
         case .sendFiles: chooseFiles()
         case .getFiles: getFiles()
         case .cancelFiles: cancelFiles()
@@ -662,19 +667,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// The transfers of one connection. Video, sound and input go first: a chunk is only sent while
     /// next to nothing else waits for the network.
     private func makeFiles(_ ch: SecureChannel) -> ViewerFiles {
-        let settings = HostFileConfig(HostConfig.load().files)  // this Mac's download folder and limits
-        var backlog = LinkBacklog(targetUs: 50_000)
-        let f = ViewerFiles(.init(downloadDir: settings.downloadDir, limits: settings.limits, peer: label, permissions: cloud?.permissions, kept: keptFiles),
-                            send: { [weak ch] m, onSent in
-                                guard let ch else { onSent?(); return }
-                                ch.send(ClientMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } })
-                            },
-                            canSendBulk: { [weak ch] in
-                                guard let ch else { return false }
-                                let unacked = ch.socketUnackedBytes, inFlight = ch.bytesInFlight
-                                backlog.sample(nowUs: hostTimeMicros(), processedTotal: ch.bytesProcessedTotal, unacked: unacked)
-                                return !backlog.backedUp(pending: unacked + inFlight)
-                            })
+        let f = ViewerFiles.over(ch, peer: label, permissions: cloud?.permissions, kept: keptFiles)
         if let sid = cloud?.sessionId {
             f.onAudit = { sent, t in
                 ManagedViewer.shared.audit?.files(sent: sent, sessionId: sid, count: t.files, bytes: t.bytes, names: t.names, partial: t.partial)
@@ -685,16 +678,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         f.isLocked = { ScreenLock.isLocked }
         let name = label
         f.onNotice = { [weak self] n in
-            switch n {
-            case let .received(files, bytes, items):
-                HostStatus.shared.addTransfer(.init(incoming: true, files: files, bytes: bytes, items: items, ok: true, text: nil, date: Date()))
-                HostNotifier.shared.received(files: files, bytes: bytes, items: items, from: name)
-            case let .sent(files, bytes):
-                HostStatus.shared.addTransfer(.init(incoming: false, files: files, bytes: bytes, items: [], ok: true, text: nil, date: Date()))
-            case let .failed(why):
-                HostStatus.shared.addTransfer(.init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
-            case .started, .info, .paused, .goesOn: break
-            }
+            ViewerFiles.record(n, from: name)
             DispatchQueue.main.async { self?.filesNotice(n) }
         }
         return f

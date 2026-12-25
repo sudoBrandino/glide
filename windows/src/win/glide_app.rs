@@ -64,6 +64,8 @@ const WM_WARN: u32 = WM_APP + 4;
 /// Boxed (id, name) (`uimsg`): a paired computer's Mac called (reverse connect): ask with a
 /// notification, which opens the computer when clicked.
 const WM_CALL: u32 = WM_APP + 5;
+/// A notification from the agent: title and text.
+const WM_NOTICE: u32 = WM_APP + 6;
 
 const RELOAD_TIMER: usize = 1;
 
@@ -74,6 +76,8 @@ const ID_THIS: usize = 4;
 const ID_END_CLOUD: usize = 5;
 const ID_QUIT: usize = 6;
 const ID_ORG: usize = 7;
+/// Disconnect somebody who has the files here open: a place in `AgentStatus::files_open`.
+const ID_END_FILES: usize = 20;
 const ID_CONNECT_BASE: usize = 100;
 /// Saved computers in the tray menu.
 const MENU_COMPUTERS: usize = 10;
@@ -786,6 +790,11 @@ pub fn pairing(open: bool) {
     }
 }
 
+/// Ends a connection that is only for files.
+pub fn end_files(id: u64) {
+    send_agent(&Msg::EndFiles { id });
+}
+
 pub fn end_cloud_session() {
     send_agent(&Msg::EndCloudSession {});
 }
@@ -848,6 +857,14 @@ pub fn note_firewall(check: crate::firewall::AppCheck, port: u16, reverse: Optio
 fn ask_call(id: &str, name: &str) {
     let h = app().hwnd.load(Ordering::SeqCst);
     if h == 0 || !super::uimsg::post(h, WM_CALL, (id.to_string(), name.to_string())) {
+        crate::viewer_log!("notification dropped: no window");
+    }
+}
+
+/// A notification from the tray icon (any thread).
+fn notice(title: &str, text: &str) {
+    let h = app().hwnd.load(Ordering::SeqCst);
+    if h == 0 || !super::uimsg::post(h, WM_NOTICE, (title.to_string(), text.to_string())) {
         crate::viewer_log!("notification dropped: no window");
     }
 }
@@ -969,7 +986,8 @@ fn on_client(c: Arc<Conn>) {
                         (Some(_), Some((s, _))) => {
                             let h = if s.host_session == ipc::HostSession::Cloud || s.cloud_session.is_some() {
                                 ipc::HostSession::Cloud
-                            } else if s.host_session == ipc::HostSession::Direct {
+                            } else if s.host_session != ipc::HostSession::None {
+                                // Files too: what they move would end. Installers know only this word.
                                 ipc::HostSession::Direct
                             } else {
                                 ipc::HostSession::None
@@ -1120,6 +1138,16 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
                 cancel.store(true, Ordering::SeqCst);
             }
         }
+        Msg::Notice { title, text, button } => {
+            let shown = button.map(|b| super::toast::show(&title, &text, b));
+            if let Some(Err(e)) = &shown {
+                crate::viewer_log!("no notification with a button: {e}");
+            }
+            // Without one, a click opens This computer, which has the same buttons.
+            if !matches!(shown, Some(Ok(()))) {
+                notice(&title, &text);
+            }
+        }
         other => crate::viewer_log!("pipe: ignored {other:?} from the agent"),
     }
 }
@@ -1268,6 +1296,8 @@ fn stop_agent(wait: Duration) {
 thread_local! {
     static TRAY: std::cell::RefCell<Option<Tray>> = const { std::cell::RefCell::new(None) };
     /// The computers listed in the tray menu, by position.
+    /// The connections for files that the tray menu offers to end.
+    static MENU_FILES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     static MENU_IDS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The last notification asked about a call (reverse connect), not about This computer: a
     /// click on it goes to `win::reverse::clicked`.
@@ -1279,6 +1309,11 @@ fn activate(a: Activation) {
     if h == 0 || !super::uimsg::post(h, WM_ACTIVATION, a) {
         crate::viewer_log!("activation dropped: no window");
     }
+}
+
+/// Somebody clicked on a notification of `toast`, but on no button: This computer has the same ones.
+pub fn show_from_notice() {
+    activate(Activation { this_computer: true, ..Default::default() });
 }
 
 fn run_ui(first: Activation) -> ExitCode {
@@ -1400,14 +1435,25 @@ fn on_activation(a: Activation) {
     exit_if_idle();
 }
 
+/// "Mac is looking at files on this PC"
+pub fn files_open_text(who: &[ipc::FilesOpen]) -> String {
+    match who {
+        [one] => format!("{} is looking at files on this PC", one.name),
+        _ => format!("{} computers are looking at files on this PC", who.len()),
+    }
+}
+
 fn update_tray() {
     let v = view();
+    let open: Vec<u64> = v.status.iter().flat_map(|s| s.files_open.iter().map(|f| f.id)).collect();
+    super::toast::only(&open);
     super::connections::update_sharing(&v);
     let tip = match (&v.status, v.allow) {
         (_, false) => "Glide".to_string(),
         (None, true) if state().blocked.is_some() => "Glide — this computer can't be controlled".to_string(),
         (_, true) if v.firewall.is_some() => "Glide — Windows Firewall keeps other computers out".to_string(),
         (Some(s), true) if s.cloud_session.is_some() => format!("Glide — {}", s.cloud_session.clone().unwrap_or_default()),
+        (Some(s), true) if !s.files_open.is_empty() => format!("Glide — {}", files_open_text(&s.files_open)),
         (Some(s), true) if s.pairing_left.is_some() => "Glide — pairing is open".to_string(),
         (Some(_), true) => "Glide — this computer can be controlled".to_string(),
         (None, true) => "Glide — starting…".to_string(),
@@ -1447,6 +1493,12 @@ fn tray_menu(hwnd: HWND) {
     if let Some(who) = v.status.as_ref().and_then(|s| s.cloud_session.clone()) {
         m.push(Item::Info(who));
         m.push(item(ID_END_CLOUD, "&End the managed session"));
+    }
+    let files = v.status.as_ref().map(|s| s.files_open.clone()).unwrap_or_default();
+    if !files.is_empty() {
+        m.push(Item::Info(files_open_text(&files)));
+        m.extend(files.iter().take(ID_CONNECT_BASE - ID_END_FILES).enumerate().map(|(i, f)| item(ID_END_FILES + i, &format!("Disconnect {}", f.name.replace('&', "&&")))));
+        MENU_FILES.with(|m| *m.borrow_mut() = files.iter().map(|f| f.id).collect());
     }
     m.push(item(ID_THIS, "&This computer…"));
     m.push(Item::Separator);
@@ -1497,6 +1549,11 @@ fn on_command(hwnd: HWND, id: usize) {
             crate::viewer_log!("quit from the tray");
             quit_now();
         }
+        n if (ID_END_FILES..ID_CONNECT_BASE).contains(&n) => {
+            if let Some(id) = MENU_FILES.with(|m| m.borrow().get(n - ID_END_FILES).copied()) {
+                end_files(id);
+            }
+        }
         n if n >= ID_CONNECT_BASE => {
             if let Some(id) = MENU_IDS.with(|ids| ids.borrow().get(n - ID_CONNECT_BASE).cloned()) {
                 open_session(&id);
@@ -1546,6 +1603,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 TRAY.with(|t| {
                     if let Some(t) = t.borrow().as_ref() {
                         t.warn(&title, &text);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_NOTICE => {
+            if let Some((title, text)) = super::uimsg::take::<(String, String)>(hwnd, WM_NOTICE) {
+                CALL_SHOWN.with(|c| c.set(false));
+                TRAY.with(|t| {
+                    if let Some(t) = t.borrow().as_ref() {
+                        t.notify(&title, &text);
                     }
                 });
             }
