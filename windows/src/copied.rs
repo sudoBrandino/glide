@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 /// Fetches open at once, and copies remembered so that a running paste goes on (§6.7).
 const MAX_FETCHES: usize = 4;
 const CLIPS_KEPT: usize = 4;
+/// The person is told again that a clip is being read, at the earliest after this long.
+const TOLD_EVERY: Duration = Duration::from_secs(10);
 const CANCELLED: &str = "cancelled on the other computer";
 const GONE: &str = "those files are no longer on the other computer's clipboard";
 /// The answer to whoever asks for copied files while this computer is locked.
@@ -215,6 +217,8 @@ struct Clip {
     paths: Vec<PathBuf>,
     /// Fixed when it is first asked for: every answer and every fetch sees the same files.
     files: Option<List>,
+    /// When the person was last told that they are being read, and from which file on.
+    told: Option<(Instant, usize)>,
 }
 
 #[derive(Clone)]
@@ -306,7 +310,7 @@ impl Worker {
     fn handle(&mut self, j: Job) {
         match j {
             Job::Copied(id, paths) => {
-                self.clips.push_back(Clip { id, paths, files: None });
+                self.clips.push_back(Clip { id, paths, files: None, told: None });
                 if self.clips.len() > CLIPS_KEPT {
                     if let Some(c) = self.clips.pop_front() {
                         self.cancelled.remove(&c.id);
@@ -458,9 +462,17 @@ impl Worker {
         if self.fetches.len() >= MAX_FETCHES {
             return self.refuse(id, status::BUSY, "too many pastes at once");
         }
+        let (all, total) = (l.files.len() as u32, l.total);
         let out = Outgoing::fetch(id, l.files, first);
-        if self.pasting == End::Host {
-            (self.notify)(Event::Started { files: out.wanted(), bytes: out.total });
+        // Once for all fetches of a paste, also when the other computer starts and cancels them again and again.
+        // But never less than what it reads: if it comes back for more, the person hears of the whole clip.
+        if let Some(c) = self.clips.iter_mut().find(|c| c.id == clip).filter(|_| self.pasting == End::Host) {
+            let told = c.told.filter(|(at, _)| at.elapsed() < TOLD_EVERY).map(|(_, from)| from);
+            if told.is_none_or(|from| first < from) {
+                let (from, files, bytes) = if told.is_some() { (0, all, total) } else { (first, out.wanted(), out.total) };
+                c.told = Some((Instant::now(), from));
+                (self.notify)(Event::Started { files, bytes });
+            }
         }
         self.fetches.push(Fetch { out, acked: 0, all_sent: false });
     }
@@ -788,17 +800,44 @@ mod tests {
         assert!(matches!(r.next(), FileMsg::Chunk { .. }));
         assert!(matches!(r.next(), FileMsg::End { .. }));
         r.c.on_message(FileMsg::Done { id: HOST_ID, files: 1 });
+        // Again and again, it is said once.
+        for id in HOST_ID + 1..HOST_ID + 4 {
+            r.c.on_message(FileMsg::ClipFetch { id, clip: 2, first: 0 });
+            assert!(matches!(r.next(), FileMsg::Chunk { .. }));
+            assert!(matches!(r.next(), FileMsg::End { .. }));
+            r.c.on_message(FileMsg::Cancel { id, reason: status::CANCELLED, detail: String::new() });
+        }
         // Sync goes off: nothing of all that any more.
         r.c.switch(false);
         assert_eq!(r.list(2).0, status::NOTHING);
         let got: Vec<Event> = r.ended().into_iter().filter(|e| !matches!(e, Event::Info(_) | Event::Sent(_))).collect();
         assert_eq!(got[..2], [Event::Started { files: 1, bytes: 5 }, Event::Pasted { files: 1, bytes: 5 }], "it is shown: {got:?}");
-        assert!(!got[2..].iter().any(|e| matches!(e, Event::Failed(_))), "nobody here did anything: {got:?}");
+        assert!(!got[2..].iter().any(|e| matches!(e, Event::Failed(_) | Event::Started { .. })), "nobody here did anything: {got:?}");
 
         let r = viewer(false);
         r.c.announce(vec![f]);
         r.next();
         assert_eq!(r.list(1).0, status::NOTHING, "it isn't clear what is on the clipboard");
+    }
+
+    #[test]
+    fn the_person_hears_of_everything_that_is_read_but_not_again_and_again() {
+        let d = Dir::new("told");
+        let r = viewer(true);
+        r.c.announce((0..4).map(|i| d.file(&format!("{i}"), b"12345")).collect());
+        r.next();
+        assert_eq!(r.list(1).0, status::OK);
+        for (n, first) in [3, 2, 1, 0, 3, 0].into_iter().enumerate() {
+            let id = HOST_ID + n as u32;
+            r.c.on_message(FileMsg::ClipFetch { id, clip: 1, first });
+            for _ in first..4 {
+                assert!(matches!(r.next(), FileMsg::Chunk { .. }));
+                assert!(matches!(r.next(), FileMsg::End { .. }));
+            }
+            r.c.on_message(FileMsg::Cancel { id, reason: status::CANCELLED, detail: String::new() });
+        }
+        let got: Vec<Event> = r.ended().into_iter().filter(|e| matches!(e, Event::Started { .. })).collect();
+        assert_eq!(got, [Event::Started { files: 1, bytes: 5 }, Event::Started { files: 4, bytes: 20 }], "the last file first, then more of them");
     }
 
     #[test]

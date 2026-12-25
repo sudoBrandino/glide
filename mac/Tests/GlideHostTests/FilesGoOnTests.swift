@@ -12,8 +12,9 @@ import Testing
     static let locked = "The other computer is locked"
 
     /// What breaks the connection: this many bytes of file data went over, or everything but the word that
-    /// all arrived.
-    enum Break { case never, after(UInt64), beforeDone }
+    /// all arrived. `holdsData`: it doesn't break, but from the first file data on only a cancel gets through,
+    /// so the transfer can't be over before the test is.
+    enum Break { case never, after(UInt64), beforeDone, holdsData }
 
     /// Shared by the queues of both ends.
     final class Box<T>: @unchecked Sendable {
@@ -26,11 +27,15 @@ import Testing
 
     final class Session: @unchecked Sendable {
         let host: FileTransferEngine, viewer: ViewerFiles
-        let down = Box(false), data = Box(UInt64(0))
+        let down = Box(false), held = Box(false), data = Box(UInt64(0))
         init(host: FileTransferEngine, viewer: ViewerFiles) { self.host = host; self.viewer = viewer }
 
         /// The message, through the real encoding, or nil if the line is down.
         func over(_ m: FileMessage, _ cut: Break) -> FileMessage? {
+            if case .holdsData = cut {
+                if case .chunk = m { held.with { $0 = true } }
+                if held.now { guard case .cancel = m else { return nil } }
+            }
             if case let .chunk(_, _, _, d) = m {
                 let at = data.with { $0 += UInt64(d.count); return $0 }
                 if case let .after(n) = cut, at > n { down.with { $0 = true } }
@@ -339,8 +344,9 @@ import Testing
         try await r.lose(s)
         #expect(!r.window.isEmpty)
         if cancel {
+            // Nothing else holds back what goes to the host.
             r.isLocked.with { $0 = true }
-            s = r.connect(.never)
+            s = r.connect(.holdsData)
             if !toHost { try await r.says("why it waits") { $0 == .info(Self.locked) } }
             s.viewer.cancelAll()
             try await r.says("cancelled") { $0 == .failed("File transfer cancelled") }
