@@ -1,4 +1,5 @@
 //! KDE: KWin's own screen sharing and input (`zkde_screencast_unstable_v1` over PipeWire and
+//! (A line for a try of CI, not to be merged.)
 //! `org_kde_kwin_fake_input`). KWin gives them only to programs whose launcher entry names them
 //! (`X-KDE-Wayland-Interfaces` in dev.brandino.glide.desktop).
 
