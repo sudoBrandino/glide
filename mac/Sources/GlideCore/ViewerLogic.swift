@@ -373,6 +373,11 @@ public enum ViewerStatusText {
         return route + startPairing(type) + ". Then connect and compare the codes."
     }
 
+    /// Instead of `portHint`: nothing was asked yet, so its settings and firewall have no part in it.
+    public static func nameUnknown(_ name: String) -> String {
+        "“\(name)” wasn't found. Check the spelling, or use the computer's IP address."
+    }
+
     /// What to check on the other computer when nothing answers on `port`.
     public static func portHint(_ port: UInt16, type: HostType) -> String {
         switch type {

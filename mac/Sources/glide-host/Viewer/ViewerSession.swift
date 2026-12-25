@@ -1335,7 +1335,7 @@ final class ViewerSession: NSObject, KeySink {
             return self.generation == gen && self.phase == .connecting && self.channel === ch
         }
         let refused: (NWError) -> Bool = { $0 == .posix(.ECONNREFUSED) }
-        let fallbackOrFail: (String, Bool) -> Void = { [weak self] msg, awake in
+        let fallbackOrFail: (String, Bool, Bool) -> Void = { [weak self] msg, awake, nameUnknown in
             guard let self, isCurrent() else { return }
             if awake { self.stopWaking() }
             if hasFallback {
@@ -1347,7 +1347,9 @@ final class ViewerSession: NSObject, KeySink {
             } else {
                 let report = { [weak self] in
                     guard let self else { return }
-                    self.failed(self.generation, msg + "\n" + ViewerStatusText.portHint(self.portForAdvice(cand), type: self.adviceType), retryAfter: nil)
+                    let text = nameUnknown ? ViewerStatusText.nameUnknown(cand.host)
+                        : msg + "\n" + ViewerStatusText.portHint(self.portForAdvice(cand), type: self.adviceType)
+                    self.failed(self.generation, text, retryAfter: nil)
                 }
                 if !self.lookElsewhere(gen, msg, orElse: report) { report() }
             }
@@ -1357,16 +1359,16 @@ final class ViewerSession: NSObject, KeySink {
             case .ready:
                 DispatchQueue.main.async { if isCurrent() { self?.connected(gen) } }
             case .failed(let e):
-                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e.words))", refused(e)) }
+                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e.words))", refused(e), e.nameUnknown) }
             case .waiting(let e):
-                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e.words))", refused(e)) }
+                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e.words))", refused(e), e.nameUnknown) }
             default:
                 break
             }
         }
         if dialCandidates.count > savedIndex + 1 || hasFallback {
             deadlineWork?.cancel()
-            let w = DispatchWorkItem { fallbackOrFail("Timed out connecting to \(cand.display)", false) }
+            let w = DispatchWorkItem { fallbackOrFail("Timed out connecting to \(cand.display)", false, false) }
             deadlineWork = w
             DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
         } else {
@@ -1375,8 +1377,9 @@ final class ViewerSession: NSObject, KeySink {
         if let conn { return conn.start(queue: net) }
         portFinder = PortFinder(host: cand.host, queue: net) { [weak self] found in
             guard let self, isCurrent() else { found?.0.cancel(); return }
+            let nameUnknown = self.portFinder?.nameUnknown == true
             self.portFinder = nil
-            guard let (conn, port) = found else { return fallbackOrFail("Can't reach \(label)", false) }
+            guard let (conn, port) = found else { return fallbackOrFail("Can't reach \(label)", false, nameUnknown) }
             viewerLog("\(cand.typed) answers on port \(port)")
             self.dialedPort = port
             self.attach(conn, gen: gen)

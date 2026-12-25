@@ -10,6 +10,8 @@ final class PortFinder {
     private var connections: [UInt16: NWConnection] = [:]
     private var graceRuns = false
     private var done: ((NWConnection, UInt16)?) -> Void
+    /// Nobody answered because the name isn't known.
+    private(set) var nameUnknown = false
 
     /// `done` is called once, on the main thread, with a connection started on `queue`, or nil when nobody
     /// answered. Not after `cancel`.
@@ -23,7 +25,11 @@ final class PortFinder {
             c.stateUpdateHandler = { [weak self] st in
                 switch st {
                 case .ready: DispatchQueue.main.async { self?.heard(p, answers: true) }
-                case .failed, .waiting: DispatchQueue.main.async { self?.heard(p, answers: false) }
+                case .failed(let e), .waiting(let e):
+                    DispatchQueue.main.async {
+                        if e.nameUnknown { self?.nameUnknown = true }
+                        self?.heard(p, answers: false)
+                    }
                 default: break
                 }
             }
@@ -74,5 +80,11 @@ extension NWError {
     var words: String {
         if case let .posix(code) = self { return String(cString: strerror(code.rawValue)) }
         return "\(self)"
+    }
+
+    /// DNS answered that there is no such name; not "DNS didn't answer".
+    var nameUnknown: Bool {
+        guard case let .dns(code) = self else { return false }
+        return code == -65554 || code == -65538  // kDNSServiceErr_NoSuchRecord, kDNSServiceErr_NoSuchName
     }
 }

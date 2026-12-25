@@ -8,3 +8,4 @@
 - Mac: in *Settings*, the choice for the virtual display is no longer cut off. What it does is explained under it.
 - Mac: *This Mac's key* says that it is shown when sharing is on, instead of "?".
 - Mac: the connection bar in full screen shows longer names of computers and displays in full.
+- Mac: a computer's name that can't be found is said so, instead of advice about the port and the firewall.
