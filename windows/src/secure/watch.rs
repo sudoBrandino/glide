@@ -27,6 +27,8 @@ pub struct Facts {
     pub clock: Option<PastClock>,
     /// This account's sessions can be locked: no policy turns that off, and Windows says so.
     pub can_lock: bool,
+    /// Windows wants the password after a screen saver, or doesn't say.
+    pub saver_asks: bool,
 }
 
 /// What Windows wants at the clock, by its settings.
@@ -37,6 +39,8 @@ pub enum PastClock {
     Attention,
     /// Ctrl+Alt+Del, from the PC's own keyboard only.
     AtThePc,
+    /// A screen saver is over it. Any key ends that, whatever Windows wants then.
+    Saver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,6 +49,9 @@ pub struct Programs {
     pub prompt: bool,
     /// `LogonUI.exe`
     pub lock: bool,
+    /// A screen saver. When it ends, the lock screen can be there at once, up to a second before Windows calls the session
+    /// locked. So the helper has to look for as long as one runs.
+    pub saver: bool,
 }
 
 /// The machine policy (`HKLM\SOFTWARE\Policies\Glide`).
@@ -84,7 +91,7 @@ pub enum Helper {
     Says(Option<View>),
 }
 
-/// Whether one of Windows' secure screens is up, or can be. Only the helper can say which window is there.
+/// Whether one of Windows' secure screens is up, or can be any moment. Only the helper can say which window is there.
 pub fn secure(f: &Facts) -> bool {
     f.locked != Some(false) || f.programs != Some(Programs::default())
 }
@@ -123,6 +130,11 @@ pub fn screen(session: u32, f: &Facts, policy: Policy, may: Permissions, helper:
     match (kind, view) {
         // The two names can miss a program on the secure desktop. The helper sees that desktop, whoever is on it.
         (Kind::Desktop, View::Elsewhere { .. }) => Screen::DESKTOP,
+        // Behind this one is the lock screen, though Windows doesn't say so yet. What somebody types next is for that, and not
+        // for the ordinary Glide.
+        (Kind::Desktop, View::Saver) if f.saver_asks && may.lock && f.can_lock => Screen::closed(Kind::Lock, Why::Clock),
+        // The others belong to the desktop, and the ordinary Glide ends them.
+        (Kind::Desktop, View::Saver) => Screen::DESKTOP,
         (Kind::Desktop, _) => unknown,
         // `consent.exe` runs, but its prompt is on the normal desktop (a Windows setting), or over. For a moment
         // that is also true before a prompt.
@@ -131,8 +143,10 @@ pub fn screen(session: u32, f: &Facts, policy: Policy, may: Permissions, helper:
             _ if !may.lock => Screen::closed(kind, Why::NotAllowed),
             Some(PastClock::AnyKey | PastClock::Attention) => Screen::closed(kind, Why::Clock),
             Some(PastClock::AtThePc) => Screen::closed(kind, Why::ClockNeedsPc),
-            None => Screen::closed(kind, Why::None),
+            Some(PastClock::Saver) | None => Screen::closed(kind, Why::None),
         },
+        // Over the lock screen it is like the clock: any key goes on.
+        (Kind::Lock, View::Saver) if locked => Screen::closed(kind, if may.lock { Why::Clock } else { Why::NotAllowed }),
         (_, View::Blocked(why)) => Screen::closed(kind, why),
         (_, View::Open { program, pid, .. }) if f.confirmed != Some((program, pid)) => unknown,
         (Kind::Lock, View::Open { program: Program::Lock, prompt, .. }) if locked => {
@@ -165,7 +179,7 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn desktop(session: u32, account: &str) -> Facts {
-        Facts { at_the_screen: Some(session), active: true, remote: false, account: Some(account.into()), locked: Some(false), programs: Some(Programs::default()), confirmed: None, clock: None, can_lock: true }
+        Facts { at_the_screen: Some(session), active: true, remote: false, account: Some(account.into()), locked: Some(false), programs: Some(Programs::default()), confirmed: None, clock: None, can_lock: true, saver_asks: true }
     }
 
     #[test]
@@ -191,7 +205,7 @@ pub(crate) mod tests {
         screen(1, f, p, LOCK, if secure(f) { Helper::Says(None) } else { Helper::NotNeeded })
     }
     fn run(prompt: bool, lock: bool) -> Option<Programs> {
-        Some(Programs { prompt, lock })
+        Some(Programs { prompt, lock, saver: false })
     }
 
     #[test]
@@ -227,6 +241,19 @@ pub(crate) mod tests {
             assert_eq!(says(&f, v).access, Access::None);
         }
         assert_eq!(says(&f, Some(View::Elsewhere { for_ms: 0 })), Screen::DESKTOP);
+        for (f, may, good) in [
+            (f.clone(), LOCK, Screen::closed(Kind::Lock, Why::Clock)),
+            (Facts { saver_asks: false, ..f.clone() }, LOCK, Screen::DESKTOP),
+            (f.clone(), Permissions::default(), Screen::DESKTOP),
+            (Facts { can_lock: false, ..f.clone() }, LOCK, Screen::DESKTOP),
+            (Facts { locked: Some(true), ..f.clone() }, LOCK, Screen::closed(Kind::Lock, Why::Clock)),
+            (Facts { locked: Some(true), ..f.clone() }, Permissions::default(), Screen::closed(Kind::Lock, Why::NotAllowed)),
+            // The Ctrl+Alt+Del screen, or a prompt.
+            (Facts { programs: run(false, true), ..f.clone() }, LOCK, Screen::closed(Kind::Lock, Why::None)),
+            (Facts { programs: run(true, false), ..f.clone() }, LOCK, Screen::closed(Kind::Prompt, Why::None)),
+        ] {
+            assert_eq!(screen(1, &f, p, may, Helper::Says(Some(View::Saver))), good, "{f:?}");
+        }
         let prompt = Facts { programs: run(true, false), ..f.clone() };
         assert_eq!(says(&prompt, Some(View::Elsewhere { for_ms: 999 })), Screen::closed(Kind::Prompt, Why::None), "it may be about to come up");
         assert_eq!(says(&prompt, Some(View::Elsewhere { for_ms: 1000 })), Screen::DESKTOP);

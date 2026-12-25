@@ -85,6 +85,7 @@ fn programs(wts: &Wts, session: u32) -> Option<Programs> {
                 let name = String::from_utf16_lossy(p.pProcessName.as_wide());
                 found.prompt |= name.eq_ignore_ascii_case("consent.exe");
                 found.lock |= name.eq_ignore_ascii_case("LogonUI.exe");
+                found.saver |= name.to_ascii_lowercase().ends_with(".scr");
             }
         }
         (wts.free)(list.cast());
@@ -182,19 +183,28 @@ fn can_lock(account: &str) -> bool {
     free(HKEY_LOCAL_MACHINE, POLICIES) && free(HKEY_USERS, &format!(r"{account}\{POLICIES}"))
 }
 
-/// Windows signs in by itself. Asked right before it matters. What can't be read counts as yes.
+/// Windows signs in by itself. Asked right before it matters.
 pub fn automatic_sign_in() -> bool {
-    ["AutoAdminLogon", "ForceAutoLogon"].iter().any(|name| {
-        let (key, name) = (wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"), wide(name));
-        let (mut text, mut len) = ([0u16; 8], 16u32);
-        let flags = REG_ROUTINE_FLAGS(RRF_RT_REG_SZ.0 | RRF_SUBKEY_WOW6464KEY.0);
-        // SAFETY: both names end with 0, and the buffer is as long as `len` says.
-        let r = ok(unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), flags, None, Some(text.as_mut_ptr().cast()), Some(&mut len)) });
-        match r {
-            Ok(()) => !matches!(String::from_utf16_lossy(&text).trim_end_matches('\0').trim(), "" | "0"),
-            Err(e) => !is(&e, ERROR_FILE_NOT_FOUND),
-        }
-    })
+    ["AutoAdminLogon", "ForceAutoLogon"].iter().any(|name| is_on(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon", name))
+}
+
+/// After a screen saver Windows wants this account's password, by the person's own setting or somebody's rule for them.
+fn saver_asks(account: &str) -> bool {
+    [r"Control Panel\Desktop", r"Software\Policies\Microsoft\Windows\Control Panel\Desktop"].iter().any(|key| is_on(HKEY_USERS, &format!(r"{account}\{key}"), "ScreenSaverIsSecure"))
+        || !matches!(value(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "InactivityTimeoutSecs"), Ok(None | Some((_, Some(0)))))
+}
+
+/// For settings that are kept as text. What can't be read counts as yes.
+fn is_on(root: HKEY, key: &str, name: &str) -> bool {
+    let (key, name) = (wide(key), wide(name));
+    let (mut text, mut len) = ([0u16; 8], 16u32);
+    let flags = REG_ROUTINE_FLAGS(RRF_RT_REG_SZ.0 | RRF_SUBKEY_WOW6464KEY.0);
+    // SAFETY: both names end with 0, and the buffer is as long as `len` says.
+    let r = ok(unsafe { RegGetValueW(root, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), flags, None, Some(text.as_mut_ptr().cast()), Some(&mut len)) });
+    match r {
+        Ok(()) => !matches!(String::from_utf16_lossy(&text).trim_end_matches('\0').trim(), "" | "0"),
+        Err(e) => !is(&e, ERROR_FILE_NOT_FOUND),
+    }
 }
 
 /// Where the service keeps what it still has to lock: under its own entry, so it goes with it, and only until the
@@ -236,7 +246,7 @@ pub fn kept_notes() -> Result<BTreeMap<u32, u32>, Error> {
 
 /// `named`: the program and process that the helper sees in front.
 pub fn facts(session: u32, named: Option<(Program, u32)>) -> Facts {
-    let nothing = Facts { at_the_screen: at_the_screen(), active: false, remote: true, account: None, locked: None, programs: None, confirmed: None, clock: None, can_lock: false };
+    let nothing = Facts { at_the_screen: at_the_screen(), active: false, remote: true, account: None, locked: None, programs: None, confirmed: None, clock: None, can_lock: false, saver_asks: true };
     // Another session is at the screen: nothing else is asked about this one.
     if nothing.at_the_screen != Some(session) {
         return nothing;
@@ -246,6 +256,7 @@ pub fn facts(session: u32, named: Option<(Program, u32)>) -> Facts {
     let account = account(token(&wts, session), session);
     Facts {
         can_lock: account.as_deref().is_some_and(can_lock),
+        saver_asks: account.as_deref().is_none_or(saver_asks),
         active: info.is_some_and(|i| i.SessionState == WTSActive),
         remote: ask::<u16>(&wts, session, WTSClientProtocolType) != Some(0),
         account,

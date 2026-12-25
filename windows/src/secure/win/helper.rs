@@ -9,7 +9,7 @@ use super::line::{Line, Says};
 use super::program::{identify, Found};
 use super::{tick, Result};
 use crate::secure::hands::{Do, Hands as Rules, Now};
-use crate::secure::helper::{is_winlogon, picture_size, Display, Helper, Look, Program, View, Window};
+use crate::secure::helper::{picture_size, Display, Helper, Look, Program, View, Window};
 use crate::secure::pipe_b::{Tick, SIZE};
 use crate::secure::pipe_h::{Before, FromHelper, Text, ToHelper};
 use crate::secure::picture::MEMORY;
@@ -91,9 +91,9 @@ unsafe extern "system" fn collect(w: HWND, to: LPARAM) -> BOOL {
 
 impl Eyes {
     fn look(&mut self) -> Look {
-        let winlogon = self.input_is_here();
-        if winlogon != Some(true) {
-            return Look { winlogon, ..Look::default() };
+        let at = self.desktop_with_input().map_or_else(Look::default, |d| Look::at(&d));
+        if at.winlogon != Some(true) {
+            return at;
         }
         // SAFETY: no arguments, and any window handle may be passed, also one that is gone.
         let front = unsafe { (self.user.GetForegroundWindow)() };
@@ -112,11 +112,10 @@ impl Eyes {
         }
         self.programs = named;
         let front = windows.iter().find(|(w, _)| w.id == front.0 as u64).and_then(|(w, _)| Some((*w, self.display(front)?)));
-        Look { winlogon, windows, front }
+        Look { windows, front, ..at }
     }
 
-    /// Whether the desktop that this program was started on has the input. Its name is asked for, not assumed.
-    fn input_is_here(&self) -> Option<bool> {
+    fn desktop_with_input(&self) -> Option<String> {
         let (mut name, mut n) = ([0u16; 64], 0);
         // SAFETY: the buffer has the size that is passed, and the desktop is closed after its use.
         unsafe {
@@ -129,7 +128,7 @@ impl Eyes {
             known.ok().ok()?;
         }
         let len = name.iter().position(|c| *c == 0)?;
-        is_winlogon(&String::from_utf16_lossy(&name[..len]))
+        Some(String::from_utf16_lossy(&name[..len]))
     }
 
     /// Whether the program behind this window takes messages now. The message has no contents and does nothing.

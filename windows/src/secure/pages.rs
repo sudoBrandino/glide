@@ -3,6 +3,7 @@
 
 use super::broker::Permissions;
 use super::pipe_c::{Closed, Failure, FromWindow, ToWindow};
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,6 +381,8 @@ pub struct Watch {
     mine: bool,
     /// Just before the last look.
     last: Instant,
+    /// The late looks of the last seconds, and how long each time without one was.
+    late: VecDeque<(Instant, Duration)>,
     seen: Seen,
 }
 
@@ -392,20 +395,36 @@ pub struct Seen {
     missed: bool,
 }
 
-/// The thread looks about every 10 ms, and no program without an administrator's rights can keep it waiting *(at most 26 ms
-/// between two looks, Server 2022 and 2025)*. In a longer time than this, something else could have been there that nobody has
-/// seen.
-const UNSEEN: Duration = Duration::from_millis(100);
+impl Seen {
+    /// Something could have been there that nobody has seen.
+    pub fn missed(&self) -> bool {
+        self.missed
+    }
+}
+
+/// The thread looks about every 10 ms. In a longer time than this without a look, something else could have been there that
+/// nobody has seen.
+const UNSEEN: Duration = Duration::from_millis(60);
+
+/// Shorter ones are nothing special if they are rare. Again and again, each could hide a part of the same thing: so those
+/// that are longer than the first may together take no more than the second within the third.
+const LATE: (Duration, Duration, Duration) = (Duration::from_millis(35), Duration::from_millis(200), Duration::from_secs(10));
 
 impl Watch {
     /// `at`: the window's own desktop is on the screen since then.
     pub fn new(at: Instant) -> Self {
-        Self { mine: true, last: at, seen: Seen::default() }
+        Self { mine: true, last: at, late: VecDeque::new(), seen: Seen::default() }
     }
 
     /// `mine`: the window's own desktop is on the screen. `before` and `after`: when Windows was asked.
     pub fn look(&mut self, mine: bool, before: Instant, after: Instant) {
-        self.seen.missed |= after.duration_since(self.last) > UNSEEN;
+        let gap = after.duration_since(self.last);
+        let (long, most, within) = LATE;
+        if gap > long {
+            self.late.retain(|(at, _)| after.duration_since(*at) < within);
+            self.late.push_back((after, gap));
+        }
+        self.seen.missed |= gap > UNSEEN || (gap > long && self.late.iter().map(|(_, gap)| *gap).sum::<Duration>() > most);
         self.last = before;
         if mine != self.mine {
             self.mine = mine;
@@ -593,6 +612,30 @@ mod tests {
         assert_eq!(p.page().text, [Part::Own(over(Over::Closed(Closed::Covered)).into())]);
     }
 
+    /// Each look a little late, for as long as somebody wants: together that is as bad as one long time.
+    #[test]
+    fn many_looks_that_come_a_little_late_are_noticed() {
+        let start = Instant::now();
+        let missed = |gap: u64, between: u64, n: u64| {
+            let (mut w, mut ms) = (Watch::new(start), 0);
+            (1..=n).find(|_| {
+                for step in std::iter::repeat_n(10, between as usize / 10).chain([gap]) {
+                    ms += step;
+                    let at = start + Duration::from_millis(ms);
+                    w.look(true, at, at);
+                }
+                w.take().missed
+            })
+        };
+        // How far apart they are doesn't matter within ten seconds.
+        for between in [0, 10, 1000, 1900] {
+            assert_eq!(missed(40, between, 100), Some(6), "{between}");
+        }
+        assert_eq!((missed(60, 500, 100), missed(36, 0, 100)), (Some(4), Some(6)));
+        // Now and then is no reason to stop, nor is a PC that is a little slow all the time.
+        assert_eq!((missed(40, 2500, 1000), missed(35, 0, 1000)), (None, None));
+    }
+
     /// A program can keep the window waiting, and be on the screen just then.
     #[test]
     fn a_look_that_comes_late_is_noticed() {
@@ -600,12 +643,13 @@ mod tests {
         let at = |ms| start + Duration::from_millis(ms);
         let mut w = Watch::new(start);
         // From just before one look to just after the next: also if it had to wait in the middle of one.
-        for (before, after, missed) in [(10, 10, false), (110, 110, false), (180, 211, true), (250, 280, false), (300, 351, true), (400, 400, false), (501, 501, true), (520, 520, false)] {
+        for (before, after, missed) in [(10, 10, false), (70, 70, false), (90, 131, true), (100, 120, false), (130, 161, true), (150, 150, false)] {
             w.look(true, at(before), at(after));
             assert_eq!(w.take(), Seen { changes: vec![], missed }, "{before}");
         }
+        let mut w = Watch::new(at(1000));
         // Until the window asks, it isn't forgotten. What is there is told all the same.
-        for (ms, mine) in [(1000, false), (1010, true), (1020, true)] {
+        for (ms, mine) in [(1100, false), (1110, true), (1120, true)] {
             w.look(mine, at(ms), at(ms));
         }
         let seen = w.take();

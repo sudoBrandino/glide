@@ -646,7 +646,7 @@ impl Service {
         }
         // Windows' programs have ended, or the clock is back: the field that somebody typed in is gone. Only if no input was
         // let through since the look before. Otherwise it could still reach the field, after this look.
-        if !watch::secure(f) || (screen.kind == Kind::Lock && matches!(screen.why, Why::Clock | Why::ClockNeedsPc)) {
+        if !watch::secure(f) || (screen.kind == Kind::Lock && matches!(screen.why, Why::Clock | Why::ClockNeedsPc) && !matches!(view, Some(View::Saver))) {
             match &self.helper {
                 Some(h) if h.session == session => {
                     if h.showing == Some(0) && h.field.dirty() {
@@ -878,11 +878,14 @@ impl Service {
     /// has to be there now, for this viewer. Ctrl+Alt+Del: the lock screen that it was meant for. Then the caller
     /// does what Windows wants there.
     pub fn past_the_clock(&mut self, session: Session, f: &Facts, says: &mut Vec<FromService>, now: Tick) -> Option<PastClock> {
+        let saver = self.view(session) == Some(View::Saver);
         let w = self.watched.get_mut(&session)?;
         let wish = w.wish.take()?;
         // `look` has just checked session, account, list, policy, permission and lock state.
         let Some(FromService::Screen { screen, .. }) = says.first() else { return None };
         let how = match wish {
+            // Its key works whatever Windows wants at the clock. Only that one can go to a screen saver's desktop.
+            Wish::SignIn if screen.why == Why::Clock && saver => Some(PastClock::Saver),
             Wish::SignIn => f.clock.filter(|c| screen.why == Why::Clock && *c != PastClock::AtThePc),
             // Only where Windows lets a service send it.
             Wish::Attention(prompt, at) => f.clock.filter(|c| *screen == Screen::open(Kind::Lock, prompt) && *c == PastClock::Attention && now.saturating_sub(at) <= LATE),
@@ -1033,7 +1036,7 @@ pub(crate) mod tests {
         saw(&mut s, View::Elsewhere { for_ms: 9000 }, t + 6);
         assert_eq!(look(&mut s, &desktop(1, KIM), t + 6), says_at(Kind::Desktop, t + 6));
         // The same for a prompt: that it was elsewhere for long before `consent.exe` came, says nothing.
-        let prompt = Facts { programs: Some(Programs { prompt: true, lock: false }), ..desktop(1, KIM) };
+        let prompt = Facts { programs: Some(Programs { prompt: true, ..Programs::default() }), ..desktop(1, KIM) };
         assert_eq!(look(&mut s, &prompt, t + 7), says_at(Kind::Prompt, t + 6));
         saw(&mut s, View::Elsewhere { for_ms: 9000 }, t + 1006);
         assert_eq!(look(&mut s, &prompt, t + 1007), says_at(Kind::Prompt, t + 1006));
@@ -1268,7 +1271,7 @@ pub(crate) mod tests {
         Facts { locked: Some(true), clock: Some(PastClock::AnyKey), ..desktop(1, KIM) }
     }
     fn field() -> Facts {
-        Facts { programs: Some(Programs { prompt: false, lock: true }), confirmed: Some((Program::Lock, 5)), ..locked() }
+        Facts { programs: Some(Programs { lock: true, ..Programs::default() }), confirmed: Some((Program::Lock, 5)), ..locked() }
     }
     fn look(s: &mut Service, f: &Facts, t: Tick) -> Vec<FromService> {
         s.look(1, f, Policy::default(), (t, t), 1)
@@ -1588,18 +1591,71 @@ pub(crate) mod tests {
     /// A screen saver that comes over the lock screen leaves the letters in its field. Its desktop isn't the clock.
     #[test]
     fn another_desktop_over_the_field_doesnt_clean_it() {
-        let (mut s, t) = with(1);
-        helper_at_the_field(&mut s, 6, t);
-        says_clean(&mut s, true, t);
-        press(&mut s, 6, t);
-        s.take_to_helper();
-        for _ in 0..3 {
-            saw(&mut s, View::Unknown, t);
-            look(&mut s, &locked(), t);
-            assert!(!s.take_to_helper().iter().any(|m| matches!(m, ToHelper::Clear { .. })));
+        for view in [View::Unknown, View::Other, View::Saver] {
+            let (mut s, t) = with(1);
+            helper_at_the_field(&mut s, 6, t);
+            says_clean(&mut s, true, t);
+            press(&mut s, 6, t);
+            s.take_to_helper();
+            for _ in 0..3 {
+                saw(&mut s, view, t);
+                look(&mut s, &locked(), t);
+                assert!(!s.take_to_helper().iter().any(|m| matches!(m, ToHelper::Clear { .. })), "{view:?}");
+            }
+            s.helper_gone();
+            assert_eq!(s.left_over, [1].into(), "{view:?}");
         }
-        s.helper_gone();
-        assert_eq!(s.left_over, [1].into());
+    }
+
+    /// Without this a Mac that comes while one runs over the locked PC sees nothing and can't do anything.
+    #[test]
+    fn a_key_ends_a_screen_saver_over_the_lock_screen() {
+        for clock in [Some(PastClock::AnyKey), Some(PastClock::Attention), Some(PastClock::AtThePc), None] {
+            let (mut s, t) = with(1);
+            let f = Facts { clock, ..locked() };
+            look(&mut s, &f, t);
+            s.helper_started(1, t);
+            saw(&mut s, View::Saver, t);
+            assert_eq!(look(&mut s, &f, t), screen_at(Screen::closed(Kind::Lock, Why::Clock), t));
+            let mut says = look(&mut s, &f, t);
+            assert_eq!(s.past_the_clock(1, &f, &mut says, t), None, "nobody asked");
+            s.from_broker(ToService::ShowSignIn { session: 1, watch: 6 }, t);
+            let mut says = look(&mut s, &f, t);
+            assert_eq!(s.past_the_clock(1, &f, &mut says, t), Some(PastClock::Saver), "{clock:?}");
+        }
+    }
+
+    /// Windows calls the session open until a while after the saver has ended. What somebody types blindly in that time must
+    /// not go to the ordinary Glide.
+    #[test]
+    fn a_screen_saver_with_a_password_counts_as_the_lock_screen() {
+        for asks in [true, false] {
+            let (mut s, t) = at_the_desktop(1);
+            let open = Facts { saver_asks: asks, ..desktop(1, KIM) };
+            look(&mut s, &open, t);
+            assert_eq!(s.needs_helper(), None);
+            s.helper_gone();
+            let f = Facts { programs: Some(Programs { saver: true, ..Programs::default() }), ..open.clone() };
+            assert_ne!(look(&mut s, &f, t), says_at(Kind::Desktop, t), "nobody has looked yet");
+            assert_eq!(s.needs_helper(), Some(1));
+            s.helper_started(1, t);
+            let t = t + 1;
+            saw(&mut s, View::Saver, t);
+            assert_eq!(look(&mut s, &f, t), if asks { screen_at(Screen::closed(Kind::Lock, Why::Clock), t) } else { says_at(Kind::Desktop, t) });
+            // The viewer's key.
+            s.from_broker(ToService::ShowSignIn { session: 1, watch: 6 }, t);
+            let mut says = look(&mut s, &f, t);
+            assert_eq!(s.past_the_clock(1, &f, &mut says, t), asks.then_some(PastClock::Saver));
+            // It has gone, and Windows still calls the session open.
+            for (view, f) in [(View::Unknown, &f), (View::Unknown, &open), (LOCK, &open)] {
+                saw(&mut s, view, t + 1);
+                assert_eq!(look(&mut s, f, t + 1), says_at(Kind::Other, t + 1), "{view:?}");
+            }
+            // One that nobody had to sign in after.
+            saw(&mut s, View::Elsewhere { for_ms: 0 }, t + 2);
+            assert_eq!(look(&mut s, &open, t + 2), says_at(Kind::Desktop, t + 2));
+            assert_eq!(s.needs_helper(), None);
+        }
     }
 
     #[test]

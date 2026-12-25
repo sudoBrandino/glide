@@ -40,6 +40,7 @@ mod probe {
     use glide::secure::store::List;
     use glide::secure::win::agent;
     use glide::secure::win::io::{who, Access, Conn, Handle, Stop};
+    use glide::secure::pages::Watch;
     use glide::secure::watch::PastClock;
     use glide::secure::settings::State;
     use glide::secure::win::line::measured;
@@ -168,6 +169,8 @@ mod probe {
                 std::thread::sleep(Duration::from_secs(seconds.parse().unwrap()));
             }
             ["flood", end] => flood(std::path::Path::new(end)),
+            // How often the set-up window would stop on this PC because a look came late, and how late they are.
+            ["looks", seconds] => looks(Duration::from_secs(seconds.parse().unwrap())),
             ["again", seconds] => again(Duration::from_secs(seconds.parse().unwrap())),
             // Another instance of a pipe, or the pipe before the service has it. Holds it.
             ["serve", pipe, seconds] => serve(pipe, seconds.parse().unwrap(), "D:(A;;GA;;;WD)"),
@@ -244,6 +247,35 @@ mod probe {
         say("flooding");
         let all: Vec<_> = (0..4).map(|_| std::thread::spawn(connect.clone())).collect();
         say(format!("got in: {}", all.into_iter().map(|t| t.join().unwrap()).sum::<u32>()));
+    }
+
+    /// The same looks as the set-up window's, on a thread like its own. After each stop it begins again.
+    fn looks(time: Duration) {
+        let (begin, mut stops, mut gaps) = (Instant::now(), vec![], vec![]);
+        // SAFETY: this thread and its desktop, and a buffer of the size that is passed.
+        let desktop = unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL).unwrap();
+            GetThreadDesktop(GetCurrentThreadId()).unwrap()
+        };
+        let mut last = begin;
+        let mut watch = Watch::new(begin);
+        while begin.elapsed() < time {
+            let (before, mut yes, mut n) = (Instant::now(), 0u32, 0);
+            let mine = unsafe { GetUserObjectInformationW(HANDLE(desktop.0), UOI_IO, Some((&raw mut yes).cast()), 4, Some(&mut n)) }.is_ok() && yes != 0;
+            let after = Instant::now();
+            watch.look(mine, before, after);
+            gaps.push(after.duration_since(last).as_millis());
+            last = before;
+            if watch.take().missed() {
+                stops.push(format!("{} s after {} ms", begin.elapsed().as_secs(), gaps[gaps.len() - 1]));
+                watch = Watch::new(before);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        gaps.sort_unstable();
+        let over = |ms| gaps.iter().filter(|g| **g > ms).count();
+        say(format!("{} looks, half of them within {} ms, 99 % within {}, the longest {}; over 35 ms: {}, over 60: {}, over 100: {}", gaps.len(), gaps[gaps.len() / 2], gaps[gaps.len() * 99 / 100], gaps[gaps.len() - 1], over(35), over(60), over(100)));
+        say(format!("it would have stopped {} times: {}", stops.len(), stops.join(", ")));
     }
 
     /// A program that needs the broker now, one time after the other.

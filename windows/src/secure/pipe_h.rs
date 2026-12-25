@@ -94,6 +94,7 @@ impl FromHelper {
                 match view {
                     View::Unknown => m.bytes(&[0]),
                     View::Other => m.bytes(&[4]),
+                    View::Saver => m.bytes(&[5]),
                     View::Elsewhere { for_ms } => m.bytes(&[1]).u32(for_ms),
                     View::Blocked(why) => m.bytes(&[2, why as u8]),
                     View::Open { program, pid, prompt } => m.bytes(&[3, program as u8]).u32(pid).u64(prompt),
@@ -119,6 +120,7 @@ impl FromHelper {
                 let view = match t.u8() {
                     0 => View::Unknown,
                     4 => View::Other,
+                    5 => View::Saver,
                     1 => View::Elsewhere { for_ms: t.u32() },
                     2 => View::Blocked(match t.u8() {
                         3 => Why::OtherWindow,
@@ -234,6 +236,7 @@ mod tests {
         let views = [
             View::Unknown,
             View::Other,
+            View::Saver,
             View::Elsewhere { for_ms: 1234 },
             View::Blocked(Why::OtherWindow),
             View::Blocked(Why::AccessibilityMenu),

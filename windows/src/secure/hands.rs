@@ -1177,7 +1177,7 @@ mod tests {
     fn a_menu_that_the_viewer_opened_is_closed() {
         let window = |id, began, p| (Window { id, pid: id as u32, began }, p);
         let menu = Some(Program::AccessibilityMenu);
-        let look = |began| Look { winlogon: Some(true), windows: vec![window(1, 5, Some(Program::Lock)), window(2, began, menu), window(3, began, menu)], front: None };
+        let look = |began| Look { winlogon: Some(true), windows: vec![window(1, 5, Some(Program::Lock)), window(2, began, menu), window(3, began, menu)], ..Look::default() };
         let mut h = hands();
         assert!(h.menu(&look(600), T).is_empty(), "no input at all");
         h.input(7, T, A, &now(T), 500, |_| false);
