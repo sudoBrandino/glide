@@ -2201,7 +2201,7 @@ final class ViewerSession: NSObject, KeySink {
     private func displayName(_ p: ViewerPanes.Pane) -> String? {
         guard !panes.single else { return nil }
         let id = panes.display(of: p)
-        if id != 0, let name = displays?.name(id) { return name }
+        if id != 0, let name = displays?.distinctName(id) { return name }
         if case let .side(n) = p { return panes.name(of: n) }
         return nil
     }

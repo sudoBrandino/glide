@@ -273,7 +273,7 @@ public enum SessionMenu {
             // With all of them: which have a window. Choosing one brings it to the front, or back.
             let all = s.allDisplays == true
             var out: [SessionMenuItem] = all ? [] : [.command(.display(0), "Automatic (Main Display)", checked: d.selected == 0, enabled: s.streaming)]
-            out += d.list.map { .command(.display($0.id), d.label($0), checked: all ? s.openDisplays.contains($0.id) : d.selected == $0.id, enabled: s.streaming) }
+            out += d.list.map { .command(.display($0.id), d.distinctLabel($0), checked: all ? s.openDisplays.contains($0.id) : d.selected == $0.id, enabled: s.streaming) }
             if let on = s.allDisplays { out += [.separator, .command(.toggleAllDisplays, "Show All Displays", checked: on, enabled: s.streaming)] }
             return out + [.separator, .command(.nextDisplay, "Next Display", enabled: s.streaming), .command(.previousDisplay, "Previous Display", enabled: s.streaming)]
         case .displayMode:
