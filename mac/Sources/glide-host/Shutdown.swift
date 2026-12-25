@@ -12,7 +12,7 @@ import Foundation
 /// 2. give the displays back (virtual display removed, monitor modes restored; waits up to 1.5 s
 ///    for the monitor to settle), unless in test mode,
 /// 3. end managed sessions at the cloud and send queued audit events (at most 2 s), unless in
-///    test mode.
+///    test mode, and delete the half files of transfers that wait for their viewer.
 /// A wedged step still exits: `backstop` after the first call, `_exit` (launchd's ExitTimeOut,
 /// after which it sends SIGKILL, is 20 s). Callers that refuse to quit while an install is in
 /// progress (menu, Cmd-Q, signals) check `Instance.installing` before calling.
@@ -33,7 +33,7 @@ enum HostShutdown {
         armBackstop: { DispatchQueue.global().asyncAfter(deadline: .now() + backstop) { _exit(0) } },
         unlinkSocket: { unlink(PairingController.socketPath); SSHAgentForwarding.shared.shutdown() },
         restoreDisplays: { restoreDisplaysBeforeExit(reason: $0) },
-        endManaged: { ManagedHost.shared.prepareToExit() },
+        endManaged: { ManagedHost.shared.prepareToExit(); SessionFiles.kept.forget() },
         releaseInput: {
             if !InputInjector.releaseEverywhere(timeout: inputReleaseTimeout) {
                 log("exit: releasing held input timed out after \(inputReleaseTimeout) s")

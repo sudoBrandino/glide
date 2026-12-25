@@ -232,6 +232,10 @@ pub const MSG_FILE_CLIP_LIST: u8 = 0x7B;
 pub const MSG_FILE_CLIP_LISTING: u8 = 0x7C;
 /// C→H only (§6.7).
 pub const MSG_FILE_CLIP_FETCH: u8 = 0x7D;
+/// C→H only (§6.9).
+pub const MSG_FILE_RESUME: u8 = 0x7E;
+/// H→C only (§6.9).
+pub const MSG_FILE_RESUME_AT: u8 = 0x7F;
 /// Largest FileChunk payload.
 pub const FILE_CHUNK_MAX: usize = 256 << 10;
 /// A sender keeps at most this many chunk bytes unacknowledged (FileAck); protocol maximum.
@@ -247,6 +251,8 @@ pub const FILE_CAPS_SEND: u32 = 1 << 1;
 pub const FILE_CAPS_CLIP: u32 = 1 << 2;
 /// FileCaps.flags: the host can paste the viewer's copied files (§6.8).
 pub const FILE_CAPS_PASTE: u32 = 1 << 3;
+/// FileCaps.flags: the host goes on with a transfer after a lost connection (§6.9).
+pub const FILE_CAPS_RESUME: u32 = 1 << 4;
 /// Host-chosen transfer ids have bit 31 set; viewer ids are 1..=0x7FFF_FFFF.
 pub const FILE_HOST_ID_BIT: u32 = 0x8000_0000;
 /// Fetches of copied files (§6.7) have bits 31 and 30 set. The viewer picks these ids, the host sends the data.
@@ -526,6 +532,11 @@ pub enum FileMsg {
     ClipListing { clip: u32, status: u8, detail: String, total_bytes: u64, files: Vec<FileEntry> },
     /// 0x7D, C→H: send the listed files from index `first` on, as transfer `id`.
     ClipFetch { id: u32, clip: u32, first: u32 },
+    /// 0x7E, C→H: go on with transfer `id`, whose offer has this SHA-256 (`FileMsg::fingerprint`).
+    /// `index` and `offset`: what the viewer has of a transfer it receives, 0 for one it sends.
+    Resume { id: u32, offer: [u8; 32], index: u32, offset: u64 },
+    /// 0x7F, H→C: answer to Resume; with `status` 0 the data goes on at `offset` of file `index`.
+    ResumeAt { id: u32, status: u8, detail: String, index: u32, offset: u64 },
 }
 
 impl fmt::Debug for FileMsg {
@@ -552,13 +563,23 @@ impl fmt::Debug for FileMsg {
                 write!(f, "ClipListing {{ clip: {clip}, status: {status}, total_bytes: {total_bytes}, files: {} }}", files.len())
             }
             FileMsg::ClipFetch { id, clip, first } => write!(f, "ClipFetch {{ id: {id:#x}, clip: {clip}, first: {first} }}"),
+            FileMsg::Resume { id, index, offset, .. } => write!(f, "Resume {{ id: {id:#x}, index: {index}, offset: {offset} }}"),
+            FileMsg::ResumeAt { id, status, index, offset, .. } => {
+                write!(f, "ResumeAt {{ id: {id:#x}, status: {status}, index: {index}, offset: {offset} }}")
+            }
         }
     }
 }
 
 impl FileMsg {
     pub fn is_file_type(t: u8) -> bool {
-        (MSG_FILE_CAPS..=MSG_FILE_CLIP_FETCH).contains(&t)
+        (MSG_FILE_CAPS..=MSG_FILE_RESUME_AT).contains(&t)
+    }
+
+    /// What `Resume` names an offer by: the SHA-256 of its message.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(self.encode()).into()
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -593,6 +614,10 @@ impl FileMsg {
                 w.finish()
             }
             FileMsg::ClipFetch { id, clip, first } => Writer::new(MSG_FILE_CLIP_FETCH).u32(*id).u32(*clip).u32(*first).finish(),
+            FileMsg::Resume { id, offer, index, offset } => Writer::new(MSG_FILE_RESUME).u32(*id).bytes(offer).u32(*index).u64(*offset).finish(),
+            FileMsg::ResumeAt { id, status, detail, index, offset } => {
+                Writer::new(MSG_FILE_RESUME_AT).u32(*id).u8(*status).str(detail).u32(*index).u64(*offset).finish()
+            }
         }
     }
 
@@ -627,6 +652,8 @@ impl FileMsg {
                 FileMsg::ClipListing { clip, status, detail, total_bytes, files: read_entries(t, r)? }
             }
             MSG_FILE_CLIP_FETCH => FileMsg::ClipFetch { id: r.u32()?, clip: r.u32()?, first: r.u32()? },
+            MSG_FILE_RESUME => FileMsg::Resume { id: r.u32()?, offer: r.take(32)?.try_into().unwrap(), index: r.u32()?, offset: r.u64()? },
+            MSG_FILE_RESUME_AT => FileMsg::ResumeAt { id: r.u32()?, status: r.u8()?, detail: r.str_lossy()?, index: r.u32()?, offset: r.u64()? },
             _ => return Err(DecodeError::BadLength(t)),
         })
     }
@@ -1883,6 +1910,9 @@ mod tests {
             ),
             ("FileClipListingFailed", FileMsg::ClipListing { clip: 7, status: 11, detail: "gone".into(), total_bytes: 0, files: vec![] }),
             ("FileClipFetch", FileMsg::ClipFetch { id: 0xC000_0001, clip: 7, first: 1 }),
+            ("FileResume", FileMsg::Resume { id: 0x8000_0001, offer: sha, index: 1, offset: 262_144 }),
+            ("FileResumeAt", FileMsg::ResumeAt { id: 0x8000_0001, status: 0, detail: String::new(), index: 1, offset: 262_144 }),
+            ("FileResumeAtLater", FileMsg::ResumeAt { id: 1, status: 12, detail: "locked".into(), index: 0, offset: 0 }),
         ];
         for (name, m) in cases {
             let want = file_vector(name);

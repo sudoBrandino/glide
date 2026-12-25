@@ -268,8 +268,8 @@ final class Session: @unchecked Sendable {
             switch st {
             case .ready:
                 self.runHandshake()
-            case .failed(let e): self.connectionLog("session \(self.id): connection failed: \(e)"); self.end()
-            case .cancelled: self.end()
+            case .failed(let e): self.connectionLog("session \(self.id): connection failed: \(e)"); self.end(lost: true)
+            case .cancelled: self.end(lost: true)
             default: break
             }
         }
@@ -288,7 +288,7 @@ final class Session: @unchecked Sendable {
                     self.connectionLog("session \(self.id): peer disconnected")
                 }
             }
-            self.end()
+            self.end(lost: true)
         }
         if channel.connection.state == .ready {
             // Outbound (dialer) connection: already connected; re-arm on our queue and handshake now.
@@ -538,12 +538,13 @@ final class Session: @unchecked Sendable {
     /// Ends the session; idempotent and callable from any thread. The teardown always runs on the
     /// session queue: right away when called there (callers on it may rely on `ended` afterwards),
     /// else asynchronously. So it never races the queue's own handlers or the stats timer, and
-    /// `onEnd` fires exactly once, on that queue.
-    func end() {
+    /// `onEnd` fires exactly once, on that queue. `lost`: nobody here ended it, so file transfers may go
+    /// on when the viewer is back (PROTOCOL.md §6.9).
+    func end(lost: Bool = false) {
         if DispatchQueue.getSpecific(key: Session.queueKey) == id {
-            endOnQueue()
+            endOnQueue(lost: lost)
         } else {
-            channel.queue.async { self.endOnQueue() }
+            channel.queue.async { self.endOnQueue(lost: lost) }
         }
     }
 
@@ -552,7 +553,7 @@ final class Session: @unchecked Sendable {
         if let files { files.stop(done) } else { done() }
     }
 
-    private func endOnQueue() {
+    private func endOnQueue(lost: Bool) {
         let first = stateLock.withLock { () -> Bool in
             defer { endedValue = true }
             return !endedValue
@@ -582,7 +583,7 @@ final class Session: @unchecked Sendable {
             return (pipelineValue, clipboardValue, filesValue)
         }
         clip?.stop()
-        f?.stop()
+        f?.stop(lost: lost)
         HostStatus.shared.clearFileProgress(sessionId: id)
         inputQueue.async { self.injector.releaseAll(final: true) }
         // Final: also cancels a capture start still in progress, and any later one (captureLoop).
@@ -611,7 +612,7 @@ final class Session: @unchecked Sendable {
             case let .sendStalled(s):
                 log("session \(self.id): “\(self.clientName)” at \(self.peer) stopped reading (\(self.channel.bytesInFlight / 1024) KiB unsent for \(Int(s.rounded())) s); closing")
             }
-            self.end()
+            self.end(lost: true)
         }
         livenessTimer = t
         t.resume()
@@ -715,7 +716,7 @@ final class Session: @unchecked Sendable {
                 var fc = settings.files
                 fc.receive = fc.receive && filesRecv
                 let paste = caps.contains(.fileClip) && clipboard != nil  // §6.7
-                let f = SessionFiles(sessionId: id, viewerName: name, config: fc,
+                let f = SessionFiles(sessionId: id, viewerName: name, config: fc, peer: viewerKey.map { FilePeer(key: $0, user: grant?.user.id) },
                                      capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive, copiedFiles: paste), allowSend: filesSend,
                                      send: { m, onSent in
                                          if let p = perms, !ManagedPermissions.hostMaySend(.file(m), p) { onSent?(); return }
@@ -729,6 +730,9 @@ final class Session: @unchecked Sendable {
                 if let copied = f.copied { clipboard?.onFiles = { urls in if let urls { copied.announce(urls) } else { copied.withdraw() } } }
                 HostStatus.shared.setFileProgress(sessionId: id) { f.progress }
                 HostStatus.shared.files(id: id, filesSend)
+            } else if let k = viewerKey {
+                // Nor does anything go on that was allowed before.
+                SessionFiles.kept.forget(FilePeer(key: k, user: grant?.user.id))
             }
             if caps.contains(.securityKeys) {
                 securityKeys = SessionSecurityKeys(sessionId: id, queue: channel.queue) { [weak self] m in self?.send(.securityKey(m)) }

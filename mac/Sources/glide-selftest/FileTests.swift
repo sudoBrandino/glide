@@ -59,6 +59,9 @@ func fileTests(vectorsDir: URL) throws {
                                         files: [FileEntry(path: "Photos/a.jpg", size: 5, mtimeMs: 1_700_000_000_123), FileEntry(path: "b.txt", size: 0, mtimeMs: -1)]),
         "FileClipListingFailed": .clipListing(clip: 7, status: 11, detail: "gone", totalBytes: 0, files: []),
         "FileClipFetch": .clipFetch(id: 0xC000_0001, clip: 7, first: 1),
+        "FileResume": .resume(id: 0x8000_0001, offer: sha, index: 1, offset: 262_144),
+        "FileResumeAt": .resumeAt(id: 0x8000_0001, status: 0, detail: "", index: 1, offset: 262_144),
+        "FileResumeAtLater": .resumeAt(id: 1, status: 12, detail: "locked", index: 0, offset: 0),
     ]
     check(cases.count == v.messages.count, "file vectors: one case per reference message")
     for m in v.messages {

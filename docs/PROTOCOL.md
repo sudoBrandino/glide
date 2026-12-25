@@ -1365,7 +1365,7 @@ over the existing encrypted record layer, only inside an authenticated session.
 
 | type | name | dir | payload |
 |----|----|----|----|
-| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files, bit2 it announces copied files, §6.7, bit3 it can paste the viewer's copied files, §6.8), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
+| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files, bit2 it announces copied files, §6.7, bit3 it can paste the viewer's copied files, §6.8, bit4 it goes on with a transfer after a lost connection, §6.9), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
 | `0x71` | FileOffer | S→R | `u32 transfer_id`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) |
 | `0x72` | FileAnswer | R→S | `u32 transfer_id`, `u8 status` (0 = accept, else a decline reason, §6.5), `str detail` |
 | `0x73` | FileChunk | S→R | `u32 transfer_id`, `u32 file_index`, `u64 offset`, then 1..262144 bytes of file data (the rest of the message) |
@@ -1379,6 +1379,8 @@ over the existing encrypted record layer, only inside an authenticated session.
 | `0x7B` | FileClipList | either | `u32 clip_id` — "which files are those?", §6.7, §6.8 |
 | `0x7C` | FileClipListing | either | `u32 clip_id`, `u8 status` (0 = ok, else a reason, §6.5), `str detail`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) as in `FileOffer`. `count` = 0 unless `status` = 0 |
 | `0x7D` | FileClipFetch | either | `u32 fetch_id`, `u32 clip_id`, `u32 first_index` — "send the listed files from this one on", §6.7, §6.8 |
+| `0x7E` | FileResume | C→H | `u32 transfer_id`, 32 bytes SHA-256 of the transfer's `FileOffer` message (type byte included), `u32 file_index`, `u64 offset` — "go on with this transfer", §6.9 |
+| `0x7F` | FileResumeAt | H→C | `u32 transfer_id`, `u8 status` (0 = it goes on, else a reason, §6.5), `str detail`, `u32 file_index`, `u64 offset` — where it goes on, §6.9 |
 
 - `0x7A`–`0x7D`: the side with the copied files sends `FileClip` and `FileClipListing`, the other side
   `FileClipList` and `FileClipFetch`. §6.7 is the host's files, §6.8 the viewer's.
@@ -1449,7 +1451,8 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
 6. Either side may send `FileCancel` at any time (user cancel, read/write error, the source file
    changed while it was being read — reason 10). Both then drop the transfer; R deletes the
    partial file. Messages for an unknown or finished transfer id are ignored (not an error).
-7. A disconnect ends all transfers; receivers delete partial files.
+7. A disconnect ends all transfers; receivers delete partial files. Unless they go on once the viewer
+   is connected again (§6.9).
 
 **Priority (normative intent: files never delay video or input).** Chunks are low-priority traffic:
 
@@ -1475,7 +1478,8 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
 | 8 | verification failed (size or SHA-256 mismatch) |
 | 9 | protocol error (bad id, order, offsets, flow control) |
 | 10 | a source file changed while it was being sent |
-| 11 | nothing to send (FilePull with no files on the pasteboard) |
+| 11 | nothing to send (FilePull with no files on the pasteboard; FileResume for a transfer that isn't kept) |
+| 12 | not now: ask again in a few seconds (FileResumeAt only) |
 
 ### 6.6 Receiver safety
 
@@ -1650,6 +1654,50 @@ FilePull                                      78
 FileClip   {clip 7, 2 items}                  7a 07000000 02000000
 FileClipFetch {0xC0000001, clip 7, first 1}   7d 010000c0 07000000 01000000
 ```
+
+### 6.9 Going on after a lost connection
+
+A transfer that a lost connection cut short goes on where it was, if the host set `FileCaps` bit 4 on
+both connections. Only the viewer asks. Without the bit it never sends `0x7E`, and §6.4 step 7 applies.
+
+1. **What is kept.** The receiver keeps the partial file and its position: the index of the next file to
+   complete and the bytes of it that were written. The sender keeps the list of the offer, not the open
+   file. Both keep it in memory only (quitting ends it), for at most **30 minutes**, and only for the same
+   identity key of the other side; in a managed session also only for the same user.
+2. **What ends it.** Cancelling, disconnecting on purpose (either side), a pairing or permission that is
+   gone, and the 30 minutes. A pairing that is removed ends it at once, also while nobody is connected.
+   For the host also a new `FileOffer` from that viewer: the viewer sends `FileResume` before any new
+   offer. The receiver then deletes the partial file. A connection that a newer one of the same viewer
+   replaces was lost, not ended on purpose. A side that can't tell whether the other one left on purpose
+   takes it for lost.
+3. **Asking.** Once it has the new connection's `FileCaps`, the viewer sends `FileResume` for each
+   transfer it kept (at most one in each direction). For one it receives, `file_index` and `offset` are its
+   position; for one it sends they are 0. An `offset` equal to the file's size is fine: only its `FileEnd`
+   is missing then. `file_index` = the number of files means that everything arrived.
+4. **The answer.** The host looks for a kept transfer of this viewer with that id and that hash:
+   - Status 0: it goes on, with the same id, at the position in the answer. For a transfer that the host
+     sends that is the viewer's own position. For one it receives it is the host's, and if everything had
+     arrived (only `FileDone` was lost, which a receiver remembers as long as it would keep the file),
+     `FileDone` follows.
+   - Status 12: not now. Both keep everything, and the viewer asks again after a few seconds. A
+     host that is locked answers this for files that were copied on it: going on is a new request, and
+     a locked host sends none of them (§6.7). A host may also answer it while it still sends something
+     else, or while it is putting the last connection away.
+   - Status 1: files aren't allowed in that direction any more. Going on is a new request, so the host
+     goes by the settings and permissions of now.
+   - Any other status (11 if it isn't kept, for example after a restart): the transfer is over on both sides.
+   - A position that doesn't fit the offer, or that is beyond what was sent, ends the transfer: the host
+     answers with status 9, the viewer sends `FileCancel` (reason 9).
+5. **Going on.** The sender opens the file again and checks that its size and modification time are those
+   of the offer (else reason 10). It reads the part that isn't sent again too, because `FileEnd` still carries
+   the SHA-256 of the whole file; the receiver's own hash simply goes on. A file that changed meanwhile
+   therefore never passes for a complete one. `FileAck` counts all bytes since the offer, and the send window
+   starts at the position.
+6. Ids stay unique for as long as something may be kept: a host doesn't start again with the same ids on
+   each connection. A viewer that was started again may: a new `FileOffer` with the id of a finished
+   transfer makes the host forget that one.
+7. The clean-up of leftovers in the staging folder (§6.4 step 3) leaves files alone for longer than
+   the 30 minutes.
 
 ## 7. Security keys (v1.8)
 

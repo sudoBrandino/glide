@@ -606,7 +606,7 @@ FILE_COMPONENT_MAX = 200
 HOST_ID_BIT = 0x80000000
 # status / reason codes (FileAnswer, FileCancel, FilePullResult)
 ST_OK, ST_DECLINED, ST_TOO_LARGE, ST_BAD_NAME, ST_BUSY, ST_NO_SPACE, ST_IO, ST_CANCELLED, ST_VERIFY, \
-    ST_PROTOCOL, ST_SOURCE_CHANGED, ST_NOTHING = range(12)
+    ST_PROTOCOL, ST_SOURCE_CHANGED, ST_NOTHING, ST_LATER = range(13)
 FORMAT_CHARS = set([0x061C, 0xFEFF] + list(range(0x200B, 0x2010)) + list(range(0x202A, 0x202F)) +
                    list(range(0x2060, 0x2065)) + list(range(0x2066, 0x206A)))
 RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{p}{d}" for p in ("COM", "LPT")
@@ -744,6 +744,14 @@ def file_clip_fetch(fetch, clip, first):
     return bytes([0x7D]) + struct.pack("<III", fetch, clip, first)
 
 
+def file_resume(tid, offer_sha, index, offset):
+    return bytes([0x7E]) + struct.pack("<I", tid) + offer_sha + struct.pack("<IQ", index, offset)
+
+
+def file_resume_at(tid, status, detail="", index=0, offset=0):
+    return bytes([0x7F]) + struct.pack("<IB", tid, status) + _fstr(detail) + struct.pack("<IQ", index, offset)
+
+
 def file_decode(m):
     """File message (type byte included) -> (name, dict). Raises ValueError/struct.error on bad input."""
     t, b = m[0], m[1:]
@@ -810,6 +818,16 @@ def file_decode(m):
     if t == 0x7D:
         fetch, clip, first = struct.unpack("<III", b)
         return "clip_fetch", dict(id=fetch, clip=clip, first=first)
+    if t == 0x7E:
+        if len(b) != 48:
+            raise ValueError("bad FileResume length")
+        index, offset = struct.unpack_from("<IQ", b, 36)
+        return "resume", dict(id=struct.unpack_from("<I", b)[0], offer=b[4:36], index=index, offset=offset)
+    if t == 0x7F:
+        tid, st = struct.unpack_from("<IB", b)
+        detail, p = rstr(5)
+        index, offset = struct.unpack_from("<IQ", b, p)
+        return "resume_at", dict(id=tid, status=st, detail=detail, index=index, offset=offset)
     raise ValueError(f"not a file message: {t:#x}")
 
 
@@ -835,6 +853,9 @@ def file_vectors():
         ("FileClipListing", file_clip_listing(7, ST_OK, "skipped 1 link", [("Photos/a.jpg", 5, 1700000000123), ("b.txt", 0, -1)])),
         ("FileClipListingFailed", file_clip_listing(7, ST_NOTHING, "gone")),
         ("FileClipFetch", file_clip_fetch(0xC0000001, 7, 1)),
+        ("FileResume", file_resume(0x80000001, sha_hello, 1, 262144)),
+        ("FileResumeAt", file_resume_at(0x80000001, ST_OK, "", 1, 262144)),
+        ("FileResumeAtLater", file_resume_at(1, ST_LATER, "locked")),
     ]
 
 
@@ -1201,6 +1222,8 @@ def file_selftest(check):
             "clip_list": lambda: file_clip_list(f["clip"]),
             "clip_listing": lambda: file_clip_listing(f["clip"], f["status"], f["detail"], f["files"]),
             "clip_fetch": lambda: file_clip_fetch(f["id"], f["clip"], f["first"]),
+            "resume": lambda: file_resume(f["id"], f["offer"], f["index"], f["offset"]),
+            "resume_at": lambda: file_resume_at(f["id"], f["status"], f["detail"], f["index"], f["offset"]),
         }[kind]()
         check(re == b, f"{name} decode/encode roundtrip")
     bad = 0

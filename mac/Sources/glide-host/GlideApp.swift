@@ -391,6 +391,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         // Not halfway through installing (Instance.installAndRelaunch): the old copy may be
         // stopped and the new one not yet in place.
         if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
+        for s in sessions.sessions { s.endFiles() }
         ManagedViewer.shared.prepareToExit(active: sessions.sessions.compactMap(\.cloud))
         // Cmd-Q, logout, shutdown: the same steps as every exit (Shutdown.swift); AppKit exits.
         HostShutdown.prepare(reason: "application quit")

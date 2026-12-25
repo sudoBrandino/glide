@@ -997,8 +997,13 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     }
 
     let slot: Arc<SessionSlot> = ctx.slot.clone();
+    {
+        // As for a running session, below. A managed one asks Glide Cloud when it comes back.
+        let ctx = ctx.clone();
+        slot.kept.only_for(move |w| w.user.is_some() || (ctx.trust.is_paired(&w.key) && ctx.lan_allowed()));
+    }
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
-    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, pads, fit });
+    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, pads, fit, slot: slot.clone() });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {

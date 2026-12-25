@@ -634,10 +634,10 @@ pub(crate) mod tests {
     pub(crate) fn with_files(c: &mut ClipSync) -> crate::host::files::Ending {
         use crate::host::files::*;
         let caps = crate::protocol::CAP_CLIPBOARD | crate::protocol::CAP_FILES | crate::protocol::CAP_FILE_CLIP;
-        let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None };
-        let f = SessionFiles::start(Arc::new(NoDesk), &FileOptions::default(), ClipOptions::default(), &c.tx, info).unwrap();
+        let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None, who: crate::files::kept::Who { key: [1; 32], user: None } };
+        let f = SessionFiles::start(Arc::new(NoDesk), &FileOptions::default(), ClipOptions::default(), &c.tx, info, Default::default()).unwrap();
         c.with_files(f.clone());
-        Ending(Some(f))
+        Ending { files: Some(f), lost: Box::new(|| false) }
     }
 
     fn text(s: &str) -> LocalClip {
@@ -1284,23 +1284,23 @@ pub(crate) mod tests {
     #[test]
     fn a_clipboard_kept_to_itself_gives_no_files() {
         use crate::host::files::*;
-        use crate::protocol::{FileMsg, FILE_CAPS_RECEIVE};
+        use crate::protocol::FileMsg;
         let (c, mut p) = Peer::sync(true, false, true);
         let caps = crate::protocol::CAP_CLIPBOARD | crate::protocol::CAP_FILES | crate::protocol::CAP_FILE_CLIP;
         let start = |receive| {
-            let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None };
+            let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None, who: crate::files::kept::Who { key: [1; 32], user: None } };
             let clip = ClipOptions { enabled: false, ..ClipOptions::default() };
-            SessionFiles::start(Arc::new(NoDesk), &FileOptions { receive, ..FileOptions::default() }, clip, &c.tx, info)
+            SessionFiles::start(Arc::new(NoDesk), &FileOptions { receive, ..FileOptions::default() }, clip, &c.tx, info, Default::default())
         };
         assert!(start(false).is_none(), "nothing left to do");
         let f = start(true).unwrap();
-        let _end = Ending(Some(f.clone()));
+        let _end = Ending { files: Some(f.clone()), lost: Box::new(|| false) };
         assert!(!f.announces());
         f.begin(false);
         f.on_message(FileMsg::Pull); // it asks anyway
         assert!(matches!(
             &p.got()[..],
-            [HostMsg::File(FileMsg::Caps { flags: FILE_CAPS_RECEIVE, .. }), HostMsg::File(FileMsg::PullResult { status: crate::files::status::DECLINED, .. })]
+            [HostMsg::File(FileMsg::Caps { flags: 0b1_0001, .. }), HostMsg::File(FileMsg::PullResult { status: crate::files::status::DECLINED, .. })]
         ));
     }
 
@@ -1311,7 +1311,7 @@ pub(crate) mod tests {
         let (mut c, mut p) = Peer::new(true, false, true);
         let _files = with_files(&mut c);
         c.start(1);
-        assert!(matches!(&p.got()[..], [HostMsg::ClipboardCaps { .. }, HostMsg::File(FileMsg::Caps { flags: 7, .. })]));
+        assert!(matches!(&p.got()[..], [HostMsg::ClipboardCaps { .. }, HostMsg::File(FileMsg::Caps { flags: 0b1_0111, .. })]));
         assert!(!c.changed_to_files(1, false), "copied before the session");
         assert!(c.changed(2, false));
         c.local(text("hi"), false, 2);

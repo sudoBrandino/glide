@@ -3,6 +3,7 @@
 //! They land in the Downloads folder and are never opened.
 
 use crate::config::Config;
+use crate::files::kept::{Who, PAUSED};
 use crate::files::{count_files, human_bytes, mark_downloaded, progress_line, Limits, Notice, Service, ServiceConfig};
 use crate::host::files::FileDesk;
 use crate::host::linux::{clipboard, files::Desk};
@@ -33,19 +34,25 @@ impl Files {
         c.file_transfer.then(|| Arc::new(Files { service: Service::start(cfg, notify) }))
     }
 
-    pub fn connected(&self, sender: Sender) {
+    pub fn connected(&self, sender: Sender, host_key: [u8; 32]) {
         let send = move |m: &FileMsg, bulk: bool| {
             let m = m.encode();
             if bulk { sender.send_bulk_plaintext(&m) } else { sender.send_plaintext(&m) }
         };
-        self.service.connected(Arc::new(send), None);
+        self.service.connected_to(Arc::new(send), None, Some(Who { key: host_key, user: None }));
     }
 
     pub fn incoming(&self, m: FileMsg) {
         self.service.on_message(m);
     }
 
-    pub fn disconnected(&self) {
+    /// The connection is gone. Transfers go on when it is back, if the host can (§6.9).
+    pub fn lost(&self) {
+        self.service.lost();
+    }
+
+    /// The user disconnected or quits: transfers end, also those that wait for the connection.
+    pub fn left(&self) {
         self.service.disconnected();
     }
 
@@ -129,7 +136,8 @@ pub fn told(n: Notice, host: Option<HostType>) -> Option<(String, String)> {
             (format!("Sent {what} to {host}"), format!("sent {what}"))
         }
         // The progress line says it; there is no audit log here.
-        Notice::Started { .. } | Notice::Audit { .. } => return None,
+        Notice::Started { .. } | Notice::GoesOn { .. } | Notice::Audit { .. } => return None,
+        Notice::Paused => (PAUSED.into(), "transfers wait for the connection".into()),
         Notice::Failed(m) => (m, "a transfer failed; the reason was shown".into()),
         Notice::Info(m) => (m, "a note was shown".into()),
     })

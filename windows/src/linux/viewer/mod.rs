@@ -191,12 +191,17 @@ impl Platform for Desk {
     fn clipboard_on(&self) -> bool {
         self.clipboards.lock().unwrap().sharing.on
     }
+    fn left(&self) {
+        if let Some(f) = &self.files {
+            f.left();
+        }
+    }
     fn sound(&self) -> Option<Arc<dyn session::Sound>> {
         self.sound.clone().map(|s| s as _)
     }
     fn connected(&self, conn: &Connection, _: SkSetup) -> Arc<dyn Extras> {
         if let Some(f) = &self.files {
-            f.connected(conn.sender.clone());
+            f.connected(conn.sender.clone(), conn.host_key);
         }
         if let Some(p) = &self.pads {
             p.connected();
@@ -281,7 +286,7 @@ impl Extras for Beside {
     fn ended(&self, _: bool) {
         self.pads.iter().for_each(|p| p.disconnected());
         if let Some(f) = &self.files {
-            f.disconnected();
+            f.lost();
         }
         self.clipboards.lock().unwrap().end();
     }
