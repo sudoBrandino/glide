@@ -390,6 +390,9 @@ item isn't there.
 Copy on one computer, paste on the other: text and images, both ways. What was on the clipboard before
 you connected stays where it is, and nothing over 16 MiB is sent.
 
+Text keeps its look: fonts, colors, tables and links, for example from a website, Word or Excel. That needs a version
+after 0.9.8 on both computers; otherwise plain text arrives. Pictures inside a text aren't sent, only copied by themselves.
+
 - **Clipboard Sync** in the Controls menu turns it off, or on again, for every session. The same setting
   is in Settings → General: **Sync the clipboard with the other computer**. It works at once, on both
   computers: neither sends its clipboard any more, and pasting files that were copied on the other computer

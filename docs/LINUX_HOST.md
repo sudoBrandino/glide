@@ -190,8 +190,8 @@ the mouse to the middle of the window's upper edge for the bar with the menu, fu
 | Ctrl+Alt+Shift+X | Cancel a file transfer |
 
 On a Mac, Ctrl acts as Command, so Ctrl+C copies as usual. The menu turns that off. What you copy on one
-computer can be pasted on the other; **Clipboard sync** in the menu turns that off, and
-`--no-clipboard` for one connection. What a program copies on a computer while it is locked stays there.
+computer can be pasted on the other, text with its fonts, colors, tables and links if both have a version after 0.9.8. **Clipboard
+sync** in the menu turns that off, and `--no-clipboard` for one connection. What a program copies on a computer while it is locked stays there.
 
 **Your microphone:** while you control another Linux computer, **Use your microphone on the other computer** in the menu lets
 programs on it use the microphone here, for calls or dictation. It is off in every new session. A
