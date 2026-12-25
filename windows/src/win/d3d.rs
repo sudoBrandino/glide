@@ -22,6 +22,11 @@ pub fn create_device(adapter: Option<&IDXGIAdapter>, levels: &[D3D_FEATURE_LEVEL
     create(adapter, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels)
 }
 
+/// The same without video support, for a PC without a graphics card: there Windows draws in software.
+pub fn create_plain_device(adapter: &IDXGIAdapter, levels: &[D3D_FEATURE_LEVEL]) -> Result<Device> {
+    create(Some(adapter), D3D_DRIVER_TYPE_UNKNOWN, D3D11_CREATE_DEVICE_FLAG(0), levels)
+}
+
 type Device = (ID3D11Device, ID3D11DeviceContext, D3D_FEATURE_LEVEL);
 
 /// `create_device` of another `kind`, or without video support.

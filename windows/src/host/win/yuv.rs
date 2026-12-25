@@ -3,10 +3,12 @@
 //! video processor `convert` uses doesn't output AYUV, and rounds some colours the other way: a
 //! patch of one layer would show as a faint square on the other.
 //!
-//! Where the picture is scaled or rotated, a video processor does that first, once for both.
+//! Where the picture is scaled or rotated, a video processor does that first, once for both. A PC
+//! without a graphics card has none: a shader does it there, and Fast mode uses these shaders too.
 
 use super::convert::{Converter, Target};
 use windows::core::{Interface, Result};
+use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -55,6 +57,30 @@ float4 ps_uv(float4 pos : SV_Position) : SV_Target {
     }
     return steps(float4(chroma(c / 8.0), 0.0, 255.0));
 }
+
+SamplerState soft : register(s0);
+
+struct Turned {
+    float4 pos : SV_Position;
+    float2 at : TEXCOORD;
+};
+
+// `turn`: where the picture's right and down are in the source.
+Turned turned(uint id, float2x2 turn) {
+    Turned v;
+    v.pos = vs_main(id);
+    v.at = mul(float2((id << 1) & 2, id & 2) - 0.5, turn) + 0.5;
+    return v;
+}
+
+Turned vs_fit0(uint id : SV_VertexID) { return turned(id, float2x2(1, 0, 0, 1)); }
+Turned vs_fit90(uint id : SV_VertexID) { return turned(id, float2x2(0, -1, 1, 0)); }
+Turned vs_fit180(uint id : SV_VertexID) { return turned(id, float2x2(-1, 0, 0, -1)); }
+Turned vs_fit270(uint id : SV_VertexID) { return turned(id, float2x2(0, 1, -1, 0)); }
+
+float4 ps_fit(Turned v) : SV_Target {
+    return src.Sample(soft, v.at);
+}
 "#;
 
 const ENTRIES: [(&str, &str); 4] = [("vs_main", "vs_4_0"), ("ps_ayuv", "ps_4_0"), ("ps_y", "ps_4_0"), ("ps_uv", "ps_4_0")];
@@ -70,6 +96,18 @@ fn bytecode() -> Result<&'static [Vec<u8>]> {
     .map_err(|(code, msg)| windows::core::Error::new(*code, msg.as_str()))
 }
 
+/// Scales and turns the picture without a video processor.
+struct Drawn {
+    vs: ID3D11VertexShader,
+    texture: ID3D11Texture2D,
+    pass: [Pass; 1],
+}
+
+enum Fit {
+    Video(Converter),
+    Drawn(Drawn),
+}
+
 /// One pass: a shader, the view it writes, and that view's size.
 type Pass = (ID3D11PixelShader, ID3D11RenderTargetView, (u32, u32));
 
@@ -79,10 +117,11 @@ pub struct YuvConverter {
     /// The base encoder shares the device from its own threads (see `tonemap`).
     mt: ID3D11Multithread,
     vs: ID3D11VertexShader,
-    fit: Option<Converter>,
+    fit: Option<Fit>,
     nv12: Vec<(ID3D11Texture2D, [Pass; 2])>,
     next: usize,
-    ayuv: (ID3D11Texture2D, [Pass; 1]),
+    /// None: this device can't (one without video support).
+    ayuv: Option<(ID3D11Texture2D, [Pass; 1])>,
     /// The view of the picture last read.
     source: Option<(usize, ID3D11ShaderResourceView)>,
 }
@@ -92,7 +131,9 @@ impl YuvConverter {
     #[allow(clippy::too_many_arguments)]
     pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, in_w: u32, in_h: u32, w: u32, h: u32, rotation: DXGI_MODE_ROTATION, ring: usize) -> Result<YuvConverter> {
         let upright = matches!(rotation, DXGI_MODE_ROTATION_UNSPECIFIED | DXGI_MODE_ROTATION_IDENTITY);
-        let fit = if upright && (in_w, in_h) == (w, h) { None } else { Some(Converter::new(device, context, in_w, in_h, w, h, rotation, Target::Bgra)?) };
+        let video = unsafe { device.GetCreationFlags() } & D3D11_CREATE_DEVICE_VIDEO_SUPPORT.0 != 0;
+        let fits = upright && (in_w, in_h) == (w, h);
+        let mut fit = if fits || !video { None } else { Some(Fit::Video(Converter::new(device, context, in_w, in_h, w, h, rotation, Target::Bgra)?)) };
         let code = bytecode()?;
         unsafe {
             let mut vs = None;
@@ -137,8 +178,27 @@ impl YuvConverter {
                 let uv = (ps_uv.clone(), view(&t, DXGI_FORMAT_R8G8_UNORM)?, (w / 2, h / 2));
                 nv12.push((t, [y, uv]));
             }
-            let t = texture(DXGI_FORMAT_AYUV)?;
-            let v = view(&t, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+            let ayuv = texture(DXGI_FORMAT_AYUV).and_then(|t| Ok((view(&t, DXGI_FORMAT_R8G8B8A8_UNORM)?, t)));
+            let ayuv = match ayuv {
+                Ok((v, t)) => Some((t, [(ps_ayuv, v, (w, h))])),
+                Err(_) if !video => None,
+                Err(e) => return Err(e),
+            };
+            if !fits && !video {
+                let turn = match rotation {
+                    DXGI_MODE_ROTATION_ROTATE90 => "vs_fit90",
+                    DXGI_MODE_ROTATION_ROTATE180 => "vs_fit180",
+                    DXGI_MODE_ROTATION_ROTATE270 => "vs_fit270",
+                    _ => "vs_fit0",
+                };
+                let compile = |entry, target| crate::win::d3d::compile_hlsl(SHADER, "glide-yuv.hlsl", entry, target);
+                let (mut vs, mut ps) = (None, None);
+                device.CreateVertexShader(&compile(turn, "vs_4_0")?, None, Some(&mut vs))?;
+                device.CreatePixelShader(&compile("ps_fit", "ps_4_0")?, None, Some(&mut ps))?;
+                let texture = texture(DXGI_FORMAT_B8G8R8A8_UNORM)?;
+                let v = view(&texture, DXGI_FORMAT_B8G8R8A8_UNORM)?;
+                fit = Some(Fit::Drawn(Drawn { vs: vs.unwrap(), texture, pass: [(ps.unwrap(), v, (w, h))] }));
+            }
             Ok(YuvConverter {
                 device: device.clone(),
                 context: context.clone(),
@@ -147,7 +207,7 @@ impl YuvConverter {
                 fit,
                 nv12,
                 next: 0,
-                ayuv: (t, [(ps_ayuv, v, (w, h))]),
+                ayuv,
                 source: None,
             })
         }
@@ -157,7 +217,7 @@ impl YuvConverter {
     pub fn nv12(&mut self, src: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         self.load(src)?;
         let (t, passes) = &self.nv12[self.next];
-        self.run(passes);
+        self.run(&self.vs, passes);
         self.next = (self.next + 1) % self.nv12.len();
         Ok(t.clone())
     }
@@ -165,31 +225,43 @@ impl YuvConverter {
     /// `src` in the AYUV texture. There is one: the encoder must be done with it.
     pub fn ayuv(&mut self, src: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
         self.load(src)?;
-        self.run(&self.ayuv.1);
-        Ok(self.ayuv.0.clone())
+        let (t, passes) = self.ayuv.as_ref().ok_or_else(|| windows::core::Error::new(E_NOTIMPL, "no 4:4:4 without a graphics card"))?;
+        self.run(&self.vs, passes);
+        Ok(t.clone())
     }
 
     fn load(&mut self, src: &ID3D11Texture2D) -> Result<()> {
-        let src = match &mut self.fit {
-            Some(f) => f.convert(src)?,
+        let fitted = match &mut self.fit {
+            Some(Fit::Video(f)) => f.convert(src)?,
+            Some(Fit::Drawn(d)) => {
+                let (vs, texture, pass) = (d.vs.clone(), d.texture.clone(), d.pass.clone());
+                self.read(src)?;
+                self.run(&vs, &pass);
+                texture
+            }
             None => src.clone(),
         };
+        self.read(&fitted)
+    }
+
+    /// The next `run` reads `src`.
+    fn read(&mut self, src: &ID3D11Texture2D) -> Result<()> {
         let key = src.as_raw() as usize;
         if self.source.as_ref().map(|s| s.0) != Some(key) {
             let mut v = None;
-            unsafe { self.device.CreateShaderResourceView(&src, None, Some(&mut v))? };
+            unsafe { self.device.CreateShaderResourceView(src, None, Some(&mut v))? };
             self.source = Some((key, v.unwrap()));
         }
         Ok(())
     }
 
-    fn run(&self, passes: &[Pass]) {
+    fn run(&self, vs: &ID3D11VertexShader, passes: &[Pass]) {
         let ctx = &self.context;
         unsafe {
             self.mt.Enter();
             ctx.ClearState();
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ctx.VSSetShader(&self.vs, None);
+            ctx.VSSetShader(vs, None);
             ctx.PSSetShaderResources(0, Some(&[self.source.as_ref().map(|s| s.1.clone())]));
             for (ps, target, (w, h)) in passes {
                 ctx.PSSetShader(ps, None);

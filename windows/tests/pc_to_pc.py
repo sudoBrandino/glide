@@ -4,7 +4,8 @@ desktop, and the viewer
 
 - finds it by an address without a port on 7421, while something that never answers listens on 7420;
 - pairs with the six digits, and keeps the port and the system for the list of computers;
-- connects again without pairing, and its keys arrive in the window in front: Ctrl stays Ctrl, symbols are right.
+- connects again without pairing and shows this desktop, though this machine has no graphics card;
+- its keys arrive in the window in front: Ctrl stays Ctrl, symbols are right.
 
   python pc_to_pc.py path/to/Glide.exe      (a build with --features test-hooks)
 """
@@ -12,7 +13,7 @@ import ctypes, json, os, queue, re, socket, subprocess, sys, tempfile, threading
 from ctypes import wintypes
 
 SAMPLE, TYPED = "one computer to the other", " hello #1 @2?!"
-TITLE = "Glide key window"
+TITLE, COLOR = "Glide key window", (255, 0, 160)
 failed = []
 
 
@@ -96,8 +97,9 @@ def front():
     import tkinter as tk
     r, said = tk.Tk(), None
     r.title(TITLE)
-    r.geometry("700x100+20+20")
+    r.geometry("700x400+20+20")
     r.attributes("-topmost", True)
+    tk.Frame(r, bg="#%02x%02x%02x" % COLOR, height=300).pack(fill="x")
     t = tk.Text(r)
     t.pack(fill="both")
     t.insert("1.0", SAMPLE)
@@ -121,6 +123,12 @@ def front():
     r.mainloop()
 
 
+def share_of(bmp, color):
+    """How much of a picture (32 bits per pixel) is `color`."""
+    px = [bmp[i:i + 3] for i in range(54, len(bmp) - 3, 4)]
+    return sum(all(abs(a - b) < 24 for a, b in zip(p, reversed(color))) for p in px) / max(len(px), 1)
+
+
 CTRL, SHIFT = (0x11, 0x1D), (0x10, 0x2A)
 # Virtual key and scancode on the US layout.
 KEYS = {"c": (0x43, 0x2E), "e": (0x45, 0x12), "h": (0x48, 0x23), "l": (0x4C, 0x26), "o": (0x4F, 0x18), "v": (0x56, 0x2F), "1": (0x31, 0x02),
@@ -135,7 +143,8 @@ def keys(folder):
     user.SetForegroundWindow.argtypes = [wintypes.HWND]
     user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     window = Program("window in front", [sys.executable, "-u", os.path.abspath(__file__), "front"])
-    v = glide("viewer, its window", folder, "--viewer", "--no-clipboard", "127.0.0.1", GLIDE_OFFSCREEN="1")
+    dump = os.path.join(folder, "picture.bmp")
+    v = glide("viewer, its window", folder, "--viewer", "--no-clipboard", "127.0.0.1", GLIDE_OFFSCREEN="1", GLIDE_DUMP_FRAME=dump)
 
     def press(*keys):
         """As messages to the viewer's window, which needn't be in front for them."""
@@ -171,6 +180,10 @@ def keys(folder):
         check("key Control_L" in window.lines and not any("Win_" in l or "Super" in l for l in window.lines), "Ctrl arrives as Ctrl, not as the Windows key")
         user.PostMessageW(viewer, 0x10, 0, 0)  # WM_CLOSE
         until(lambda: v.p.poll() is not None)
+        if check(os.path.exists(dump), "the viewer has a picture"):
+            with open(dump, "rb") as f:
+                share = share_of(f.read(), COLOR)
+            check(share > 0.05, f"it shows this desktop: {share:.0%} of it has the color of the window in front")
     finally:
         v.end()
         window.end()

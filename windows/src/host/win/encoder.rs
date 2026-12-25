@@ -45,7 +45,7 @@ use std::sync::mpsc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, Result, GUID, HRESULT, PWSTR};
-use windows::Win32::Foundation::{E_FAIL, LUID};
+use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, LUID};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Media::MediaFoundation::*;
@@ -363,7 +363,8 @@ impl Encoder {
             // an NV12 texture the converter is about to overwrite.
             let d3d = c.hardware && is_async;
             if d3d {
-                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, dev.manager.as_raw() as usize)?;
+                let manager = dev.manager.as_ref().ok_or_else(|| windows::core::Error::new(E_NOTIMPL, "the display's graphics have no video support"))?;
+                mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
             }
             let codec_api = mft.cast::<ICodecAPI>().ok();
             if let Some(api) = &codec_api {

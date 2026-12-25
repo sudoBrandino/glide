@@ -8,7 +8,7 @@ use super::nvenc::{Nvenc, Rate, Settings};
 use super::yuv::YuvConverter;
 use crate::host::sharp::{scaled, Finished, Hybrid, Quantizer};
 use crate::protocol::{Codec, HostMsg, Mode, Rect, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
-use crate::win::d3d::Gpu;
+use crate::win::d3d::{Gpu, MICROSOFT};
 use crate::win::decoder::{Decoder, OutFormat};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ fn viewer(dev: &Device) -> Gpu {
     Gpu {
         device: dev.device.clone(),
         context: dev.context.clone(),
-        manager: Some(dev.manager.clone()),
+        manager: dev.manager.clone(),
         adapter_name: String::new(),
         vendor_id: 0,
         device_id: 0,
@@ -117,7 +117,7 @@ fn bgra(dev: &Device, w: u32, h: u32, px: &[u8]) -> ID3D11Texture2D {
     t.unwrap()
 }
 
-/// The planes of `tex` (NV12 or 32 bits per pixel), tightly packed.
+/// The planes of `tex` (NV12, brightness alone or 32 bits per pixel), tightly packed.
 fn read(dev: &Device, tex: &ID3D11Texture2D) -> Vec<u8> {
     unsafe {
         let mut d = D3D11_TEXTURE2D_DESC::default();
@@ -129,7 +129,11 @@ fn read(dev: &Device, tex: &ID3D11Texture2D) -> Vec<u8> {
         dev.context.CopyResource(&s, tex);
         let mut m = D3D11_MAPPED_SUBRESOURCE::default();
         dev.context.Map(&s, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
-        let (row, rows) = if d.Format == DXGI_FORMAT_NV12 { (d.Width, d.Height * 3 / 2) } else { (d.Width * 4, d.Height) };
+        let (row, rows) = match d.Format {
+            DXGI_FORMAT_NV12 => (d.Width, d.Height * 3 / 2),
+            DXGI_FORMAT_R8_UNORM => (d.Width, d.Height),
+            _ => (d.Width * 4, d.Height),
+        };
         let mut out = Vec::with_capacity((row * rows) as usize);
         for y in 0..rows {
             out.extend_from_slice(std::slice::from_raw_parts(m.pData.cast::<u8>().add((y * m.RowPitch) as usize), row as usize));
@@ -213,6 +217,65 @@ fn same_colours(square: u32) {
             }
         }
     }
+}
+
+/// Four squares, one colour each, scaled to `w` x `h` with a display that is turned: which square is where, by the
+/// NV12 colours. Windows' name for the turn is how far it goes clockwise until the picture is upright.
+fn turned(dev: &Device, by: DXGI_MODE_ROTATION, (w, h): (u32, u32), convert: impl FnOnce(&ID3D11Texture2D) -> ID3D11Texture2D) -> Vec<Option<usize>> {
+    let colours: [[u8; 4]; 4] = [[0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255], [255, 255, 255, 255]];
+    let (sw, sh) = if matches!(by, DXGI_MODE_ROTATION_ROTATE90 | DXGI_MODE_ROTATION_ROTATE270) { (2 * h, 2 * w) } else { (2 * w, 2 * h) };
+    let px: Vec<u8> = (0..sh).flat_map(|y| (0..sw).flat_map(move |x| colours[(2 * x / sw + 2 * (2 * y / sh)) as usize])).collect();
+    let nv12 = read(dev, &convert(&bgra(dev, sw, sh, &px)));
+    let at = |x: u32, y: u32| {
+        let c = ((h + y / 2) * w + (x & !1)) as usize;
+        [nv12[(y * w + x) as usize], nv12[c], nv12[c + 1]].map(f64::from)
+    };
+    let same = |got: [f64; 3], bgra: [u8; 4]| {
+        let [b, g, r, _] = bgra.map(|v| f64::from(v) / 255.0);
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        got.into_iter().zip([16.0 + 219.0 * luma, 128.0 + 224.0 * (b - luma) / 1.8556, 128.0 + 224.0 * (r - luma) / 1.5748]).all(|(a, e)| (a - e).abs() < 2.0)
+    };
+    [(1, 1), (3, 1), (1, 3), (3, 3)].map(|(x, y)| colours.iter().position(|c| same(at(x * w / 4, y * h / 4), *c))).to_vec()
+}
+
+/// How a turned display's picture gets upright (as in Microsoft's Desktop Duplication sample).
+const TURNS: [(DXGI_MODE_ROTATION, [usize; 4]); 4] = [
+    (DXGI_MODE_ROTATION_IDENTITY, [0, 1, 2, 3]),
+    (DXGI_MODE_ROTATION_ROTATE90, [2, 0, 3, 1]),
+    (DXGI_MODE_ROTATION_ROTATE180, [3, 2, 1, 0]),
+    (DXGI_MODE_ROTATION_ROTATE270, [1, 3, 0, 2]),
+];
+
+/// Every Windows has the adapter that draws in software: the whole way of a picture on a PC without a graphics card.
+#[test]
+fn a_pc_without_a_graphics_card_has_a_picture() {
+    let Some(dev) = device(MICROSOFT) else { return eprintln!("no software adapter: skipped") };
+    for (by, want) in TURNS {
+        let got = turned(&dev, by, (320, 160), |src| {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src.GetDesc(&mut d) };
+            YuvConverter::new(&dev.device, &dev.context, d.Width, d.Height, 320, 160, by, 1).unwrap().nv12(src).unwrap()
+        });
+        assert_eq!(got, want.map(Some), "{by:?}");
+    }
+    let (w, h) = (1280, 720);
+    let src = bgra(&dev, w, h, &desktop(w, h, 0));
+    let mut conv = YuvConverter::new(&dev.device, &dev.context, w, h, w, h, UP, 3).unwrap();
+    let mut enc = Encoder::new(&dev, Codec::H264, w, h, 30, 8_000, None, &[]).unwrap();
+    let mut dec = Decoder::new_with(&viewer(&dev), Codec::H264, w, h, false, None, false).unwrap();
+    let (mut sent, start) = (Vec::new(), Instant::now());
+    for i in 0..30 {
+        let nv12 = conv.nv12(&src).unwrap();
+        for f in enc.encode(&nv12, i == 0, i, 0).unwrap().unwrap() {
+            dec.decode(&f.data, f.keyframe).unwrap();
+        }
+        sent = read(&dev, &nv12);
+    }
+    let got = read(&dev, &dec.frame.as_ref().expect("a picture").tex);
+    let y = (w * h) as usize;
+    let p = psnr(sent[..y].iter().copied().zip(got[..y].iter().copied()));
+    eprintln!("without a graphics card: {:?} for 30 pictures, PSNR {p:.1} dB", start.elapsed());
+    assert!(p > 30.0, "{p}");
 }
 
 /// The same after encoding and decoding: how far flat areas are apart.
