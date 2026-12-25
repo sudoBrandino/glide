@@ -259,6 +259,27 @@ impl SessionFiles {
         }
     }
 
+    /// For what `gate` keeps out, so that the viewer doesn't wait for an answer.
+    pub fn refuse(&self, m: &FileMsg) {
+        let (status, detail) = (status::DECLINED, "Nobody at the other computer has allowed it".to_string());
+        let no = match *m {
+            FileMsg::Offer { id, .. } => FileMsg::Answer { id, status, detail },
+            FileMsg::Pull => FileMsg::PullResult { status, detail },
+            FileMsg::ClipList { clip } => FileMsg::ClipListing { clip, status, detail, total_bytes: 0, files: vec![] },
+            FileMsg::ClipFetch { id, .. } => FileMsg::Cancel { id, reason: status, detail },
+            _ => return,
+        };
+        let _ = (self.send)(&no, false);
+    }
+
+    /// It isn't allowed any more: ends what is on its way. (`copied` asks for itself, `FileDesk::locked`.)
+    pub fn cancel(&self) {
+        self.service.cancel_all();
+        if let Some(p) = &self.pasting {
+            p.paste.cancel_all();
+        }
+    }
+
     /// The viewer asks for the files copied here.
     fn pull(self: &Arc<Self>) {
         let answer = |f: &SessionFiles, status, detail: &str| {

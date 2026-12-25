@@ -28,6 +28,17 @@ MANAGER = """<node><interface name="org.gnome.SessionManager">
 # And its screen saver.
 SAVER = """<node><interface name="org.gnome.ScreenSaver"><method name="GetActive"><arg type="b" direction="out"/></method>
 <signal name="ActiveChanged"><arg type="b"/></signal></interface></node>"""
+# The portal of another desktop, which asks somebody first.
+PORTAL = "org.freedesktop.portal.Desktop"
+_REQUEST = '<arg type="o" direction="in"/>%s<arg type="a{sv}" direction="in"/><arg type="o" direction="out"/>'
+_NOTIFY = "".join(f'<method name="Notify{n}"><arg type="o" direction="in"/><arg type="a{{sv}}" direction="in"/>' + "".join(f'<arg type="{t}" direction="in"/>' for t in ts) + "</method>"
+                  for n, ts in (("KeyboardKeycode", "iu"), ("PointerMotionAbsolute", "udd"), ("PointerButton", "iu"), ("PointerAxis", "dd"), ("PointerAxisDiscrete", "ui")))
+ASKS = f"""<node><interface name="org.freedesktop.portal.RemoteDesktop"><property name="AvailableDeviceTypes" type="u" access="read"/>
+<method name="CreateSession"><arg type="a{{sv}}" direction="in"/><arg type="o" direction="out"/></method>
+<method name="SelectDevices">{_REQUEST % ""}</method><method name="Start">{_REQUEST % '<arg type="s" direction="in"/>'}</method>{_NOTIFY}</interface>
+<interface name="org.freedesktop.portal.ScreenCast"><property name="AvailableSourceTypes" type="u" access="read"/><property name="AvailableCursorModes" type="u" access="read"/>
+<method name="SelectSources">{_REQUEST % ""}</method>
+<method name="OpenPipeWireRemote"><arg type="o" direction="in"/><arg type="a{{sv}}" direction="in"/><arg type="h" direction="out"/></method></interface></node>"""
 IDLE = 8
 SECRET = """
 import sys, gi
@@ -205,6 +216,53 @@ class Desktop:
         self.bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", None, None, Gio.DBusSignalFlags.NONE, on_owner)
         self.own("org.gnome.SessionManager")
 
+    def be_portal(self):
+        """`answer()` allows what was asked last, `end()` takes it back; `told` has the input that arrived."""
+        cast = "org.gnome.Mutter.ScreenCast"
+        def picture():
+            node = []
+            s = self.call(cast, "/org/gnome/Mutter/ScreenCast", cast, "CreateSession", GLib.Variant("(a{sv})", ({},)))[0]
+            stream = self.call(cast, s, f"{cast}.Session", "RecordMonitor", GLib.Variant("(sa{sv})", ("", {"cursor-mode": GLib.Variant("u", 2)})))[0]
+            self.bus.signal_subscribe(cast, f"{cast}.Stream", "PipeWireStreamAdded", stream, None, Gio.DBusSignalFlags.NONE, lambda *a: node.append(a[-1].unpack()[0]))
+            self.call(cast, s, f"{cast}.Session", "Start")
+            return wait("a stream", lambda: node)[0]
+
+        self.told, self.asked, count = [], None, [0]
+        base = "/org/freedesktop/portal/desktop"
+        def respond(request, results):
+            GLib.timeout_add(50, lambda: self.bus.emit_signal(None, request, "org.freedesktop.portal.Request", "Response", GLib.Variant("(ua{sv})", (0, results))) and False)
+
+        def on_call(_c, _s, _p, _i, method, args, call):
+            count[0] += 1
+            request = f"{base}/request/t/{count[0]}"
+            if method.startswith("Notify"):
+                self.told.append((method[6:], *args.unpack()[2:]))
+                call.return_value(None)
+            elif method == "OpenPipeWireRemote":
+                s = socket.socket(socket.AF_UNIX)
+                s.connect(f"{self.dir}/run/pipewire-0")
+                fds = Gio.UnixFDList.new()
+                fds.append(s.fileno())
+                call.return_value_with_unix_fd_list(GLib.Variant("(h)", (0,)), fds)
+                s.close()
+            else:
+                call.return_value(GLib.Variant("(o)", (request,)))
+                if method == "Start":
+                    self.asked = (args.unpack()[0], request)
+                else:
+                    respond(request, {"session_handle": GLib.Variant("s", f"{base}/session/t/{count[0]}")} if method == "CreateSession" else {})
+
+        def answer():
+            streams = GLib.Variant("a(ua{sv})", [(picture(), {"size": GLib.Variant("(ii)", (1280, 720)), "position": GLib.Variant("(ii)", (0, 0))})])
+            respond(self.asked[1], {"devices": GLib.Variant("u", 3), "streams": streams})
+
+        self.answer = answer
+        self.end = lambda: self.bus.emit_signal(None, self.asked[0], "org.freedesktop.portal.Session", "Closed", None)
+        offers = {"AvailableDeviceTypes": 3, "AvailableSourceTypes": 1, "AvailableCursorModes": 7}
+        for i in Gio.DBusNodeInfo.new_for_xml(ASKS).interfaces:
+            self.bus.register_object(base, i, on_call, lambda *a: GLib.Variant("u", offers[a[-1]]), None)
+        self.own(PORTAL)
+
     def copied(self):
         """The text on the clipboard, None = nothing."""
         return self.run("wl-paste", "-n", limit=4)
@@ -234,9 +292,9 @@ class Tests:
         self.key = f"{desktop.dir}/viewer.key"
         self.host()
 
-    def host(self):
+    def host(self, env=None):
         paired, before = os.path.exists(self.key), self.d.log("host").count(" listening on ")
-        self.h = self.d.start("host", self.glide, "--host-agent", "--no-tailscale", "--bind", "127.0.0.1", "--port", str(self.port), *([] if paired else ["--pair"]), stdin=subprocess.PIPE)
+        self.h = self.d.start("host", self.glide, "--host-agent", "--no-tailscale", "--bind", "127.0.0.1", "--port", str(self.port), *([] if paired else ["--pair"]), env=env, stdin=subprocess.PIPE)
         wait("the host", lambda: self.d.log("host").count(" listening on ") > before)
         if not paired:
             p, out = self.probe("", 1, "--pair", "--yes")
@@ -246,11 +304,11 @@ class Tests:
             self.h.stdin.flush()
             assert p.wait(20) == 0, out()
 
-    def probe(self, steps, seconds, *more):
+    def probe(self, steps, seconds, *more, first="display:0 wait:0.5"):
         """A viewer. Returns it and what it has printed so far. The steps begin with the picture."""
         self.probes += 1
         name = f"probe{self.probes}"
-        p = self.d.start(name, sys.executable, "-u", f"{HERE}/probe_viewer.py", f"127.0.0.1:{self.port}", "--key", self.key, "--seconds", str(seconds), *more, f"display:0 wait:0.5 {steps}" if steps else "")
+        p = self.d.start(name, sys.executable, "-u", f"{HERE}/probe_viewer.py", f"127.0.0.1:{self.port}", "--key", self.key, "--seconds", str(seconds), *more, f"{first} {steps}" if steps else "")
         return p, lambda: self.d.log(name)
 
     def connected(self, steps="", seconds=60, *more):
@@ -374,14 +432,71 @@ class Tests:
         self.end(p)
         assert "while locked" not in out(), out()
 
-    def test_no_sound_while_locked(self):
-        wav = f"{self.d.dir}/sound.wav"
+    def tone(self):
         with wave.open(f"{self.d.dir}/tone.wav", "wb") as w:
             w.setnchannels(1), w.setsampwidth(2), w.setframerate(48000)
             w.writeframes(b"".join(struct.pack("<h", 9000 if i // 60 % 2 else -9000) for i in range(48000 * 20)))
         self.d.start("sink", "pw-cli", "-m", "create-node", "adapter", "{ factory.name=support.null-audio-sink node.name=test media.class=Audio/Sink audio.position=[FL FR] }", stdin=subprocess.PIPE)
         time.sleep(1)
-        tone = self.d.start("tone", "pw-play", f"{self.d.dir}/tone.wav")
+        return self.d.start("tone", "pw-play", f"{self.d.dir}/tone.wav")
+
+    def test_another_desktops_question_comes_first(self):
+        """Whatever goes in or out waits for the answer, and ends with it."""
+        self.end(self.h)
+        self.d.be_portal()
+        self.host({"GLIDE_TEST_PORTAL": "1"})
+        file, tone = f"{self.d.dir}/sent.txt", self.tone()
+        with open(file, "w") as f:
+            f.write("sent")
+        steps = f"move:0.5,0.5 button:0 key:0x04 tap:0.3,0.3 pen:3,0.5,0.5,100 pen:0,0.5,0.5,0 send:{file} pull"
+        last = lambda out: json.loads(out().strip().split("\n")[-1])
+        def viewer(steps, seconds):
+            return self.probe(f"{steps} wait:{seconds}", seconds, "--files", first="wait:1")
+        try:
+            # Nobody answers.
+            p, out = viewer(steps, 3)
+            p.wait(30)
+            assert self.d.asked and self.d.told == [], self.d.told
+            r = last(out)
+            assert r["got"] == "summary" and (r["video"], r["audio"]) == (0, 0), out()
+            assert re.search(r'"FileAnswer", "status": 1', out()) and re.search(r'"FilePullResult", "status": 1', out()), out()
+            assert int((re.search(r'"InputCaps".*"flags": (\d+)', out()) or [0, 0])[1]) & (3 << 5) == 0, "offers touch or a pen"
+            # Somebody does.
+            self.d.asked = None
+            p, out = viewer(f"wait:3 {steps} down:0x05", 30)
+            wait("the question", lambda: self.d.asked)
+            self.d.answer()
+            wait("the file", lambda: '"FileDone"' in out(), 15)
+            wait("the held key", lambda: ("KeyboardKeycode", 48, 1) in self.d.told)
+            assert {t[0] for t in self.d.told} >= {"PointerMotionAbsolute", "PointerButton", "KeyboardKeycode"}, self.d.told
+            time.sleep(1)
+            self.d.end()
+            n = len(self.d.told)
+            wait("the session's end", lambda: '"end"' in out())
+            assert all(t[-1] == 0 for t in self.d.told[n:]), self.d.told[n:]
+            assert self.stopped(), "somebody here ended it"
+            wait("the summary", lambda: '"summary"' in out())
+            assert last(out)["video"] > 0 and last(out)["audio"] > 0, out()
+            # The portal itself goes.
+            os.remove(f"{self.d.dir}/host/stopped")
+            self.d.asked = None
+            p, out = viewer("", 20)
+            wait("the question", lambda: self.d.asked)
+            self.d.answer()
+            wait("what was allowed", lambda: self.d.log("host").count("allowed at this computer: to watch and control") > 1)
+            self.d.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReleaseName", GLib.Variant("(s)", (PORTAL,)))
+            wait("the end of what was allowed", lambda: "allowed at this computer: nothing" in self.d.log("host").split("to watch and control")[-1])
+            assert not self.stopped(), "nobody stopped it"
+            self.end(p)
+        finally:
+            self.end(tone)
+            if self.stopped():
+                os.remove(f"{self.d.dir}/host/stopped")
+            self.end(self.h)
+            self.host()
+
+    def test_no_sound_while_locked(self):
+        wav, tone = f"{self.d.dir}/sound.wav", self.tone()
         p, out = self.connected("", 9, "--wav", wav)
         time.sleep(3)
         self.d.lock(True)

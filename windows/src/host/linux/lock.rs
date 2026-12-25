@@ -80,6 +80,8 @@ impl Watch {
 #[derive(Default)]
 pub struct Lock {
     saver: Option<Saver>,
+    /// Another desktop, or one through the portal: what systemd was told counts too, see `either`.
+    any: bool,
     watch: RefCell<Option<Watch>>,
     system: RefCell<Option<Bus>>,
     /// GNOME doesn't become idle, and lock by itself, for as long as this connection lives. It ends with
@@ -92,6 +94,16 @@ impl Lock {
         HERE.store(true, Ordering::Relaxed);
         let awake = (saver == GNOME).then(stay_awake).and_then(|r| r.inspect_err(|e| crate::host::log(&format!("GNOME may lock by itself: {e}"))).ok());
         Lock { saver: Some(saver), _awake: awake, ..Lock::default() }
+    }
+
+    /// For the portal, with whatever desktop is behind it.
+    pub fn of_any() -> Lock {
+        Lock { saver: Bus::session().ok().and_then(|b| here(&b)), any: true, ..Lock::default() }
+    }
+
+    /// This desktop doesn't show its lock screen.
+    pub fn hides(&self) -> bool {
+        self.saver == Some(GNOME)
     }
 
     /// The screen saver is on. That isn't the lock yet: GNOME also shows it, without a password, when
@@ -111,8 +123,17 @@ impl Lock {
     /// None = it can't be told.
     pub fn locked(&self) -> Option<bool> {
         let on = self.saver_on();
+        if self.any {
+            return either(self.saver.map(|_| on), self.hint());
+        }
         // KDE's is only on when it is locked.
         if self.saver == Some(GNOME) { gnome_locked(on, self.hint()) } else { on }
+    }
+
+    /// `locked`, but asks the screen saver instead of waiting to be told.
+    pub fn ask(&self) -> Option<bool> {
+        let answers = || self.saver_on().is_some() && self.watch.borrow().as_ref().zip(self.saver).is_some_and(|(w, s)| w.ask(s).is_ok());
+        if self.saver.is_none() || answers() { self.locked() } else { None }
     }
 
     /// What GNOME told systemd about its lock, which it does at once. The screen saver follows a moment
@@ -146,6 +167,11 @@ fn gnome_locked(on: Option<bool>, hint: Option<bool>) -> Option<bool> {
     }
 }
 
+/// `saver`: what the screen saver says, if there is one; `hint`: what systemd was told. None = nobody knows.
+fn either(saver: Option<Option<bool>>, hint: Option<bool>) -> Option<bool> {
+    if hint == Some(true) { hint } else { saver.unwrap_or(hint) }
+}
+
 /// The lock of this user's only graphical session: Some(None) = it doesn't say. None = there isn't exactly
 /// one, and GNOME's may be any of them.
 fn only_desktop(system: &Bus) -> Option<Option<bool>> {
@@ -157,6 +183,8 @@ fn only_desktop(system: &Bus) -> Option<Option<bool>> {
     let one = desktops.next()?;
     desktops.next().is_none().then(|| system.get(LOGIND, one, SESSION, "LockedHint").ok())
 }
+
+pub const SILENT: &str = "the desktop doesn't say whether the screen is locked";
 
 /// GNOME or KDE was here once: then a session bus that is out of reach is no answer.
 static HERE: AtomicBool = AtomicBool::new(false);
@@ -177,8 +205,8 @@ pub fn answer() -> Option<Result<bool, &'static str>> {
         *kept = Some(Lock { saver, ..Lock::default() });
     }
     let l = kept.as_ref()?;
-    let asked = l.saver_on().is_some() && l.watch.borrow().as_ref().zip(saver).is_some_and(|(w, s)| w.ask(s).is_ok());
-    Some(asked.then(|| l.locked()).flatten().ok_or("the desktop doesn't say whether the screen is locked"))
+    let l = if l.saver.is_some() { l.ask() } else { None };
+    Some(l.ok_or(SILENT))
 }
 
 /// The screen saver that locks this desktop. GNOME starts the program behind the name only when somebody
@@ -252,6 +280,22 @@ mod tests {
         assert!(!l("true", "uint32 0"), "the screen never goes blank");
         assert!(!l("false", "uint32 300"));
         assert!(!locks(None, None));
+    }
+
+    #[test]
+    fn any_desktops_answers() {
+        for (saver, hint, want) in [
+            (None, None, None),
+            (Some(None), None, None),
+            (Some(None), Some(false), None),
+            (Some(None), Some(true), Some(true)),
+            (Some(Some(false)), None, Some(false)),
+            (Some(Some(false)), Some(true), Some(true)),
+            (Some(Some(true)), Some(false), Some(true)),
+            (None, Some(false), Some(false)),
+        ] {
+            assert_eq!(either(saver, hint), want, "{saver:?} {hint:?}");
+        }
     }
 
     #[test]

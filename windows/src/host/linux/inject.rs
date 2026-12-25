@@ -58,12 +58,18 @@ pub struct Pointing {
     bind: Bind,
     /// For `Devices::touch`.
     frame: Vec<Contact>,
-    kernel: TouchPen<Ready>,
+    /// None = not here: fingers and the pen come as a mouse.
+    kernel: Option<TouchPen<Ready>>,
 }
 
 impl Pointing {
     fn new(fingers: bool, bind: Bind, ready: Ready) -> Pointing {
-        Pointing { fingers, bind, frame: Vec::new(), kernel: TouchPen::new(ready, seat::is_ours) }
+        Pointing { fingers, bind, frame: Vec::new(), kernel: Some(TouchPen::new(ready, seat::is_ours)) }
+    }
+
+    /// Where somebody was asked for mouse and keyboard, and nothing else.
+    pub fn mouse_only() -> Pointing {
+        Pointing { fingers: false, bind: Box::new(|_| false), frame: Vec::new(), kernel: None }
     }
 
     /// Hyprland, and desktops that can't tie a device to a display.
@@ -113,11 +119,11 @@ impl PointerDevice for Pointing {
             self.frame = frame.to_vec();
             return Ok(());
         }
-        self.kernel.touch(frame)
+        self.kernel.as_mut().map_or(Ok(()), |k| k.touch(frame))
     }
 
     fn pen(&mut self, pen: &PenState) -> Result<(), String> {
-        self.kernel.pen(pen)
+        self.kernel.as_mut().map_or(Ok(()), |k| k.pen(pen))
     }
 }
 
@@ -332,6 +338,9 @@ impl InputSink for Injector {
     }
 
     fn pointer_caps(&self) -> u32 {
+        if self.pointers.device.kernel.is_none() {
+            return 0;
+        }
         // Alone, a display gets them anyway.
         let alone = || Desktop::open().is_ok_and(|(_, _, _, d)| d.outputs.iter().filter(|o| o.is_on()).count() == 1);
         let usable = if seat::can_tell() { uinput::usable() } else { Err("systemd-logind can’t be asked who is at the screen".into()) };

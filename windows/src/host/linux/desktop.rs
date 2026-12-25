@@ -80,6 +80,8 @@ fn find() -> Result<(Way, Option<String>), String> {
         Some(r) => Some(r.map(|()| Way::Kde)),
         None => bus.as_ref().ok().and_then(gnome::usable).map(|r| r.map(|()| Way::Gnome)),
     };
+    // As if the desktop had no way of its own.
+    let own = own.filter(|_| crate::util::test_hook("GLIDE_TEST_PORTAL").is_none());
     choose(own, bus.is_ok_and(|b| portal::usable(&b)))
 }
 

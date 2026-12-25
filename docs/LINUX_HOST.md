@@ -225,8 +225,11 @@ After that, [let other computers in](#let-other-computers-in) as on Omarchy.
 
 **KDE without the launcher entry, and other Wayland desktops:** there Glide uses the desktop's own question
 for sharing the screen, if it has one. When the first computer connects, somebody at this one has to choose the
-display and allow the control. Glide remembers the answer, also after a restart of the host, but the desktop can
-ask again, for example when a monitor was changed. The clipboard isn't shared there if the desktop keeps it from
+display and allow the control. Until then nothing goes in or out: no picture, input, sound, clipboard or files. The
+same holds as soon as the desktop ends the sharing. Glide remembers the answer, also after a restart of the host, but
+the desktop can ask again, for example when a monitor was changed. Fingers and a pen arrive as a mouse there, and game
+controllers don't work, because the question is only about mouse and keyboard. If the desktop doesn't say whether it
+is locked, Glide sends no sound, clipboard or files from this computer. The clipboard isn't shared there if the desktop keeps it from
 programs in the background. So that way isn't for a computer you reach while nobody is there. `glide host off`
 forgets the answer.
 

@@ -25,6 +25,7 @@ pub(crate) mod stop;
 mod theme;
 pub(crate) mod wl;
 
+use super::gate::{Allows, Gate};
 use super::screen::Screen;
 use super::session::{CursorTask, EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform};
 use crate::lock::Lock;
@@ -34,7 +35,7 @@ use crate::util::now_us;
 use desktop::Way;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_shm;
 
@@ -101,6 +102,7 @@ impl Linux {
             lock: match way {
                 Ok(Way::Gnome) => lock::Lock::new(lock::GNOME),
                 Ok(Way::Kde) => lock::Lock::new(lock::KDE),
+                Ok(Way::Portal) => lock::Lock::of_any(),
                 _ => lock::Lock::default(),
             },
             way,
@@ -112,6 +114,20 @@ impl Linux {
             displays: RefCell::default(),
             quiet: Arc::default(),
         }
+    }
+
+    /// `lock`, for this session. With the portal nothing may be taken before somebody has allowed it.
+    fn asks_lock(&self) -> Arc<dyn Fn() -> Lock + Send + Sync> {
+        if self.way != Ok(Way::Portal) {
+            return Arc::new(lock);
+        }
+        let (gate, own) = (self.gate(), Mutex::new(lock::Lock::of_any()));
+        Arc::new(move || {
+            if gate.allows() == Allows::Nothing {
+                return Lock::Locked;
+            }
+            lock_of(seat::shows_someone_else(), || Some(own.lock().unwrap_or_else(|e| e.into_inner()).ask().ok_or(lock::SILENT)))
+        })
     }
 }
 
@@ -146,29 +162,48 @@ impl Platform for Linux {
         Ok(wl::Setup::new(None)?.output.info())
     }
 
+    fn gate(&self) -> Gate {
+        if self.way != Ok(Way::Portal) {
+            return Gate::default();
+        }
+        let link = self.portal.clone();
+        Gate::new(move || link.allows())
+    }
+
     /// The desktop captures its lock screen like everything else and gives it the viewer's input. GNOME
     /// doesn't: it ends all sharing.
     fn lock_usable(&self) -> bool {
-        self.way != Ok(Way::Gnome)
+        self.way != Ok(Way::Gnome) && !self.lock.hides()
     }
 
     fn screen(&self) -> Screen {
-        let shows = screen_of(seat::shows_someone_else(), || self.lock.locked().or_else(hyprland::locked));
-        // A locked GNOME shares nothing. It has no say in the sound, so that ends here.
-        self.quiet.store(shows.locked() && !self.lock_usable(), Ordering::SeqCst);
+        let mut told = None;
+        let shows = screen_of(seat::shows_someone_else(), || {
+            told = self.lock.locked().or_else(hyprland::locked);
+            told
+        });
+        let quiet = match self.way {
+            // Also when nobody can tell.
+            Ok(Way::Portal) => shows.locked() || told.is_none(),
+            // A locked GNOME shares nothing. It has no say in the sound, so that ends here.
+            _ => shows.locked() && !self.lock_usable(),
+        };
+        self.quiet.store(quiet, Ordering::SeqCst);
         shows
     }
 
     fn lock(&self) -> crate::lock::Ask {
-        Box::new(lock)
+        let ask = self.asks_lock();
+        Box::new(move || ask())
     }
 
     fn files(&self) -> Option<Arc<dyn crate::host::files::FileDesk>> {
-        Some(Arc::new(files::Desk))
+        Some(if self.way == Ok(Way::Portal) { Arc::new(files::Asking(self.asks_lock())) } else { Arc::new(files::Desk) })
     }
 
     fn pads(&self) -> Option<Arc<dyn crate::host::pads::PadDesk>> {
-        seat::can_tell().then(|| Arc::new(crate::host::uinput::Pads(seat::is_ours)) as _)
+        // The portal's question is about mouse and keyboard only.
+        (self.way != Ok(Way::Portal) && seat::can_tell()).then(|| Arc::new(crate::host::uinput::Pads(seat::is_ours)) as _)
     }
 
     fn pipeline(&self, display: Option<u32>) -> Result<SoftwarePipeline, String> {
@@ -202,6 +237,7 @@ impl Platform for Linux {
         let contacts = match self.way {
             Ok(Way::Kde) => inject::Pointing::kde(),
             Ok(Way::Gnome) => inject::Pointing::gnome(),
+            Ok(Way::Portal) => inject::Pointing::mouse_only(),
             _ => inject::Pointing::usual(),
         };
         inject::Injector::new(self.active.clone(), out, connect, contacts)

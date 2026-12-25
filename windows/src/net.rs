@@ -67,6 +67,7 @@ struct SenderState {
     error: Mutex<Option<String>>,
     /// Managed session: which plaintexts may be sent (`cloud::perms`); unset = everything.
     filter: std::sync::OnceLock<crate::cloud::perms::PlainFilter>,
+    gate: std::sync::OnceLock<crate::host::gate::Gate>,
 }
 
 impl Sender {
@@ -88,6 +89,7 @@ impl Sender {
                 epoch: Instant::now(),
                 error: Mutex::new(None),
                 filter: std::sync::OnceLock::new(),
+                gate: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -98,6 +100,11 @@ impl Sender {
         let _ = self.state.filter.set(f);
     }
 
+    /// As `set_filter`, for what somebody at this computer has to allow first.
+    pub fn set_gate(&self, g: crate::host::gate::Gate) {
+        let _ = self.state.gate.set(g);
+    }
+
     fn write_locked(&self, g: &mut SenderInner, pt: &[u8]) -> std::io::Result<()> {
         if self.is_closed() {
             return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "connection closed"));
@@ -105,6 +112,9 @@ impl Sender {
         if self.state.filter.get().is_some_and(|f| !f(pt)) {
             // Not allowed in this (managed) session: nothing is written, the connection stays up.
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "not allowed in this session"));
+        }
+        if self.state.gate.get().is_some_and(|g| !g.lets_out(pt)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "nobody at this computer has allowed it"));
         }
         // Seal under the lock so record order on the wire == counter order.
         g.sealer.seal_into(pt, &mut g.scratch);

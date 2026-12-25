@@ -40,6 +40,7 @@ pub mod displays;
 pub mod evdev;
 pub mod files;
 pub mod fit;
+pub mod gate;
 pub mod hdr;
 pub mod input;
 pub mod pads;

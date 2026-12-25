@@ -3,9 +3,11 @@
 
 use super::{clipboard, gnome_clipboard};
 use crate::host::files::{FileDesk, OnClipboard};
+use crate::lock::Lock;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct Desk;
 
@@ -31,6 +33,23 @@ impl FileDesk for Desk {
 
     fn locked(&self) -> bool {
         super::lock().is_locked("files")
+    }
+}
+
+/// The same on a desktop that asks somebody first. The question also covers the lock.
+pub struct Asking(pub Arc<dyn Fn() -> Lock + Send + Sync>);
+
+impl FileDesk for Asking {
+    fn download_dir(&self, configured: Option<&str>) -> PathBuf {
+        Desk.download_dir(configured)
+    }
+
+    fn copied(&self) -> Result<OnClipboard, String> {
+        Desk.copied()
+    }
+
+    fn locked(&self) -> bool {
+        (self.0)().is_locked("files")
     }
 }
 

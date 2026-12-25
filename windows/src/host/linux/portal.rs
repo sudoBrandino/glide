@@ -8,6 +8,7 @@ use super::inject::{Devices, Scroll, NOTCH};
 use super::wl::{Desktop, Output};
 use super::{gnome, lock, stop, Source};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
+use crate::host::gate::Allows;
 use crate::host::log;
 use crate::host::session::OutputInfo;
 use crate::host::trust::config_dir;
@@ -53,6 +54,10 @@ struct Session {
     size: Option<(i32, i32)>,
     at: Option<(i32, i32)>,
     ended: Arc<AtomicBool>,
+    /// The portal itself is gone, and the session with it.
+    gone: Arc<AtomicBool>,
+    /// Mouse and keyboard too.
+    control: bool,
     /// The desktop as it was, for `was_stopped`.
     displays: Option<Vec<OutputInfo>>,
     saw: Option<lock::Saw>,
@@ -86,19 +91,26 @@ impl Session {
             remember(t);
         }
         let allowed = started.get("devices").and_then(|v| v.0.as_u64()).unwrap_or(0) as u32;
-        if allowed & DEVICES != DEVICES {
-            log("desktop: mouse and keyboard were not allowed at this computer");
+        let control = allowed & DEVICES == DEVICES;
+        if !control {
+            log("desktop: mouse and keyboard were not allowed at this computer: others can only watch");
         }
         let (node, size, at) = started.get("streams").and_then(|v| stream(&v.0)).ok_or("no display was chosen")?;
         let ended = Arc::new(AtomicBool::new(false));
         let e = ended.clone();
         a.bus.on(NAME, Some(&path), SESSION, "Closed", move |(): (), _| e.store(true, Ordering::SeqCst))?;
+        let gone = Arc::new(AtomicBool::new(false));
+        let g = gone.clone();
+        const DBUS: &str = "org.freedesktop.DBus";
+        a.bus.on(DBUS, None, DBUS, "NameOwnerChanged", move |(name, _, _): (String, String, String), _| {
+            g.fetch_or(name == NAME, Ordering::SeqCst);
+        })?;
         let saw = lock::Saw::new();
         a.bus.read()?;
         if !ended.load(Ordering::SeqCst) {
             saw.iter().for_each(lock::Saw::begin);
         }
-        Ok(Session { bus: a.bus, path, node, size, at, ended, displays: displays(), saw })
+        Ok(Session { bus: a.bus, path, node, size, at, ended, gone, control, displays: displays(), saw })
     }
 
     /// The desktop ended it, and not because it locked, went dark or got other displays: somebody at this
@@ -110,6 +122,9 @@ impl Session {
 
     fn check(&self) -> Result<(), String> {
         self.bus.read()?;
+        if self.gone.load(Ordering::SeqCst) {
+            return Err("the desktop's portal ended".into());
+        }
         if self.ended.load(Ordering::SeqCst) { Err("the desktop ended the screen sharing".into()) } else { Ok(()) }
     }
 }
@@ -241,13 +256,18 @@ impl Link {
 
     fn session(self: &Arc<Self>) -> Result<Arc<Session>, String> {
         let mut st = self.state();
-        if let State::Allowed(s) = &*st {
-            if s.check().is_err() {
-                if s.was_stopped() {
-                    stop::stop();
-                }
-                *st = State::New;
+        let over = match &*st {
+            State::Allowed(s) if s.check().is_err() => Some(s.clone()),
+            _ => None,
+        };
+        if let Some(s) = over {
+            *st = State::New;
+            // Not while others wait for `allows`.
+            drop(st);
+            if s.was_stopped() {
+                stop::stop();
             }
+            st = self.state();
         }
         stop::check()?;
         if let State::New = *st {
@@ -270,6 +290,14 @@ impl Link {
                 _ if Instant::now() >= end => return Err("waiting for somebody at this computer to allow it".into()),
                 _ => st = self.1.wait_timeout(st, end.saturating_duration_since(Instant::now())).unwrap_or_else(PoisonError::into_inner).0,
             }
+        }
+    }
+
+    /// For the session's `Gate`.
+    pub fn allows(&self) -> Allows {
+        match &*self.state() {
+            State::Allowed(s) if s.check().is_ok() => if s.control { Allows::Everything } else { Allows::ToWatch },
+            _ => Allows::Nothing,
         }
     }
 

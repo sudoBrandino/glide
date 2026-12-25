@@ -45,7 +45,22 @@ question, and the log says why.
 - **Pens:** neither desktop's interface has them, so they use the kernel's device, once the user allowed it. KWin can
   be told which display it belongs to (`outputName` of the device on its D-Bus). GNOME can't, so with several
   displays the pen isn't offered there, and the viewer sends a mouse.
-- **Controllers** are the kernel's on every desktop.
+- **Controllers** are the kernel's on both.
+- **With the portal** there is none of that: its question is about mouse and keyboard, so fingers and pens come as a
+  mouse, and there are no controllers.
+
+## The portal's question
+
+Until somebody at the computer has answered, and as soon as the portal ends what they allowed, nothing goes in or out of
+the session. One gate decides that for every message (`host/gate.rs`): what the viewer sends passes it before anything
+is done with it, what goes to the viewer passes it before it is encrypted. A short list gets through a closed one: what
+the connection itself needs, and what only ends or declines something. A message that isn't on the list waits, so a new
+feature is covered without doing anything for it. What was copied before the answer isn't sent later by
+itself. Whoever
+allows only the picture gets what a view-only session is.
+
+These desktops needn't say when they are locked. Glide asks the screen saver of GNOME and KDE and systemd. Without an
+answer the computer counts as locked for its sound, clipboard and files.
 
 ## Stopped at the computer
 
