@@ -128,6 +128,8 @@ counts for one second. How it is put together:
 | `consent.exe` | the normal desktop, for a second | the desktop. Windows can be set to show prompts there, and then they belong to the ordinary Glide |
 | locked | the sign-in screen | the lock screen, with a picture |
 | locked | the normal desktop | the lock screen with its clock, no picture |
+| locked | a screen saver's desktop | the same. A key ends the saver |
+| nothing | a screen saver's desktop, and Windows asks for a password after it | the same: Windows locks the PC as soon as the saver ends |
 | locked or `consent.exe` | a program that isn't expected there, or the service can't confirm it | closed, without a picture |
 | nothing, but the policy forbids the feature | mustn't run | the desktop, on the service's look alone |
 
@@ -140,7 +142,7 @@ Where the policy forbids the feature, no helper may run, and "unknown" would blo
 Only an administrator can set it.
 *(CI in stage 2.)*
 
-**A locked session never counts as the desktop**, whatever the helper sees: Windows draws the lock screen's
+**A locked session never counts as the desktop**, whatever the helper sees: Windows can draw the lock screen's
 clock on the normal desktop. If the broker reported the desktop then, the first keys of a password typed at
 the clock would go through the ordinary Glide.
 
@@ -240,9 +242,9 @@ and pass them on later: signs of life to keep the PC unlocked, or a password wit
 - It sees when each sealed message passes and how large it is. From that it can estimate how long a password
   is and the rhythm in which it was typed.
 - On the real desktop it can always draw a false lock screen, as it can for someone sitting at the PC. The lock frame
-  helps to tell them apart, and set-up says to type a password only inside it. But a frame can be drawn as well, so
-  nothing here relies on a missing one. Before the feature is offered, the real frame also gets a sign that is chosen
-  at set-up and that only the viewer knows.
+  helps to tell them apart, and set-up says to type a password only inside it. A frame can be drawn as well, but not the
+  two words in the real one: the viewer chose them at set-up, and no other computer gets to know them. That helps only
+  someone who looks for them, so nothing here relies on it.
 
 ## Who checks what
 
@@ -396,7 +398,7 @@ What else the lock screen offers:
 | Network | use it only if `LogonUI.exe` draws it |
 | Accessibility: Magnifier, Narrator, on-screen keyboard | open the menu with a click, but nothing in it. They are programs of their own: picture and input stop while one has a window there. Someone who needs them at the PC keeps them, and the Mac waits |
 | "I forgot my PIN" | the link itself, but nothing in the window it opens, if that is another program |
-| Lock picture (clock) before the password field | seen in a VM with Windows Server 2025: it is on the *normal* desktop, and `LockApp.exe` runs. The user's programs can open that desktop, so the ordinary Glide takes it for the desktop. `Winlogon` is up for up to a second while Windows locks, and again from the password field on. The broker must not report the desktop then: a locked session never counts as one. The Mac gets past it with `ShowSignIn` ([Getting past the clock](#stage-2-in-parts)). *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
+| Lock picture (clock) before the password field | seen in a VM with Windows Server 2025: it is on the *normal* desktop, and `LockApp.exe` runs. The user's programs can open that desktop, so the ordinary Glide takes it for the desktop. `Winlogon` is up for up to a second while Windows locks, and again from the password field on. The broker must not report the desktop then: a locked session never counts as one. The Mac gets past it with `ShowSignIn` ([Getting past the clock](#stage-2-in-parts)). On a machine with Windows 11 in CI, `LogonUI.exe` drew it on `Winlogon`: there it is shown like the password field, and any key gets past it. *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
 
 Rule for all of them: a window that isn't `LogonUI.exe`'s gets neither picture nor input.
 
@@ -432,8 +434,9 @@ it says so instead of showing an empty one. While they are off it says only that
   - A thread of the window does nothing but look, about every 10 ms, and what it has seen counts before the next key or click.
     Any program can keep all processors busy with threads of the highest ordinary priority, and show its copy just then. A
     thread with that same priority then waits up to 200 ms each time, and one with a normal priority for seconds. So the thread
-    has a real-time priority, which only administrators can give: at most 26 ms between two looks, whatever ran beside it
-    *(measured on Server 2022 and 2025)*. More than 100 ms count like something else on the screen. While the codes are
+    has a real-time priority, which only administrators can give: at most 26 ms between two looks with the programs that ran beside it
+    *(measured on Server 2022 and 2025)*. More than 60 ms count like something else on the screen, and so do several times
+    of more than 35 ms if they come to more than 200 ms within ten seconds. While the codes are
     compared, the attempt goes on then, but no other one may follow it.
   - **While the codes are compared,** the helper has to see `Winlogon` before the window is back. If it saw anything else
     before that, or for more than a second after it, or nobody could tell for ten seconds, set-up is over. If the window can
@@ -1108,15 +1111,19 @@ Left for the later parts by the security review of 2.3:
   right after a try. So a Mac that is allowed to unlock can still lock the account for ten minutes on purpose. To see
   that, the service has to ask Windows for its own count. For Microsoft and domain accounts that may not be there to
   read, so there has to be another way as well, such as only a few such clicks in ten minutes.
-- **Before a release:** a Mac that connects while a screen saver with a password runs. The screen is unknown then, so
-  the Mac sees and does nothing until somebody at the PC ends it.
+- **A screen saver** has a desktop of its own, where the helper isn't. If the PC is locked, or Windows asks for a
+  password after the saver, the Mac gets the lock screen's clock (`reason` 5), and `ShowSignIn` ends the saver: the same
+  small program presses the same key, on the saver's desktop. If the clock comes after it, a second key press brings up
+  the field, as at the PC. A saver that asks for no password changes nothing. Whether it asks is read from the user's
+  settings and the policy; if that can't be read, it counts as asking. What is pressed while the saver has the input
+  can't be in the password field, so it makes no viewer wait. *(VM with Windows Server 2025.)*
 - **Stage 3, on a real PC:** how fast Windows 11 draws the empty field, and how late its time for Glide's keys can be.
   Whether it counts Ctrl+Alt+Del from a service as input: the two servers don't, and if it does, the next viewer waits a
   minute for nothing.
   And whether the moving face of Windows Hello ever lets two pictures be equal: if not, the next viewer gets none.
 
 **Getting past the clock** belongs to 2.2. The password field appears after any key press, and that press
-holds no secret. The clock is on the normal desktop, so the helper doesn't serve it. The Mac asks with
+holds no secret. Where the clock is on the normal desktop, the helper doesn't serve it. The Mac asks with
 `ShowSignIn` ([PROTOCOL.md §10.4](../PROTOCOL.md)), which has no content. The service then runs a small program
 with the user's own rights that presses one fixed key, only while the session is locked. That is how it already
 locks.

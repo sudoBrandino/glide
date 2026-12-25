@@ -3318,10 +3318,13 @@ Viewer → broker:
 sent, and the pointer can't reach them. If the window moves to another display, or its display changes size
 or rotation, the prompt number changes.
 
-**The clock.** A locked PC first shows a clock, and the sign-in field only after a key press. Windows draws the
-clock on the normal desktop, where the user's programs can draw too, so there is no picture of it and no input
-for it. The PC shows the clock when Windows says that the session is locked and the helper sees that the desktop
-with the input isn't `Winlogon`. Names of programs say nothing here, because any program can have them. If either
+**The clock.** A locked PC first shows a clock, and the sign-in field only after a key press. If Windows draws
+the clock on the normal desktop, where the user's programs can draw too, there is no picture of it and no input
+for it. If Windows draws it on its protected desktop, it is shown like the sign-in field. The PC shows the clock
+when Windows says that the session is locked and the helper sees that the desktop with the input isn't `Winlogon`.
+Names of programs say nothing here, because any program can have them. A screen saver counts as the clock while the
+session is locked, and also before that if Windows asks for a password after it: no key may reach the normal desktop
+then. Here `ShowSignIn` ends the saver, and the clock or the sign-in field comes after it. If any of this
 is unknown, `reason` is 0. A policy that forbids the lock screen comes before the clock (`reason` 2), and so does a
 viewer that may not use the lock screen (1). Otherwise `reason` says what is possible:
 
@@ -3392,7 +3395,8 @@ as normal video. So with a stored broker key:
   new outer session, no `SecureCaps`, any AuthResult, a changed broker key.
 - While normal input is blocked, the viewer also announces no clipboard contents and no copied files, and
   doesn't do it later: only what is copied after that counts. Someone may copy a password while a prompt is
-  up. File transfers that already run go on, and so does everything else in the session, except the microphone (§14 rule 2).
+  up. The same goes for the viewer's sessions with other computers, until *Continue without it* is offered in this
+  one. File transfers that already run go on, and so does everything else in the session, except the microphone (§14 rule 2).
 - Nothing that a message from another computer causes takes the keyboard meanwhile: no question, no alert, no window
   that comes to the front. That holds for the viewer's other sessions as well while somebody types in this one. It waits
   until the screen is gone, and is dropped if it doesn't apply any more. What the person chooses at the viewer themselves
@@ -3422,7 +3426,11 @@ How the viewer shows it:
 - *Forget* (§10.2) ends all of this for that PC. Without a stored key, §3.7 applies unchanged.
 
 The lock frame is drawn for pictures from the inner connection only. The PC's name in it is the one from the set-up, in
-a place of its own, and shortened. If the inner connection ends while something was typed that no Enter sent off, the
+a place of its own, and shortened. Before both stand two words that the viewer chose by chance at the set-up. It keeps
+them with the broker's key, shows them only there and in the set-up, and never sends or logs them: a program on the PC
+can draw the frame in the ordinary picture, but not the words. If nothing else fits beside them, they stay.
+While such a picture takes the keys, no other program on the viewer's computer may read them, if its system can do that
+(macOS: secure event input). If the inner connection ends while something was typed that no Enter sent off, the
 viewer says so when the screen is back: its field is empty then.
 
 **The quiet pause** is 1 second in a row in which no key and no button is down on the viewer's computer. A
