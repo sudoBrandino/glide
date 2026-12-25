@@ -31,7 +31,7 @@ source. No account.
 >
 > YOURS ALONE
 > • Your computer, your device. No account, and nobody in between can look in
-> • Every connection is encrypted from end to end. You pair once by comparing six digits
+> • Every connection is encrypted from end to end. You pair once with six digits
 > • No tracking, no ads, no data collected
 > • The clipboard is only used when you tap Paste or Copy
 >

@@ -29,7 +29,7 @@ public protocol LinkSound: AnyObject {
     func end()
 }
 
-/// Both screens show the code; the user compares them.
+/// A Mac shows the code, too, and the user compares them; a PC and a Linux computer ask for it.
 public struct PairingPrompt: Equatable, Sendable {
     public var code: String
     public var theirs: String

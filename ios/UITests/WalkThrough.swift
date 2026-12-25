@@ -136,8 +136,8 @@ final class WalkThrough: XCTestCase {
         let code = app.staticTexts["pairing-code"]
         guard code.waitForExistence(timeout: 60) else { return XCTFail("no pairing code") }
         shot("pairing-dark")
-        spoken("pairing", ["Yes, the same", "No"])
-        let match = app.buttons["Yes, the same"]
+        spoken("pairing", [isPad ? "Yes, the same" : "Yes, they match", "No"])
+        let match = app.buttons["pairing-yes"]
         for _ in 0..<20 where !match.isEnabled { pause(0.5) }
         match.tap()
         // The first time the bar is open, and slides into its handle.
@@ -437,7 +437,7 @@ final class WalkThrough: XCTestCase {
         XCTAssert(address.isHittable, "the field is above the keyboard")
         address.typeText(Self.env["HOST"] ?? "127.0.0.1:7520")
         app.navigationBars.buttons["Connect"].tap()
-        let match = app.buttons["Yes, the same"]
+        let match = app.buttons["pairing-yes"]
         guard match.waitForExistence(timeout: 30) else { return XCTFail("no pairing code") }
         shot("large-pairing")
         pause(1.5)

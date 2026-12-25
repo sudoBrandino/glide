@@ -38,8 +38,9 @@ The Mac's `ViewerSession` holds connection, window and menus in one class. The a
 
 - iOS 17 and later. The identity key is made on the device and kept in the Keychain, for this device only
   (never in a backup or iCloud). The pins and saved computers are in `viewer.json`, as on the Mac.
-- Pairing is the usual one: both screens show six digits, both sides confirm. The digits fill the screen, with one
-  question under them. *Yes, the same* can be chosen after a second. *No* is the default.
+- Pairing is the usual one: this screen shows six digits. A PC and a Linux computer ask for them, a Mac shows the same
+  ones; the question says which. Both sides confirm. The digits fill the screen. *Yes* can be chosen after a second,
+  and *No* is the default.
 - A changed host key stops the connection, as on the Mac.
 - Nobody has to say which system the other computer has. An address without a port tries the ports of all three
   (`PortFinder`: Windows 7421, Linux 7422, Mac 7420), and the first answer that counts becomes the connection.

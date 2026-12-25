@@ -124,7 +124,7 @@ struct StatusPage: View {
         .confirmationDialog("Pair with \(model.state.label) again?", isPresented: $asksToPairAgain, titleVisibility: .visible) {
             Button("Forget the Old Key and Pair", role: .destructive) { model.link.pairAnew() }
         } message: {
-            Text("Only do this if you know why the key changed, for example because Glide was installed again there. Compare the six digits carefully.")
+            Text("Only do this if you know why the key changed, for example because Glide was installed again there. Check the six digits carefully.")
         }
     }
 
@@ -213,13 +213,13 @@ struct PairingPage: View {
             HStack(spacing: 12) {
                 RoundButton(title: "Cancel", symbol: "xmark") { model.close() }
                 ProgressView()
-                Text("Now confirm it on \(model.state.host.theOther).").font(.body).foregroundStyle(Theme.faint)
+                Text(AppModel.shared.words.pairingWaits(for: model.state.host)).font(.body).foregroundStyle(Theme.faint)
                 Spacer()
             }
         } else {
             (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
                 Button(words.no) { model.link.confirmPairing(false) }.buttonStyle(PillButton(isBlue: false, fills: true)).keyboardShortcut(.defaultAction)
-                Button(words.yes) { model.link.confirmPairing(true) }.buttonStyle(PillButton(fills: true)).disabled(!ready)
+                Button(words.yes) { model.link.confirmPairing(true) }.buttonStyle(PillButton(fills: true)).disabled(!ready).accessibilityIdentifier("pairing-yes")
             }
         }
     }

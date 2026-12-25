@@ -683,9 +683,19 @@ final class ComputerTests: XCTestCase {
             XCTAssertFalse(w.fit(ViewerStatusText.authResult(code, host: "Box", type: .windows)).lowercased().contains("this mac"))
         }
         XCTAssertFalse(w.fit(ViewerStatusText.refused(status: GlideHandshake.statusRateLimited, version: 2, host: "Box")).contains("Mac"))
-        // A Linux computer shows no digits to compare.
-        XCTAssertTrue(w.pairing("Box", type: .linux).title.contains("Type"))
-        for t in [HostType.mac, .windows, .unknown] { XCTAssertEqual(w.pairing("Box", type: t).yes, "Yes, the same") }
+        // A PC and a Linux computer show no digits to compare: they ask for them.
+        for t in [HostType.windows, .linux] {
+            XCTAssertEqual(w.pairing("Box", type: t).title, "Type these digits on Box. Were they accepted?")
+            XCTAssertEqual(w.pairing("Box", type: t).yes, "Yes, accepted")
+            XCTAssertTrue(w.pairingWaits(for: t).contains("type"))
+            XCTAssertTrue(w.start(on: t).last!.text.contains("type six digits there"))
+        }
+        XCTAssertEqual(w.pairing("Box", type: .mac).title, "Does Box show these digits?")
+        XCTAssertFalse(w.pairingWaits(for: .mac).contains("type"))
+        XCTAssertTrue(w.start(on: .mac).last!.text.contains("compare"))
+        // Not known yet: both.
+        let both = w.pairing("Box", type: .unknown).title
+        XCTAssertTrue(both.contains("Type these digits") && both.contains("shows the same"))
     }
 
     func testThePageSaysTheLikelyCause() {

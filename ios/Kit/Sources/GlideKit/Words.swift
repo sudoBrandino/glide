@@ -19,10 +19,10 @@ public struct DeviceWords: Equatable, Sendable {
     /// Before a computer is taken out of the list. `twin`: another entry for the same one.
     public func removing(twin: String?) -> String {
         if let twin { return "“\(twin)” is the same computer. It stays, and stays paired." }
-        return "This \(device) also forgets its key, for every address it was reached at. To connect again, you compare the six digits again."
+        return "This \(device) also forgets its key, for every address it was reached at. To connect again, you pair again with six digits."
     }
 
-    public var unpairing: String { "This \(device) forgets its key, for every address it was reached at. To connect again, you compare the six digits again." }
+    public var unpairing: String { "This \(device) forgets its key, for every address it was reached at. To connect again, you pair again with six digits." }
 
     /// Nothing answers.
     public func unreachable(_ target: ViewerTarget, type: HostType) -> String {
@@ -41,19 +41,29 @@ public struct DeviceWords: Equatable, Sendable {
         "iOS doesn't let Glide reach devices in your network. Allow it in Settings → Apps → Glide → Local Network."
     }
 
-    /// The pairing prompt. A Linux computer asks for the digits; the others show them, too.
+    /// The pairing prompt. A PC and a Linux computer ask for the digits and never show them; a Mac shows them, too.
     public func pairing(_ label: String, type: HostType) -> (title: String, yes: String, no: String) {
         switch type {
-        case .linux: return ("Type these digits on \(label). Were they accepted?", "Yes, accepted", "No")
-        case .mac, .windows: return ("Does \(label) show these digits?", "Yes, the same", "No")
-        case .unknown: return ("Does \(label) show these digits? If it asks for them, type them there.", "Yes, the same", "No")
+        case .windows, .linux: return ("Type these digits on \(label). Were they accepted?", "Yes, accepted", "No")
+        case .mac: return ("Does \(label) show these digits?", "Yes, the same", "No")
+        case .unknown: return ("Type these digits on \(label), or check that it shows the same ones. Do they match?", "Yes, they match", "No")
+        }
+    }
+
+    /// Confirmed here, not there yet.
+    public func pairingWaits(for type: HostType) -> String {
+        switch type {
+        case .windows, .linux: return "Now type the digits on \(type.theOther)."
+        case .mac: return "Now confirm it on the Mac."
+        case .unknown: return "Now confirm it on the other computer, or type the digits there."
         }
     }
 
     /// What to do on a computer before it shows up here.
     public func start(on type: HostType) -> [(title: String, text: String)] {
         let install = ("Install Glide there", "It is free: getglide.dev")
-        let then = ("Come back here", "The computer shows up by itself if it is in the same network. Then you compare six digits, once.")
+        let then = ("Come back here", "The computer shows up by itself if it is in the same network. Then "
+            + (type == .mac ? "you compare six digits, once." : "you type six digits there, once."))
         switch type {
         case .mac:
             return [install, ("Allow it to be controlled", "Glide → Settings → This Computer: turn on “Allow this computer to be controlled”."), ("Start pairing", "Glide → Pair New Viewer…"), then]
