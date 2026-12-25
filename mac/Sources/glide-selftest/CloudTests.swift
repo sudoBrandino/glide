@@ -438,7 +438,7 @@ func permissionTests() {
           && ManagedPermissions.viewerMaySend(.audioEnable(false), toHost) && ManagedPermissions.viewerMaySend(.audioEnable(false), .full),
           "permissions: viewer send directions (AudioEnable(true) needs audio; turning it off is always fine, like Windows)")
     check(!ManagedPermissions.viewerAccepts(.clipboard(clip), toHost) && ManagedPermissions.viewerAccepts(.clipboard(clip), toViewer)
-          && !ManagedPermissions.viewerAccepts(.audioFrame(seq: 1, captureTimeUs: 0, pcm: Data()), toHost)
+          && !ManagedPermissions.viewerAccepts(.audioFrame(seq: 1, captureTimeUs: 0, data: Data()), toHost)
           && !ManagedPermissions.viewerAccepts(.file(.offer(id: 0x8000_0001, totalBytes: 1, files: [])), toHost)
           && ManagedPermissions.viewerAccepts(.pong(clientTimeUs: 1, hostTimeUs: 2), .none),
           "permissions: viewer receive directions")
@@ -455,9 +455,16 @@ func permissionTests() {
           && !ManagedPermissions.viewerAccepts(.file(.answer(id: 1, status: 0, detail: "")), toViewer)
           && !ManagedPermissions.hostAccepts(.file(.chunk(id: 0x8000_0002, index: 0, offset: 0, data: Data())), toHost),
           "permissions: file messages judged by the transfer id's host bit; declines always go")
-    check(ManagedPermissions.hostMaySend(.audioConfig(.off), toHost) && !ManagedPermissions.hostMaySend(.audioFrame(seq: 1, captureTimeUs: 0, pcm: Data()), toHost)
+    check(ManagedPermissions.hostMaySend(.audioConfig(.off), toHost) && !ManagedPermissions.hostMaySend(.audioFrame(seq: 1, captureTimeUs: 0, data: Data()), toHost)
           && !ManagedPermissions.hostMaySend(.clipboard(clip), toHost) && ManagedPermissions.hostMaySend(.clipboard(clip), toViewer),
           "permissions: the host filters what it sends")
+    let voice = ClientMessage.sound(.micFrame(seq: 0, captureTimeUs: 0, data: Data()))
+    check(ManagedPermissions.viewerMaySend(.sound(.codec(2)), .full) && !ManagedPermissions.viewerMaySend(.sound(.codec(2)), toHost)
+          && ManagedPermissions.hostMaySend(.sound(.caps(.opus)), .full) && !ManagedPermissions.hostMaySend(.sound(.caps(.opus)), toHost)
+          && !ManagedPermissions.viewerMaySend(voice, .full) && !ManagedPermissions.hostAccepts(voice, .full)
+          && !ManagedPermissions.viewerAccepts(.sound(.micState(.on)), .full)
+          && ManagedPermissions.viewerCaps([.audioPCM, .audioOpus, .microphone], .full) == [.audioPCM, .audioOpus],
+          "permissions: the codec follows audio; no microphone in a managed session")
     let caps: CodecCaps = [.hevc420, .h264, .clipboard, .files, .audioPCM]
     check(ManagedPermissions.viewerCaps(caps, .none) == [.hevc420, .h264] && ManagedPermissions.viewerCaps(caps, .full) == caps
           && ManagedPermissions.viewerCaps(caps, CloudPermissions(control: false, clipboard: .toHost, files: .toViewer, audio: false)) == [.hevc420, .h264, .files],

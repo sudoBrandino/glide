@@ -2,46 +2,6 @@ import AudioToolbox
 import CoreMedia
 import Foundation
 
-/// Audio wire codecs (docs/PROTOCOL.md §3.2).
-public enum AudioCodec: UInt8, Sendable {
-    case off = 0
-    case pcmS16 = 1
-    case opus = 2  // reserved
-}
-
-/// `AudioConfig` (0x60) body.
-public struct AudioConfig: Equatable, Sendable {
-    public var codec: AudioCodec
-    public var sampleRate: UInt32
-    public var channels: UInt8
-    /// Nominal samples per channel per AudioFrame (informational).
-    public var frameSamples: UInt16
-
-    public init(codec: AudioCodec, sampleRate: UInt32, channels: UInt8, frameSamples: UInt16) {
-        self.codec = codec; self.sampleRate = sampleRate; self.channels = channels; self.frameSamples = frameSamples
-    }
-
-    public static let off = AudioConfig(codec: .off, sampleRate: 0, channels: 0, frameSamples: 0)
-
-    func write(_ w: inout ByteWriter) {
-        w.u8(codec.rawValue); w.u32(sampleRate); w.u8(channels); w.u16(frameSamples)
-    }
-
-    static func read(_ r: inout ByteReader) throws -> AudioConfig {
-        let c = AudioCodec(rawValue: try r.u8()) ?? .off
-        return AudioConfig(codec: c, sampleRate: try r.u32(), channels: try r.u8(), frameSamples: try r.u16())
-    }
-}
-
-/// One wire AudioFrame's worth of audio (before the sequence number is assigned).
-public struct AudioPacket: Equatable, Sendable {
-    /// Host monotonic µs of the packet's first sample.
-    public let captureUs: UInt64
-    /// Interleaved s16le.
-    public let pcm: Data
-    public let frames: Int
-}
-
 public enum AudioPCMError: Error, CustomStringConvertible {
     case noFormat
     case unsupported(String)

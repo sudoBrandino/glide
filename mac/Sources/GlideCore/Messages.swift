@@ -29,7 +29,7 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let clipboard = CodecCaps(rawValue: 1 << 8)
     /// Viewer plays PCM s16le audio (§3.2).
     public static let audioPCM = CodecCaps(rawValue: 1 << 9)
-    /// Reserved: Opus audio.
+    /// Also codec 2, Opus (§3.2); only together with `audioPCM`.
     public static let audioOpus = CodecCaps(rawValue: 1 << 10)
     /// File transfer, both directions (§6).
     public static let files = CodecCaps(rawValue: 1 << 11)
@@ -61,6 +61,8 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let gamepads = CodecCaps(rawValue: 1 << 26)
     /// Touch and pen (§3.10). Set together with `inputExt`.
     public static let pointerInput = CodecCaps(rawValue: 1 << 28)
+    /// The viewer has a microphone that programs on the host could use (§14).
+    public static let microphone = CodecCaps(rawValue: 1 << 27)
 }
 
 /// InputCaps flags (PROTOCOL.md §3.6): which input-extension messages the host accepts.
@@ -631,6 +633,8 @@ public enum ClientMessage {
     case filesHello(version: UInt16, flags: UInt32, name: String)
     /// §13 (0xE8–0xEF), only to a host that sent StreamCaps.
     case stream(StreamMessage)
+    /// §3.2 (AudioCodec, after SoundCaps) and §14 (MicConfig, MicFrame).
+    case sound(SoundMessage)
 
     /// Whether it presses, moves or types something on the host. Every case is named, so that a new message
     /// can't be left out (§10.5: none of these while a secure screen is up). `releaseAll` isn't one: it only
@@ -639,7 +643,7 @@ public enum ClientMessage {
         switch self {
         case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .pad: return true
         case .hello, .releaseAll, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .clipboard, .clipboardSwitch, .audioEnable, .pairConfirm, .file,
-             .latencyEnable, .latencyReport, .setDisplayPreference, .selectDisplay, .securityKey, .usb, .udp, .awayServer, .folder, .filesHello, .powerCommand, .privacySwitch: return false
+             .latencyEnable, .latencyReport, .setDisplayPreference, .selectDisplay, .securityKey, .usb, .udp, .awayServer, .folder, .filesHello, .powerCommand, .privacySwitch, .sound: return false
         // Input for another display (§13) is input too.
         case let .stream(.data(_, inner)): return (try? ClientMessage.decode(inner))?.isInput ?? true
         case .stream: return false
@@ -662,6 +666,7 @@ public enum ClientMessage {
             w.u8(0xF6); w.u16(version); w.u32(flags); w.str(name)
             return w.data
         case let .stream(m): return m.encoded
+        case let .sound(m): return m.encoded
         case let .clipboard(c):
             var w = ByteWriter(capacity: 1 + c.encodedSize)
             w.u8(0x50); c.write(&w)
@@ -775,6 +780,7 @@ public enum ClientMessage {
         case 0xF0...0xF5: return .folder(try FolderMessage.read(type: t, &r))
         case 0xF6: return .filesHello(version: try r.u16(), flags: try r.u32(), name: try r.str())
         case StreamMessage.types: return .stream(try StreamMessage.decode(d, from: .viewer))
+        case SoundMessage.fromViewer: return .sound(try SoundMessage.read(type: t, &r))
         case 0x80: return .latencyEnable(flags: try r.u8())
         case 0x82:
             let n = try r.u16(), f = try r.u8()
@@ -948,8 +954,8 @@ public enum HostMessage {
     /// `formats`: ClipboardData.capsText | capsPNG; `maxBytes`: largest payload the host accepts.
     case clipboardCaps(formats: UInt32, maxBytes: UInt32)
     case audioConfig(AudioConfig)
-    /// `pcm`: interleaved s16le samples (codec 1).
-    case audioFrame(seq: UInt32, captureTimeUs: UInt64, pcm: Data)
+    /// `data`: interleaved s16le samples (codec 1) or an Opus packet (codec 2).
+    case audioFrame(seq: UInt32, captureTimeUs: UInt64, data: Data)
     case file(FileMessage)
     /// §3.4, only after the viewer's LatencyEnable.
     case frameTiming(FrameTiming)
@@ -986,6 +992,8 @@ public enum HostMessage {
     case powerResult(action: UInt8, status: UInt8)
     /// `reason`: a `PrivacyReason`.
     case privacyState(on: Bool, reason: UInt8)
+    /// §3.2 (SoundCaps, only to viewers with caps bit 10 or 27) and §14 (MicState).
+    case sound(SoundMessage)
 
     public var encoded: Data {
         switch self {
@@ -1003,9 +1011,9 @@ public enum HostMessage {
             }
             w.bytes(data)
             return w.data
-        case let .audioFrame(seq, t, pcm):
-            var w = ByteWriter(capacity: 13 + pcm.count)
-            w.u8(0x61); w.u32(seq); w.u64(t); w.bytes(pcm)
+        case let .audioFrame(seq, t, data):
+            var w = ByteWriter(capacity: 13 + data.count)
+            w.u8(0x61); w.u32(seq); w.u64(t); w.bytes(data)
             return w.data
         case let .file(m):
             return m.encoded
@@ -1018,6 +1026,8 @@ public enum HostMessage {
         case let .folder(m):
             return m.encoded
         case let .stream(m):
+            return m.encoded
+        case let .sound(m):
             return m.encoded
         case let .cursorPos(x, y, vis):
             var w = ByteWriter(capacity: 10); w.u8(0x41); w.f32(x); w.f32(y); w.u8(vis ? 1 : 0); return w.data
@@ -1104,7 +1114,7 @@ public enum HostMessage {
         case 0x50: return .clipboard(try ClipboardData.read(&r))
         case 0x51: return .clipboardCaps(formats: try r.u32(), maxBytes: try r.u32())
         case 0x60: return .audioConfig(try AudioConfig.read(&r))
-        case 0x61: return .audioFrame(seq: try r.u32(), captureTimeUs: try r.u64(), pcm: r.restSlice())
+        case 0x61: return .audioFrame(seq: try r.u32(), captureTimeUs: try r.u64(), data: r.restSlice())
         case 0x70...0x7F: return .file(try FileMessage.read(type: t, &r))
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
@@ -1115,6 +1125,7 @@ public enum HostMessage {
         case 0xD8...0xDD: return .pad(try PadMessage.decode(d))
         case 0xF0...0xF5: return .folder(try FolderMessage.read(type: t, &r))
         case StreamMessage.types: return .stream(try StreamMessage.decode(d, from: .host))
+        case 0xE0, 0xE4: return .sound(try SoundMessage.read(type: t, &r))
         case 0x81: return .frameTiming(try FrameTiming.read(&r))
         case 0x05: return .displayInfo(preference: try r.u8(), modeW: try r.u16(), modeH: try r.u16(), hidpi: try r.u8() != 0)
         case 0x06:

@@ -232,6 +232,21 @@ private final class TestBar {
         #expect(!c.visible && !c.needsTimer)
     }
 
+    /// The microphone's sign stays, and the pointer on it brings the whole bar.
+    @Test func theSignStays() {
+        let b = TestBar()
+        b.bar.kept = true
+        #expect(b.visible && b.bar.small && b.hit(700, 10) && !b.needsTimer)
+        _ = b.move(720, 20, 0)
+        #expect(b.visible && !b.bar.small)
+        _ = b.move(720, 300, 1)
+        _ = b.tick(2.5)
+        #expect(b.visible && b.bar.small)
+        b.bar.kept = false
+        #expect(!b.visible)
+        #expect(TestBar(pinned: true).bar.small == false)
+    }
+
     @Test func theNotchCountsAsTheEdge() {
         #expect(ConnectionBar.revealZone(width: 1500, top: 32) == CGRect(x: 500, y: 0, width: 500, height: 36))
     }

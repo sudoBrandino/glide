@@ -944,6 +944,8 @@ final class Session: @unchecked Sendable {
             peerLog("session \(id): viewer \(on ? "unmuted" : "muted") audio")
             audio?.setEnabled(on)
             if audio != nil { HostStatus.shared.audio(id: id, on ? "on" : "muted") }
+        case let .sound(.codec(c)): audio?.want(codec: c)
+        case .sound: break  // a microphone, which this Mac never offered to take (§14)
         case let .clipboard(c): clipboard?.apply(c)
         case let .clipboardSwitch(on):
             guard on <= 1, let c = clipboard, c.switches, c.turn(on: on == 1) else { return }
@@ -1151,6 +1153,8 @@ final class Session: @unchecked Sendable {
                 if caps.contains(.udpVideo) { self.channel.queue.async { [weak self] in self?.video.offerUdp() } }
                 // Only to viewers with caps bits 13 and 29 (PROTOCOL.md §13), before the first DisplayList.
                 if self.streams != nil { self.send(.stream(.caps(max: SessionStreams.maxExtra))) }
+                // Only to viewers with caps bits 9 and 10 (PROTOCOL.md §3.2), after the other caps.
+                if caps.contains([.audioPCM, .audioOpus]), !self.audioOff { self.send(.sound(.caps(.opus))) }
                 if self.audioOff { self.send(.audioConfig(.off)) }
                 self.audio?.arm()
                 self.helloSent = true
@@ -1305,11 +1309,10 @@ final class Session: @unchecked Sendable {
             return
         }
         let a = AudioPipeline()
-        a.onConfig = { [weak self] cfg in
-            log("audio: -> \(cfg.codec) \(cfg.sampleRate) Hz \(cfg.channels) ch, \(cfg.frameSamples) samples/frame")
-            self?.send(.audioConfig(cfg))
+        a.send = { [weak self] m in
+            if case let .audioConfig(cfg) = m { log("audio: -> \(cfg.codec) \(cfg.sampleRate) Hz \(cfg.channels) ch, \(cfg.frameSamples) samples/frame") }
+            self?.send(m)
         }
-        a.onFrame = { [weak self] seq, us, pcm in self?.send(.audioFrame(seq: seq, captureTimeUs: us, pcm: pcm)) }
         // Audio is tiny; drop it only when the backlog is far past the video limit.
         a.canSend = { [weak self] in (self?.channel.bytesInFlight ?? 0) < maxInFlight * 2 }
         p.audio = a

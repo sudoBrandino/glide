@@ -9,6 +9,8 @@ import Foundation
 //   something in the PC's top corners doesn't bring it up. Not during a drag.
 // - Stays while the pointer is on it (or just beside it) or its menu is open; hides `hideAfter`
 //   once the pointer has left. Pinned: always shown.
+// - While this Mac's microphone is on for the other computer (`kept`), a small bar with only that sign
+//   stays when the rest goes; the pointer on it brings the whole bar back.
 
 public struct ConnectionBar: Equatable, Sendable {
     public static let revealHeight: CGFloat = 4
@@ -16,6 +18,8 @@ public struct ConnectionBar: Equatable, Sendable {
     static let margin: CGFloat = 6
 
     public var pinned = false
+    /// This Mac's microphone is on for the other computer: its sign has to stay in view.
+    public var kept = false
     private var shown = false
     /// Its menu is open.
     private var held = false
@@ -23,7 +27,10 @@ public struct ConnectionBar: Equatable, Sendable {
 
     public init(pinned: Bool = false) { self.pinned = pinned }
 
-    public var visible: Bool { pinned || shown || held }
+    public var visible: Bool { !small || kept }
+
+    /// Only the sign is there, not the whole bar. The pointer on it brings the bar.
+    public var small: Bool { !(pinned || shown || held) }
 
     /// The timer only needs to run while something can still change.
     public var needsTimer: Bool { hideAt != nil }

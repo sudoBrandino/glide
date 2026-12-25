@@ -233,6 +233,7 @@ final class SessionWindow: NSObject, VideoViewInput {
         card.onAction = { [weak self] a in self?.owner?.cardAction(a) }
         card.onClick = { [weak self] in self?.owner?.cardClicked() }
         titlebarButton.onClick = { [weak self] v in self?.showControls(under: v) }
+        titlebarButton.onMicrophone = { [weak self] in self?.owner?.perform(.toggleMicrophone, in: self) }
         barView.perform = { [weak self] c in self?.owner?.perform(c, in: self) }
         barView.onMenu = { [weak self] v in self?.showControls(under: v) }
         pill.onClick = { [weak self] in self?.owner?.setKeyboardReleased(false) }
@@ -294,8 +295,16 @@ final class SessionWindow: NSObject, VideoViewInput {
 
     /// Draws the bar's contents and the stats overlay (`stats` nil = it is off).
     func render(_ menu: @autoclosure () -> SessionMenuState, delay: String, stats: SessionStats?) {
-        if !barView.isHidden || bar.visible { barView.render(menu(), delay: delay) }
+        if !barView.isHidden || bar.visible { barView.render(menu(), delay: delay, small: bar.small) }
         statsView.render(stats)
+    }
+
+    /// This Mac's microphone is on for the other computer, and whether a program there listens; nil: off (PROTOCOL.md §14).
+    func showMicrophone(_ sign: Bool?, other: String) {
+        titlebarButton.setMicrophone(sign, other: other)
+        guard bar.kept != (sign != nil) else { return }
+        bar.kept = sign != nil
+        barChanged()
     }
 
     var isSeen: Bool { owner?.countsAsSeen == true || window.occlusionState.contains(.visible) }
@@ -371,9 +380,9 @@ final class SessionWindow: NSObject, VideoViewInput {
     /// The bar is a full-screen control; a window has the title bar's button.
     func barChanged() {
         let up = isFullScreen && bar.visible
-        if up, let owner { barView.render(owner.menuState(for: self), delay: owner.rttText) }
         barView.setVisible(up)
-        let below = up ? ConnectionBarView.height : 0
+        if up, let owner { barView.render(owner.menuState(for: self), delay: owner.rttText, small: bar.small) }
+        let below = up ? ConnectionBarView.height(small: bar.small) : 0
         pillTop.constant = Self.pillInset + below
         toastAtTop.constant = Self.toastInset + below
         guard isFullScreen, bar.needsTimer else {
@@ -398,10 +407,10 @@ final class SessionWindow: NSObject, VideoViewInput {
 
     func pointerSeen(at p: NSPoint?, dragging: Bool) -> Bool {
         guard isFullScreen else { return false }
-        let was = (bar.visible, bar.needsTimer)
+        let was = (bar.visible, bar.small, bar.needsTimer)
         bar.pointer(p, width: video.bounds.width, top: video.safeAreaInsets.top, bar: barFrame, dragging: dragging,
                     now: ProcessInfo.processInfo.systemUptime)
-        if (bar.visible, bar.needsTimer) != was { barChanged() }
+        if (bar.visible, bar.small, bar.needsTimer) != was { barChanged() }
         return p.map(isOverControls) ?? false
     }
 

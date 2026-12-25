@@ -158,6 +158,8 @@ jobs:
           cmp "$RUNNER_TEMP/s.json" docs/sk-vectors.json
           python3 tools/mock_host.py --usb-vectors "$RUNNER_TEMP/u.json"      # §8 USB messages + USB/IP stream checks
           cmp "$RUNNER_TEMP/u.json" docs/usb-vectors.json
+          python3 tools/glide_sound.py --vectors "$RUNNER_TEMP/a.json"       # §3.2, §14 sound and microphone messages
+          cmp "$RUNNER_TEMP/a.json" docs/sound-vectors.json
           python3 tools/glide_udp.py --vectors "$RUNNER_TEMP/p.json"         # §9 UDP video path
           cmp "$RUNNER_TEMP/p.json" docs/udp-vectors.json
           python3 tools/glide_pads.py --vectors "$RUNNER_TEMP/g.json"        # §3.10 touch and pen, §11 game controllers

@@ -465,7 +465,7 @@ func audioTests() throws {
     if case let .audioConfig(c) = try HostMessage.decode(Data(hex: "600180bb000002e001")!) { check(c == cfg, "AudioConfig decode") } else { check(false, "AudioConfig decode") }
     let pcm = Data(hex: "0100ffffff7f0080")!
     let frameHex = "610700000040420f00000000000100ffffff7f0080"
-    check(HostMessage.audioFrame(seq: 7, captureTimeUs: 1_000_000, pcm: pcm).encoded.hex == frameHex, "AudioFrame encoding")
+    check(HostMessage.audioFrame(seq: 7, captureTimeUs: 1_000_000, data: pcm).encoded.hex == frameHex, "AudioFrame encoding")
     if case let .audioFrame(seq, t, p) = try HostMessage.decode(Data(hex: frameHex)!) {
         check(seq == 7 && t == 1_000_000 && s16le(p) == [1, -1, 32767, -32768], "AudioFrame decode")
     } else { check(false, "AudioFrame decode") }

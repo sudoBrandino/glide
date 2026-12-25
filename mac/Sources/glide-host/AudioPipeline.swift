@@ -5,18 +5,18 @@ import GlideCore
 
 /// System audio -> wire (docs/PROTOCOL.md §3.2). Rides on VideoPipeline's base SCStream (one
 /// capture stream; `capturesAudio` + an `.audio` output on its own queue), converts each SCK
-/// buffer to s16le and splits it into ≤10 ms AudioFrames, sent immediately.
+/// buffer to s16le and splits it into pieces of ≤10 ms, which `HostSound` sends at once: as PCM, or as
+/// Opus when the viewer asks for it.
 ///
-/// Priority: audio is ~1.5 Mbit/s and never waits for video; it is only dropped when the
+/// Priority: audio is at most ~1.5 Mbit/s and never waits for video; it is only dropped when the
 /// connection backlog is far past the video backpressure limit (`canSend`).
 final class AudioPipeline: NSObject, SCStreamOutput, @unchecked Sendable {
     static let sampleRate = 48_000
     static let channels = 2
 
-    /// Called on `queue` before the first frame and whenever the format changes (or after re-enable).
-    var onConfig: ((AudioConfig) -> Void)?
-    /// Called on `queue` per AudioFrame.
-    var onFrame: ((_ seq: UInt32, _ captureUs: UInt64, _ pcm: Data) -> Void)?
+    /// To the viewer, called on `queue`: an AudioConfig before the first frame and whenever the format changes
+    /// (or after re-enable), and the AudioFrames.
+    var send: ((HostMessage) -> Void)?
     /// False when the network backlog is so large that audio should be dropped.
     var canSend: () -> Bool = { true }
 
@@ -26,8 +26,9 @@ final class AudioPipeline: NSObject, SCStreamOutput, @unchecked Sendable {
     private var enabled = true
     /// Nothing may be sent before the session's ServerHello (the viewer requires it first).
     private var armed = false
-    private var sentConfig: AudioConfig?
-    private var seq: UInt32 = 0
+    private lazy var sound = HostSound(send: { [weak self] in self?.send?($0) }, log: { log($0) })
+    private var lastPieceUs: UInt64 = 0
+    private var willFlush = false
     private var loggedFormat = false
     private var errorLogs = 0
     private var stats = Stats()
@@ -57,8 +58,8 @@ final class AudioPipeline: NSObject, SCStreamOutput, @unchecked Sendable {
     /// AudioEnable from the viewer. Re-enabling re-sends AudioConfig before the next frame.
     func setEnabled(_ on: Bool) {
         queue.async {
-            if on && !self.enabled {
-                self.sentConfig = nil
+            if on != self.enabled {
+                self.sound.restart()
                 // Muted buffers are skipped before packetize/noteStats; start a fresh stats window
                 // so the mute gap doesn't count as a delivery gap.
                 self.stats = Stats()
@@ -66,6 +67,9 @@ final class AudioPipeline: NSObject, SCStreamOutput, @unchecked Sendable {
             self.enabled = on
         }
     }
+
+    /// AudioCodec from the viewer (§3.2).
+    func want(codec: UInt8) { queue.async { self.sound.want(codec: codec) } }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, armed, enabled, sb.isValid else { return }
@@ -82,14 +86,26 @@ final class AudioPipeline: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         noteStats(now: now, frames: n, cfg: cfg, firstUs: packets.first?.captureUs)
         guard !packets.isEmpty else { return }
-        if sentConfig != cfg {
-            sentConfig = cfg
-            onConfig?(cfg)
-        }
         for p in packets {
-            let s = seq
-            seq &+= 1
-            if canSend() { onFrame?(s, p.captureUs, p.pcm) } else { stats.dropped += 1 }
+            if canSend() {
+                sound.piece(p, rate: cfg.sampleRate, channels: cfg.channels, now: now)
+            } else {
+                sound.drop()
+                stats.dropped += 1
+            }
+        }
+        lastPieceUs = now
+        flushLater()
+    }
+
+    /// Nothing more was captured for a moment: the end of the sound mustn't wait in the encoder.
+    private func flushLater() {
+        guard sound.isWaiting, !willFlush else { return }
+        willFlush = true
+        queue.asyncAfter(deadline: .now() + .microseconds(Int(HostSound.flushAfterUs))) { [weak self] in
+            guard let self else { return }
+            self.willFlush = false
+            if hostTimeMicros() >= self.lastPieceUs + HostSound.flushAfterUs { self.sound.flush() } else { self.flushLater() }
         }
     }
 

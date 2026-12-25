@@ -66,7 +66,8 @@ public struct SessionStats: Equatable, Sendable {
 
     public enum Sound: Equatable, Sendable {
         case muted, quiet
-        case playing(bufferMs: Double, dropouts: Int)
+        /// `silentMs` and `bridgedMs`: how long nothing could be heard in all, and what was covered up.
+        case playing(bufferMs: Double, dropouts: Int, silentMs: Double = 0, bridgedMs: Double = 0)
     }
 
     public init(computer: String) { self.computer = computer }
@@ -85,7 +86,7 @@ public struct SessionStats: Equatable, Sendable {
         case nil: break
         case .muted: out.append("sound muted (\(ShortcutBindings.label(.mute)))")
         case .quiet: out.append("sound: nothing playing")
-        case let .playing(ms, dropouts): out.append(String(format: "sound %.0f ms buffer   dropouts %d", ms, dropouts))
+        case let .playing(ms, dropouts, _, _): out.append(String(format: "sound %.0f ms buffer   dropouts %d", ms, dropouts))
         }
         if keyboardReleased { out.append("keyboard released (\(ShortcutBindings.label(.releaseKeyboard)))") }
         return out

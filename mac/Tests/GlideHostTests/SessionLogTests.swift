@@ -48,7 +48,7 @@ import Testing
         let l = SessionLog(), t0 = 100 * Self.second
         l.start(atUs: t0)
         l.pong(clientUs: t0, hostUs: t0 + 500, nowUs: t0 + 1000)
-        func state(_ bytes: UInt64) -> SessionLog.State { .init(bytes: bytes, video: Self.video, rttMs: 1.04, sound: .playing(bufferMs: 40.4, dropouts: 1)) }
+        func state(_ bytes: UInt64) -> SessionLog.State { .init(bytes: bytes, video: Self.video, rttMs: 1.04, sound: .playing(bufferMs: 40.4, dropouts: 1, silentMs: 290, bridgedMs: 110)) }
         l.videoPath(udp: true, atUs: t0)
         Self.play(l, from: t0, 1200, fps: 120)
         l.keyframeRequested()
@@ -57,7 +57,7 @@ import Testing
         #expect(l.periodIfDue(atUs: t0 + 60 * Self.second, state(75_000_000)) ==
             "session 1 min 0 s: UDP, 2560x1440 HEVC 4:2:0, 20.0 fps shown of 20.0 received, 120 while moving, 10.0 Mbps; "
             + "delay p50/p95 ms: total 15.2/15.2, pc+net 11.9/11.9, queue 0.2/0.2, decode 3.0/3.0, rtt 1.0; "
-            + "UDP frames lost 2, keyframe requests 1 + 1 over UDP, decode errors 0; sound 40 ms, dropouts 1")
+            + "UDP frames lost 2, keyframe requests 1 + 1 over UDP, decode errors 0; sound 40 ms, dropouts 1 (0.3 s silent, 0.1 s bridged)")
         l.videoPath(udp: false, atUs: t0 + 60 * Self.second)
         l.decodeFailed()
         let end = t0 + 240 * Self.second

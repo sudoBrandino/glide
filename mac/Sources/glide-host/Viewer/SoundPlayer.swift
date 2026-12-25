@@ -6,14 +6,15 @@ import GlideCore
 /// moves it along when another output is chosen, and converts to the output's rate. The output only
 /// runs while there is something to hear (`ViewerSound.outputRate`).
 final class SoundPlayer: @unchecked Sendable {
-    /// Guards `sound`, `running`, `starting`, `changing`. The audio thread takes it too: hold it only briefly.
-    private let lock: UnsafeMutablePointer<os_unfair_lock>
+    /// Guards `sound` (apart from its buffer) and `changing`. Taken before `lock`, never after it.
+    private let state = NSLock()
     private let sound: ViewerSound
+    private var changing = false
+    /// Guards `sound.buffer` and `running`. The audio thread takes it too: hold it only briefly, and never while
+    /// decoding.
+    private let lock: UnsafeMutablePointer<os_unfair_lock>
     /// The rate the output runs at; nil = stopped.
     private var running: UInt32?
-    /// The output was started, but hasn't asked for sound yet.
-    private var starting = false
-    private var changing = false
 
     /// Starting and stopping the output can take a while.
     private let queue = DispatchQueue(label: "glide.viewer.sound", qos: .userInteractive)
@@ -24,9 +25,16 @@ final class SoundPlayer: @unchecked Sendable {
     private var lastError = ""
 
     init(muted: Bool) {
-        sound = ViewerSound(muted: muted)
-        lock = .allocate(capacity: 1)
+        let lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
         lock.initialize(to: os_unfair_lock())
+        self.lock = lock
+        // To try one codec: GLIDE_AUDIO_CODEC=pcm or opus. Otherwise the connection decides.
+        let only: [String: GlideCore.AudioCodec] = ["pcm": .pcmS16, "opus": .opus]
+        sound = ViewerSound(muted: muted, only: ProcessInfo.processInfo.environment["GLIDE_AUDIO_CODEC"].flatMap { only[$0] }) { body in
+            os_unfair_lock_lock(lock)
+            body()
+            os_unfair_lock_unlock(lock)
+        }
     }
 
     deinit { lock.deallocate() }
@@ -38,26 +46,38 @@ final class SoundPlayer: @unchecked Sendable {
     }
 
     /// The other computer sends sound.
-    var offered: Bool { locked { sound.offered } }
+    var offered: Bool { state.withLock { sound.offered } }
 
-    /// For the stats overlay: what is waiting to be played, and how often it ran out; nil while nothing plays.
-    var status: (bufferMs: Double, dropouts: Int)? {
-        locked { running == nil ? nil : (sound.buffer.levelMs, sound.buffer.stats.underruns) }
+    /// For the stats overlay and the log; nil while nothing plays.
+    var status: SessionStats.Sound? {
+        locked {
+            guard running != nil else { return nil }
+            let s = sound.buffer.stats
+            return .playing(bufferMs: sound.buffer.levelMs, dropouts: s.underruns, silentMs: s.underrunMs, bridgedMs: s.bridgedMs)
+        }
+    }
+
+    func caps(_ c: SoundCaps) { state.withLock { sound.caps(c) } }
+
+    /// After a Pong: the codec to ask the other computer for, if that changes.
+    func codec(rttMs: Double) -> GlideCore.AudioCodec? {  // (AudioToolbox has one, too)
+        let now = hostTimeMicros()
+        return state.withLock { sound.codec(rttMs: rttMs, now: now) }
     }
 
     func config(_ c: AudioConfig) {
-        locked { sound.config(c) }
+        state.withLock { sound.config(c) }
         update()
     }
 
-    func frame(seq: UInt32, captureUs: UInt64, pcm: Data) {
+    func frame(seq: UInt32, captureUs: UInt64, data: Data) {
         let now = hostTimeMicros()
-        locked { sound.frame(seq: seq, captureUs: captureUs, pcm: pcm, now: now) }
+        state.withLock { sound.frame(seq: seq, captureUs: captureUs, data: data, now: now) }
         update()
     }
 
     func setMuted(_ on: Bool) {
-        locked { sound.setMuted(on) }
+        state.withLock { sound.setMuted(on) }
         update()
     }
 
@@ -65,8 +85,8 @@ final class SoundPlayer: @unchecked Sendable {
     /// when the other computer goes quiet, and an output that didn't start is tried again.
     func update() {
         let now = hostTimeMicros()
-        let needed: Bool = locked {
-            guard !changing, sound.outputRate(now: now) != running else { return false }
+        let needed: Bool = state.withLock {
+            guard !changing, sound.outputRate(now: now) != locked({ running }) else { return false }
             changing = true
             return true
         }
@@ -83,7 +103,7 @@ final class SoundPlayer: @unchecked Sendable {
 
     private func apply() {
         let now = hostTimeMicros()
-        let want = locked { sound.outputRate(now: now) }
+        let want = state.withLock { sound.outputRate(now: now) }
         if want == nil || want != unitRate { close() }
         if let want, !ended, unit == nil {
             if let error = open(rate: want) {
@@ -91,13 +111,13 @@ final class SoundPlayer: @unchecked Sendable {
                 if error != lastError { viewerLog("sound: \(error)") }
                 lastError = error
                 // Not again with every frame.
-                queue.asyncAfter(deadline: .now() + 1) { self.locked { self.changing = false } }
+                queue.asyncAfter(deadline: .now() + 1) { self.state.withLock { self.changing = false } }
                 return
             }
             lastError = ""
             viewerLog("sound: playing at \(want) Hz")
         }
-        locked { changing = false }
+        state.withLock { changing = false }
     }
 
     private func close() {
@@ -139,7 +159,7 @@ final class SoundPlayer: @unchecked Sendable {
         guard st == noErr else { return "the sound output refused the callback (\(st))" }
         st = AudioUnitInitialize(u)
         guard st == noErr else { return "the sound output didn't initialize (\(st))" }
-        locked { (running, starting) = (rate, true) }
+        locked { running = rate }
         st = AudioOutputUnitStart(u)
         guard st == noErr else { return "the sound output didn't start (\(st))" }
         return nil
@@ -149,11 +169,7 @@ final class SoundPlayer: @unchecked Sendable {
     private func render(_ out: UnsafeMutablePointer<Float>, frames n: Int) {
         os_unfair_lock_lock(lock)
         if sound.buffer.rate == running {
-            if starting {  // what came until now would only be delay
-                sound.buffer.trimToTarget()
-                starting = false
-            }
-            sound.buffer.pull(out, frames: n)
+            sound.buffer.pull(out, frames: n, nowUs: hostTimeMicros())
         } else {  // a new stream at another rate: this output is about to go
             out.update(repeating: 0, count: n * 2)
         }

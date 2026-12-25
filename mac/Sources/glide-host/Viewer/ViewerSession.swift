@@ -159,6 +159,8 @@ final class ViewerSession: NSObject, KeySink {
     private var mode: StreamMode = .fast
     /// One for each connection.
     private var sound: SoundPlayer?
+    /// This Mac's, for programs on the other computer (§14); nil in a managed session. One for each connection.
+    private var microphone: ViewerMicrophone?
     private var muted: Bool
     private var clip: ViewerClipboard
     private var clipSecrets: Bool
@@ -461,6 +463,8 @@ final class ViewerSession: NSObject, KeySink {
         s.keyboardReleased = keyboardReleased
         s.statsShown = statsShown
         s.muted = soundMuted
+        s.microphone = phase == .streaming ? microphone?.isOn : nil
+        s.microphoneSign = microphone?.sign
         s.clipboard = clip.checked(streaming: phase == .streaming, allowed: clipboardAllowed)
         s.files = phase == .streaming ? files?.state : nil
         if PromisedDrop.isBusy(self) { s.files?.busy = true }
@@ -484,6 +488,7 @@ final class ViewerSession: NSObject, KeySink {
         switch c {
         case .toggleStats: toggleStats()
         case .toggleMute: toggleMute()
+        case .toggleMicrophone: microphone?.toggle()
         case .toggleFullScreen: toggleFullScreen()
         case .toggleKeyboard: setKeyboardReleased(!keyboardReleased)
         case .toggleRelativeMouse: toggleRelativeMouse()
@@ -641,6 +646,35 @@ final class ViewerSession: NSObject, KeySink {
         clipSync = nil
     }
 
+    // MARK: Microphone (PROTOCOL.md §14)
+
+    private func makeMicrophone(_ ch: SecureChannel) -> ViewerMicrophone {
+        var backlog = LinkBacklog(targetUs: 300_000)
+        var awake: NSObjectProtocol?
+        return ViewerMicrophone(other: { [weak self] in self?.hostType.theOther ?? HostType.unknown.theOther }, hooks: .init(
+            allowed: MicrophoneInput.allowed,
+            open: { hear, failed in try MicrophoneInput(hear: hear, failed: failed) },
+            send: { [weak ch] m in ch?.send(m.encoded) },
+            canSend: { [weak ch] in
+                guard let ch else { return false }
+                let unacked = ch.socketUnackedBytes
+                backlog.sample(nowUs: hostTimeMicros(), processedTotal: ch.bytesProcessedTotal, unacked: unacked)
+                return !backlog.backedUp(pending: unacked + ch.bytesInFlight)
+            },
+            locked: { ScreenLock.answer },
+            awake: { on in
+                if let a = awake { ProcessInfo.processInfo.endActivity(a) }
+                // Without App Nap. The Mac may still go to sleep.
+                awake = on ? ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "The microphone is on for another computer") : nil
+            },
+            changed: { [weak self] news in self?.microphoneChanged(news) }), log: { viewerLog($0) })
+    }
+
+    private func microphoneChanged(_ news: String?) {
+        if let news { toast.show(news, seconds: 4) }
+        renderControls()
+    }
+
     // MARK: Files (PROTOCOL.md §6)
 
     /// The transfers of one connection. Video, sound and input go first: a chunk is only sent while
@@ -792,12 +826,15 @@ final class ViewerSession: NSObject, KeySink {
 
     private var soundState: SessionStats.Sound? {
         guard soundOffered else { return nil }
-        return muted ? .muted : sound?.status.map { .playing(bufferMs: $0.bufferMs, dropouts: $0.dropouts) } ?? .quiet
+        return muted ? .muted : sound?.status ?? .quiet
     }
 
     /// Draws every window's bar and stats overlay.
     private func renderControls() {
-        for w in windows { w.render(menuState(for: w), delay: rttText, stats: statsShown ? stats(of: w) : nil) }
+        for w in windows {
+            w.showMicrophone(microphone?.sign, other: hostType.theOther)
+            w.render(menuState(for: w), delay: rttText, stats: statsShown ? stats(of: w) : nil)
+        }
     }
 
     private func stats(of w: SessionWindow) -> SessionStats {
@@ -1190,6 +1227,8 @@ final class ViewerSession: NSObject, KeySink {
         let sound = SoundPlayer(muted: muted)
         self.sound?.end()
         self.sound = sound
+        microphone?.end()
+        microphone = cloud == nil && MicrophoneInput.usable ? makeMicrophone(ch) : nil
         files?.stop(lost: true)
         let files = filesOn ? makeFiles(ch) : nil
         self.files = files
@@ -1325,6 +1364,7 @@ final class ViewerSession: NSObject, KeySink {
         if SecureScreensRelease.offers(managed: cloud != nil) {
             do {
                 let s = try SecureSession(identity: identity, name: Host.current().localizedName ?? "Mac", pcKey: hostKey, address: target.pinKey, owner: self)
+                microphone?.setBlocked(!s.isNormalOpen)
                 main.feed?.gate.setBlocked(!s.isNormalOpen)  // before the first picture; a stream that opens later asks (`startFeed`)
                 secure = s
             } catch {
@@ -1335,7 +1375,8 @@ final class ViewerSession: NSObject, KeySink {
         }
         tellTurns()
         main.feed?.gate.openHello()
-        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: main.feed?.udp != nil, hevc: MacVideo.decodesHEVC, sharp: mode == .hybrid, managed: cloud != nil)
+        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: main.feed?.udp != nil, hevc: MacVideo.decodesHEVC, sharp: mode == .hybrid,
+                                          managed: cloud != nil, microphone: microphone != nil)
         if case .hello(let v, var caps, let w, let h, let mode, let f, let n) = hello {
             if let p = cloud?.permissions { caps = ManagedPermissions.viewerCaps(caps, p) }
             clip.hello(caps)
@@ -1405,9 +1446,9 @@ final class ViewerSession: NSObject, KeySink {
             guard gate.isStreaming else { return }
             udp?.handle(p, hostIP: ch.connection.currentPath?.remoteEndpoint.flatMap(Session.hostString))
             return
-        case let .audioFrame(seq, captureUs, pcm):
+        case let .audioFrame(seq, captureUs, data):
             guard gate.isStreaming else { return }
-            sound.frame(seq: seq, captureUs: captureUs, pcm: pcm)
+            sound.frame(seq: seq, captureUs: captureUs, data: data)
             return
         case let .file(f):
             guard gate.isStreaming else { return }
@@ -1416,6 +1457,9 @@ final class ViewerSession: NSObject, KeySink {
         case let .audioConfig(c):
             guard gate.isStreaming else { return }
             sound.config(c)  // before the frames that follow it; the main thread hears of it too
+        case let .sound(.caps(c)):
+            guard gate.isStreaming else { return }
+            sound.caps(c)
         case let .serverHello(_, _, cfg):
             // Before ClientHello (during pairing) a ServerHello is a protocol violation: drop the
             // connection rather than configure the stream.
@@ -1555,8 +1599,11 @@ final class ViewerSession: NSObject, KeySink {
             if ProcessInfo.processInfo.systemUptime - streamStart >= 10 { backoff.reset() }
             let now = hostTimeMicros()
             if now >= c {
-                rttMs = Double(now - c) / 1000
-                rttText = String(format: "%.1f ms", Double(now - c) / 1000)
+                let ms = Double(now - c) / 1000
+                rttMs = ms
+                rttText = String(format: "%.1f ms", ms)
+                // A meeting point is never near: its server carries the sound for others, too (§3.2).
+                if let codec = sound?.codec(rttMs: carrier == nil ? ms : .infinity) { send(.sound(.codec(codec.rawValue))) }
             }
             updateTitle()
         case let .cursorShape(id, w, h, hx, hy, bgra):
@@ -1648,6 +1695,9 @@ final class ViewerSession: NSObject, KeySink {
             if let words = power.privacy(on: on, reason: reason, on: hostType) { toast.show(words, seconds: 6) }
             askNotLocked()
             renderControls()
+        case let .sound(s):
+            guard phase == .streaming else { return }
+            microphone?.received(s)
         default:
             break
         }
@@ -2276,6 +2326,8 @@ final class ViewerSession: NSObject, KeySink {
         overlay.streamEnded(frameOnScreen: kept)
         sound?.end()
         sound = nil
+        microphone?.end()
+        microphone = nil
         files?.stop(lost: !left)
         files = nil
         if left { keptFiles.forget(); PromisedDrop.cancel(self) }
@@ -2757,6 +2809,7 @@ extension ViewerSession: SecureSessionOwner {
     /// For every display: while the PC shows a secure screen, none of its ordinary pictures may be used (§10.5).
     private func setBlocked(_ on: Bool) {
         for w in [main] + sides.values { w.feed?.gate.setBlocked(on) }
+        microphone?.setBlocked(on)
         guard on else { return }
         tellTurns()
         if computerAsked, powerAlert != nil {
