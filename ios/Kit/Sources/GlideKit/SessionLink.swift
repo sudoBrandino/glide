@@ -552,7 +552,7 @@ public final class SessionLink: @unchecked Sendable {
         sentSize = s
         helloSent = true
         // The Mac viewer's, without what this app has nothing for: a host then sends nothing about it.
-        let caps = ViewerHello.caps(clipboard: false, files: false, udp: udp != nil).subtracting([.streams, .power, .gamepads, .pointerInput])
+        let caps = ViewerHello.caps(clipboard: false, files: false, udp: udp != nil).subtracting([.streams, .power, .gamepads, .pointerInput, .secureScreens])
         ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: s.w), viewH: UInt16(clamping: s.h),
                                     mode: .fast, maxFps: UInt8(clamping: setup.maxFps), name: setup.deviceName).encoded)
     }
