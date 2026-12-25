@@ -223,9 +223,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         setupHint.maximumNumberOfLines = 2
         setupHint.cell?.truncatesLastVisibleLine = true
         setupHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        setupHint.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        // Takes the room that is left, also without a word in it: Connect stays at the right.
+        setupHint.setContentHuggingPriority(.init(1), for: .horizontal)
         let actions = NSStackView(views: [moreButton, setupHint, orgButton, connectButton])
         actions.orientation = .horizontal
+        actions.distribution = .fill
         actions.alignment = .centerY
         actions.spacing = 10
         actions.setCustomSpacing(14, after: setupHint)
