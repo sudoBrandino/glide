@@ -46,6 +46,8 @@ public enum SessionCommand: Hashable, Sendable {
     case nextDisplay, previousDisplay
     /// How the other computer sets its display for this session.
     case displayMode(DisplayModePreference)
+    /// Every display at once, each in a window of its own (PROTOCOL.md §13).
+    case toggleAllDisplays
     case resolution(StreamResolution)
     case frameRate(FrameRateLimit)
     case sendShortcut(PCShortcut)
@@ -153,6 +155,11 @@ public struct SessionMenuState: Equatable, Sendable {
     public var displays: ViewerDisplays?
     /// nil until the other computer said how its display is set. One that can't change it never does.
     public var hostDisplay: HostDisplay?
+    /// Every display at once (§13); nil when that isn't possible: an older Glide, or only one display.
+    public var allDisplays: Bool?
+    /// The displays that have a window then, and the one this window shows (0 = not known).
+    public var openDisplays: [UInt32] = []
+    public var windowDisplay: UInt32 = 0
     public var fullScreen = false
     public var keyboardReleased = false
     public var statsShown = false
@@ -172,7 +179,7 @@ public struct SessionMenuState: Equatable, Sendable {
     public init(computer: String, streaming: Bool) { self.computer = computer; self.streaming = streaming }
 
     /// "GAMING-PC · DELL U2723QE (2/3) · Sending 3 files, 45%" in the connection bar.
-    public var barTitle: String { [computer, displays?.barLabel, files?.progress].compactMap { $0 }.joined(separator: " · ") }
+    public var barTitle: String { [computer, displays?.barLabel(of: windowDisplay), files?.progress].compactMap { $0 }.joined(separator: " · ") }
 
     /// What the other computer probably is, until it says so (hosts before 0.9.6 never do): its saved
     /// platform, else (typed on the command line) a PC on anything but a Mac host's own port.
@@ -222,14 +229,21 @@ public enum SessionMenu {
         switch m {
         case .display:
             guard let d = s.displays, d.offersChoice else { return nil }
-            return [.command(.display(0), "Automatic (Main Display)", checked: d.selected == 0, enabled: s.streaming)]
-                + d.list.map { .command(.display($0.id), d.label($0), checked: d.selected == $0.id, enabled: s.streaming) }
-                + [.separator, .command(.nextDisplay, "Next Display", enabled: s.streaming), .command(.previousDisplay, "Previous Display", enabled: s.streaming)]
+            // With all of them: which have a window. Choosing one brings it to the front, or back.
+            let all = s.allDisplays == true
+            var out: [SessionMenuItem] = all ? [] : [.command(.display(0), "Automatic (Main Display)", checked: d.selected == 0, enabled: s.streaming)]
+            out += d.list.map { .command(.display($0.id), d.label($0), checked: all ? s.openDisplays.contains($0.id) : d.selected == $0.id, enabled: s.streaming) }
+            if let on = s.allDisplays { out += [.separator, .command(.toggleAllDisplays, "Show All Displays", checked: on, enabled: s.streaming)] }
+            return out + [.separator, .command(.nextDisplay, "Next Display", enabled: s.streaming), .command(.previousDisplay, "Previous Display", enabled: s.streaming)]
         case .displayMode:
             guard s.control, let d = s.hostDisplay else { return nil }
-            let now = d.size.map { [SessionMenuItem.info("Now: \($0)"), .separator] } ?? []
-            return now + DisplayModePreference.allCases.map {
-                .command(.displayMode($0), HostDisplay.title($0, on: s.hostType), checked: $0 == d.preference, enabled: s.streaming)
+            // §13: a PC fits its screen to this one, or shows every display as it is.
+            let ownSize = s.hostType != .mac && s.allDisplays == true
+            var top = d.size.map { [SessionMenuItem.info("Now: \($0)")] } ?? []
+            if ownSize { top.append(.info("With all displays shown, each keeps its own")) }
+            if !top.isEmpty { top.append(.separator) }
+            return top + DisplayModePreference.allCases.map {
+                .command(.displayMode($0), HostDisplay.title($0, on: s.hostType), checked: $0 == d.preference, enabled: s.streaming && !ownSize)
             }
         case .resolution:
             return StreamResolution.allCases.map { .command(.resolution($0), $0.title, checked: $0 == s.resolution) }

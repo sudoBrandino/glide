@@ -93,6 +93,11 @@ import Testing
         }
         #expect(item(.displayMode(.smooth), items)?.title == "Fits, Text at 150%")
         #expect(SessionMenu.submenu(.displayMode, state { $0.hostDisplay = smooth })?.first == .info("Now: 1920 × 1080"))
+        // Not while every display is shown; a Mac takes the choice for the one the main window shows.
+        for (host, all, can) in [(HostType.windows, true, false), (.windows, false, true), (.mac, true, true)] {
+            let m = SessionMenu.submenu(.displayMode, state { $0.hostType = host; $0.hostDisplay = smooth; $0.allDisplays = all }) ?? []
+            #expect(item(.displayMode(.crisp), m)?.enabled == can && m.contains(.info("With all displays shown, each keeps its own")) != can, "\(host) \(all)")
+        }
         // A Mac's keep their names, and a choice from a newer version checks nothing.
         let mac = SessionMenu.build(state { $0.hostType = .mac; $0.hostDisplay = HostDisplay(preference: 9, width: 0, height: 0, hidpi: true) })
         #expect(item(.displayMode(.retina), mac)?.title == "Retina (HiDPI 1:1)")
@@ -241,6 +246,43 @@ private final class TestBar {
         #expect(items[3] == .command(.display(3), "Display 3 — 2560×1440 @ 144 Hz", checked: false))
         #expect(s.barTitle == "PC · LG B (2/3)")
         #expect(SessionMenu.build(s).contains(.submenu(.display, items)))
+    }
+
+    /// Every display at once (PROTOCOL.md §13).
+    @Test func allDisplaysAreOfferedWhereTheyCanBeShown() throws {
+        let all = SessionCommand.toggleAllDisplays
+        var s = SessionMenuState(computer: "PC", streaming: true)
+        s.displays = ViewerDisplays(streamed: 1, selected: 0, list: three)
+        #expect(try #require(SessionMenu.submenu(.display, s)).contains { if case .command(all, _, _, _) = $0 { return true } else { return false } } == false)
+
+        s.allDisplays = false
+        let one = try #require(SessionMenu.submenu(.display, s))
+        #expect(one.contains(.command(all, "Show All Displays", checked: false)))
+        #expect(one.first == .command(.display(0), "Automatic (Main Display)", checked: true))
+
+        // Now the marks say which have a window, and each window names its own display.
+        s.allDisplays = true
+        s.openDisplays = [1, 3]
+        s.windowDisplay = 3
+        let items = try #require(SessionMenu.submenu(.display, s))
+        #expect(items.contains(.command(all, "Show All Displays", checked: true)))
+        #expect(items[0] == .command(.display(1), "DELL A — 2560×1440 @ 144 Hz · main", checked: true))
+        #expect(items[1] == .command(.display(2), "LG B — 2560×1440 @ 144 Hz", checked: false))
+        #expect(items[2] == .command(.display(3), "Display 3 — 2560×1440 @ 144 Hz", checked: true))
+        #expect(s.barTitle == "PC · Display 3 (3/3)")
+    }
+
+    @Test func allDisplaysAreRememberedForEachComputer() throws {
+        var c = ViewerConfig()
+        let t = ViewerTarget(host: "PC", port: 7421)
+        c.allDisplays[t.pinKey] = true
+        c.allDisplays["gone:7421"] = true
+        #expect(try JSONDecoder().decode(ViewerConfig.self, from: JSONEncoder().encode(c)) == c)
+        #expect(try JSONDecoder().decode(ViewerConfig.self, from: Data("{}".utf8)).allDisplays.isEmpty)
+        c.pinnedHosts[t.pinKey] = PinnedHostEntry(key: "", name: "PC", paired: "")
+        #expect(c.forgetRemovedDisplays() && c.allDisplays == [t.pinKey: true])
+        c.forget(t)
+        #expect(c.allDisplays.isEmpty)
     }
 
     /// Looking at another display isn't input: a view-only session has it too.

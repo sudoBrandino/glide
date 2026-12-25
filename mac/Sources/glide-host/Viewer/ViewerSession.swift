@@ -78,10 +78,10 @@ final class StreamGate: @unchecked Sendable {
     }
 }
 
-/// One viewer window connected to one host: connection, handshake and pairing (PROTOCOL.md
-/// §1–2), the stream (§3), input, and reconnecting. Everything here runs on the main thread
+/// One connection to one host and its windows (`SessionWindow`): connection, handshake and pairing
+/// (PROTOCOL.md §1–2), the stream (§3), input, and reconnecting. Everything here runs on the main thread
 /// except the channel callbacks and the decoder, which run on `net` (see `received`).
-final class ViewerSession: NSObject, VideoViewInput, KeySink {
+final class ViewerSession: NSObject, KeySink {
     enum Phase: Equatable { case idle, connecting, handshaking, pairing, authenticating, streaming, stopped }
 
     let target: ViewerTarget
@@ -107,33 +107,50 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// The host answered AuthResult 1 (it forgot us): pair again, still requiring the pinned key.
     private var repair = false
     private let wantFullscreen: Bool
-    /// Called once the window is closed.
+    /// Called once the last window is closed.
     var onEnd: (() -> Void)?
     /// The status card's "Back to Computers": show the computer list (the window closes too).
     var onBackToComputers: (() -> Void)?
 
-    let window: NSWindow
-    private let video: VideoView
-    /// The status card over the video (connecting, waiting to retry, stopped) and the "keyboard
-    /// released" pill, drawn from `overlay`.
-    private let card = SessionCardView()
-    private let pill = KeyboardReleasedPill()
+    /// The main stream's window; closed while the user only wants the other displays (§13).
+    private let main: SessionWindow
+    /// With *Show All Displays*: one for each other display, by the number `panes` gave it.
+    private var sides: [Int: SessionWindow] = [:]
+    /// Which windows there are, which streams they need, and which one is in use.
+    private var panes: ViewerPanes
+    /// The windows on screen.
+    private var windows: [SessionWindow] { (panes.mainOpen ? [main] : []) + sides.keys.sorted().compactMap { sides[$0] } }
+    private func window(of p: ViewerPanes.Pane) -> SessionWindow? {
+        if case let .side(id) = p { return sides[id] }
+        return panes.mainOpen ? main : nil
+    }
+    /// The one in use: the key window, or the last one that was.
+    private var front: SessionWindow { window(of: panes.front) ?? windows.first ?? main }
+    var window: NSWindow { front.window }
+    /// The other streams of this connection.
+    private var feeds = PictureFeeds()
     private var overlay = ViewerSessionOverlay()
+    /// Windows on their way into full screen or out of it, one after the other.
+    private struct FullScreenJob { let window: SessionWindow, on: Bool, screen: NSScreen? }
+    private var fullScreenJobs: [FullScreenJob] = []
+    private var fullScreenBusy = false, fullScreenTurn = 0
+    /// The window in use when they set out: it has the keyboard again afterwards.
+    private weak var fullScreenFront: SessionWindow?
+    /// The user closed the main window and not the session.
+    private var mainClosed = false
     /// Ticks the card's retry countdown; runs only while waiting to retry.
     private var countdownTimer: Timer?
-    /// The toast sits under the pill while the pill is up, else near the top of the safe area.
-    private let toastAtTop: NSLayoutConstraint
-    private let toastBelowPill: NSLayoutConstraint
-    /// A stream started at least once in this window (the card then says "reconnecting").
+    /// A stream started at least once in this session (the card then says "reconnecting").
     private var hasStreamed = false
     private let keys: KeyCapture
 
     private let net = DispatchQueue(label: "glide.viewer.net", qos: .userInteractive)
     private var channel: SecureChannel?
-    private(set) var decoder: PictureDecoder?
+    /// The main display's, for the tests.
+    var decoder: PictureDecoder? { main.feed?.decoder }
     /// What this connection asks for: hybrid where this Mac shows the sharp layer (PROTOCOL.md §3.1).
     private var mode: StreamMode = .fast
-    /// One for each connection, like the decoder.
+    /// One for each connection.
     private var sound: SoundPlayer?
     private var muted: Bool
     private var clip: ViewerClipboard
@@ -158,7 +175,6 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var shownTransfer: String?
     /// The files received last (Show Received Files).
     private var receivedItems: [URL] = []
-    private var gate = StreamGate()
     private var generation = 0
     private(set) var phase: Phase = .idle
     private var backoff = ReconnectBackoff()
@@ -168,18 +184,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var deadlineWork: DispatchWorkItem?
     private var closing = false
     private var streamStart = 0.0
-    private var lastAppliedSize: CGSize?
     private var pingTimer: Timer?
     private var pingTicks = 0
     /// What the toast says while the host doesn't answer.
     private var silenceWords: String?
     private var hostName = ""
-    private var config: VideoConfig?
-    private var sentViewSize: (w: Int, h: Int)?
-    /// This Mac's display as the host knows it; only one that isn't a Mac is told (§3.3).
-    private var sentScreen: ViewerScreen?
-    private var hostDisplay: HostDisplay?
-    private var lastKeyframeRequest = Date.distantPast
     private var scroll = ScrollAccumulator()
     /// Closed while input doesn't reach the PC's screen (PROTOCOL.md §3.7).
     private var inputGate = HostInputGate()
@@ -188,19 +197,25 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// The relative mouse is on (⌃⌥⇧G). `updatePointerLock` applies it.
     private var relativeMouse = false
     /// The pen of a graphics tablet (§3.10), and this Mac's game controllers (§11).
-    private var viewerPen = ViewerPen()
+    private var viewerPen = SessionPen<ViewerPanes.Pane>()
     private var penTimer: Timer?
     /// It touches on the PC.
     private var penDown = false
     private let pads: SessionPads
     /// The PC's displays, once it named them in this connection.
     private var displays: ViewerDisplays?
+    /// How the main window's display is set, and this Mac's as the host knows it: only one that isn't a Mac is told (§3.3).
+    private var hostDisplay: HostDisplay?
+    private var sentScreen: ViewerScreen?
     private var pendingPair: SecureChannel.ViewerConnected?
     private var pairConfirmed = false
     private var pairingAlert: NSAlert?
     private var cursorShapes: [UInt32: HostCursorShape] = [:]
     private var cursorBytes = 0
-    private var rttText = ""
+    /// How the other computer's pointer looks now; nil = it hasn't said.
+    private var cursor: HostCursorShape?
+    private var cursorVisible = true
+    private(set) var rttText = ""
     private var rttMs: Double?
     /// What this session shows and asks for (viewer.json; GlideApp applies changes to every session).
     private var resolution: StreamResolution
@@ -213,26 +228,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// For advice about the other computer: `.unknown` rather than a guess.
     private let knownType: HostType
     private var adviceType: HostType { hostSaysType ?? knownType }
-    private let titlebarButton = SessionTitlebarButton()
-    /// Full screen only: the bar at the top (`bar` decides when it shows).
-    private let barView = ConnectionBarView()
-    private var bar: ConnectionBar
-    private var barTimer: Timer?
-    private let pillTop: NSLayoutConstraint
-    private let statsView = SessionStatsView()
     private(set) var statsShown = false
-    private var meter = SessionMeter()
-    private var sessionLog: SessionLog?
-    /// Whether to decode while the window can't be seen.
-    private var hidden = HiddenWindow(visible: true)
-    /// For tests, where macOS may call the window covered: pictures are decoded and shown anyway.
+    /// For tests, where macOS may call the windows covered: pictures are decoded and shown anyway.
     var countsAsSeen = false
-    private var isSeen: Bool { countsAsSeen || window.occlusionState.contains(.visible) }
-    /// The UDP video path; nil when it's off, or the session is relayed by Glide Cloud.
-    private var udp: UdpViewer?
-    private var videoOnUdp = false
-    private var lastSample = SessionCounters()
-    private var rates = SessionRates()
     /// ⌃⌥⇧K: keys stay with this Mac until the user clicks the session (or the window becomes
     /// key again, or ⌃⌥⇧K once more).
     private(set) var keyboardReleased = false
@@ -241,7 +239,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// Kept until the next one: an item's action may run just after the menu has closed.
     private var controlsMenu: NSMenu?
     private var hintShown = false
-    private let toast = ToastView()
+    private var toast: ToastView { front.toast }
     /// What the toast said last about the host's screen (§3.7).
     private var screenWords: String?
     /// Commands the app carries out: windows of its own, and the settings every session shares.
@@ -273,7 +271,6 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         self.wantFullscreen = fullscreen
         resolution = settings.streamResolution
         frameRate = settings.maxFrameRate
-        bar = ConnectionBar(pinned: settings.pinConnectionBar)
         muted = settings.muteSound
         clip = ViewerClipboard(on: settings.clipboard)
         clipSecrets = settings.clipboardSecrets
@@ -284,88 +281,21 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         guessedType = SessionMenuState.guessedType(platform: platform, port: target.port, known: kind)
         keys = KeyCapture(remap: remap)
 
-        let frame = NSRect(x: 0, y: 0, width: 960, height: 540)
-        let w = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        w.title = label
-        w.collectionBehavior = [.fullScreenPrimary]
-        w.acceptsMouseMovedEvents = true
-        w.isReleasedWhenClosed = false
-        w.backgroundColor = .black
-
-        let container = NSView(frame: frame)
-        container.wantsLayer = true
-        let v = VideoView(frame: container.bounds)
-        v.autoresizingMask = [.width, .height]
-        container.addSubview(v)
-        // Above the video: the card, the pill, then the (click-through) toast.
-        card.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(card)
-        let cardWidth = card.widthAnchor.constraint(equalToConstant: 420)
-        cardWidth.priority = .defaultHigh
-        NSLayoutConstraint.activate([
-            card.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            card.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-            cardWidth,
-            card.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
-        ])
-        // Under the safe area's top: clear of the notch (and the menu bar) in full screen.
-        let safe = container.safeAreaLayoutGuide
-        statsView.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(statsView)
-        NSLayoutConstraint.activate([
-            statsView.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 12),
-            statsView.topAnchor.constraint(equalTo: safe.topAnchor, constant: 12),
-        ])
-        pillTop = pill.topAnchor.constraint(equalTo: safe.topAnchor, constant: ViewerSession.pillInset)
-        pill.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(pill)
-        NSLayoutConstraint.activate([
-            pill.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            pillTop,
-            pill.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
-        ])
-        toast.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(toast)
-        let atTop = toast.topAnchor.constraint(equalTo: safe.topAnchor, constant: ViewerSession.toastInset)
-        toastAtTop = atTop
-        toastBelowPill = toast.topAnchor.constraint(equalTo: pill.bottomAnchor, constant: 10)
-        NSLayoutConstraint.activate([
-            toast.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            atTop,
-            toast.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
-        ])
-        // On top of everything: the connection bar.
-        barView.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(barView)
-        NSLayoutConstraint.activate([
-            barView.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-            barView.topAnchor.constraint(equalTo: safe.topAnchor),
-            barView.widthAnchor.constraint(lessThanOrEqualTo: container.widthAnchor, constant: -40),
-        ])
-        w.contentView = container
-        w.addTitlebarAccessoryViewController(titlebarButton)
-        window = w
-        video = v
+        panes = ViewerPanes(on: cloud == nil && settings.allDisplays[target.pinKey] == true)
+        main = SessionWindow(pane: .main, title: label, barPinned: settings.pinConnectionBar)
         super.init()
-        window.delegate = self
-        video.input = self
         SharpSupport.shared.start()
+        main.owner = self
         keys.sink = self
         pads.note = { [weak self] text in DispatchQueue.main.async { self?.toast.show(text, seconds: 4) } }
-        card.onAction = { [weak self] a in self?.cardAction(a) }
-        titlebarButton.onClick = { [weak self] v in self?.showControls(under: v) }
-        barView.perform = { [weak self] c in self?.perform(c) }
-        barView.onMenu = { [weak self] v in self?.showControls(under: v) }
-        pill.onClick = { [weak self] in self?.setKeyboardReleased(false) }
-        pill.toolTip = "Shortcuts stay on this Mac. Click here or in the session, or press \(ShortcutBindings.label(.releaseKeyboard)), to send keys to the other computer again."
     }
 
     func start() {
         window.center()
         window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(video)
+        window.makeFirstResponder(main.video)
         NSApp.activate(ignoringOtherApps: true)
-        if wantFullscreen { window.toggleFullScreen(nil) }
+        if wantFullscreen { toggleFullScreen() }
         keys.start()
         NotificationCenter.default.addObserver(self, selector: #selector(screenParametersChanged(_:)),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -411,37 +341,20 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         applyOverlay()
     }
 
-    /// Draws `overlay`: the card, the dimmed kept frame, the pill. While the card is up the video
-    /// takes no input and shows the normal pointer, so the card's buttons can be seen and clicked
-    /// (keys aren't captured either: `capturingKeys` needs `.streaming`, so Return and Escape
-    /// reach the card's buttons).
+    /// Draws `overlay` in every window, and what a display alone has to say.
     private func applyOverlay() {
-        let cardWasVisible = !card.isHidden
-        card.render(overlay.card)
-        video.setDimmed(overlay.dimsLastFrame || overlay.dimsStoppedPicture, hold: overlay.dimsStoppedPicture)
+        for w in windows {
+            var trouble: SessionCard?
+            if case let .side(id) = w.pane, let t = panes.trouble(id, host: hostType) { trouble = .hostScreen(title: t.title, detail: t.detail) }
+            w.draw(overlay, trouble: trouble, live: panes.stream(of: w.pane) != nil)
+            // The other computer says how its pointer looks only when that changes.
+            if !panes.single, w.video.active { showCursor(in: w) }
+        }
         renderControls()
-        let pillUp = overlay.showsKeyboardPill
-        pill.setVisible(pillUp)
-        if toastBelowPill.isActive != pillUp {
-            // Deactivate first: both active at once would conflict.
-            let (off, on) = pillUp ? (toastAtTop, toastBelowPill) : (toastBelowPill, toastAtTop)
-            off.isActive = false
-            on.isActive = true
-        }
-        if overlay.card.isVisible {
-            if video.active {
-                video.active = false
-                // The PC sends its pointer's shape only when it changes: keep it for when the
-                // desktop is back.
-                if !overlay.dimsStoppedPicture { video.resetHostCursor() }
-            }
-        } else if cardWasVisible {
-            video.active = overlay.streaming
-            window.makeFirstResponder(video)
-        }
+        updatePointerLock()
     }
 
-    private func cardAction(_ a: SessionCardAction) {
+    func cardAction(_ a: SessionCardAction) {
         viewerLog("status card: \(a.title)")
         switch a {
         case .reconnectNow, .reconnect:
@@ -477,25 +390,23 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         if let p = shownTransfer { t += " — \(p)" }
         if !rttText.isEmpty { t += " — \(rttText)" }
         if keyboardReleased { t += " — keyboard released" }
-        window.title = t
+        for w in windows { w.window.title = displayName(w.pane).map { "\($0) — \(t)" } ?? t }
         renderControls()
     }
 
     // MARK: Session controls
 
-    private static let pillInset: CGFloat = 12
-    private static let toastInset: CGFloat = 24
-
-    private var isFullScreen: Bool { window.styleMask.contains(.fullScreen) }
-
-    private var menuState: SessionMenuState {
+    func menuState(for w: SessionWindow) -> SessionMenuState {
         var s = SessionMenuState(computer: hostName.isEmpty ? label : hostName, streaming: phase == .streaming)
         s.control = cloud?.permissions?.control ?? true
         s.inputReachesScreen = inputGate.isOpen
         s.hostType = hostType
         s.displays = displays
         s.hostDisplay = hostDisplay
-        s.fullScreen = isFullScreen
+        s.allDisplays = panes.possible ? panes.on : nil
+        s.openDisplays = windows.map { panes.display(of: $0.pane) }
+        s.windowDisplay = panes.single ? 0 : panes.display(of: w.pane)
+        s.fullScreen = w.isFullScreen
         s.keyboardReleased = keyboardReleased
         s.statsShown = statsShown
         s.muted = soundMuted
@@ -503,7 +414,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.files = phase == .streaming ? files?.state : nil
         if PromisedDrop.isBusy(self) { s.files?.busy = true }
         if onShowFiles == nil { s.files?.shows = false }
-        s.barPinned = bar.pinned
+        s.barPinned = w.bar.pinned
         s.mapsModifiers = keys.remap
         s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
         s.resolution = resolution
@@ -512,9 +423,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     /// One submenu for the Connection menu in the menu bar; nil when it doesn't apply here.
-    func submenuItems(_ m: SessionSubmenu) -> [SessionMenuItem]? { SessionMenu.submenu(m, menuState) }
+    func submenuItems(_ m: SessionSubmenu) -> [SessionMenuItem]? { SessionMenu.submenu(m, menuState(for: front)) }
 
-    func perform(_ c: SessionCommand) {
+    /// `w`: the window it was chosen in; nil = the one in use.
+    func perform(_ c: SessionCommand, in w: SessionWindow? = nil) {
+        if let w, windows.contains(where: { $0 === w }) { panes.focus(w.pane) }
         viewerLog("menu: \(c.logText)")
         switch c {
         case .toggleStats: toggleStats()
@@ -528,6 +441,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case .nextDisplay: stepDisplay(1)
         case .previousDisplay: stepDisplay(-1)
         case .showFiles: onShowFiles?()
+        case .toggleAllDisplays: toggleAllDisplays()
         case .sendFiles: chooseFiles()
         case .getFiles: getFiles()
         case .cancelFiles: cancelFiles()
@@ -550,34 +464,31 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         filesOn = cfg.files  // from the next connection
         udpVideo = cfg.udpVideo
         pads.turn(cfg.controllers)
-        if bar.pinned != cfg.pinConnectionBar {
-            bar.pinned = cfg.pinConnectionBar
-            if !bar.pinned { bar.reveal(now: ProcessInfo.processInfo.systemUptime) }
+        for w in [main] + sides.values {
+            if w.bar.pinned != cfg.pinConnectionBar {
+                w.bar.pinned = cfg.pinConnectionBar
+                if !w.bar.pinned { w.bar.reveal(now: ProcessInfo.processInfo.systemUptime) }
+            }
+            w.barChanged()
         }
-        barChanged()
     }
 
-    /// The Controls menu, just under the button that opened it.
-    private func showControls(under v: NSView) {
-        runMenu(at: NSPoint(x: 0, y: v.isFlipped ? v.bounds.maxY + 6 : v.bounds.minY - 6), in: v)
-    }
-
-    private func runMenu(at p: NSPoint, in v: NSView) {
+    func runMenu(at p: NSPoint, in v: NSView, of w: SessionWindow) {
         guard !menuOpen else { return }
         releaseAll()
         menuOpen = true
         updatePointerLock()
         lookAtPads()
-        bar.hold()
-        let menu = SessionMenuBuilder.menu(SessionMenu.build(menuState)) { [weak self] c in self?.perform(c) }
+        w.bar.hold()
+        let menu = SessionMenuBuilder.menu(SessionMenu.build(menuState(for: w))) { [weak self, weak w] c in self?.perform(c, in: w) }
         controlsMenu = menu
         menu.popUp(positioning: nil, at: p, in: v)
         menuOpen = false
         updatePointerLock()
         lookAtPads()
         syncLocks()
-        bar.release(now: ProcessInfo.processInfo.systemUptime)
-        barChanged()
+        w.bar.release(now: ProcessInfo.processInfo.systemUptime)
+        w.barChanged()
     }
 
     private func toggleStats() {
@@ -659,7 +570,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         // Files copied here, to paste there (PROTOCOL.md §6.8).
         s.onFiles = { [weak self] urls in if let urls { self?.files?.announce(urls) } else { self?.files?.withdraw() } }
         s.takesFiles = { [weak self] in self?.files?.takesCopied == true }
-        s.mayAnnounceFiles = { [weak self] in self?.window.isKeyWindow == true && NSApp.isActive }
+        s.mayAnnounceFiles = { [weak self] in self?.isKey == true && NSApp.isActive }
         clipSync = s
         s.start()
     }
@@ -732,13 +643,13 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         }
     }
 
-    func filesDragged(count: Int) -> Bool {
+    func filesDragged(count: Int, over w: SessionWindow) -> Bool {
         guard phase == .streaming else { return false }
         guard files?.state?.sends == true else {
-            toast.show("\(label) doesn't accept files from this session", seconds: 3)
+            w.toast.show("\(label) doesn't accept files from this session", seconds: 3)
             return false
         }
-        toast.show("Drop to send \(count == 1 ? "it" : "\(count) items") to \(label)", seconds: 2)
+        w.toast.show("Drop to send \(count == 1 ? "it" : "\(count) items") to \(label)", seconds: 2)
         return true
     }
 
@@ -789,31 +700,34 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     /// Ask for a whole new picture.
-    private func requestKeyframe() {
-        lastKeyframeRequest = Date()  // frames that come before it are no news (`decodeError`)
-        sessionLog?.keyframeRequested()
-        channel?.send(ClientMessage.requestKeyframe.encoded)
+    func requestKeyframe(for w: SessionWindow) {
+        guard let feed = w.feed else { return }
+        w.lastKeyframeRequest = Date()  // frames that come before it are no news (`decodeError`)
+        feed.log.keyframeRequested()
+        send(.requestKeyframe, stream: feed.stream)
     }
 
     private func refreshPicture() {
         guard phase == .streaming else { return }
-        requestKeyframe()
+        for w in windows { requestKeyframe(for: w) }
         toast.show("Refreshing the picture…", seconds: 1.5)
     }
 
     /// Once a second while streaming: the rates since the last time.
     private func sampleStats() {
-        let now = meter.sample(at: hostTimeMicros())
-        rates = lastSample.timeUs == 0 ? SessionRates() : SessionRates.between(lastSample, now)
-        lastSample = now
         sound?.update()
         updateTransfer()
+        for w in windows {
+            guard let feed = w.feed, let now = w.sample() else { continue }
+            if let line = feed.log.periodIfDue(atUs: now.timeUs, logState(w, bytes: now.bytes)) { viewerLog(logName(w) + line) }
+        }
         renderControls()
-        if let line = sessionLog?.periodIfDue(atUs: now.timeUs, logState(bytes: now.bytes)) { viewerLog(line) }
     }
 
-    private func logState(bytes: UInt64) -> SessionLog.State {
-        SessionLog.State(bytes: bytes, video: config, rttMs: rttMs, sound: soundState)
+    private func logName(_ w: SessionWindow) -> String { w === main ? "" : "display \(w.feed?.stream ?? 0): " }
+
+    private func logState(_ w: SessionWindow, bytes: UInt64) -> SessionLog.State {
+        SessionLog.State(bytes: bytes, video: w.config, rttMs: rttMs, sound: soundState)
     }
 
     private var soundState: SessionStats.Sound? {
@@ -821,70 +735,35 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         return muted ? .muted : sound?.status.map { .playing(bufferMs: $0.bufferMs, dropouts: $0.dropouts) } ?? .quiet
     }
 
-    /// Draws the bar's contents and the stats overlay.
+    /// Draws every window's bar and stats overlay.
     private func renderControls() {
-        if !barView.isHidden || bar.visible { barView.render(menuState, delay: rttText) }
-        guard statsShown else { statsView.render(nil); return }
+        for w in windows { w.render(menuState(for: w), delay: rttText, stats: statsShown ? stats(of: w) : nil) }
+    }
+
+    private func stats(of w: SessionWindow) -> SessionStats {
         var s = SessionStats(computer: hostName.isEmpty ? label : hostName)
-        s.video = phase == .streaming ? config : nil
-        s.rates = rates
+        s.video = phase == .streaming ? w.config : nil
+        s.rates = w.rates
         s.rttMs = rttMs
-        s.view = sentViewSize ?? (0, 0)
+        s.view = w.sentViewSize ?? (0, 0)
         s.maxFps = sentMaxFps
-        s.udp = videoOnUdp
-        s.sharp = mode == .hybrid ? decoder?.showsSharp : nil
+        s.udp = w.feed?.onUdp ?? false
+        s.sharp = mode == .hybrid ? w.feed?.decoder.showsSharp : nil
         s.keyboardReleased = keyboardReleased
         s.sound = soundState
-        statsView.render(s)
+        return s
     }
 
-    /// `bar` may have changed: show or hide the view, and run its timer only while it's needed.
-    /// The bar is a full-screen control; a window has the title bar's button.
-    private func barChanged() {
-        let up = isFullScreen && bar.visible
-        if up { barView.render(menuState, delay: rttText) }
-        barView.setVisible(up)
-        let below = up ? ConnectionBarView.height : 0
-        pillTop.constant = ViewerSession.pillInset + below
-        toastAtTop.constant = ViewerSession.toastInset + below
-        guard isFullScreen, bar.needsTimer else {
-            barTimer?.invalidate()
-            barTimer = nil
-            return
-        }
-        guard barTimer == nil else { return }
-        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.bar.tick(now: ProcessInfo.processInfo.systemUptime)
-            self.barChanged()
-        }
-        RunLoop.main.add(t, forMode: .common)
-        barTimer = t
-    }
-
-    /// The bar's frame in the video view's coordinates (y down).
-    private var barFrame: NSRect { video.convert(barView.bounds, from: barView) }
-
-    func pointerSeen(at p: NSPoint?, dragging: Bool) -> Bool {
-        guard isFullScreen else { return false }
-        let was = (bar.visible, bar.needsTimer)
-        bar.pointer(p, width: video.bounds.width, top: video.safeAreaInsets.top, bar: barFrame, dragging: dragging,
-                    now: ProcessInfo.processInfo.systemUptime)
-        if (bar.visible, bar.needsTimer) != was { barChanged() }
-        return p.map(isOverControls) ?? false
-    }
-
-    func isOverControls(_ p: NSPoint) -> Bool { isFullScreen && bar.hit(p, bar: barFrame) }
-
-    fileprivate func fullScreenChanged() {
-        if isFullScreen {
+    func fullScreenChanged(_ w: SessionWindow) {
+        if w.isFullScreen {
             // On screen long enough to be noticed, then out of the way.
-            bar.reveal(for: 5, now: ProcessInfo.processInfo.systemUptime)
-            toast.show(ShortcutBindings.fullScreenHint, seconds: 5)
+            w.bar.reveal(for: 5, now: ProcessInfo.processInfo.systemUptime)
+            if w === front { w.toast.show(ShortcutBindings.fullScreenHint, seconds: 5) }
         } else {
-            bar.reset()
+            w.bar.reset()
         }
-        barChanged()
+        w.barChanged()
+        nextFullScreen()
     }
 
     /// The shortcut hint, once per session when the stream starts (full screen has its own).
@@ -1231,64 +1110,33 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let ch = SecureChannel(connection: conn, queue: net)
         ch.maxRecordBytes = SecureChannel.preAuthMaxRecord
         channel = ch
-        self.gate.close()  // frames still in flight from an earlier attempt are dropped
-        let gate = StreamGate()
-        self.gate = gate
-        hidden = HiddenWindow(visible: isSeen)
-        gate.setVisible(hidden.decodes)
-        video.beginStream()
+        feeds = PictureFeeds()
+        let feeds = self.feeds
         let sharp = MacVideo.decodesHEVC && SharpSupport.shared.isAvailable
         mode = sharp ? .hybrid : .fast
-        let decoder = PictureDecoder(sharp: sharp)
-        self.decoder = decoder
+        // Frames still in flight from an earlier attempt are dropped with its feed.
+        let feed = PictureFeed(stream: 0, sharp: sharp, view: main.video, queue: net, send: takesUdp ? { [weak ch] m in ch?.send(ClientMessage.udp(m).encoded) } : nil)
+        main.start(feed)
+        feed.onError = { [weak self] why in if let self, self.generation == gen { self.decodeError(self.main, why) } }
+        feed.onSharpError = { [weak self] why, giveUp in if let self, self.generation == gen { self.sharpError(why, giveUp: giveUp) } }
         let sound = SoundPlayer(muted: muted)
         self.sound?.end()
         self.sound = sound
         files?.stop(lost: true)
         let files = filesOn ? makeFiles(ch) : nil
         self.files = files
-        let videoView = self.video
-        let meter = SessionMeter()
-        self.meter = meter
-        lastSample = SessionCounters()
-        rates = SessionRates()
-        let sessionLog = SessionLog()
-        self.sessionLog = sessionLog
-        decoder.onFrame = { [weak videoView] pb, decodeUs, arrival in
-            gate.present {
-                videoView?.show(pb)
-                meter.shown(decodeUs: decodeUs)
-                sessionLog.shown(arrival, decodeUs: decodeUs, atUs: hostTimeMicros())
-            }
-        }
-        decoder.onError = { [weak self] why in
-            DispatchQueue.main.async { self?.decodeError(gen, why) }
-        }
-        decoder.onSharpError = { [weak self] why, giveUp in
-            DispatchQueue.main.async { self?.sharpError(gen, why, giveUp: giveUp) }
-        }
         let perms = cloud?.permissions
-        videoOnUdp = false
-        self.udp?.stop()
-        let udp = takesUdp ? UdpViewer(queue: net) { [weak ch] m in ch?.send(ClientMessage.udp(m).encoded) } : nil
-        self.udp = udp
-        let handle = { [weak self, weak ch, weak udp] (d: Data) in
-            guard let ch else { return }
-            self?.received(d, gen: gen, channel: ch, decoder: decoder, sound: sound, files: files, udp: udp, gate: gate, permissions: perms, log: sessionLog)
+        let handle = { [weak self, weak ch, weak feed] (d: Data) in
+            guard let ch, let feed else { return }
+            self?.received(d, gen: gen, channel: ch, feed: feed, feeds: feeds, sound: sound, files: files, permissions: perms)
         }
-        if let carrier { udp?.tunnelPort = { carrier.videoPort(for: $0) } }
-        udp?.log = { viewerLog($0) }
-        udp?.onReceived = { meter.received(bytes: $0) }
-        udp?.onFrame = handle
-        udp?.onLoss = { sessionLog.udpLost(frames: $0, resyncs: $1) }
-        udp?.onPath = { [weak self] on in
-            sessionLog.videoPath(udp: on, atUs: hostTimeMicros())
-            DispatchQueue.main.async { if let self, self.generation == gen { self.videoOnUdp = on } }
-        }
-        ch.onMessage = { d in
-            meter.received(bytes: d.count)
+        if let carrier { feed.udp?.tunnelPort = { carrier.videoPort(for: $0) } }
+        feed.udp?.onFrame = handle
+        ch.onMessage = { [weak feed] d in
+            // The other displays count for themselves.
+            if d.first != 0xEC { feed?.meter.received(bytes: d.count) }
             // A frame that was still on its way when the video moved to UDP.
-            if d.first == 0x40, udp?.active == true { return }
+            if d.first == 0x40, feed?.udp?.active == true { return }
             handle(d)
         }
         ch.onClose = { [weak self] err in DispatchQueue.main.async { self?.closed(gen, err) } }
@@ -1399,11 +1247,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     private func sendHello(_ ch: SecureChannel) {
-        let (px, fps) = streamLimits()
-        sentViewSize = px
+        let px = viewSize(of: main), fps = maxFps()
+        main.sentViewSize = px
         sentMaxFps = fps
-        gate.openHello()
-        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: udp != nil, hevc: MacVideo.decodesHEVC, sharp: mode == .hybrid)
+        main.feed?.gate.openHello()
+        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: main.feed?.udp != nil, hevc: MacVideo.decodesHEVC, sharp: mode == .hybrid)
         if case .hello(let v, var caps, let w, let h, let mode, let f, let n) = hello {
             if let p = cloud?.permissions { caps = ManagedPermissions.viewerCaps(caps, p) }
             clip.hello(caps)
@@ -1412,11 +1260,15 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         ch.send(hello.encoded)
     }
 
-    /// The picture size and frame rate to ask for: this Mac's display, within the settings' limits.
-    private func streamLimits() -> (size: (w: Int, h: Int), fps: Int) {
-        let s = window.screen ?? NSScreen.main
-        let px = screenPixels(s)
-        return (resolution.request(w: px.w, h: px.h), frameRate.request(screen: s?.maximumFramesPerSecond ?? 60))
+    /// The picture size to ask for: the window's screen, within the setting's limit.
+    private func viewSize(of w: SessionWindow) -> (w: Int, h: Int) {
+        let px = screenPixels(w.window.screen ?? NSScreen.main)
+        return resolution.request(w: px.w, h: px.h)
+    }
+
+    /// The frame rate to ask for, for every display: the fastest screen that shows one.
+    private func maxFps() -> Int {
+        frameRate.request(screen: windows.compactMap { ($0.window.screen ?? NSScreen.main)?.maximumFramesPerSecond }.max() ?? 60)
     }
 
     private func screenPixels(_ s: NSScreen?) -> (w: Int, h: Int) {
@@ -1427,8 +1279,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// Channel callback, on `net`. Video frames are handed off asynchronously to `PictureDecoder`'s
     /// serial decode queues, so `net` doesn't wait for a picture (`VideoBacklog`); non-video messages
     /// go to the main thread.
-    private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: PictureDecoder, sound: SoundPlayer, files: ViewerFiles?, udp: UdpViewer?, gate: StreamGate,
-                          permissions: CloudPermissions?, log: SessionLog) {
+    private func received(_ d: Data, gen: Int, channel ch: SecureChannel, feed: PictureFeed, feeds: PictureFeeds, sound: SoundPlayer, files: ViewerFiles?,
+                          permissions: CloudPermissions?) {
+        let gate = feed.gate, udp = feed.udp, log = feed.log
         let m: HostMessage
         do { m = try HostMessage.decode(d) }
         catch WireError.unknownMessage { return }
@@ -1448,8 +1301,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         if let p = permissions, !ManagedPermissions.viewerAccepts(m, p) { return }
         switch m {
         case let .videoFrame(_, captureUs, keyframe, refresh, sharp, rects, data):
-            guard gate.acceptsFrames else { return }
-            decoder.decode(data, sharp: sharp, keyframe: keyframe, rects: keyframe ? nil : rects, log.received(captureUs: captureUs, refresh: refresh, nowUs: hostTimeMicros()))
+            feed.frame(data, captureUs: captureUs, keyframe: keyframe, refresh: refresh, sharp: sharp, rects: rects)
+            return
+        case let .stream(.data(stream, inner)):
+            guard gate.isStreaming else { return }
+            feeds[stream]?.receive(inner, hostIP: ch.connection.currentPath?.remoteEndpoint.flatMap(Session.hostString))
             return
         case let .udp(p):
             guard gate.isStreaming else { return }
@@ -1475,12 +1331,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 return
             }
             log.start(atUs: hostTimeMicros())
-            decoder.reset(cfg)
+            feed.decoder.reset(cfg)
             ch.maxRecordBytes = RecordCipher.maxRecord
         case let .videoConfig(cfg):
             guard gate.isStreaming else { return }
             udp?.config()  // hands the decoder the last frames before this config
-            decoder.reset(cfg)
+            feed.decoder.reset(cfg)
         case .authResult, .pairReveal: break
         case let .pong(client, host):
             guard gate.isStreaming else { return }
@@ -1568,28 +1424,30 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             hasStreamed = true
             awayRests.worked()
             if let carrier { viewerLog("connected from anywhere\(carrier.direct == nil ? "" : ", directly")") }
-            video.clearIfUnframed()
-            video.resetHostCursor()
+            main.video.clearIfUnframed()
+            resetCursor()
             cursorShapes.removeAll()
             cursorBytes = 0
-            video.active = true
             inputGate = HostInputGate()
             hostSaysType = nil
             startPads()
             sentScreen = nil
             overlay.streamStarted()
             applyOverlay()
-            applyConfig(cfg)
+            main.apply(cfg)
             if muted { send(.audioEnable(false)) }
             startPing()
             updateTitle()
-            if !window.isKeyWindow { releaseAll() }
+            if !isKey { releaseAll() }
             if !hintShown {
                 hintShown = true
-                if isFullScreen { fullScreenChanged() } else { showShortcutHint() }
+                if front.isFullScreen { fullScreenChanged(front) } else { showShortcutHint() }
             }
         case let .videoConfig(cfg):
-            applyConfig(cfg)
+            main.apply(cfg)
+        case let .stream(s):
+            guard phase == .streaming else { return }
+            streamsChanged(s)
         case let .pong(c, _):
             show(silence: nil)
             if ProcessInfo.processInfo.systemUptime - streamStart >= 10 { backoff.reset() }
@@ -1606,11 +1464,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             if cursorShapes.count >= 1024 || cursorBytes + bgra.count > 64 << 20 { cursorShapes.removeAll(); cursorBytes = 0 }
             cursorShapes[id] = s
             cursorBytes += bgra.count
-            video.setHostCursor(s)
+            cursor = s
+            for w in windows { showCursor(in: w) }
         case let .cursorShapeRef(id):
-            if let s = cursorShapes[id] { video.setHostCursor(s) } else { video.resetHostCursor() }
+            guard let s = cursorShapes[id] else { return resetCursor() }
+            cursor = s
+            for w in windows { showCursor(in: w) }
         case let .cursorPos(_, _, visible):
-            video.setHostCursorVisible(visible)
+            cursorMoved(visible: visible)
         case let .clipboardCaps(formats, maxBytes):
             guard phase == .streaming else { return }
             if let offer = clip.offered(formats: formats, maxBytes: maxBytes) { startClipboard(offer) }
@@ -1647,13 +1508,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 let last = cloud == nil ? (try? ViewerStore.load())?.lastDisplays[target.pinKey] : nil
                 if let id = displays?.restore(last) { send(.selectDisplay(id: id)) }
             }
-            renderControls()
+            panes.onDisplays(streamed: streamed, displays?.list ?? [])
+            panesChanged()
         case let .displayChanged(id, reason, requested):
             guard phase == .streaming, let r = displays?.changed(to: id, reason: DisplayChangeReason(rawValue: reason), requested: requested) else { return }
             viewerLog("showing display \(id) (reason \(reason), requested \(requested))")
             toast.show(r.toast, seconds: 3)
             rememberDisplay(r.memory)
-            renderControls()
+            updateTitle()
         case let .hostState(state):
             guard phase == .streaming else { return }
             hostScreenChanged(state.effective)
@@ -1672,14 +1534,41 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         }
     }
 
+    private func showCursor(in w: SessionWindow) {
+        w.video.setHostCursor(cursor)
+        w.video.setHostCursorVisible(cursorVisible)
+    }
+
+    private func resetCursor() {
+        (cursor, cursorVisible) = (nil, true)
+        for w in [main] + sides.values { w.video.resetHostCursor() }
+    }
+
+    /// The newest one counts, whichever display it is for (§13).
+    private func cursorMoved(visible: Bool) {
+        cursorVisible = visible
+        for w in windows { w.video.setHostCursorVisible(visible) }
+    }
+
     private func selectDisplay(_ id: UInt32) {
         guard displays != nil else { return }
+        if id != 0, panes.on, panes.possible {
+            // It has a window, or gets one.
+            let p = panes.show(id)
+            panesChanged()
+            guard let w = p.flatMap(window(of:)) else {
+                toast.show("No more displays can be shown at the same time.", seconds: 3)
+                return
+            }
+            w.window.makeKeyAndOrderFront(nil)
+            return
+        }
         send(.selectDisplay(id: id))
     }
 
     private func stepDisplay(_ step: Int) {
         guard phase == .streaming else { return }
-        if let id = displays?.next(step) {
+        if let id = displays?.next(step, from: panes.single ? nil : panes.display(of: front.pane)) {
             selectDisplay(id)
         } else {
             toast.show(displays == nil ? "Choosing a display needs a newer Glide on \(hostName.isEmpty ? label : hostName)." : "\(hostName.isEmpty ? label : hostName) has only one display.", seconds: 3)
@@ -1710,7 +1599,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         syncLocks()
         overlay.hostScreenChanged(s, on: hostType)
         applyOverlay()
-        if let old = screenWords { toast.hide(old) }
+        if let old = screenWords { hideToast(old) }
         screenWords = HostScreenText.shown(s, on: hostType, control: cloud?.permissions?.control ?? true)
         if let words = screenWords { toast.show(words, seconds: 8) }
     }
@@ -1738,7 +1627,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     /// The menu, and a PC screen that takes no input, get the pointer back for as long as they last.
     private func updatePointerLock() {
-        video.pointerLocked = relativeMouse && phase == .streaming && !menuOpen && inputGate.isOpen
+        let locked = relativeMouse && phase == .streaming && !menuOpen && inputGate.isOpen, front = self.front
+        for w in windows where w !== front { w.video.pointerLocked = false }
+        front.video.pointerLocked = locked && front.video.active
     }
 
     /// Makes the PC's Caps Lock and Num Lock match this Mac.
@@ -1747,55 +1638,233 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         send(m)
     }
 
-    private func applyConfig(_ cfg: VideoConfig) {
-        let encodedSize = CGSize(width: Int(cfg.width), height: Int(cfg.height))
-        let resize = SessionWindowSizing.shouldResize(from: lastAppliedSize, to: encodedSize)
-        lastAppliedSize = encodedSize
-        if let old = config, (old.width, old.height, old.codec) != (cfg.width, cfg.height, cfg.codec) {
-            viewerLog("picture: \(old.width)x\(old.height) -> \(cfg.width)x\(cfg.height) \(cfg.codec)")
-        }
-        config = cfg
-        video.videoSize = CGSize(width: CGFloat(cfg.width), height: CGFloat(cfg.height))
-        guard cfg.width > 0, cfg.height > 0 else { return }
-        window.contentAspectRatio = NSSize(width: CGFloat(cfg.width), height: CGFloat(cfg.height))
-        guard resize, !window.styleMask.contains(.fullScreen) else { return }
-        // 1:1 physical pixels, shrunk (aspect kept) to fit the screen.
-        let scale = window.backingScaleFactor
-        var size = NSSize(width: CGFloat(cfg.width) / scale, height: CGFloat(cfg.height) / scale)
-        if let vis = (window.screen ?? NSScreen.main)?.visibleFrame {
-            let maxContent = window.contentRect(forFrameRect: vis).size
-            let fit = PointerMath.fitRect(content: size, in: CGRect(origin: .zero, size: maxContent))
-            if fit.width < size.width { size = fit.size }
-        }
-        var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
-        let old = window.frame
-        // On a whole point, so that video pixels fall on screen pixels.
-        frame.origin = NSPoint(x: (old.midX - frame.width / 2).rounded(), y: (old.maxY - frame.height).rounded())
-        if let vis = (window.screen ?? NSScreen.main)?.visibleFrame {
-            frame.origin.x = min(max(frame.origin.x, vis.minX), max(vis.maxX - frame.width, vis.minX))
-            frame.origin.y = min(max(frame.origin.y, vis.minY), max(vis.maxY - frame.height, vis.minY))
-        }
-        window.setFrame(frame, display: true)
+    private func decodeError(_ w: SessionWindow, _ why: String) {
+        guard phase == .streaming else { return }
+        guard Date().timeIntervalSince(w.lastKeyframeRequest) > 0.5 else { return }
+        w.feed?.log.decodeFailed()
+        viewerLog("\(logName(w))decode problem (\(why)); requesting a keyframe")
+        requestKeyframe(for: w)
     }
 
-    private func decodeError(_ gen: Int, _ why: String) {
-        guard gen == generation, phase == .streaming else { return }
-        guard Date().timeIntervalSince(lastKeyframeRequest) > 0.5 else { return }
-        sessionLog?.decodeFailed()
-        viewerLog("decode problem (\(why)); requesting a keyframe")
-        requestKeyframe()
+    // MARK: Every display at once (PROTOCOL.md §13)
+
+    /// What the display in a window is called, when there are several windows.
+    private func displayName(_ p: ViewerPanes.Pane) -> String? {
+        guard !panes.single else { return nil }
+        let id = panes.display(of: p)
+        if id != 0, let name = displays?.name(id) { return name }
+        if case let .side(n) = p { return panes.name(of: n) }
+        return nil
     }
 
-    /// The sharp layer failed; the picture goes on without it.
-    private func sharpError(_ gen: Int, _ why: String, giveUp: Bool) {
-        guard gen == generation, phase == .streaming, mode == .hybrid else { return }
+    private func toggleAllDisplays() {
+        guard phase == .streaming, panes.possible else { return }
+        let on = !panes.on
+        if cloud == nil {
+            let key = target.pinKey
+            ViewerStore.update { $0.allDisplays[key] = on ? true : nil }
+        }
+        panes.turn(on)
+        panesChanged()
+        toast.show(on ? "Every display has its own window." : "One display at a time.", seconds: 3)
+    }
+
+    /// StreamCaps or StreamState.
+    private func streamsChanged(_ m: StreamMessage) {
+        switch m {
+        case let .caps(max): panes.onCaps(max)
+        case let .state(stream, open, display, reason):
+            // Its window, before the stream leaves it.
+            let id = panes.side(byStream: stream)
+            if let line = panes.onState(stream: stream, open: open, display: display, reason: reason, nowUs: hostTimeMicros()) { viewerLog(line) }
+            if !open, stream != 0 {
+                feeds[stream] = nil
+                if let w = id.flatMap({ sides[$0] }) { finish(w) }
+            }
+        case .open, .close, .data, .focus: return
+        }
+        panesChanged()
+    }
+
+    /// A side window's picture is over. The last one stays, dimmed.
+    private func finish(_ w: SessionWindow) {
+        penLeft(w)
+        if w.video.forgetHeldButtons() { releaseAll() }
+        guard w !== main, let feed = w.feed else { return }
+        feeds[feed.stream] = nil
+        feed.end()
+        w.feed = nil
+        w.config = nil
+        w.sentViewSize = nil
+        w.video.endStream(keepLastFrame: true)
+    }
+
+    /// Opens and closes windows until they are the ones there should be, and asks for their pictures.
+    private func panesChanged() {
+        guard !closing else { return }
+        let old = sides.filter { !panes.sides.contains($0.key) }
+        let new = panes.sides.filter { sides[$0] == nil }
+        let used = front
+        if panes.mainOpen, mainClosed {
+            mainClosed = false
+            main.window.orderFront(nil)
+        }
+        for id in new { openSide(id, from: used) }
+        // After the new ones: the last window never closes on the way.
+        for (id, w) in old {
+            sides[id] = nil
+            finish(w)
+            w.close()
+        }
+        if !old.isEmpty, NSApp.isActive, !isKey { front.window.makeKeyAndOrderFront(nil) }
+        askForStreams()
+        updateTitle()
+        applyOverlay()
+    }
+
+    private func askForStreams() {
+        guard phase == .streaming else { return }
+        for (id, w) in sides {
+            let px = viewSize(of: w)
+            panes.viewed(id, w: px.w, h: px.h)
+        }
+        for m in panes.next(view: viewSize(of: main), nowUs: hostTimeMicros()) {
+            switch m {
+            case .open(0, _, _, _): main.sentViewSize = viewSize(of: main)
+            case let .open(stream, _, _, _): if let w = panes.side(byStream: stream).flatMap({ sides[$0] }) { startFeed(w, stream) }
+            case let .close(stream): if stream != 0 { feeds[stream] = nil }
+            default: break
+            }
+            send(.stream(m))
+        }
+        tellScreen()
+    }
+
+    /// Before the host is asked for it: whatever comes finds its window.
+    private func startFeed(_ w: SessionWindow, _ stream: UInt8) {
+        guard let ch = channel else { return }
+        let feed = PictureFeed(stream: stream, sharp: mode == .hybrid, view: w.video, queue: net, send: takesUdp ? { [weak ch] m in
+            ch?.send(ClientMessage.stream(.data(stream: stream, inner: ClientMessage.udp(m).encoded)).encoded)
+        } : nil)
+        w.start(feed)
+        w.sentViewSize = viewSize(of: w)
+        let current: () -> Bool = { [weak w, weak feed] in feed != nil && w?.feed === feed }
+        feed.onConfig = { [weak self, weak w] cfg in
+            guard let self, let w, current() else { return }
+            w.apply(cfg)
+            if self.panes.onPicture(stream: stream) { self.applyOverlay() }
+        }
+        feed.onCursorPos = { [weak self] visible in if current() { self?.cursorMoved(visible: visible) } }
+        feed.onError = { [weak self, weak w] why in if let self, let w, current() { self.decodeError(w, why) } }
+        // The tunnel of a session from anywhere carries the UDP of the main display only: an offer is declined.
+        if carrier != nil { feed.udp?.tunnelPort = { _ in nil } }
+        feed.udp?.onFrame = { [weak feed] d in feed?.handle(d, hostIP: nil) }
+        feeds[stream] = feed
+        main.feed?.decoder.mayWait = false
+    }
+
+    /// The screens, beginning with the one of `w`.
+    private func screens(from w: SessionWindow) -> [NSScreen] {
+        let here = w.window.screen ?? NSScreen.main
+        return (here.map { [$0] } ?? []) + NSScreen.screens.filter { $0 != here }
+    }
+
+    /// The screen for each window in full screen, so that neighbours stay neighbours; nil = there is none.
+    private func arranged(on screens: [NSScreen]) -> [(pane: ViewerPanes.Pane, size: CGSize, screen: NSScreen?)] {
+        let known = panes.places.compactMap { p in p.place.map { (p.pane, $0) } }
+        // AppKit counts from the bottom, the other computer's desk from the top.
+        let there = screens.map { DisplayDesk.Place(x: Int($0.frame.minX), y: -Int($0.frame.maxY), w: Int($0.frame.width), h: Int($0.frame.height)) }
+        return zip(known, DisplayDesk.arrange(known.map(\.1), on: there)).map { k, i in
+            (k.0, CGSize(width: k.1.w, height: k.1.h), i.map { screens[$0] })
+        }
+    }
+
+    /// On a screen that has no window of this session yet, if there is one.
+    private func openSide(_ id: Int, from used: SessionWindow) {
+        let w = SessionWindow(pane: .side(id), title: panes.name(of: id) ?? label, barPinned: main.bar.pinned)
+        w.owner = self
+        w.window.tabbingMode = .disallowed
+        let screens = self.screens(from: used)
+        let mine = arranged(on: screens).first { $0.pane == w.pane }
+        let count = { (s: NSScreen) in self.windows.filter { $0.window.screen == s }.count }
+        let to = [mine?.screen].compactMap { $0 }.first { count($0) == 0 } ?? screens.first { count($0) == 0 } ?? screens.first
+        let n = to.map(count) ?? 0
+        sides[id] = w
+        if let to {
+            let size = mine?.size ?? CGSize(width: 16, height: 9)
+            w.place(on: to, after: n, display: size)
+            w.lastAppliedSize = size
+        }
+        // The one in use stays in front.
+        w.window.order(.below, relativeTo: used.window.windowNumber)
+        w.window.makeFirstResponder(w.video)
+        viewerLog("a window for “\(panes.name(of: id) ?? "")”")
+        if used.isFullScreen, n == 0, NSScreen.screensHaveSeparateSpaces {
+            startFullScreen(fullScreenJobs + [FullScreenJob(window: w, on: true, screen: nil)], front: used)
+        }
+    }
+
+    /// Full screen is for all windows together: each display gets a screen so that neighbours stay
+    /// neighbours. Those for which there is none stay windows.
+    func toggleFullScreen() {
+        let used = front, on = !used.isFullScreen
+        // The one in use last: it ends up in front.
+        let all = windows.filter { $0 !== used } + [used]
+        var jobs: [FullScreenJob] = []
+        if !on {
+            jobs = all.map { FullScreenJob(window: $0, on: false, screen: nil) }
+        } else if !panes.single, NSScreen.screensHaveSeparateSpaces {
+            let places = arranged(on: screens(from: used))
+            for w in all {
+                if let to = places.first(where: { $0.pane == w.pane })?.screen { jobs.append(FullScreenJob(window: w, on: true, screen: to)) }
+            }
+        }
+        if jobs.isEmpty { jobs = [FullScreenJob(window: used, on: true, screen: nil)] }
+        startFullScreen(jobs, front: used)
+    }
+
+    private func startFullScreen(_ jobs: [FullScreenJob], front w: SessionWindow) {
+        (fullScreenJobs, fullScreenFront) = (jobs, w)
+        if !fullScreenBusy { nextFullScreen() }
+    }
+
+    /// macOS moves one window at a time in or out: the next one goes when the last has arrived.
+    func nextFullScreen() {
+        fullScreenTurn += 1
+        fullScreenBusy = false
+        while let job = fullScreenJobs.first {
+            fullScreenJobs.removeFirst()
+            let w = job.window
+            guard w.isFullScreen != job.on, windows.contains(where: { $0 === w }) else { continue }
+            if let s = job.screen, w.window.screen != s {
+                w.place(on: s, after: 0, display: w.lastAppliedSize ?? CGSize(width: 16, height: 9))
+            }
+            fullScreenBusy = true
+            w.window.toggleFullScreen(nil)
+            let turn = fullScreenTurn
+            // Should macOS never say that it has arrived.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                if let self, self.fullScreenTurn == turn { self.nextFullScreen() }
+            }
+            return
+        }
+        let used = fullScreenFront
+        fullScreenFront = nil
+        if !panes.single, let used, NSApp.isActive, isKey, !used.window.isKeyWindow, windows.contains(where: { $0 === used }) {
+            used.window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    /// The main display's sharp layer failed; the picture goes on without it.
+    private func sharpError(_ why: String, giveUp: Bool) {
+        guard phase == .streaming, mode == .hybrid else { return }
         if giveUp {
             viewerLog("sharp text: \(why); off for the rest of this connection")
             mode = .fast
             send(.setMode(mode: mode, bitrateKbps: 0, maxFps: 0))
         } else {
             viewerLog("sharp text: \(why); trying again")
-            requestKeyframe()
+            requestKeyframe(for: main)
         }
     }
 
@@ -1804,8 +1873,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         pingTicks = 0
         let t = Timer(timeInterval: SilenceClock.every, repeats: true) { [weak self] _ in
             guard let self, self.phase == .streaming else { return }
-            let gate = self.gate, silence = gate.silence
-            self.net.async { gate.tick() }
+            let gate = self.main.feed?.gate, silence = gate?.silence ?? 0
+            self.net.async { gate?.tick() }
             if silence > ConnectionSilence.dead {
                 self.failed(self.generation, "Connection to \(self.label) timed out", retryAfter: nil)
                 return
@@ -1813,7 +1882,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             self.show(silence: ConnectionSilence.text(after: silence, on: self.hostType))
             self.lookAtPads()
             // The request after catching up may have been lost or come too soon after another one.
-            if gate.acceptsFrames, self.decoder?.needsKeyframe == true { self.decodeError(self.generation, "pictures left out") }
+            for w in self.windows where w.feed?.gate.acceptsFrames == true && w.feed?.decoder.needsKeyframe == true { self.decodeError(w, "pictures left out") }
+            if self.panes.waiting { self.askForStreams() }
+            // The displays share one connection: none may hold it up while its decoder is slow.
+            self.main.feed?.decoder.mayWait = self.feeds.isEmpty
             self.pingTicks += 1
             guard self.pingTicks % 2 == 0 else { return }  // once a second
             self.sampleStats()
@@ -1830,10 +1902,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             if silenceWords == nil { viewerLog("connection unsteady: no answer for \(Int(ConnectionSilence.unsteady)) s") }
             toast.show(words, seconds: 2)
         } else if let old = silenceWords {
-            toast.hide(old)
+            hideToast(old)
         }
         silenceWords = words
     }
+
+    private func hideToast(_ text: String) { for w in windows { w.toast.hide(text) } }
 
     /// Ends attempt / session `gen` and, unless told otherwise, reconnects with backoff.
     private func failed(_ gen: Int, _ message: String, retryAfter: TimeInterval?, answered: Bool = false) {
@@ -1882,12 +1956,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// `left`: on purpose, so no file transfer goes on later (PROTOCOL.md §6.9). `keepAway`: the call through the server goes on.
     private func drop(_ why: String, keepLastFrame: Bool = true, left: Bool = false, keepAway: Bool = false) {
         if !keepAway { cancelAway() }
-        if phase == .streaming, let l = sessionLog {
+        if phase == .streaming {
             let t = hostTimeMicros()
-            viewerLog("session ended after \(l.lasted(atUs: t)): \(why)")
-            viewerLog(l.total(atUs: t, logState(bytes: meter.sample(at: t).bytes)))
+            for w in windows {
+                guard let feed = w.feed else { continue }
+                if w === main { viewerLog("session ended after \(feed.log.lasted(atUs: t)): \(why)") }
+                viewerLog(logName(w) + feed.log.total(atUs: t, logState(w, bytes: feed.meter.sample(at: t).bytes)))
+            }
         }
-        sessionLog = nil
         generation += 1
         wakeMonitor?.cancel()
         wakeMonitor = nil
@@ -1903,20 +1979,25 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         dismissPairingAlert()
         if phase == .streaming { channel?.send(ClientMessage.releaseAll.encoded) }
         pads.restart(sending: nil)
-        viewerPen = ViewerPen()
+        viewerPen = SessionPen()
         penDown = false
-        gate.close()
-        overlay.streamEnded(frameOnScreen: video.endStream(keepLastFrame: keepLastFrame))
-        decoder?.invalidate()
-        decoder = nil
+        panes.lost()
+        feeds = PictureFeeds()
+        var kept = false
+        for w in [main] + sides.values {
+            w.feed?.end()
+            w.feed = nil
+            if w.video.endStream(keepLastFrame: keepLastFrame) { kept = true }
+            w.config = nil
+            w.video.active = false
+        }
+        resetCursor()
+        overlay.streamEnded(frameOnScreen: kept)
         sound?.end()
         sound = nil
         files?.stop(lost: !left)
         files = nil
         if left { keptFiles.forget(); PromisedDrop.cancel(self) }
-        udp?.stop()
-        udp = nil
-        videoOnUdp = false
         shownTransfer = nil
         stopClipboard()
         clip.ended()
@@ -1926,15 +2007,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         cloud?.close(byUser: false)
         pendingPair = nil
         pairConfirmed = false
-        config = nil
         displays = nil
         hostDisplay = nil
         setRelativeMouse(false)
         pcInput = ViewerInput()
         rttText = ""
         rttMs = nil
-        video.active = false
-        video.resetHostCursor()
         scroll.reset()
         updateTitle()
     }
@@ -1988,13 +2066,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         }
     }
 
-    func toggleFullScreen() { window.toggleFullScreen(nil) }
-
     /// ⌃⌥⇧Space: the Controls menu at the pointer (in the middle when the pointer is elsewhere).
     func showSessionMenu() {
-        let p = video.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        let w = front, video = w.video
+        let p = video.convert(w.window.mouseLocationOutsideOfEventStream, from: nil)
         let at = video.bounds.contains(p) ? p : NSPoint(x: video.bounds.midX, y: video.bounds.midY)
-        runMenu(at: at, in: video)
+        runMenu(at: at, in: video, of: w)
     }
 
     /// Glide quits: no half file stays.
@@ -2004,12 +2081,15 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         keptFiles.forget()
     }
 
+    /// Ends the session: every window closes.
     func close() {
         closing = true
         cloud?.close(byUser: phase == .streaming)
         drop("disconnected on this Mac", keepLastFrame: false, left: true)
         phase = .stopped
-        window.close()
+        for w in windows { w.close() }
+        sides = [:]
+        ended()
     }
 
     // MARK: Pairing prompt (PROTOCOL.md §2.4)
@@ -2053,7 +2133,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private func dismissPairingAlert() {
         guard let a = pairingAlert else { return }
         pairingAlert = nil
-        window.endSheet(a.window, returnCode: .abort)
+        a.window.sheetParent?.endSheet(a.window, returnCode: .abort)
     }
 
     private func showAlert(_ title: String, _ text: String) {
@@ -2072,6 +2152,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         channel?.send(m.encoded)
     }
 
+    /// A message about one stream's picture.
+    private func send(_ m: ClientMessage, stream: UInt8) {
+        send(stream == 0 ? m : .stream(.data(stream: stream, inner: m.encoded)))
+    }
+
     private func releaseAll() {
         send(.releaseAll)
         scroll.reset()
@@ -2084,10 +2169,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     // MARK: Pen and game controllers (§3.10, §11)
 
-    func pen(_ p: PenState, onControls: Bool) -> Bool {
-        guard phase == .streaming else { return false }
+    func pen(_ p: PenState, onControls: Bool, in w: SessionWindow) -> Bool {
+        guard phase == .streaming, panes.stream(of: w.pane) != nil else { return false }
         let takes = pcInput.caps.contains(.pen) && inputGate.isOpen && !onControls && !menuOpen
-        let r = viewerPen.pen(p, takes: takes, at: ProcessInfo.processInfo.systemUptime)
+        let r = viewerPen.pen(p, in: w.pane, takes: takes, at: ProcessInfo.processInfo.systemUptime)
         sendPen(r.send)
         if viewerPen.held, penTimer == nil {
             let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] t in
@@ -2100,14 +2185,15 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         return !r.isMouse
     }
 
-    func penLeft() { sendPen(viewerPen.left()) }
+    func penLeft(_ w: SessionWindow) { sendPen(viewerPen.left(w.pane)) }
 
-    private func sendPen(_ states: [PenState]) {
-        for p in states {
+    private func sendPen(_ states: [SessionPen<ViewerPanes.Pane>.Sent]) {
+        for (pane, p) in states {
             // Held-back modifiers apply to its touch as to a click.
             if p.touches != penDown { keys.mouseButton(0, down: p.touches) }
             penDown = p.touches
-            send(.pen(p))
+            // The host ends it with the stream.
+            if let stream = panes.stream(of: pane) { send(.pen(p), stream: stream) }
         }
     }
 
@@ -2125,8 +2211,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// Controllers play on the other computer while the keyboard types there. Said again twice a second.
     private func lookAtPads() { pads.focus(capturingKeys && inputGate.isOpen) }
 
+    /// The keyboard is with one of its windows.
+    var isKey: Bool { windows.contains { $0.window.isKeyWindow } }
+
+    /// The pointer goes from one window to the next without a click.
+    var sharesPointer: Bool { !panes.single && isKey }
+
     var capturingKeys: Bool {
-        phase == .streaming && window.isKeyWindow && NSApp.isActive && window.attachedSheet == nil && !keyboardReleased && !menuOpen
+        phase == .streaming && isKey && NSApp.isActive && window.attachedSheet == nil && !keyboardReleased && !menuOpen
             && (cloud?.permissions?.control ?? true)  // view-only managed session: keys stay on this Mac
     }
 
@@ -2178,8 +2270,29 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         }
     }
 
-    func pointerMoved(x: Float, y: Float) {
-        if inputGate.isOpen { send(.mouseMove(x: x, y: y)) }
+    func pointerMoved(x: Float, y: Float, in w: SessionWindow) {
+        if inputGate.isOpen, let stream = panes.stream(of: w.pane) { send(.mouseMove(x: x, y: y), stream: stream) }
+    }
+
+    /// A drag that began in `w` is at `p` of its video view: it goes on in the window it is over, or on
+    /// the display that is beside this one on the other computer (§13).
+    func pointerDragged(to p: NSPoint, from w: SessionWindow) -> Bool {
+        guard !panes.single else { return false }
+        let at = w.window.convertPoint(toScreen: w.video.convert(p, to: nil))
+        let number = NSWindow.windowNumber(at: at, belowWindowWithWindowNumber: 0)
+        if let over = windows.first(where: { $0 !== w && $0.window.windowNumber == number }), over.video.active {
+            let q = over.video.convert(over.window.convertPoint(fromScreen: at), from: nil)
+            if over.video.videoRect.contains(q) {
+                let n = PointerMath.normalize(q, in: over.video.videoRect, scale: over.window.backingScaleFactor)
+                pointerMoved(x: n.x, y: n.y, in: over)
+                return true
+            }
+        }
+        guard !w.video.videoRect.contains(p) else { return false }
+        let n = PointerMath.position(p, in: w.video.videoRect, scale: w.window.backingScaleFactor)
+        guard let to = panes.position(from: w.pane, x: n.x, y: n.y) else { return false }
+        if inputGate.isOpen { send(.mouseMove(x: Float(to.x), y: Float(to.y)), stream: to.stream) }
+        return true
     }
 
     func pointerMovedBy(dx: Double, dy: Double) {
@@ -2208,13 +2321,28 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     // MARK: Window
 
-    fileprivate func windowResignedKey() {
+    func windowResignedKey() {
+        guard !panes.single else { return keyboardLeft() }
+        // The next key window isn't known yet. Going to another window of this session lets go of nothing.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isKey else { return }
+            self.keyboardLeft()
+        }
+    }
+
+    private func keyboardLeft() {
         // Keys and buttons released elsewhere would otherwise stay held on the PC.
         releaseAll()
         setRelativeMouse(false)
     }
 
-    fileprivate func windowBecameKey() {
+    func windowBecameKey(_ w: SessionWindow) {
+        if panes.front != w.pane {
+            panes.focus(w.pane)
+            updatePointerLock()
+            askForStreams()
+            renderControls()
+        }
         // Coming back to the session (a click on it, ⌘Tab) ends "keyboard released".
         if keyboardReleased && phase == .streaming { setKeyboardReleased(false) }
         lookAtPads()
@@ -2227,28 +2355,40 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     @objc private func screenParametersChanged(_ n: Notification) { sendStreamLimitsIfChanged() }
 
-    /// The window moved to another display, or a limit was changed: ask for what fits now.
-    fileprivate func sendStreamLimitsIfChanged() {
+    /// A window moved to another screen, or a limit was changed: ask for what fits now.
+    func sendStreamLimitsIfChanged() {
         guard phase == .streaming else { return }
-        let (px, fps) = streamLimits()
+        let fps = maxFps()
         if fps != sentMaxFps {
             sentMaxFps = fps
             viewerLog("frame rate -> up to \(fps) fps; sending SetMode")
             send(.setMode(mode: mode, bitrateKbps: 0, maxFps: UInt8(clamping: fps)))
         }
-        if let s = sentViewSize, s.w == px.w, s.h == px.h { return tellScreen() }
-        sentViewSize = px
-        viewerLog("view size -> \(px.w)x\(px.h); sending ViewSize")
-        if tellsScreen { return tellScreen(anyway: true) }
-        send(.viewSize(w: UInt16(clamping: px.w), h: UInt16(clamping: px.h)))
+        for w in windows {
+            let px = viewSize(of: w)
+            if case let .side(id) = w.pane { panes.viewed(id, w: px.w, h: px.h) }
+            if let s = w.sentViewSize, s.w == px.w, s.h == px.h {
+                if w === main { tellScreen() }
+                continue
+            }
+            guard let stream = panes.stream(of: w.pane) else { continue }  // it is told when it opens
+            w.sentViewSize = px
+            viewerLog("\(logName(w))view size -> \(px.w)x\(px.h); sending ViewSize")
+            if w === main, tellsScreen {
+                tellScreen(anyway: true)
+                continue
+            }
+            send(.viewSize(w: UInt16(clamping: px.w), h: UInt16(clamping: px.h)), stream: stream)
+        }
     }
 
-    /// Only a host that said it's a PC or a Linux computer can fit its display to this one.
-    private var tellsScreen: Bool { hostSaysType.map { $0 != .mac } ?? false }
+    /// Only a host that said it's a PC or a Linux computer can fit its display to this one, and only while no
+    /// other display is shown (§13).
+    private var tellsScreen: Bool { panes.showsOne && hostSaysType.map { $0 != .mac } ?? false }
 
     private func tellScreen(anyway: Bool = false) {
-        guard tellsScreen, let px = sentViewSize else { return }
-        let s = window.screen ?? NSScreen.main
+        guard tellsScreen, let px = main.sentViewSize else { return }
+        let s = main.window.screen ?? NSScreen.main
         // In full screen the window starts below the notch. A screen of the full height would be scaled down.
         var own = screenPixels(s)
         if let s { own.h -= Int((s.safeAreaInsets.top * s.backingScaleFactor).rounded()) }
@@ -2258,13 +2398,29 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         send(.viewSizeOnScreen(w: UInt16(clamping: px.w), h: UInt16(clamping: px.h), screen: screen))
     }
 
-    fileprivate func windowClosing() {
+    /// The user closes a window: that display's picture ends, and with the last one the session.
+    func windowClosing(_ w: SessionWindow) {
+        let name = displayName(w.pane) ?? label
+        penLeft(w)  // while its stream is still there to say so
+        if !closing, panes.close(w.pane) {
+            viewerLog("the window of “\(name)” was closed; the other displays go on")
+            if case let .side(id) = w.pane { sides[id] = nil } else { mainClosed = true }
+            w.closed()
+            finish(w)
+            panesChanged()
+            return
+        }
+        guard !closing else { return }
         closing = true
         cloud?.close(byUser: phase == .streaming)
         drop("window closed", keepLastFrame: false, left: true)
         phase = .stopped
-        barTimer?.invalidate()
-        barTimer = nil
+        w.closed()
+        ended()
+    }
+
+    private func ended() {
+        fullScreenJobs = []
         keys.stop()
         pads.stop()
         penTimer?.invalidate()
@@ -2275,42 +2431,4 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         onEnd = nil
         DispatchQueue.main.async { end?() }
     }
-}
-
-// Conformance in an extension: a global-actor protocol in the class declaration would make the
-// whole class @MainActor in Swift 5 mode, and the channel callbacks run on `net`.
-extension ViewerSession: NSWindowDelegate {
-    func windowDidResignKey(_ notification: Notification) { windowResignedKey() }
-    func windowDidBecomeKey(_ notification: Notification) { windowBecameKey() }
-    func windowDidEnterFullScreen(_ notification: Notification) { fullScreenChanged() }
-    func windowDidExitFullScreen(_ notification: Notification) { fullScreenChanged() }
-    func windowDidChangeScreen(_ notification: Notification) { sendStreamLimitsIfChanged() }
-    /// The Mac's menu bar and Dock stay away: they would slide over the PC's own top and bottom
-    /// edges. The connection bar is there instead.
-    func window(_ window: NSWindow, willUseFullScreenPresentationOptions proposed: NSApplication.PresentationOptions) -> NSApplication.PresentationOptions {
-        [.fullScreen, .hideMenuBar, .hideDock]
-    }
-    func windowDidChangeOcclusionState(_ notification: Notification) {
-        switch hidden.changed(visible: isSeen) {
-        case .none: break
-        case .wait:
-            guard let hiding = hidden.waiting else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + HiddenWindow.graceSeconds) { [weak self] in
-                guard let self, self.hidden.graceOver(hiding) else { return }
-                self.gate.setVisible(false)
-                if self.phase == .streaming, let cfg = self.config {
-                    self.decoder?.reset(cfg)
-                    viewerLog("window hidden: the picture isn't decoded until it's back")
-                }
-            }
-        case .show: video.restoreFrame()
-        case .resume:
-            gate.setVisible(true)
-            guard phase == .streaming else { return }
-            video.restoreFrame()
-            viewerLog("window visible again: asking for a fresh picture")
-            requestKeyframe()
-        }
-    }
-    func windowWillClose(_ notification: Notification) { windowClosing() }
 }

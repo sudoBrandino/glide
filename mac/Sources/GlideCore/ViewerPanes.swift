@@ -60,6 +60,8 @@ public struct ViewerPanes {
 
     /// The host can show several displays at once, and has them.
     public var possible: Bool { max > 0 && (list?.count ?? 0) >= 2 }
+    /// One display is shown and no others are about to be: the host may fit that one to this screen (§3.3).
+    public var showsOne: Bool { !on || list != nil && mainOpen && single }
     /// There is only one window now.
     public var single: Bool { extras.isEmpty }
     /// The other windows there should be.

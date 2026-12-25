@@ -64,7 +64,7 @@ picture again with the full color of every pixel.
 - **Things move between them.** Copy text or images on one and paste on the other. Drag files onto
   the window to send them to the Mac; copy files in Finder and paste them in Windows Explorer. The
   Mac's sound plays on your PC.
-- **Every display.** Switch between the Mac's monitors from the Glide menu. A Mac with no monitor,
+- **Every display.** Switch between the Mac's monitors, or see them all at once, each in its own window. A Mac with no monitor,
   or a laptop with its lid closed, gets a virtual one that matches yours.
 - **Private by design.** You pair the two computers once by comparing a six-digit code. After that
   each only accepts the other's key. Glide has [no telemetry](docs/PRIVACY.md), no account and no

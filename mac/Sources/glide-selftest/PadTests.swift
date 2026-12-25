@@ -130,6 +130,15 @@ private func viewerPenTests() {
     pen.release()
     check(!pen.held && go(draw, true, 2.1) == "" && go(hover, true, 2.2) == "hovers", "viewer pen: after ReleaseAll it has to be lifted")
     check(pen.left() == [.gone] && pen.left() == [], "viewer pen: it leaves")
+
+    // Several windows: one pen, and the news of the window it left may come late.
+    var all = SessionPen<Int>()
+    func name(_ s: [SessionPen<Int>.Sent]) -> String { s.map { "\($0.window)\($0.state == .gone ? "gone" : $0.state.touches ? "draws" : "hovers")" }.joined(separator: " ") }
+    func at(_ w: Int, _ p: PenState, _ t: Double) -> String { name(all.pen(p, in: w, takes: true, at: t).send) }
+    check(at(1, hover, 0) == "1hovers" && at(2, hover, 0.1) == "1gone 2hovers" && name(all.left(1)) == "" && all.held, "session pen: from window to window")
+    check(at(2, draw, 0.2) == "2draws" && name(all.tick(at: 0.8)) == "2draws", "session pen: confirmed where it is")
+    all.release()
+    check(at(2, draw, 1) == "" && at(1, hover, 1.1) == "1hovers" && name(all.left(1)) == "1gone" && name(all.left(1)) == "" && !all.held, "session pen: let go of")
 }
 
 /// Drives the model as the Rust tests of `viewer::pads` do.

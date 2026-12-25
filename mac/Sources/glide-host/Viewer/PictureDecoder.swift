@@ -64,6 +64,12 @@ final class PictureDecoder: @unchecked Sendable {
         sharp?.reset(codec: .hevc)
     }
 
+    /// See `VideoBacklog.mayWait`.
+    var mayWait: Bool {
+        get { base.mayWait }
+        set { base.mayWait = newValue; sharp?.mayWait = newValue }
+    }
+
     /// The base layer left pictures out and waits for a keyframe (`onError` has said so before).
     var needsKeyframe: Bool { base.needsKeyframe }
 

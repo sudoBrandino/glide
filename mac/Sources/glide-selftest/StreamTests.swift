@@ -209,8 +209,20 @@ private func paneTests() {
     check(first && all && r.displays == [1] && r.p.single, "windows: one, unless all are wanted")
     var old = ViewerPanes(on: true)
     old.onDisplays(streamed: 1, [display(1), display(2)])
-    check(!PaneRig([1], on: true).p.possible && old.single && !old.possible && old.next(view: (1, 1), nowUs: 0).isEmpty, "windows: one display, or an older host: as ever")
+    let one = PaneRig([1], on: true).p
+    check(!one.possible && old.single && !old.possible && old.next(view: (1, 1), nowUs: 0).isEmpty, "windows: one display, or an older host: as ever")
     problems += r.problems
+
+    // The host may fit the display to this screen once it is certain that only that one is shown.
+    var fits = [ViewerPanes().showsOne, !ViewerPanes(on: true).showsOne, one.showsOne, old.showsOne]
+    r = PaneRig([1, 2], on: true)
+    fits.append(!r.p.showsOne)
+    _ = r.p.close(.main)
+    fits.append(!r.p.showsOne)
+    _ = r.p.show(1)
+    _ = r.p.close(r.p.pane(of: 2)!)
+    fits.append(r.p.showsOne)
+    check(!fits.contains(false), "windows: whether only one display is shown \(fits)")
 
     // A closed window stays closed until it is asked for, also after a reconnect.
     r = PaneRig([1, 2, 3], on: true)
