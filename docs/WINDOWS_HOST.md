@@ -257,7 +257,7 @@ just added has a neutral icon.
 | Action | How | What it does |
 |---|---|---|
 | Connect | Return, double-click, **Connect** | Opens a session window; several can be open at once, and connecting to a computer that already has one brings it forward |
-| Add | **Add…**, Connection → Add Computer… (⌘N) | Name, address, port (blank: Glide finds it), group, favorite |
+| Add | **Add…**, Connection → Add Computer… (⌘N) | Name, address, port (blank: Glide finds it), group, favorite. At the top are the computers nearby that wait to be paired; a click fills in the form |
 | Edit | **Edit…**, right-click | Same form. A blank name becomes the address; names are unique (case-insensitive) |
 | Duplicate | **Duplicate**, right-click | A copy named "NAME (copy)", never used |
 | Remove | **Remove…**, Delete key, right-click | Asks first. Also forgets the computer's pinned key and the display you last chose on it, unless another saved connection uses the same address |

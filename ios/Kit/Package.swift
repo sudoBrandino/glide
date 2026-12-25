@@ -6,7 +6,7 @@ import PackageDescription
 // stand-ins replace the Apple modules that part imports (Linux/).
 let coreFiles = [
     "AnnexB", "Bytes", "Channel", "Cloud/CloudText", "Cloud/CloudTypes", "Cloud/JSONValue", "ClipboardFormatted", "ClipboardLogic", "ClipboardTyping", "ConfigFile", "Crypto", "DialPolicy", "DisplayModePolicy", "Displays", "FileNames",
-    "FindAgain", "HIDKeymap", "HostInputGate", "InputLogic", "JitterBuffer", "LogText", "MediaRecovery", "Messages", "Noise", "Pads", "Pairing", "Power",
+    "FindAgain", "HIDKeymap", "HostInputGate", "InputLogic", "JitterBuffer", "LogText", "MediaRecovery", "Messages", "Nearby", "Noise", "Pads", "Pairing", "Power",
     "SecureInputGate", "SecureLink", "SecureOuter", "SecureScreens", "SecureScreensText", "SecureWire", "SecurityKeys", "SessionLog", "SoundMessages",
     "SessionStats", "StreamLimits", "Streams", "Tailscale", "TouchPen", "UdpVideo", "UdpVideoReceiver", "UdpViewer", "UpdateWire", "USBDriverIndex", "USBIP", "USBRedirect", "Version", "VideoBacklog", "ViewSize",
     "ViewerConfig", "ViewerDisplays", "ViewerInput", "ViewerLogic", "ViewerSessionOverlay", "ViewerShortcuts",

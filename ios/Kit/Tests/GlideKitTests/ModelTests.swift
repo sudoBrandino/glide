@@ -564,6 +564,27 @@ final class ComputerTests: XCTestCase {
         XCTAssertTrue(n.found.allSatisfy { $0.name.count <= 64 })
     }
 
+    func testNearbyIsNeitherThisComputerNorOneThatIsSaved() {
+        var n = NearbyList(own: "Studio.local")
+        n.add(name: "Studio", host: "studio.local.", port: 7420)
+        XCTAssertTrue(n.found.isEmpty, "this one")
+        n.add(name: "PC", host: "Gaming-PC.local.", port: 7421)
+        func saved(_ address: String, pin: PinnedHostEntry? = nil) -> String? {
+            var c = ViewerConfig(connections: [SavedConnection(name: "Mine", address: address)])
+            if let pin, let t = c.connections[0].target { c.pinnedHosts[t.pinKey] = pin }
+            return n.found[0].saved(in: c)
+        }
+        XCTAssertEqual(saved("gaming-pc.local"), "Mine")
+        XCTAssertEqual(saved("gaming-pc.local:7421"), "Mine")
+        XCTAssertNil(saved("gaming-pc.local:7422"), "another Glide there")
+        XCTAssertNil(saved("192.168.1.20"))
+        var pin = PinnedHostEntry(key: String(repeating: "0", count: 64), name: "PC", paired: "")
+        pin.networkNames = ["gaming-pc.local"]
+        XCTAssertEqual(saved("192.168.1.20", pin: pin), "Mine", "the name it had the last time")
+        pin.port = 7422
+        XCTAssertNil(saved("192.168.1.20", pin: pin))
+    }
+
     func testNetworkWatch() {
         var w = NetworkWatch()
         XCTAssertEqual(w.step(online: true, ways: ["wifi"]), .none, "the first report")

@@ -1,4 +1,5 @@
 import Foundation
+import GlideCore
 import GlideKit
 
 /// Looks for computers in this network that are waiting to be paired (`_glide._tcp`), while the form is open.

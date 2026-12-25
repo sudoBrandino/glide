@@ -731,6 +731,10 @@ jobs:
       - name: One Windows Glide controls another
         timeout-minutes: 4
         run: python tests/pc_to_pc.py target/debug/Glide.exe
+      # Windows' own mDNS, on this machine's network, so it is ignored elsewhere.
+      - name: A computer that waits to be paired is found, and gone when it stops
+        timeout-minutes: 6
+        run: cargo test --locked --lib nearby::tests::finds_what_is_announced -- --ignored --nocapture
       # Changes the monitor's mode for a moment, so it is ignored elsewhere.
       - name: The monitor gets another mode, and everything comes back
         timeout-minutes: 6

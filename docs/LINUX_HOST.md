@@ -172,6 +172,10 @@ glide connect ADDRESS
 The address is the other computer's name or IP address. Glide finds out by itself whether a Mac, a Windows
 PC or a Linux PC answers there; add `:PORT` only if Glide uses another port there. If both computers are on Tailscale, Glide uses that by itself.
 
+In the same network you don't need the address: start pairing on the other computer, run `glide connect` alone,
+and choose from the list. This uses Avahi (`avahi-daemon` and `avahi-browse`; the package is `avahi-utils` on Debian
+and Ubuntu, `avahi` on Arch).
+
 **The first time,** let the other computer accept a new one: **Glide → Pair New Viewer…** on a Mac,
 **This computer → Pair a computer** on a Windows PC, `glide host pair` on Linux. Both sides then show, or
 ask for, the same six digits. Confirm only if they match.

@@ -64,13 +64,16 @@ pub enum Role {
     FinishUpdate,
     /// Ask the running app whether any host or viewer session is live.
     Sessions,
+    /// `glide connect` without an address, with these viewer options.
+    #[cfg(target_os = "linux")]
+    ConnectNearby(Vec<String>),
     Version,
     Licenses,
     Help,
 }
 
 #[cfg(target_os = "linux")]
-pub const USAGE: &str = "usage: glide connect ADDRESS [options]
+pub const USAGE: &str = "usage: glide connect [ADDRESS] [options]
        glide forget ADDRESS
        glide host [on | off | pair | paired | unpair NAME|KEY]
        glide update
@@ -79,7 +82,8 @@ pub const USAGE: &str = "usage: glide connect ADDRESS [options]
        glide --version | --licenses
 
   connect ADDRESS   see and control another computer, in a window. Its address is a name or an IP
-                    address; add :PORT only if Glide there uses a port of its own
+                    address; add :PORT only if Glide there uses a port of its own. Without an
+                    address, Glide lists the computers nearby that wait to be paired
     --no-clipboard  don't share the clipboard with it
     --no-audio      don't play its sound
     --no-tailscale  use the address as it is, not the computer's Tailscale address
@@ -158,7 +162,7 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
     Ok(Role::App(l))
 }
 
-/// `glide connect ADDRESS [options]`: the viewer, which only dials.
+/// `glide connect [ADDRESS] [options]`: the viewer, which only dials.
 #[cfg(target_os = "linux")]
 fn connect(args: &[String]) -> Result<Role, String> {
     let mut address = None;
@@ -172,8 +176,13 @@ fn connect(args: &[String]) -> Result<Role, String> {
             _ => return Err(format!("one address at a time, not “{a}” too")),
         }
     }
-    viewer.push(address.ok_or("connect to which computer? glide connect ADDRESS")?);
-    Ok(Role::Viewer(viewer))
+    Ok(match address {
+        Some(a) => {
+            viewer.push(a);
+            Role::Viewer(viewer)
+        }
+        None => Role::ConnectNearby(viewer),
+    })
 }
 
 /// What the running app does with a launch: the first instance's own, or one a second instance
@@ -293,7 +302,9 @@ mod tests {
         assert_eq!(role(&v(&["connect", "--no-audio", " 10.0.0.5:7422 "])).unwrap(), Role::Viewer(v(&["--no-listen", "--no-audio", "10.0.0.5:7422"])));
         assert_eq!(role(&v(&["connect", "--help"])).unwrap(), Role::Help);
         assert_eq!(role(&v(&["forget", "10.0.0.5:7422"])).unwrap(), Role::Viewer(v(&["--no-listen", "--forget-host", "10.0.0.5:7422"])));
-        for bad in [&["connect"][..], &["connect", ""], &["connect", "a", "b"], &["connect", "a", "--bench"], &["connect", "a", "--forget-host"], &["forget"], &["forget", ""], &["forget", "a", "b"], &["forget", "--all"]] {
+        assert_eq!(role(&v(&["connect"])).unwrap(), Role::ConnectNearby(v(&["--no-listen"])));
+        assert_eq!(role(&v(&["connect", "--no-audio"])).unwrap(), Role::ConnectNearby(v(&["--no-listen", "--no-audio"])));
+        for bad in [&["connect", ""][..], &["connect", "a", "b"], &["connect", "a", "--bench"], &["connect", "a", "--forget-host"], &["forget"], &["forget", ""], &["forget", "a", "b"], &["forget", "--all"]] {
             assert!(role(&v(bad)).is_err(), "{bad:?}");
         }
     }

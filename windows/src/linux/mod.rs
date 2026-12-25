@@ -6,6 +6,7 @@ pub mod decode;
 #[cfg(feature = "linux-desktop")]
 pub mod frame;
 pub mod host_command;
+pub mod nearby;
 pub mod notify;
 pub mod promised;
 #[cfg(feature = "linux-desktop")]

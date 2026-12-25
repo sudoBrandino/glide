@@ -92,3 +92,25 @@ import Testing
         #expect(PickerContents(config: config, status: nil, filter: "100.64.0.22").saved.isEmpty)
     }
 }
+
+/// "Add Computer" with the computers that wait to be paired.
+@Suite @MainActor struct AddNearbyTests {
+    @Test func aClickFillsInTheForm() throws {
+        let e = ConnectionEditor(title: "Add Computer", saveTitle: "Add", draft: ConnectionDraft(), groups: [], looksNearby: true)
+        let v = try #require(e.nearby)
+        #expect(v.rows.isEmpty)
+        var list = NearbyList()
+        list.add(name: "Studio PC", host: "studio-pc.local.", port: 7421)
+        list.add(name: "Box", host: "box.local.", port: 7422)
+        v.show(list.found.map { ($0, $0.name == "Box" ? "My box" : nil) }, isBlocked: false)
+        #expect(v.rows.map(\.isEnabled) == [true, false], "one that is saved can't be added again")
+        v.rows[0].performClick(nil)
+        #expect(e.draft == ConnectionDraft(name: "Studio PC", address: "studio-pc.local", port: "7421"))
+        v.show([], isBlocked: true)
+        #expect(v.rows.isEmpty)
+    }
+
+    @Test func editingDoesNotLook() {
+        #expect(ConnectionEditor(title: "Edit", saveTitle: "Save", draft: ConnectionDraft(address: "a"), groups: []).nearby == nil)
+    }
+}

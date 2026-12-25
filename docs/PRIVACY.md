@@ -18,8 +18,12 @@ A computer announces itself in the local network (Bonjour/mDNS, `_glide._tcp`) o
 is open (**Pair New Viewer…**, two minutes at most), so that the device you pair can find it. That stops when
 the window closes or a device is paired. The announcement carries the computer's name and port and nothing
 else: no version, no key, and no user name beyond what is in the computer's name. Like every announcement of
-this kind it also names the computer's local addresses. Outside pairing Glide announces nothing,
-and there is no broadcast discovery. With `--tailscale-only`, Glide never announces itself.
+this kind it also names the computer's local addresses. Outside pairing Glide announces nothing.
+With `--tailscale-only`, Glide never announces itself.
+
+Glide looks for such announcements only while you add a computer (**Add a computer**, or `glide connect` without an
+address on Linux). For that the system's own service asks the local network who offers `_glide._tcp`; Glide opens no
+port. Computers there can see that your computer asks. The question carries no name, version or key.
 
 ## What Glide sends, and to whom
 
@@ -38,6 +42,7 @@ and there is no broadcast discovery. With `--tailscale-only`, Glide never announ
 | A lookup of the computer's address in DNS, to learn its name | your network's DNS (usually your router); for a `.local` name the computers in your local network | after connecting to a computer with a private address such as 192.168.1.20 | save the computer by its name or its Tailscale address |
 | A lookup of that name, and the start of a handshake (one-time keys, not the viewer's name) | the same, and the computer that answers to the name | when a paired computer doesn't answer at its saved private address, or another one does | as above, or remove the computer |
 | The computer's name, port and local addresses, as an announcement (Bonjour/mDNS) | everyone in the local network | while the pairing window is open | close the pairing window |
+| The question which computers wait to be paired (Bonjour/mDNS), and a lookup of the names found | everyone in the local network | while **Add a computer** is open, or with `glide connect` without an address | on Linux give the address; on a Mac turn off **Local Network** for Glide in System Settings (that also stops its connections in your network) |
 | A plain TCP connection attempt, no data | the address you typed | when you press **Test** | don't press Test |
 | The same at the three ports Glide uses (7420, 7421, 7422), to learn which one answers | the address you gave without a port | when you connect to a computer you haven't paired with yet, or press **Test** | give the port, such as `192.168.1.20:7421` |
 
