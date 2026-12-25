@@ -1007,7 +1007,9 @@ mod tests {
         std::fs::create_dir_all(&left).unwrap();
         File::create(lock_of(&left)).unwrap();
         drop(mount(&left).unwrap());
-        assert_eq!(std::fs::read_dir(&left).unwrap_err().raw_os_error(), Some(libc::ENOTCONN), "it fails at once");
+        // Linux 7.2 and later say ECONNREFUSED when the other end closed before the first answer, older ones ENOTCONN.
+        let e = std::fs::read_dir(&left).unwrap_err();
+        assert!(matches!(e.raw_os_error(), Some(libc::ENOTCONN | libc::ECONNREFUSED)), "it fails at once: {e}");
 
         let r = rig(&FILES, Fault::None);
         let at = Promised::mount(&base, r.paste.clone()).unwrap();
