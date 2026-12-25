@@ -9,6 +9,7 @@ mod focus;
 mod focused_clipboard;
 mod keys;
 mod menu;
+mod microphone;
 mod pane;
 mod picture;
 mod sound;
@@ -31,7 +32,7 @@ use crate::menu_model::{self, Cmd, MenuState};
 use crate::net::{Connection, PairPrompt, PairingUi, Sender};
 use crate::pointer::Phase;
 use crate::protocol::{
-    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_POINTER_INPUT, CAP_POWER, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
+    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_OPUS, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_MICROPHONE, CAP_POINTER_INPUT, CAP_POWER, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
 };
 use crate::render_queue::RenderQueue;
 use crate::session_log::LocalClose;
@@ -40,6 +41,7 @@ use crate::ui::menu::Choice as Chosen;
 use crate::ui::session::Part;
 use crate::streams::{self, CAP_STREAMS};
 use crate::view_size::{Poll, StreamResolution};
+use crate::viewer::microphone::{Here, Microphone};
 use crate::viewer::panes::Pane;
 use crate::viewer::pointer::Do;
 use crate::viewer::{joysticks, pads, power};
@@ -106,6 +108,8 @@ enum News {
     File(Notice),
     /// To say in the window in use.
     Note(String),
+    /// This computer's microphone went on or off for the other one, or somebody listens now; and what to say.
+    Microphone(Option<String>),
 }
 
 /// Sends news and wakes the window's thread for them.
@@ -133,7 +137,7 @@ fn resolution(asked: StreamResolution, kind: Kind) -> StreamResolution {
 /// The clipboard's bit stands for what Glide can do; the session drops it while sync is off.
 /// `files`: `Files::caps`.
 fn codec_caps(c: Choice, udp: bool, audio: bool, files: u32, pads: bool) -> u32 {
-    CAP_H264_420 | CAP_INPUT_EXT | CAP_POINTER_INPUT | CAP_POWER | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_STREAMS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | files | if pads { CAP_GAMEPADS } else { 0 }
+    CAP_H264_420 | CAP_INPUT_EXT | CAP_POINTER_INPUT | CAP_POWER | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_STREAMS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM | CAP_AUDIO_OPUS } else { 0 } | CAP_MICROPHONE | files | if pads { CAP_GAMEPADS } else { 0 }
 }
 
 /// The clipboards of the sessions so far. On Wayland, content copied on the other computer is on the
@@ -176,6 +180,7 @@ struct Desk {
     store: Mutex<Store>,
     pairing: Arc<Asking>,
     sound: Option<Arc<Sound>>,
+    microphone: Option<Arc<Microphone>>,
     clipboards: Arc<Mutex<Clipboards>>,
     /// The windows' connections to the desktop.
     windows: Windows,
@@ -213,6 +218,9 @@ impl Platform for Desk {
     }
     fn sound(&self) -> Option<Arc<dyn session::Sound>> {
         self.sound.clone().map(|s| s as _)
+    }
+    fn microphone(&self) -> Option<Arc<Microphone>> {
+        self.microphone.clone()
     }
     fn connected(&self, conn: &Connection, _: SkSetup) -> Arc<dyn Extras> {
         if let Some(f) = &self.files {
@@ -337,6 +345,9 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let sound = o.audio.then(|| Sound::start(o.store.config.audio_muted).inspect_err(|e| crate::viewer_log!("no sound: {e}")).ok()).flatten().map(Arc::new);
 
     let heard = post.clone();
+    let microphone = Microphone::start(microphone::open(), Here::new(Box::new(crate::host::linux::lock_for_microphone)), Box::new(move |t| heard.send(News::Microphone(t)))).inspect_err(|e| crate::viewer_log!("no microphone: {e}")).ok().map(Arc::new);
+
+    let heard = post.clone();
     let mut switch = ClipboardSwitch { setting: o.clipboard, used: false, off: false };
     let clipboards = Arc::new(Mutex::new(Clipboards { sharing: switch.now(), ..Clipboards::default() }));
     let desks = clipboards.clone();
@@ -379,6 +390,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         store: Mutex::new(o.store),
         pairing: Arc::new(Asking { post: post.clone(), shared: shared.clone(), cancel: Mutex::default() }),
         sound: sound.clone(),
+        microphone,
         clipboards: clipboards.clone(),
         windows: Windows::new(0, window.stage().lock().unwrap().conn.clone()),
         files: files.clone(),
@@ -696,6 +708,7 @@ impl View {
         if w.bar.pinned() != self.pinned {
             w.bar.pin(self.pinned, Instant::now());
         }
+        w.bar.microphone(self.desk.microphone.as_ref().and_then(|m| m.sign()));
         w.window.keep_shortcuts(self.keyboard.captured && w.question.is_none());
         w.look_at_bar(self.held != 0);
         self.point(w);
@@ -875,6 +888,7 @@ impl View {
             mode: Some(Mode::Fast),
             stream_resolution: self.resolution,
             display: *sh.display_info.lock().unwrap(),
+            microphone: self.desk.microphone.as_ref().and_then(|m| m.switch()),
             audio_muted: self.sound.as_ref().map(|s| session::Sound::muted(&**s)),
             clipboard_on: self.desk.clipboards.lock().unwrap().sharing.on,
             fullscreen: w.bar.look.fullscreen,
@@ -1003,6 +1017,11 @@ impl View {
         }
         match c {
             Cmd::ToggleMute => self.act(w, Action::ToggleMute),
+            Cmd::ToggleMicrophone => {
+                if let Some(m) = &self.desk.microphone {
+                    m.toggle();
+                }
+            }
             Cmd::ToggleFullscreen => self.act(w, Action::ToggleFullscreen),
             Cmd::ToggleHud => self.act(w, Action::ToggleHud),
             Cmd::ToggleKeyboard => self.act(w, Action::ToggleKeyboardCapture),
@@ -1504,6 +1523,12 @@ impl View {
                 self.ask_pairing(&mut wins[i], r);
             }
             News::Note(text) => self.note(&text),
+            News::Microphone(note) => {
+                // (`look_after` shows it in every window.)
+                if let Some(t) = note {
+                    self.note(&t);
+                }
+            }
             News::File(n) => {
                 if let Some((text, log)) = files::told(n, self.host_type()) {
                     crate::viewer_log!("files: {log}");
@@ -1614,8 +1639,8 @@ mod tests {
     fn what_the_processor_asks_for() {
         let card = Choice { kind: Kind::Vulkan, hevc: true };
         let none = Choice { kind: Kind::Processor, hevc: false };
-        assert_eq!(codec_caps(card, true, true, CAP_FILES | CAP_VIEWER_FILE_CLIP, true), CAP_GAMEPADS | CAP_POINTER_INPUT | CAP_POWER | CAP_FILES | CAP_VIEWER_FILE_CLIP | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_STREAMS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
-        assert_eq!(codec_caps(none, false, false, 0, false), CAP_POINTER_INPUT | CAP_POWER | CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_STREAMS);
+        assert_eq!(codec_caps(card, true, true, CAP_FILES | CAP_VIEWER_FILE_CLIP, true), CAP_GAMEPADS | CAP_POINTER_INPUT | CAP_POWER | CAP_FILES | CAP_VIEWER_FILE_CLIP | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_STREAMS | CAP_UDP_VIDEO | CAP_AUDIO_PCM | CAP_AUDIO_OPUS | CAP_MICROPHONE);
+        assert_eq!(codec_caps(none, false, false, 0, false), CAP_POINTER_INPUT | CAP_POWER | CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_STREAMS | CAP_MICROPHONE);
         assert_eq!(resolution(StreamResolution::Window, card.kind), StreamResolution::Window);
         for r in StreamResolution::ALL {
             assert_eq!(resolution(r, none.kind), StreamResolution::Max1920);

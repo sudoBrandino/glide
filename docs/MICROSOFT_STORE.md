@@ -226,9 +226,15 @@ Glide is a native Win32 remote desktop application (Rust) packaged as MSIX. It n
 - Input: SendInput injects the remote user's keyboard and mouse input when this PC is being controlled; raw input captures the local keyboard and mouse while controlling another computer.
 - Networking: direct connections between the user's own computers on the local network or a Tailscale tailnet, end-to-end encrypted.
 - If Tailscale is installed, Glide runs its local "tailscale status --json" command to list the user's own devices.
+- Microphone: only after the user chooses "Use your microphone" in a session, so that a call on the computer they control can hear them. A sign in the window shows while it is on.
 
 The Store version never asks for administrator rights and installs no drivers or services. Remote control is off by default and needs a one-time pairing confirmed with a code on both screens.
 ```
+
+The package doesn't declare the microphone. Microsoft
+[recommends it for desktop apps, but doesn't require it](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/app-capability-declarations),
+and the Store page would list a permission most people never use. Without it, Glide appears under **Settings > Privacy & security >
+Microphone** only after its first use of one.
 
 ### Privacy policy URL
 

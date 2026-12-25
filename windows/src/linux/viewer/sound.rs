@@ -3,10 +3,11 @@
 //! moves it along when another output becomes the default.
 
 use super::keys::Volume;
-use crate::audio::{decode_s16le, JitterBuffer, JitterParams};
+use crate::audio::player::{Format, Player};
+use crate::audio::JitterParams;
 use crate::hud::AudioHud;
 use crate::net::ClockSync;
-use crate::protocol::{AudioConfig, AUDIO_CODEC_PCM_S16};
+use crate::protocol::AudioConfig;
 use crate::session_log::{AudioState, AudioTotals};
 use crate::util::now_us;
 use crate::viewer::session;
@@ -22,15 +23,13 @@ const RETRY: Duration = Duration::from_secs(1);
 /// a busy computer that gives PipeWire no real-time priority drops pieces.
 const PIECE: u32 = 512;
 
-/// Samples per second and channels.
-type Format = (u32, u16);
-
 struct Shared {
-    jb: JitterBuffer,
-    /// From an AudioConfig until the next mute. After unmuting, what was still on its way from before
-    /// belongs to no stream: dropped until the host's new AudioConfig.
-    accept: bool,
-    muted: bool,
+    player: Player,
+    timing: Mutex<Timing>,
+}
+
+#[derive(Default)]
+struct Timing {
     clock: Option<Arc<Mutex<ClockSync>>>,
     /// From recording there to the loudspeaker here, smoothed (ms).
     delay_ms: Option<f64>,
@@ -44,15 +43,14 @@ enum Msg {
 
 /// Plays until dropped.
 pub struct Sound {
-    shared: Arc<Mutex<Shared>>,
+    shared: Arc<Shared>,
     to: pw::channel::Sender<Msg>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Sound {
     pub fn start(muted: bool) -> std::io::Result<Sound> {
-        let jb = JitterBuffer::new(48_000, 2, JitterParams::default());
-        let shared = Arc::new(Mutex::new(Shared { jb, accept: false, muted, clock: None, delay_ms: None }));
+        let shared = Arc::new(Shared { player: Player::new(JitterParams::default(), muted), timing: Mutex::default() });
         let (to, orders) = pw::channel::channel();
         let s = shared.clone();
         let thread = std::thread::Builder::new().name("glide-sound".into()).spawn(move || run(&s, orders))?;
@@ -61,14 +59,16 @@ impl Sound {
 
     /// For the stats overlay.
     pub fn hud(&self) -> AudioHud {
-        let s = self.shared.lock().unwrap();
-        AudioHud { muted: s.muted, streaming: s.accept, e2e_ms: s.delay_ms, buffer_ms: s.jb.level_ms(), underruns: s.jb.gaps().underruns, error: None }
+        let Shared { player, timing } = &*self.shared;
+        let e2e_ms = timing.lock().unwrap().delay_ms;
+        let (muted, streaming) = (player.muted(), player.streaming());
+        let jb = player.buffer();
+        AudioHud { muted, streaming, e2e_ms, buffer_ms: jb.level_ms(), underruns: jb.gaps().underruns, error: None }
     }
 
     /// The caller tells the host too, which then stops or starts sending.
     pub fn set_muted(&self, muted: bool) {
-        let mut s = self.shared.lock().unwrap();
-        (s.muted, s.accept) = (muted, false);
+        self.shared.player.set_muted(muted);
         if muted {
             let _ = self.to.send(Msg::Play(None));
         }
@@ -77,52 +77,42 @@ impl Sound {
 
 impl session::Sound for Sound {
     fn on_connected(&self, clock: Arc<Mutex<ClockSync>>) {
-        self.shared.lock().unwrap().clock = Some(clock);
+        self.shared.timing.lock().unwrap().clock = Some(clock);
+        self.shared.player.connected();
     }
 
     /// A new stream, or none (codec 0).
     fn on_config(&self, c: &AudioConfig) {
-        let format = accepted(c);
-        crate::viewer_log!("sound: {}", match format {
-            Some((rate, channels)) => format!("{rate} Hz, {channels} channels"),
-            None if c.codec == 0 => "the other computer sends none".into(),
-            None => format!("can't play {c:?}"),
-        });
-        let mut s = self.shared.lock().unwrap();
-        if let Some((rate, channels)) = format {
-            s.jb.reset(rate, channels as usize);
-        }
-        s.accept = format.is_some() && !s.muted;
-        let _ = self.to.send(Msg::Play(format.filter(|_| s.accept)));
+        let _ = self.to.send(Msg::Play(self.shared.player.on_config(c)));
     }
 
     fn on_frame(&self, seq: u32, capture_time_us: u64, data: &[u8]) {
-        let mut samples = Vec::new();
-        decode_s16le(data, &mut samples);
-        let mut s = self.shared.lock().unwrap();
-        if s.accept {
-            s.push(seq, capture_time_us, data.len(), &samples);
-        }
+        self.shared.player.on_frame(seq, capture_time_us, data, now_us());
+    }
+
+    fn codec(&self, rtt_ms: f64) -> Option<u8> {
+        self.shared.player.codec(now_us(), rtt_ms)
     }
 
     fn muted(&self) -> bool {
-        self.shared.lock().unwrap().muted
+        self.shared.player.muted()
     }
 
     fn on_disconnected(&self) {
-        let mut s = self.shared.lock().unwrap();
-        (s.clock, s.accept, s.delay_ms) = (None, false, None);
+        self.shared.player.disconnected();
+        *self.shared.timing.lock().unwrap() = Timing::default();
         let _ = self.to.send(Msg::Play(None));
     }
 
     fn log_state(&self) -> (AudioTotals, AudioState) {
-        let s = self.shared.lock().unwrap();
-        let state = match (s.muted, s.accept) {
+        let Shared { player, timing } = &*self.shared;
+        let state = match (player.muted(), player.streaming()) {
             (true, _) => AudioState::Muted,
             (_, false) => AudioState::NoStream,
-            _ => AudioState::Playing(s.delay_ms),
+            _ => AudioState::Playing(timing.lock().unwrap().delay_ms),
         };
-        (AudioTotals { gaps: s.jb.gaps(), lost_packets: s.jb.stats.lost_packets, device_starved: 0 }, state)
+        let jb = player.buffer();
+        (AudioTotals { gaps: jb.gaps(), lost_packets: jb.stats.lost_packets, device_starved: 0 }, state)
     }
 }
 
@@ -135,42 +125,31 @@ impl Drop for Sound {
     }
 }
 
-fn accepted(c: &AudioConfig) -> Option<Format> {
-    let ok = c.codec == AUDIO_CODEC_PCM_S16 && (1..=8).contains(&c.channels) && (8_000..=192_000).contains(&c.sample_rate);
-    ok.then_some((c.sample_rate, c.channels as u16))
-}
-
 impl Shared {
-    fn push(&mut self, seq: u32, capture_time_us: u64, bytes: usize, samples: &[f32]) {
-        let frame = self.jb.channels() * size_of::<i16>();
-        let most = (JitterParams::default().max_frame_ms * self.jb.rate() as f64 / 1000.0).ceil() as usize;
-        if !bytes.is_multiple_of(frame) || bytes / frame > most {
-            self.jb.stats.malformed += 1;
-            return;
-        }
-        self.jb.push_samples(seq, capture_time_us, samples);
-    }
-
     /// Fills `out`, which plays `ahead_ms` from now.
-    fn pull(&mut self, format: Format, out: &mut [f32], ahead_ms: f64) {
-        // The buffer may be in the next format already; this stream is about to end then.
-        if !self.accept || (self.jb.rate(), self.jb.channels()) != (format.0, format.1 as usize) {
-            out.fill(0.0);
-            return;
-        }
-        let recorded = self.jb.next_play_ts_us();
-        self.jb.pull(out);
-        let (Some(at), Some(clock), true) = (recorded, &self.clock, self.jb.is_playing()) else { return };
+    fn pull(&self, format: Format, out: &mut [f32], ahead_ms: f64) {
+        let recorded = {
+            let mut jb = self.player.buffer();
+            // The buffer may be in the next format already; this stream is about to end then.
+            if (jb.rate(), jb.channels()) != (format.0, format.1 as usize) {
+                out.fill(0.0);
+                return;
+            }
+            let recorded = jb.next_play_ts_us();
+            jb.pull(out, now_us());
+            recorded.filter(|_| jb.is_playing())
+        };
         // Not worth waiting for.
-        let Some(at) = clock.try_lock().ok().and_then(|c| c.host_to_client_us(at)) else { return };
+        let (Some(at), Ok(mut t)) = (recorded, self.timing.try_lock()) else { return };
+        let Some(at) = t.clock.as_ref().and_then(|c| c.try_lock().ok()?.host_to_client_us(at)) else { return };
         let delay = (i128::from(now_us()) - i128::from(at)) as f64 / 1000.0 + ahead_ms;
         if (0.0..2000.0).contains(&delay) {
-            self.delay_ms = Some(self.delay_ms.map_or(delay, |v| v + 0.05 * (delay - v)));
+            t.delay_ms = Some(t.delay_ms.map_or(delay, |v| v + 0.05 * (delay - v)));
         }
     }
 }
 
-fn run(shared: &Arc<Mutex<Shared>>, orders: pw::channel::Receiver<Msg>) {
+fn run(shared: &Arc<Shared>, orders: pw::channel::Receiver<Msg>) {
     pw::init();
     let main = match pw::main_loop::MainLoopRc::new(None) {
         Ok(m) => m,
@@ -211,7 +190,7 @@ fn run(shared: &Arc<Mutex<Shared>>, orders: pw::channel::Receiver<Msg>) {
 }
 
 /// Plays until the loop is told to quit (Ok) or PipeWire fails.
-fn play(main: &pw::main_loop::MainLoopRc, shared: &Arc<Mutex<Shared>>, format: Format) -> Result<(), String> {
+fn play(main: &pw::main_loop::MainLoopRc, shared: &Arc<Shared>, format: Format) -> Result<(), String> {
     let err = |e: pw::Error| format!("PipeWire: {e}");
     let context = pw::context::ContextRc::new(main, None).map_err(err)?;
     let core = context.connect_rc(None).map_err(err)?;
@@ -246,7 +225,6 @@ fn play(main: &pw::main_loop::MainLoopRc, shared: &Arc<Mutex<Shared>>, format: F
     };
     let stream = pw::stream::StreamRc::new(core, "Glide", props).map_err(err)?;
     let shared = shared.clone();
-    let mut first = true;
     // As much as can be asked for: nothing is allocated while playing.
     let mut samples = Vec::<f32>::with_capacity(rate as usize * channels as usize);
     let _stream = stream
@@ -258,10 +236,6 @@ fn play(main: &pw::main_loop::MainLoopRc, shared: &Arc<Mutex<Shared>>, format: F
         })
         // On PipeWire's own real-time thread: it uses nothing of this thread's but `shared`.
         .process(move |stream, ()| {
-            if std::mem::take(&mut first) {
-                // What piled up while the output opened would only be a delay now.
-                shared.lock().unwrap().jb.trim_to_target();
-            }
             let ahead_ms = stream.time().map_or(0.0, |t| t.delay() as f64 * t.rate().num as f64 * 1000.0 / t.rate().denom.max(1) as f64);
             let Some(mut buffer) = stream.dequeue_buffer() else { return };
             let asked = buffer.requested() as usize;
@@ -271,7 +245,7 @@ fn play(main: &pw::main_loop::MainLoopRc, shared: &Arc<Mutex<Shared>>, format: F
             let n = (bytes.len() / frame).min(if asked > 0 { asked } else { PIECE as usize });
             samples.clear();
             samples.resize(n * channels as usize, 0.0);
-            shared.lock().unwrap().pull(format, &mut samples, ahead_ms);
+            shared.pull(format, &mut samples, ahead_ms);
             for (to, s) in bytes.chunks_exact_mut(size_of::<f32>()).zip(&samples) {
                 to.copy_from_slice(&s.to_le_bytes());
             }
@@ -333,42 +307,25 @@ fn positions(channels: u16) -> [u32; spa::sys::SPA_AUDIO_MAX_CHANNELS as usize] 
 mod tests {
     use super::*;
 
-    fn shared() -> Shared {
-        Shared { jb: JitterBuffer::new(48_000, 2, JitterParams::default()), accept: true, muted: false, clock: None, delay_ms: None }
-    }
-
-    #[test]
-    fn only_formats_that_can_be_played() {
-        let c = AudioConfig { codec: AUDIO_CODEC_PCM_S16, sample_rate: 48_000, channels: 2, frame_samples: 480 };
-        assert_eq!(accepted(&c), Some((48_000, 2)));
-        for bad in [AudioConfig { codec: 0, ..c }, AudioConfig { codec: 9, ..c }, AudioConfig { channels: 0, ..c }, AudioConfig { channels: 9, ..c }, AudioConfig { sample_rate: 1, ..c }] {
-            assert_eq!(accepted(&bad), None, "{bad:?}");
-        }
-    }
-
     #[test]
     fn plays_what_arrives_and_silence_in_another_format() {
-        let mut s = shared();
+        let s = Shared { player: Player::new(JitterParams::default(), false), timing: Mutex::default() };
+        let c = AudioConfig { codec: 1, sample_rate: 48_000, channels: 2, frame_samples: 480 };
+        assert_eq!(s.player.on_config(&c), Some((48_000, 2)));
+        let now = now_us();
         for i in 0..5 {
-            s.push(i, i as u64 * 10_000, 480 * 4, &[0.5; 960]);
+            // Recorded a while ago: time to play.
+            s.player.on_frame(i, i as u64 * 10_000, &crate::audio::codec::encode_s16le(&[0.5; 960]), now - 50_000 + i as u64 * 10_000);
         }
         let mut out = [9.0; 960];
         s.pull((48_000, 2), &mut out, 0.0);
         assert!((out[959] - 0.5).abs() < 0.01, "{}", out[959]);
         s.pull((44_100, 2), &mut out, 0.0);
         assert_eq!(out, [0.0; 960]);
-        s.accept = false;
+        s.player.set_muted(true);
         out.fill(9.0);
         s.pull((48_000, 2), &mut out, 0.0);
         assert_eq!(out, [0.0; 960]);
-    }
-
-    #[test]
-    fn broken_packets_are_counted_not_played() {
-        let mut s = shared();
-        s.push(0, 0, 3, &[0.1]);
-        s.push(1, 0, 48_000 * 4, &vec![0.1; 96_000]);
-        assert_eq!((s.jb.stats.malformed, s.jb.stats.frames_in), (2, 0));
     }
 
     #[test]

@@ -187,8 +187,9 @@ public enum ViewerHello {
     /// pasting files copied here on the other computer (§6.8). `udp`: whether the video may come over UDP (§9).
     /// `sharp`: this computer decodes and shows the 4:4:4 layer, so hybrid mode is asked for (§3.1). It lies
     /// on HEVC 4:2:0, so not without `hevc`. `secureScreens`: see `SecureScreensRelease`.
-    public static func caps(clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false, secureScreens: Bool = SecureScreensRelease.offers(managed: false)) -> CodecCaps {
-        var c: CodecCaps = [.h264, .audioPCM, .inputExt, .displays, .streams, .hostState, .clipboardPrivacy, .clipboardSwitch,
+    /// `microphone`: whether this Mac could send one (§14).
+    public static func caps(clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false, secureScreens: Bool = SecureScreensRelease.offers(managed: false), microphone: Bool = false) -> CodecCaps {
+        var c: CodecCaps = [.h264, .audioPCM, .audioOpus, .inputExt, .displays, .streams, .hostState, .clipboardPrivacy, .clipboardSwitch,
                             .power, .gamepads, .pointerInput]
         if hevc { c.insert(.hevc420) }
         if clipboard { c.insert(.clipboard) }
@@ -196,11 +197,12 @@ public enum ViewerHello {
         if udp { c.insert(.udpVideo) }
         if hevc, sharp { c.insert(.hevc444) }
         if secureScreens { c.insert(.secureScreens) }
+        if microphone { c.insert(.microphone) }
         return c
     }
 
-    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false, managed: Bool = false) -> ClientMessage {
-        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard, files: files, udp: udp, hevc: hevc, sharp: sharp, secureScreens: SecureScreensRelease.offers(managed: managed)), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
+    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false, managed: Bool = false, microphone: Bool = false) -> ClientMessage {
+        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard, files: files, udp: udp, hevc: hevc, sharp: sharp, secureScreens: SecureScreensRelease.offers(managed: managed), microphone: microphone), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
                mode: hevc && sharp ? .hybrid : .fast, maxFps: UInt8(clamping: max(maxFps, 1)), name: name)
     }
 }

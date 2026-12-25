@@ -7,6 +7,8 @@
 //!   doesn't keep popping it up.
 //! - Stays while the pointer is over the tab (plus a small margin) or the menu is open; hides
 //!   `HIDE_AFTER` after the pointer left. Pinned = always shown.
+//! - While this computer's microphone is on for the other one (`kept`), a small tab with the sign stays when
+//!   the bar goes; the pointer on it brings the bar back.
 //! - While the pointer is over the visible tab, mouse input is not forwarded to the host.
 
 use std::time::{Duration, Instant};
@@ -45,6 +47,8 @@ pub fn reveal_zone(client_w: i32, scale: f32) -> Rect {
 #[derive(Debug, Clone, Default)]
 pub struct ConnBar {
     pub pinned: bool,
+    /// A sign has to stay in view.
+    pub kept: bool,
     shown: bool,
     /// Menu open (or another reason to keep it up regardless of the pointer).
     held: bool,
@@ -57,7 +61,12 @@ impl ConnBar {
     }
 
     pub fn visible(&self) -> bool {
-        self.pinned || self.shown || self.held
+        self.pinned || self.shown || self.held || self.kept
+    }
+
+    /// Only the sign is there, not the whole bar.
+    pub fn small(&self) -> bool {
+        !(self.pinned || self.shown || self.held)
     }
 
     /// Pointer at client (x, y) (None = outside the window). `tab` = the tab's rect if it were
@@ -132,6 +141,22 @@ mod tests {
         assert_eq!(z, Rect { x: 500, y: 0, w: 500, h: 4 });
         assert_eq!(reveal_zone(W, 1.5).h, 6);
         assert!(z.contains(500, 0) && z.contains(999, 3) && !z.contains(1000, 0) && !z.contains(700, 4));
+    }
+
+    #[test]
+    fn a_sign_stays() {
+        let t0 = Instant::now();
+        let mut b = ConnBar { kept: true, ..ConnBar::new(false) };
+        let sign = tab_rect(W, 48, 30);
+        assert!(b.visible() && b.small() && b.hit((750, 10), sign));
+        assert!(!b.hit((700, 10), sign), "beside it, input goes to the other computer");
+        b.pointer(Some((750, 20)), W, sign, 1.0, t0);
+        assert!(!b.small(), "the whole bar");
+        b.pointer(Some((750, 300)), W, tab(), 1.0, t0);
+        b.tick(t0 + HIDE_AFTER);
+        assert!(b.visible() && b.small());
+        b.kept = false;
+        assert!(!b.visible());
     }
 
     #[test]

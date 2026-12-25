@@ -9,6 +9,7 @@ mechanism is specified in [`PROTOCOL.md`](PROTOCOL.md) §1–2; how to report a 
 - **Control of the Mac.** A session can type, click and paste, so a paired viewer can do anything
   the logged-in Mac user can do.
 - **What the Mac shows and plays:** screen content and system audio.
+- **What is said near the viewer,** while its microphone is on for the other computer.
 - **Clipboards** on both machines, and **files** sent in either direction.
 - **Identity keys.** Whoever holds one of these keys, plus the other side's pin, can impersonate
   that machine:
@@ -440,7 +441,8 @@ somebody who prepares the computer, opens it up or runs programs on it.
 - **Programs that make key presses** (key remappers, macro tools): on a Mac and on Windows, keys that go through one
   reach the hidden desktop. Its Esc and its double-click are a way out like those of the keyboard and mouse. So a
   program that presses Esc by itself ends the privacy screen, and the computer locks.
-- **Sound isn't hidden.** What plays through the host's speakers can be heard there.
+- **Sound isn't hidden.** What plays through the host's speakers can be heard there, and Glide doesn't turn them down. The
+  viewer says so before it starts. The viewer's microphone (below) doesn't come out of them, unless a program there plays it.
 - **Never a trap for the viewer:** if the black would get into the captured picture, the host ends it.
 - **An abusive viewer** could hide the screen to work unseen. It needs control, which already lets it do anything the user
   can. The black screen says that the computer is in use from another one, and Esc ends it. The host can turn the feature off.
@@ -529,6 +531,40 @@ anyway. A paired viewer that may control the host gains nothing by them that it 
   doesn't have the keyboard or the computer is locked. The host can only run a controller's motors, which stop after
   2 seconds without a new message.
 
+## Microphone
+
+The person at the viewer can let programs on the computer they control use their microphone (PROTOCOL.md §14).
+The risk is that a paired host, or any program on it, listens without the person knowing.
+
+- It is off in every new session and after every reconnect. Only a click at the viewer turns it on. The host can't, and
+  a host that says it is on when it was never asked for is ignored.
+- The viewer opens its microphone only while a program on the host records, and closes it when that ends, when either side turns
+  it off and when the connection ends. It doesn't wait for the network to close it. After that nothing more is handed to the
+  network; what was handed over before, at most a fraction of a second, can still arrive.
+- It goes off by itself when the viewer's computer is locked, when another user is at its screen, after sleep, and when the host
+  doesn't answer within 10 seconds. If Glide can't tell whether the computer is locked, that counts as locked. It doesn't come back by itself.
+  Glide looks twice a second. An answer counts for 1.5 seconds: if the next one is late, nothing is sent until it is there.
+- From the click on, a microphone in the viewer's bar says that it is on, red while a program records. It can't be hidden
+  *there*, but the window can: minimized, covered or on another workspace, it is out of sight. While the device is open, macOS and Windows
+  show their own signs. Linux desktops have none to rely on, so a Linux viewer shows a notification for as long.
+- The notifications (that one, and the host's while the microphone is on there) have a **Turn off** button. Glide listens for
+  the button only from the program that shows them. While another program takes that over, nothing is heard until the notification is there
+  again. Without such a program, or if it has no buttons, there is no microphone. A
+  desktop set to "do not disturb" may still hold a notification back, and Glide isn't told.
+- **What it can't prevent:** while it is on, *every* program on the host can record, not only the one it was turned on for. A
+  compromised host can lie about whether a program records, and can keep what it hears. The sign at the viewer shows when
+  sound is sent, whatever the host says. How often a host may change it is limited.
+- While a protected screen of a PC is shown, nothing is sent and the microphone is closed.
+- **A third computer.** A Linux computer that takes a microphone can be a viewer at the same time. It never lends another computer
+  the microphone that Glide added to it, even if that is the one its desktop has chosen. A program there that passes sound on under another
+  name can't be recognized.
+- Voice packets always have the same size. With a variable size, their lengths would tell somebody who watches the encrypted
+  connection something about what is said. That somebody is speaking at all isn't visible either; that the microphone is
+  on may be.
+- macOS and Windows also ask for, or offer, their own permission for the app.
+- Glide Cloud sessions and view-only sessions have no microphone. On a Linux host that asks somebody there first, the
+  microphone needs the permission to control: until then it isn't offered, and it ends when the permission does.
+
 ## Untrusted input, by side
 
 - **Host** (from any peer): handshake messages (≤ 1 KiB each), records (≤ 64 KiB until
@@ -536,7 +572,8 @@ anyway. A paired viewer that may control the host gains nothing by them that it 
   deltas are dropped; at most 10 fingers, one pen and 16 controllers, whose messages have fixed sizes),
   extra displays (a limit on their number and pixels per second; a wrapped message is taken only from a
   short list, PROTOCOL.md §13), clipboard (≤ 16 MiB, PNG header checked before decoding, ≤ 64 Mpx), file
-  offers (names per §6.3, ≤ 8 GiB and 10 000 files by default, never overwriting, quarantined).
+  offers (names per §6.3, ≤ 8 GiB and 10 000 files by default, never overwriting, quarantined). On Linux:
+  microphone packets, only while it is on (Opus as for viewers, below; at most 160 ms kept, never recorded).
   With USB redirection: USB/IP replies (each matched to a pending request, IN data at
   most the request's length) and the descriptors a redirected device returns (device,
   configurations, other-speed configurations, HID report descriptors; parsed and checked on every
@@ -544,7 +581,10 @@ anyway. A paired viewer that may control the host gains nothing by them that it 
   classes' drivers parse.
 - **Viewer** (from the host): the same record, clipboard and file rules (PNG decoding also skips
   colour-profile and text chunks), plus video bitstreams (passed to the Windows Media Foundation
-  decoder), cursor images (at most 256×256, cache bounded), audio (format checked) and display
+  decoder), cursor images (at most 256×256, cache bounded), audio (format checked, and how often it changes limited; Opus packets at most 1500 bytes and exactly 20 ms, decoded by macOS on a
+  Mac, and on Windows and Linux by `opus-pure`: libopus ported to Rust. Most of it is safe Rust, but in more than a hundred places it has
+  `unsafe` code, also in what decodes. So its version is pinned, changes are read before an update, damaged packets are part of the tests,
+  and a panic in it costs one packet, not the session) and display
   lists (bounded), and security-key channels (16 KiB messages, a 256 KiB window per channel, 8
   channels; the stream is filtered before it reaches the agent or a key; ssh-agent requests at
   most 64 KiB, the agent's answers at most 256 KiB, one request in flight per channel). Once USB

@@ -3,6 +3,7 @@
 //! survives disconnects. What it needs from the window and the system goes through `Platform`
 //! (Windows: `win::app`).
 
+use crate::audio::wire::{SoundMsg, SOUND_CAPS_OPUS};
 use crate::config::Store;
 use crate::displays::{self, DisplayState};
 use crate::hud;
@@ -12,7 +13,7 @@ use crate::menu_model;
 use crate::identity::Identity;
 use crate::net::{Auth, ClockSync, Closed, ConnectError, Connection, NetEvent, PairingUi, Sender};
 use crate::peers;
-use crate::protocol::{self, AudioConfig, ClientMsg, HostMsg, HostType, Mode, VideoConfig, ViewerScreen, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
+use crate::protocol::{self, AudioConfig, ClientMsg, HostMsg, HostType, Mode, VideoConfig, ViewerScreen, AUDIO_CODEC_OFF, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
 use crate::render_queue::RenderQueue;
 use crate::session_log::{self, Arrival, AudioState, AudioTotals, LocalClose, SessionLog, SessionStats};
 use crate::ui::session::Bar;
@@ -20,6 +21,8 @@ use crate::util::now_us;
 use crate::viewer::host_screen::{HostScreen, InputGate};
 use crate::viewer::panes::{Pane, Panes};
 use crate::viewer::power::{self, Ended, HostPower, Phase, Waker};
+use crate::audio::limit::Allowance;
+use crate::viewer::microphone::Microphone;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
@@ -79,6 +82,10 @@ pub(crate) trait Platform: Send + Sync {
     fn clipboard_on(&self) -> bool;
     /// None: this viewer runs without sound.
     fn sound(&self) -> Option<Arc<dyn Sound>>;
+    /// None: this viewer has no microphone to offer (§14).
+    fn microphone(&self) -> Option<Arc<Microphone>> {
+        None
+    }
     /// A connection started. Nothing is received before this returns.
     fn connected(&self, conn: &Connection, sk: SkSetup) -> Arc<dyn Extras>;
 
@@ -126,6 +133,8 @@ pub(crate) trait Sound: Send + Sync {
     fn on_connected(&self, clock: Arc<Mutex<ClockSync>>);
     fn on_config(&self, c: &AudioConfig);
     fn on_frame(&self, seq: u32, capture_time_us: u64, data: &[u8]);
+    /// After each Pong from a host that has Opus: the codec to ask for (`AudioCodec`), if that changes.
+    fn codec(&self, rtt_ms: f64) -> Option<u8>;
     fn on_disconnected(&self);
     fn muted(&self) -> bool;
     fn log_state(&self) -> (AudioTotals, AudioState);
@@ -205,6 +214,9 @@ pub(crate) enum RenderCmd {
     Redraw,
     Quit,
 }
+
+/// The sound's codec is thought about once a second (`audio::choice`).
+const CODEC_EVERY_US: u64 = 900_000;
 
 /// Largest cursor side accepted from the host (the Mac host never sends more, §3).
 const CURSOR_MAX_SIDE: u16 = 256;
@@ -768,8 +780,12 @@ impl Shared {
         Some(*self.screen.lock().unwrap()).filter(|s| can && s.w != 0)
     }
 
-    /// Tells the host of the screen it may fit its display to, if it doesn't know this one.
+    /// Tells the host of the screen it may fit its display to, if it doesn't know this one. Before anything
+    /// can be sent it does nothing: `run_connection` comes back to it.
     pub(crate) fn tell_screen(&self) {
+        if self.sender.lock().unwrap().is_none() {
+            return;
+        }
         if self.screen_to_fit().is_some_and(|s| s != *self.sent_screen.lock().unwrap()) {
             let sent = *self.sent_view.lock().unwrap();
             self.send_view(sent);
@@ -1733,7 +1749,9 @@ fn sk_host_label(s: &Session) -> String {
 pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> Option<String> {
     let (shared, tx) = (&s.shared, &s.tx);
     let _at_work = shared.at_work();
-    let sound = s.platform.sound();
+    let (sound, microphone) = (s.platform.sound(), s.platform.microphone());
+    // The host can send its sound as Opus (§3.2).
+    let opus = Arc::new(AtomicBool::new(false));
     shared.stats.udp_video.store(false, Ordering::Relaxed);
     let cfg = conn.config;
     crate::viewer_log!(
@@ -1787,6 +1805,9 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     // Security keys (§7): off until the host offers them and the user switches them on.
     // USB devices (§8): nothing attached until the user picks one.
     let extras = s.platform.connected(&conn, sk);
+    if let Some(m) = &microphone {
+        m.connected(conn.sender.clone());
+    }
     {
         let shared = shared.clone();
         let tx = tx.clone();
@@ -1794,7 +1815,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
         let sender = conn.sender.clone();
         let extras = extras.clone();
         let platform = s.platform.clone();
-        let sound = sound.clone();
+        let (sound, microphone, opus) = (sound.clone(), microphone.clone(), opus.clone());
         let clock = conn.clock.clone();
         // A picture of any stream, to the thread that draws it.
         let on_frame = move |stream: u8, feed: &Feed, tx: &RenderQueue<RenderCmd>, generation: u64, capture_time_us: u64, f: FrameParts| {
@@ -1828,6 +1849,8 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 let _ = frames_tx.send(SessionEvent::RequestKeyframe(stream));
             }
         };
+        // Each AudioConfig can start a device.
+        let (mut sounds, mut too_many) = (Allowance::default(), false);
         conn.spawn_receiver(move |ev| match ev {
             NetEvent::VideoPath(on) => {
                 shared.stats.udp_video.store(on, Ordering::Relaxed);
@@ -1881,14 +1904,33 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 drop(c);
                 platform.post(Event::Cursor);
             }
-            NetEvent::Msg(HostMsg::AudioConfig(c)) => {
+            NetEvent::Msg(HostMsg::AudioConfig(mut c)) => {
+                let more = sounds.take(now_us());
+                if !more && std::mem::replace(&mut too_many, true) {
+                    return;
+                }
                 if let Some(a) = &sound {
+                    if more {
+                        crate::viewer_log!("sound: {}", crate::audio::player::describe(&c));
+                    } else {
+                        crate::viewer_log!("sound: the host changes it too often; none until it stops doing that");
+                        c.codec = AUDIO_CODEC_OFF;
+                    }
+                    too_many = !more;
                     a.on_config(&c);
                 }
             }
             NetEvent::Msg(HostMsg::AudioFrame { seq, capture_time_us, data }) => {
                 if let Some(a) = &sound {
                     a.on_frame(seq, capture_time_us, &data);
+                }
+            }
+            NetEvent::Msg(HostMsg::Sound(m)) => {
+                if let SoundMsg::Caps { flags } = m {
+                    opus.store(flags & SOUND_CAPS_OPUS != 0, Ordering::Relaxed);
+                }
+                if let Some(mic) = &microphone {
+                    mic.on_msg(&m);
                 }
             }
             NetEvent::Msg(HostMsg::CursorPos { visible, .. }) => {
@@ -2101,6 +2143,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     shared.show_host_screen(tx);
     // What came before anything could be sent.
     shared.panes(|_| ());
+    shared.tell_screen();
     s.platform.post(Event::Connected);
     if *shared.host_screen.lock().unwrap() != HostScreen::DESKTOP {
         s.platform.post(Event::HostScreen); // its words come after "Connected"
@@ -2112,6 +2155,8 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     };
     // The longest silence so far, while there is one.
     let mut silent = None;
+    // The Pong after which the sound's codec was last thought about.
+    let mut judged = 0;
     // Some(how the connection ended), or None on quit.
     let end = loop {
         match (shared.silent(now_us()), silent) {
@@ -2126,6 +2171,21 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 silent = None;
             }
             (None, None) => {}
+        }
+        if let Some(a) = sound.as_ref().filter(|_| opus.load(Ordering::Relaxed)) {
+            let (pong, rtt_ms) = {
+                let c = conn.clock.lock().unwrap();
+                (c.last_pong_us.unwrap_or(0), c.last_rtt_ms)
+            };
+            // A meeting point is never near: its server carries the sound for others, too (§3.2).
+            let rtt_ms = if conn.away().is_some() { rtt_ms.map(|_| f64::INFINITY) } else { rtt_ms };
+            if let Some(rtt_ms) = rtt_ms.filter(|_| pong >= judged + CODEC_EVERY_US) {
+                judged = pong;
+                if let Some(codec) = a.codec(rtt_ms) {
+                    crate::viewer_log!("sound: asking for {}", if codec == protocol::AUDIO_CODEC_OPUS { "Opus" } else { "PCM" });
+                    let _ = conn.sender.send(&ClientMsg::Sound(SoundMsg::Codec { codec }));
+                }
+            }
         }
         if log.due(now_us()) {
             let state = log_now(s, &conn);
@@ -2181,6 +2241,9 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     extras.ended(shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) || shared.reconnect.load(Ordering::Relaxed));
     if let Some(a) = &sound {
         a.on_disconnected();
+    }
+    if let Some(m) = &microphone {
+        m.disconnected();
     }
     conn.stop();
     shared.set_host_screen(None, tx);
@@ -2644,7 +2707,7 @@ mod tests {
             let (s, _) = r.host.accept().unwrap();
             serve_with(s, &r.cfg(true), |mut s, mut seal, mut open| {
                 send(&mut s, &mut seal, &[HostMsg::HostType(host)]);
-                r.until("the host type", |r| r.shared.host_type.lock().unwrap().is_some() && r.seen().iter().any(|s| s == "host type"));
+                r.until("the host type", |r| ["host type", "connected"].iter().all(|x| r.seen().iter().any(|s| s == x)));
                 r.shared.tell_screen(); // nothing new
                 let other = ViewerScreen { w: 2560, ..screen };
                 *r.shared.screen.lock().unwrap() = other;
@@ -2657,6 +2720,29 @@ mod tests {
                 assert_eq!(got, want);
             });
         }
+    }
+
+    /// What the host is may arrive before this side can send.
+    #[test]
+    fn a_host_that_says_early_what_it_is_learns_of_this_screen() {
+        let mut r = Rig::new(true, false);
+        *r.shared.view.lock().unwrap() = (800, 600, 60);
+        let screen = ViewerScreen { w: 1920, h: 1080, scale: 125 };
+        *r.shared.screen.lock().unwrap() = screen;
+        let shared = r.shared.clone();
+        let not_yet = shared.latency_enabled.lock().unwrap(); // the sender is published under this lock
+        r.start();
+        let (s, _) = r.host.accept().unwrap();
+        serve_with(s, &r.cfg(true), |mut s, mut seal, mut open| {
+            send(&mut s, &mut seal, &[HostMsg::HostType(HostType::Windows)]);
+            r.until("the host type", |r| r.seen().iter().any(|s| s == "host type"));
+            assert!(shared.sender.lock().unwrap().is_none());
+            drop(not_yet);
+            r.until("connected", |r| r.seen().iter().any(|s| s == "connected"));
+            r.quit();
+            let got: Vec<_> = rest(&mut s, &mut open).into_iter().filter(|m| matches!(m, ClientMsg::ViewSize { .. } | ClientMsg::ViewSizeOnScreen { .. })).collect();
+            assert_eq!(got, [ClientMsg::ViewSizeOnScreen { view_w: 800, view_h: 600, screen }]);
+        });
     }
 
     /// §13: with every display shown none of them is fitted, not even for a moment.

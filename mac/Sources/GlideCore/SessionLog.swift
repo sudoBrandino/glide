@@ -220,7 +220,8 @@ public final class SessionLog: @unchecked Sendable {
         case nil: sound = "no sound stream"
         case .muted: sound = "sound muted"
         case .quiet: sound = "sound: nothing playing"
-        case let .playing(ms, dropouts): sound = "sound \(f(ms, 0)) ms, dropouts \(dropouts)"
+        case let .playing(ms, dropouts, silent, bridged):
+            sound = "sound \(f(ms, 0)) ms, dropouts \(dropouts)" + (dropouts > 0 ? " (\(f(silent / 1000)) s silent, \(f(bridged / 1000)) s bridged)" : "")
         }
         return "\(label) \(duration(b.t - a.t)): \(path), \(video), \(per(b.shown, a.shown)) fps shown of \(per(b.received, a.received)) received\(moving), "
             + "\(f(Double(b.bytes >= a.bytes ? b.bytes - a.bytes : 0) * 8 / 1e6 / secs)) Mbps; "

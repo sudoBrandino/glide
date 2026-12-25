@@ -1,73 +1,77 @@
-//! Audio jitter buffer (docs/PROTOCOL.md §3.2). Platform independent and unit-tested; the WASAPI
-//! output that drains it lives in `win/audio.rs`.
+//! The other computer's sound, between the network and the output device (docs/PROTOCOL.md §3.2). Platform
+//! independent and tested without a device; `win/audio.rs` and `linux/viewer/sound.rs` play what comes out.
 //!
-//! Network side `push`es AudioFrames (s16le interleaved) as they arrive; the device side `pull`s
-//! whatever the output device wants. The buffer:
-//! - primes to a target level (default 30 ms) before playing, with a short fade-in;
-//! - holds that level against clock drift and arrival jitter: a smoothed (≈1 s) level estimate
-//!   that leaves a ±8 ms dead band starts a resample (cubic interpolation) that runs until the
-//!   level is back at target; inside the band the output is bit-exact. The rate change scales
-//!   with the error: ±0.2 % just outside the band (inaudible, for clock drift) up to ±1.5 % at
-//!   40 ms or more off (so a latency excursion is gone in seconds, not tens of seconds);
-//! - on underrun fades out, plays silence, raises the target 10 ms (max 120 ms) and re-primes; the
-//!   target decays back 5 ms per 20 s without underruns. If the audio that eventually arrives
-//!   starts well after where the old audio ended (capture timestamps jump) and no packets are
-//!   missing (sequence numbers continuous), the source simply paused (the Mac sends nothing while
-//!   silent): that is counted as a pause and the target bump is undone;
-//! - if less than the target is buffered but nothing has arrived for 50 ms (the source went quiet
-//!   mid-prime), plays that tail out anyway rather than holding it for the next sound; if it has
-//!   waited 500 ms it is dropped instead;
-//! - drops the oldest audio if it ever holds more than target + 60 ms (e.g. after a stall), with a
-//!   short crossfade, so latency is always bounded. `trim_to_target` does the same on demand
-//!   (after the output device is reopened).
+//! The network `push`es AudioFrames as they arrive, the device `pull`s what it wants. In between:
+//! - **When to play.** Every frame says when it was recorded. Arrival minus recording, compared with the
+//!   fastest frames of the last 30 s, is how late it is (`Lateness`; the two clocks needn't agree). Sound is
+//!   played as long after its recording as covers the lateness of the last minutes, what the device takes at
+//!   once and a few ms to spare: about 18 ms on a wired network, more by itself on a bad one, before it
+//!   costs anything. At most 160 ms, so that sound and picture stay together.
+//! - **Two clocks.** While the delay is near the plan the output is bit-exact. Further away the sound plays
+//!   up to 0.5 % faster or slower, which nobody hears, until it is back. Is it so late that it no longer fits
+//!   the picture, a few ms at a time are left out where the waveform repeats.
+//! - **Gaps.** If nothing is left, the last few ms repeat, more and more quietly, for up to 70 ms: most gaps
+//!   can't be heard. What arrives then follows without a break.
+//! - A source that stops (hosts send nothing while nothing plays) isn't a gap: the next recording time jumps
+//!   and no number is missing.
 //!
-//! Untrusted input: frames longer than 100 ms are rejected, timestamps saturate.
+//! The Mac viewer does the same (`mac/Sources/GlideCore/ViewerSound.swift`); `audio/sim.rs` plays both the
+//! same made-up networks. Untrusted input: frames longer than 100 ms are refused, times saturate, and never
+//! more than 500 ms are kept.
+
+pub mod choice;
+pub mod codec;
+pub mod limit;
+pub mod player;
+pub mod wire;
+#[cfg(test)]
+mod sim;
 
 use std::collections::VecDeque;
 
+/// Longest AudioFrame accepted.
+pub const MAX_FRAME_MS: f64 = 100.0;
+/// More than this is never kept.
+const HOLD_MS: f64 = 500.0;
+/// Kept on top of what the lateness and the device need. Includes `SPLICE_MS`, which stays in the buffer to
+/// bridge a gap from, and `BAND_LOW_MS`.
+const MARGIN_MS: f64 = 8.0;
+/// The lateness assumed for the first `LEARN_S` seconds.
+const FIRST_LATE_MS: f64 = 20.0;
+const LEARN_S: i64 = 2;
+/// Bit-exact while the delay is no further than this below and above the plan.
+const BAND_LOW_MS: f64 = 2.5;
+const BAND_HIGH_MS: f64 = 6.0;
+/// How much faster or slower just outside of that, and `FAST_AT_MS` away from the plan.
+const SLOW_DEV: f64 = 0.002;
+const FAST_DEV: f64 = 0.005;
+const FAST_AT_MS: f64 = 40.0;
+/// Up to here sound doesn't seem late to anybody: nothing is left out for it.
+const IN_STEP_MS: f64 = 100.0;
+/// This far over the plan, sound is dropped at once.
+const DROP_MS: f64 = 200.0;
+const FADE_MS: f64 = 3.0;
+/// The crossfade where a few ms are repeated or left out, and how many ms that can be.
+const SPLICE_MS: f64 = 4.0;
+const LAG_MS: (f64, f64) = (2.5, 15.0);
+const SPLICE_EVERY_US: u64 = 100_000;
+/// A gap is bridged at full volume for the first part of this, fading to silence at the end of it.
+const BRIDGE_FULL_MS: f64 = 15.0;
+const BRIDGE_MS: f64 = 70.0;
+/// Recording times that jump by more than this after a gap, with no frame missing: the source had stopped.
+const PAUSE_GAP_US: u64 = 20_000;
+
 #[derive(Debug, Clone, Copy)]
 pub struct JitterParams {
-    pub target_ms: f64,
-    pub max_target_ms: f64,
-    pub underrun_step_ms: f64,
-    pub decay_after_s: f64,
-    pub decay_step_ms: f64,
-    pub deadband_ms: f64,
-    /// Rate deviation just outside the dead band...
-    pub max_ratio_dev: f64,
-    /// ...rising linearly to this at `fast_at_ms` or more away from the target.
-    pub fast_ratio_dev: f64,
-    pub fast_at_ms: f64,
-    pub trim_excess_ms: f64,
-    pub ema_tau_s: f64,
-    pub fade_ms: f64,
-    /// Unprimed, but nothing pushed for this long: play what is buffered anyway...
-    pub idle_prime_ms: f64,
-    /// ...unless it has waited this long, then drop it.
-    pub stale_ms: f64,
-    /// Longest AudioFrame accepted (the host sends ~10 ms).
-    pub max_frame_ms: f64,
+    /// Never plan for less, whatever the network does (GLIDE_AUDIO_TARGET_MS).
+    pub min_delay_ms: f64,
+    /// Never plan for more: sound this far behind the picture begins to be noticed.
+    pub max_delay_ms: f64,
 }
 
 impl Default for JitterParams {
     fn default() -> Self {
-        JitterParams {
-            target_ms: 30.0,
-            max_target_ms: 120.0,
-            underrun_step_ms: 10.0,
-            decay_after_s: 20.0,
-            decay_step_ms: 5.0,
-            deadband_ms: 8.0,
-            max_ratio_dev: 0.002,
-            fast_ratio_dev: 0.015,
-            fast_at_ms: 40.0,
-            trim_excess_ms: 60.0,
-            ema_tau_s: 1.0,
-            fade_ms: 3.0,
-            idle_prime_ms: 50.0,
-            stale_ms: 500.0,
-            max_frame_ms: 100.0,
-        }
+        JitterParams { min_delay_ms: 0.0, max_delay_ms: 160.0 }
     }
 }
 
@@ -76,23 +80,25 @@ pub struct JitterStats {
     /// Frames (samples per channel) received / played (silence excluded).
     pub frames_in: u64,
     pub frames_out: u64,
+    /// Times there was nothing left to play because sound was late.
     pub underruns: u64,
-    /// Times the buffer overflowed and old audio was dropped, and how many frames.
+    /// What of that was silent, and what was bridged (ms).
+    pub underrun_ms: f64,
+    pub bridged_ms: f64,
+    /// Times there was nothing left because the host sent nothing (nothing played there), and for how long.
+    pub pauses: u64,
+    pub pause_ms: f64,
+    /// Times old sound was dropped, and how many frames.
     pub trims: u64,
     pub trimmed_frames: u64,
+    /// Times a few ms were left out or repeated to correct the delay.
+    pub shortened: u64,
+    pub stretched: u64,
     /// AudioFrames missing according to `seq` (dropped by the host).
     pub lost_packets: u64,
     pub malformed: u64,
-    /// Output frames produced while resampling (drift correction active).
+    /// Output frames that weren't bit-exact because the delay was being corrected.
     pub corrected_frames: u64,
-    /// Buffer ran dry because the host stopped sending (silence), not because audio was late.
-    pub pauses: u64,
-    /// Frames of an unprimed leftover dropped because they had waited too long to play.
-    pub stale_frames: u64,
-    /// Silence played because audio was late (`underruns`) and because the source stopped
-    /// (`pauses`), ms, until audio played again.
-    pub underrun_ms: f64,
-    pub pause_ms: f64,
 }
 
 /// Interruptions of a stream so far (`JitterBuffer::gaps`).
@@ -100,67 +106,13 @@ pub struct JitterStats {
 pub struct Gaps {
     pub underruns: u64,
     pub underrun_ms: f64,
+    pub bridged_ms: f64,
     pub pauses: u64,
     pub pause_ms: f64,
     /// Nothing has arrived since the buffer ran dry, this long ago (ms). Not in the counts yet:
     /// the next frame tells whether the source stopped or audio is late.
     pub quiet_ms: Option<f64>,
 }
-
-/// Why the buffer is playing silence.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Silence {
-    /// It isn't, or the stream hasn't started.
-    None,
-    /// Ran dry, and nothing has arrived since; ms so far.
-    Unexplained(f64),
-    Late,
-    Pause,
-}
-
-pub struct JitterBuffer {
-    p: JitterParams,
-    rate: u32,
-    channels: usize,
-    /// Interleaved f32 samples, oldest first.
-    q: VecDeque<f32>,
-    /// Last frame consumed (left neighbour for interpolation).
-    prev: Vec<f32>,
-    primed: bool,
-    target: f64, // frames
-    ema: f64,    // smoothed level, frames
-    /// Fractional read position (frames) relative to the front of `q`; 0 <= pos < 1 between pulls.
-    pos: f64,
-    /// Drift correction in progress: +1 = playing faster (draining), -1 = slower.
-    correcting: i8,
-    /// Current rate deviation while correcting (scaled with the error).
-    dev: f64,
-    /// Back at target: keep resampling until the read position lands on a whole frame, then stop
-    /// (so returning to bit-exact passthrough never jumps).
-    settling: bool,
-    fade_left: usize,
-    expected_seq: Option<u32>,
-    frames_since_adjust: u64,
-    /// (absolute frame index, host timestamp µs) of each pushed packet's first frame.
-    markers: VecDeque<(u64, u64)>,
-    head_abs: u64,
-    tail_abs: u64,
-    /// Host timestamp just past the last pushed sample.
-    end_ts_us: Option<u64>,
-    /// Target increase applied by the last underrun, until the next push classifies it.
-    pending_bump: Option<f64>,
-    silence: Silence,
-    /// Frames pulled since the last push (how long buffered audio has waited, in device time).
-    idle_frames: u64,
-    /// Crossfade after a trim: the audio that would have played (interleaved), and how many of
-    /// its frames are still to be blended out.
-    xfade: Vec<f32>,
-    xfade_left: usize,
-    pub stats: JitterStats,
-}
-
-/// A gap in capture timestamps larger than this after an underrun means the source paused.
-const PAUSE_GAP_US: u64 = 20_000;
 
 /// Interleaved s16le -> f32 in [-1, 1). Replaces `out`'s contents (keeps its allocation).
 pub fn decode_s16le(pcm: &[u8], out: &mut Vec<f32>) {
@@ -170,14 +122,12 @@ pub fn decode_s16le(pcm: &[u8], out: &mut Vec<f32>) {
 
 /// Device fill cap in frames: how much audio the render thread keeps queued in the device.
 /// `fill_ms` (GLIDE_AUDIO_FILL_MS), but at least one engine period + 1 ms (the engine takes a
-/// period per pass), at most the device buffer, and at least one underrun step below the
-/// maximum jitter target: a request bigger than the jitter buffer can ever hold would underrun
-/// on every pull after the device runs dry.
+/// period per pass), at most the device buffer, and less than the jitter buffer can plan for: a
+/// bigger request would find too little every time.
 pub fn fill_cap_frames(fill_ms: f64, period_ms: f64, p: &JitterParams, rate: u32, buffer_frames: u32) -> u32 {
     let frames = |ms: f64| (ms.max(0.0) * rate as f64 / 1000.0) as u32;
-    let ceiling = (p.max_target_ms.max(p.target_ms) - p.underrun_step_ms).max(1.0);
     let floor = period_ms.max(1.0) + 1.0;
-    frames(fill_ms.min(ceiling)).max(frames(floor)).min(buffer_frames)
+    frames(fill_ms.min(p.max_delay_ms - 50.0)).max(frames(floor)).min(buffer_frames)
 }
 
 /// WAVEFORMATEXTENSIBLE channel mask for `ch` channels: the standard Windows layouts
@@ -213,6 +163,152 @@ pub fn cubic(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
     ((a * t + b) * t + c) * t + p1
 }
 
+/// Seconds that decide what "on time" is.
+const BASE_S: usize = 30;
+/// Seconds that lateness is remembered for.
+const MEMORY_S: usize = 300;
+/// All lateness of the last seconds is covered, but of the whole memory not the worst two seconds: something
+/// that rare is better bridged than paid for all the time.
+const RECENT_S: i64 = 10;
+const SELDOM: usize = 2;
+/// Not lateness any more: this computer slept, or the times are nonsense.
+const ABSURD_MS: f64 = 2000.0;
+
+/// How late frames arrive, compared with the fastest ones.
+struct Lateness {
+    /// Per second: the least that arrival minus recording was (ms; the clocks' difference is in it), and how
+    /// late the latest frame was. Rings.
+    least: [f64; BASE_S],
+    late: [f32; MEMORY_S],
+    /// The second these are at, and the first one.
+    second: i64,
+    first: i64,
+    /// Arrival minus recording of a frame that is on time.
+    on_time: f64,
+    /// How much lateness to plan for (ms).
+    plan: f64,
+}
+
+impl Lateness {
+    const NEW: Lateness = Lateness { least: [f64::INFINITY; BASE_S], late: [0.0; MEMORY_S], second: i64::MIN, first: 0, on_time: f64::INFINITY, plan: 0.0 };
+
+    fn arrived(&mut self, capture_us: u64, now_us: u64) {
+        let took = (i128::from(now_us) - i128::from(capture_us)) as f64 / 1000.0;
+        let second = (now_us / 1_000_000) as i64;
+        if second < self.second || (self.on_time.is_finite() && (took - self.on_time).abs() > ABSURD_MS) {
+            *self = Self::NEW;
+        }
+        let next = second != self.second;
+        if next {
+            if self.second == i64::MIN {
+                (self.first, self.second) = (second, second - 1);
+            }
+            for s in (self.second + 1).max(second - MEMORY_S as i64 + 1)..=second {
+                self.least[s as usize % BASE_S] = f64::INFINITY;
+                self.late[s as usize % MEMORY_S] = 0.0;
+            }
+            self.second = second;
+        }
+        let least = &mut self.least[second as usize % BASE_S];
+        let faster = took < *least;
+        *least = least.min(took);
+        if faster || next {
+            let on_time = self.least.iter().copied().fold(f64::INFINITY, f64::min);
+            // The way here has become longer for good: what counted as late for that is on time now.
+            let longer = on_time - self.on_time;
+            if self.on_time.is_finite() && longer > 5.0 {
+                self.late.iter_mut().for_each(|l| *l = (*l - longer as f32).max(0.0));
+            }
+            self.on_time = on_time;
+        }
+        let late = &mut self.late[second as usize % MEMORY_S];
+        let worse = (took - self.on_time) as f32 > *late;
+        *late = late.max((took - self.on_time) as f32);
+        if worse || next {
+            self.plan = self.to_plan_for();
+        }
+    }
+
+    fn to_plan_for(&self) -> f64 {
+        let mut worst = [0f32; SELDOM + 1];
+        for &l in self.late.iter().filter(|&&l| l > 0.0) {
+            if l > worst[SELDOM] {
+                worst[SELDOM] = l;
+                worst.sort_unstable_by(|a, b| b.total_cmp(a));
+            }
+        }
+        let recent = (self.second - RECENT_S + 1..=self.second).map(|s| self.late[s.rem_euclid(MEMORY_S as i64) as usize]).fold(0.0, f32::max);
+        let known = worst[SELDOM].max(recent) as f64;
+        if self.second - self.first < LEARN_S { known.max(FIRST_LATE_MS) } else { known }
+    }
+
+    /// How late even the fastest frames of the last two seconds were: a queue on the way, which the
+    /// picture stands in too.
+    fn queue(&self) -> f64 {
+        let at = |s: i64| self.least[s.rem_euclid(BASE_S as i64) as usize];
+        let least = if self.second == i64::MIN { f64::INFINITY } else { at(self.second).min(at(self.second - 1)) };
+        if least.is_finite() { (least - self.on_time).max(0.0) } else { 0.0 }
+    }
+}
+
+/// Why there is nothing to play.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Dry {
+    /// There is, or the stream hasn't begun.
+    No,
+    /// Nothing has arrived since; ms so far, silent and bridged.
+    Unexplained(f64, f64),
+    Late,
+    Pause,
+}
+
+pub struct JitterBuffer {
+    p: JitterParams,
+    rate: u32,
+    channels: usize,
+    /// Interleaved samples, oldest first.
+    q: VecDeque<f32>,
+    /// Where to read next, in frames from the front of `q`. A bit of what has been played stays in front of
+    /// it, to repeat.
+    pos: f64,
+    playing: bool,
+    lateness: Lateness,
+    /// The most the device asked for at once (frames), in this second and the one before.
+    asked: [usize; 2],
+    asked_since_us: u64,
+    /// From the arrival of a frame that is on time to its playing (ms), smoothed.
+    delay: f64,
+    /// +1 = playing faster, -1 = slower, by `dev`.
+    correcting: i8,
+    dev: f64,
+    /// Back at the plan: resample until the read position is a whole frame, so that becoming bit-exact again
+    /// is no jump.
+    settling: bool,
+    fade_left: usize,
+    expected_seq: Option<u32>,
+    /// A new AudioConfig in the same format: its first frames may repeat what is here already.
+    joining: bool,
+    /// (absolute number, recording time µs) of the first sample of each AudioFrame.
+    markers: VecDeque<(u64, u64)>,
+    /// The absolute numbers of the front and the end of `q`.
+    front_abs: u64,
+    tail_abs: u64,
+    /// Recording time just past the last sample.
+    end_ts_us: Option<u64>,
+    last_push_us: u64,
+    dry: Dry,
+    /// Frames played since a gap began that is being bridged, 0 = none, and where new sound begins then.
+    bridge: usize,
+    bridge_end: u64,
+    gain: f32,
+    next_splice_us: u64,
+    /// What would have played instead (interleaved), and how many of its frames are still to blend out.
+    xfade: Vec<f32>,
+    xfade_left: usize,
+    mono: Vec<f32>,
+    pub stats: JitterStats,
+}
+
 impl JitterBuffer {
     pub fn new(rate: u32, channels: usize, p: JitterParams) -> JitterBuffer {
         let mut jb = JitterBuffer {
@@ -220,77 +316,83 @@ impl JitterBuffer {
             rate: 0,
             channels: 0,
             q: VecDeque::new(),
-            prev: Vec::new(),
-            primed: false,
-            target: 0.0,
-            ema: 0.0,
             pos: 0.0,
+            playing: false,
+            lateness: Lateness::NEW,
+            asked: [0; 2],
+            asked_since_us: 0,
+            delay: 0.0,
             correcting: 0,
-            dev: p.max_ratio_dev,
+            dev: SLOW_DEV,
             settling: false,
             fade_left: 0,
             expected_seq: None,
-            frames_since_adjust: 0,
+            joining: false,
             markers: VecDeque::new(),
-            head_abs: 0,
+            front_abs: 0,
             tail_abs: 0,
             end_ts_us: None,
-            pending_bump: None,
-            silence: Silence::None,
-            idle_frames: 0,
+            last_push_us: 0,
+            dry: Dry::No,
+            bridge: 0,
+            bridge_end: 0,
+            gain: 1.0,
+            next_splice_us: 0,
             xfade: Vec::new(),
             xfade_left: 0,
+            mono: Vec::new(),
             stats: JitterStats::default(),
         };
         jb.reset(rate, channels);
         jb
     }
 
-    /// Start a new stream (AudioConfig): flush everything, keep the adaptive target.
+    /// Starts afresh. What is known about the network stays.
     pub fn reset(&mut self, rate: u32, channels: usize) {
-        let keep_target = self.rate == rate && self.target > 0.0;
-        let target = if keep_target { self.target } else { self.ms_to_frames_at(self.p.target_ms, rate) };
         self.rate = rate;
         self.channels = channels;
         self.q.clear();
-        // Allocate once for the most this can ever hold (the trim limit at the max target plus
-        // one maximal frame), so neither push nor pull allocates while streaming.
-        let max_ms = self.p.max_target_ms.max(self.p.target_ms) + self.p.trim_excess_ms + self.p.max_frame_ms;
-        let max_frames = self.ms_to_frames_at(max_ms, rate).ceil() as usize + 2;
-        self.q.reserve(max_frames * channels);
-        self.markers.reserve(max_frames / 32 + 16);
-        let fade = self.ms_to_frames_at(self.p.fade_ms, rate).ceil() as usize;
+        // Once, for the most this can ever hold: neither push nor pull allocates while streaming.
+        let hold = self.frames(HOLD_MS + MAX_FRAME_MS + 2.0 * LAG_MS.1).ceil() as usize;
+        self.q.reserve(hold * channels);
+        self.markers.reserve(hold / 32 + 16);
+        let splice = self.frames(SPLICE_MS) as usize;
         self.xfade.clear();
-        self.xfade.reserve(fade * channels);
+        self.xfade.reserve(splice * channels);
+        self.mono.reserve(self.frames(LAG_MS.1) as usize + splice);
         self.xfade_left = 0;
-        self.prev = vec![0.0; channels];
-        self.primed = false;
-        self.target = target;
-        self.ema = 0.0;
         self.pos = 0.0;
+        self.playing = false;
         self.correcting = 0;
-        self.dev = self.p.max_ratio_dev;
         self.settling = false;
         self.fade_left = 0;
         self.expected_seq = None;
-        self.frames_since_adjust = 0;
+        self.joining = false;
         self.markers.clear();
-        self.head_abs = 0;
-        self.tail_abs = 0;
-        self.end_ts_us = None;
-        if self.pending_bump.take().is_some() {
+        (self.front_abs, self.tail_abs, self.end_ts_us) = (0, 0, None);
+        if matches!(self.dry, Dry::Unexplained(..)) {
             // The old stream ran dry because it ended.
             self.stats.underruns -= 1;
         }
-        self.silence = Silence::None;
-        self.idle_frames = 0;
+        self.dry = Dry::No;
+        self.bridge = 0;
+        self.gain = 1.0;
     }
 
-    fn ms_to_frames_at(&self, ms: f64, rate: u32) -> f64 {
-        ms * rate as f64 / 1000.0
+    /// A new AudioConfig: what is here still plays if the format is the same.
+    pub fn new_stream(&mut self, rate: u32, channels: usize) {
+        if (rate, channels) != (self.rate, self.channels) {
+            return self.reset(rate, channels);
+        }
+        self.expected_seq = None;
+        self.joining = true;
+    }
+
+    fn frames(&self, ms: f64) -> f64 {
+        ms * self.rate as f64 / 1000.0
     }
     fn ms(&self, frames: f64) -> f64 {
-        if self.rate == 0 { 0.0 } else { frames * 1000.0 / self.rate as f64 }
+        frames * 1000.0 / self.rate.max(1) as f64
     }
 
     pub fn rate(&self) -> u32 {
@@ -299,362 +401,429 @@ impl JitterBuffer {
     pub fn channels(&self) -> usize {
         self.channels
     }
-    fn avail(&self) -> usize {
+    fn len(&self) -> usize {
         self.q.len().checked_div(self.channels).unwrap_or(0)
     }
-    /// Buffered audio not yet played, in ms.
+    fn level(&self) -> f64 {
+        self.len() as f64 - self.pos
+    }
+    /// Sound that is here and hasn't been played, ms.
     pub fn level_ms(&self) -> f64 {
-        self.ms(self.avail() as f64 - self.pos)
+        self.ms(self.level())
     }
+    /// The plan: how long after a frame that is on time could arrive its sound plays.
     pub fn target_ms(&self) -> f64 {
-        self.ms(self.target)
+        let device = self.ms(self.asked[0].max(self.asked[1]) as f64);
+        (self.lateness.plan + device + MARGIN_MS).min(self.most_ms()).max(self.p.min_delay_ms)
     }
-    pub fn smoothed_level_ms(&self) -> f64 {
-        self.ms(self.ema)
+    fn most_ms(&self) -> f64 {
+        self.p.max_delay_ms + self.lateness.queue()
+    }
+    /// The delay now, smoothed (see `target_ms`).
+    pub fn delay_ms(&self) -> f64 {
+        self.delay
+    }
+    /// How long the queue on the way is that everything waits in (ms); 0 if nothing has arrived for a while.
+    pub fn queue_ms(&self, now_us: u64) -> f64 {
+        if now_us.saturating_sub(self.last_push_us) < 1_000_000 { self.lateness.queue() } else { 0.0 }
     }
     pub fn is_playing(&self) -> bool {
-        self.primed
+        self.playing
     }
-    /// Current playback rate factor (1.0 = bit-exact passthrough).
+    /// Current playback rate factor (1.0 = bit-exact).
     pub fn ratio(&self) -> f64 {
         1.0 + self.correcting as f64 * self.dev
     }
 
     /// Interruptions so far, leaving out one that can't be told from a pause yet.
     pub fn gaps(&self) -> Gaps {
+        let quiet_ms = if let Dry::Unexplained(silent, bridged) = self.dry { Some(silent + bridged) } else { None };
         Gaps {
-            underruns: self.stats.underruns - u64::from(self.pending_bump.is_some()),
+            underruns: self.stats.underruns - u64::from(quiet_ms.is_some()),
             underrun_ms: self.stats.underrun_ms,
+            bridged_ms: self.stats.bridged_ms,
             pauses: self.stats.pauses,
             pause_ms: self.stats.pause_ms,
-            quiet_ms: match self.silence {
-                Silence::Unexplained(ms) => Some(ms),
-                _ => None,
-            },
+            quiet_ms,
         }
     }
 
-    /// `frames` of silence were played.
-    fn played_silence(&mut self, frames: usize) {
-        let ms = self.ms(frames as f64);
-        match &mut self.silence {
-            Silence::None => {}
-            Silence::Unexplained(so_far) => *so_far += ms,
-            Silence::Late => self.stats.underrun_ms += ms,
-            Silence::Pause => self.stats.pause_ms += ms,
-        }
-    }
-
-    /// Host capture timestamp (µs) of the next frame to be played, if known.
+    /// Recording time (µs, the host's clock) of the next frame to be played, if known.
     pub fn next_play_ts_us(&self) -> Option<u64> {
-        let &(abs, ts) = self.markers.front()?;
-        let off = (self.head_abs as f64 + self.pos - abs as f64).max(0.0);
-        Some(ts.saturating_add((off * 1e6 / self.rate.max(1) as f64) as u64))
+        let at = self.front_abs as f64 + self.pos;
+        let &(abs, ts) = self.markers.iter().take_while(|m| m.0 as f64 <= at).last().or(self.markers.front())?;
+        Some(ts.saturating_add(((at - abs as f64).max(0.0) * 1e6 / self.rate.max(1) as f64) as u64))
     }
 
-    /// Add one AudioFrame payload (interleaved s16le). Returns false if malformed. Converts on
-    /// the caller's thread under whatever lock it holds; the viewer converts with `decode_s16le`
-    /// outside its lock and calls `push_samples` instead.
-    pub fn push(&mut self, seq: u32, capture_time_us: u64, pcm: &[u8]) -> bool {
-        if !pcm.len().is_multiple_of(2) {
-            self.stats.malformed += 1;
-            return false;
-        }
-        let mut s = Vec::with_capacity(pcm.len() / 2);
+    /// The delay if the next frame played now.
+    fn delay_at(&self, now_us: u64) -> Option<f64> {
+        let ts = self.next_play_ts_us()?;
+        Some((i128::from(now_us) - i128::from(ts)) as f64 / 1000.0 - self.lateness.on_time)
+    }
+
+    /// `push_samples` for interleaved s16le.
+    #[cfg(test)]
+    pub fn push(&mut self, seq: u32, capture_time_us: u64, pcm: &[u8], now_us: u64) -> bool {
+        let mut s = Vec::new();
         decode_s16le(pcm, &mut s);
-        self.push_samples(seq, capture_time_us, &s)
+        self.push_samples(seq, capture_time_us, &s, now_us)
     }
 
-    /// Add one AudioFrame's samples (interleaved, already converted to f32). Returns false if
-    /// malformed: not a whole number of frames, or longer than `max_frame_ms`.
-    pub fn push_samples(&mut self, seq: u32, capture_time_us: u64, samples: &[f32]) -> bool {
+    /// Adds one AudioFrame's samples (interleaved), arrived now. Returns false if malformed: not a whole
+    /// number of frames, or longer than `MAX_FRAME_MS`.
+    pub fn push_samples(&mut self, seq: u32, capture_time_us: u64, mut samples: &[f32], now_us: u64) -> bool {
         let ch = self.channels;
-        let max_frames = self.ms_to_frames_at(self.p.max_frame_ms, self.rate).ceil() as usize;
-        if ch == 0 || !samples.len().is_multiple_of(ch) || samples.len() / ch > max_frames {
+        if ch == 0 || !samples.len().is_multiple_of(ch) || samples.len() / ch > self.frames(MAX_FRAME_MS).ceil() as usize {
             self.stats.malformed += 1;
             return false;
         }
-        let mut gap = 0u64;
+        let mut lost = 0;
         if let Some(e) = self.expected_seq {
-            let d = seq.wrapping_sub(e);
-            if d != 0 && d < 1 << 31 {
-                gap = d as u64;
-                self.stats.lost_packets += gap;
-            }
+            // An older number isn't a gap.
+            lost = Some(seq.wrapping_sub(e)).filter(|&d| d < 1 << 31).unwrap_or(0);
+            self.stats.lost_packets += lost as u64;
         }
         self.expected_seq = Some(seq.wrapping_add(1));
+        let rate = self.rate.max(1) as u64;
+        let us = |n: usize| n as u64 * 1_000_000 / rate;
+        let mut starts = capture_time_us;
+        let mut both: &[f32] = &[];
+        if let (true, Some(end)) = (self.joining, self.end_ts_us) {
+            // The other encoding begins a little before the old one ends (§3.2).
+            let again = (end.saturating_sub(starts) as f64 * self.rate as f64 / 1e6).round() as usize;
+            if again > 0 && again <= self.frames(MAX_FRAME_MS) as usize {
+                let again = again.min(samples.len() / ch);
+                (both, samples) = samples.split_at(again * ch);
+                starts = starts.saturating_add(us(again));
+            }
+        }
         let n = samples.len() / ch;
         if n == 0 {
             return true;
         }
-        if let Some(bump) = self.pending_bump.take() {
-            let quiet_ms = if let Silence::Unexplained(ms) = self.silence { ms } else { 0.0 };
-            self.silence = Silence::Late;
-            // A timestamp jump alone is not enough: under congestion the host drops frames (a
-            // sequence gap), which jumps the timestamps too. Only a jump with nothing missing is
-            // the source going quiet.
-            if gap == 0 && self.end_ts_us.is_some_and(|end| capture_time_us > end.saturating_add(PAUSE_GAP_US)) {
-                // The host went quiet; nothing arrived late. Undo the underrun's target bump.
-                self.target -= bump;
+        self.joining = false;
+        self.blend_end(both);
+        self.lateness.arrived(capture_time_us, now_us);
+        if let Dry::Unexplained(silent, bridged) = self.dry {
+            // The times jump too when a congested host drops frames; then numbers are missing.
+            if lost == 0 && self.end_ts_us.is_some_and(|end| starts > end.saturating_add(PAUSE_GAP_US)) {
+                self.dry = Dry::Pause;
                 self.stats.underruns -= 1;
                 self.stats.pauses += 1;
-                self.silence = Silence::Pause;
-            }
-            match self.silence {
-                Silence::Pause => self.stats.pause_ms += quiet_ms,
-                _ => self.stats.underrun_ms += quiet_ms,
+                self.stats.pause_ms += silent + bridged;
+            } else {
+                self.dry = Dry::Late;
+                self.stats.underrun_ms += silent;
+                self.stats.bridged_ms += bridged;
             }
         }
-        // Host-supplied timestamp: saturate rather than overflow.
-        self.end_ts_us = Some(capture_time_us.saturating_add(n as u64 * 1_000_000 / self.rate.max(1) as u64));
-        if self.q.is_empty() {
-            // Everything before has played: its timestamps no longer describe what comes next.
-            self.markers.clear();
-        }
+        self.end_ts_us = Some(starts.saturating_add(us(n)));
+        self.forget_played();
         self.q.extend(samples);
-        self.markers.push_back((self.tail_abs, capture_time_us));
+        self.markers.push_back((self.tail_abs, starts));
         self.tail_abs += n as u64;
         self.stats.frames_in += n as u64;
-        self.idle_frames = 0;
-
-        // Bound latency: way over target (stall then burst, or the device isn't pulling) -> drop
-        // the oldest audio down to the target.
-        let excess = self.ms_to_frames_at(self.p.trim_excess_ms, self.rate);
-        if self.avail() as f64 - self.pos > self.target + excess {
-            self.drop_to_target();
+        self.last_push_us = now_us;
+        if self.level_ms() > HOLD_MS {
+            // The device isn't pulling.
+            self.leave_out(self.level() - self.frames(self.target_ms()));
         }
         true
     }
 
-    /// Drop buffered audio above the target (e.g. after the output device was reopened, which
-    /// lets audio pile up). Crossfaded if playing.
-    pub fn trim_to_target(&mut self) {
-        if self.avail() as f64 - self.pos >= self.target + 1.0 {
-            self.drop_to_target();
+    /// Another codec goes on: what hasn't played yet of the sound that came in both, the end of what is here and
+    /// `new`, goes over from one to the other. Encoders shift low tones a little (Apple's does), so a hard change
+    /// would click.
+    fn blend_end(&mut self, new: &[f32]) {
+        let ch = self.channels;
+        let fade = (new.len() / ch).min(self.frames(SPLICE_MS) as usize).min((self.level() as usize).saturating_sub(2));
+        let (to, from) = (self.q.len() - fade * ch, new.len() - fade * ch);
+        for i in 0..fade * ch {
+            let g = (i / ch + 1) as f32 / (fade + 1) as f32;
+            self.q[to + i] = self.q[to + i] * (1.0 - g) + new[from + i] * g;
         }
     }
 
-    fn drop_to_target(&mut self) {
-        let level = self.avail() as f64 - self.pos;
-        let drop = (level - self.target).floor();
-        if drop < 1.0 {
+    /// Drops what has been played, but for the bit that a gap is bridged with.
+    fn forget_played(&mut self) {
+        let n = (self.pos as usize).saturating_sub(self.frames(LAG_MS.1) as usize + 2);
+        if n > 0 {
+            self.q.drain(..n * self.channels);
+            self.pos -= n as f64;
+            self.front_abs += n as u64;
+            while self.markers.len() >= 2 && self.markers[1].0 <= self.front_abs {
+                self.markers.pop_front();
+            }
+        }
+    }
+
+    /// Leaves out the oldest `frames`, with a crossfade if playing.
+    fn leave_out(&mut self, frames: f64) {
+        let n = frames.min(self.level() - 1.0).floor();
+        if n < 1.0 {
             return;
         }
-        let drop = drop as usize;
-        if self.primed {
-            // Remember what would have played next, to crossfade from it into the kept audio.
-            let n = (self.ms_to_frames_at(self.p.fade_ms, self.rate).ceil() as usize).min(self.avail());
-            self.xfade.clear();
-            self.xfade.extend(self.q.iter().take(n * self.channels));
-            self.xfade_left = n;
-        }
-        self.consume(drop);
-        self.pos = 0.0;
-        self.ema = self.avail() as f64;
+        self.blend_out();
+        self.pos = (self.pos + n).floor();
+        self.delay -= self.ms(n);
         self.correcting = 0;
         self.settling = false;
         self.stats.trims += 1;
-        self.stats.trimmed_frames += drop as u64;
+        self.stats.trimmed_frames += n as u64;
     }
 
-    /// Rate deviation for a level error of `err` frames (in the correcting direction).
-    fn dev_for(&self, err: f64) -> f64 {
-        let lo = self.ms_to_frames_at(self.p.deadband_ms, self.rate);
-        let hi = self.ms_to_frames_at(self.p.fast_at_ms, self.rate);
-        let f = if hi > lo { ((err - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 1.0 };
-        let base = self.p.max_ratio_dev;
-        base + f * (self.p.fast_ratio_dev.max(base) - base)
-    }
-
-    /// Remove `n` frames from the front (keeping the last one as the interpolation neighbour).
-    fn consume(&mut self, n: usize) {
-        let n = n.min(self.avail());
-        if n == 0 {
-            return;
+    /// Remembers what would play next: it blends into what plays instead.
+    fn blend_out(&mut self) {
+        self.xfade.clear();
+        self.xfade_left = 0;
+        if self.playing {
+            let at = self.pos as usize;
+            self.xfade_left = (self.frames(SPLICE_MS) as usize).min(self.len() - at);
+            self.xfade.extend(self.q.range(at * self.channels..(at + self.xfade_left) * self.channels));
         }
+    }
+
+    /// How many frames to go back or forward, at most `most`, so that the sound fits together best, and how
+    /// well it does (1 = perfectly).
+    fn best_lag(&mut self, back: bool, most: f64) -> Option<(usize, f32)> {
         let ch = self.channels;
-        for c in 0..ch {
-            self.prev[c] = self.q[(n - 1) * ch + c];
+        let splice = self.frames(SPLICE_MS) as usize;
+        let (lo, hi) = (self.frames(LAG_MS.0) as usize, most.min(self.frames(LAG_MS.1)) as usize);
+        let at = self.pos as usize;
+        let from = if back { at.checked_sub(hi)? } else { at };
+        if lo == 0 || hi < lo || from + hi + splice > self.len() {
+            return None;
         }
-        self.q.drain(..n * ch);
-        self.head_abs += n as u64;
-        while self.markers.len() >= 2 && self.markers[1].0 <= self.head_abs {
-            self.markers.pop_front();
+        self.mono.clear();
+        for f in 0..hi + splice {
+            let i = (from + f) * ch;
+            self.mono.push(self.q.range(i..i + ch).sum());
         }
+        let m = &self.mono;
+        let score = |lag: usize, step: usize| {
+            let (here, there) = if back { (hi, hi - lag) } else { (0, lag) };
+            let (mut same, mut a, mut b) = (1e-9f32, 1e-9f32, 1e-9f32);
+            for i in (0..splice).step_by(step) {
+                let (x, y) = (m[here + i], m[there + i]);
+                (same, a, b) = (same + x * y, a + x * x, b + y * y);
+            }
+            same / (a * b).sqrt()
+        };
+        let best = |lags: &mut dyn Iterator<Item = usize>, step: usize| {
+            // The longest of equally good ones: fewer splices.
+            lags.fold((hi, f32::MIN), |b, lag| {
+                let s = score(lag, step);
+                if s > b.1 + 1e-4 { (lag, s) } else { b }
+            })
+        };
+        let step = (self.rate as usize / 12_000).max(1);
+        let near = best(&mut (lo..=hi).rev().step_by(step), step).0;
+        Some(best(&mut (near.saturating_sub(step).max(lo)..=(near + step).min(hi)).rev(), 1))
     }
 
-    /// Fill `out` (interleaved, `channels` per frame) with the next audio; silence while priming.
-    pub fn pull(&mut self, out: &mut [f32]) {
+    /// Repeats a few ms (`back`) or leaves them out, if they fit at least this well.
+    fn splice(&mut self, back: bool, most_ms: f64, fit: f32) -> bool {
+        let Some((lag, _)) = self.best_lag(back, self.frames(most_ms)).filter(|l| l.1 >= fit) else { return false };
+        self.blend_out();
+        let by = if back { -(lag as f64) } else { lag as f64 };
+        self.pos += by;
+        self.delay -= self.ms(by);
+        true
+    }
+
+    /// Fills `out` (interleaved), which is about to go to the device.
+    pub fn pull(&mut self, out: &mut [f32], now_us: u64) {
         let ch = self.channels;
         if ch == 0 {
-            out.fill(0.0);
-            return;
+            return out.fill(0.0);
         }
         let frames = out.len() / ch;
-        let level = self.avail() as f64 - self.pos;
-        let idle = self.idle_frames;
-        self.idle_frames = self.idle_frames.saturating_add(frames as u64);
-        if !self.primed {
-            let ready = level + 0.5 >= self.target && level >= 1.0;
-            // Short of the target but nothing more is coming (the source went quiet): play the
-            // tail out now instead of gluing it to the front of the next sound, or drop it if
-            // it has waited too long to make sense any more.
-            let tail = !ready && level >= 1.0 && idle as f64 >= self.ms_to_frames_at(self.p.idle_prime_ms, self.rate);
-            if tail && idle as f64 >= self.ms_to_frames_at(self.p.stale_ms, self.rate) {
-                let n = self.avail();
-                self.consume(n);
-                self.pos = 0.0;
-                self.stats.stale_frames += n as u64;
-                self.played_silence(frames);
-                out.fill(0.0);
-                return;
-            }
-            if ready || tail {
-                self.primed = true;
-                // (A leftover played out after running dry doesn't explain why it ran dry.)
-                if !matches!(self.silence, Silence::Unexplained(_)) {
-                    self.silence = Silence::None;
-                }
-                // A tail is short by design: no drift to correct.
-                self.ema = if ready { level } else { self.target };
-                self.correcting = 0;
-                self.settling = false;
-                self.fade_left = self.ms_to_frames_at(self.p.fade_ms, self.rate) as usize;
-                self.xfade_left = 0;
-                self.pos = 0.0;
-            } else {
-                self.played_silence(frames);
-                out.fill(0.0);
+        if now_us.saturating_sub(self.asked_since_us) >= 1_000_000 {
+            (self.asked, self.asked_since_us) = ([0, self.asked[0]], now_us);
+        }
+        self.asked[0] = self.asked[0].max(frames);
+        let target = self.target_ms();
+        if !self.playing && !self.start(target, now_us) {
+            self.count_gap(frames, false);
+            return out.fill(0.0);
+        }
+        self.steer(target, frames, now_us);
+        let mut done = 0;
+        while done < frames {
+            done += self.play(&mut out[done * ch..]);
+            if done < frames && !self.bridge_gap() {
+                self.playing = false;
+                self.count_gap(frames - done, false);
+                out[done * ch..].fill(0.0);
                 return;
             }
         }
+    }
 
-        // Smoothed level + dead-band drift control (hysteresis: correct until back at target).
-        let alpha = (frames as f64 / (self.rate as f64 * self.p.ema_tau_s)).min(1.0);
-        self.ema += alpha * (level - self.ema);
-        let err = self.ema - self.target;
-        let band = self.ms_to_frames_at(self.p.deadband_ms, self.rate);
-        if self.correcting == 0 && err.abs() > band {
-            self.correcting = if err > 0.0 { 1 } else { -1 };
-        } else if self.correcting != 0 && err * self.correcting as f64 <= 0.0 {
+    /// Whether it's time for what is here.
+    fn start(&mut self, target: f64, now_us: u64) -> bool {
+        let Some(delay) = self.delay_at(now_us).filter(|_| self.level() >= 1.0) else { return false };
+        let need = self.ms(self.asked[0] as f64) + MARGIN_MS;
+        // Less than the device wants may be all there is of a short sound.
+        let all = now_us.saturating_sub(self.last_push_us) >= 50_000;
+        let due = delay + 0.05 >= target && (all || self.level_ms() >= need);
+        if !due && self.level_ms() < HOLD_MS / 2.0 {
+            return false;
+        }
+        if all && delay > target + 500.0 {
+            // Too old to make sense now.
+            self.stats.trims += 1;
+            self.stats.trimmed_frames += self.level() as u64;
+            self.pos = self.len() as f64;
+            return false;
+        }
+        self.delay = delay;
+        self.pos = self.pos.floor();
+        if delay > target + 20.0 {
+            self.leave_out(self.frames(delay - target).min(self.level() - self.frames(need)));
+        }
+        self.playing = true;
+        self.fade_left = self.frames(FADE_MS) as usize;
+        self.xfade_left = 0;
+        self.correcting = 0;
+        self.settling = false;
+        self.bridge = 0;
+        self.gain = 1.0;
+        // (A leftover played after running dry doesn't tell why it ran dry.)
+        if !matches!(self.dry, Dry::Unexplained(..)) {
+            self.dry = Dry::No;
+        }
+        true
+    }
+
+    /// Keeps the delay at the plan.
+    fn steer(&mut self, target: f64, frames: usize, now_us: u64) {
+        let Some(delay) = self.delay_at(now_us) else { return };
+        if self.bridge > 0 {
+            self.delay = delay;
+        }
+        // Smoothed over a second.
+        self.delay += (self.ms(frames as f64) / 1000.0).min(1.0) * (delay - self.delay);
+        if self.delay.min(delay) > target + DROP_MS {
+            return self.leave_out(self.frames(delay - target));
+        }
+        if now_us >= self.next_splice_us && self.xfade_left == 0 && self.bridge == 0 {
+            let missing = target - self.delay.max(delay);
+            let behind = self.delay.min(delay) - target.max(IN_STEP_MS);
+            // Where it doesn't fit (a drum, a hiss), a little later.
+            if missing > 12.0 && self.splice(true, missing, 0.5) {
+                self.stats.stretched += 1;
+                self.next_splice_us = now_us + SPLICE_EVERY_US;
+            } else if behind > 5.0 && self.level_ms() > 40.0 && self.splice(false, behind, 0.5) {
+                self.stats.shortened += 1;
+                self.next_splice_us = now_us + SPLICE_EVERY_US;
+            }
+        }
+        let err = self.delay - target;
+        if self.correcting == 0 {
+            self.correcting = i8::from(err > BAND_HIGH_MS) - i8::from(err < -BAND_LOW_MS);
+        } else if err * self.correcting as f64 <= 0.0 {
             self.settling = true;
         }
-        self.dev = if self.correcting != 0 && !self.settling {
-            // Scale with how far off we are: the smaller of the smoothed and the instantaneous
-            // error, so a burst can't spike the rate, and the correction eases off as the level
-            // (which the smoothed estimate trails by ~1 s) approaches the target.
-            let dir = self.correcting as f64;
-            self.dev_for((err * dir).min((level - self.target) * dir))
-        } else {
-            self.p.max_ratio_dev
-        };
-        let mut ratio = self.ratio();
-        let snap = self.dev * 1.5;
+        let far = ((err.abs() - BAND_HIGH_MS) / (FAST_AT_MS - BAND_HIGH_MS)).clamp(0.0, 1.0);
+        self.dev = SLOW_DEV + if self.settling { 0.0 } else { far * (FAST_DEV - SLOW_DEV) };
+    }
 
-        let avail = self.avail();
-        let mut produced = 0;
-        for i in 0..frames {
-            let idx = self.pos.floor() as usize;
-            let t = (self.pos - idx as f64) as f32;
-            if (t == 0.0 && idx >= avail) || (t != 0.0 && idx + 1 >= avail) {
+    /// Plays into `out` until it is full or only the bit is left that a gap is bridged with. Returns how many
+    /// frames that were.
+    fn play(&mut self, out: &mut [f32]) -> usize {
+        let ch = self.channels;
+        let len = self.len();
+        let end = len.saturating_sub(self.frames(SPLICE_MS) as usize);
+        let snap = self.dev * 1.5;
+        let fade = self.frames(FADE_MS).max(1.0);
+        let (full, whole) = (self.frames(BRIDGE_FULL_MS), self.frames(BRIDGE_MS));
+        let blend = self.xfade.len() / ch;
+        let (mut n, mut counted) = (0, 0);
+        for o in out.chunks_exact_mut(ch) {
+            let i = self.pos as usize;
+            if i >= end {
                 break;
             }
-            let o = &mut out[i * ch..(i + 1) * ch];
-            if t == 0.0 {
-                for (c, v) in o.iter_mut().enumerate() {
-                    *v = self.q[idx * ch + c];
-                }
-            } else {
-                for (c, v) in o.iter_mut().enumerate() {
-                    let p1 = self.q[idx * ch + c];
-                    let p2 = self.q[(idx + 1) * ch + c];
-                    let p0 = if idx == 0 { self.prev[c] } else { self.q[(idx - 1) * ch + c] };
-                    let p3 = if idx + 2 < avail { self.q[(idx + 2) * ch + c] } else { p2 };
-                    *v = cubic(p0, p1, p2, p3, t);
-                }
+            if self.bridge > 0 && self.front_abs + i as u64 >= self.bridge_end {
+                // Across: this has just arrived.
+                self.count_gap(n - counted, true);
+                counted = n;
+                self.bridge = 0;
+                self.dry = Dry::No;
             }
-            self.pos += ratio;
-            produced += 1;
-            if ratio != 1.0 {
+            let t = (self.pos - i as f64) as f32;
+            for (c, v) in o.iter_mut().enumerate() {
+                let at = |i: usize| self.q[i.min(len - 1) * ch + c];
+                *v = if t == 0.0 { at(i) } else { cubic(at(i.saturating_sub(1)), at(i), at(i + 1), at(i + 2), t) };
+            }
+            if self.xfade_left > 0 {
+                let k = blend - self.xfade_left;
+                let g = (k as f32 + 1.0) / (blend as f32 + 1.0);
+                for (v, old) in o.iter_mut().zip(&self.xfade[k * ch..]) {
+                    *v = old * (1.0 - g) + *v * g;
+                }
+                self.xfade_left -= 1;
+            }
+            if self.fade_left > 0 {
+                let g = 1.0 - (self.fade_left as f32 - 1.0) / fade as f32;
+                o.iter_mut().for_each(|v| *v *= g);
+                self.fade_left -= 1;
+            }
+            if self.bridge > 0 {
+                self.gain = 1.0 - ((self.bridge as f64 - full) / (whole - full)).clamp(0.0, 1.0) as f32;
+                self.bridge += 1;
+            } else if self.gain < 1.0 {
+                self.gain = (self.gain + 1.0 / fade as f32).min(1.0);
+            }
+            if self.gain < 1.0 {
+                o.iter_mut().for_each(|v| *v *= self.gain);
+            }
+            self.pos += self.ratio();
+            n += 1;
+            if self.correcting != 0 {
                 self.stats.corrected_frames += 1;
-                if self.settling {
-                    let frac = self.pos - self.pos.floor();
-                    if frac < snap || frac > 1.0 - snap {
-                        self.pos = self.pos.round();
-                        self.correcting = 0;
-                        self.settling = false;
-                        ratio = 1.0;
-                    }
+                let off = self.pos - self.pos.round();
+                if self.settling && off.abs() < snap {
+                    self.pos = self.pos.round();
+                    self.correcting = 0;
+                    self.settling = false;
                 }
             }
         }
-        let whole = self.pos.floor();
-        self.consume(whole as usize);
-        self.pos -= whole;
+        self.stats.frames_out += n as u64;
+        if self.bridge > 0 {
+            self.count_gap(n - counted, true);
+        }
+        n
+    }
 
-        if self.fade_left > 0 {
-            let total = self.ms_to_frames_at(self.p.fade_ms, self.rate).max(1.0);
-            let start = total as usize - self.fade_left;
-            for i in 0..produced.min(self.fade_left) {
-                let g = ((start + i) as f32 + 1.0) / total as f32;
-                for s in &mut out[i * ch..(i + 1) * ch] {
-                    *s *= g;
-                }
-            }
-            self.fade_left -= produced.min(self.fade_left);
+    /// Nothing is left but the last bit: goes back to repeat what has just been played. False if that has gone
+    /// on for long enough.
+    fn bridge_gap(&mut self) -> bool {
+        if self.bridge == 0 {
+            self.bridge = 1;
+            self.dry = Dry::Unexplained(0.0, 0.0);
+            self.stats.underruns += 1;
         }
-        if self.xfade_left > 0 {
-            // After a trim: blend from the audio that would have played into what follows.
-            let total = self.xfade.len() / ch;
-            let start = total - self.xfade_left;
-            let k = produced.min(self.xfade_left);
-            for i in 0..k {
-                let g = ((start + i) as f32 + 1.0) / (total as f32 + 1.0);
-                let old = &self.xfade[(start + i) * ch..(start + i + 1) * ch];
-                for (s, &o) in out[i * ch..(i + 1) * ch].iter_mut().zip(old) {
-                    *s = o * (1.0 - g) + *s * g;
-                }
-            }
-            self.xfade_left -= k;
+        self.bridge_end = self.tail_abs.saturating_sub(self.frames(SPLICE_MS) as u64);
+        if (self.bridge as f64) < self.frames(BRIDGE_MS) && self.splice(true, LAG_MS.1, f32::MIN) {
+            return true;
         }
-        self.stats.frames_out += produced as u64;
+        self.pos = self.len() as f64;
+        false
+    }
 
-        if produced < frames {
-            // Underrun: fade out what we have (no click), silence for the rest, re-prime at a
-            // higher target.
-            let k = produced.min(self.ms_to_frames_at(self.p.fade_ms, self.rate) as usize);
-            for j in 0..k {
-                let g = (k - j) as f32 / (k as f32 + 1.0);
-                for s in &mut out[(produced - k + j) * ch..(produced - k + j + 1) * ch] {
-                    *s *= g;
-                }
-            }
-            self.xfade_left = 0;
-            out[produced * ch..].fill(0.0);
-            // Still dry after a leftover was played out: the same interruption.
-            let since = self.pending_bump.take();
-            self.stats.underruns += u64::from(since.is_none());
-            if since.is_none() {
-                self.silence = Silence::Unexplained(0.0);
-            }
-            self.played_silence(frames - produced);
-            self.primed = false;
-            self.correcting = 0;
-            self.settling = false;
-            self.pos = 0.0;
-            let max = self.ms_to_frames_at(self.p.max_target_ms, self.rate);
-            let old = self.target;
-            self.target = (self.target + self.ms_to_frames_at(self.p.underrun_step_ms, self.rate)).min(max);
-            self.pending_bump = Some(self.target - old + since.unwrap_or(0.0));
-            self.frames_since_adjust = 0;
-            return;
-        }
-        // Slowly give back latency after a quiet period.
-        self.frames_since_adjust += frames as u64;
-        let base = self.ms_to_frames_at(self.p.target_ms, self.rate);
-        if self.target > base && self.frames_since_adjust as f64 >= self.p.decay_after_s * self.rate as f64 {
-            self.target = (self.target - self.ms_to_frames_at(self.p.decay_step_ms, self.rate)).max(base);
-            self.frames_since_adjust = 0;
+    /// `frames` of a gap have been played.
+    fn count_gap(&mut self, frames: usize, bridged: bool) {
+        let ms = self.ms(frames as f64);
+        match (&mut self.dry, bridged) {
+            (Dry::No, _) => {}
+            (Dry::Unexplained(silent, _), false) => *silent += ms,
+            (Dry::Unexplained(_, b), true) => *b += ms,
+            (Dry::Late, false) => self.stats.underrun_ms += ms,
+            (Dry::Late, true) => self.stats.bridged_ms += ms,
+            (Dry::Pause, _) => self.stats.pause_ms += ms,
         }
     }
 }
@@ -665,517 +834,249 @@ mod tests {
 
     const RATE: u32 = 48_000;
 
-    fn pcm(samples: &[i16]) -> Vec<u8> {
-        samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+    fn wave(n: usize) -> f32 {
+        ((n as f64 * std::f64::consts::TAU * 440.0 / RATE as f64).sin() * 0.5) as f32
     }
 
-    /// Stereo test signal: L = 440 Hz sine, R = -L, amplitude 0.5.
-    struct Sine {
-        n: u64,
-    }
-    impl Sine {
-        fn next(&mut self, frames: usize) -> Vec<i16> {
-            let mut v = Vec::with_capacity(frames * 2);
-            for _ in 0..frames {
-                let x = (self.n as f64 * 2.0 * std::f64::consts::PI * 440.0 / RATE as f64).sin() * 0.5;
-                let s = (x * 32767.0).round() as i16;
-                v.push(s);
-                v.push(-s);
-                self.n += 1;
-            }
-            v
-        }
+    /// A host and a device, 10 ms at a time, with the times they'd have on a perfect network. A sound of
+    /// 440 Hz on the left, upside down on the right.
+    struct Rig {
+        jb: JitterBuffer,
+        seq: u32,
+        /// Frames recorded, and the time (ms).
+        n: usize,
+        now: u64,
+        heard: Vec<f32>,
     }
 
-    fn jb() -> JitterBuffer {
-        JitterBuffer::new(RATE, 2, JitterParams::default())
-    }
-
-    #[test]
-    fn primes_then_plays_bit_exact() {
-        let mut j = jb();
-        let mut src = Sine { n: 0 };
-        let mut sent: Vec<i16> = Vec::new();
-        let mut out = vec![0f32; 480 * 2];
-        // 20 ms buffered < 30 ms target: silence.
-        for s in 0..2 {
-            let x = src.next(480);
-            sent.extend(&x);
-            j.push(s, s as u64 * 10_000, &pcm(&x));
+    impl Rig {
+        fn new() -> Rig {
+            Rig { jb: JitterBuffer::new(RATE, 2, JitterParams::default()), seq: 0, n: 0, now: 10, heard: vec![] }
         }
-        j.pull(&mut out);
-        assert!(out.iter().all(|&v| v == 0.0));
-        assert!(!j.is_playing());
-        let x = src.next(480);
-        sent.extend(&x);
-        j.push(2, 20_000, &pcm(&x));
-        assert!((j.level_ms() - 30.0).abs() < 1e-9);
-        assert_eq!(j.next_play_ts_us(), Some(0));
-        // Steady state: push 10 ms, pull 10 ms; output = input delayed by the 30 ms prime.
-        let mut got: Vec<f32> = Vec::new();
-        for s in 3..300u32 {
-            j.pull(&mut out);
-            got.extend(&out);
-            let x = src.next(480);
-            sent.extend(&x);
-            j.push(s, s as u64 * 10_000, &pcm(&x));
+        fn next(&mut self, frames: usize) -> Vec<f32> {
+            self.n += frames;
+            (self.n - frames..self.n).flat_map(|n| [wave(n), -wave(n)]).collect()
         }
-        assert_eq!(j.stats.underruns, 0);
-        assert_eq!(j.stats.corrected_frames, 0, "no resampling inside the dead band");
-        let fade = (3.0 * RATE as f64 / 1000.0) as usize;
-        for (i, (&g, &s)) in got.iter().zip(sent.iter()).enumerate() {
-            if i / 2 >= fade {
-                assert_eq!(g, s as f32 / 32768.0, "sample {i}");
-            } else {
-                assert!(g.abs() <= (s as f32 / 32768.0).abs() + 1e-6, "fade-in sample {i}");
+        /// What was recorded from `at` ms on arrives now.
+        fn arrives(&mut self, at: u64, frames: usize) {
+            let s = self.next(frames);
+            assert!(self.jb.push_samples(self.seq, at * 1000, &s, self.now * 1000));
+            self.seq += 1;
+        }
+        fn pulls(&mut self) -> Vec<f32> {
+            let mut out = vec![9.0; 960];
+            self.jb.pull(&mut out, self.now * 1000 + 500);
+            self.heard.extend(out.iter().step_by(2));
+            self.now += 10;
+            out
+        }
+        /// Both in step, `n` times.
+        fn runs(&mut self, n: usize) {
+            for _ in 0..n {
+                self.arrives(self.now - 10, 480);
+                self.pulls();
             }
         }
-        assert_eq!(j.next_play_ts_us(), Some(297 * 10_000));
-        assert!((j.level_ms() - 30.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn underrun_raises_target_and_reprimes_then_decays() {
-        let mut j = jb();
-        let mut src = Sine { n: 0 };
-        let mut out = vec![0f32; 480 * 2];
-        for s in 0..3 {
-            j.push(s, 0, &pcm(&src.next(480)));
+        /// Nothing arrives, `n` times.
+        fn waits(&mut self, n: usize) {
+            (0..n).for_each(|_| drop(self.pulls()));
         }
-        for _ in 0..3 {
-            j.pull(&mut out);
-        }
-        assert_eq!(j.stats.underruns, 0);
-        j.pull(&mut out); // nothing left
-        assert_eq!(j.stats.underruns, 1);
-        assert!(out.iter().all(|&v| v == 0.0));
-        assert!(!j.is_playing());
-        assert!((j.target_ms() - 40.0).abs() < 1e-9);
-        // Re-primes only at the new 40 ms target.
-        for s in 3..6 {
-            j.push(s, 0, &pcm(&src.next(480)));
-        }
-        j.pull(&mut out);
-        assert!(!j.is_playing() && out.iter().all(|&v| v == 0.0));
-        j.push(6, 0, &pcm(&src.next(480)));
-        j.pull(&mut out);
-        assert!(j.is_playing());
-        // 20 s without underruns gives 5 ms back (never below the base target).
-        for s in 7..(7 + 2100) {
-            j.push(s, 0, &pcm(&src.next(480)));
-            j.pull(&mut out);
-        }
-        assert_eq!(j.stats.underruns, 1);
-        assert!((j.target_ms() - 35.0).abs() < 1e-9, "{}", j.target_ms());
-        for s in 2107..(2107 + 6000) {
-            j.push(s, 0, &pcm(&src.next(480)));
-            j.pull(&mut out);
-        }
-        assert!((j.target_ms() - 30.0).abs() < 1e-9);
-        // Target is capped.
-        let mut k = jb();
-        for _ in 0..30 {
-            k.pull(&mut out);
-            for _ in 0..20 {
-                k.push(0, 0, &pcm(&vec![1i16; 2 * 480]));
-            }
-            while k.level_ms() > 0.0 {
-                k.pull(&mut out);
-            }
-        }
-        assert!((k.target_ms() - 120.0).abs() < 1e-9);
-    }
-
-    /// The Mac sends nothing while silent: a source pause must not ratchet the latency target up,
-    /// but late audio (continuous timestamps) must.
-    #[test]
-    fn source_pause_is_not_an_underrun() {
-        let mut j = jb();
-        let mut src = Sine { n: 0 };
-        let mut out = vec![0f32; 480 * 2];
-        let mut ts = 0u64;
-        let mut seq = 0u32;
-        let mut feed = |j: &mut JitterBuffer, ts: &mut u64, k: usize| {
-            for _ in 0..k {
-                j.push(seq, *ts, &pcm(&src.next(480)));
-                seq += 1;
-                *ts += 10_000;
-            }
-        };
-        feed(&mut j, &mut ts, 3);
-        for _ in 0..3 {
-            j.pull(&mut out);
-        }
-        j.pull(&mut out); // drained: provisional underrun
-        assert_eq!(j.stats.underruns, 1);
-        // Sound resumes 2 s later (timestamps jump): a pause, target back to 30 ms.
-        ts += 2_000_000;
-        feed(&mut j, &mut ts, 3);
-        assert_eq!((j.stats.underruns, j.stats.pauses), (0, 1));
-        assert!((j.target_ms() - 30.0).abs() < 1e-9);
-        j.pull(&mut out);
-        assert!(j.is_playing());
-        for _ in 0..2 {
-            j.pull(&mut out);
-        }
-        j.pull(&mut out); // drained again...
-        // ...and the audio arrives late but continuous: a real underrun, target stays raised.
-        feed(&mut j, &mut ts, 4);
-        assert_eq!((j.stats.underruns, j.stats.pauses), (1, 1));
-        assert!((j.target_ms() - 40.0).abs() < 1e-9);
-    }
-
-    /// The silence is timed too, and counted for what caused it once the next frame tells.
-    #[test]
-    fn gaps_time_the_silence_by_its_cause() {
-        let mut j = jb();
-        let mut src = Sine { n: 0 };
-        let mut out = vec![0f32; 480 * 2];
-        let mut seq = 0u32;
-        let mut push = |j: &mut JitterBuffer, ts_ms: u64| {
-            j.push(seq, ts_ms * 1000, &pcm(&src.next(480)));
-            seq += 1;
-        };
-        let mut pull = |j: &mut JitterBuffer, n: usize| (0..n).for_each(|_| j.pull(&mut out));
-        // Waiting for the first audio isn't an interruption.
-        pull(&mut j, 5);
-        assert_eq!(j.gaps(), Gaps::default());
-
-        // The source stops for a second: unexplained until it resumes, then a pause. The first
-        // frame comes 1 s after the buffer ran dry, and priming takes 20 ms more.
-        (0..3).for_each(|i| push(&mut j, i * 10));
-        pull(&mut j, 3 + 100);
-        assert_eq!(j.gaps(), Gaps { quiet_ms: Some(1000.0), ..Default::default() });
-        push(&mut j, 1030);
-        pull(&mut j, 2);
-        (1..3).for_each(|i| push(&mut j, 1030 + i * 10));
-        pull(&mut j, 3);
-        let pause = Gaps { pauses: 1, pause_ms: 1020.0, ..Default::default() };
-        assert_eq!(j.gaps(), pause);
-
-        // Late audio (the timestamps go on): an underrun.
-        pull(&mut j, 5);
-        (3..7).for_each(|i| push(&mut j, 1030 + i * 10));
-        pull(&mut j, 4);
-        let both = Gaps { underruns: 1, underrun_ms: 50.0, ..pause };
-        assert_eq!(j.gaps(), both);
-
-        // Dry when the stream starts over: neither.
-        pull(&mut j, 7);
-        assert_eq!(j.gaps().quiet_ms, Some(70.0));
-        j.reset(RATE, 2);
-        assert_eq!(j.gaps(), both);
-        assert_eq!(j.stats.underruns, 1);
-    }
-
-    #[test]
-    fn overflow_trims_to_target() {
-        let mut j = jb();
-        let mut src = Sine { n: 0 };
-        // A 200 ms burst (e.g. after a network stall).
-        for s in 0..20 {
-            j.push(s, s as u64 * 10_000, &pcm(&src.next(480)));
-        }
-        assert!(j.stats.trims >= 1);
-        assert!(j.level_ms() <= 90.0 + 1e-9);
-        // The kept audio is the newest; its timestamps follow.
-        let lvl = j.level_ms();
-        let ts = j.next_play_ts_us().unwrap();
-        assert!(((200_000.0 - lvl * 1000.0) - ts as f64).abs() < 30.0, "ts {ts} level {lvl}");
-        // Bounded regardless of how much arrives while the device isn't pulling.
-        for s in 20..500 {
-            j.push(s, 0, &pcm(&src.next(480)));
-            assert!(j.level_ms() <= 90.0 + 1e-9);
-        }
-        assert_eq!(j.stats.frames_in, 500 * 480);
-        assert_eq!(j.stats.frames_in - j.stats.trimmed_frames, (j.level_ms() * 48.0).round() as u64);
-    }
-
-    #[test]
-    fn seq_gaps_and_malformed() {
-        let mut j = jb();
-        assert!(j.push(10, 0, &pcm(&[1, 2])));
-        assert!(j.push(11, 0, &pcm(&[1, 2])));
-        assert!(j.push(15, 0, &pcm(&[1, 2]))); // 12..14 lost
-        assert!(j.push(u32::MAX, 0, &pcm(&[1, 2]))); // older/reordered: not counted as a gap
-        assert!(j.push(0, 0, &pcm(&[1, 2]))); // wraps
-        assert_eq!(j.stats.lost_packets, 3);
-        assert!(!j.push(1, 0, &[1, 2, 3])); // not a multiple of 2*channels
-        assert_eq!(j.stats.malformed, 1);
-        assert!(j.push(1, 0, &[]));
-        assert_eq!(j.stats.frames_in, 5);
-    }
-
-    #[test]
-    fn reset_flushes_and_changes_format() {
-        let mut j = jb();
-        j.push(0, 0, &pcm(&[5; 2 * 2000]));
-        j.reset(44_100, 1);
-        assert_eq!(j.level_ms(), 0.0);
-        assert_eq!((j.rate(), j.channels()), (44_100, 1));
-        assert!((j.target_ms() - 30.0).abs() < 1e-9);
-        assert_eq!(j.next_play_ts_us(), None);
-        // seq tracking restarts too
-        j.push(100, 0, &pcm(&[1]));
-        assert_eq!(j.stats.lost_packets, 0);
-    }
-
-    /// Drift between the host clock and the PC's audio clock is absorbed by gentle resampling,
-    /// without clicks, without underruns or trims, and with latency bounded near the target.
-    #[test]
-    fn absorbs_clock_drift_both_ways() {
-        for ppm in [-1000.0f64, -300.0, 300.0, 1000.0] {
-            let mut j = jb();
-            let mut src = Sine { n: 0 };
-            let mut owed = 0.0f64;
-            let mut out = vec![0f32; 480 * 2];
-            let mut prev: Option<f32> = None;
-            let mut max_step = 0f32;
-            let (mut lo, mut hi) = (f64::MAX, f64::MIN);
-            for tick in 0..20_000u32 {
-                // producer: 10 ms of host time = 480 * (1 + ppm) device frames
-                owed += 480.0 * (1.0 + ppm * 1e-6);
-                let n = owed.floor() as usize;
-                owed -= n as f64;
-                j.push(tick, 0, &pcm(&src.next(n)));
-                if tick > 500 {
-                    // level as the device sees it (before its pull)
-                    lo = lo.min(j.level_ms());
-                    hi = hi.max(j.level_ms());
-                }
-                j.pull(&mut out);
-                if tick > 500 {
-                    for f in out.chunks(2) {
-                        if let Some(p) = prev {
-                            max_step = max_step.max((f[0] - p).abs());
-                        }
-                        prev = Some(f[0]);
-                    }
-                } else if j.is_playing() {
-                    prev = out.chunks(2).last().map(|f| f[0]);
-                }
-            }
-            eprintln!(
-                "drift {ppm:+} ppm: level {lo:.1}..{hi:.1} ms, resampled {:.1}% of the time, max step {max_step:.5}",
-                100.0 * j.stats.corrected_frames as f64 / j.stats.frames_out as f64
-            );
-            assert_eq!(j.stats.underruns, 0, "ppm {ppm}");
-            assert_eq!(j.stats.trims, 0, "ppm {ppm}");
-            assert!(j.stats.corrected_frames > 0, "ppm {ppm}: drift must be corrected");
-            // Mostly bit-exact: resampling only a fraction of the time.
-            let frac = j.stats.corrected_frames as f64 / j.stats.frames_out as f64;
-            assert!(frac < (ppm.abs() * 1e-6 / 0.002) * 1.6 + 0.02, "ppm {ppm}: corrected {frac:.3}");
-            assert!(lo > 30.0 - 8.0 - 6.0 && hi < 30.0 + 8.0 + 6.0, "ppm {ppm}: level {lo:.1}..{hi:.1} ms");
-            // Max slope of a 0.5-amplitude 440 Hz sine is 2π·440/48000·0.5 ≈ 0.0288/sample.
-            assert!(max_step < 0.0288 * 1.01, "ppm {ppm}: click, step {max_step}");
+        /// The largest step since the `from`th sample: 0.0288 is the steepest of the sound itself.
+        fn click(&self, from: usize) -> f32 {
+            self.heard[from..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
         }
     }
 
-    /// ScreenCaptureKit-like bursts (1024 frames every 21.3 ms, split into 3 packets) against a
-    /// 10 ms device period, with arrival jitter: no underruns at the default target.
     #[test]
-    fn bursty_jittery_arrival() {
-        let mut j = jb();
-        let mut src = Sine { n: 0 };
-        let mut out = vec![0f32; 480 * 2];
-        let mut rng = 0x2545F4914F6CDD1Du64;
-        let mut rand = move || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            (rng % 1000) as f64 / 1000.0
-        };
-        // Event simulation in µs: capture bursts arrive at k*21333 + jitter(0..3 ms); device pulls every 10 ms.
-        let mut next_burst = 0.0f64;
-        let mut next_pull = 0.0f64;
-        let mut seq = 0u32;
-        let mut pending: Vec<(f64, Vec<i16>)> = Vec::new();
-        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
-        for _ in 0..100_000 {
-            if next_burst <= next_pull {
-                let data = src.next(1024);
-                pending.push((next_burst + 21_333.0 + rand() * 3000.0, data));
-                next_burst += 1024.0 / 48.0 * 1000.0;
-            } else {
-                pending.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-                while pending.first().is_some_and(|p| p.0 <= next_pull) {
-                    let (_, d) = pending.remove(0);
-                    for r in [0..342usize, 342..683, 683..1024] {
-                        j.push(seq, 0, &pcm(&d[r.start * 2..r.end * 2]));
-                        seq += 1;
-                    }
-                }
-                j.pull(&mut out);
-                if next_pull > 5e6 {
-                    lo = lo.min(j.level_ms());
-                    hi = hi.max(j.level_ms());
-                }
-                next_pull += 10_000.0;
-            }
-        }
-        assert!(next_pull > 30e6);
-        assert_eq!(j.stats.underruns, 0);
-        assert_eq!(j.stats.trims, 0);
-        assert!(hi - lo < 45.0 && lo > 5.0, "level {lo:.1}..{hi:.1}");
+    fn plays_exactly_what_came_soon() {
+        let mut r = Rig::new();
+        r.runs(2000);
+        // It begins carefully, then plays 18.5 ms after the earliest moment, in steps of 10 ms.
+        assert!((r.jb.target_ms() - 18.0).abs() < 0.1, "{}", r.jb.target_ms());
+        assert!((14.0..25.0).contains(&r.jb.delay_ms()), "{}", r.jb.delay_ms());
+        assert_eq!((r.jb.gaps(), r.jb.ratio()), (Gaps::default(), 1.0));
+        let from = r.jb.stats.corrected_frames;
+        let (at, n) = (r.heard.len(), (r.jb.next_play_ts_us().unwrap() * 48).div_ceil(1000) as usize);
+        r.runs(500);
+        assert_eq!(r.jb.stats.corrected_frames, from);
+        assert!((0..4800).all(|i| r.heard[at + i] == wave(n + i)), "bit-exact");
     }
 
-    /// A fragment shorter than the target, then silence from the host: played out after 50 ms
-    /// without a push (not held for the next sound), and the next sound's timestamps are its own.
+    /// Late sound is covered before it costs anything the next time.
     #[test]
-    fn unprimed_tail_plays_out_when_the_source_goes_quiet() {
-        let mut j = jb();
-        let mut src = Sine { n: 0 };
-        let mut out = vec![0f32; 480 * 2];
-        j.push(0, 0, &pcm(&src.next(720))); // 15 ms < 30 ms target
-        for _ in 0..5 {
-            j.pull(&mut out); // 0..40 ms waited: still priming
-            assert!(!j.is_playing() && out.iter().all(|&v| v == 0.0));
+    fn learns_how_late_sound_can_be() {
+        let mut r = Rig::new();
+        r.runs(1500);
+        for round in 0..5 {
+            // 60 ms with nothing, then all at once.
+            let from = r.now - 10;
+            r.waits(6);
+            (0..6).for_each(|i| r.arrives(from + i * 10, 480));
+            r.runs(1000);
+            assert!(r.jb.gaps().underruns <= 1 + round / 4, "round {round}: {:?}", r.jb.gaps());
         }
-        j.pull(&mut out); // 50 ms without a push: play it
-        assert!(out.iter().any(|&v| v != 0.0));
-        assert_eq!(j.stats.frames_out, 480);
-        j.pull(&mut out); // the rest, faded out, then an underrun
-        assert_eq!(j.stats.frames_out, 720);
-        assert!(out[238 * 2].abs() < 0.5 * 0.25, "faded out before the underrun");
-        assert!(out[240 * 2..].iter().all(|&v| v == 0.0));
-        assert_eq!(j.stats.underruns, 1);
-        // Two seconds later the next sound starts: a pause, and its own timestamps.
-        for s in 1..4 {
-            j.push(s, 2_000_000 + s as u64 * 10_000, &pcm(&src.next(480)));
-        }
-        assert_eq!((j.stats.underruns, j.stats.pauses), (0, 1));
-        assert_eq!(j.next_play_ts_us(), Some(2_010_000));
-
-        // A leftover that has already waited 500 ms is dropped, not played.
-        let mut k = jb();
-        k.push(0, 0, &pcm(&src.next(480)));
-        let mut big = vec![0f32; 2 * 48 * 40];
-        k.pull(&mut big); // 0 waited
-        let mut huge = vec![0f32; 2 * 48 * 600];
-        k.pull(&mut huge); // 40 ms waited: not yet
-        assert!(!k.is_playing());
-        k.pull(&mut out); // 640 ms waited: stale
-        assert!(!k.is_playing() && out.iter().all(|&v| v == 0.0));
-        assert_eq!((k.stats.stale_frames, k.level_ms()), (480, 0.0));
-    }
-
-    /// Latency left over inside the trim window (here +50 ms) bleeds off in a few seconds, without
-    /// underruns; `trim_to_target` removes it at once.
-    #[test]
-    fn excess_latency_drains_fast() {
-        let run = |p: JitterParams| -> (u32, JitterStats) {
-            let mut j = JitterBuffer::new(RATE, 2, p);
-            let mut src = Sine { n: 0 };
-            let mut out = vec![0f32; 480 * 2];
-            let mut seq = 0u32;
-            for _ in 0..3 {
-                j.push(seq, 0, &pcm(&src.next(480)));
-                seq += 1;
-            }
-            for _ in 0..300 {
-                j.pull(&mut out);
-                j.push(seq, 0, &pcm(&src.next(480)));
-                seq += 1;
-            }
-            for _ in 0..5 {
-                j.push(seq, 0, &pcm(&src.next(480)));
-                seq += 1;
-            }
-            assert!((j.level_ms() - 80.0).abs() < 1.0, "{}", j.level_ms());
-            let mut ticks = 0;
-            while j.level_ms() > 30.0 + 8.0 && ticks < 5000 {
-                j.pull(&mut out);
-                j.push(seq, 0, &pcm(&src.next(480)));
-                seq += 1;
-                ticks += 1;
-            }
-            // and it settles back into bit-exact passthrough near the target
-            for _ in 0..1000 {
-                j.pull(&mut out);
-                j.push(seq, 0, &pcm(&src.next(480)));
-                seq += 1;
-            }
-            assert_eq!(j.ratio(), 1.0);
-            assert!((j.level_ms() - 30.0).abs() <= 8.0 + 1.0, "{}", j.level_ms());
-            (ticks, j.stats.clone())
-        };
-        let (fast, st) = run(JitterParams::default());
-        let (slow, _) = run(JitterParams { fast_ratio_dev: 0.002, ..JitterParams::default() });
-        eprintln!("+50 ms excursion drained in {:.1} s (fixed 0.2 %: {:.1} s)", fast as f64 / 100.0, slow as f64 / 100.0);
-        assert!(fast < 800, "took {fast} ticks");
-        assert!(slow > 2 * fast);
-        assert_eq!((st.underruns, st.trims), (0, 0));
-
-        let mut j = jb();
-        let mut src = Sine { n: 0 };
-        for s in 0..8 {
-            j.push(s, 0, &pcm(&src.next(480)));
-        }
-        j.trim_to_target();
-        assert!((j.level_ms() - 30.0).abs() < 1e-9);
-        assert_eq!(j.stats.trims, 1);
-        j.trim_to_target(); // already there: no-op
-        assert_eq!(j.stats.trims, 1);
-    }
-
-    /// After an underrun, a timestamp jump that comes with a sequence gap is the host dropping
-    /// frames under congestion, not a pause: the target bump stays.
-    #[test]
-    fn dropped_frames_after_underrun_are_not_a_pause() {
-        let mut j = jb();
-        let mut src = Sine { n: 0 };
-        let mut out = vec![0f32; 480 * 2];
-        for s in 0..3 {
-            j.push(s, s as u64 * 10_000, &pcm(&src.next(480)));
-        }
-        for _ in 0..4 {
-            j.pull(&mut out);
-        }
-        assert_eq!(j.stats.underruns, 1);
-        // seq 3..7 lost, so the next frame's timestamp is 50 ms past the end
-        j.push(8, 80_000, &pcm(&src.next(480)));
-        assert_eq!((j.stats.underruns, j.stats.pauses, j.stats.lost_packets), (1, 0, 5));
-        assert!((j.target_ms() - 40.0).abs() < 1e-9);
-    }
-
-    /// Trimming while playing crossfades instead of jumping.
-    #[test]
-    fn trim_while_playing_is_crossfaded() {
-        let mut j = jb();
-        let mut src = Sine { n: 0 };
-        let mut out = vec![0f32; 480 * 2];
-        for s in 0..3 {
-            j.push(s, 0, &pcm(&src.next(480)));
-        }
-        j.pull(&mut out);
-        let mut last = out[out.len() - 2];
-        // Skip 7 ms of signal, then push enough to trigger a trim (jump in the waveform).
-        src.next(336);
-        for s in 3..12 {
-            j.push(s, 0, &pcm(&src.next(480)));
-        }
-        assert_eq!(j.stats.trims, 1);
-        j.pull(&mut out);
-        let mut max_step = (out[0] - last).abs();
-        for f in out.chunks(2) {
-            max_step = max_step.max((f[0] - last).abs());
-            last = f[0];
-        }
-        // A raw jump between two arbitrary points of a 0.5 sine could be up to 1.0.
-        assert!(max_step < 0.05, "step {max_step}");
+        assert!((r.jb.target_ms() - 78.0).abs() < 1.0, "{}", r.jb.target_ms());
+        assert_eq!(r.jb.gaps().underrun_ms, 0.0, "the first one was bridged");
+        assert!(r.jb.gaps().bridged_ms > 0.0 && r.click(4800) < 0.032, "{:?} {}", r.jb.gaps(), r.click(4800));
     }
 
     #[test]
-    fn rejects_oversized_frames_and_saturates_timestamps() {
-        let mut j = jb();
-        assert!(!j.push(0, 0, &pcm(&vec![0i16; 2 * 4801]))); // > 100 ms
-        assert_eq!(j.stats.malformed, 1);
-        assert!(j.push(1, u64::MAX - 5, &pcm(&vec![0i16; 2 * 4800])));
-        let mut out = vec![0f32; 480 * 2];
-        for _ in 0..3 {
-            j.pull(&mut out);
-            assert!(j.next_play_ts_us().unwrap() >= u64::MAX - 5);
+    fn what_counts_as_late() {
+        let mut l = Lateness::NEW;
+        // The clocks are an hour apart; every 10 ms from `from` to `to` (s), taking `took` ms.
+        let hour = 3_600_000_000;
+        let run = |l: &mut Lateness, from: u64, to: u64, took: u64| (from * 100..to * 100).for_each(|i| l.arrived(hour + i * 10_000, i * 10_000 + took * 1000));
+        run(&mut l, 0, 1, 5);
+        assert_eq!((l.plan, l.queue()), (FIRST_LATE_MS, 0.0), "not known yet");
+        run(&mut l, 1, 10, 5);
+        assert_eq!(l.plan, 0.0);
+        // Late once: covered for ten seconds. Three times: for five minutes.
+        let late = |l: &mut Lateness, s: u64| l.arrived(hour + s * 1_000_000, s * 1_000_000 + 85_000);
+        late(&mut l, 10);
+        assert_eq!(l.plan, 80.0);
+        run(&mut l, 11, 21, 5);
+        assert_eq!(l.plan, 0.0);
+        for s in [21, 41, 61] {
+            late(&mut l, s);
+            run(&mut l, s + 1, s + 20, 5);
         }
+        run(&mut l, 81, 309, 5);
+        assert_eq!(l.plan, 80.0);
+        run(&mut l, 309, 400, 5);
+        assert_eq!(l.plan, 0.0);
+        // A longer way is a queue at first, then simply the way.
+        run(&mut l, 400, 410, 45);
+        assert_eq!((l.plan, l.queue()), (40.0, 40.0));
+        run(&mut l, 410, 431, 45);
+        assert_eq!((l.plan, l.queue()), (0.0, 0.0));
+        // This computer slept for an hour.
+        l.arrived(hour + 431_000_000, 431_000_000 + hour);
+        assert_eq!((l.plan, l.queue()), (FIRST_LATE_MS, 0.0));
+    }
+
+    /// Hosts send nothing while nothing plays.
+    #[test]
+    fn a_pause_is_not_a_gap() {
+        let mut r = Rig::new();
+        r.runs(1000);
+        r.waits(200);
+        assert!(r.jb.gaps().quiet_ms.is_some_and(|ms| ms > 1900.0) && r.jb.gaps().underruns == 0);
+        r.runs(100);
+        let g = r.jb.gaps();
+        assert_eq!((g.underruns, g.pauses, g.quiet_ms), (0, 1, None));
+        assert!((2000.0 - g.pause_ms).abs() < 30.0, "{}", g.pause_ms);
+        assert!(r.jb.target_ms() < 19.0 && r.jb.is_playing());
+
+        // Numbers are missing: the host had to drop sound, it didn't stop.
+        r.waits(5);
+        r.seq += 5;
+        r.runs(20);
+        assert_eq!((r.jb.gaps().underruns, r.jb.gaps().pauses, r.jb.stats.lost_packets), (1, 1, 5));
+
+        // Dry when a stream begins again: neither.
+        r.waits(10);
+        r.jb.reset(RATE, 2);
+        assert_eq!((r.jb.gaps().underruns, r.jb.stats.underruns, r.jb.gaps().quiet_ms), (1, 1, None));
+    }
+
+    /// A long gap fades to silence, and what was missed is left out: sound stays with the picture.
+    #[test]
+    fn a_long_gap_ends_in_silence_and_costs_no_delay() {
+        let mut r = Rig::new();
+        r.runs(1000);
+        let (from, at) = (r.now - 10, r.heard.len());
+        r.waits(50);
+        assert!(r.heard[at + 4320..].iter().all(|&s| s == 0.0) && r.click(at) < 0.032);
+        assert_eq!(r.jb.gaps().underruns, 0, "not known yet");
+        (0..50).for_each(|i| r.arrives(from + i * 10, 480));
+        r.runs(5);
+        let g = r.jb.gaps();
+        assert!(g.underruns == 1 && (400.0..450.0).contains(&g.underrun_ms) && (60.0..75.0).contains(&g.bridged_ms), "{g:?}");
+        assert!(r.jb.delay_ms() < 165.0 && r.jb.stats.trims == 1, "{}", r.jb.delay_ms());
+        r.runs(3000);
+        assert!(r.jb.delay_ms() < 60.0 && r.jb.gaps().underruns == 1, "{}", r.jb.delay_ms());
+    }
+
+    #[test]
+    fn never_keeps_more_than_half_a_second() {
+        let mut r = Rig::new();
+        for i in 0..500 {
+            r.arrives(i * 10, 480);
+            r.now += 10;
+            assert!(r.jb.level_ms() <= HOLD_MS);
+        }
+        assert_eq!(r.jb.stats.frames_in - r.jb.stats.trimmed_frames, (r.jb.level_ms() * 48.0).round() as u64);
+        // The device opens: what piled up isn't played.
+        r.pulls();
+        assert!(r.jb.level_ms() < 45.0, "{}", r.jb.level_ms());
+    }
+
+    #[test]
+    fn a_short_sound_is_played_without_waiting_for_more() {
+        let mut r = Rig::new();
+        r.arrives(0, 240);
+        r.waits(9);
+        assert_eq!(r.jb.stats.frames_out > 0, r.heard.iter().any(|&s| s != 0.0));
+        assert!(r.jb.stats.frames_out > 0);
+        // But not half a second later.
+        let mut k = Rig::new();
+        k.arrives(0, 240);
+        k.now += 700;
+        assert!(k.pulls().iter().all(|&s| s == 0.0) && k.jb.level_ms() == 0.0);
+    }
+
+    #[test]
+    fn a_new_stream_in_the_same_format_goes_on() {
+        let mut r = Rig::new();
+        r.runs(1000);
+        let at = r.heard.len();
+        r.jb.new_stream(RATE, 2);
+        // Its first frame repeats the last 6 ms.
+        let (n, from) = (r.n, r.now - 16);
+        r.n -= 288;
+        r.seq = 5000;
+        r.arrives(from, 480 + 288);
+        assert_eq!(r.n, n + 480);
+        r.pulls();
+        r.runs(20);
+        assert!(r.jb.gaps() == Gaps::default() && r.jb.stats.lost_packets == 0 && r.click(at) < 0.0289, "{}", r.click(at));
+        r.jb.new_stream(44_100, 1);
+        assert_eq!((r.jb.rate(), r.jb.channels(), r.jb.level_ms(), r.jb.next_play_ts_us()), (44_100, 1, 0.0, None));
+    }
+
+    /// Encoders shift low tones: Apple's Opus by 11 degrees at 440 Hz, which is 3 samples.
+    #[test]
+    fn a_new_stream_that_sounds_a_little_different_does_not_click() {
+        let mut r = Rig::new();
+        r.runs(1000);
+        let at = r.heard.len();
+        r.jb.new_stream(RATE, 2);
+        let from = r.now - 16;
+        r.n = r.n - 288 + 3;
+        r.arrives(from, 480 + 288);
+        r.pulls();
+        r.runs(20);
+        assert!(r.jb.gaps() == Gaps::default() && r.click(at) < 0.031, "{}", r.click(at));
+        // The end is the new stream's alone (between two samples: the delay is being corrected).
+        let at = r.n as f64 - r.jb.level() - r.jb.ratio();
+        let (n, part) = (at as usize, at.fract() as f32);
+        let want = wave(n) * (1.0 - part) + wave(n + 1) * part;
+        assert!((r.heard.last().unwrap() - want).abs() < 0.001, "{:?} {want}", r.heard.last());
+    }
+
+    #[test]
+    fn broken_frames_and_nonsense_times() {
+        let mut jb = JitterBuffer::new(RATE, 2, JitterParams::default());
+        assert!(!jb.push_samples(0, 0, &[0.0; 3], 0) && !jb.push_samples(0, 0, &vec![0.0; 9602], 0));
+        assert_eq!(jb.stats.malformed, 2);
+        for (i, (seq, ts, now)) in [(10, 0, 0), (11, u64::MAX, 5), (15, 7, u64::MAX), (u32::MAX, u64::MAX, u64::MAX), (0, 0, 0), (1, u64::MAX - 5, 9)].into_iter().enumerate() {
+            assert!(jb.push_samples(seq, ts, &[0.1; 960], now), "{i}");
+            let mut out = [9.0; 960];
+            jb.pull(&mut out, now);
+            assert!(out.iter().all(|s| s.abs() <= 0.11) && jb.target_ms() <= 160.0, "{i}");
+        }
+        assert_eq!(jb.stats.lost_packets, 3, "an older number isn't a gap");
+        assert!(jb.push_samples(2, 0, &[], 0));
     }
 
     #[test]
@@ -1188,7 +1089,7 @@ mod tests {
         assert_eq!(fill_cap_frames(2.0, 3.0, &p, RATE, 1056), 192);
         // never more than the device buffer
         assert_eq!(fill_cap_frames(40.0, 10.0, &p, RATE, 1056), 1056);
-        // misconfigured: kept below the max target (120 - 10 ms)
+        // misconfigured: kept below what can be planned for
         assert_eq!(fill_cap_frames(500.0, 10.0, &p, RATE, 48_000), 110 * 48);
         assert_eq!(speaker_mask(2), 0x3);
         assert_eq!(speaker_mask(3), 0x7);

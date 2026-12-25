@@ -12,7 +12,7 @@ only: an iPhone or iPad can't be controlled.
 
 Not in the first version: files, pictures on the clipboard, several displays at once, a meeting point, Glide
 Cloud, game controllers, power commands and the privacy screen, touch and the pen as such on the other
-computer (both arrive as a mouse). The app doesn't announce any of it, so a host sends nothing about it.
+computer (both arrive as a mouse), and the microphone. The app doesn't announce any of it, so a host sends nothing about it.
 
 ## Parts
 
@@ -69,6 +69,8 @@ The Mac's `ViewerSession` holds connection, window and menus in one class. The a
   text there. If the streamed display is larger, the app asks for as many pixels as the current zoom
   can show, up to 3840 wide and never more than the display has. After zooming out it waits ten seconds
   before it asks for less.
+- **Sound** follows the connection as on the Mac: PCM nearby, Opus on a slow or distant one (§3.2). The app announces
+  Opus only if iOS gives it a decoder.
 - **External display:** the picture moves to the monitor, full size, and the device becomes a trackpad
   and keyboard.
 - **Split View and Stage Manager** work at every size. Several windows can each hold a session.

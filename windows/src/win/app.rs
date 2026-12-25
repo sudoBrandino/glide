@@ -38,6 +38,7 @@ use crate::ui::session::{Bar, Part};
 use crate::session_log::{Decoded, LocalClose};
 use crate::util::{letterbox, now_us, present_rect};
 use crate::view_size;
+use crate::viewer::microphone::{Here, Microphone};
 use crate::viewer::panes::Pane;
 use crate::viewer::session::{
     hello_for, hello_name, run_connection, session_thread, set_status, short_error, sk_usable, start_input_thread, usb_usable, Event, Extras,
@@ -48,7 +49,7 @@ use crate::viewer::pads;
 use crate::viewer::pointer::Do;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -135,6 +136,8 @@ const WM_APP_INPUTCAPS: u32 = WM_APP + 0x40;
 const WM_APP_HOST_SCREEN: u32 = WM_APP + 0x41;
 /// The host is open to anyone there (§12.4).
 const WM_APP_NOT_LOCKED: u32 = WM_APP + 0x42;
+/// This PC's microphone went on or off for the other computer, or somebody listens now (§14).
+const WM_APP_MICROPHONE: u32 = WM_APP + 0x4E;
 /// A lock key changed: read and send the new state once Windows has applied it.
 const LOCK_TIMER: usize = 0x40;
 /// While focused: notice the secure desktop (Ctrl+Alt+Del, UAC) taking the keyboard mid-chord.
@@ -168,6 +171,10 @@ struct UiCtx {
     pads: Option<pads::Running>,
     /// What this PC decodes, less what failed since.
     found: Mutex<Found>,
+    /// This PC's microphone, off until the user turns it on.
+    microphone: Option<Arc<Microphone>>,
+    /// The main window, for the microphone's threads; 0 until it exists.
+    microphone_tells: AtomicIsize,
 }
 
 static UI: OnceLock<UiCtx> = OnceLock::new();
@@ -2834,6 +2841,11 @@ pub(super) fn windows_changed() {
     update_titles();
 }
 
+/// This PC's microphone is on for the other computer: in every window.
+pub(super) fn show_microphone(hwnd: HWND) {
+    cbar::set_microphone(hwnd, ui().microphone.as_ref().and_then(|m| m.sign()));
+}
+
 fn set_bars_pinned(on: bool) {
     for h in views::all() {
         cbar::set_pinned(h, on);
@@ -2926,6 +2938,7 @@ fn menu_state(hwnd: HWND, popup: bool) -> menu_model::MenuState {
             stream_resolution: ui().store.lock().unwrap().config.stream_resolution(),
             has444: found().sharp(),
             display: *sh.display_info.lock().unwrap(),
+            microphone: ui().microphone.as_ref().and_then(|m| m.switch()),
             audio_muted: ui().audio.as_ref().map(|a| a.muted()),
             clipboard_on: clipboard::is_active(),
             hud: s.hud_on,
@@ -3002,6 +3015,11 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
     }
     match c {
         Cmd::ToggleMute => toggle_mute(),
+        Cmd::ToggleMicrophone => {
+            if let Some(m) = &ui().microphone {
+                m.toggle();
+            }
+        }
         Cmd::ToggleClipboard => toggle_clipboard(hwnd),
         Cmd::ToggleHud => do_action(hwnd, Action::ToggleHud),
         Cmd::LatencyTest => do_action(hwnd, Action::LatencyTest),
@@ -3874,6 +3892,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_APP_MICROPHONE => {
+            views::all().into_iter().for_each(show_microphone);
+            if let Some(Some(text)) = super::uimsg::take::<Option<String>>(hwnd, WM_APP_MICROPHONE) {
+                toast(text);
+            }
+            LRESULT(0)
+        }
         WM_APP_PANES => {
             views::follow(&ui().shared);
             LRESULT(0)
@@ -4170,6 +4195,10 @@ impl Platform for Win {
         ui().audio.clone().map(|a| a as Arc<dyn Sound>)
     }
 
+    fn microphone(&self) -> Option<Arc<Microphone>> {
+        ui().microphone.clone()
+    }
+
     fn connected(&self, conn: &Connection, sk: SkSetup) -> Arc<dyn Extras> {
         let usb = usb::connected(conn.sender.clone(), sk.usb, sk.host_label.clone(), conn.host_key.to_vec(), self.hwnd, ui().shared.at_work());
         let seckey = seckey::connected(conn.sender.clone(), sk.usable, sk.host_label, self.hwnd, ui().shared.at_work());
@@ -4324,6 +4353,10 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         },
     ));
     let audio = opts.audio.then(|| Arc::new(Audio::start()));
+    let tell = |text| {
+        super::uimsg::post(ui().microphone_tells.load(Ordering::Relaxed), WM_APP_MICROPHONE, text);
+    };
+    let microphone = Microphone::start(super::microphone::open(), Here::new(Box::new(crate::host::win::desktop::lock)), Box::new(tell)).inspect_err(|e| crate::viewer_log!("no microphone: {e}")).ok().map(Arc::new);
     let (render_tx, render_rx) = RenderQueue::channel();
     let latency_test = opts.latency_test || std::env::var("GLIDE_LATENCY_TEST").is_ok_and(|v| v == "1");
     // The latency test lives in the HUD.
@@ -4364,6 +4397,8 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
         store: Mutex::new(opts.store),
         audio: audio.clone(),
         found: Mutex::new(opts.found),
+        microphone,
+        microphone_tells: AtomicIsize::new(0),
     });
     start_input_thread(shared.clone(), || unsafe {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
@@ -4489,6 +4524,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             tx.send(RenderCmd::Bar(t));
         }));
         cbar::set_fullscreen(hwnd, views::is_fullscreen(hwnd)); // restored that way
+        ui().microphone_tells.store(hwnd.0 as isize, Ordering::Relaxed);
     }
     check_view(hwnd); // the monitor's refresh rate and the window's size (again once it is shown)
     clipboard::set_active(hwnd, opts_clipboard);

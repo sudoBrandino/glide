@@ -85,7 +85,7 @@ fn sync(hwnd: HWND) {
             u.look.hover = None;
         }
         let hover = if u.menu { Some(Part::Menu) } else { u.look.hover };
-        let want = u.bar.visible().then(|| Bar { pinned: u.bar.pinned, hover, ..u.look.clone() });
+        let want = u.bar.visible().then(|| Bar { pinned: u.bar.pinned, small: u.bar.small(), hover, ..u.look.clone() });
         let timer = u.bar.visible() && !u.bar.pinned || u.bar.needs_timer();
         if u.drawn != want {
             u.drawn = want.clone();
@@ -218,6 +218,12 @@ pub fn set_label(hwnd: HWND, label: &str, connected: bool) {
 /// This PC's security keys work on the other computer, and how many of its USB devices are there.
 pub fn set_marks(hwnd: HWND, keys: bool, usb: usize) {
     with(hwnd, |u| (u.look.keys, u.look.usb) = (keys, usb));
+    sync(hwnd);
+}
+
+/// This PC's microphone is on for the other computer, and whether a program listens.
+pub fn set_microphone(hwnd: HWND, sign: Option<bool>) {
+    with(hwnd, |u| (u.bar.kept, u.look.microphone) = (sign.is_some(), sign));
     sync(hwnd);
 }
 

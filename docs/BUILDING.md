@@ -75,11 +75,15 @@ On Arch Linux or Omarchy, `makepkg -si` in `packaging/linux/arch` builds and ins
 package ([LINUX_HOST.md](LINUX_HOST.md)). For development, without the package:
 
 ```sh
-sudo pacman -S --needed ffmpeg libpipewire libxkbcommon clang pkgconf rust
+sudo pacman -S --needed dbus ffmpeg libpipewire libxkbcommon clang pkgconf rust
 cd windows
 cargo test --features linux-desktop --lib -- host:: linux:: test_input::
 cargo run --features linux-desktop --bin Glide -- --host-agent   # the host in this terminal
 ```
+
+The microphone has two tests with a real PipeWire, which stay off by default. They need PipeWire, WirePlumber and a session bus of
+their own (`dbus-run-session`), without a microphone and without a program that shows notifications:
+`cargo test --features linux-desktop --lib -- --ignored --test-threads=1 linux::viewer::microphone`.
 
 Without the feature `linux-desktop` the crate builds on any Linux, with no screen, input or sound.
 
@@ -91,6 +95,11 @@ Without the feature `linux-desktop` the crate builds on any Linux, with no scree
     table, Annex-B and networking helpers.
   - `tools/gen_vectors.py` is the independent Python reference and regenerates
     `docs/test-vectors.json`.
+- **Sound:** `GLIDE_AUDIO_CODEC=pcm` or `opus` makes a viewer always ask for that codec, to try one. The jitter buffer's tests
+  play ten minutes of made-up networks (`windows/src/audio/sim.rs`, `SoundNetworkTests.swift`).
+- **Opus:** `opus-pure` decodes what comes from the network and has `unsafe` code, so its version is exact. Before an update, read all
+  changes between the two versions as published on crates.io, above all those in the decoder and in `unsafe` code. Then run the tests, which compare it with packets from libopus (`docs/opus-vectors.json`),
+  and `fuzz_opus` for longer: `GLIDE_FUZZ_ITERS=1000000 cargo test fuzz_opus`.
 - **Testing the viewer without a Mac:** `tools/mock_host.py` streams files from
   `tools/make_streams.sh` (see `windows/README.md`).
 - **CI** (`.github/workflows/ci.yml`) runs on every push and pull request:

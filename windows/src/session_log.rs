@@ -362,9 +362,10 @@ fn audio(a: &AudioTotals, b: &AudioTotals, state: AudioState) -> String {
     };
     let secs = |a: f64, b: f64| (b - a).max(0.0) / 1000.0;
     let mut t = format!(
-        "{state}, underruns {} ({:.1} s silent), source pauses {} ({:.1} s silent), packets lost {}, device ran dry {}",
+        "{state}, underruns {} ({:.1} s silent, {:.1} s bridged), source pauses {} ({:.1} s silent), packets lost {}, device ran dry {}",
         b.gaps.underruns.saturating_sub(a.gaps.underruns),
         secs(a.gaps.underrun_ms, b.gaps.underrun_ms),
+        secs(a.gaps.bridged_ms, b.gaps.bridged_ms),
         b.gaps.pauses.saturating_sub(a.gaps.pauses),
         secs(a.gaps.pause_ms, b.gaps.pause_ms),
         b.lost_packets.saturating_sub(a.lost_packets),
@@ -495,7 +496,7 @@ mod tests {
         c.presented += 2400;
         c.bytes += 60 * 1_250_000;
         c.audio = AudioTotals {
-            gaps: Gaps { underruns: 42, underrun_ms: 340.0, pauses: 3, pause_ms: 12_400.0, quiet_ms: Some(35_200.0) },
+            gaps: Gaps { underruns: 42, underrun_ms: 340.0, bridged_ms: 120.0, pauses: 3, pause_ms: 12_400.0, quiet_ms: Some(35_200.0) },
             lost_packets: 5,
             device_starved: 1,
         };
@@ -504,7 +505,7 @@ mod tests {
             "session 1 min 0 s: UDP 75% of the time, 3840x2160 HEVC 4:2:0, 40.0 fps shown of 40.0 received, 120 while moving, 10.0 Mbps; \
              delay p50/p95 ms: total 19.2/19.2, mac+net 11.9/11.9, queue 0.2/0.2, decode 3.0/3.0, present 4.0/4.0, rtt 1.2; \
              UDP frames abandoned 2, keyframe requests 1 + 1 over UDP, queue overflows 3, decode errors 0, video restarts 1; \
-             audio 58 ms, underruns 2 (0.3 s silent), source pauses 3 (12.4 s silent), packets lost 5, device ran dry 1, nothing received for 35 s"
+             audio 58 ms, underruns 2 (0.3 s silent, 0.1 s bridged), source pauses 3 (12.4 s silent), packets lost 5, device ran dry 1, nothing received for 35 s"
         );
         assert!(!log.due(t0 + 119 * SEC));
 
@@ -525,7 +526,7 @@ mod tests {
         assert!(end.starts_with("session total 2 min 5 s: UDP 88% of the time, "), "{end}");
         assert!(end.contains(" of 19.7 received, 120 while moving"), "{end}");
         assert!(end.contains("UDP frames abandoned 3, keyframe requests 1 + 1"), "{end}");
-        assert!(end.ends_with("audio muted, underruns 2 (0.3 s silent), source pauses 3 (12.4 s silent), packets lost 5, device ran dry 1"), "{end}");
+        assert!(end.ends_with("audio muted, underruns 2 (0.3 s silent, 0.1 s bridged), source pauses 3 (12.4 s silent), packets lost 5, device ran dry 1"), "{end}");
         assert_eq!(log.lasted(t0 + 3725 * SEC), "1 h 2 min");
 
         // The next connection starts from zero.

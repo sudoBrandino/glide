@@ -57,10 +57,26 @@ private final class SessionCommandItem: NSMenuItem {
     @objc private func run() { perform(command) }
 }
 
-/// "Controls" at the right end of a session window's title bar.
+/// The sign that this Mac's microphone is on for the other computer (PROTOCOL.md §14); clicking it turns it off.
+private enum MicrophoneSign {
+    /// `listens`: a program there hears it right now.
+    static func apply(_ listens: Bool, other: String, to b: NSButton, idle: NSColor?) {
+        b.image = NSImage(systemSymbolName: listens ? "mic.fill" : "mic", accessibilityDescription: nil)
+        b.contentTintColor = listens ? .systemRed : idle
+        let text = listens ? "A program on \(other) hears your microphone. Click to turn it off."
+            : "Programs on \(other) can use your microphone. Click to turn it off."
+        b.toolTip = text
+        b.setAccessibilityLabel(text)
+    }
+}
+
+/// "Controls" at the right end of a session window's title bar, and beside it the microphone's sign while that is on.
 final class SessionTitlebarButton: NSTitlebarAccessoryViewController {
     /// Clicked: show the menu under this view.
     var onClick: ((NSView) -> Void)?
+    /// The microphone's sign was clicked.
+    var onMicrophone: (() -> Void)?
+    private let microphone = NSButton(title: "", target: nil, action: nil)
     private let button = NSButton(title: "Controls", target: nil, action: nil)
 
     init() {
@@ -80,16 +96,38 @@ final class SessionTitlebarButton: NSTitlebarAccessoryViewController {
         button.frame.origin = NSPoint(x: 0, y: ((28 - size.height) / 2).rounded())
         button.autoresizingMask = [.minYMargin, .maxYMargin]
         box.addSubview(button)
+        microphone.bezelStyle = .accessoryBarAction
+        microphone.imagePosition = .imageOnly
+        microphone.target = self
+        microphone.action = #selector(microphoneClicked)
+        microphone.frame = NSRect(x: 0, y: button.frame.minY, width: Self.microphoneWidth - 4, height: size.height)
+        microphone.autoresizingMask = [.minYMargin, .maxYMargin]
+        microphone.isHidden = true
+        box.addSubview(microphone)
         view = box
+    }
+
+    private static let microphoneWidth: CGFloat = 34
+
+    /// nil: it is off. Otherwise whether a program on `other` listens.
+    func setMicrophone(_ sign: Bool?, other: String) {
+        if let sign { MicrophoneSign.apply(sign, other: other, to: microphone, idle: nil) }
+        guard microphone.isHidden != (sign == nil) else { return }
+        microphone.isHidden = sign == nil
+        let left = sign == nil ? 0 : Self.microphoneWidth
+        button.frame.origin.x = left
+        view.setFrameSize(NSSize(width: left + button.frame.width + 10, height: view.frame.height))
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
     @objc private func clicked() { onClick?(button) }
+    @objc private func microphoneClicked() { onMicrophone?() }
 }
 
 /// The connection bar at the top of a full-screen session (GlideCore `ConnectionBar` decides when
-/// it shows): the computer's name and delay, Controls, and the everyday buttons.
+/// it shows): the computer's name and delay, Controls, and the everyday buttons. While the microphone is on, its
+/// sign stays when the rest goes.
 final class ConnectionBarView: NSVisualEffectView {
     var perform: ((SessionCommand) -> Void)?
     /// Controls was clicked: show the menu under this view.
@@ -98,11 +136,14 @@ final class ConnectionBarView: NSVisualEffectView {
     private let name = NSTextField(labelWithString: "")
     private let delay = NSTextField(labelWithString: "")
     private let row = NSStackView()
+    private var microphoneButton: NSButton!
     private var menuButton: NSButton!
     private var keyboardButton: NSButton!
     private var statsButton: NSButton!
     private var commands: [NSButton: SessionCommand] = [:]
     private var wanted = false
+    private var small = false
+    private var heightNow: NSLayoutConstraint!
 
     init() {
         super.init(frame: .zero)
@@ -126,6 +167,8 @@ final class ConnectionBarView: NSVisualEffectView {
         delay.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         delay.textColor = NSColor.white.withAlphaComponent(0.65)
 
+        microphoneButton = button("Microphone", symbol: "mic", command: .toggleMicrophone)
+        microphoneButton.isHidden = true
         menuButton = button("Controls", symbol: "slider.horizontal.3", help: "All session controls (\(ShortcutBindings.label(.openMenu)))")
         menuButton.title = "Controls"
         menuButton.imagePosition = .imageLeading
@@ -139,10 +182,11 @@ final class ConnectionBarView: NSVisualEffectView {
         row.orientation = .horizontal
         row.spacing = 12
         row.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 14)
-        for v in [name, delay, menuButton, keyboardButton, statsButton, exit, end] as [NSView] { row.addArrangedSubview(v) }
+        for v in [name, delay, microphoneButton, menuButton, keyboardButton, statsButton, exit, end] as [NSView] { row.addArrangedSubview(v) }
         row.setCustomSpacing(18, after: delay)
         row.translatesAutoresizingMaskIntoConstraints = false
         addSubview(row)
+        heightNow = heightAnchor.constraint(equalToConstant: Self.height(small: false))
         NSLayoutConstraint.activate([
             row.leadingAnchor.constraint(equalTo: leadingAnchor),
             row.trailingAnchor.constraint(equalTo: trailingAnchor),
@@ -150,7 +194,7 @@ final class ConnectionBarView: NSVisualEffectView {
             name.widthAnchor.constraint(lessThanOrEqualToConstant: 260),
             // A steady width, so the bar doesn't twitch as the delay changes.
             delay.widthAnchor.constraint(greaterThanOrEqualToConstant: 52),
-            heightAnchor.constraint(equalToConstant: ConnectionBarView.height),
+            heightNow,
         ])
         setAccessibilityElement(true)
         setAccessibilityRole(.toolbar)
@@ -159,7 +203,8 @@ final class ConnectionBarView: NSVisualEffectView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    static let height: CGFloat = 40
+    /// `small`: only the microphone's sign.
+    static func height(small: Bool) -> CGFloat { small ? 28 : 40 }
 
     private func button(_ title: String, symbol: String, help: String? = nil, command: SessionCommand? = nil) -> NSButton {
         let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: title) ?? NSImage(), target: self, action: #selector(clicked(_:)))
@@ -177,16 +222,27 @@ final class ConnectionBarView: NSVisualEffectView {
     @objc private func clicked(_ b: NSButton) { if let c = commands[b] { perform?(c) } }
     @objc private func menuClicked() { onMenu?(menuButton) }
 
-    func render(_ s: SessionMenuState, delay text: String) {
+    func render(_ s: SessionMenuState, delay text: String, small new: Bool) {
+        if wanted { setSmall(new) }  // while it fades out, it stays as it was
+        if let sign = s.microphoneSign { MicrophoneSign.apply(sign, other: s.hostType.theOther, to: microphoneButton, idle: .white) }
+        microphoneButton.isHidden = s.microphoneSign == nil
         name.stringValue = s.barTitle
         delay.stringValue = text
-        keyboardButton.isHidden = !s.control
+        keyboardButton.isHidden = small || !s.control
         keyboardButton.isEnabled = s.streaming
         keyboardButton.contentTintColor = s.keyboardReleased ? .controlAccentColor : .white
         let title = s.keyboardReleased ? "Capture Keyboard" : "Release Keyboard"
         keyboardButton.toolTip = "\(title) (\(ShortcutBindings.label(.releaseKeyboard)))"
         keyboardButton.setAccessibilityLabel(title)
         statsButton.contentTintColor = s.statsShown ? .controlAccentColor : .white
+    }
+
+    private func setSmall(_ new: Bool) {
+        guard new != small else { return }
+        small = new
+        for v in row.arrangedSubviews where v !== microphoneButton { v.isHidden = new }
+        heightNow.constant = Self.height(small: new)
+        window?.invalidateCursorRects(for: self)
     }
 
     func setVisible(_ on: Bool) {

@@ -214,8 +214,10 @@ public enum ManagedPermissions {
             return effective(p).clipboard != .off  // only concerns what this viewer gets and sends
         case let .file(f):
             return hostAcceptsFile(f, p)
-        case .audioEnable:
+        case .audioEnable, .sound(.codec):
             return true  // the host only sends audio when `audio` allows it; muting is harmless
+        case .sound:
+            return false  // no microphone in a managed session (PROTOCOL.md §14)
         case let .securityKey(k):
             return securityKeyAllowed(k, p, fromViewer: true)
         case let .usb(u):
@@ -313,6 +315,8 @@ public enum ManagedPermissions {
         case let .file(f): return fileAllowed(f, p, fromViewer: true)
         // No audio: the viewer never asks for it; turning it off is always fine (like Windows).
         case let .audioEnable(on): return p.audio || !on
+        case .sound(.codec): return p.audio
+        case .sound: return false  // no microphone in a managed session (PROTOCOL.md §14)
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: true)
         case let .usb(u): return usbAllowed(u)
         case .awayServer: return false
@@ -332,7 +336,8 @@ public enum ManagedPermissions {
         switch m {
         case .clipboard: return p.clipboard.toViewerAllowed
         case .clipboardCaps: return effective(p).clipboard != .off  // what the host accepts, too (like Windows)
-        case .audioConfig, .audioFrame: return p.audio
+        case .audioConfig, .audioFrame, .sound(.caps): return p.audio
+        case .sound: return false  // no microphone in a managed session (PROTOCOL.md §14)
         case let .file(f): return fileAllowed(f, p, fromViewer: false)
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: false)
         case let .pad(m): return padAllowed(m, p)
@@ -349,6 +354,7 @@ public enum ManagedPermissions {
     /// ClientHello caps a viewer may advertise for these permissions (drops what it may not use).
     public static func viewerCaps(_ caps: CodecCaps, _ p: CloudPermissions) -> CodecCaps {
         var c = caps
+        c.remove(.microphone)  // never in a managed session (PROTOCOL.md §14)
         func usable(_ d: DataDirection) -> Bool { d.toViewerAllowed || (p.control && d.toHostAllowed) }
         if !usable(p.clipboard) { c.subtract([.clipboard, .clipboardPrivacy, .clipboardSwitch]) }  // the others mean nothing without clipboard
         if !usable(p.files) { c.remove(.files) }

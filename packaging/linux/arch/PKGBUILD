@@ -24,6 +24,7 @@ depends=(
   glibc
   libavcodec.so
   libavutil.so
+  libdbus-1.so
   libpipewire-0.3.so
   libswscale.so
   libxkbcommon.so

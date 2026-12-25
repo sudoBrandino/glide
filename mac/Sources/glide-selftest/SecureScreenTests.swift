@@ -508,6 +508,7 @@ private func secureShownTests() {
     // What stays here while the session is blocked.
     // Chosen in Glide's menu, not typed.
     check(!ClientMessage.powerCommand(action: 1).isInput && !ClientMessage.privacySwitch(on: 1).isInput, "secure screens: power and the privacy screen aren't input")
+    check(!ClientMessage.sound(.codec(2)).isInput, "secure screens: neither is the sound; the microphone stops by itself (ViewerMicrophone)")
     check(!ClientMessage.releaseAll.isInput && ClientMessage.key(usage: 4, down: true).isInput && ClientMessage.mouseMove(x: 0, y: 0).isInput, "secure shown: ReleaseAll isn't input")
     check(SecureScreensText.windowTitle("🔒 PC 🔐🔓", protected: false) == " PC " && SecureScreensText.windowTitle("🔒 PC", protected: true) == "🔒  PC" && SecureScreensText.windowTitle("Büro 🖥", protected: false) == "Büro 🖥", "secure shown: only Glide puts a lock into a title")
     let other = { (m: ClientMessage) in ClientMessage.stream(.data(stream: 1, inner: m.encoded)) }

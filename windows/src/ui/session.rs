@@ -45,12 +45,18 @@ pub struct Bar {
     pub keys: bool,
     /// How many of this PC's USB devices are attached to the other computer.
     pub usb: usize,
+    /// This computer's microphone is on for the other one; Some(true): a program there listens.
+    pub microphone: Option<bool>,
+    /// Only the microphone's sign, not the whole bar.
+    pub small: bool,
     pub hover: Option<Part>,
     pub down: Option<Part>,
 }
 
 const HEIGHT: f32 = 38.0;
 const BUTTON: f32 = 42.0;
+/// The bar's width when only the microphone's sign is left.
+const SMALL: f32 = 48.0;
 /// Room for the shadow, and under the bar for a button's name.
 const AROUND: f32 = 26.0;
 const UNDER: f32 = 46.0;
@@ -80,7 +86,9 @@ fn one_line(s: &str) -> String {
 impl Bar {
     /// The buttons, from the left. A window has its own to minimize and close it.
     pub fn buttons(&self) -> &'static [Part] {
-        if self.frameless {
+        if self.small {
+            &[]
+        } else if self.frameless {
             &[Part::Fullscreen, Part::Close]
         } else if self.fullscreen {
             &[Part::Minimize, Part::Fullscreen, Part::Close]
@@ -187,9 +195,26 @@ impl Panels {
 
     /// `most`: how wide the window is, in pixels. The name gives way, so that the buttons stay in it.
     pub fn bar(&mut self, b: &Bar, scale: f32, most: u32) -> Picture {
+        // It hangs from the edge: only the lower corners are round.
+        let round = CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 };
+        let panel = |p: &Painter, c: &Palette, r: Rect| {
+            shadow(p, r, round);
+            let up = Rect::from_min_max(r.min - vec2(0.0, 3.0), r.max);
+            p.rect(up, round, c.surface.lerp_to_gamma(c.subtle, 0.35).gamma_multiply(0.97), Stroke::new(1.0, c.border_strong), StrokeKind::Inside);
+        };
+        // Red, as everywhere, once somebody listens.
+        let heard = |c: &Palette| if b.microphone == Some(true) { c.danger } else { c.accent_hover };
+        if b.small {
+            return self.picture(scale, |p, c| {
+                let r = Rect::from_min_size(pos2(AROUND, 0.0), vec2(SMALL, 30.0));
+                panel(p, c, r);
+                icons::MICROPHONE.draw(p, r.center(), 17.0, heard(c));
+                (r.size() + vec2(2.0 * AROUND, UNDER), r)
+            });
+        }
         let label = one_line(&b.label);
         self.picture(scale, |p, c| {
-            let marks: Vec<Icon> = b.keys.then_some(icons::KEY).into_iter().chain((b.usb > 0).then_some(icons::USB)).collect();
+            let marks: Vec<Icon> = b.microphone.map(|_| icons::MICROPHONE).into_iter().chain(b.keys.then_some(icons::KEY)).chain((b.usb > 0).then_some(icons::USB)).collect();
             let count = (b.usb > 1).then(|| b.usb.to_string());
             let count_w = count.as_ref().map_or(0.0, |t| line(p, t, Type::Caption, c.muted, 60.0).size().x + 4.0);
             let buttons = b.buttons();
@@ -199,11 +224,7 @@ impl Panels {
             let name_w = beside + g.size().x;
             let w = (name_w + BUTTON * buttons.len() as f32).ceil();
             let r = Rect::from_min_size(pos2(AROUND, 0.0), vec2(w, HEIGHT));
-            // It hangs from the edge: only the lower corners are round.
-            let round = CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 };
-            shadow(p, r, round);
-            let up = Rect::from_min_max(r.min - vec2(0.0, 3.0), r.max);
-            p.rect(up, round, c.surface.lerp_to_gamma(c.subtle, 0.35).gamma_multiply(0.97), Stroke::new(1.0, c.border_strong), StrokeKind::Inside);
+            panel(p, c, r);
 
             let split = r.left() + name_w;
             let tint = |part: Part| match (b.hover == Some(part), b.down == Some(part)) {
@@ -225,7 +246,7 @@ impl Panels {
             x += 13.0;
             for m in marks {
                 let usb = m == icons::USB;
-                m.draw(p, pos2(x + 8.0, my), 16.0, c.accent_hover);
+                m.draw(p, pos2(x + 8.0, my), 16.0, if m == icons::MICROPHONE { heard(c) } else { c.accent_hover });
                 x += 21.0;
                 if let Some(t) = count.as_ref().filter(|_| usb) {
                     x += text(p, pos2(x - 2.0, my), Align2::LEFT_CENTER, t, Type::Caption, c.muted).width() + 4.0;

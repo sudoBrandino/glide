@@ -55,7 +55,7 @@ def session(exe, d, port, **env):
     try:
         env = {**os.environ, "GLIDE_CONFIG_DIR": d, "GLIDE_PAIR_CONFIRM": "yes", "GLIDE_OFFSCREEN": "1", "GLIDE_NO_TRAY": "1",
                "GLIDE_DUMP_FRAME": dump, "GLIDE_EXIT_AFTER": "10", **env}
-        v = subprocess.run([exe, "--viewer", f"127.0.0.1:{port}"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
+        v = subprocess.run([exe, "--viewer", "--no-listen", f"127.0.0.1:{port}"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
     finally:
         host.kill()
         host.wait()
@@ -81,7 +81,7 @@ def stuck(exe, d):
     env = {**os.environ, "GLIDE_CONFIG_DIR": d, "GLIDE_OFFSCREEN": "1", "GLIDE_NO_TRAY": "1", "GLIDE_EXIT_AFTER": "5", "GLIDE_STUCK_DRAWING": "1"}
     start = time.monotonic()
     try:
-        v = subprocess.run([exe, "--viewer", f"127.0.0.1:{free_port()}"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=40)
+        v = subprocess.run([exe, "--viewer", "--no-listen", f"127.0.0.1:{free_port()}"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=40)
         code, said = v.returncode, v.stdout
     except subprocess.TimeoutExpired as e:
         code, said = "none, it never ended", e.stdout or b""

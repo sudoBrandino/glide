@@ -185,6 +185,7 @@ fn open(shared: &Arc<Shared>, side: &Arc<Side>) -> Result<(), String> {
     cbar::init(hwnd, cbar::pinned(main()), "Glide", Box::new(move |t| {
         bar.send(RenderCmd::Bar(t));
     }));
+    app::show_microphone(hwnd);
     if files::enabled() {
         files::accept(hwnd);
     }

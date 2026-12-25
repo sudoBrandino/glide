@@ -94,8 +94,10 @@ jobs:
           "$OUT/venv/bin/pip" -q install --only-binary=:all: --require-hashes -r tools/requirements.txt
           # 7420 is a Mac's own port: a computer that is found there connects with one tap.
           for p in 7520 7420 7522; do
+            # The first one sends its sound only as Opus.
+            opus=(); if [ $p = 7520 ]; then opus=(--opus only); fi
             "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port $p --name "Studio Mac" --host-type mac \
-              --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 3 --lock-on-key \
+              --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 3 --lock-on-key "${opus[@]}" \
               --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
           done
           # A Linux desktop that asks somebody there first, and takes no typed text.
@@ -138,6 +140,9 @@ jobs:
           for f in "$OUT"/host-*.log; do echo "== $f"; grep -vE "MouseMove|Ping" "$f" | tail -n 60; done
           # The taps and keys of the walk really arrived.
           for f in "$OUT"/host-7[45]20.log; do for m in "MouseButton L down" "MouseButton R down" "Key usage=0x29 down" "Text 'g'"; do grep -qF "$m" "$f" || { echo "missing in $f: $m"; bad=1; }; done; done
+          # Opus was announced, sent and played, and no microphone was announced.
+          grep -qF "sound as Opus negotiated" "$OUT/host-7520.log" && grep -qF "sound: playing at 48000 Hz" "$OUT/app-iphone.log" || { echo "no sound from Opus"; bad=1; }
+          if grep -F "has a microphone" "$OUT"/host-*.log; then bad=1; fi
           # ⌘N, ⌘W and ⌘, of the iPad's keyboard: each arrived once, and not in this app.
           for k in 0x11 0x1A 0x36; do n=$(grep -cF "Key usage=$k down" "$OUT/host-7420.log" || true); echo "key $k: $n"; [ "$n" = 1 ] || bad=1; done
           [ -z "${bad:-}" ]

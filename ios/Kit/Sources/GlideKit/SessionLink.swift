@@ -17,8 +17,13 @@ public protocol LinkVideo: AnyObject {
 /// The sound player of one connection. The app's is the Mac app's `SoundPlayer`.
 public protocol LinkSound: AnyObject {
     var offered: Bool { get }
+    /// It really can: only then a host hears of it.
+    var playsOpus: Bool { get }
+    func caps(_ c: SoundCaps)
+    /// After each Pong: the codec to ask the host for, if that changes (PROTOCOL.md §3.2).
+    func codec(rttMs: Double) -> AudioCodec?
     func config(_ c: AudioConfig)
-    func frame(seq: UInt32, captureUs: UInt64, pcm: Data)
+    func frame(seq: UInt32, captureUs: UInt64, data: Data)
     func setMuted(_ on: Bool)
     func update()
     func end()
@@ -552,7 +557,8 @@ public final class SessionLink: @unchecked Sendable {
         sentSize = s
         helloSent = true
         // The Mac viewer's, without what this app has nothing for: a host then sends nothing about it.
-        let caps = ViewerHello.caps(clipboard: false, files: false, udp: udp != nil).subtracting([.streams, .power, .gamepads, .pointerInput, .secureScreens])
+        var caps = ViewerHello.caps(clipboard: false, files: false, udp: udp != nil).subtracting([.streams, .power, .gamepads, .pointerInput, .secureScreens])
+        if sound?.playsOpus != true { caps.remove(.audioOpus) }
         ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: s.w), viewH: UInt16(clamping: s.h),
                                     mode: .fast, maxFps: UInt8(clamping: setup.maxFps), name: setup.deviceName).encoded)
     }
@@ -583,7 +589,8 @@ public final class SessionLink: @unchecked Sendable {
             gotPicture = true
             if state.noPicture != nil { state.noPicture = nil; publish() }
             video?.decode(data, keyframe: keyframe, sessionLog.received(captureUs: captureUs, refresh: refresh, nowUs: hostTimeMicros()))
-        case let .audioFrame(seq, captureUs, pcm): sound?.frame(seq: seq, captureUs: captureUs, pcm: pcm)
+        case let .audioFrame(seq, captureUs, data): sound?.frame(seq: seq, captureUs: captureUs, data: data)
+        case let .sound(.caps(c)): sound?.caps(c)
         case let .audioConfig(c):
             sound?.config(c)
             state.soundOffered = sound?.offered ?? false
@@ -598,7 +605,11 @@ public final class SessionLink: @unchecked Sendable {
             let t = hostTimeMicros()
             silence.heard(now)
             sessionLog.pong(clientUs: client, hostUs: host, nowUs: t)
-            if t >= client { rttMs = Double(t - client) / 1000 }
+            if t >= client {
+                let ms = Double(t - client) / 1000
+                rttMs = ms
+                if let codec = sound?.codec(rttMs: ms) { write(.sound(.codec(codec.rawValue))) }
+            }
             if now - streamStart >= 10 { backoff.reset() }
             if state.silence != nil { state.silence = nil; publish() }
         case let .cursorShape(id, w, h, hx, hy, bgra):

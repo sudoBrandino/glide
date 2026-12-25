@@ -67,7 +67,8 @@ lock screen.
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
 | Touch and pen (§3.10), after 0.9.8 | yes (Windows 10 1809 and later) | pen only: a Mac has no touchscreen |
 | Game controllers (§11), after 0.9.8 | yes, if ViGEmBus is installed | yes |
-| Sound (§3.2) | yes (WASAPI) | yes |
+| Sound (§3.2): PCM, or Opus on slow or distant connections | yes (WASAPI) | yes |
+| Microphone of the viewer (§14) | no: needs a [driver](design/MICROPHONE.md) | yes, with a Linux computer |
 | Clipboard (§5): text and images, both ways | yes | yes |
 | File transfer (§6), both ways | yes | yes |
 | Files copied on the PC, pasted on the viewer (§6.7) | yes | not yet: they're fetched into the download folder |
@@ -286,6 +287,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Power | Lock, sleep, sign out, restart, shut down. See [the user guide](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) |
 | Hide the PC's Screen | The PC's own screens go black while you use it. Same page |
 | Mute Sound | See [Sound](#sound). Only with a computer that sends sound |
+| Use Your Microphone on … | See [Microphone](#microphone). Only with a computer that can take one: Linux, for now |
 | Clipboard Sync | See [Clipboard](#clipboard). Not with a computer that has none, or if your organization doesn't allow it |
 | Stats Overlay | Frame rate, decode time, delay, bandwidth, picture size and codec, top left |
 | Enter / Exit Full Screen, Release Keyboard | As the shortcuts below |
@@ -363,6 +365,25 @@ either computer, the sound follows. Nothing has to be set up.
 - To never send this PC's sound to anyone, set `"audio": {"enabled": false}` in its `host.json`.
 
 This needs Glide 0.9.7 or later on both computers.
+
+Glide sends the sound uncompressed on a fast local network and compresses it (Opus, 128 kbit/s) when the connection is
+slow or far away. How much of it waits on the Mac follows the network, so that it neither breaks up nor lags behind the
+picture. The stats overlay shows both.
+
+### Microphone
+
+With a Linux computer, **Use Your Microphone on the Other Computer** in the Controls menu lets programs there use the
+Mac's microphone, for calls or dictation. Windows PCs and Macs [can't take one yet](design/MICROPHONE.md), so the
+item isn't there.
+
+- It is off in every new session. The first time, macOS asks whether Glide may use the microphone. If you said
+  no, allow it in System Settings → Privacy & Security → Microphone.
+- While it's on, a microphone stays in view in the title bar, or at the top in full screen. It is red while a program
+  there listens. Click it to turn the microphone off.
+- It also goes off when the Mac is locked or goes to sleep, and when somebody else logs in at its screen.
+- Glide uses the microphone chosen in System Settings → Sound → Input, and opens it only while a program over there
+  records.
+- Use headphones. Glide doesn't remove the echo of your speakers, so the others in a call could hear themselves.
 
 ### Clipboard
 

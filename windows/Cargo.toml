@@ -50,6 +50,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Clipboard images (PNG <-> DIB). Pure Rust (miniz_oxide/fdeflate), cross-compiles with MinGW.
 png = "0.18.1"
+# Sound on slow or distant connections (audio/codec.rs). libopus ported to Rust, without dependencies or a C
+# compiler. Exact, because it reads what comes from the network and has `unsafe` code: somebody reads all changes
+# before an update, and compares the new version with libopus (docs/BUILDING.md, "Opus").
+opus-pure = "=0.2.7"
 socket2 = "0.6"
 # Glide's own windows (src/ui): egui's core only, without its windowing or GPU parts. Exact: a new
 # version can move pixels and events (docs/design/UI_TOOLKIT.md, "Updating egui").
@@ -74,7 +78,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging", "unstab
 wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
 wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
 wayland-protocols-plasma = { version = "0.3", features = ["client"], optional = true }  # KDE: screen capture and input
-dbus = { version = "0.9", optional = true }  # GNOME's own interfaces, the portals, the lock (the system's libdbus)
+dbus = { version = "0.9", optional = true }  # GNOME's own interfaces, the portals, the lock, the microphone's notifications (the system's libdbus)
 xkbcommon = { version = "0.9", optional = true }
 pipewire = { version = "0.10", features = ["v0_3_49"], optional = true }
 ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "swscale"], optional = true }
@@ -135,6 +139,7 @@ features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",      # QueryUnbiasedInterruptTime: whether the PC slept (util::slept)
     # Glide Cloud (managed mode): HTTPS + WebSocket through the system proxy and certificate store.
     "Win32_Networking_WinHttp",
     # Setup windows: Windows Firewall check and repair through INetFwPolicy2 (no PowerShell).
@@ -216,6 +221,10 @@ chunks_exact_to_as_chunks = "allow"
 [lints.rust]
 # Lets toolchains older than CI's (which may not know a lint named above) build without warnings.
 unknown_lints = "allow"
+
+# Tests encode and decode seconds of sound.
+[profile.dev.package.opus-pure]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

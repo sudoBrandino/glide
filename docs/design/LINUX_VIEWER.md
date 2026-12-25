@@ -73,7 +73,8 @@ that part can't be tested here: the server has none. ◻
   the viewer's side. It works without the focus. On Wayland copied content goes with the program that
   put it there, so after a session Glide keeps running without a window until something else is copied.
 - **Sound:** PipeWire plays from the same buffer the Windows viewer uses, 512 samples (11 ms) at a time.
-  With 256, pieces were lost on a busy computer without real-time priority.
+  With 256, pieces were lost on a busy computer without real-time priority. How much waits follows the network
+  (PROTOCOL.md §3.2).
 
 ## Order
 

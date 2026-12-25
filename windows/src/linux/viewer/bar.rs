@@ -51,6 +51,11 @@ impl TopBar {
         }
     }
 
+    /// This computer's microphone is on for the other one, and whether a program listens.
+    pub fn microphone(&mut self, sign: Option<bool>) {
+        (self.bar.kept, self.look.microphone) = (sign.is_some(), sign);
+    }
+
     pub fn pinned(&self) -> bool {
         self.bar.pinned
     }
@@ -67,7 +72,7 @@ impl TopBar {
     pub fn change(&mut self, now: Instant) -> Option<Option<Bar>> {
         self.bar.tick(now);
         let hover = if self.menu { Some(Part::Menu) } else { self.look.hover };
-        let want = self.bar.visible().then(|| Bar { pinned: self.bar.pinned, hover, ..self.look.clone() });
+        let want = self.bar.visible().then(|| Bar { pinned: self.bar.pinned, small: self.bar.small(), hover, ..self.look.clone() });
         if self.shown == want {
             return None;
         }

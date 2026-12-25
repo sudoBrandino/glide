@@ -123,7 +123,7 @@ extension SessionBusyTests {
 
         /// Input, or anything else that isn't about files, ends it and does nothing.
         @Test(arguments: [ClientMessage.releaseAll, .requestKeyframe, .audioEnable(true), .stream(.open(stream: 1, display: 1, viewW: 800, viewH: 600)),
-                          SessionBusyTests.hello, FilesOnly.filesHello])
+                          SessionBusyTests.hello, FilesOnly.filesHello] + FilesOnly.sound)
         func onlyFiles(_ m: ClientMessage) throws {
             let host = try Self.host(), v = Self.paired(host)
             v.say(Self.filesHello)
@@ -131,7 +131,16 @@ extension SessionBusyTests {
             v.say(.ping(clientTimeUs: 5))
             #expect(host.ended.wait(timeout: .now() + 10) == .success)
             #expect(!v.heard.contains { if case .pong(5, _) = $0 { return true }; return false })
+            #expect(!v.heard.contains { switch $0 { case .sound, .audioConfig, .audioFrame: true; default: false } }, "no sound, and nothing about a microphone (§14)")
         }
+
+        /// The codec of the sound, and a microphone: on, off, and what it hears.
+        static let sound: [ClientMessage] = [
+            .sound(.codec(AudioCodec.opus.rawValue)),
+            .sound(.micConfig(AudioConfig(codec: .opus, sampleRate: 48_000, channels: 1, frameSamples: 960))),
+            .sound(.micConfig(AudioConfig(codec: .off, sampleRate: 0, channels: 0, frameSamples: 0))),
+            .sound(.micFrame(seq: 1, captureTimeUs: 1, data: Data([0xF8, 0xFF, 0xFE]))),
+        ]
 
         /// The same door as for a session with the screen: a stranger, a managed session, and the relay.
         @Test func noOtherWayIn() throws {

@@ -51,7 +51,7 @@ public enum SessionCommand: Hashable, Sendable {
     case resolution(StreamResolution)
     case frameRate(FrameRateLimit)
     case sendShortcut(PCShortcut)
-    case toggleStats, toggleMute, toggleClipboard, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
+    case toggleStats, toggleMute, toggleMicrophone, toggleClipboard, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
     case showFiles, sendFiles, getFiles, cancelFiles, showReceivedFiles
     case power(PowerAction)
     /// The other computer's own screens go black, or show the desktop again (PROTOCOL.md §12.4).
@@ -171,6 +171,11 @@ public struct SessionMenuState: Equatable, Sendable {
     public var statsShown = false
     /// Whether the sound is muted; nil when the other computer sends none (an older Glide).
     public var muted: Bool?
+    /// Whether programs on the other computer can use this Mac's microphone, in this session; nil when it takes
+    /// none (PROTOCOL.md §14).
+    public var microphone: Bool?
+    /// While it can be used, for the sign: whether one is listening.
+    public var microphoneSign: Bool?
     /// Whether clipboard sync is on; nil when this session has none (an older Glide, or not allowed).
     public var clipboard: Bool?
     /// What file transfer can do; nil when this session has none (an older Glide, turned off or not allowed).
@@ -213,6 +218,7 @@ public enum SessionMenu {
         for m in [SessionSubmenu.display, .displayMode, .resolution, .frameRate, .sendToPC, .files, .power] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
         out.append(.separator)
         if let m = s.muted { out.append(.command(.toggleMute, "Mute Sound", checked: m, enabled: s.streaming)) }
+        if let m = s.microphone { out.append(.command(.toggleMicrophone, "Use Your Microphone on \(s.hostType.theOther.titled)", checked: m, enabled: s.streaming)) }
         if let c = s.clipboard { out.append(.command(.toggleClipboard, "Clipboard Sync", checked: c)) }
         if s.control, let hidden = s.power?.hidden {
             let pc = s.hostType == .mac || s.hostType == .windows ? "the \(s.hostType.noun)" : "the Other Computer"
@@ -288,4 +294,9 @@ public enum SessionMenu {
             return [relative, .command(.toggleModifierMapping, "Map Mac Modifier Keys to PC Keys", checked: s.mapsModifiers)].compactMap { $0 }
         }
     }
+}
+
+private extension String {
+    /// "the Other Computer", for a menu.
+    var titled: String { self == "the other computer" ? "the Other Computer" : self }
 }

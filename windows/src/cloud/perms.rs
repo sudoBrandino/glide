@@ -14,7 +14,9 @@
 //!   both `clipboard` and `files` must allow the direction, to the viewer for files copied on the host
 //!   and to the host for files copied on the viewer. The side with the files announces and lists, the
 //!   other one asks. "No longer there" and a failed listing always pass.
-//! - `audio`: AudioConfig / AudioFrame (host → viewer), and the viewer's `AudioEnable(true)`.
+//! - `audio`: AudioConfig / AudioFrame (host → viewer), and the viewer's `AudioEnable(true)` and
+//!   `AudioCodec`.
+//! - Microphone (PROTOCOL.md §14, 0xE2–0xE4): never.
 //! - View only also stops `SetDisplayPreference` (§6.7: the host never changes its display mode
 //!   for a view-only viewer; `ViewSize`, which only scales the stream, still flows).
 //! - `security_keys` (PROTOCOL.md §7, 0x90–0x95): nothing unless the grant allows some kind, and
@@ -32,6 +34,7 @@
 //!   their own direction.
 
 use super::api::{Direction, Permissions};
+use crate::audio::wire::{MSG_AUDIO_CODEC, MSG_MIC_CONFIG, MSG_MIC_STATE, MSG_SOUND_CAPS, SOUND_CAPS_OPUS};
 use crate::protocol::*;
 
 /// Which way a record travels.
@@ -120,6 +123,7 @@ impl Permissions {
         if !p.audio {
             c &= !(CAP_AUDIO_PCM | CAP_AUDIO_OPUS);
         }
+        c &= !CAP_MICROPHONE;
         // Bit 17 only for a granted kind this build implements (PROTOCOL.md §7.2 step 1); the
         // viewer's own switch was applied before (seckey::viewer_caps).
         if crate::seckey::implemented(p.security_keys.kinds()) == 0 {
@@ -169,6 +173,9 @@ impl Permissions {
             MSG_CLIPBOARD_CAPS | MSG_FILE_CAPS if viewer => false,
             MSG_CLIPBOARD_CAPS if !viewer => p.clipboard != Direction::Off,
             MSG_AUDIO_CONFIG | MSG_AUDIO_FRAME if !viewer => p.audio,
+            MSG_AUDIO_CODEC => viewer && p.audio,
+            MSG_SOUND_CAPS => !viewer && p.audio && pt.get(1..5).is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & !SOUND_CAPS_OPUS == 0),
+            MSG_MIC_CONFIG..=MSG_MIC_STATE => false,
             MSG_FILE_CAPS if !viewer => p.files != Direction::Off,
             MSG_FILE_OFFER..=MSG_FILE_DONE => {
                 if pt.len() < 5 {
@@ -526,6 +533,23 @@ mod tests {
                 assert_eq!(s.allows(Flow::FromHost, m), control);
                 assert!(!s.allows(Flow::FromViewer, m));
             }
+        }
+    }
+
+    #[test]
+    fn a_codec_with_sound_and_never_a_microphone() {
+        use crate::audio::wire::{SoundMsg, SOUND_CAPS_MICROPHONE};
+        let codec = ClientMsg::Sound(SoundMsg::Codec { codec: 2 }).encode();
+        let caps = |flags| HostMsg::Sound(SoundMsg::Caps { flags }).encode();
+        for audio in [true, false] {
+            let s = p(true, Direction::Both, Direction::Both, audio);
+            assert_eq!((s.allows(Flow::FromViewer, &codec), s.allows(Flow::FromHost, &caps(SOUND_CAPS_OPUS))), (audio, audio));
+            assert!(!s.allows(Flow::FromHost, &caps(SOUND_CAPS_OPUS | SOUND_CAPS_MICROPHONE)) && !s.allows(Flow::FromHost, &caps(1)[..3]));
+            assert!(!s.allows(Flow::FromHost, &codec) && !s.allows(Flow::FromViewer, &caps(1)));
+            for ty in MSG_MIC_CONFIG..=MSG_MIC_STATE {
+                assert!(!s.allows(Flow::FromViewer, &[ty; 9]) && !s.allows(Flow::FromHost, &[ty; 9]), "{ty:#x}");
+            }
+            assert_eq!(s.filter_caps(CAP_MICROPHONE | CAP_AUDIO_OPUS), if audio { CAP_AUDIO_OPUS } else { 0 });
         }
     }
 

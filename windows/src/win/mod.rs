@@ -4,6 +4,7 @@ pub mod adapters;
 pub mod app;
 pub mod approval;
 pub mod audio;
+pub mod microphone;
 pub mod bench_decoder;
 pub mod clipboard;
 pub mod connections;

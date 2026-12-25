@@ -46,6 +46,7 @@ use super::fit::ViewerScreen;
 use super::gate::{Allows, Gate};
 use super::input::PxRect;
 use super::log;
+use super::microphone::Microphone;
 use super::pads::{PadDesk, SessionPads};
 use super::person::{Person, Visitor};
 use super::power::{PowerDesk, SessionPower, Switches};
@@ -56,9 +57,10 @@ use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader
 use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use super::video_log::{why, VideoLog};
+use crate::audio::wire::{SoundMsg, SOUND_CAPS_MICROPHONE, SOUND_CAPS_OPUS};
 use crate::cloud::audit::AuditQueue;
 use crate::net::{Closed, Sender};
-use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, FolderMsg, HostMsg, HostType, MacDisplay, Mode, Rect, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_DISPLAYS, CAP_HEVC_444, CAP_POINTER_INPUT, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP, PROTOCOL_VERSION};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, FolderMsg, HostMsg, HostType, MacDisplay, Mode, Rect, VideoConfig, CAP_AUDIO_OPUS, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_DISPLAYS, CAP_HEVC_444, CAP_MICROPHONE, CAP_POINTER_INPUT, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP, PROTOCOL_VERSION};
 use crate::streams::CAP_STREAMS;
 use crate::util::now_us;
 use std::collections::HashSet;
@@ -75,6 +77,8 @@ pub struct SessionOpts {
     pub clipboard: ClipOptions,
     /// Send what this computer plays.
     pub audio: bool,
+    /// Take the viewer's microphone when it offers it.
+    pub microphone: bool,
     pub files: FileOptions,
     pub udp: UdpOptions,
     /// Hands the meeting point over between paired computers (§3.9). None = says nothing about it.
@@ -360,6 +364,10 @@ pub trait Platform {
     }
     /// As `clipboard`, for sound.
     fn sound(&self, out: AudioOut) -> Result<Option<Self::Sound>, String>;
+    /// How to add the viewer's microphone to this system. None = that can't be done here.
+    fn microphone(&self) -> Option<super::microphone::Open> {
+        None
+    }
 }
 
 /// Video messages waiting for or being written by the sender thread before the loop stops encoding
@@ -626,6 +634,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     // Screens that are black for another viewer: that viewer's desktop is locked before this one sees it.
     let able = hello.codec_caps & crate::protocol::CAP_POWER != 0 && perms.is_none_or(|p| p.control) && (opts.power)().privacy;
     super::privacy::claim(viewer_key, able);
+    let name = viewer_name.clone();
     let info = SessionInfo { id, viewer: viewer_name, caps: hello.codec_caps, perms, audit: audit.clone(), who, files_only: false };
     let power_audit = audit.clone();
     let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info, opts.slot.kept.clone(), opts.person.clone()));
@@ -640,6 +649,16 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     }
     let sound_switch = Arc::new(AudioSwitch::default());
     let secure = start_secure_screens(platform, &tx, hello.codec_caps, perms.is_some());
+    // (Never in a Glide Cloud session, §14.) Where somebody here is asked first, it is offered after that.
+    let offered = hello.codec_caps & CAP_MICROPHONE != 0 && perms.is_none() && opts.microphone;
+    let opus = if hello.codec_caps & CAP_AUDIO_OPUS != 0 { SOUND_CAPS_OPUS } else { 0 };
+    let now = gate.allows() == Allows::Everything;
+    // Here as well, so that `teardown` lets go of what the viewer holds before it waits for the device.
+    let microphone = if offered { platform.microphone() } else { None }.map(|open| Arc::new(Microphone::new(open, tx.clone(), id, name, opus, now)));
+    let flags = opus | if microphone.is_some() && now { SOUND_CAPS_MICROPHONE } else { 0 };
+    if flags != 0 {
+        let _ = tx.send_plaintext(&HostMsg::Sound(SoundMsg::Caps { flags }).encode());
+    }
     let _sound = start_sound(platform, id, &tx, hello.codec_caps, perms, opts.audio, &sound_switch);
     let read_half = match stream.try_clone() {
         Ok(s) => s,
@@ -689,8 +708,8 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     v.fit = opts.fit.as_ref().filter(|_| perms.is_none_or(|p| p.control)).map(|k| FitTask::start(k, id, super::video::clamp_view(hello.view_w, hello.view_h)));
     let power = platform.power().and_then(|d| SessionPower::start(id, d, opts.power.clone(), hello.codec_caps, perms, platform.lock_usable(), viewer_key, power_audit, gate.clone(), tx.clone(), stop.clone()));
     let receiver = {
-        let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_switch.flatten(), sound_switch, files, pads, power, perms, handover, secure))
+        let (tx, stop, input, microphone) = (tx.clone(), stop.clone(), input.clone(), microphone.clone());
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_switch.flatten(), sound_switch, microphone, files, pads, power, perms, handover, secure))
     };
     // Last, so that it is dropped first: before the pipelines, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
@@ -944,6 +963,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     clipboard: Option<C>,
     clip_switch: Option<Arc<ClipSwitch>>,
     sound: Arc<AudioSwitch>,
+    microphone: Option<Arc<Microphone>>,
     files: Option<Arc<SessionFiles>>,
     pads: Option<Arc<SessionPads>>,
     power: Option<SessionPower>,
@@ -951,6 +971,14 @@ fn receive<I: InputSink, C: ClipboardTask>(
     mut handover: Option<(crate::away::settings::Handover, String, [u8; 32])>,
     secure: Option<Carries>,
 ) {
+    // However this ends, also by a panic: a session that hears its viewer no more is over.
+    struct Stop(Arc<AtomicBool>);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let _stop = Stop(stop.clone());
     let listen = |ms| {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(ms)));
     };
@@ -966,6 +994,9 @@ fn receive<I: InputSink, C: ClipboardTask>(
     let mut last_view = None;
     let mut last_mode = None;
     while !stop.load(Ordering::SeqCst) {
+        if let Some(m) = &microphone {
+            m.allowed(gate.allows() == Allows::Everything);
+        }
         let waited = waiting.next(hold);
         if soon == waiting.is_empty() {
             soon = !soon;
@@ -1111,6 +1142,18 @@ fn receive<I: InputSink, C: ClipboardTask>(
                     h.heard(&m, &viewer, &key);
                 }
             }
+            Ok(Action::Sound(m)) => match (m, &microphone) {
+                (SoundMsg::Codec { codec }, _) => {
+                    sound.set_codec(codec);
+                }
+                (SoundMsg::MicConfig(c), Some(mic)) => mic.on_config(&c),
+                (SoundMsg::MicFrame { seq, capture_time_us, data }, Some(mic)) => mic.on_frame(seq, capture_time_us, &data),
+                _ => {
+                    if ignored.insert("microphone") {
+                        log(&format!("session {id}: ignoring the viewer's microphone (not negotiated)"));
+                    }
+                }
+            },
             Ok(Action::RequestKeyframe) => control.request_keyframe(),
             Ok(Action::SelectDisplay(display)) => {
                 let mut q = control.select.lock().unwrap();
@@ -1176,7 +1219,6 @@ fn receive<I: InputSink, C: ClipboardTask>(
             }
         }
     }
-    stop.store(true, Ordering::SeqCst);
 }
 
 struct Video<P: Platform> {
@@ -2104,6 +2146,8 @@ pub(crate) mod tests {
         left: Vec<u8>,
         /// What the pointer thread was told last: the main one is sent, and streams with scales.
         pointer: (bool, Vec<(u8, String, f32)>),
+        /// The viewer's microphone, while it is on.
+        microphone: Option<Arc<crate::host::microphone::Feed>>,
     }
 
     #[derive(Default)]
@@ -2270,6 +2314,19 @@ pub(crate) mod tests {
             out.push(1000, 48000, 2, &[0.5; 960]);
             Ok(Some(()))
         }
+        fn microphone(&self) -> Option<crate::host::microphone::Open> {
+            struct Device(Fake);
+            impl Drop for Device {
+                fn drop(&mut self) {
+                    self.0.desk().microphone = None;
+                }
+            }
+            let desk = self.clone();
+            Some(Box::new(move |feed| {
+                desk.desk().microphone = Some(feed);
+                Ok(Box::new(Device(desk.clone())))
+            }))
+        }
     }
 
     impl FileDesk for Fake {
@@ -2399,6 +2456,7 @@ pub(crate) mod tests {
 
     impl InputSink for Fake {
         fn handle(&mut self, ev: &InputEvent) {
+            assert_ne!(*ev, InputEvent::Locks(0x7F), "a test's panic");
             self.desk().input.push(ev.clone());
         }
         fn hold(&self) -> Hold {
@@ -2555,7 +2613,7 @@ pub(crate) mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2, fit) = (desk.clone(), stop.clone(), desk.desk().fit.clone());
             let host = thread::spawn(move || {
-                let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files, udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, power: Arc::new(|| crate::host::power::PowerOptions { commands: true, privacy: true }), fit, slot: Default::default(), person, handover };
+                let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, microphone: true, files, udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, power: Arc::new(|| crate::host::power::PowerOptions { commands: true, privacy: true }), fit, slot: Default::default(), person, handover };
                 if files_only { run_files(&desk, authed, &opts, stop2) } else { run(&desk, authed, &opts, stop2) }
             });
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
@@ -2606,7 +2664,7 @@ pub(crate) mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
         });
-        let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: false, files: FileOptions::default(), udp: UdpOptions::default(), pads: false, power: Arc::new(|| crate::host::power::PowerOptions { commands: false, privacy: false }), fit: None, slot: Default::default(), person: Arc::new(Nobody), handover };
+        let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: false, microphone: false, files: FileOptions::default(), udp: UdpOptions::default(), pads: false, power: Arc::new(|| crate::host::power::PowerOptions { commands: false, privacy: false }), fit: None, slot: Default::default(), person: Arc::new(Nobody), handover };
         run(&desk, a, &opts, stop.clone());
         stop.store(true, Ordering::SeqCst);
         moving.join().unwrap();
@@ -2929,6 +2987,37 @@ pub(crate) mod tests {
             v.send(m);
             v.join();
             assert!(power.done.lock().unwrap().is_empty() && power.hid_nothing_after.lock().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// §14, §15.1: nor sound, nor a microphone, whatever the viewer says it can. Each of their messages ends it.
+    #[test]
+    fn a_connection_only_for_files_has_no_sound_and_no_microphone() {
+        use crate::protocol::{AUDIO_CODEC_OFF, AUDIO_CODEC_OPUS, AUDIO_CODEC_PCM_S16};
+        let config = |codec| ClientMsg::Sound(SoundMsg::MicConfig(crate::protocol::AudioConfig { codec, sample_rate: 48_000, channels: 1, frame_samples: 960 }));
+        for m in [
+            ClientMsg::AudioEnable { enabled: true },
+            ClientMsg::Sound(SoundMsg::Codec { codec: AUDIO_CODEC_PCM_S16 }),
+            ClientMsg::Sound(SoundMsg::Codec { codec: AUDIO_CODEC_OPUS }),
+            config(AUDIO_CODEC_OPUS),
+            config(AUDIO_CODEC_OFF),
+            ClientMsg::Sound(SoundMsg::MicFrame { seq: 1, capture_time_us: 1, data: vec![0xF8, 0xFF, 0xFE] }),
+        ] {
+            let (dir, desk) = looks("sound");
+            let person = Arc::new(Here { shows: AtomicBool::new(true), said: Default::default() });
+            let caps = crate::protocol::CAP_FILES | CAP_AUDIO_PCM | CAP_AUDIO_OPUS | CAP_MICROPHONE;
+            let mut v = Viewer::start(&desk, caps, None, None, FileOptions::default(), true, person, None);
+            assert!(matches!((v.recv(), v.recv(), v.recv()), (HostMsg::ServerHello { .. }, HostMsg::HostType(_), HostMsg::File(_))));
+            v.send(ClientMsg::Ping { client_time_us: 4 });
+            assert!(matches!(v.recv(), HostMsg::Pong { client_time_us: 4, .. }), "nothing about sound is offered");
+            v.send(m.clone());
+            let _ = v.s.write_all(&v.sealer.seal(&ClientMsg::Ping { client_time_us: 5 }.encode()));
+            v.join();
+            // Its last words, if there are any: no answer, and no MicState.
+            let rest: Vec<_> = std::iter::from_fn(|| v.opener.read_record(&mut v.s, &mut Vec::new()).ok()).collect();
+            assert!(rest.is_empty(), "{m:?}: {rest:?}");
+            assert!(desk.desk().microphone.is_none());
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
@@ -4278,6 +4367,108 @@ pub(crate) mod tests {
         assert_eq!(got, [crate::protocol::AUDIO_CODEC_PCM_S16 as u32, 1920]);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
+    }
+
+    /// §14: for a viewer that offers one, when it asks, and gone with the session.
+    #[test]
+    fn the_viewers_microphone() {
+        let next = |v: &mut Viewer| loop {
+            if let HostMsg::Sound(m) = v.recv() {
+                return m;
+            }
+        };
+        let on = || ClientMsg::Sound(SoundMsg::MicConfig(crate::protocol::AudioConfig { codec: 2, sample_rate: 48_000, channels: 1, frame_samples: 960 }));
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_MICROPHONE);
+        v.config();
+        assert_eq!(next(&mut v), SoundMsg::Caps { flags: SOUND_CAPS_MICROPHONE });
+        assert!(desk.desk().microphone.is_none(), "off until asked for");
+        v.send(on());
+        assert_eq!(next(&mut v), SoundMsg::MicState { state: 1, why: 0 });
+        let feed = desk.desk().microphone.clone().unwrap();
+        assert_eq!(feed.viewer, "test");
+        feed.recording(true);
+        assert_eq!(next(&mut v), SoundMsg::MicState { state: 2, why: 0 });
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        assert!(desk.desk().microphone.is_none());
+
+        // A viewer that never offered one, and one that knows Opus only.
+        for (caps, flags) in [(0, None), (CAP_AUDIO_PCM | CAP_AUDIO_OPUS, Some(SOUND_CAPS_OPUS))] {
+            let mut v = Viewer::new(&desk, CAP_H264_420 | caps);
+            v.config();
+            if let Some(flags) = flags {
+                assert_eq!(next(&mut v), SoundMsg::Caps { flags });
+            }
+            v.send(on());
+            v.send(ClientMsg::Ping { client_time_us: 1 });
+            loop {
+                match v.recv() {
+                    HostMsg::Pong { .. } => break,
+                    HostMsg::Sound(m) => panic!("{m:?}"),
+                    _ => {}
+                }
+            }
+            assert!(desk.desk().microphone.is_none());
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+        }
+    }
+
+    /// Where somebody at the computer is asked first (the portal): offered and on only while everything is allowed.
+    #[test]
+    fn a_microphone_waits_for_the_permission() {
+        let desk = Fake::default();
+        desk.desk().allows = Some(Allows::Nothing);
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_AUDIO_PCM | CAP_AUDIO_OPUS | CAP_MICROPHONE);
+        // What comes until the next Pong, or until there are `n`.
+        let heard = |v: &mut Viewer, n: usize| {
+            let mut got = vec![];
+            if n == 0 {
+                v.send(ClientMsg::Ping { client_time_us: 1 });
+            }
+            while n == 0 || got.len() < n {
+                match v.recv() {
+                    HostMsg::Pong { .. } => break,
+                    HostMsg::Sound(m) => got.push(m),
+                    _ => {}
+                }
+            }
+            got
+        };
+        let on = || ClientMsg::Sound(SoundMsg::MicConfig(crate::protocol::AudioConfig { codec: 2, sample_rate: 48_000, channels: 1, frame_samples: 960 }));
+        let both = SoundMsg::Caps { flags: SOUND_CAPS_OPUS | SOUND_CAPS_MICROPHONE };
+        for allows in [Allows::Nothing, Allows::ToWatch] {
+            desk.desk().allows = Some(allows);
+            v.send(on());
+            let got = heard(&mut v, 0);
+            assert!(got.iter().all(|m| *m == SoundMsg::Caps { flags: SOUND_CAPS_OPUS }), "{allows:?} {got:?}");
+            assert!(desk.desk().microphone.is_none());
+        }
+        desk.desk().allows = Some(Allows::Everything);
+        assert_eq!(heard(&mut v, 1), std::slice::from_ref(&both));
+        assert!(desk.desk().microphone.is_none(), "what was asked before that doesn't count");
+        v.send(on());
+        assert_eq!(heard(&mut v, 1), [SoundMsg::MicState { state: 1, why: 0 }]);
+        desk.desk().allows = Some(Allows::ToWatch);
+        desk.wait("the microphone is gone", |d| d.microphone.is_none());
+        let got = heard(&mut v, 2);
+        assert!(got.contains(&SoundMsg::Caps { flags: SOUND_CAPS_OPUS }) && got.contains(&SoundMsg::MicState { state: 0, why: 1 }), "{got:?}");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    /// A session that hears its viewer no more doesn't go on showing the screen.
+    #[test]
+    fn a_panic_where_messages_arrive_ends_the_session() {
+        use crate::protocol::{CAP_INPUT_EXT, INPUT_CAPS_LOCKS};
+        let desk = Fake::default();
+        desk.desk().input_caps = INPUT_CAPS_LOCKS;
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_INPUT_EXT);
+        v.config();
+        v.send(ClientMsg::LockState { locks: 0x7F });
+        v.join();
+        assert!(desk.desk().finished);
     }
 
     #[test]

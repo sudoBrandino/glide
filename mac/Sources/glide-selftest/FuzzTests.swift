@@ -184,9 +184,11 @@ func fuzzTests(vectorsDir docs: URL) {
         .cursorPos(x: 0.5, y: 0.5, visible: true), .cursorShape(id: 3, w: 2, h: 2, hotX: 1, hotY: 1, bgra: Data(count: 16)),
         .cursorShapeRef(id: 3), .clipboard(ClipboardData(seq: 1, text: "hi\n", png: png)),
         .clipboardCaps(formats: 3, maxBytes: 16 << 20),
-        .audioFrame(seq: 7, captureTimeUs: 1_000_000, pcm: Data([1, 0, 0xFF, 0xFF])),
+        .audioFrame(seq: 7, captureTimeUs: 1_000_000, data: Data([1, 0, 0xFF, 0xFF])),
         .frameTiming(FrameTiming(frameId: 7, captureUs: 1_000_000, flags: 1, callback: 1500)),
         .displayInfo(preference: 0, modeW: 1920, modeH: 1080, hidpi: true),
+        .audioConfig(AudioConfig(codec: .opus, sampleRate: 48_000, channels: 2, frameSamples: 960)),
+        .sound(.caps([.opus, .microphone])), .sound(.micState(.recording)), .sound(.micState(.off(why: 2))),
     ]
     let client: [ClientMessage] = [
         .mouseMove(x: 0.25, y: 0.75), .mouseButton(button: 0, down: true), .mouseWheel(dx: 0, dy: 1),
@@ -196,6 +198,8 @@ func fuzzTests(vectorsDir docs: URL) {
         .latencyEnable(flags: 1), .setDisplayPreference(mode: 3),
         .latencyReport(LatencyReport(samples: 120, flags: 1, hostUs: 1, networkUs: 2, queueUs: 3, decodeUs: 4, renderUs: 5, scanoutUs: 6, totalUs: 7, groundTruthUs: .max)),
         .file(.offer(id: 1, totalBytes: 5, files: [FileEntry(path: "Photos/a.txt", size: 5, mtimeMs: 1)])),
+        .sound(.codec(2)), .sound(.micConfig(AudioConfig(codec: .opus, sampleRate: 48_000, channels: 1, frameSamples: 960))),
+        .sound(.micFrame(seq: 7, captureTimeUs: 1_000_000, data: Data([0xF8, 0xFF, 0xFE]))),
     ]
     records += host.map(\.encoded) + client.map(\.encoded)
     records += ["6001" + "80bb0000" + "02" + "e001", "05048007380401"].compactMap { Data(hex: $0) }

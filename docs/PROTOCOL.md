@@ -401,6 +401,8 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x91`, `0x93`–`0x95` | Security keys | `SkEnable`, channel data/acks/closes, see §7 (only after the host sent `SkCaps`) |
 | `0xA1`–`0xA4` | USB redirection | `UsbAttach`, device data/acks/detaches, see §8 (only after the host sent `UsbCaps`; specified, not implemented) |
 | `0xB1`, `0xB3` | UDP video | `UdpAnswer`, `UdpClose`, see §9 (only after the host sent `UdpOffer`) |
+| `0xE1` | AudioCodec | `u8 codec` — see §3.2 (only after a `SoundCaps` with bit 0) |
+| `0xE2`–`0xE3` | Microphone | `MicConfig`, `MicFrame`, see §14 (only after a `SoundCaps` with bit 1) |
 | `0xC1`–`0xC3` | Secure screens | `SecureOpen`, inner data/closes, see §10 (only after the host sent `SecureCaps`; specified, not implemented) |
 | `0xD1`, `0xD3` | Power and privacy screen | `PowerCommand`, `PrivacySwitch`, see §12 (only after the host sent `PowerCaps`) |
 | `0xD9`–`0xDB` | Game controllers | `PadAttach`, `PadState`, `PadDetach`, see §11 (only after a `PadCaps` with `status` 0) |
@@ -410,12 +412,12 @@ in place (unused) so a rollback to v1 binaries still works.
 
 `codec_caps` bits (despite the name, a general capability mask): bits 0–7 are video codecs —
 `0` HEVC 4:2:0, `1` HEVC 4:4:4, `2` H.264 4:2:0; bits 8+ are non-video features — `8` clipboard
-sync (§5), `9` audio PCM, `10` audio Opus (reserved) (§3.2), `11` file transfer (§6), `12` input
+sync (§5), `9` audio PCM, `10` audio Opus (§3.2), `11` file transfer (§6), `12` input
 extensions (§3.6), `13` display selection (§3.5), `14–15` viewer keyboard geometry (a 2-bit
 field, §3.6), `16` clipboard privacy (§5), `17` security keys (§7), `18` USB redirection (§8, specified, not
 implemented), `19` UDP video transport (§9), `20` pasting the host's copied files (§6.7), `21` host screen state
 (§3.7), `22` pasting the viewer's copied files on the host (§6.8), `23` secure screens (§10, specified, not implemented),
-`24` clipboard switch (§5), `25` power, wake and privacy screen (§12), `26` game controllers (§11), `28` touch and pen (§3.10), `29` every display at once (§13). Hosts ignore bits
+`24` clipboard switch (§5), `25` power, wake and privacy screen (§12), `26` game controllers (§11), `27` microphone (§14), `28` touch and pen (§3.10), `29` every display at once (§13). Hosts ignore bits
 they don't know;
 codec selection looks at bits 0–7 only.
 `mode`: `0` fast (4:2:0 only), `1` sharp (4:4:4 every frame), `2` **hybrid** (4:2:0 while the screen
@@ -474,6 +476,8 @@ dimensions separately.
 | `0x90`, `0x92`–`0x95` | Security keys | `SkCaps`, channel opens/data/acks/closes, see §7 (only to clients with caps bit 17) |
 | `0xA0`, `0xA2`–`0xA4` | USB redirection | `UsbCaps`, device data/acks/detaches, see §8 (only to clients with caps bit 18; specified, not implemented) |
 | `0xB0`, `0xB2` | UDP video | `UdpOffer`, `VideoPath`, see §9 (only to clients with caps bit 19) |
+| `0xE0` | SoundCaps | `u32 flags` — see §3.2 and §14 (only to clients with caps bit 10 or 27) |
+| `0xE4` | MicState | `u8 state`, `u8 why` — see §14 (only to clients with caps bit 27) |
 | `0xC0`, `0xC2`–`0xC3` | Secure screens | `SecureCaps`, inner data/closes, see §10 (only to clients with caps bit 23; specified, not implemented) |
 | `0xD0`, `0xD2`, `0xD4` | Power and privacy screen | `PowerCaps`, `PowerResult`, `PrivacyState`, see §12 (only to clients with caps bit 25) |
 | `0xD8`, `0xDC`, `0xDD` | Game controllers | `PadCaps`, `PadRumble`, `PadResult`, see §11 (only to clients with caps bit 26) |
@@ -543,38 +547,66 @@ large changes, and modes 0/1). bit3 with `n = 0` means "decode only, leave the c
 A `VideoConfig` resets the base decoder and the canvas and invalidates the sharp layer; in hybrid
 mode the host always follows it with a fresh `SharpLayerConfig`.
 
-## 3.2 Audio (v1.2)
+## 3.2 Audio (v1.2, Opus v1.25)
 
-Host system audio (everything the Mac plays, except the host process itself) streamed to the
-viewer's speakers. One-way, host → client; lowest latency first.
+What the host plays, streamed to the viewer's speakers. One-way, host → client; lowest latency first. (The
+other way, §14.)
 
-**Capability.** ClientHello `codec_caps` bit **9** = `AUDIO_PCM`: the viewer can play
-`AudioFrame`s with codec 1. Bit **10** = `AUDIO_OPUS` is reserved for codec 2 (not implemented).
-A viewer that sets neither bit never receives audio messages; a host without audio support
-ignores the bits. (Bits 0–2 are video codecs, bit 8 is reserved for clipboard.)
+**Capability.** ClientHello `codec_caps` bit **9** = `AUDIO_PCM`: the viewer can play `AudioFrame`s with codec
+1. Bit **10** = `AUDIO_OPUS`: also with codec 2; only together with bit 9. A viewer that doesn't set bit 9
+never receives `AudioConfig` or `AudioFrame`; a host without audio support ignores the bits.
 
 | dir | type | name | payload |
 |----|----|----|----|
-| H→C | `0x60` | AudioConfig | `u8 codec` (0 off, 1 PCM s16le, 2 Opus — reserved), `u32 sample_rate` (Hz), `u8 channels`, `u16 frame_samples` (nominal samples per channel per `AudioFrame`; informational) |
-| H→C | `0x61` | AudioFrame | `u32 seq`, `u64 capture_time_us` (host monotonic clock — the same clock as `VideoFrame`/`Pong` — of the frame's **first** sample), then the payload. Codec 1: interleaved signed 16-bit little-endian samples, `n × channels × 2` bytes (`n` = payload bytes / (2 × channels)) |
+| H→C | `0x60` | AudioConfig | `u8 codec` (0 off, 1 PCM s16le, 2 Opus), `u32 sample_rate` (Hz), `u8 channels`, `u16 frame_samples` (nominal samples per channel per `AudioFrame`; informational) |
+| H→C | `0x61` | AudioFrame | `u32 seq`, `u64 capture_time_us` (host monotonic clock — the same clock as `VideoFrame`/`Pong` — of the frame's **first** sample), then the payload. Codec 1: interleaved signed 16-bit little-endian samples, `n × channels × 2` bytes (`n` = payload bytes / (2 × channels)). Codec 2: one Opus packet (RFC 6716 §3) |
 | C→H | `0x62` | AudioEnable | `u8 enabled` — 1 = send audio, 0 = stop sending (viewer muted) |
+| H→C | `0xE0` | SoundCaps | `u32 flags` — bit 0: the host can send Opus, so `AudioCodec` works; bit 1: it takes a microphone (§14). Other bits are ignored |
+| C→H | `0xE1` | AudioCodec | `u8 codec` — 1 or 2: which one the viewer wants from now on |
 
 Rules:
 - Audio is **on by default** when the viewer sets bit 9; no `AudioEnable` is needed to start it.
-- The host sends `AudioConfig` before the first `AudioFrame`, whenever the format changes, and
-  again before the first frame after each `AudioEnable(1)`. An `AudioConfig` starts a new
-  audio stream: the viewer flushes its jitter buffer (and reopens its output device if the
-  format changed). `codec = 0` means the host has no audio for this session (disabled or capture
-  unavailable): the viewer releases its output device.
-- Frames carry **at most 10 ms** of audio (≤ 480 samples at 48 kHz) and are sent as soon as
+- The host sends `AudioConfig` before the first `AudioFrame`, whenever the format or the codec changes, and
+  again before the first frame after each `AudioEnable(1)`. An `AudioConfig` starts a new audio stream. If
+  sample rate and channels are the same as before and the viewer hasn't muted in between, it plays on: it
+  keeps what it has buffered and joins the new stream by the capture times (see Opus). Otherwise it flushes its
+  jitter buffer and reopens its output device. `codec = 0` means the host has no audio for this session
+  (disabled or capture unavailable): the viewer releases its output device.
+- PCM frames carry **at most 10 ms** of audio (≤ 480 samples at 48 kHz) and are sent as soon as
   they are captured (no pacing). The host splits larger capture buffers into near-equal frames.
 - `seq` increments by 1 for every frame the host produces, **including frames it drops** (it
   drops audio only when the connection backlog is far beyond the video backpressure limit). A
-  gap in `seq` is lost audio; the viewer plays the frames it got back-to-back (it does not
-  insert silence for the gap — that would only add latency).
-- A payload whose length is not a multiple of `2 × channels` is malformed; the viewer drops it.
+  gap in `seq` is lost audio; the viewer doesn't insert silence for it — that would only add latency.
+- A PCM payload whose length is not a multiple of `2 × channels`, or an Opus packet that can't be decoded or doesn't
+  hold exactly 20 ms, is malformed; the viewer drops it.
+- A viewer may ignore a host that sends new `AudioConfig`s all the time (Glide's: more than 20 at once, then two a second) and play
+  nothing until that stops.
 - `AudioEnable(0)`: the host stops sending `AudioFrame`s until `AudioEnable(1)`. Muting is the
   viewer's job; the host never changes the Mac's own volume.
+
+**Opus.** For connections where 1.5 Mbit/s matter. Always 48000 Hz, 1 or 2 channels, one packet of **20 ms**
+per `AudioFrame` (`frame_samples` 960) and at most 1500 bytes, encoded at a **constant bit rate**: with a variable one the
+sizes of encrypted packets tell something about what is said. Glide's hosts send stereo at 128 kbit/s, and half
+of that, down to 32, each time they have to drop sound.
+- To a viewer with bits 9 and 10, a host that has Opus sends `SoundCaps` after `ServerHello` (after the other
+  capability messages) and before its first `AudioConfig`. It starts with PCM.
+- The viewer decides, because it sees the round trip, the queue and the lost frames. It sends `AudioCodec`
+  whenever its choice changes, only after a `SoundCaps` with bit 0. The host follows with an `AudioConfig` as soon as
+  it can. It ignores a codec it doesn't know and keeps sending PCM while its sound isn't 48000 Hz with 1 or 2
+  channels.
+- An encoder looks ahead (6.5 ms in libopus), so the sound that comes out of the decoder is older than what
+  went into the encoder for the same packet. `capture_time_us` is the time of the first sample that comes
+  **out**, so that both codecs mean the same time.
+- After a change of codec, the new stream begins where the old one ended or up to 40 ms before (an encoder may
+  start with sound that was sent already, so that it doesn't begin with a jump). It SHOULD repeat at
+  least 5 ms: some encoders shift low tones a little, which would click at a hard change. The viewer keeps one copy
+  of what it gets twice, and goes over from one to the other in the last few ms of it. From Opus to PCM, the host
+  sends as PCM what the encoder still had, with 5 ms from before.
+
+Glide's viewers (non-normative) ask for Opus when the shortest round trip of the last 8 is 30 ms or more, when frames are
+lost, and when a queue of 40 ms or more stands on the way for three seconds; and for PCM again below 15 ms,
+once there was no such trouble for a minute (twice as long after each time, up to 16 minutes). In a session through a
+meeting point (§3.9) they always ask for Opus, however short the round trip is.
 
 **Hosts other than a Mac.** A Windows or Linux host sends what its default output plays, converted to
 48 kHz stereo, and follows when another output becomes the default. Unlike a Mac host's, that includes
@@ -587,20 +619,30 @@ viewer has sound off. The viewer then knows that there is something to mute. For
 stream after `AudioEnable(1)` still starts with the next `AudioConfig`; it drops `AudioFrame`s that
 arrive before that.
 
-Viewer playback (non-normative; the Windows viewer, and the Mac viewer with the same jitter buffer in
-front of macOS's default output): WASAPI shared-mode, event-driven render
-keeping ~16 ms queued in the device (one 10 ms engine period + slack); a jitter buffer that primes to a **30 ms** target, holds that level
-by resampling only when it drifts out of a ±8 ms dead band (bit-exact output otherwise): ±0.2 %
-just outside the band, rising to ±1.5 % at 40 ms or more off. It raises the target by 10 ms per
-underrun (max 120 ms, decaying back 5 ms per 20 s without one), and drops audio outright if it
-ever holds more than target + 60 ms.
+**Playback** (non-normative; all of Glide's viewers do the same, `windows/src/audio.rs` and
+`mac/Sources/GlideCore/ViewerSound.swift`). Arrival time minus `capture_time_us`, compared with the smallest one of
+the last 30 s, is how late a frame is. A sample is played as long after its capture as covers
 
-Reference encodings (both implementations test these):
+- the lateness of the last 10 s, and of the last 5 minutes but for the two worst seconds,
+- what the output device takes at once, and
+- 8 ms to spare.
+
+That is about 18 ms on a wired network with 10 ms periods, and more on a worse one, at most 160 ms (counted from
+what arrives now if a queue holds up everything, the picture too). While the delay is within −2.5/+6 ms of this, output is
+bit-exact. Outside, the sound is resampled by 0.2 to 0.5 % until it is back; where more is needed (12 ms too
+little, or more than 100 ms in all), a few ms are repeated or left out where the waveform fits best, with a
+crossfade. When nothing is left, the last few ms repeat, fading out within 70 ms. More than 200 ms too late, sound is
+dropped.
+
+Reference encodings (`docs/sound-vectors.json`; `docs/opus-vectors.json` has packets made by libopus to decode):
 
 ```
 AudioConfig {codec 1, 48000 Hz, 2 ch, 480}              60 01 80bb0000 02 e001
 AudioFrame  {seq 7, t 1000000 µs, L/R 1,-1, 32767,-32768} 61 07000000 40420f0000000000 0100 ffff ff7f 0080
 AudioEnable {0}                                         62 00
+AudioConfig {codec 2, 48000 Hz, 2 ch, 960}              60 02 80bb0000 02 c003
+SoundCaps   {Opus, microphone}                          e0 03000000
+AudioCodec  {Opus}                                      e1 02
 ```
 
 ## 3.3 Display preference (v1.3)
@@ -1200,6 +1242,10 @@ Pen {touching, 0.5, 0.5, half, tilt 30, -10}    1c 03 0000003f 0000003f 0080 1e 
   checks (the viewer's on the host's commands, the host's on the replies), generated by
   `tools/mock_host.py --usb-vectors`; CI regenerates and compares it. Only the Python reference
   checks it until phase U1 brings the Swift and Rust codecs.
+- `docs/sound-vectors.json` (§3.2, §14): sound and microphone messages, generated by `tools/glide_sound.py
+  --vectors`; CI regenerates and compares it.
+- `docs/opus-vectors.json` (§3.2): Opus packets made by libopus 1.6.1 (`glide_sound.py --opus-vectors`, not in CI: it
+  needs the library) and the tones they must decode to, in Rust and Swift.
 - `docs/udp-vectors.json` (§9): UDP path messages, sealed datagrams, fragmentation, replay-window
   and NACK cases, generated by `tools/glide_udp.py --vectors`; CI regenerates and compares it,
   and `glide-selftest` and `cargo test` check it.
@@ -3017,7 +3063,7 @@ as normal video. So with a stored broker key:
   new outer session, no `SecureCaps`, any AuthResult, a changed broker key.
 - While normal input is blocked, the viewer also announces no clipboard contents and no copied files, and
   doesn't do it later: only what is copied after that counts. Someone may copy a password while a prompt is
-  up. File transfers that already run go on, and so does everything else in the session.
+  up. File transfers that already run go on, and so does everything else in the session, except the microphone (§14 rule 2).
 - Nothing that a message from another computer causes takes the keyboard meanwhile: no question, no alert, no window
   that comes to the front. That holds for the viewer's other sessions as well while somebody types in this one. It waits
   until the screen is gone, and is dropped if it doesn't apply any more. What the person chooses at the viewer themselves
@@ -3616,6 +3662,64 @@ StreamClose {1}                          ea 01
 StreamState {1, open, display 5}         eb 01 01 05000000 00
 StreamData {1, MouseMove 0.5, 0.25}      ec 01 10 0000003f 0000803e
 StreamFocus {1}                          ed 01
+```
+
+## 14. Microphone (v1.25)
+
+The microphone of the computer that somebody sits at, for programs on the one they control: calls, dictation.
+Client → host. What it means for privacy is in [THREAT_MODEL.md](THREAT_MODEL.md), "Microphone"; which systems can take one, and
+what the others would need, in [design/MICROPHONE.md](design/MICROPHONE.md).
+
+| dir | type | name | payload |
+|----|----|----|----|
+| H→C | `0xE0` | SoundCaps | §3.2. Bit 1: this host takes a microphone |
+| C→H | `0xE2` | MicConfig | the body of `AudioConfig`: `u8 codec` (2 Opus, 0 off), `u32 sample_rate` (48000), `u8 channels` (1), `u16 frame_samples` (960) |
+| C→H | `0xE3` | MicFrame | the body of `AudioFrame`: `u32 seq`, `u64 capture_time_us` (the viewer's monotonic clock), one Opus packet |
+| H→C | `0xE4` | MicState | `u8 state` (0 off, 1 on, 2 on and a program is recording), `u8 why` (with 0: 0 the viewer turned it off, 1 the host can't, 2 turned off at the host) |
+
+`0xE5`–`0xE7` are reserved. These messages, like `AudioCodec` (`0xE1`), are about the whole session, which has one sound
+and one microphone however many displays it shows: they never travel in a `StreamData` (§13), and never in a connection
+for files only (§15.1), which ends when one comes.
+
+1. The viewer sets `ClientHello.codec_caps` bit **27** (`MICROPHONE`) if it could send one. A host that takes
+   microphones sends a viewer with bit 27 a `SoundCaps` with bit 1, after the other capability messages. It
+   sends `SoundCaps` again when that changes; without the bit, a microphone that is on ends (`MicState` 0, why 1).
+   A host that first asks somebody there whether the viewer may control it (Linux with the desktop portal) sets bit 1 only
+   while that is allowed, and sends it then. Permission to watch isn't enough. Without it, the host drops every
+   `MicFrame` and every `MicConfig` but "off", and sends no `MicState` but (0, why 0 or 1).
+2. **Off in every new session.** The person at the viewer turns it on; then the viewer sends `MicConfig` with codec 2. It never
+   does that by itself, neither after a reconnect nor because it was on the last time. It turns it off by itself when its computer is
+   locked or can't say whether it is, when another user is at its screen, and after sleep; and when no `MicState` has
+   answered after 10 s. It MAY do so when a host changes the state all the time.
+   While normal input is blocked for a secure screen (§10.5), it sends no `MicFrame`, whatever the state, keeps its microphone
+   closed, and lets nobody turn it on. What was on goes on after it.
+3. The host adds a microphone to its system that programs can choose, and answers `MicState` 1, or 0 and why. The
+   microphone exists only while it is on. A host MUST accept codec 2 as above, and refuses (0, why 1) every other format. It MAY
+   refuse a viewer that turns it on and off all the time.
+   It answers every `MicConfig`, also one that changes nothing, with the state as it is then; when several come quickly, one answer may
+   stand for all. A viewer that turned it off and on again takes one (0, why 0) as the answer to "off".
+   A viewer whose microphone is off sends codec 0 once more if the state is 1 or 2, unless its last `MicConfig` was "off" and has
+   no answer yet: both sides may have changed it at the same time.
+4. While any program records from it, the state is 2. The viewer sends `MicFrame`s **only in state 2**, and
+   closes its own microphone in the others: nobody is listening. The host drops frames that arrive in another state.
+5. `MicConfig` with codec 0, or the end of the connection, turns it off; the host removes the microphone at
+   once. The host may end it at any time (`MicState` 0); the viewer then stops, and only a person turns it on again.
+6. The viewer shows it from the click on, before any answer; the host while the state is 1 or 2. Both can turn it off. A sign that
+   a user can close comes back when a program starts to record. A host that has no way to show it, with a way to turn it off, refuses
+   (0, why 1), also when that way goes away later. A viewer that is also a host never sends the microphone that Glide added there.
+7. Glide Cloud sessions have no microphone: the host never sends bit 1 there, and both sides drop `0xE2`–`0xE4`.
+   A session that only views has none either.
+8. After "off" the viewer hands no more frames to the network. Frames follow §3.2's rules for Opus (20 ms, constant bit rate, at most 1500 bytes, numbers, times). The host
+   plays them out as viewers play sound, but at most 160 ms late. Malformed ones are dropped. Nothing is recorded.
+
+Reference encodings (`docs/sound-vectors.json`):
+
+```
+MicConfig {Opus, 48000 Hz, 1 ch, 960}   e2 02 80bb0000 01 c003
+MicConfig {off}                         e2 00 00000000 00 0000
+MicFrame  {seq 1, t 20000 µs, f8 ff fe} e3 01000000 204e000000000000 f8fffe
+MicState  {a program is recording}      e4 02 00
+MicState  {turned off at the host}      e4 00 02
 ```
 
 ## 15. Looking through the host's files (v1.20)

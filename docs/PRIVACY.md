@@ -28,6 +28,7 @@ and there is no broadcast discovery. With `--tailscale-only`, Glide never announ
 | What | Sent to | When | How to stop it |
 |---|---|---|---|
 | Screen video, the sound the computer plays, cursor, clipboard (if on), files you transfer, the names, sizes and dates in the folders that the viewer opens | the viewer you paired | while a session runs | end the session, or quit Glide |
+| What your microphone hears | the Linux computer you control | only after you choose **Use your microphone** in that session, and only while a program there records | click the microphone in the bar, or disconnect. It also goes off when your computer is locked or sleeps |
 | The addresses of the computer's network cards, so that the other one can wake it later | the viewer you paired | when a session starts | turn off the power commands (Mac: Settings → Sharing; Windows: This computer) |
 | Wake packets with the address of the network card | your own network, for every device in it to see | when you press **Wake**, or connect to a computer that doesn't answer | don't connect |
 | Keyboard and mouse input, clipboard (if on), files you transfer, the viewer's screen size | the host you connect to | while a session runs | disconnect |
@@ -171,7 +172,7 @@ address of the organization's Glide Cloud and the name and user ID of the person
 transfer they hold how many files there were, how large they were and why one failed, and for the clipboard the kind and
 the size. While a
 session is open, the controlling computer's log also gets a line about once a minute with how it is going (picture
-size, frame rate, delay, lost frames, sound dropouts), one when it ends with how long it ran and why it ended, and on
+size, frame rate, delay, lost frames, sound dropouts, and when the microphone was turned on or off), one when it ends with how long it ran and why it ended, and on
 the Mac the menu commands you chose: numbers and states only, never what is on the screen, what you type, clipboard contents, file names or window titles.
 Versions up to 0.9.5 did write the names of transferred files to these logs;
 [Deleting the logs](#deleting-the-logs) removes them.
@@ -234,7 +235,7 @@ until `glide host off`.
 **What is logged, and where.** The Linux host writes no log file of its own. Its messages go to your systemd
 journal (`journalctl --user -u glide-host`), or to the terminal if you start `glide --host-agent` there
 yourself. They say when a computer connects, pairs or disconnects, with its name, address and key fingerprint,
-the size and frame rate of the picture, the sound format, and what went wrong. When something you copied
+the size and frame rate of the picture, the sound format, when the other computer's microphone was turned on or off, and what went wrong. When something you copied
 wasn't sent, they give the reason and at most its kind and size. They never say what is on the screen, what you
 type, which keys were held, what the clipboard contains, or the names of files or windows.
 

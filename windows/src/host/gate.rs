@@ -5,6 +5,7 @@
 //! waits for the answer as well.
 
 use super::stream::{Action, StreamAction};
+use crate::audio::wire::*;
 use crate::cloud::perms::Flow;
 use crate::cloud::{Direction, Permissions, SecurityKeyGrant};
 use crate::power::{PowerCaps, PRIVACY_NOT_ALLOWED, STATUS_NOT_ALLOWED};
@@ -114,6 +115,11 @@ fn only_the_session(a: &Action) -> bool {
         // The computer's own screens show the desktop again.
         Action::Privacy(on) => !on,
         Action::Power(_) => false,
+        // Hearing this computer is like seeing it (as `AudioEnable`). The viewer's microphone (§14) needs
+        // everything; turning it off always works.
+        Action::Sound(SoundMsg::Codec { .. }) => true,
+        Action::Sound(SoundMsg::MicConfig(c)) => c.codec == AUDIO_CODEC_OFF,
+        Action::Sound(SoundMsg::MicFrame { .. } | SoundMsg::Caps { .. } | SoundMsg::MicState { .. }) => false,
         Action::DisplayPreference(_) | Action::Folder(_) | Action::AwayServer(_) => false,
     }
 }
@@ -141,6 +147,12 @@ fn says_nothing(pt: &[u8]) -> bool {
         MSG_POWER_CAPS => matches!(HostMsg::decode_slice(pt), Ok(HostMsg::PowerCaps(c)) if c == PowerCaps::default()),
         MSG_POWER_RESULT => pt.get(2) == Some(&STATUS_NOT_ALLOWED),
         MSG_PRIVACY_STATE => pt.get(1..3) == Some(&[0, PRIVACY_NOT_ALLOWED][..]),
+        // How sound can travel. That a microphone can be used is said only with everything allowed, …
+        MSG_SOUND_CAPS => matches!(HostMsg::decode_slice(pt), Ok(HostMsg::Sound(SoundMsg::Caps { flags })) if flags & !SOUND_CAPS_OPUS == 0),
+        // … as is that one is on, or that somebody here turned it off.
+        MSG_MIC_STATE => pt.get(1) == Some(&MIC_OFF) && pt.get(2).is_some_and(|why| *why != MIC_WHY_HOST),
+        // Only a viewer sends these.
+        MSG_AUDIO_CODEC | MSG_MIC_CONFIG | MSG_MIC_FRAME => false,
         MSG_FILE_CLIP => pt.get(5..9) == Some(&[0; 4][..]),
         _ => false,
     }
@@ -156,7 +168,7 @@ mod tests {
     fn closed_only_a_few_messages_get_out() {
         let gate = Gate::new(|| Allows::Nothing);
         let out: Vec<u8> = (0..=255).filter(|ty| gate.lets_out(&[*ty, 0, 1, 0, 0, 0, 1, 0, 0, 0])).collect();
-        assert_eq!(out, [0x02, 0x03, 0x05, 0x06, 0x07, 0x31, 0x44, 0x46, 0x47, 0x51, 0x60, 0x70, 0x76, 0xB0, 0xB2, 0xB3, 0xD2, 0xD8, 0xDD, 0xE8, 0xEB]);
+        assert_eq!(out, [0x02, 0x03, 0x05, 0x06, 0x07, 0x31, 0x44, 0x46, 0x47, 0x51, 0x60, 0x70, 0x76, 0xB0, 0xB2, 0xB3, 0xD2, 0xD8, 0xDD, 0xE4, 0xE8, 0xEB]);
         let watch = Gate::new(|| Allows::ToWatch);
         let more: Vec<u8> = (0..=255).filter(|ty| watch.lets_out(&[*ty, 0, 1, 0, 0, 0, 1, 0, 0, 0]) && !out.contains(ty)).collect();
         assert_eq!(more, [0x04, 0x40, 0x41, 0x42, 0x43, 0x50, 0x61, 0x81]);
@@ -279,6 +291,37 @@ mod tests {
                 let pt = m.encode();
                 assert_eq!(gate.lets_out(&pt), passes, "{allows:?} {m:?}");
                 assert!(!gate.lets_out(&streams::wrap(1, &pt)), "{m:?}");
+            }
+        }
+    }
+
+    /// §14: only with everything allowed, and never in an envelope: there is one sound per session. Off always works.
+    #[test]
+    fn a_microphone_needs_everything() {
+        let config = |codec| ClientMsg::Sound(SoundMsg::MicConfig(AudioConfig { codec, sample_rate: 48_000, channels: 1, frame_samples: 960 }));
+        let frame = ClientMsg::Sound(SoundMsg::MicFrame { seq: 1, capture_time_us: 1, data: vec![1, 2, 3] });
+        let codec = ClientMsg::Sound(SoundMsg::Codec { codec: AUDIO_CODEC_OPUS });
+        for allows in [Allows::Nothing, Allows::ToWatch, Allows::Everything] {
+            let (gate, all) = (Gate::new(move || allows), allows == Allows::Everything);
+            for (m, passes) in [(codec.clone(), true), (config(AUDIO_CODEC_OFF), true), (config(AUDIO_CODEC_OPUS), all), (config(9), all), (frame.clone(), all)] {
+                let (pt, a) = (m.encode(), dispatch(&m.encode()).unwrap());
+                assert_eq!((gate.lets_in(&pt, &a), gate.still_lets_in(&a)), (passes, passes), "{allows:?} {m:?}");
+                let w = streams::wrap(1, &pt);
+                assert!(streams::Msg::decode(&w, streams::From::Viewer).is_none());
+                assert!(!dispatch(&w).is_ok_and(|a| matches!(a, Action::Sound(_) | Action::Stream(_))), "{m:?}");
+            }
+            let mut out: Vec<(SoundMsg, bool)> = (0..32).map(|bit| 1 << bit).chain([0, 3, u32::MAX]).map(|flags| (SoundMsg::Caps { flags }, all || flags & !SOUND_CAPS_OPUS == 0)).collect();
+            for why in 0..=5 {
+                out.push((SoundMsg::MicState { state: MIC_OFF, why }, all || why != MIC_WHY_HOST));
+                out.extend([MIC_ON, MIC_RECORDING, 3].map(|state| (SoundMsg::MicState { state, why }, all)));
+            }
+            for (m, passes) in out {
+                let pt = HostMsg::Sound(m.clone()).encode();
+                assert_eq!(gate.lets_out(&pt), passes, "{allows:?} {m:?}");
+                assert!(!gate.lets_out(&streams::wrap(1, &pt)) && (all || !gate.lets_out(&pt[..1])), "{m:?}");
+            }
+            for ty in [MSG_AUDIO_CODEC, MSG_MIC_CONFIG, MSG_MIC_FRAME] {
+                assert_eq!(gate.lets_out(&[ty, 0, 0, 0]), all, "{ty:#x}");
             }
         }
     }

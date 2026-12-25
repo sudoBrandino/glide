@@ -77,6 +77,35 @@ pub fn now_us() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
 
+/// How long this computer has slept since it started.
+pub fn slept() -> Duration {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::GetTickCount64;
+        use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+        let mut awake = 0u64;
+        // SAFETY: a valid place for the time, which this fills in. Neither can fail on a supported Windows.
+        let all = unsafe {
+            let _ = QueryUnbiasedInterruptTime(&mut awake);
+            GetTickCount64()
+        };
+        Duration::from_millis(all.saturating_sub(awake / 10_000))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let clock = |id| {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: a valid place for the time. Both clocks exist on every kernel Glide runs on.
+            unsafe { libc::clock_gettime(id, &mut t) };
+            Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+        };
+        let awake = clock(libc::CLOCK_MONOTONIC);
+        clock(libc::CLOCK_BOOTTIME).saturating_sub(awake)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    Duration::ZERO
+}
+
 /// The first message `pick` accepts within `timeout`, discarding any others that come first.
 pub fn recv_within<T, R>(rx: &std::sync::mpsc::Receiver<T>, timeout: Duration, mut pick: impl FnMut(T) -> Option<R>) -> Option<R> {
     let deadline = Instant::now() + timeout;
