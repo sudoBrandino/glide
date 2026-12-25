@@ -651,12 +651,17 @@ impl View {
             return;
         }
         let window = wins.iter().find(|w| Some(w.id) == self.focus.window && !w.taken()).map(|w| w.id as isize);
-        let here = typing::Now { window, takes: self.shared.takes_typed_text() == Some(true), connection: self.shared.connection() };
+        let here = typing::Now { window, takes: self.shared.takes_typed_text() == Some(true), connection: self.shared.connection(), host: *self.shared.host_type.lock().unwrap() };
         match self.typing.step(here, Instant::now()) {
             typing::Next::Wait => {}
             typing::Next::Send(m) => self.send(m),
-            typing::Next::Stopped => self.note(typing::STOPPED),
+            typing::Next::Stopped => self.typing_stopped(),
         }
+    }
+
+    fn typing_stopped(&self) {
+        self.send([ClientMsg::ReleaseAll]);
+        self.note(typing::STOPPED);
     }
 
     /// Whether a key or a button only stopped the typing.
@@ -666,7 +671,7 @@ impl View {
         }
         let p = self.typing.press(what, down, Instant::now());
         if p == typing::Press::Stops {
-            self.note(typing::STOPPED);
+            self.typing_stopped();
         }
         p != typing::Press::Passes
     }
@@ -723,7 +728,7 @@ impl View {
         if at.is_some() && !matches!(e, Event::Pen(p, _) if !p.touches()) {
             self.to_type = None;
             if self.typing.stop() {
-                self.note(typing::STOPPED);
+                self.typing_stopped();
             }
         }
         let ours = at.is_some_and(|at| self.is_ours(w, at));

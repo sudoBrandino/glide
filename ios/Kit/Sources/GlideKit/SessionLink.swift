@@ -429,13 +429,18 @@ public final class SessionLink: @unchecked Sendable {
 
     private func typeOn() {
         let streaming = state.phase == .streaming
-        switch typing.step(.init(window: visible ? 0 : nil, takes: state.typesClipboard, connection: streaming ? generation : nil), at: ProcessInfo.processInfo.systemUptime) {
+        switch typing.step(.init(window: visible ? 0 : nil, takes: state.typesClipboard, connection: streaming ? generation : nil, host: state.host), at: ProcessInfo.processInfo.systemUptime) {
         case .wait: break
         case let .send(m):
             for m in m { if case .releaseAll = m { apply(.releaseAll) } else { write(m) } }
-        case .stopped: onNotice(ClipboardTyping.stopped)
+        case .stopped: typingStopped()
         }
         if typing.isOn { _ = after(ClipboardTyping.pace) { [weak self] in self?.typeOn() } }
+    }
+
+    private func typingStopped() {
+        apply(.releaseAll)
+        onNotice(ClipboardTyping.stopped)
     }
 
     private func stopsTyping(_ i: LinkInput) -> Bool {
@@ -449,7 +454,7 @@ public final class SessionLink: @unchecked Sendable {
         }
         let p = typing.press(what, down: down, at: ProcessInfo.processInfo.systemUptime)
         if what < 0 { _ = typing.press(what, down: false, at: ProcessInfo.processInfo.systemUptime) }
-        if p == .stops { onNotice(ClipboardTyping.stopped) }
+        if p == .stops { typingStopped() }
         return p != .passes
     }
 

@@ -35,7 +35,7 @@ fn pressed(usage: u8, down: bool) -> InputEvent {
 }
 
 fn hold(desk: &Fake, on: bool, turn: u32) {
-    desk.desk().hold = Hold { on, turn };
+    desk.desk().hold = Hold { on, turn, types: false };
 }
 
 #[test]

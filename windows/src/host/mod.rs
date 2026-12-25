@@ -65,6 +65,8 @@ pub mod share;
 pub mod sharp;
 pub mod stream;
 pub mod trust;
+#[cfg(any(windows, test))]
+pub mod typist;
 #[cfg(target_os = "linux")]
 pub mod uinput;
 pub mod udp;

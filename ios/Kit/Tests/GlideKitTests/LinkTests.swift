@@ -203,6 +203,7 @@ final class SessionTests: XCTestCase {
         let typed = host.log.components(separatedBy: "Text 'xxxx").count
         XCTAssertFalse(until(0.5) { host.log.components(separatedBy: "Text 'xxxx").count > typed })
         XCTAssertFalse(host.log.contains("Key usage=0x05 down") || host.log.contains("END"))
+        XCTAssertTrue(host.log.components(separatedBy: "Text 'xxxx").last?.contains("ReleaseAll") == true, "the other computer stops, too")
     }
 
     func testCopyGivesUp() throws {

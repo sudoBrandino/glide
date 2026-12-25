@@ -72,7 +72,7 @@ static ENDED: AtomicU32 = AtomicU32::new(0);
 pub fn hold() -> Hold {
     // In this order: `Cover::drop` does it the other way round.
     let on = now_us() < HELD.load(Ordering::SeqCst);
-    Hold { on, turn: ENDED.load(Ordering::SeqCst) }
+    Hold { on, turn: ENDED.load(Ordering::SeqCst), types: false }
 }
 
 /// Glide shouldn't change a display now: it would spoil the moment in which only somebody here can be the one who
@@ -517,7 +517,7 @@ mod tests {
                 }
                 let hold = w.held.is_some();
                 held += if hold { 5 } else { 0 };
-                let ask = || Hold { on: hold, turn: 0 };
+                let ask = || Hold { on: hold, turn: 0, types: false };
                 let mut arrives = std::iter::from_fn(|| waiting.next(ask)).count() > 0;
                 if t >= viewer {
                     // It presses key after key, and lets go of them when that has to wait.

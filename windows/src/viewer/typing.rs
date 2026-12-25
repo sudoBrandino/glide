@@ -3,7 +3,7 @@
 //! ends it. The Mac's counterpart: `ClipboardTyping`.
 
 use super::power::Question;
-use crate::protocol::{ClientMsg, InputText};
+use crate::protocol::{ClientMsg, HostType, InputText};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,8 @@ pub const MAX_CHARS: usize = 5000;
 /// is still on its way when somebody stops it is little.
 const PIECE: usize = 20;
 const PACE: Duration = Duration::from_millis(50);
+/// A PC types one UTF-16 unit after another (`host::typist`) and needs a little less than this for each.
+const PC_UNIT: Duration = Duration::from_millis(22);
 /// After the menu or the question the session's window has the keyboard again within this time, or nothing is typed.
 const START: Duration = Duration::from_secs(1);
 /// After so long without an event, what is held was let go of somewhere else.
@@ -27,6 +29,17 @@ pub const STOPPED: &str = "Stopped typing. The rest of the clipboard wasn’t ty
 enum Step {
     Text(InputText),
     Key(u16),
+}
+
+impl Step {
+    /// How long the other computer has for it.
+    fn time(&self, host: Option<HostType>) -> Duration {
+        let units = match self {
+            Step::Text(t) => t.as_str().encode_utf16().count() as u32,
+            Step::Key(_) => 1,
+        };
+        if matches!(host, Some(HostType::Mac | HostType::Linux)) { PACE } else { PACE.max(PC_UNIT * units) }
+    }
 }
 
 /// What will be typed, settled when it was chosen. Never logged, like everything that is typed.
@@ -151,6 +164,7 @@ pub struct Now {
     pub takes: bool,
     /// Which connection there is.
     pub connection: Option<u64>,
+    pub host: Option<HostType>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -159,7 +173,8 @@ pub enum Next {
     #[default]
     Wait,
     Send(Vec<ClientMsg>),
-    /// It ended before the end of the text. The person is told.
+    /// It ended before the end of the text. The person is told, and the other computer gets `ReleaseAll`: it stops
+    /// what it has of it.
     Stopped,
 }
 
@@ -170,7 +185,7 @@ pub enum Press {
     Passes,
     /// Nothing: it only stopped the typing, or is held since then.
     Swallowed,
-    /// The same, and the person is told.
+    /// The same, and it is as with `Next::Stopped`.
     Stops,
 }
 
@@ -231,13 +246,14 @@ impl Typing {
         }
         // Nothing may be held there: with Ctrl, text would be a shortcut.
         let mut out = if r.starts.take().is_some() { vec![ClientMsg::ReleaseAll] } else { vec![] };
-        match r.text.pop_front() {
+        let next = r.text.pop_front();
+        // From now on, not from when it was due: a pause isn't caught up on.
+        r.due = now + next.as_ref().map_or(PACE, |s| s.time(here.host));
+        match next {
             Some(Step::Text(t)) => out.push(ClientMsg::Text(t)),
             Some(Step::Key(hid_usage)) => out.extend([true, false].map(|down| ClientMsg::Key { hid_usage, down })),
             None => {}
         }
-        // From now on, not from when it was due: a pause isn't caught up on.
-        r.due = now + PACE;
         if r.text.is_empty() {
             self.run = None;
         }
@@ -274,7 +290,7 @@ impl Typing {
 mod tests {
     use super::*;
 
-    const HERE: Now = Now { window: Some(7), takes: true, connection: Some(3) };
+    const HERE: Now = Now { window: Some(7), takes: true, connection: Some(3), host: Some(HostType::Mac) };
 
     /// "ab|⏎|c": what is typed, with the keys.
     fn typed(s: &str) -> Vec<String> {
@@ -358,6 +374,20 @@ mod tests {
         assert_eq!(all(&mut t, later + PACE), [&keys[..], &[text("y")]].concat());
         assert_eq!((t.step(HERE, later), t.stop(), t.due_in(later)), (Next::Wait, false, None), "done");
         assert_eq!(t.press(1, true, now), Press::Passes);
+    }
+
+    #[test]
+    fn a_pc_gets_as_much_time_as_it_needs() {
+        for host in [Some(HostType::Windows), Some(HostType::Unknown), None] {
+            let (mut t, now) = (Typing::default(), Instant::now());
+            t.start(Text::new(&("👋".repeat(20) + "\nab")).unwrap(), 7, 3, now);
+            for due in [PC_UNIT * 40, PACE] {
+                assert!(matches!(t.step(Now { host, ..HERE }, now), Next::Send(_)));
+                assert_eq!(t.due_in(now), Some(due));
+                t.run.as_mut().unwrap().due = now;
+            }
+        }
+        assert!(PC_UNIT > crate::host::typist::GAP);
     }
 
     #[test]
