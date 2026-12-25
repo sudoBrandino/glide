@@ -3464,9 +3464,11 @@ broker closes the inner connection.
   everything until the broker passes `DropSeen` on. More input may already be on its way to them.
 - After `SecureAttention`, the service drops keys, clicks and the wheel in the same way until Windows has had half a
   second to show the field. It leaves out pointer moves without a message.
-- After three tries without an unlock, the service drops keys and clicks for 5 seconds, then for 10 and 20, and
+- After three tries without an unlock, the service drops keys and clicks for 5 seconds, then for 10 and 15, and
   for 15 minutes after the sixth and each further one. A try is Enter, a click, or Space on a button after
-  something was typed. The count belongs to the Windows session, not to the connection. The viewer hears how
+  something was typed. About a dozen clicks without anything typed bring the 15 minutes too, until an unlock. If an
+  allowed viewer has the PC locked again twice in a row and was gone each time, `ShowSignIn` and Ctrl+Alt+Del get the
+  same answer (`InputDropped`, reason 3) for 15 minutes. The count belongs to the Windows session, not to the connection. The viewer hears how
   many seconds are left, sends nothing but pointer moves until then, and tells the person that the PC's own
   keyboard works.
 - After it dropped an input, the broker sends `InputDropped` with a new `drop` number and drops every other

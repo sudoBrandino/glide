@@ -21,6 +21,11 @@ const ROW: Tick = 600_000;
 /// From this try on in such a row, the pause is the longest one, whatever unlocked the PC in between. An unlock can be
 /// somebody else's at the PC, and says nothing about the account that was tried. Windows locks that one after ten.
 const MOST: u32 = 8;
+/// From this one on in such a row, clicks have the longest pause (see `Entry::blind`), with the tries among them.
+const MOST_CLICKS: u32 = MOST - 1;
+/// So many of them an unlock takes off again. Who clicks around a little each time
+/// never gets a pause. All of them would be too many: clicks on another account's arrow, an unlock, and the same again.
+const CLICKS: u32 = 2;
 /// If the PC is still locked after so long, Windows has said no. Until then the event log doesn't count a try as a wrong
 /// one, unless the next input shows it earlier. In ms.
 const ANSWER: Tick = 30_000;
@@ -48,11 +53,21 @@ struct Entry {
     /// the PC again and again, for example because their connection drops.
     open: u32,
     wrong: bool,
+    /// This pause isn't for wrong passwords (`refuse`): the sign-in field doesn't come up for the viewer either.
+    refused: bool,
     /// An unlock doesn't end this pause. Otherwise it does: nobody has to wait after the right password.
     firm: bool,
     /// When an unlock last took off more than its own try.
     forgiven: Option<Tick>,
     locked: Option<bool>,
+    /// What can have been a press on the arrow of an empty field, since the last unlock and in the same row: a click, or
+    /// Space after one. Windows counts that as a wrong password, and nobody here sees what was hit.
+    blind: u32,
+    /// The last one of them. If it was a wrong password, there is a message now, and the next one can only close that.
+    /// So every second one counts.
+    half: Option<Tick>,
+    /// There was a click since the last unlock, so Space can press a button.
+    clicked: bool,
     /// For the event log: tries, and the pause in seconds.
     news: Option<(u32, u16)>,
 }
@@ -75,7 +90,9 @@ impl Guesses {
         if now < e.until {
             return Err((e.until - now).div_ceil(1000).try_into().unwrap_or(u16::MAX));
         }
+        e.refused = false;
         let message = std::mem::take(&mut e.message) && now.saturating_sub(e.since) < MESSAGE;
+        let half = e.half.is_some_and(|t| now.saturating_sub(t) < MESSAGE);
         let sent = match *input {
             Input::KeyPress { usage: 0x28 | 0x58, .. } | Input::Click { .. } => true,
             Input::KeyPress { usage: 0x2C, .. } => e.moved,
@@ -86,28 +103,47 @@ impl Guesses {
             }
             _ => false,
         };
+        let click = matches!(input, Input::Click { .. });
+        e.clicked |= click;
+        let space = matches!(input, Input::KeyPress { usage: 0x2C, .. });
+        if (click && !e.typed || space && !sent && e.clicked) && e.locked != Some(false) {
+            e.typed |= space;
+            if message || half {
+                e.half = None;
+                return Ok(());
+            }
+            e.half = Some(now);
+            e.next_in_row(now);
+            e.blind = e.blind.saturating_add(1);
+            // Tries that were all followed by an unlock are somebody's whose connection drops: they don't lose their clicks.
+            if e.blind + if e.wrong { e.row } else { e.open } >= MOST_CLICKS {
+                (e.until, e.firm) = (now + LONGEST, false);
+                e.news = Some((0, (LONGEST / 1000) as u16));
+            }
+            return Ok(());
+        }
         if !sent {
+            // It may close the message, on one Windows or another.
+            e.half = e.half.filter(|_| !matches!(input, Input::KeyPress { usage: 0x29, .. }));
             e.typed |= matches!(input, Input::KeyPress { usage, .. } if !matches!(usage, 0x29..=0x2B | 0x3A..=0x52));
             return Ok(());
         }
         // The lock screen sends off an empty field too, and Windows counts it as a wrong password. A click can be anywhere,
         // and at a prompt Enter is the answer to a question. As long as nobody has looked, it can be the lock screen.
-        let empty = !message && e.locked != Some(false) && !matches!(input, Input::Click { .. });
+        let empty = !message && e.locked != Some(false) && !click;
         if !std::mem::take(&mut e.typed) && !empty {
             return Ok(());
         }
-        (e.moved, e.message) = (false, true);
+        (e.moved, e.message, e.half) = (false, true, None);
         e.forget(now);
         e.tries = e.tries.saturating_add(1);
         e.since = now;
-        if e.last.replace(now).is_none_or(|t| now.saturating_sub(t) >= ROW) {
-            (e.row, e.open, e.wrong) = (0, 0, false);
-        }
+        e.next_in_row(now);
         // Another one is only needed because the one before didn't unlock.
         e.wrong |= e.open > 0;
         (e.row, e.open) = (e.row.saturating_add(1), e.open.saturating_add(1));
-        let long = e.row >= MOST;
-        e.firm = long && e.wrong;
+        let long = e.row >= MOST || e.blind > 0 && e.row + e.blind >= MOST_CLICKS;
+        e.firm = e.row >= MOST && e.wrong;
         if long || e.tries >= FREE {
             let pause = if long { LONGEST } else { PAUSES.get((e.tries - FREE) as usize).copied().unwrap_or(LONGEST) };
             e.until = now + pause;
@@ -116,11 +152,23 @@ impl Guesses {
         Ok(())
     }
 
+    /// A viewer has the PC locked again and again (`Again::take_refused`). Whoever sits there has a quarter of an hour now.
+    pub fn refuse(&mut self, session: Session, now: Tick) {
+        let e = self.sessions.entry(session).or_default();
+        (e.until, e.firm, e.refused) = (now + LONGEST, true, true);
+    }
+
+    /// Nothing at all from a viewer may reach this session for so many seconds.
+    pub fn refused(&self, session: Session, now: Tick) -> Option<u16> {
+        let e = self.sessions.get(&session).filter(|e| e.refused && now < e.until)?;
+        Some((e.until - now).div_ceil(1000).try_into().unwrap_or(u16::MAX))
+    }
+
     /// Another viewer has come, or Ctrl+Alt+Del goes out. Both can close the message, and the next Enter then sends off
     /// an empty field.
     pub fn message_gone(&mut self, session: Session) {
         if let Some(e) = self.sessions.get_mut(&session) {
-            e.message = false;
+            (e.message, e.half) = (false, None);
         }
     }
 
@@ -137,6 +185,7 @@ impl Guesses {
                 (off, e.forgiven) = (FREE, Some(now));
             }
             (e.tries, e.open, e.typed, e.moved, e.message, e.news) = (e.tries.saturating_sub(off), 0, false, false, false, None);
+            (e.blind, e.half, e.clicked) = (e.blind.saturating_sub(CLICKS), None, false);
             e.until = if e.firm { e.until } else { 0 };
         }
         e.locked = locked.or(e.locked);
@@ -163,6 +212,13 @@ impl Guesses {
 }
 
 impl Entry {
+    /// Something that Windows can count as a wrong password. After ten minutes without one it starts from zero.
+    fn next_in_row(&mut self, now: Tick) {
+        if self.last.replace(now).is_none_or(|t| now.saturating_sub(t) >= ROW) {
+            (self.row, self.open, self.wrong, self.blind) = (0, 0, false, 0);
+        }
+    }
+
     fn forget(&mut self, now: Tick) {
         let n = now.saturating_sub(self.since) / FORGET;
         self.tries = self.tries.saturating_sub(n.try_into().unwrap_or(u32::MAX));
@@ -334,6 +390,129 @@ mod tests {
         g.look(1, Some(false), T);
         [ENTER, key(0x2B), key(0x2C), ENTER, ENTER].iter().for_each(|i| g.input(1, i, T).unwrap());
         assert_eq!(g.sessions[&1].tries, 0);
+    }
+
+    const SPACE: Input = key(0x2C);
+
+    /// The lock screen of Server 2025, for one account: what it does with an input, and how often Windows says no.
+    #[derive(Default)]
+    struct LockScreen {
+        message: bool,
+        /// The keys go to the arrow, not to the field.
+        arrow: bool,
+        wrong: u32,
+    }
+
+    impl LockScreen {
+        /// `hits`: a click is on the arrow, or on the button that closes the message.
+        fn gets(&mut self, i: &Input, hits: bool) {
+            let presses = match *i {
+                Input::Click { .. } => hits,
+                Input::KeyPress { usage: 0x28, .. } => true,
+                Input::KeyPress { usage: 0x2C, .. } => self.arrow || self.message,
+                Input::KeyPress { usage: 0x2B, .. } => { self.arrow = !self.arrow; false }
+                _ => false,
+            };
+            if !presses {
+                return;
+            }
+            if std::mem::take(&mut self.message) {
+                self.arrow = false;
+                return;
+            }
+            self.arrow |= matches!(i, Input::Click { .. });
+            (self.message, self.wrong) = (true, self.wrong + 1);
+        }
+    }
+
+    /// Whatever a Mac sends, and however fast: Windows never counts ten in a row for an account, also not if the PC is
+    /// unlocked with another one's password once.
+    #[test]
+    fn no_clicks_and_keys_lock_the_account() {
+        let mut x = 12345u32;
+        let mut any = |n: u32| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x % n };
+        let (mut paused, mut most) = (0, (false, 0));
+        for round in 0..6000 {
+            let (mut g, mut w, mut now, mut last) = (locked(), LockScreen::default(), T, T);
+            let all = [ENTER, CLICK, SPACE, key(0x2B), key(4), key(0x29)];
+            // Some rounds have only a few kinds of input: only clicks, only clicks and Space.
+            let some: Vec<&Input> = all.iter().filter(|_| any(2) == 0).collect();
+            let unlock = if round % 2 == 0 { u32::MAX } else { any(30) };
+            for n in 0..if some.is_empty() { 0 } else { 200 } {
+                if n == unlock {
+                    g.look(1, Some(false), now);
+                    g.look(1, Some(true), now);
+                    w.message = false;
+                }
+                let i = some[any(some.len() as u32) as usize];
+                let hits = round % 3 == 0 || any(3) == 0;
+                if g.input(1, i, now).is_err() {
+                    paused += 1;
+                    now = g.sessions[&1].until;
+                    continue;
+                }
+                let before = w.wrong;
+                w.gets(i, hits);
+                if w.wrong > before {
+                    w.wrong = if now - last >= WINDOWS.1 { 1 } else { w.wrong };
+                    last = now;
+                    most = most.max((unlock < n, w.wrong));
+                    assert!(w.wrong <= MOST + u32::from(unlock <= n), "{some:?}");
+                }
+                now += [0, 50, 3000, 25_000][any(4) as usize];
+                // After about 30 seconds the message goes by itself.
+                w.message &= now - last < 30_000;
+            }
+        }
+        assert!(paused > 1000 && most == (true, MOST + 1), "{paused} {most:?}");
+    }
+
+    #[test]
+    fn clicking_around_costs_nothing() {
+        // Ten clicks before the right password: with a slip before it, or with two spaces in it.
+        for typed in [vec![key(4), ENTER, ENTER, key(4), ENTER], vec![key(4), SPACE, key(4), SPACE, key(4), ENTER]] {
+            let mut g = locked();
+            (0..10).for_each(|n| assert_eq!(g.input(1, &CLICK, T + n * 500), Ok(()), "{n}"));
+            typed.iter().for_each(|i| assert_eq!(g.input(1, i, T + 10_000), Ok(()), "{typed:?}"));
+            g.look(1, Some(false), T + 11_000);
+            assert_eq!(g.take_news(), []);
+        }
+        // Four of them before each password, on a connection that drops every minute.
+        let mut g = locked();
+        for n in 0..50 {
+            let now = T + n * 60_000;
+            g.look(1, Some(true), now);
+            (0..4).for_each(|_| assert_eq!(g.input(1, &CLICK, now), Ok(()), "{n}"));
+            assert_eq!(g.input(1, &key(4), now), Ok(()), "{n}");
+            g.input(1, &ENTER, now).unwrap();
+            g.look(1, Some(false), now + 1000);
+        }
+        // At a prompt nobody counts them.
+        let mut g = locked();
+        g.look(1, Some(false), T);
+        (0..100).for_each(|_| assert_eq!(g.input(1, &CLICK, T), Ok(())));
+    }
+
+    #[test]
+    fn too_many_clicks_have_a_pause_that_ends() {
+        let clicks = || {
+            let mut g = locked();
+            let n = (0..).take_while(|_| g.input(1, &CLICK, T).is_ok()).count();
+            assert_eq!((n, g.input(1, &key(4), T)), (13, Err(900)), "keys wait as well");
+            assert_eq!((g.take_news(), g.take_news()), (vec![(1, 0, 900)], vec![]));
+            g
+        };
+        let mut g = clicks();
+        assert_eq!((g.input(1, &key(4), T + LONGEST), g.input(1, &CLICK, T + LONGEST)), (Ok(()), Ok(())));
+        // Somebody unlocks at the PC.
+        let mut g = clicks();
+        g.look(1, Some(false), T);
+        g.look(1, Some(true), T);
+        assert_eq!(g.input(1, &key(4), T), Ok(()));
+        // Another connection doesn't help.
+        let mut g = clicks();
+        g.message_gone(1);
+        assert_eq!(g.input(1, &CLICK, T), Err(900));
     }
 
     #[test]

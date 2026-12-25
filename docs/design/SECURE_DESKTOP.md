@@ -558,7 +558,9 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   isn't, the PC is locked again at once. That can hit somebody at the PC too: once when a Mac just went, but **again and
   again** if an allowed Mac does it on purpose. It connects after each lock, clicks and goes. The person at the PC then
   has half a minute at a time at most: if the Mac has been gone for that long, the PC locks at once. That is enough to
-  take the Mac off the list (*Forget*), and that ends it.
+  take the Mac off the list (*Forget*), and that ends it. If it happens twice in a row within 15 minutes, no Mac can
+  use that lock screen for 15 minutes, and the event log says why. That covers only a Mac that has gone before the
+  unlock. One that stays until then looks just like somebody with a bad connection, who must not be refused.
 - The note survives a restart of the service, but not of the PC. It is cleared when the session is locked.
 - **Only input that really goes out counts:** the service has seen this session's lock screen open for this Mac, and
   passes the input on to the helper. What the broker asks for otherwise leaves no mark, whatever session it names.
@@ -719,8 +721,20 @@ Glide.
   never waits. A try is Enter, a click, or Space on a button after something was typed: what Windows makes of it, a
   service can't see. Enter with an empty field is one too, because the lock screen sends it off and Windows counts a
   wrong password *(VM)*. Only the Enter right after a try is free: it closes the message. It counts again after 20
-  seconds, after Ctrl+Alt+Del and for a new viewer, because the message can be gone then. A click without a letter
-  before it isn't counted, because it can be anywhere (see the points before a release). The count belongs to the
+  seconds, after Ctrl+Alt+Del and for a new viewer, because the message can be gone then. A letter,
+  Tab or Escape doesn't close it *(VM)*.
+
+  **A click without a letter before it** can be on the arrow of an empty field, and Windows counts that as a wrong
+  password too, also for Space after such a click *(VM)*. But it can be anywhere else as well, and the service doesn't
+  see what was hit. So these are counted apart: they bring no short pause, but the seventh in a row, tries included,
+  brings the pause of 15 minutes, which an unlock ends. Only every second one
+  counts, because after a wrong password the next one can do no more than close the message. So ten clicks and then the
+  password cost nothing. An unlock takes four clicks off again, not all of them: it can be the unlock of another account.
+  With one such unlock Windows counts nine at most.
+  The service doesn't ask Windows for its own count. For Microsoft and domain accounts that may not be there to read,
+  and this way works the same for all.
+
+  The count belongs to the
   Windows session and is in the service, so connecting again doesn't help, and neither does another broker or helper. It
   ends with the service itself, which only an administrator can restart. An unlock ends the pause and takes its own try
   off the count, and once in 15 minutes two slips before it as well. Not all: it can be the unlock of another account
@@ -731,12 +745,12 @@ Glide.
   **Why the jump to 15 minutes:** new Windows 11 PCs lock an account for ten minutes after ten wrong
   passwords, and count from the start again ten minutes after the last one
   ([Microsoft](https://learn.microsoft.com/windows/security/identity-protection/account-lockout-policy)). A Mac that
-  only has wrong passwords and doesn't click gets no further than six in a row. But an unlock says nothing about the
+  only has wrong passwords gets no further than six in a row. But an unlock says nothing about the
   account that was tried: it can be somebody at the PC with their own password. So the service also counts as Windows
   does, all tries less than ten minutes apart, and an unlock takes nothing off that count. From the eighth on, the pause
   is always 15 minutes. The unlock that follows ends it only if every try before was followed by one too. That is
-  somebody whose connection drops all the time, and who knows the password. So Windows counts eight at most, apart from
-  clicks and as long as not every try is followed by an unlock. It could count ten only if the PC was unlocked after
+  somebody whose connection drops all the time, and who knows the password. So Windows counts eight at most, as
+  long as not every try is followed by an unlock. It could count ten only if the PC was unlocked after
   each of the first nine, every time within ten minutes. The Mac can do the first seven of these unlocks itself, with a
   PIN or another account's password. After the eighth and the ninth it has to be somebody at the PC.
 - **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
@@ -1103,14 +1117,6 @@ Left for the later parts by the security review of 2.3:
   test reads the log as a user who isn't an administrator.
 - **2.7:** the helper remembers letters in one program only. Half a password at a prompt is forgotten when the PC is
   locked in between, and the clock of that lock screen must not count as "the field has gone" for it.
-- **Before a release:** an allowed Mac that has the PC locked again and again on purpose ([Consent](#consent)).
-  Refusing it for 15 minutes after two such locks in a row covers only a Mac that has gone when the PC is unlocked. One
-  that stays until then looks just like somebody with a bad connection, who must not be refused.
-- **Before a release:** clicks on the arrow of an empty field. Windows counts each as a wrong password, as
-  it does with Enter *(VM with Windows Server 2025)*, and the service can't tell them from a click anywhere else. The same goes for Space on the arrow
-  right after a try. So a Mac that is allowed to unlock can still lock the account for ten minutes on purpose. To see
-  that, the service has to ask Windows for its own count. For Microsoft and domain accounts that may not be there to
-  read, so there has to be another way as well, such as only a few such clicks in ten minutes.
 - **A screen saver** has a desktop of its own, where the helper isn't. If the PC is locked, or Windows asks for a
   password after the saver, the Mac gets the lock screen's clock (`reason` 5), and `ShowSignIn` ends the saver: the same
   small program presses the same key, on the saver's desktop. If the clock comes after it, a second key press brings up

@@ -24,6 +24,9 @@ const SLOWER: [Tick; 2] = [5000, 60_000];
 /// automatic sign-in. In ms.
 const SWAPPED: Tick = 10_000;
 
+/// Two such locks, the second one within this time: the viewer has to stay away for a while. In ms.
+const IN_A_ROW: Tick = 900_000;
+
 /// What Windows says about one session now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Seen {
@@ -53,6 +56,9 @@ struct Entry {
     /// Unlocked after that: it has to be locked when the viewer goes.
     note: bool,
     due: Option<Due>,
+    /// The last unlock that locks the PC again at once, because the viewer had sent something off and was gone. Somebody at
+    /// the PC did it, or Windows took very long over the viewer's password.
+    alone: Option<Tick>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -98,6 +104,8 @@ pub struct Again {
     sessions: BTreeMap<Session, Entry>,
     /// When a session was disconnected because it couldn't be locked.
     swapped: Option<Tick>,
+    /// Sessions where that happened twice in a row.
+    refused: Vec<Session>,
     news: Vec<(Session, News)>,
 }
 
@@ -184,9 +192,21 @@ impl Again {
                 }
             }
             Some(false) => {
+                if here.locked == Some(true) && !here.counts(now) {
+                    // This one stays open.
+                    here.alone = None;
+                }
                 if here.counts(now) {
                     here.note = true;
                     self.news.push((session, News::Unlocked));
+                    let before = here.alone.take().filter(|t| now.saturating_sub(*t) < IN_A_ROW);
+                    if here.gone(now) {
+                        if before.is_some() {
+                            self.refused.push(session);
+                        } else {
+                            here.alone = Some(now);
+                        }
+                    }
                 }
                 here.forget();
                 if seen.at_the_screen && here.due.is_none() {
@@ -252,6 +272,11 @@ impl Again {
     /// Only these sessions still have somebody signed in.
     pub fn signed_in(&mut self, there: impl Fn(Session) -> bool) {
         self.sessions.retain(|s, _| there(*s));
+    }
+
+    /// Sessions that were locked again twice in a row on somebody who had unlocked them after the viewer was gone.
+    pub fn take_refused(&mut self) -> Vec<Session> {
+        std::mem::take(&mut self.refused)
     }
 
     pub fn take_news(&mut self) -> Vec<(Session, News)> {
@@ -577,6 +602,51 @@ mod tests {
             }
             pc.pass(SWAPPED);
             assert!(!pc.a.waiting(), "not for ever, also if nobody signed in: {signs_in}");
+        }
+    }
+
+    /// A viewer clicks and goes, and somebody at the PC unlocks a minute later: locked at once. The second time in a row, it
+    /// has to stay away.
+    #[test]
+    fn a_viewer_that_locks_somebody_out_twice_is_refused() {
+        // Before the second one: nothing, an unlock that stays, or so much time.
+        for (between, wait, refused) in [(false, 1000, true), (true, 1000, false), (false, IN_A_ROW, false)] {
+            let mut pc = Pc::new();
+            for round in 0..2 {
+                assert!(pc.a.take_refused().is_empty(), "{round}");
+                pc.viewer = true;
+                pc.pass(1000);
+                pc.input(ENTER);
+                pc.viewer = false;
+                pc.pass(60_000);
+                pc.done.clear();
+                pc.set(1, false);
+                pc.pass(1000);
+                assert_eq!((pc.done.len(), pc.locked[&1]), (1, Some(true)), "{round}");
+                if round == 0 {
+                    pc.pass(wait);
+                    if between {
+                        pc.viewer = true;
+                        pc.pass(SLOW + 1000);
+                        pc.set(1, false);
+                        pc.pass(1000);
+                        assert_eq!(pc.locked[&1], Some(false));
+                        pc.set(1, true);
+                    }
+                }
+            }
+            assert_eq!(pc.a.take_refused(), if refused { vec![1] } else { vec![] }, "{between} {wait}");
+        }
+        // Whoever stays until the unlock can have done it: a bad connection must not cost them that.
+        let mut pc = Pc::new();
+        for _ in 0..5 {
+            pc.viewer = true;
+            pc.pass(1000);
+            pc.input(ENTER);
+            pc.set(1, false);
+            pc.viewer = false;
+            pc.pass(60_000);
+            assert_eq!((pc.locked[&1], pc.a.take_refused()), (Some(true), vec![]));
         }
     }
 

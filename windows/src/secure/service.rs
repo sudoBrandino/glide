@@ -478,6 +478,9 @@ impl Service {
                 vec![]
             }
             ToService::ShowSignIn { session, watch } => {
+                if let Some(wait) = self.guesses.refused(session, now) {
+                    return self.watched.get(&session).filter(|w| w.watch == watch).map(|_| FromService::Dropped { session, watch, wait }).into_iter().collect();
+                }
                 if let Some(w) = self.watched.get_mut(&session).filter(|w| w.watch == watch) {
                     w.wish = Some(Wish::SignIn);
                 }
@@ -499,7 +502,7 @@ impl Service {
                     return vec![FromService::Dropped { session, watch, wait: 0 }];
                 }
                 // Ctrl+Alt+Del tries no password.
-                let wait = if input == Input::SecureAttention { Ok(()) } else { self.guesses.input(session, &input, now) };
+                let wait = if input == Input::SecureAttention { self.guesses.refused(session, now).map_or(Ok(()), Err) } else { self.guesses.input(session, &input, now) };
                 if let Err(wait) = wait {
                     w.dropping = true;
                     return vec![FromService::Dropped { session, watch, wait }];
@@ -681,6 +684,10 @@ impl Service {
     pub fn lock_state(&mut self, session: Session, seen: Seen, now: Tick) {
         self.again.look(session, seen, now);
         self.guesses.look(session, seen.locked, now);
+        for s in self.again.take_refused() {
+            self.guesses.refuse(s, now);
+            self.log.push(format!("Session {s} was locked again twice in a row, because a computer had sent input to its lock screen through Glide and was gone when it was unlocked. No computer can use that lock screen through Glide for {} minutes now. If this goes on, remove the computer in Glide's settings.", 15));
+        }
     }
 
     /// What has to be done for that now.
@@ -720,7 +727,11 @@ impl Service {
             });
         }
         for (session, tries, pause) in self.guesses.take_news() {
-            self.log.push(format!("A computer has sent {tries} passwords to session {session} through Glide without unlocking it. It has to wait for {pause} seconds now. The PC's own keyboard doesn't."));
+            self.log.push(if tries == 0 {
+                format!("A computer has clicked on the lock screen of session {session} many times through Glide without unlocking it. It has to wait for {pause} seconds now. The PC's own keyboard and mouse don't.")
+            } else {
+                format!("A computer has sent {tries} passwords to session {session} through Glide without unlocking it. It has to wait for {pause} seconds now. The PC's own keyboard doesn't.")
+            });
         }
         self.log.extend(self.setup.take_log());
         std::mem::take(&mut self.log)
@@ -1889,6 +1900,54 @@ pub(crate) mod tests {
         s.lock_state(1, seen(false), t);
         s.take_to_helper();
         assert_eq!((give(&mut s, 7, 4), s.take_to_helper().len()), (vec![], 1));
+    }
+
+    /// It clicks, goes, and somebody at the PC has unlocked and is locked out again. Twice, and nothing of any viewer goes
+    /// to that lock screen for a quarter of an hour, not even the key at the clock.
+    #[test]
+    fn a_viewer_that_locks_somebody_out_again_and_again_has_to_wait() {
+        let (mut s, mut t, f) = before_the_field();
+        let seen = |locked| Seen { at_the_screen: true, locked: Some(locked) };
+        let click = Input::Click { x: 1, y: 1, button: super::super::wire::Button::Left };
+        for (round, watch) in [6, 7].into_iter().enumerate() {
+            s.lock_state(1, seen(true), t);
+            s.from_broker(ToService::Alive { session: 1, watch }, t);
+            saw(&mut s, LOCK, t);
+            look(&mut s, &f, t);
+            assert_eq!(s.from_broker(ToService::Input { session: 1, watch, prompt: 9, at: t, input: click }, t), [], "{round}");
+            s.from_broker(ToService::Viewer { session: 1, watch, viewer: None }, t);
+            t += 60_000;
+            s.lock_state(1, seen(false), t);
+            assert_eq!(s.lock_now(t), [(1, Do::Lock)], "{round}");
+            t += 1000;
+            s.lock_state(1, seen(true), t);
+            assert_eq!(s.take_log().iter().filter(|l| l.contains("No computer can use that lock screen through Glide for 15 minutes")).count(), round);
+            s.from_broker(ToService::Viewer { session: 1, watch: watch + 1, viewer: Some([1; 32]) }, t);
+            for m in s.take_to_helper() {
+                if let ToHelper::Clear { n, .. } = m {
+                    s.from_helper(FromHelper::Clean { n, clean: true, seen: t }, t);
+                }
+            }
+        }
+        saw(&mut s, LOCK, t);
+        look(&mut s, &f, t);
+        let asks = |s: &mut Service, t| {
+            let mut all = s.from_broker(ToService::ShowSignIn { session: 1, watch: 8 }, t);
+            for input in [click, Input::KeyPress { usage: 4, modifiers: 0 }, Input::SecureAttention] {
+                s.from_broker(ToService::DropSeen { session: 1, watch: 8 }, t);
+                all.extend(s.from_broker(ToService::Input { session: 1, watch: 8, prompt: 9, at: t, input }, t));
+            }
+            all
+        };
+        assert_eq!(asks(&mut s, t), vec![FromService::Dropped { session: 1, watch: 8, wait: 899 }; 4]);
+        // An unlock at the PC doesn't end it.
+        s.lock_state(1, seen(false), t);
+        s.lock_state(1, seen(true), t);
+        assert_eq!(asks(&mut s, t)[0], FromService::Dropped { session: 1, watch: 8, wait: 899 });
+        // It ends by itself.
+        let late = t + 899_000;
+        s.from_broker(ToService::Alive { session: 1, watch: 8 }, late);
+        assert_eq!(s.from_broker(ToService::ShowSignIn { session: 1, watch: 8 }, late), []);
     }
 
     /// Enter after a wrong password closes Windows' message, and isn't a try. When something else has closed it, the same
