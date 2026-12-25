@@ -137,7 +137,8 @@ func usage() -> Never {
                                                 drag-into-the-list panel for 90 s; no server)
            glide-host --selftest-ui [--out DIR] (print the status menu per state + display-mode picks; no capture)
            glide-host --encode-bench [SECONDS]  (offline VideoToolbox encode timing, normal vs low-latency RC,
-                                                synthetic 2560x1440 desktop content; no capture, no network)
+                                                synthetic 2560x1440 desktop content; no capture, no network;
+                                                --held: pictures each encoder keeps back)
            glide-host --virtual-display-selftest [--viewer WxH] [--hz N] [--yes]
                                                (CREATES temporary virtual displays for ~30 s and checks
                                                 creation, HiDPI/1x, resizing, mirroring, removal on release

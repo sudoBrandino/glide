@@ -68,6 +68,14 @@ public struct CaptureSizeGovernor: Sendable {
     /// The frame rate tried at the same width before the width is capped. 60 Hz, 120 Hz and
     /// 240 Hz displays all show 60 fps evenly.
     public static let fpsRung = 60
+    /// Where the processor encodes: never wider than this, then 30 fps, then 1280 px.
+    public static let processorWidth = 1920
+    public static func processor(fps: Int) -> CaptureSizeGovernor {
+        var g = CaptureSizeGovernor(fps: fps)
+        g.widths = [1280]
+        g.rate = 30
+        return g
+    }
     public static let defaultIdleSteps: [UInt64] = [5_000_000, 20_000_000, 60_000_000]
 
     /// One step down.
@@ -86,6 +94,8 @@ public struct CaptureSizeGovernor: Sendable {
 
     /// The nominal frame rate (the session's, before any cap).
     public let fps: Int
+    private var widths = CaptureSizeGovernor.rungs
+    private var rate = CaptureSizeGovernor.fpsRung
     public let skipRatio: Double
     public let windowUs: UInt64
     /// Stillness needed before a lift, by the number of relapses so far (the last step repeats).
@@ -153,9 +163,9 @@ public struct CaptureSizeGovernor: Sendable {
         captured = 0; skipped = 0
         guard strugglingWindows >= 2 else { return nil }
         let step: Step
-        if effectiveFps > Self.fpsRung {
-            step = .fps(Self.fpsRung)
-        } else if let next = Self.rungs.first(where: { $0 < captureWidth }) {
+        if effectiveFps > rate {
+            step = .fps(rate)
+        } else if let next = widths.first(where: { $0 < captureWidth }) {
             step = .width(next)
         } else {
             return nil

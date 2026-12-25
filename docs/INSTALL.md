@@ -8,7 +8,7 @@ Glide has two parts:
 
 | Part | Runs on | Release file |
 |---|---|---|
-| **Host** (`Glide.app`) | The Mac you want to control: macOS 14 or later, Apple silicon | `Glide-<version>-macos-arm64.dmg` (or `.zip`) |
+| **Host** (`Glide.app`) | The Mac you want to control: macOS 14 or later, Apple silicon or Intel (up to 0.9.8: Apple silicon only) | `Glide-<version>-macos-universal.dmg` (or `.zip`) |
 | **Glide for Windows** (`Glide.exe`) | The Windows PC you control it from: Windows 10/11 x64 | `Glide-<version>-windows-x64.zip` (or the `.msi`) |
 
 To control a Windows PC from a Mac instead (preview), the same two downloads carry the other
@@ -45,7 +45,7 @@ reputation. Check a download yourself:
 on Windows, `Get-AuthenticodeSignature .\Glide.exe` should say `Valid` and name the signer. Releases without a
 Developer ID are signed ad hoc or with the project's own certificate, as described below.
 
-**Before you start:**
+## Before you start
 
 - Glide connects the two machines directly, with no relay server, on port 7420: TCP for everything, plus UDP for
   video (it falls back to TCP if UDP is blocked). The PC dials
@@ -68,8 +68,13 @@ Developer ID are signed ad hoc or with the project's own certificate, as describ
   If the extensions would make your picture sharper, **Settings → Picture and sound** says so and has a button that
   opens them in the Microsoft Store. Windows N editions also need Microsoft's Media Feature Pack
   (Windows Settings → Optional features); without it they have no video decoder at all.
-- Intel Macs are not supported. The x86_64 host compiles, but Intel Macs have no hardware
-  HEVC 4:4:4 encoder, and the host doesn't fall back to fast mode on its own yet.
+- From version 0.9.9, Glide also runs on Intel Macs with macOS 14 or later: most Macs from 2018 on. No real
+  Intel Mac with a graphics encoder has been tried yet, only GitHub's virtual ones. Controlling a PC or a Mac from an Intel Mac works as from any Mac.
+  When an Intel Mac is the one being controlled, two things are different:
+  - `fast` mode only, so colored text is a little softer: Intel Macs have no encoder for full color (HEVC 4:4:4).
+  - Fewer pictures a second, or a smaller picture, on a large display, if the Mac's encoder can't keep up. Glide
+    adjusts that by itself.
+  - A virtual Mac without a graphics encoder sends at most 1920 pixels across, because the processor does the work.
 
 ## Quick install
 
@@ -78,7 +83,7 @@ window lists your computers.
 
 **Mac**
 
-1. Download `Glide-<version>-macos-arm64.dmg`, open it and drag **Glide** to
+1. Download `Glide-<version>-macos-universal.dmg`, open it and drag **Glide** to
    **Applications**.
 2. Open Glide from Applications. A notarized release (see *Signed builds* above) just opens.
    Otherwise, the first time macOS says it can't check it: open **System Settings → Privacy &
@@ -197,7 +202,7 @@ allow it, remove the quarantine flag that the browser added:
 
 ```sh
 cd ~/Downloads
-ditto -x -k Glide-<version>-macos-arm64.zip .      # or double-click the zip in Finder
+ditto -x -k Glide-<version>-macos-universal.zip .      # or double-click the zip in Finder
 xattr -dr com.apple.quarantine Glide.app
 mkdir -p ~/Applications
 mv Glide.app ~/Applications/
@@ -219,7 +224,7 @@ the rest of the guided setup:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh \
-  | bash -s -- --app ~/Downloads/Glide-<version>-macos-arm64.zip
+  | bash -s -- --app ~/Downloads/Glide-<version>-macos-universal.zip
 ```
 
 From a clone of the repository, `./install.sh --app …` does the same.

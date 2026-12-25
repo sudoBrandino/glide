@@ -301,10 +301,6 @@ preflight() {
   [[ "$(id -u)" != 0 ]] || die "run this as your own user, not with sudo: the host is a per-user LaunchAgent."
   local v; v="$(sw_vers -productVersion)"
   [[ "${v%%.*}" -ge $MIN_MACOS ]] || die "Glide needs macOS $MIN_MACOS or later (this Mac runs $v)."
-  if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" != 1 ]]; then
-    warn "This Mac has an Intel processor. Intel Macs have no hardware HEVC 4:4:4 encoder, so Glide does not support them yet."
-    confirm "Install anyway?" n || exit 1
-  fi
 }
 
 # Is this script running from inside an installed Glide.app (Homebrew's glide-setup)?
@@ -360,9 +356,8 @@ download_release() {
   base="https://github.com/$GLIDE_REPO/releases/download/v$ver"
   TMP="$(mktemp -d)"
   curl -fsSL -o "$TMP/SHA256SUMS" "$base/SHA256SUMS" || die "release v$ver not found (no SHA256SUMS at $base)"
-  # Prefer the arm64 build; fall back to a universal one. Releases before 0.8 named it Glide-Host-*.
-  for name in "Glide-$ver-macos-arm64.zip" "Glide-$ver-macos-universal.zip" \
-              "Glide-Host-$ver-macos-arm64.zip" "Glide-Host-$ver-macos-universal.zip"; do
+  # Older releases are for Apple silicon only, and those before 0.8 are named Glide-Host-*.
+  for name in "Glide-$ver-macos-universal.zip" "Glide-$ver-macos-arm64.zip" "Glide-Host-$ver-macos-arm64.zip"; do
     want="$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1; exit }' "$TMP/SHA256SUMS")"
     [[ -n "$want" ]] && break
   done
@@ -456,6 +451,10 @@ inspect_app() {
   LABEL="$(plist_get "$SRC_APP" CFBundleIdentifier)"
   NEW_VERSION="$(plist_get "$SRC_APP" CFBundleShortVersionString)"
   [[ -n "$LABEL" && -x "$SRC_APP/Contents/MacOS/glide-host" ]] || die "$SRC_APP is not a Glide app"
+  # `file` comes with macOS; `lipo` would ask for the developer tools.
+  if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" != 1 ]] && ! file -L "$SRC_APP/Contents/MacOS/glide-host" | grep -q x86_64; then
+    die "Glide $NEW_VERSION is only for Macs with Apple silicon, and this Mac has an Intel processor. Use a newer version."
+  fi
   # Glide.app (0.8 and later: Contents/MacOS/Glide), else an earlier Glide Host.app.
   DEST_NAME="$LEGACY_APP_NAME"
   [[ -x "$SRC_APP/Contents/MacOS/Glide" ]] && DEST_NAME="$APP_NAME"

@@ -10,7 +10,8 @@
 # Optional (used by tools/release.sh and the release workflow):
 #   GLIDE_APP_OUT=PATH            where to write the app (default: dist/Glide.app)
 #   GLIDE_HOST_ARCHS="arm64 x86_64"  build each architecture and lipo them into a universal binary
-#                                 (default: the build machine's architecture only)
+#                                 (default: the build machine's architecture only; releases
+#                                 build both)
 #   GLIDE_HARDENED_RUNTIME=1      sign with the hardened runtime and a secure timestamp, as
 #                                 notarization requires (needs a Developer ID GLIDE_SIGN_ID)
 #   GLIDE_SIGN_KEYCHAIN           keychain holding the identity (see tools/mac-sign.sh)
