@@ -474,6 +474,8 @@ delegate_noop!(State: ignore wl_seat::WlSeat);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::session::Waiting;
+    use crate::host::stream::{Action, InputEvent};
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -506,6 +508,8 @@ mod tests {
             let (mut viewer, mut here) = (0, self.here.map(|h| self.roll((0, h.1))));
             let (mut questions, mut answers) = (0, 0);
             let (mut noted, mut work, mut held, mut look) = (0, None, 0, 0);
+            // What the session keeps meanwhile, and when it lets go of the keys that are down.
+            let (mut waiting, mut keys, mut lets_go) = (Waiting::default(), 0, None);
             for t in (5..ms).step_by(5) {
                 if t >= next_stall {
                     stalled = t + self.roll(self.stalls);
@@ -513,10 +517,18 @@ mod tests {
                 }
                 let hold = w.held.is_some();
                 held += if hold { 5 } else { 0 };
-                if t >= viewer && !hold {
+                let ask = || Hold { on: hold, turn: 0 };
+                let mut arrives = std::iter::from_fn(|| waiting.next(ask)).count() > 0;
+                if t >= viewer {
+                    // It presses key after key, and lets go of them when that has to wait.
+                    keys += 1;
+                    arrives |= waiting.takes(Action::Input(InputEvent::Key { usage: 4 + keys % 20, down: !hold }), ask).is_some();
+                    viewer = t + self.roll(self.viewer);
+                }
+                lets_go = if hold { lets_go.or_else(|| Some(t + self.roll((0, 50)) * 5)) } else { None };
+                if arrives || lets_go == Some(t) {
                     noted = t;
                     queue.push(t + self.roll((0, 10)));
-                    viewer = t + self.roll(self.viewer);
                 }
                 if here.is_some_and(|h| t >= h) {
                     queue.push(t);
@@ -567,7 +579,7 @@ mod tests {
 
     /// Every pace of the viewer, on an idle and on a busy computer.
     fn rooms() -> impl Iterator<Item = Room> {
-        let paces = [(50, 50), (50, 150), (300, 300), (420, 480), (600, 600), (700, 900), (1000, 1000), (1150, 1150), (50, 1150)];
+        let paces = [(50, 50), (50, 150), (250, 250), (300, 300), (420, 480), (600, 600), (700, 900), (1000, 1000), (1150, 1150), (50, 1150)];
         paces.into_iter().flat_map(|viewer| [(0, 0), (100, 300), (300, 900)].map(|stalls| (viewer, stalls))).flat_map(|(viewer, stalls)| {
             (0..8).map(move |n| Room { dice: n * 7919 + viewer.0 + stalls.1, viewer, here: None, stalls, works: false })
         })

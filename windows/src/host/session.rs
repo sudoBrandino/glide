@@ -28,6 +28,8 @@
 
 mod streams;
 mod waiting;
+#[cfg(test)]
+pub use waiting::Waiting;
 
 use super::audio::{AudioOut, AudioSwitch};
 use super::auth::Authed;
@@ -169,6 +171,9 @@ pub trait InputSink: Send {
     fn hold(&self) -> Hold {
         Hold::default()
     }
+    /// `hold` has begun; asked once. Releases the keys that would go on typing or acting (`Held::typing`): their
+    /// own release has to wait. After that nothing goes to the desktop until it is over.
+    fn hold_begins(&mut self) {}
     /// The input extensions `handle` applies (`protocol::INPUT_CAPS_*`, §3.6).
     fn caps(&self) -> u32 {
         0
@@ -374,6 +379,8 @@ struct Control {
     /// is passed on.
     /// Most such screens refuse input themselves, but at the clock of the lock screen Windows takes it.
     no_input: AtomicBool,
+    /// `InputSink::hold`, as it was last seen.
+    holds: AtomicBool,
     /// Capture the display again: it moved.
     restart: AtomicBool,
     /// Why reading from the viewer ended.
@@ -398,6 +405,7 @@ impl Control {
             viewer_screen: Mutex::default(),
             udp: Mutex::default(),
             no_input: AtomicBool::new(false),
+            holds: AtomicBool::new(false),
             restart: AtomicBool::new(false),
             end: Mutex::default(),
         }
@@ -864,7 +872,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     let mut reader = RecordReader::default();
     let mut waiting = waiting::Waiting::default();
     let mut soon = false;
-    let hold = || input.lock().unwrap_or_else(|e| e.into_inner()).hold();
+    let hold = || waiting::hold(&input, &control);
     let mut ignored: HashSet<&'static str> = HashSet::new();
     let mut dropped = 0u32;
     // Logged only when they change (a resizing viewer sends many).
@@ -915,6 +923,9 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 }
                 continue;
             }
+            if let (Ok(Action::Input(InputEvent::ReleaseAll)), Some(p)) = (&action, &pads) {
+                p.release_all();
+            }
             match action {
                 Ok(a) => match waiting.takes(a, hold) {
                     Some(a) => Ok(a),
@@ -925,9 +936,6 @@ fn receive<I: InputSink, C: ClipboardTask>(
         };
         match action {
             Ok(Action::Input(ev)) => {
-                if let (InputEvent::ReleaseAll, Some(p)) = (&ev, &pads) {
-                    p.release_all();
-                }
                 let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
                 // Read with `input` locked: `check_screen` sets it that way, before it releases what is held.
                 if ev.only_releases() || !control.no_input.load(Ordering::SeqCst) {
@@ -1129,6 +1137,8 @@ struct Video<P: Platform> {
     tell_server: Option<crate::away::settings::Handover>,
     files: Option<Arc<SessionFiles>>,
     screen_checked: Option<Instant>,
+    /// The viewer's input had to wait then.
+    held: bool,
     /// The viewer understands `HostState`.
     tell_screen: bool,
     /// Capture couldn't start: don't try again before this.
@@ -1191,6 +1201,7 @@ impl<P: Platform> Video<P> {
             // Only the main stream looks at the screen; `run` knows what this computer's allows.
             screen: ScreenState::new(true),
             screen_checked: None,
+            held: false,
             allows: gate.allows(),
             gate,
             tell_server: None,
@@ -1325,8 +1336,12 @@ impl<P: Platform> Video<P> {
                 }
             }
         }
-        // What was in the way (an elevated window) may be gone without any input from the viewer.
-        input.lock().unwrap_or_else(|e| e.into_inner()).retry_due();
+        // What was in the way (an elevated window) may be gone without any input from the viewer. Not while its
+        // input waits, and what waited comes first after that.
+        let holds = waiting::hold(input, &self.control).on;
+        if !(std::mem::replace(&mut self.held, holds) || holds) {
+            input.lock().unwrap_or_else(|e| e.into_inner()).retry_due();
+        }
         if let (Some(m), true) = (msg, self.tell_screen) {
             self.out.send(m.encode());
         }
@@ -1819,6 +1834,7 @@ pub(crate) mod tests {
         recovered: u32,
         retries: u32,
         silent: u32,
+        held_back: u32,
         /// The next `acquire` panics.
         broken: bool,
         /// What `displays` lists; empty = no choice.
@@ -2153,6 +2169,9 @@ pub(crate) mod tests {
         }
         fn hold(&self) -> Hold {
             self.desk().hold
+        }
+        fn hold_begins(&mut self) {
+            self.desk().held_back += 1;
         }
         fn caps(&self) -> u32 {
             self.desk().input_caps

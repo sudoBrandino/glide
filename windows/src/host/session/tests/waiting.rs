@@ -71,16 +71,43 @@ fn pictures_and_answers_go_on_while_input_waits() {
     }
     assert!(picture_gap < Duration::from_millis(700) && answer_gap < Duration::from_millis(700), "no picture for {picture_gap:?}, no answer for {answer_gap:?}");
     assert_eq!(desk.desk().input, [pressed(4, true)], "it is held back");
-    // This one is down on the desktop, which would repeat it.
-    v.send(key(4, false));
-    desk.wait("its release", |d| d.input.len() == 2);
-    assert_eq!(desk.desk().input[1], pressed(4, false));
-    assert!(desk.desk().retries >= 5, "and the screen is looked at all the time");
     v.send(ClientMsg::ReleaseAll);
     sent.push(InputEvent::ReleaseAll);
     hold(&desk, false, 0);
     desk.wait("what waited", |d| d.input.last() == Some(&InputEvent::ReleaseAll));
-    assert_eq!(desk.desk().input[2..], sent[..], "all of it, in order");
+    assert_eq!(desk.desk().input[1..], sent[..], "all of it, in order");
+    v.leave();
+}
+
+/// Whatever reached the desktop would look as if the viewer went on using it.
+#[test]
+fn nothing_reaches_the_desktop_while_input_waits() {
+    let desk = Fake::default();
+    let mut v = Viewer::new(&desk, CAP_H264_420);
+    v.config();
+    let down: Vec<_> = (4..24).map(|k| pressed(k, true)).collect();
+    (4..24).for_each(|k| v.send(key(k, true)));
+    desk.wait("the keys", |d| d.input == down && d.retries > 0);
+    assert_eq!(desk.desk().held_back, 0);
+    hold(&desk, true, 0);
+    // Without anything from the viewer.
+    desk.wait("letting go of them", |d| d.held_back == 1);
+    let retries = desk.desk().retries;
+    for k in 4..16 {
+        v.send(key(k, false));
+        thread::sleep(Duration::from_millis(100));
+    }
+    v.send(ClientMsg::ReleaseAll);
+    v.send(ClientMsg::Ping { client_time_us: 1 });
+    v.next(|m| matches!(m, HostMsg::Pong { .. }).then_some(()));
+    {
+        let d = desk.desk();
+        assert_eq!((&d.input, d.held_back, d.retries), (&down, 1, retries));
+    }
+    hold(&desk, false, 0);
+    desk.wait("what waited", |d| d.input.len() == 33 && d.retries > retries);
+    hold(&desk, true, 0);
+    desk.wait("the next time", |d| d.held_back == 2);
     v.leave();
 }
 
@@ -126,6 +153,6 @@ fn what_waited_for_a_desktop_that_is_locked_now_only_lets_go() {
     desk.wait("the releases", |d| d.input.len() == 4);
     v.send(key(6, true));
     desk.wait("the next key", |d| d.input.len() == 5);
-    assert_eq!(desk.desk().input, [pressed(4, true), pressed(4, false), pressed(5, false), pressed(0xE1, false), pressed(6, true)]);
+    assert_eq!(desk.desk().input, [pressed(4, true), pressed(5, false), pressed(4, false), pressed(0xE1, false), pressed(6, true)]);
     v.leave();
 }
