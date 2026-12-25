@@ -177,6 +177,9 @@ jobs:
           python3 tools/glide_streams.py --selftest
           python3 tools/glide_update.py --vectors "$RUNNER_TEMP/l.json"     # §3.11 updates: messages, signed list, versions
           cmp "$RUNNER_TEMP/l.json" docs/update-vectors.json
+          python3 tools/glide_clipboard.py --vectors "$RUNNER_TEMP/c.json"  # §5.1 formatted text: messages, cleaning
+          cmp "$RUNNER_TEMP/c.json" docs/clipboard-vectors.json
+          python3 tools/glide_clipboard.py --selftest
           python3 tools/glide_udp.py --selftest
           python3 tools/glide_update.py --selftest
           python3 tools/mock_host.py --selftest                               # Python reference self-checks

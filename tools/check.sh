@@ -138,6 +138,9 @@ vector_check() {
   python3 tools/glide_update.py --vectors "$t/l.json"
   cmp "$t/l.json" docs/update-vectors.json
   python3 tools/glide_update.py --selftest >/dev/null
+  python3 tools/glide_clipboard.py --vectors "$t/c.json"
+  cmp "$t/c.json" docs/clipboard-vectors.json
+  python3 tools/glide_clipboard.py --selftest >/dev/null
   python3 tools/mock_host.py --selftest >/dev/null
   echo "vectors reproduce the committed files"
 }
