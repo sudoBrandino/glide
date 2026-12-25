@@ -787,6 +787,12 @@ try {
     }
     # Right after the window has come, Space and Enter don't count.
     function Press([string]$Keys) { Start-Sleep -Milliseconds 1300; $null = Probe admin 'set-up-keys', $Keys }
+    # After something else was on the screen. On a PC that was just busy the window can notice late that it is back, and Enter
+    # counts only a moment after that: then somebody has to press it once more, but not more often. Gives the number of times.
+    function Close-Window($Of) {
+        foreach ($n in 1, 2) { Press '$'; if ($Of.WaitForExit(5000)) { return $n } }
+        'it stays open'
+    }
     function Get-Screen { (Probe admin 'on-screen')[0] }
     # A program with the user's ordinary rights shows a desktop of its own for less than a second. Then Windows goes back.
     # `-Busy all`: meanwhile it keeps every processor busy, with the highest priority that it may take. `-Busy pulse`: the same,
@@ -981,8 +987,8 @@ try {
     Check 'a program without rights that shows something for a moment ends set-up' ($r -match 'Something else was on the screen' -and $r -contains 'on the screen: true' -and $c -contains 'covered: true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
     Check 'the field for the code is gone, and nobody is allowed' (-not ($r -match '^Edit') -and -not (Get-Allowed).Count) $r
     if (-not $p.Process.HasExited) { $p.Process.Kill() }
-    Press '$'
-    Check 'then it goes' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5) $w.ExitCode
+    $n = Close-Window $w
+    Check 'then it goes' ($n -is [int] -and $w.ExitCode -eq 5) "$($w.ExitCode), Enter pressed: $n"
 
     # The same, and it tries to keep the window from looking meanwhile. A PC that is only busy ends nothing.
     foreach ($how in 'all', 'pulse') {
@@ -1000,8 +1006,8 @@ try {
         Check "nor can it hide behind a busy PC ($how)" ($r -match 'Something else was on the screen' -and $c -contains 'covered: true' -and $c -contains 'priority: true true' -and $c -match 'busy all the time: true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
         Check 'nobody is allowed then' (-not ($r -match '^Edit') -and -not (Get-Allowed).Count) $r
         if (-not $p.Process.HasExited) { $p.Process.Kill() }
-        Press '$'
-        Check 'then it goes' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5) $w.ExitCode
+        $n = Close-Window $w
+        Check 'then it goes' ($n -is [int] -and $w.ExitCode -eq 5) "$($w.ExitCode), Enter pressed: $n"
     }
     # The thread that looks every 10 ms sees something this short each time. The window itself, which asks every 100 ms, sees
     # it in about one of four tries: so a single one wouldn't show that the thread is there.
@@ -1012,9 +1018,9 @@ try {
         $c = Show-ShortCover -Busy blink
         $r = Wait-Page 'Something else was on the screen' 'covered-blink'
         Check "not even 25 ms stay unseen ($n)" ($r -match 'Something else was on the screen' -and $c -contains 'covered: true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
-        # If it is still open.
-        Press $(if ($r -match 'Something else was on the screen') { '$' } else { '~' })
-        Check 'then it goes' ($w.WaitForExit(15000)) ''
+        # Or it is still open.
+        $times = if ($r -match 'Something else was on the screen') { Close-Window $w } else { Press '~' }
+        Check 'then it goes' ($w.WaitForExit(15000)) "Enter pressed: $times"
     }
     Check 'the window has the priority that no such program can take' (-not ((Get-Log) -match 'real-time priority'))
 
