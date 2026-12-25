@@ -80,7 +80,7 @@ RUNS = {
              "windows/src/packaged.rs", "windows/src/win/packaged.rs", "windows/tests/release-files.ps1", "windows/tests/offered_caps.py"],
 }
 JOBS = {
-    "mac": ["mac"], "rust": ["rust"], "linux": ["linux"], "windows": ["windows"],
+    "mac": ["mac"], "rust": ["rust"], "linux": ["linux", "linux-package"], "windows": ["windows"],
     "exes": ["cross", "windows-release", "cross-update", "update", "planted", "msi"],
     "secure": ["cross-secure", "secure"], "secure_both": ["cross-secure", "secure"], "msix": ["msix"],
 }
