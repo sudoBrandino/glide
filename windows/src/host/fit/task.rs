@@ -1,5 +1,7 @@
 //! A session's `SessionFit` on a thread of its own. The desktop may take seconds to answer; the
 //! picture, input and leaving never wait for that.
+//!
+//! While several displays are shown (PROTOCOL.md §13) none is fitted: `hold`.
 
 use super::keeper::{Keeper, Plan, SessionFit};
 use super::ViewerScreen;
@@ -16,6 +18,7 @@ const FIRST_ANSWER: Duration = Duration::from_secs(1);
 
 enum Say {
     Wish(u8),
+    Hold(bool),
     Screen(ViewerScreen),
     /// Has something to change? `desktop`: no lock screen and no prompt.
     Look { display: Option<u32>, device: Option<String>, fps: u32, desktop: bool },
@@ -31,6 +34,8 @@ struct Answer {
     pref: u8,
     /// How many wishes it knows.
     wishes: u32,
+    /// It knows that no display is to be fitted.
+    held: bool,
     /// Something has to change: capture has to end, then `Go`.
     change: bool,
     /// `Go` is done.
@@ -65,6 +70,10 @@ pub struct FitTask {
     pref: u8,
     wishes: u32,
     known_wishes: u32,
+    /// Since when no display is to be fitted.
+    hold: Option<Instant>,
+    /// The display has its own mode, as far as that can be had.
+    held: bool,
     /// No answer yet that allows a first picture of `wanted`, since then.
     first: bool,
     since: Instant,
@@ -88,6 +97,10 @@ fn serve(mut fit: SessionFit, from: Receiver<Say>, to: Sender<Answer>) {
             Say::Wish(p) => {
                 fit.wish(p);
                 wishes += 1;
+                continue;
+            }
+            Say::Hold(on) => {
+                fit.hold(on);
                 continue;
             }
             Say::Screen(s) => {
@@ -124,7 +137,7 @@ fn serve(mut fit: SessionFit, from: Receiver<Say>, to: Sender<Answer>) {
                 true
             }
         };
-        let a = Answer { pref: fit.pref(), wishes, change: act.is_some(), done, wait: fit.should_wait(), unseen: fit.unseen() };
+        let a = Answer { pref: fit.pref(), wishes, held: fit.held(), change: act.is_some(), done, wait: fit.should_wait(), unseen: fit.unseen() };
         if to.send(a).is_err() {
             return;
         }
@@ -144,6 +157,8 @@ impl FitTask {
             pref: keeper.pref(),
             wishes: 0,
             known_wishes: 0,
+            hold: None,
+            held: false,
             first: true,
             since: Instant::now(),
             wanted: None,
@@ -161,6 +176,17 @@ impl FitTask {
         self.wishes += 1;
         self.new = true;
         let _ = self.say.send(Say::Wish(pref));
+    }
+
+    /// Whether every display is shown now, which none is fitted for. True = those next to the main one may
+    /// start: it has its own mode again, or doesn't get it now. Called all the time.
+    pub fn hold(&mut self, on: bool) -> bool {
+        if on != self.hold.is_some() {
+            (self.hold, self.held, self.new) = (on.then(Instant::now), false, true);
+            let _ = self.say.send(Say::Hold(on));
+        }
+        // A desktop that doesn't answer holds up nothing.
+        self.held || !self.going && self.hold.is_none_or(|t| t.elapsed() >= FIRST_ANSWER)
     }
 
     pub fn viewer_screen(&mut self, s: ViewerScreen) {
@@ -195,6 +221,7 @@ impl FitTask {
             Ok(a) => {
                 self.asked = false;
                 (self.pref, self.known_wishes) = (a.pref, a.wishes);
+                self.held = a.held && !a.change && !a.done && self.hold.is_some();
                 if about_this && self.looked.is_some() {
                     self.first &= a.wait;
                 }
@@ -213,7 +240,7 @@ impl FitTask {
             Err(TryRecvError::Empty) => {}
             // The thread is gone: the display stays as it is.
             Err(TryRecvError::Disconnected) => {
-                (self.first, self.going, self.known_wishes) = (false, false, self.wishes);
+                (self.first, self.going, self.known_wishes, self.held) = (false, false, self.wishes, true);
                 return Step::Nothing;
             }
         }

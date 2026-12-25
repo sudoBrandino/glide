@@ -101,6 +101,11 @@ private func hostPenTests() {
     up.pressure = 0
     check(pen.pen(eraser, at: 4.1) == [.up(up, button: 0), .away(eraser: false), .near(eraser: true), .hovers(eraser)], "host pen: turned around")
     check(pen.pen(.gone, at: 4.2) == [.away(eraser: true)], "host pen: it goes away")
+    // Several displays: one pen for all of them, and news from one that it has left comes too late.
+    check(pen.place(hover, is: nil, new: 3) == .here && pen.place(.gone, is: 3, new: nil) == .here, "host pen: away, it can come anywhere")
+    _ = pen.pen(hover, at: 4.3)
+    check(pen.place(draw, is: 3, new: 3) == .here && pen.place(draw, is: 3, new: nil) == .elsewhere && pen.place(.gone, is: 3, new: nil) == .overtaken, "host pen: on another display")
+    _ = pen.lift()
     // Bit 1 alone counts as both; what is outside is clamped.
     let far = PenState(flags: .touches, x: 7, y: -7, pressure: 5, tiltX: 100, tiltY: -100, rotation: 725)
     let near = PenState(flags: [.inRange, .touches], x: 1, y: 0, pressure: 5, tiltX: 90, tiltY: -90, rotation: 5)

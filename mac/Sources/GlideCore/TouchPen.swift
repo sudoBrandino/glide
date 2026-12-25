@@ -109,6 +109,21 @@ public struct HostPen: Sendable {
     public init() {}
     public var inRange: Bool { now != nil }
 
+    /// Where a message says the pen is, when several displays are sent (§13).
+    public enum Place: Equatable, Sendable {
+        case here
+        /// It was over another display: lift it there first.
+        case elsewhere
+        /// It left a display that it isn't on any more: nothing to do.
+        case overtaken
+    }
+
+    /// `is`: the display of the pen as it is now, `new`: the one a message with `p` is about. nil = the main one.
+    public func place(_ p: PenState, is display: UInt32?, new: UInt32?) -> Place {
+        guard inRange, display != new else { return .here }
+        return p.inRange ? .elsewhere : .overtaken
+    }
+
     public mutating func pen(_ new: PenState, at time: Double) -> [Step] {
         guard new.inRange else { return lift() }
         // Another end of the pen is another tool.

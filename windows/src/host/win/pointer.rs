@@ -10,6 +10,7 @@ use crate::host::input::{to_pixel, PxRect};
 use crate::host::log;
 use crate::host::pointer::{Contacts, PointerDevice};
 use crate::pointer::{Contact, PenState, Phase, PEN_BARREL, PEN_NO_ROTATION, TOUCH_MAX};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{s, w, Error, BOOL};
@@ -91,8 +92,8 @@ impl Drop for Device {
 }
 
 struct Synthetic {
-    /// The captured output in virtual-desktop pixels.
-    output: PxRect,
+    /// The displays that are sent, in virtual-desktop pixels, by their streams' numbers (§13; 0 = the main one).
+    outputs: BTreeMap<u8, PxRect>,
     touch: Option<Device>,
     pen: Option<Device>,
     /// Which finger has which of the touchscreen's numbers.
@@ -164,19 +165,31 @@ fn pen_info(p: &PenState, flags: POINTER_FLAGS, at: POINT) -> POINTER_TYPE_INFO 
     POINTER_TYPE_INFO { r#type: PT_PEN, Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen } }
 }
 
-impl PointerDevice for Synthetic {
-    fn touch(&mut self, frame: &[Contact]) -> Result<(), String> {
-        let desktop = virtual_desktop();
+impl Synthetic {
+    fn new() -> Synthetic {
+        Synthetic { outputs: BTreeMap::new(), touch: None, pen: None, slots: [None; TOUCH_MAX], last_pen: PenState::GONE }
+    }
+
+    /// One frame for one touchscreen, also with fingers on several displays: Windows wants all of a device's
+    /// contacts in every frame.
+    fn touch_frame(&mut self, frame: &[(u8, Contact)], desktop: PxRect) -> Vec<POINTER_TYPE_INFO> {
         let mut infos = Vec::with_capacity(frame.len());
-        for c in frame {
+        for (on, c) in frame {
             let slot = self.slots.iter().position(|s| *s == Some(c.id)).or_else(|| self.slots.iter().position(Option::is_none));
-            let Some(slot) = slot else { continue };
+            let (Some(slot), Some(output)) = (slot, self.outputs.get(on)) else { continue };
             self.slots[slot] = Some(c.id);
-            infos.push(touch_info(c, slot, place(c.x, c.y, self.output, desktop)));
+            infos.push(touch_info(c, slot, place(c.x, c.y, *output, desktop)));
         }
-        for c in frame.iter().filter(|c| c.phase.ends()) {
+        for (_, c) in frame.iter().filter(|(_, c)| c.phase.ends()) {
             self.slots.iter_mut().filter(|s| **s == Some(c.id)).for_each(|s| *s = None);
         }
+        infos
+    }
+}
+
+impl PointerDevice for Synthetic {
+    fn touch(&mut self, frame: &[(u8, Contact)]) -> Result<(), String> {
+        let infos = self.touch_frame(frame, virtual_desktop());
         let device = match &mut self.touch {
             Some(d) => d,
             none => none.insert(Device::new(PT_TOUCH, TOUCH_MAX as u32)?),
@@ -187,8 +200,9 @@ impl PointerDevice for Synthetic {
         })
     }
 
-    fn pen(&mut self, p: &PenState) -> Result<(), String> {
-        let at = place(p.x, p.y, self.output, virtual_desktop());
+    fn pen(&mut self, on: u8, p: &PenState) -> Result<(), String> {
+        let Some(output) = self.outputs.get(&on) else { return Ok(()) };
+        let at = place(p.x, p.y, *output, virtual_desktop());
         let was = std::mem::replace(&mut self.last_pen, *p);
         let device = match &mut self.pen {
             Some(d) => d,
@@ -216,24 +230,26 @@ pub struct Pointers(Arc<Mutex<Inner>>);
 
 impl Pointers {
     pub fn new(output: PxRect) -> Pointers {
-        let device = Synthetic { output, touch: None, pen: None, slots: [None; TOUCH_MAX], last_pen: PenState::GONE };
-        Pointers(Arc::new(Mutex::new(Inner { contacts: Contacts::new(device), repeating: false })))
+        let p = Pointers(Arc::new(Mutex::new(Inner { contacts: Contacts::new(Synthetic::new()), repeating: false })));
+        p.set_output(0, output);
+        p
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn touch(&self, contacts: &[Contact]) -> Result<(), String> {
+    /// `on`: the display's stream, whose place `set_output` told.
+    pub fn touch(&self, on: u8, contacts: &[Contact]) -> Result<(), String> {
         let mut i = self.lock();
-        i.contacts.touch(contacts, Instant::now())?;
+        i.contacts.touch(on, contacts, Instant::now())?;
         self.repeat(&mut i);
         Ok(())
     }
 
-    pub fn pen(&self, p: &PenState) -> Result<(), String> {
+    pub fn pen(&self, on: u8, p: &PenState) -> Result<(), String> {
         let mut i = self.lock();
-        i.contacts.pen(p, Instant::now())?;
+        i.contacts.pen(on, p, Instant::now())?;
         self.repeat(&mut i);
         Ok(())
     }
@@ -242,13 +258,21 @@ impl Pointers {
         self.lock().contacts.release_all()
     }
 
-    /// Another display: what is down stays behind on the old one.
-    pub fn set_output(&self, output: PxRect) {
+    /// Where the display of this stream is now. In another place: what is down stays behind in the old one.
+    pub fn set_output(&self, on: u8, output: PxRect) {
         let mut i = self.lock();
-        if i.contacts.device.output != output {
-            let _ = i.contacts.release_all();
-            i.contacts.device.output = output;
+        if i.contacts.device.outputs.get(&on) != Some(&output) {
+            let _ = i.contacts.leave(on);
+            i.contacts.device.outputs.insert(on, output);
         }
+    }
+
+    /// The display of this stream isn't sent any more.
+    pub fn leave(&self, on: u8) -> Result<(), String> {
+        let mut i = self.lock();
+        let r = i.contacts.leave(on);
+        i.contacts.device.outputs.remove(&on);
+        r
     }
 
     fn repeat(&self, i: &mut Inner) {
@@ -285,6 +309,29 @@ mod tests {
         let desktop = PxRect { left: -1920, top: 0, right: 2560, bottom: 1440 };
         let p = |x, y| (place(x, y, second, desktop).x, place(x, y, second, desktop).y);
         assert_eq!((p(0.0, 0.0), p(0.5, 0.5), p(1.0, 1.0)), ((0, 100), (960, 640), (1919, 1179)));
+    }
+
+    /// The main display, one left of it and one above: the virtual desktop begins at (-1920, -1080).
+    #[test]
+    fn fingers_on_several_displays_in_one_frame() {
+        let mut s = Synthetic::new();
+        let desktop = PxRect { left: -1920, top: -1080, right: 2560, bottom: 1440 };
+        s.outputs.insert(0, PxRect { left: 0, top: 0, right: 2560, bottom: 1440 });
+        s.outputs.insert(1, PxRect { left: -1920, top: 100, right: 0, bottom: 1180 });
+        s.outputs.insert(2, PxRect { left: 300, top: -1080, right: 2220, bottom: 0 });
+        let c = |on, id, phase, x, y| (on, Contact { id, phase, x, y, pressure: 0 });
+        let mut frame = |f: &[(u8, Contact)]| -> Vec<(u32, i32, i32)> {
+            // SAFETY: `touch_info` fills in the touch part.
+            s.touch_frame(f, desktop).iter().map(|i| unsafe { i.Anonymous.touchInfo.pointerInfo }).map(|i| (i.pointerId, i.ptPixelLocation.x, i.ptPixelLocation.y)).collect()
+        };
+        use Phase::*;
+        let seen = frame(&[c(0, 5, Down, 0.0, 0.0), c(1, 6, Down, 0.0, 0.0), c(2, 7, Down, 0.0, 1.0)]);
+        assert_eq!(seen, [(0, 1920, 1080), (1, 0, 1180), (2, 2220, 1079)]);
+        // A display that isn't sent has no place for one.
+        assert!(frame(&[c(3, 8, Down, 0.5, 0.5)]).is_empty());
+        let seen = frame(&[c(2, 7, Moved, 0.5, 0.0), c(1, 6, Up, 1.0, 1.0)]);
+        assert_eq!(seen, [(2, 3180, 0), (1, 1919, 2259)]);
+        assert_eq!(s.slots[..4], [Some(5), None, Some(7), None]);
     }
 
     #[test]

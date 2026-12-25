@@ -167,6 +167,9 @@ jobs:
           python3 tools/glide_away.py --vectors "$RUNNER_TEMP/a.json"        # AWAY_PROTOCOL.md: reaching a computer from anywhere
           cmp "$RUNNER_TEMP/a.json" docs/away-vectors.json
           python3 tools/glide_away.py --selftest
+          python3 tools/glide_streams.py --vectors "$RUNNER_TEMP/m.json"     # §13 several displays at once
+          cmp "$RUNNER_TEMP/m.json" docs/stream-vectors.json
+          python3 tools/glide_streams.py --selftest
           python3 tools/glide_udp.py --selftest
           python3 tools/mock_host.py --selftest                               # Python reference self-checks
       - name: Installers and packaging (shellcheck, parse the PowerShell, well-formed XML)

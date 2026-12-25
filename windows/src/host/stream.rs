@@ -106,8 +106,21 @@ pub enum Action {
     Udp(super::udp::FromViewer),
     /// The viewer's meeting point (§3.9).
     AwayServer(crate::protocol::AwayServer),
+    /// Every display at once (§13); only from a viewer that got `StreamCaps`, otherwise it is ignored.
+    Stream(StreamAction),
     /// Valid but unused here (not negotiated or not implemented); logged at most once per type.
     Ignore(&'static str),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamAction {
+    /// `view_w` as in `ViewSize`; None = the display's own size.
+    Open { stream: u8, display: u32, view_w: Option<u32> },
+    Close(u8),
+    /// The user works on this one.
+    Focus(u8),
+    /// For one of the extra streams: a pointer move, `ViewSize`, `RequestKeyframe` or `Udp`.
+    Data(u8, Box<Action>),
 }
 
 /// Decodes one plaintext from an authenticated viewer. Err = malformed or invalid input: the
@@ -115,6 +128,16 @@ pub enum Action {
 pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
     if let Some(m) = super::udp::FromViewer::decode(pt) {
         return m.map(Action::Udp);
+    }
+    if crate::streams::is_ours(pt) {
+        use crate::streams::{From, Msg};
+        return Ok(Action::Stream(match Msg::decode(pt, From::Viewer) {
+            Some(Msg::Open { stream, display, view_w, view_h }) => StreamAction::Open { stream, display, view_w: super::video::clamp_view(view_w, view_h).map(|v| v.0) },
+            Some(Msg::Close { stream }) => StreamAction::Close(stream),
+            Some(Msg::Focus { stream }) => StreamAction::Focus(stream),
+            Some(Msg::Data { stream, inner }) => StreamAction::Data(stream, Box::new(dispatch(inner)?)),
+            _ => return Err("a message about a stream that doesn't parse or isn't allowed there".into()),
+        }));
     }
     let m = ClientMsg::decode(pt).map_err(|e| e.to_string())?;
     let finite = |v: f32, max: f32| v.is_finite() && v.abs() <= max;

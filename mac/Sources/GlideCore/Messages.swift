@@ -35,6 +35,8 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let files = CodecCaps(rawValue: 1 << 11)
     /// Display selection: DisplayList / DisplayChanged / SelectDisplay (§3.5).
     public static let displays = CodecCaps(rawValue: 1 << 13)
+    /// Every display at once (§13). Means nothing without `displays`.
+    public static let streams = CodecCaps(rawValue: 1 << 29)
     /// Input extensions: the viewer understands InputCaps and sends §3.6 messages.
     public static let inputExt = CodecCaps(rawValue: 1 << 12)
     /// Security-key forwarding (§7): the viewer understands SkCaps and the channel messages.
@@ -570,6 +572,8 @@ public enum ClientMessage {
     case folder(FolderMessage)
     /// §15 (0xF6), in the place of `hello`: only the host's files, without the screen.
     case filesHello(version: UInt16, flags: UInt32, name: String)
+    /// §13 (0xE8–0xEF), only to a host that sent StreamCaps.
+    case stream(StreamMessage)
 
     public var encoded: Data {
         switch self {
@@ -586,6 +590,7 @@ public enum ClientMessage {
             var w = ByteWriter(capacity: 9 + min(name.utf8.count, Int(UInt16.max)))
             w.u8(0xF6); w.u16(version); w.u32(flags); w.str(name)
             return w.data
+        case let .stream(m): return m.encoded
         case let .clipboard(c):
             var w = ByteWriter(capacity: 1 + c.encodedSize)
             w.u8(0x50); c.write(&w)
@@ -693,6 +698,7 @@ public enum ClientMessage {
         case 0xD8...0xDD: return .pad(try PadMessage.decode(d))
         case 0xF0...0xF5: return .folder(try FolderMessage.read(type: t, &r))
         case 0xF6: return .filesHello(version: try r.u16(), flags: try r.u32(), name: try r.str())
+        case StreamMessage.types: return .stream(try StreamMessage.decode(d, from: .viewer))
         case 0x80: return .latencyEnable(flags: try r.u8())
         case 0x82:
             let n = try r.u16(), f = try r.u8()
@@ -891,6 +897,8 @@ public enum HostMessage {
     case udp(UdpPathMessage)
     /// §15 (0xF1, 0xF3): answers to the viewer that looks through this host's files.
     case folder(FolderMessage)
+    /// §13 (0xE8–0xEF), only to viewers with caps bits 13 and 29.
+    case stream(StreamMessage)
 
     public var encoded: Data {
         switch self {
@@ -918,6 +926,8 @@ public enum HostMessage {
         case let .udp(m):
             return m.encoded
         case let .folder(m):
+            return m.encoded
+        case let .stream(m):
             return m.encoded
         case let .cursorPos(x, y, vis):
             var w = ByteWriter(capacity: 10); w.u8(0x41); w.f32(x); w.f32(y); w.u8(vis ? 1 : 0); return w.data
@@ -1011,6 +1021,7 @@ public enum HostMessage {
         case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d))
         case 0xD8...0xDD: return .pad(try PadMessage.decode(d))
         case 0xF0...0xF5: return .folder(try FolderMessage.read(type: t, &r))
+        case StreamMessage.types: return .stream(try StreamMessage.decode(d, from: .host))
         case 0x81: return .frameTiming(try FrameTiming.read(&r))
         case 0x05: return .displayInfo(preference: try r.u8(), modeW: try r.u16(), modeH: try r.u16(), hidpi: try r.u8() != 0)
         case 0x06:

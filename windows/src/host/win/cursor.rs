@@ -10,6 +10,9 @@
 //! waiting for that first update). DXGI positions are coalesced to one CursorPos per
 //! `POS_INTERVAL` (a newer position replaces one not yet sent), so a fast mouse on a high
 //! refresh-rate display doesn't flood the connection.
+//!
+//! While the viewer has several displays at once (PROTOCOL.md §13), each duplication would report
+//! its part of the pointer on a thread of its own: this one then polls instead, for all of them.
 
 use crate::host::input::{normalize, PxRect};
 use crate::host::log;
@@ -35,6 +38,16 @@ pub struct CursorShared {
     pub scale_bits: AtomicU32,
     dxgi: Mutex<DxgiPointer>,
     wake: Condvar,
+    others: Mutex<Others>,
+}
+
+/// The displays sent next to `output`.
+#[derive(Default)]
+struct Others {
+    /// `output` itself isn't sent.
+    alone: bool,
+    /// Stream, place, and scale as in `scale_bits`.
+    at: Vec<(u8, PxRect, u32)>,
 }
 
 /// Pointer updates from Desktop Duplication, not yet sent.
@@ -53,7 +66,17 @@ struct DxgiPointer {
 
 impl CursorShared {
     pub fn new(output: PxRect) -> CursorShared {
-        CursorShared { output: Mutex::new(output), scale_bits: AtomicU32::new(1.0f32.to_bits()), dxgi: Mutex::default(), wake: Condvar::new() }
+        CursorShared { output: Mutex::new(output), scale_bits: AtomicU32::new(1.0f32.to_bits()), dxgi: Mutex::default(), wake: Condvar::new(), others: Mutex::default() }
+    }
+
+    /// Stream, place and scale of the display that (`x`, `y`) is on. On none: the main one, and it isn't there.
+    fn at(&self, x: i32, y: i32) -> (u8, PxRect, u32, bool) {
+        let o = self.others.lock().unwrap();
+        let main = (0, *self.output.lock().unwrap(), self.scale_bits.load(Ordering::SeqCst));
+        let mut all = o.at.iter().copied().chain((!o.alone).then_some(main));
+        let found = all.find(|(_, r, _)| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y));
+        let (stream, rect, scale) = found.unwrap_or(main);
+        (stream, rect, scale, found.is_some())
     }
 
     /// Desktop Duplication reports the pointer from now on (true) or no longer does (false).
@@ -118,7 +141,7 @@ struct Viewer {
     cache: HashMap<(ShapeKey, u32), u32>,
     next_id: u32,
     last_shape: Option<(ShapeKey, u32)>,
-    last_pos: Option<(f32, f32, bool)>,
+    last_pos: Option<(u8, f32, f32, bool)>,
     /// When the last CursorPos was sent.
     last_pos_at: Option<Instant>,
 }
@@ -151,16 +174,18 @@ impl Viewer {
     }
 
     /// Sends the position (virtual-desktop pixels) if it changed. Err = the connection is gone.
-    fn pos(&mut self, x: i32, y: i32, showing: bool, out: PxRect) -> Result<(), ()> {
+    /// It is on the display of `stream`.
+    fn pos(&mut self, x: i32, y: i32, showing: bool, stream: u8, out: PxRect) -> Result<(), ()> {
         let (nx, ny, inside) = normalize(x, y, out);
         let visible = showing && inside;
-        let pos = (nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0), visible);
+        let pos = (stream, nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0), visible);
         if self.last_pos == Some(pos) {
             return Ok(());
         }
         self.last_pos = Some(pos);
         self.last_pos_at = Some(Instant::now());
-        self.tx.send_plaintext(&HostMsg::CursorPos { x: pos.0, y: pos.1, visible }.encode()).map_err(|_| ())
+        let m = HostMsg::CursorPos { x: pos.1, y: pos.2, visible }.encode();
+        self.tx.send_plaintext(&if stream == 0 { m } else { crate::streams::wrap(stream, &m) }).map_err(|_| ())
     }
 
     /// One GetCursorInfo poll. Err = the connection is gone.
@@ -169,14 +194,13 @@ impl Viewer {
         if unsafe { GetCursorInfo(&mut ci) }.is_err() {
             return Ok(()); // secure desktop: no cursor information
         }
-        let out = *shared.output.lock().unwrap();
+        let (stream, out, scale_bits, on_one) = shared.at(ci.ptScreenPos.x, ci.ptScreenPos.y);
         let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
         if showing {
-            let scale_bits = shared.scale_bits.load(Ordering::SeqCst);
             let h = ci.hCursor;
             self.shape(ShapeKey::Handle(h.0 as isize), scale_bits, || unsafe { extract(h) })?;
         }
-        self.pos(ci.ptScreenPos.x, ci.ptScreenPos.y, showing, out)
+        self.pos(ci.ptScreenPos.x, ci.ptScreenPos.y, showing && on_one, stream, out)
     }
 }
 
@@ -202,6 +226,10 @@ impl CursorTask for Cursor {
     fn set_scale(&self, scale: f32) {
         self.shared.scale_bits.store(scale.to_bits(), Ordering::SeqCst);
     }
+    fn set_others(&self, main: bool, others: Vec<(u8, OutputInfo, f32)>) {
+        *self.shared.others.lock().unwrap() = Others { alone: !main, at: others.into_iter().map(|(s, o, scale)| (s, o.rect, scale.to_bits())).collect() };
+        self.shared.wake.notify_all();
+    }
 }
 
 impl Drop for Cursor {
@@ -219,10 +247,11 @@ fn run(tx: Sender, shared: Arc<CursorShared>) {
     let mut dxgi_shape: Option<(ShapeKey, CursorImage)> = None;
     let mut last_xy = (0, 0);
     while !v.tx.is_closed() {
-        let (active, seen, pos, shape) = {
+        let (active, several, seen, pos, shape) = {
+            let several = !shared.others.lock().unwrap().at.is_empty();
             let mut d = shared.dxgi.lock().unwrap();
             // DXGI active but no update yet: GetCursorInfo meanwhile, every DXGI_IDLE (below).
-            let timeout = if d.active { DXGI_IDLE } else { POLL };
+            let timeout = if d.active && !several { DXGI_IDLE } else { POLL };
             if !d.stop && d.pos.is_none() && d.shape.is_none() {
                 d = shared.wake.wait_timeout(d, timeout).unwrap().0;
             }
@@ -239,13 +268,18 @@ fn run(tx: Sender, shared: Arc<CursorShared>) {
             if d.stop {
                 break;
             }
-            (d.active, d.seen, d.pos.take(), d.shape.take())
+            (d.active && !several, several, d.seen, d.pos.take(), d.shape.take())
         };
         if v.tx.is_closed() {
             break;
         }
         let r = if !active || !seen {
-            dxgi_shape = None;
+            dxgi_shape = match shape {
+                // For when there is one display again.
+                Some(img) if several => Some((image_key(&img), img)),
+                _ if several => dxgi_shape,
+                _ => None,
+            };
             v.poll(&shared)
         } else {
             (|| {
@@ -263,7 +297,7 @@ fn run(tx: Sender, shared: Arc<CursorShared>) {
                     }
                     let out = *shared.output.lock().unwrap();
                     // Hidden: DXGI's position may be stale; keep the last one.
-                    v.pos(last_xy.0, last_xy.1, showing, out)?;
+                    v.pos(last_xy.0, last_xy.1, showing, 0, out)?;
                 }
                 Ok(())
             })()
