@@ -174,7 +174,7 @@ func registryChecks() {
 }
 
 /// Clipboard sync (PROTOCOL.md §5): wire format, line endings, echo suppression.
-func clipboardTests() throws {
+func clipboardTests(vectorsDir: URL) throws {
     print("clipboard:")
     // Reference bytes from PROTOCOL.md §5 (also checked by the Rust tests and mock_host.py --selftest).
     let textMsg = ClientMessage.clipboard(ClipboardData(seq: 1, text: "hi\n"))
@@ -192,6 +192,8 @@ func clipboardTests() throws {
           && ClipboardData.capsSwitch == 8 && CodecCaps.clipboardSwitch.rawValue == 0x100_0000, "ClipboardSwitch reference bytes")
     if case let .clipboardSwitch(on) = try ClientMessage.decode(Data([0x52, 7])) { check(on == 7, "ClipboardSwitch: an unknown value arrives, to be ignored") }
     else { check(false, "ClipboardSwitch decode") }
+
+    try formattedTests(vectorsDir: vectorsDir)
 
     // Round trips.
     let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3])
@@ -259,12 +261,70 @@ func clipboardTests() throws {
     g.didApply(hash: h2, marker: 14)
     g.recheck()
     check(!g.changed(marker: 14), "guard: recheck never echoes our own write")
+    // The same text with a new look is news once (§5.1).
+    var l = ClipboardEchoGuard()
+    check(l.shouldSend(hash: 1, marker: 5) && l.shouldSend(hash: 1, look: 7, marker: 6) && !l.shouldSend(hash: 1, look: 7, marker: 7)
+          && l.shouldSend(hash: 1, look: 8, marker: 8) && !l.shouldSend(hash: 1, marker: 9), "guard: a new look of the same text is sent once")
+    check(!l.shouldApply(hash: 1, formatted: true, marker: 8), "guard: what is there is formatted as well")
+    l.didApply(hash: 2, formatted: true, marker: 10)
+    check(!l.shouldSend(hash: 2, look: 9, marker: 11) && !l.shouldSend(hash: 2, marker: 12), "guard: received formatted text is never sent back")
+    l.didApply(hash: 3, marker: 13)
+    check(!l.shouldApply(hash: 3, marker: 13) && l.shouldApply(hash: 3, formatted: true, marker: 13), "guard: the look of what is there is applied")
     // Privacy-aware hashes: concealed, ordinary and clear snapshots never collide.
     let plain = ClipboardData(text: "two"), hidden = ClipboardData(text: "two", privacy: .concealed), clear = ClipboardData(privacy: .clear)
     let hashes = Set([plain, hidden, clear].compactMap(ClipboardEchoGuard.hash))
     check(hashes.count == 3, "hash distinguishes concealed, ordinary and clear")
     check(PasteboardContent.concealed(.text("two")).hash == ClipboardEchoGuard.hash(hidden)
           && PasteboardContent.clear.hash == ClipboardEchoGuard.hash(clear), "pasteboard and wire hashes agree")
+}
+
+/// Formatted text (PROTOCOL.md §5.1): docs/clipboard-vectors.json, made by tools/glide_clipboard.py.
+private func formattedTests(vectorsDir: URL) throws {
+    let v = try JSONSerialization.jsonObject(with: Data(contentsOf: vectorsDir.appendingPathComponent("clipboard-vectors.json"))) as? [String: Any] ?? [:]
+    let formats = ClipboardData.capsText | ClipboardData.capsPNG | ClipboardData.capsFormatted
+    check(HostMessage.clipboardCaps(formats: formats | ClipboardData.capsPrivacy | ClipboardData.capsSwitch, maxBytes: UInt32(ClipboardData.maxBytes)).encoded.hex == v["caps"] as? String
+          && ClientMessage.clipboardTakes(formats: formats).encoded.hex == v["takes"] as? String, "formatted text: ClipboardCaps and ClipboardTakes")
+    let c = ClipboardData(seq: 1, text: "hi", png: Data([0x89]) + Data("PNG".utf8), html: "<b>hi</b>", rtf: Data("{\\rtf1 \\b hi}".utf8))
+    check(ClientMessage.clipboard(c).encoded.hex == v["formatted"] as? String && c.payloadBytes == 28, "formatted text: Clipboard")
+    if case let .clipboard(d) = try HostMessage.decode(HostMessage.clipboard(c).encoded) { check(d == c, "formatted text: roundtrip") } else { check(false, "formatted text: decode") }
+    if case let .clipboardTakes(f) = try ClientMessage.decode(ClientMessage.clipboardTakes(formats: 0x33).encoded) { check(f == 0x33, "ClipboardTakes roundtrip") }
+    else { check(false, "ClipboardTakes decode") }
+    var bad = 0, count = 0
+    for kind in ["html", "rtf"] {
+        for one in v[kind] as? [[String: Any]] ?? [] {
+            guard let s = one["in"] as? String else { bad += 1; continue }
+            let clean = { (s: String) -> String? in
+                if kind == "html" { return ClipboardFormatted.cleanHTML(s) }
+                return ClipboardFormatted.cleanRTF(Data(s.unicodeScalars.map { UInt8($0.value) })).map { String(decoding: $0, as: UTF8.self) }
+            }
+            let got = clean(s)
+            count += 1
+            if got != one["out"] as? String || got.map({ clean($0) != $0 }) ?? false { bad += 1; print("    \(kind): \(s)") }
+        }
+    }
+    for one in v["utf8"] as? [[String: String]] ?? [] {
+        count += 1
+        if Data(hex: one["in"] ?? "").map(ClipboardFormatted.utf8) != one["out"] { bad += 1; print("    utf8: \(one)") }
+    }
+    check(count > 600 && bad == 0, "formatted text: \(count) cleaned as in the reference")
+    var evil = c
+    evil.html = "<img src=http://x/><b onclick=x>hi</b><script>x</script>"
+    check(evil.cleaned.html == "<b>hi</b>" && evil.cleaned.rtf != nil, "formatted text is cleaned when it comes")
+    evil.privacy = .concealed
+    check(!evil.cleaned.isFormatted && evil.cleaned.text == "hi", "never of a secret")
+    evil.privacy = .ordinary; evil.text = nil
+    check(!evil.cleaned.isFormatted, "and never without its text")
+    // Too large: the picture goes first, then the RTF, then the HTML.
+    let f = FormattedText(text: "0123456789", html: Data("<b>0123456789</b>".utf8), rtf: Data("{\\rtf1 \\b 0123456789}".utf8), png: Data([1, 2, 3]))
+    let parts = { (max: Int, formats: UInt32) -> [Bool] in
+        let c = f.message(seq: 1, maxBytes: max, formats: formats) { _ in true }
+        return [c.html != nil, c.rtf != nil, c.png != nil]
+    }
+    let all = ClipboardData.capsFormatted
+    check(parts(51, all) == [true, true, true] && parts(50, all) == [true, true, false] && parts(47, all) == [true, false, false] && parts(26, all) == [false, false, false]
+          && parts(51, ClipboardData.capsRTF) == [false, true, true] && parts(51, 0) == [false, false, false], "formatted text: what is too large is left out in order")
+    check(FormattedText.isWanted("a", formats: ClipboardData.capsHTML) && !FormattedText.isWanted("a", formats: 3)
+          && !FormattedText.isWanted(String(repeating: "a", count: FormattedText.maxText + 1), formats: all), "formatted text: when it is asked for")
 }
 
 /// NSPasteboard read/write rules on a private named pasteboard (never the user's general one).
@@ -363,6 +423,20 @@ func pasteboardTests() {
     check(ClipboardPasteboard.read(pb, syncConcealed: true) == .concealed(.text("marked")), "concealed content sent when syncConcealed")
     pb.clearContents()
     check(ClipboardPasteboard.read(pb) == .clear, "empty pasteboard -> explicit clear")
+
+    // Formatted text (§5.1): only if the other computer takes it, and never of a secret.
+    let look = ClipboardData(seq: 1, text: "é", html: "<b>é</b>", rtf: Data("{\\rtf1 \\b x}".utf8))
+    guard case let .success((ready, _)) = ClipboardPasteboard.prepare(look) else { return check(false, "prepare formatted text") }
+    ClipboardPasteboard.write(ready, tiff: nil, to: pb)
+    check(ClipboardPasteboard.read(pb) == .text("é"), "formatted text: only the text for an older Glide")
+    let rich = ClipboardPasteboard.read(pb, formats: ClipboardData.capsFormatted)
+    check(rich?.look != nil && rich?.needsConversion == true && rich?.hash == ClipboardEchoGuard.hash(look), "formatted text read")
+    if case let .success(c)? = rich?.message(seq: 1, maxBytes: ClipboardData.maxBytes, formats: ClipboardData.capsFormatted) { check(c == look, "formatted text: there and back") }
+    else { check(false, "formatted text: there and back") }
+    if let html = pb.data(forType: .html), let s = NSAttributedString(html: html, documentAttributes: nil) { check(s.string.contains("é"), "formatted text: umlauts for other apps") }
+    else { check(false, "formatted text: HTML") }
+    pb.clearContents(); pb.setString("hunter2", forType: .string); pb.setData(Data("<b>hunter2</b>".utf8), forType: .html); pb.setData(Data(), forType: ClipboardPasteboard.concealedType)
+    check(ClipboardPasteboard.read(pb, syncConcealed: true, formats: ClipboardData.capsFormatted) == .concealed(.text("hunter2")), "a secret is never formatted")
 
     // Files copied in Finder (§6.7): only when the viewer can paste them.
     let copiedURLs = [URL(fileURLWithPath: "/tmp/a.txt"), URL(fileURLWithPath: "/tmp/Folder", isDirectory: true)]
@@ -627,8 +701,10 @@ do { try latencyTests() } catch { failures += 1; print("  FAIL latency threw \(e
 policyChecks()
 registryChecks()
 trackerChecks()
-
-do { try clipboardTests() } catch { failures += 1; print("  FAIL clipboard threw \(error)") }
+do {
+    let vpath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json"
+    try clipboardTests(vectorsDir: URL(fileURLWithPath: vpath).deletingLastPathComponent())
+} catch { failures += 1; print("  FAIL clipboard threw \(error)") }
 pasteboardTests()
 do { try audioTests() } catch { failures += 1; print("  FAIL audio threw \(error)") }
 do {

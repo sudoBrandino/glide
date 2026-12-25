@@ -10,14 +10,15 @@
 
 use super::files::{listed, FILE_LISTS};
 use super::wl::{connect, take_arrived, wait, wait_until, Wake};
-use crate::clipboard::{png_trim, to_wire_text, LocalClip};
+use crate::clipboard::{png_trim, to_wire_text, Formatted, LocalClip};
+use crate::formatted::{html_document, to_utf8, FORMATTED_MAX};
 use crate::host::clipboard::{Apply, ClipSync};
 use crate::host::files::OnClipboard;
 use crate::host::log;
 use crate::host::session::ClipboardTask;
 use crate::linux::promised::{uri_list, Promised};
 use crate::paste::{Paste, ThreadWaiter};
-use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES, CLIP_CAPS_HTML, CLIP_CAPS_PNG, CLIP_CAPS_RTF};
 use std::io::{PipeReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
@@ -37,6 +38,9 @@ use wayland_protocols::ext::data_control::v1::client::{
 /// Text, best first.
 pub const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub const PNG: &str = "image/png";
+/// The text formatted (§5.1).
+const HTML: &str = "text/html";
+const RTF: [&str; 2] = ["text/rtf", "application/rtf"];
 /// Password managers mark secrets with it (value `secret`), and clipboard histories skip those.
 /// The type alone counts, whatever its value: when in doubt, it is a secret.
 pub const SECRET: &str = "x-kde-passwordManagerHint";
@@ -91,6 +95,8 @@ const RETRY: Duration = Duration::from_secs(1);
 const IDLE: Duration = Duration::from_secs(60);
 /// The app that content was copied in has to hand it over within this time.
 pub const READ_LIMIT: Duration = Duration::from_secs(5);
+/// The same for everything that comes next to the text (§5.1). Without it only the text is sent.
+const FORMATTED_LIMIT: Duration = Duration::from_secs(1);
 /// How long `Look::done` waits: such an app may be read from.
 const LOOK_LIMIT: Duration = Duration::from_secs(6);
 /// The longest list of files, in bytes.
@@ -279,6 +285,8 @@ impl Drop for Clipboard {
 pub struct Copied {
     text: Option<Arc<[u8]>>,
     png: Option<Arc<[u8]>>,
+    html: Option<Arc<[u8]>>,
+    rtf: Option<Arc<[u8]>>,
     files: Option<Files>,
 }
 
@@ -306,6 +314,8 @@ impl Copied {
     pub fn get(&self, mime: &str) -> Content {
         let c = match mime {
             PNG => self.png.clone(),
+            HTML => self.html.clone(),
+            m if RTF.contains(&m) => self.rtf.clone(),
             SECRET => Some(Arc::from(&b"secret"[..])),
             m if TEXT.contains(&m) => self.text.clone(),
             m if FILE_LISTS.contains(&m) => {
@@ -560,11 +570,17 @@ fn apply(board: &mut dyn Board, sync: &mut ClipSync, d: ClipboardData, privacy: 
             board.clear()?;
             sync.applied(marker(board));
         }
-        Apply::Set { text, png, concealed } => {
+        Apply::Set { text, png, html, rtf, concealed } => {
             let n = next_own();
             let mut types = vec![format!("{OWN}{n}")];
             if text.is_some() {
                 types.extend(TEXT.map(String::from));
+            }
+            if html.is_some() {
+                types.push(HTML.into());
+            }
+            if rtf.is_some() {
+                types.extend(RTF.map(String::from));
             }
             if png.is_some() {
                 types.push(PNG.into());
@@ -572,7 +588,13 @@ fn apply(board: &mut dyn Board, sync: &mut ClipSync, d: ClipboardData, privacy: 
             if concealed {
                 types.push(SECRET.into());
             }
-            let copied = Copied { text: text.map(|t| Arc::from(t.into_bytes())), png: png.map(Arc::from), files: None };
+            let copied = Copied {
+                text: text.map(|t| Arc::from(t.into_bytes())),
+                png: png.map(Arc::from),
+                html: html.map(|h| Arc::from(html_document(&h).into_bytes())),
+                rtf: rtf.map(Arc::from),
+                files: None,
+            };
             board.set(types, copied, concealed)?;
             sync.applied(n | OWN_MARKER);
         }
@@ -631,7 +653,12 @@ fn changed(board: &dyn Board, shared: &Shared, sync: &mut ClipSync) -> Result<()
         let clip = match mime {
             _ if bytes.is_empty() => continue,
             PNG => LocalClip::Png(png_trim(&bytes).to_vec()),
-            _ => LocalClip::Text(to_wire_text(&String::from_utf8_lossy(&bytes))),
+            _ => {
+                let text = to_wire_text(&String::from_utf8_lossy(&bytes));
+                // A secret is never sent formatted (§5.1), so that isn't even read.
+                let formats = if concealed { 0 } else { sync.takes().load(Ordering::SeqCst) };
+                formatted(board, &types, text, formats, &shared.ended)?
+            }
         };
         shared.apply_sharing(sync);
         sync.local(clip, concealed, marker);
@@ -639,6 +666,27 @@ fn changed(board: &dyn Board, shared: &Shared, sync: &mut ClipSync) -> Result<()
     }
     sync.unsent();
     Ok(())
+}
+
+/// The text with what else the app offers of the same, of the kinds in `formats` (CLIP_CAPS_*).
+fn formatted(board: &dyn Board, types: &[String], text: String, formats: u32, ended: &AtomicBool) -> Result<LocalClip, String> {
+    let mut f = Formatted { text, ..Default::default() };
+    if !Formatted::wanted(&f.text, formats) {
+        return Ok(LocalClip::Text(f.text));
+    }
+    let until = Instant::now() + FORMATTED_LIMIT;
+    // What is too long or doesn't come in time is left out. Err = the desktop is gone.
+    let get = |kind: u32, names: &[&str], max: usize| -> Result<Option<Vec<u8>>, String> {
+        let Some(mime) = names.iter().find(|n| formats & kind != 0 && types.iter().any(|t| t == *n)) else { return Ok(None) };
+        let bytes = read(board.ask(mime)?, max + 1, until.saturating_duration_since(Instant::now()), ended);
+        Ok(bytes.ok().filter(|b| !b.is_empty() && b.len() <= max))
+    };
+    f.html = get(CLIP_CAPS_HTML, &[HTML], CLIPBOARD_MAX_BYTES)?.map(|b| to_utf8(&b));
+    f.rtf = get(CLIP_CAPS_RTF, &RTF, CLIPBOARD_MAX_BYTES)?;
+    if f.html.is_some() || f.rtf.is_some() {
+        f.png = get(CLIP_CAPS_PNG, &[PNG], FORMATTED_MAX)?.map(|b| png_trim(&b).to_vec());
+    }
+    Ok(f.into())
 }
 
 /// The files in a list that an app hands over, copied or dropped. A list that is too long is refused
@@ -862,6 +910,102 @@ mod tests {
             let cleared = matches!(&got[..], [HostMsg::ClipboardWithPrivacy(_, ClipboardPrivacy::Clear)]);
             assert_eq!((cleared, got.len()), (secret, if locked && !secret { 0 } else { 1 }), "{locked} {secret}: {got:?}");
         }
+    }
+
+    /// An app's clipboard: what it offers, and what Glide puts there.
+    #[derive(Default)]
+    struct App(Vec<(&'static str, Vec<u8>)>, Option<(Vec<String>, Copied)>, Mutex<Vec<String>>);
+
+    impl Board for App {
+        fn changes(&self) -> u64 {
+            2
+        }
+        fn types(&self) -> Option<Vec<String>> {
+            Some(self.0.iter().map(|t| t.0.into()).collect())
+        }
+        fn ask(&self, mime: &str) -> Result<PipeReader, String> {
+            self.2.lock().unwrap().push(mime.into());
+            let (r, w) = std::io::pipe().unwrap();
+            let data = self.0.iter().find(|t| t.0 == mime).unwrap().1.clone();
+            paste(Box::new(move || data.into()), w.into(), &Arc::default(), |_| ());
+            Ok(r)
+        }
+        fn clear(&mut self) -> Result<(), String> {
+            panic!("nobody asked")
+        }
+        fn set(&mut self, types: Vec<String>, c: Copied, _: bool) -> Result<(), String> {
+            self.1 = Some((types, c));
+            Ok(())
+        }
+        fn stays(&self) -> bool {
+            false
+        }
+        fn arrived(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn wait(&mut self, _: &Wake) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// §5.1.
+    #[test]
+    fn formatted_text_goes_both_ways() {
+        use crate::host::clipboard::{tests::Peer, viewer_takes};
+        let utf16: Vec<u8> = "\u{feff}<b>hi</b>".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let png = crate::clipboard::rgba_to_png(&crate::clipboard::Rgba { w: 1, h: 1, px: vec![0; 4] }).unwrap();
+        let offers = |more: &[(&'static str, Vec<u8>)]| App([&[(TEXT[0], b"hi".to_vec()), (HTML, utf16.clone()), (RTF[1], b"{\\rtf1 \\b hi}".to_vec()), (PNG, png.clone())], more].concat(), None, Mutex::default());
+        for (takes, secret, asked) in [(!0, false, 4), (CLIP_CAPS_RTF, false, 3), (0, false, 1), (!0, true, 1)] {
+            let (mut sync, mut peer) = Peer::new(true, true, true);
+            sync.start(1);
+            peer.got();
+            viewer_takes(&sync.takes(), takes);
+            let mark = [(SECRET, vec![])];
+            let app = offers(&mark[..usize::from(secret)]);
+            changed(&app, &Shared::default(), &mut sync).unwrap();
+            assert_eq!(app.2.lock().unwrap().len(), asked, "nothing else is even read");
+            let [HostMsg::Clipboard(d) | HostMsg::ClipboardWithPrivacy(d, _)] = &peer.got()[..] else { panic!() };
+            let rich = takes != 0 && !secret;
+            assert_eq!(d.text.as_deref(), Some("hi"));
+            assert_eq!((d.html.as_deref(), d.rtf.is_some(), d.png.is_some()), ((rich && takes == !0).then_some("<b>hi</b>"), rich, rich), "{takes} {secret}");
+        }
+        let (mut sync, _peer) = Peer::new(true, true, true);
+        let mut app = offers(&[]);
+        let d = ClipboardData { seq: 1, text: Some("é".into()), html: Some("<i>é</i>".into()), rtf: Some(b"{\\rtf1 \\i x}".to_vec()), ..Default::default() };
+        apply(&mut app, &mut sync, d, ClipboardPrivacy::Ordinary).unwrap();
+        let (types, c) = app.1.unwrap();
+        for t in TEXT.iter().chain(&[HTML]).chain(&RTF) {
+            assert!(types.iter().any(|m| m == t), "{t}");
+        }
+        assert_eq!(*c.get(TEXT[2])(), *"é".as_bytes());
+        assert!(String::from_utf8(c.get(HTML)().to_vec()).unwrap().contains("charset=\"utf-8\"></head><body><i>é</i>"));
+        assert_eq!(c.get(RTF[0])(), c.get(RTF[1])());
+        assert!(c.get(RTF[0])().starts_with(b"{\\rtf1"));
+    }
+
+    /// An app that hands over its text, but never the rest.
+    #[test]
+    fn an_app_that_is_slow_with_the_formatted_text_only_costs_that() {
+        struct Slow(App, Mutex<Vec<std::io::PipeWriter>>);
+        let app = Slow(App(vec![(HTML, vec![]), (RTF[0], vec![])], None, Mutex::default()), Mutex::default());
+        impl Board for Slow {
+            fn changes(&self) -> u64 { 2 }
+            fn types(&self) -> Option<Vec<String>> { self.0.types() }
+            fn ask(&self, _: &str) -> Result<PipeReader, String> {
+                let (r, w) = std::io::pipe().unwrap();
+                self.1.lock().unwrap().push(w);
+                Ok(r)
+            }
+            fn clear(&mut self) -> Result<(), String> { Ok(()) }
+            fn set(&mut self, _: Vec<String>, _: Copied, _: bool) -> Result<(), String> { Ok(()) }
+            fn stays(&self) -> bool { false }
+            fn arrived(&mut self) -> Result<(), String> { Ok(()) }
+            fn wait(&mut self, _: &Wake) -> Result<(), String> { Ok(()) }
+        }
+        let started = Instant::now();
+        let clip = formatted(&app, &app.types().unwrap(), "hi".into(), !0, &AtomicBool::new(false)).unwrap();
+        assert_eq!(clip, LocalClip::Text("hi".into()));
+        assert!(started.elapsed() < 2 * FORMATTED_LIMIT, "one limit for all of it");
     }
 
     /// A board where something that can't be read replaces what was there.

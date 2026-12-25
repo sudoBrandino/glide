@@ -168,6 +168,43 @@ import Testing
         #expect(mac.transfers == ["to host text 12", "to viewer text 11"])
     }
 
+    /// §5.1.
+    @Test(arguments: [true, false]) @MainActor func formattedTextGoesWhereItIsTaken(controlled: Bool) async throws {
+        let mac = End(controlled ? .viewer(id: 1) : .host(formats: Self.all | ClipboardData.capsFormatted, maxBytes: 1000), secrets: true)
+        defer { mac.close() }
+        try await Self.settle()
+        func copy(_ s: String, html: String, concealed: Bool = false) {
+            let i = NSPasteboardItem()
+            i.setString(s, forType: .string)
+            i.setData(Data(html.utf8), forType: .html)
+            if concealed { i.setData(Data(), forType: ClipboardPasteboard.concealedType) }
+            mac.pasteboard.clearContents()
+            mac.pasteboard.writeObjects([i])
+        }
+        if controlled {
+            copy("one", html: "<b>one</b>")
+            #expect(try await Self.wait { mac.sent.count == 1 })
+            #expect(mac.sent.last?.text == "one" && mac.sent.last?.html == nil, "an older viewer")
+            mac.sync.viewerTakes(.max)
+            try await Self.settle()
+        } else {
+            mac.copy("one")
+            #expect(try await Self.wait { mac.sent.count == 1 })
+        }
+        copy("one", html: "<b onclick=x>one</b>")
+        #expect(try await Self.wait { mac.sent.count == 2 })
+        #expect(mac.sent.last?.text == "one" && mac.sent.last?.html == "<b>one</b>")
+        copy("hunter2", html: "<b>hunter2</b>", concealed: true)
+        #expect(try await Self.wait { mac.sent.count == 3 })
+        #expect(mac.sent.last?.privacy == .concealed && mac.sent.last?.html == nil)
+        mac.sync.apply(ClipboardData(seq: 1, text: "theirs", html: "<img src=http://x/><i>theirs</i>", rtf: Data("nonsense".utf8)))
+        #expect(try await Self.wait { mac.text == "theirs" })
+        let html = String(decoding: mac.pasteboard.data(forType: .html) ?? Data(), as: UTF8.self)
+        #expect(html.contains("<i>theirs</i>") && !html.contains("http") && mac.pasteboard.data(forType: .rtf) == nil)
+        try await Self.settle()
+        #expect(mac.sent.count == 3, "never sent back")
+    }
+
     /// Whoever connects to a locked Mac doesn't get what was copied before the lock.
     @Test @MainActor func aNewSessionSendsNothingCopiedBefore() async throws {
         let mac = End(.viewer(id: 1))

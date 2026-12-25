@@ -94,6 +94,16 @@ public struct ClipboardEchoGuard {
     public private(set) var lastHash: UInt64?
     /// Marker at which the clipboard held `lastHash` content.
     private var hashMarker: Int?
+    /// How that content was formatted (PROTOCOL.md §5.1).
+    private var look = Look.plain
+
+    private enum Look: Equatable {
+        case plain
+        /// It was copied here, and this is the hash of its formatting.
+        case sent(UInt64)
+        /// It came from the other computer. A clipboard history may write the same in another way.
+        case applied
+    }
 
     public init() {}
 
@@ -127,34 +137,37 @@ public struct ClipboardEchoGuard {
     }
 
     /// Called with the hash of local content about to be sent (`marker`: the clipboard's marker
-    /// when it was read). False if it equals the last content sent or applied (nothing is sent).
-    public mutating func shouldSend(hash: UInt64, marker: Int) -> Bool {
-        if hash == lastHash { return false }
+    /// when it was read). False if it equals the last content sent or applied (nothing is sent). The same
+    /// text is news once more when it has a new look: `look` is the hash of its formatting, if it has any.
+    public mutating func shouldSend(hash: UInt64, look new: UInt64? = nil, marker: Int) -> Bool {
+        let newLook = new.map { look != .applied && look != .sent($0) } ?? false
+        if hash == lastHash, !newLook { return false }
         lastHash = hash
+        look = new.map(Look.sent) ?? .plain
         hashMarker = marker
         return true
     }
 
     /// Called before applying received content. False when it equals what we last sent or applied
     /// and the clipboard hasn't changed since: rewriting it would only drop richer formats (RTF,
-    /// HTML, ...) the source app put there.
-    public func shouldApply(hash: UInt64?, marker: Int) -> Bool {
-        !(hash != nil && hash == lastHash && marker == hashMarker)
+    /// HTML, ...) the source app put there. Unless it is `formatted` and what is there isn't.
+    public func shouldApply(hash: UInt64?, formatted: Bool = false, marker: Int) -> Bool {
+        !(hash != nil && hash == lastHash && marker == hashMarker) || formatted && look == .plain
     }
 
     public func owns(marker: Int) -> Bool { ownMarker == marker }
 
     /// The clipboard went to something that isn't sent as content (copied files): whatever comes
     /// next is new, even if it equals what was sent before.
-    public mutating func forget() { lastHash = nil; hashMarker = nil }
+    public mutating func forget() { lastHash = nil; hashMarker = nil; look = .plain }
 
     /// Look at the current marker again on the next `changed` call (the last read was not final).
     public mutating func recheck() { lastMarker = nil }
 
     /// Called after writing received content to the local clipboard; `marker` is the OS change
     /// marker right after the write.
-    public mutating func didApply(hash: UInt64?, marker: Int) {
-        if let hash { lastHash = hash }
+    public mutating func didApply(hash: UInt64?, formatted: Bool = false, marker: Int) {
+        if let hash { lastHash = hash; look = formatted ? .applied : .plain }
         hashMarker = marker
         ownMarker = marker
         lastMarker = marker

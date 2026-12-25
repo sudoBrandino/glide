@@ -36,7 +36,7 @@ pub use waiting::Waiting;
 
 use super::audio::{AudioOut, AudioSwitch};
 use super::auth::Authed;
-use super::clipboard::{ClipOptions, ClipSwitch, ClipSync};
+use super::clipboard::{viewer_takes, ClipOptions, ClipSwitch, ClipSync};
 use super::displays::SessionDisplays;
 use crate::files::kept::Who;
 use super::files::{Ending, FileDesk, FileOptions, SessionFiles, SessionInfo};
@@ -657,7 +657,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         }
     }
     let clipboard = opts.clipboard.enabled.then(|| start_clipboard(platform, id, &tx, hello.codec_caps, perms, audit, opts.clipboard, files.as_ref())).flatten();
-    let (clipboard, clip_switch) = clipboard.unzip();
+    let (clipboard, clip_asks) = clipboard.unzip();
     if let Some(f) = &files {
         f.begin(false); // unless clipboard sync did
     }
@@ -724,7 +724,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     let power = platform.power().and_then(|d| SessionPower::start(id, d, opts.power.clone(), hello.codec_caps, perms, platform.lock_usable(), viewer_key, power_audit, gate.clone(), tx.clone(), stop.clone()));
     let receiver = {
         let (tx, stop, input, microphone, updates) = (tx.clone(), stop.clone(), input.clone(), microphone.clone(), updates.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_switch.flatten(), sound_switch, microphone, files, pads, power, perms, handover, secure, updates))
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_asks, sound_switch, microphone, files, pads, power, perms, handover, secure, updates))
     };
     // Last, so that it is dropped first: before the pipelines, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
@@ -887,8 +887,16 @@ pub fn run_files<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop:
     log(&format!("session {id}: files closed: {end}"));
 }
 
+/// Where the receive thread puts what the viewer says about the clipboard.
+struct ClipAsks {
+    /// None = the viewer or this platform doesn't have it.
+    switch: Option<Arc<ClipSwitch>>,
+    /// `ClipSync::takes`.
+    takes: Arc<AtomicU32>,
+}
+
 /// None = the viewer or the managed session has no clipboard sync, or the desktop can't.
-fn start_clipboard<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<(Arc<AuditQueue>, String)>, o: ClipOptions, files: Option<&Arc<SessionFiles>>) -> Option<(P::Clipboard, Option<Arc<ClipSwitch>>)> {
+fn start_clipboard<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<(Arc<AuditQueue>, String)>, o: ClipOptions, files: Option<&Arc<SessionFiles>>) -> Option<(P::Clipboard, ClipAsks)> {
     use crate::cloud::Direction;
     let dir = perms.map_or(Direction::Both, |p| p.effective().clipboard);
     let switches = P::Clipboard::SWITCHES && caps & CAP_CLIPBOARD_SWITCH != 0;
@@ -909,7 +917,8 @@ fn start_clipboard<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, p
             f.switch(caps & CAP_CLIPBOARD != 0);
         }
     }
-    platform.clipboard(sync).map_err(|e| log(&format!("session {id}: no clipboard sync: {e}"))).ok().flatten().map(|c| (c, switch))
+    let asks = ClipAsks { switch, takes: sync.takes() };
+    platform.clipboard(sync).map_err(|e| log(&format!("session {id}: no clipboard sync: {e}"))).ok().flatten().map(|c| (c, asks))
 }
 
 /// None = the viewer or the managed session has no sound, or this computer can't.
@@ -979,7 +988,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     streams: Option<Arc<Streams>>,
     input: Arc<Mutex<I>>,
     clipboard: Option<C>,
-    clip_switch: Option<Arc<ClipSwitch>>,
+    clip_asks: Option<ClipAsks>,
     sound: Arc<AudioSwitch>,
     microphone: Option<Arc<Microphone>>,
     files: Option<Arc<SessionFiles>>,
@@ -1104,7 +1113,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 }
             },
             Ok(Action::ClipboardSwitch(on)) => {
-                if clip_switch.as_ref().is_some_and(|s| s.set(on)) {
+                if clip_asks.as_ref().and_then(|a| a.switch.as_ref()).is_some_and(|s| s.set(on)) {
                     if let Some(f) = &files {
                         f.switch(on);
                     }
@@ -1112,6 +1121,11 @@ fn receive<I: InputSink, C: ClipboardTask>(
                         c.switched();
                     }
                     log(&format!("session {id}: the viewer turned clipboard sync {}", if on { "on" } else { "off" }));
+                }
+            }
+            Ok(Action::ClipboardTakes(formats)) => {
+                if let Some(a) = &clip_asks {
+                    viewer_takes(&a.takes, formats);
                 }
             }
             Ok(Action::Power(action)) => match &power {
@@ -3436,7 +3450,7 @@ pub(crate) mod tests {
             let perms = Permissions { control, clipboard, ..Permissions::default() };
             let mut v = Viewer::with(&desk, CAP_H264_420 | CAP_CLIPBOARD, Some(grant(perms)), Some(queue.clone()));
             v.config();
-            v.send(ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("viewer".into()), png: None }));
+            v.send(ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("viewer".into()), ..Default::default() }));
             v.send(ClientMsg::Ping { client_time_us: 1 });
             let mut got = vec![];
             loop {
@@ -3480,17 +3494,43 @@ pub(crate) mod tests {
         }
     }
 
+    /// §5.1: also from a viewer that can't turn sync off and on, and not from a session without the clipboard.
+    #[test]
+    fn the_viewer_says_that_it_takes_formatted_text() {
+        use crate::cloud::{Direction, Permissions};
+        for (perms, want) in [(None, true), (Some(Permissions { clipboard: Direction::Both, ..Default::default() }), true), (Some(Permissions::default()), false)] {
+            let desk = Fake::default();
+            let mut v = Viewer::with(&desk, CAP_H264_420 | CAP_CLIPBOARD, perms.map(grant), perms.map(|_| Arc::default()));
+            v.send(ClientMsg::ClipboardTakes { formats: !0 });
+            clip_messages(&mut v);
+            if !want {
+                assert!(desk.desk().clip.is_none());
+                continue;
+            }
+            desk.copy(|c, m| {
+                let f = crate::clipboard::Formatted { text: "hi".into(), html: Some("<b>hi</b>".into()), ..Default::default() };
+                assert!(c.changed(m, false));
+                c.local(f.into(), false, m);
+            });
+            loop {
+                if let HostMsg::Clipboard(d) = v.recv() {
+                    break assert_eq!(d.html.as_deref(), Some("<b>hi</b>"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_viewer_turns_the_clipboard_off_and_on() {
         use crate::cloud::{Direction, Permissions};
         let none: [&str; 0] = [];
-        let copy = |s: &str, p| ClientMsg::ClipboardWithPrivacy(ClipboardData { seq: 1, text: Some(s.into()), png: None }, p);
+        let copy = |s: &str, p| ClientMsg::ClipboardWithPrivacy(ClipboardData { seq: 1, text: Some(s.into()), ..Default::default() }, p);
         let switch = |on| ClientMsg::ClipboardSwitch { on };
         // Off when it connects.
         let desk = Fake::default();
         desk.desk().copied_here = Some("before".into());
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_CLIPBOARD_SWITCH | CAP_CLIPBOARD_PRIVACY);
-        assert_eq!(clip_messages(&mut v), ["caps 15"]);
+        assert_eq!(clip_messages(&mut v), ["caps 63"]);
         desk.copy_text("while off");
         v.send(copy("ignored", ClipboardPrivacy::Ordinary));
         assert_eq!(clip_messages(&mut v), none);
@@ -3524,14 +3564,14 @@ pub(crate) mod tests {
         let desk = Fake::default();
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_CLIPBOARD);
         v.send(switch(0));
-        assert_eq!(clip_messages(&mut v), ["caps 3"]);
+        assert_eq!(clip_messages(&mut v), ["caps 51"]);
         desk.copy_text("copied");
         assert_eq!(clip_messages(&mut v), ["copied"]);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
 
         // Managed sessions: it grants nothing, and a viewer that may only look can use it.
-        for (control, clipboard, want) in [(true, Direction::Off, vec![]), (false, Direction::ToHost, vec![]), (false, Direction::Both, vec!["caps 11", "copied"])] {
+        for (control, clipboard, want) in [(true, Direction::Off, vec![]), (false, Direction::ToHost, vec![]), (false, Direction::Both, vec!["caps 59", "copied"])] {
             let desk = Fake::default();
             let perms = Permissions { control, clipboard, ..Permissions::default() };
             let mut v = Viewer::with(&desk, CAP_H264_420 | CAP_CLIPBOARD | CAP_CLIPBOARD_SWITCH, Some(grant(perms)), Some(Arc::default()));
@@ -4411,11 +4451,11 @@ pub(crate) mod tests {
 
     #[test]
     fn clipboard_only_with_viewers_that_have_it() {
-        let copy = |s: &str| ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some(s.into()), png: None });
+        let copy = |s: &str| ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some(s.into()), ..Default::default() });
         let desk = Fake::default();
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_CLIPBOARD);
         v.config();
-        assert!(matches!(v.recv(), HostMsg::ClipboardCaps { formats: 3, .. }), "before the first frame");
+        assert!(matches!(v.recv(), HostMsg::ClipboardCaps { formats: 0x33, .. }), "before the first frame");
         v.send(copy("hi"));
         desk.wait("copied text", |d| d.copied == ["hi"]);
         v.stop.store(true, Ordering::SeqCst);
@@ -4711,7 +4751,7 @@ pub(crate) mod tests {
         }
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_AUDIO_PCM | CAP_CLIPBOARD | CAP_CLIPBOARD_PRIVACY | CAP_FILES | CAP_FILE_CLIP | CAP_GAMEPADS | CAP_INPUT_EXT | CAP_POINTER_INPUT);
         let key = |down| ClientMsg::Key { hid_usage: 4, down };
-        let text = |s: &str| ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some(s.into()), png: None });
+        let text = |s: &str| ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some(s.into()), ..Default::default() });
         let state = |buttons| ClientMsg::Pad(PadMsg::State { pad: 0, state: PadState { buttons, ..Default::default() } });
         let offer = |id| ClientMsg::File(FileMsg::Offer { id, total_bytes: 1, files: vec![FileEntry { path: "a".into(), size: 1, mtime_ms: 0 }] });
         let finger = |phase| ClientMsg::Touch(vec![Contact { id: 0, phase, x: 0.5, y: 0.5, pressure: 0 }]);
@@ -4931,7 +4971,7 @@ pub(crate) mod tests {
         let desk = Fake::default();
         let mut v = Viewer::new(&desk, CAP_H264_420);
         v.config();
-        let large = ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("x".repeat(1000)), png: None });
+        let large = ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("x".repeat(1000)), ..Default::default() });
         let large = v.sealer.seal(&large.encode());
         let start = Instant::now();
         for part in large.chunks(large.len() / 10 + 1) {
@@ -4958,7 +4998,7 @@ pub(crate) mod tests {
             v.config();
             v.send(ClientMsg::Ping { client_time_us: 0 });
         }
-        let large = ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("x".repeat(100_000)), png: None });
+        let large = ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("x".repeat(100_000)), ..Default::default() });
         let large = v[2].sealer.seal(&large.encode());
         let mut parts = large.chunks(100);
         while start.elapsed() < VIEWER_LOST + Duration::from_secs(2) {

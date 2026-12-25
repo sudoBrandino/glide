@@ -950,6 +950,7 @@ final class Session: @unchecked Sendable {
         case let .clipboardSwitch(on):
             guard on <= 1, let c = clipboard, c.switches, c.turn(on: on == 1) else { return }
             if on == 0 { files?.copied?.revoke() }
+        case let .clipboardTakes(formats): clipboard?.viewerTakes(formats)
         case let .file(m): files?.handle(m)  // nil unless negotiated in this authenticated session
         case let .securityKey(m): securityKeys?.receive(m)  // nil unless the viewer set caps bit 17 (§7.7)
         case let .powerCommand(a): power?.command(a)  // nil unless the viewer set caps bit 25 (§12)
@@ -1136,7 +1137,7 @@ final class Session: @unchecked Sendable {
                 if let sharpCfg { self.send(.sharpLayerConfig(sharpCfg)) }
                 if let clip = self.clipboard {
                     // Only to viewers with caps bit 8 or 24 (PROTOCOL.md §5), and only after ServerHello.
-                    self.send(.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG | (clip.privacyNegotiated ? ClipboardData.capsPrivacy : 0)
+                    self.send(.clipboardCaps(formats: ClipboardData.capsText | ClipboardData.capsPNG | ClipboardData.capsFormatted | (clip.privacyNegotiated ? ClipboardData.capsPrivacy : 0)
                         | (clip.switches ? ClipboardData.capsSwitch : 0), maxBytes: UInt32(ClipboardData.maxBytes)))
                 }
                 // Only to viewers with caps bit 11 (PROTOCOL.md §6), after ServerHello.

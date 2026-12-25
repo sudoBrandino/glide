@@ -521,7 +521,8 @@ func permissionTests() {
     for (clipboard, control, ok) in [(DataDirection.off, true, false), (.both, true, true), (.toHost, true, true), (.toHost, false, false), (.toViewer, false, true)] {
         let p = CloudPermissions(control: control, clipboard: clipboard, files: .off, audio: false)
         check(ManagedPermissions.viewerCaps(switchCaps, p) == (ok ? switchCaps : [.hevc420])
-              && ManagedPermissions.hostAccepts(.clipboardSwitch(on: 1), p) == ok && ManagedPermissions.viewerMaySend(.clipboardSwitch(on: 1), p) == ok,
+              && ManagedPermissions.hostAccepts(.clipboardSwitch(on: 1), p) == ok && ManagedPermissions.viewerMaySend(.clipboardSwitch(on: 1), p) == ok
+              && ManagedPermissions.hostAccepts(.clipboardTakes(formats: 0x33), p) == ok && ManagedPermissions.viewerMaySend(.clipboardTakes(formats: 0x33), p) == ok,
               "permissions: switching the clipboard with control \(control), clipboard \(clipboard)")
     }
     check(ManagedPermissions.viewerCaps(privCaps, .none) == [.hevc420] && ManagedPermissions.viewerCaps(privCaps, .full) == privCaps,

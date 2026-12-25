@@ -57,6 +57,7 @@ pub mod drops;
 pub mod files;
 pub mod find_again;
 pub mod firewall;
+pub mod formatted;
 pub mod forwarder;
 pub mod handshake;
 pub mod hid;

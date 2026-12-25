@@ -98,6 +98,12 @@ security step.** Decline any pairing prompt you didn't start.
 - **What a clipboard history puts back.** What is copied on a locked computer isn't sent, also not after
   unlocking (PROTOCOL.md §5). If a clipboard manager there puts such an item on the clipboard again once
   the computer is unlocked, that is a new copy, and clipboard sync sends it.
+- **What a program does with formatted text.** Glide takes apart the HTML and RTF of the other computer and writes
+  anew only what it knows ([PROTOCOL.md §5.1](PROTOCOL.md)). Pictures and everything else that loads
+  something, scripts, embedded objects, links to files and the address of the source page don't get through. Glide itself never displays it.
+  Links to the web and to mail addresses stay, and a link can say one thing and lead to another, as in a mail. The program that you paste into
+  reads the result with its own code. The marks of a password manager come from that program: if it copies a secret without a mark, the
+  secret is sent like other text.
 - **A stolen key.** Copying `host-key` or the viewer's `identity.dpapi` (with the user's DPAPI
   secrets) allows impersonation. Unpair (Mac: *Paired Viewers ▸ Remove…*; viewer: *Forget host*)
   and re-pair to rotate.
@@ -600,7 +606,8 @@ rests on:
   authenticated, ≤ 32 MiB after), input events (non-finite or absurd coordinates and wheel
   deltas are dropped; at most 10 fingers, one pen and 16 controllers, whose messages have fixed sizes),
   extra displays (a limit on their number and pixels per second; a wrapped message is taken only from a
-  short list, PROTOCOL.md §13), clipboard (≤ 16 MiB, PNG header checked before decoding, ≤ 64 Mpx), file
+  short list, PROTOCOL.md §13), clipboard (≤ 16 MiB, PNG header checked before decoding, ≤ 64 Mpx; HTML and RTF ≤ 4 MiB each,
+  taken apart and written anew from a list of what is allowed, nesting and work bounded, fuzzed), file
   offers (names per §6.3, ≤ 8 GiB and 10 000 files by default, never overwriting, quarantined). On Linux:
   microphone packets, only while it is on (Opus as for viewers, below; at most 160 ms kept, never recorded).
   With USB redirection: USB/IP replies (each matched to a pending request, IN data at

@@ -104,7 +104,7 @@ fn itself(pt: &[u8], from: streams::From) -> Option<&[u8]> {
 fn only_the_session(a: &Action) -> bool {
     match a {
         Action::Pong { .. } | Action::ViewSize { .. } | Action::RequestKeyframe | Action::SelectDisplay(_) | Action::SetMode { .. } | Action::Udp(_) | Action::Ignore(_) => true,
-        Action::AudioEnable(_) | Action::ClipboardSwitch(_) => true,
+        Action::AudioEnable(_) | Action::ClipboardSwitch(_) | Action::ClipboardTakes(_) => true,
         Action::Input(ev) => ev.only_releases(),
         Action::Clipboard(_, privacy) => *privacy == ClipboardPrivacy::Clear,
         Action::File(m) => matches!(m, FileMsg::Cancel { .. }) || matches!(m, FileMsg::Answer { status, .. } if *status != 0),
@@ -355,7 +355,7 @@ mod tests {
     #[test]
     fn a_secret_is_still_cleared() {
         let gate = Gate::new(|| Allows::Nothing);
-        let m = |text: Option<&str>, p| HostMsg::ClipboardWithPrivacy(ClipboardData { seq: 1, text: text.map(Into::into), png: None }, p).encode();
+        let m = |text: Option<&str>, p| HostMsg::ClipboardWithPrivacy(ClipboardData { seq: 1, text: text.map(Into::into), ..Default::default() }, p).encode();
         assert!(gate.lets_out(&m(None, ClipboardPrivacy::Clear)));
         assert!(!gate.lets_out(&m(Some("a"), ClipboardPrivacy::Ordinary)) && !gate.lets_out(&m(Some("a"), ClipboardPrivacy::Concealed)));
     }

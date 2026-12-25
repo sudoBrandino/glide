@@ -8,8 +8,8 @@ import GlideCore
 /// controls (`ViewerSession`); `Peer` says which.
 ///
 /// Local -> peer: polls the pasteboard's `changeCount` at 4 Hz on the main thread and sends
-/// text (preferred) or an image as PNG. Peer -> local: writes text and/or PNG (+ TIFF for older
-/// apps). `ClipboardEchoGuard` keeps our own writes from being sent back. Pasteboard reads/writes
+/// text (preferred, with its formatting for a peer that takes that) or an image as PNG. Peer -> local:
+/// writes text, its formatting and/or PNG (+ TIFF for older apps). `ClipboardEchoGuard` keeps our own writes from being sent back. Pasteboard reads/writes
 /// and guard state are main-thread only; image conversion runs on a utility queue.
 /// The reading/writing rules live in GlideCore (`ClipboardPasteboard`, selftested).
 final class ClipboardSync: @unchecked Sendable {
@@ -23,8 +23,8 @@ final class ClipboardSync: @unchecked Sendable {
     }
 
     private let peer: Peer
-    /// What the peer takes.
-    private let formats: UInt32
+    /// What the peer takes: main thread. A viewer says so once more for formatted text (`viewerTakes`).
+    private var formats: UInt32
     private let maxBytes: Int
     private let pasteboard: NSPasteboard
     private let sendMessage: (ClipboardData) -> Void
@@ -203,6 +203,11 @@ final class ClipboardSync: @unchecked Sendable {
         }
     }
 
+    /// Any thread: the viewer said what it takes (`ClipboardTakes`, §5.1). Text and pictures always go.
+    func viewerTakes(_ f: UInt32) {
+        DispatchQueue.main.async { [self] in formats = ClipboardData.capsText | ClipboardData.capsPNG | f & ClipboardData.capsFormatted }
+    }
+
     /// Main thread: also send what is marked as a secret, from the next copy on.
     func setSyncConcealed(_ on: Bool) { syncConcealed = on && privacyNegotiated }
 
@@ -270,7 +275,7 @@ final class ClipboardSync: @unchecked Sendable {
         guard echo.changed(marker: marker) else { return }
         saidLocked = false
         let t0 = Date(), watch = ClipboardLockWatch(ask: isLockedMeanwhile)
-        let content = ClipboardPasteboard.read(pb, syncConcealed: syncConcealed, files: onFiles != nil && takesFiles())
+        let content = ClipboardPasteboard.read(pb, syncConcealed: syncConcealed, files: onFiles != nil && takesFiles(), formats: formats)
         let wasLocked = watch.end()
         if Date().timeIntervalSince(t0) > 0.5 {
             log(String(format: "reading the pasteboard took %.1f s (privacy alert or huge content?)", Date().timeIntervalSince(t0)))
@@ -302,7 +307,7 @@ final class ClipboardSync: @unchecked Sendable {
             log("the other computer doesn't take this kind of content, not sent")
             return unsent()
         }
-        guard let hash = content.hash, echo.shouldSend(hash: hash, marker: marker) else { return }
+        guard let hash = content.hash, echo.shouldSend(hash: hash, look: content.look, marker: marker) else { return }
         let seq = nextSeq(), at = follows
         let deliver: (Result<ClipboardData, ClipboardRefusal>) -> Void = { [weak self] result in
             guard let self, !self.stopped, pb.changeCount == marker else { return }
@@ -319,8 +324,8 @@ final class ClipboardSync: @unchecked Sendable {
             }
         }
         if content.needsConversion {
-            work.async { [maxBytes] in
-                let result = content.message(seq: seq, maxBytes: maxBytes)
+            work.async { [maxBytes, formats] in
+                let result = content.message(seq: seq, maxBytes: maxBytes, formats: formats)
                 DispatchQueue.main.async { deliver(result) }
             }
         } else { deliver(content.message(seq: seq, maxBytes: maxBytes)) }
@@ -367,14 +372,14 @@ final class ClipboardSync: @unchecked Sendable {
                     let pb = pasteboard
                     if data.privacy == .clear && !echo.owns(marker: pb.changeCount) { return }
                     let hash = ClipboardEchoGuard.hash(data)
-                    guard echo.shouldApply(hash: hash, marker: pb.changeCount) else {
+                    guard echo.shouldApply(hash: hash, formatted: data.isFormatted, marker: pb.changeCount) else {
                         return log("<- \(peerName): \(data.summary) already on the pasteboard, kept as is")
                     }
                     // Only content we wrote is ours: a failed write must not claim the pasteboard.
                     guard let marker = ClipboardPasteboard.write(data, tiff: tiff, to: pb) else {
                         return log("<- \(peerName): \(data.summary) not applied (can't mark it concealed)")
                     }
-                    echo.didApply(hash: hash, marker: marker)
+                    echo.didApply(hash: hash, formatted: data.isFormatted, marker: marker)
                     secret = data.privacy == .concealed ? marker : nil
                     sentSecret = nil
                     step(copiedFiles.replaced())

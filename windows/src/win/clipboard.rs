@@ -2,9 +2,9 @@
 //!
 //! - UI thread: `AddClipboardFormatListener` on the viewer window; on `WM_CLIPBOARDUPDATE`, and
 //!   once the program that copied is done (`SETTLE_MS`), read
-//!   CF_UNICODETEXT, else the registered "PNG" format, else CF_DIB (raw bytes only, quick), and
-//!   apply received clipboards with `OpenClipboard`/`SetClipboardData` (CF_UNICODETEXT, "PNG",
-//!   CF_DIB). `EchoGuard` (sequence number + content hash) lives here, UI-thread only.
+//!   CF_UNICODETEXT (with "HTML Format", "Rich Text Format" and "PNG" next to it, if the host takes
+//!   formatted text, §5.1), else the registered "PNG" format, else CF_DIB (raw bytes only, quick), and
+//!   apply received clipboards with `OpenClipboard`/`SetClipboardData`. `EchoGuard` (sequence number + content hash) lives here, UI-thread only.
 //! - Worker thread (`glide-clip`): DIB -> PNG encoding and sending (a 16 MiB send must not block
 //!   the UI thread), and PNG -> DIB preparation of received images.
 //! - Receiver thread: `enable` on ClipboardCaps, `incoming` on Clipboard.
@@ -13,11 +13,12 @@
 //! switch (`set_active`, menu → Clipboard sync / config "clipboard") is on. The host is told about
 //! the switch if it can follow it (`ClipboardSwitch`).
 
-use crate::clipboard::{prepare_incoming, prepare_with_privacy, privacy_marker, utf16_to_wire, EchoGuard, LocalClip, Prepared, PRIVACY_FORMATS};
+use crate::clipboard::{prepare_incoming, prepare_with_privacy, privacy_marker, utf16_to_wire, EchoGuard, Formatted, LocalClip, Prepared, PRIVACY_FORMATS};
 use crate::cloud::Direction;
+use crate::formatted::FORMATTED_MAX;
 use crate::lock::{Ask, Lock, Question, Sent, AGAIN, TRIES};
 use crate::net::Sender;
-use crate::protocol::{ClientMsg, ClipboardData, ClipboardPrivacy, CLIP_CAPS_PRIVACY, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_SWITCH, CLIP_CAPS_TEXT};
+use crate::protocol::{ClientMsg, ClipboardData, ClipboardPrivacy, CLIP_CAPS_PRIVACY, CLIPBOARD_MAX_BYTES, CLIP_CAPS_FORMATTED, CLIP_CAPS_HTML, CLIP_CAPS_PNG, CLIP_CAPS_RTF, CLIP_CAPS_SWITCH, CLIP_CAPS_TEXT};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
@@ -65,7 +66,7 @@ struct Peer {
 }
 
 enum Job {
-    Outgoing { clip: LocalClip, seq: u32, max_bytes: usize, generation: u32, privacy: ClipboardPrivacy },
+    Outgoing { clip: LocalClip, seq: u32, max_bytes: usize, formats: u32, generation: u32, privacy: ClipboardPrivacy },
     /// Something that isn't sent took the place of what was sent (generation).
     Unsent(u32),
     /// Files were copied here (…, generation).
@@ -82,6 +83,8 @@ enum Job {
 /// with an open clipboard.
 pub(crate) struct Formats {
     png: u32,
+    html: u32,
+    rtf: u32,
     /// (name, registered id) of the clipboard privacy markers.
     privacy: Vec<(&'static str, u32)>,
 }
@@ -90,6 +93,8 @@ impl Formats {
     pub(crate) fn register() -> Formats {
         Formats {
             png: unsafe { RegisterClipboardFormatW(w!("PNG")) },
+            html: unsafe { RegisterClipboardFormatW(w!("HTML Format")) },
+            rtf: unsafe { RegisterClipboardFormatW(w!("Rich Text Format")) },
             privacy: PRIVACY_FORMATS
                 .iter()
                 .map(|&n| {
@@ -112,14 +117,22 @@ impl Formats {
     }
 
     /// What the open clipboard holds, of the kinds in `formats` (CLIP_CAPS_*): text (if not empty)
-    /// before an image.
+    /// before an image, and with its formatting (§5.1) if that is asked for.
     pub(crate) unsafe fn content(&self, formats: u32, max_bytes: usize) -> Option<LocalClip> {
         if formats & CLIP_CAPS_TEXT != 0 {
             if let Some(b) = read_global(CF_UNICODETEXT, 4 * max_bytes + 8) {
                 let units: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                 let text = utf16_to_wire(&units);
                 if !text.is_empty() {
-                    return Some(LocalClip::Text(text));
+                    if !Formatted::wanted(&text, formats) {
+                        return Some(LocalClip::Text(text));
+                    }
+                    let read = |id, kind, max| if id != 0 && formats & kind != 0 { read_global(id, max) } else { None };
+                    let html = read(self.html, CLIP_CAPS_HTML, max_bytes).and_then(|b| crate::formatted::from_windows(&b));
+                    let rtf = read(self.rtf, CLIP_CAPS_RTF, max_bytes);
+                    let formatted = html.is_some() || rtf.is_some();
+                    let png = if formatted { read(self.png, CLIP_CAPS_PNG, FORMATTED_MAX) } else { None };
+                    return Some(Formatted { text, html, rtf, png: png.map(|b| crate::clipboard::png_trim(&b).to_vec()) }.into());
                 }
             }
         }
@@ -169,6 +182,13 @@ impl Formats {
         if !ok {
             let _ = CloseClipboard();
             return Err("the clipboard refused it");
+        }
+        // The richest first, as Windows asks for it.
+        if let Some(h) = p.html.as_ref().filter(|_| self.html != 0) {
+            ok &= set_global(self.html, h);
+        }
+        if let Some(r) = p.rtf.as_ref().filter(|_| self.rtf != 0) {
+            ok &= set_global(self.rtf, r);
         }
         if let Some(t) = &p.text_utf16 {
             ok &= set_global(CF_UNICODETEXT, std::slice::from_raw_parts(t.as_ptr() as *const u8, t.len() * 2));
@@ -406,6 +426,12 @@ pub fn enable(sender: Sender, formats: u32, max_bytes: u32) {
         let mut peer = c.peer.lock().unwrap();
         let generation = c.generation.fetch_add(1, Ordering::SeqCst) + 1;
         *peer = Some(Peer { sender, max_bytes, formats, generation, told, has_secret: Arc::default() });
+    }
+    if formats & CLIP_CAPS_FORMATTED != 0 {
+        let takes = ClientMsg::ClipboardTakes { formats: CLIP_CAPS_TEXT | CLIP_CAPS_PNG | CLIP_CAPS_FORMATTED };
+        if let Some(Err(e)) = c.peer.lock().unwrap().as_ref().map(|p| p.sender.send(&takes)) {
+            eprintln!("clipboard: send failed: {e}");
+        }
     }
     // The user may have changed it since the ClientHello.
     tell_host(c);
@@ -706,13 +732,13 @@ fn read_now(hwnd: HWND) -> bool {
     if !UI.with(|u| {
         let mut u = u.borrow_mut();
         if u.generation != generation { *u = UiClip { generation, ..Default::default() }; }
-        u.guard.should_send(hash, marker)
+        u.guard.should_send(hash, clip.look(), marker)
     }) {
         // The same content as last sent or applied. No copied files, which make the guard forget.
         return true;
     }
     let seq = next_seq(c);
-    let _ = c.jobs.lock().unwrap().send(Job::Outgoing { clip, seq, max_bytes, generation, privacy });
+    let _ = c.jobs.lock().unwrap().send(Job::Outgoing { clip, seq, max_bytes, formats, generation, privacy });
     true
 }
 
@@ -748,16 +774,18 @@ unsafe fn read_global(fmt: u32, limit: usize) -> Option<Vec<u8>> {
 /// (never the content). Clipboard must be open.
 unsafe fn read_open_clipboard(c: &Clip, formats: u32, sync_secrets: bool, max_bytes: usize) -> Result<Option<(LocalClip, ClipboardPrivacy)>, String> {
     let mut privacy = ClipboardPrivacy::Ordinary;
+    let mut kinds = formats;
     if let Some(m) = c.formats.private() {
         if !sync_secrets || formats & CLIP_CAPS_PRIVACY == 0 {
             return Err(format!("local content is marked private ({m}), not sent"));
         }
         privacy = ClipboardPrivacy::Concealed;
+        kinds &= !CLIP_CAPS_FORMATTED; // never of a secret (§5.1)
     }
     if formats & CLIP_CAPS_PRIVACY != 0 && CountClipboardFormats() == 0 {
         return Ok(Some((LocalClip::Clear, ClipboardPrivacy::Clear)));
     }
-    Ok(c.formats.content(formats, max_bytes).map(|clip| (clip, privacy)))
+    Ok(c.formats.content(kinds, max_bytes).map(|clip| (clip, privacy)))
 }
 
 /// UI thread: WM_APP_CLIPBOARD.
@@ -804,7 +832,7 @@ fn apply_pending(hwnd: HWND) {
     if p.generation != current || !UI.with(|u| {
         let mut u = u.borrow_mut();
         if u.generation != current { *u = UiClip { generation: current, ..Default::default() }; }
-        (p.privacy != ClipboardPrivacy::Clear || u.guard.owns(before)) && u.guard.should_apply(p.hash, before)
+        (p.privacy != ClipboardPrivacy::Clear || u.guard.owns(before)) && u.guard.should_apply(p.hash, p.is_formatted(), before)
     }) {
         unsafe {
             let _ = CloseClipboard();
@@ -816,7 +844,7 @@ fn apply_pending(hwnd: HWND) {
         Ok(r) => r,
         Err(why) => return eprintln!("clipboard <- host: seq {} not applied: {why}", p.seq),
     };
-    UI.with(|u| u.borrow_mut().guard.did_apply(p.hash, marker));
+    UI.with(|u| u.borrow_mut().guard.did_apply(p.hash, p.is_formatted(), marker));
     let _ = c.jobs.lock().unwrap().send(Job::Replaced);
     SECRET.set((p.privacy == ClipboardPrivacy::Concealed).then_some(marker));
     unsafe {
@@ -898,12 +926,12 @@ fn worker(rx: mpsc::Receiver<Job>) {
             super::files::replaced_here();
         }
         match out {
-            Some(Job::Outgoing { clip, seq, max_bytes, generation, privacy }) => {
-                let data = clip.into_data(seq, max_bytes);
+            Some(Job::Outgoing { clip, seq, max_bytes, formats, generation, privacy }) => {
+                let data = clip.into_data(seq, max_bytes, formats);
                 match (data, peer(generation)) {
                     (Ok(data), Some((s, has_secret))) => {
                         let what = data.describe();
-                        let (image, bytes) = (data.png.is_some(), data.png.as_ref().map(|p| p.len()).or(data.text.as_ref().map(|t| t.len())).unwrap_or(0));
+                        let (image, bytes) = (data.text.is_none() && data.png.is_some(), data.payload_len());
                         let msg = match privacy {
                             ClipboardPrivacy::Ordinary => ClientMsg::Clipboard(data),
                             _ => ClientMsg::ClipboardWithPrivacy(data, privacy),
@@ -1057,7 +1085,7 @@ pub fn selftest() -> Result<(), String> {
 
         // 1. Text from the host: CRLF on the clipboard, LF when read back, own write not echoed.
         let before = TEST_UPDATES.load(Ordering::Relaxed);
-        let sent = ClipboardData { seq: 1, text: Some("line1\nline2 ✓ 🎉".into()), png: None };
+        let sent = ClipboardData { seq: 1, text: Some("line1\nline2 ✓ 🎉".into()), ..Default::default() };
         *c.pending.lock().unwrap() = Some(prepare_incoming(&sent)?);
         apply_pending(hwnd);
         pump(150);
@@ -1072,7 +1100,7 @@ pub fn selftest() -> Result<(), String> {
         check(String::from_utf16_lossy(&raw16[..end]) == "line1\r\nline2 ✓ 🎉", "CF_UNICODETEXT has CRLF");
         let back = clip.clone();
         check(back == Some(LocalClip::Text("line1\nline2 ✓ 🎉".into())), "read back as LF text");
-        check(!UI.with(|u| u.borrow_mut().guard.should_send(back.unwrap().hash(), marker)), "own content suppressed by hash");
+        check(!UI.with(|u| u.borrow_mut().guard.should_send(back.unwrap().hash(), None, marker)), "own content suppressed by hash");
 
         // 2. Image from the host: "PNG" (exact bytes) + CF_DIB.
         let mut px = Vec::new();
@@ -1081,7 +1109,7 @@ pub fn selftest() -> Result<(), String> {
         }
         let img = Rgba { w: 4, h: 3, px };
         let png = rgba_to_png(&img)?;
-        *c.pending.lock().unwrap() = Some(prepare_incoming(&ClipboardData { seq: 2, text: None, png: Some(png.clone()) })?);
+        *c.pending.lock().unwrap() = Some(prepare_incoming(&ClipboardData { seq: 2, text: None, png: Some(png.clone()), ..Default::default() })?);
         apply_pending(hwnd);
         pump(100);
         let marker = GetClipboardSequenceNumber() as u64;
@@ -1100,9 +1128,9 @@ pub fn selftest() -> Result<(), String> {
         check(GetClipboardOwner().ok().map(|o| o.0) != Some(hwnd.0), "external change: owner is not the viewer");
         let (clip, _) = read_back(hwnd, CF_UNICODETEXT)?;
         check(clip == Some(LocalClip::Text("ext\ntext".into())), "external CRLF text read as LF");
-        check(UI.with(|u| u.borrow_mut().guard.should_send(clip.unwrap().hash(), marker)), "external text would be sent");
+        check(UI.with(|u| u.borrow_mut().guard.should_send(clip.unwrap().hash(), None, marker)), "external text would be sent");
         // The host echoing that text back must not rewrite the (unchanged) clipboard.
-        let echo = ClipboardData { seq: 3, text: Some("ext\ntext".into()), png: None };
+        let echo = ClipboardData { seq: 3, text: Some("ext\ntext".into()), ..Default::default() };
         *c.pending.lock().unwrap() = Some(prepare_incoming(&echo)?);
         apply_pending(hwnd);
         pump(50);
@@ -1113,7 +1141,7 @@ pub fn selftest() -> Result<(), String> {
         pump(100);
         let (clip, _) = read_back(hwnd, CF_DIB)?;
         let ok = match clip {
-            Some(dib @ LocalClip::Dib(_)) => match dib.into_data(3, CLIPBOARD_MAX_BYTES) {
+            Some(dib @ LocalClip::Dib(_)) => match dib.into_data(3, CLIPBOARD_MAX_BYTES, 0) {
                 Ok(ClipboardData { png: Some(p), .. }) => png_to_rgba(&p).map(|r| r.px[..8] == [255, 0, 0, 255, 0, 255, 0, 255]).unwrap_or(false),
                 _ => false,
             },
@@ -1240,6 +1268,22 @@ mod tests {
         let mut h = connect(true, FORMATS);
         app.copy(&text("one"), Ordinary);
         assert_eq!(after_a_moment(&mut h), [copy("one")], "the host knows that sync is on");
+
+        // Formatted text (§5.1), with a host that knows it.
+        let look = |s: &str| ClipboardData { html: Some(format!("<b>{s}</b>")), rtf: Some(b"{\\rtf1 \\b x}".to_vec()), ..text(s) };
+        app.copy(&look("plain here"), Ordinary);
+        assert_eq!(after_a_moment(&mut h), [copy("plain here")]);
+        disable();
+        h = connect(true, FORMATS | CLIP_CAPS_FORMATTED);
+        assert_eq!(after_a_moment(&mut h), [ClientMsg::ClipboardTakes { formats: 0x33 }]);
+        app.copy(&look("rich"), Ordinary);
+        assert_eq!(after_a_moment(&mut h), [ClientMsg::Clipboard(look("rich"))]);
+        incoming(look("theirs"), Ordinary);
+        wait(&app, "formatted text", (Some(text("theirs")), false));
+        assert_eq!(app.look(), look("theirs"));
+        assert_eq!(after_a_moment(&mut h), []);
+        disable();
+        h = connect(true, FORMATS);
 
         // Off, while a copy still waits and a secret of the host's is on the clipboard.
         incoming(text("secret"), Concealed);

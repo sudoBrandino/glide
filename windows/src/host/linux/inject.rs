@@ -1054,9 +1054,9 @@ mod tests {
         assert!(!c.changed(2, true));
         assert!(c.changed(3, false));
         c.local(LocalClip::Text(large.clone()), false, 3);
-        let d = |text: &str| ClipboardData { seq: 1, text: Some(text.into()), png: None };
+        let d = |text: &str| ClipboardData { seq: 1, text: Some(text.into()), ..Default::default() };
         assert!(c.incoming(d(&large), ClipboardPrivacy::Ordinary, 3).is_none());
-        c.incoming(ClipboardData { seq: 2, text: None, png: Some(COPIED.into()) }, ClipboardPrivacy::Ordinary, 3);
+        c.incoming(ClipboardData { seq: 2, text: None, png: Some(COPIED.into()), ..Default::default() }, ClipboardPrivacy::Ordinary, 3);
         assert!(c.incoming(d(COPIED), ClipboardPrivacy::Concealed, 3).is_some());
 
         // As the session logs a message it can't read.
