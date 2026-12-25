@@ -2866,7 +2866,12 @@ mod tests {
             let state = |step, percent| HostMsg::UpdateState { step, percent, version: "0.9.9".into() };
             send(&mut s, &mut seal, &[state(protocol::UpdateStep::Downloading, 40), state(protocol::UpdateStep::Restarting, 100)]);
             r.until("it restarts", |r| r.shared.host_app.lock().unwrap().restarting());
-            assert_eq!(toasts(&r), ["Updating Glide on fake: 40 %", "Glide restarts on fake. You’ll be connected again in a moment."]);
+            let mut said = Vec::new();
+            r.until("it says both", |r| {
+                said.extend(toasts(r));
+                said.len() >= 2
+            });
+            assert_eq!(said, ["Updating Glide on fake: 40 %", "Glide restarts on fake. You’ll be connected again in a moment."]);
             s.shutdown(Shutdown::Write).unwrap();
             let asked = rest(&mut s, &mut open).into_iter().filter(|m| matches!(m, ClientMsg::UpdateHost)).count();
             assert_eq!(asked, 1, "only after the host said what it has");
