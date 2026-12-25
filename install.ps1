@@ -693,7 +693,8 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 try { [void]$proc.WaitForExit(10000) } catch { }
             }
         }
-        $command = [string](Get-ItemProperty -Path $RunOnceKey -Name $RunOnceValue -ErrorAction SilentlyContinue | ForEach-Object { $_.$RunOnceValue })
+        # In quotes: [string]() of a pipeline that gives nothing is $null, and there is usually no such value.
+        $command = "$(Get-ItemProperty -Path $RunOnceKey -Name $RunOnceValue -ErrorAction SilentlyContinue | ForEach-Object { $_.$RunOnceValue })"
         if ($command.IndexOf($helper, [StringComparison]::OrdinalIgnoreCase) -ge 0) { Remove-ItemProperty -Path $RunOnceKey -Name $RunOnceValue }
         if (@(Get-GlideProcesses $Folder).Count -gt 0) { throw 'Glide is still running; quit it (notification area) and run this again' }
     }
