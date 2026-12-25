@@ -32,6 +32,8 @@ public final class UdpViewer: @unchecked Sendable {
     /// In a session from anywhere: the tunnel's local port that stands for the host, for this viewer's socket
     /// on the given port (`AwayCarrier.videoPort`).
     public var tunnelPort: ((UInt16) -> UInt16?)?
+    /// The interface that the TCP connection uses around a VPN (`DirectWay`).
+    public var interface: String?
 
     /// `send` puts a message on the TCP connection.
     public init(queue: DispatchQueue, send: @escaping (UdpPathMessage) -> Void) {
@@ -95,7 +97,7 @@ public final class UdpViewer: @unchecked Sendable {
             guard let m, let r = UdpVideoReceiver(offer: m, lastEpoch: lastEpoch, nowUs: hostTimeMicros()),
                   case let .offer(_, port, conn, _, _, _) = m else { throw UdpSocket.Failure.socket("not an offer this version knows") }
             guard let hostIP else { throw UdpSocket.Failure.socket("the computer's address is unknown") }
-            let socket = try UdpSocket(port: 0, sendBuffer: 256 << 10, receiveBuffer: 8 << 20, queue: queue)
+            let socket = try UdpSocket(port: 0, interface: interface, sendBuffer: 256 << 10, receiveBuffer: 8 << 20, queue: queue)
             let to = tunnelPort.map { $0(socket.port) } ?? port
             guard let to, let host = UdpPeer.make(ip: hostIP, port: to, family: socket.family) else { throw UdpSocket.Failure.socket("can't send to \(hostIP)") }
             let p = Path(r, socket, host, DispatchSource.makeTimerSource(flags: .strict, queue: queue))

@@ -158,6 +158,14 @@ pub fn switch_to(hwnd: HWND, id: &str) {
     }
 }
 
+/// Whether this viewer is running with the computer of `key` (a pin's name), at any address.
+fn runs_with(c: &crate::config::Config, key: &str) -> bool {
+    app_side().is_none() && {
+        let running = super::app::running_pin_target();
+        running == key || c.places(key).contains(&running)
+    }
+}
+
 /// Whether this viewer is running with connection `id`'s target. It may not be even when `id` is
 /// the active connection: a host or `--listen` on the command line overrides it for this run.
 fn is_running(c: &crate::config::Config, id: &str) -> bool {
@@ -386,6 +394,19 @@ impl Connections {
                 update_store(|c| new = logic::duplicate(c, &id));
                 self.show(new.unwrap_or(id));
             }
+            Action::AskCombine(id) => {
+                let Some((r, twin)) = self.row(&id).and_then(|r| r.twin.clone().map(|t| (r, t))) else { return };
+                let text = format!("They are the same computer. “{twin}” stays in the list, and Glide still finds the computer at {} too.", r.address);
+                self.view.borrow_mut().ask(format!("Combine “{}” with “{twin}”?", r.name), text, "Combine", Action::Combine(id));
+            }
+            Action::Combine(id) => {
+                let (was_active, mut stays) = (self.row(&id).is_some_and(|r| r.active), None);
+                update_store(|c| stays = c.combine(&id));
+                if was_active && stays.is_some() {
+                    self.note_restart();
+                }
+                self.refresh(stays.or(Some(id)));
+            }
             Action::AskRemove(id) => self.ask_remove(id),
             Action::Remove(id) => self.remove(&id),
             Action::AskUnpair(id) => self.ask_unpair(id),
@@ -562,11 +583,10 @@ impl Connections {
     fn ask_remove(&self, id: String) {
         let c = snapshot();
         let (Some(r), Some(s)) = (self.row(&id), logic::get(&c, &id)) else { return self.refresh(None) };
-        let key = s.pin_key(c.listen_port);
-        let shared = c.connections.iter().any(|o| o.id != s.id && o.pin_key(c.listen_port) == key);
+        let shared = c.is_used(&s.pin_key(c.listen_port), Some(&s.id));
         let mut text = vec![match (r.paired, shared) {
             (false, _) => "It is only taken out of this list. The other computer isn’t changed.".to_string(),
-            (true, true) => "Its pairing is kept: another saved computer uses the same address.".into(),
+            (true, true) => "Its pairing is kept: another entry in the list is the same computer.".into(),
             (true, false) => "Its pairing is forgotten too: if you add this computer again, both screens show a code to confirm.".into(),
         }];
         if r.active && app_side().is_none() {
@@ -595,7 +615,7 @@ impl Connections {
 
     fn ask_unpair(&self, id: String) {
         let Some(r) = self.row(&id).filter(|r| r.paired && !is_org(r)) else { return };
-        let mut text = "The next time Glide connects to it, both screens show a code to confirm.".to_string();
+        let mut text = "This PC forgets its key, for every address it was reached at. The next time Glide connects to it, both screens show a code to confirm.".to_string();
         if r.active && app_side().is_none() {
             text.push_str("\n\nIt is the current connection: Glide reconnects when you close this window.");
         }
@@ -607,16 +627,22 @@ impl Connections {
         let saved = if is_ts(&r) {
             let Some((_, address)) = self.peer(&r) else { return };
             let key = crate::net::parse_addr(&address).to_ascii_lowercase();
-            let mut removed = false;
-            let saved = try_update_store(|c| removed = c.pinned_hosts.remove(&key).is_some());
-            if removed && app_side().is_none() && key == super::app::running_pin_target() {
+            let mut runs = false;
+            let saved = try_update_store(|c| {
+                runs = runs_with(c, &key);
+                runs &= c.forget(&key).is_some();
+            });
+            if runs {
                 self.note_restart();
             }
             saved
         } else {
-            let mut any = false;
-            let saved = try_update_store(|c| any = logic::unpair(c, &id));
-            if any && r.active {
+            let (mut any, mut runs) = (false, false);
+            let saved = try_update_store(|c| {
+                runs = logic::get(c, &id).is_some_and(|s| runs_with(c, &s.pin_key(c.listen_port)));
+                any = logic::unpair(c, &id);
+            });
+            if any && (r.active || runs) {
                 // The running session holds the old pin; a fresh viewer pairs cleanly.
                 self.note_restart();
             }

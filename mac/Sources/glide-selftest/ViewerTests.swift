@@ -446,8 +446,8 @@ private func viewerConnectionTests() throws {
         SavedConnection(id: "8", name: "Broken", address: "bad:port"),
     ]
     r.pin(ViewerTarget.parse("10.0.0.3")!, key: key, name: "MID-PC", at: now)
-    r.pin(ViewerTarget.parse("10.0.0.4")!, key: key, name: " ", at: now)
-    r.pin(ViewerTarget.parse("studio.local:7420")!, key: key, name: "Studio Mac", at: now)
+    r.pin(ViewerTarget.parse("10.0.0.4")!, key: Data(repeating: 4, count: 32), name: " ", at: now)
+    r.pin(ViewerTarget.parse("studio.local:7420")!, key: Data(repeating: 7, count: 32), name: "Studio Mac", at: now)
     r.pinnedHosts["10.0.0.6:7421"] = PinnedHostEntry(key: key.hex, name: "x", paired: "")
     let rows = r.connectionRows(now: now)
     check(rows.map(\.id) == ["3", "4", "8", "6", "7", "5", "2", "1"], "connections: row order \(rows.map(\.id))")

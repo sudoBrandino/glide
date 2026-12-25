@@ -467,7 +467,7 @@ pub fn apply(c: &mut Config, before: &Settings, after: &Settings) {
         }
     }
     for k in before.paired.iter().filter(|k| !after.paired.contains(k)) {
-        c.pinned_hosts.remove(k);
+        c.forget(k);
     }
     if before.remembered_displays > 0 && after.remembered_displays == 0 {
         c.last_display.clear();
@@ -541,7 +541,8 @@ mod tests {
     use crate::config::PinnedHost;
 
     fn pin(name: &str) -> PinnedHost {
-        PinnedHost { key: "ab".repeat(32), name: name.into(), paired: "2026-11-06T13:05:09Z".into(), ..Default::default() }
+        // Each its own computer.
+        PinnedHost { key: crate::util::hex(&[name.len() as u8; 32]), name: name.into(), paired: "2026-11-06T13:05:09Z".into(), ..Default::default() }
     }
 
     fn base() -> Config {

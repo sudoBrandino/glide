@@ -63,6 +63,9 @@ pub struct SavedConnection {
     pub favorite: bool,
     /// Last time a session with it started (RFC 3339 UTC).
     pub last_connected: Option<String>,
+    /// The pin's name for the address it had before, until a computer has answered at the new one (`pins`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_from: Option<String>,
 }
 
 impl Default for SavedConnection {
@@ -77,6 +80,7 @@ impl Default for SavedConnection {
             group: None,
             favorite: false,
             last_connected: None,
+            moved_from: None,
         }
     }
 }
@@ -235,8 +239,10 @@ pub fn update(c: &mut Config, id: &str, draft: &Draft) -> Result<bool, (Field, S
         return Err((Field::Name, "That connection no longer exists".into()));
     };
     let before = (s.address.clone(), s.accept_incoming);
+    let old = s.pin_key(c.listen_port);
     apply_draft(s, &d);
     let changed = before != (s.address.clone(), s.accept_incoming);
+    c.moved(id, old);
     if c.active_connection.as_deref() == Some(id) {
         let _ = activate(c, id);
         return Ok(changed);
@@ -279,23 +285,19 @@ pub struct Removed {
     /// It was the active connection. Another one (if any) is now active, and the viewer should
     /// restart onto it.
     pub was_active: bool,
-    /// The host key pinned for it was forgotten (no other connection uses that address).
+    /// The host key pinned for it was forgotten (no other connection is that computer).
     pub unpaired: bool,
 }
 
 /// Delete a connection. Its pairing (and remembered display) are forgotten unless another saved
-/// connection still uses the same address. Removing the active one activates the next
+/// connection is the same computer (`Config::forget_unused`). Removing the active one activates the next
 /// supported connection, or clears `host` if none is left.
 pub fn remove(c: &mut Config, id: &str) -> Option<Removed> {
     let pos = c.connections.iter().position(|s| s.id == id)?;
     let s = c.connections.remove(pos);
-    let key = s.pin_key(c.listen_port);
-    let shared = c.connections.iter().any(|o| o.pin_key(c.listen_port) == key);
-    let mut out = Removed { name: s.name.clone(), ..Default::default() };
-    if !shared {
-        out.unpaired = c.pinned_hosts.remove(&key).is_some();
-        c.last_display.remove(&key);
-        c.all_displays.remove(&key);
+    let mut out = Removed { name: s.name.clone(), unpaired: c.forget_unused(&s.pin_key(c.listen_port)), ..Default::default() };
+    if let Some(from) = &s.moved_from {
+        out.unpaired |= c.forget_unused(from);
     }
     if c.active_connection.as_deref() == Some(id) {
         out.was_active = true;
@@ -310,11 +312,11 @@ pub fn remove(c: &mut Config, id: &str) -> Option<Removed> {
     Some(out)
 }
 
-/// Forget the pairing of a saved connection (it pairs again on the next connect).
+/// Forget the pairing of a saved connection, at every address of that computer (it pairs again on the next connect).
 pub fn unpair(c: &mut Config, id: &str) -> bool {
     let Some(s) = get(c, id) else { return false };
     let key = s.pin_key(c.listen_port);
-    c.pinned_hosts.remove(&key).is_some()
+    c.forget(&key).is_some()
 }
 
 /// Make `id` the active connection and mirror it into `host` / `accept_incoming`. Returns
@@ -481,6 +483,8 @@ pub struct Row {
     pub wakes: bool,
     /// "Windows", if known and not said in `address`.
     pub system: Option<&'static str>,
+    /// The name of another entry for the same computer (`pins`).
+    pub twin: Option<String>,
 }
 
 /// Every search word must match the same computer, but words may match different fields.
@@ -547,6 +551,7 @@ pub fn saved_rows(c: &Config, filter: &str, favorites_only: bool, now: std::time
                 supported: s.is_supported(),
                 online: None,
                 wakes: s.is_supported() && c.wake.contains_key(&s.pin_key(c.listen_port)),
+                twin: c.twin(s).map(|o| o.name.clone()),
             }
         })
         .collect()

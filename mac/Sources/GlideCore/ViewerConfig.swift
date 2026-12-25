@@ -95,6 +95,8 @@ public struct SavedConnection: Codable, Equatable, Sendable {
     public var favorite: Bool
     /// ISO 8601 UTC time of the last successful session.
     public var lastConnected: String?
+    /// The pin's key of the address it had before, until a computer has answered at the new one (`Pins`).
+    public internal(set) var movedFrom: String?
 
     public init(id: String = UUID().uuidString, name: String, platform: String = "windows", address: String,
                 group: String? = nil, favorite: Bool = false, lastConnected: String? = nil, system: HostType? = nil) {
@@ -103,7 +105,7 @@ public struct SavedConnection: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, platform, system, address, group, favorite, lastConnected
+        case id, name, platform, system, address, group, favorite, lastConnected, movedFrom
         /// Early drafts kept the port separately; folded into `address` when read.
         case port
     }
@@ -128,6 +130,7 @@ public struct SavedConnection: Codable, Equatable, Sendable {
         group = try c.decodeIfPresent(String.self, forKey: .group)
         favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
         lastConnected = try c.decodeIfPresent(String.self, forKey: .lastConnected)
+        movedFrom = try c.decodeIfPresent(String.self, forKey: .movedFrom)
     }
 
     /// A stable UUID-shaped id from an entry's contents (for entries saved without one).
@@ -148,6 +151,7 @@ public struct SavedConnection: Codable, Equatable, Sendable {
         try c.encodeIfPresent(group, forKey: .group)
         try c.encode(favorite, forKey: .favorite)
         try c.encodeIfPresent(lastConnected, forKey: .lastConnected)
+        try c.encodeIfPresent(movedFrom, forKey: .movedFrom)
     }
 
     /// What kind of computer it is, as far as this Mac knows. One that was connected to and never said
@@ -316,11 +320,12 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         var p = PinnedHostEntry(key: key.hex, name: name, paired: ViewerConfig.timestamp(date))
         p.port = port
         pinnedHosts[t.pinKey] = p
+        settle()
     }
 
-    /// Keeps what a host says about its network cards; none = forgets them. Only with its pin.
+    /// Keeps what a host says about its network cards, for all its addresses; none = forgets them. Only with its pin.
     public mutating func setWakeCards(_ cards: [PowerCard], for t: ViewerTarget) {
-        wake[t.pinKey] = cards.isEmpty || pinnedHosts[t.pinKey] == nil ? nil : PowerCards(cards)
+        for k in pinnedKey(for: t).map(places) ?? [t.pinKey] { wake[k] = cards.isEmpty || pinnedHosts[k] == nil ? nil : PowerCards(cards) }
     }
 
     public func wakeCards(for t: ViewerTarget) -> [PowerCard] { pinnedHosts[t.pinKey] == nil ? [] : wake[t.pinKey]?.cards ?? [] }
@@ -349,17 +354,10 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         let known = dns ?? p.networkNames?.first { !$0.hasSuffix(".local") }
         let names = FindAgain.names(hostName: hostName, dns: known)
         if !names.isEmpty { p.networkNames = names }
-        p.foundAt = FindAgain.foundAt(target: t.dialed(p.port), peer: peer, before: p.foundAt)
+        // At another address that it is paired under, `t` itself may lead somewhere else than usual.
+        let other = peer.map { ip in otherAddresses(of: t).contains { FindAgain.unmapped($0.host) == FindAgain.unmapped(ip) } } ?? false
+        if !other { p.foundAt = FindAgain.foundAt(target: t.dialed(p.port), peer: peer, before: p.foundAt) }
         if p != pinnedHosts[t.pinKey] { pinnedHosts[t.pinKey] = p }
-    }
-
-    /// Removes the pin for `t`. Returns whether there was one.
-    @discardableResult
-    public mutating func forget(_ t: ViewerTarget) -> Bool {
-        lastDisplays[t.pinKey] = nil
-        allDisplays[t.pinKey] = nil
-        wake[t.pinKey] = nil
-        return pinnedHosts.removeValue(forKey: t.pinKey) != nil
     }
 
     /// Forgets the displays of computers that are neither saved nor paired, and how to wake those that aren't

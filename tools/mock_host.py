@@ -96,6 +96,7 @@ import glide_noise as gn  # noqa: E402
 import glide_streams as gs  # noqa: E402
 import glide_udp as gu  # noqa: E402
 import glide_pads as gpads  # noqa: E402
+import glide_power  # noqa: E402
 import glide_update  # noqa: E402
 T0 = time.monotonic_ns()
 
@@ -3886,6 +3887,10 @@ class Session:
                 pointers = gpads.INPUT_CAPS_TOUCH | gpads.INPUT_CAPS_PEN if caps & gpads.CAP_POINTER_INPUT else 0
                 self.send_msg(input_caps(INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER | (0 if self.args.no_text else INPUT_CAPS_TEXT) | pointers))
                 log(f"{self.addr}: input extensions negotiated (sent InputCaps)")
+            if caps & glide_power.CAP_POWER and self.args.card:
+                cards = [glide_power.card(f"02:00:5e:10:20:{i:02x}", ip) for i, ip in enumerate(self.args.card)]
+                self.send_msg(glide_power.power_caps(0, 0, 0, cards))
+                log(f"{self.addr}: network cards sent (PowerCaps)")
             if caps & gpads.CAP_GAMEPADS:
                 self.send_msg(gpads.pad_caps(gpads.PADS_OK, 4, gpads.PAD_RUMBLE))
                 log(f"{self.addr}: game controllers negotiated (sent PadCaps)")
@@ -5031,6 +5036,7 @@ def main():
     ap.add_argument("--name", default="mock-host")
     ap.add_argument("--host-type", choices=[*HOST_TYPES, "none"], default="mac",
                     help="the computer to say this is (§3.8); none = say nothing, like a host before 0.9.6")
+    ap.add_argument("--card", action="append", metavar="IPV4", help="a network card in PowerCaps (§12.1); can be given several times")
     ap.add_argument("--glide-version", metavar="X.Y.Z", help="say this is the host's Glide (§3.11); without it, nothing, like an older host")
     ap.add_argument("--updated-by", choices=[*glide_update.HOW], default="itself", help="who updates it there")
     ap.add_argument("--update-to", metavar="X.Y.Z", help="what UpdateHost installs, played; without it, nothing newer is found")
@@ -5180,7 +5186,7 @@ def main():
                 listeners[local] = udp_listener(args, s)
             listener = listeners[local]
         a = f"{addr[0]}:{addr[1]}"
-        log(f"{a}: connected")
+        log(f"{a}: connected to {s.getsockname()[0]}")
         threading.Thread(target=Session(s, a, args, streams, trust, listener).run, daemon=True).start()
 
 

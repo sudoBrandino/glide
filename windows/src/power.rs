@@ -123,7 +123,7 @@ pub struct Card {
 
 impl Card {
     /// Not a real card's address: nothing, or a group.
-    fn usable(&self) -> bool {
+    pub fn usable(&self) -> bool {
         self.mac != [0; 6] && self.mac[0] & 1 == 0
     }
 
@@ -226,11 +226,13 @@ impl PowerCaps {
 pub struct Network {
     pub ip: Ipv4Addr,
     pub prefix: u8,
+    /// Of a VPN: whatever is behind it, it isn't the local network.
+    pub tunnel: bool,
 }
 
 impl Network {
     pub fn from_mask(ip: Ipv4Addr, mask: Ipv4Addr) -> Network {
-        Network { ip, prefix: u32::from(mask).leading_ones() as u8 }
+        Network { ip, prefix: u32::from(mask).leading_ones() as u8, tunnel: false }
     }
 
     fn mask(self) -> u32 {
@@ -238,11 +240,11 @@ impl Network {
     }
 
     /// Something else can be in it: not a tunnel's own address or a link between two.
-    fn shared(self) -> bool {
+    pub fn shared(self) -> bool {
         self.prefix <= 30
     }
 
-    fn contains(self, ip: Ipv4Addr) -> bool {
+    pub fn contains(self, ip: Ipv4Addr) -> bool {
         u32::from(self.ip) & self.mask() == u32::from(ip) & self.mask()
     }
 
@@ -309,6 +311,8 @@ pub struct Interface {
     pub ip: Ipv4Addr,
     pub mask: Option<Ipv4Addr>,
     pub loopback: bool,
+    /// Leads to one other end, as a VPN's does.
+    pub tunnel: bool,
 }
 
 #[cfg(unix)]
@@ -336,6 +340,7 @@ pub fn interfaces() -> Vec<Interface> {
                     ip: own,
                     mask: ip(a.ifa_netmask),
                     loopback: is(libc::IFF_LOOPBACK),
+                    tunnel: is(libc::IFF_POINTOPOINT),
                 });
             }
             at = a.ifa_next;
@@ -348,7 +353,7 @@ pub fn interfaces() -> Vec<Interface> {
 /// The networks this computer is in.
 #[cfg(unix)]
 pub fn networks() -> Vec<Network> {
-    interfaces().iter().filter(|i| !i.loopback).filter_map(|i| Some(Network::from_mask(i.ip, i.mask?))).collect()
+    interfaces().iter().filter(|i| !i.loopback).filter_map(|i| Some(Network { tunnel: i.tunnel, ..Network::from_mask(i.ip, i.mask?) })).collect()
 }
 
 #[cfg(windows)]
@@ -420,7 +425,7 @@ mod tests {
         for w in v["wake"].as_array().unwrap() {
             let nets: Vec<Network> = w["networks"].as_array().unwrap().iter().map(|n| {
                 let (ip, prefix) = n.as_str().unwrap().split_once('/').unwrap();
-                Network { ip: ip.parse().unwrap(), prefix: prefix.parse().unwrap() }
+                Network { ip: ip.parse().unwrap(), prefix: prefix.parse().unwrap(), tunnel: false }
             }).collect();
             let got: Vec<Value> = wake_plan(&nets, &cards(&w["cards"])).iter()
                 .map(|s| serde_json::json!({ "mac": mac_text(s.card.mac), "from": s.from.to_string(), "to": s.to.to_string() })).collect();
@@ -456,9 +461,9 @@ mod tests {
 
     #[test]
     fn network_edges() {
-        let all = Network { ip: Ipv4Addr::new(10, 0, 0, 1), prefix: 0 };
+        let all = Network { ip: Ipv4Addr::new(10, 0, 0, 1), prefix: 0, tunnel: false };
         assert!(all.contains(Ipv4Addr::new(200, 1, 2, 3)));
-        assert_eq!(Network::from_mask([10, 1, 2, 3].into(), [255, 255, 0, 0].into()), Network { ip: [10, 1, 2, 3].into(), prefix: 16 });
+        assert_eq!(Network::from_mask([10, 1, 2, 3].into(), [255, 255, 0, 0].into()), Network { ip: [10, 1, 2, 3].into(), prefix: 16, tunnel: false });
         assert!(!networks().iter().any(|n| n.ip.is_loopback()));
     }
 

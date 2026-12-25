@@ -69,17 +69,18 @@ public enum FindAgain {
 
     /// The addresses to dial, in order. `before`: Tailscale's, if any (`Tailscale.resolveDial`), then
     /// where the computer was found the last time. `saved`: the index of the saved address; only its
-    /// own failure is reported. After it: its names on the network.
-    public static func candidates(_ resolved: [ViewerTarget], target: ViewerTarget, pin: PinnedHostEntry?, skipBefore: Bool) -> (all: [ViewerTarget], saved: Int) {
+    /// own failure is reported. After it: its names on the network, and the `others` that the computer is
+    /// paired under.
+    public static func candidates(_ resolved: [ViewerTarget], target: ViewerTarget, pin: PinnedHostEntry?, others: [ViewerTarget] = [], skipBefore: Bool) -> (all: [ViewerTarget], saved: Int) {
         var before = skipBefore ? [] : resolved.filter { $0 != target }
         guard let pin, pin.keyData != nil else { return (before + [target], before.count) }
         // It is paired, so its port is known.
         let target = target.dialed(pin.port)
         before = before.map { $0.dialed(pin.port) }
-        guard applies(target.host) else { return (before + [target], before.count) }
+        guard applies(target.host) else { return (before + [target] + others, before.count) }
         if !skipBefore, let f = pin.foundAt.flatMap({ ViewerTarget.parse($0) }), f != target, applies(f.host) { before.append(f) }
         let names = (pin.networkNames ?? []).map { ViewerTarget(host: $0, port: target.port) }
-        return (before + [target] + names, before.count)
+        return (before + [target] + names + others.filter { !names.contains($0) }, before.count)
     }
 
     /// The address to try first next time: where the computer was found, or nil when it still has the

@@ -263,6 +263,8 @@ public final class SecureChannel: @unchecked Sendable {
         public let handshakeHash: Data
         /// msg3 asked to pair: expect PairReveal next.
         public let pairing: Bool
+        /// No key was pinned for this address, but this one is for another (`Pins`): pin it here too.
+        public var known = false
     }
 
     public enum ViewerFailure: Error, CustomStringConvertible {
@@ -283,9 +285,10 @@ public final class SecureChannel: @unchecked Sendable {
 
     /// Viewer (initiator) side, for glide-probe and glide-viewer. Aborts before msg3 if `pinned`
     /// doesn't match, and (with `requireOpenPairingWindow`) when it would ask to pair while msg2
-    /// says the host's pairing window is closed.
+    /// says the host's pairing window is closed. `known`: the keys pinned under any address (`Pins`).
+    /// `proved` is called before msg3, and only for the pinned key: msg3 follows when its argument is called.
     public func performHandshake(identity: Curve25519.KeyAgreement.PrivateKey, name: String, pinned: Data?, requestPairing: Bool = false,
-                                 requireOpenPairingWindow: Bool = false,
+                                 requireOpenPairingWindow: Bool = false, known: Set<Data> = [], proved: ((@escaping () -> Void) -> Void)? = nil,
                                  completion: @escaping (Result<ViewerConnected, Error>) -> Void) {
         let v = GlideHandshake.Viewer(identity: identity, name: name)
         writeRaw(v.firstFlight())
@@ -299,16 +302,20 @@ public final class SecureChannel: @unchecked Sendable {
                 case .success(let msg2):
                     do {
                         let (key, info) = try v.readMsg2(msg2, preambleVersion: ver)
-                        if let pinned, pinned != key { completion(.failure(ViewerFailure.hostKeyChanged(pinned: pinned, presented: key))); return }
-                        let pairing = pinned == nil || requestPairing
+                        let verdict = Pins.judge(key, pinned: pinned, known: known, pairAsked: requestPairing)
+                        if verdict == .refused { completion(.failure(ViewerFailure.hostKeyChanged(pinned: pinned ?? Data(), presented: key))); return }
+                        let pairing = verdict == .pair
                         if pairing && requireOpenPairingWindow && !info.pairingOpen {
                             completion(.failure(ViewerFailure.hostPairingClosed(hostKey: key))); return
                         }
-                        writeRaw(v.writeMsg3(flags: pairing ? GlideHandshake.viewerFlagPairRequest : 0))
-                        let est = v.finish()
-                        sendCipher = RecordCipher(key: est.sendKey)
-                        recvCipher = RecordCipher(key: est.recvKey)
-                        completion(.success(ViewerConnected(hostKey: key, hostInfo: info, viewerNonce: v.nonce, handshakeHash: est.handshakeHash, pairing: pairing)))
+                        let goOn = { [self] in
+                            writeRaw(v.writeMsg3(flags: pairing ? GlideHandshake.viewerFlagPairRequest : 0))
+                            let est = v.finish()
+                            sendCipher = RecordCipher(key: est.sendKey)
+                            recvCipher = RecordCipher(key: est.recvKey)
+                            completion(.success(ViewerConnected(hostKey: key, hostInfo: info, viewerNonce: v.nonce, handshakeHash: est.handshakeHash, pairing: pairing, known: verdict == .known)))
+                        }
+                        if let proved, pinned != nil { proved(goOn) } else { goOn() }
                     } catch { completion(.failure(error)) }
                 }
             }

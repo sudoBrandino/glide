@@ -109,6 +109,18 @@ final class ViewerSession: NSObject, KeySink {
     private var dialedPort: UInt16?
     /// An address tried before `target` failed before authenticating: not tried again in this session.
     private var skipSubstitutes = false
+    /// The direct ways of this attempt, tried a moment before `dialCandidates` (`DirectWay`).
+    private var race: WayRace?
+    /// The way of this connection, if it isn't one of `dialCandidates`.
+    private var way: DirectWay.Way?
+    /// Tried in this session, and nothing answered there.
+    private var noWay: Set<String> = []
+    /// A way proved the key and the session then failed: from now on only the usual way.
+    private var usualOnly = false
+    /// The usual way's failure, reported if the direct ones fail too.
+    private var usualFailure: (() -> Void)?
+    /// `target` turned out to be this computer, which is already paired: said once the session is there.
+    private var knownAs: String?
     let connectionID: String?
     /// What the user called it (saved connection name, else the address).
     let label: String
@@ -1002,6 +1014,8 @@ final class ViewerSession: NSObject, KeySink {
             monitor.cancel()
             self.wakeMonitor = nil
             self.backoff.reset()
+            // Perhaps in another network now.
+            (self.noWay, self.usualOnly) = ([], false)
             self.connect()
         }
         monitor.start(queue: .main)
@@ -1035,11 +1049,83 @@ final class ViewerSession: NSObject, KeySink {
             stop(message: "LAN connections are \(why). Connect through your organization's list instead.")
             return
         }
-        let pin = (try? ViewerStore.load())?.pinnedHosts[target.pinKey]
-        (dialCandidates, savedIndex) = FindAgain.candidates(candidatesProvider?() ?? [], target: target, pin: pin, skipBefore: skipSubstitutes)
+        let saved = try? ViewerStore.load()
+        (dialCandidates, savedIndex) = FindAgain.candidates(candidatesProvider?() ?? [], target: target, pin: saved?.pinnedHosts[target.pinKey],
+                                                            others: saved?.otherAddresses(of: target) ?? [], skipBefore: skipSubstitutes)
         savedFailure = nil
         prepareAway()
+        guard let saved, startRace(saved) else { return connectCandidate(index: 0, gen: gen) }
+        showBusy(SessionCardText.connecting(label))
+        DispatchQueue.main.asyncAfter(deadline: .now() + DirectWay.headStart) { [weak self] in self?.dialUsual(gen) }
+    }
+
+    // MARK: The direct way (`DirectWay`)
+
+    /// False if no direct way is known from here.
+    private func startRace(_ saved: ViewerConfig) -> Bool {
+        endRace()
+        way = nil
+        guard !forcePair, !repair, !usualOnly, let pin = saved.pinnedKey(for: target) else { return false }
+        let ways = DirectWay.ways(to: target, first: dialCandidates.first, in: saved, networks: Wake.networks()).filter { !noWay.contains($0.target.pinKey) }
+        guard !ways.isEmpty else { return false }
+        let r = WayRace(ways.map { WayRace.Lane($0) }, queue: net, identity: identity, name: Host.current().localizedName ?? "Mac", pin: pin, log: { viewerLog($0) })
+        race = r
+        r.onFailed = { [weak self] w in DispatchQueue.main.async { _ = self?.noWay.insert(w.target.pinKey) } }
+        let gen = generation
+        net.async { [weak self] in
+            r.start(won: { w in
+                DispatchQueue.main.async {
+                    guard let self, self.race === r else { return w.channel.close() }
+                    self.take(w)
+                }
+            }, lost: {
+                DispatchQueue.main.async {
+                    guard let self, self.race === r else { return }
+                    self.race = nil
+                    guard let report = self.usualFailure else { return self.dialUsual(gen) }
+                    self.usualFailure = nil
+                    self.noWay = []  // nothing answers at all: the next attempt tries everything again
+                    report()
+                }
+            })
+        }
+        return true
+    }
+
+    private func endRace() {
+        if let race { net.async { race.cancel() } }
+        race = nil
+        usualFailure = nil
+    }
+
+    /// The direct way had its moment.
+    private func dialUsual(_ gen: Int) {
+        guard gen == generation, phase == .connecting, channel == nil, portFinder == nil else { return }
         connectCandidate(index: 0, gen: gen)
+    }
+
+    /// Goes on over a way that has proved the pinned key.
+    private func take(_ w: WayRace.Winner) {
+        race = nil
+        drop("going on through \(w.way.target.display)")
+        phase = .connecting
+        (way, dialedPort) = (w.way, w.way.target.port)
+        (dialCandidates, candidateIndex, savedIndex, savedFailure) = ([], 0, 0, nil)
+        let gen = generation
+        attach(w.channel, gen: gen)
+        stopWaking()  // it answers
+        phase = .handshaking
+        arm(gen, seconds: 5, what: "waiting for the host")
+        net.async { [weak self] in w.finish { res in DispatchQueue.main.async { self?.handshakeDone(gen, res) } } }
+    }
+
+    /// The usual way didn't work. True while a direct one still may; `report` says why if that fails, too.
+    private func waitsForDirect(_ why: String, orElse report: @escaping () -> Void) -> Bool {
+        guard race != nil, phase == .connecting || phase == .handshaking else { return false }
+        drop(why, keepOthers: true)
+        phase = .connecting
+        usualFailure = report
+        return true
     }
 
     // MARK: From anywhere
@@ -1148,7 +1234,7 @@ final class ViewerSession: NSObject, KeySink {
         guard gen == generation, let t = awayTry, t.home == nil, phase == .connecting || phase == .handshaking else { return false }
         viewerLog("\(h.message); \(t.failed == nil ? "trying from anywhere" : "not reachable from anywhere either")")
         t.home = h
-        drop(h.message, keepAway: true)
+        drop(h.message, keepOthers: true)
         phase = .connecting
         if let w = waitingText { showBusy(w.title, detail: w.detail) } else {
             showBusy(SessionCardText.connecting(label), detail: "from anywhere")
@@ -1191,7 +1277,7 @@ final class ViewerSession: NSObject, KeySink {
         guard candidateIndex < savedIndex else { return lookElsewhere(gen, why, orElse: {}) }
         viewerLog("\(why) via \(dialCandidates[candidateIndex].display); trying \(target.display)")
         skipSubstitutes = true
-        drop(why, keepAway: true)
+        drop(why, keepOthers: true)
         phase = .connecting
         connectCandidate(index: savedIndex, gen: generation)
         return true
@@ -1212,7 +1298,7 @@ final class ViewerSession: NSObject, KeySink {
             return true
         }
         viewerLog("\(why); looking for it as \(dialCandidates[next].display)")
-        drop(why, keepAway: true)
+        drop(why, keepOthers: true)
         phase = .connecting
         connectCandidate(index: next, gen: generation)
         return true
@@ -1337,6 +1423,10 @@ final class ViewerSession: NSObject, KeySink {
     private func attach(_ conn: NWConnection, gen: Int) {
         let ch = SecureChannel(connection: conn, queue: net)
         ch.maxRecordBytes = SecureChannel.preAuthMaxRecord
+        attach(ch, gen: gen)
+    }
+
+    private func attach(_ ch: SecureChannel, gen: Int) {
         channel = ch
         feeds = PictureFeeds()
         let feeds = self.feeds
@@ -1362,6 +1452,7 @@ final class ViewerSession: NSObject, KeySink {
             self?.received(d, gen: gen, channel: ch, feed: feed, feeds: feeds, sound: sound, files: files, permissions: perms)
         }
         if let carrier { feed.udp?.tunnelPort = { carrier.videoPort(for: $0) } }
+        feed.udp?.interface = way?.interface
         feed.udp?.onFrame = handle
         ch.onMessage = { [weak feed] d in
             // The other displays count for themselves.
@@ -1405,7 +1496,8 @@ final class ViewerSession: NSObject, KeySink {
             return
         }
         ch.performHandshake(identity: identity, name: Host.current().localizedName ?? "Mac", pinned: pinned,
-                            requestPairing: cloud == nil && (forcePair || repair) && mayPair, requireOpenPairingWindow: true) { [weak self] res in
+                            requestPairing: cloud == nil && (forcePair || repair) && mayPair, requireOpenPairingWindow: true,
+                            known: cloud == nil ? (try? ViewerStore.load())?.knownKeys(for: target) ?? [] : []) { [weak self] res in
             DispatchQueue.main.async { self?.handshakeDone(gen, res) }
         }
     }
@@ -1429,9 +1521,12 @@ final class ViewerSession: NSObject, KeySink {
                 // Often another computer that got the address: the one that is meant may have a new one, or be somewhere else.
                 let report = { [weak self] in
                     guard let self else { return }
-                    if self.waitsForAway(self.generation, HomeFailure(message: text, answered: true, alert: title)) { return }
-                    self.stop(message: text)
-                    self.showAlert(title, text)
+                    let stop = { [weak self] in
+                        guard let self, !self.waitsForAway(self.generation, HomeFailure(message: text, answered: true, alert: title)) else { return }
+                        self.stop(message: text)
+                        self.showAlert(title, text)
+                    }
+                    if !self.waitsForDirect("Another computer answers at \(self.target.display)", orElse: stop) { stop() }
                 }
                 if !lookElsewhere(gen, "Another computer answers at \(target.display)", orElse: report) { report() }
             case SecureChannel.ViewerFailure.hostPairingClosed:
@@ -1446,6 +1541,12 @@ final class ViewerSession: NSObject, KeySink {
             }
         case .success(let vc):
             cancelAway()  // this is the computer
+            endRace()
+            if vc.known {
+                let t = target, port = dialedPort
+                ViewerStore.update { knownAs = $0.recognize(t, key: vc.hostKey, port: port) }
+                viewerLog("\(t.display) is a computer that is already paired")
+            }
             if vc.pairing, !mayPair {
                 // The host started a pairing this Mac may not take part in.
                 stop(message: cloud != nil ? "\(label) asked to pair over Glide Cloud. Not connecting." : pairingOffText)
@@ -1468,7 +1569,8 @@ final class ViewerSession: NSObject, KeySink {
     /// the name can be slow: in the background.
     private func rememberPlace(key: Data, hostName: String) {
         guard FindAgain.applies(target.host) else { return }
-        let t = target, peer = channel?.connection.currentPath?.remoteEndpoint.flatMap(Session.hostString)
+        // Another way than the address says nothing about where that one leads.
+        let t = target, peer = way == nil ? channel?.connection.currentPath?.remoteEndpoint.flatMap(Session.hostString) : nil
         ViewerStore.update { $0.rememberPlace(t, key: key, hostName: hostName, dns: nil, peer: peer) }
         guard let peer, FindAgain.applies(peer) else { return }
         DispatchQueue.global(qos: .utility).async {
@@ -1686,6 +1788,7 @@ final class ViewerSession: NSObject, KeySink {
             hasStreamed = true
             awayRests.worked()
             if let carrier { viewerLog("connected from anywhere\(carrier.direct == nil ? "" : ", directly")") }
+            if let way { viewerLog("connected directly at \(way.target.display)\(way.interface.map { " through \($0)" } ?? "")") }
             main.video.clearIfUnframed()
             resetCursor()
             cursorShapes.removeAll()
@@ -1713,6 +1816,10 @@ final class ViewerSession: NSObject, KeySink {
             if !hintShown {
                 hintShown = true
                 if front.isFullScreen { fullScreenChanged(front) } else { showShortcutHint() }
+            }
+            if let knownAs {
+                toast.show(ViewerStatusText.known(knownAs), seconds: 5)
+                self.knownAs = nil
             }
         case let .videoConfig(cfg):
             main.apply(cfg)
@@ -2202,6 +2309,7 @@ final class ViewerSession: NSObject, KeySink {
         feed.onError = { [weak self, weak w] why in if let self, let w, current() { self.decodeError(w, why) } }
         // The tunnel of a session from anywhere carries the UDP of the main display only: an offer is declined.
         if carrier != nil { feed.udp?.tunnelPort = { _ in nil } }
+        feed.udp?.interface = way?.interface
         feed.udp?.onFrame = { [weak feed] d in feed?.handle(d, hostIP: nil) }
         feed.gate.setBlocked(secureScreenShown)
         feeds[stream] = feed
@@ -2373,6 +2481,10 @@ final class ViewerSession: NSObject, KeySink {
     /// Ends attempt / session `gen` and, unless told otherwise, reconnects with backoff.
     private func failed(_ gen: Int, _ message: String, retryAfter: TimeInterval?, answered: Bool = false) {
         guard gen == generation, phase != .stopped else { return }
+        if way != nil, phase != .streaming { usualOnly = true }
+        if waitsForDirect(message, orElse: { [weak self] in
+            if let self { self.failed(self.generation, message, retryAfter: retryAfter, answered: answered) }
+        }) { return }
         if waitsForAway(gen, HomeFailure(message: message, retryAfter: retryAfter, answered: answered)) { return }
         if carrier != nil, phase != .streaming { awayRests.failed(.failed(message), now: Self.uptime) }
         if cloud != nil {
@@ -2427,9 +2539,12 @@ final class ViewerSession: NSObject, KeySink {
 
     /// Closes the current connection without reporting it. `keepLastFrame`: the last frame
     /// stays on screen, dimmed, behind the status card (not when the window is closing). `why`: for the log.
-    /// `left`: on purpose, so no file transfer goes on later (PROTOCOL.md §6.9). `keepAway`: the call through the server goes on.
-    private func drop(_ why: String, keepLastFrame: Bool = true, left: Bool = false, keepAway: Bool = false) {
-        if !keepAway { cancelAway() }
+    /// `left`: on purpose, so no file transfer goes on later (PROTOCOL.md §6.9). `keepOthers`: the call through the server and the direct ways go on.
+    private func drop(_ why: String, keepLastFrame: Bool = true, left: Bool = false, keepOthers: Bool = false) {
+        if !keepOthers {
+            cancelAway()
+            endRace()
+        }
         if phase == .streaming {
             let t = hostTimeMicros()
             for w in windows {
@@ -2488,6 +2603,7 @@ final class ViewerSession: NSObject, KeySink {
         channel?.close()
         channel = nil
         carrier = nil  // ends with the connection, when everything has arrived
+        way = nil
         cloud?.close(byUser: false)
         pendingPair = nil
         pairConfirmed = false

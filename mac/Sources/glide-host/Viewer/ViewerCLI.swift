@@ -15,7 +15,7 @@ import GlideCore
 //     --no-remap                      send Command/Control/Option as they are (default: Command ->
 //                                     Control, Control -> Windows, Option -> Alt)
 //     --fullscreen                    start in full screen (Settings can make it the default)
-//   glide-viewer --forget HOST[:PORT] remove the pinned host key (unpair on this Mac)
+//   glide-viewer --forget HOST[:PORT] forget that computer (unpair on this Mac), at every address it was reached at
 //
 // When Glide is already running, the connection opens in that app (one process: the running
 // app gets the request over its control socket) and this command exits.
@@ -108,7 +108,7 @@ enum ViewerCLI {
             guard let r = loaded.resolve(f) else { print("not a saved connection or HOST[:PORT]: \(f)"); exit(2) }
             var had = false
             if let e = ViewerStore.update({ had = $0.forget(r.target) }) { print("error: \(e)"); exit(1) }
-            print(had ? "forgot the host key pinned for \(r.target.pinKey)" : "no host key was pinned for \(r.target.pinKey)")
+            print(had ? "forgot the host key pinned for \(r.target.pinKey), at every address of that computer" : "no host key was pinned for \(r.target.pinKey)")
             exit(0)
         }
         if let t = options.target, loaded.resolve(t) == nil {

@@ -267,12 +267,18 @@ pub fn saved_cards(c: &crate::config::Config, pin_target: &str) -> Vec<Card> {
     c.wake.get(pin_target).into_iter().flatten().filter_map(Card::from_json).collect()
 }
 
-/// Keeps what a host says about its cards; none = forgets them.
+/// Keeps what a host says about its cards, for every address it is paired under; none = forgets them.
 pub fn save_cards(c: &mut crate::config::Config, pin_target: &str, cards: &[Card]) {
-    if cards.is_empty() {
-        c.wake.remove(pin_target);
-    } else {
-        c.wake.insert(pin_target.to_string(), cards.iter().map(|c| c.to_json()).collect());
+    let mut places = c.places(pin_target);
+    if places.is_empty() {
+        places.push(pin_target.into());
+    }
+    for place in places {
+        if cards.is_empty() {
+            c.wake.remove(&place);
+        } else {
+            c.wake.insert(place, cards.iter().map(|c| c.to_json()).collect());
+        }
     }
 }
 

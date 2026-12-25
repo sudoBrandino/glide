@@ -103,6 +103,7 @@ fn mock(name: &str, files: &[(&str, usize)], args: &[&str], caps: u32) -> Mock {
         name: "test".into(),
         target: "mock".into(),
         pinned: Some(host.public()),
+        known: Default::default(),
         request_pairing: false,
         pairing: Arc::new(NoPairing),
         inbound_pairing: Arc::new(|| false),

@@ -13,7 +13,7 @@ final class UdpSocket: @unchecked Sendable {
     enum Failure: Error { case socket(String) }
     let port: UInt16 = 0, family: Int32 = 0
     var onSendError: ((String) -> Void)?
-    init(port: UInt16, sendBuffer: Int, receiveBuffer: Int, queue: DispatchQueue) throws { throw Failure.socket("not in the Linux tests") }
+    init(port: UInt16, interface: String?, sendBuffer: Int, receiveBuffer: Int, queue: DispatchQueue) throws { throw Failure.socket("not in the Linux tests") }
     func register(connId: UInt32, _ handler: @escaping (Data, UdpPeer) -> Void) {}
     func read(max: Int) -> Bool { true }
     func send(_ d: Data, to: UdpPeer) {}
