@@ -33,8 +33,9 @@ function Check-Pointer([string]$What, $Lines) {
     else { Check $What ($Lines -match '^the pointer: [1-9]\d? wide, another one') $Lines }
 }
 function Wait-For([scriptblock]$What, [int]$Seconds = 15) {
-    $end = (Get-Date).AddSeconds($Seconds)
-    while (-not (& $What)) { if ((Get-Date) -gt $end) { return $false }; Start-Sleep -Milliseconds 200 }
+    # Not by the PC's clock: a check below sets that back.
+    $end = [Diagnostics.Stopwatch]::GetTimestamp() + $Seconds * [Diagnostics.Stopwatch]::Frequency
+    while (-not (& $What)) { if ([Diagnostics.Stopwatch]::GetTimestamp() -gt $end) { return $false }; Start-Sleep -Milliseconds 200 }
     $true
 }
 # What the next check starts from. If that doesn't come, the check would say nothing about Glide: so it ends here, with
