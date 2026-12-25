@@ -231,6 +231,7 @@ final class SessionWindow: NSObject, VideoViewInput {
         w.onToggleFullScreen = { [weak self] in self?.owner?.toggleFullScreen() }
         video.input = self
         card.onAction = { [weak self] a in self?.owner?.cardAction(a) }
+        card.onClick = { [weak self] in self?.owner?.cardClicked() }
         titlebarButton.onClick = { [weak self] v in self?.showControls(under: v) }
         barView.perform = { [weak self] c in self?.owner?.perform(c, in: self) }
         barView.onMenu = { [weak self] v in self?.showControls(under: v) }
@@ -265,11 +266,12 @@ final class SessionWindow: NSObject, VideoViewInput {
     /// video takes no input and shows the normal pointer, so the card's buttons can be seen and clicked
     /// (keys aren't captured either: `capturingKeys` needs `.streaming`, so Return and Escape
     /// reach the card's buttons). `trouble`: what this display alone has to say, while there is nothing
-    /// else. `live`: it has a picture of its own now.
-    func draw(_ overlay: ViewerSessionOverlay, trouble: SessionCard?, live: Bool) {
+    /// else. `live`: it has a picture of its own now. `blocked`: the other computer shows a secure screen, on
+    /// whichever display, so no ordinary picture takes input (PROTOCOL.md §10.5).
+    func draw(_ overlay: ViewerSessionOverlay, trouble: SessionCard?, live: Bool, blocked: Bool, late: Bool) {
         let cardWasVisible = !card.isHidden
         let shown = overlay.card.isVisible ? overlay.card : trouble ?? .hidden
-        card.render(shown)
+        card.render(shown, late: late)
         let stopped = overlay.dimsStoppedPicture || shown.isVisible && overlay.streaming
         video.setDimmed(overlay.dimsLastFrame || stopped || overlay.streaming && !live, hold: stopped)
         let pillUp = overlay.showsKeyboardPill && !shown.isVisible
@@ -280,12 +282,12 @@ final class SessionWindow: NSObject, VideoViewInput {
             off.isActive = false
             on.isActive = true
         }
-        let active = overlay.streaming && live && !shown.isVisible
+        let active = overlay.streaming && live && !shown.isVisible && !blocked
         if video.active != active {
             video.active = active
             // The PC sends its pointer's shape only when it changes: keep it for when the
             // desktop is back.
-            if !active, !stopped { video.resetHostCursor() }
+            if !active, !stopped, !blocked { video.resetHostCursor() }
         }
         if cardWasVisible, !shown.isVisible { window.makeFirstResponder(video) }
     }
@@ -296,7 +298,7 @@ final class SessionWindow: NSObject, VideoViewInput {
         statsView.render(stats)
     }
 
-    private var isSeen: Bool { owner?.countsAsSeen == true || window.occlusionState.contains(.visible) }
+    var isSeen: Bool { owner?.countsAsSeen == true || window.occlusionState.contains(.visible) }
 
     /// A new connection, or its picture is new.
     func start(_ feed: PictureFeed) {
@@ -423,6 +425,7 @@ final class SessionWindow: NSObject, VideoViewInput {
 extension SessionWindow: NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) { owner?.windowResignedKey() }
     func windowDidBecomeKey(_ notification: Notification) { owner?.windowBecameKey(self) }
+    func windowDidEndSheet(_ notification: Notification) { owner?.sheetEnded() }
     func windowDidEnterFullScreen(_ notification: Notification) { owner?.fullScreenChanged(self) }
     func windowDidExitFullScreen(_ notification: Notification) { owner?.fullScreenChanged(self) }
     func windowDidFailToEnterFullScreen(_ window: NSWindow) { owner?.nextFullScreen() }

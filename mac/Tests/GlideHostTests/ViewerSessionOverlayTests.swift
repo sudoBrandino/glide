@@ -148,7 +148,8 @@ import Testing
         #expect(SessionCardAction.backToComputers.title == "Back to Computers")
         #expect(SessionCardAction.allCases.filter(\.isPrimary) == [.reconnectNow, .reconnect])
         for a in SessionCardAction.allCases {
-            #expect(a.keyEquivalent == (a.isPrimary ? "\r" : "\u{1b}"))
+            // Nobody goes on without the protected connection by accident.
+            #expect(a.keyEquivalent == (a.isPrimary ? "\r" : a == .continueWithout ? "" : "\u{1b}"))
         }
     }
 

@@ -16,6 +16,8 @@ public struct SecureScreensStore: Codable, Equatable, Sendable, ConfigKeys {
         public var addresses: Set<String>
         /// When it was set up (ISO 8601 UTC).
         public var since: String
+        /// What it was called then. For the lock frame: the ordinary Glide there can say another name at any time.
+        public var name: String?
 
         var brokerKey: Data? { Data(hex: broker).flatMap { $0.count == 32 ? $0 : nil } }
     }
@@ -50,10 +52,14 @@ public struct SecureScreensStore: Codable, Equatable, Sendable, ConfigKeys {
     /// The stored key of this PC's broker; nil if it was never set up, or forgotten.
     public func broker(pcKey: Data, address: String) -> Data? { index(pcKey, address).flatMap { pcs[$0].brokerKey } }
 
+    /// What the PC with this broker was called at its set-up.
+    public func name(broker: Data) -> String? { pcs.first { $0.broker == broker.hex }?.name }
+
     /// A pairing was confirmed here.
-    public mutating func setUp(_ broker: Data, pcKey: Data, address: String, at date: Date) {
+    public mutating func setUp(_ broker: Data, pcKey: Data, address: String, name: String, at date: Date) {
         var pc = PC(broker: broker.hex, pcKeys: [], addresses: [], since: ViewerConfig.timestamp(date))
         if let i = index(pcKey, address), pcs[i].broker == broker.hex { pc = pcs.remove(at: i) }
+        pc.name = SecureScreensText.short(name)
         remove(pcKey, address)
         pcs.append(pc)
         seen(broker, pcKey: pcKey, address: address)

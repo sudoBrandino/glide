@@ -215,9 +215,11 @@ private func viewerMessageTests() throws {
     let rustHello = ClientMessage.hello(version: 1, caps: [.hevc420, .hevc444, .h264], viewW: 3840, viewH: 2160, mode: .fast, maxFps: 60, name: "test-client")
     check(rustHello.encoded.hex == "01010007000000000f7008003c0b00746573742d636c69656e74", "ClientHello matches the Rust viewer's bytes")
     let hello = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "mac", clipboard: true, files: true, udp: true)
-    check(hello.encoded.hex == "010200053b693780073804003c03006d6163", "viewer ClientHello: v2, HEVC 4:2:0 + H.264, clipboard, sound, files, input extensions, displays, all displays at once, host screen state, UDP video, copied files, clipboard switch, power, controllers, touch and pen, fast, 60 fps")
+    // Bit 23 only in a build with secure screens (PROTOCOL.md §10.1).
+    check(hello.encoded.hex == (SecureScreensRelease.offered ? "010200053be93780073804003c03006d6163" : "010200053b693780073804003c03006d6163"), "viewer ClientHello: v2, HEVC 4:2:0 + H.264, clipboard, sound, files, input extensions, displays, all displays at once, host screen state, UDP video, copied files, clipboard switch, power, controllers, touch and pen, fast, 60 fps")
     if case let .hello(v, caps, w, h, mode, fps, name) = try ClientMessage.decode(hello.encoded) {
-        check(v == 2 && caps == [.hevc420, .h264, .clipboard, .audioPCM, .files, .inputExt, .displays, .streams, .clipboardPrivacy, .udpVideo, .hostState, .viewerFileClip, .clipboardSwitch, .power, .gamepads, .pointerInput] && w == 1920 && h == 1080 && mode == .fast && fps == 60 && name == "mac",
+        let secure: CodecCaps = SecureScreensRelease.offered ? .secureScreens : []
+        check(v == 2 && caps == secure.union([.hevc420, .h264, .clipboard, .audioPCM, .files, .inputExt, .displays, .streams, .clipboardPrivacy, .udpVideo, .hostState, .viewerFileClip, .clipboardSwitch, .power, .gamepads, .pointerInput]) && w == 1920 && h == 1080 && mode == .fast && fps == 60 && name == "mac",
               "viewer ClientHello decodes; only the feature bits this viewer implements")
     } else { check(false, "viewer ClientHello decodes") }
     if case let .hello(_, caps, _, _, mode, _, _) = ViewerHello.message(viewW: 1, viewH: 1, maxFps: 60, name: "x", clipboard: false, files: false, udp: false, sharp: true) {

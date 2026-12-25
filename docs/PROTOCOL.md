@@ -3011,6 +3011,16 @@ as normal video. So with a stored broker key:
 - While normal input is blocked, the viewer also announces no clipboard contents and no copied files, and
   doesn't do it later: only what is copied after that counts. Someone may copy a password while a prompt is
   up. File transfers that already run go on, and so does everything else in the session.
+- Nothing that a message from another computer causes takes the keyboard meanwhile: no question, no alert, no window
+  that comes to the front. That holds for the viewer's other sessions as well while somebody types in this one. It waits
+  until the screen is gone, and is dropped if it doesn't apply any more. What the person chooses at the viewer themselves
+  doesn't wait.
+  - They may type on when the screen goes, whether it closed or the connection ended. So after that it also waits until
+    no key was pressed for 1 second, without a limit, or until they click in the viewer. A window that gets the keyboard
+    doesn't count as a click. Until then, Return and Escape press no button of the viewer's own either.
+  - While the person is in another program, it is still the turn of the session that had the keyboard last.
+  - Once *Continue without it* is offered, this session holds the others up no longer, after the same second.
+  - No key answers such a question with yes.
 - `HostState` (§3.7) doesn't count.
 - Two messages still go out. Both only release, and neither can type anything:
   - `ReleaseAll`, exactly once each time normal input becomes blocked, so that no key stays held on the PC.
@@ -3029,10 +3039,14 @@ How the viewer shows it:
   asks to pair again. `HostState` counts again, but with `access` 0 for `screen` 1 to 3, whatever it says.
 - *Forget* (§10.2) ends all of this for that PC. Without a stored key, §3.7 applies unchanged.
 
-The lock frame is drawn for pictures from the inner connection only.
+The lock frame is drawn for pictures from the inner connection only. The PC's name in it is the one from the set-up, in
+a place of its own, and shortened. If the inner connection ends while something was typed that no Enter sent off, the
+viewer says so when the screen is back: its field is empty then.
 
 **The quiet pause** is 1 second in a row in which no key and no button is down on the viewer's computer. A
-key pressed during it isn't sent and starts it again. Someone who types fast has every key up between two
+key pressed during it isn't sent and starts it again. It passes only while the keyboard is with the session, and at a
+secure screen it starts again whenever a window of the session gets the keyboard: someone who comes back from another
+program may not have seen what changed meanwhile. Someone who types fast has every key up between two
 letters, so "all keys were up once" isn't enough. If the person types while a pause holds keys back, the
 viewer says so briefly, so that it doesn't look broken.
 
@@ -3075,7 +3089,7 @@ broker closes the inner connection.
 - Broker and helper never queue input: what can't be delivered now is dropped, as above.
 
 **Pictures.** When `Screen` brings a new prompt number, the viewer takes the old picture away at once and
-sends no input until it has drawn one with the new number. It drops a `Frame` whose `prompt` isn't the one in
+sends no input until it has drawn one with the new number, in a window that can be seen. It drops a `Frame` whose `prompt` isn't the one in
 the latest `Screen`. Before the keyframe that starts a number it draws nothing and sends no `Shown`: another
 frame could show parts of the prompt before. The broker ignores a `Shown` for a frame that it didn't send
 with that number. The helper throws a picture away if the prompt number changed while it copied it.

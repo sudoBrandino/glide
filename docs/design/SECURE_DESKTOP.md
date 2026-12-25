@@ -239,8 +239,10 @@ and pass them on later: signs of life to keep the PC unlocked, or a password wit
 **What malware on the PC can still do:**
 - It sees when each sealed message passes and how large it is. From that it can estimate how long a password
   is and the rhythm in which it was typed.
-- On the real desktop it can always draw a false lock screen, as it can for someone sitting at the PC. Only
-  the missing lock frame gives it away. So set-up tells the person to type a password only inside that frame.
+- On the real desktop it can always draw a false lock screen, as it can for someone sitting at the PC. The lock frame
+  helps to tell them apart, and set-up says to type a password only inside it. But a frame can be drawn as well, so
+  nothing here relies on a missing one. Before the feature is offered, the real frame also gets a sign that is chosen
+  at set-up and that only the viewer knows.
 
 ## Who checks what
 
@@ -290,7 +292,7 @@ waiting times make that hard to use, but don't exclude it.
   connection is dead, and shows its last picture until then. That is safe on the PC's side: every input carries a
   challenge that the broker itself sent at most two seconds before, by its own clock, so what waited in the pipe
   is dropped when it goes on. If its last word was "desktop", malware gains nothing by holding the connection
-  back: it can draw a false lock screen on the real desktop anyway, and that has no lock frame either.
+  back: it can draw a false lock screen on the real desktop anyway.
 - But the Mac must not lose letters without a word. So on a secure screen it sends nothing if its newest challenge
   is older than two seconds. It says that something didn't arrive, and waits for a quiet pause.
 

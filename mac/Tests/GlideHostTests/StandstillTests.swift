@@ -247,8 +247,8 @@ private final class StreamReader: @unchecked Sendable {
         decoder.onFrame = { shown.add(); show?($0, $1, $2) }
         var left = false
         try await standstill(host, decoder, shown) {
-            s.sendKey(usage: 0x04, down: true)
-            s.sendKey(usage: 0x04, down: false)
+            s.sendKey(usage: 0x04, down: true, capsLetter: false, happened: nil)
+            s.sendKey(usage: 0x04, down: false, capsLetter: false, happened: nil)
             left = left || s.phase != .streaming
         }
         #expect(!left && s.phase == .streaming, "the session goes on")

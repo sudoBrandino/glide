@@ -51,6 +51,8 @@ public struct HostPower: Sendable {
     private var connection = 0
     /// The last command that it accepted.
     private var accepted: (action: PowerAction, at: TimeInterval)?
+    /// It said that it isn't locked, and the person wasn't asked yet what to do about that.
+    private var openThere = false
 
     public init() {}
 
@@ -92,6 +94,22 @@ public struct HostPower: Sendable {
         let text = "Its screens show your desktop again, and locking it didn’t work. Anyone there can use it until it is locked."
         return (PowerQuestion(title: "“\(name)” is NOT locked", text: text, yes: "Lock It Now", danger: false), Chosen(what: .act(.lock), connection: connection))
     }
+
+    /// The question that is still to be asked, once. It can have waited (`KeyboardTurns`): nil when it doesn't apply any more.
+    public mutating func notLockedNow(on name: String) -> (question: PowerQuestion?, chosen: Chosen)? {
+        guard openThere else { return nil }
+        openThere = false
+        return notLocked(on: name)
+    }
+
+    /// That question still has to be asked.
+    public var saysNotLocked: Bool { openThere && caps?.has(.lock) == true }
+
+    /// The question went away without an answer.
+    public mutating func notLockedLater() { openThere = true }
+
+    /// It shows its lock screen, so it is locked by now.
+    public mutating func isLocked() { openThere = false }
 
     /// The person wants it: what to send. nil: that connection is over, and the one there is now may be to
     /// another computer.
@@ -151,6 +169,7 @@ public struct HostPower: Sendable {
         let the = type.theOther
         if status == PowerStatus.ok {
             accepted = (a, now)
+            if a == .lock { openThere = false }
             switch a {
             case .lock: return "Locking \(the)…"
             case .sleep: return "Putting \(the) to sleep…"
@@ -173,6 +192,7 @@ public struct HostPower: Sendable {
     public mutating func privacy(on: Bool, reason: UInt8, on type: HostType) -> String? {
         let was = hidden, the = type.theOther
         hidden = on
+        openThere = !on && reason == PrivacyReason.notLocked
         if on {
             return was ? nil : "The screens of \(the) are black now. Only you see the desktop."
         }

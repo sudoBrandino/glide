@@ -394,6 +394,8 @@ public enum ViewerPaths {
     }
     public static var config: URL { directory.appendingPathComponent("viewer.json") }
     public static var key: URL { directory.appendingPathComponent("viewer-key") }
+    /// The PCs whose protected part this Mac was set up with (`SecureScreensStore`).
+    public static var secureScreens: URL { directory.appendingPathComponent("secure-screens.json") }
 
     /// Creates the folder (mode 0700) if needed.
     public static func ensureDirectory(_ dir: URL = directory) throws {

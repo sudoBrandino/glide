@@ -48,6 +48,8 @@ public struct CodecCaps: OptionSet, Sendable {
     /// The viewer announces files copied on its Mac, to paste on the host (§6.8). Means nothing
     /// without `clipboard` and `files`.
     public static let viewerFileClip = CodecCaps(rawValue: 1 << 22)
+    /// The viewer can show a PC's administrator prompts and lock screen (§10). `SecureScreensRelease` decides.
+    public static let secureScreens = CodecCaps(rawValue: 1 << 23)
     /// The viewer sends `ClipboardSwitch` (§5). Where a negotiation asks for `clipboard`, this does
     /// too; `clipboard` then says whether sync starts on.
     public static let clipboardSwitch = CodecCaps(rawValue: 1 << 24)
@@ -629,6 +631,20 @@ public enum ClientMessage {
     case filesHello(version: UInt16, flags: UInt32, name: String)
     /// §13 (0xE8–0xEF), only to a host that sent StreamCaps.
     case stream(StreamMessage)
+
+    /// Whether it presses, moves or types something on the host. Every case is named, so that a new message
+    /// can't be left out (§10.5: none of these while a secure screen is up). `releaseAll` isn't one: it only
+    /// lets go.
+    public var isInput: Bool {
+        switch self {
+        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .pad: return true
+        case .hello, .releaseAll, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .clipboard, .clipboardSwitch, .audioEnable, .pairConfirm, .file,
+             .latencyEnable, .latencyReport, .setDisplayPreference, .selectDisplay, .securityKey, .usb, .udp, .awayServer, .folder, .filesHello, .powerCommand, .privacySwitch: return false
+        // Input for another display (§13) is input too.
+        case let .stream(.data(_, inner)): return (try? ClientMessage.decode(inner))?.isInput ?? true
+        case .stream: return false
+        }
+    }
 
     public var encoded: Data {
         switch self {

@@ -516,6 +516,13 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         return selectedTailscale?.hostTarget(magicDNSEnabled: ts.magicDNSEnabled)
     }
 
+    /// The address of the selected computer, paired or not.
+    private var selectedTarget: ViewerTarget? {
+        if let r = selectedRow { return saved(r)?.target }
+        guard let ts = tailscaleStatus else { return nil }
+        return selectedTailscale?.hostTarget(magicDNSEnabled: ts.magicDNSEnabled)
+    }
+
     /// What the selected computer is, as far as it's known.
     private var selectedKind: HostType {
         if let p = selectedTailscale { return p.os.hostType }
@@ -690,6 +697,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         }
         let lanBlocked = ManagedViewer.shared.lanBlockedReason != nil
         let canTest = testTarget != nil && testConnection == nil
+        // Only where there is something to forget. It must work without a connection: after the PC's side is gone.
+        func addForget() {
+            guard let t = selectedTarget, SecureStore.isSetUp(pcKey: config.pinnedKey(for: t), address: t.pinKey) else { return }
+            add(SecureScreensText.forget, #selector(forgetSecureScreens(_:)), symbol: "lock.slash")
+        }
         if let p = tailscalePeer(at: i), let ts = tailscaleStatus {
             let target = p.hostTarget(magicDNSEnabled: ts.magicDNSEnabled)
             let paired = target.map { config.pinnedKey(for: $0) != nil } ?? false
@@ -703,6 +715,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             if let target, !config.wakeCards(for: target).isEmpty { add("Wake", #selector(wakeClicked(_:)), enabled: !lanBlocked, symbol: "power") }
             menu.addItem(.separator())
             add("Unpair…", #selector(unpairClicked(_:)), enabled: paired, symbol: "lock.open")
+            addForget()
             add("Refresh Tailscale", #selector(refreshTailscaleClicked(_:)), symbol: "arrow.clockwise")
             return
         }
@@ -732,6 +745,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         if let t = saved(r)?.target, !config.wakeCards(for: t).isEmpty { add("Wake", #selector(wakeClicked(_:)), enabled: !lanBlocked, symbol: "power") }
         menu.addItem(.separator())
         add("Unpair…", #selector(unpairClicked(_:)), enabled: r.paired, symbol: "lock.open")
+        addForget()
         add("Remove…", #selector(removeClicked(_:)), symbol: "trash")
     }
 
@@ -971,6 +985,24 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
                 self.showError("Can't save viewer.json", "\(err)")
             }
             self.reload()
+        }
+    }
+
+    /// This Mac's half of the set-up for a PC's administrator prompts and lock screen (PROTOCOL.md §10.5).
+    @objc private func forgetSecureScreens(_ sender: Any?) {
+        guard let t = selectedTarget, let name = selectedRow?.name ?? selectedTailscale?.displayName, window.attachedSheet == nil else { return }
+        let text = SecureScreensText.forgetting(pc: name)
+        let alert = NSAlert()
+        alert.messageText = text.title
+        alert.informativeText = text.detail
+        alert.addButton(withTitle: "Forget")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons[0].hasDestructiveAction = true
+        alert.beginSheetModal(for: window) { [weak self] resp in
+            guard let self, resp == .alertFirstButtonReturn else { return }
+            if let err = SecureStore.forget(pcKey: self.config.pinnedKey(for: t), address: t.pinKey) {
+                self.showError("Can't save \(ViewerPaths.secureScreens.lastPathComponent)", "\(err)")
+            }
         }
     }
 

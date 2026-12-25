@@ -412,6 +412,7 @@ private struct StatusCard: View {
         switch a {
         case .reconnectNow, .reconnect: model.link.reconnect()
         case .cancel, .backToComputers: model.close()
+        case .continueWithout: break  // only on the Mac (PROTOCOL.md §10)
         }
     }
 }

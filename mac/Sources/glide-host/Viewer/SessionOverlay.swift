@@ -7,6 +7,8 @@ import GlideCore
 final class SessionCardView: NSVisualEffectView {
     /// A card button was pressed (main thread).
     var onAction: ((SessionCardAction) -> Void)?
+    /// A click on the card itself.
+    var onClick: (() -> Void)?
 
     private let spinner = NSProgressIndicator()
     private let titleLabel = NSTextField(wrappingLabelWithString: "")
@@ -15,6 +17,7 @@ final class SessionCardView: NSVisualEffectView {
     private let buttonRow = NSStackView()
     private let stack = NSStackView()
     private var shown: SessionCard = .hidden
+    private var late = false
 
     init() {
         super.init(frame: .zero)
@@ -81,11 +84,13 @@ final class SessionCardView: NSVisualEffectView {
     /// Clicks on the card stay on the card (the video under it is idle anyway), and the pointer
     /// is the arrow here even if the video view last set the host's cursor.
     override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+    override func mouseDown(with event: NSEvent) { onClick?() }
 
-    func render(_ card: SessionCard) {
-        guard card != shown else { return }
-        let actionsChanged = card.actions != shown.actions
-        shown = card
+    /// `late`: only clicks press its buttons (`SessionCardAction.key`).
+    func render(_ card: SessionCard, late: Bool = false) {
+        guard card != shown || late != self.late else { return }
+        let actionsChanged = card.actions != shown.actions || late != self.late
+        (shown, self.late) = (card, late)
         isHidden = !card.isVisible
         guard card.isVisible else {
             spinner.stopAnimation(nil)
@@ -113,7 +118,7 @@ final class SessionCardView: NSVisualEffectView {
         for a in actions.reversed() {
             let b = NSButton(title: a.title, target: self, action: #selector(buttonPressed(_:)))
             b.controlSize = .large
-            b.keyEquivalent = a.keyEquivalent
+            b.keyEquivalent = a.key(late: late)
             b.tag = SessionCardAction.allCases.firstIndex(of: a) ?? 0
             buttonRow.addArrangedSubview(b)
         }
