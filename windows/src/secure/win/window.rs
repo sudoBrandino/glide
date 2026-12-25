@@ -46,6 +46,7 @@ library!(User32, "user32.dll", {
     CreateWindowExW: fn(WINDOW_EX_STYLE, PCWSTR, PCWSTR, WINDOW_STYLE, i32, i32, i32, i32, HWND, HMENU, HINSTANCE, *const c_void) -> HWND,
     DestroyWindow: fn(HWND) -> BOOL,
     SetWindowPos: fn(HWND, HWND, i32, i32, i32, i32, SET_WINDOW_POS_FLAGS) -> BOOL,
+    GetForegroundWindow: fn() -> HWND,
     SetForegroundWindow: fn(HWND) -> BOOL,
     SetFocus: fn(HWND) -> HWND,
     GetFocus: fn() -> HWND,
@@ -649,11 +650,18 @@ impl Ui {
         Ok(())
     }
 
-    /// When this window comes back to the screen, Windows can give the keys to the window itself instead of the control that
-    /// had them. Enter would do nothing then, and what is typed wouldn't arrive.
-    fn keep_keys(&mut self) {
-        // SAFETY: no pointers, and this thread made the control.
+    /// When this window comes back to the screen, Windows can give the keys to no window at all, or to the window itself instead
+    /// of the control that had them. Enter would do nothing then, and what is typed wouldn't arrive.
+    fn keep_keys(&mut self, on_screen: bool) {
+        // SAFETY: no pointers, and this thread made window and control.
         unsafe {
+            if on_screen && (self.user.GetForegroundWindow)() != self.window {
+                let _ = (self.user.SetForegroundWindow)(self.window);
+                // Only then: if Windows refuses, this comes again with the next message, and no key would ever count.
+                if (self.user.GetForegroundWindow)() == self.window {
+                    self.held.away(Instant::now());
+                }
+            }
             let now = (self.user.GetFocus)();
             if self.controls.iter().any(|(_, h)| *h == now) {
                 self.keys = Some(now);
@@ -918,7 +926,7 @@ fn messages(ui: &mut Ui, pages: &mut Pages, (own, own_name, watch): (HDESK, &str
         }
         // SAFETY: a valid structure, and this thread's own window.
         unsafe {
-            ui.keep_keys();
+            ui.keep_keys(mine);
             // Esc is the way back from the Ctrl+Alt+Del screen. Pressed twice, it mustn't end set-up.
             let esc = matches!(m.message, WM_KEYDOWN | WM_KEYUP) && m.wParam.0 == VK_ESCAPE.0 as usize;
             if ui.ignores(&m, mine) || esc {

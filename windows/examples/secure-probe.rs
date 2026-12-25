@@ -1007,7 +1007,7 @@ mod probe {
         }
     }
 
-    /// Which control has the keys.
+    /// Which control has the keys, and whether typed ones go to that window at all.
     fn keys(window: windows::Win32::Foundation::HWND) {
         use windows::Win32::UI::WindowsAndMessaging::*;
         let mut i = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
@@ -1019,6 +1019,7 @@ mod probe {
             let n = GetWindowTextW(i.hwndFocus, &mut text) as usize;
             let what = if i.hwndFocus == window { "the window".into() } else if i.hwndFocus.is_invalid() { "nothing".into() } else { String::from_utf16_lossy(&text[..n]) };
             say(format!("the keys: {what}"));
+            say(format!("in front: {}", GetForegroundWindow() == window));
         }
     }
 
