@@ -10,7 +10,7 @@ mod cursor;
 mod curtain;
 pub(crate) mod desktop;
 mod displays;
-mod encode;
+pub(crate) mod encode;
 pub(crate) mod files;
 pub mod fit;
 mod gnome;

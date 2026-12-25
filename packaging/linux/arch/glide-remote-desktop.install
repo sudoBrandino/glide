@@ -19,3 +19,12 @@ current connection):
   systemctl --user try-restart glide-host.service
 END
 }
+
+# Whoever controls this computer can't stay. The user's switch (glide host on) keeps its position.
+pre_remove() {
+  if [ -d /run/systemd/system ]; then
+    for user in $(systemctl list-units --plain --no-legend 'user@*.service' | sed -n 's/^user@\([0-9]*\)\.service.*/\1/p'); do
+      timeout 30 systemctl --quiet --user --machine="$user@" stop glide-host.service || true
+    done
+  fi
+}

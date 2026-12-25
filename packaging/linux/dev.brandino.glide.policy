@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- What Glide may ask an administrator for: one thing, and never without the password. -->
+<policyconfig>
+  <vendor>Glide</vendor>
+  <vendor_url>https://getglide.dev</vendor_url>
+  <action id="dev.brandino.glide.allow-firewall">
+    <description>Let Glide through the firewall</description>
+    <message>Glide wants to add firewall rules, so that your other computers can reach this one from private networks and Tailscale</message>
+    <icon_name>dev.brandino.glide</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/glide/allow-firewall</annotate>
+  </action>
+</policyconfig>

@@ -10,11 +10,14 @@ Install Glide on every computer you want to use or to sit at. The same app does 
 |---|---|---|
 | **Mac** (`Glide.app`) | macOS 14 or later, Apple silicon or Intel (up to 0.9.8: Apple silicon only) | `Glide-<version>-macos-universal.dmg` (or `.zip`) |
 | **Windows PC** (`Glide.exe`) | Windows 10/11 x64 | the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), `Glide-<version>-windows-x64.zip` or the `.msi` |
-| **Linux PC** (preview) | Omarchy or Hyprland on Arch, GNOME or KDE Plasma | built from source: [LINUX_HOST.md](LINUX_HOST.md) |
+| **Linux PC** (preview) | Omarchy or Hyprland on Arch; GNOME or KDE Plasma on Ubuntu, Debian or Fedora | the `.pkg.tar.zst`, `.deb` or `.rpm`: [LINUX_HOST.md](LINUX_HOST.md#install) |
 
 A computer can be used from others only after you turn on **Allow this computer to be controlled** there. The steps
 below take a Mac that is used from a Windows PC as the example; for a Windows PC as the one being used, see
 [WINDOWS_HOST.md](WINDOWS_HOST.md).
+
+To use Glide on a Linux PC (Omarchy, Arch, Ubuntu, Debian or Fedora), in either direction, see
+[LINUX_HOST.md](LINUX_HOST.md). From Glide 1.0 on, `install.sh` installs it there too.
 
 **Since 0.8 the Mac has one app, Glide.app**, for both directions. Letting other computers
 control the Mac is the switch **Settings → This Computer → Allow this computer to be

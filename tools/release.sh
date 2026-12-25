@@ -14,14 +14,18 @@
 #                                    glide-client.exe and glide-host.exe into <out>/windows/ (the
 #                                    release workflow signs them there)
 #   tools/release.sh viewer-zip      the Windows zip from <out>/windows/ (needs zip or 7z)
+#   tools/release.sh linux           Glide-<ver>-arch-linux-x64.pkg.tar.zst (Arch Linux only, not as
+#                                    root: makepkg, with the FFmpeg installed there)
+#   tools/release.sh linux-any       Glide-<ver>-linux-x64.deb and .rpm (Ubuntu 24.04:
+#                                    tools/build-linux-packages.sh)
 #   tools/release.sh notes           RELEASE_NOTES.md from CHANGELOG.md
-#   tools/release.sh sums            SHA256SUMS over the zips, DMGs, pkgs and MSI in the output folder
-#   tools/release.sh verify          the output folder holds exactly the five packages of this
-#                                    version (Mac zip, DMG and pkg of one arch, Windows zip and
-#                                    MSI) and nothing else: the release workflow's gate before
-#                                    notes, checksums and attestation
-#   tools/release.sh verify-final    the same five plus RELEASE_NOTES.md, SHA256SUMS (listing
-#                                    exactly the five) and glide-host.rb, and nothing else
+#   tools/release.sh sums            SHA256SUMS over the packages in the output folder
+#   tools/release.sh verify          the output folder holds exactly the eight packages of
+#                                    this version (Mac zip, DMG and pkg of one arch, Windows zip and
+#                                    MSI, three for Linux) and nothing else: the release workflow's
+#                                    gate before notes, checksums and attestation
+#   tools/release.sh verify-final    the same eight plus RELEASE_NOTES.md, SHA256SUMS (listing
+#                                    exactly the eight) and glide-host.rb, and nothing else
 #   tools/release.sh cask            glide-host.rb, the Homebrew cask, from SHA256SUMS
 #                                    (packaging/homebrew/README.md)
 #   tools/release.sh check           version consistency + CHANGELOG entry, nothing is built
@@ -58,6 +62,9 @@ DEFAULT_BUNDLE_ID="dev.brandino.glide.host"
 MAC_APP="Glide.app"
 MAC_PREFIX="Glide-$VERSION-macos"
 VIEWER_ZIP="Glide-$VERSION-windows-x64.zip"
+LINUX_PKG="Glide-$VERSION-arch-linux-x64.pkg.tar.zst"
+LINUX_DEB="Glide-$VERSION-linux-x64.deb"
+LINUX_RPM="Glide-$VERSION-linux-x64.rpm"
 # Glide.exe is the app; glide-client.exe and glide-host.exe only start it (0.7 shortcuts, scripts).
 WINDOWS_EXES=(Glide.exe glide-client.exe glide-host.exe)
 TARGET="x86_64-pc-windows-gnu"
@@ -390,6 +397,23 @@ EOF
   echo "wrote $OUT/$VIEWER_ZIP"
 }
 
+# The Arch package, built from this checkout. It is tied to the FFmpeg it is built with, and runs
+# only with the C library of that system or a newer one: the release workflow builds it with the
+# versions Omarchy has.
+cmd_linux() {
+  command -v makepkg >/dev/null || die "the Linux package is built on Arch Linux (no makepkg here)"
+  say "linux: makepkg"
+  local stage="" built=()
+  stage="$(mktemp -d)"
+  (cd "$ROOT/packaging/linux/arch" && BUILDDIR="$stage/build" PKGDEST="$stage" makepkg --noconfirm)
+  built=("$stage"/glide-remote-desktop-*.pkg.tar.zst)
+  [[ ${#built[@]} -eq 1 && -f "${built[0]}" ]] || die "makepkg made no package, or more than one"
+  mkdir -p "$OUT"
+  cp "${built[0]}" "$OUT/$LINUX_PKG"
+  rm -rf "$stage"
+  echo "wrote $OUT/$LINUX_PKG"
+}
+
 cmd_notes() {
   mkdir -p "$OUT"
   local notes="$OUT/RELEASE_NOTES.md" body z desc
@@ -451,6 +475,13 @@ cmd_notes() {
       [[ -e "$z" ]] || continue
       echo "| \`$(basename "$z")\` | Windows installer for all users (Glide.exe, Program Files), for Intune, SCCM or Group Policy: [deployment guide]($blob/docs/DEPLOYMENT.md) |"
     done
+    if [[ -e "$OUT/$LINUX_PKG" ]]; then
+      echo "| \`$LINUX_PKG\` | Package for Omarchy and Arch Linux (preview), x86_64: [Linux guide]($blob/docs/LINUX_HOST.md) |"
+    fi
+    if [[ -e "$OUT/$LINUX_DEB" ]]; then
+      echo "| \`$LINUX_DEB\` | Package for Ubuntu 24.04 and 26.04 and Debian 13 (preview), x86_64: [Linux guide]($blob/docs/LINUX_HOST.md) |"
+      echo "| \`$LINUX_RPM\` | Package for Fedora 44 and 45 (preview), x86_64: [Linux guide]($blob/docs/LINUX_HOST.md) |"
+    fi
     echo "| \`SHA256SUMS\` | Checksums: \`shasum -a 256 -c SHA256SUMS\` (Mac) or \`Get-FileHash\` (Windows) |"
     echo
     echo "## Install"
@@ -491,6 +522,10 @@ cmd_notes() {
     echo "irm https://raw.githubusercontent.com/sudoBrandino/glide/v$VERSION/install.ps1 | iex"
     echo '```'
     echo
+    if [[ -e "$OUT/$LINUX_PKG" ]]; then
+      echo "**Linux (preview):** on Omarchy, Arch Linux, Ubuntu, Debian and Fedora the same \`install.sh\` line installs and updates Glide. See the [Linux guide]($blob/docs/LINUX_HOST.md)."
+      echo
+    fi
     echo "To install by hand, follow the [install guide]($blob/docs/INSTALL.md):"
     if [[ $notarized == 1 ]]; then
       echo "a Mac that may be controlled needs the Screen Recording and Accessibility permissions."
@@ -531,9 +566,9 @@ cmd_cask() {
   echo "wrote $OUT/glide-host.rb ($zip)"
 }
 
-# The five packages of this version that a release publishes, in the output folder, and nothing
+# The eight packages of this version that a release publishes, in the output folder, and nothing
 # else (an extra or misnamed file, a folder, a second Mac arch, another version: all refused).
-# With "final": also RELEASE_NOTES.md, glide-host.rb and SHA256SUMS listing exactly the five.
+# With "final": also RELEASE_NOTES.md, glide-host.rb and SHA256SUMS listing exactly the eight.
 cmd_verify() {
   local final="${1:-}" arch="" a="" f="" want=() extra=() missing=() listed=""
   [[ -d "$OUT" ]] || die "no output folder $OUT"
@@ -545,7 +580,7 @@ cmd_verify() {
   done
   [[ -n "$arch" ]] || die "no $MAC_PREFIX-{arm64,x86_64,universal}.zip in $OUT"
   want=("$MAC_PREFIX-$arch.zip" "$MAC_PREFIX-$arch.dmg" "$MAC_PREFIX-$arch.pkg"
-        "$VIEWER_ZIP" "Glide-$VERSION-windows-x64.msi")
+        "$VIEWER_ZIP" "Glide-$VERSION-windows-x64.msi" "$LINUX_PKG" "$LINUX_DEB" "$LINUX_RPM")
   local packages=("${want[@]}")
   [[ "$final" == final ]] && want+=(RELEASE_NOTES.md SHA256SUMS glide-host.rb)
   for f in "${want[@]}"; do
@@ -560,7 +595,7 @@ cmd_verify() {
   if [[ "$final" == final ]]; then
     listed="$(awk '{ sub(/^\*/, "", $2); print $2 }' "$OUT/SHA256SUMS" | LC_ALL=C sort)"
     [[ "$listed" == "$(printf '%s\n' "${packages[@]}" | LC_ALL=C sort)" ]] \
-      || die "SHA256SUMS does not list exactly the five packages"
+      || die "SHA256SUMS does not list exactly the eight packages"
     (cd "$OUT" && sha256 -c SHA256SUMS >/dev/null) || die "SHA256SUMS does not match the packages"
   fi
   echo "release $VERSION: ${#want[@]} expected files, nothing else (Mac $arch)"
@@ -569,7 +604,7 @@ cmd_verify() {
 cmd_sums() {
   ( cd "$OUT"
     shopt -s nullglob
-    zips=(Glide-*.zip Glide-*.dmg Glide-*.pkg Glide-*.msi)
+    zips=(Glide-*.zip Glide-*.dmg Glide-*.pkg Glide-*.msi Glide-*.pkg.tar.zst Glide-*.deb Glide-*.rpm)
     [[ ${#zips[@]} -gt 0 ]] || die "no Glide-*.zip in $OUT"
     sha256 "${zips[@]}" > SHA256SUMS
     cat SHA256SUMS )
@@ -585,6 +620,8 @@ case "${1:-all}" in
   viewer) cmd_viewer ;;
   viewer-build) cmd_viewer_build ;;
   viewer-zip) cmd_viewer_zip ;;
+  linux) cmd_linux ;;
+  linux-any) "$ROOT/tools/build-linux-packages.sh" "$OUT" ;;
   notes) cmd_notes ;;
   sums) cmd_sums ;;
   cask) cmd_cask ;;

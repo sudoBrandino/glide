@@ -1,0 +1,23 @@
+name: Linux package and FFmpeg
+
+# Once a week: does the latest release's Linux package still fit the FFmpeg that Omarchy and Arch
+# have? Red means a new release is due (docs/RELEASING.md, "A new FFmpeg on Arch"). It reads public
+# files only; nothing is built or published.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ffmpeg:
+    name: Latest package against Omarchy and Arch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: tools/check-linux-ffmpeg.sh

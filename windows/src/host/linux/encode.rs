@@ -1,8 +1,9 @@
-//! Scaling, RGB → NV12 and encoding through FFmpeg. Software only so far (swscale and a software
+//! Scaling, RGB → YUV 4:2:0 and encoding through FFmpeg. Software only so far (swscale and a software
 //! H.264 encoder): what a computer without a usable GPU gets, and the virtual machine.
 
 use crate::host::session::{EncodeParams, EncodedFrame};
 use crate::host::video::{is_keyframe, prepare_access_unit};
+use crate::linux::decode::{SWS_AREA, SWS_POINT};
 use crate::protocol::Codec;
 use ffmpeg_sys_next as ff;
 use std::collections::VecDeque;
@@ -12,6 +13,14 @@ use wayland_client::protocol::wl_shm;
 
 /// Software H.264 encoders, best first.
 const SOFTWARE_H264: [&CStr; 2] = [c"libx264", c"libopenh264"];
+
+/// FFmpeg's name for a picture layout.
+type Layout = ff::AVPixelFormat;
+
+/// How `name` takes its pictures: both are 4:2:0, and OpenH264 wants the two color planes apart.
+fn layout(name: &CStr) -> Layout {
+    if name == SOFTWARE_H264[1] { Layout::AV_PIX_FMT_YUV420P } else { Layout::AV_PIX_FMT_NV12 }
+}
 
 /// The message for an FFmpeg error code.
 fn err(what: &str, code: c_int) -> String {
@@ -37,14 +46,14 @@ fn pixel_format(f: wl_shm::Format) -> Option<ff::AVPixelFormat> {
 struct Frame(*mut ff::AVFrame);
 
 impl Frame {
-    fn nv12(w: u32, h: u32) -> Result<Frame, String> {
+    fn new(layout: Layout, w: u32, h: u32) -> Result<Frame, String> {
         // SAFETY: a new frame, freed on drop, whose fields say what `av_frame_get_buffer` allocates.
         unsafe {
             let f = Frame(ff::av_frame_alloc());
             if f.0.is_null() {
                 return Err("out of memory".into());
             }
-            (*f.0).format = ff::AVPixelFormat::AV_PIX_FMT_NV12 as c_int;
+            (*f.0).format = layout as c_int;
             (*f.0).width = w as c_int;
             (*f.0).height = h as c_int;
             match ff::av_frame_get_buffer(f.0, 0) {
@@ -57,12 +66,12 @@ impl Frame {
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        // SAFETY: allocated in `nv12`, freed once.
+        // SAFETY: allocated in `new`, freed once.
         unsafe { ff::av_frame_free(&mut self.0) }
     }
 }
 
-/// Scales and converts captured RGB pictures to NV12, BT.709 limited range.
+/// Scales and converts captured RGB pictures to YUV 4:2:0, BT.709 limited range.
 struct Scaler {
     ctx: *mut ff::SwsContext,
     in_h: u32,
@@ -71,10 +80,10 @@ struct Scaler {
 }
 
 impl Scaler {
-    fn new(format: wl_shm::Format, (iw, ih): (u32, u32), (ow, oh): (u32, u32)) -> Result<Scaler, String> {
+    fn new(format: wl_shm::Format, (iw, ih): (u32, u32), layout: Layout, (ow, oh): (u32, u32)) -> Result<Scaler, String> {
         let src = pixel_format(format).ok_or_else(|| format!("no converter for {format:?}"))?;
         // Area averaging keeps text readable when the picture is made smaller.
-        let how = if (iw, ih) == (ow, oh) { ff::SwsFlags::SWS_POINT } else { ff::SwsFlags::SWS_AREA };
+        let how = if (iw, ih) == (ow, oh) { SWS_POINT } else { SWS_AREA };
         // SAFETY: plain values; the context is checked and freed on drop. The coefficient tables
         // are FFmpeg's own constants.
         unsafe {
@@ -84,8 +93,8 @@ impl Scaler {
                 src,
                 ow as c_int,
                 oh as c_int,
-                ff::AVPixelFormat::AV_PIX_FMT_NV12,
-                how as c_int,
+                layout,
+                how,
                 null_mut(),
                 null_mut(),
                 null(),
@@ -133,6 +142,13 @@ fn set_rate(c: &mut ff::AVCodecContext, kbps: u32) {
     c.rc_buffer_size = (c.bit_rate / 10).min(c_int::MAX as i64) as c_int;
 }
 
+/// Whether this computer can encode at all: some encoders are there and can't be opened.
+pub fn works() -> Result<(), String> {
+    let p = EncodeParams { width: 320, height: 180, codec: Codec::H264, kbps: 1000, fps: 60, mode: crate::protocol::Mode::Fast };
+    let out = Encoder::new(wl_shm::Format::Xrgb8888, (320, 180), &p)?.encode(&[0; 320 * 180 * 4], 320 * 4, true, 0, 0)?;
+    if out.is_empty() { Err("nothing comes out".into()) } else { Ok(()) }
+}
+
 pub struct Encoder {
     pub name: String,
     codec: Codec,
@@ -149,7 +165,7 @@ impl Encoder {
     pub fn new(format: wl_shm::Format, input: (u32, u32), p: &EncodeParams) -> Result<Encoder, String> {
         // x264 describes every session at the information level.
         // SAFETY: sets one global number.
-        unsafe { ff::av_log_set_level(ff::AV_LOG_WARNING as c_int) };
+        unsafe { ff::av_log_set_level(ff::AV_LOG_ERROR as c_int) };
         let mut last = "this FFmpeg has no software H.264 encoder".to_string();
         for name in SOFTWARE_H264 {
             // SAFETY: a terminated name; null when this FFmpeg wasn't built with it.
@@ -166,8 +182,8 @@ impl Encoder {
 
     fn open(codec: *const ff::AVCodec, name: &CStr, format: wl_shm::Format, input: (u32, u32), p: &EncodeParams) -> Result<Encoder, String> {
         let label = name.to_string_lossy().into_owned();
-        let size = (p.width, p.height);
-        let (frame, scaler) = (Frame::nv12(size.0, size.1)?, Scaler::new(format, input, size)?);
+        let (size, layout) = ((p.width, p.height), layout(name));
+        let (frame, scaler) = (Frame::new(layout, size.0, size.1)?, Scaler::new(format, input, layout, size)?);
         // SAFETY: both allocated here and owned by the value from now on, which frees them.
         let e = unsafe {
             Encoder { name: label, codec: Codec::H264, ctx: ff::avcodec_alloc_context3(codec), packet: ff::av_packet_alloc(), frame, scaler, pts: 0, inside: VecDeque::new() }
@@ -181,7 +197,7 @@ impl Encoder {
             let c = &mut *e.ctx;
             c.width = size.0 as c_int;
             c.height = size.1 as c_int;
-            c.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_NV12;
+            c.pix_fmt = layout;
             c.time_base = ff::AVRational { num: 1, den: p.fps as c_int };
             c.framerate = ff::AVRational { num: p.fps as c_int, den: 1 };
             set_rate(c, p.kbps);
@@ -192,7 +208,14 @@ impl Encoder {
             c.colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
             c.color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
             c.color_trc = ff::AVColorTransferCharacteristic::AVCOL_TRC_BT709;
-            for (k, v) in [(c"preset", c"superfast"), (c"tune", c"zerolatency"), (c"forced-idr", c"1"), (c"sc_threshold", c"0"), (c"allow_skip_frames", c"0")] {
+            let mut options = vec![(c"preset", c"superfast"), (c"tune", c"zerolatency"), (c"forced-idr", c"1"), (c"sc_threshold", c"0")];
+            if name == SOFTWARE_H264[1] {
+                // By default it doesn't care for the bitrate. Threads share a picture by its slices.
+                options = vec![(c"rc_mode", c"bitrate"), (c"profile", c"high"), (c"allow_skip_frames", c"0")];
+                let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4) as c_int;
+                (c.thread_count, c.slices) = (threads, threads);
+            }
+            for (k, v) in options {
                 ff::av_opt_set(c.priv_data, k.as_ptr(), v.as_ptr(), 0);
             }
             let r = ff::avcodec_open2(e.ctx, codec, null_mut());
@@ -310,7 +333,8 @@ mod tests {
                     })
                     .collect();
                 for f in e.encode(&px, 320 * 4, first && i == 0, 0, 0).unwrap() {
-                    assert_eq!(f.keyframe, first && i == 0, "picture {i}");
+                    // OpenH264 also makes one when the whole picture changes, which noise does.
+                    assert!(f.keyframe == (first && i == 0) || e.name != "libx264", "picture {i}");
                     bytes += f.data.len();
                 }
             }
@@ -363,7 +387,8 @@ mod tests {
         }
     }
 
-    /// No keyframe that nobody asked for, also when the whole picture changes (another window).
+    /// No keyframe that nobody asked for, also when the whole picture changes (another window). OpenH264
+    /// makes one then, and FFmpeg can't tell it not to.
     #[test]
     fn a_changed_picture_makes_no_keyframe() {
         let p = EncodeParams { width: 320, height: 180, codec: Codec::H264, kbps: 6000, fps: 60, mode: Mode::Fast };
@@ -377,7 +402,10 @@ mod tests {
             let px: Vec<u8> = (0..320 * 180 * 4u32).map(|n| ((n / 32).wrapping_mul(2_654_435_761).wrapping_mul(seed) >> 24) as u8).collect();
             keys.extend(e.encode(&px, 320 * 4, i == 0, 0, 0).unwrap().iter().filter(|f| f.keyframe).map(|_| i));
         }
-        assert_eq!(keys, [0]);
+        if e.name == "libx264" {
+            assert_eq!(keys, [0]);
+        }
+        assert!(keys.iter().all(|i| i % 25 == 0), "{keys:?}");
     }
 
     /// White, black and red as BT.709 limited range.
@@ -385,11 +413,16 @@ mod tests {
     fn colours_are_bt709_limited() {
         let near = |a: u8, b: i32| (a as i32 - b).abs() <= 2;
         for (bgrx, (y, u, v)) in [([255, 255, 255, 0], (235, 128, 128)), ([0, 0, 0, 0], (16, 128, 128)), ([0, 0, 255, 0], (63, 102, 240))] {
-            let out = Frame::nv12(64, 64).unwrap();
             let px: Vec<u8> = std::iter::repeat_n(bgrx, 64 * 64).flatten().collect();
-            Scaler::new(wl_shm::Format::Xrgb8888, (64, 64), (64, 64)).unwrap().convert(&px, 256, &out).unwrap();
-            let got = unsafe { (*(*out.0).data[0], *(*out.0).data[1], *(*out.0).data[1].add(1)) };
-            assert!(near(got.0, y) && near(got.1, u) && near(got.2, v), "{bgrx:?} became {got:?}");
+            for name in SOFTWARE_H264 {
+                let out = Frame::new(layout(name), 64, 64).unwrap();
+                Scaler::new(wl_shm::Format::Xrgb8888, (64, 64), layout(name), (64, 64)).unwrap().convert(&px, 256, &out).unwrap();
+                let got = unsafe {
+                    let d = (*out.0).data;
+                    (*d[0], *d[1], if layout(name) == Layout::AV_PIX_FMT_NV12 { *d[1].add(1) } else { *d[2] })
+                };
+                assert!(near(got.0, y) && near(got.1, u) && near(got.2, v), "{bgrx:?} became {got:?}");
+            }
         }
     }
 }

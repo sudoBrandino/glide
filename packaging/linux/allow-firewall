@@ -1,0 +1,40 @@
+#!/bin/bash -p
+# allow-firewall PORT: lets other computers reach Glide through this computer's firewall (ufw or
+# firewalld), only from private networks and Tailscale. Installed as /usr/lib/glide/allow-firewall, and
+# run as administrator by the "Allow Glide" button through polkit, which asks for the administrator's
+# password each time (dev.brandino.glide.policy). It takes nothing but the port, and nothing from
+# the environment: -p above keeps bash from reading startup files or functions out of it.
+LC_ALL=C
+PATH=/usr/bin:/usr/sbin
+if [[ $# -ne 1 || ! $1 =~ ^[1-9][0-9]{3,4}$ || $1 -lt 1024 || $1 -gt 65535 ]]; then
+  echo "usage: allow-firewall PORT (a number from 1024 to 65535)" >&2
+  exit 2
+fi
+tool() { /usr/bin/env -i PATH=/usr/bin:/usr/sbin LC_ALL=C.UTF-8 "$@"; }
+# Not the tool's own number when it fails: 126 and 127 are pkexec's.
+run() { tool "$@" || exit 1; }
+nets=(10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fe80::/10 fc00::/7)
+
+if ! command -v firewall-cmd >/dev/null || ! tool firewall-cmd -q --state; then
+  if ! command -v ufw >/dev/null; then
+    echo "Glide knows ufw and firewalld, and neither is running here." >&2
+    exit 1
+  fi
+  for net in "${nets[@]}"; do
+    run ufw allow proto tcp from "$net" to any port "$1" comment Glide
+  done
+  exit
+fi
+# firewalld: the default zone and those in use, without the ones that let everything in (Docker, virtual
+# machines). At once and for later, instead of a reload, which would drop other programs' rules.
+zones=$(tool firewall-cmd --get-default-zone && tool firewall-cmd --get-active-zones | sed -n 's/^\([^ ][^ ]*\).*/\1/p') || exit 1
+for zone in $(printf '%s\n' "$zones" | sort -u); do
+  [[ $(tool firewall-cmd --permanent --zone="$zone" --get-target) == ACCEPT ]] && continue
+  for net in "${nets[@]}"; do
+    family=ipv4
+    [[ $net == *:* ]] && family=ipv6
+    rule="rule family=$family source address=$net port port=$1 protocol=tcp accept"
+    run firewall-cmd -q --zone="$zone" --add-rich-rule="$rule"
+    run firewall-cmd -q --permanent --zone="$zone" --add-rich-rule="$rule"
+  done
+done

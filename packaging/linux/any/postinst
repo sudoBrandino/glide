@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ] && [ -z "$2" ]; then
+  cat <<'END'
+To control another computer:
+
+  glide connect ADDRESS
+
+Nobody can connect to this one. To let your other computers control it, run this as yourself, not as
+root:
+
+  glide host on
+END
+elif [ "$1" = configure ]; then
+  cat <<'END'
+A Glide host that is running keeps the old version until you log in again, or run this (it ends the
+current connection):
+
+  systemctl --user try-restart glide-host.service
+END
+fi

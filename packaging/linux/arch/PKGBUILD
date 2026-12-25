@@ -32,8 +32,10 @@ depends=(
 makedepends=(cargo clang git)
 optdepends=(
   'hyprland: the desktop whose screen Glide can show'
+  'avahi: find the computers nearby that wait to be paired, and be found by them'
   'tailscale: reach your computers away from home'
-  'xdg-utils: open the folder with received files from the menu'
+  'xdg-utils: open received files and web pages'
+  'libnotify: say who looks at files here, with a button to disconnect them'
   'wireplumber: sound, and the volume keys while you control another computer'
 )
 conflicts=(glide)
@@ -62,6 +64,9 @@ package() {
   install -Dm755 "$srcdir/target/release/Glide" "$pkgdir/usr/bin/glide"
   cd "${_checkout:-$srcdir/glide}"
   install -Dm644 packaging/linux/glide-host.service -t "$pkgdir/usr/lib/systemd/user"
+  install -Dm755 packaging/linux/allow-firewall -t "$pkgdir/usr/lib/glide"
+  install -Dm644 packaging/linux/dev.brandino.glide.policy -t "$pkgdir/usr/share/polkit-1/actions"
   install -Dm644 packaging/linux/dev.brandino.glide.desktop -t "$pkgdir/usr/share/applications"
+  install -Dm644 brand/app-icons/glide-app-icon-windows.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.brandino.glide.svg"
   install -Dm644 LICENSE THIRD_PARTY_NOTICES.txt -t "$pkgdir/usr/share/licenses/$pkgname"
 }

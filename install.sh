@@ -1,5 +1,5 @@
 #!/bin/bash
-# Glide installer and host setup assistant for macOS.
+# Glide installer and host setup assistant for macOS, and installer for Linux.
 #
 #   curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash
 #
@@ -9,6 +9,10 @@
 # Run it again at any time to update, re-check the permissions, change the connection or pair
 # another viewer. Homebrew installs it as `glide-setup`; source checkouts reach it through
 # tools/install-host.sh. No administrator rights are needed.
+#
+# On Linux (Omarchy, Arch, Ubuntu, Debian, Fedora) it downloads and verifies the release's package and
+# hands it to pacman, apt or dnf, which asks before it installs anything. Run it again to update. Of the
+# options below it takes --version, --app with a package file, and --yes.
 #
 # Glide.app replaced Glide Host.app and Glide Viewer.app in 0.8 (same bundle id as Glide Host, so
 # settings, pairings and privacy grants stay): an update puts Glide.app where Glide Host.app was,
@@ -252,6 +256,8 @@ lan_address() {
 
 with_port() { [[ "$1" == *:* ]] && printf '%s' "$1" || printf '%s:%s' "$1" "$DEFAULT_PORT"; }
 
+sha256_of() { { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi; } | awk '{ print $1 }'; }
+
 port_open() { /usr/bin/nc -z -G 3 "${1%:*}" "${1##*:}" >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------------------------------------
@@ -339,32 +345,40 @@ obtain_app() {
   download_release
 }
 
-download_release() {
-  local tag="" ver="" name="" want="" got="" base="" err=""
-  step "Downloading Glide"
+# Sets REL_VER to the release to install: --version, else the latest one.
+REL_VER="" REL_FILE=""
+find_release() {
+  local tag=""
   command -v curl >/dev/null || die "curl is missing"
-  if [[ -n "$OPT_VERSION" ]]; then
-    ver="$OPT_VERSION"
-  else
-    # /releases/latest redirects to /releases/tag/vX.Y.Z: no API call, no rate limit, no JSON.
-    tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$GLIDE_REPO/releases/latest")" \
-      || die "could not reach github.com"
-    tag="${tag##*/}"
-    [[ "$tag" == v[0-9]* ]] || die "github.com/$GLIDE_REPO has no published release yet"
-    ver="${tag#v}"
-  fi
-  base="https://github.com/$GLIDE_REPO/releases/download/v$ver"
+  if [[ -n "$OPT_VERSION" ]]; then REL_VER="$OPT_VERSION"; return; fi
+  # /releases/latest redirects to /releases/tag/vX.Y.Z: no API call, no rate limit, no JSON.
+  tag="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$GLIDE_REPO/releases/latest")" \
+    || die "could not reach github.com"
+  tag="${tag##*/}"
+  [[ "$tag" == v[0-9]* ]] || die "github.com/$GLIDE_REPO has no published release yet"
+  REL_VER="${tag#v}"
+}
+
+# fetch_release SYSTEM NAME...: downloads the first of these files that release REL_VER has, checks it
+# and sets REL_FILE to it.
+fetch_release() {
+  local system="$1" name="" want="" got="" base="" err=""
+  shift
+  base="https://github.com/$GLIDE_REPO/releases/download/v$REL_VER"
   TMP="$(mktemp -d)"
-  curl -fsSL -o "$TMP/SHA256SUMS" "$base/SHA256SUMS" || die "release v$ver not found (no SHA256SUMS at $base)"
-  # Older releases are for Apple silicon only, and those before 0.8 are named Glide-Host-*.
-  for name in "Glide-$ver-macos-universal.zip" "Glide-$ver-macos-arm64.zip" "Glide-Host-$ver-macos-arm64.zip"; do
+  curl -fsSL -o "$TMP/SHA256SUMS" "$base/SHA256SUMS" || die "release v$REL_VER not found (no SHA256SUMS at $base)"
+  for name in "$@"; do
     want="$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1; exit }' "$TMP/SHA256SUMS")"
     [[ -n "$want" ]] && break
   done
-  [[ -n "$want" ]] || die "release v$ver has no Mac download"
-  info "release v$ver: $name"
+  if [[ -z "$want" && "$system" == Linux ]]; then
+    die "release v$REL_VER has no Linux download. The first one comes with 1.0; until then, build Glide yourself:
+    https://github.com/$GLIDE_REPO/blob/main/docs/LINUX_HOST.md#build-it-yourself"
+  fi
+  [[ -n "$want" ]] || die "release v$REL_VER has no $system download"
+  info "release v$REL_VER: $name"
   curl -fL --progress-bar -o "$TMP/$name" "$base/$name" || die "download failed"
-  got="$(shasum -a 256 "$TMP/$name" | awk '{ print $1 }')"
+  got="$(sha256_of "$TMP/$name")"
   [[ "$got" == "$want" ]] || die "checksum mismatch for $name (expected $want, got $got). Not installing."
   ok "checksum matches SHA256SUMS"
   # Optional (it needs the GitHub CLI, signed in), but once it can run, a failure stops the install.
@@ -378,11 +392,19 @@ download_release() {
   else
     info "${D}build provenance not checked (needs the GitHub CLI, signed in: gh auth login)${N}"
   fi
-  ditto -x -k "$TMP/$name" "$TMP/unzip" || die "could not unzip $name"
+  REL_FILE="$TMP/$name"
+}
+
+download_release() {
+  step "Downloading Glide"
+  find_release
+  # Older releases are for Apple silicon only, and those before 0.8 are named Glide-Host-*.
+  fetch_release Mac "Glide-$REL_VER-macos-universal.zip" "Glide-$REL_VER-macos-arm64.zip" "Glide-Host-$REL_VER-macos-arm64.zip"
+  ditto -x -k "$REL_FILE" "$TMP/unzip" || die "could not unzip ${REL_FILE##*/}"
   SRC_APP="$TMP/unzip/$APP_NAME"
   [[ -d "$SRC_APP" ]] || SRC_APP="$TMP/unzip/$LEGACY_APP_NAME"
-  [[ -d "$SRC_APP" ]] || die "$name does not contain $APP_NAME"
-  SRC_DESC="release v$ver"
+  [[ -d "$SRC_APP" ]] || die "${REL_FILE##*/} does not contain $APP_NAME"
+  SRC_DESC="release v$REL_VER"
 }
 
 # The installed Glide.app or Glide Host.app with this bundle id (LABEL) or an earlier one
@@ -1162,9 +1184,142 @@ uninstall() {
   fi
 }
 
+# ---------------------------------------------------------------------------------------------
+# Linux
+
+LINUX_PKG=glide-remote-desktop
+MANAGER=""  # pacman, apt or dnf
+
+# The version a package or the system has of library LIB.so ("libavcodec.so=63-64 …" on stdin -> 63).
+so_version() { tr -s ' ' '\n' | sed -n "s/^$1=\([0-9]*\).*/\1/p" | head -n 1; }
+# A field of `pacman -Qi`, on one line.
+pacman_field() { LC_ALL=C pacman "$1" "$2" 2>/dev/null | sed -n "s/^$3 *: //p"; }
+
+# By what the system says it is: Debian has a pacman too, and Arch a dpkg.
+package_manager() {
+  local ids="" id=""
+  # shellcheck disable=SC1090  # GLIDE_OS_RELEASE: for tools/test-install-linux.sh
+  ids="$(. "${GLIDE_OS_RELEASE:-/etc/os-release}" 2>/dev/null; echo "${ID:-} ${ID_LIKE:-}")"
+  for id in $ids; do
+    case "$id" in
+      arch | omarchy) echo pacman; return ;;
+      debian | ubuntu) echo apt; return ;;
+      fedora) echo dnf; return ;;
+    esac
+  done
+}
+# Glide's version here, as the system's packages have it: nothing if it isn't installed.
+linux_have() {
+  case "$MANAGER" in
+    pacman) pacman -Q "$LINUX_PKG" 2>/dev/null | awk '{ print $2 }' ;;
+    # Removed, but with settings kept, is still known.
+    apt) dpkg-query -W -f '${db:Status-Status} ${Version}' "$LINUX_PKG" 2>/dev/null | sed -n 's/^installed //p' ;;
+    dnf) rpm -q --qf '%{version}' "$LINUX_PKG" 2>/dev/null | grep '^[0-9]' ;;
+  esac || true
+}
+# The name in a package file.
+linux_name() {
+  case "$MANAGER" in
+    pacman) pacman_field -Qip "$1" Name ;;
+    apt) dpkg-deb -f "$1" Package 2>/dev/null ;;
+    dnf) rpm -qp --qf '%{name}' "$1" 2>/dev/null ;;
+  esac || true
+}
+# The package managers ask on stdin, which is this script with `curl … | bash`.
+linux_install() {
+  local how=()
+  case "$MANAGER" in
+    pacman) how=(pacman -U) ;;
+    apt) how=(apt-get install) ;;
+    dnf) how=(dnf install) ;;
+  esac
+  if [[ $OPT_YES == 1 ]]; then
+    if [[ "$MANAGER" == pacman ]]; then how+=(--noconfirm); else how+=(-y); fi
+    sudo "${how[@]}" "$1"
+  else
+    # shellcheck disable=SC2024  # the terminal is the user's own
+    sudo "${how[@]}" "$1" </dev/tty
+  fi
+}
+
+# The .deb and the .rpm are built with Ubuntu 24.04's C library. apt and dnf would name packages.
+check_system() {
+  local have=""
+  have="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }')"
+  [[ "$have" == 2.* && "${have#2.}" -lt 39 ]] || return 0
+  die "this system is too old for Glide. It needs Ubuntu 24.04, Debian 13, Fedora 40 or newer."
+}
+
+# The Arch package is tied to the FFmpeg it was built for. pacman would refuse it in one line about
+# libavcodec.so; this says what to do.
+check_ffmpeg() {
+  local need="" have=""
+  need="$(pacman_field -Qip "$1" 'Depends On' | so_version libavcodec.so)"
+  have="$(pacman_field -Qi ffmpeg Provides | so_version libavcodec.so)"
+  [[ -n "$need" && -n "$have" && "$need" != "$have" ]] || return 0
+  if [[ "$have" -lt "$need" ]]; then
+    die "this Glide needs a newer FFmpeg than this computer has (libavcodec $need, here $have).
+    Update the system, then run this again. If the update stops because the installed Glide needs the old
+    FFmpeg, remove Glide first; your settings and pairings stay:
+
+      sudo pacman -R $LINUX_PKG
+      sudo pacman -Syu"
+  fi
+  die "this computer has a newer FFmpeg than this Glide was built for (libavcodec $have, not $need).
+    There may be a newer Glide soon: https://github.com/$GLIDE_REPO/releases
+    Until then you can build it on this computer:
+    https://github.com/$GLIDE_REPO/blob/main/docs/LINUX_HOST.md#build-it-yourself"
+}
+
+linux_setup() {
+  local pkg="" have="" file="" remove=""
+  MANAGER="$(package_manager)"
+  case "$MANAGER" in
+    pacman) file=arch-linux-x64.pkg.tar.zst remove="pacman -Rs" ;;
+    apt) file=linux-x64.deb remove="apt purge" ;;
+    dnf) file=linux-x64.rpm remove="dnf remove" ;;
+    *) die "Glide for Linux needs Omarchy, Arch Linux, Ubuntu, Debian or Fedora, and this is another system. You can build it yourself:
+    https://github.com/$GLIDE_REPO/blob/main/docs/LINUX_HOST.md#build-it-yourself" ;;
+  esac
+  [[ "$(id -u)" != 0 ]] || die "run this as your own user, not with sudo: it asks for your password when $MANAGER needs it."
+  [[ "$(uname -m)" == x86_64 ]] || die "Glide for Linux needs a PC with an x86_64 processor (this is $(uname -m))."
+  [[ $OPT_UNINSTALL == 0 ]] || die "to remove Glide from Linux: glide host off; sudo $remove $LINUX_PKG"
+  [[ -z "$OPT_DIR$OPT_CONNECT$OPT_LABEL" && $((OPT_LISTEN + OPT_NO_LISTEN + OPT_NO_START + OPT_REPLACE_OTHER + OPT_FORCE)) == 0 ]] \
+    || die "on Linux this script only takes --version, --app and --yes"
+  [[ $INTERACTIVE == 1 || $OPT_YES == 1 ]] || die "no terminal to ask in: use --yes to install without questions"
+  [[ "$MANAGER" == pacman ]] || check_system
+
+  have="$(linux_have)"
+  have="${have%-*}"  # without the package's own number
+  if [[ -n "$OPT_APP" ]]; then
+    [[ -f "$OPT_APP" ]] || die "--app must be Glide's package file (…-$file)"
+    pkg="$(realpath "$OPT_APP")"
+    [[ "$(linux_name "$pkg")" == "$LINUX_PKG" ]] || die "$OPT_APP isn't Glide's package for this system"
+  else
+    step "Looking for the latest Glide"
+    find_release
+    # Packages have no "-" in a version: 1.0.0-rc1 is 1.0.0_rc1 (pacman) or 1.0.0~rc1.
+    if [[ "${have//[_~]/-}" == "$REL_VER" ]]; then
+      ok "Glide $REL_VER is already installed"
+      return
+    fi
+    if [[ -n "$have" ]]; then info "installed: $have, to install: $REL_VER"; fi
+    fetch_release Linux "Glide-$REL_VER-$file"
+    pkg="$REL_FILE"
+    chmod 755 "$TMP"  # apt reads it as a user of its own
+  fi
+  [[ "$MANAGER" != pacman ]] || check_ffmpeg "$pkg"
+
+  step "Installing with $MANAGER"
+  linux_install "$pkg" || die "$MANAGER didn't install Glide (see above)"
+  have="$(linux_have)"
+  ok "installed Glide ${have%-*}"
+}
+
 main() {
   parse_args "$@"
   if [[ $OPT_YES != 1 ]] && tty_ok; then INTERACTIVE=1; fi
+  if [[ "$(uname -s)" == Linux ]]; then linux_setup; return; fi
   detect_self_app
   if [[ $OPT_UNINSTALL == 1 ]]; then uninstall; return; fi
 

@@ -15,7 +15,7 @@ fn plain(s: &str) -> String {
 fn command(options: &[&str], title: &str, text: &str) -> Command {
     let mut c = Command::new("notify-send");
     // After `--` nothing is an option, whatever it starts with.
-    c.args(["--app-name=Glide", "--icon=glide"]).args(options).args(["--", title, &plain(text)]);
+    c.args(["--app-name=Glide", "--icon=dev.brandino.glide"]).args(options).args(["--", title, &plain(text)]);
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     c
 }

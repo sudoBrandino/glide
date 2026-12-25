@@ -134,5 +134,16 @@ pub(crate) mod testhost;
 mod upload_layout;
 #[cfg(target_os = "linux")]
 pub mod linux;
+
+/// The whole program, when it is built as a library: /usr/bin/glide of the .deb and the .rpm starts the one
+/// that fits the system's FFmpeg (packaging/linux/any/starter.rs).
+#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+#[no_mangle]
+pub extern "C" fn glide_main() -> ! {
+    let code = dispatch::main(std::env::args().skip(1).collect());
+    // `ExitCode` doesn't tell its number, only whether it is this one.
+    let n = (0..=u8::MAX).find(|&n| code == std::process::ExitCode::from(n));
+    std::process::exit(n.unwrap_or(1).into())
+}
 #[cfg(windows)]
 pub mod win;

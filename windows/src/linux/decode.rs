@@ -83,6 +83,18 @@ pub fn choose_here(kinds: &[Kind]) -> Choice {
     choice
 }
 
+/// Whether the processor decodes what every host can send.
+pub fn works() -> Result<(), String> {
+    test(&mut Decoder::new(Kind::Processor)?, Codec::H264)
+}
+
+/// Whether FFmpeg's decoder `c` can use a graphics card this way. One that can't would quietly go on
+/// without it.
+fn uses(c: *const ff::AVCodec, device: ff::AVHWDeviceType, format: ff::AVPixelFormat) -> bool {
+    // SAFETY: a decoder of FFmpeg's; its list ends with null.
+    (0..).map_while(|i| unsafe { ff::avcodec_get_hw_config(c, i).as_ref() }).any(|h| h.device_type == device && h.pix_fmt == format)
+}
+
 /// Decodes the start of a clip and compares it with the processor's picture. Decoding is exact by
 /// the standard, so any difference is a fault.
 fn test(card: &mut Decoder, codec: Codec) -> Result<(), String> {
@@ -216,6 +228,9 @@ impl Decoder {
             let c = ff::avcodec_find_decoder(id);
             if c.is_null() {
                 return Err(format!("this FFmpeg can't decode {}", codec.name()));
+            }
+            if self.kind.card().is_some_and(|(device, format)| !pretending(self.kind) && !uses(c, device, format)) {
+                return Err(format!("this FFmpeg can't decode {} on a graphics card", codec.name()));
             }
             self.ctx = ff::avcodec_alloc_context3(c);
             let ctx = self.ctx.as_mut().ok_or("out of memory")?;
@@ -365,10 +380,24 @@ impl Drop for Decoder {
     }
 }
 
-/// Turns decoded pictures into the screen's colors.
+/// FFmpeg's flags for scaling. Its headers have them as an enum since version 8, and as macros before.
+pub const SWS_POINT: c_int = 0x10;
+pub const SWS_AREA: c_int = 0x20;
+
+/// Turns decoded pictures into the screen's colors. With the functions that FFmpeg 6 to 9 all have:
+/// before 8, the fields of `SwsContext` aren't public.
 pub struct Converter {
     ctx: *mut ff::SwsContext,
+    /// What `ctx` was made for.
+    task: Option<Task>,
     out: *mut ff::AVFrame,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Task {
+    size: (c_int, c_int),
+    formats: (c_int, c_int),
+    colors: (ff::AVColorSpace, bool),
 }
 
 // SAFETY: as for `Decoder`.
@@ -379,16 +408,42 @@ unsafe extern "C" fn keep(_: *mut c_void, _: *mut u8) {}
 
 impl Converter {
     pub fn new() -> Result<Converter, String> {
-        // SAFETY: allocations owned by this value, freed on drop; the fields are plain settings.
+        // SAFETY: an allocation owned by this value, freed on drop.
+        let c = Converter { ctx: null_mut(), task: None, out: unsafe { ff::av_frame_alloc() } };
+        if c.out.is_null() { Err("out of memory".into()) } else { Ok(c) }
+    }
+
+    fn prepare(&mut self, task: Task) -> Result<(), String> {
+        if self.task == Some(task) {
+            return Ok(());
+        }
+        self.task = None;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4);
+        let ((w, h), (src, dst), (space, full)) = (task.size, task.formats, task.colors);
+        // SAFETY: the old context is freed once. The new one belongs to this value; it gets plain numbers by
+        // name, and FFmpeg checks them. The coefficient tables are FFmpeg's own constants.
         unsafe {
-            let c = Converter { ctx: ff::sws_alloc_context(), out: ff::av_frame_alloc() };
-            if c.ctx.is_null() || c.out.is_null() {
+            ff::sws_freeContext(self.ctx);
+            self.ctx = ff::sws_alloc_context();
+            if self.ctx.is_null() {
                 return Err("out of memory".into());
             }
-            (*c.ctx).flags = ff::SwsFlags::SWS_POINT as u32;
-            (*c.ctx).threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4) as c_int;
-            Ok(c)
+            let all = [(c"srcw", w), (c"srch", h), (c"dstw", w), (c"dsth", h), (c"src_format", src), (c"dst_format", dst), (c"sws_flags", SWS_POINT), (c"threads", threads as c_int)];
+            let mut r = 0;
+            for (name, v) in all {
+                r = r.min(ff::av_opt_set_int(self.ctx.cast(), name.as_ptr(), v.into(), 0));
+            }
+            if r >= 0 {
+                r = ff::sws_init_context(self.ctx, null_mut(), null_mut());
+            }
+            if r < 0 {
+                return Err(format!("conversion: error {r}"));
+            }
+            let (yuv, rgb) = (ff::sws_getCoefficients(space as c_int), ff::sws_getCoefficients(ff::SWS_CS_DEFAULT as c_int));
+            ff::sws_setColorspaceDetails(self.ctx, yuv, full as c_int, rgb, 1, 0, 1 << 16, 1 << 16);
         }
+        self.task = Some(task);
+        Ok(())
     }
 
     /// Writes `d`'s last picture to `to`, 4 bytes per pixel and rows without padding.
@@ -399,14 +454,15 @@ impl Converter {
     fn convert(&mut self, d: &Decoder, format: ff::AVPixelFormat, to: &mut [u8]) -> Result<(), String> {
         let (w, h) = d.size().ok_or("no picture yet")?;
         assert_eq!(to.len(), w as usize * h as usize * 4);
+        // SAFETY: the decoder's own frame.
+        let src = unsafe { &*d.frame };
+        // Hosts send BT.709, limited range, and some don't say so.
+        let space = if src.colorspace == ff::AVColorSpace::AVCOL_SPC_UNSPECIFIED { ff::AVColorSpace::AVCOL_SPC_BT709 } else { src.colorspace };
+        self.prepare(Task { size: (w as c_int, h as c_int), formats: (src.format, format as c_int), colors: (space, src.color_range == ff::AVColorRange::AVCOL_RANGE_JPEG) })?;
         // SAFETY: `out` describes exactly `to` (size checked above) and is emptied again before
         // `to`'s borrow ends; both frames are valid, and nothing else uses them meanwhile.
         unsafe {
             let (src, out) = (&mut *d.frame, &mut *self.out);
-            // Hosts send BT.709, limited range, and some don't say so.
-            if src.colorspace == ff::AVColorSpace::AVCOL_SPC_UNSPECIFIED {
-                src.colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
-            }
             (out.width, out.height, out.format) = (w as c_int, h as c_int, format as c_int);
             (out.data[0], out.linesize[0]) = (to.as_mut_ptr(), w as c_int * 4);
             (out.colorspace, out.color_range) = (ff::AVColorSpace::AVCOL_SPC_RGB, ff::AVColorRange::AVCOL_RANGE_JPEG);
@@ -425,9 +481,9 @@ impl Converter {
 
 impl Drop for Converter {
     fn drop(&mut self) {
-        // SAFETY: allocated in `new`, freed once.
+        // SAFETY: allocated for this value, freed once.
         unsafe {
-            ff::sws_free_context(&mut self.ctx);
+            ff::sws_freeContext(self.ctx);
             ff::av_frame_free(&mut self.out);
         }
     }
@@ -470,9 +526,12 @@ mod tests {
     /// The test clips decode without delay and the colors are right way round.
     #[test]
     fn processor_decodes_and_converts() {
-        for codec in [Codec::Hevc, Codec::H264] {
-            test(&mut Decoder::new(Kind::Processor).unwrap(), codec).unwrap();
+        let mut d = Decoder::new(Kind::Processor).unwrap();
+        // Fedora's own FFmpeg has no HEVC.
+        if d.open(Codec::Hevc).is_ok() {
+            test(&mut d, Codec::Hevc).unwrap();
         }
+        works().unwrap();
         let mut d = Decoder::new(Kind::Processor).unwrap();
         d.open(Codec::H264).unwrap();
         assert!(d.picture().is_none());
