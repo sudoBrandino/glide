@@ -16,6 +16,9 @@ final class PictureLayer: @unchecked Sendable {
     private var format: CMVideoFormatDescription?
     private var last: CVPixelBuffer?
     private var restore = LayerRestorePolicy()
+    /// For the list (`PictureRule`): one that may turn out to show a lock screen, and the last good one, each with the
+    /// key of its computer.
+    private var taken: (picture: CVPixelBuffer, key: Data)?, good: (picture: CVPixelBuffer, key: Data)?
 
     init() {
         layer.videoGravity = .resize  // the frame has the picture's shape already
@@ -42,11 +45,31 @@ final class PictureLayer: @unchecked Sendable {
     }
 
     /// The last picture, for a page that has none. nil: there was none.
-    func still(width: CGFloat = 1200) -> CGImage? {
-        guard let pb = lock.withLock({ last }) else { return nil }
-        let i = CIImage(cvPixelBuffer: pb), k = min(width / max(i.extent.width, 1), 1)
-        let small = i.transformed(by: CGAffineTransform(scaleX: k, y: k))
-        return CIContext().createCGImage(small, from: small.extent)
+    func still() -> CGImage? {
+        guard let small = lock.withLock({ last }).map(Self.small) else { return nil }
+        return Self.context.createCGImage(small, from: small.extent)
+    }
+
+    func keep(_ step: PictureRule.Step, of key: Data) {
+        lock.withLock {
+            if step == .keep, let taken, taken.key == key { good = taken }
+            taken = step == .take ? last.map { ($0, key) } : nil
+        }
+    }
+
+    /// The last good picture as a JPEG.
+    func kept() -> (jpeg: Data, key: Data)? {
+        guard let good = lock.withLock({ good }), let rgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let jpeg = Self.context.jpegRepresentation(of: Self.small(good.picture), colorSpace: rgb) else { return nil }
+        return (jpeg, good.key)
+    }
+
+    /// Without the graphics card: an app in the background may not use it.
+    private static let context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+
+    private static func small(_ pb: CVPixelBuffer) -> CIImage {
+        let i = CIImage(cvPixelBuffer: pb), k = min(1200 / max(i.extent.width, 1), 1)
+        return i.transformed(by: CGAffineTransform(scaleX: k, y: k))
     }
 
     func clear() {

@@ -129,6 +129,7 @@ final class SessionController: UIViewController {
                 self?.model.link.leaveNow { DispatchQueue.main.async { self?.endBackground() } }
             }
         }
+        model.keepPicture()
         model.link.enterBackground()
     }
 
@@ -221,8 +222,8 @@ private final class OverlayHolder: UIView {
 private struct Cover: View {
     var body: some View {
         ZStack {
-            Theme.background.ignoresSafeArea()
-            GlideMark().frame(width: 72, height: 72)
+            Theme.page.ignoresSafeArea()
+            Ribbons().aspectRatio(ScreenRows.unseen, contentMode: .fit)
         }
     }
 }

@@ -71,7 +71,7 @@ struct RoundButton: View {
     var symbol: String
     var act: () -> Void
     var body: some View {
-        Button(action: act) { Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).frame(width: 50, height: 50).background(Theme.quiet, in: Circle()).contentShape(Circle()) }
+        Button(action: act) { Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).frame(width: 50, height: 50).background(Theme.quiet, in: Circle()).overlay(Circle().strokeBorder(Theme.ink.opacity(0.1))).contentShape(Circle()) }
             .buttonStyle(.plain)
             .accessibilityLabel(title)
             .accessibilityShowsLargeContentViewer { Label(title, systemImage: symbol) }
@@ -105,7 +105,7 @@ struct StatusPage: View {
     private var isBusy: Bool { model.state.overlay.card.showsSpinner }
 
     var body: some View {
-        ScreenPage(picture: model.still, isGone: model.state.trouble != nil || model.state.overlay.streaming) {
+        ScreenPage(picture: model.still ?? model.kept, isGone: model.state.trouble != nil || model.state.overlay.streaming) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(words.title).font(.title.weight(.bold)).accessibilityAddTraits(.isHeader)
                 if !words.detail.isEmpty { Text(words.detail).font(.body).foregroundStyle(Theme.faint) }

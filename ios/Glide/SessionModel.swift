@@ -12,6 +12,9 @@ final class SessionModel: ObservableObject {
     let controls: SessionControls
     let picture = PictureView()
     let target: ViewerTarget
+    /// The picture that the list shows of this computer.
+    let kept: UIImage?
+    private let entry: String?
 
     @Published private(set) var state = LinkState()
     @Published private(set) var stats: SessionStats?
@@ -49,7 +52,9 @@ final class SessionModel: ObservableObject {
     private var playing = false
     private let network: NetworkMonitor
 
-    init(_ setup: SessionLink.Setup, store: ComputerStore) {
+    init(_ setup: SessionLink.Setup, store: ComputerStore, kept: UIImage?) {
+        self.kept = kept
+        entry = setup.connectionID
         mode = Preferences.touchMode
         controls = SessionControls(mode: Preferences.touchMode)
         controls.host = setup.host
@@ -71,6 +76,7 @@ final class SessionModel: ObservableObject {
         link.makeSound = { SoundPlayer(muted: $0) }
         link.onState = { [weak self] s in DispatchQueue.main.async { self?.apply(s) } }
         link.onNotice = { [weak self] t in DispatchQueue.main.async { self?.say(t) } }
+        link.onPicture = { layer.keep($0, of: $1) }
         link.onStats = { [weak self] s in DispatchQueue.main.async { if self?.showsStats == true { self?.stats = s } } }
         link.onCursor = { [weak self] c in
             DispatchQueue.main.async {
@@ -99,6 +105,7 @@ final class SessionModel: ObservableObject {
         if let v = s.video, v != was.video { controls.setContent(CGSize(width: Int(v.width), height: Int(v.height))) }
         if s.overlay.card.isVisible, still == nil, s.hasStreamed { takeStill() } else if !s.overlay.card.isVisible, still != nil { still = nil }
         UIApplication.shared.isIdleTimerDisabled = s.phase == .streaming
+        if let entry { AppModel.shared.tried(entry, s) }
         if s.phase != .streaming {
             stats = nil
             isCaptured = false
@@ -252,7 +259,18 @@ final class SessionModel: ObservableObject {
         laidOut()
     }
 
+    /// The list shows this computer as it was.
+    func keepPicture() {
+        guard Preferences.keepsPicture else { return }
+        let layer = picture.picture
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let p = layer.kept() else { return }
+            DispatchQueue.main.async { AppModel.shared.keep(p.jpeg, of: p.key) }
+        }
+    }
+
     func close() {
+        keepPicture()
         controls.releaseAll()
         setPlaying(false)
         UIApplication.shared.isIdleTimerDisabled = false

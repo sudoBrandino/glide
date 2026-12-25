@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import GlideCore
 import GlideKit
+import Network
 import SwiftUI
 import UIKit
 
@@ -10,31 +11,80 @@ import UIKit
 final class AppModel: ObservableObject {
     static let shared = AppModel()
 
+    /// In the list's order.
     @Published private(set) var computers: [SavedConnection] = []
-    @Published private(set) var paired: Set<String> = []
     /// Entries that are the same computer as another one: its name.
     @Published private(set) var twins: [String: String] = [:]
+    /// Entries whose computer didn't answer the last time somebody wanted it. Nothing else finds that out: a computer
+    /// takes a connection that only looks for a failed one, and then keeps this device waiting (PROTOCOL.md §2.5).
+    @Published private(set) var silent: Set<String> = []
+    /// By the computer's key.
+    @Published private var pictures: [Data: UIImage] = [:]
     /// The file or the Keychain can't be read, or something wasn't saved.
     @Published var problem: String?
 
-    let store = ComputerStore(directory: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Glide", isDirectory: true))
+    let store: ComputerStore
     let words = DeviceWords(device: UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone")
+    private let kept: KeptPictures
+    private var config = ViewerConfig()
+    private let network = NWPathMonitor()
+    private var watch = NetworkWatch()
 
-    private init() { reload() }
+    private init() {
+        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Glide", isDirectory: true)
+        store = ComputerStore(directory: folder)
+        kept = KeptPictures(directory: folder)
+        reload()
+        network.pathUpdateHandler = { [weak self] p in
+            let online = p.status == .satisfied, ways = p.availableInterfaces.map(\.name)
+            // Its queue is the main one.
+            MainActor.assumeIsolated {
+                // From here another computer may answer.
+                if let self, self.watch.step(online: online, ways: ways) != .none { self.silent = [] }
+            }
+        }
+        network.start(queue: .main)
+    }
 
     func reload() {
         do {
-            let c = try store.load()
-            // Favorites first, then the one used last.
-            computers = c.connections.sorted {
-                $0.favorite != $1.favorite ? $0.favorite : ($0.lastConnected ?? "", $1.name.lowercased()) > ($1.lastConnected ?? "", $0.name.lowercased())
-            }
-            paired = Set(c.pinnedHosts.keys)
-            twins = c.connections.reduce(into: [:]) { t, s in t[s.id] = c.twin(of: s)?.name }
-        } catch { problem = "The saved computers can't be read. \(ConfigFile.describe(error))" }
+            config = try store.load()
+            computers = config.listed
+            twins = config.connections.reduce(into: [:]) { t, s in t[s.id] = config.twin(of: s)?.name }
+        } catch {
+            problem = "The saved computers can't be read. \(ConfigFile.describe(error))"
+            return
+        }
+        // A picture goes with the key of its computer, and all of them with the switch.
+        let keys = Preferences.keepsPicture ? config.pairedKeys : []
+        do { try kept.keepOnly(keys) } catch { viewerLog("old pictures: \(ConfigFile.describe(error))") }
+        pictures = keys.reduce(into: [:]) { p, k in p[k] = pictures[k] ?? kept.picture(of: k).flatMap { UIImage(data: $0) } }
     }
 
-    func isPaired(_ c: SavedConnection) -> Bool { c.target.map { paired.contains($0.pinKey) } ?? false }
+    func key(_ c: SavedConnection) -> Data? { c.target.flatMap(config.pinnedKey) }
+    func isPaired(_ c: SavedConnection) -> Bool { key(c) != nil }
+    func picture(_ c: SavedConnection) -> UIImage? { key(c).flatMap { pictures[$0] } }
+    func isSaved(_ f: NearbyList.Found) -> Bool { f.saved(in: config) != nil }
+
+    /// `key`: of the computer that the picture is from. Only while it is paired, and pictures are kept.
+    func keep(_ jpeg: Data, of key: Data) {
+        guard Preferences.keepsPicture, let c = try? store.load(), c.pairedKeys.contains(key) else { return }
+        do {
+            try kept.save(jpeg, of: key)
+            pictures[key] = UIImage(data: jpeg)
+        } catch { viewerLog("the picture wasn't kept: \(ConfigFile.describe(error))") }
+    }
+
+    /// How it goes with the computer that a session is for.
+    func tried(_ id: String, _ s: LinkState) {
+        let isSilent: Bool
+        switch s.trouble {
+        case .silent, .refused, .mute: isSilent = true
+        case nil where s.phase == .streaming: isSilent = false
+        default: return
+        }
+        if isSilent != silent.contains(id) { if isSilent { silent.insert(id) } else { silent.remove(id) } }
+    }
 
     /// The entry to connect with; nil = it couldn't be saved.
     func add(_ c: SavedConnection, announced: Bool) -> SavedConnection? {
@@ -63,7 +113,7 @@ final class AppModel: ObservableObject {
             let me = try Identity.load()
             let setup = SessionLink.Setup(target: target, connectionID: c.id, label: c.name, identity: me, deviceName: Preferences.deviceName, words: words,
                                           host: c.system ?? .unknown, maxFps: UIScreen.main.maximumFramesPerSecond, muted: Preferences.muted)
-            return SessionModel(setup, store: store)
+            return SessionModel(setup, store: store, kept: picture(c))
         } catch {
             problem = error.localizedDescription
             return nil
@@ -74,9 +124,9 @@ final class AppModel: ObservableObject {
 /// What the user chose, and what the app remembers for them.
 enum Preferences {
     private static var d: UserDefaults { .standard }
-    static let nameKey = "deviceName", swapKey = "swapCommandAndControl"
+    static let nameKey = "deviceName", swapKey = "swapCommandAndControl", keepKey = "keepLastPicture"
 
-    static func register() { d.register(defaults: [swapKey: true]) }
+    static func register() { d.register(defaults: [swapKey: true, keepKey: true]) }
 
     @MainActor static var deviceName: String {
         let n = (d.string(forKey: nameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -90,6 +140,7 @@ enum Preferences {
         set { if newValue == ownMode { d.removeObject(forKey: "touchMode") } else { d.set(newValue.rawValue, forKey: "touchMode") } }
     }
     static var swap: Bool { d.bool(forKey: swapKey) }
+    static var keepsPicture: Bool { d.bool(forKey: keepKey) }
     static var muted: Bool {
         get { d.bool(forKey: "muted") }
         set { d.set(newValue, forKey: "muted") }

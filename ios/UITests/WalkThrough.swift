@@ -89,38 +89,44 @@ final class WalkThrough: XCTestCase {
         let address = app.textFields["address"]
         let surface = app.descendants(matching: .any)["surface"].firstMatch
 
+        // The one that waits to be paired shows up by itself.
+        let nearby = app.buttons["nearby"].firstMatch, type = app.buttons["Type its address"]
         step("first start") {
-            let add = app.buttons["Add a Computer"]
-            guard add.waitForExistence(timeout: 30) else { throw Missing(what: "Add a Computer") }
+            guard type.waitForExistence(timeout: 30) else { throw Missing(what: "Type its address") }
             shot("first-start")
+            try tap(app.buttons["Windows"], "how to pair on Windows")
+            pause(1)
+            shot("how-to-pair")
+            try tap(app.buttons["close"], "Close")
+            XCTAssert(nearby.waitForExistence(timeout: 15), "the computer that announces itself")
+            shot("first-start-found")
             audit("first start")
             appearance("dark")
             shot("first-start-dark")
-            spoken("first start", ["Add a Computer", "Settings"])
+            spoken("first start", ["Pair with Studio Mac", "Type its address", "Settings"])
         }
 
-        // Add a computer; Glide connects at once. The one that waits to be paired comes first.
+        // On an iPhone by its address, on an iPad by a tap.
         step("add a computer") {
             if isPad { app.typeKey("n", modifierFlags: .command) }
             if !address.waitForExistence(timeout: isPad ? 10 : 1) {
                 XCTAssertFalse(isPad, "⌘N adds a computer")
-                try tap(app.buttons["Add a Computer"], "Add a Computer")
+                try tap(type, "Type its address")
             }
-            guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the form") }
-            let nearby = app.buttons["nearby"].firstMatch
-            let isNear = nearby.waitForExistence(timeout: 15)
-            XCTAssert(isNear, "the computer that announces itself")
-            if isNear { XCTAssertLessThan(nearby.frame.minY, address.frame.minY) }
-            shot("nearby-dark")
-            spoken("add a computer", ["Studio Mac", "Cancel", "Connect"])
+            guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the sheet") }
+            pause(1)
+            shot("add-dark")
+            spoken("add a computer", ["Pair with Studio Mac", "Close", "Connect"])
             audit("add a computer")
-            if isPad, isNear { nearby.tap(); return }
-            try tap(app.segmentedControls["system"].buttons["Mac"], "Mac")
+            if isPad {
+                let near = app.buttons.matching(identifier: "nearby").allElementsBoundByIndex.last { $0.isHittable }
+                guard let near else { throw Missing(what: "the computer nearby") }
+                near.tap()
+                return
+            }
             address.tap()
             address.typeText(host)
-            try tap(app.textFields["name"], "the name")
-            app.textFields["name"].typeText("Studio Mac")
-            shot("add-computer-dark")
+            shot("add-address-dark")
             try tap(app.navigationBars.buttons["Connect"], "Connect")
         }
 
@@ -301,44 +307,65 @@ final class WalkThrough: XCTestCase {
             guard controls.waitForExistence(timeout: 40) else { throw Missing(what: "the session again") }
         }
 
+        let computer = app.buttons["computer"].firstMatch
         step("list") {
             try bar()
             app.buttons["disconnect"].tap()
-            guard app.staticTexts["Studio Mac"].waitForExistence(timeout: 15) else { throw Missing(what: "the computer in the list") }
-            pause(1)
-            shot("list")
+            guard computer.waitForExistence(timeout: 15) else { throw Missing(what: "the computer in the list") }
+            XCTAssertEqual(computer.label, "Studio Mac", "it has the name it gave itself")
+            pause(2)
+            shot("list-one")
             audit("list")
-            spoken("list", ["Settings", "Add a Computer", "More for Studio Mac"])
+            spoken("list", ["Studio Mac", "Details of Studio Mac", "Settings", "Add a Computer"])
+        }
+
+        step("details") {
+            try tap(app.buttons["Details of Studio Mac"], "the details")
+            pause(1)
+            shot("details")
+            spoken("details", ["Close", "Save", "Unpair…", "Remove…"])
+            try tap(app.buttons["close"], "Close")
+            pause(1)
         }
 
         step("settings") {
             try tap(app.buttons["Settings"], "Settings")
             pause(1)
             shot("settings")
-            try tap(app.buttons["Done"], "Done")
+            try tap(app.buttons["close"], "Close")
             pause(1)
         }
 
-        // A computer that doesn't answer.
+        // A computer that isn't there.
         step("no answer") {
             try tap(app.buttons["Add a Computer"], "Add a Computer")
-            guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the form") }
+            guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the sheet") }
             address.tap()
             address.typeText("127.0.0.1:9")
             try tap(app.navigationBars.buttons["Connect"], "Connect")
             guard app.buttons["try-now"].waitForExistence(timeout: 15) else { throw Missing(what: "Try now") }
             shot("no-answer")
             spoken("no answer", ["Try now", "More help", "Back to Computers"])
+            try tap(app.buttons["Back to Computers"], "Back to Computers")
+            pause(1)
+            shot("list-two")
+            app.buttons.matching(NSPredicate(format: "label == '127.0.0.1'")).firstMatch.press(forDuration: 1.2)
+            pause(1)
+            shot("list-menu")
+            try tap(app.buttons["Remove…"], "Remove…")
+            pause(1)
+            shot("remove")
+            try tap(app.buttons["Remove"], "Remove")
+            pause(1)
+            XCTAssertFalse(app.buttons["Details of 127.0.0.1"].exists)
         }
 
         // A Linux desktop that asks somebody there first, and takes only keys (ASKS: a mock host like that).
         step("asks there") {
             guard let asks = Self.env["ASKS"] else { return }
             appearance("dark")
-            try tap(app.buttons["Back to Computers"], "Back to Computers")
             try tap(app.buttons["Add a Computer"], "Add a Computer")
-            guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the form") }
-            try tap(app.segmentedControls["system"].buttons["Linux"], "Linux")
+            guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the sheet") }
             address.tap()
             address.typeText(asks)
             try tap(app.navigationBars.buttons["Connect"], "Connect")
@@ -366,22 +393,19 @@ final class WalkThrough: XCTestCase {
     @MainActor
     func testLargestText() throws {
         app.launch()
-        let add = app.buttons["Add a Computer"]
+        let add = app.buttons["Type its address"]
         XCTAssert(add.waitForExistence(timeout: 30))
         shot("large-first-start")
         reach(add)
         add.tap()
         let address = app.textFields["address"]
         reach(address)
-        shot("large-form")
+        shot("large-add")
         address.tap()
         XCTAssert(app.keyboards.firstMatch.waitForExistence(timeout: 10))
         pause(1)
-        shot("large-form-keyboard")
+        shot("large-add-keyboard")
         XCTAssert(address.isHittable, "the field is above the keyboard")
-        let how = app.staticTexts["first-time"], keyboard = app.keyboards.firstMatch.frame.minY
-        print("LARGE how to pair: \(how.frame), keyboard from \(keyboard)")
-        XCTAssert(how.exists && how.frame.maxY > 60 && how.frame.minY < keyboard, "how to pair is in sight")
         address.typeText(Self.env["HOST"] ?? "127.0.0.1:7520")
         app.navigationBars.buttons["Connect"].tap()
         let match = app.buttons["Yes, the same"]
@@ -401,6 +425,9 @@ final class WalkThrough: XCTestCase {
         shot("large-bar")
         reach(end)
         end.tap()
+        XCTAssert(app.buttons["computer"].firstMatch.waitForExistence(timeout: 15))
+        pause(1)
+        shot("large-list")
     }
 
     /// Scrolls until `e` can be touched.

@@ -2,140 +2,131 @@ import GlideCore
 import GlideKit
 import SwiftUI
 
-/// The first screen: the saved computers.
+/// The first screen: every computer as its own screen, the one used last on top.
 struct ComputerList: View {
     @ObservedObject private var app = AppModel.shared
+    @StateObject private var nearby = Nearby()
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.scenePhase) private var phase
     @State private var window: UIWindow?
-    @State private var editing: Editing?
-    @State private var showsSettings = false
-    @State private var removing: SavedConnection?
-    @State private var unpairing: SavedConnection?
+    @State private var sheet: Sheet?
+    @State private var question: ComputerQuestion?
 
-    enum Editing: Identifiable {
-        case new, old(SavedConnection)
-        var id: String { if case let .old(c) = self { return c.id }; return "new" }
+    private enum Sheet: Identifiable {
+        case add, settings, details(SavedConnection)
+        var id: String {
+            switch self {
+            case .add: return "add"
+            case .settings: return "settings"
+            case let .details(c): return c.id
+            }
+        }
     }
 
     var body: some View {
-        NavigationStack {
-            Group { if app.computers.isEmpty { empty } else { list } }
-                .background(Theme.background.ignoresSafeArea())
-                .navigationTitle(app.computers.isEmpty ? "" : "Computers")
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) { Button(action: settings) { Label("Settings", systemImage: "gearshape") }.keyboardShortcut(",") }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        if !app.computers.isEmpty { Button(action: add) { Label("Add a Computer", systemImage: "plus") }.keyboardShortcut("n") }
-                    }
-                }
+        Group {
+            if app.computers.isEmpty {
+                StartPage(nearby: nearby, pair: pair, settings: { open(.settings) }, add: { open(.add) })
+            } else { list }
         }
+        .background(Theme.page.ignoresSafeArea())
         .background(WindowReader { window = $0 })
-        .sheet(item: $editing) { e in
-            switch e {
-            case .new: ComputerForm(old: nil) { if let c = app.add($0, announced: $1) { connect(c) } }
-            case let .old(c): ComputerForm(old: c) { c, _ in app.save(c) }
+        .sheet(item: $sheet) { s in
+            switch s {
+            case .add: AddSheet(nearby: nearby, pair: pair) { d in if let c = d.saved() { add(c, announced: false) } }
+            case .settings: SettingsView()
+            case let .details(c): DetailsSheet(computer: c)
             }
         }
-        .sheet(isPresented: $showsSettings) { SettingsView() }
+        .asks($question)
         .alert("Glide", isPresented: Binding(get: { app.problem != nil }, set: { if !$0 { app.problem = nil } })) { Button("OK") {} } message: { Text(app.problem ?? "") }
-        .confirmationDialog("Remove “\(removing?.name ?? "")”?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
-            Button("Remove", role: .destructive) { if let c = removing { app.remove(c) } }
-        } message: { Text(removing.map { app.words.removing(twin: app.twins[$0.id]) } ?? "") }
-        .confirmationDialog("Unpair “\(unpairing?.name ?? "")”?", isPresented: Binding(get: { unpairing != nil }, set: { if !$0 { unpairing = nil } }), titleVisibility: .visible) {
-            Button("Unpair", role: .destructive) { if let c = unpairing { app.unpair(c) } }
-        } message: { Text(app.words.unpairing) }
-    }
-
-    /// The first start. Next to each other where there is room, else one below the other.
-    private var empty: some View {
-        GeometryReader { g in
-            let isWide = g.size.width >= 820 && !typeSize.isAccessibilitySize
-            ScrollView {
-                Group {
-                    if isWide {
-                        HStack(spacing: 64) {
-                            VStack(alignment: .leading, spacing: 22) {
-                                GlideMark().frame(width: 96, height: 96)
-                                welcome(.leading)
-                                addButton.frame(maxWidth: 320)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            steps.frame(maxWidth: 460)
-                        }
-                        .padding(48)
-                        .frame(maxWidth: 1100)
-                    } else {
-                        VStack(spacing: 18) {
-                            GlideMark().frame(width: 84, height: 84)
-                            welcome(.center)
-                            steps
-                            addButton
-                        }
-                        .padding(24)
-                        .frame(maxWidth: 520)
-                    }
-                }
-                .foregroundStyle(Theme.text)
-                .frame(maxWidth: .infinity, minHeight: g.size.height)
-            }
-            .scrollBounceBehavior(.basedOnSize)
+        .onAppear(perform: look)
+        .onChange(of: looks) { _, _ in look() }
+        .onChange(of: phase) { _, p in
+            guard p == .active else { return }
+            // Pictures can't be read while the device is locked, and iOS has stopped the search.
+            app.reload()
+            nearby.stop()
+            look()
         }
-    }
-
-    @ViewBuilder
-    private func welcome(_ side: TextAlignment) -> some View {
-        Text("Your computer, from here").font(side == .leading ? .largeTitle.weight(.bold) : .title.weight(.bold)).multilineTextAlignment(side).accessibilityAddTraits(.isHeader)
-        Text("Control a Mac, a Windows PC or a Linux computer that runs Glide. Encrypted from end to end, without an account.")
-            .font(side == .leading ? .title3 : .body).foregroundStyle(Theme.muted).multilineTextAlignment(side)
-    }
-
-    private var addButton: some View { Button("Add a Computer", action: add).buttonStyle(PrimaryButton()).keyboardShortcut("n") }
-
-    private var steps: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            step(1, "Install Glide on the computer", "It is free: getglide.dev")
-            step(2, "Allow it to be controlled there", "In Glide's settings, or with “glide host on” on Linux")
-            step(3, "Add it here", "You compare six digits once. That's all.")
-        }
-        .padding(18).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.border))
-    }
-
-    private func step(_ n: Int, _ title: String, _ detail: String) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            Text("\(n)").font(.subheadline.weight(.bold)).foregroundStyle(Theme.accent).frame(width: 28, height: 28).background(Theme.subtle, in: Circle())
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
-                Text(detail).font(.footnote).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .accessibilityElement(children: .combine)
     }
 
     private var list: some View {
-        ScrollView {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 12) {
-                ForEach(app.computers, id: \.id) { c in
-                    ComputerCard(computer: c, isPaired: app.isPaired(c), twin: app.twins[c.id], connect: { connect(c) }) {
-                        Button { connect(c) } label: { Label("Connect", systemImage: "play") }
-                        Button { app.setFavorite(c, !c.favorite) } label: { Label(c.favorite ? "Remove from Favorites" : "Favorite", systemImage: c.favorite ? "star.slash" : "star") }
-                        Button { editing = .old(c) } label: { Label("Edit", systemImage: "pencil") }
-                        if let twin = app.twins[c.id] { Button { app.combine(c) } label: { Label("Combine with “\(twin)”", systemImage: "arrow.triangle.merge") } }
-                        if app.isPaired(c) { Button { unpairing = c } label: { Label("Unpair", systemImage: "lock.open") } }
-                        Button(role: .destructive) { removing = c } label: { Label("Remove", systemImage: "trash") }
+        GeometryReader { g in
+            let shapes = app.computers.map { ScreenRows.shape(app.picture($0)?.size ?? .zero) }
+            let rows = ScreenRows.rows(shapes, in: g.size, single: typeSize.isAccessibilitySize)
+            ScrollView {
+                VStack(spacing: 30) {
+                    ForEach(rows, id: \.items) { r in
+                        HStack(alignment: .top, spacing: ScreenRows.gap) {
+                            ForEach(app.computers[r.items].indices, id: \.self) { i in tile(app.computers[i], width: r.height * shapes[i], height: r.height, first: i == r.items.lowerBound, alone: r.items.count == 1) }
+                        }
                     }
                 }
+                // One alone is where its session will be.
+                .padding(.top, app.computers.count == 1 ? max(g.size.height * 0.42 - (rows.first?.height ?? 0) / 2, 0) : 0)
+                .padding(.bottom, 90)
+                .frame(maxWidth: .infinity)
             }
-            .padding(16)
-            .frame(maxWidth: 1100)
-            .frame(maxWidth: .infinity)
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 0).background(Theme.page.opacity(0.9)) }
+        .overlay(alignment: .bottom) {
+            HStack {
+                RoundButton(title: "Settings", symbol: "gearshape") { open(.settings) }.keyboardShortcut(",")
+                Spacer()
+                RoundButton(title: "Add a Computer", symbol: "plus") { open(.add) }.keyboardShortcut("n")
+            }
+            .padding(.horizontal, 20).padding(.vertical, 12)
         }
     }
 
-    // The shortcuts also arrive while a form is open.
-    private func add() { if editing == nil, !showsSettings { editing = .new } }
-    private func settings() { if editing == nil, !showsSettings { showsSettings = true } }
+    private func tile(_ c: SavedConnection, width: CGFloat, height: CGFloat, first: Bool, alone: Bool) -> some View {
+        // iOS photographs the app for the app switcher.
+        ComputerTile(computer: c, picture: phase == .background ? nil : app.picture(c), isSilent: app.silent.contains(c.id), when: when(c), alone: alone, margin: first ? 20 : 12,
+                     size: CGSize(width: width, height: height), connect: { connect(c) }, details: { open(.details(c)) }) {
+            Button { connect(c) } label: { Label("Connect", systemImage: "play") }
+            Button { open(.details(c)) } label: { Label("Details", systemImage: "info.circle") }
+            Button { app.setFavorite(c, !c.favorite) } label: { Label(c.favorite ? "Remove from Favorites" : "Favorite", systemImage: c.favorite ? "star.slash" : "star") }
+            if let twin = app.twins[c.id] { Button { app.combine(c) } label: { Label("Combine with “\(twin)”", systemImage: "arrow.triangle.merge") } }
+            Divider()
+            if app.isPaired(c) { Button { question = .unpair(c) } label: { Label("Unpair…", systemImage: "lock.open") } }
+            Button(role: .destructive) { question = .remove(c) } label: { Label("Remove…", systemImage: "trash") }
+        }
+    }
+
+    private func when(_ c: SavedConnection) -> String {
+        if app.silent.contains(c.id) { return "Didn’t answer" }
+        guard app.isPaired(c) else { return "Not paired yet" }
+        if let twin = app.twins[c.id] { return "Same computer as “\(twin)”" }
+        guard let s = c.lastConnected, let d = ISO8601DateFormatter().date(from: s) else { return c.address }
+        guard d.timeIntervalSinceNow < -60 else { return "Just now" }
+        let t = d.formatted(.relative(presentation: .named))
+        return t.prefix(1).uppercased() + t.dropFirst()
+    }
+
+    // MARK: Computers nearby
+
+    /// Only while something shows them.
+    private var looks: Bool {
+        if case .add = sheet { return true }
+        return app.computers.isEmpty
+    }
+
+    private func look() { if looks { nearby.start() } else { nearby.stop() } }
+
+    /// It connects at once: the six digits decide whether it is the right one.
+    private func pair(_ f: NearbyList.Found) { if let c = f.draft.saved() { add(c, announced: true) } }
+
+    // MARK: What the buttons do
+
+    // The shortcuts also arrive while a sheet is open.
+    private func open(_ s: Sheet) { if sheet == nil { sheet = s } }
+
+    private func add(_ c: SavedConnection, announced: Bool) {
+        sheet = nil
+        if let c = app.add(c, announced: announced) { connect(c) }
+    }
 
     private func connect(_ c: SavedConnection) {
         guard let m = app.session(for: c) else { return }
@@ -143,49 +134,193 @@ struct ComputerList: View {
     }
 }
 
-private struct ComputerCard<Actions: View>: View {
+/// One computer: its screen connects, its name opens the details.
+private struct ComputerTile<Actions: View>: View {
     var computer: SavedConnection
-    var isPaired: Bool
-    var twin: String?
+    var picture: UIImage?
+    var isSilent: Bool
+    var when: String
+    /// It has a row of its own.
+    var alone: Bool
+    var margin: CGFloat
+    var size: CGSize
     var connect: () -> Void
+    var details: () -> Void
     @ViewBuilder var actions: Actions
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        HStack(spacing: 14) {
+        VStack(alignment: .leading, spacing: 0) {
             Button(action: connect) {
-                HStack(spacing: 14) {
-                    Image(systemName: computer.system.symbol)
-                        .font(.system(size: 22)).foregroundStyle(Theme.accent)
-                        .frame(width: 48, height: 48).background(Theme.subtle, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 5) {
-                            Text(computer.name).font(.headline).lineLimit(1)
-                            if computer.favorite { Image(systemName: "star.fill").font(.caption2).foregroundStyle(Theme.warning).accessibilityLabel("Favorite") }
-                        }
-                        Text(detail).font(.subheadline).foregroundStyle(Theme.muted).lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
+                Group {
+                    if let picture { Image(uiImage: picture).resizable().aspectRatio(contentMode: .fill) } else { Ribbons() }
                 }
+                .frame(width: size.width, height: size.height, alignment: .top).clipped()
+                .saturation(isSilent ? 0 : 1).opacity(isSilent ? 0.45 : 1)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(ScreenButton())
+            .contextMenu { actions }
+            .accessibilityLabel(computer.name).accessibilityValue(when).accessibilityHint("Connects")
+            .accessibilityIdentifier("computer")
+            Button(action: details) {
+                Group {
+                    if alone, size.width < 600, !typeSize.isAccessibilitySize {
+                        HStack(alignment: .firstTextBaseline) {
+                            name
+                            Spacer(minLength: 12)
+                            time
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 1) {
+                            name
+                            time
+                        }
+                    }
+                }
+                .padding(.leading, margin).padding(.trailing, alone ? 20 : 8).padding(.top, 12)
+                .frame(minHeight: 44, alignment: .top)
+                .frame(width: size.width, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint("Connects")
-            Menu { actions } label: { Image(systemName: "ellipsis").font(.body.weight(.semibold)).foregroundStyle(Theme.muted).frame(width: 44, height: 44).contentShape(Rectangle()) }
-                .accessibilityLabel("More for \(computer.name)")
+            .accessibilityLabel("Details of \(computer.name)")
         }
-        .foregroundStyle(Theme.text)
-        .padding(14)
-        .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.border))
-        .contextMenu { actions }
+        .foregroundStyle(Theme.ink)
     }
 
-    private var detail: String {
-        guard isPaired else { return "Not paired yet" }
-        if let twin { return "Same computer as “\(twin)”" }
-        guard let s = computer.lastConnected, let d = ISO8601DateFormatter().date(from: s) else { return computer.address }
-        return "Used \(d.formatted(.relative(presentation: .named)))"
+    private var name: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(computer.name).font(alone ? .title2.weight(.bold) : .headline).lineLimit(typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
+            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.faint)
+        }
+    }
+
+    private var time: some View { Text(when).font(alone ? .body : .subheadline).foregroundStyle(Theme.faint).lineLimit(typeSize.isAccessibilitySize ? 3 : 1).layoutPriority(-1) }
+}
+
+private struct ScreenButton: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { configuration.label.opacity(configuration.isPressed ? 0.75 : 1) }
+}
+
+/// Before the first computer: the ones nearby, and how to make one show up.
+private struct StartPage: View {
+    @ObservedObject var nearby: Nearby
+    var pair: (NearbyList.Found) -> Void
+    var settings: () -> Void
+    var add: () -> Void
+
+    var body: some View {
+        ScreenPage {
+            VStack(alignment: .leading, spacing: 8) {
+                if nearby.list.found.isEmpty {
+                    Text("Open Glide on your computer and choose Pair.").font(.title.weight(.bold)).accessibilityAddTraits(.isHeader)
+                    if nearby.isBlocked { LocalNetworkOff() } else { Text("Looking nearby…").foregroundStyle(Theme.faint) }
+                    WhereToPair()
+                } else {
+                    ForEach(nearby.list.found) { f in
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .top) {
+                                words(f)
+                                Spacer(minLength: 12)
+                                button(f)
+                            }
+                            VStack(alignment: .leading, spacing: 10) {
+                                words(f)
+                                button(f)
+                            }
+                        }
+                        .padding(.bottom, 16)
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        } buttons: {
+            RoundButton(title: "Settings", symbol: "gearshape", act: settings).keyboardShortcut(",")
+            Spacer()
+            Button("Type its address", action: add).buttonStyle(PillButton(isBlue: false)).keyboardShortcut("n")
+        }
+    }
+
+    private func words(_ f: NearbyList.Found) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(f.name).font(.title.weight(.bold)).accessibilityAddTraits(.isHeader)
+            Text("Nearby, ready to pair").foregroundStyle(Theme.faint)
+        }
+    }
+
+    private func button(_ f: NearbyList.Found) -> some View { PairButton(found: f, pair: pair) }
+}
+
+struct PairButton: View {
+    var found: NearbyList.Found
+    var pair: (NearbyList.Found) -> Void
+    var body: some View { Button("Pair") { pair(found) }.buttonStyle(PillButton()).accessibilityLabel("Pair with \(found.name)").accessibilityIdentifier("nearby") }
+}
+
+struct LocalNetworkOff: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(AppModel.shared.words.localNetworkOff).foregroundStyle(Theme.faint)
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                Button { UIApplication.shared.open(url) } label: { Text("Open Settings").underline() }.buttonStyle(.plain).font(.body.weight(.medium)).frame(minHeight: 44)
+            }
+        }
+    }
+}
+
+/// "Where is that?", for each system.
+struct WhereToPair: View {
+    private struct System: Identifiable {
+        var type: HostType, id: String
+    }
+    private static let all = [System(type: .mac, id: "Mac"), System(type: .windows, id: "Windows"), System(type: .linux, id: "Linux")]
+    @State private var shown: System?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Where is that?").foregroundStyle(Theme.faint)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 24) { links }
+                VStack(alignment: .leading, spacing: 0) { links }
+            }
+        }
+        .padding(.top, 14)
+        .sheet(item: $shown) { s in HelpSheet(title: "On \(s.type.theOther)", lines: AppModel.shared.words.start(on: s.type)) }
+    }
+
+    private var links: some View {
+        ForEach(Self.all) { s in
+            Button { shown = s } label: { Text(s.id).underline().frame(minHeight: 44).contentShape(Rectangle()) }.buttonStyle(.plain).font(.body.weight(.medium)).fixedSize()
+        }
+    }
+}
+
+/// Asked before a key is forgotten.
+enum ComputerQuestion {
+    case remove(SavedConnection), unpair(SavedConnection)
+}
+
+extension View {
+    /// `done`: after a yes.
+    func asks(_ q: Binding<ComputerQuestion?>, done: @escaping () -> Void = {}) -> some View { modifier(ComputerQuestions(question: q, done: done)) }
+}
+
+private struct ComputerQuestions: ViewModifier {
+    @Binding var question: ComputerQuestion?
+    var done: () -> Void
+    private var app: AppModel { .shared }
+    private var removing: SavedConnection? { if case let .remove(c) = question { c } else { nil } }
+    private var unpairing: SavedConnection? { if case let .unpair(c) = question { c } else { nil } }
+
+    func body(content: Content) -> some View {
+        content
+            .confirmationDialog("Remove “\(removing?.name ?? "")”?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { question = nil } }), titleVisibility: .visible, presenting: removing) { c in
+                Button("Remove", role: .destructive) { app.remove(c); done() }
+            } message: { Text(app.words.removing(twin: app.twins[$0.id])) }
+            .confirmationDialog("Unpair “\(unpairing?.name ?? "")”?", isPresented: Binding(get: { unpairing != nil }, set: { if !$0 { question = nil } }), titleVisibility: .visible, presenting: unpairing) { c in
+                Button("Unpair", role: .destructive) { app.unpair(c); done() }
+            } message: { _ in Text(app.words.unpairing) }
     }
 }
 
