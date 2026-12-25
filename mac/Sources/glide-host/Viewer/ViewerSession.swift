@@ -2733,7 +2733,7 @@ final class ViewerSession: NSObject, KeySink {
         let who = [target.display, target.host].contains(label) ? target.display : "\(label) (\(target.display))"
         alert.messageText = "Pair this Mac with \(who)?"
         alert.informativeText = """
-        Check that \(adviceType.theOther) shows the same code, then confirm on both. If the codes differ, cancel: someone may be intercepting the connection.
+        Type this code on \(adviceType.theOther), or check that it shows the same one, then confirm on both. If the codes differ, or it refuses the code, cancel: someone may be intercepting the connection.
 
         Its key:    \(GlideHandshake.fingerprint(hostKey))
         This Mac:  \(GlideHandshake.fingerprint(identity.publicKey.rawRepresentation))
