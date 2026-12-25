@@ -122,6 +122,8 @@ Next:
   ([DISPLAY_MANAGEMENT.md](DISPLAY_MANAGEMENT.md), [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md)). The
   self-test passes on real hardware (macOS 27.3). It still needs a live session (lid close and
   open, restore and reconnect) before it can be marked done.
+- [ ] **A screen that fits the viewer on PCs and Hyprland**: built, with its own tests; still to be checked on a
+  real PC. GNOME, KDE and a PC without a monitor follow ([design](design/FITTED_SCREEN.md))
 - [x] **UDP video transport**, because TCP head-of-line blocking hurts on loss: NACK, pacing and rate
   control shipped in 0.9; FEC may follow. [Design](design/UDP_VIDEO.md), PROTOCOL.md §9
 - [x] Multi-monitor support and a display picker (PROTOCOL.md §3.5; one display at a time, no spanning)

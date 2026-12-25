@@ -8,9 +8,9 @@ change, read [CONTRIBUTING.md](../CONTRIBUTING.md) as well.
 
 - **Host:** macOS 14 or later on Apple silicon, which has hardware HEVC 4:4:4 encode. Building
   needs Swift 6, either from Xcode or the Command Line Tools.
-- **Viewer:** Windows 10/11 with a GPU that hardware-decodes HEVC. The HEVC 4:4:4 decode needed
-  for hybrid and sharp mode requires a recent NVIDIA or Intel GPU. HEVC decode on Windows also
-  needs the "HEVC Video Extensions" from the Microsoft Store.
+- **Viewer:** Windows 10/11. Without a GPU that decodes HEVC, or without the "HEVC Video
+  Extensions" from the Microsoft Store, it uses H.264. The HEVC 4:4:4 decode needed for hybrid and
+  sharp mode requires those extensions and a recent NVIDIA or Intel GPU.
 - **Building the viewer:** Rust stable. To cross-compile from the Mac, you also need MinGW-w64
   (`brew install mingw-w64`).
 

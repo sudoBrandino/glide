@@ -222,7 +222,7 @@ pub(crate) mod tests {
         let (f, p) = (desktop(1, "S"), Policy::default());
         let says = |f: &Facts, v| screen(1, f, p, LOCK, Helper::Says(v));
         let open = View::Open { program: Program::Lock, pid: 5, prompt: 9 };
-        for v in [None, Some(View::Unknown), Some(View::Blocked(Why::OtherWindow)), Some(open)] {
+        for v in [None, Some(View::Unknown), Some(View::Other), Some(View::Blocked(Why::OtherWindow)), Some(open)] {
             assert_ne!(says(&f, v).kind, Kind::Desktop, "{v:?}");
             assert_eq!(says(&f, v).access, Access::None);
         }
@@ -275,7 +275,7 @@ pub(crate) mod tests {
         // Names of programs say nothing: any program can have them.
         assert_eq!(see(&Facts { programs: run(true, true), ..clock.clone() }, LOCK).why, Why::Clock);
         assert_eq!(see(&Facts { locked: Some(false), programs: run(false, true), ..clock.clone() }, LOCK).why, Why::None);
-        for v in [None, Some(View::Unknown)] {
+        for v in [None, Some(View::Unknown), Some(View::Other)] {
             assert_eq!(screen(1, &clock, Policy::default(), LOCK, Helper::Says(v)).why, Why::None, "nobody knows whether it is the clock");
         }
     }

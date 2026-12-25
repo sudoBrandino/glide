@@ -645,14 +645,15 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     let connect_label = crate::signin::connect_label(&store.config, args.host.is_some() || args.listen.is_some(), &host);
     let ctrl_as_cmd = args.ctrl_as_cmd.unwrap_or(store.config.ctrl_as_cmd);
 
-    // Capabilities: HEVC 4:2:0 + H.264 always; HEVC 4:4:4 only if this machine can decode it.
-    #[allow(unused_mut)]
+    // Capabilities: the video this PC decodes, found by trying.
+    #[cfg(windows)]
+    let found = crate::win::decoders::found();
+    #[cfg(windows)]
+    let mut caps = found.caps();
+    #[cfg(not(windows))]
     let mut caps = protocol::CAP_HEVC_420 | protocol::CAP_H264_420;
     #[cfg(windows)]
     {
-        if crate::win::probe::hevc444_supported() {
-            caps |= protocol::CAP_HEVC_444;
-        }
         // Clipboard sync (§5) needs the viewer window; the headless bench never advertises it.
         // The GUI viewer drops the clipboard bit from each ClientHello while sync is switched off
         // (menu), and says that it can be switched during the session.
@@ -705,7 +706,13 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     }
 
     #[cfg(windows)]
-    let (view_w, view_h, max_fps) = crate::win::display_info();
+    let (view_w, view_h, max_fps) = match crate::win::display_info() {
+        (w, h, fps) if found.on_processor() => {
+            let (w, h) = crate::pace::at_most((w, h), Some(crate::decoding::PROCESSOR_WIDTH));
+            (w, h, fps.min(60))
+        }
+        all => all,
+    };
     #[cfg(not(windows))]
     let (view_w, view_h, max_fps) = (3840u16, 2160u16, 120u8);
 
@@ -767,7 +774,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 ctrl_as_cmd,
                 mode,
                 host_label: host,
-                has444,
+                found,
                 audio: audio_on,
                 audio_muted: store.config.audio_muted,
                 latency_test: args.latency_test,

@@ -143,6 +143,7 @@ func fuzzTests(vectorsDir docs: URL) {
         for p in ft["paths"] as? [[String: Any]] ?? [] { if let s = p["in"] as? String { paths.append(s) } }
     } else { check(false, "fuzz: load file-transfer-vectors.json") }
     if let dv = loadJSON(docs.appendingPathComponent("display-vectors.json").path) {
+        for m in dv["view_sizes"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
         for m in dv["messages"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
     } else { check(false, "fuzz: load display-vectors.json") }
     if let sv = loadJSON(docs.appendingPathComponent("sk-vectors.json").path) {

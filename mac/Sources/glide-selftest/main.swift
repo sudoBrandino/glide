@@ -25,6 +25,8 @@ func run() throws {
     pairingLogicTests()
     dialPolicyTests()
     mediaRecoveryTests()
+    canvasTests()
+    videoBacklogTests()
     try channelTests()
     try controlSocketTests()
 

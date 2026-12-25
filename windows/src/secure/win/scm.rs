@@ -1,10 +1,10 @@
 //! Being a Windows service: start, stop, and what Windows announces about sessions.
 
-use super::{log, wide, Result};
+use super::{is, log, wide, Result, BROKER, SERVICE as MAIN};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_REQUEST_TIMEOUT, ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR};
 use windows::Win32::System::RemoteDesktop::WTSSESSION_NOTIFICATION;
 use windows::Win32::System::Services::*;
 use windows::Win32::UI::WindowsAndMessaging::WTS_SESSION_LOCK;
@@ -118,4 +118,152 @@ pub fn wait(until: Option<Instant>, mut ready: impl FnMut() -> bool) -> Told {
         }
         told = s.wake.wait_timeout(told, left).unwrap_or_else(PoisonError::into_inner).0;
     }
+}
+
+// ---- on and off ----
+
+/// Both services together have this long to stop. The helper needs up to 1.5 s of it.
+const STOPS: Duration = Duration::from_secs(10);
+
+/// Closed when dropped.
+struct Open(SC_HANDLE);
+
+// SAFETY: Windows lets every thread use such a handle.
+unsafe impl Send for Open {}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // SAFETY: this is the only owner.
+        let _ = unsafe { CloseServiceHandle(self.0) };
+    }
+}
+
+fn manager() -> Result<Open> {
+    // SAFETY: no names: this PC, and its one database. `Open` closes the handle.
+    unsafe { OpenSCManagerW(None, None, SC_MANAGER_CONNECT) }.map(Open).map_err(|e| format!("services: {e}"))
+}
+
+/// To turn them on or off, which only an administrator can.
+const CHANGE: u32 = SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP;
+
+fn open(manager: &Open, name: &str, rights: u32) -> Result<Open> {
+    let wname = wide(name);
+    // SAFETY: the name ends with 0 and outlives the call.
+    unsafe { OpenServiceW(manager.0, PCWSTR(wname.as_ptr()), rights) }.map(Open).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Both services, the one that the broker needs first.
+fn both(rights: u32) -> Result<[Open; 2]> {
+    let m = manager()?;
+    Ok([open(&m, MAIN, rights)?, open(&m, BROKER, rights)?])
+}
+
+fn change(s: &Open, how: SERVICE_START_TYPE) -> Result<()> {
+    // SAFETY: nothing but the start type changes.
+    unsafe { ChangeServiceConfigW(s.0, ENUM_SERVICE_TYPE(SERVICE_NO_CHANGE), how, SERVICE_ERROR(SERVICE_NO_CHANGE), None, None, None, None, None, None, None) }.map_err(|e| format!("services: {e}"))
+}
+
+fn automatic(s: &Open) -> Result<bool> {
+    // Windows' own limit for the answer. u64 for the alignment.
+    let (mut buf, mut len) = (vec![0u64; 1024], 0);
+    // SAFETY: the buffer has the size that is passed, and begins with the structure afterwards.
+    unsafe {
+        let c = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        QueryServiceConfigW(s.0, Some(c), 8192, &mut len).map_err(|e| format!("services: {e}"))?;
+        Ok((*c).dwStartType == SERVICE_AUTO_START)
+    }
+}
+
+/// Nobody has been allowed. They are disabled then, as the installer leaves them, or a set-up that was interrupted has left
+/// them running. Everybody may ask that.
+pub fn are_off() -> Result<bool> {
+    let [a, b] = both(SERVICE_QUERY_CONFIG)?;
+    Ok(!automatic(&a)? || !automatic(&b)?)
+}
+
+/// For set-up. If they were off, they still don't start with Windows: whatever interrupts set-up, that stays so.
+pub fn start_both(off: bool) -> Result<()> {
+    let both = both(CHANGE)?;
+    if off {
+        for s in &both {
+            change(s, SERVICE_DEMAND_START)?;
+        }
+    }
+    for s in &both {
+        // SAFETY: a valid handle.
+        match unsafe { StartServiceW(s.0, None) } {
+            Err(e) if !is(&e, ERROR_SERVICE_ALREADY_RUNNING) => return Err(format!("services: {e}")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Somebody is allowed: from now on they start with Windows.
+pub fn keep_on() -> Result<()> {
+    both(CHANGE)?.iter().try_for_each(|s| change(s, SERVICE_AUTO_START))
+}
+
+/// `turn_off`, unless somebody is allowed by now. `were_off`: they were off before set-up. Then they also go off if Windows
+/// doesn't say. If not, somebody who was allowed before would lose access.
+pub fn turn_off_unused(were_off: bool) -> Result<Option<&'static str>> {
+    let off = are_off().or_else(|e| if were_off { Ok(true) } else { Err(e) })?;
+    if off { turn_off() } else { Ok(None) }
+}
+
+/// As the installer left them. It returns once both have stopped, or gives up and says which one still runs.
+pub fn turn_off() -> Result<Option<&'static str>> {
+    let m = manager()?;
+    let mut problems = vec![];
+    // Both first, and each for itself: whatever happens then, neither of them starts with Windows again.
+    let each = [MAIN, BROKER].map(|name| {
+        let s = open(&m, name, CHANGE).inspect(|s| {
+            if let Err(e) = change(s, SERVICE_DISABLED) {
+                problems.push(format!("{name}: {e}"));
+            }
+        });
+        s.map_err(|e| problems.push(e)).ok()
+    });
+    // On a thread of its own: Windows waits up to 30 s for a service that doesn't answer. The broker needs the other one,
+    // so it has to go first.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let until = Instant::now() + STOPS;
+    std::thread::spawn(move || each.iter().rev().all(|s| tx.send(s.as_ref().map_or(Err(String::new()), |s| stop(s, until))).is_ok()));
+    let mut runs = None;
+    for name in [BROKER, MAIN] {
+        let end = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+        if let Ok(Err(e)) = &end {
+            if !e.is_empty() {
+                problems.push(format!("{name}: {e}"));
+            }
+        }
+        if !matches!(end, Ok(Ok(()))) {
+            runs = runs.or(Some(name));
+        }
+    }
+    match (runs, problems.join("; ")) {
+        (None, e) if !e.is_empty() => Err(e),
+        (runs, e) => {
+            if !e.is_empty() {
+                log(BROKER, &format!("Set-up: {e}"));
+            }
+            Ok(runs)
+        }
+    }
+}
+
+/// Until it has stopped. Not after `until`: another set-up can have started it again by then.
+fn stop(s: &Open, until: Instant) -> Result<()> {
+    while Instant::now() < until {
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: a valid handle and out pointer.
+        match unsafe { ControlService(s.0, SERVICE_CONTROL_STOP, &mut status) } {
+            Err(e) if is(&e, ERROR_SERVICE_NOT_ACTIVE) => return Ok(()),
+            // It is starting or stopping, the one that needs it hasn't stopped yet, or it doesn't answer.
+            Err(e) if ![ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_DEPENDENT_SERVICES_RUNNING, ERROR_SERVICE_REQUEST_TIMEOUT].iter().any(|c| is(&e, *c)) => return Err(format!("services: {e}")),
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    // Whoever waits for it has given up.
+    Err(String::new())
 }

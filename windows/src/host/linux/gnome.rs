@@ -148,7 +148,9 @@ fn record(bus: &Bus, cast: &Path<'static>, name: &str, cursor: u32) -> Result<(P
     let (stream,): (Path,) = bus.call(CAST, cast, CAST_SESSION, "RecordMonitor", (name, options([("cursor-mode", Box::new(cursor))])))?;
     let node = Arc::new(OnceLock::new());
     let n = node.clone();
-    bus.on(CAST, Some(&stream), CAST_STREAM, "PipeWireStreamAdded", move |(id,): (u32,), _| drop(n.set(id)))?;
+    bus.on(CAST, Some(&stream), CAST_STREAM, "PipeWireStreamAdded", move |(id,): (u32,), _| {
+        n.get_or_init(|| id);
+    })?;
     Ok((stream, node))
 }
 

@@ -12,7 +12,7 @@ use crate::menu_model;
 use crate::identity::Identity;
 use crate::net::{Auth, ClockSync, Closed, ConnectError, Connection, NetEvent, PairingUi, Sender};
 use crate::peers;
-use crate::protocol::{self, AudioConfig, ClientMsg, HostMsg, Mode, VideoConfig, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
+use crate::protocol::{self, AudioConfig, ClientMsg, HostMsg, HostType, Mode, VideoConfig, ViewerScreen, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
 use crate::render_queue::RenderQueue;
 use crate::session_log::{self, Arrival, AudioState, AudioTotals, LocalClose, SessionLog, SessionStats};
 use crate::ui::session::Bar;
@@ -235,7 +235,6 @@ pub(crate) struct Shared {
     pub(crate) host_name: Mutex<String>,
     /// Current stream mode (`Mode as u8`); changed by Ctrl+Alt+Shift+M, used for (re)connects.
     pub(crate) mode: AtomicU8,
-    pub(crate) has444: bool,
     /// Ask the host to pair again even though a key is pinned (it said it doesn't know us).
     pub(crate) repair: AtomicBool,
     /// Ctrl+Alt+Shift+D: the current connection was dropped on purpose; reconnect immediately.
@@ -279,6 +278,9 @@ pub(crate) struct Shared {
     pub(crate) view: Mutex<(u16, u16, u8)>,
     /// Last view size the host was told (ClientHello or ViewSize).
     pub(crate) sent_view: Mutex<(u16, u16)>,
+    /// The screen the window is on (`view_size::screen`), and what this connection's host was told of it.
+    pub(crate) screen: Mutex<ViewerScreen>,
+    pub(crate) sent_screen: Mutex<ViewerScreen>,
     /// GLIDE_VIEW override: report a fixed view size and never send ViewSize.
     pub(crate) view_override: Option<(u16, u16)>,
     pub(crate) decoder_desc: Mutex<String>,
@@ -335,7 +337,6 @@ pub(crate) struct Start {
     /// The Mac's saved name or address, for the paused status line.
     pub(crate) connect_label: String,
     pub(crate) mode: Mode,
-    pub(crate) has444: bool,
     pub(crate) paused: bool,
     pub(crate) view_override: Option<(u16, u16)>,
 }
@@ -353,7 +354,6 @@ impl Shared {
         Shared {
             host_name: Mutex::new(start.host_label),
             mode: AtomicU8::new(start.mode as u8),
-            has444: start.has444,
             repair: AtomicBool::new(false),
             reconnect: AtomicBool::new(false),
             local_close: Mutex::new(None),
@@ -384,6 +384,8 @@ impl Shared {
                 _ => (0, 0, 60),
             }),
             sent_view: Mutex::new((0, 0)),
+            screen: Mutex::default(),
+            sent_screen: Mutex::default(),
             view_override: start.view_override,
             decoder_desc: Mutex::new(String::new()),
             cursor: Mutex::new(CursorState { visible: true, ..Default::default() }),
@@ -574,6 +576,28 @@ impl Shared {
         let screen = self.host_screen.lock().unwrap();
         if let Some(card) = screen.card(*self.host_type.lock().unwrap()) {
             tx.send(RenderCmd::Status(Some(card)));
+        }
+    }
+
+    /// Tells the host this view size. One that isn't a Mac hears of the screen too, to fit its display
+    /// to it.
+    pub(crate) fn send_view(&self, (view_w, view_h): (u16, u16)) {
+        *self.sent_view.lock().unwrap() = (view_w, view_h);
+        let screen = *self.screen.lock().unwrap();
+        self.send(if HostType::is_mac(*self.host_type.lock().unwrap()) || screen.w == 0 {
+            ClientMsg::ViewSize { view_w, view_h }
+        } else {
+            *self.sent_screen.lock().unwrap() = screen;
+            ClientMsg::ViewSizeOnScreen { view_w, view_h, screen }
+        });
+    }
+
+    /// Tells a host that isn't a Mac of the screen, if it doesn't know this one.
+    pub(crate) fn tell_screen(&self) {
+        let screen = *self.screen.lock().unwrap();
+        if !HostType::is_mac(*self.host_type.lock().unwrap()) && screen.w != 0 && screen != *self.sent_screen.lock().unwrap() {
+            let sent = *self.sent_view.lock().unwrap();
+            self.send_view(sent);
         }
     }
 
@@ -1446,6 +1470,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     *shared.display_restoring.lock().unwrap() = None;
     shared.input_caps.store(0, Ordering::Relaxed); // until this host sends InputCaps
     *shared.host_type.lock().unwrap() = None; // until this host sends HostType (§3.8)
+    *shared.sent_screen.lock().unwrap() = ViewerScreen::default();
     shared.set_host_screen(None, tx);
     *shared.clock.lock().unwrap() = Some(conn.clock.clone());
     {
@@ -1579,6 +1604,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
             NetEvent::Msg(HostMsg::HostType(t)) => {
                 crate::viewer_log!("host type: {t:?}");
                 *shared.host_type.lock().unwrap() = Some(t);
+                shared.tell_screen(); // at once: the host waits a moment for it
                 platform.post(Event::HostType);
             }
             NetEvent::Msg(HostMsg::HostState { screen, access }) => {
@@ -1594,7 +1620,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
             }
             NetEvent::Msg(HostMsg::DisplayInfo { preference, mode_w, mode_h, hidpi }) => {
                 let d = menu_model::DisplayInfo { preference, mode_w, mode_h, hidpi };
-                crate::viewer_log!("mac display: {} ({})", d.describe(), menu_model::display_pref_name(preference));
+                crate::viewer_log!("host display: {} ({})", d.describe(), menu_model::display_pref_name(preference));
                 *shared.display_info.lock().unwrap() = Some(d);
             }
             NetEvent::Msg(HostMsg::DisplayList { streamed, selected, displays }) => {
@@ -1951,7 +1977,7 @@ mod tests {
                 prefer_tailscale: false,
                 incoming: None,
             };
-            let start = Start { host_label: "Studio".into(), connect_label: "Studio".into(), mode: Mode::from_u8(0), has444: false, paused, view_override: None };
+            let start = Start { host_label: "Studio".into(), connect_label: "Studio".into(), mode: Mode::from_u8(0), paused, view_override: None };
             let shared = Arc::new(Shared::new(&connector, start));
             start_input_thread(shared.clone(), || {});
             let (tx, drawn) = RenderQueue::channel();
@@ -2177,6 +2203,33 @@ mod tests {
         let got = got.lock().unwrap();
         assert!(matches!(got[..], [ClientMsg::Key { .. }, ClientMsg::ReleaseAll]), "{got:?}");
         assert_eq!(r.seen()[2..], ["beside: ended, deliberate true", "disconnected"]);
+    }
+
+    /// §3.3: a PC or Linux computer hears of the screen at once and when it's another one, a Mac never.
+    #[test]
+    fn hosts_that_can_fit_their_display_learn_of_this_screen() {
+        for (host, told) in [(HostType::Windows, true), (HostType::Mac, false)] {
+            let mut r = Rig::new(true, false);
+            *r.shared.view.lock().unwrap() = (800, 600, 60);
+            let screen = ViewerScreen { w: 1920, h: 1080, scale: 125 };
+            *r.shared.screen.lock().unwrap() = screen;
+            r.start();
+            let (s, _) = r.host.accept().unwrap();
+            serve_with(s, &r.cfg(true), |mut s, mut seal, mut open| {
+                send(&mut s, &mut seal, &[HostMsg::HostType(host)]);
+                r.until("the host type", |r| r.shared.host_type.lock().unwrap().is_some() && r.seen().iter().any(|s| s == "host type"));
+                r.shared.tell_screen(); // nothing new
+                let other = ViewerScreen { w: 2560, ..screen };
+                *r.shared.screen.lock().unwrap() = other;
+                r.shared.tell_screen();
+                r.shared.send_view((1000, 700));
+                r.quit();
+                let got: Vec<_> = rest(&mut s, &mut open).into_iter().filter(|m| matches!(m, ClientMsg::ViewSize { .. } | ClientMsg::ViewSizeOnScreen { .. })).collect();
+                let on = |view_w, view_h, screen| ClientMsg::ViewSizeOnScreen { view_w, view_h, screen };
+                let want = if told { vec![on(800, 600, screen), on(800, 600, other), on(1000, 700, other)] } else { vec![ClientMsg::ViewSize { view_w: 1000, view_h: 700 }] };
+                assert_eq!(got, want);
+            });
+        }
     }
 
     /// §3.7: a message instead of a stopped picture, and nothing typed at it arrives, then or later.

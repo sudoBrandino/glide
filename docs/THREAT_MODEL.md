@@ -404,6 +404,16 @@ because the user approved something of Glide's.
   extensions running inside an ordinary Glide process still follow Windows' default search for what
   they load by name, which includes Glide's folder. Such a library would run with the user's own
   rights, which its author had already.
+- **Setting up administrator prompts and the lock screen** (not in any release yet,
+  [design](design/SECURE_DESKTOP.md)) runs `glide-secure.exe --setup` elevated, by its full path in
+  the machine's own Program Files folder. Only administrators can write there, so another program of
+  the user's can't replace it.
+  - **Residual: the prompt can be somebody else's.** Glide's programs aren't signed yet, so the prompt says
+    "Unknown publisher". Malware can show a prompt of its own that looks the same, just when the user clicks
+    *Set up…*, and whoever approves that one makes it an administrator. It may also be able to put its
+    own program behind Glide's request, through what Windows keeps for each user about starting
+    programs; that wasn't tested. It gains no more by that than with its own prompt. Signed
+    releases make the difference visible, for those who read the name.
 - **Always possible:** any program of the user's can show a UAC prompt of its own at any time. Read
   what the prompt names.
 

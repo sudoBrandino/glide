@@ -216,6 +216,27 @@ public enum ConnectionSilence {
     }
 }
 
+/// How long the host hasn't answered. Time in which this app itself stood still doesn't count: the
+/// answers may be there, only not read yet. For that, `tick` belongs on the queue that reads the network.
+public struct SilenceClock {
+    /// Seconds between two calls of `tick`.
+    public static let every = 0.5
+    private var heardAt = 0.0, tickedAt = 0.0
+
+    public init() {}
+
+    public mutating func start(_ now: TimeInterval) { (heardAt, tickedAt) = (now, now) }
+    public mutating func heard(_ now: TimeInterval) { heardAt = now }
+
+    /// Seconds without an answer.
+    public mutating func tick(_ now: TimeInterval) -> TimeInterval {
+        let late = now - tickedAt - Self.every
+        if late > Self.every { heardAt = min(heardAt + late, now) }
+        tickedAt = now
+        return now - heardAt
+    }
+}
+
 /// What a viewer says while the host shows a screen the stream can't, or that input can't reach.
 public enum HostScreenText {
     public static func title(_ s: HostScreen, on host: HostType = .windows) -> String {

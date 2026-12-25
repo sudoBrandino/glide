@@ -123,6 +123,10 @@ the Mac the menu commands you chose: numbers and states only, never what is on t
 Versions up to 0.9.5 did write the names of transferred files to these logs;
 [Deleting the logs](#deleting-the-logs) removes them.
 
+While Glide has fitted a PC's screen (also a Linux PC's) to the one of the computer that controls it, a file next to the settings
+(`display-restore.json`) says how to put everything back: the monitors with their names and modes, and
+where windows were, without their titles. Glide deletes it when that is done.
+
 Glide makes no crash reports of its own. If it crashes, its log may get the error message and where in the
 program it happened, and macOS or Windows may keep a crash report and send it to Apple or Microsoft,
 as your system settings say. Notifications about files can name them; how long they stay in the

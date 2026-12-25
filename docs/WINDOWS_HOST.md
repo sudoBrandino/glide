@@ -63,6 +63,7 @@ lock screen.
 | `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
 | Video over UDP on direct connections (§9), TCP as the fallback; from 0.9.8 on | yes | yes |
 | Choosing the display to stream (§3.5) | yes | yes |
+| A screen that fits the viewer (§3.3), after 0.9.8 | yes | yes |
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
 | Touch and pen (§3.10), after 0.9.8 | yes (Windows 10 1809 and later) | pen only: a Mac has no touchscreen |
 | Game controllers (§11), after 0.9.8 | yes, if ViGEmBus is installed | yes |
@@ -71,12 +72,40 @@ lock screen.
 | File transfer (§6), both ways | yes | yes |
 | Files copied on the PC, pasted on the viewer (§6.7) | yes | not yet: they're fetched into the download folder |
 | Files copied on the viewer, pasted on the PC (§6.8) | yes | yes |
-| Hybrid 4:4:4 sharp layer | not yet | not yet |
+| Hybrid mode (§3.1): full-color sharp text once the picture settles | not yet | yes, where the Mac decodes HEVC 4:4:4 in hardware |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
 Capabilities the programs don't implement are simply not advertised (`codec_caps` bits, `InputCaps`,
 `ClipboardCaps`, `FileCaps`), so the existing negotiation keeps each side from sending what the
 other can't handle.
+
+## A screen that fits yours
+
+When you connect to a PC, Glide gives its monitor the resolution and text size that suit your screen best, and
+puts everything back when you leave. There is nothing to set. It needs this version of Glide on both
+computers.
+
+- **It only switches if that is clearly better,** for example 1920×1080 on a 4K monitor when you sit at a
+  1920×1080 laptop. The text size changes only if text would be much too small or too large for you. The
+  refresh rate stays if the monitor can do it at that resolution.
+- **It leaves the monitor alone** while somebody uses the PC, while a full-screen game or a presentation runs,
+  and when you may only watch. During a session it doesn't switch again by itself, unless you change to another
+  of the PC's displays.
+- **Afterwards** resolution, text size, HDR, the arrangement of the monitors and the places of windows are as
+  before. That happens 10 seconds after you left, so a short interruption changes nothing, or when a game has
+  ended. If Glide or the PC crashed, it happens at the next start. What somebody changed at the PC in the
+  meantime stays.
+- **To choose yourself,** open **Controls → Display Mode** on the Mac, or **Display mode** in the menu of the
+  Windows and Linux viewers: text at 100, 150 or 200 % (or the closest the PC's monitor can do), or *Don't
+  change it*. The choice holds for the session.
+- **To turn it off on the PC,** set `"display": {"mode": "manual"}` in `%APPDATA%\Glide\host.json` and restart
+  Glide there. The menu still works then.
+- **If a monitor shows no picture** after a switch, it gets its own resolution back after 6 seconds, and
+  Glide doesn't switch it by itself any more.
+
+**A PC without a monitor** has no picture to show: Windows only makes a desktop on something that looks like a
+monitor. A dummy plug for HDMI or DisplayPort helps (about 10 USD), and Glide fits it like any other monitor.
+Glide brings no display driver of its own; [why, and what there is](design/FITTED_SCREEN.md#a-pc-without-a-monitor-the-driver).
 
 ## Known limits on the Windows host
 
@@ -242,6 +271,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Item | What it does |
 |---|---|
 | Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.7 or later on it |
+| Display Mode | How the other computer sets its own display for this session: see [A screen that fits yours](#a-screen-that-fits-yours). Only with one that can change it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |

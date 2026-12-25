@@ -11,6 +11,7 @@ pub(crate) mod desktop;
 mod displays;
 mod encode;
 pub(crate) mod files;
+pub mod fit;
 mod gnome;
 pub(crate) mod gnome_clipboard;
 mod hyprland;
@@ -135,6 +136,10 @@ impl Platform for Linux {
     fn displays(&self) -> Option<Vec<MacDisplay>> {
         // With the portal the person at the computer chose it.
         (self.way != Ok(Way::Portal)).then(|| self.displays.borrow_mut().list())
+    }
+
+    fn device(&self, display: Option<u32>) -> Option<String> {
+        self.displays.borrow().name(display?)
     }
 
     fn output(&self) -> Result<OutputInfo, String> {

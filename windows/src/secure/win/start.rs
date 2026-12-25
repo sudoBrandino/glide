@@ -76,7 +76,7 @@ impl Helper {
             unsafe { SetHandleInformation(h.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }.map_err(|e| format!("handle: {e}"))?;
         }
         let args = format!("--helper {} {}", theirs.0 .0 as usize, memory.0 .0 as usize);
-        let (process, job) = run(&token, &args, r"winsta0\Winlogon", &[theirs.0, memory.0])?;
+        let (process, job) = run(Some(&token), &args, r"winsta0\Winlogon", &[theirs.0, memory.0])?;
         drop(theirs);
         // SAFETY: a valid handle.
         unsafe { SetHandleInformation(memory.0, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)) }.map_err(|e| format!("handle: {e}"))?;
@@ -218,9 +218,9 @@ fn user_token(session: Session) -> Result<Handle> {
     Ok(less)
 }
 
-/// This program, by its full path in the protected folder, in the token's session. It gets these handles and no
+/// This program, by its full path in the protected folder, in the token's session, or as this process itself without one. It gets these handles and no
 /// others, may start nothing itself, and ends when the job that is returned is closed.
-fn run(token: &Handle, args: &str, desktop: &str, handles: &[HANDLE]) -> Result<(Handle, Handle)> {
+pub fn run(token: Option<&Handle>, args: &str, desktop: &str, handles: &[HANDLE]) -> Result<(Handle, Handle)> {
     let exe = super::files::program()?;
     let text = exe.to_string_lossy();
     let (path, mut line, mut desktop) = (wide(&text), wide(&format!("\"{text}\" {args}")), wide(desktop));
@@ -249,7 +249,7 @@ fn run(token: &Handle, args: &str, desktop: &str, handles: &[HANDLE]) -> Result<
         si.StartupInfo.lpDesktop = PWSTR(desktop.as_mut_ptr());
         let mut pi = PROCESS_INFORMATION::default();
         let started = set.and_then(|_| {
-            CreateProcessAsUserW(Some(token.0), PCWSTR(path.as_ptr()), Some(PWSTR(line.as_mut_ptr())), None, None, !handles.is_empty(), EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, None, None, &si.StartupInfo, &mut pi)
+            CreateProcessAsUserW(token.map(|t| t.0), PCWSTR(path.as_ptr()), Some(PWSTR(line.as_mut_ptr())), None, None, !handles.is_empty(), EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, None, None, &si.StartupInfo, &mut pi)
         });
         DeleteProcThreadAttributeList(list);
         // Not the handles behind it: they are others each time, and every reason goes to the event log once.
@@ -282,7 +282,7 @@ pub fn lock(session: Session) -> Result<()> {
 
 /// Starts this program for a moment on the desktop of the user, with their ordinary rights.
 fn as_user(session: Session, what: &str) -> Result<()> {
-    let (process, _job) = run(&user_token(session)?, what, r"winsta0\default", &[])?;
+    let (process, _job) = run(Some(&user_token(session)?), what, r"winsta0\default", &[])?;
     let mut code = 0;
     // SAFETY: a valid handle and out pointer. Afterwards the job ends it, if it is still there.
     let ended = unsafe { WaitForSingleObject(process.0, PRESS) == WAIT_OBJECT_0 && GetExitCodeProcess(process.0, &mut code).is_ok() };

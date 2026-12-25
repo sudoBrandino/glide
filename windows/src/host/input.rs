@@ -826,7 +826,9 @@ mod tests {
     #[test]
     fn only_keys_that_type_are_let_go_early() {
         let mut h = Held::default();
-        [0xE1, 0x04, 0x05].map(|k| h.key(k, true));
+        for k in [0xE1, 0x04, 0x05] {
+            h.key(k, true);
+        }
         h.button(0, true);
         h.released(Release::Key(0x05), false);
         assert_eq!(h.typing(), [Release::Key(0x04)], "Shift and the button stay, and a refused release isn't tried again here");

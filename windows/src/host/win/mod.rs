@@ -2,7 +2,7 @@
 //! desktops tone-mapped to SDR on the GPU (`tonemap`), GPU scaling + BGRA→NV12 with the D3D11
 //! video processor (`convert`), a Media Foundation H.264/HEVC
 //! encoder MFT (`encoder`), SendInput (`inject`), cursor polling (`cursor`), the link to the Glide
-//! app that shows its prompts and status (`agent_link`), file transfer (`files`), what the screen shows (`desktop`),
+//! app that shows its prompts and status (`agent_link`), file transfer (`files`), the monitors' modes (`fit`), what the screen shows (`desktop`),
 //! ending a screen saver (`saver`) and the per-session loop (`session`).
 //!
 //! Limits of a normal user process (see docs/WINDOWS_HOST.md): the secure desktop (UAC
@@ -19,6 +19,7 @@ pub mod desktop;
 pub mod displays;
 pub mod encoder;
 pub mod files;
+pub mod fit;
 pub mod inject;
 pub mod pads;
 pub mod pointer;

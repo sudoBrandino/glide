@@ -78,7 +78,7 @@ else uses TCP. See [Transport and security](#transport-and-security).
 | Host | `glide-host/CloudHost.swift` | Managed host: offers and the approval prompt, grants, relay bridges adopted as dialed connections, `session_state`, org policy applied to the listener, dialer and pairing window. Permissions are enforced in `Session.swift`, `ClipboardSync.swift` and `HostFiles.swift`. |
 | Viewer (Mac) | `glide-host/Viewer/CloudViewer.swift` | Managed viewer: sign-in window (device authorization grant), the organization's hosts in the Connections window, `CloudConnector` (session request, relay, in-memory host-key pin) used by `ViewerSession.swift`. |
 | Both | `GlideCore/Tailscale.swift`, `windows/src/tailscale.rs` | Tailscale detection (`tailscale status --json` from a trusted path), peer lists, Tailscale-first dial candidates, `--tailscale-only` binding ([TAILSCALE.md](TAILSCALE.md)). |
-| Viewer (Mac) | `glide-host/Viewer/` | The Mac viewer for a Windows host ([WINDOWS_HOST.md](WINDOWS_HOST.md)), in the same app and process as the host: the computer list, in-process session windows (several at once), VideoToolbox decode, key capture and session shortcuts; `ViewerCLI.swift` keeps the `glide-viewer` command. |
+| Viewer (Mac) | `glide-host/Viewer/` | The Mac viewer for a Windows host ([WINDOWS_HOST.md](WINDOWS_HOST.md)), in the same app and process as the host: the computer list, in-process session windows (several at once), VideoToolbox decode with the sharp layer, key capture and session shortcuts; `ViewerCLI.swift` keeps the `glide-viewer` command. |
 | Both (Mac) | `GlideCore/OneApp.swift`, `glide-host/GlideApp.swift`, `Hosting.swift` | One app, one process ([design/ONE_APP.md](design/ONE_APP.md)): the *Allow this computer to be controlled* switch and its upgrade migration (`AllowControl`), launch mode, Dock/menu-bar presence (`AppPresence`), the session list, and the app delegate. `Hosting` starts and stops the server, the menu-bar item and the login item with the switch. |
 | Viewer | `windows/src/{protocol,crypto,net}.rs` | Codec, crypto and TCP transport. These are platform independent and unit-tested on Linux, macOS and Windows. |
 | Viewer | `windows/src/{hid,annexb,bench}.rs` | Scancode → HID table, Annex-B splitter, the headless benchmark. |
@@ -293,8 +293,18 @@ nothing of Windows in it) runs these threads:
 `win/decoder.rs` drives the Media Foundation decoder MFTs:
 
 - HEVC comes from the HEVC Video Extension. H.264 is built in.
+- `win/decoders.rs` tries both with the embedded clips and remembers the result in `decoders.json` until
+  Windows, a driver, the extension or Glide changes. The viewer claims only what worked, so the host
+  picks a codec this PC decodes. If a clip fails twice although the driver says that the card can do it,
+  the result counts only for this start: Glide tries again while nobody is connected, or at its next start.
+- `decoding.rs` decides what comes next when a decoder fails during a session: once more, then the
+  processor (H.264), `fast` mode (the sharp layer), or a new connection that asks for H.264. Failures on
+  a lost graphics device, or in the first ten seconds after it came back or the PC woke up, don't count.
+  The next session the person starts tries the better codec again; after two failures in a row it rests for a day.
+  So does a codec that was being decoded when the graphics device was lost three times within two minutes.
 - Decoding runs in hardware through D3D11 (`MFT_MESSAGE_SET_D3D_MANAGER`) in low-latency mode,
-  with a software fallback that copies through a staging texture.
+  or on the processor, whose pictures are uploaded into textures. Then the viewer asks for at most
+  1920 pixels in width and 60 fps, and `pace.rs` lowers that if the processor falls behind.
 - Output formats are NV12 or P010 for 4:2:0, and AYUV, Y410 or Y416 for 4:4:4.
 
 Decoded frames are copied into the viewer's own shader-readable texture.
@@ -322,6 +332,34 @@ Because the canvas persists, resizing or exposing the window re-presents it with
 new frame. The canvas is drawn aspect-fit into a waitable flip-model swap chain (maximum frame
 latency 1). If the video matches the window, or fits within about 6% of it, it is drawn 1:1 and
 centered rather than resampled.
+
+### The Mac viewer's picture
+
+`Viewer/PictureDecoder.swift` does the same with VideoToolbox and Metal, and adds nothing to the way
+of the fast layer:
+
+- **Two decoders** run side by side. `CanvasOrder` (`GlideCore/Canvas.swift`, plain logic with tests)
+  decides what is shown when their pictures come out in another order than the frames went in. A change
+  never waits for the sharp picture before it; when that one comes, the change goes on top again.
+- **Whole pictures of either layer go to the screen as decoded**, 4:2:0 or 4:4:4, without a copy. As long
+  as no sharp pixels are shown, that includes base frames with patch rects.
+- **Only a patch on a sharp picture is put together** (`SharpCanvas`), into a new 4:4:4 picture. It stays
+  in the video's Y'CbCr: brightness is copied, color is spread from 4:2:0 in whole numbers. There
+  is no conversion to RGB that could differ between the layers; macOS converts every picture the same
+  way, by the same color tags (`PictureColor`).
+- **A small patch costs next to nothing** (a few letters being typed): while sharp pixels are on screen a second
+  copy of the picture is kept ready, and the processor writes just the changed part into it (`SoftPatch`).
+  Larger patches, and ones that come before the copy is ready, are made by the graphics card.
+- **Hybrid mode is asked for only if this Mac can show it:** its hardware decoder has to turn a small 4:4:4
+  clip into the right pixels first (`SharpSupport`). A sharp picture that fails to decode costs a
+  keyframe; after three in a row the viewer asks for fast mode, and the session goes on.
+- **A decoder that falls behind ends nothing** (`GlideCore/VideoBacklog.swift`, one for each layer). The queue that
+  hands it pictures also reads the network. While the decoder is only slow, that queue waits as soon as 8 pictures do,
+  which slows the host down. If the decoder has finished nothing for 0.25 s, the queue goes on: 30 pictures wait at
+  most, further ones are left out, and a keyframe is asked for once the decoder has caught up. Time in which the
+  viewer itself stood still doesn't count as the host's silence either (`SilenceClock`).
+- **On whole pixels:** `PointerMath.videoRect` places the video 1:1, or at a whole multiple (which
+  macOS smooths), wherever it fills the window to within about 6%, and resizes it only otherwise.
 
 ### View size
 

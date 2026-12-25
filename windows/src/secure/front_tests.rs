@@ -300,6 +300,17 @@ fn a_program_sees_and_removes_its_own_accounts_viewers_only() {
     assert_eq!(pc.closed, [1, 4, 3, 2]);
 }
 
+/// The settings must not say that nobody is allowed.
+#[test]
+fn a_list_that_cannot_be_read_is_not_an_empty_one() {
+    let mut pc = Pc::new();
+    pc.did(|f, now| f.list(None, now));
+    pc.program(1, Ask::Status);
+    pc.did(|f, now| f.list(List::default(), now));
+    pc.program(2, Ask::Status);
+    assert_eq!((pc.heard(1), pc.heard(2)), (vec![Answer::Refused], vec![Answer::List { window: false, viewers: vec![] }]));
+}
+
 #[test]
 fn only_what_fits_the_connection_is_taken() {
     let bad = || vec![Answer::Closed(End::Protocol)];

@@ -32,6 +32,15 @@ public enum StreamResolution: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    /// The screen a host that isn't a Mac can fit its own to (PROTOCOL.md §3.3): this Mac's display,
+    /// `w` x `h` physical pixels, limited like the picture. Things on it then still come out as large
+    /// as on this Mac.
+    public func screen(w: Int, h: Int, scale: Double) -> ViewerScreen {
+        let f = min(Double(maxWidth ?? StreamResolution.maximum.w) / Double(max(w, 1)), 1)
+        func u16(_ v: Double) -> UInt16 { UInt16(clamping: Int((v * f).rounded())) }
+        return ViewerScreen(w: u16(Double(w)), h: u16(Double(h)), scale: u16(scale * 100))
+    }
+
     /// The size to ask for on a display of `w` x `h` physical pixels: scaled down (shape kept) to
     /// this limit and to `maximum`, up to at least `minimum`, in even numbers.
     public func request(w: Int, h: Int) -> (w: Int, h: Int) {

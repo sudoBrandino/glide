@@ -1,8 +1,3 @@
-pub(crate) struct UploadLayout {
-    pub row_bytes: usize,
-    pub uv_offset: usize,
-}
-
 /// Bytes accessible from the top scan line of a locked buffer.
 pub(crate) fn locked_scan_len(start: usize, len: usize, scan: usize) -> Option<usize> {
     if start == 0 || scan < start {
@@ -11,7 +6,7 @@ pub(crate) fn locked_scan_len(start: usize, len: usize, scan: usize) -> Option<u
     start.checked_add(len)?.checked_sub(scan)
 }
 
-/// Validate the copied rows and compute the UV offset from the full luma height.
+/// Validate the copied rows and compute the UV offset from the full luma height (0 if not planar).
 pub(crate) fn validate_upload_layout(
     (width, height): (usize, usize),
     plane_height: usize,
@@ -19,7 +14,7 @@ pub(crate) fn validate_upload_layout(
     pitch: usize,
     len: usize,
     planar: bool,
-) -> Option<UploadLayout> {
+) -> Option<usize> {
     if width == 0 || height == 0 || height > plane_height
         || (planar && (!width.is_multiple_of(2) || !height.is_multiple_of(2)))
     {
@@ -36,7 +31,7 @@ pub(crate) fn validate_upload_layout(
         (0, (height - 1).checked_mul(pitch)?)
     };
     let end = last_row.checked_add(row_bytes)?;
-    (end <= len && end <= isize::MAX as usize).then_some(UploadLayout { row_bytes, uv_offset })
+    (end <= len && end <= isize::MAX as usize).then_some(uv_offset)
 }
 
 #[cfg(test)]
@@ -63,8 +58,7 @@ mod tests {
 
     #[test]
     fn validates_planar_crop_and_full_luma_height() {
-        let layout = validate_upload_layout((4, 4), 5, 2, 12, 80, true).unwrap();
-        assert_eq!((layout.row_bytes, layout.uv_offset), (8, 60));
+        assert_eq!(validate_upload_layout((4, 4), 5, 2, 12, 80, true), Some(60));
         assert!(validate_upload_layout((4, 4), 5, 2, 12, 79, true).is_none());
         assert!(validate_upload_layout((5, 4), 5, 2, 12, 96, true).is_none());
         assert!(validate_upload_layout((4, 5), 5, 2, 12, 96, true).is_none());
@@ -73,8 +67,7 @@ mod tests {
 
     #[test]
     fn validates_packed_rows_and_pitch() {
-        let layout = validate_upload_layout((3, 3), 3, 4, 16, 44, false).unwrap();
-        assert_eq!((layout.row_bytes, layout.uv_offset), (12, 0));
+        assert_eq!(validate_upload_layout((3, 3), 3, 4, 16, 44, false), Some(0));
         assert!(validate_upload_layout((3, 3), 3, 4, 16, 43, false).is_none());
         assert!(validate_upload_layout((3, 3), 3, 4, 11, 44, false).is_none());
         assert!(validate_upload_layout((0, 3), 3, 4, 16, 44, false).is_none());

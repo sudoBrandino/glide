@@ -25,8 +25,9 @@ pub fn clamp_view(w: u16, h: u16) -> Option<(u32, u32)> {
 }
 
 /// Encoded size for a `native_w` x `native_h` output: width ≤ min(native, viewer width, 3840),
-/// height ≤ 4096, aspect kept, both even and ≥ 2. Never upscales.
-pub fn encode_size(native_w: u32, native_h: u32, view_w: Option<u32>) -> (u32, u32) {
+/// height ≤ 4096, aspect kept, both even and ≥ 2; H.264 within what every decoder takes
+/// (`fit_h264`). Never upscales.
+pub fn encode_size(native_w: u32, native_h: u32, view_w: Option<u32>, codec: Codec) -> (u32, u32) {
     let (nw, nh) = (native_w.max(2), native_h.max(2));
     let mut limit = MAX_ENCODE_WIDTH.min(nw);
     if let Some(v) = view_w {
@@ -41,7 +42,20 @@ pub fn encode_size(native_w: u32, native_h: u32, view_w: Option<u32>) -> (u32, u
         w = (w as u64 * MAX_ENCODE_HEIGHT as u64 / h as u64) as u32;
         h = MAX_ENCODE_HEIGHT;
     }
+    if codec == Codec::H264 {
+        (w, h) = fit_h264(w, h);
+    }
     ((w & !1).max(2), (h & !1).max(2))
+}
+
+/// The largest H.264 picture: 36864 blocks of 16x16 pixels (level 5.2; 4096x2304). Many graphics
+/// cards decode no larger ones, while HEVC goes further (PROTOCOL.md §3).
+const H264_MAX_BLOCKS: u32 = 36_864;
+
+/// `w` x `h` made smaller in its shape until H.264 decoders take it: 16 pixels less wide at a time.
+fn fit_h264(w: u32, h: u32) -> (u32, u32) {
+    let fits = |&(w, h): &(u32, u32)| w.div_ceil(16) * h.div_ceil(16) <= H264_MAX_BLOCKS;
+    (0..w / 16).map(|i| w - 16 * i).map(|nw| (nw, (h as u64 * nw as u64 / w as u64) as u32)).find(fits).unwrap_or((w, h))
 }
 
 /// Codec for a viewer's `codec_caps`: HEVC when it decodes HEVC and an HEVC encoder exists,
@@ -624,6 +638,7 @@ mod tests {
 
     #[test]
     fn encode_sizes() {
+        let encode_size = |w, h, view| encode_size(w, h, view, Codec::Hevc);
         assert_eq!(encode_size(2560, 1440, None), (2560, 1440));
         assert_eq!(encode_size(2560, 1440, Some(1920)), (1920, 1080));
         assert_eq!(encode_size(3840, 2160, Some(5120)), (3840, 2160), "never upscales");
@@ -635,6 +650,11 @@ mod tests {
         assert_eq!(encode_size(2160, 7680, None), (1152, 4096), "height cap");
         assert_eq!(encode_size(0, 0, Some(1)), (2, 2));
         assert_eq!(encode_size(3440, 1440, Some(320)), (320, 132));
+        // The same numbers as on the Mac (SessionLifecycleTests.swift).
+        for (size, want) in [((3840, 2160), (3840, 2160)), ((3840, 2400), (3840, 2400)), ((2160, 3840), (2160, 3840)), ((3840, 2560), (3744, 2496)), ((3000, 4000), (2648, 3530))] {
+            assert_eq!(super::encode_size(size.0, size.1, None, Codec::H264), want);
+            assert_eq!(encode_size(size.0, size.1, None), size);
+        }
     }
 
     #[test]
