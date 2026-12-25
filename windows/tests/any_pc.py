@@ -43,19 +43,24 @@ def session(exe, d, port, **env):
     dump = os.path.join(d, "picture.bmp")
     if os.path.exists(dump):
         os.remove(dump)
+    # Into a file: a pipe nobody reads holds 4 KB on Windows, then the host stands still.
+    log = open(os.path.join(d, "host.log"), "w+b")
     host = subprocess.Popen(
         [sys.executable, "-u", os.path.join(ROOT, "tools", "mock_host.py"), "--bind", "127.0.0.1", "--port", str(port),
          "--h264", os.path.join(ASSETS, "h264_high_420_8.h264"), "--hevc", os.path.join(ASSETS, "hevc_main_420_8.h265"), "--hevc444", "",
          "--no-audio", "--quiet-input", "--pair", "60", "--pair-confirm", "yes",
          "--key-file", os.path.join(d, "key"), "--paired-file", os.path.join(d, "paired.json")],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUTF8": "1"})
+        stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUTF8": "1"})
     try:
         env = {**os.environ, "GLIDE_CONFIG_DIR": d, "GLIDE_PAIR_CONFIRM": "yes", "GLIDE_OFFSCREEN": "1", "GLIDE_NO_TRAY": "1",
                "GLIDE_DUMP_FRAME": dump, "GLIDE_EXIT_AFTER": "10", **env}
         v = subprocess.run([exe, "--viewer", f"127.0.0.1:{port}"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=90)
     finally:
         host.kill()
-        heard = host.communicate()[0].decode("utf-8", "replace")
+        host.wait()
+        with log:
+            log.seek(0)
+            heard = log.read().decode("utf-8", "replace")
     said = v.stdout.decode("utf-8", "replace")
     print("  | " + (said + heard).strip().replace("\r", "").replace("\n", "\n  | "))
     hellos = [(int(c, 2), int(w), int(f)) for c, w, f in re.findall(r"ClientHello v\d+ caps=0b([01]+) view=(\d+)x\d+ mode=\d+ max_fps=(\d+)", heard)]
