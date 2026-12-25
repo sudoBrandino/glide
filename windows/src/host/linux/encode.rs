@@ -275,12 +275,13 @@ impl Drop for Encoder {
 mod tests {
     use super::*;
     use crate::host::video::has_parameter_sets;
+    use crate::protocol::Mode;
 
     /// A keyframe when asked for, with parameter sets, one frame out for each one in, and the
     /// capture time and request it was made for.
     #[test]
     fn encodes_without_delay() {
-        let p = EncodeParams { width: 320, height: 180, codec: Codec::H264, kbps: 6000, fps: 60 };
+        let p = EncodeParams { width: 320, height: 180, codec: Codec::H264, kbps: 6000, fps: 60, mode: Mode::Fast };
         let mut e = Encoder::new(wl_shm::Format::Xrgb8888, (640, 360), &p).unwrap();
         for i in 0..6u64 {
             let px: Vec<u8> = (0..640 * 360).flat_map(|n| [(n as u64 + i * 9) as u8, (n / 640) as u8, 40, 0]).collect();
@@ -295,7 +296,7 @@ mod tests {
     /// The stream follows a new bitrate without a keyframe, down and up again.
     #[test]
     fn the_bitrate_changes_while_encoding() {
-        let p = EncodeParams { width: 320, height: 180, codec: Codec::H264, kbps: 8000, fps: 60 };
+        let p = EncodeParams { width: 320, height: 180, codec: Codec::H264, kbps: 8000, fps: 60, mode: Mode::Fast };
         let mut e = Encoder::new(wl_shm::Format::Xrgb8888, (320, 180), &p).unwrap();
         let mut seed = 1u32;
         let mut second = |e: &mut Encoder, first: bool| {
@@ -365,7 +366,7 @@ mod tests {
     /// No keyframe that nobody asked for, also when the whole picture changes (another window).
     #[test]
     fn a_changed_picture_makes_no_keyframe() {
-        let p = EncodeParams { width: 320, height: 180, codec: Codec::H264, kbps: 6000, fps: 60 };
+        let p = EncodeParams { width: 320, height: 180, codec: Codec::H264, kbps: 6000, fps: 60, mode: Mode::Fast };
         let mut e = Encoder::new(wl_shm::Format::Xrgb8888, (320, 180), &p).unwrap();
         let mut seed = 1u32;
         let mut keys = vec![];

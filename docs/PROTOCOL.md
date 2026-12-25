@@ -517,6 +517,13 @@ the host then sends a base-layer patch (rects, or a full update) re-applying eve
 changed since the request. Applying frames in arrival order is therefore always correct: the
 canvas ends up matching the host once the patch arrives.
 
+When to sharpen is the host's choice, and viewers don't rely on it. A host may encode the picture it
+captured last instead of taking a new one (the Windows host does). It then has nothing to send again
+if that picture was still the latest when the sharp frame went out. A host drops a sharp frame when a
+large part of the screen changed while it was being made. In hybrid mode a host that can't make sharp
+frames for a while (all encoder sessions of its graphics card are in use, say) sends base frames
+only: a `SharpLayerConfig` doesn't promise that a sharp frame follows.
+
 A viewer whose decoders run side by side doesn't have to make the base layer wait for a sharp frame
 before it. It may show a later base frame first, as long as the sharp frame, once decoded, doesn't
 cover it: the later rects go back on top (from the newest base picture, which has them all), and a

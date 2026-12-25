@@ -19,6 +19,9 @@
 //!   PROTOCOL.md §3.5). The list is read again every `DISPLAYS_EVERY`.
 //! - Where the viewer can take it, the frames go over UDP (`udp`, PROTOCOL.md §9): everything else,
 //!   the configurations included, stays on TCP. The path has its own pacing and picks the bitrate.
+//! - A viewer that can show it gets hybrid mode where the platform has a 4:4:4 encoder (`sharp`,
+//!   PROTOCOL.md §3.1): frames say which areas they update, and once the screen settles one sharp
+//!   picture follows. Without one the stream goes on as it is.
 //! - Where the platform can, the display gets the mode that suits the viewer's screen (`fit`, §3.3),
 //!   before its capture starts.
 //! - What the screen shows (a prompt or lock screen the viewer can't use) is checked every
@@ -48,17 +51,18 @@ use super::person::{Person, Visitor};
 use super::power::{PowerDesk, SessionPower, Switches};
 use super::screen::{Screen, ScreenState};
 use super::share::{Limit, Share};
+use super::sharp::{size_limit, Finished, Hybrid, NoSharp};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader, SessionSlot, StreamAction};
 use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use super::video_log::{why, VideoLog};
 use crate::cloud::audit::AuditQueue;
 use crate::net::{Closed, Sender};
-use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, FolderMsg, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_DISPLAYS, CAP_POINTER_INPUT, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, FolderMsg, HostMsg, HostType, MacDisplay, Mode, Rect, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_DISPLAYS, CAP_HEVC_444, CAP_POINTER_INPUT, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP, PROTOCOL_VERSION};
 use crate::streams::CAP_STREAMS;
 use crate::util::now_us;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -103,6 +107,9 @@ pub struct EncodeParams {
     pub codec: Codec,
     pub kbps: u32,
     pub fps: u32,
+    /// `Fast`: 4:2:0. `Sharp`: every frame in 4:4:4 (`codec` is HEVC). `Hybrid`: 4:2:0, and `sharpen`
+    /// is called now and then; both must give a color the same values.
+    pub mode: Mode,
 }
 
 /// One access unit, Annex-B, parameter sets in front of every keyframe.
@@ -149,11 +156,28 @@ pub trait Pipeline {
     fn merged(&self) -> u32 {
         0
     }
+    /// Where the last picture from `acquire` differs from the one before it, in encoded pixels.
+    /// Larger areas than that do no harm, missing ones do; alignment and margins are added later.
+    /// Empty = nowhere, None = perhaps everywhere. Asked in hybrid mode only.
+    fn changed(&self) -> Option<Vec<Rect>> {
+        None
+    }
     /// Encodes the latest picture; what came out (perhaps of earlier ones) is added to `out`, also
     /// when it fails after that. Returns when it started; None = the encoder is still busy, try again.
     fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault>;
     /// Nothing to encode now: collects what the encoder finished late, as `encode` does.
     fn idle(&mut self, out: &mut Vec<EncodedFrame>) -> Result<(), Fault>;
+    /// Hybrid mode: starts to encode the latest picture as one HEVC 4:4:4 keyframe, of about `limit`
+    /// bytes at most, with an encoder of its own. It may take its time on another thread: `acquire`
+    /// and `encode` go on meanwhile, and `sharpened` returns it. Not called again before that.
+    fn sharpen(&mut self, _limit: usize) -> Result<(), NoSharp> {
+        Err(NoSharp::Failed("not implemented".into()))
+    }
+    /// The picture `sharpen` started, once: Annex-B with its parameter sets. None = not finished.
+    /// Doesn't wait. `configure` ends one that isn't finished.
+    fn sharpened(&mut self) -> Result<Option<Vec<u8>>, NoSharp> {
+        Ok(None)
+    }
 }
 
 /// Whether this computer takes the viewer's input now.
@@ -268,6 +292,11 @@ pub trait Platform {
     /// Captures what this computer plays into an `AudioOut`. Dropping it ends that.
     type Sound;
     fn hevc_available(&self) -> bool;
+    /// This computer can encode HEVC 4:4:4: offer the hybrid and sharp modes. Quick, as it runs before
+    /// ServerHello; what turns out not to work later is `NoSharp` or `Fault::Encoder`.
+    fn hevc444_available(&self) -> bool {
+        false
+    }
     /// The displays the viewer can choose from, in any order, with ids that stay the same while a
     /// display is connected. None = no choice here. Asked every `DISPLAYS_EVERY` on the video
     /// thread, so it has to be quick when nothing changed.
@@ -373,6 +402,8 @@ struct Control {
     /// kbps, 0 = automatic.
     bitrate: AtomicU32,
     fps: AtomicU32,
+    /// The `Mode` the viewer asked for.
+    mode: AtomicU8,
     /// SelectDisplay messages to answer.
     select: Mutex<Vec<u32>>,
     /// The viewer's choice for the display, and the screen it has (§3.3): the last of each, until
@@ -397,7 +428,7 @@ struct Control {
 const MAX_WAITING: usize = 16;
 
 impl Control {
-    fn new(view_w: Option<u32>, bitrate: u32, fps: u32) -> Control {
+    fn new(view_w: Option<u32>, bitrate: u32, fps: u32, mode: u8) -> Control {
         Control {
             view_w: Mutex::new(view_w),
             view_due: Mutex::new(None),
@@ -406,6 +437,7 @@ impl Control {
             reconfig: AtomicBool::new(false),
             bitrate: AtomicU32::new(bitrate),
             fps: AtomicU32::new(fps),
+            mode: AtomicU8::new(mode),
             select: Mutex::default(),
             display_pref: Mutex::default(),
             viewer_screen: Mutex::default(),
@@ -427,7 +459,8 @@ impl Control {
         }
     }
 
-    fn mode(&self, bitrate_kbps: u32, max_fps: u8) {
+    fn mode(&self, mode: u8, bitrate_kbps: u32, max_fps: u8) {
+        self.mode.store(mode, Ordering::SeqCst);
         self.bitrate.store(if bitrate_kbps == 0 { 0 } else { bitrate_kbps.clamp(1_000, 200_000) }, Ordering::SeqCst);
         if max_fps > 0 {
             self.fps.store(clamp_fps(max_fps), Ordering::SeqCst);
@@ -561,13 +594,19 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         OutputInfo { name: String::new(), rect: PxRect { left: 0, top: 0, right: 1920, bottom: 1080 }, scale: 1.0 }
     });
     let (nw, nh) = (out.rect.width() as u32, out.rect.height() as u32);
+    let can_sharpen = hello.codec_caps & CAP_HEVC_444 != 0 && platform.hevc444_available();
+    let mode = if can_sharpen { Mode::from_u8(hello.mode) } else { Mode::Fast };
+    let (base, codec) = (codec, codec_for(mode, codec));
     let (ew, eh) = encode_size(nw, nh, view_w, codec);
-    let cfg = video_config(ew, eh, codec, out.scale);
+    let cfg = video_config(ew, eh, codec, mode, out.scale);
     let hello_msg = HostMsg::ServerHello { version: PROTOCOL_VERSION, host_name: opts.host_name.clone(), config: cfg };
     if let Err(e) = tx.send_plaintext(&hello_msg.encode()) {
         return log(&format!("session {id}: ServerHello failed: {e}"));
     }
     let _ = tx.send_plaintext(&HostMsg::HostType(P::TYPE).encode());
+    if mode == Mode::Hybrid {
+        let _ = tx.send_plaintext(&HostMsg::SharpLayerConfig(sharp_config(cfg)).encode());
+    }
     // Not in managed sessions: their viewers aren't paired.
     let handover = opts.handover.clone().filter(|_| perms.is_none());
     let mut tell_server = handover.clone();
@@ -578,8 +617,10 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     }
     let handover = handover.map(|h| (h, viewer_name.clone(), viewer_key));
     log(&format!(
-        "session {id}: streaming to “{viewer_name}”: {} {ew}x{eh} (display {nw}x{nh}, scale {}), up to {fps} fps",
+        "session {id}: streaming to “{viewer_name}”: {} {ew}x{eh}, {} mode{} (display {nw}x{nh}, scale {}), up to {fps} fps",
         codec.name(),
+        mode.name(),
+        if can_sharpen || hello.mode == 0 { "" } else { ", as there is no 4:4:4 on both sides" },
         out.scale
     ));
     // Screens that are black for another viewer: that viewer's desktop is locked before this one sees it.
@@ -604,7 +645,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         Ok(s) => s,
         Err(e) => return log(&format!("session {id}: {e}")),
     };
-    let control = Arc::new(Control::new(view_w, opts.bitrate_kbps.unwrap_or(0), fps));
+    let control = Arc::new(Control::new(view_w, opts.bitrate_kbps.unwrap_or(0), fps, hello.mode));
     // Before the first message is read, in case the PC is locked now.
     control.no_input.store(gate.allows() != Allows::Everything || !ScreenState::new(platform.lock_usable()).usable(platform.screen()), Ordering::SeqCst);
     let input = platform.input(&out);
@@ -636,7 +677,8 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     };
 
     let udp = SessionUdp::new(id.to_string(), &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp, away);
-    let mut v = Video::<P>::new(id.to_string(), 0, VideoOut::start(tx.clone(), 0), control.clone(), cfg, codec, udp, gate.clone(), streams.clone());
+    let mut v = Video::<P>::new(id.to_string(), 0, VideoOut::start(tx.clone(), 0), control.clone(), cfg, base, udp, gate.clone(), streams.clone());
+    (v.can_sharpen, v.sent_mode) = (can_sharpen, mode);
     v.files = files.clone();
     v.tell_server = tell_server;
     v.screen = ScreenState::new(platform.lock_usable());
@@ -846,6 +888,16 @@ fn start_sound<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, perms
         })
         .ok()
         .flatten()
+}
+
+/// Sharp mode is always HEVC; `base` = what the others use.
+fn codec_for(mode: Mode, base: Codec) -> Codec {
+    if mode == Mode::Sharp { Codec::Hevc } else { base }
+}
+
+/// The sharp layer's configuration next to the base layer's (§3.1).
+fn sharp_config(base: VideoConfig) -> VideoConfig {
+    VideoConfig { codec: Codec::Hevc, chroma: 1, ..base }
 }
 
 /// Takes a message if it is of the types that it carries.
@@ -1104,11 +1156,11 @@ fn receive<I: InputSink, C: ClipboardTask>(
             },
             Ok(Action::SetMode { mode, bitrate_kbps, max_fps }) => {
                 if last_mode.replace((mode, bitrate_kbps, max_fps)) != Some((mode, bitrate_kbps, max_fps)) {
-                    log(&format!("session {id}: SetMode mode {mode} (fast only), bitrate {bitrate_kbps} kbps, fps {max_fps}"));
+                    log(&format!("session {id}: SetMode mode {mode}, bitrate {bitrate_kbps} kbps, fps {max_fps}"));
                 }
-                control.mode(bitrate_kbps, max_fps);
+                control.mode(mode, bitrate_kbps, max_fps);
                 for c in streams.iter().flat_map(|s| s.controls()) {
-                    c.mode(bitrate_kbps, max_fps);
+                    c.mode(mode, bitrate_kbps, max_fps);
                 }
             }
             Ok(Action::Ignore(what)) => {
@@ -1152,7 +1204,17 @@ struct Video<P: Platform> {
     control: Arc<Control>,
     /// The configuration the viewer was last told (ServerHello / VideoConfig).
     sent: VideoConfig,
+    /// The mode it was for. In hybrid mode a `SharpLayerConfig` went with it.
+    sent_mode: Mode,
+    /// For 4:2:0.
     codec: Codec,
+    /// Both sides have HEVC 4:4:4.
+    can_sharpen: bool,
+    /// Sharp mode didn't work here: hybrid instead.
+    no_sharp_stream: bool,
+    hybrid: Hybrid,
+    /// When the sharp picture that is being made was asked for.
+    sharp_us: u64,
     frame_id: u32,
     pipe: Option<P::Pipeline>,
     /// What `pipe` was configured for.
@@ -1225,8 +1287,13 @@ impl<P: Platform> Video<P> {
             waiting: None,
             out,
             control,
+            hybrid: Hybrid::new((sent.width.into(), sent.height.into())),
             sent,
+            sent_mode: Mode::Fast,
             codec,
+            can_sharpen: false,
+            no_sharp_stream: false,
+            sharp_us: 0,
             frame_id: 0,
             pipe: None,
             params: None,
@@ -1272,9 +1339,18 @@ impl<P: Platform> Video<P> {
         }
     }
 
-    /// Size and codec, as the viewer was last told.
+    /// What the viewer asked for, as far as this session can do it.
+    fn mode(&self) -> Mode {
+        match Mode::from_u8(self.control.mode.load(Ordering::SeqCst)) {
+            _ if !self.can_sharpen => Mode::Fast,
+            Mode::Sharp if self.no_sharp_stream => Mode::Hybrid,
+            m => m,
+        }
+    }
+
+    /// Size, codec and mode, as the viewer was last told.
     fn sent_video(&self) -> String {
-        format!("{}x{} {}", self.sent.width, self.sent.height, self.sent.codec.name())
+        format!("{}x{} {} {}", self.sent.width, self.sent.height, self.sent.codec.name(), self.sent_mode.name())
     }
 
     fn drop_pipe(&mut self) {
@@ -1306,7 +1382,11 @@ impl<P: Platform> Video<P> {
                 // One failure can be the driver starting again. Another one so soon is the encoder's
                 // own, and every PC has one for H.264.
                 let again = self.encoder_failed.replace(Instant::now()).is_some_and(|t| t.elapsed() < ENCODER_FAILS_AGAIN);
-                if again && self.codec == Codec::Hevc {
+                if again && self.params.is_some_and(|p| p.mode == Mode::Sharp) {
+                    // It opened, but fails at its pictures. The base layer has another encoder.
+                    log(&format!("session {}: 4:4:4 for every frame keeps failing; using hybrid mode", self.who));
+                    (self.no_sharp_stream, self.encoder_failed) = (true, None);
+                } else if again && self.codec == Codec::Hevc {
                     log(&format!("session {}: the HEVC encoder keeps failing; using H.264", self.who));
                     self.codec = Codec::H264;
                 }
@@ -1547,7 +1627,7 @@ impl<P: Platform> Video<P> {
                 }
                 Todo::Down(m) => {
                     self.out.send(m);
-                    self.out.send(HostMsg::VideoConfig(self.sent).encode());
+                    self.send_config();
                     self.need_keyframe();
                     self.set_bitrate(self.kbps());
                     self.cut_to = None;
@@ -1565,7 +1645,7 @@ impl<P: Platform> Video<P> {
         // Not before there is a picture to send: only then is the bitrate known.
         if self.udp.ready() && self.params.is_some() {
             if let Some(m) = self.udp.begin(self.full_bps()) {
-                self.out.send(HostMsg::VideoConfig(self.sent).encode());
+                self.send_config();
                 self.out.send(m);
                 self.need_keyframe();
             }
@@ -1576,6 +1656,12 @@ impl<P: Platform> Video<P> {
                 self.control.reconfig.store(true, Ordering::SeqCst);
             }
         }
+    }
+
+    /// Tells the viewer what the next frames are. False = the connection is closed.
+    fn send_config(&self) -> bool {
+        let ok = self.out.send(HostMsg::VideoConfig(self.sent).encode());
+        ok && (self.sent_mode != Mode::Hybrid || self.out.send(HostMsg::SharpLayerConfig(sharp_config(self.sent)).encode()))
     }
 
     fn set_bitrate(&mut self, kbps: u32) {
@@ -1684,10 +1770,20 @@ impl<P: Platform> Video<P> {
             (true, true) => Duration::from_millis(4), // the sender is behind: check again soon
             _ => Duration::from_millis(50),
         };
+        let timeout = match self.hybrid.due() {
+            _ if self.sent_mode != Mode::Hybrid || want => timeout,
+            _ if self.hybrid.pending() => timeout.min(Duration::from_millis(4)),
+            // Passed = something else is in the way: look again soon.
+            Some(t) => timeout.min(t.saturating_duration_since(Instant::now()).max(Duration::from_millis(4))),
+            None => timeout,
+        };
         let Some(p) = self.pipe.as_mut() else { return };
         match p.acquire(timeout) {
             Ok(Some(us)) => {
                 let merged = p.merged();
+                if self.sent_mode == Mode::Hybrid {
+                    self.hybrid.captured(p.changed(), Instant::now());
+                }
                 self.stats.captured(merged, self.dirty, self.busy());
                 self.new_picture(us);
                 if let Some(f) = &mut self.fit {
@@ -1712,8 +1808,9 @@ impl<P: Platform> Video<P> {
                 self.wait_for_room();
             }
             self.send_frames(frames);
-            if let Err(f) = r {
-                self.fault(f);
+            match r {
+                Ok(()) => self.sharpen(),
+                Err(f) => self.fault(f),
             }
             return;
         }
@@ -1721,15 +1818,77 @@ impl<P: Platform> Video<P> {
         if let Ok(Some(start)) = r {
             self.dirty = false;
             self.next_due = next_frame_due(self.next_due, start, period);
+            self.hybrid.submitted(self.frame_us);
             self.note(Some(start.elapsed()), period);
         } else if r.is_ok() {
             self.wait_for_room();
         }
         // Not started: busy with an earlier picture, this one is encoded on a later step.
         self.send_frames(frames);
-        if let Err(f) = r {
-            self.fault(f);
+        match r {
+            Ok(_) => self.sharpen(),
+            Err(f) => self.fault(f),
         }
+    }
+
+    /// Hybrid mode: sends a sharp picture that is finished, or asks for one when it is time.
+    fn sharpen(&mut self) {
+        // The gate: as in `send_frames`.
+        if self.sent_mode != Mode::Hybrid || self.params.is_none() || self.gate.allows() == Allows::Nothing {
+            return;
+        }
+        let now = Instant::now();
+        // Everything captured was sent, and nothing more is on its way.
+        let settled = self.has_frame
+            && !self.dirty
+            && !self.await_keyframe
+            && self.control.keyframe_req.load(Ordering::SeqCst) <= self.keyframe_acked
+            && !self.busy()
+            && self.out.queued.load(Ordering::SeqCst) == 0;
+        let path = self.cut_to.map_or(u32::MAX, |bps| (bps / 1000) as u32);
+        let limit = size_limit(self.kbps().min(path).min(self.path_kbps.unwrap_or(u32::MAX)));
+        let Some(p) = self.pipe.as_mut() else { return };
+        if !self.hybrid.pending() {
+            if !settled || !self.hybrid.wanted(now) {
+                return;
+            }
+            self.sharp_us = now_us();
+            self.hybrid.asked();
+            if let Err(e) = p.sharpen(limit) {
+                return self.no_sharp(e);
+            }
+        }
+        let data = match p.sharpened() {
+            Ok(Some(d)) => d,
+            Ok(None) => return,
+            Err(e) => return self.no_sharp(e),
+        };
+        // After a lost keyframe the canvas is wrong until the next one, which covers it anyway.
+        let lost = self.await_keyframe;
+        match self.hybrid.finished(Instant::now()) {
+            Finished::Send { patch } if !lost => {
+                self.dirty |= patch;
+                self.frame_id = self.frame_id.wrapping_add(1);
+                self.stats.sharpened(data.len(), now_us().saturating_sub(self.sharp_us));
+                self.stats.sent(data.len(), self.udp.on());
+                let flags = FRAME_FLAG_KEYFRAME | FRAME_FLAG_REFRESH | FRAME_FLAG_SHARP;
+                let m = HostMsg::VideoFrame { frame_id: self.frame_id, capture_time_us: self.sharp_us, flags, rects: None, data }.encode();
+                if self.udp.on() {
+                    self.udp.send(m, false, true);
+                } else {
+                    self.out.send(m);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn no_sharp(&mut self, e: NoSharp) {
+        self.hybrid.failed(&e, Instant::now());
+        self.error(match e {
+            NoSharp::Busy(e) => format!("no sharp picture now ({e}); trying again later"),
+            NoSharp::Failed(e) => format!("no sharp picture ({e}); trying again"),
+        });
     }
 
     /// Queues encoded access units as VideoFrames, each with the capture time of its picture.
@@ -1741,6 +1900,7 @@ impl<P: Platform> Video<P> {
         let now = now_us();
         for f in frames {
             self.stats.encoded(f.capture_us, now);
+            let rects = if self.sent_mode == Mode::Hybrid { self.hybrid.encoded(f.capture_us, f.keyframe, Instant::now()) } else { None };
             if f.keyframe {
                 // Answers the requests made before its input was submitted, not later ones.
                 self.keyframe_acked = self.keyframe_acked.max(f.request_gen);
@@ -1754,11 +1914,11 @@ impl<P: Platform> Video<P> {
                 frame_id: self.frame_id,
                 capture_time_us: f.capture_us,
                 flags: if f.keyframe { FRAME_FLAG_KEYFRAME } else { 0 },
-                rects: None,
+                rects,
                 data: f.data,
             };
             if self.udp.on() {
-                self.udp.send(m.encode(), f.keyframe);
+                self.udp.send(m.encode(), f.keyframe, false);
             } else if !self.out.send(m.encode()) {
                 return;
             }
@@ -1770,35 +1930,42 @@ impl<P: Platform> Video<P> {
     fn configure(&mut self, cursor: &P::Cursor) -> Result<(), String> {
         let view_w = *self.control.view_w.lock().unwrap();
         let fps = self.control.fps.load(Ordering::SeqCst).max(1);
+        let mode = self.mode();
         let Some(p) = self.pipe.as_mut() else { return Ok(()) };
         let o = p.output();
         let nw = o.rect.width() as u32;
         let bitrate = self.control.bitrate.load(Ordering::SeqCst);
         let size = |codec| encode_size(nw, o.rect.height() as u32, view_w, codec);
-        let full = |codec| if bitrate == 0 { default_bitrate_kbps(size(codec).0, size(codec).1, fps, codec) } else { bitrate };
+        let full = |codec, mode| if bitrate == 0 { default_bitrate_kbps(size(codec).0, size(codec).1, fps, codec, mode) } else { bitrate };
         let limit = self.path_kbps.filter(|_| self.udp.on() || self.step > 0).unwrap_or(u32::MAX);
-        let params = |codec| EncodeParams { width: size(codec).0, height: size(codec).1, codec, kbps: full(codec).min(limit), fps };
-        if self.params == Some(params(self.codec)) {
+        let params = |codec, mode| EncodeParams { width: size(codec).0, height: size(codec).1, codec, kbps: full(codec, mode).min(limit), fps, mode };
+        let mut want = params(codec_for(mode, self.codec), mode);
+        if self.params == Some(want) {
             return Ok(());
         }
         self.params = None;
-        let used = match p.configure(&params(self.codec)) {
-            Err(Fault::Encoder(e)) if self.codec == Codec::Hevc => {
-                log(&format!("session {}: no working HEVC encoder ({e}); using H.264", self.who));
-                self.codec = Codec::H264;
-                p.configure(&params(Codec::H264))
-            }
-            r => r,
+        let mut r = p.configure(&want);
+        if let (Err(Fault::Encoder(e)), Mode::Sharp) = (&r, want.mode) {
+            log(&format!("session {}: 4:4:4 for every frame doesn't work ({e}); using hybrid mode", self.who));
+            self.no_sharp_stream = true;
+            want = params(self.codec, Mode::Hybrid);
+            r = p.configure(&want);
         }
-        .map(|()| self.codec)
-        .map_err(|f| match f {
+        if let (Err(Fault::Encoder(e)), Codec::Hevc) = (&r, want.codec) {
+            log(&format!("session {}: no working HEVC encoder ({e}); using H.264", self.who));
+            self.codec = Codec::H264;
+            want = params(self.codec, want.mode);
+            r = p.configure(&want);
+        }
+        r.map_err(|f| match f {
             Fault::Lost(e) | Fault::Encoder(e) => e,
             f => format!("{f:?}"),
         })?;
-        self.params = Some(params(used));
-        let (width, height) = size(used);
+        let (used, mode, width, height) = (want.codec, want.mode, want.width, want.height);
+        self.params = Some(want);
         self.built = Instant::now();
-        self.full_kbps = full(used);
+        self.full_kbps = full(used, mode);
+        self.hybrid.reset((width, height));
         if let Some(bps) = self.udp.set_ceiling(self.full_bps()) {
             self.set_bitrate((bps / 1000) as u32);
         } else if self.step > 0 {
@@ -1808,19 +1975,18 @@ impl<P: Platform> Video<P> {
             s.share.set(self.stream, width, height, fps);
         }
         cursor.set_scale(cursor_scale(width, nw));
-        let cfg = video_config(width, height, used, o.scale);
+        let cfg = video_config(width, height, used, mode, o.scale);
         // A new encoder starts with a keyframe; make sure the first frame goes out soon.
         self.dirty = self.has_frame;
         self.control.request_keyframe();
         let announce = self.announce.take();
         let other_display = self.displays.as_ref().is_some_and(|d| announce.is_some() && d.streamed().is_some() && d.streamed() != announce);
-        let new = std::mem::take(&mut self.tell_config) || cfg != self.sent || other_display;
+        let new = std::mem::take(&mut self.tell_config) || cfg != self.sent || mode != self.sent_mode || other_display;
         if new {
-            log(&format!("session {}: new video configuration {} {width}x{height}", self.who, used.name()));
+            log(&format!("session {}: new video configuration {} {width}x{height}, {} mode", self.who, used.name(), mode.name()));
             // Through the sender thread: it must reach the viewer before the frames that use it.
-            if self.out.send(HostMsg::VideoConfig(cfg).encode()) {
-                self.sent = cfg;
-            }
+            (self.sent, self.sent_mode) = (cfg, mode);
+            self.send_config();
         }
         // After VideoConfig and before the keyframe (§3.5).
         if let (Some(id), Some(d)) = (announce, &mut self.displays) {
@@ -1894,6 +2060,12 @@ pub(crate) mod tests {
         /// The encoder can change its bitrate, and what it was told.
         live_bitrate: bool,
         bitrates: Vec<u32>,
+        /// HEVC 4:4:4: the sharp pictures and rects the pipeline gives, and how many it was asked for.
+        hevc444: bool,
+        sharp_stream: bool,
+        sharp: Vec<Result<Option<Vec<u8>>, NoSharp>>,
+        sharpened: u32,
+        changed: Option<Vec<Rect>>,
         copied: Vec<String>,
         /// On this computer, when the session starts.
         copied_here: Option<String>,
@@ -2003,6 +2175,9 @@ pub(crate) mod tests {
         const TYPE: HostType = HostType::Linux;
         fn hevc_available(&self) -> bool {
             self.desk().hevc
+        }
+        fn hevc444_available(&self) -> bool {
+            self.desk().hevc444
         }
         fn output(&self) -> Result<OutputInfo, String> {
             Ok(screen())
@@ -2156,9 +2331,14 @@ pub(crate) mod tests {
             self.1
         }
         fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault> {
-            self.0.desk().configured.push(*p);
+            let mut d = self.0.desk();
+            d.configured.push(*p);
             // HEVC may be announced, but no encoder starts.
-            if p.codec == Codec::H264 || self.0.desk().hevc_starts { Ok(()) } else { Err(Fault::Encoder("none".into())) }
+            let starts = match p.mode {
+                Mode::Sharp => d.sharp_stream,
+                _ => p.codec == Codec::H264 || d.hevc_starts,
+            };
+            if starts { Ok(()) } else { Err(Fault::Encoder("none".into())) }
         }
         fn set_bitrate(&mut self, kbps: u32) -> bool {
             let mut d = self.0.desk();
@@ -2203,6 +2383,17 @@ pub(crate) mod tests {
         }
         fn idle(&mut self, _: &mut Vec<EncodedFrame>) -> Result<(), Fault> {
             Ok(())
+        }
+        fn changed(&self) -> Option<Vec<Rect>> {
+            self.0.desk().changed.clone()
+        }
+        fn sharpen(&mut self, _: usize) -> Result<(), NoSharp> {
+            self.0.desk().sharpened += 1;
+            Ok(())
+        }
+        fn sharpened(&mut self) -> Result<Option<Vec<u8>>, NoSharp> {
+            let mut d = self.0.desk();
+            if d.sharp.is_empty() { Ok(None) } else { d.sharp.remove(0) }
         }
     }
 
@@ -2321,6 +2512,11 @@ pub(crate) mod tests {
             Viewer::start(desk, caps, grant, audit, FileOptions::default(), false, Arc::new(Nobody), None)
         }
 
+        /// One that asks for a `Mode`.
+        fn in_mode(desk: &Fake, caps: u32, mode: u8) -> Viewer {
+            Viewer::begin(desk, caps, mode, None, None, FileOptions::default(), false, Arc::new(Nobody), None)
+        }
+
         fn handing(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, handover: crate::away::settings::Handover) -> Viewer {
             Viewer::start(desk, caps, grant, None, FileOptions::default(), false, Arc::new(Nobody), Some(handover))
         }
@@ -2331,13 +2527,17 @@ pub(crate) mod tests {
         }
 
         fn start(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>, files: FileOptions, files_only: bool, person: Arc<dyn Person>, handover: Option<crate::away::settings::Handover>) -> Viewer {
+            Viewer::begin(desk, caps, 0, grant, audit, files, files_only, person, handover)
+        }
+
+        fn begin(desk: &Fake, caps: u32, mode: u8, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>, files: FileOptions, files_only: bool, person: Arc<dyn Person>, handover: Option<crate::away::settings::Handover>) -> Viewer {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let (stream, peer) = l.accept().unwrap();
             let random = || crate::identity::Identity::generate().public();
             let (to_viewer, to_host) = (random(), random());
-            let hello = Hello { version: PROTOCOL_VERSION, codec_caps: caps, view_w: 1920, view_h: 1080, mode: 0, max_fps: 60, client_name: "test".into(), files_only };
+            let hello = Hello { version: PROTOCOL_VERSION, codec_caps: caps, view_w: 1920, view_h: 1080, mode, max_fps: 60, client_name: "test".into(), files_only };
             let authed = Authed {
                 stream,
                 sealer: Sealer::new(&to_viewer),
@@ -2497,6 +2697,154 @@ pub(crate) mod tests {
         assert_eq!(desk.desk().pipelines, 2);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
+    }
+
+    impl Viewer {
+        /// The sharp layer's configuration: size, codec, chroma.
+        fn sharp_config(&mut self) -> (u16, u16, Codec, u8) {
+            match self.recv() {
+                HostMsg::SharpLayerConfig(c) => (c.width, c.height, c.codec, c.chroma),
+                m => panic!("expected SharpLayerConfig, got {m:?}"),
+            }
+        }
+
+        /// The next frame's flags and rects, and a sharp one's data.
+        fn picture(&mut self) -> (u8, Option<Vec<Rect>>, Vec<u8>) {
+            match self.recv() {
+                HostMsg::VideoFrame { flags, rects, data, .. } => (flags & !crate::protocol::FRAME_FLAG_RECTS, rects, if flags & FRAME_FLAG_SHARP != 0 { data } else { vec![] }),
+                m => panic!("expected a frame, got {m:?}"),
+            }
+        }
+    }
+
+    const SHARP: u8 = FRAME_FLAG_KEYFRAME | FRAME_FLAG_REFRESH | FRAME_FLAG_SHARP;
+
+    #[test]
+    fn hybrid_mode_sends_patches_and_sharp_pictures() {
+        let desk = Fake::default();
+        desk.desk().hevc444 = true;
+        desk.desk().sharp = vec![Ok(Some(vec![1]))];
+        let mut v = Viewer::in_mode(&desk, CAP_H264_420 | CAP_HEVC_444, 2);
+        assert_eq!(v.config(), (1920, 1080, Codec::H264));
+        assert_eq!(v.sharp_config(), (1920, 1080, Codec::Hevc, 1));
+        assert_eq!(v.picture(), (FRAME_FLAG_KEYFRAME, None, vec![]));
+        assert_eq!(v.picture(), (SHARP, None, vec![1]), "once it has settled");
+
+        // A small change is a patch, and isn't sharpened at once.
+        let at = |x| Some(vec![Rect { x, y: 100, w: 10, h: 10 }]);
+        let patch = |x| Some(vec![Rect { x, y: 80, w: 48, h: 48 }]);
+        desk.desk().changed = at(100);
+        desk.desk().pictures.push(5000);
+        assert_eq!(v.picture(), (0, patch(80), vec![]));
+        // A large one is a full update and then sharp. What changes while that is made comes after it again.
+        desk.desk().changed = None;
+        desk.desk().pictures.push(6000);
+        assert_eq!(v.picture(), (0, None, vec![]));
+        desk.wait("asked for a sharp picture", |d| d.sharpened == 2);
+        desk.desk().changed = at(500);
+        desk.desk().pictures.push(7000);
+        assert_eq!(v.picture(), (0, patch(480), vec![]));
+        desk.desk().sharp.push(Ok(Some(vec![2])));
+        assert_eq!(v.picture(), (SHARP, None, vec![2]));
+        assert_eq!(v.picture(), (0, patch(480), vec![]));
+
+        // Without an encoder session the stream goes on.
+        desk.desk().sharp.push(Err(NoSharp::Busy("none left".into())));
+        v.send(ClientMsg::RequestKeyframe);
+        assert_eq!(v.picture(), (FRAME_FLAG_KEYFRAME, None, vec![]));
+        desk.wait("asked again", |d| d.sharpened == 3 && d.sharp.is_empty());
+        desk.desk().pictures.push(8000);
+        assert_eq!(v.picture(), (0, patch(480), vec![]));
+
+        // Fast mode and back: each a configuration of its own.
+        v.send(ClientMsg::SetMode { mode: 0, bitrate_kbps: 0, max_fps: 0 });
+        v.config();
+        assert_eq!(v.picture(), (FRAME_FLAG_KEYFRAME, None, vec![]));
+        desk.desk().pictures.push(9000);
+        assert_eq!(v.picture(), (0, None, vec![]));
+        v.send(ClientMsg::SetMode { mode: 2, bitrate_kbps: 0, max_fps: 0 });
+        v.config();
+        v.sharp_config();
+        assert_eq!(v.picture().0, FRAME_FLAG_KEYFRAME);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn hybrid_and_sharp_mode_need_both_sides() {
+        for (host, caps, mode) in [(false, CAP_HEVC_444, 2), (true, 0, 2), (true, CAP_HEVC_444, 0), (false, CAP_HEVC_444, 1), (true, 0, 1)] {
+            let desk = Fake::default();
+            desk.desk().hevc444 = host;
+            let mut v = Viewer::in_mode(&desk, CAP_H264_420 | caps, mode);
+            v.config();
+            assert_eq!(v.picture(), (FRAME_FLAG_KEYFRAME, None, vec![]), "{host} {caps} {mode}");
+            assert_eq!(desk.desk().configured[0].mode, Mode::Fast);
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+        }
+    }
+
+    /// An encoder that opens and then fails at its pictures: once can be the driver, twice is given up.
+    #[test]
+    fn a_444_stream_that_keeps_failing_becomes_hybrid() {
+        let desk = Fake::default();
+        (desk.desk().hevc444, desk.desk().sharp_stream, desk.desk().hevc, desk.desk().hevc_starts) = (true, true, true, true);
+        let mut v = Viewer::in_mode(&desk, CAP_H264_420 | CAP_HEVC_420 | CAP_HEVC_444, 1);
+        assert_eq!(v.config(), (1920, 1080, Codec::Hevc));
+        assert_eq!(v.picture().0, FRAME_FLAG_KEYFRAME);
+        desk.desk().fault = Some(Fault::Encoder("broken".into()));
+        assert_eq!(v.picture().0, FRAME_FLAG_KEYFRAME, "again, as before");
+        desk.desk().fault = Some(Fault::Encoder("broken".into()));
+        assert_eq!(v.config(), (1920, 1080, Codec::Hevc));
+        v.sharp_config();
+        assert_eq!(v.picture().0, FRAME_FLAG_KEYFRAME);
+        // Also when the viewer asks again; and the base layer isn't blamed.
+        v.send(ClientMsg::SetMode { mode: 1, bitrate_kbps: 5000, max_fps: 0 });
+        assert_eq!(v.picture().0, FRAME_FLAG_KEYFRAME);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        let d = desk.desk();
+        assert_eq!(d.configured.iter().map(|p| p.mode).collect::<Vec<_>>(), [Mode::Sharp, Mode::Sharp, Mode::Hybrid, Mode::Hybrid]);
+        assert!(d.configured.iter().all(|p| p.codec == Codec::Hevc));
+    }
+
+    /// Nobody here has allowed the viewer to see anything (any more).
+    #[test]
+    fn a_sharp_picture_waits_for_somebody_here_too() {
+        let desk = Fake::default();
+        (desk.desk().hevc444, desk.desk().allows) = (true, Some(Allows::Everything));
+        let mut v = Viewer::in_mode(&desk, CAP_H264_420 | CAP_HEVC_444, 2);
+        v.config();
+        v.sharp_config();
+        assert_eq!(v.picture().0, FRAME_FLAG_KEYFRAME);
+        desk.wait("asked for a sharp picture", |d| d.sharpened == 1);
+        desk.desk().allows = Some(Allows::Nothing);
+        thread::sleep(Duration::from_millis(50));
+        desk.desk().sharp.push(Ok(Some(vec![1])));
+        thread::sleep(Duration::from_millis(300));
+        assert!(!all_messages(&mut v).iter().any(|m| matches!(m, HostMsg::VideoFrame { .. })));
+        assert_eq!(desk.desk().sharp.len(), 1, "not even taken");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn sharp_mode_is_all_444_or_else_hybrid() {
+        for works in [true, false] {
+            let desk = Fake::default();
+            (desk.desk().hevc444, desk.desk().sharp_stream) = (true, works);
+            let mut v = Viewer::in_mode(&desk, CAP_H264_420 | CAP_HEVC_444, 1);
+            assert_eq!(v.config(), (1920, 1080, Codec::Hevc));
+            if !works {
+                assert_eq!(v.config(), (1920, 1080, Codec::H264));
+                v.sharp_config();
+            }
+            assert_eq!(v.picture(), (FRAME_FLAG_KEYFRAME, None, vec![]));
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+            let last = *desk.desk().configured.last().unwrap();
+            assert_eq!(last.mode, if works { Mode::Sharp } else { Mode::Hybrid });
+        }
     }
 
     #[test]
@@ -3785,7 +4133,7 @@ pub(crate) mod tests {
         let ends: Vec<_> = log.lines().filter_map(|l| l.split_once("session 1: ended: ").map(|l| l.1)).collect();
         assert_eq!(ends[..2], ["the viewer disconnected", "closed by this computer"], "{log}");
         assert!(ends[2].starts_with("connection lost (connection "), "{log}");
-        assert_eq!(log.lines().filter(|l| l.contains("session 1: video total ") && l.contains(" s: TCP, 1920x1080 H.264, ")).count(), 3, "{log}");
+        assert_eq!(log.lines().filter(|l| l.contains("session 1: video total ") && l.contains(" s: TCP, 1920x1080 H.264 fast, ")).count(), 3, "{log}");
     }
 
     #[test]

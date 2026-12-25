@@ -96,8 +96,8 @@ impl HostPath {
     }
 
     /// Queues a frame, as `Sender::enqueue`.
-    pub fn send(&self, frame: Vec<u8>, keyframe: bool) -> bool {
-        let queued = self.with(|s| s.enqueue(frame, keyframe, false)) == Some(true);
+    pub fn send(&self, frame: Vec<u8>, keyframe: bool, independent: bool) -> bool {
+        let queued = self.with(|s| s.enqueue(frame, keyframe, independent)) == Some(true);
         self.shared.wake.signal();
         queued
     }

@@ -25,7 +25,7 @@ use super::hr;
 use super::tonemap::ToneMapper;
 use crate::host::hdr::{self, CaptureFormat};
 use crate::host::input::PxRect;
-use crate::host::video::{dxgi_color_cursor, dxgi_masked_color_cursor, dxgi_mono_cursor, plan_partial_copy, CursorImage, MAX_PARTIAL_REGIONS};
+use crate::host::video::{dxgi_color_cursor, dxgi_masked_color_cursor, dxgi_mono_cursor, plan_partial_copy, CursorImage, PxBox, MAX_PARTIAL_REGIONS};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -294,6 +294,8 @@ pub struct Duplicator {
     device: ID3D11Device,
     /// Our copy of the latest desktop image (BGRA, texture dimensions = unrotated mode).
     pub frame: Option<ID3D11Texture2D>,
+    /// Where the last update changed `frame`; None = perhaps everywhere (always on a rotated output).
+    pub changed: Option<Vec<PxBox>>,
     /// HDR desktop: our FP16 scRGB copy, tone-mapped into `frame`. None on SDR desktops.
     raw: Option<ID3D11Texture2D>,
     /// Built when the output had HDR on at creation (and tone mapping works).
@@ -378,6 +380,7 @@ impl Duplicator {
                 context: dev.context.clone(),
                 device: dev.device.clone(),
                 frame: None,
+                changed: None,
                 raw: None,
                 tonemap,
                 output: out.output.clone(),
@@ -502,6 +505,7 @@ impl Duplicator {
             } else {
                 None
             };
+            self.changed = if self.remap_all { None } else { plan.clone() };
             // HDR: copy into the FP16 texture, then tone-map the same regions into `frame`.
             let dst = if hdr_src { self.raw.clone().unwrap_or_else(|| f.clone()) } else { f.clone() };
             match plan.as_deref() {

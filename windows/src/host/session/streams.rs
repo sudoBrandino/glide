@@ -121,7 +121,7 @@ impl Streams {
             StreamAction::Open { stream, display, view_w } => {
                 // One with this number that isn't closed yet stays; the new one is dropped.
                 self.open().entry(stream).or_insert_with(|| {
-                    let control = Control::new(view_w, main.bitrate.load(Ordering::SeqCst), main.fps.load(Ordering::SeqCst));
+                    let control = Control::new(view_w, main.bitrate.load(Ordering::SeqCst), main.fps.load(Ordering::SeqCst), main.mode.load(Ordering::SeqCst));
                     Extra { display, control: Arc::new(control), accepted: false, started: false, end: None, listed: None, place: None, fresh: false }
                 });
             }
@@ -361,7 +361,7 @@ impl<P: Platform> Video<P> {
             return Err(REASON_TAKEN);
         }
         if !e.accepted {
-            let (w, h) = encode_size(d.pixel_width.max(d.width).into(), d.pixel_height.max(d.height).into(), *e.control.view_w.lock().unwrap(), self.codec);
+            let (w, h) = encode_size(d.pixel_width.max(d.width).into(), d.pixel_height.max(d.height).into(), *e.control.view_w.lock().unwrap(), codec_for(self.mode(), self.codec));
             // A closed stream's thread can hang on its last message for some seconds. They count as well, or a
             // viewer that opens and closes without reading would pile them up.
             let max = usize::from(s.max);
@@ -381,21 +381,21 @@ impl<P: Platform> Video<P> {
         if let Some(e) = s.open().get_mut(&stream) {
             e.started = true;
         }
-        let (s, codec, sent) = (s.clone(), self.codec, self.sent);
-        self.threads.0.push((display, thread::spawn(move || run(s, stream, display, control, codec, sent, capture))));
+        let (s, codec, sent, can_sharpen) = (s.clone(), self.codec, self.sent, self.can_sharpen);
+        self.threads.0.push((display, thread::spawn(move || run(s, stream, display, control, codec, sent, can_sharpen, capture))));
         Ok(())
     }
 }
 
 /// One extra stream, from "open" to "closed".
-fn run<T: Pipeline + 'static>(s: Arc<Streams>, stream: u8, display: u32, control: Arc<Control>, codec: Codec, sent: VideoConfig, capture: Capture<T>) {
+fn run<T: Pipeline + 'static>(s: Arc<Streams>, stream: u8, display: u32, control: Arc<Control>, codec: Codec, sent: VideoConfig, can_sharpen: bool, capture: Capture<T>) {
     let platform = OneDisplay { capture };
     let place = Place { streams: s.clone(), stream };
     let input = Mutex::new(Place { streams: s.clone(), stream });
     let link = &s.link;
     let who = format!("{} display {stream}", link.id);
     let mut v = Video::<OneDisplay<T>>::new(who.clone(), stream, VideoOut::start(link.tx.clone(), stream), control, sent, codec, link.udp(&who), link.gate.clone(), Some(s.clone()));
-    v.tell_config = true;
+    (v.tell_config, v.can_sharpen) = (true, can_sharpen);
     log(&format!("session {who}: the viewer opened another display"));
     v.out.send_plain(streams::Msg::State { stream, open: true, display, reason: 0 }.encode());
     let ran = catch_unwind(AssertUnwindSafe(|| {
@@ -496,7 +496,7 @@ mod tests {
         let tx = Sender::with_writer(Box::new(std::io::sink()), None, crate::crypto::Sealer::new(&crate::handshake::random32()));
         let link = Link { id: 1, tx, tcp, stop: Arc::default(), udp_can: false, direct: true, udp: UdpOptions::default(), gate: Gate::default() };
         let s = Streams::new(link, More { streams: 7, pixels_per_second: || More::GRAPHICS_CARD });
-        let main = Control::new(None, 0, 60);
+        let main = Control::new(None, 0, 60, 0);
         let out = OutputInfo { name: "TEST-2".into(), rect: crate::host::input::PxRect { left: 0, top: 0, right: 100, bottom: 100 }, scale: 1.0 };
         for _ in 0..200 {
             s.receive(StreamAction::Open { stream: 1, display: 2, view_w: None }, &main);

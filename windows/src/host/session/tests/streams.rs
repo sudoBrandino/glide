@@ -12,6 +12,9 @@ enum Got {
     Open(u32),
     Closed(u8),
     Config(u16),
+    /// The sharp layer's (§3.1), and one of its frames.
+    SharpConfig(u16),
+    Sharp(Vec<u8>),
     /// Capture time, and whether it is a keyframe.
     Frame(u64, bool),
     List { streamed: u32, ids: Vec<u32> },
@@ -72,6 +75,8 @@ impl Many {
         };
         let got = match HostMsg::decode(inner.to_vec()).unwrap() {
             HostMsg::ServerHello { config: c, .. } | HostMsg::VideoConfig(c) => Got::Config(c.width),
+            HostMsg::SharpLayerConfig(c) => Got::SharpConfig(c.width),
+            HostMsg::VideoFrame { flags, data, .. } if flags & FRAME_FLAG_SHARP != 0 => Got::Sharp(data),
             HostMsg::VideoFrame { capture_time_us, flags, .. } => Got::Frame(capture_time_us, flags & FRAME_FLAG_KEYFRAME != 0),
             HostMsg::DisplayList { streamed, displays, .. } => Got::List { streamed, ids: displays.iter().map(|d| d.id).collect() },
             HostMsg::DisplayChanged { display_id, reason, .. } => Got::Changed(display_id, reason),
@@ -183,6 +188,31 @@ fn a_connection_only_for_files_opens_no_stream() {
     assert!(d.pipelines == 0 && d.others.values().all(|o| o.running == 0));
     drop(d);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hybrid mode is one setting, and each display has a sharp layer of its own.
+#[test]
+fn every_display_gets_sharp() {
+    let desk = desk();
+    desk.desk().hevc444 = true;
+    let mut v = Many::with(&desk, Viewer::in_mode(&desk, ALL | CAP_HEVC_444, 2));
+    assert_eq!([v.next(0), v.next(0)], [Got::Config(1920), Got::SharpConfig(1920)]);
+    assert!(matches!(v.next(0), Got::List { streamed: 1, .. }));
+    assert_eq!(v.next(0), Got::Frame(1000, true));
+    desk.wait("the main one asked", |d| d.sharpened == 1);
+    desk.desk().sharp.push(Ok(Some(vec![1])));
+    assert_eq!(v.next(0), Got::Sharp(vec![1]));
+    v.send(&open(1, 2));
+    assert_eq!([v.next(1), v.next(1), v.next(1)], [Got::Open(2), Got::Config(1280), Got::SharpConfig(1280)]);
+    assert!(matches!(v.next(1), Got::Frame(_, true)));
+    desk.wait("the other one asked", |d| d.sharpened == 2);
+    desk.desk().sharp.push(Ok(Some(vec![2])));
+    assert_eq!(v.next(1), Got::Sharp(vec![2]));
+    // Fast mode holds for both.
+    v.v.send(ClientMsg::SetMode { mode: 0, bitrate_kbps: 0, max_fps: 0 });
+    assert_eq!([v.next(0), v.next(1)], [Got::Config(1920), Got::Config(1280)]);
+    assert!(matches!((v.next(0), v.next(1)), (Got::Frame(_, true), Got::Frame(_, true))));
+    v.end();
 }
 
 #[test]

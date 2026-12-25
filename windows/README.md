@@ -640,9 +640,9 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
 
 The host agent (`Glide.exe --host-agent`; 0.7's `glide-host.exe`) is the reverse direction
 (`../docs/WINDOWS_HOST.md`): the PC is the **host** (Noise responder) and a Mac running Glide Viewer
-controls it. Same wire protocol (`../docs/PROTOCOL.md`), fast mode only:
+controls it. Same wire protocol (`../docs/PROTOCOL.md`), hybrid and sharp mode on NVIDIA cards, otherwise fast mode:
 hardware H.264, or HEVC when the viewer decodes it, 4:2:0, keyboard, mouse, wheel, cursor shape and position,
-Ping/Pong. Not yet: hybrid/sharp 4:4:4, audio, clipboard, file transfer, display picker, input extensions
+Ping/Pong. Not yet: audio, clipboard, file transfer, display picker, input extensions
 (none of them is advertised), dial-out (the host only listens).
 
 ```
