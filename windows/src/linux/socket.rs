@@ -227,11 +227,16 @@ mod tests {
         let d = dir("one");
         std::fs::create_dir_all(&d).unwrap();
         drop(UnixListener::bind(d.join("app.sock")).unwrap()); // the file stays
-        assert!(connect_in(&d).is_err());
+        // A program that is being started has a copy of every open file for a moment, so this one can still listen.
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while connect_in(&d).is_ok() {
+            assert!(std::time::Instant::now() < until, "the leftover socket listens");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let first = serve_in(&d, |_| {}).unwrap();
         assert!(serve_in(&d, |_| {}).is_err());
         connect_in(&d).unwrap();
-        // A program that is being started has a copy of every open file for a moment.
+        // The same with the lock, for sure.
         let copy = first.lock.try_clone().unwrap();
         drop(first);
         drop(serve_in(&d, |_| {}).unwrap());
