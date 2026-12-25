@@ -20,6 +20,8 @@ const BACKLOG_BYTES: usize = 2 << 20;
 const STALE: f64 = 300_000.0;
 const TAIL_MIN: u64 = 20_000;
 const TAIL_MAX: u64 = 250_000;
+/// While the line stands still: this is how the host learns that it goes on.
+const TAIL_STILL: u64 = 100_000;
 const CANDIDATE_PROBES: u32 = 50;
 const CANDIDATE_GAP: u64 = 250_000;
 const NO_RESYNC: u32 = u32::MAX;
@@ -37,6 +39,8 @@ const ALL_LOST: u64 = 20;
 /// stood still as well, is back at speed.
 const ALL_LOST_FOR: f64 = 300_000.0;
 const ALL_LOST_LATER: f64 = 1_000_000.0;
+/// Nothing for so long, µs, and a round trip: the line stood still.
+const PAUSE: f64 = 150_000.0;
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -161,8 +165,8 @@ pub struct Sender {
     /// What is under way, the newest last (`seq - 1`), and its bytes.
     under_way: VecDeque<Left>,
     under_way_bytes: u64,
-    /// The newest that the viewer has.
-    highest: Option<u64>,
+    /// The newest that the viewer has, and how many it had then (it wraps).
+    highest: Option<(u64, u32)>,
     /// The viewer had a part of a picture.
     carried: bool,
     /// The line stands still, with a good number of datagrams under way: nothing new is made for it.
@@ -450,7 +454,7 @@ impl Sender {
         self.last_feedback = Some(seq);
         self.stats.feedbacks += 1;
         let srtt = self.srtt.unwrap_or(0.0);
-        let (passed, rtt) = self.pass(f.highest, now);
+        let (passed, rtt) = self.pass(f.highest, f.packets, now);
         // One that comes late, through a long queue, still comes.
         let patience = if self.carried { (4.0 * srtt).max(ALL_LOST_LATER) } else { (2.0 * srtt).max(ALL_LOST_FOR) } as u64;
         let settled = now.checked_sub(patience).filter(|&t| self.passed_at <= t).and_then(|t| self.sent_by(t));
@@ -486,16 +490,26 @@ impl Sender {
         }
     }
 
-    /// The viewer has datagram `highest`. Returns the bytes sent up to it, and how long it took.
-    fn pass(&mut self, highest: u64, now: u64) -> (u64, Option<u64>) {
+    /// The viewer has datagram `highest`, and `packets` in all. Returns the bytes sent up to it, and how
+    /// long it took.
+    fn pass(&mut self, highest: u64, packets: u32, now: u64) -> (u64, Option<u64>) {
         let first = self.seq - self.under_way.len() as u64;
         let mut rtt = None;
         // Also one that was given up.
-        if self.highest.is_none_or(|h| highest > h) {
-            self.highest = Some(highest);
+        if self.highest.is_none_or(|h| highest > h.0) {
+            let quiet = now.saturating_sub(self.passed_at);
+            let missing = self.highest.map_or(0, |(h, p)| (highest - h).saturating_sub(packets.wrapping_sub(p).into()));
+            self.highest = Some((highest, packets));
+            // A pause that lost what was sent in it, instead of holding it back.
+            if missing >= ALL_LOST && quiet as f64 >= self.srtt.unwrap_or(0.0) + PAUSE {
+                self.rate.resumed();
+                if self.still {
+                    self.forget();
+                }
+            }
             if self.still {
                 self.stats.stills += 1;
-                self.stats.longest_still = self.stats.longest_still.max(now.saturating_sub(self.passed_at));
+                self.stats.longest_still = self.stats.longest_still.max(quiet);
             }
             (self.passed_at, self.patient_from, self.unheard, self.still) = (now, now, false, false);
         }
@@ -531,6 +545,16 @@ impl Sender {
         self.recount();
         self.resync_asked = false;
         self.ask_resync();
+    }
+
+    /// A new keyframe instead of repairing pictures from before a pause.
+    fn forget(&mut self) {
+        if !self.messages.is_empty() {
+            self.messages.clear();
+            self.last_resync = None;
+            self.recount();
+            self.ask_resync();
+        }
     }
 
     /// The last datagram sent at or before `t`, or a few before it.
@@ -720,7 +744,7 @@ impl Sender {
             self.resend.push_back((tail.seq, k));
             self.pending += self.cost(i, k);
             self.stats.tail_probes += 1;
-            tail.gap = (tail.gap * 2).min(TAIL_MAX);
+            tail.gap = (tail.gap * 2).min(if self.still { TAIL_STILL } else { TAIL_MAX });
             tail.due = now + tail.gap;
         }
         self.tail = Some(tail);

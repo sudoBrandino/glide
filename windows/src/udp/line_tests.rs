@@ -38,8 +38,8 @@ pub(super) struct Line {
     pub queue: u64,
     /// Of 1000 datagrams or segments.
     pub loss: u64,
-    /// From when on datagrams don't get through any more.
-    pub blocked: Option<u64>,
+    /// From when until when datagrams get lost, all of them.
+    pub blocked: Option<(u64, u64)>,
 }
 
 enum Packet {
@@ -517,7 +517,7 @@ pub(super) fn session(line: Line, secs: u64, ceiling: u64, fps: u64, shows: Show
             at += 1;
         }
         for (size, p) in leaving {
-            if matches!(p, Packet::Udp(_)) && wire.line.blocked.is_some_and(|t| now >= t) {
+            if matches!(p, Packet::Udp(_)) && wire.line.blocked.is_some_and(|(from, to)| (from..to).contains(&now)) {
                 continue;
             }
             wire.put(size, p, &mut rng);
@@ -597,29 +597,39 @@ fn a_slow_line_keeps_the_session() {
 }
 
 /// A line that stands still for a moment keeps the video on UDP, and then the viewer gets the newest
-/// picture, not all that were made in between.
+/// picture, not all that were made in between. Whether what was sent meanwhile comes late or is lost.
 #[test]
 fn a_pause_is_no_failed_path() {
-    // For how long, and at most: pictures from in between, and ms until one made after it shows. In 0.35 s
-    // there is no sure sign of a pause yet.
-    for (ms, old, new) in [(350, 20, 500), (500, 10, 250), (800, 10, 250)] {
+    // For how long, whether it loses everything, and at most: pictures from in between, and ms until one made
+    // after it shows. In 0.35 s there is no sure sign of a pause yet. After a loss, the viewer first waits a
+    // while for the pictures before.
+    let cases = [(350, false, 20, 500), (500, false, 10, 280), (800, false, 10, 280), (350, true, 12, 420), (500, true, 0, 380), (800, true, 0, 380)];
+    let run = |(ms, lost, old, new): (u64, bool, usize, u64)| {
         for at in [2100, 2171, 2333] {
             let (from, to) = (at * MS, (at + ms) * MS);
-            let line = Line { rate: vec![(0, 80_000_000), (from, 1_000), (to, 80_000_000)], rtt: 50 * MS, queue: 6_000_000, loss: 1, blocked: None };
-            let r = session(line, 5, 40_000_000, 60, Shows::Video, Host::New, true);
-            let what = format!("{ms} ms from {at} ms: {:?} {:?}", r.log, r.seconds);
+            let rate = if lost { vec![(0, 80_000_000)] } else { vec![(0, 80_000_000), (from, 1_000), (to, 80_000_000)] };
+            let line = Line { rate, rtt: 50 * MS, queue: 6_000_000, loss: 1, blocked: lost.then_some((from, to)) };
+            let r = session(line, (at + ms) / 1000 + 2, 40_000_000, 60, Shows::Video, Host::New, true);
+            let what = format!("{ms} ms from {at} ms, lost {lost}: {:?} {:?}", r.log, r.seconds);
             assert!(r.seconds.iter().all(|s| s.udp) && r.log.len() == 1, "{what}");
             let between = r.pictures.iter().filter(|p| (from..to - 50 * MS).contains(&p.0)).count();
             let shows = r.pictures.iter().find(|p| p.0 >= to).map(|p| (p.1 - to) / MS);
+            assert!(r.seconds.last().unwrap().mbps > 10.0, "{what}");
             assert!(between <= old && shows.is_some_and(|t| t <= new), "{between} old ones, then {shows:?}: {what}");
         }
-    }
+    };
+    // At the same time: a session takes a while to work out.
+    std::thread::scope(|s| {
+        for case in cases {
+            s.spawn(move || run(case));
+        }
+    });
 }
 
 /// Where datagrams stop getting through for good, the video moves to TCP soon, and stays there.
 #[test]
 fn a_blocked_path_moves_the_video_once() {
-    let line = Line { rate: vec![(0, 80_000_000)], rtt: 50 * MS, queue: 6_000_000, loss: 0, blocked: Some(4500 * MS) };
+    let line = Line { rate: vec![(0, 80_000_000)], rtt: 50 * MS, queue: 6_000_000, loss: 0, blocked: Some((4500 * MS, u64::MAX)) };
     let r = session(line, 16, 40_000_000, 60, Shows::Video, Host::New, true);
     let what = format!("{:?} {:?}", r.log, r.seconds);
     assert!(r.seconds.iter().enumerate().all(|(i, s)| s.udp == (i < 5)) && r.died.is_none(), "{what}");

@@ -87,6 +87,8 @@ public final class UdpVideoSender {
         public var staleUs = 300_000.0
         /// Tail probes back off up to this interval (§9.4).
         public var tailMaxUs: UInt64 = 250_000
+        /// While the line stands still: this is how the host learns that it goes on.
+        public var tailStillUs: UInt64 = 100_000
         /// Probes to a candidate address (roaming, §9.2): every probeSetupUs, at most this many,
         /// then every candidateProbeSlowUs while it keeps sending.
         public var candidateProbeMax = 50
@@ -187,13 +189,15 @@ public final class UdpVideoSender {
     /// stood still as well, is back at speed.
     private static let allLostFor = 300_000.0
     private static let allLostLater = 1_000_000.0
+    /// Nothing for so long, µs, and a round trip: the line stood still.
+    private static let pauseUs = 150_000.0
     /// Datagrams that left and that no report has passed yet, the newest last (`txSeq - 1`), and their
     /// bytes. `fresh`: a fragment for the first time. The viewer reports it soon, so its report times
     /// the round trip.
     private var underWay: ArraySlice<(bytes: Int, us: UInt64, fresh: Bool)> = []
     public private(set) var underWayBytes: UInt64 = 0
-    /// The newest that the viewer has.
-    private var highest: UInt64?
+    /// The newest that the viewer has, and how many it had then (it wraps).
+    private var highest: (seq: UInt64, packets: UInt32)?
     /// The viewer had a part of a picture.
     private var carried = false
     /// The line stands still, with a good number of datagrams under way: nothing new is made for it.
@@ -352,6 +356,15 @@ public final class UdpVideoSender {
         requestResync()
     }
 
+    /// A new keyframe instead of repairing pictures from before a pause.
+    private func forget() {
+        guard !messages.isEmpty else { return }
+        messages.removeAll()
+        lastResyncSeq = nil
+        recountPending()
+        requestResync()
+    }
+
     private func index(of seq: UInt32) -> Int? {
         guard let first = messages.first?.seq, seq >= first else { return nil }
         let i = Int(seq - first)
@@ -439,7 +452,7 @@ public final class UdpVideoSender {
         // §9.7: of the datagrams sent long enough ago for a Feedback to report them, the newest
         // `allLost` all lie above highest_rx: none arrived.
         // One that comes late, through a long queue, still comes: so nothing passed for as long, either.
-        let (passed, rtt) = pass(f.highestRx, nowUs: nowUs)
+        let (passed, rtt) = pass(f.highestRx, packets: f.rxPackets, nowUs: nowUs)
         let srtt = srttUs ?? 0
         let patience = UInt64(carried ? max(4 * srtt, Self.allLostLater) : max(2 * srtt, Self.allLostFor))
         if nowUs >= patience, passedUs <= nowUs - patience, let settled = lastSent(atOrBefore: nowUs - patience), settled >= f.highestRx + Self.allLost {
@@ -478,16 +491,24 @@ public final class UdpVideoSender {
         }
     }
 
-    /// The viewer has datagram `highest`. Returns the bytes sent up to it, and how long it took.
-    private func pass(_ highest: UInt64, nowUs: UInt64) -> (bytes: UInt64, rtt: UInt64?) {
+    /// The viewer has datagram `highest`, and `packets` in all. Returns the bytes sent up to it, and how
+    /// long it took.
+    private func pass(_ highest: UInt64, packets: UInt32, nowUs: UInt64) -> (bytes: UInt64, rtt: UInt64?) {
         let first = txSeq - UInt64(underWay.count)
         var rtt: UInt64?
         // Also one that was given up.
-        if self.highest.map({ highest > $0 }) ?? true {
-            self.highest = highest
+        if self.highest.map({ highest > $0.seq }) ?? true {
+            let quiet = nowUs - min(passedUs, nowUs)
+            let missing = self.highest.map { Int64(highest - $0.seq) - Int64(packets &- $0.packets) } ?? 0
+            self.highest = (highest, packets)
+            // A pause that lost what was sent in it, instead of holding it back.
+            if missing >= Int64(Self.allLost), Double(quiet) >= (srttUs ?? 0) + Self.pauseUs {
+                rate.resumed()
+                if still { forget() }
+            }
             if still {
                 stats.stills += 1
-                stats.longestStillUs = max(stats.longestStillUs, nowUs - min(passedUs, nowUs))
+                stats.longestStillUs = max(stats.longestStillUs, quiet)
             }
             (passedUs, patientFromUs, unheard, still) = (nowUs, nowUs, false, false)
         }
@@ -688,7 +709,7 @@ public final class UdpVideoSender {
                 retx.append((messages[last].seq, k))
                 pendingBytes += fragBytes(messages[last], k) + overhead
                 stats.tailProbes += 1
-                tailIntervalUs = min(tailIntervalUs * 2, limits.tailMaxUs)
+                tailIntervalUs = min(tailIntervalUs * 2, still ? limits.tailStillUs : limits.tailMaxUs)
                 tailDueUs = nowUs + tailIntervalUs
             }
         }

@@ -2901,7 +2901,8 @@ The viewer reports what it has with `Feedback`:
   value until a resync point above it is delivered, then sends `0xFFFFFFFF`.
 - **Tail probe.** While the host's newest message is unacknowledged, it resends that message's
   last fragment `max(2 · srtt, 20 ms)` after the last one was sent, then at doubling intervals up
-  to 250 ms. If the whole message was lost, the probe tells the viewer it exists.
+  to 250 ms (100 ms while the line stands still, §9.8). If the whole message was lost, the probe tells the
+  viewer it exists.
 - **RTT.** Each side measures RTT from `ProbeAck`s of its own probes and keeps
   `srtt = 7/8 · srtt + 1/8 · sample` (the first sample sets it). Once the path is up, each side
   sends a `Probe` every 1 s.
@@ -3028,7 +3029,12 @@ that. The rules are the same for video on UDP and on TCP, and in both hosts: `Ra
 - **Lost altogether.** If nothing that is under way passes for `2 · base + 300 ms`, it counts as lost, and
   the window halves. If it was 20 datagrams or more, the line stands still: frames of which nothing was sent
   yet are dropped, none is encoded until `highest_rx` moves, and the next one is a resync point. So the
-  viewer gets the newest picture then, not all that were made in between.
+  viewer gets the newest picture then, not all that were made in between. Meanwhile the tail probe (§9.4)
+  goes out at least every 100 ms, so that the host soon learns when the line goes on.
+- **Lost in a pause.** If `highest_rx` moves for the first time in `srtt + 150 ms` or more, and 20 or more
+  of the datagrams it passed are missing, the line stood still and lost them. That says nothing about what it
+  carries: loss is measured anew from there. If no frames were encoded meanwhile, the messages from before are
+  not repaired any more.
 
 ### 9.9 Local switches
 

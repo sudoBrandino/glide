@@ -307,6 +307,11 @@ impl Rate {
         self.last = self.last.map(|(_, l)| (now, l));
     }
 
+    /// The line goes on after a pause. What was lost in it says nothing about how much it carries.
+    pub fn resumed(&mut self) {
+        self.samples.clear();
+    }
+
     /// News of the line. True = the bitrate changed.
     pub fn seen(&mut self, now: u64, s: Seen) -> bool {
         let before = self.bitrate;

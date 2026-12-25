@@ -221,6 +221,9 @@ public struct LineRate: Sendable {
         }
     }
 
+    /// The line goes on after a pause. What was lost in it says nothing about how much it carries.
+    public mutating func resumed() { samples = [] }
+
     /// News of the line. True = the bitrate changed.
     @discardableResult
     public mutating func seen(nowUs now: UInt64, _ s: LineSeen) -> Bool {

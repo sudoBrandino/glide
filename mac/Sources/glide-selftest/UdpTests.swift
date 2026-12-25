@@ -1026,6 +1026,39 @@ private func udpSenderTests() {
         check(!waited && !early && still && !s.backedUp && s.stats.stills == 1 && s.stats.longestStillUs == 320_000,
               "udp sender: no new frames while the line stands still (\(waited) \(early) \(still) \(s.backedUp))")
     }
+    // What a pause lost neither lowers the bitrate nor is repaired; meanwhile the tail probe asks every 100 ms.
+    do {
+        var t: UInt64 = 84_800_000
+        let (s, v) = streamingPair(ceiling: 50_000_000, at: &t)
+        var resyncs = 0, probes: [UInt64] = [], newest: Data?, least = Int.max
+        /// For `ms`: 5 datagrams a ms, which arrive or don't, and a Feedback every 10 ms.
+        func go(_ ms: Int, arrive: Bool, key: Bool) {
+            for i in 0..<ms {
+                t += 1000
+                for k in 0..<5 where !s.backedUp { _ = s.enqueue(Data(repeating: 5, count: 1151), resync: key && i == 0 && k == 0, independent: false, nowUs: t) }
+                let before = s.stats.tailProbes
+                let o = s.poll(nowUs: t)
+                for e in o.events { if case .resyncNeeded = e { resyncs += 1 } }
+                if arrive { for d in o.datagrams { _ = v.receive(d.data, nowMs: Int(t / 1000)) } }
+                if s.backedUp, s.stats.tailProbes > before { probes.append(t); newest = o.datagrams.last?.data }
+                if i % 10 == 9 { s.receive(v.feedback(nowMs: Int(t / 1000), srttMs: 1, nacks: []), from: v.peer, nowUs: t) }
+                least = min(least, s.rate.bitrate)
+            }
+        }
+        go(500, arrive: true, key: true)
+        go(700, arrive: false, key: false)
+        let gaps = zip(probes.dropFirst(), probes).map { $0 - $1 }
+        check(gaps.count >= 2 && gaps.allSatisfy { $0 <= 101_000 }, "udp sender: the tail probe goes on every 100 ms in a pause (\(gaps))")
+        // The last one arrives, and nothing before it.
+        let bitrate = s.rate.bitrate, resent = s.stats.retransmits, missing = v.nextSeq
+        if let d = newest { _ = v.receive(d, nowMs: Int(t / 1000)) }
+        s.receive(v.feedback(nowMs: Int(t / 1000), srttMs: 1, nacks: (0..<20).map { UdpNack(msgSeq: missing + $0, first: 0, count: 1) }), from: v.peer, nowUs: t)
+        _ = s.poll(nowUs: t + 500)
+        check(newest != nil && !s.backedUp && s.stats.retransmits == resent && resyncs == 1, "udp sender: one keyframe instead of repairs after a pause (\(resyncs))")
+        least = .max
+        go(400, arrive: true, key: true)
+        check(least >= bitrate, "udp sender: the loss in a pause isn't the line's (at least \(least) after \(bitrate))")
+    }
     // ...and a lossless path at that rate whose Feedback runs 250 ms behind never does.
     do {
         var t: UInt64 = 85_000_000
