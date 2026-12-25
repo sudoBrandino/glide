@@ -789,8 +789,8 @@ try {
     function Press([string]$Keys) { Start-Sleep -Milliseconds 1300; $null = Probe admin 'set-up-keys', $Keys }
     function Get-Screen { (Probe admin 'on-screen')[0] }
     # A program with the user's ordinary rights shows a desktop of its own for less than a second. Then Windows goes back.
-    # `-Busy all`: meanwhile it keeps every processor busy, with the highest priority that it may take. `-Busy pulse`: it shows
-    # it only for a fraction of a second, and keeps them busy just then. `-Busy blink`: 25 ms, and the PC isn't busy.
+    # `-Busy all`: meanwhile it keeps every processor busy, with the highest priority that it may take. `-Busy pulse`: the same,
+    # and it shows it only for a fraction of a second. `-Busy blink`: 25 ms, and the PC isn't busy.
     function Show-ShortCover([string]$Busy) {
         $out = "$work\short-cover.txt"
         if ($Busy) { [IO.File]::WriteAllText("$work\busy.txt", $Busy) }
@@ -799,7 +799,11 @@ try {
         $a = New-ScheduledTaskAction -Execute "$program\secure-probe.exe" -Argument "$work\cover.txt short-cover $((Get-Process -Id $PID).SessionId)"
         Register-ScheduledTask glidecover -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
         Start-ScheduledTask glidecover
-        Wait-Until { (Test-Path "$work\cover.txt") -and (Get-Content "$work\cover.txt") -match 'done|panicked' }
+        $ended = { (Test-Path "$work\cover.txt") -and (Get-Content "$work\cover.txt") -match 'done|panicked' }
+        if (-not (Wait-For $ended)) {
+            Write-Host "     the short cover said: $(Get-Content $out, "$work\cover.txt" -ErrorAction SilentlyContinue)"
+            Wait-Until $ended 1
+        }
         Unregister-ScheduledTask glidecover -Confirm:$false
         Wait-Until { Remove-Item "$program\secure-probe.exe" -ErrorAction SilentlyContinue; -not (Test-Path "$program\secure-probe.exe") }
         Remove-Item "$work\busy.txt" -ErrorAction SilentlyContinue
@@ -993,7 +997,7 @@ try {
         Check 'a PC that is busy for a while ends no set-up' ($r -match 'What may this computer do' -and (Peek-Probe $c) -contains 'done') ($r + (Peek-Probe $c))
         $c = Show-ShortCover -Busy $how
         $r = Wait-Page 'Something else was on the screen' "covered-busy-$how"
-        Check "nor can it hide behind a busy PC ($how)" ($r -match 'Something else was on the screen' -and $c -contains 'covered: true' -and $c -contains 'priority: true true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
+        Check "nor can it hide behind a busy PC ($how)" ($r -match 'Something else was on the screen' -and $c -contains 'covered: true' -and $c -contains 'priority: true true' -and $c -match 'busy all the time: true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
         Check 'nobody is allowed then' (-not ($r -match '^Edit') -and -not (Get-Allowed).Count) $r
         if (-not $p.Process.HasExited) { $p.Process.Kill() }
         Press '$'

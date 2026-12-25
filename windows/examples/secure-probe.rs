@@ -1089,8 +1089,8 @@ mod probe {
     }
 
     const KEY: &str = r"C:\secure-probe\key.txt";
-    /// If this file is there, the short cover keeps the PC busy. With "pulse" in it, it shows the desktop only for a
-    /// fraction of a second, and keeps the PC busy just then. With "blink" it is a much shorter one, and the PC isn't busy.
+    /// If this file is there, the short cover keeps the PC busy meanwhile. With "pulse" in it, it shows the desktop only for a
+    /// fraction of a second. With "blink" it is a much shorter one, and the PC isn't busy.
     const BUSY: &str = r"C:\secure-probe\busy.txt";
     const SHORT_COVER: &str = r"C:\secure-probe\short-cover.txt";
     /// The names of desktops to try.
@@ -1135,9 +1135,14 @@ mod probe {
         }
     }
 
+    /// So long the PC is busy with `busy(true)`. Until this program has ended would be too long: Windows gets no time to end it
+    /// then, and that took up to 20 seconds.
+    const BUSY_FOR: Duration = Duration::from_secs(3);
+
     /// Keeps every processor busy until this program ends. `first`: with the highest priority that every program may take, so
-    /// that others have to wait, and this one doesn't.
+    /// that others have to wait, and this one doesn't, for `BUSY_FOR`.
     fn busy(first: bool) {
+        let start = Instant::now();
         let up = || unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
         if first {
             let class = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
@@ -1148,25 +1153,27 @@ mod probe {
                 if first {
                     let _ = up();
                 }
-                loop {
+                while !first || start.elapsed() < BUSY_FOR {
                     std::hint::spin_loop();
                 }
             });
         }
     }
 
-    /// So short that a window which can't look meanwhile doesn't find that long, if it isn't strict. This program ends right
-    /// after it, and then Windows goes back.
+    /// Exactly so long, and all that time the PC is busy, so that a window which isn't strict can't look, and doesn't notice.
     fn pulse(ms: u64) {
         let access = Access::new("D:(D;;GA;;;BA)(A;;GA;;;WD)").unwrap();
         let name = wide("Other");
         let d = unsafe { CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, Some(&access.attributes())) }.unwrap();
+        let busy_since = Instant::now();
         busy(true);
         let start = Instant::now();
         let shown = unsafe { SwitchDesktop(d) }.is_ok();
         std::thread::sleep(Duration::from_millis(ms));
-        say(format!("covered: {shown}"));
-        say(format!("for {} ms", start.elapsed().as_millis()));
+        let closed = unsafe { CloseDesktop(d) }.is_ok();
+        let (time, busy) = (start.elapsed().as_millis(), busy_since.elapsed() < BUSY_FOR);
+        say(format!("covered: {}", shown && closed));
+        say(format!("for {time} ms, busy all the time: {busy}"));
         say("done");
     }
 
@@ -1196,7 +1203,7 @@ mod probe {
         match std::fs::read_to_string(BUSY) {
             Ok(how) if how.trim() == "pulse" => return pulse(130),
             Ok(how) if how.trim() == "blink" => return blink(25),
-            Ok(_) => busy(true),
+            Ok(_) => return pulse(700),
             Err(_) => {}
         }
         cover(false, false, false, Duration::from_millis(700));
