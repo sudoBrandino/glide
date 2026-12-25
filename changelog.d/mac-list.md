@@ -10,3 +10,4 @@
 - Mac: the connection bar in full screen shows longer names of computers and displays in full.
 - Mac: a computer's name that can't be found is said so, instead of advice about the port and the firewall.
 - Mac: the pairing code is as large where you connect from as on the Mac that is controlled.
+- Mac: *Files → Show Received Files* is there also when only the other computer's folders can be opened.
