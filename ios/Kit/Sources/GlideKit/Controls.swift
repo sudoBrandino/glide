@@ -59,6 +59,7 @@ public final class SessionControls {
         perform(touch.cancel())
         touch.mode = m
         pointerIsUnderFinger = m == .direct
+        isAiming = false
         onLayout()
     }
 
@@ -75,7 +76,7 @@ public final class SessionControls {
         guard v != old, v.overflows else { return }
         if v.isStart, v.zoom != old.zoom { v.show(pointer.position); return }
         // With direct touch the picture stays where the fingers put it; only a keyboard mustn't cover what was touched.
-        if mode == .trackpad || v.bounds.height < old.bounds.height { v.reveal(pointer.position) }
+        if mode != .direct || v.bounds.height < old.bounds.height { v.reveal(pointer.position) }
     }
 
     /// One tap is worth offering: it leads to the whole picture, or to a size to read.
@@ -88,7 +89,7 @@ public final class SessionControls {
         change { if $0.isStart, $0.overflows { $0.show(pointer.position) } }
         onLayout()
     }
-    public func toggleZoom() { change { $0.toggleZoom(at: mode == .trackpad ? $0.point(pointer.position) : CGPoint(x: $0.bounds.midX, y: $0.bounds.midY)) } }
+    public func toggleZoom() { change { $0.toggleZoom(at: mode != .direct ? $0.point(pointer.position) : CGPoint(x: $0.bounds.midX, y: $0.bounds.midY)) } }
     public func zoom(by k: CGFloat, at p: CGPoint) { change { $0.zoom(by: k, at: p) } }
 
     private func change(_ body: (inout Viewport) -> Void) {
@@ -100,14 +101,23 @@ public final class SessionControls {
 
     // MARK: Touches
 
-    public func began(_ t: [TouchEngine.Touch], _ now: TimeInterval) { perform(touch.began(t, now)) }
-    public func moved(_ t: [TouchEngine.Touch], _ now: TimeInterval) { perform(touch.moved(t, now)) }
-    public func ended(_ ids: [Int], _ now: TimeInterval) { perform(touch.ended(ids, now)) }
-    public func cancelled() { perform(touch.cancel()); rolling = nil }
+    public func began(_ t: [TouchEngine.Touch], _ now: TimeInterval) { perform(touch.began(t, now)); aim(now) }
+    public func moved(_ t: [TouchEngine.Touch], _ now: TimeInterval) { perform(touch.moved(t, now)); aim(now) }
+    public func ended(_ ids: [Int], _ now: TimeInterval) { perform(touch.ended(ids, now)); aim(now) }
+    public func cancelled() { perform(touch.cancel()); rolling = nil; aim(0) }
+
+    /// The pointer has a ring: a tap now clicks there, not under the finger (`TouchMode.pointer`).
+    public private(set) var isAiming = false
+    private func aim(_ now: TimeInterval) {
+        guard isAiming != touch.isAiming(now) else { return }
+        isAiming.toggle()
+        onLayout()
+    }
 
     /// Call once a frame while `needsFrames`.
     public func frame(_ now: TimeInterval) {
         perform(touch.tick(now))
+        aim(now)
         if let h = held, now >= h.next, let u = hardwareKeys[h.key] {
             held = (h.key, now + Self.repeatEvery)
             send(.key(u, down: true))
@@ -129,14 +139,14 @@ public final class SessionControls {
         }
     }
 
-    public var needsFrames: Bool { rolling != nil || touch.deadline != nil || held != nil }
+    public var needsFrames: Bool { rolling != nil || touch.deadline != nil || held != nil || isAiming }
 
     private func perform(_ actions: [TouchAction]) {
         for a in actions {
             switch a {
             case let .pointTo(p):
                 guard !isRemote else { break }
-                pointerIsUnderFinger = true
+                pointerIsUnderFinger = mode != .pointer
                 point(to: viewport.normalized(p))
             case let .moveBy(dx, dy, seconds):
                 pointerIsUnderFinger = false
@@ -145,7 +155,7 @@ public final class SessionControls {
                 sendPointer()
             case let .button(b, down):
                 // The pointer may never have moved: say where the click is.
-                if mode == .trackpad, down { sendPointer() }
+                if mode != .direct, down { sendPointer() }
                 send(.button(b, down: down))
                 if !down { keyUsed() }
             case let .scroll(dx, dy): send(.scroll(dx: Double(dx), dy: Double(dy), precise: true))
@@ -255,6 +265,7 @@ public final class SessionControls {
     public func releaseAll() {
         rolling = nil
         _ = touch.cancel()
+        aim(0)
         hardwareKeys = [:]
         held = nil
         mouseButtons = 0

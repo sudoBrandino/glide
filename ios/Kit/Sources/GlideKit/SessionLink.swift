@@ -52,6 +52,8 @@ public struct LinkState: Equatable, Sendable {
     public var pairing: PairingPrompt?
     /// The host's key isn't the one it was paired with.
     public var keyChanged = false
+    /// Why there is no session. Stays through the attempts that follow, until one works.
+    public var trouble: Trouble?
     /// iOS keeps the app from the local network: only the user can change that, in Settings.
     public var localNetworkOff = false
     public var inputReaches = true
@@ -78,6 +80,27 @@ public struct LinkState: Equatable, Sendable {
     public init() {}
 
     public var name: String { hostName.isEmpty ? label : hostName }
+}
+
+/// The likely cause, as far as this device can tell.
+public enum Trouble: Equatable, Sendable {
+    /// Nothing answers at all.
+    case silent
+    /// The computer is there and refuses.
+    case refused
+    /// The computer takes the connection, but its Glide says nothing.
+    case mute
+    /// The other side ended a session.
+    case closed
+    /// This device has no network.
+    case offline
+    /// iOS keeps the app from the local network.
+    case keptOut
+    /// The key isn't the one it was paired with. The text has both.
+    case otherKey(String)
+    /// The user said that the digits differ.
+    case otherDigits
+    case other(String)
 }
 
 /// One session with one computer: connecting, pairing, the stream, reconnecting (PROTOCOL.md §1–3). It has no
@@ -258,7 +281,7 @@ public final class SessionLink: @unchecked Sendable {
     public func confirmPairing(_ ok: Bool) {
         queue.async {
             guard self.state.phase == .pairing, let p = self.state.pairing, !p.waiting else { return }
-            guard ok else { self.stop("Pairing cancelled on this \(self.setup.words.device).", last: .pairConfirm(false)); return }
+            guard ok else { self.stop("Pairing cancelled on this \(self.setup.words.device).", .otherDigits, last: .pairConfirm(false)); return }
             self.channel?.send(ClientMessage.pairConfirm(true).encoded)
             self.state.pairing?.waiting = true
             self.publish()
@@ -272,6 +295,7 @@ public final class SessionLink: @unchecked Sendable {
             self.store.update { _ = $0.forget(self.setup.target) }
             self.drop("pairing again")
             self.state.keyChanged = false
+            self.state.trouble = nil
             self.connect()
         }
     }
@@ -513,13 +537,23 @@ public final class SessionLink: @unchecked Sendable {
             case let .failed(e), let .waiting(e):
                 self.log("can't connect: \(e)")
                 self.state.localNetworkOff = Self.isKeptOut(conn)
-                guard !self.state.localNetworkOff else { self.failed(self.setup.words.localNetworkOff, retryAfter: 3); return }
-                self.failed("Nothing answers at \(target.display). " + self.setup.words.unreachable(target, type: self.state.host))
+                guard !self.state.localNetworkOff else { self.failed(self.setup.words.localNetworkOff, retryAfter: 3, .keptOut); return }
+                self.failed("Nothing answers at \(target.display). " + self.setup.words.unreachable(target, type: self.state.host), Self.isRefusal(e) ? .refused : .silent)
             default: break
             }
         }
-        arm(10) { "Nothing answers at \(target.display). " + $0.setup.words.unreachable(target, type: $0.state.host) }
+        arm(10, .silent) { "Nothing answers at \(target.display). " + $0.setup.words.unreachable(target, type: $0.state.host) }
         conn.start(queue: queue)
+    }
+
+    /// The computer answered, only not Glide.
+    private static func isRefusal(_ e: NWError) -> Bool {
+        guard case let .posix(code) = e else { return false }
+        #if canImport(Darwin)
+        return code == .ECONNREFUSED
+        #else
+        return code == ECONNREFUSED
+        #endif
     }
 
     private static func isKeptOut(_ c: NWConnection) -> Bool {
@@ -531,12 +565,12 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     /// Ends the attempt unless it gets further within `seconds`.
-    private func arm(_ seconds: TimeInterval, _ why: @escaping (SessionLink) -> String) {
+    private func arm(_ seconds: TimeInterval, _ trouble: Trouble? = nil, _ why: @escaping (SessionLink) -> String) {
         deadline?.cancel()
         let gen = generation
         deadline = after(seconds) { [weak self] in
             guard let self, gen == self.generation, self.state.phase != .streaming else { return }
-            self.failed(why(self))
+            self.failed(why(self), trouble)
         }
     }
 
@@ -598,7 +632,7 @@ public final class SessionLink: @unchecked Sendable {
         attach(ch, gen)
         state.phase = .handshaking
         publish()
-        arm(5) { "\($0.state.label) didn't answer in time." }
+        arm(5, .mute) { "\($0.state.label) didn't answer in time." }
         w.finish { [weak self] r in
             guard let self, gen == self.generation, self.state.phase == .handshaking else { return }
             self.shaken(r, ch)
@@ -662,7 +696,7 @@ public final class SessionLink: @unchecked Sendable {
         guard let ch = channel else { return }
         state.phase = .handshaking
         publish()
-        arm(5) { "\($0.state.label) didn't answer in time." }
+        arm(5, .mute) { "\($0.state.label) didn't answer in time." }
         guard let saved = try? store.load() else {
             // Without the pins there is no telling whether this is the paired computer.
             stop("The saved computers can't be read, so the connection can't be checked.")
@@ -682,11 +716,12 @@ public final class SessionLink: @unchecked Sendable {
             switch e {
             case let SecureChannel.ViewerFailure.hostKeyChanged(_, presented):
                 state.keyChanged = true
-                stop(setup.words.hostKeyChanged(state.label, presented: presented, type: state.host))
+                let text = setup.words.hostKeyChanged(state.label, presented: presented, type: state.host)
+                stop(text, .otherKey(text))
             case SecureChannel.ViewerFailure.hostPairingClosed:
                 failed(ViewerStatusText.pairingClosed(host: state.label, type: state.host), retryAfter: 3)
             case SecureChannel.ViewerFailure.hostIsV1:
-                failed("\(state.label) closed the connection without an answer. Is Glide running there?")
+                failed("\(state.label) closed the connection without an answer. Is Glide running there?", .refused)
             case let GlideHandshake.HandshakeError.status(version, status):
                 let text = ViewerStatusText.refused(status: status, version: version, host: state.label)
                 if status == GlideHandshake.statusUnsupportedVersion { stop(text) } else { failed(text, retryAfter: status == GlideHandshake.statusRateLimited ? 5 : nil) }
@@ -858,7 +893,7 @@ public final class SessionLink: @unchecked Sendable {
             state.phase = .authenticating
             state.overlay.busy(title: "Paired. Starting…")
             publish()
-            arm(5) { "\($0.state.label) didn't answer in time." }
+            arm(5, .mute) { "\($0.state.label) didn't answer in time." }
             hello(ch)
             return
         }
@@ -883,6 +918,7 @@ public final class SessionLink: @unchecked Sendable {
         state.hostName = CloudText.deviceName(name)
         state.video = cfg
         state.hasStreamed = true
+        state.trouble = nil
         state.inputReaches = true
         state.atDesktop = true
         state.overlay.streamStarted()
@@ -1006,7 +1042,7 @@ public final class SessionLink: @unchecked Sendable {
         // On a slow line the answers wait behind the video: what arrives is a sign of life, too.
         let quiet = silence.tick(now, received: [channel?.secondsSinceLastReceive, udp?.secondsSinceLastReceive].compactMap { $0 }.min())
         if silence.gone {
-            failed("\(state.name) stopped answering.")
+            failed("\(state.name) stopped answering.", .silent)
             return
         }
         let words = ConnectionSilence.text(after: quiet, on: state.host)
@@ -1039,18 +1075,18 @@ public final class SessionLink: @unchecked Sendable {
         log("closed (\(e.map { "\($0)" } ?? "by the other side")) while \(state.phase)")
         switch state.phase {
         case .stopped, .paused, .idle: break
-        case .streaming: failed("The connection was lost.")
+        case .streaming: failed("The connection was lost.", .closed)
         case .pairing: failed("Pairing failed: \(state.label) closed the connection.")
         default: failed("\(state.label) closed the connection.")
         }
     }
 
     /// This attempt or session is over; the next one follows by itself.
-    private func failed(_ why: String, retryAfter: TimeInterval? = nil) {
+    private func failed(_ why: String, retryAfter: TimeInterval? = nil, _ trouble: Trouble? = nil) {
         guard !over, state.phase != .stopped else { return }
         if way != nil, state.phase != .streaming { addressOnly = true }
         if race != nil, state.phase == .connecting || state.phase == .handshaking {
-            return addressFailed(why) { [weak self] in self?.failed(why, retryAfter: retryAfter) }
+            return addressFailed(why) { [weak self] in self?.failed(why, retryAfter: retryAfter, trouble) }
         }
         drop(why)
         guard visible else {
@@ -1061,6 +1097,7 @@ public final class SessionLink: @unchecked Sendable {
             return
         }
         let delay = retryAfter ?? backoff.next(), t = now
+        state.trouble = online ? trouble ?? .other(setup.words.fit(why)) : .offline
         state.phase = .idle
         state.overlay.retrying(title: SessionCardText.retrying(state.label, wasStreaming: state.hasStreamed), detail: online ? setup.words.fit(why) : setup.words.offline, until: t + delay, now: t)
         publish()
@@ -1073,8 +1110,9 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     /// Over until the user does something.
-    private func stop(_ why: String, last: ClientMessage? = nil) {
+    private func stop(_ why: String, _ trouble: Trouble? = nil, last: ClientMessage? = nil) {
         drop(why, last: last)
+        state.trouble = trouble ?? .other(setup.words.fit(why))
         state.phase = .stopped
         state.overlay.stopped(title: SessionCardText.stopped(state.label, wasStreaming: state.hasStreamed), detail: setup.words.fit(why))
         publish()

@@ -7,6 +7,8 @@ public enum TouchMode: String, CaseIterable, Codable, Sendable {
     case direct
     /// The whole screen is a trackpad for the pointer.
     case trackpad
+    /// A tap clicks where the finger is, a moving finger moves the pointer. Right after that, a tap clicks at the pointer.
+    case pointer
 }
 
 /// What to do on the other computer, or with the picture.
@@ -47,7 +49,7 @@ public struct TouchEngine: Sendable {
     static let slop: CGFloat = 9
     static let tapTime = 0.3
     static let holdTime = 0.45
-    /// Trackpad: after a tap the button stays down this long, so that a second touch can drag.
+    /// At the pointer: after a tap the button stays down this long, so that a second touch can drag.
     static let tapDragTime = 0.16
     /// How much the distance of two fingers changes until it is a pinch.
     static let pinchSlop: CGFloat = 14
@@ -79,6 +81,21 @@ public struct TouchEngine: Sendable {
     private var order: [Int] = []
     private var lastTime: TimeInterval = 0
     private var speed = SpeedMeter()
+    /// How long after moving the pointer a tap still belongs to it.
+    static let aimTime = 2.0
+    private var aimedUntil: TimeInterval?
+    /// This touch began while the pointer was aimed.
+    private var isAimed = false
+
+    /// What is clicked or dragged is under the finger, not at the pointer.
+    private var isAtFinger: Bool { mode == .direct || mode == .pointer && !isAimed }
+
+    /// A tap now clicks at the pointer, though another time it would click under the finger.
+    public func isAiming(_ now: TimeInterval) -> Bool {
+        guard mode == .pointer else { return false }
+        if case .moving = state { return true }
+        return isAimed && !points.isEmpty || aimedUntil.map { now < $0 } ?? false
+    }
 
     public init(mode: TouchMode) { self.mode = mode }
 
@@ -114,7 +131,10 @@ public struct TouchEngine: Sendable {
 
     public mutating func began(_ touches: [Touch], _ now: TimeInterval) -> [TouchAction] {
         var out = tick(now)
-        if points.isEmpty { out.append(.stopFling) }
+        if points.isEmpty {
+            out.append(.stopFling)
+            isAimed = isAiming(now)
+        }
         for t in touches {
             if t.kind == .pencil {
                 out += beganPencil(t)
@@ -180,7 +200,7 @@ public struct TouchEngine: Sendable {
         case let .held(id, start):
             guard let p = points[id], far(p, start) else { break }
             state = .dragging(id: id)
-            if mode == .direct { out.append(.pointTo(start)) }
+            if isAtFinger { out.append(.pointTo(start)) }
             out.append(.button(0, down: true))
             out += drag(from: start, to: p, dt)
         case let .dragging(id):
@@ -198,7 +218,7 @@ public struct TouchEngine: Sendable {
             } else if travel > Self.slop {
                 state = .scrolling(a, b)
                 speed.reset()
-                if mode == .direct { out.append(.pointTo(start)) }
+                if isAtFinger { out.append(.pointTo(start)) }
                 out += scroll(from: start, to: m, now)
             }
         case let .scrolling(a, b):
@@ -212,7 +232,11 @@ public struct TouchEngine: Sendable {
 
     public mutating func ended(_ ids: [Int], _ now: TimeInterval) -> [TouchAction] {
         var out = tick(now)
-        for id in ids where points[id] != nil { out += endedOne(id, now) }
+        for id in ids where points[id] != nil {
+            let wasMoving = if case .moving = state { true } else { false }
+            out += endedOne(id, now)
+            if points.isEmpty { aimedUntil = mode == .pointer && (isAimed || wasMoving) ? now + Self.aimTime : nil }
+        }
         return out
     }
 
@@ -234,7 +258,7 @@ public struct TouchEngine: Sendable {
             }
         case let .held(one, start) where one == id:
             state = .idle
-            if mode == .direct { out.append(.pointTo(start)) }
+            if isAtFinger { out.append(.pointTo(start)) }
             out += [.button(1, down: true), .button(1, down: false)]
         case let .dragging(one) where one == id:
             state = .idle
@@ -245,7 +269,7 @@ public struct TouchEngine: Sendable {
         case let .two(a, _, _, _, at):
             state = .over
             if now - at <= Self.tapTime {
-                if mode == .direct, let p = starts[a] { out.append(.pointTo(p)) }
+                if isAtFinger, let p = starts[a] { out.append(.pointTo(p)) }
                 out += [.button(1, down: true), .button(1, down: false)]
             }
         case .scrolling:
@@ -276,26 +300,27 @@ public struct TouchEngine: Sendable {
         points = [:]
         starts = [:]
         order = []
+        (aimedUntil, isAimed) = (nil, false)
         return pressing ? [.button(0, down: false)] : []
     }
 
     // MARK: Parts
 
     private mutating func tap(_ p: CGPoint, _ now: TimeInterval) -> [TouchAction] {
-        if mode == .direct { return [.pointTo(p), .button(0, down: true), .button(0, down: false)] }
+        if isAtFinger { return [.pointTo(p), .button(0, down: true), .button(0, down: false)] }
         state = .tapped(until: now + Self.tapDragTime)
         return [.button(0, down: true)]
     }
 
     private mutating func moveOne(from a: CGPoint, to b: CGPoint, _ dt: TimeInterval, _ now: TimeInterval) -> [TouchAction] {
         let dx = b.x - a.x, dy = b.y - a.y
-        if mode == .trackpad { return [.moveBy(dx: dx, dy: dy, seconds: dt)] }
+        if mode != .direct { return [.moveBy(dx: dx, dy: dy, seconds: dt)] }
         speed.add(dx, dy, now)
         return [zoomed ? .pan(dx: dx, dy: dy) : .scroll(dx: dx, dy: dy)]
     }
 
     private func drag(from a: CGPoint, to b: CGPoint, _ dt: TimeInterval) -> [TouchAction] {
-        mode == .direct ? [.pointTo(b)] : [.moveBy(dx: b.x - a.x, dy: b.y - a.y, seconds: dt)]
+        isAtFinger ? [.pointTo(b)] : [.moveBy(dx: b.x - a.x, dy: b.y - a.y, seconds: dt)]
     }
 
     private mutating func scroll(from a: CGPoint, to b: CGPoint, _ now: TimeInterval) -> [TouchAction] {

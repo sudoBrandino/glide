@@ -40,10 +40,10 @@ public struct DeviceWords: Equatable, Sendable {
     }
 
     /// The pairing prompt. A Linux computer asks for the digits; the others show them, too.
-    public func pairing(_ label: String, type: HostType) -> (title: String, hint: String, confirm: String) {
+    public func pairing(_ label: String, type: HostType) -> (title: String, yes: String, no: String) {
         type == .linux
-            ? ("Type this code on \(label)", "Confirm here when it was accepted there. If it wasn't, cancel: someone may be in between.", "The Code Was Accepted")
-            : ("Does \(label) show the same code?", "If the codes differ, cancel: someone may be in between.", "Codes Match")
+            ? ("Type these digits on \(label). Were they accepted?", "Yes, accepted", "No")
+            : ("Does \(label) show these digits?", "Yes, the same", "No")
     }
 
     /// How a computer is paired, above the field for its address.
