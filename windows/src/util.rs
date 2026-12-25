@@ -42,6 +42,10 @@ pub const TEST_HOOK_VARS: &[&str] = &[
     "GLIDE_TEST_PORTAL",
     "GLIDE_TEST_SEND_FILES",
     "GLIDE_SECKEY_CONFIRM",
+    "GLIDE_TEST_HELPER_ENDS",
+    "GLIDE_TEST_UPDATE_KEYS",
+    "GLIDE_TEST_UPDATE_NOW",
+    "GLIDE_TEST_UPDATE_URL",
 ];
 
 /// The value of test hook `name` (one of `TEST_HOOK_VARS`); always None without `test-hooks`.

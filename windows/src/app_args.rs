@@ -10,6 +10,7 @@
 //! | `Glide.exe --host-agent [host options]` | The host core (lets other computers control this one), headless, started by the app while the switch is on. |
 //! | `Glide.exe --viewer [glide-client options]` | The old glide-client command line (what `glide-client.exe` forwards). |
 //! | `Glide.exe --privacy-guard` | Locks this computer if the host dies while its screens are black, and ends a host that hangs then (`host::privacy`). |
+//! | `Glide.exe --finish-update` | The helper that installs an update, from the working folder (`win::update`). |
 //! | `Glide.exe --usb-setup …` | The elevated USB sharing step (one UAC prompt, `usb::setup`). |
 
 /// One saved computer per process: `--session ID`.
@@ -51,10 +52,16 @@ pub enum Role {
     /// Linux: `glide host …` (the arguments after `host`).
     #[cfg(target_os = "linux")]
     HostCommand(Vec<String>),
+    /// Linux: `glide update`, which says who updates it.
+    #[cfg(target_os = "linux")]
+    Update,
     /// All arguments, the flag included (what `win::usb_setup::setup_main` takes).
     UsbSetup(Vec<String>),
     /// The privacy screen's second process (`host::privacy`).
     PrivacyGuard,
+    /// The helper of an update (`win::update`), started by the app.
+    #[cfg(windows)]
+    FinishUpdate,
     /// Ask the running app whether any host or viewer session is live.
     Sessions,
     Version,
@@ -66,6 +73,7 @@ pub enum Role {
 pub const USAGE: &str = "usage: glide connect ADDRESS [options]
        glide forget ADDRESS
        glide host [on | off | pair | paired | unpair NAME|KEY]
+       glide update
        glide --host-agent [options]
        glide --viewer --bench [options]
        glide --version | --licenses
@@ -77,6 +85,7 @@ pub const USAGE: &str = "usage: glide connect ADDRESS [options]
     --no-tailscale  use the address as it is, not the computer's Tailscale address
   forget ADDRESS    unpair: the next connection to it pairs again
   host              let other computers control this one: show, turn on or off, pair (glide host --help)
+  update            how Glide gets a new version here
   --host-agent      the host itself, in this terminal instead of as a service
   --viewer --bench  measure decoding";
 
@@ -111,6 +120,8 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
         #[cfg(target_os = "linux")]
         "host" => return Ok(Role::HostCommand(argv[1..].to_vec())),
         #[cfg(target_os = "linux")]
+        "update" if argv.len() == 1 => return Ok(Role::Update),
+        #[cfg(target_os = "linux")]
         "connect" => return connect(&argv[1..]),
         #[cfg(target_os = "linux")]
         "forget" => {
@@ -120,6 +131,8 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
                 _ => Err("forget which computer? glide forget ADDRESS, as you connect to it".into()),
             }
         }
+        #[cfg(windows)]
+        crate::win::update::FINISH_FLAG if argv.len() == 1 => return Ok(Role::FinishUpdate),
         SESSIONS_FLAG if argv.len() == 1 => return Ok(Role::Sessions),
         SESSIONS_FLAG => return Err(format!("{SESSIONS_FLAG} takes no other options")),
         _ => {}
@@ -269,6 +282,8 @@ mod tests {
         assert!(role(&v(&["mac.local"])).is_err());
         #[cfg(target_os = "linux")]
         assert_eq!(role(&v(&["host", "on"])).unwrap(), Role::HostCommand(v(&["on"])));
+        #[cfg(target_os = "linux")]
+        assert_eq!((role(&v(&["update"])).unwrap(), role(&v(&["update", "now"])).is_err()), (Role::Update, true));
     }
 
     #[cfg(target_os = "linux")]

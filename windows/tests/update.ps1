@@ -1,0 +1,85 @@
+# CI: Glide updates itself on a real Windows (docs/design/UPDATES.md): the app fetches the signed list and
+# the download, the helper exchanges the files, and the new version has to prove itself. What goes
+# wrong on the way must leave a whole Glide that runs, can be reached and has the same settings: a
+# version that doesn't start, a killed helper, a computer switched off half way, a changed file or
+# list, an older list, a file in use, a full disk. An old version never takes the place of one that
+# somebody installed meanwhile, and a Glide without the project's keys asks nobody anything.
+#
+# One Glide.exe built with `test-hooks` plays all versions (update_files.py). It takes the keys made
+# here, which no released one can: tests/release-files.ps1 refuses such a build.
+#
+# For a throwaway Windows machine with Python and the package cryptography, run as administrator: it
+# adds a user without administrator rights, whose Glide it is, a firewall rule and a small disk.
+#
+#   update.ps1 -Exe path\to\Glide.exe
+param([Parameter(Mandatory)][string]$Exe)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$work = "$env:SystemDrive\glide-update-test"
+$web = 7462
+New-Item -ItemType Directory $work | Out-Null
+python (Join-Path $PSScriptRoot 'update_files.py') (Resolve-Path $Exe).Path "$work\feed"
+if ($LASTEXITCODE) { throw 'no releases to install' }
+Copy-Item (Join-Path $PSScriptRoot 'update-user.ps1'), (Join-Path $PSScriptRoot '..\..\install.ps1') $work
+icacls $work /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+
+# A disk of its own, to fill up.
+$letter = [string](@('R', 'S', 'T', 'V', 'W') | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1)
+$room = [int]((Get-Item $Exe).Length / 1MB) * 6 + 40
+@("create vdisk file=$work\small.vhd maximum=$room type=expandable", "select vdisk file=$work\small.vhd", 'attach vdisk', 'create partition primary',
+  'format fs=ntfs quick label=small', "assign letter=$letter") | Set-Content "$work\disk.txt" -Encoding ascii
+diskpart /s "$work\disk.txt" | Out-Null
+if (-not (Test-Path "${letter}:\")) { throw 'no small disk' }
+icacls "${letter}:\" /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+
+$secret = 'Gl1de!' + [guid]::NewGuid().ToString('N')
+if ($env:GITHUB_ACTIONS) { "::add-mask::$secret" }
+$password = ConvertTo-SecureString $secret -AsPlainText -Force
+New-LocalUser glideupdate -Password $password | Out-Null
+Add-LocalGroupMember -SID S-1-5-32-545 -Member glideupdate
+$as = [pscredential]::new('glideupdate', $password)
+$rule = @{ Name = 'glide-update-test'; DisplayName = 'Glide (update test)'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 7461
+           Program = "$env:SystemDrive\Users\glideupdate\AppData\Local\Programs\Glide\Glide.exe" }
+New-NetFirewallRule @rule | Out-Null
+$read = { $r = Get-NetFirewallRule -Name glide-update-test; "$($r.Enabled) $($r.Action) $($r.Profile) $(($r | Get-NetFirewallApplicationFilter).Program) $(($r | Get-NetFirewallPortFilter).LocalPort)" }
+$before = & $read
+
+$server = Start-Process python -ArgumentList '-m', 'http.server', $web, '--bind', '127.0.0.1', '--directory', "$work\feed" -PassThru -WindowStyle Hidden -RedirectStandardError "$work\web.txt"
+try {
+    $p = Start-Process powershell.exe -Credential $as -LoadUserProfile -WorkingDirectory $work -PassThru -RedirectStandardOutput "$work\out.txt" -RedirectStandardError "$work\err.txt" `
+        -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\update-user.ps1", '-Feed', "$work\feed", '-Web', $web, '-Small', "${letter}:", '-Asked', "$work\web.txt", '-Out', "$work\result.txt"
+    $null = $p.Handle
+    $end = (Get-Date).AddMinutes(22)
+    $shown = 0
+    do {
+        Start-Sleep 1
+        $done = $p.HasExited
+        $lines = @(Get-Content "$work\out.txt" -Encoding utf8 -ErrorAction SilentlyContinue)
+        $lines | Select-Object -Skip $shown
+        $shown = $lines.Count
+    } until ($done -or (Get-Date) -gt $end)
+    Get-Content "$work\err.txt"
+    if (-not $done) {
+        Get-ChildItem "$env:SystemDrive\Users\glideupdate\AppData\Local\Glide\*.log" | ForEach-Object { "---- $($_.Name)"; Get-Content $_ }
+        throw 'the test hung'
+    }
+} finally {
+    Get-Process Glide, powershell -IncludeUserName -ErrorAction SilentlyContinue | Where-Object UserName -like '*\glideupdate' | Stop-Process -Force -ErrorAction SilentlyContinue
+    $server | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+$after = & $read
+if ($after -ne $before) { throw "the firewall rule changed: $before -> $after" }
+'ok   the firewall rule as before'
+# As administrator it finishes nobody's update: this program could be anybody's.
+$admin = "$work\admin\.update\run"
+New-Item -ItemType Directory $admin | Out-Null
+Copy-Item (Resolve-Path $Exe).Path "$admin\Glide.exe"
+$env:GLIDE_TEST_UPDATE_KEYS = [IO.File]::ReadAllText("$work\feed\keys.txt")
+$env:GLIDE_NO_PARENT_CONSOLE = '1'
+$p = Start-Process "$admin\Glide.exe" -ArgumentList '--finish-update' -PassThru -Wait
+$log = Get-Content "$env:LOCALAPPDATA\Glide\update.log" -Raw
+if ($p.ExitCode -eq 0 -or $log -notmatch 'it runs as administrator') { throw "as administrator: $($p.ExitCode), $log" }
+'ok   nothing as administrator'
+$result = if (Test-Path "$work\result.txt") { Get-Content "$work\result.txt" -Raw } else { 'the test ended early' }
+if ($result.Trim() -ne 'all good') { throw $result }
+$result

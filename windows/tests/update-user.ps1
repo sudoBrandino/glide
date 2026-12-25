@@ -1,0 +1,372 @@
+# The part of update.ps1 that runs as the user whose Glide is updated, without administrator rights.
+# For Windows PowerShell 5.1 too.
+param([Parameter(Mandatory)][string]$Feed, [Parameter(Mandatory)][int]$Web, [Parameter(Mandatory)][string]$Small, [Parameter(Mandatory)][string]$Asked, [Parameter(Mandatory)][string]$Out)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+# Whatever the program that started this one had in its environment.
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$env:USERPROFILE = (Get-Item "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$me").GetValue('ProfileImagePath')
+$env:LOCALAPPDATA = "$env:USERPROFILE\AppData\Local"
+$env:APPDATA = "$env:USERPROFILE\AppData\Roaming"
+$env:TEMP = $env:TMP = "$env:LOCALAPPDATA\Temp"
+if ($PSVersionTable.PSVersion.Major -lt 6) { $env:PSModulePath = "$env:ProgramFiles\WindowsPowerShell\Modules;$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules" }
+# This account never signed in at a desktop, which is what makes this folder.
+[void][IO.Directory]::CreateDirectory("$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup")
+$dir = "$env:LOCALAPPDATA\Programs\Glide"
+$config = "$env:APPDATA\Glide"
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$once = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+$port = 7461
+$click = "$env:TEMP\glide-update-now"
+$env:GLIDE_TEST_UPDATE_KEYS = [IO.File]::ReadAllText("$Feed\keys.txt")
+$env:GLIDE_TEST_UPDATE_URL = "http://127.0.0.1:$Web/now"
+$env:GLIDE_TEST_UPDATE_NOW = $click
+$env:GLIDE_TEST_HELPER_ENDS = "$env:TEMP\glide-helper-ends"
+# It writes its logs, although a console starts it.
+$env:GLIDE_NO_PARENT_CONSOLE = '1'
+
+$problems = New-Object Collections.Generic.List[string]
+function Check([string]$What, $Good, $Detail = '') {
+    $Good = [bool]$Good
+    "$(if ($Good) { 'ok  ' } else { 'FAIL' }) $What$(if ($Detail -and -not $Good) { ": $(@($Detail) -join ' | ')" })"
+    if (-not $Good) { $problems.Add($What) }
+}
+function Wait-For([scriptblock]$What, [int]$Seconds = 30) {
+    $end = (Get-Date).AddSeconds($Seconds)
+    while (-not (& $What)) { if ((Get-Date) -gt $end) { return $false }; Start-Sleep -Milliseconds 100 }
+    $true
+}
+
+# ---- what is there ----
+
+function Read-Shared([string]$File) {
+    if (-not (Test-Path $File)) { return '' }
+    $s = New-Object IO.FileStream $File, 'Open', 'Read', 'ReadWrite, Delete'
+    try { (New-Object IO.StreamReader $s).ReadToEnd() } finally { $s.Dispose() }
+}
+function Read-Json([string]$File) { for ($i = 0; $i -lt 20; $i++) { try { return Read-Shared $File | ConvertFrom-Json } catch { Start-Sleep -Milliseconds 50 } } }
+function Read-Log { Read-Shared "$env:LOCALAPPDATA\Glide\app.log" }
+# Use both of these in @(): one process alone, or none, comes out without a list.
+function Get-Glide([string]$In = $dir) { @(Get-Process Glide, glide-client -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Split-Path $_.Path) -eq $In }) }
+function Get-Helper([string]$In = $dir) { @(Get-Process Glide -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$In\.update\run\Glide.exe" }) }
+function Get-Phase([string]$In = $dir) { $j = Read-Json "$In\.update\job.json"; if ($j) { $j.phase } }
+function Get-Version([string]$In = $dir) {
+    $b = [IO.File]::ReadAllBytes("$In\Glide.exe")
+    $end = [Text.Encoding]::ASCII.GetString($b, [Math]::Max(0, $b.Length - 200), [Math]::Min(200, $b.Length))
+    if ($end -match 'GLIDE-TEST-VERSION ([0-9.]+);') { $Matches[1] } else { 'none' }
+}
+function Test-Listens { try { $c = New-Object Net.Sockets.TcpClient; $c.Connect('127.0.0.1', $port); $c.Close(); $true } catch { $false } }
+function Get-Value([string]$Key, [string]$Name) { $k = Get-Item $Key -ErrorAction SilentlyContinue; if ($k) { $k.GetValue($Name) } }
+
+# Everything an update must leave as it is.
+function Get-Standing {
+    $h = Read-Json "$config\host.json"
+    [ordered]@{
+        'allow this computer to be controlled' = $h.allowControl
+        'paired computers' = ($h.pairedViewers | ForEach-Object { "$($_.name) $($_.key)" }) -join ', '
+        'port' = $h.port
+        'open at sign-in' = Get-Value $run 'Glide'
+        "this computer's key" = (Get-ChildItem $config -Filter '*identity*' | ForEach-Object { "$($_.Name) $((Get-FileHash $_.FullName).Hash)" }) -join ', '
+        'rights of the files' = ('Glide.exe', 'glide-client.exe', 'README.txt' | ForEach-Object { $a = Get-Acl "$dir\$_"; "$_ of $($a.Owner):"; $a.Access | ForEach-Object { "$($_.IdentityReference) $($_.AccessControlType) $($_.FileSystemRights) $($_.IsInherited)" } }) -join '; '
+        'names in the folder' = (Get-ChildItem $dir -Force | Where-Object Name -ne '.update' | ForEach-Object Name | Sort-Object) -join ', '
+    }
+}
+function Check-Standing([string]$When, [string]$Version) {
+    Check "${When}: Glide $Version is installed" ((Get-Version) -eq $Version) (Get-Version)
+    Check "${When}: all files are of $Version" ([IO.File]::ReadAllText("$dir\glide-client.exe") -eq "forwarder $Version")
+    Check "${When}: Glide runs" (Wait-For { @(Get-Glide).Count -gt 0 })
+    Check "${When}: the computer can be reached" (Wait-For { Test-Listens })
+    Check "${When}: the working folder is gone" (Wait-For { -not (Test-Path "$dir\.update") } 45) (Get-ChildItem "$dir\.update" -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
+    Check "${When}: nothing is left for the next sign-in" ($null -eq (Get-Value $once 'GlideUpdate'))
+    $now = Get-Standing
+    foreach ($k in $standing.Keys) { Check "${When}: $k as before" ($now[$k] -eq $standing[$k]) "$($standing[$k]) -> $($now[$k])" }
+}
+
+# ---- what is done ----
+
+function Publish([string]$Release) {
+    Remove-Item "$Feed\now\*" -Force
+    Copy-Item "$Feed\$Release\*" "$Feed\now"
+}
+$script:logged = 0
+function Install([string]$Release) {
+    ''
+    "---- $Release"
+    Publish $Release
+    $script:logged = (Read-Log).Length
+    [IO.File]::WriteAllText($click, '')
+    if (-not (Wait-For { -not (Test-Path $click) } 30)) { throw 'nobody took the click: Glide does not run' }
+}
+function Test-Logged([string]$Text, [int]$Seconds = 60) { Wait-For { $l = Read-Log; $l.Substring([Math]::Min($script:logged, $l.Length)).Contains($Text) } $Seconds }
+function Get-News { $m = Read-Json "$config\updates.json"; if ($m) { $m.news } }
+function Wait-Over([string]$Version, [int]$Seconds = 150) {
+    Check "the update to $Version is over" (Wait-For { $n = Get-News; $n -and $n.version -eq $Version } $Seconds) (Get-News)
+}
+function Start-Glide([string]$In = $dir) { Start-Process "$In\Glide.exe" -ArgumentList '--background' }
+function Stop-All { @(Get-Helper) + @(Get-Glide) | Stop-Process -Force -ErrorAction SilentlyContinue; [void](Wait-For { -not (Get-Helper) -and -not (Get-Glide) }) }
+# The computer was switched off and somebody signs in: Windows takes the RunOnce value away and starts
+# it, and then what the Run key has.
+function Restart-Computer-Pretended {
+    Stop-All
+    $commands = @(Get-Value $once 'GlideUpdate') + @(Get-Value $run 'Glide') | Where-Object { $_ }
+    Remove-ItemProperty $once GlideUpdate -ErrorAction SilentlyContinue
+    foreach ($c in $commands) {
+        if ($c -notmatch '^"([^"]+)"\s*(.*)$') { throw "not a command: $c" }
+        "starts: $c"
+        # A damaged program doesn't start, and the others still do.
+        try { if ($Matches[2]) { Start-Process $Matches[1] -ArgumentList $Matches[2] } else { Start-Process $Matches[1] } } catch { "     $_" }
+    }
+}
+
+try {
+    Check 'this runs without administrator rights' (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
+    New-Item -ItemType Directory $dir, $config, $env:TEMP, "$Feed\now" -Force | Out-Null
+    Copy-Item "$Feed\old\*" $dir
+    [IO.File]::WriteAllText("$config\host.json", (@{ allowControl = $true; port = $port; pairedViewers = @(@{ name = 'Laptop'; key = '1f' * 32; paired = '2027-01-01T00:00:00Z' }) } | ConvertTo-Json -Depth 4))
+    "     folder: $dir"
+    Start-Glide
+    Check 'the first Glide can be reached' (Wait-For { Test-Listens } 60)
+    if (-not (Get-Glide)) { throw 'Glide does not run' }
+    [void](Wait-For { Get-Value $run 'Glide' })
+    Start-Sleep 2
+    $standing = Get-Standing
+    $standing.GetEnumerator() | ForEach-Object { "     $($_.Key): $($_.Value)" }
+
+    Install 'good'
+    Wait-Over '90.1.0'
+    Check 'it went well' (-not (Get-News).why) (Get-News).why
+    Check-Standing 'updated' '90.1.0'
+
+    foreach ($bad in @{ r = 'changed-zip'; w = 'the download arrived damaged' }, @{ r = 'changed-list'; w = "the list of versions can't be used" }, @{ r = 'stranger'; w = "the list of versions can't be used" }) {
+        Install $bad.r
+        Check "$($bad.r) is refused" (Test-Logged $bad.w) 'nothing in the log'
+        Check-Standing $bad.r '90.1.0'
+    }
+
+    Install 'future'
+    Check 'a date in the future is refused' (Test-Logged 'its date is in the future') 'nothing in the log'
+    Install 'mistake'
+    Check 'a download that is not the signed one is refused' (Test-Logged 'the download arrived damaged') 'nothing in the log'
+    Install 'honest'
+    Check 'after that the same key has nothing newer' (Test-Logged 'out of date') 'nothing in the log'
+    Check-Standing 'signed by mistake' '90.1.0'
+
+    Install 'spare'
+    Wait-Over '90.2.0'
+    Check 'the spare key counts' (-not (Get-News).why) (Get-News).why
+    Check-Standing 'spare' '90.2.0'
+
+    # Somebody in between shows a list from before.
+    Install 'good'
+    Check 'the first key counts no more' (Test-Logged "it isn't signed by the Glide project") 'nothing in the log'
+    Install 'older'
+    Check 'an older list is refused' (Test-Logged 'out of date') 'nothing in the log'
+    Check-Standing 'older list' '90.2.0'
+
+    foreach ($bad in @{ r = 'ends-at-once'; v = '90.3.0' }, @{ r = 'not-a-program'; v = '90.3.1' }, @{ r = 'other-version'; v = '90.3.2' }) {
+        Install $bad.r
+        Wait-Over $bad.v
+        "     why: $((Get-News).why)"
+        Check "$($bad.r): the old version is back" ((Get-News).why)
+        Check-Standing $bad.r '90.2.0'
+    }
+
+    Install 'killed'
+    Check 'the helper proves the new version' (Wait-For { (Get-Phase) -eq 'proving' -and (Get-Helper) } 60) (Get-Phase)
+    Check 'the next sign-in would go on with it' ("$(Get-Value $once 'GlideUpdate')".Contains("$dir\.update\run\Glide.exe")) (Get-Value $once 'GlideUpdate')
+    $first = @(Get-Helper)[0].Id
+    Stop-Process -Id $first -Force
+    # And its program is damaged: only the old version's own is ever started.
+    [void](Wait-For { try { [IO.File]::WriteAllText("$dir\.update\run\Glide.exe", 'not the helper'); $true } catch { $false } } 4)
+    Check 'another helper goes on' (Wait-For { @(Get-Helper | Where-Object Id -ne $first).Count -gt 0 } 30)
+    Wait-Over '90.4.0'
+    Check 'it went well after that' (-not (Get-News).why) (Get-News).why
+    Check-Standing 'helper killed' '90.4.0'
+
+    Install 'restarted'
+    Check 'the new files are there' (Wait-For { (Get-Phase) -eq 'proving' } 60) (Get-Phase)
+    Restart-Computer-Pretended
+    # And once more, while the rest is being done.
+    Check 'the helper goes on after the restart' (Wait-For { Get-Helper } 30)
+    Check 'and would again' (Wait-For { "$(Get-Value $once 'GlideUpdate')".Contains("$dir\.update\run\Glide.exe") } 10) (Get-Value $once 'GlideUpdate')
+    Restart-Computer-Pretended
+    Wait-Over '90.5.0'
+    Check 'it went well after the restart' (-not (Get-News).why) (Get-News).why
+    Check-Standing 'restarted' '90.5.0'
+
+    # Switched off between two files: one is new, one is still the old one.
+    Install 'half'
+    [void](Wait-For { (Get-Phase) -eq 'proving' } 60)
+    Stop-All
+    Move-Item "$dir\glide-client.exe" "$dir\.update\new\glide-client.exe"
+    Copy-Item "$dir\.update\old\glide-client.exe" $dir
+    $job = "$dir\.update\job.json"
+    [IO.File]::WriteAllText($job, [IO.File]::ReadAllText($job).Replace('"proving"', '"swapping"'))
+    Restart-Computer-Pretended
+    Wait-Over '90.6.0'
+    "     why: $((Get-News).why)"
+    Check 'half an exchange is taken back' ((Get-News).why)
+    Check-Standing 'half' '90.5.0'
+
+    # The new Glide.exe is damaged while it has to prove itself: that is no version somebody installed.
+    Install 'spoiled'
+    [void](Wait-For { (Get-Phase) -eq 'proving' } 60)
+    Stop-All
+    $all = [IO.File]::ReadAllBytes("$dir\Glide.exe")
+    [IO.File]::WriteAllBytes("$dir\Glide.exe", $all[0..4095])
+    Restart-Computer-Pretended
+    Wait-Over '90.6.1'
+    "     why: $((Get-News).why)"
+    Check 'a damaged new version is taken back' ((Get-News).why)
+    Check-Standing 'damaged' '90.5.0'
+
+    # A file that changes after it was checked, before the exchange.
+    Install 'tampered'
+    [void](Wait-For { (Get-Phase) -eq 'proving' } 60)
+    Stop-All
+    foreach ($f in 'Glide.exe', 'glide-client.exe') {
+        Move-Item "$dir\$f" "$dir\.update\new\$f"
+        Copy-Item "$dir\.update\old\$f" $dir
+    }
+    Copy-Item "$dir\.update\old\README.txt" "$dir\.update\new\README.txt"
+    [IO.File]::WriteAllText($job, [IO.File]::ReadAllText($job).Replace('"proving"', '"ready"'))
+    [IO.File]::AppendAllText("$dir\.update\new\Glide.exe", 'x')
+    Start-Process "$dir\.update\run\Glide.exe" -ArgumentList '--finish-update'
+    Check 'a file that changed after the check is not installed' (Wait-For { (Read-Shared "$env:LOCALAPPDATA\Glide\update.log") -match 'not installed: .*changed in the meantime' }) 'nothing in the log'
+    Check-Standing 'tampered' '90.5.0'
+    Check 'nothing was exchanged, so nothing is said' ((Get-News).version -ne '90.7.0') (Get-News)
+
+    # Another program keeps a file open, so it can't be replaced.
+    $open = New-Object IO.FileStream "$dir\glide-client.exe", 'Open', 'Read', 'Read'
+    try {
+        Install 'in-use'
+        Wait-Over '90.8.0'
+        "     why: $((Get-News).why)"
+        Check 'a file in use: the old version is back' ((Get-News).why)
+    } finally { $open.Dispose() }
+    Check-Standing 'file in use' '90.5.0'
+
+    # The helper ends before it is ready: Glide must still be there.
+    [IO.File]::WriteAllText($env:GLIDE_TEST_HELPER_ENDS, '')
+    $before = @(Get-Glide | ForEach-Object Id)
+    Install 'silent-helper'
+    Check 'Glide notices that its helper ended' (Test-Logged 'its helper ended') 'nothing in the log'
+    Remove-Item $env:GLIDE_TEST_HELPER_ENDS
+    Check 'it did not leave' (@(Get-Glide | Where-Object { $before -contains $_.Id }).Count -eq $before.Count)
+    Check-Standing 'no helper' '90.5.0'
+
+    # The new version doesn't run, and another program holds an old file: not all of it can go back now.
+    Install 'held'
+    Check 'the new version is there' (Wait-For { (Get-Phase) -eq 'proving' } 60) (Get-Phase)
+    $open = New-Object IO.FileStream "$dir\.update\old\glide-client.exe", 'Open', 'Read', 'Read'
+    try {
+        Wait-Over '90.9.1'
+        Check 'it says that the old version is not back yet' ((Get-News).old -eq 'later') (Get-News)
+        Check 'the way back is still there' ((Get-Phase) -eq 'back' -and (Test-Path "$dir\.update\old\glide-client.exe")) (Get-Phase)
+        Check 'the next sign-in goes on' ("$(Get-Value $once 'GlideUpdate')".Contains("$dir\.update\run\Glide.exe")) (Get-Value $once 'GlideUpdate')
+    } finally { $open.Dispose() }
+    Restart-Computer-Pretended
+    Check 'after the restart it is back' (Wait-For { $n = Get-News; $n -and $n.version -eq '90.9.1' -and $n.old -eq 'back' } 90) (Get-News)
+    Check-Standing 'held' '90.5.0'
+
+    # The helper ends right after it has said that it is ready, when Glide is leaving: the next sign-in goes on.
+    Install 'cut-off'
+    Check 'the helper is ready and Glide leaves' (Test-Logged 'Glide closes for 90.9.2') 'nothing in the log'
+    Stop-All
+    "     phase: $(Get-Phase)"
+    Restart-Computer-Pretended
+    Check 'it is over' (Wait-For { -not (Test-Path "$dir\.update") } 150) (Get-Phase)
+    $now = Get-Version
+    Check 'the old or the new one is there' ($now -in '90.5.0', '90.9.2') $now
+    Check-Standing 'helper cut off' $now
+
+    # An update that was cut off, and then somebody copies another version over it.
+    Install 'left'
+    [void](Wait-For { (Get-Phase) -eq 'proving' } 60)
+    Stop-All
+    Expand-Archive "$Feed\by-hand\Glide-91.0.0-windows-x64.zip" $dir -Force
+    Restart-Computer-Pretended
+    Check-Standing 'installed by hand' '91.0.0'
+    Check 'it is nobody''s old version' ((Get-News).version -ne '90.9.3') (Get-News)
+
+    # The same with install.ps1, while a program runs where the helper is.
+    Install 'left-too'
+    [void](Wait-For { (Get-Phase) -eq 'proving' } 60)
+    Stop-All
+    $planted = "$env:TEMP\glide-left"
+    Copy-Item "$dir\.update" $planted -Recurse
+    $helper = "$dir\.update\run\Glide.exe"
+    $sleeper = "$env:TEMP\sleeper.exe"
+    Add-Type -TypeDefinition 'class Sleeper { static void Main() { System.Threading.Thread.Sleep(300000); } }' -OutputType ConsoleApplication -OutputAssembly $sleeper
+    Copy-Item $sleeper $helper -Force
+    $busy = Start-Process $helper -WindowStyle Hidden -PassThru
+    Check 'the next sign-in would go on' (Get-Value $once 'GlideUpdate')
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\install.ps1" -Zip "$Feed\by-installer\Glide-91.1.0-windows-x64.zip" -Yes -Force -NoLaunch | ForEach-Object { "     $_" }
+    Check 'install.ps1 went through' ($LASTEXITCODE -eq 0) $LASTEXITCODE
+    Check 'it installed where Glide is' ((Get-Version) -eq '91.1.0') (Get-Version)
+    Check 'it ended the program in the working folder' $busy.HasExited
+    Check 'it left nothing for the next sign-in' ($null -eq (Get-Value $once 'GlideUpdate')) (Get-Value $once 'GlideUpdate')
+    Check 'it removed the working folder' (-not (Test-Path "$dir\.update"))
+    Restart-Computer-Pretended
+    Check-Standing 'install.ps1' '91.1.0'
+
+    # A Glide without the project's keys: it asks nobody, and what looks like an update isn't touched.
+    ''
+    '---- no keys'
+    Stop-All
+    $keys = $env:GLIDE_TEST_UPDATE_KEYS
+    Remove-Item Env:GLIDE_TEST_UPDATE_KEYS
+    Copy-Item $planted "$dir\.update" -Recurse
+    Copy-Item $sleeper $helper -Force
+    $list = { (Get-ChildItem "$dir\.update" -Recurse -Force -File | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" }) -join "`n" }
+    $before = & $list
+    $questions = (Read-Shared $Asked).Length
+    $news = (Get-News).at
+    Start-Glide
+    Check 'it can be reached' (Wait-For { Test-Listens } 60)
+    [IO.File]::WriteAllText($click, '')
+    [void](Wait-For { -not (Test-Path $click) })
+    Start-Sleep 8
+    Check 'it asked nobody' ((Read-Shared $Asked).Length -eq $questions) (Read-Shared $Asked).Substring($questions)
+    Check 'it started no helper' (-not (Get-Helper))
+    Check 'it left the folder alone' ((& $list) -eq $before)
+    Check 'it says nothing about it' ((Get-News).at -eq $news) (Get-News)
+    Stop-All
+    $env:GLIDE_TEST_UPDATE_KEYS = $keys
+    Start-Glide
+    # With the keys it tidies up: another version has been installed since.
+    Check-Standing 'with the keys again' '91.1.0'
+
+    # On a small disk that is nearly full. The last one: "open at sign-in" goes to the other folder.
+    Stop-All
+    $dir = "$Small\Glide"
+    New-Item -ItemType Directory $dir | Out-Null
+    Copy-Item "$Feed\old\*" $dir
+    Start-Glide $dir
+    Check 'the Glide on the small disk can be reached' (Wait-For { Test-Listens } 60)
+    Start-Sleep 2
+    $standing = Get-Standing
+    $free = (New-Object IO.DriveInfo $Small).AvailableFreeSpace
+    $fill = New-Object IO.FileStream "$Small\full", 'Create'
+    $fill.SetLength([long]($free - 1.5 * (Get-Item "$dir\Glide.exe").Length))
+    $fill.Dispose()
+    $free = (New-Object IO.DriveInfo $Small).AvailableFreeSpace
+    Install 'no-room'
+    Check 'a full disk is noticed' (Test-Logged "can't put the new version next to this one") 'nothing in the log'
+    Check-Standing 'full disk' '90.0.0'
+    $left = (New-Object IO.DriveInfo $Small).AvailableFreeSpace
+    Check 'the space is given back' ([Math]::Abs($free - $left) -lt 1MB) "$free -> $left"
+} catch {
+    $problems.Add("$_")
+    "FAIL $_"
+    $_.ScriptStackTrace
+} finally {
+    Stop-All
+}
+if ($problems.Count) {
+    ''
+    '==== logs'
+    foreach ($l in 'app.log', 'update.log', 'host.log') { "---- $l"; Read-Shared "$env:LOCALAPPDATA\Glide\$l" }
+    Get-ChildItem $dir -Recurse -Force | ForEach-Object { "$($_.FullName) $(if (-not $_.PSIsContainer) { $_.Length })" }
+}
+[IO.File]::WriteAllText($Out, $(if ($problems.Count) { "$($problems.Count) problems:`n" + ($problems -join "`n") } else { 'all good' }))

@@ -7,6 +7,7 @@ use super::surface::keyboard_used;
 use super::theme::{Palette, Type, H_CONTROL, R_CARD, R_CONTROL};
 use super::widgets::{self as w, Ask, Button, Field as TextField, Kind, MenuItem, MenuResult};
 use crate::connections::{Draft, Field, Row, MAX_NAME};
+use crate::update::shown::{Do, Shown};
 use egui::accesskit::Role;
 use egui::{pos2, vec2, Align2, Color32, Context, Event, EventFilter, Id, Key, Modifiers, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo};
 
@@ -36,6 +37,8 @@ pub enum Action {
     ThisComputer,
     Settings,
     Organization,
+    /// About updates.
+    Update(Do),
     Close,
 }
 
@@ -71,6 +74,8 @@ pub struct Facts {
     pub opening: Vec<String>,
     /// The groups in use, for the form.
     pub groups: Vec<String>,
+    /// The app: something about updates.
+    pub update: Option<Shown>,
 }
 
 enum Sheet {
@@ -458,13 +463,20 @@ impl Computers {
                 }
             }
         }
+        // Something about updates, above everything else.
+        let mut below = area.top() + 88.0;
+        if let Some(s) = &self.facts.update {
+            let (h, chosen) = super::updates::banner(ui, id("update"), pos2(left, below + 4.0), width, s);
+            out.extend(chosen.map(Action::Update));
+            below += h + 12.0;
+        }
         if nothing {
-            self.first(ui, Rect::from_min_max(pos2(left, area.top() + 88.0), pos2(right, area.bottom())), out);
+            self.first(ui, Rect::from_min_max(pos2(left, below), pos2(right, area.bottom())), out);
             return;
         }
 
         // Search and favorites.
-        let y = area.top() + 96.0;
+        let y = below + 8.0;
         let chip = "Favorites";
         let chip_w = 40.0 + w::line(ui.painter(), chip, Type::Label, c.text, 200.0).size().x + 14.0;
         let field = Rect::from_min_max(pos2(left, y), pos2(right - chip_w - 8.0, y + H_CONTROL));
@@ -1157,6 +1169,10 @@ mod tests {
         ]
     }
 
+    fn updates() -> Vec<(&'static str, Shown)> {
+        crate::update::shown::tests::moments().into_iter().filter_map(|(name, _, banner)| Some((name, banner?))).collect()
+    }
+
     fn facts() -> Facts {
         Facts { app: true, sharing: ("This PC can be controlled".into(), Tone::Good), pairing_allowed: true, groups: vec!["Office".into(), "Home".into()], ..Default::default() }
     }
@@ -1240,6 +1256,16 @@ mod tests {
                 let mut v = Computers::new(facts());
                 v.set_rows(vec![], None);
                 show("first", size, v, vec![]);
+                for (what, update) in updates() {
+                    let mut v = view();
+                    v.facts.update = Some(update.clone());
+                    show(&format!("update-{what}"), size, v, vec![]);
+                    if what == "new" {
+                        let mut v = Computers::new(facts());
+                        v.facts.update = Some(update);
+                        show("update-first", (640.0, 480.0), v, vec![]);
+                    }
+                }
                 let mut v = view();
                 v.search = "nothing like it".into();
                 v.set_rows(vec![], None);
@@ -1342,6 +1368,29 @@ mod tests {
         assert_eq!(aside(&r, true, true).0, "Window open");
         assert_eq!(aside(&r, false, false).0, "In use now");
         assert_eq!(aside(&Row { active: false, online: Some(false), ..r }, false, true).0, "Offline");
+    }
+
+    #[test]
+    fn updates_have_their_buttons() {
+        let mut w = Window::new(DARK, (960.0, 640.0), 1.0);
+        let mut v = view();
+        v.facts.update = updates().into_iter().find(|(n, _)| *n == "new").map(|(_, b)| b);
+        let mut chosen = Vec::new();
+        for _ in 0..30 {
+            press(&mut w, &mut v, vec![key(Key::Tab, Modifiers::NONE)]);
+            let mut now = None;
+            w.frame(0.05, Vec::new(), |ui| {
+                v.ui(ui);
+                now = ui.memory(|m| m.focused());
+            });
+            let at = w.place(now.expect("something has the focus")).center();
+            if at.x > SIDE && (90.0..170.0).contains(&at.y) {
+                chosen.extend(press(&mut w, &mut v, vec![key(Key::Space, Modifiers::NONE)]));
+            }
+        }
+        for d in [Do::Install, Do::Whatsnew, Do::Later] {
+            assert!(chosen.contains(&Action::Update(d)), "{d:?} with the keyboard");
+        }
     }
 
     #[test]

@@ -158,6 +158,89 @@ pub const HOST_ACCESS_INPUT: u8 = 2;
 /// Host → viewer (§3.8): `u8 type` (`HostType`), to every viewer.
 pub const MSG_HOST_TYPE: u8 = 0x47;
 
+/// Host → viewer (§3.11): `u8 how` ([`Updates`]), `str version`.
+pub const MSG_HOST_APP: u8 = 0x49;
+/// Viewer → host (§3.11): install the newest Glide on yourself. Only after `HostApp`.
+pub const MSG_UPDATE_HOST: u8 = 0x49;
+/// Host → viewer (§3.11): `u8 state` ([`UpdateStep`]), `u8 percent`, `str version`.
+pub const MSG_UPDATE_STATE: u8 = 0x4A;
+
+/// Who updates a computer's Glide (§3.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Updates {
+    /// Glide, also when a viewer asks.
+    Itself = 1,
+    Homebrew = 2,
+    Store = 3,
+    Organization = 4,
+    Packages = 5,
+    ByHand = 6,
+    /// Glide, but not when a viewer asks.
+    NotFromViewers = 7,
+}
+
+impl Updates {
+    pub fn from_wire(v: u8) -> Updates {
+        use Updates::*;
+        [Itself, Homebrew, Store, Organization, Packages, NotFromViewers].into_iter().find(|u| *u as u8 == v).unwrap_or(ByHand)
+    }
+}
+
+/// How an update of the host goes (§3.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStep {
+    Looking,
+    Downloading,
+    Restarting,
+    /// Nothing newer exists.
+    Current,
+    /// Couldn't find out.
+    Unchecked,
+    BadDownload,
+    InUse,
+    Refused,
+    NoRoom,
+    /// The last update went back to the old version.
+    WentBack,
+    /// A step or an end without an update that this version doesn't know.
+    OtherStep,
+    OtherEnd,
+}
+
+impl UpdateStep {
+    const WIRE: [(UpdateStep, u8); 10] = [
+        (UpdateStep::Looking, 1),
+        (UpdateStep::Downloading, 2),
+        (UpdateStep::Restarting, 3),
+        (UpdateStep::Current, 4),
+        (UpdateStep::Unchecked, 16),
+        (UpdateStep::BadDownload, 17),
+        (UpdateStep::InUse, 18),
+        (UpdateStep::Refused, 19),
+        (UpdateStep::NoRoom, 20),
+        (UpdateStep::WentBack, 21),
+    ];
+
+    pub fn from_wire(v: u8) -> UpdateStep {
+        Self::WIRE.iter().find(|(_, w)| *w == v).map_or(if v < 16 { UpdateStep::OtherStep } else { UpdateStep::OtherEnd }, |(s, _)| *s)
+    }
+
+    pub fn wire(self) -> u8 {
+        match self {
+            UpdateStep::OtherStep => 15,
+            UpdateStep::OtherEnd => 255,
+            s => Self::WIRE.iter().find(|(w, _)| *w == s).map_or(255, |(_, w)| *w),
+        }
+    }
+
+    /// Over, without an update.
+    pub fn failed(self) -> bool {
+        self.wire() >= 16
+    }
+}
+
 /// What kind of computer the host is (§3.8): for wording and for choosing what to offer. What it can
 /// do is told by its capability messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1016,6 +1099,7 @@ pub enum ClientMsg {
     SetDisplayPreference { mode: u8 },
     /// Stream Mac display `display_id` (0 = the host's default), §3.5.
     SelectDisplay { display_id: u32 },
+    UpdateHost,
     /// §3.6: scroll in notches (like MouseWheel) with its source (`SCROLL_PRECISE`).
     Scroll { flags: u8, dx: f32, dy: f32 },
     /// Security keys (§7): `SkEnable`, `SkData`, `SkAck`, `SkClose`.
@@ -1170,6 +1254,15 @@ pub enum HostMsg {
     HostType(HostType),
     /// §3.9: where this host can be reached from anywhere.
     AwayServer(AwayServer),
+    HostApp {
+        updates: Updates,
+        version: String,
+    },
+    UpdateState {
+        step: UpdateStep,
+        percent: u8,
+        version: String,
+    },
     /// Security keys (§7): `SkCaps`, `SkOpen`, `SkData`, `SkAck`, `SkClose`. A §7 message too
     /// short for its fields decodes as `Unknown` (dropped, the session stays up, §7.7).
     Sk(crate::seckey::SkMsg),
@@ -1426,6 +1519,7 @@ impl ClientMsg {
                 .finish(),
             ClientMsg::SetDisplayPreference { mode } => Writer::new(MSG_SET_DISPLAY_PREFERENCE).u8(*mode).finish(),
             ClientMsg::SelectDisplay { display_id } => Writer::new(MSG_SELECT_DISPLAY).u32(*display_id).finish(),
+            ClientMsg::UpdateHost => vec![MSG_UPDATE_HOST],
             ClientMsg::Sk(m) => m.encode(),
             ClientMsg::Usb(m) => m.encode(),
             ClientMsg::Sound(m) => m.encode(),
@@ -1500,6 +1594,7 @@ impl ClientMsg {
             }),
             MSG_SET_DISPLAY_PREFERENCE => ClientMsg::SetDisplayPreference { mode: r.u8()? },
             MSG_SELECT_DISPLAY => ClientMsg::SelectDisplay { display_id: r.u32()? },
+            MSG_UPDATE_HOST => ClientMsg::UpdateHost,
             MSG_SCROLL => ClientMsg::Scroll { flags: r.u8()?, dx: r.f32()?, dy: r.f32()? },
             MSG_MOUSE_DELTA => ClientMsg::MouseDelta { dx: r.u16()? as i16, dy: r.u16()? as i16 },
             MSG_KEY_EXTRA => match r.u8()? {
@@ -1616,6 +1711,8 @@ impl HostMsg {
             MSG_POWER_RESULT => HostMsg::PowerResult { action: r.u8()?, status: r.u8()? },
             MSG_PRIVACY_STATE => HostMsg::PrivacyState { on: r.u8()? != 0, reason: r.u8()? },
             t @ MSG_AWAY_SERVER => AwayServer::read(&mut r).map_or(HostMsg::Unknown { msg_type: t }, HostMsg::AwayServer),
+            MSG_HOST_APP => HostMsg::HostApp { updates: Updates::from_wire(r.u8()?), version: r.str()? },
+            MSG_UPDATE_STATE => HostMsg::UpdateState { step: UpdateStep::from_wire(r.u8()?), percent: r.u8()?.min(100), version: r.str()? },
             t if crate::seckey::SkMsg::is_sk_type(t) => match crate::seckey::SkMsg::decode(buf) {
                 Ok(m) => HostMsg::Sk(m),
                 Err(_) => HostMsg::Unknown { msg_type: t }, // malformed: dropped (§7.7)
@@ -1734,6 +1831,8 @@ impl HostMsg {
             HostMsg::HostState { screen, access } => vec![MSG_HOST_STATE, *screen, *access],
             HostMsg::HostType(t) => vec![MSG_HOST_TYPE, t.wire()],
             HostMsg::AwayServer(a) => a.encode(),
+            HostMsg::HostApp { updates, version } => Writer::new(MSG_HOST_APP).u8(*updates as u8).str(version).finish(),
+            HostMsg::UpdateState { step, percent, version } => Writer::new(MSG_UPDATE_STATE).u8(step.wire()).u8(*percent).str(version).finish(),
             HostMsg::Sk(m) => m.encode(),
             HostMsg::Usb(m) => m.encode(),
             HostMsg::PowerCaps(c) => c.encode(),
@@ -2380,5 +2479,45 @@ mod tests {
         // Debug never prints content.
         let dbg = format!("{:?}", ClipboardData { seq: 1, text: Some("hunter2".into()), png: None });
         assert!(!dbg.contains("hunter2") && dbg.contains("text 7 bytes"));
+    }
+
+    /// §3.11, with the messages of docs/update-vectors.json.
+    #[test]
+    fn update_messages() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../docs/update-vectors.json")).unwrap();
+        let mut n = 0;
+        for m in v["messages"].as_array().unwrap() {
+            let (name, b) = (m["name"].as_str().unwrap(), crate::util::unhex(m["hex"].as_str().unwrap()));
+            let state = |step, percent, version: &str| HostMsg::UpdateState { step, percent, version: version.into() };
+            let want = match name {
+                "UpdateHost" => {
+                    assert_eq!(ClientMsg::UpdateHost.encode(), b);
+                    assert!(matches!(ClientMsg::decode(&b), Ok(ClientMsg::UpdateHost)));
+                    n += 1;
+                    continue;
+                }
+                "HostAppItself" => HostMsg::HostApp { updates: Updates::Itself, version: "1.2.3".into() },
+                "HostAppStore" => HostMsg::HostApp { updates: Updates::Store, version: "1.0.0-rc.1".into() },
+                "UpdateStateLooking" => state(UpdateStep::Looking, 0, ""),
+                "UpdateStateDownloading" => state(UpdateStep::Downloading, 40, "1.3.0"),
+                "UpdateStateInUse" => state(UpdateStep::InUse, 0, "1.3.0"),
+                other => panic!("{other}"),
+            };
+            let got = HostMsg::decode(b.clone()).unwrap();
+            assert_eq!(got, want, "{name}");
+            assert_eq!(got.encode(), b, "{name}");
+            for cut in 1..b.len() {
+                assert!(HostMsg::decode(b[..cut].to_vec()).is_err(), "{name} cut at {cut}");
+            }
+            n += 1;
+        }
+        assert_eq!(n, 6);
+        // What a later version may add.
+        for (byte, how) in [(1, Updates::Itself), (6, Updates::ByHand), (7, Updates::NotFromViewers), (0, Updates::ByHand), (200, Updates::ByHand)] {
+            assert_eq!(Updates::from_wire(byte), how);
+        }
+        assert_eq!((UpdateStep::from_wire(9), UpdateStep::from_wire(99)), (UpdateStep::OtherStep, UpdateStep::OtherEnd));
+        assert!(!UpdateStep::OtherStep.failed() && UpdateStep::OtherEnd.failed() && !UpdateStep::Current.failed());
+        assert_eq!(HostMsg::decode([&[MSG_UPDATE_STATE, 2, 255, 0, 0][..], b"later"].concat()).unwrap(), HostMsg::UpdateState { step: UpdateStep::Downloading, percent: 100, version: String::new() });
     }
 }

@@ -7,6 +7,7 @@ use super::icons::{self, Icon};
 use super::theme::{Palette, Type, H_CONTROL, R_CARD};
 use super::widgets::{self as w, Ask, Button, Field as TextField, Kind};
 use crate::settings::{mode_help, ADDON_HELP, mode_label, stream_resolution_help, Draft, Field, PairedRow, MODES};
+use crate::update::shown::{Card as UpdateCard, Do, DAILY, FROM_VIEWERS};
 use crate::view_size::StreamResolution;
 use egui::accesskit::Role;
 use egui::{pos2, vec2, Align2, Color32, Context, Id, Key, Modifiers, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo};
@@ -94,6 +95,8 @@ pub enum Action {
     AllowSecure,
     /// End that for a computer (after asking): its key.
     RemoveSecure(String),
+    /// About updates.
+    Update(Do),
     Close,
 }
 
@@ -221,6 +224,8 @@ pub struct Host {
     pub files_open: Vec<(u64, String)>,
     /// None: not shown (nothing listens).
     pub firewall: Option<Firewall>,
+    /// Paired computers may update Glide here. None: Glide doesn't update itself.
+    pub updates: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -245,6 +250,8 @@ pub struct Facts {
     pub in_use: Vec<String>,
     /// Good to know under the sound switch.
     pub audio_note: String,
+    /// The app: updates.
+    pub updates: Option<UpdateCard>,
 }
 
 pub struct Settings {
@@ -639,6 +646,15 @@ impl Settings {
         }
         card.end();
 
+        if let Some(mut on) = h.updates {
+            p.title("Updates");
+            let mut card = Card::new(p);
+            if card.switch("from-viewers", "Let paired computers update Glide here", FROM_VIEWERS, &mut on, true) {
+                out.push(Action::Update(Do::FromViewers(on)));
+            }
+            card.end();
+        }
+
         if let Some(f) = &h.firewall {
             p.title("Windows Firewall");
             let mut card = Card::new(p);
@@ -713,6 +729,26 @@ impl Settings {
         card.end();
         if before != self.draft.values {
             out.push(Action::Save);
+        }
+        if let Some(u) = self.facts.updates.clone() {
+            p.title("Updates");
+            let mut card = Card::new(p);
+            card.row(20.0, |ui, r| {
+                let (h, chosen) = super::updates::show(ui, id("update"), r.min, r.width(), &u.state);
+                out.extend(chosen.map(Action::Update));
+                h
+            });
+            if let Some((title, notes)) = &u.notes {
+                card.line();
+                card.row(20.0, |ui, r| super::updates::notes(ui, id("update-notes"), r.min, r.width(), title, notes));
+            }
+            if let Some(mut on) = u.daily {
+                card.line();
+                if card.switch("daily", "Look for new versions once a day", DAILY, &mut on, true) {
+                    out.push(Action::Update(Do::Daily(on)));
+                }
+            }
+            card.end();
         }
     }
 
@@ -1183,6 +1219,37 @@ mod tests {
         out
     }
 
+    #[test]
+    fn updates_have_their_switches() {
+        let mut w = Window::new(DARK, (880.0, 1400.0), 1.0);
+        let mut v = view(Place::General);
+        v.facts.updates = crate::update::shown::tests::moments().into_iter().find(|(n, ..)| *n == "new").map(|(_, card, _)| card);
+        let on_the_way = |w: &mut Window, v: &mut Settings| {
+            let mut out = Vec::new();
+            for _ in 0..40 {
+                press(w, v, Key::Tab, Modifiers::NONE);
+                let mut now = None;
+                w.frame(0.05, Vec::new(), |ui| {
+                    v.ui(ui);
+                    now = ui.memory(|m| m.focused());
+                });
+                // Not the other places, and nothing that asks a question first.
+                if now.is_none_or(|n| w.place(n).left() < SIDE || (v.place == Place::ThisComputer && n != id("from-viewers"))) {
+                    continue;
+                }
+                out.extend(press(w, v, Key::Space, Modifiers::NONE).into_iter().filter(|a| matches!(a, Action::Update(_))));
+            }
+            out
+        };
+        let all = on_the_way(&mut w, &mut v);
+        assert!(all.contains(&Action::Update(Do::Install)) && all.contains(&Action::Update(Do::Daily(false))), "{all:?}");
+        let mut v = view(Place::ThisComputer);
+        assert_eq!(on_the_way(&mut w, &mut v), [], "not where Glide doesn't update itself");
+        let mut v = view(Place::ThisComputer);
+        v.facts.host.as_mut().unwrap().updates = Some(true);
+        assert!(on_the_way(&mut w, &mut v).contains(&Action::Update(Do::FromViewers(false))));
+    }
+
     /// Pictures of every place, to look at (`GLIDE_UI_SHOTS`).
     #[test]
     fn pictures() {
@@ -1208,6 +1275,11 @@ mod tests {
                     (v.facts.has444, v.facts.addon_missing) = (false, true);
                     show("addon", size, v);
                     show("advanced", (880.0, 1240.0), view(Place::Advanced));
+                    for (what, card, _) in crate::update::shown::tests::moments() {
+                        let mut v = view(Place::General);
+                        v.facts.updates = Some(card);
+                        show(&format!("update-{what}"), (880.0, 1000.0), v);
+                    }
                     let mut v = view(Place::Advanced);
                     v.draft.listen_port = "99999".into();
                     v.refused(Field::ListenPort, "The port must be a number from 1 to 65535 (Glide uses 7420).".into());
@@ -1236,6 +1308,7 @@ mod tests {
                     h.pairing_left = Some(95);
                     h.pairing_note = "Open Glide on the other computer, choose this PC, then type the code it shows here.".into();
                     h.firewall = Some(Firewall { text: "Windows Firewall keeps other computers out. Repair allows Glide on private networks.".into(), tone: Tone::Attention, can_repair: true, ..Default::default() });
+                    h.updates = Some(true);
                     v.say("Saved. Computers you connect to from now on use it.".into(), false);
                     show("pairing", size, v);
                     for (what, secure) in [

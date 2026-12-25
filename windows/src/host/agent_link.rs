@@ -26,6 +26,8 @@ pub struct Handlers {
     pub end_cloud_session: Box<dyn Fn() + Send + Sync>,
     /// End a connection that is only for files, by its number.
     pub end_files: Box<dyn Fn(u64) + Send + Sync>,
+    /// How an update of this computer goes (step, percent, version).
+    pub update_state: Box<dyn Fn(crate::protocol::UpdateStep, u8, &str) + Send + Sync>,
     /// Stop serving and exit.
     pub quit: Box<dyn Fn() + Send + Sync>,
     pub status: Box<dyn Fn() -> AgentStatus + Send + Sync>,
@@ -126,6 +128,7 @@ impl AppLink {
                 (h.end_files)(id);
                 self.push_status(true);
             }
+            Msg::UpdateState { step, percent, version } => (h.update_state)(step, percent, &version),
             Msg::Quit {} => (h.quit)(),
             other => log(&format!("app link: ignored {other:?}")),
         }
@@ -143,6 +146,13 @@ impl AppLink {
 
     pub fn connected(&self) -> bool {
         self.conn().is_some()
+    }
+
+    /// The viewer `by` wants Glide updated. False: no app to do it.
+    pub fn ask_update(&self, by: &str, key: &str) -> bool {
+        // As it is shown: one line, and not longer than the app takes.
+        let by = crate::host::trust::display_name(by);
+        self.conn().is_some_and(|c| c.send(&Msg::UpdateAsked { by, key: key.into() }).is_ok())
     }
 
     /// Sends the status if it changed (or `force`).

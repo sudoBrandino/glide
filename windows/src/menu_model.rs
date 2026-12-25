@@ -6,6 +6,17 @@ use crate::power::Action;
 use crate::protocol::{HostType, Mode, DISPLAY_PREF_AUTOMATIC, DISPLAY_PREF_CRISP, DISPLAY_PREF_MANUAL, DISPLAY_PREF_RETINA, DISPLAY_PREF_SMOOTH};
 use crate::view_size::StreamResolution;
 
+/// The Glide on the other computer, if it is older (`viewer::host_app`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostUpdate {
+    /// From this version.
+    Offer(String),
+    /// Under way.
+    Busy(String),
+    /// Something else updates it there.
+    Info(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Cmd {
     ModeFast,
@@ -92,10 +103,12 @@ pub enum Cmd {
     TogglePrivacy,
     /// This computer's microphone, for programs on the host, in this session (PROTOCOL.md §14).
     ToggleMicrophone,
+    /// A newer Glide on the other computer (PROTOCOL.md §3.11).
+    UpdateHost,
 }
 
 // New commands go at the end: ids are positions in this list.
-const ALL: [Cmd; 55] = [
+const ALL: [Cmd; 56] = [
     Cmd::ModeFast,
     Cmd::ModeHybrid,
     Cmd::ModeSharp,
@@ -151,6 +164,7 @@ const ALL: [Cmd; 55] = [
     Cmd::PowerShutDown,
     Cmd::TogglePrivacy,
     Cmd::ToggleMicrophone,
+    Cmd::UpdateHost,
 ];
 
 /// Menu ids: 0x2000 + 16·index. Low nibble zero and below 0xF000, so the same ids work as
@@ -359,6 +373,8 @@ pub struct MenuState {
     pub usb: Option<UsbMenu>,
     /// Power commands and the privacy screen; None = the connected host offers neither.
     pub power: Option<PowerMenu>,
+    /// The Glide on the other computer is older, or is being updated.
+    pub host_update: Option<HostUpdate>,
 }
 
 /// What the connected host offers (PROTOCOL.md §12).
@@ -616,10 +632,27 @@ pub fn build(s: &MenuState) -> Vec<Item> {
     ]);
     let mut v = vec![
         Item::Info(if live { format!("Connected to {}", s.host_name) } else if s.paused { "Disconnected".into() } else { "Not connected".into() }),
+    ];
+    match s.host_update.as_ref().filter(|_| live) {
+        // Opening the submenu and choosing there is the question and the answer.
+        Some(HostUpdate::Offer(version)) => v.push(Item::Sub {
+            label: "Update &Glide there".into(),
+            enabled: true,
+            items: vec![
+                Item::Info(format!("It has {version}. A newer one is out.")),
+                Item::Info("The connection closes for a moment and comes back by itself.".into()),
+                Item::Separator,
+                cmd(Cmd::UpdateHost, "&Update now", false, true),
+            ],
+        }),
+        Some(HostUpdate::Busy(text) | HostUpdate::Info(text)) => v.push(Item::Info(text.clone())),
+        None => {}
+    }
+    v.extend([
         Item::Separator,
         display_picker(s),
         Item::Sub { label: "&Picture".into(), enabled: true, items: picture },
-    ];
+    ]);
     if mac {
         v.push(Item::Sub { label: "Mac displa&y mode".into(), enabled: true, items: display });
         v.push(Item::Sub { label: "Send to &Mac".into(), enabled: live, items: send });
@@ -782,6 +815,22 @@ mod tests {
         assert_eq!(Cmd::from_id(ID_BASE + 1), None);
         assert_eq!(Cmd::from_id(0xF100), None);
         assert_eq!(Cmd::from_id(0), None);
+    }
+
+    #[test]
+    fn an_older_glide_there() {
+        let mut s = MenuState { host_name: "Studio".into(), connected: true, host_update: Some(HostUpdate::Offer("1.1.0".into())), ..Default::default() };
+        assert!(to_text(&build(&s)).starts_with("— Connected to Studio\nUpdate Glide there ▸\n  — It has 1.1.0. A newer one is out.\n"), "{}", to_text(&build(&s)));
+        assert_eq!(state(&build(&s), Cmd::UpdateHost), (false, true));
+        s.connected = false;
+        assert!(find(&build(&s), Cmd::UpdateHost).is_none());
+        s.connected = true;
+        for h in [HostUpdate::Busy("Updating".into()), HostUpdate::Info("Updating".into())] {
+            s.host_update = Some(h);
+            assert!(find(&build(&s), Cmd::UpdateHost).is_none() && to_text(&build(&s)).contains("— Updating\n"));
+        }
+        s.host_update = None;
+        assert!(find(&build(&s), Cmd::UpdateHost).is_none());
     }
 
     /// SECURITY_KEYS.md §7.2 requirement 1: the switch shows only when the host offers forwarding,

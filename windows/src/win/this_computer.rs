@@ -195,6 +195,7 @@ impl ThisComputer {
             privacy: may.privacy,
             can_pair: v.allow && v.status.as_ref().is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty()),
             pairing_note: pairing_text(&v, list.len()),
+            updates: super::update::from_viewers(),
             paired: list
                 .iter()
                 .map(|p| {

@@ -2959,6 +2959,7 @@ fn menu_state(hwnd: HWND, popup: bool) -> menu_model::MenuState {
             security_keys: seckey::menu_item(),
             usb: usb::menu(popup),
             power: sh.power.lock().unwrap().menu(),
+            host_update: sh.host_app.lock().unwrap().menu(),
         }
     })
 }
@@ -3027,6 +3028,7 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
         Cmd::ToggleKeyboard => do_action(hwnd, Action::ToggleKeyboardCapture),
         Cmd::RefreshPicture => do_action(hwnd, Action::RequestKeyframe),
         Cmd::Reconnect => do_action(hwnd, Action::Reconnect),
+        Cmd::UpdateHost => ui().shared.update_host(),
         Cmd::Disconnect => set_paused(true),
         Cmd::Connect => set_paused(false),
         Cmd::PinBar => {

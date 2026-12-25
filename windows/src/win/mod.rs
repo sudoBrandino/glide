@@ -43,6 +43,7 @@ pub mod this_computer;
 pub mod toast;
 pub mod touch;
 pub mod tray;
+pub mod update;
 pub mod usb;
 pub mod usb_setup;
 pub mod ui_window;

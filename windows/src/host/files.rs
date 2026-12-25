@@ -293,6 +293,11 @@ impl SessionFiles {
         Some(Arc::new(SessionFiles { service, pasting, copied, window, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer, sync_concealed: clip.sync_concealed, pulling: AtomicBool::new(false), id }))
     }
 
+    /// Files are on their way that somebody sent.
+    pub fn busy(&self) -> bool {
+        self.service.busy()
+    }
+
     /// Sends FileCaps, once. `clipboard`: clipboard sync runs, and has said so to the viewer: only
     /// then are copied files announced, either way.
     pub fn begin(&self, clipboard: bool) {

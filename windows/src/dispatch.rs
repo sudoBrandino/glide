@@ -39,8 +39,15 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         }
         #[cfg(target_os = "linux")]
         Ok(Role::HostCommand(a)) => crate::linux::host_command::main(&a),
+        #[cfg(target_os = "linux")]
+        Ok(Role::Update) => {
+            println!("{}", crate::update::words::LINUX);
+            ExitCode::SUCCESS
+        }
         #[cfg(windows)]
         Ok(Role::Sessions) => crate::win::glide_app::query_sessions(),
+        #[cfg(windows)]
+        Ok(Role::FinishUpdate) => crate::win::update::finish(),
         #[cfg(windows)]
         Ok(Role::App(l)) => crate::win::glide_app::main(l),
         #[cfg(not(windows))]

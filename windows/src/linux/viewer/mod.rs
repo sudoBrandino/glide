@@ -901,6 +901,7 @@ impl View {
             ctrl_as_cmd: self.keyboard.ctrl_as_cmd(),
             natural_scrolling: self.natural_scrolling,
             power: sh.power.lock().unwrap().menu(),
+            host_update: sh.host_app.lock().unwrap().menu(),
             ..MenuState::default()
         };
         match &self.desk.files {
@@ -1029,6 +1030,7 @@ impl View {
             Cmd::Reconnect => self.act(w, Action::Reconnect),
             Cmd::NextDisplay => self.act(w, Action::NextDisplay),
             Cmd::PrevDisplay => self.act(w, Action::PrevDisplay),
+            Cmd::UpdateHost => self.shared.update_host(),
             Cmd::Disconnect => self.pause(true),
             Cmd::Connect => self.pause(false),
             Cmd::ToggleClipboard => self.switch_clipboard(w),

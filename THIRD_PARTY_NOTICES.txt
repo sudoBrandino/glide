@@ -102,6 +102,10 @@ In Glide for Windows
     https://github.com/RustCrypto/traits
   ecolor 0.38.1: Apache-2.0
     https://github.com/emilk/egui
+  ed25519 3.0.0: Apache-2.0
+    https://github.com/RustCrypto/signatures
+  ed25519-dalek 3.0.0: BSD-3-Clause
+    https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek
   egui 0.38.1: Apache-2.0
     https://github.com/emilk/egui
   either 1.19.0: Apache-2.0
@@ -204,6 +208,8 @@ In Glide for Windows
     https://github.com/serde-rs/json
   sha2 0.11.3: Apache-2.0
     https://github.com/RustCrypto/hashes
+  signature 3.0.0: Apache-2.0
+    https://github.com/RustCrypto/traits
   simd-adler32 0.3.10: MIT
     https://github.com/mcountryman/simd-adler32
   skrifa 0.49.0: Apache-2.0
@@ -397,6 +403,10 @@ In Glide for Linux
     https://github.com/marcianx/downcast-rs
   ecolor 0.38.1: Apache-2.0
     https://github.com/emilk/egui
+  ed25519 3.0.0: Apache-2.0
+    https://github.com/RustCrypto/signatures
+  ed25519-dalek 3.0.0: BSD-3-Clause
+    https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek
   egui 0.38.1: Apache-2.0
     https://github.com/emilk/egui
   either 1.19.0: Apache-2.0
@@ -547,6 +557,8 @@ In Glide for Linux
     https://github.com/RustCrypto/hashes
   sha2 0.11.3: Apache-2.0
     https://github.com/RustCrypto/hashes
+  signature 3.0.0: Apache-2.0
+    https://github.com/RustCrypto/traits
   simd-adler32 0.3.10: MIT
     https://github.com/mcountryman/simd-adler32
   skrifa 0.49.0: Apache-2.0
@@ -643,14 +655,14 @@ The license texts
 For Rust's standard library, accesskit, accesskit_consumer, accesskit_windows, adler2, aead,
 ahash, arrayvec, bitflags, block-buffer, bytemuck, bytemuck_derive, cfg-if, chacha20,
 chacha20poly1305, cipher, cmov, color, const-oid, cpufeatures, crc32fast, crypto-common, ctutils,
-curve25519-dalek-derive, dbus, digest, downcast-rs, ecolor, egui, either, emath, epaint, errno,
-euclid, fdeflate, fearless_simd, fearless_simd_macros, flate2, font-types, getrandom, glifo,
-guillotiere, hashbrown, hkdf, hmac, http, httparse, hybrid-array, inout, itertools, itoa, kurbo,
-libc, libdbus-sys, linebender_resource_handle, linux-raw-sys, lock_api, log, memmap2, miniz_oxide,
-nohash-hasher, num-traits, once_cell, openssl-probe, parking_lot, parking_lot_core, peniko, png,
-poly1305, polycool, proc-macro2, profiling, quote, rand, rand_core, read-fonts, ring, rustix,
-rustls, rustls-native-certs, rustls-pki-types, scopeguard, self_cell, serde, serde_core,
-serde_derive, serde_json, sha1, sha2, skrifa, smallvec, socket2, stable_deref_trait,
+curve25519-dalek-derive, dbus, digest, downcast-rs, ecolor, ed25519, egui, either, emath, epaint,
+errno, euclid, fdeflate, fearless_simd, fearless_simd_macros, flate2, font-types, getrandom,
+glifo, guillotiere, hashbrown, hkdf, hmac, http, httparse, hybrid-array, inout, itertools, itoa,
+kurbo, libc, libdbus-sys, linebender_resource_handle, linux-raw-sys, lock_api, log, memmap2,
+miniz_oxide, nohash-hasher, num-traits, once_cell, openssl-probe, parking_lot, parking_lot_core,
+peniko, png, poly1305, polycool, proc-macro2, profiling, quote, rand, rand_core, read-fonts, ring,
+rustix, rustls, rustls-native-certs, rustls-pki-types, scopeguard, self_cell, serde, serde_core,
+serde_derive, serde_json, sha1, sha2, signature, skrifa, smallvec, socket2, stable_deref_trait,
 static_assertions, syn, thiserror, thiserror-impl, tungstenite, typenum, unicode-bidi,
 unicode-general-category, unicode-ident, unicode-properties, unicode-segmentation, universal-hash,
 uuid, vello_common, vello_cpu, windows, windows-collections, windows-core, windows-future,
@@ -659,6 +671,7 @@ windows-result, windows-strings, windows-sys, windows-threading, windows-time, x
 zeroize:
 
 Copyright 2014-2018 David Henningsson <diwic@ubuntu.com> and other contributors
+Copyright 2018-2022 RustCrypto Developers
 Copyright 2019 Fontations Developers
 Copyright 2017 http-rs authors
 Copyright (c) 2009 The Go Authors. All rights reserved.
@@ -1024,6 +1037,46 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 
+For curve25519-dalek, ed25519-dalek, subtle, x25519-dalek:
+
+Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
+Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
+Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved.
+Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
+Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.
+Copyright (c) 2017-2021 isis agora lovecruft. All rights reserved.
+Copyright (c) 2019-2021 DebugSteven. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+================================================================================
+
 For yoke, yoke-derive, zerofrom, zerofrom-derive:
 
 UNICODE LICENSE V3
@@ -1072,45 +1125,6 @@ SPDX-License-Identifier: Unicode-3.0
 
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
-
-================================================================================
-
-For curve25519-dalek, subtle, x25519-dalek:
-
-Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
-Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
-Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
-Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.
-Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.
-Copyright (c) 2017-2021 isis agora lovecruft. All rights reserved.
-Copyright (c) 2019-2021 DebugSteven. All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-1. Redistributions of source code must retain the above copyright
-notice, this list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright
-notice, this list of conditions and the following disclaimer in the
-documentation and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its
-contributors may be used to endorse or promote products derived from
-this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
-IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
-TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
-PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
-TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
-PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
-LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
-NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 

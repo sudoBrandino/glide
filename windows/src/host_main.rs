@@ -20,6 +20,7 @@ use crate::host::auth::{serve_until, Authed, HostCtx, LocalConfirm, PairRequest}
 use crate::host::person::Person;
 use crate::host::stream::{run_test_session, SessionSlot};
 use crate::host::trust::{config_dir, load_or_create_identity, HostConfig, TrustStore, CONFIG_FILE, PAIRING_WINDOW};
+use crate::host::updates::HostUpdates;
 use crate::host::{log, DEFAULT_PORT};
 use std::io::BufRead;
 use std::net::TcpListener;
@@ -679,6 +680,7 @@ struct Late {
     local_address: String,
     explicit_bind: bool,
     fingerprint: String,
+    updates: Arc<HostUpdates>,
 }
 
 #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
@@ -707,6 +709,7 @@ impl Late {
             },
             away: self.away.as_ref().and_then(|a| a.reach().in_words()),
             files_open: self.slot.files_open().into_iter().map(|(id, name)| crate::ipc::FilesOpen { id, name }).collect(),
+            hold: self.updates.hold() || self.slot.copies_files(),
             name: host_name.to_string(),
             key: self.fingerprint.clone(),
         }
@@ -733,9 +736,23 @@ use crate::linux::host_command::tell_about_server;
 #[cfg(not(target_os = "linux"))]
 fn tell_about_server(_: &crate::away::settings::News) {}
 
+/// Who updates Glide here, and how a viewer's request gets to the app (`ask`, once the link exists).
+fn host_updates(ask: Arc<std::sync::OnceLock<crate::host::updates::Ask>>) -> HostUpdates {
+    #[cfg(windows)]
+    {
+        let memory = || crate::update::memory::path().map(|p| crate::update::memory::Memory::load(&p)).unwrap_or_default();
+        HostUpdates::new(crate::win::update::who, move |by, key| ask.get().is_some_and(|a| a(by, key)), memory)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ask;
+        HostUpdates::elsewhere(crate::protocol::Updates::Packages)
+    }
+}
+
 /// The link to the app: status, prompts, and what the app asks for.
 #[cfg(any(windows, target_os = "linux"))]
-fn start_link(late: Arc<std::sync::OnceLock<Late>>, port: u16, host_name: String) -> Arc<crate::host::agent_link::AppLink> {
+fn start_link(late: Arc<std::sync::OnceLock<Late>>, updates: Arc<HostUpdates>, port: u16, host_name: String) -> Arc<crate::host::agent_link::AppLink> {
     use crate::host::agent_link::{AppLink, Handlers};
     let (l1, l2, l3, l4, l5, l6) = (late.clone(), late.clone(), late.clone(), late.clone(), late.clone(), late);
     AppLink::start(Handlers {
@@ -761,6 +778,7 @@ fn start_link(late: Arc<std::sync::OnceLock<Late>>, port: u16, host_name: String
                 l.slot.end_files(id);
             }
         }),
+        update_state: Box::new(move |step, percent, version| updates.tell(step, percent, version)),
         quit: Box::new(move || match l4.get() {
             Some(l) => l.quit(),
             None => std::process::exit(0),
@@ -983,8 +1001,15 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         .map(|h| crate::host::fit::keeper::Keeper::start(Box::new(h), Some(dir.join("display-restore.json")), crate::host::fit::pref_from_config(&cfg)));
     let host_name = args.name.clone().or(cfg.name.clone()).unwrap_or_else(default_name);
     let console = Arc::new(ConsoleConfirm { unavailable: !can_confirm_here(), ..Default::default() });
+    let asks: Arc<std::sync::OnceLock<crate::host::updates::Ask>> = Arc::default();
+    let updates = Arc::new(host_updates(asks.clone()));
     #[cfg(any(windows, target_os = "linux"))]
-    let link = start_link(late.clone(), port, host_name.clone());
+    let link = start_link(late.clone(), updates.clone(), port, host_name.clone());
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let link = link.clone();
+        let _ = asks.set(Box::new(move |by, key| link.ask_update(by, key)));
+    }
     #[cfg(any(windows, target_os = "linux"))]
     let confirm: Arc<dyn LocalConfirm> = Arc::new(crate::host::agent_link::PipeConfirm { link: link.clone(), fallback: console.clone() });
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -1082,7 +1107,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         Arc::new(crate::host::person::Here::new(ctx.clone(), slot.clone(), tell, sign))
     };
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
-    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, microphone, files, udp, pads, power, fit, slot: slot.clone(), person: person.clone(), handover: handover.clone() });
+    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, microphone, files, udp, pads, power, fit, slot: slot.clone(), person: person.clone(), handover: handover.clone(), updates: Some(updates.clone()) });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {
@@ -1334,7 +1359,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     } else {
         crate::setup::local_ipv4_toward(None).map(|ip| ip.to_string()).unwrap_or_else(|| host_name.clone())
     };
-    let _ = late.set(Late { ctx: ctx.clone(), lan: lan.clone(), cloud: cloud.clone(), away: away.clone(), slot: slot.clone(), local_address, explicit_bind, fingerprint: fp.clone() });
+    let _ = late.set(Late { ctx: ctx.clone(), lan: lan.clone(), cloud: cloud.clone(), away: away.clone(), slot: slot.clone(), local_address, explicit_bind, fingerprint: fp.clone(), updates });
     #[cfg(any(windows, target_os = "linux"))]
     link.push_status(true);
 

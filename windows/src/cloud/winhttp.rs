@@ -204,6 +204,58 @@ impl Http for WinHttp {
     }
 }
 
+/// One answer to a plain download.
+pub struct Answer {
+    pub status: u16,
+    /// Where a redirect leads.
+    pub location: Option<String>,
+    pub body: Vec<u8>,
+}
+
+/// Downloads of public files, for updates: nothing in the request is about the user, this computer or
+/// this version, and no cookie outlives it (every request has a WinHTTP session of its own).
+#[derive(Default)]
+pub struct Plain;
+
+impl Plain {
+    /// At most `max` bytes. `progress` gets the bytes so far; false stops.
+    pub fn get(&self, url: &str, max: u64, progress: &mut dyn FnMut(u64) -> bool) -> Result<Answer, String> {
+        let http = WinHttp::named("Glide");
+        // For a line of at least 10 kB/s.
+        let end = std::time::Instant::now() + Duration::from_secs(60 + max / 10_000);
+        let (_conn, req, status) = http.exchange("GET", url, &[], None, Duration::from_secs(30), false)?;
+        if status != 200 {
+            return Ok(Answer { status, location: location(&req), body: Vec::new() });
+        }
+        let mut body: Vec<u8> = Vec::new();
+        let mut part = vec![0u8; 64 << 10];
+        loop {
+            let mut read = 0u32;
+            unsafe { WinHttpReadData(req.0, part.as_mut_ptr() as *mut _, part.len() as u32, &mut read) }.map_err(|e| format!("the download broke off: {e}"))?;
+            if read == 0 {
+                return Ok(Answer { status, location: None, body });
+            }
+            body.extend_from_slice(&part[..read as usize]);
+            if body.len() as u64 > max {
+                return Err("the download is larger than it should be".into());
+            }
+            if std::time::Instant::now() > end {
+                return Err("the download takes too long".into());
+            }
+            if !progress(body.len() as u64) {
+                return Err("stopped".into());
+            }
+        }
+    }
+}
+
+fn location(req: &Handle) -> Option<String> {
+    let mut buf = vec![0u16; 8192];
+    let mut bytes = (buf.len() * 2) as u32;
+    unsafe { WinHttpQueryHeaders(req.0, WINHTTP_QUERY_LOCATION, PCWSTR::null(), Some(buf.as_mut_ptr() as *mut _), &mut bytes, std::ptr::null_mut()) }.ok()?;
+    Some(String::from_utf16_lossy(buf.get(..bytes as usize / 2)?))
+}
+
 pub struct WinWs {
     /// The WebSocket handle (0 once closed).
     ws: AtomicUsize,

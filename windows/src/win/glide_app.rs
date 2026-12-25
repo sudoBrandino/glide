@@ -67,6 +67,11 @@ const WM_CALL: u32 = WM_APP + 5;
 /// A notification from the agent: title and text.
 const WM_NOTICE: u32 = WM_APP + 6;
 
+/// Boxed (title, text) (`uimsg`): a notification about an update. A click on it opens Glide.
+const WM_UPDATE_NOTICE: u32 = WM_APP + 7;
+/// An update is ready: end this process, so that the helper can replace its files.
+const WM_UPDATE_LEAVE: u32 = WM_APP + 8;
+
 const RELOAD_TIMER: usize = 1;
 
 const ID_OPEN: usize = 1;
@@ -78,6 +83,7 @@ const ID_QUIT: usize = 6;
 const ID_ORG: usize = 7;
 /// Disconnect somebody who has the files here open: a place in `AgentStatus::files_open`.
 const ID_END_FILES: usize = 20;
+const ID_UPDATE: usize = 8;
 const ID_CONNECT_BASE: usize = 100;
 /// Saved computers in the tray menu.
 const MENU_COMPUTERS: usize = 10;
@@ -215,6 +221,10 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
     if !first {
         return hand_over(l);
     }
+    if !super::update::at_start() {
+        crate::viewer_log!("an update is being finished; it starts Glide again");
+        return ExitCode::SUCCESS;
+    }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Glide.exe"));
     if super::packaged::is_packaged() {
         crate::viewer_log!("Glide app {} ({}, packaged{})", crate::version::display(), exe.display(), if launched_by_task { ", started by its startup task" } else { "" });
@@ -244,6 +254,7 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
         prompt::say(None, Mark::Attention, "Glide couldn’t start", &format!("Its windows can’t reach each other. {e}"));
         return ExitCode::FAILURE;
     }
+    super::update::start();
     std::thread::Builder::new().name("glide-supervisor".into()).spawn(supervise).expect("supervisor thread");
     run_ui(act)
 }
@@ -379,7 +390,7 @@ fn link_is_ours(lnk: &Path, exe: &Path) -> bool {
 }
 
 /// Installed by the MSI (its folder is this exe's): the MSI owns the shortcuts then.
-fn msi_installed(exe: &Path) -> bool {
+pub(super) fn msi_installed(exe: &Path) -> bool {
     registry_string(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Glide\Installer"), w!("InstallDir"))
         .is_some_and(|d| exe.parent().is_some_and(|p| crate::setup::same_path(Path::new(&d), p)))
 }
@@ -853,6 +864,97 @@ pub fn note_firewall(check: crate::firewall::AppCheck, port: u16, reverse: Optio
     post(WM_REFRESH);
 }
 
+// ---------------------------------------------------------------------------------------------
+// What an update needs (`win::update`)
+
+/// Who uses Glide on this computer now.
+pub(super) struct InUse {
+    /// Another computer controls this one.
+    pub host: ipc::HostSession,
+    /// An update a viewer asked for has to wait (`ipc::AgentStatus::hold`).
+    pub hold: bool,
+    /// Windows to other computers.
+    pub windows: bool,
+    /// A question about pairing or a session is open, or a computer can pair now.
+    pub prompt: bool,
+}
+
+pub(super) fn in_use() -> InUse {
+    let st = state();
+    let s = st.agent_conn.as_ref().and(st.status.as_ref()).map(|(s, _)| s);
+    InUse {
+        host: match s {
+            Some(s) if s.cloud_session.is_some() => ipc::HostSession::Cloud,
+            Some(s) => s.host_session,
+            None => ipc::HostSession::None,
+        },
+        hold: s.is_some_and(|s| s.hold),
+        windows: !st.sessions.is_empty() || st.launching.values().any(|t| t.elapsed() < LAUNCH_GRACE),
+        prompt: !st.prompts.is_empty() || s.is_some_and(|s| s.pairing_left.is_some()),
+    }
+}
+
+/// How this computer stands: what an update must not change.
+pub(super) fn standing() -> crate::update::proof::Standing {
+    let (allow, status) = {
+        let st = state();
+        (st.allow, st.agent_conn.as_ref().and(st.status.as_ref()).map(|(s, _)| s.clone()))
+    };
+    let status = status.unwrap_or_default();
+    let signin = run_get(HKEY_CURRENT_USER, migrate::RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, &app().exe)) || machine_run();
+    crate::update::proof::Standing {
+        version: crate::update::running().into(),
+        allow,
+        listening: status.listening,
+        key: status.key,
+        paired: host_json().and_then(|p| crate::host::trust::HostConfig::load(&p).ok()).map_or(0, |c| c.paired_viewers.len() as u32),
+        signin,
+    }
+}
+
+pub(super) fn tell_agent(m: &Msg) {
+    send_agent(m);
+}
+
+/// Closes the windows to other computers, as if the user did.
+pub(super) fn close_sessions(wait: Duration) {
+    let all: Vec<_> = state().sessions.iter().map(|s| s.conn.clone()).collect();
+    for c in &all {
+        let _ = c.send(&Msg::Quit {});
+    }
+    let end = Instant::now() + wait;
+    while Instant::now() < end && !state().sessions.is_empty() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Ends the app; the update's helper waits for that.
+pub(super) fn leave_for_update() {
+    post(WM_UPDATE_LEAVE);
+}
+
+pub(super) fn updates_changed() {
+    if APP.get().is_some() {
+        super::connections::app_window_changed();
+        post(WM_REFRESH);
+    }
+}
+
+/// A notification about an update (any thread).
+pub(super) fn update_notice(title: &str, text: &str) {
+    let start = Instant::now();
+    // Right after the start the window may not be there yet.
+    while app().hwnd.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let h = app().hwnd.load(Ordering::SeqCst);
+    if h == 0 || !super::uimsg::post(h, WM_UPDATE_NOTICE, (title.to_string(), text.to_string())) {
+        crate::viewer_log!("notification dropped: no window");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
 /// Reverse connect: "<name> wants to connect" from the tray icon (any thread).
 fn ask_call(id: &str, name: &str) {
     let h = app().hwnd.load(Ordering::SeqCst);
@@ -1000,6 +1102,9 @@ fn on_client(c: Arc<Conn>) {
                 };
                 let _ = c.send(&Msg::Sessions { host, cloud_session, viewers });
             }
+            (Some(Role::Launch), Msg::QueryHealth {}) => {
+                let _ = c.send(&Msg::Health { standing: standing() });
+            }
             (Some(Role::Agent), m) => from_agent(&c, m),
             (Some(Role::Session), Msg::SessionState { state: now }) => {
                 if let Some(s) = state().sessions.iter_mut().find(|s| Arc::ptr_eq(&s.conn, &c)) {
@@ -1133,6 +1238,7 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
                 Msg::CloudAnswer { seq, accept }
             });
         }
+        Msg::UpdateAsked { by, key } => super::update::asked_by(by, key),
         Msg::PromptDone { seq } => {
             if let Some(cancel) = state().prompts.remove(&seq) {
                 cancel.store(true, Ordering::SeqCst);
@@ -1299,9 +1405,17 @@ thread_local! {
     /// The connections for files that the tray menu offers to end.
     static MENU_FILES: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     static MENU_IDS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// The last notification asked about a call (reverse connect), not about This computer: a
-    /// click on it goes to `win::reverse::clicked`.
-    static CALL_SHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the last notification was about, for a click on it.
+    static NOTICE: std::cell::Cell<Notice> = const { std::cell::Cell::new(Notice::ThisComputer) };
+}
+
+#[derive(Clone, Copy, Default)]
+enum Notice {
+    #[default]
+    ThisComputer,
+    /// Reverse connect: `win::reverse::clicked` knows which.
+    Call,
+    Update,
 }
 
 fn activate(a: Activation) {
@@ -1515,6 +1629,9 @@ fn tray_menu(hwnd: HWND) {
     }
     m.push(item(ID_THIS, "&This computer…"));
     m.push(Item::Separator);
+    if let Some((crate::update::shown::Do::Install, _)) = super::update::banner().and_then(|b| b.buttons.first().cloned()) {
+        m.push(item(ID_UPDATE, "&Update Glide…"));
+    }
     m.push(Item::Info(format!("Glide {}", crate::version::display())));
     m.push(item(ID_QUIT, "&Quit Glide"));
     if let Some(id) = super::menu::track(hwnd, m, super::menu::Anchor::Cursor) {
@@ -1535,6 +1652,8 @@ fn on_command(hwnd: HWND, id: usize) {
         }
         ID_PAIR => show_this_computer(None, true),
         ID_THIS => show_this_computer(None, false),
+        // Its first line says what is new, and its button installs it.
+        ID_UPDATE => show_main(),
         ID_END_CLOUD => end_cloud_session(),
         ID_ORG => open_session(crate::viewer_main::ORG_SESSION),
         ID_QUIT => {
@@ -1588,15 +1707,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     exit_if_idle();
                 }
                 // A call (reverse connect) opens the computer while its offer lasts, else the list;
-                // the other notifications are about This computer (firewall, the agent can't run).
+                // This computer is about the firewall, or an agent that can't run.
                 windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK => {
-                    if CALL_SHOWN.with(|c| c.replace(false)) {
-                        match super::reverse::clicked() {
+                    match NOTICE.with(std::cell::Cell::take) {
+                        Notice::Call => match super::reverse::clicked() {
                             Some(id) => open_session(&id),
                             None => show_main(),
-                        }
-                    } else {
-                        show_this_computer(None, false);
+                        },
+                        Notice::Update => show_main(),
+                        Notice::ThisComputer => show_this_computer(None, false),
                     }
                     exit_if_idle();
                 }
@@ -1612,7 +1731,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_WARN => {
             if let Some((title, text)) = super::uimsg::take::<(String, String)>(hwnd, WM_WARN) {
-                CALL_SHOWN.with(|c| c.set(false));
+                NOTICE.with(|c| c.set(Notice::ThisComputer));
                 TRAY.with(|t| {
                     if let Some(t) = t.borrow().as_ref() {
                         t.warn(&title, &text);
@@ -1623,7 +1742,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_NOTICE => {
             if let Some((title, text)) = super::uimsg::take::<(String, String)>(hwnd, WM_NOTICE) {
-                CALL_SHOWN.with(|c| c.set(false));
+                NOTICE.with(|c| c.set(Notice::ThisComputer));
                 TRAY.with(|t| {
                     if let Some(t) = t.borrow().as_ref() {
                         t.notify(&title, &text);
@@ -1636,7 +1755,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             if let Some((id, name)) = super::uimsg::take::<(String, String)>(hwnd, WM_CALL) {
                 let (title, text) = crate::reverse::ask_text(&name);
                 crate::viewer_log!("asking about the call from {name} ({id})");
-                CALL_SHOWN.with(|c| c.set(true));
+                NOTICE.with(|c| c.set(Notice::Call));
                 TRAY.with(|t| {
                     if let Some(t) = t.borrow().as_ref() {
                         t.notify(&title, &text);
@@ -1644,6 +1763,27 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 });
             }
             LRESULT(0)
+        }
+        WM_UPDATE_NOTICE => {
+            if let Some((title, text)) = super::uimsg::take::<(String, String)>(hwnd, WM_UPDATE_NOTICE) {
+                NOTICE.with(|c| c.set(Notice::Update));
+                TRAY.with(|t| {
+                    if let Some(t) = t.borrow().as_ref() {
+                        t.notify(&title, &text);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_UPDATE_LEAVE => {
+            // Whatever window is open: its loop runs inside this one, so ending it takes the process.
+            stop_agent(Duration::from_secs(5));
+            TRAY.with(|t| {
+                if let Some(t) = t.borrow_mut().take() {
+                    t.remove();
+                }
+            });
+            std::process::exit(0);
         }
         WM_REFRESH => {
             update_tray();
