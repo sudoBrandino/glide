@@ -274,6 +274,8 @@ impl Inner {
             log("somebody uses this computer; its monitor gets its content back");
             self.hands_off = true;
             self.undo_all();
+            // Not all of it worked: again, also when they stop using it.
+            self.undo_at = self.record.fitted.is_some().then(|| now + RETRY);
         }
         let later = self.record != Record::default() && self.fitter.later();
         if let Some(f) = self.record.fitted.as_mut().filter(|_| self.session.is_some() && self.undo_at.is_none() && !later) {
@@ -361,6 +363,8 @@ impl Inner {
         f.to = to;
         let r = self.fitter.switch(&mut f.kept, &to);
         self.settle_at = Some(Instant::now() + SETTLE);
+        // What couldn't be put back before is meant to be like this again.
+        self.undo_at = None;
         self.store_or_log();
         if r.is_err() {
             self.undo_all();
@@ -867,6 +871,22 @@ mod tests {
         later.store(false, Ordering::SeqCst);
         t.pass();
         assert_eq!((t.main(), t.file()), ((3840, 150), false));
+    }
+
+    #[test]
+    fn what_somebody_wants_back_comes_back_even_if_it_fails_at_first() {
+        let mut t = Test::new("wanted");
+        let s = t.laptop();
+        t.keeper.lock().fitter = Box::new(Busy(Switch(t.pc.clone())));
+        t.pc.pc().denied = true;
+        t.keeper.lock().tick();
+        assert_eq!(t.main(), (1920, 100));
+        // They stop using it, and it works again.
+        t.keeper.lock().fitter = Box::new(Switch(t.pc.clone()));
+        t.pc.pc().denied = false;
+        t.pass();
+        assert_eq!((t.main(), t.file()), ((3840, 150), false));
+        drop(s);
     }
 
     /// Somebody always sits there.

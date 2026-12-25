@@ -10,6 +10,7 @@
 //! (`stands_for`).
 
 use super::hyprland;
+use super::uses::{Uses, USES};
 use super::wl::{connect, wait};
 use crate::host::fit::keeper::{note_remote_input, since_remote_input, used_here, Fitter, Undo};
 use crate::host::fit::{Choice, Look, Mode, Setting};
@@ -35,6 +36,8 @@ const BLOCK: i64 = 10;
 /// Hyprland makes an output, or changes one, within a few hundredths of a second. A busy computer
 /// without a graphics card has needed more than one.
 const TAKES: Duration = Duration::from_secs(5);
+/// The pictures of the output end within a few hundredths of a second, too.
+const ENDS: Duration = Duration::from_secs(2);
 /// Input this long without a second's pause is somebody sitting there, not a bump against the desk. A
 /// single key counts for a second (`idle::AFTER`).
 const SITS_THERE: Duration = Duration::from_millis(1300);
@@ -94,6 +97,8 @@ pub struct Hyprland<H: Hypr> {
     able: Option<bool>,
     /// Since when somebody at this computer has been using it.
     since: Option<Instant>,
+    /// Who takes pictures of the output.
+    uses: &'static Uses,
 }
 
 impl Hyprland<Socket> {
@@ -181,7 +186,7 @@ fn lua(s: &str) -> String {
 
 impl<H: Hypr> Hyprland<H> {
     pub fn new(hypr: H, idle: Idle) -> Hyprland<H> {
-        Hyprland { hypr, idle, able: None, since: None }
+        Hyprland { hypr, idle, able: None, since: None, uses: &USES }
     }
 
     /// Asks for something that is answered with "ok".
@@ -392,6 +397,16 @@ impl<H: Hypr> Hyprland<H> {
                 if let Err(e) = back {
                     log(&format!("not everything is back on the monitor: {e}"));
                 }
+            }
+            // Until it is gone, no new ones begin.
+            let _going = match self.uses.end(ENDS) {
+                Ok(g) => g,
+                Err(e) => return Undo::Later(e),
+            };
+            // Hyprland reads what comes from all programs in turns. With this answer, it has had what was asked
+            // before those pictures ended.
+            if self.hypr.ask("j/monitors").is_none() {
+                return Undo::Later("Hyprland doesn't answer".into());
             }
             if let Err(e) = self.tell(&format!("output remove {OUTPUT}")) {
                 return Undo::Later(e);
@@ -973,6 +988,34 @@ mod tests {
         hypr.s().workspaces.retain(|w| w.1 != "DP-1");
         assert_eq!(f.undo(&mut kept), Undo::Done);
         assert_eq!(hypr.seen(), [">DP-2 3840x2160: *5, 1, 2, name:my \"mail\""]);
+    }
+
+    /// Hyprland 0.57 crashes when it is asked for a picture of a display that is gone.
+    #[test]
+    fn it_stays_until_the_pictures_of_it_end() {
+        static USES: Uses = Uses::new();
+        let _g = alone();
+        let hypr = Fake::new();
+        let mut f = hypr.fitter();
+        f.uses = &USES;
+        let before = hypr.seen();
+        let mut kept = fit(&mut f, Some("DP-1"));
+        let mine = USES.begin(Some(OUTPUT), || ()).unwrap();
+        assert!(matches!(f.undo(&mut kept), Undo::Later(_)));
+        assert_eq!(hypr.seen()[0], before[0].replacen("DP-1", ">DP-1", 1).replacen(">>", ">", 1), "whoever sits there has everything back already");
+        assert_eq!((hypr.seen().len(), stands_for().as_deref()), (3, Some("DP-1")));
+        let there = hypr.clone();
+        let ends = std::thread::spawn(move || {
+            while !mine.as_ref().unwrap().over() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(there.seen().len(), 3);
+        });
+        assert_eq!(f.undo(&mut kept), Undo::Done);
+        ends.join().unwrap();
+        assert_eq!((hypr.seen(), stands_for()), (before, None));
+        assert!(USES.begin(Some(OUTPUT), || ()).is_ok());
     }
 
     #[test]

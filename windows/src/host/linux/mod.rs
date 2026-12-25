@@ -25,6 +25,7 @@ pub(crate) mod seat;
 mod sound;
 pub(crate) mod stop;
 mod theme;
+mod uses;
 pub(crate) mod wl;
 
 use super::gate::{Allows, Gate};
