@@ -5,6 +5,7 @@
 //! What a viewer holds down is let go when it says so, when it falls silent, when the screen takes no input,
 //! and when the session ends (then the controllers are unplugged too).
 
+use super::fit::keeper::note_remote_input;
 use super::log;
 use crate::net::Sender;
 use crate::pads::{PadKind, PadMsg, PadState, EXPIRE_AFTER, PADS_IMPOSSIBLE, PADS_MAX, PADS_MISSING, PADS_OFF, PADS_OK, PAD_CONNECTED, PAD_FAILED, PAD_FEATURE_RUMBLE, PAD_TOO_MANY, RUMBLE_REPEAT};
@@ -214,6 +215,8 @@ impl<S: Fn(PadMsg), N: Fn() -> bool> Pads<S, N> {
     fn set(&mut self, pad: u8, state: PadState) {
         let Some(p) = self.pads.get_mut(&pad).filter(|p| p.state != state) else { return };
         p.state = state;
+        // Programs like Steam make mouse input of it.
+        note_remote_input();
         if let Err(e) = p.device.set(&state) {
             self.pads.remove(&pad);
             self.failed(pad, &e);

@@ -16,7 +16,10 @@ private struct DisplayVectors: Decodable {
     }
     struct Ident: Decodable { let id: UInt32, vendor: UInt32, model: UInt32, serial: UInt32, name: String }
     struct Match: Decodable { let what: String; let want: Ident; let expect: UInt32? }
+    struct ViewSize: Decodable { let name: String; let hex: String; let view: [UInt16]; let screen: [UInt16]? }
     let messages: [Msg]
+    let view_sizes: [ViewSize]
+    let view_sizes_malformed: [String]
     let match_list: [Entry]
     let match: [Match]
 }
@@ -60,6 +63,24 @@ func displayTests(vectorsDir: URL) throws {
     if case let .displayList(_, _, ds)? = try? HostMessage.decode(Data(hex: v.messages.first { $0.name == "DisplayListUnicode" }!.hex)!) {
         check(ds == [unicode], "DisplayList decodes negative positions and UTF-8 names")
     } else { check(false, "DisplayList decode") }
+
+    // ViewSize with and without the viewer's screen (§3.3).
+    for m in v.view_sizes {
+        guard let d = Data(hex: m.hex) else { check(false, "ViewSize \(m.name) hex"); continue }
+        switch try? ClientMessage.decode(d) {
+        case let .viewSize(w, h)?:
+            check([w, h] == m.view && m.screen == nil && ClientMessage.viewSize(w: w, h: h).encoded == d, "ViewSize: \(m.name)")
+        case let .viewSizeOnScreen(w, h, s)?:
+            check([w, h] == m.view && [s.w, s.h, s.scale] == m.screen, "ViewSize: \(m.name)")
+            // Encoded, it is what a receiver understands of it.
+            if case let .viewSizeOnScreen(_, _, back)? = try? ClientMessage.decode(ClientMessage.viewSizeOnScreen(w: w, h: h, screen: s).encoded) {
+                check(back == s, "ViewSize: \(m.name) roundtrip")
+            } else { check(false, "ViewSize: \(m.name) roundtrip") }
+        default: check(false, "ViewSize: \(m.name)")
+        }
+    }
+    check(ClientMessage.viewSizeOnScreen(w: 1600, h: 900, screen: ViewerScreen(w: 3024, h: 1964, scale: 200)).encoded.hex == "1540068403d00bac07c800", "ViewSize with a screen: reference bytes")
+    check(v.view_sizes_malformed.allSatisfy { Data(hex: $0).map { (try? ClientMessage.decode($0)) == nil } ?? false }, "ViewSize: truncation rejected")
 
     var bad: [String] = []
     for m in v.match {

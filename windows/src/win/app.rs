@@ -527,9 +527,14 @@ fn check_view(hwnd: HWND) {
 /// `check_view`; `now`: send a changed size at once (Stream resolution was changed, not the window).
 fn check_view_as(hwnd: HWND, now: bool) {
     let sh = &ui().shared;
-    let fps = monitor_rate(hwnd);
-    check_pace(hwnd, fps);
-    let fps = STATE.with(|s| s.borrow().pace.as_ref().map_or(fps, |p| p.level().fps));
+    let monitor = unsafe { super::monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) };
+    let rate = monitor.as_ref().map_or(60, |m| m.fps);
+    check_pace(hwnd, rate);
+    let fps = STATE.with(|s| s.borrow().pace.as_ref().map_or(rate, |p| p.level().fps));
+    if let (Some(m), None) = (monitor, sh.view_override) {
+        let percent = unsafe { GetDpiForWindow(hwnd) } * 100 / 96;
+        *sh.screen.lock().unwrap() = view_size::screen(m.w as u32, m.h as u32, percent, stream_resolution());
+    }
     let measured = sh.view_override.or_else(|| measure_view(hwnd));
     let t = Instant::now();
     let poll = STATE.with(|s| {
@@ -550,16 +555,16 @@ fn check_view_as(hwnd: HWND, now: bool) {
     if sh.view_override.is_none() && connected() {
         match poll {
             view_size::Poll::Send((w, h)) => {
-                *sh.sent_view.lock().unwrap() = (w, h);
                 let (cw, ch) = client_size(hwnd);
                 let res = stream_resolution();
                 crate::viewer_log!("view size -> {w}x{h} (window {cw}x{ch}, {}); sending ViewSize", res.label());
-                send(ClientMsg::ViewSize { view_w: w, view_h: h });
+                sh.send_view((w, h));
             }
             view_size::Poll::Wait(d) => unsafe {
                 SetTimer(Some(hwnd), VIEW_TIMER, d.as_millis().clamp(10, 1000) as u32, None);
             },
-            view_size::Poll::Idle => {}
+            // The window may be as large on another screen.
+            view_size::Poll::Idle => sh.tell_screen(),
         }
     }
     update_title(hwnd);
@@ -2784,7 +2789,7 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
     if let Some(p) = c.display_pref() {
         if connected() {
             send(ClientMsg::SetDisplayPreference { mode: p });
-            toast(format!("Mac display: {}", menu_model::display_pref_name(p)));
+            toast(menu_model::display_pref_note(*ui().shared.host_type.lock().unwrap(), p));
         }
         return;
     }

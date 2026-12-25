@@ -90,6 +90,10 @@ impl Platform for Windows {
         Some(self.displays.borrow_mut().list())
     }
 
+    fn device(&self, display: Option<u32>) -> Option<String> {
+        self.displays.borrow().device(display?)
+    }
+
     fn output(&self) -> Result<OutputInfo, String> {
         find_output(None).map(|o| info(&o)).map_err(|e| hr(&e))
     }

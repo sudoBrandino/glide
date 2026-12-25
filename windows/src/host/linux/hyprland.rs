@@ -10,9 +10,15 @@ fn socket() -> Option<PathBuf> {
     Some(PathBuf::from(run).join("hypr").join(sig).join(".socket.sock"))
 }
 
-fn ask(request: &str) -> Option<String> {
+/// The answer to a `hyprctl` request.
+pub fn ask(request: &str) -> Option<String> {
+    ask_for(request, Duration::from_millis(500))
+}
+
+/// `limit`: how long to wait for it.
+pub fn ask_for(request: &str, limit: Duration) -> Option<String> {
     let mut s = UnixStream::connect(socket()?).ok()?;
-    let limit = Some(Duration::from_millis(500));
+    let limit = Some(limit);
     s.set_read_timeout(limit).ok()?;
     s.set_write_timeout(limit).ok()?;
     s.write_all(request.as_bytes()).ok()?;

@@ -82,6 +82,29 @@ import Testing
         #expect(SessionMenuState.guessedType(platform: "windows", port: 7421, known: .linux) == .linux)
     }
 
+    @Test func displayModesOnlyFromAComputerThatHasThem() {
+        #expect(SessionMenu.submenu(.displayMode, state()) == nil)
+        let smooth = HostDisplay(preference: 2, width: 1920, height: 1080, hidpi: false)
+        #expect(SessionMenu.submenu(.displayMode, state { $0.hostDisplay = smooth; $0.control = false }) == nil)
+        let items = SessionMenu.build(state { $0.hostDisplay = smooth })
+        for p in DisplayModePreference.allCases {
+            let i = item(.displayMode(p), items)
+            #expect(i?.checked == (p == .smooth) && i?.enabled == true, "\(p)")
+        }
+        #expect(item(.displayMode(.smooth), items)?.title == "Fits, Text at 150%")
+        #expect(SessionMenu.submenu(.displayMode, state { $0.hostDisplay = smooth })?.first == .info("Now: 1920 × 1080"))
+        // A Mac's keep their names, and a choice from a newer version checks nothing.
+        let mac = SessionMenu.build(state { $0.hostType = .mac; $0.hostDisplay = HostDisplay(preference: 9, width: 0, height: 0, hidpi: true) })
+        #expect(item(.displayMode(.retina), mac)?.title == "Retina (HiDPI 1:1)")
+        #expect(!DisplayModePreference.allCases.contains { item(.displayMode($0), mac)?.checked == true })
+    }
+
+    @Test func theScreenFollowsTheStreamResolution() {
+        #expect(StreamResolution.display.screen(w: 3024, h: 1964, scale: 2) == ViewerScreen(w: 3024, h: 1964, scale: 200))
+        #expect(StreamResolution.max1920.screen(w: 3840, h: 2160, scale: 2) == ViewerScreen(w: 1920, h: 1080, scale: 100))
+        #expect(StreamResolution.display.screen(w: 0, h: 0, scale: 1) == ViewerScreen(w: 0, h: 0, scale: 100))
+    }
+
     @Test func reconnectingDisablesWhatNeedsAStream() {
         let items = SessionMenu.build(state { $0.streaming = false })
         #expect(items.first == .info("Not connected to Gaming PC"))

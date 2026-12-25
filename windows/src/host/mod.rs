@@ -22,6 +22,7 @@
 //! - `displays`: which display a session streams and what the viewer is told about it (§3.5);
 //! - `pads`: the viewer's game controllers (§11); `pointer`: its touchscreen and pen (§3.10); `uinput`: the
 //!   devices for both on Linux;
+//! - `fit`: a screen that fits the viewer, for the length of a session (§3.3);
 //! - `hdr`: HDR desktops (scRGB) → SDR: SDR white level, capture format choice, and a reference
 //!   of the GPU tone-mapping math.
 //!
@@ -38,6 +39,7 @@ pub mod cursor;
 pub mod displays;
 pub mod evdev;
 pub mod files;
+pub mod fit;
 pub mod hdr;
 pub mod input;
 pub mod pads;

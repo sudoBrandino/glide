@@ -617,6 +617,10 @@ jobs:
           python -m pip install --only-binary=:all: --require-hashes -r ../tools/requirements.txt
           cargo build --locked --features test-hooks --bin Glide
           python tests/any_pc.py target/debug/Glide.exe
+      # Changes the monitor's mode for a moment, so it is ignored elsewhere.
+      - name: The monitor gets another mode, and everything comes back
+        timeout-minutes: 6
+        run: cargo test --locked --lib host::win::fit::tests::a_real_switch_and_back -- --ignored --nocapture
       # Shows a protected desktop for a moment, so it is ignored elsewhere.
       - name: Protected desktop is noticed, and capture and input recover
         timeout-minutes: 6
