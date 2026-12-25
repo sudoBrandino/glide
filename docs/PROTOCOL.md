@@ -3396,7 +3396,7 @@ as normal video. So with a stored broker key:
 - While normal input is blocked, the viewer also announces no clipboard contents and no copied files, and
   doesn't do it later: only what is copied after that counts. Someone may copy a password while a prompt is
   up. The same goes for the viewer's sessions with other computers, until *Continue without it* is offered in this
-  one. File transfers that already run go on, and so does everything else in the session, except the microphone (§14 rule 2).
+  one. Nor does it begin to type the clipboard (§3.6) in any of them. File transfers that already run go on, and so does everything else in the session, except the microphone (§14 rule 2).
 - Nothing that a message from another computer causes takes the keyboard meanwhile: no question, no alert, no window
   that comes to the front. That holds for the viewer's other sessions as well while somebody types in this one. It waits
   until the screen is gone, and is dropped if it doesn't apply any more. What the person chooses at the viewer themselves

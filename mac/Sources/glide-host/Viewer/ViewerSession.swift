@@ -516,7 +516,7 @@ final class ViewerSession: NSObject, KeySink {
         s.microphone = phase == .streaming ? microphone?.isOn : nil
         s.microphoneSign = microphone?.sign
         s.clipboard = clip.checked(streaming: phase == .streaming, allowed: clipboardAllowed)
-        s.typesClipboard = typesClipboard
+        s.typesClipboard = startsTypingClipboard
         s.files = phase == .streaming ? files?.state : nil
         if PromisedDrop.isBusy(self) { s.files?.busy = true }
         if onShowFiles == nil { s.files?.shows = false }
@@ -721,8 +721,12 @@ final class ViewerSession: NSObject, KeySink {
         return (hostState?.screen ?? .desktop) == .desktop && !secureScreenShown
     }
 
+    /// Whether it may begin. Not while any session shows a protected screen, as nothing copied then goes to another computer
+    /// either (§10.5): it can be the password for that screen. What is being typed already goes on.
+    private var startsTypingClipboard: Bool? { typesClipboard.map { $0 && !SessionTurns.isAnyProtected } }
+
     private func typeClipboard() {
-        guard typesClipboard == true, mayAsk else { return }
+        guard startsTypingClipboard == true, mayAsk else { return }
         let text: ClipboardTyping.Text
         // Also one that is marked secret: it was just chosen to be typed.
         do { text = try ClipboardTyping.Text(NSPasteboard.general.string(forType: .string) ?? "") } catch {
@@ -731,7 +735,7 @@ final class ViewerSession: NSObject, KeySink {
         }
         let gen = generation, w = front
         let start = { [weak self, weak w] in
-            guard let self, let w, gen == self.generation, self.typesClipboard == true else { return }
+            guard let self, let w, gen == self.generation, self.startsTypingClipboard == true else { return }
             if let sid = self.cloud?.sessionId { ManagedViewer.shared.audit?.clipboard(sessionId: sid, toHost: true, image: false, bytes: text.bytes) }
             self.setKeyboardReleased(false)
             self.typing.start(text, window: w.window.windowNumber, connection: gen, at: ProcessInfo.processInfo.systemUptime)
