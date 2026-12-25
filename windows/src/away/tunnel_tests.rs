@@ -83,8 +83,10 @@ fn the_host_is_silent_until_it_hears_the_viewer() {
         now += 100 * MS;
     }
     assert!(!h.wants_addresses());
-    // The wrong key, and noise.
-    let mut wrong = PacketKey::new(&[7; 32]).seal(0, &plain(&[Frame::Ping(1)]));
+    // A key that differs in one bit, and noise.
+    let mut other = keys().v2h;
+    other[31] ^= 1;
+    let mut wrong = PacketKey::new(&other).seal(0, &plain(&[Frame::Ping(1)]));
     h.received(now, Way::Relay, &mut wrong);
     h.received(now, Way::Relay, &mut [0xc5; 40]);
     assert!(h.poll(now).is_none() && !h.wants_addresses());

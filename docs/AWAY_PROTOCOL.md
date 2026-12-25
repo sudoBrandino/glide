@@ -24,18 +24,20 @@ inside the tunnel, unchanged, from `ClientPreamble` on.
 
 ## 2. Keys
 
-`HKDF(ikm, salt, info)` is HKDF-SHA256 (RFC 5869) with 32 bytes of output. Labels are ASCII. `H` and `V` are the
-public keys that the pairing pinned (host, viewer).
+`HKDF(ikm, info)` is HKDF-SHA256 (RFC 5869) without a salt and with 32 bytes of output; `HKDF(ikm, info, salt)` has one.
+Labels and the origin are ASCII. `H` and `V` are the public keys that the pairing pinned (host, viewer), 32 bytes each.
 
 ```
 shared   = X25519(own private key, other public key)     all zero = error
-pair     = HKDF(shared, "glide away pair v1", H ‖ V)
-box      = HKDF(pair, origin, "box")
-ring_key = HKDF(pair, "", "ring")                        viewer → host
-ans_key  = HKDF(pair, "", "answer")                      host → viewer
-key_v2h  = HKDF(pair, n_v ‖ n_h, "tunnel v2h")
-key_h2v  = HKDF(pair, n_v ‖ n_h, "tunnel h2v")
+pair     = HKDF(shared, "glide away pair v1" ‖ H ‖ V)
+box      = HKDF(pair, "box" ‖ origin)
+ring_key = HKDF(pair, "ring")                            viewer → host
+ans_key  = HKDF(pair, "answer")                          host → viewer
+key_v2h  = HKDF(pair, "tunnel v2h", salt = n_v ‖ n_h)
+key_h2v  = HKDF(pair, "tunnel h2v", salt = n_v ‖ n_h)
 ```
+
+No label is the start of another one, so no two of these can ever have the same `info`.
 
 **Ring** (viewer → host), sealed: `[12] nonce ‖ ChaCha20-Poly1305(ring_key, nonce, aad = "ring" ‖ box, plaintext)`
 

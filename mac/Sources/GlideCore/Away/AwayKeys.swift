@@ -32,22 +32,26 @@ public struct AwayPair: Sendable {
         guard let key = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: other),
               let shared = try? own.sharedSecretFromKeyAgreement(with: key),
               shared.withUnsafeBytes({ b in b.reduce(0) { $0 | $1 } }) != 0 else { return nil }
-        secret = shared.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data("glide away pair v1".utf8), sharedInfo: host + viewer, outputByteCount: 32)
-        ringKey = Self.derive(secret, salt: Data(), "ring")
-        answerKey = Self.derive(secret, salt: Data(), "answer")
+        secret = Self.derive(shared.withUnsafeBytes { SymmetricKey(data: $0) }, "glide away pair v1", host + viewer)
+        ringKey = Self.derive(secret, "ring")
+        answerKey = Self.derive(secret, "answer")
     }
 
-    private static func derive(_ ikm: SymmetricKey, salt: Data, _ info: String) -> SymmetricKey {
-        HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, salt: salt, info: Data(info.utf8), outputByteCount: 32)
+    /// No label is the start of another.
+    private static func derive(_ ikm: SymmetricKey, _ label: String, _ context: Data = Data()) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(inputKeyMaterial: ikm, info: Data(label.utf8) + context, outputByteCount: 32)
     }
 
     /// Where the host waits for this viewer, at the server `origin`. 32 bytes.
     public func box(at origin: String) -> Data {
-        Self.derive(secret, salt: Data(origin.utf8), "box").withUnsafeBytes { Data($0) }
+        Self.derive(secret, "box", Data(origin.utf8)).withUnsafeBytes { Data($0) }
     }
 
     public func tunnel(viewer nV: Data, host nH: Data) -> TunnelKeys {
-        TunnelKeys(v2h: Self.derive(secret, salt: nV + nH, "tunnel v2h"), h2v: Self.derive(secret, salt: nV + nH, "tunnel h2v"))
+        func key(_ label: String) -> SymmetricKey {
+            HKDF<SHA256>.deriveKey(inputKeyMaterial: secret, salt: nV + nH, info: Data(label.utf8), outputByteCount: 32)
+        }
+        return TunnelKeys(v2h: key("tunnel v2h"), h2v: key("tunnel h2v"))
     }
 
     public func sealRing(box: Data, viewer nV: Data, nonce: Data? = nil) -> Data {

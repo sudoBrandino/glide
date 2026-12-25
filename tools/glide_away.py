@@ -83,8 +83,8 @@ def link_text(l):
 
 # ------------------------------------------------------------------ keys, ring, answer (§2)
 
-def hkdf(ikm, salt, info):
-    prk = hmac.new(salt or b"\0" * 32, ikm, hashlib.sha256).digest()
+def hkdf(ikm, info, salt=b"\0" * 32):  # RFC 5869: no salt is as many zeros
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
     return hmac.new(prk, info + b"\1", hashlib.sha256).digest()
 
 
@@ -103,15 +103,15 @@ class Pair:
     def __init__(self, shared, host_pub, viewer_pub):
         if not any(shared):
             raise Bad("low-order key")
-        self.secret = hkdf(shared, b"glide away pair v1", host_pub + viewer_pub)
-        self.ring_key = hkdf(self.secret, b"", b"ring")
-        self.ans_key = hkdf(self.secret, b"", b"answer")
+        self.secret = hkdf(shared, b"glide away pair v1" + host_pub + viewer_pub)
+        self.ring_key = hkdf(self.secret, b"ring")
+        self.ans_key = hkdf(self.secret, b"answer")
 
     def box(self, origin):
-        return hkdf(self.secret, origin.encode(), b"box")
+        return hkdf(self.secret, b"box" + origin.encode())
 
     def tunnel(self, n_v, n_h):
-        return hkdf(self.secret, n_v + n_h, b"tunnel v2h"), hkdf(self.secret, n_v + n_h, b"tunnel h2v")
+        return hkdf(self.secret, b"tunnel v2h", salt=n_v + n_h), hkdf(self.secret, b"tunnel h2v", salt=n_v + n_h)
 
     def seal_ring(self, box, nonce, n_v, version=VERSION, extra=b""):
         return nonce + ChaCha20Poly1305(self.ring_key).encrypt(nonce, bytes([version]) + n_v + extra, b"ring" + box)

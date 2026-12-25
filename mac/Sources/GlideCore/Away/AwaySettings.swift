@@ -91,7 +91,11 @@ public struct AwaySettings: Codable, Equatable, Sendable, ConfigKeys, CustomDebu
     }
     /// The notice was seen.
     public static func seen(_ url: URL) throws {
-        try change(url) { defer { ($0.unseen, $0.gone) = (false, nil) }; return $0.unseen || $0.gone != nil }
+        try change(url) {
+            let shown = $0.unseen || $0.gone != nil
+            ($0.unseen, $0.gone) = (false, nil)
+            return shown
+        }
     }
     /// A paired viewer offers its server: taken only if there is none and nobody turned this off.
     public static func take(_ url: URL, _ link: AwayLink, from: String, key: Data) throws -> Bool {

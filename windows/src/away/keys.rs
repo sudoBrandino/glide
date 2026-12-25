@@ -37,9 +37,14 @@ pub struct TunnelKeys {
     pub h2v: Secret,
 }
 
-fn derive(ikm: &[u8], salt: &[u8], info: &[u8]) -> Secret {
+/// `info` starts with the key's label, and no label is the start of another.
+fn derive(ikm: &[u8], info: &[&[u8]]) -> Secret {
+    expand(Hkdf::new(None, ikm), info)
+}
+
+fn expand(from: Hkdf<Sha256>, info: &[&[u8]]) -> Secret {
     let mut out = Zeroizing::new([0u8; 32]);
-    Hkdf::<Sha256>::new(Some(salt), ikm).expand(info, out.as_mut()).expect("32 bytes is a valid HKDF output length");
+    from.expand_multi_info(info, out.as_mut()).expect("32 bytes is a valid HKDF output length");
     out
 }
 
@@ -64,17 +69,17 @@ impl Pair {
         if !shared.was_contributory() {
             return None;
         }
-        let secret = derive(shared.as_bytes(), b"glide away pair v1", &[&host[..], &viewer[..]].concat());
-        Some(Pair { ring: derive(&*secret, b"", b"ring"), answer: derive(&*secret, b"", b"answer"), secret })
+        let secret = derive(shared.as_bytes(), &[b"glide away pair v1", host, viewer]);
+        Some(Pair { ring: derive(&*secret, &[b"ring"]), answer: derive(&*secret, &[b"answer"]), secret })
     }
 
     pub fn box_at(&self, origin: &str) -> Box32 {
-        *derive(&*self.secret, origin.as_bytes(), b"box")
+        *derive(&*self.secret, &[b"box", origin.as_bytes()])
     }
 
     pub fn tunnel(&self, n_v: &Random, n_h: &Random) -> TunnelKeys {
-        let salt = [&n_v[..], &n_h[..]].concat();
-        TunnelKeys { v2h: derive(&*self.secret, &salt, b"tunnel v2h"), h2v: derive(&*self.secret, &salt, b"tunnel h2v") }
+        let call = Hkdf::new(Some(&[&n_v[..], &n_h[..]].concat()), &*self.secret);
+        TunnelKeys { v2h: expand(call.clone(), &[b"tunnel v2h"]), h2v: expand(call, &[b"tunnel h2v"]) }
     }
 
     pub fn seal_ring(&self, at: &Box32, n_v: &Random) -> Vec<u8> {

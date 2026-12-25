@@ -177,9 +177,10 @@ The pair secret comes from the X25519 keys that Noise uses. That is safe here, f
 
 - **Another input.** Noise XX mixes `ee`, `es` and `se`: always at least one fresh key. The pair secret is the product of the two *long-term*
   keys, which XX never computes for itself.
-- **Another function.** The product is never used or sent as it is. It goes into HKDF-SHA256 with the salt `glide away pair v1` and both public keys. Noise puts its
-  products into HKDF with a running chain key as the salt, which starts from the protocol's name. The outputs of the two are
-  independent, as HKDF with different salts is meant to be used, and learning one says nothing about the other.
+- **Another function.** The product is never used or sent as it is. It goes into HKDF-SHA256 without a salt, and the label `glide away pair v1` and both public
+  keys say what the output is for. Noise puts its products into HKDF with a running chain key as the salt, which starts from the
+  protocol's name and is never empty, and with no label. So the two never compute the same thing, and learning one output says
+  nothing about the other.
 - **No oracle.** Somebody can start a handshake with a host and give a paired viewer's public key as their "fresh" key. The host then computes
   the same product as `es`. All that comes back is a sealed message whose key also depends on `ee`, for which they'd need the
   viewer's private key. In the other direction, a ring is opened with a key that no handshake produces.
