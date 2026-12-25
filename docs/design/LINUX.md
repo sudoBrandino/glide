@@ -204,8 +204,13 @@ the administrator password. The package never opens anything itself.
 
 - **First version:** turning on the host shows the exact command, limited to private networks and
   Tailscale.
-- **Finished version:** a button that asks for the password through polkit and runs only `ufw`, with
-  fixed arguments. Glide itself never runs as administrator.
+- **In the window:** a button. polkit asks for the administrator's password each time, and only the
+  package's own `/usr/lib/glide/allow-firewall PORT` runs as administrator. It calls ufw for the fixed private
+  networks and Tailscale, nothing else. ufw's rules can't be read without the password, so until Glide was
+  allowed or a paired computer has connected from outside, the page says that others may not get through yet.
+  Connections through Tailscale don't count for that: its own rules come before ufw's.
+- **UDP video needs no rule of its own:** the host sends the first datagram, and ufw lets the answers in as part
+  of that exchange. Checked on Omarchy with ufw on and only the six TCP rules: the session used UDP.
 
 **Hyprland's own permissions.** Omarchy leaves `enforce_permissions` off ✔, which means any program
 of the user can capture the screen or type. Glide doesn't widen that. If a user turns enforcement

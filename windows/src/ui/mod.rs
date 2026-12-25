@@ -17,3 +17,22 @@ pub mod theme;
 pub mod title;
 pub mod updates;
 pub mod widgets;
+
+/// The system the pages run on: what they call this computer, and what they leave out because Glide
+/// can't do it there (yet).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum System {
+    #[default]
+    Windows,
+    Linux,
+}
+
+impl System {
+    /// "This …".
+    pub fn computer(self) -> &'static str {
+        match self {
+            System::Windows => "PC",
+            System::Linux => "computer",
+        }
+    }
+}

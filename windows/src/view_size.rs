@@ -25,7 +25,8 @@ pub const MAX_H: u32 = 4320;
 pub const SETTLE: Duration = Duration::from_millis(400);
 
 /// The viewer's "Stream resolution" setting (config `stream_resolution`; absent = `Window`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StreamResolution {
     /// The window's size.
     #[default]

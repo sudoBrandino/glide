@@ -25,6 +25,9 @@ pub const BACKGROUND_FLAG: &str = "--background";
 pub const THIS_COMPUTER_FLAG: &str = "--this-computer";
 /// Open Settings → This computer and the pairing window.
 pub const PAIR_FLAG: &str = "--pair";
+/// Linux: open Settings.
+#[cfg(target_os = "linux")]
+pub const SETTINGS_FLAG: &str = "--settings";
 /// Ask the running Glide app for live sessions (`install.ps1`, #104).
 pub const SESSIONS_FLAG: &str = "--sessions";
 
@@ -37,6 +40,8 @@ pub struct AppLaunch {
     pub this_computer: bool,
     /// Open the pairing window too.
     pub pair: bool,
+    /// Open Settings (only on Linux; elsewhere the app's own windows do that).
+    pub settings: bool,
 }
 
 /// The role of this process.
@@ -73,7 +78,8 @@ pub enum Role {
 }
 
 #[cfg(target_os = "linux")]
-pub const USAGE: &str = "usage: glide connect [ADDRESS] [options]
+pub const USAGE: &str = "usage: glide [--settings] [--this-computer] [--pair]
+       glide connect [ADDRESS] [options]
        glide forget ADDRESS
        glide host [on | off | pair | paired | unpair NAME|KEY]
        glide update
@@ -81,6 +87,10 @@ pub const USAGE: &str = "usage: glide connect [ADDRESS] [options]
        glide --viewer --bench [options]
        glide --version | --licenses
 
+  (no options)      open Glide: your computers and its settings
+    --settings      open the settings
+    --this-computer open what other computers may do with this one
+    --pair          let another computer pair with this one
   connect ADDRESS   see and control another computer, in a window. Its address is a name or an IP
                     address; add :PORT only if Glide there uses a port of its own. Without an
                     address, Glide lists the computers nearby that wait to be paired
@@ -150,6 +160,8 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
                 l.this_computer = true;
                 l.pair = true;
             }
+            #[cfg(target_os = "linux")]
+            SETTINGS_FLAG => l.settings = true,
             // Older relaunches (the setup dialog's restart): just open Glide.
             "--after-setup" | "--setup" => {}
             "--version" | "-V" => return Ok(Role::Version),
@@ -269,8 +281,8 @@ mod tests {
         assert_eq!(role(&[]).unwrap(), Role::App(AppLaunch::default()));
         assert_eq!(role(&v(&["--background"])).unwrap(), Role::App(AppLaunch { background: true, ..Default::default() }));
         assert_eq!(role(&v(&["--startup"])).unwrap(), Role::App(AppLaunch { background: true, ..Default::default() }), "the old sign-in flag");
-        assert_eq!(role(&v(&["--pair"])).unwrap(), Role::App(AppLaunch { this_computer: true, pair: true, background: false }));
-        assert_eq!(role(&v(&["--this-computer", "--background"])).unwrap(), Role::App(AppLaunch { this_computer: true, pair: false, background: true }));
+        assert_eq!(role(&v(&["--pair"])).unwrap(), Role::App(AppLaunch { this_computer: true, pair: true, ..Default::default() }));
+        assert_eq!(role(&v(&["--this-computer", "--background"])).unwrap(), Role::App(AppLaunch { this_computer: true, background: true, ..Default::default() }));
         assert_eq!(role(&v(&["--after-setup"])).unwrap(), Role::App(AppLaunch::default()));
         assert_eq!(role(&v(&["--session", "c1", "--mode", "fast"])).unwrap(), Role::Session(v(&["--session", "c1", "--mode", "fast"])));
         assert_eq!(role(&v(&["--viewer", "mac.local"])).unwrap(), Role::Viewer(v(&["mac.local"])));

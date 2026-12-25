@@ -35,6 +35,7 @@ optdepends=(
   'avahi: find the computers nearby that wait to be paired, and be found by them'
   'tailscale: reach your computers away from home'
   'xdg-utils: open received files and web pages'
+  'polkit: let Glide through the firewall from its settings'
   'libnotify: say who looks at files here, with a button to disconnect them'
   'wireplumber: sound, and the volume keys while you control another computer'
 )

@@ -587,7 +587,7 @@ impl Connections {
         let mut text = vec![match (r.paired, shared) {
             (false, _) => "It is only taken out of this list. The other computer isn’t changed.".to_string(),
             (true, true) => "Its pairing is kept: another entry in the list is the same computer.".into(),
-            (true, false) => "Its pairing is forgotten too: if you add this computer again, both screens show a code to confirm.".into(),
+            (true, false) => "Its pairing is forgotten too: if you add this computer again, you pair the two again with a code.".into(),
         }];
         if r.active && app_side().is_none() {
             let next = c.connections.iter().find(|o| o.id != s.id && o.is_supported());
@@ -615,7 +615,7 @@ impl Connections {
 
     fn ask_unpair(&self, id: String) {
         let Some(r) = self.row(&id).filter(|r| r.paired && !is_org(r)) else { return };
-        let mut text = "This PC forgets its key, for every address it was reached at. The next time Glide connects to it, both screens show a code to confirm.".to_string();
+        let mut text = "This PC forgets its key, for every address it was reached at. The next time Glide connects to it, you pair the two again with a code.".to_string();
         if r.active && app_side().is_none() {
             text.push_str("\n\nIt is the current connection: Glide reconnects when you close this window.");
         }

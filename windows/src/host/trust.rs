@@ -571,7 +571,7 @@ pub fn load_or_create_identity(dir: &Path) -> Result<(Identity, bool), String> {
     let path = identity_path(dir);
     let load = |blob: Vec<u8>| -> Result<Identity, String> {
         let blob = zeroize::Zeroizing::new(blob);
-        let raw = unseal(&blob).map_err(|e| format!("cannot read {}: {e} (delete it to make this PC a new, unpaired host)", path.display()))?;
+        let raw = unseal(&blob).map_err(|e| format!("cannot read {}: {e} (delete it to make this computer a new, unpaired host)", path.display()))?;
         Identity::from_slice(&raw).ok_or_else(|| format!("{}: wrong key length", path.display()))
     };
     match std::fs::read(&path) {

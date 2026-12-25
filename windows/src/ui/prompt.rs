@@ -355,10 +355,10 @@ mod tests {
     fn compare() -> Prompt {
         Prompt {
             heading: "Pair this PC with the computer at studio.example.ts.net:7420?".into(),
-            text: "Continue only if it shows the same code.".into(),
+            text: crate::net::PAIR_CODE.into(),
             middle: Middle::Code("481 205".into()),
             facts: vec![("Its key".into(), "41d7 e6b9 0a3c 88f2".into()), ("This PC’s key".into(), "77aa 10fe c3d9 5b62".into())],
-            note: "Confirm there as well. If the codes differ, choose Cancel: something is intercepting the connection.".into(),
+            note: crate::net::PAIR_NOTE.into(),
             answers: vec![("The codes match".into(), Kind::Primary)],
             ..typed()
         }

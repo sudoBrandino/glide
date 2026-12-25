@@ -19,7 +19,10 @@
 //! | update helper → app | `query_health`; answer `health` |
 //! | app → agent | `pair_answer`, `cloud_answer`, `open_pairing`, `close_pairing`, `end_cloud_session`, `end_files`, `quit` |
 //! | session → app | `open_app` (the session window's Computers… / Open Glide) |
-//! | app → session | `focus` (Connect on a computer whose session is already open) |
+//! | app → session | `focus` (Connect on a computer whose session is already open), `settings` |
+//!
+//! On Linux the link is a Unix socket (`linux::socket`), and a session opened with an address instead
+//! of a saved computer (`glide connect`) has no id.
 
 use serde::{Deserialize, Serialize};
 
@@ -205,6 +208,43 @@ pub struct AgentStatus {
     pub key: String,
 }
 
+impl AgentStatus {
+    /// What another computer can type to reach this one ("pc.tailnet.ts.net:7421",
+    /// "192.168.1.50:7421"), when it listens and knows it. Tailscale first: it works away from home too.
+    pub fn address(&self) -> Option<String> {
+        if !self.lan_allowed || self.listening.is_empty() {
+            return None;
+        }
+        if let Some(ts) = &self.tailscale {
+            // "pc.tailnet.ts.net:7421 (100.64.0.1)"
+            let name = ts.split(" (").next().unwrap_or(ts).trim();
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+        // An IP address ("192.168.1.50"), or with an explicit bind the listening sockets
+        // ("192.168.1.50:7421, [fe80::1%12]:7421"): the first one a Mac could reach, preferring a
+        // routable address over a link-local one, whose interface number means nothing there.
+        use std::net::{IpAddr, SocketAddr};
+        let link_local = |ip: IpAddr| match ip {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
+        };
+        let usable: Vec<SocketAddr> = self
+            .local_address
+            .split(',')
+            .map(str::trim)
+            .filter_map(|a| a.parse::<SocketAddr>().ok().or_else(|| a.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, self.port))))
+            .filter(|a| !a.ip().is_unspecified() && !a.ip().is_loopback())
+            .collect();
+        let mut a = usable.iter().find(|a| !link_local(a.ip())).or(usable.first()).copied()?;
+        if let SocketAddr::V6(v6) = &mut a {
+            v6.set_scope_id(0);
+        }
+        Some(a.to_string())
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AwayStatus {
@@ -234,7 +274,7 @@ pub enum Msg {
         v: u32,
         role: Role,
         pid: u32,
-        /// The saved computer's id (sessions).
+        /// The saved computer's id (sessions). A Linux session may have none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         /// The app version (`CARGO_PKG_VERSION`).
@@ -248,6 +288,12 @@ pub enum Msg {
         this_computer: bool,
         #[serde(default)]
         pair: bool,
+        /// Linux: open Settings.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settings: bool,
+        /// Linux: what the desktop gave the launch to bring a window forward with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
     },
     AgentStatus {
         status: AgentStatus,
@@ -311,7 +357,15 @@ pub enum Msg {
         this_computer: bool,
     },
     /// App → session: bring the window forward.
-    Focus {},
+    Focus {
+        /// Linux: the desktop's permission for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    /// App → session of the same version: the user changed these, and they hold at once.
+    Settings {
+        live: Vec<crate::settings::Live>,
+    },
     /// App → session of the same version: say what you are doing, now and whenever it changes
     /// (`SessionState`). An older session doesn't know the question, so it isn't asked.
     Follow {},
@@ -390,8 +444,10 @@ impl Msg {
                 }
                 line_ok(version, 32)?;
                 match (role, id) {
-                    (Role::Session, Some(id)) if id_ok(id) => Ok(()),
-                    (Role::Session, _) => Err("a session needs its computer id".into()),
+                    (Role::Session, Some(id)) if !id_ok(id) => Err("not a computer id".into()),
+                    // The Windows app knows a session by its computer, and goes by that everywhere.
+                    (Role::Session, None) if !cfg!(target_os = "linux") => Err("a session needs its computer id".into()),
+                    (Role::Session, _) => Ok(()),
                     (_, Some(_)) => Err("only sessions have an id".into()),
                     _ => Ok(()),
                 }
@@ -464,6 +520,8 @@ impl Msg {
                 }
                 line_ok(version, 64)
             }
+            Msg::Activate { token: Some(t), .. } | Msg::Focus { token: Some(t) } => line_ok(t, MAX_NAME),
+            Msg::Settings { live } if live.len() > MAX_LIST => Err("too many settings".into()),
             Msg::PromptDone { seq } | Msg::PairAnswer { seq, .. } | Msg::CloudAnswer { seq, .. } if *seq == 0 => Err("seq 0".into()),
             _ => Ok(()),
         }
@@ -557,6 +615,9 @@ pub const AGENT_CONFIG_ERROR: u8 = 6;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Mode;
+    use crate::settings::Live;
+    use crate::view_size::StreamResolution;
 
     fn hello(role: Role, id: Option<&str>) -> Msg {
         Msg::Hello { v: VERSION, role, pid: 42, id: id.map(Into::into), version: "0.8.0".into() }
@@ -617,7 +678,8 @@ mod tests {
         let all = [
             hello(Role::Agent, None),
             hello(Role::Session, Some("c1")),
-            Msg::Activate { background: false, this_computer: true, pair: true },
+            Msg::Activate { background: false, this_computer: true, pair: true, settings: false, token: None },
+            Msg::Activate { background: false, this_computer: false, pair: false, settings: true, token: Some("abc-1".into()) },
             Msg::AgentStatus {
                 status: AgentStatus {
                     hold: true,
@@ -651,7 +713,9 @@ mod tests {
             Msg::Notice { title: "Glide".into(), text: "t".into(), button: None },
             Msg::Quit {},
             Msg::OpenApp { this_computer: false },
-            Msg::Focus {},
+            Msg::Focus { token: None },
+            Msg::Focus { token: Some("abc-1".into()) },
+            Msg::Settings { live: vec![Live::Hud(true), Live::Mode(None), Live::Mode(Some(Mode::Fast)), Live::StreamResolution(StreamResolution::Max2560), Live::UsbOff] },
             Msg::Follow {},
             Msg::SessionState { state: SessionState::Connecting },
             Msg::QuerySessions {},
@@ -671,7 +735,10 @@ mod tests {
         assert_eq!(parse_sessions_reply("error unknown command"), None);
         assert_eq!(Msg::Quit {}.encode(), "{\"type\":\"quit\"}\n");
         assert_eq!(parse(r#"{"type":"pair_answer","seq":7,"ok":false}"#).unwrap(), Msg::PairAnswer { seq: 7, ok: false });
-        assert_eq!(parse(r#"{"type":"activate"}"#).unwrap(), Msg::Activate { background: false, this_computer: false, pair: false });
+        assert_eq!(parse(r#"{"type":"activate"}"#).unwrap(), Msg::Activate { background: false, this_computer: false, pair: false, settings: false, token: None });
+        // As every version so far understands them.
+        assert_eq!(Msg::Focus { token: None }.encode(), "{\"type\":\"focus\"}\n");
+        assert!(!Msg::Activate { background: true, this_computer: false, pair: false, settings: false, token: None }.encode().contains("settings"));
     }
 
     #[test]
@@ -695,10 +762,10 @@ mod tests {
 
     #[test]
     fn validation() {
+        assert_eq!(hello(Role::Session, None).validate().is_ok(), cfg!(target_os = "linux"), "`glide connect` has none; Windows takes none");
         let bad_hellos = [
             Msg::Hello { v: 2, role: Role::Agent, pid: 1, id: None, version: "x".into() },
             Msg::Hello { v: VERSION, role: Role::Agent, pid: 0, id: None, version: "x".into() },
-            hello(Role::Session, None),
             hello(Role::Session, Some("c1/../x")),
             hello(Role::Session, Some("")),
             hello(Role::Agent, Some("c1")),
@@ -717,6 +784,8 @@ mod tests {
         assert!(prompt("123 456", "evil\u{1b}[2J").validate().is_err(), "escape in a name");
         assert!(prompt("123 456", &"x".repeat(257)).validate().is_err(), "name too long");
         assert!(prompt("123 456", "Brandon’s MacBook").validate().is_ok());
+        assert!(Msg::Focus { token: Some("a\nb".into()) }.validate().is_err());
+        assert!(Msg::Settings { live: vec![Live::UsbOff; MAX_LIST + 1] }.validate().is_err());
         assert!(Msg::PairAnswer { seq: 0, ok: true }.validate().is_err());
         assert!(Msg::PromptDone { seq: 0 }.validate().is_err());
         assert!(Msg::CloudPrompt { seq: 1, text: "t".into(), detail: "d".into(), timeout_s: 0 }.validate().is_err());

@@ -6,6 +6,7 @@ use super::icons::{self, Icon};
 use super::surface::keyboard_used;
 use super::theme::{Palette, Type, H_CONTROL, R_CARD, R_CONTROL};
 use super::widgets::{self as w, Ask, Button, Field as TextField, Kind, MenuItem, MenuResult};
+use super::System;
 use crate::connections::{Draft, Field, Row, MAX_NAME};
 use crate::nearby::Found;
 use crate::update::shown::{Do, Shown};
@@ -57,6 +58,7 @@ pub enum Tone {
 /// What the window around the view knows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
+    pub system: System,
     /// The Glide app's main window, with its places at the left. Otherwise a session's own window.
     pub app: bool,
     /// Whether this computer can be controlled, in the app.
@@ -766,7 +768,7 @@ impl Computers {
         }
         if !r.paired {
             return Some(if self.facts.pairing_allowed {
-                ("On the other computer, allow pairing in Glide. Then choose Pair here and compare the codes.".into(), false)
+                ("On the other computer, start pairing in Glide. Then choose Pair here, and type the code there or compare it.".into(), false)
             } else {
                 ("Your organization has turned off local pairing.".into(), true)
             });
@@ -889,12 +891,14 @@ impl Computers {
         let (mut close, mut save) = (false, false);
         let fresh = std::mem::take(&mut f.fresh);
         let title = if f.editing.is_some() { "Edit computer" } else { "Add a computer" };
-        let groups = self.facts.groups.clone();
+        let (groups, system) = (self.facts.groups.clone(), self.facts.system);
         let nearby = self.facts.nearby.clone().filter(|_| f.editing.is_none());
         w::sheet(ctx, me, 460.0, title, |ui, r| {
             let c = Palette::of(ctx);
             w::heading(ui, me.with("title"), pos2(r.left(), r.top() + 11.0), Align2::LEFT_CENTER, title, Type::Heading);
             let mut y = r.top() + 42.0;
+            // Reverse connect is for Windows only so far.
+            let listens = system == System::Windows;
             let wrong = |f: &Form, x: Field| f.error.as_ref().filter(|e| e.0 == x).map(|e| e.1.clone());
             let label = |ui: &Ui, y: f32, s: &str| {
                 w::text(ui.painter(), pos2(r.left(), y + 8.0), Align2::LEFT_CENTER, s, Type::Label, c.text);
@@ -948,7 +952,8 @@ impl Computers {
                 (Some(e), _) => note(ui, "address-error", y, e, c.danger),
                 (_, Some(Test::Done(Ok(s)))) => note(ui, "test-result", y, s, c.success),
                 (_, Some(Test::Done(Err(s)))) => note(ui, "test-result", y, s, c.warning),
-                _ if f.draft.address.trim().is_empty() => note(ui, "address-note", y, "Leave it empty to wait for the computer to connect to this PC.", c.faint),
+                _ if f.draft.address.trim().is_empty() && listens => note(ui, "address-note", y, "Leave it empty to wait for the computer to connect to this PC.", c.faint),
+                _ if f.draft.address.trim().is_empty() => note(ui, "address-note", y, "Glide on the other computer shows it under This computer.", c.faint),
                 _ => note(ui, "address-note", y, "Test checks that Glide answers there.", c.faint),
             } + 14.0;
 
@@ -1006,20 +1011,22 @@ impl Computers {
                     y += 26.0;
                 }
                 y += 18.0;
-                y += w::switch(ui, me.with("favorite"), pos2(r.left(), y), r.width(), "Favorite", "Listed first, here and in the tray menu.", &mut f.draft.favorite, true).1 + 14.0;
-                let has_address = !f.draft.address.trim().is_empty();
-                let mut accept = f.draft.accept_incoming || !has_address;
-                let (changed, h) = w::switch(ui, me.with("accept"), pos2(r.left(), y), r.width(), "Let the other computer connect to this PC", "For networks that only let it call out.", &mut accept, has_address);
-                if changed {
-                    f.draft.accept_incoming = accept;
+                y += w::switch(ui, me.with("favorite"), pos2(r.left(), y), r.width(), "Favorite", if listens { "Listed first, here and in the tray menu." } else { "Listed first." }, &mut f.draft.favorite, true).1 + 14.0;
+                if listens {
+                    let has_address = !f.draft.address.trim().is_empty();
+                    let mut accept = f.draft.accept_incoming || !has_address;
+                    let (changed, h) = w::switch(ui, me.with("accept"), pos2(r.left(), y), r.width(), "Let the other computer connect to this PC", "For networks that only let it call out.", &mut accept, has_address);
+                    if changed {
+                        f.draft.accept_incoming = accept;
+                    }
+                    y += h + 14.0;
+                    let mut auto = f.draft.open_when_called && accept;
+                    let (changed, h) = w::switch(ui, me.with("auto"), pos2(r.left(), y), r.width(), "Open without asking when it connects", "Otherwise a notification asks first.", &mut auto, accept);
+                    if changed {
+                        f.draft.open_when_called = auto;
+                    }
+                    y += h;
                 }
-                y += h + 14.0;
-                let mut auto = f.draft.open_when_called && accept;
-                let (changed, h) = w::switch(ui, me.with("auto"), pos2(r.left(), y), r.width(), "Open without asking when it connects", "Otherwise a notification asks first.", &mut auto, accept);
-                if changed {
-                    f.draft.open_when_called = auto;
-                }
-                y += h;
             }
             y += 24.0;
             let b = w::sheet_buttons(ui, pos2(r.right(), y), vec![(me.with("cancel"), Button::new("Cancel", Kind::Secondary)), (me.with("save"), Button::new(if f.editing.is_some() { "Save" } else { "Add computer" }, Kind::Primary))]);

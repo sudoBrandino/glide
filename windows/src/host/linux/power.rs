@@ -18,6 +18,12 @@ use std::time::{Duration, Instant};
 /// How this desktop is shown (`desktop::way`).
 pub struct Desk(pub Option<Way>);
 
+/// Whether the screen here can go black. GNOME, KDE and the portal have nothing that makes the displays black,
+/// tells when somebody uses the computer, and ends by itself with Glide. So they don't offer it at all.
+pub fn can_hide(way: Option<Way>) -> bool {
+    way == Some(Way::Protocols) && curtain::possible()
+}
+
 impl PowerDesk for Desk {
     fn actions(&self) -> u8 {
         let mut all = 0;
@@ -54,9 +60,7 @@ impl PowerDesk for Desk {
     }
 
     fn privacy(&self) -> u8 {
-        // GNOME, KDE and the portal have nothing that makes the displays black, tells when somebody uses
-        // the computer, and ends by itself with Glide. So they don't offer it at all.
-        if self.0 != Some(Way::Protocols) || !curtain::possible() {
+        if !can_hide(self.0) {
             return 0;
         }
         PRIVACY_AVAILABLE | PRIVACY_ENDS_ON_USE | if can_lock() { PRIVACY_LOCKS } else { 0 }

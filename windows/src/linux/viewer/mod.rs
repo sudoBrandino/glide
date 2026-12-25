@@ -14,10 +14,11 @@ mod pane;
 mod picture;
 mod sound;
 mod win;
-mod window;
+pub(super) mod window;
 
 use super::decode::{self, Choice, Kind};
 use super::h264;
+use super::session_link::{self, Link, Wish};
 use crate::config::Store;
 use crate::displays::{self, DisplayState};
 use crate::hotkeys::Action;
@@ -29,6 +30,7 @@ use crate::host::linux::clipboard::{self, Board, Clipboard};
 use crate::host::linux::{seat, wl::Wake};
 use crate::host::session::ClipboardTask;
 use crate::input::WheelState;
+use crate::ipc::SessionState;
 use crate::menu_model::{self, Cmd, MenuState};
 use crate::net::{Connection, PairPrompt, PairingUi, Sender};
 use crate::pointer::Phase;
@@ -37,6 +39,7 @@ use crate::protocol::{
 };
 use crate::render_queue::RenderQueue;
 use crate::session_log::LocalClose;
+use crate::settings::Live;
 use crate::util::now_us;
 use crate::ui::menu::Choice as Chosen;
 use crate::ui::session::Part;
@@ -54,7 +57,6 @@ use focus::Focus;
 use focused_clipboard::{Focused, Windows};
 use menu::OpenMenu;
 use keys::{Key, Keyboard, Outcome};
-pub use picture::{steps, SCALE_ONE};
 use sound::Sound;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -63,7 +65,9 @@ use std::time::{Duration, Instant};
 use win::Win;
 use window::{Event, Pointer, Window};
 
+pub use picture::{pixels, steps, SCALE_ONE};
 pub use session::{Connector, Target};
+pub use window::APP_ID;
 
 /// How far a touchpad moves for one notch of the protocol (points on the other computer).
 const SWIPE_NOTCH: f64 = 48.0;
@@ -78,6 +82,8 @@ const REPORT_EVERY: Duration = Duration::from_secs(2);
 pub struct Options {
     /// The other computer, until it says its name.
     pub label: String,
+    /// The saved computer it is.
+    pub id: Option<String>,
     pub ctrl_as_cmd: bool,
     pub store: Store,
     pub udp_video: bool,
@@ -114,6 +120,8 @@ enum News {
     Type(u32, u64, Result<typing::Text, String>),
     /// This computer's microphone went on or off for the other one, or somebody listens now; and what to say.
     Microphone(Option<String>),
+    /// From Glide's own window.
+    Wish(Wish),
 }
 
 /// Sends news and wakes the window's thread for them.
@@ -415,6 +423,9 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         blind,
     });
 
+    let wishes = post.clone();
+    let link = Link::start(o.id, move |w| wishes.send(News::Wish(w)));
+
     let source = Source { shared: shared.clone(), pane: Pane::Main };
     let first = Win::new(0, window, source, (tx.clone(), rx), choice.kind, pinned, post.clone())?;
     let s = Session { connector, shared: shared.clone(), tx: tx.clone(), platform: desk.clone() };
@@ -424,6 +435,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         shared: shared.clone(),
         tx,
         desk,
+        link,
         post,
         kept_note: Instant::now(),
         sound,
@@ -439,6 +451,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         to_type: None,
         wheel: WheelState::default(),
         met: false,
+        quit: false,
         told_shortcuts: false,
         focus: Focus::default(),
         released: Cell::new(false),
@@ -513,6 +526,7 @@ struct View {
     /// Of the window in use: notes go there.
     tx: Arc<RenderQueue<RenderCmd>>,
     desk: Arc<Desk>,
+    link: Link,
     post: Post,
     /// When a line was last kept up.
     kept_note: Instant,
@@ -532,6 +546,8 @@ struct View {
     wheel: WheelState,
     /// It was connected once: there may be a picture.
     met: bool,
+    /// Glide's own window ends the session.
+    quit: bool,
     /// It was said that the desktop keeps its shortcuts.
     told_shortcuts: bool,
     focus: Focus,
@@ -606,6 +622,9 @@ impl View {
                 self.look_at_menu(w)?;
                 self.look_at_touch(w)?;
             }
+            if self.quit {
+                return Ok(());
+            }
             self.type_on(wins);
             self.let_all_go(wins)?;
             self.look_at_pads(wins);
@@ -642,6 +661,7 @@ impl View {
             self.check_rate(wins);
             self.check_sharing(false);
             self.look_at_files(wins);
+            self.link.report(if self.live() { SessionState::Connected } else if self.idle() { SessionState::Paused } else { SessionState::Connecting });
         }
     }
 
@@ -787,8 +807,10 @@ impl View {
             w.bar.pin(self.pinned, Instant::now());
         }
         w.bar.microphone(self.desk.microphone.as_ref().and_then(|m| m.sign()));
+        let asks = w.question.is_some();
+        w.window.blacken(self.met && !asks);
         // Not before there is a computer they could go to: GNOME asks the user, on top of the question about pairing.
-        if !w.window.keep_shortcuts(self.met && self.keyboard.captured && w.question.is_none()) && !std::mem::replace(&mut self.told_shortcuts, true) {
+        if !w.window.keep_shortcuts(self.met && self.keyboard.captured && !asks) && !std::mem::replace(&mut self.told_shortcuts, true) {
             crate::viewer_log!("this desktop doesn't hand over its shortcuts; keys it uses itself stay here");
         }
         w.look_at_bar(self.held != 0);
@@ -1128,6 +1150,12 @@ impl View {
                     self.note(&e);
                 }
             }
+            Cmd::Settings | Cmd::Connections => {
+                let token = w.window.token();
+                if let Err(e) = session_link::open_app(c == Cmd::Settings, token) {
+                    self.note(&format!("Glide’s window couldn’t be opened: {e}"));
+                }
+            }
             Cmd::PinBar => {
                 let on = !self.pinned;
                 self.pinned = on;
@@ -1186,6 +1214,41 @@ impl View {
     fn power(&self, c: power::Chosen) {
         let m = self.shared.power.lock().unwrap().confirmed(c);
         self.send(m);
+    }
+
+    /// Changed in Glide's settings, which has saved them: they hold here at once. This session's copy
+    /// of the file follows, so that it doesn't bring the old ones back.
+    fn change(&mut self, w: &mut Win, l: Live) {
+        let store = |f: &dyn Fn(&mut crate::config::Config)| self.desk.store.lock().unwrap().update(f);
+        match l {
+            Live::Hud(on) if on != self.stats => self.show_stats(w, on),
+            Live::BarPinned(on) => {
+                store(&|c| c.bar_pinned = on);
+                self.pinned = on;
+            }
+            Live::StreamResolution(r) => {
+                store(&|c| c.set_stream_resolution(r));
+                self.resolution = r;
+            }
+            Live::CtrlAsCmd(on) => {
+                store(&|c| c.ctrl_as_cmd = on);
+                let release = self.keyboard.set_ctrl_as_cmd(on);
+                self.send(release);
+            }
+            Live::NaturalScrolling(on) => {
+                store(&|c| c.natural_scrolling = on);
+                self.natural_scrolling = on;
+            }
+            Live::AudioMuted(on) if self.sound.as_ref().is_some_and(|s| session::Sound::muted(&**s) != on) => self.act(w, Action::ToggleMute),
+            Live::AudioMuted(on) => store(&|c| c.audio_muted = on),
+            Live::Controllers(on) => {
+                store(&|c| c.controllers = on);
+                self.pads.iter().for_each(|p| p.turn(on));
+            }
+            // Read from the file again when it changes.
+            Live::Clipboard(_) | Live::ClipboardSecrets(_) => {}
+            Live::Hud(_) | Live::Mode(_) | Live::UsbOff => {}
+        }
     }
 
     fn show_display(&mut self, id: u32, st: &DisplayState) {
@@ -1642,6 +1705,14 @@ impl View {
                 // (`look_after` shows it in every window.)
                 if let Some(t) = note {
                     self.note(&t);
+                }
+            }
+            News::Wish(wish) => {
+                let i = wins.iter().position(|w| Some(w.id) == self.focus.window).or_else(|| wins.iter().position(|w| !w.hidden)).unwrap_or(0);
+                match wish {
+                    Wish::Focus(token) => wins[i].window.bring_forward(token),
+                    Wish::Settings(all) => all.into_iter().for_each(|l| self.change(&mut wins[i], l)),
+                    Wish::Quit => self.quit = true,
                 }
             }
             News::File(n) => {

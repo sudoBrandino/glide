@@ -584,7 +584,10 @@ pub fn nav(ui: &Ui, me: Id, at: Rect, name: &str, icon: Icon, here: bool) -> Res
     p.rect(at, R_CONTROL, rest, Stroke::new(if c.contrast && (here || hover > 0.0) { 1.0 } else { 0.0 }, c.accent), StrokeKind::Inside);
     let ink = if here { c.text } else { c.muted.lerp_to_gamma(c.text, hover) };
     icon.draw(p, pos2(at.left() + 20.0, at.center().y), 19.0, if here && !c.contrast { if c.dark { c.accent_hover } else { c.accent } } else { ink });
-    text_in(p, pos2(at.left() + 40.0, at.center().y), Align2::LEFT_CENTER, name, Type::Label, ink, at.width() - 48.0);
+    // Only the icon where the bar is narrow.
+    if at.width() > 80.0 {
+        text_in(p, pos2(at.left() + 40.0, at.center().y), Align2::LEFT_CENTER, name, Type::Label, ink, at.width() - 48.0);
+    }
     focus_ring(ui, &r, at, R_CONTROL);
     r
 }

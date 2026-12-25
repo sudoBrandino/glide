@@ -2,12 +2,10 @@
 set -e
 if [ "$1" = configure ] && [ -z "$2" ]; then
   cat <<'END'
-To control another computer:
+Open Glide from the launcher to control your other computers.
 
-  glide connect ADDRESS
-
-Nobody can connect to this one. To let your other computers control it, run this as yourself, not as
-root:
+Nobody can connect to this one. To let your other computers control it, choose "This computer" there, or
+run this as yourself, not as root:
 
   glide host on
 END

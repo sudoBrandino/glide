@@ -269,7 +269,7 @@ fn hand_over(l: AppLaunch) -> ExitCode {
                     let _ = AllowSetForegroundWindow(c.peer_pid);
                 }
                 let hello = Msg::Hello { v: ipc::VERSION, role: Role::Launch, pid: std::process::id(), id: None, version: env!("CARGO_PKG_VERSION").into() };
-                let act = Msg::Activate { background: l.background, this_computer: l.this_computer, pair: l.pair };
+                let act = Msg::Activate { background: l.background, this_computer: l.this_computer, pair: l.pair, settings: false, token: None };
                 if c.send(&hello).and_then(|_| c.send(&act)).is_ok() {
                     // Let it read before the handle closes.
                     std::thread::sleep(Duration::from_millis(200));
@@ -990,7 +990,7 @@ fn open_session(id: &str) {
         unsafe {
             let _ = AllowSetForegroundWindow(pid);
         }
-        if conn.send(&Msg::Focus {}).is_ok() {
+        if conn.send(&Msg::Focus { token: None }).is_ok() {
             return;
         }
     }
@@ -1076,8 +1076,8 @@ fn on_client(c: Arc<Conn>) {
                 crate::viewer_log!("pipe: {other:?} before hello");
                 c.close();
             }
-            (Some(Role::Launch), Msg::Activate { background, this_computer, pair }) => {
-                let l = AppLaunch { background, this_computer, pair };
+            (Some(Role::Launch), Msg::Activate { background, this_computer, pair, .. }) => {
+                let l = AppLaunch { background, this_computer, pair, ..Default::default() };
                 let open_at_signin = state().open_at_signin;
                 activate(app_args::activation(l, false, open_at_signin));
             }

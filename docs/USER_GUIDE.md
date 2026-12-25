@@ -266,6 +266,7 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   Explorer, Finder or a Linux file manager, then paste them there. That PC gets their names and contents only
   when something there pastes them. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-mac-files-on-the-pc).
 - **From the computer you control into any folder of a Linux PC:** the same way round.
+  A Linux PC with GNOME can't do either, because GNOME doesn't let Glide put files on its clipboard: send them instead.
 - **Into any folder of a Mac:** copy files or folders on a Windows or Linux PC, then paste them in Finder (⌘V),
   whichever of the two controls the other. The first time, macOS asks whether Glide may access files on a network
   volume; allow it. The Mac needs macOS 15 or later. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-pc-files-on-the-mac).

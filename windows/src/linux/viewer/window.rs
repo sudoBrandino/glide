@@ -234,6 +234,7 @@ pub struct Window {
     toplevel: xdg_toplevel::XdgToplevel,
     surface: wl_surface::WlSurface,
     seat: wl_seat::WlSeat,
+    activation: Option<xdg_activation_v1::XdgActivationV1>,
     inhibit: Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
     inhibitor: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
     cursor_surface: wl_surface::WlSurface,
@@ -242,10 +243,10 @@ pub struct Window {
     cursor_pictures: [Option<ShmBuffer>; 2],
     menu: Kept,
     question: Kept,
-    /// Shown as long as the window.
-    black: ShmBuffer,
+    /// What is behind everything: Glide’s own colour, and black around a picture. Both stay as long as the window.
+    behind: [ShmBuffer; 2],
+    black: bool,
     title: String,
-    activation: Option<xdg_activation_v1::XdgActivationV1>,
     /// The desktop has a place for minimized windows.
     minimizes: bool,
 }
@@ -361,17 +362,20 @@ impl Window {
         // The first commit asks for the size; only after the answer the window may have a picture.
         surface.commit();
         wl::wait_until(&mut q, &mut st, OPEN_LIMIT, "a new window", |s| s.shown)?;
-        let mut black = ShmBuffer::new(&shm, &qh, 1, 1, wl_shm::Format::Xrgb8888)?;
-        black.pixels_mut().fill(0);
-        cover(&surface, &black);
+        let mut behind = [ShmBuffer::new(&shm, &qh, 1, 1, wl_shm::Format::Xrgb8888)?, ShmBuffer::new(&shm, &qh, 1, 1, wl_shm::Format::Xrgb8888)?];
+        let own = crate::ui::theme::DARK.surface;
+        behind[0].pixels_mut().copy_from_slice(&[own.b(), own.g(), own.r(), 0]);
+        behind[1].pixels_mut().fill(0);
+        cover(&surface, &behind[0]);
         let _ = wl::wait_until(&mut q, &mut st, SCALE_LIMIT, "its scale", |s| s.scaled);
         let presentation = globals.bind(&qh, 1..=1, ()).ok();
         let inhibit = globals.bind(&qh, 1..=1, ()).ok();
+        let activation = globals.bind(&qh, 1..=1, ()).ok();
         // No screen saver or lock over a session that is only watched, as long as its window can be seen.
         if let Ok(m) = globals.bind::<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, ()) {
             m.create_inhibitor(&surface, &qh, ());
         }
-        Ok(Window { q, st, shm, presentation, toplevel, surface, seat, inhibit, inhibitor: None, cursor_surface, cursor_view, cursor_pictures: [None, None], menu: [None, None], question: [None, None], black, title: title.into(), minimizes, activation: globals.bind(&qh, 1..=1, ()).ok() })
+        Ok(Window { q, st, shm, presentation, toplevel, surface, seat, activation, inhibit, inhibitor: None, cursor_surface, cursor_view, cursor_pictures: [None, None], menu: [None, None], question: [None, None], behind, black: false, title: title.into(), minimizes })
     }
 
     /// Takes it off the screen. Its connection stays: the thread that draws may still use it.
@@ -412,7 +416,7 @@ impl Window {
         set_smallest(&self.toplevel, self.st.frame.as_ref());
         self.surface.commit();
         wl::wait_until(&mut self.q, &mut self.st, OPEN_LIMIT, "a window that is shown again", |s| s.shown)?;
-        cover(&self.surface, &self.black);
+        cover(&self.surface, &self.behind[usize::from(self.black)]);
         Ok(())
     }
 
@@ -441,6 +445,20 @@ impl Window {
     pub fn monitor(&self) -> Option<&str> {
         let on = self.st.on_output.as_ref()?;
         self.st.outputs.iter().find(|m| m.proxy == *on).map(|m| m.name.as_str())
+    }
+
+    /// To the front, as far as the desktop lets it.
+    pub fn bring_forward(&mut self, token: Option<String>) {
+        if let Some(t) = token.or_else(|| self.token()) {
+            self.activate(t);
+        }
+    }
+
+    /// Black behind the other computer's picture, else Glide's own colour.
+    pub fn blacken(&mut self, black: bool) {
+        if std::mem::replace(&mut self.black, black) != black {
+            cover(&self.surface, &self.behind[usize::from(black)]);
+        }
     }
 
     /// Shows a question above everything else, or takes it away.
@@ -738,7 +756,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 s.xkb = map.ok().flatten().map(|m| xkb::State::new(&m));
             }
             // Keys held at that moment belong to what came before (Super, to get here).
-            wl_keyboard::Event::Enter { .. } => s.events.push(Event::Focus(true)),
+            wl_keyboard::Event::Enter { serial, .. } => {
+                s.serial = serial;
+                s.events.push(Event::Focus(true));
+            }
             wl_keyboard::Event::Leave { .. } => s.events.push(Event::Focus(false)),
             wl_keyboard::Event::Key { serial, key, state: WEnum::Value(state), .. } => {
                 s.serial = serial;
@@ -859,7 +880,7 @@ impl State {
 
 /// Whether a pointer event belongs to the frame, which hears where the pointer is. From entering one
 /// of its surfaces to leaving it, all do.
-fn on_frame(f: &mut Frame, look: Option<&wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>, ev: &wl_pointer::Event) -> bool {
+pub(in crate::linux) fn on_frame(f: &mut Frame, look: Option<&wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>, ev: &wl_pointer::Event) -> bool {
     use wl_pointer::Event as E;
     match ev {
         E::Enter { serial, surface, surface_x, surface_y } => {
