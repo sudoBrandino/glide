@@ -285,8 +285,7 @@ impl<P: Platform> Video<P> {
             }
         }
         // What can't be shown is refused here, before anything happens to the monitor.
-        let waiting = |s: &Streams| -> Vec<u8> { s.open().iter().filter(|(_, e)| !e.started).map(|(k, _)| *k).collect() };
-        let asked = waiting(&s);
+        let asked: Vec<u8> = s.open().iter().filter(|(_, e)| !e.started).map(|(k, _)| *k).collect();
         if !asked.is_empty() {
             s.share.prepare();
         }
@@ -298,12 +297,14 @@ impl<P: Platform> Video<P> {
         // Fitted to the viewer's screen, or all displays as they are: the fitted one gets its own mode back
         // before another one is shown.
         let failed = s.failed.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < NOT_FITTED);
-        let several = self.paused || failed || !s.open().is_empty();
+        // One that arrived just now wasn't checked yet: it waits for the next turn, and nothing happens for it.
+        let accepted = |s: &Streams| -> Vec<u8> { s.open().iter().filter(|(_, e)| e.accepted && !e.started).map(|(k, _)| *k).collect() };
+        let several = self.paused || failed || s.open().values().any(|e| e.accepted);
         let as_they_are = self.fit.as_mut().is_none_or(|f| f.hold(several));
         if self.paused && !as_they_are {
             self.check_fit(platform); // `step` ends before it gets there
         }
-        for stream in if as_they_are { waiting(&s) } else { vec![] } {
+        for stream in if as_they_are { accepted(&s) } else { vec![] } {
             if let Err(reason) = self.start(platform, &s, stream) {
                 self.refuse(&s, stream, reason);
             }
