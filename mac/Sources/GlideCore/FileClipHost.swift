@@ -189,7 +189,10 @@ public final class FileClipHost: @unchecked Sendable {
     private func handleOnQueue(_ m: FileMessage) {
         switch m {
         case let .clipList(clip): list(clip)
-        case let .clipFetch(id, clip, first): fetch(id, clip: clip, first: Int(first))
+        case let .clipFetch(id, clip, first, offset):
+            // Only for a paste that goes on (§6.9), and nothing copied on this Mac does yet.
+            guard offset == 0 else { return send(.cancel(id: id, reason: FileStatus.protocolError, detail: "bad position"), false) }
+            fetch(id, clip: clip, first: Int(first))
         case let .ack(id, n):
             guard let f = fetches.first(where: { $0.id == id }) else { return }
             f.acked = max(f.acked, min(n, f.out.sent))

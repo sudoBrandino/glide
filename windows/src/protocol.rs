@@ -403,6 +403,8 @@ pub const FILE_CAPS_PASTE: u32 = 1 << 3;
 pub const FILE_CAPS_RESUME: u32 = 1 << 4;
 /// FileCaps.flags: the viewer may look through the host's files (§15).
 pub const FILE_CAPS_FOLDERS: u32 = 1 << 5;
+/// FileCaps.flags: the host goes on with pastes of copied files after a lost connection (§6.9, v1.28).
+pub const FILE_CAPS_PASTE_RESUME: u32 = 1 << 6;
 
 // Looking through files (§15): 0xF0-0xF6.
 /// C→H only.
@@ -718,9 +720,11 @@ pub enum FileMsg {
     ClipList { clip: u32 },
     /// 0x7C, H→C: answer to ClipList; `files` is empty unless `status` is 0.
     ClipListing { clip: u32, status: u8, detail: String, total_bytes: u64, files: Vec<FileEntry> },
-    /// 0x7D, C→H: send the listed files from index `first` on, as transfer `id`.
-    ClipFetch { id: u32, clip: u32, first: u32 },
-    /// 0x7E, C→H: go on with transfer `id`, whose offer has this SHA-256 (`FileMsg::fingerprint`).
+    /// 0x7D, C→H: send the listed files from index `first` on, as transfer `id`. The first one from byte `offset` on,
+    /// which only a paste that goes on after a lost connection asks for (§6.9).
+    ClipFetch { id: u32, clip: u32, first: u32, offset: u64 },
+    /// 0x7E, C→H: go on with transfer `id`, whose offer has this SHA-256 (`FileMsg::fingerprint`). Or with the pastes
+    /// of a list of copied files: `id` is then the clip's number with the bits of a fetch, and the hash is the list's.
     /// `index` and `offset`: what the viewer has of a transfer it receives, 0 for one it sends.
     Resume { id: u32, offer: [u8; 32], index: u32, offset: u64 },
     /// 0x7F, H→C: answer to Resume; with `status` 0 the data goes on at `offset` of file `index`.
@@ -750,7 +754,7 @@ impl fmt::Debug for FileMsg {
             FileMsg::ClipListing { clip, status, total_bytes, files, .. } => {
                 write!(f, "ClipListing {{ clip: {clip}, status: {status}, total_bytes: {total_bytes}, files: {} }}", files.len())
             }
-            FileMsg::ClipFetch { id, clip, first } => write!(f, "ClipFetch {{ id: {id:#x}, clip: {clip}, first: {first} }}"),
+            FileMsg::ClipFetch { id, clip, first, offset } => write!(f, "ClipFetch {{ id: {id:#x}, clip: {clip}, first: {first}, offset: {offset} }}"),
             FileMsg::Resume { id, index, offset, .. } => write!(f, "Resume {{ id: {id:#x}, index: {index}, offset: {offset} }}"),
             FileMsg::ResumeAt { id, status, index, offset, .. } => {
                 write!(f, "ResumeAt {{ id: {id:#x}, status: {status}, index: {index}, offset: {offset} }}")
@@ -801,7 +805,14 @@ impl FileMsg {
                 write_entries(&mut w, files);
                 w.finish()
             }
-            FileMsg::ClipFetch { id, clip, first } => Writer::new(MSG_FILE_CLIP_FETCH).u32(*id).u32(*clip).u32(*first).finish(),
+            FileMsg::ClipFetch { id, clip, first, offset } => {
+                let mut w = Writer::new(MSG_FILE_CLIP_FETCH);
+                w.u32(*id).u32(*clip).u32(*first);
+                if *offset != 0 {
+                    w.u64(*offset);
+                }
+                w.finish()
+            }
             FileMsg::Resume { id, offer, index, offset } => Writer::new(MSG_FILE_RESUME).u32(*id).bytes(offer).u32(*index).u64(*offset).finish(),
             FileMsg::ResumeAt { id, status, detail, index, offset } => {
                 Writer::new(MSG_FILE_RESUME_AT).u32(*id).u8(*status).str(detail).u32(*index).u64(*offset).finish()
@@ -839,7 +850,7 @@ impl FileMsg {
                 let total_bytes = r.u64()?;
                 FileMsg::ClipListing { clip, status, detail, total_bytes, files: read_entries(t, r)? }
             }
-            MSG_FILE_CLIP_FETCH => FileMsg::ClipFetch { id: r.u32()?, clip: r.u32()?, first: r.u32()? },
+            MSG_FILE_CLIP_FETCH => FileMsg::ClipFetch { id: r.u32()?, clip: r.u32()?, first: r.u32()?, offset: if r.remaining() == 0 { 0 } else { r.u64()? } },
             MSG_FILE_RESUME => FileMsg::Resume { id: r.u32()?, offer: r.take(32)?.try_into().unwrap(), index: r.u32()?, offset: r.u64()? },
             MSG_FILE_RESUME_AT => FileMsg::ResumeAt { id: r.u32()?, status: r.u8()?, detail: r.str_lossy()?, index: r.u32()?, offset: r.u64()? },
             _ => return Err(DecodeError::BadLength(t)),
@@ -2446,7 +2457,11 @@ mod tests {
                 },
             ),
             ("FileClipListingFailed", FileMsg::ClipListing { clip: 7, status: 11, detail: "gone".into(), total_bytes: 0, files: vec![] }),
-            ("FileClipFetch", FileMsg::ClipFetch { id: 0xC000_0001, clip: 7, first: 1 }),
+            ("FileClipFetch", FileMsg::ClipFetch { id: 0xC000_0001, clip: 7, first: 1, offset: 0 }),
+            ("FileClipFetchFrom", FileMsg::ClipFetch { id: 0xC000_0002, clip: 7, first: 1, offset: 262_144 }),
+            ("FileCapsPasteResume", FileMsg::Caps { flags: 0x5F, max_total_bytes: 8 << 30, max_files: 10_000 }),
+            ("FileResumePaste", FileMsg::Resume { id: 0xC000_0007, offer: sha, index: 0, offset: 0 }),
+            ("FileResumeAtPaste", FileMsg::ResumeAt { id: 0xC000_0007, status: 11, detail: String::new(), index: 0, offset: 0 }),
             ("FileResume", FileMsg::Resume { id: 0x8000_0001, offer: sha, index: 1, offset: 262_144 }),
             ("FileResumeAt", FileMsg::ResumeAt { id: 0x8000_0001, status: 0, detail: String::new(), index: 1, offset: 262_144 }),
             ("FileResumeAtLater", FileMsg::ResumeAt { id: 1, status: 12, detail: "locked".into(), index: 0, offset: 0 }),
@@ -2461,7 +2476,8 @@ mod tests {
             // Every strict prefix fails, except where the tail is a variable-length payload.
             for n in 1..want.len() {
                 let r = HostMsg::decode(want[..n].to_vec());
-                if name == "FileChunk" && n >= 17 {
+                // Without its `offset` it is a whole message too.
+                if name == "FileChunk" && n >= 17 || name == "FileClipFetchFrom" && n == 13 {
                     assert!(r.is_ok());
                 } else {
                     assert!(r.is_err(), "{name} prefix {n} decoded as {r:?}");

@@ -4050,12 +4050,12 @@ pub(crate) mod tests {
     #[test]
     fn files_go_both_ways_and_are_recorded() {
         use crate::files::Notice;
-        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND};
+        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_PASTE_RESUME, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND};
         let queue = Arc::new(AuditQueue::default());
         let all = crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, ..Default::default() };
         let mut f = Files::new("both", CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP, Some(all), Some(queue.clone()));
         f.begin();
-        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_CLIP | FILE_CAPS_RESUME));
+        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_CLIP | FILE_CAPS_RESUME | FILE_CAPS_PASTE_RESUME));
 
         // Dropped on the viewer's window.
         f.service.send_paths(vec![f.dir.join("here/folder")]);
@@ -4120,7 +4120,7 @@ pub(crate) mod tests {
         assert_eq!(paste.reader(&l, 1).unwrap().read(&mut buf, &w), Ok(15));
         assert_eq!(&buf[..15], b"from the viewer");
         let id = FILE_HOST_FETCH_ID_BIT | 1;
-        assert!(f.asked.lock().unwrap().contains(&FileMsg::ClipFetch { id, clip, first: 0 }));
+        assert!(f.asked.lock().unwrap().contains(&FileMsg::ClipFetch { id, clip, first: 0, offset: 0 }));
 
         // Something else is copied there.
         copied.withdraw();
@@ -4222,7 +4222,7 @@ pub(crate) mod tests {
     fn files_follow_what_both_sides_and_the_session_allow() {
         use crate::cloud::{Direction, Permissions};
         use crate::files::Notice;
-        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND};
+        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_PASTE_RESUME, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND};
         let all = CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP;
         let p = |control, clipboard, files| Some(Permissions { control, clipboard, files, ..Default::default() });
         use Direction::*;
@@ -4239,7 +4239,7 @@ pub(crate) mod tests {
         ] {
             let mut f = Files::new(&name.replace(' ', "-"), caps, perms, None);
             f.begin();
-            assert_eq!(f.flags, want.map(|w| w | FILE_CAPS_RESUME), "{name}");
+            assert_eq!(f.flags, want.map(|w| w | FILE_CAPS_RESUME | if w & FILE_CAPS_CLIP != 0 { FILE_CAPS_PASTE_RESUME } else { 0 }), "{name}");
             // A viewer that sends anyway, whatever it was told.
             if want.is_some_and(|w| w & FILE_CAPS_RECEIVE == 0) {
                 f.service.set_peer_caps(FILE_CAPS_RECEIVE, crate::files::Limits::default());
@@ -4770,7 +4770,7 @@ pub(crate) mod tests {
                 offer(id),
                 ClientMsg::File(FileMsg::Pull),
                 ClientMsg::File(FileMsg::ClipList { clip: 1 }),
-                ClientMsg::File(FileMsg::ClipFetch { id: crate::protocol::FILE_FETCH_ID_BITS | id, clip: 1, first: 0 }),
+                ClientMsg::File(FileMsg::ClipFetch { id: crate::protocol::FILE_FETCH_ID_BITS | id, clip: 1, first: 0, offset: 0 }),
                 ClientMsg::File(FileMsg::Resume { id, offer: [1; 32], index: 0, offset: 0 }),
             ] {
                 v.send(m);

@@ -67,6 +67,11 @@ impl End {
         id & FILE_FETCH_ID_BITS == self.id_bits() && id != self.id_bits()
     }
 
+    /// What a list that it has read is called when a paste goes on (§6.9).
+    pub fn list_id(self, clip: u32) -> u32 {
+        self.id_bits() | clip
+    }
+
     /// The upper two bits of its fetch ids: bit 31 says that the host sends the data.
     fn id_bits(self) -> u32 {
         match self {
@@ -1124,7 +1129,7 @@ impl Reader {
                 let next = st.last_fetch.wrapping_add(1);
                 st.last_fetch = if st.end.is_fetch(next) { next } else { st.end.id_bits() | 1 };
                 let id = st.last_fetch;
-                st.send(FileMsg::ClipFetch { id, clip: l.clip, first: self.index });
+                st.send(FileMsg::ClipFetch { id, clip: l.clip, first: self.index, offset: 0 });
                 let now = Instant::now();
                 st.fetches.push(Fetch {
                     id,

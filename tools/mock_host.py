@@ -770,8 +770,9 @@ def file_clip_listing(clip, status, detail="", entries=()):
     return out
 
 
-def file_clip_fetch(fetch, clip, first):
-    return bytes([0x7D]) + struct.pack("<III", fetch, clip, first)
+def file_clip_fetch(fetch, clip, first, offset=0):
+    """offset: only when a paste goes on after a lost connection (§6.9); 0 is left out"""
+    return bytes([0x7D]) + struct.pack("<III", fetch, clip, first) + (struct.pack("<Q", offset) if offset else b"")
 
 
 def file_resume(tid, offer_sha, index, offset):
@@ -894,8 +895,8 @@ def file_decode(m):
         total, n = struct.unpack_from("<QI", b, p)
         return "clip_listing", dict(clip=clip, status=st, detail=detail, total=total, files=rentries(n, p + 12))
     if t == 0x7D:
-        fetch, clip, first = struct.unpack("<III", b)
-        return "clip_fetch", dict(id=fetch, clip=clip, first=first)
+        fetch, clip, first, offset = struct.unpack("<IIIQ", b if len(b) != 12 else b + bytes(8))
+        return "clip_fetch", dict(id=fetch, clip=clip, first=first, offset=offset)
     if t == 0x7E:
         if len(b) != 48:
             raise ValueError("bad FileResume length")
@@ -931,6 +932,10 @@ def file_vectors():
         ("FileClipListing", file_clip_listing(7, ST_OK, "skipped 1 link", [("Photos/a.jpg", 5, 1700000000123), ("b.txt", 0, -1)])),
         ("FileClipListingFailed", file_clip_listing(7, ST_NOTHING, "gone")),
         ("FileClipFetch", file_clip_fetch(0xC0000001, 7, 1)),
+        ("FileClipFetchFrom", file_clip_fetch(0xC0000002, 7, 1, 262144)),
+        ("FileCapsPasteResume", file_caps(0x5F, 8 << 30, 10000)),
+        ("FileResumePaste", file_resume(0xC0000007, sha_hello, 0, 0)),
+        ("FileResumeAtPaste", file_resume_at(0xC0000007, ST_NOTHING)),
         ("FileResume", file_resume(0x80000001, sha_hello, 1, 262144)),
         ("FileResumeAt", file_resume_at(0x80000001, ST_OK, "", 1, 262144)),
         ("FileResumeAtLater", file_resume_at(1, ST_LATER, "locked")),
@@ -1299,7 +1304,7 @@ def file_selftest(check):
             "clip": lambda: file_clip(f["clip"], f["items"]),
             "clip_list": lambda: file_clip_list(f["clip"]),
             "clip_listing": lambda: file_clip_listing(f["clip"], f["status"], f["detail"], f["files"]),
-            "clip_fetch": lambda: file_clip_fetch(f["id"], f["clip"], f["first"]),
+            "clip_fetch": lambda: file_clip_fetch(f["id"], f["clip"], f["first"], f["offset"]),
             "resume": lambda: file_resume(f["id"], f["offer"], f["index"], f["offset"]),
             "resume_at": lambda: file_resume_at(f["id"], f["status"], f["detail"], f["index"], f["offset"]),
         }[kind]()
@@ -4395,7 +4400,8 @@ class Session:
     def file_clip_on_fetch(self, f):
         clip, st = self.file_clips.get(f["clip"]), None
         with self.fcond:
-            if f["id"] <= FILE_FETCH_ID_BITS or f["id"] in self.fetches:
+            # This host doesn't go on with pastes (FileCaps bit 6), so nobody asks for the rest of a file.
+            if f["id"] <= FILE_FETCH_ID_BITS or f["id"] in self.fetches or f["offset"]:
                 st = ST_PROTOCOL
             elif not clip or not clip["items"] or f["first"] >= len(clip["items"]):
                 st = ST_NOTHING

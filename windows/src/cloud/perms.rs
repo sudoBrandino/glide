@@ -195,8 +195,14 @@ impl Permissions {
             // Only the viewer asks, only the host answers (§6.9). The host can always say no.
             MSG_FILE_RESUME | MSG_FILE_RESUME_AT => {
                 let Some(id) = pt.get(1..5) else { return false };
-                let to_viewer = u32::from_le_bytes([id[0], id[1], id[2], id[3]]) & FILE_HOST_ID_BIT != 0;
-                let granted = if to_viewer { p.files.to_viewer() } else { p.files.to_host() };
+                let id = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
+                let granted = match id & FILE_FETCH_ID_BITS {
+                    // A list of copied files is judged like asking for it.
+                    FILE_FETCH_ID_BITS => p.file_clip(Flow::FromHost),
+                    FILE_HOST_FETCH_ID_BIT => p.file_clip(Flow::FromViewer),
+                    FILE_HOST_ID_BIT => p.files.to_viewer(),
+                    _ => p.files.to_host(),
+                };
                 viewer == (ty == MSG_FILE_RESUME) && (granted || (!viewer && pt.get(5).is_some_and(|&s| s != 0)))
             }
             MSG_FILE_PULL if viewer => p.files.to_viewer(),
@@ -407,7 +413,7 @@ mod tests {
         let clip = |items| h(FileMsg::Clip { clip: 1, items });
         let listing = |status| h(FileMsg::ClipListing { clip: 1, status, detail: String::new(), total_bytes: 0, files: vec![] });
         let list = c(FileMsg::ClipList { clip: 1 });
-        let fetch = c(FileMsg::ClipFetch { id: FILE_FETCH_ID_BITS | 1, clip: 1, first: 0 });
+        let fetch = c(FileMsg::ClipFetch { id: FILE_FETCH_ID_BITS | 1, clip: 1, first: 0, offset: 0 });
         let caps = CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP;
         for (clipboard, files, ok) in [
             (Direction::Both, Direction::Both, true),
@@ -424,6 +430,13 @@ mod tests {
                 assert_eq!(s.allows(Flow::FromHost, &listing(0)), ok, "{what}");
                 assert_eq!(s.allows(Flow::FromViewer, &list), ok, "{what}");
                 assert_eq!(s.allows(Flow::FromViewer, &fetch), ok, "{what}");
+                // Going on with a paste (§6.9).
+                let id = FILE_FETCH_ID_BITS | 1;
+                let at = |status| h(FileMsg::ResumeAt { id, status, detail: String::new(), index: 0, offset: 0 });
+                assert_eq!(s.allows(Flow::FromViewer, &c(FileMsg::ClipFetch { id, clip: 1, first: 0, offset: 5 })), ok, "{what}");
+                assert_eq!(s.allows(Flow::FromViewer, &c(FileMsg::Resume { id, offer: [1; 32], index: 0, offset: 0 })), ok, "{what}");
+                assert_eq!(s.allows(Flow::FromHost, &at(0)), ok, "{what}");
+                assert!(s.allows(Flow::FromHost, &at(11)), "{what}: the host can always say no");
                 assert_eq!(s.filter_caps(caps) & CAP_FILE_CLIP != 0, ok, "{what}");
                 assert!(s.allows(Flow::FromHost, &clip(0)) && s.allows(Flow::FromHost, &listing(11)), "{what}: nothing is given away");
                 // The data of a fetch is judged like the host's own transfers.
@@ -441,7 +454,7 @@ mod tests {
         let clip = |items| c(FileMsg::Clip { clip: 1, items });
         let listing = |status| c(FileMsg::ClipListing { clip: 1, status, detail: String::new(), total_bytes: 0, files: vec![] });
         let id = FILE_HOST_FETCH_ID_BIT | 1;
-        let (list, fetch) = (h(FileMsg::ClipList { clip: 1 }), h(FileMsg::ClipFetch { id, clip: 1, first: 0 }));
+        let (list, fetch) = (h(FileMsg::ClipList { clip: 1 }), h(FileMsg::ClipFetch { id, clip: 1, first: 0, offset: 0 }));
         for (control, clipboard, files, ok) in [
             (true, Direction::Both, Direction::Both, true),
             (true, Direction::ToHost, Direction::ToHost, true),
@@ -457,6 +470,11 @@ mod tests {
             assert_eq!(s.allows(Flow::FromViewer, &listing(0)), ok, "{what}");
             assert_eq!(s.allows(Flow::FromHost, &list), ok, "{what}");
             assert_eq!(s.allows(Flow::FromHost, &fetch), ok, "{what}");
+            let at = |status| h(FileMsg::ResumeAt { id, status, detail: String::new(), index: 0, offset: 0 });
+            assert_eq!(s.allows(Flow::FromHost, &h(FileMsg::ClipFetch { id, clip: 1, first: 0, offset: 5 })), ok, "{what}");
+            assert_eq!(s.allows(Flow::FromViewer, &c(FileMsg::Resume { id, offer: [1; 32], index: 0, offset: 0 })), ok, "{what}");
+            assert_eq!(s.allows(Flow::FromHost, &at(0)), ok, "{what}");
+            assert!(s.allows(Flow::FromHost, &at(11)), "{what}: the host can always say no");
             assert_eq!(s.filter_caps(CAP_CLIPBOARD | CAP_FILES | CAP_VIEWER_FILE_CLIP) & CAP_VIEWER_FILE_CLIP != 0, ok, "{what}");
             assert!(s.allows(Flow::FromViewer, &clip(0)) && s.allows(Flow::FromViewer, &listing(11)), "{what}: nothing is given away");
             let chunk = c(FileMsg::Chunk { id, index: 0, offset: 0, data: vec![1] });

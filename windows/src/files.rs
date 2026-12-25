@@ -1133,6 +1133,55 @@ fn top_names<'a>(tops: impl Iterator<Item = &'a str>) -> Vec<String> {
 pub struct SourceFile {
     pub abs: PathBuf,
     pub entry: FileEntry,
+    /// Which file it was, if `collect_known` was asked and the file system says so.
+    known: Option<FileId>,
+}
+
+/// The same for as long as the file exists, whatever its name, and not the same for another one that took its place.
+type FileId = (u64, u64);
+
+#[cfg(unix)]
+fn file_id(_: &File, m: &fs::Metadata) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn file_id(f: &File, _: &fs::Metadata) -> Option<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `f` is open during the call, and `i` is a valid out pointer.
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }.ok()?;
+    let index = u64::from(i.nFileIndexHigh) << 32 | u64::from(i.nFileIndexLow);
+    // Some network drives have no numbers.
+    (index != 0 && index != u64::MAX).then_some((i.dwVolumeSerialNumber.into(), index))
+}
+
+/// What is at `p`, not following a link, and which file that is if `known`.
+#[cfg(unix)]
+fn look_at(p: &Path, known: bool) -> io::Result<(fs::Metadata, Option<FileId>)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::symlink_metadata(p)?;
+    let id = known.then(|| (m.dev(), m.ino()));
+    Ok((m, id))
+}
+
+#[cfg(windows)]
+fn look_at(p: &Path, known: bool) -> io::Result<(fs::Metadata, Option<FileId>)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES};
+    if known {
+        // As `symlink_metadata` opens it: no contents are read, and nobody is kept from the file.
+        let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+        let open = fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0).custom_flags(flags.0).open(p);
+        if let Some((f, m)) = open.ok().and_then(|f| f.metadata().ok().map(|m| (f, m))) {
+            let id = file_id(&f, &m);
+            return Ok((m, id));
+        }
+    }
+    Ok((fs::symlink_metadata(p)?, None))
 }
 
 #[derive(Default)]
@@ -1150,15 +1199,20 @@ fn mtime_ms(m: &fs::Metadata) -> i64 {
 /// Dropped/picked paths → the files to send, folders recursively with relative paths. Symlinks
 /// (and junctions) and special files are refused, never followed.
 pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
-    collect_from(paths.iter().map(|p| (p, None)), limits, &|_| true)
+    collect_from(paths.iter().map(|p| (p, None)), limits, &|_| true, false)
+}
+
+/// The same, and remembers which files they were: a paste may go on in the middle of one (§6.9).
+pub fn collect_known(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
+    collect_from(paths.iter().map(|p| (p, None)), limits, &|_| true, true)
 }
 
 /// Each path with the name it is sent under, if that isn't its own. `enter`: may what is in this folder be sent? Else
 /// it is left out.
-fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>)>, limits: &Limits, enter: &dyn Fn(&Path) -> bool) -> Result<Collected, Fail> {
-    fn add(out: &mut Collected, abs: PathBuf, rel: String, m: &fs::Metadata, limits: &Limits) -> Result<(), Fail> {
+fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>)>, limits: &Limits, enter: &dyn Fn(&Path) -> bool, known: bool) -> Result<Collected, Fail> {
+    fn add(out: &mut Collected, abs: PathBuf, rel: String, (m, known): (&fs::Metadata, Option<FileId>), limits: &Limits) -> Result<(), Fail> {
         out.total += m.len();
-        out.files.push(SourceFile { abs, entry: FileEntry { path: rel, size: m.len(), mtime_ms: mtime_ms(m) } });
+        out.files.push(SourceFile { abs, entry: FileEntry { path: rel, size: m.len(), mtime_ms: mtime_ms(m) }, known });
         if out.files.len() as u64 > limits.max_files as u64 {
             return Err((status::TOO_LARGE, format!("more than {} files", limits.max_files)));
         }
@@ -1167,7 +1221,7 @@ fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>
         }
         Ok(())
     }
-    fn walk(out: &mut Collected, dir: &Path, rel: &str, depth: usize, limits: &Limits, enter: &dyn Fn(&Path) -> bool) -> Result<(), Fail> {
+    fn walk(out: &mut Collected, dir: &Path, rel: &str, depth: usize, limits: &Limits, enter: &dyn Fn(&Path) -> bool, known: bool) -> Result<(), Fail> {
         if !enter(dir) {
             out.skipped.push(format!("{rel} (not available)"));
             return Ok(());
@@ -1184,8 +1238,7 @@ fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>
         for e in ents {
             let name = e.file_name().to_string_lossy().into_owned();
             let r = format!("{rel}/{name}");
-            // DirEntry::file_type/metadata don't follow symlinks.
-            let Ok(m) = fs::symlink_metadata(e.path()) else { continue };
+            let Ok((m, id)) = look_at(&e.path(), known) else { continue };
             let ft = m.file_type();
             // On Windows is_symlink() also covers junctions/mount points (name-surrogate reparse points).
             if ft.is_symlink() {
@@ -1194,10 +1247,10 @@ fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>
                 if depth + 1 >= MAX_DEPTH {
                     out.skipped.push(format!("{r} (too deeply nested)"));
                 } else {
-                    walk(out, &e.path(), &r, depth + 1, limits, enter)?;
+                    walk(out, &e.path(), &r, depth + 1, limits, enter, known)?;
                 }
             } else if ft.is_file() {
-                add(out, e.path(), r, &m, limits)?;
+                add(out, e.path(), r, (&m, id), limits)?;
             } else {
                 out.skipped.push(format!("{r} (not a regular file)"));
             }
@@ -1210,7 +1263,7 @@ fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>
             out.skipped.push(format!("{} (no name)", p.display()));
             continue;
         };
-        let m = match fs::symlink_metadata(p) {
+        let (m, id) = match look_at(p, known) {
             Ok(m) => m,
             Err(e) => {
                 out.skipped.push(format!("{name} ({e})"));
@@ -1221,9 +1274,9 @@ fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>
         if ft.is_symlink() {
             out.skipped.push(format!("{name} (link)"));
         } else if ft.is_dir() {
-            walk(&mut out, p, &name, 1, limits, enter)?;
+            walk(&mut out, p, &name, 1, limits, enter, known)?;
         } else if ft.is_file() {
-            add(&mut out, p.clone(), name, &m, limits)?;
+            add(&mut out, p.clone(), name, (&m, id), limits)?;
         } else {
             out.skipped.push(format!("{name} (not a regular file)"));
         }
@@ -1298,10 +1351,11 @@ impl Outgoing {
         Outgoing { id, total: c.total, files: Arc::new(c.files), first: 0, strict: false, resumed: false, idx: 0, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, may: None, _held: None }
     }
 
-    /// The files of an earlier list from `first` on, exactly as they were then (§6.7).
-    pub fn fetch(id: u32, files: Arc<Vec<SourceFile>>, first: usize) -> Outgoing {
-        let total = files[first..].iter().map(|f| f.entry.size).sum();
-        Outgoing { id, total, files, first, strict: true, resumed: false, idx: first, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, may: None, _held: None }
+    /// The files of an earlier list from byte `offset` of `first` on, exactly as they were then (§6.7). `offset` is at
+    /// most that file's size.
+    pub fn fetch(id: u32, files: Arc<Vec<SourceFile>>, first: usize, offset: u64) -> Outgoing {
+        let total = files[first..].iter().map(|f| f.entry.size).sum::<u64>() - offset;
+        Outgoing { id, total, files, first, strict: true, resumed: false, idx: first, cur: None, skip: offset, sent: 0, buf: Vec::new(), reported: false, may: None, _held: None }
     }
 
     /// Of a `fetch`: how many files it asked for.
@@ -1359,7 +1413,9 @@ impl Outgoing {
         if !self.may.as_ref().map_or(Ok(true), |may| may(&file)).map_err(|why| (status::DECLINED, why.to_string()))? {
             return Err((status::NO_ACCESS, format!("'{}' is not where it was", f.entry.path)));
         }
-        if !file.metadata().is_ok_and(|m| m.len() == f.entry.size && self.same_time(&m)) {
+        // In the middle of a list's file only if it is the one that the first part came from.
+        let same = |m: &fs::Metadata| self.skip == 0 || !self.strict || f.known.is_some() && f.known == file_id(&file, m);
+        if !file.metadata().is_ok_and(|m| m.len() == f.entry.size && self.same_time(&m) && same(&m)) {
             return Err(self.changed("changed"));
         }
         self.cur = Some((file, Sha256::new(), 0));
@@ -1376,7 +1432,7 @@ impl Outgoing {
     }
 
     /// Reads a piece of what the other side has already, for the hash. True = call again.
-    fn catch_up(&mut self) -> Result<bool, Fail> {
+    pub fn catch_up(&mut self) -> Result<bool, Fail> {
         if self.skip == 0 {
             return Ok(false);
         }
@@ -1768,7 +1824,7 @@ impl Shared {
 }
 
 /// How long the viewer waits before it asks a host again that said "not now".
-const ASK_AGAIN: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(5) };
+pub(crate) const ASK_AGAIN: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(5) };
 
 /// Offers that may wait for the worker at once (one being validated, one queued).
 const MAX_PENDING_OFFERS: u32 = 2;
@@ -2315,7 +2371,7 @@ fn send_new(sh: &Arc<Shared>, line: Line, given: Given, peer_limits: Limits) {
         None => (sh.notify)(Notice::Failed(note)),
     };
     let c = match pick {
-        Some(p) => collect_from(p.items.iter().map(|(p, n)| (p, Some(n))), &limits, &p.enter),
+        Some(p) => collect_from(p.items.iter().map(|(p, n)| (p, Some(n))), &limits, &p.enter, false),
         None => collect(paths, &limits),
     };
     let c = match c {

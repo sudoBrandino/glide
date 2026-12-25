@@ -1,12 +1,20 @@
 //! Transfers that a lost connection cut short, until the other computer is back (docs/PROTOCOL.md §6.9).
-//! In memory only: at most one in each direction for each other side, for at most `KEEP_FOR`.
+//! In memory only: at most one in each direction for each other side, for at most `KEEP_FOR`. And the lists of
+//! copied files that a program there may still be pasting, for at most `PASTES_FOR`.
 
 use super::{Incoming, Notice, Outgoing, Shared};
+use crate::copied::Rest;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long a transfer waits for the connection to come back.
 pub const KEEP_FOR: Duration = Duration::from_secs(30 * 60);
+
+/// How long a list of copied files waits. A program that pastes waits for less.
+pub const PASTES_FOR: Duration = Duration::from_secs(2 * 60);
+
+/// Most other sides whose lists are kept.
+const PASTES_MAX: usize = 4;
 
 /// How often it is asked whether the other side may still come back.
 const STILL_ALLOWED: Duration = Duration::from_secs(1);
@@ -50,6 +58,12 @@ struct Finished {
     until: Instant,
 }
 
+pub(super) struct KeptPastes {
+    who: Who,
+    rest: Rest,
+    until: Instant,
+}
+
 /// Most finished transfers remembered.
 const FINISHED_MAX: usize = 16;
 
@@ -57,10 +71,13 @@ const FINISHED_MAX: usize = 16;
 type AllowedFn = Arc<dyn Fn(&Who) -> bool + Send + Sync>;
 
 #[derive(Default)]
-struct Store {
+pub(super) struct Store {
     out: Vec<KeptOut>,
     inc: Vec<KeptIn>,
     finished: Vec<Finished>,
+    pub(super) pastes: Vec<KeptPastes>,
+    /// How often something was forgotten on purpose.
+    forgotten: u64,
     /// The last number given to a transfer that the host sends.
     last_id: u32,
     /// A thread waits for the time to run out.
@@ -71,7 +88,7 @@ struct Store {
 /// Shared by all sessions of a host, one after the other; a viewer has its own.
 #[derive(Clone)]
 pub struct Kept {
-    inner: Arc<(Mutex<Store>, Condvar)>,
+    pub(super) inner: Arc<(Mutex<Store>, Condvar)>,
     keep_for: Duration,
 }
 
@@ -158,6 +175,38 @@ impl Kept {
         Some(s.inc.swap_remove(i))
     }
 
+    /// Before the lists are collected that `put_pastes` gets.
+    pub(crate) fn forgotten(&self) -> u64 {
+        self.inner.0.lock().unwrap().forgotten
+    }
+
+    /// Keeps the lists that `who` has read, instead of what was kept for it before. Not if something was forgotten
+    /// `since`: collecting them takes a moment, and somebody may have cancelled in it.
+    pub(crate) fn put_pastes(&self, who: Who, rest: Rest, since: u64) {
+        let mut s = self.inner.0.lock().unwrap();
+        s.pastes.retain(|p| p.who != who);
+        if s.forgotten != since {
+            return;
+        }
+        let Some(until) = rest.until() else { return };
+        if s.pastes.len() >= PASTES_MAX {
+            s.pastes.remove(0);
+        }
+        s.pastes.push(KeptPastes { who, rest, until });
+        self.watch(s);
+    }
+
+    pub(crate) fn take_pastes(&self, who: &Who) -> Rest {
+        let mut s = self.inner.0.lock().unwrap();
+        let i = s.pastes.iter().position(|p| p.who == *who);
+        i.map(|i| s.pastes.remove(i).rest).unwrap_or_default()
+    }
+
+    /// How long a list lost now is kept.
+    pub(crate) fn pastes_for(&self) -> Duration {
+        PASTES_FOR.min(self.keep_for)
+    }
+
     pub(super) fn has_out(&self, who: &Who) -> bool {
         self.inner.0.lock().unwrap().out.iter().any(|o| o.who == *who)
     }
@@ -173,8 +222,8 @@ impl Kept {
         !s.out.is_empty() || !s.inc.is_empty()
     }
 
-    /// Ends what is kept for `who` (None = for everybody): half files are deleted. Returns the ids. Nobody
-    /// is told.
+    /// Ends what is kept for `who` (None = for everybody): half files are deleted. Returns the ids of the transfers.
+    /// Nobody is told.
     pub fn forget(&self, who: Option<&Who>) -> Vec<u32> {
         forget(&self.inner, who)
     }
@@ -196,6 +245,8 @@ fn forget(inner: &(Mutex<Store>, Condvar), who: Option<&Who>) -> Vec<u32> {
     let mut s = inner.0.lock().unwrap();
     let out: Vec<_> = s.out.extract_if(.., |o| of(&o.who)).collect();
     let inc: Vec<_> = s.inc.extract_if(.., |o| of(&o.who)).collect();
+    s.pastes.retain(|p| !of(&p.who));
+    s.forgotten += 1;
     inner.1.notify_all();
     drop(s); // deleting can take a moment
     out.iter().map(|o| o.og.id).chain(inc.iter().map(|i| i.inc.id)).collect()
@@ -208,6 +259,7 @@ fn run_out(inner: &(Mutex<Store>, Condvar)) {
         let now = Instant::now();
         let out: Vec<_> = s.out.extract_if(.., |o| o.until <= now).collect();
         let inc: Vec<_> = s.inc.extract_if(.., |o| o.until <= now).collect();
+        s.pastes.retain(|p| p.until > now);
         if !out.is_empty() || !inc.is_empty() {
             drop(s);
             out.into_iter().for_each(over_out);
@@ -215,7 +267,7 @@ fn run_out(inner: &(Mutex<Store>, Condvar)) {
             s = inner.0.lock().unwrap();
             continue;
         }
-        let Some(next) = s.out.iter().map(|o| o.until).chain(s.inc.iter().map(|i| i.until)).min() else {
+        let Some(next) = s.out.iter().map(|o| o.until).chain(s.inc.iter().map(|i| i.until)).chain(s.pastes.iter().map(|p| p.until)).min() else {
             s.waiting = false;
             return;
         };
@@ -223,7 +275,7 @@ fn run_out(inner: &(Mutex<Store>, Condvar)) {
             s = inner.1.wait_timeout(s, next - now).unwrap().0;
             continue;
         };
-        let whose: Vec<Who> = s.out.iter().map(|o| o.who.clone()).chain(s.inc.iter().map(|i| i.who.clone())).collect();
+        let whose: Vec<Who> = s.out.iter().map(|o| o.who.clone()).chain(s.inc.iter().map(|i| i.who.clone())).chain(s.pastes.iter().map(|p| p.who.clone())).collect();
         drop(s); // the answer can take a moment
         for w in whose.iter().filter(|w| !allowed(w)) {
             for id in forget(inner, Some(w)) {

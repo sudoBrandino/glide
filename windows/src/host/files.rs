@@ -16,7 +16,7 @@ use crate::files::kept::{Kept, Who};
 use crate::files::{self, count_files, human_bytes, status, Limits, MarkFn, Notice, SendFn, Service, ServiceConfig, Transferred};
 use crate::net::Sender;
 use crate::paste::{self, End, Paste};
-use crate::protocol::{FileMsg, FolderMsg, HostMsg, CAP_CLIPBOARD, CAP_CLIPBOARD_SWITCH, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_FOLDERS, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND};
+use crate::protocol::{FileMsg, FolderMsg, HostMsg, CAP_CLIPBOARD, CAP_CLIPBOARD_SWITCH, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_FOLDERS, FILE_CAPS_PASTE, FILE_CAPS_PASTE_RESUME, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND};
 use crate::tailscale::clean_display;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,6 +150,9 @@ pub struct SessionFiles {
     to_viewer: bool,
     /// host.json `clipboard.syncConcealed`.
     sync_concealed: bool,
+    /// What the next session with this viewer may go on with (§6.9), and whose it is.
+    kept: Kept,
+    who: Who,
     /// A `FilePull` is being answered.
     pulling: AtomicBool,
     id: u64,
@@ -203,6 +206,8 @@ impl SessionFiles {
             }
         });
         let (id, audit, who) = (s.id, s.audit, s.who);
+        // What isn't allowed in this session doesn't wait for another one.
+        let rest = kept.take_pastes(&who);
         let visitor = Visitor { id, key: who.key, name: s.viewer };
         let record = move |sent: bool, t: &Transferred| {
             if let Some((q, session)) = &audit {
@@ -218,7 +223,7 @@ impl SessionFiles {
         let copied = (pastes && allowed).then(|| {
             let record = record.clone();
             let d = desk.clone();
-            Copied::start(End::Viewer, o.limits, send.clone(), move || d.locked(), move |e| match e {
+            let notify = move |e| match e {
                 copied::Event::Sent(t) => record(true, &t),
                 // Told when it arrived.
                 copied::Event::Started { .. } => {}
@@ -226,7 +231,8 @@ impl SessionFiles {
                 // The text can name a file, which no log may.
                 copied::Event::Failed(_) => log(&format!("session {id}: files: a paste of this computer's copied files failed on the viewer")),
                 copied::Event::Info(m) => log(&format!("session {id}: files: {}", clean_display(&m))),
-            })
+            };
+            Copied::start_with(End::Viewer, o.limits, send.clone(), move || d.locked(), || true, notify, rest)
         });
         let copied = copied.and_then(|c| c.map_err(|e| log(&format!("session {id}: files: no thread for copied files: {e}"))).ok());
 
@@ -237,7 +243,7 @@ impl SessionFiles {
         let cfg = ServiceConfig { download_dir: desk.download_dir(o.download_dir.as_deref()), limits: o.limits, receive, mark: desk.mark(), host_role: true };
         let d = desk.clone();
         let (from, there) = (visitor.clone(), person.clone());
-        let service = Service::start_with(cfg, kept, move |n| {
+        let service = Service::start_with(cfg, kept.clone(), move |n| {
             let line = match &n {
                 Notice::Audit { sent, what, dir, .. } => {
                     record(*sent, what);
@@ -264,7 +270,7 @@ impl SessionFiles {
         let d = desk.clone();
         let locked: files::LockedFn = Arc::new(move || d.locked());
         service.set_locked(locked.clone());
-        service.connected_to(send.clone(), None, Some(who));
+        service.connected_to(send.clone(), None, Some(who.clone()));
         // The viewer has no limits to tell: it declines what it won't take.
         let any = Limits { max_total_bytes: u64::MAX, max_files: u32::MAX };
         service.set_peer_caps(if to_viewer || (places.is_some() && ways.get) { FILE_CAPS_RECEIVE } else { 0 }, any);
@@ -289,8 +295,8 @@ impl SessionFiles {
             FileWindow::start(visitor, !s.files_only, p, ways, service.clone(), locked, person, tell)
         });
         let flags = if window.is_some() { flags } else { flags & !FILE_CAPS_FOLDERS };
-        let flags = flags | FILE_CAPS_RESUME | if copied.is_some() { FILE_CAPS_CLIP } else { 0 } | if pasting.is_some() { FILE_CAPS_PASTE } else { 0 };
-        Some(Arc::new(SessionFiles { service, pasting, copied, window, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer, sync_concealed: clip.sync_concealed, pulling: AtomicBool::new(false), id }))
+        let flags = flags | FILE_CAPS_RESUME | if copied.is_some() { FILE_CAPS_CLIP | FILE_CAPS_PASTE_RESUME } else { 0 } | if pasting.is_some() { FILE_CAPS_PASTE } else { 0 };
+        Some(Arc::new(SessionFiles { service, pasting, copied, window, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer, sync_concealed: clip.sync_concealed, kept, who, pulling: AtomicBool::new(false), id }))
     }
 
     /// Files are on their way that somebody sent.
@@ -302,7 +308,10 @@ impl SessionFiles {
     /// then are copied files announced, either way.
     pub fn begin(&self, clipboard: bool) {
         let Some(flags) = self.flags.lock().unwrap().take() else { return };
-        let flags = if clipboard { flags } else { flags & !(FILE_CAPS_CLIP | FILE_CAPS_PASTE) };
+        let flags = if clipboard { flags } else { flags & !(FILE_CAPS_CLIP | FILE_CAPS_PASTE | FILE_CAPS_PASTE_RESUME) };
+        if let Some(c) = self.copied.as_ref().filter(|_| !clipboard) {
+            c.forget();
+        }
         if let Some(p) = &self.pasting {
             p.paste.set_caps(flags);
         }
@@ -329,6 +338,12 @@ impl SessionFiles {
             m => match (&self.copied, &self.pasting) {
                 (Some(c), _) if c.wants(&m) => c.on_message(m),
                 (_, Some(p)) if p.paste.wants(&m) => p.paste.on_message(m),
+                // About pastes (§6.9): what was copied here can't be pasted in this session, and what was copied
+                // there doesn't go on here yet. A list that isn't kept gets the same answer.
+                _ if matches!(m, FileMsg::Resume { id, .. } if End::Viewer.is_fetch(id) || End::Host.is_fetch(id)) => {
+                    let FileMsg::Resume { id, .. } = m else { return };
+                    let _ = (self.send)(&FileMsg::ResumeAt { id, status: status::NOTHING, detail: String::new(), index: 0, offset: 0 }, false);
+                }
                 _ => self.service.on_message(m),
             },
         }
@@ -444,8 +459,15 @@ impl SessionFiles {
                 promise.stop();
             }
         }
-        if let Some(c) = &self.copied {
-            c.stop(SETTLE);
+        match &self.copied {
+            Some(c) if lost => {
+                let since = self.kept.forgotten();
+                if let Some(rest) = c.lost(SETTLE, self.kept.pastes_for()) {
+                    self.kept.put_pastes(self.who.clone(), rest, since);
+                }
+            }
+            Some(c) => c.stop(SETTLE),
+            None => {}
         }
         self.service.settle(SETTLE);
         self.service.stop();
@@ -516,5 +538,170 @@ mod tests {
             o(r#"{"files": {"enabled": false, "downloadDir": "D:\\In", "maxTotalBytes": 5, "maxFiles": 6}}"#),
             FileOptions { enabled: false, receive: true, download_dir: Some("D:\\In".into()), limits: Limits { max_total_bytes: 5, max_files: 6 } }
         );
+    }
+
+    struct Desk(PathBuf, AtomicBool);
+
+    impl FileDesk for Desk {
+        fn download_dir(&self, _: Option<&str>) -> PathBuf {
+            self.0.join("in")
+        }
+        fn copied(&self) -> Result<OnClipboard, String> {
+            Ok(Default::default())
+        }
+        fn locked(&self) -> bool {
+            self.1.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A session that a viewer with every ability asks for.
+    #[derive(Clone)]
+    struct As {
+        key: u8,
+        user: Option<&'static str>,
+        perms: Option<Permissions>,
+        clip: bool,
+        /// Clipboard sync says that it runs.
+        begins: bool,
+        files_only: bool,
+        enabled: bool,
+    }
+
+    const PLAIN: As = As { key: 1, user: None, perms: None, clip: true, begins: true, files_only: false, enabled: true };
+
+    struct Session {
+        files: Option<Arc<SessionFiles>>,
+        peer: crate::host::clipboard::tests::Peer,
+        got: Vec<FileMsg>,
+    }
+
+    impl Session {
+        fn start(desk: &Arc<Desk>, kept: &Kept, a: As) -> Session {
+            let (tx, peer) = crate::host::clipboard::tests::Peer::link();
+            let caps = CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP | CAP_VIEWER_FILE_CLIP;
+            let who = Who { key: [a.key; 32], user: a.user.map(String::from) };
+            let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: a.perms, audit: None, who, files_only: a.files_only };
+            let (o, clip) = (FileOptions { enabled: a.enabled, ..Default::default() }, ClipOptions { enabled: a.clip, ..Default::default() });
+            let files = SessionFiles::start(desk.clone(), &o, clip, &tx, info, kept.clone(), Arc::new(crate::host::person::Nobody));
+            files.iter().for_each(|f| f.begin(a.begins));
+            Session { files, peer, got: vec![] }
+        }
+        fn wait<T>(&mut self, what: impl Fn(&FileMsg) -> Option<T>) -> T {
+            for _ in 0..1000 {
+                self.got.extend(self.peer.records().into_iter().filter_map(|m| if let HostMsg::File(m) = HostMsg::decode(m).unwrap() { Some(m) } else { None }));
+                if let Some(t) = self.got.iter().find_map(&what) {
+                    return t;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("not in {:?}", self.got);
+        }
+        fn asks(&mut self, m: FileMsg) {
+            self.got.clear();
+            self.files.as_ref().unwrap().on_message(m);
+        }
+        fn goes_on(&mut self, id: u32, offer: [u8; 32]) -> u8 {
+            self.asks(FileMsg::Resume { id, offer, index: 0, offset: 0 });
+            self.wait(|m| if let FileMsg::ResumeAt { id: i, status, .. } = m { (*i == id).then_some(*status) } else { None })
+        }
+        fn end(self, lost: bool) {
+            self.files.iter().for_each(|f| f.stop(lost));
+        }
+    }
+
+    #[test]
+    fn a_paste_goes_on_only_where_it_would_have() {
+        use crate::cloud::Direction::{Both, ToHost};
+        let dir = std::env::temp_dir().join(format!("glide-host-pastes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        let desk = Arc::new(Desk(dir.clone(), AtomicBool::new(false)));
+        let all = Permissions { control: true, clipboard: Both, files: Both, ..Default::default() };
+        let managed = As { user: Some("u"), perms: Some(all), ..PLAIN };
+        let id = 0xC000_0001;
+        // The first session, how it ended, the next one, and whether the paste goes on there.
+        let cases: [(&str, As, bool, As, bool); 12] = [
+            ("lost", PLAIN, true, PLAIN, true),
+            ("ended here", PLAIN, false, PLAIN, false),
+            ("another computer", PLAIN, true, As { key: 2, ..PLAIN }, false),
+            ("the same user", managed.clone(), true, managed.clone(), true),
+            ("another user", managed.clone(), true, As { user: Some("v"), ..managed.clone() }, false),
+            ("only to watch, as before", As { perms: Some(Permissions { control: false, ..all }), ..managed.clone() }, true, As { perms: Some(Permissions { control: false, ..all }), ..managed.clone() }, true),
+            ("no files to the viewer any more", managed.clone(), true, As { perms: Some(Permissions { files: ToHost, ..all }), ..managed.clone() }, false),
+            ("no clipboard to the viewer any more", managed.clone(), true, As { perms: Some(Permissions { clipboard: ToHost, ..all }), ..managed.clone() }, false),
+            ("clipboard sync is off here", PLAIN, true, As { clip: false, begins: false, ..PLAIN }, false),
+            ("clipboard sync doesn't run", PLAIN, true, As { begins: false, ..PLAIN }, false),
+            ("files are off here", PLAIN, true, As { enabled: false, ..PLAIN }, false),
+            ("a connection for files", PLAIN, true, As { files_only: true, begins: false, ..PLAIN }, false),
+        ];
+        for (name, first, lost, next, goes_on) in cases {
+            let kept = Kept::default();
+            let mut s = Session::start(&desk, &kept, first.clone());
+            assert!(s.wait(|m| if let FileMsg::Caps { flags, .. } = m { Some(flags & FILE_CAPS_PASTE_RESUME != 0) } else { None }), "{name}");
+            s.files.as_ref().unwrap().announce(vec![dir.join("a.txt")]);
+            s.asks(FileMsg::ClipList { clip: 1 });
+            let list = s.wait(|m| matches!(m, FileMsg::ClipListing { status: 0, .. }).then(|| m.fingerprint()));
+            s.end(lost);
+
+            let mut s = Session::start(&desk, &kept, next.clone());
+            if s.files.is_some() {
+                let can = s.wait(|m| if let FileMsg::Caps { flags, .. } = m { Some(flags & FILE_CAPS_PASTE_RESUME != 0) } else { None });
+                assert!(can || !goes_on, "{name}");
+                assert_eq!(s.goes_on(0x4000_0001, list), status::NOTHING, "{name}: files of the viewer don't go on here yet");
+                assert_eq!(s.goes_on(id, list), if goes_on { 0 } else { status::NOTHING }, "{name}");
+                // The answer alone lets nobody read.
+                s.asks(FileMsg::ClipFetch { id: id + 1, clip: 1, first: 0, offset: 2 });
+                if goes_on {
+                    assert_eq!(s.wait(|m| if let FileMsg::Chunk { data, .. } = m { Some(data.clone()) } else { None }), b"llo", "{name}");
+                } else if can {
+                    s.wait(|m| matches!(m, FileMsg::Cancel { reason: status::NOTHING, .. }).then_some(()));
+                }
+            }
+            s.end(true);
+            // Nor is it there for the session after that, unless it was somebody else's.
+            let mut s = Session::start(&desk, &kept, first);
+            assert_eq!(s.goes_on(id, list) == 0, goes_on || name.starts_with("another"), "{name}: later");
+            s.end(false);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The viewer is often back before this computer has noticed the loss. `SessionSlot::enter` lets the new session
+    /// begin only when the old one has left, and that is after its `Ending` has put away what goes on.
+    #[test]
+    fn a_paste_goes_on_for_a_viewer_that_is_back_at_once() {
+        let dir = std::env::temp_dir().join(format!("glide-host-back-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        let desk = Arc::new(Desk(dir.clone(), AtomicBool::new(false)));
+        let slot = Arc::new(crate::host::stream::SessionSlot::default());
+        let long = Duration::from_secs(10);
+        let stop = slot.enter(1, long).unwrap();
+        let mut s = Session::start(&desk, &slot.kept, PLAIN);
+        s.files.as_ref().unwrap().announce(vec![dir.join("a.txt")]);
+        s.asks(FileMsg::ClipList { clip: 1 });
+        let list = s.wait(|m| matches!(m, FileMsg::ClipListing { status: 0, .. }).then(|| m.fingerprint()));
+        let left = Arc::new(AtomicBool::new(false));
+        let old = std::thread::spawn({
+            let (slot, left) = (slot.clone(), left.clone());
+            move || {
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // The new one waits already, and this one takes its time.
+                std::thread::sleep(Duration::from_millis(300));
+                let lost = slot.was_replaced(1);
+                drop(Ending { files: s.files.take(), lost: Box::new(move || lost) });
+                left.store(true, Ordering::SeqCst);
+                slot.leave(1);
+            }
+        });
+        slot.enter(2, long).unwrap();
+        assert!(left.load(Ordering::SeqCst), "not before the old one has left");
+        let mut s = Session::start(&desk, &slot.kept, PLAIN);
+        assert_eq!(s.goes_on(0xC000_0001, list), 0);
+        s.end(false);
+        old.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
