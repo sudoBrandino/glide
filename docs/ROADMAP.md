@@ -136,7 +136,9 @@ Next:
 - [x] Windows Connections: multi-word search and a favorites filter
 - [ ] File transfer: OLE `IDropTarget` (drop feedback, virtual files from Outlook/zip) and resume of
   interrupted transfers
-- [ ] Audio: Opus (codec 2) for non-LAN links; needs a Windows decoder that builds with MinGW
+- [x] Audio: Opus (codec 2) for slow or distant connections, chosen by itself (PROTOCOL.md §3.2)
+- [x] Microphone of the viewer for programs on a Linux host (PROTOCOL.md §14)
+- [ ] Microphone on Mac and Windows hosts: an audio server plug-in, a signed driver ([design/MICROPHONE.md](design/MICROPHONE.md))
 
 ## v2 — beyond the LAN
 

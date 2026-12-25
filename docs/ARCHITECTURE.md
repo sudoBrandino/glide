@@ -67,6 +67,9 @@ else uses TCP. See [Transport and security](#transport-and-security).
 | Host | `glide-host/VideoPipeline.swift` | ScreenCaptureKit streams, frame scheduling, change tracking, the hybrid sharp layer. |
 | Host | `glide-host/TileDiff.swift` | Pixel diff between consecutive NV12 captures, which produces the dirty rects. |
 | Host | `glide-host/Encoder.swift` | VideoToolbox compression sessions (HEVC 4:2:0 or 4:4:4, H.264). |
+| Both (Mac) | `GlideCore/JitterBuffer.swift`, `HostSound.swift`, `ViewerSound.swift`, `SoundCodec.swift`, `OpusCodec.swift` | Sound (PROTOCOL.md §3.2) without the devices: how much waits, planned from the network's timing; the codec choice; Opus through AudioToolbox. `glide-host/AudioPipeline.swift` captures, `Viewer/SoundPlayer.swift` plays. |
+| Both (Windows, Linux) | `windows/src/audio/`, `host/audio.rs` | The same in Rust, with `opus-pure`. `audio/sim.rs` and `SoundNetworkTests.swift` play the same made-up networks through both. |
+| Both | `windows/src/{viewer,host}/microphone.rs`, `GlideCore/ViewerMicrophone.swift` | The viewer's microphone for programs on the host (PROTOCOL.md §14, [design/MICROPHONE.md](design/MICROPHONE.md)). |
 | Host | `glide-host/CursorMonitor.swift`, `InputInjector.swift` | Cursor shape and position out, CGEvent injection in. |
 | Host | `glide-host/Power.swift` | Sleep and display-sleep assertions, display wake on input. |
 | Host | `glide-host/ActiveDisplay.swift`, `GlideCore/Displays.swift` | Which display is served (PROTOCOL.md §3.5): the session's selection by identity, else Glide's virtual display while it is online ("Automatic"), else the `--display` pin, else the main display; the display list (a monitor that mirrors the virtual display is not listed). A `--display` pin turns the virtual display's default off. Capture, input, display-mode policy and the menu resolve it on use. |

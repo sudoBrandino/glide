@@ -193,6 +193,14 @@ On a Mac, Ctrl acts as Command, so Ctrl+C copies as usual. The menu turns that o
 computer can be pasted on the other; **Clipboard sync** in the menu turns that off, and
 `--no-clipboard` for one connection. What a program copies on a computer while it is locked stays there.
 
+**Your microphone:** while you control another Linux computer, **Use your microphone on the other computer** in the menu lets
+programs on it use the microphone here, for calls or dictation. It is off in every new session. A
+microphone stays in the bar while it's on, and is red while a program there listens. Click it, or choose the
+menu item again, to turn it off. It also goes off when this computer is locked or sleeps. That
+needs Hyprland (Omarchy), GNOME or KDE: on other desktops Glide can't tell whether the computer is locked, so the microphone stays off. While a program listens, a notification
+says so too; without a program that shows notifications with buttons (Omarchy has one) the microphone stays off. Use headphones, or the others in a call may hear themselves. Windows PCs
+and Macs can't take a microphone yet.
+
 **Files and folders:** drag them from a file manager onto the window, or copy them and choose **Files → Send
 files copied here** in the menu. The other computer saves them. On a Windows PC you can also paste files you
 copied here straight into any folder; clipboard sync has to be on. Hyprland and Sway don't pass on drags from
@@ -348,6 +356,11 @@ The firewall rules stay. `sudo ufw status numbered` lists them with the comment 
 
 When this PC is controlled:
 
+- **The other computer's microphone:** whoever controls this PC can let its programs use theirs. It
+  appears in the sound settings under the other computer's name while it's on, and most programs take it
+  by themselves. A notification says so for as long, with a button to turn it off. Without a program that shows notifications
+  with buttons (Omarchy has one) it stays off. Where this PC asks you first who may control it, the microphone
+  needs that permission too.
 - **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound,
   [game controllers, touch and pen](#game-controllers-touch-and-pen) once you allow them, choosing which monitor the
   other computer sees or [showing all of them](USER_GUIDE.md#every-display-at-once), a screen that fits it, showing

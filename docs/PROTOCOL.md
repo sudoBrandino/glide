@@ -3063,7 +3063,7 @@ as normal video. So with a stored broker key:
   new outer session, no `SecureCaps`, any AuthResult, a changed broker key.
 - While normal input is blocked, the viewer also announces no clipboard contents and no copied files, and
   doesn't do it later: only what is copied after that counts. Someone may copy a password while a prompt is
-  up. File transfers that already run go on, and so does everything else in the session.
+  up. File transfers that already run go on, and so does everything else in the session, except the microphone (§14 rule 2).
 - Nothing that a message from another computer causes takes the keyboard meanwhile: no question, no alert, no window
   that comes to the front. That holds for the viewer's other sessions as well while somebody types in this one. It waits
   until the screen is gone, and is dropped if it doesn't apply any more. What the person chooses at the viewer themselves
@@ -3691,6 +3691,8 @@ for files only (§15.1), which ends when one comes.
    does that by itself, neither after a reconnect nor because it was on the last time. It turns it off by itself when its computer is
    locked or can't say whether it is, when another user is at its screen, and after sleep; and when no `MicState` has
    answered after 10 s. It MAY do so when a host changes the state all the time.
+   While normal input is blocked for a secure screen (§10.5), it sends no `MicFrame`, whatever the state, keeps its microphone
+   closed, and lets nobody turn it on. What was on goes on after it.
 3. The host adds a microphone to its system that programs can choose, and answers `MicState` 1, or 0 and why. The
    microphone exists only while it is on. A host MUST accept codec 2 as above, and refuses (0, why 1) every other format. It MAY
    refuse a viewer that turns it on and off all the time.

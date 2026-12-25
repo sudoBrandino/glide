@@ -98,6 +98,16 @@ Glide.exe --viewer --connection "Studio Mac"  :: use a saved connection (and mak
 See [`windows/README.md`](../windows/README.md) for every flag, `--probe`, `--bench` and the test
 hooks.
 
+### Sound and your microphone
+
+The Mac's sound plays on the PC. On a fast local network it is sent as it is; on a slow or distant connection Glide
+compresses it (Opus). How much of it waits on the PC follows the network by itself.
+
+With a **Linux** computer, **Use your microphone on the other computer** in the menu lets its programs use the PC's microphone, for calls
+or dictation. It is off in every new session. A microphone stays in the bar while it's on, and is red
+while a program there listens; click it to turn it off. It also goes off when the PC is locked or sleeps. If Windows doesn't let Glide listen, allow it in **Settings
+> Privacy & security > Microphone**. Macs and Windows PCs [can't take a microphone yet](design/MICROPHONE.md).
+
 ## Every display at once
 
 If the other computer has several displays, you can see them all. Open Glide's menu in the session window,
