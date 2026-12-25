@@ -780,8 +780,12 @@ impl Shared {
         Some(*self.screen.lock().unwrap()).filter(|s| can && s.w != 0)
     }
 
-    /// Tells the host of the screen it may fit its display to, if it doesn't know this one.
+    /// Tells the host of the screen it may fit its display to, if it doesn't know this one. Before anything
+    /// can be sent it does nothing: `run_connection` comes back to it.
     pub(crate) fn tell_screen(&self) {
+        if self.sender.lock().unwrap().is_none() {
+            return;
+        }
         if self.screen_to_fit().is_some_and(|s| s != *self.sent_screen.lock().unwrap()) {
             let sent = *self.sent_view.lock().unwrap();
             self.send_view(sent);
@@ -2139,6 +2143,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     shared.show_host_screen(tx);
     // What came before anything could be sent.
     shared.panes(|_| ());
+    shared.tell_screen();
     s.platform.post(Event::Connected);
     if *shared.host_screen.lock().unwrap() != HostScreen::DESKTOP {
         s.platform.post(Event::HostScreen); // its words come after "Connected"
@@ -2702,7 +2707,7 @@ mod tests {
             let (s, _) = r.host.accept().unwrap();
             serve_with(s, &r.cfg(true), |mut s, mut seal, mut open| {
                 send(&mut s, &mut seal, &[HostMsg::HostType(host)]);
-                r.until("the host type", |r| r.shared.host_type.lock().unwrap().is_some() && r.seen().iter().any(|s| s == "host type"));
+                r.until("the host type", |r| ["host type", "connected"].iter().all(|x| r.seen().iter().any(|s| s == x)));
                 r.shared.tell_screen(); // nothing new
                 let other = ViewerScreen { w: 2560, ..screen };
                 *r.shared.screen.lock().unwrap() = other;
@@ -2715,6 +2720,29 @@ mod tests {
                 assert_eq!(got, want);
             });
         }
+    }
+
+    /// What the host is may arrive before this side can send.
+    #[test]
+    fn a_host_that_says_early_what_it_is_learns_of_this_screen() {
+        let mut r = Rig::new(true, false);
+        *r.shared.view.lock().unwrap() = (800, 600, 60);
+        let screen = ViewerScreen { w: 1920, h: 1080, scale: 125 };
+        *r.shared.screen.lock().unwrap() = screen;
+        let shared = r.shared.clone();
+        let not_yet = shared.latency_enabled.lock().unwrap(); // the sender is published under this lock
+        r.start();
+        let (s, _) = r.host.accept().unwrap();
+        serve_with(s, &r.cfg(true), |mut s, mut seal, mut open| {
+            send(&mut s, &mut seal, &[HostMsg::HostType(HostType::Windows)]);
+            r.until("the host type", |r| r.seen().iter().any(|s| s == "host type"));
+            assert!(shared.sender.lock().unwrap().is_none());
+            drop(not_yet);
+            r.until("connected", |r| r.seen().iter().any(|s| s == "connected"));
+            r.quit();
+            let got: Vec<_> = rest(&mut s, &mut open).into_iter().filter(|m| matches!(m, ClientMsg::ViewSize { .. } | ClientMsg::ViewSizeOnScreen { .. })).collect();
+            assert_eq!(got, [ClientMsg::ViewSizeOnScreen { view_w: 800, view_h: 600, screen }]);
+        });
     }
 
     /// §13: with every display shown none of them is fitted, not even for a moment.
