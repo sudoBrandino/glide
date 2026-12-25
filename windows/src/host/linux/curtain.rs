@@ -7,7 +7,7 @@
 //! (`ext_idle_notifier_v1`), and what the viewer does is known here.
 
 use super::power;
-use super::wl::{wait, Desktop, Output};
+use super::wl::{take_arrived, wait, Desktop, Output};
 use crate::host::privacy::{in_background, Curtain, Event};
 use crate::util::now_us;
 use std::io::{Seek, Write};
@@ -15,7 +15,7 @@ use std::os::fd::{AsFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use wayland_client::globals::GlobalListContents;
-use wayland_client::protocol::{wl_registry, wl_seat};
+use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{self, ExtIdleNotificationV1},
@@ -28,32 +28,54 @@ use wayland_protocols_wlr::gamma_control::v1::client::{
 
 /// After so long without input, the desktop says so.
 const IDLE_MS: u32 = 400;
-/// Input this long after the viewer's last isn't the viewer's: the time above, and what the desktop
-/// and the connection need.
-const NOT_THE_VIEWERS: Duration = Duration::from_millis(1200);
+/// The desktop is done with the viewer's last input, and still says that somebody uses it this much later: the
+/// time above and a little more.
+const STILL: Duration = Duration::from_millis(500);
+/// The viewer's input is noted a moment before it is sent. So long, even on a busy computer.
+const NOTED: Duration = Duration::from_millis(40);
+/// Not before the viewer's last input is this old, whatever the desktop says.
+const SENT: Duration = Duration::from_millis(300);
+/// A viewer that did nothing for so long has paused.
+const PAUSE: Duration = Duration::from_millis(1200);
+/// What the desktop does by itself after Glide changed a display.
+const SETTLES: Duration = Duration::from_secs(2);
 /// A viewer that never pauses would hide what is done here. After so long without a pause, its input is
 /// held back for a moment.
-const NO_PAUSE: Duration = Duration::from_secs(30);
-/// How long: the time above, and what the desktop and the connection need. Whatever comes then is
-/// somebody's here.
-const HOLD: Duration = Duration::from_millis(900);
+const NO_PAUSE: Duration = Duration::from_secs(25);
+/// How long. Somebody who presses a key every two seconds is found.
+const HOLD: Duration = Duration::from_millis(2600);
+/// If Glide itself was busy with the displays then, or the desktop didn't answer: no longer than this, and soon again.
+const HOLD_MAX: Duration = Duration::from_secs(4);
+const HOLD_AGAIN: Duration = Duration::from_secs(5);
+/// So long before that, Glide begins nothing on the displays any more: otherwise a viewer that changes its window's
+/// size all the time would hide what is done here after all.
+const BEFORE_HOLD: Duration = Duration::from_secs(3);
 const ANSWER: Duration = Duration::from_secs(2);
 
 /// When a viewer's input last went to the desktop (`now_us`).
 static INJECTED: AtomicU64 = AtomicU64::new(0);
+/// When Glide last changed a display (`now_us`).
+static WORKED: AtomicU64 = AtomicU64::new(0);
 /// The displays are black now.
 static COVERS: AtomicBool = AtomicBool::new(false);
 
 /// The viewer's input has to wait.
 static HELD: AtomicBool = AtomicBool::new(false);
+/// Glide's own changes to the displays have to wait.
+static NO_WORK: AtomicBool = AtomicBool::new(false);
 
 /// Before the viewer's input goes to the desktop: waits while it is held back.
 pub fn note_injected() {
-    let end = Instant::now() + HOLD * 2;
-    while HELD.load(Ordering::SeqCst) && Instant::now() < end {
+    wait_for(&HELD, HOLD_MAX);
+    INJECTED.store(now_us(), Ordering::SeqCst);
+}
+
+/// At most a little longer than `usual`.
+fn wait_for(flag: &AtomicBool, usual: Duration) {
+    let end = Instant::now() + usual + Duration::from_secs(1);
+    while flag.load(Ordering::SeqCst) && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(5));
     }
-    INJECTED.store(now_us(), Ordering::SeqCst);
 }
 
 /// While it lives, what the desktop takes for input is Glide's own work on its displays, for the viewer.
@@ -63,6 +85,10 @@ pub struct Busy(());
 static BUSY: AtomicU32 = AtomicU32::new(0);
 
 pub fn busy() -> Busy {
+    // It would spoil the moment in which only somebody here can be the one who uses the computer.
+    if BUSY.load(Ordering::SeqCst) == 0 {
+        wait_for(&NO_WORK, BEFORE_HOLD + HOLD_MAX);
+    }
     BUSY.fetch_add(1, Ordering::SeqCst);
     Busy(())
 }
@@ -71,6 +97,7 @@ impl Drop for Busy {
     fn drop(&mut self) {
         // Not `note_injected`: nothing waits here. What the desktop has yet to say counts as that work, too.
         INJECTED.store(now_us(), Ordering::SeqCst);
+        WORKED.store(now_us(), Ordering::SeqCst);
         BUSY.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -142,6 +169,8 @@ struct Table {
 struct State {
     tables: Vec<Table>,
     idle: bool,
+    /// To the questions of `Cover::ask`, all of them.
+    answers: u32,
 }
 
 /// The connection that holds the colour tables.
@@ -154,38 +183,111 @@ struct Cover {
     /// What the displays were like when they went black.
     modes: Modes,
     since: Instant,
+    heard: Heard,
     watch: Watch,
 }
 
 impl Drop for Cover {
     fn drop(&mut self) {
         HELD.store(false, Ordering::SeqCst);
+        NO_WORK.store(false, Ordering::SeqCst);
+    }
+}
+
+/// What the desktop is done with. It answers a question after everything it got before, except for what it takes
+/// up in the same moment from several programs, in any order. So it counts when it has answered twice.
+#[derive(Default)]
+struct Heard {
+    /// Questions until now.
+    sent: u32,
+    /// When it was asked, and the viewer's last input before that. None: it may not even have been sent yet.
+    asked: Option<(Instant, Option<u64>)>,
+    /// The latest input of the viewer that it is done with, and since when that is known.
+    viewer: Option<(u64, Instant)>,
+    /// What it has said since then reaches this far.
+    after: Duration,
+}
+
+enum Step {
+    /// Another question has to go out.
+    Ask,
+    Wait,
+    /// It has answered twice.
+    Known,
+}
+
+impl Heard {
+    /// `answers`: all until now; `input`: the viewer's last one, `quiet` old.
+    fn step(&mut self, answers: u32, input: u64, quiet: Duration, now: Instant) -> Step {
+        if answers != self.sent {
+            return Step::Wait;
+        }
+        let known = self.asked.is_some() && self.sent % 2 == 0;
+        if known {
+            self.answered(now);
+            return Step::Known;
+        }
+        if self.asked.is_none() {
+            self.asked = Some((now, (quiet >= NOTED).then_some(input)));
+        }
+        self.sent += 1;
+        Step::Ask
+    }
+
+    fn answered(&mut self, now: Instant) {
+        let Some((at, Some(input))) = self.asked.take() else { return };
+        match self.viewer {
+            Some((i, since)) if i == input => self.after = at.saturating_duration_since(since),
+            _ => (self.viewer, self.after) = (Some((input, now)), Duration::ZERO),
+        }
+    }
+
+    /// For how long, as far as the desktop has said, it has been done with the viewer's last input, `input`.
+    /// None: not yet.
+    fn done(&self, input: u64) -> Option<Duration> {
+        self.viewer.filter(|(i, _)| *i == input).map(|_| self.after)
     }
 }
 
 /// Finds out whether somebody uses this computer, while the viewer uses it, too.
 struct Watch {
-    /// The last time nobody used it, neither here nor from the viewer.
+    /// The last time the viewer paused, and nobody here did anything meanwhile.
     pause: Instant,
     /// Since when the viewer's input is held back.
     held: Option<Instant>,
+    idle: bool,
 }
 
 impl Watch {
-    /// `quiet`: since when neither the viewer did something nor the screens went black.
-    fn see(&mut self, idle: bool, quiet: Duration, now: Instant) -> bool {
-        if idle {
-            (self.pause, self.held) = (now, None);
-            return false;
-        }
-        match self.held {
-            Some(t) => now.saturating_duration_since(t) >= HOLD,
-            None if quiet >= NOT_THE_VIEWERS => true,
-            None => {
-                self.held = (now.saturating_duration_since(self.pause) >= NO_PAUSE).then_some(now);
-                false
+    fn new(now: Instant) -> Watch {
+        Watch { pause: now, held: None, idle: false }
+    }
+
+    /// The viewer's input is held back, or soon will be.
+    fn no_work(&self, now: Instant) -> bool {
+        self.held.is_some() || now.saturating_duration_since(self.pause) >= NO_PAUSE - BEFORE_HOLD
+    }
+
+    /// `quiet`: since when neither the viewer did something nor the screens went black; `done`: `Heard::done`.
+    fn see(&mut self, idle: bool, quiet: Duration, done: Option<Duration>, now: Instant) -> bool {
+        let began = std::mem::replace(&mut self.idle, idle) && !idle;
+        if let (false, Some(d)) = (idle, done) {
+            // Nobody used it, and the desktop was done with the viewer's last input before that changed. Or it goes on
+            // without the viewer.
+            if began && !d.is_zero() && quiet >= SENT || d >= STILL && quiet >= STILL + SENT {
+                return true;
             }
         }
+        let known = done.is_some_and(|d| d >= STILL);
+        match self.held {
+            None if idle && quiet >= PAUSE => self.pause = now,
+            None if now.saturating_duration_since(self.pause) >= NO_PAUSE => self.held = Some(now),
+            Some(_) if known && quiet >= HOLD => (self.pause, self.held) = (now, None),
+            // Nothing is known yet: soon again.
+            Some(t) if now.saturating_duration_since(t) >= HOLD_MAX => (self.pause, self.held) = (now - (NO_PAUSE - HOLD_AGAIN), None),
+            _ => {}
+        }
+        false
     }
 }
 
@@ -216,7 +318,7 @@ impl Cover {
         }
         notifier.get_input_idle_notification(IDLE_MS, &seat, &qh, ());
         let modes = modes(&desktop);
-        Ok(Cover { conn, q, state, displays, desktop, modes, since: Instant::now(), watch: Watch { pause: Instant::now(), held: None } })
+        Ok(Cover { conn, q, state, displays, desktop, modes, since: Instant::now(), heard: Heard::default(), watch: Watch::new(Instant::now()) })
     }
 
     fn black(&mut self) -> Result<(), String> {
@@ -236,12 +338,38 @@ impl Cover {
         self.state.whole()
     }
 
+    /// Asks the desktop what it is done with. Waits only for a moment: an answer that takes longer is read next time.
+    fn ask(&mut self) -> Result<(), String> {
+        let end = Instant::now() + Duration::from_millis(10);
+        take_arrived(&mut self.q, &mut self.state)?;
+        loop {
+            // In this order: the viewer's input first, then the question.
+            let input = INJECTED.load(Ordering::SeqCst);
+            match self.heard.step(self.state.answers, input, Duration::from_micros(now_us().saturating_sub(input)), Instant::now()) {
+                Step::Ask => drop(self.conn.display().sync(&self.q.handle(), ())),
+                Step::Wait => {}
+                Step::Known => return Ok(()),
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            wait(&mut self.q, &mut self.state, left, None)?;
+            if left.is_zero() {
+                return Ok(());
+            }
+        }
+    }
+
     /// Ok(true) = somebody uses this computer.
     fn look(&mut self) -> Result<bool, String> {
-        wait(&mut self.q, &mut self.state, Duration::ZERO, None)?;
-        // First: that somebody is here counts, whatever else is wrong.
-        let used = self.watch.see(self.state.idle, since_viewer().min(self.since.elapsed()), Instant::now());
+        self.ask()?;
+        // First: that somebody is here counts, whatever else is wrong. What the desktop said is older than what is
+        // read here about the viewer.
+        let (idle, now) = (self.state.idle, now_us());
+        let since = |t: &AtomicU64| Duration::from_micros(now.saturating_sub(t.load(Ordering::SeqCst)));
+        let own_work = BUSY.load(Ordering::SeqCst) > 0 || since(&WORKED) < SETTLES;
+        let done = if own_work { None } else { self.heard.done(INJECTED.load(Ordering::SeqCst)) };
+        let used = self.watch.see(idle, since_viewer().min(self.since.elapsed()), done, Instant::now());
         HELD.store(self.watch.held.is_some(), Ordering::SeqCst);
+        NO_WORK.store(self.watch.no_work(Instant::now()), Ordering::SeqCst);
         if used {
             return Ok(true);
         }
@@ -324,6 +452,12 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
 }
 
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(s: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        s.answers += 1;
+    }
+}
+
 delegate_noop!(State: ZwlrGammaControlManagerV1);
 delegate_noop!(State: ExtIdleNotifierV1);
 delegate_noop!(State: ignore wl_seat::WlSeat);
@@ -332,61 +466,211 @@ delegate_noop!(State: ignore wl_seat::WlSeat);
 mod tests {
     use super::*;
 
+    const MS: Duration = Duration::from_millis(1);
+
+    /// A desktop, a viewer and perhaps somebody at the computer, in steps of 5 ms.
+    struct Room {
+        dice: u64,
+        /// ms between two inputs of the viewer: at least, at most.
+        viewer: (u64, u64),
+        /// The same for somebody here.
+        here: Option<(u64, u64)>,
+        /// The desktop does nothing for so long, about every 2 seconds.
+        stalls: (u64, u64),
+        /// The viewer changes the size of its window all the time, and Glide a display with it, whenever it may.
+        works: bool,
+    }
+
+    impl Room {
+        fn roll(&mut self, (min, max): (u64, u64)) -> u64 {
+            self.dice = self.dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            min + (self.dice >> 33) % (max - min + 1)
+        }
+
+        /// After how many ms somebody is noticed, and how long the viewer had to wait in all.
+        fn noticed(mut self, ms: u64) -> (Option<u64>, u64) {
+            let from = Instant::now();
+            let at = |t: u64| from + MS * t as u32;
+            let (mut w, mut heard) = (Watch::new(from), Heard::default());
+            // The desktop: what is on its way, whether it said "idle", the last input, and until when it does nothing.
+            let (mut queue, mut idle, mut last, mut stalled, mut next_stall) = (Vec::new(), false, 0, 0, 1000);
+            let (mut viewer, mut here) = (0, self.here.map(|h| self.roll((0, h.1))));
+            let (mut questions, mut answers) = (0, 0);
+            let (mut noted, mut work, mut held, mut look) = (0, None, 0, 0);
+            for t in (5..ms).step_by(5) {
+                if t >= next_stall {
+                    stalled = t + self.roll(self.stalls);
+                    next_stall = stalled + self.roll((500, 3500));
+                }
+                let hold = w.held.is_some();
+                held += if hold { 5 } else { 0 };
+                if t >= viewer && !hold {
+                    noted = t;
+                    queue.push(t + self.roll((0, 10)));
+                    viewer = t + self.roll(self.viewer);
+                }
+                if here.is_some_and(|h| t >= h) {
+                    queue.push(t);
+                    here = self.here.map(|h| t + self.roll(h));
+                }
+                if self.works && work.is_none_or(|w| t > w + 50) && !w.no_work(at(t)) {
+                    work = Some(t + self.roll((20, 180)) * 5);
+                    queue.extend([t + 50, work.unwrap_or(0) + 100, work.unwrap_or(0) + 500]);
+                }
+                if work == Some(t) {
+                    noted = t;
+                }
+                // One turn of the desktop's loop. The worst order: first the time that ran out.
+                let mut turn = |t: u64| {
+                    if t < stalled {
+                        return false;
+                    }
+                    idle |= t >= last + u64::from(IDLE_MS);
+                    if queue.iter().any(|q| *q <= t) {
+                        (idle, last) = (false, t);
+                        queue.retain(|q| *q > t);
+                    }
+                    true
+                };
+                turn(t);
+                if t >= look {
+                    look = t + 100;
+                    // The questions are answered before the input that came in the same moment.
+                    // Now and then an answer is late, although the desktop works.
+                    loop {
+                        match heard.step(answers, noted, MS * (t - noted) as u32, at(t)) {
+                            Step::Ask => questions += 1,
+                            Step::Wait if turn(t) && answers < questions && (look / 100) % 7 != 0 => answers += 1,
+                            Step::Wait | Step::Known => break,
+                        }
+                    }
+                    let busy = work.is_some_and(|w| t < w);
+                    let own_work = work.is_some_and(|w| MS * (t as u32) < MS * (w as u32) + SETTLES);
+                    let quiet = if busy { 0 } else { t - noted };
+                    if w.see(idle, MS * quiet as u32, heard.done(noted).filter(|_| !own_work), at(t)) {
+                        return (Some(t), held);
+                    }
+                }
+            }
+            (None, held)
+        }
+    }
+
+    /// Every pace of the viewer, on an idle and on a busy computer.
+    fn rooms() -> impl Iterator<Item = Room> {
+        let paces = [(50, 50), (50, 150), (300, 300), (420, 480), (600, 600), (700, 900), (1000, 1000), (1150, 1150), (50, 1150)];
+        paces.into_iter().flat_map(|viewer| [(0, 0), (100, 300), (300, 900)].map(|stalls| (viewer, stalls))).flat_map(|(viewer, stalls)| {
+            (0..8).map(move |n| Room { dice: n * 7919 + viewer.0 + stalls.1, viewer, here: None, stalls, works: false })
+        })
+    }
+
+    /// Single keys, pressed while the viewer is busy all the time.
     #[test]
-    fn only_input_that_is_not_the_viewers_counts() {
-        let (s, now) = (Duration::from_secs, Instant::now());
-        let mut w = Watch { pause: now, held: None };
-        assert!(!w.see(true, s(100), now));
-        assert!(!w.see(false, s(1), now), "the viewer has just moved the mouse");
-        assert!(w.see(false, s(2), now));
+    fn a_key_now_and_then_is_noticed_while_the_viewer_types() {
+        let mut late = Vec::new();
+        for here in [(600, 600), (1000, 1000), (2000, 2000), (200, 2000)] {
+            for r in rooms() {
+                let what = format!("viewer {:?}, here {here:?}, stalls {:?}, dice {}", r.viewer, r.stalls, r.dice);
+                // A desktop that hangs for up to a second all the time may need one more try.
+                let limit = if r.stalls.1 > 300 { 90_000 } else { 30_000 };
+                for works in [false, true] {
+                    let r = Room { here: Some(here), works, ..r };
+                    match r.noticed(600_000).0 {
+                        Some(t) if t <= limit => {}
+                        t => late.push(format!("{what}, works {works}: {t:?}")),
+                    }
+                }
+            }
+        }
+        assert!(late.is_empty(), "{} times too late: {late:#?}", late.len());
     }
 
     #[test]
-    fn a_viewer_that_never_pauses_does_not_close_the_way_out() {
-        let (ms, now) = (Duration::from_millis, Instant::now());
-        // The viewer moves the mouse all the time. Is somebody here, too?
-        for here in [false, true] {
-            let mut w = Watch { pause: now, held: None };
-            let mut at = now;
-            while w.held.is_none() {
-                assert!(!w.see(false, ms(50), at));
-                at += ms(100);
-                assert!(at - now < ms(40_000), "it never finds out");
+    fn nobody_is_taken_for_somebody() {
+        for works in [false, true] {
+            for r in rooms() {
+                let what = format!("viewer {:?}, stalls {:?}, dice {}, works {works}", r.viewer, r.stalls, r.dice);
+                let (seen, held) = (Room { works, ..r }).noticed(600_000);
+                assert_eq!(seen, None, "{what}");
+                assert!(held <= if works { 90_000 } else { 60_000 }, "{what}: the viewer waited {held} ms");
             }
-            assert!(at - now >= ms(30_000));
-            // From here on the viewer's input waits.
-            let held = at;
-            let mut found = false;
-            while !found && w.held.is_some() {
-                at += ms(100);
-                found = w.see(!here && at - held >= ms(500), at - held, at);
-            }
-            assert_eq!(found, here);
-            assert!(at - held <= HOLD + ms(100));
-            assert!(here || !w.see(false, ms(50), at + NO_PAUSE / 2), "and it isn't held again right away");
         }
+    }
+
+    #[test]
+    fn what_the_desktop_says_about_the_viewers_input() {
+        let (now, mut h, mut answers) = (Instant::now(), Heard::default(), 0);
+        // Two questions, the second one after the first answer; `took`: until the last answer.
+        let mut both = |h: &mut Heard, input, quiet, from: Duration, took: Duration| {
+            for _ in 0..2 {
+                assert!(matches!(h.step(answers, input, quiet, now + from), Step::Ask));
+                assert!(matches!(h.step(answers, input, quiet, now + from), Step::Wait));
+                answers += 1;
+            }
+            assert!(matches!(h.step(answers, input, quiet, now + from + took), Step::Known));
+        };
+        both(&mut h, 1, MS, MS, MS);
+        assert_eq!(h.done(1), None, "too new: perhaps on its way");
+        both(&mut h, 1, NOTED, MS, MS);
+        assert_eq!((h.done(1), h.done(2)), (Some(Duration::ZERO), None));
+        // It hung for a second. The questions began before that.
+        both(&mut h, 1, PAUSE, MS * 102, MS * 1000);
+        assert_eq!(h.done(1), Some(MS * 100));
+        both(&mut h, 2, PAUSE, MS * 1200, MS);
+        assert_eq!((h.done(1), h.done(2)), (None, Some(Duration::ZERO)));
     }
 
     /// A display that Glide itself adds or changes looks like use of this computer to Hyprland.
     #[test]
     fn glides_own_work_on_the_displays_does_not_count() {
-        let now = Instant::now();
-        let mut w = Watch { pause: now, held: None };
         {
             let _busy = busy();
             assert_eq!(since_viewer(), Duration::ZERO);
-            assert!(!w.see(false, since_viewer(), now));
-            // It doesn't close the way out either, however long it takes.
-            assert!(!w.see(false, since_viewer(), now + NO_PAUSE) && w.held.is_some());
         }
-        w.held = None;
-        assert!(since_viewer() < NOT_THE_VIEWERS && !w.see(false, since_viewer(), now), "what it has yet to say counts as that, too");
-        assert!(w.see(false, NOT_THE_VIEWERS, now), "somebody who goes on is somebody here");
+        assert!(since_viewer() < PAUSE && now_us().saturating_sub(WORKED.load(Ordering::SeqCst)) < 1_000_000);
     }
 
     #[test]
     fn a_black_table_is_as_long_as_the_desktop_wants() {
         assert_eq!(zeros(256).unwrap().metadata().unwrap().len(), 1536);
+    }
+
+    /// In a desktop session, for `SECS` seconds: moves the pointer as a viewer does, every `MIN` to `MAX` ms, and says
+    /// when somebody else uses the computer.
+    #[test]
+    #[ignore = "needs a Wayland desktop"]
+    fn a_busy_viewer_on_this_desktop() {
+        use super::super::inject::{Devices, Virtual};
+        let env = |k: &str, or: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+        let (secs, pace) = (env("SECS", 20), (env("MIN", 50), env("MAX", 1150)));
+        let mut c = Cover::open().or_else(|_| Cover::connect(false)).unwrap();
+        let name = screens(&c.desktop).next().unwrap().name.clone();
+        c.since = Instant::now();
+        let end = c.since + Duration::from_secs(secs);
+        let viewer = std::thread::spawn(move || {
+            let mut dice = Room { dice: now_us(), viewer: pace, here: None, stalls: (0, 0), works: false };
+            let mut d = Virtual::new(&name).unwrap();
+            let mut n = 0;
+            while Instant::now() < end {
+                n += 1;
+                note_injected();
+                d.motion(0.4 + 0.001 * (n % 100) as f32, 0.5);
+                d.flush().unwrap();
+                std::thread::sleep(MS * dice.roll(pace) as u32);
+            }
+            n
+        });
+        let (mut seen, mut looks, mut slowest) = (None, 0, Duration::ZERO);
+        while Instant::now() < end && seen.is_none() {
+            let from = Instant::now();
+            seen = c.look().unwrap().then(|| c.since.elapsed());
+            slowest = slowest.max(from.elapsed());
+            looks += 1;
+            std::thread::sleep(MS * 100);
+        }
+        println!("somebody: {seen:?}; {looks} looks, the longest took {slowest:?}, done: {:?}", c.heard.viewer.is_some());
+        drop(c);
+        println!("the viewer's inputs: {}", viewer.join().unwrap());
     }
 
     /// In a desktop session: `cargo test --features linux-desktop -- --ignored --nocapture black_on_this_desktop`.

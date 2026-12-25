@@ -3324,9 +3324,12 @@ unlocked.
   its keyboard and mouse, the black screen says how: press Esc, or double-click; on Windows, Ctrl+Alt+Del as well.
   Input from the viewer never counts: the host marks it, or knows it by its process. Esc or a double-click from another
   program on the host does count, because a key remapper passes on what somebody pressed there.
-  Where the host can't ignore them (`privacy` bit 3), any use of them is the way out. Such a host can't tell them from
-  the viewer's input. It listens while the viewer pauses, and if the viewer hasn't paused for 30 seconds, it holds the
-  viewer's input back for up to 0.9 seconds and listens then.
+  Where the host can't ignore them (`privacy` bit 3), any use of them is the way out. Such a host isn't told
+  who used them. It asks the desktop whether it is done with the viewer's last input: whatever is used after that is
+  used by somebody there, also between two key presses of the viewer. If the viewer hasn't paused for 1.2 seconds
+  within the last 25, the host holds its input back for 2.6 seconds (at most 4) and listens then;
+  it doesn't change its displays for the viewer during that, nor in the 3 seconds before. So somebody who
+  presses a key every 2 seconds is noticed within 30 seconds, or a minute if the computer is very busy.
 - **Whoever takes it back is left alone.** For 10 minutes, the host refuses every viewer (`reason` 8). A viewer never
   asks for the privacy screen by itself, also not after an interruption.
 - **Nothing in the session holds the way out up.** The host doesn't wait for the network there: a viewer that stops

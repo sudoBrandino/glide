@@ -425,8 +425,9 @@ somebody who prepares the computer, opens it up or runs programs on it.
 - **What still works at the host:** on Windows, the keyboard and mouse while a program that runs as administrator is
   in front, and Ctrl+Alt+Del, which takes the screen back; on a Mac, keys pressed while a password field has the keyboard go to that field; on Linux, keys and mouse
   always reach the desktop, but any use ends the privacy screen. While the viewer itself uses the mouse or keyboard,
-  Linux can't tell the two apart: use at the computer counts once the viewer has paused for about a second. If it
-  doesn't pause for 30 seconds, the host holds its input back for up to 0.9 seconds to find out. A display that is
+  Linux doesn't say who it was: use at the computer counts when it comes after the desktop was done with the viewer's
+  last input. If the viewer doesn't pause for 25 seconds, the host holds its input back for 2.6 seconds to find out, so
+  a key pressed there every 2 seconds is noticed within 30 seconds, or a minute if the computer is very busy. A display that is
   connected on Linux while the others are black shows the desktop until the computer is locked. The
   other text consoles of a Linux computer (Ctrl+Alt+F2) aren't covered.
 - **Programs that make key presses** (key remappers, macro tools): on a Mac and on Windows, keys that go through one

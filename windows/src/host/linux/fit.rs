@@ -220,9 +220,9 @@ impl<H: Hypr> Hyprland<H> {
     /// Hyprland takes what Glide does with its displays for input. If nobody was here before `f`, that
     /// was nobody either.
     fn unnoticed<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let nobody = !(self.idle)().is_some_and(|i| used_here(i, since_remote_input()));
-        // Behind a privacy screen, that would be somebody who takes the computer back.
+        // Behind a privacy screen, that would be somebody who takes the computer back. This can wait a moment.
         let busy = super::curtain::busy();
+        let nobody = !(self.idle)().is_some_and(|i| used_here(i, since_remote_input()));
         let r = f(self);
         drop(busy);
         if nobody {
