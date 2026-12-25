@@ -335,11 +335,7 @@ final class PairingController: NSObject, @unchecked Sendable {
         // instructions, so it can't pose as an instruction (THREAT_MODEL.md).
         a.messageText = "A device at \(address) asks to control this Mac"
         a.informativeText = "If you started pairing on that device, continue only if it shows exactly the same code. Confirm there as well.\n\nIts name: \(name)\nViewer key: \(fingerprint)\n\nIf it shows a different code or none at all, click Cancel: another device on the network may be trying to pair, or intercepting the connection."
-        let label = NSTextField(labelWithString: GlideHandshake.sasText(code))
-        label.font = .monospacedDigitSystemFont(ofSize: 36, weight: .semibold)
-        label.alignment = .center
-        label.frame = NSRect(x: 0, y: 0, width: 260, height: 48)
-        a.accessoryView = label
+        a.accessoryView = codeLabel(GlideHandshake.sasText(code))
         let cancel = a.addButton(withTitle: "Cancel")
         let confirm = a.addButton(withTitle: "Codes Match — Pair")
         cancel.keyEquivalent = "\r"
@@ -347,6 +343,15 @@ final class PairingController: NSObject, @unchecked Sendable {
         confirm.isEnabled = false
         a.window.initialFirstResponder = cancel
         return a
+    }
+
+    /// The code as large in the viewer's question as in the host's: people compare the two.
+    static func codeLabel(_ code: String) -> NSTextField {
+        let label = NSTextField(labelWithString: code)
+        label.font = .monospacedDigitSystemFont(ofSize: 36, weight: .semibold)
+        label.alignment = .center
+        label.frame = NSRect(x: 0, y: 0, width: 260, height: 48)
+        return label
     }
 
     private func showAlert(_ p: PendingPairing) {
