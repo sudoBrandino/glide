@@ -328,6 +328,7 @@ impl AwayServer {
 
 pub const MSG_CLIPBOARD_CAPS: u8 = 0x51;
 pub const MSG_CLIPBOARD_SWITCH: u8 = 0x52;
+pub const MSG_CLIPBOARD_TAKES: u8 = 0x53;
 // Power, wake and privacy screen (§12): PowerCommand and PrivacySwitch come from the viewer.
 pub const MSG_POWER_CAPS: u8 = 0xD0;
 pub const MSG_POWER_COMMAND: u8 = 0xD1;
@@ -340,11 +341,18 @@ pub const MSG_FRAME_TIMING: u8 = 0x81;
 // Clipboard (§5)
 pub const CLIP_FORMAT_TEXT: u8 = 1;
 pub const CLIP_FORMAT_PNG: u8 = 2;
-/// `ClipboardCaps.formats` bits.
+/// An HTML fragment and an RTF document (§5.1), next to the text.
+pub const CLIP_FORMAT_HTML: u8 = 4;
+pub const CLIP_FORMAT_RTF: u8 = 5;
+/// `ClipboardCaps.formats` and `ClipboardTakes.formats` bits.
 pub const CLIP_CAPS_TEXT: u32 = 1 << 0;
 pub const CLIP_CAPS_PNG: u32 = 1 << 1;
 /// The host follows `ClipboardSwitch`.
 pub const CLIP_CAPS_SWITCH: u32 = 1 << 3;
+pub const CLIP_CAPS_HTML: u32 = 1 << 4;
+pub const CLIP_CAPS_RTF: u32 = 1 << 5;
+/// Formatted text (§5.1). Who takes any of it also takes a picture next to a text.
+pub const CLIP_CAPS_FORMATTED: u32 = CLIP_CAPS_HTML | CLIP_CAPS_RTF;
 /// Max total item payload of one Clipboard message (CLIPBOARD_MAX).
 pub const CLIPBOARD_MAX_BYTES: usize = 16 << 20;
 pub const MSG_AUDIO_CONFIG: u8 = 0x60;
@@ -572,6 +580,10 @@ pub struct ClipboardData {
     pub text: Option<String>,
     /// A complete PNG file.
     pub png: Option<Vec<u8>>,
+    /// §5.1: an HTML fragment, only next to `text`. As it came: `clipboard::take_formatted` cleans it.
+    pub html: Option<String>,
+    /// §5.1: an RTF document, only next to `text`. The same goes for it.
+    pub rtf: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -588,29 +600,38 @@ impl ClipboardData {
     }
     /// Sum of item payload lengths (what CLIPBOARD_MAX_BYTES applies to).
     pub fn payload_len(&self) -> usize {
-        self.text.as_ref().map_or(0, |t| t.len()) + self.png.as_ref().map_or(0, |p| p.len())
+        self.items().iter().map(|(_, b)| b.len()).sum()
+    }
+    fn items(&self) -> Vec<(u8, &[u8])> {
+        [
+            (CLIP_FORMAT_TEXT, self.text.as_ref().map(|t| t.as_bytes())),
+            (CLIP_FORMAT_PNG, self.png.as_deref()),
+            (CLIP_FORMAT_HTML, self.html.as_ref().map(|h| h.as_bytes())),
+            (CLIP_FORMAT_RTF, self.rtf.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(f, b)| Some((f, b?)))
+        .collect()
     }
     /// Size/format summary for logs (never the content: it may be a password).
     pub fn describe(&self) -> String {
-        let mut parts = Vec::new();
-        if let Some(t) = &self.text {
-            parts.push(format!("text {} bytes", t.len()));
-        }
-        if let Some(p) = &self.png {
-            parts.push(format!("png {} bytes", p.len()));
-        }
+        let name = |f| match f {
+            CLIP_FORMAT_TEXT => "text",
+            CLIP_FORMAT_PNG => "png",
+            CLIP_FORMAT_HTML => "html",
+            _ => "rtf",
+        };
+        let mut parts: Vec<String> = self.items().iter().map(|(f, b)| format!("{} {} bytes", name(*f), b.len())).collect();
         if parts.is_empty() {
             parts.push("empty".into());
         }
         format!("{} (seq {})", parts.join(" + "), self.seq)
     }
     fn write(&self, w: &mut Writer, privacy: ClipboardPrivacy) {
-        w.u32(self.seq).u8(self.text.is_some() as u8 + self.png.is_some() as u8 + (privacy != ClipboardPrivacy::Ordinary) as u8);
-        if let Some(t) = &self.text {
-            w.u8(CLIP_FORMAT_TEXT).u32(t.len() as u32).bytes(t.as_bytes());
-        }
-        if let Some(p) = &self.png {
-            w.u8(CLIP_FORMAT_PNG).u32(p.len() as u32).bytes(p);
+        let items = self.items();
+        w.u32(self.seq).u8(items.len() as u8 + (privacy != ClipboardPrivacy::Ordinary) as u8);
+        for (format, b) in items {
+            w.u8(format).u32(b.len() as u32).bytes(b);
         }
         if privacy != ClipboardPrivacy::Ordinary {
             w.u8(3).u32(1).u8(privacy as u8);
@@ -633,6 +654,8 @@ impl ClipboardData {
                 // Invalid UTF-8 is replaced, not fatal (§5).
                 CLIP_FORMAT_TEXT if c.text.is_none() => c.text = Some(String::from_utf8_lossy(b).into_owned()),
                 CLIP_FORMAT_PNG if c.png.is_none() => c.png = Some(b.to_vec()),
+                CLIP_FORMAT_HTML if c.html.is_none() => c.html = Some(String::from_utf8_lossy(b).into_owned()),
+                CLIP_FORMAT_RTF if c.rtf.is_none() => c.rtf = Some(b.to_vec()),
                 _ => {} // unknown format or duplicate: skip
             }
         }
@@ -1084,6 +1107,8 @@ pub enum ClientMsg {
     AudioEnable { enabled: bool },
     /// Clipboard sync on (1) or off (0) for this session (§5); other values mean nothing.
     ClipboardSwitch { on: u8 },
+    /// What this viewer takes, as CLIP_CAPS_* (§5.1).
+    ClipboardTakes { formats: u32 },
     /// Pairing: the user compared the codes (§2.4).
     PairConfirm { matched: bool },
     /// File transfer (§6).
@@ -1497,6 +1522,7 @@ impl ClientMsg {
             }
             ClientMsg::AwayServer(a) => a.encode(),
             ClientMsg::ClipboardSwitch { on } => Writer::new(MSG_CLIPBOARD_SWITCH).u8(*on).finish(),
+            ClientMsg::ClipboardTakes { formats } => Writer::new(MSG_CLIPBOARD_TAKES).u32(*formats).finish(),
             ClientMsg::PowerCommand { action } => vec![MSG_POWER_COMMAND, *action],
             ClientMsg::PrivacySwitch { on } => vec![MSG_PRIVACY_SWITCH, *on],
             ClientMsg::AudioEnable { enabled } => Writer::new(MSG_AUDIO_ENABLE).u8(*enabled as u8).finish(),
@@ -1571,6 +1597,7 @@ impl ClientMsg {
                 (c, p) => ClientMsg::ClipboardWithPrivacy(c, p),
             },
             MSG_CLIPBOARD_SWITCH => ClientMsg::ClipboardSwitch { on: r.u8()? },
+            MSG_CLIPBOARD_TAKES => ClientMsg::ClipboardTakes { formats: r.u32()? },
             MSG_POWER_COMMAND => ClientMsg::PowerCommand { action: r.u8()? },
             MSG_PRIVACY_SWITCH => ClientMsg::PrivacySwitch { on: r.u8()? },
             t @ MSG_AWAY_SERVER => AwayServer::read(&mut r).map(ClientMsg::AwayServer).ok_or(DecodeError::BadLength(t))?, // unknown state: a host ignores it
@@ -1916,9 +1943,9 @@ mod tests {
             ClientMsg::RequestKeyframe,
             ClientMsg::SetMode { mode: 1, bitrate_kbps: 50000, max_fps: 120 },
             ClientMsg::Ping { client_time_us: u64::MAX - 3 },
-            ClientMsg::Clipboard(ClipboardData { seq: 3, text: Some("héllo\nwörld".into()), png: None }),
-            ClientMsg::Clipboard(ClipboardData { seq: 4, text: None, png: Some(vec![0x89, b'P', b'N', b'G']) }),
-            ClientMsg::Clipboard(ClipboardData { seq: u32::MAX, text: Some(String::new()), png: Some(vec![1]) }),
+            ClientMsg::Clipboard(ClipboardData { seq: 3, text: Some("héllo\nwörld".into()), ..Default::default() }),
+            ClientMsg::Clipboard(ClipboardData { seq: 4, text: None, png: Some(vec![0x89, b'P', b'N', b'G']), ..Default::default() }),
+            ClientMsg::Clipboard(ClipboardData { seq: u32::MAX, text: Some(String::new()), png: Some(vec![1]), ..Default::default() }),
             ClientMsg::Clipboard(ClipboardData::default()),
         ];
         for m in msgs {
@@ -2134,7 +2161,7 @@ mod tests {
     #[test]
     fn clipboard_reference_bytes() {
         // PROTOCOL.md §5 (also checked by glide-selftest and mock_host.py --selftest).
-        let c = ClipboardData { seq: 1, text: Some("hi\n".into()), png: None };
+        let c = ClipboardData { seq: 1, text: Some("hi\n".into()), ..Default::default() };
         let want = crate::util::unhex("500100000001010300000068690a");
         assert_eq!(ClientMsg::Clipboard(c.clone()).encode(), want);
         assert_eq!(HostMsg::Clipboard(c.clone()).encode(), want);
@@ -2154,6 +2181,23 @@ mod tests {
         assert_eq!(CAP_CLIPBOARD_SWITCH, 0x100_0000);
     }
 
+    /// Formatted text (v1.27, §5.1; also checked by glide-selftest).
+    #[test]
+    fn formatted_clipboard_vectors() {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../docs/clipboard-vectors.json")).unwrap();
+        let bytes = |key: &str| crate::util::unhex(v[key].as_str().unwrap());
+        let formats = CLIP_CAPS_TEXT | CLIP_CAPS_PNG | CLIP_CAPS_PRIVACY | CLIP_CAPS_SWITCH | CLIP_CAPS_FORMATTED;
+        assert_eq!(HostMsg::ClipboardCaps { formats, max_bytes: CLIPBOARD_MAX_BYTES as u32 }.encode(), bytes("caps"));
+        let takes = ClientMsg::ClipboardTakes { formats: CLIP_CAPS_TEXT | CLIP_CAPS_PNG | CLIP_CAPS_FORMATTED };
+        assert_eq!(takes.encode(), bytes("takes"));
+        assert_eq!(ClientMsg::decode(&bytes("takes")).unwrap(), takes);
+        let c = ClipboardData { seq: 1, text: Some("hi".into()), png: Some(b"\x89PNG".to_vec()), html: Some("<b>hi</b>".into()), rtf: Some(b"{\\rtf1 \\b hi}".to_vec()) };
+        assert_eq!(ClientMsg::Clipboard(c.clone()).encode(), bytes("formatted"));
+        assert_eq!(HostMsg::decode(bytes("formatted")).unwrap(), HostMsg::Clipboard(c.clone()));
+        assert_eq!(c.payload_len(), 2 + 4 + 9 + 13);
+        assert!(!c.describe().contains("hi"), "{}", c.describe());
+    }
+
     #[test]
     fn clipboard_privacy_vectors() {
         let v: serde_json::Value = serde_json::from_str(include_str!("../../docs/clipboard-privacy-vectors.json")).unwrap();
@@ -2164,7 +2208,7 @@ mod tests {
         let caps = HostMsg::ClipboardCaps { formats: CLIP_CAPS_TEXT | CLIP_CAPS_PNG | CLIP_CAPS_PRIVACY, max_bytes: CLIPBOARD_MAX_BYTES as u32 };
         assert_eq!(caps.encode(), bytes("caps"));
         for (name, seq, text, privacy) in [("concealed", 1, Some("hi".into()), ClipboardPrivacy::Concealed), ("clear", 2, None, ClipboardPrivacy::Clear)] {
-            let data = ClipboardData { seq, text, png: None };
+            let data = ClipboardData { seq, text, ..Default::default() };
             let client = ClientMsg::ClipboardWithPrivacy(data.clone(), privacy);
             let host = HostMsg::ClipboardWithPrivacy(data, privacy);
             assert_eq!(client.encode(), bytes(name));
@@ -2459,7 +2503,7 @@ mod tests {
         raw.extend_from_slice(&[1, 2, 0, 0, 0, b'o', b'k']);
         raw.extend_from_slice(&[1, 1, 0, 0, 0, b'x']);
         raw.extend_from_slice(&[2, 2, 0, 0, 0, 0xFF, 0xC0]);
-        let want = ClipboardData { seq: 2, text: Some("ok".into()), png: Some(vec![0xFF, 0xC0]) };
+        let want = ClipboardData { seq: 2, text: Some("ok".into()), png: Some(vec![0xFF, 0xC0]), ..Default::default() };
         assert_eq!(HostMsg::decode(raw.clone()).unwrap(), HostMsg::Clipboard(want.clone()));
         assert_eq!(ClientMsg::decode(&raw).unwrap(), ClientMsg::Clipboard(want));
         // Invalid UTF-8 is replaced, not an error.
@@ -2467,17 +2511,17 @@ mod tests {
         let HostMsg::Clipboard(c) = HostMsg::decode(bad).unwrap() else { panic!() };
         assert_eq!(c.text.as_deref(), Some("\u{FFFD}A"));
         // Every truncation is an error; a length past the end too.
-        let enc = HostMsg::Clipboard(ClipboardData { seq: 5, text: Some("abc".into()), png: Some(vec![1, 2]) }).encode();
+        let enc = HostMsg::Clipboard(ClipboardData { seq: 5, text: Some("abc".into()), png: Some(vec![1, 2]), ..Default::default() }).encode();
         for n in 1..enc.len() {
             assert!(HostMsg::decode(enc[..n].to_vec()).is_err(), "prefix {n}");
         }
         assert!(HostMsg::decode(vec![MSG_CLIPBOARD, 1, 0, 0, 0, 1, 1, 0xFF, 0xFF, 0xFF, 0xFF, 0]).is_err());
         // Text larger than the u16 `str` limit.
-        let big = ClipboardData { seq: 1, text: Some("y".repeat(200_000)), png: None };
+        let big = ClipboardData { seq: 1, text: Some("y".repeat(200_000)), ..Default::default() };
         assert_eq!(big.payload_len(), 200_000);
         assert_eq!(HostMsg::decode(HostMsg::Clipboard(big.clone()).encode()).unwrap(), HostMsg::Clipboard(big));
         // Debug never prints content.
-        let dbg = format!("{:?}", ClipboardData { seq: 1, text: Some("hunter2".into()), png: None });
+        let dbg = format!("{:?}", ClipboardData { seq: 1, text: Some("hunter2".into()), ..Default::default() });
         assert!(!dbg.contains("hunter2") && dbg.contains("text 7 bytes"));
     }
 

@@ -161,7 +161,7 @@ impl Permissions {
             MSG_POWER_CAPS | MSG_POWER_RESULT | MSG_PRIVACY_STATE => !viewer && p.control,
             // No audio: the viewer never asks for it (turning it off is always fine).
             // Also from a view-only viewer: it only concerns what that viewer gets.
-            MSG_CLIPBOARD_SWITCH => viewer && p.clipboard != Direction::Off,
+            MSG_CLIPBOARD_SWITCH | MSG_CLIPBOARD_TAKES => viewer && p.clipboard != Direction::Off,
             MSG_AUDIO_ENABLE if viewer => p.audio || pt.get(1) == Some(&0),
             MSG_CLIPBOARD => {
                 if viewer {
@@ -258,7 +258,7 @@ mod tests {
     }
 
     fn clip() -> ClipboardData {
-        ClipboardData { seq: 1, text: Some("hi".into()), png: None }
+        ClipboardData { seq: 1, text: Some("hi".into()), ..Default::default() }
     }
 
     fn offer(id: u32) -> FileMsg {
@@ -510,6 +510,9 @@ mod tests {
             assert_eq!(view.filter_caps(all | CAP_CLIPBOARD_SWITCH), if ok { all | CAP_CLIPBOARD_SWITCH } else { all & !CAP_CLIPBOARD }, "{clipboard:?}");
             assert_eq!(view.allows(Flow::FromViewer, &switch), ok, "{clipboard:?}");
             assert!(!view.allows(Flow::FromHost, &switch));
+            let takes = ClientMsg::ClipboardTakes { formats: !0 }.encode();
+            assert_eq!(view.allows(Flow::FromViewer, &takes), ok, "{clipboard:?}");
+            assert!(!view.allows(Flow::FromHost, &takes));
         }
         let priv_ = all | CAP_CLIPBOARD_PRIVACY;
         assert_eq!(p(false, Direction::ToHost, Direction::Both, true).filter_caps(priv_), all & !CAP_CLIPBOARD, "privacy goes with clipboard");

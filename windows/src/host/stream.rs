@@ -100,6 +100,8 @@ pub enum Action {
     Sound(crate::audio::wire::SoundMsg),
     /// Clipboard sync on or off (§5).
     ClipboardSwitch(bool),
+    /// Which formats of a copy the viewer takes, as CLIP_CAPS_* (§5.1).
+    ClipboardTakes(u32),
     /// §12.2: the action's number.
     Power(u8),
     /// The privacy screen on or off (§12.4).
@@ -193,6 +195,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::ClipboardWithPrivacy(d, p) => Action::Clipboard(d, p),
         ClientMsg::AudioEnable { enabled } => Action::AudioEnable(enabled),
         ClientMsg::ClipboardSwitch { on: on @ (0 | 1) } => Action::ClipboardSwitch(on == 1),
+        ClientMsg::ClipboardTakes { formats } => Action::ClipboardTakes(formats),
         ClientMsg::ClipboardSwitch { .. } => Action::Ignore("ClipboardSwitch with an unknown value"),
         ClientMsg::PowerCommand { action } => Action::Power(action),
         ClientMsg::PrivacySwitch { on: on @ (0 | 1) } => Action::Privacy(on == 1),
@@ -231,7 +234,7 @@ pub fn dispatch_permitted(pt: &[u8], perms: Option<&crate::cloud::Permissions>) 
         if !p.allows(crate::cloud::perms::Flow::FromViewer, pt) {
             use crate::protocol::*;
             return Ok(Action::Ignore(match pt.first().copied() {
-                Some(MSG_CLIPBOARD | MSG_CLIPBOARD_SWITCH) => "clipboard (not allowed in this session)",
+                Some(MSG_CLIPBOARD | MSG_CLIPBOARD_SWITCH | MSG_CLIPBOARD_TAKES) => "clipboard (not allowed in this session)",
                 Some(MSG_FILE_CAPS..=MSG_FILE_RESUME_AT) => "file transfer (not allowed in this session)",
                 Some(MSG_FOLDER_OPEN..=MSG_FILES_HELLO) => "looking through files (not allowed in this session)",
                 Some(MSG_SET_DISPLAY_PREFERENCE) => "SetDisplayPreference (view-only session)",
@@ -671,7 +674,7 @@ mod tests {
         let no_audio = Permissions { audio: false, ..full };
         assert_eq!(dispatch_permitted(&ClientMsg::AudioEnable { enabled: true }.encode(), Some(&no_audio)), Ok(Action::Ignore("AudioEnable (no audio in this session)")));
         // Clipboard / files toward the host are refused before they are even decoded.
-        let clip = ClientMsg::Clipboard(crate::protocol::ClipboardData { seq: 1, text: Some("x".into()), png: None }).encode();
+        let clip = ClientMsg::Clipboard(crate::protocol::ClipboardData { seq: 1, text: Some("x".into()), ..Default::default() }).encode();
         assert_eq!(dispatch_permitted(&clip, Some(&view)), Ok(Action::Ignore("clipboard (not allowed in this session)")));
         let offer = ClientMsg::File(FileMsg::Offer { id: 1, total_bytes: 0, files: vec![] }).encode();
         let no_files = Permissions { files: Direction::Off, ..full };

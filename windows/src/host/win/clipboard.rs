@@ -6,7 +6,7 @@ use crate::clipboard::prepare_with_privacy;
 use crate::host::clipboard::{Apply, ClipSync};
 use crate::host::log;
 use crate::host::session::ClipboardTask;
-use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_TEXT};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES, CLIP_CAPS_FORMATTED};
 use crate::win::audio::Event;
 use crate::win::clipboard::{Formats, SETTLE_MS};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,7 +21,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// How long another program may keep the clipboard to itself before Glide gives up on this change.
 const OPEN_LIMIT: Duration = Duration::from_secs(2);
 const OPEN_RETRY_MS: u32 = 30;
-const KINDS: u32 = CLIP_CAPS_TEXT | CLIP_CAPS_PNG;
 
 struct Shared {
     /// The latest from the viewer, not applied yet.
@@ -270,7 +269,9 @@ impl Desk<'_> {
                 Err(())
             } else {
                 let private = self.formats.private().is_some();
-                Ok(sync.changed(at, private).then(|| (self.formats.content(KINDS, CLIPBOARD_MAX_BYTES), private)))
+                // A secret is never sent formatted (§5.1).
+                let kinds = sync.takes().load(Ordering::SeqCst) & if private { !CLIP_CAPS_FORMATTED } else { !0 };
+                Ok(sync.changed(at, private).then(|| (self.formats.content(kinds, CLIPBOARD_MAX_BYTES), private)))
             };
             // Programs that hand out their content only when it's read change the marker by that.
             let at = marker();
@@ -290,8 +291,8 @@ impl Desk<'_> {
         let (d, privacy) = match sync.incoming(d, privacy, at) {
             None => return,
             Some(Apply::Clear) => (ClipboardData { seq, ..Default::default() }, ClipboardPrivacy::Clear),
-            Some(Apply::Set { text, png, concealed }) => {
-                (ClipboardData { seq, text, png }, if concealed { ClipboardPrivacy::Concealed } else { ClipboardPrivacy::Ordinary })
+            Some(Apply::Set { text, png, html, rtf, concealed }) => {
+                (ClipboardData { seq, text, png, html, rtf }, if concealed { ClipboardPrivacy::Concealed } else { ClipboardPrivacy::Ordinary })
             }
         };
         let p = match self.aside(|| prepare_with_privacy(&d, privacy)) {
@@ -326,7 +327,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::clipboard::{dib_to_rgba, rgba_to_dib, rgba_to_png, Rgba};
     use crate::host::clipboard::tests::Peer;
-    use crate::protocol::HostMsg;
+    use crate::protocol::{HostMsg, CLIP_CAPS_PNG, CLIP_CAPS_TEXT};
     use crate::win::clipboard::CF_UNICODETEXT;
 
     /// Like a program that is idle: Glide can take the clipboard from it meanwhile.
@@ -386,9 +387,17 @@ pub(crate) mod tests {
         /// The content, and whether it is marked as a secret.
         pub(crate) fn paste(&self) -> (Option<ClipboardData>, bool) {
             self.open();
-            let (c, private) = unsafe { (self.1.content(KINDS, CLIPBOARD_MAX_BYTES), self.1.private().is_some()) };
+            let (c, private) = unsafe { (self.1.content(CLIP_CAPS_TEXT | CLIP_CAPS_PNG, CLIPBOARD_MAX_BYTES), self.1.private().is_some()) };
             unsafe { CloseClipboard() }.unwrap();
-            (c.map(|c| c.into_data(0, CLIPBOARD_MAX_BYTES).unwrap()), private)
+            (c.map(|c| c.into_data(0, CLIPBOARD_MAX_BYTES, 0).unwrap()), private)
+        }
+
+        /// The content with its formatting (§5.1).
+        pub(crate) fn look(&self) -> ClipboardData {
+            self.open();
+            let c = unsafe { self.1.content(!0, CLIPBOARD_MAX_BYTES) };
+            unsafe { CloseClipboard() }.unwrap();
+            c.unwrap().into_data(0, CLIPBOARD_MAX_BYTES, !0).unwrap()
         }
 
         fn wait(&self, what: &str, want: &(Option<ClipboardData>, bool)) {
@@ -401,7 +410,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn text(s: &str) -> ClipboardData {
-        ClipboardData { seq: 0, text: Some(s.into()), png: None }
+        ClipboardData { seq: 0, text: Some(s.into()), ..Default::default() }
     }
 
     /// The next content the viewer gets; its number doesn't matter.
@@ -530,7 +539,7 @@ pub(crate) mod tests {
             assert!(switch.set(on));
             c.switched();
         };
-        assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { formats: 15, .. }]));
+        assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { formats: 0x3F, .. }]));
         c.apply(text("secret"), Concealed);
         app.wait("secret", &(Some(text("secret")), true));
         turn(false);
@@ -615,7 +624,7 @@ pub(crate) mod tests {
             let px = (0..700 * 500 * 4).map(|i| if i % 4 == 3 { 255 } else { noise() }).collect();
             let png = rgba_to_png(&Rgba { w: 700, h: 500, px }).unwrap();
             assert!(png.len() > 1_000_000);
-            let picture = ClipboardData { seq: 0, text: None, png: Some(png) };
+            let picture = ClipboardData { seq: 0, text: None, png: Some(png), ..Default::default() };
             app.copy(&picture, Ordinary);
             assert!(next(&mut p) == (picture, Ordinary), "picture {seed}");
         }
@@ -658,20 +667,32 @@ pub(crate) mod tests {
         let app = App::new();
         app.copy(&text("before the session"), Ordinary);
         let (sync, mut p) = Peer::new(true, true, true);
+        let takes = sync.takes();
         let c = Clipboard::start(sync).unwrap();
-        assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { formats: 7, .. }]));
+        assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { formats: 0x37, .. }]));
         nothing(&mut p);
 
         // Copied here.
         app.copy(&text("line 1\nline 2 ✓"), Ordinary);
         assert_eq!(next(&mut p), (text("line 1\nline 2 ✓"), Ordinary));
+        // Formatted (§5.1), once the viewer takes that.
+        let look = |s: &str, html: &str| ClipboardData { html: Some(html.into()), rtf: Some(b"{\\rtf1 \\b x}".to_vec()), ..text(s) };
+        app.copy(&look("bold", "<b>bold ✓</b>"), Ordinary);
+        assert_eq!(next(&mut p), (text("bold"), Ordinary));
+        crate::host::clipboard::viewer_takes(&takes, !0);
+        app.copy(&look("bold", "<b>bold ✓</b>"), Ordinary);
+        assert_eq!(next(&mut p), (look("bold", "<b>bold ✓</b>"), Ordinary));
+        c.apply(look("theirs", "<i>theirs</i>"), Ordinary);
+        app.wait("formatted text", &(Some(text("theirs")), false));
+        assert_eq!(app.look(), look("theirs", "<i>theirs</i>"));
+        nothing(&mut p);
         app.copy(&text("hunter2"), Concealed);
         assert_eq!(next(&mut p), (text("hunter2"), Concealed));
         app.clear();
         assert_eq!(next(&mut p), (ClipboardData::default(), Clear));
         let img = Rgba { w: 4, h: 3, px: (0..48).map(|i| if i % 4 == 3 { 255 } else { i as u8 * 5 }).collect() };
         let png = rgba_to_png(&img).unwrap();
-        let image = ClipboardData { seq: 0, text: None, png: Some(png.clone()) };
+        let image = ClipboardData { seq: 0, text: None, png: Some(png.clone()), ..Default::default() };
         app.copy(&image, Ordinary);
         assert_eq!(next(&mut p), (image.clone(), Ordinary));
         assert_eq!(dib_to_rgba(&rgba_to_dib(&img)).unwrap().px, img.px);

@@ -32,7 +32,7 @@ use crate::menu_model::{self, Cmd, MenuState};
 use crate::net::{Connection, PairPrompt, PairingUi, Sender};
 use crate::pointer::Phase;
 use crate::protocol::{
-    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_OPUS, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_MICROPHONE, CAP_POINTER_INPUT, CAP_POWER, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
+    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_OPUS, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_MICROPHONE, CAP_POINTER_INPUT, CAP_POWER, CAP_UDP_VIDEO, CLIP_CAPS_FORMATTED, CLIP_CAPS_PNG, CLIP_CAPS_TEXT, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
 };
 use crate::render_queue::RenderQueue;
 use crate::session_log::LocalClose;
@@ -305,6 +305,9 @@ impl Extras for Beside {
         match m {
             // Only hosts that were told that it is on send this; it may have been turned off since.
             HostMsg::ClipboardCaps { formats, max_bytes } if all.current.is_none() => {
+                if formats & CLIP_CAPS_FORMATTED != 0 {
+                    let _ = self.sender.send(&ClientMsg::ClipboardTakes { formats: CLIP_CAPS_TEXT | CLIP_CAPS_PNG | CLIP_CAPS_FORMATTED });
+                }
                 let mut sync = ClipSync::of_viewer(self.sender.clone(), Box::new(crate::host::linux::lock), formats, max_bytes, all.sharing.secrets);
                 sync.set_sharing(all.sharing.on, all.sharing.secrets);
                 if let Some(f) = &self.files {

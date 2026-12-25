@@ -4,11 +4,11 @@
 //! clipboard, and names each state of it with a marker that changes when the content does.
 
 use super::log;
-use crate::clipboard::{content_hash, data_hash, png_refusal, EchoGuard, LocalClip};
+use crate::clipboard::{content_hash, data_hash, png_refusal, take_formatted, EchoGuard, LocalClip};
 use crate::lock::{Ask, Lock, Question, Sent, Watch};
 use crate::net::Sender;
 use crate::protocol::{
-    ClipboardData, ClipboardPrivacy, HostMsg, CLIPBOARD_MAX_BYTES, CLIP_CAPS_PNG, CLIP_CAPS_PRIVACY, CLIP_CAPS_SWITCH, CLIP_CAPS_TEXT, CLIP_FORMAT_PNG,
+    ClipboardData, ClipboardPrivacy, HostMsg, CLIPBOARD_MAX_BYTES, CLIP_CAPS_FORMATTED, CLIP_CAPS_PNG, CLIP_CAPS_PRIVACY, CLIP_CAPS_SWITCH, CLIP_CAPS_TEXT, CLIP_FORMAT_PNG,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -44,6 +44,9 @@ pub enum Apply {
         /// LF line endings.
         text: Option<String>,
         png: Option<Vec<u8>>,
+        /// The text formatted (§5.1), cleaned: an HTML fragment and an RTF document.
+        html: Option<String>,
+        rtf: Option<Vec<u8>>,
         /// To be marked as a secret, so that clipboard histories skip it.
         concealed: bool,
     },
@@ -73,6 +76,12 @@ impl ClipSwitch {
     fn now(&self) -> u32 {
         self.0.load(Ordering::SeqCst)
     }
+}
+
+/// The viewer said what it takes (`ClipboardTakes`). Formatted text only goes to one that did; text and
+/// pictures always do.
+pub fn viewer_takes(takes: &AtomicU32, formats: u32) {
+    takes.store(CLIP_CAPS_TEXT | CLIP_CAPS_PNG | formats & CLIP_CAPS_FORMATTED, Ordering::SeqCst);
 }
 
 fn is_on(change: u32) -> bool {
@@ -141,8 +150,12 @@ pub struct ClipSync {
     /// Of what `incoming` returned, for `applied`.
     incoming: Option<Incoming>,
     on_transfer: Option<OnTransfer>,
-    /// This is the viewer's side: what the host takes, as CLIP_CAPS_* and bytes.
-    host_takes: Option<(u32, usize)>,
+    /// This is the viewer's side.
+    viewer: bool,
+    /// What the other side takes, as CLIP_CAPS_* and bytes. The viewer's answer about formatted text comes on
+    /// the receive thread (`takes`).
+    takes: Arc<AtomicU32>,
+    max: usize,
     /// The user turned sync off meanwhile (`set_sharing`).
     off: bool,
     /// The session's files, with either direction of pasting (§6.7, §6.8) negotiated or not.
@@ -159,6 +172,7 @@ pub struct ClipSync {
 
 struct Incoming {
     hash: u64,
+    formatted: bool,
     image: bool,
     bytes: usize,
     concealed: bool,
@@ -171,13 +185,18 @@ pub type OnTransfer = Box<dyn Fn(bool, bool, usize) + Send>;
 impl ClipSync {
     /// `privacy`: the viewer has CAP_CLIPBOARD_PRIVACY. `lock`: whether this computer is locked.
     pub fn new(tx: Sender, lock: Ask, privacy: bool, sync_concealed: bool, to_viewer: bool) -> ClipSync {
-        ClipSync { tx, switch: None, follows: 1, secret: None, guard: EchoGuard::default(), seq: 0, privacy, sync_concealed, to_viewer, wayland: false, sent_secret: None, incoming: None, on_transfer: None, host_takes: None, off: false, files: None, announced: false, lock: Arc::new(Question::new(lock)), noticed_locked: false, said_locked: false }
+        ClipSync { tx, switch: None, follows: 1, secret: None, guard: EchoGuard::default(), seq: 0, privacy, sync_concealed, to_viewer, wayland: false, sent_secret: None, incoming: None, on_transfer: None, viewer: false, takes: Arc::new((CLIP_CAPS_TEXT | CLIP_CAPS_PNG).into()), max: CLIPBOARD_MAX_BYTES, off: false, files: None, announced: false, lock: Arc::new(Question::new(lock)), noticed_locked: false, said_locked: false }
     }
 
     /// The viewer's side, once the host has sent its ClipboardCaps.
     pub fn of_viewer(tx: Sender, lock: Ask, formats: u32, max_bytes: u32, sync_concealed: bool) -> ClipSync {
-        let takes = (formats, (max_bytes as usize).min(CLIPBOARD_MAX_BYTES));
-        ClipSync { host_takes: Some(takes), ..ClipSync::new(tx, lock, formats & CLIP_CAPS_PRIVACY != 0, sync_concealed, true) }
+        ClipSync { viewer: true, takes: Arc::new(formats.into()), max: (max_bytes as usize).min(CLIPBOARD_MAX_BYTES), ..ClipSync::new(tx, lock, formats & CLIP_CAPS_PRIVACY != 0, sync_concealed, true) }
+    }
+
+    /// What the other side takes, as CLIP_CAPS_*: a platform reads only these. The receive thread keeps it, to
+    /// put in what the viewer says (`viewer_takes`).
+    pub fn takes(&self) -> Arc<AtomicU32> {
+        self.takes.clone()
     }
 
     /// The setting changed during the session. Nothing new goes either way while it is off, and what is
@@ -270,10 +289,10 @@ impl ClipSync {
     /// isn't sent.
     pub fn start(&mut self, marker: u64) {
         self.guard.baseline(marker);
-        if self.host_takes.is_some() {
+        if self.viewer {
             return;
         }
-        let formats = CLIP_CAPS_TEXT | CLIP_CAPS_PNG | if self.privacy { CLIP_CAPS_PRIVACY } else { 0 } | if self.switch.is_some() { CLIP_CAPS_SWITCH } else { 0 };
+        let formats = CLIP_CAPS_TEXT | CLIP_CAPS_PNG | CLIP_CAPS_FORMATTED | if self.privacy { CLIP_CAPS_PRIVACY } else { 0 } | if self.switch.is_some() { CLIP_CAPS_SWITCH } else { 0 };
         let _ = self.tx.send_plaintext(&HostMsg::ClipboardCaps { formats, max_bytes: CLIPBOARD_MAX_BYTES as u32 }.encode());
         if let Some(f) = &self.files {
             f.begin();
@@ -448,15 +467,17 @@ impl ClipSync {
         if self.off || concealed && !self.sync_concealed {
             return self.unsent(); // turned off while it was read
         }
-        let (formats, max) = self.host_takes.unwrap_or((!0, CLIPBOARD_MAX_BYTES));
-        if formats & if matches!(clip, LocalClip::Text(_)) { CLIP_CAPS_TEXT } else { CLIP_CAPS_PNG } == 0 {
+        // A secret is never sent formatted (§5.1).
+        let clip = if concealed { clip.plain() } else { clip };
+        let formats = self.takes.load(Ordering::SeqCst);
+        if formats & if matches!(clip, LocalClip::Text(_) | LocalClip::Formatted(_)) { CLIP_CAPS_TEXT } else { CLIP_CAPS_PNG } == 0 {
             return self.unsent();
         }
         let h = if concealed { !clip.hash() } else { clip.hash() };
-        if !self.on() || !self.guard.should_send(h, marker) {
+        if !self.on() || !self.guard.should_send(h, clip.look(), marker) {
             return;
         }
-        match clip.into_data(self.seq + 1, max) {
+        match clip.into_data(self.seq + 1, self.max, formats) {
             Ok(d) => {
                 let (image, bytes) = (d.text.is_none(), d.payload_len());
                 let m = self.message(d, if concealed { ClipboardPrivacy::Concealed } else { ClipboardPrivacy::Ordinary });
@@ -531,15 +552,16 @@ impl ClipSync {
             log(&format!("clipboard: {why}, ignored"));
             d.png = None;
         }
+        take_formatted(&mut d, privacy);
         let concealed = privacy == ClipboardPrivacy::Concealed;
         // None = nothing (usable) in it.
         let hash = data_hash(&d)?;
         let hash = if concealed { !hash } else { hash };
-        if !self.guard.should_apply(Some(hash), marker) {
+        if !self.guard.should_apply(Some(hash), d.is_formatted(), marker) {
             return None;
         }
-        self.incoming = Some(Incoming { hash, image: d.text.is_none(), bytes: d.payload_len(), concealed });
-        Some(Apply::Set { text: d.text, png: d.png, concealed })
+        self.incoming = Some(Incoming { hash, formatted: d.is_formatted(), image: d.text.is_none(), bytes: d.payload_len(), concealed });
+        Some(Apply::Set { text: d.text, png: d.png, html: d.html, rtf: d.rtf, concealed })
     }
 
     /// The clipboard now holds what `incoming` returned, at `marker`.
@@ -547,6 +569,7 @@ impl ClipSync {
         self.sent_secret = None;
         self.withdraw();
         self.secret = None;
+        let formatted = self.incoming.as_ref().is_some_and(|i| i.formatted);
         let hash = match self.incoming.take() {
             Some(i) => {
                 self.secret = i.concealed.then(|| Secret::new(marker));
@@ -557,7 +580,7 @@ impl ClipSync {
             None if self.wayland => None,
             None => Some(content_hash(CLIP_FORMAT_PNG, &[])),
         };
-        self.guard.did_apply(hash, marker);
+        self.guard.did_apply(hash, formatted, marker);
     }
 }
 
@@ -593,7 +616,7 @@ pub(crate) mod tests {
         fn sync(privacy: bool, secrets: bool, to_viewer: bool) -> (ClipSync, Peer) {
             let (mut c, mut p) = Peer::new(privacy, secrets, to_viewer);
             c.start(1);
-            let formats = if privacy { 7 } else { 3 };
+            let formats = if privacy { 0x37 } else { 0x33 };
             assert!(matches!(&p.got()[..], [HostMsg::ClipboardCaps { formats: f, .. }] if *f == formats));
             (c, p)
         }
@@ -669,10 +692,10 @@ pub(crate) mod tests {
         LocalClip::Text(s.into())
     }
     fn data(s: &str) -> ClipboardData {
-        ClipboardData { seq: 1, text: Some(s.into()), png: None }
+        ClipboardData { seq: 1, text: Some(s.into()), ..Default::default() }
     }
     fn set(s: &str, concealed: bool) -> Option<Apply> {
-        Some(Apply::Set { text: Some(s.into()), png: None, concealed })
+        Some(Apply::Set { text: Some(s.into()), png: None, html: None, rtf: None, concealed })
     }
 
     #[test]
@@ -810,7 +833,7 @@ pub(crate) mod tests {
                 c.local(text(&"x".repeat(CLIPBOARD_MAX_BYTES + 1)), false, 3);
             }),
             ("an image that the other side doesn't take", |c| {
-                c.host_takes = Some((CLIP_CAPS_TEXT, CLIPBOARD_MAX_BYTES));
+                c.takes().store(CLIP_CAPS_TEXT, Ordering::SeqCst);
                 assert!(c.changed(3, false));
                 c.local(LocalClip::Png(b"png".to_vec()), false, 3);
             }),
@@ -941,7 +964,7 @@ pub(crate) mod tests {
             c.with_switch(switch.clone());
             c.on_transfer(Box::new(move |_, _, n| log.lock().unwrap().push(n)));
             c.start(1);
-            assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { formats: 15, .. }]));
+            assert!(matches!(p.got()[..], [HostMsg::ClipboardCaps { formats: 0x3F, .. }]));
             assert!(c.changed(2, false));
             assert!(switch.set(false) && !switch.set(false));
             if on_again {
@@ -1292,10 +1315,10 @@ pub(crate) mod tests {
     fn unusable_content_is_ignored() {
         let (mut c, _p) = Peer::sync(true, false, true);
         let bad = Some(b"not a png".to_vec());
-        assert_eq!(c.incoming(ClipboardData { seq: 1, text: None, png: bad.clone() }, ClipboardPrivacy::Ordinary, 1), None);
+        assert_eq!(c.incoming(ClipboardData { seq: 1, text: None, png: bad.clone(), ..Default::default() }, ClipboardPrivacy::Ordinary, 1), None);
         assert_eq!(c.incoming(ClipboardData::default(), ClipboardPrivacy::Ordinary, 1), None);
         // The text next to a bad image is still good.
-        assert_eq!(c.incoming(ClipboardData { seq: 1, text: Some("t".into()), png: bad }, ClipboardPrivacy::Ordinary, 1), set("t", false));
+        assert_eq!(c.incoming(ClipboardData { seq: 1, text: Some("t".into()), png: bad, ..Default::default() }, ClipboardPrivacy::Ordinary, 1), set("t", false));
     }
 
     #[test]
@@ -1327,6 +1350,80 @@ pub(crate) mod tests {
             &p.got()[..],
             [HostMsg::File(FileMsg::Caps { flags: 0b1_0001, .. }), HostMsg::File(FileMsg::PullResult { status: crate::files::status::DECLINED, .. })]
         ));
+    }
+
+    fn formatted(text: &str, html: &str) -> LocalClip {
+        crate::clipboard::Formatted { text: text.into(), html: Some(html.into()), rtf: Some(b"{\\rtf1 \\b hi}".to_vec()), png: None }.into()
+    }
+
+    /// §5.1.
+    #[test]
+    fn formatted_text_goes_only_to_a_viewer_that_takes_it() {
+        let html = |got: Vec<HostMsg>| match &got[..] {
+            [HostMsg::Clipboard(d)] => (d.text.clone().unwrap(), d.html.clone(), d.rtf.is_some()),
+            m => panic!("{m:?}"),
+        };
+        let (mut c, mut p) = Peer::sync(true, true, true);
+        assert!(c.changed(2, false));
+        c.local(formatted("hi", "<b onclick=x>hi</b>"), false, 2);
+        assert_eq!(html(p.got()), ("hi".into(), None, false), "it said nothing: an older one");
+        viewer_takes(&c.takes(), !0);
+        assert_eq!(c.takes().load(Ordering::SeqCst), 0x33, "nothing else");
+        assert!(c.changed(3, false));
+        c.local(formatted("one", "<b onclick=x>one</b>"), false, 3);
+        assert_eq!(html(p.got()), ("one".into(), Some("<b>one</b>".into()), true));
+        // The same again, with another look, and without any.
+        for (marker, clip, sent) in [(4, formatted("one", "<b onclick=x>one</b>"), false), (5, formatted("one", "<i>one</i>"), true), (6, text("one"), false)] {
+            assert!(c.changed(marker, false));
+            c.local(clip, false, marker);
+            assert_eq!(p.got().len(), usize::from(sent), "{marker}");
+        }
+        // The viewer takes only HTML now; and then nothing formatted.
+        for (takes, marker, want) in [(CLIP_CAPS_FORMATTED & !crate::protocol::CLIP_CAPS_RTF, 7, (Some("<b>x</b>".to_string()), false)), (0, 8, (None, false))] {
+            viewer_takes(&c.takes(), takes);
+            let s = marker.to_string();
+            assert!(c.changed(marker, false));
+            c.local(formatted(&s, "<b>x</b>"), false, marker);
+            assert_eq!(html(p.got()), (s, want.0, want.1));
+        }
+    }
+
+    #[test]
+    fn a_secret_is_never_formatted() {
+        let (mut c, mut p) = Peer::sync(true, true, true);
+        viewer_takes(&c.takes(), !0);
+        assert!(c.changed(2, true));
+        c.local(formatted("hunter2", "<b>hunter2</b>"), true, 2);
+        assert_eq!(p.got(), [HostMsg::ClipboardWithPrivacy(data("hunter2"), ClipboardPrivacy::Concealed)]);
+        // Nor one that comes, whoever sends it.
+        let d = ClipboardData { html: Some("<b>x</b>".into()), rtf: Some(b"{\\rtf1 x}".to_vec()), ..data("x") };
+        assert_eq!(c.incoming(d.clone(), ClipboardPrivacy::Concealed, 3), set("x", true));
+        // And there is none without its text.
+        assert_eq!(c.incoming(ClipboardData { text: None, ..d }, ClipboardPrivacy::Ordinary, 3), None);
+    }
+
+    #[test]
+    fn formatted_text_that_comes_is_cleaned_and_not_sent_back() {
+        let (mut c, mut p) = Peer::sync(true, false, true);
+        viewer_takes(&c.takes(), !0);
+        let come = |html: &str, rtf: &[u8]| ClipboardData { html: Some(html.into()), rtf: Some(rtf.to_vec()), ..data("hi") };
+        let evil = come("<img src=http://x/><b style='background:url(http://x/)'>hi</b><script>x</script>", b"{\\rtf1 {\\field{\\*\\fldinst INCLUDEPICTURE \"http://x/\"}{\\fldrslt hi}}}");
+        let Some(Apply::Set { text: Some(t), png: None, html: Some(h), rtf, concealed: false }) = c.incoming(evil, ClipboardPrivacy::Ordinary, 1) else { panic!() };
+        assert_eq!((t.as_str(), h.as_str()), ("hi", "<b>hi</b>"));
+        assert!(rtf.is_none_or(|r| !String::from_utf8(r).unwrap().contains("http")));
+        c.applied(2);
+        // A clipboard history puts the same back, written in another way.
+        assert!(c.changed(3, false));
+        c.local(formatted("hi", "<p><b>hi</b></p>"), false, 3);
+        assert_eq!(p.got(), []);
+        // Nonsense leaves the text.
+        assert!(matches!(c.incoming(ClipboardData { text: Some("t".into()), ..come("<", b"rtf") }, ClipboardPrivacy::Ordinary, 3), Some(Apply::Set { text: Some(_), html: None, rtf: None, .. })));
+        // The same plain text is here already, but not its look.
+        c.local(text("plain"), false, 4);
+        p.got();
+        assert_eq!(c.incoming(data("plain"), ClipboardPrivacy::Ordinary, 4), None);
+        let look = ClipboardData { text: Some("plain".into()), ..come("<b>plain</b>", b"") };
+        assert!(c.incoming(look, ClipboardPrivacy::Ordinary, 4).is_some());
     }
 
     #[test]

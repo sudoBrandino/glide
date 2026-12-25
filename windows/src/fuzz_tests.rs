@@ -267,8 +267,9 @@ fn message_corpus() -> Vec<Vec<u8>> {
         HostMsg::CursorPos { x: 0.5, y: 0.5, visible: true },
         HostMsg::CursorShape { shape_id: 3, w: 2, h: 2, hot_x: 1, hot_y: 1, bgra: vec![0; 16] },
         HostMsg::CursorShapeRef { shape_id: 3 },
-        HostMsg::Clipboard(ClipboardData { seq: 1, text: Some("hi\n".into()), png: Some(tiny_png()) }),
-        HostMsg::ClipboardCaps { formats: 3, max_bytes: 16 << 20 },
+        HostMsg::Clipboard(ClipboardData { seq: 1, text: Some("hi\n".into()), png: Some(tiny_png()), ..Default::default() }),
+        HostMsg::Clipboard(ClipboardData { seq: 2, text: Some("hi".into()), html: Some("<b style=\"color:red\">hi</b>".into()), rtf: Some(b"{\\rtf1 \\b hi}".to_vec()), ..Default::default() }),
+        HostMsg::ClipboardCaps { formats: 0x3F, max_bytes: 16 << 20 },
         HostMsg::AudioConfig(AudioConfig { codec: 1, sample_rate: 48000, channels: 2, frame_samples: 480 }),
         HostMsg::AudioFrame { seq: 7, capture_time_us: 1_000_000, data: vec![1, 0, 0xFF, 0xFF, 0xFF, 0x7F, 0, 0x80] },
         HostMsg::DisplayInfo { preference: 0, mode_w: 1920, mode_h: 1080, hidpi: true },
@@ -465,6 +466,54 @@ fn fuzz_file_names() {
             }
         });
     }
+}
+
+/// §5.1: whatever comes, nothing breaks, what goes on is clean, and cleaning it again changes nothing.
+#[test]
+fn fuzz_formatted_text() {
+    use crate::formatted::{clean_html, clean_rtf, from_windows, to_utf8, to_windows, FORMATTED_MAX};
+    let (mut rng, _seed) = fuzz_rng(0x5E);
+    let v = json(include_str!("../../docs/clipboard-vectors.json"));
+    let texts = |kind: &str| v[kind].as_array().unwrap().iter().map(|c| c["in"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let html: Vec<Vec<u8>> = texts("html").into_iter().map(String::into_bytes).collect();
+    let rtf: Vec<Vec<u8>> = texts("rtf").iter().map(|r| r.chars().map(|c| c as u8).collect()).collect();
+    let windows: Vec<Vec<u8>> = html.iter().map(|h| to_windows(&String::from_utf8_lossy(h))).collect();
+    let mut kept = 0;
+    let mut html_ok = |b: &[u8]| {
+        guard("clean_html", b, || {
+            let Some(out) = clean_html(&to_utf8(b)) else { return };
+            kept += 1;
+            assert!(out.len() <= FORMATTED_MAX);
+            for tag in out.split('<').skip(1).map(|t| t.split('>').next().unwrap()) {
+                let name = tag.split([' ', '/']).find(|n| !n.is_empty()).unwrap_or_default();
+                assert!(!["script", "img", "style", "svg", "iframe", "object", "link", "meta", "base"].contains(&name) && !tag.contains("url("), "{out}");
+                if let Some((_, to)) = tag.split_once("href=\"") {
+                    assert!(["http://", "https://", "mailto:"].iter().any(|p| to.to_ascii_lowercase().starts_with(p)), "{out}");
+                }
+            }
+            assert_eq!(clean_html(&out).as_deref(), Some(&*out));
+        })
+    };
+    for _ in 0..iters() {
+        html_ok(&mutate(&html[rng.below(html.len())], &mut rng, &html));
+        let w = mutate(&windows[rng.below(windows.len())], &mut rng, &windows);
+        if let Some(h) = guard("from_windows", &w, || from_windows(&w)) {
+            html_ok(h.as_bytes());
+        }
+        let r = mutate(&rtf[rng.below(rtf.len())], &mut rng, &rtf);
+        guard("clean_rtf", &r, || {
+            let Some(out) = clean_rtf(&r) else { return };
+            let words = out.replace("\\\\", "");
+            assert!(out.len() <= FORMATTED_MAX && out.is_ascii() && ["\\obj", "\\pict", "\\info"].iter().all(|bad| !words.contains(bad)), "{out}");
+            // A field is a link to the web or a mail address, and nothing else.
+            for field in words.split("\\fldinst ").skip(1) {
+                let to = field.strip_prefix("{HYPERLINK \"").unwrap_or_default().to_ascii_lowercase();
+                assert!(["http://", "https://", "mailto:"].iter().any(|p| to.starts_with(p)), "{out}");
+            }
+            assert_eq!(clean_rtf(out.as_bytes()).as_deref(), Some(&*out));
+        });
+    }
+    assert!(kept > 100, "only {kept} had anything formatted left");
 }
 
 #[test]

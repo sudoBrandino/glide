@@ -2,7 +2,8 @@
 //! suppression, DIB <-> PNG conversion, and building/preparing `ClipboardData`. Platform
 //! independent and unit-tested; `win::clipboard` does the actual clipboard I/O.
 
-use crate::protocol::{ClipboardData, ClipboardPrivacy, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, CLIPBOARD_MAX_BYTES, CLIP_FORMAT_PNG, CLIP_FORMAT_TEXT};
+use crate::formatted::{clean_html, clean_rtf, FORMATTED_MAX};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, CLIPBOARD_MAX_BYTES, CLIP_CAPS_FORMATTED, CLIP_CAPS_HTML, CLIP_CAPS_RTF, CLIP_FORMAT_PNG, CLIP_FORMAT_TEXT};
 
 /// ClientHello caps with clipboard sync `on` as the user has it now, from what this viewer can do. One
 /// that can switch it during the session (`CAP_CLIPBOARD_SWITCH`) says the rest also while it is off
@@ -75,6 +76,17 @@ pub fn data_hash(c: &ClipboardData) -> Option<u64> {
     c.png.as_ref().map(|p| content_hash(CLIP_FORMAT_PNG, p))
 }
 
+/// How the content of an `EchoGuard` was formatted (§5.1).
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+enum Look {
+    #[default]
+    Plain,
+    /// It was copied here, and this is the hash of its formatting.
+    Sent(u64),
+    /// It came from the other computer. A clipboard history may write the same in another way.
+    Applied,
+}
+
 /// Echo suppression (§5): the OS change marker of our own write, plus a hash of the last content
 /// sent or applied. Same semantics as the Swift `ClipboardEchoGuard`.
 #[derive(Default, Debug)]
@@ -84,6 +96,8 @@ pub struct EchoGuard {
     last_hash: Option<u64>,
     /// Marker at which the clipboard held `last_hash` content.
     hash_marker: Option<u64>,
+    /// Of the `last_hash` content.
+    look: Look,
 }
 
 impl EchoGuard {
@@ -103,32 +117,38 @@ impl EchoGuard {
         self.last_marker = Some(marker);
         Some(marker) != self.own_marker
     }
-    /// False if `hash` equals the last content sent or applied; otherwise remembers it.
+    /// False if `hash` equals the last content sent or applied; otherwise remembers it. The same text is
+    /// news once more when it has a new look (§5.1): `look` is the hash of its formatting, if it has any.
     /// `marker`: the clipboard's marker when the content was read.
-    pub fn should_send(&mut self, hash: u64, marker: u64) -> bool {
-        if Some(hash) == self.last_hash {
+    pub fn should_send(&mut self, hash: u64, look: Option<u64>, marker: u64) -> bool {
+        let new_look = look.is_some_and(|l| self.look != Look::Applied && self.look != Look::Sent(l));
+        if Some(hash) == self.last_hash && !new_look {
             return false;
         }
         self.last_hash = Some(hash);
+        self.look = look.map_or(Look::Plain, Look::Sent);
         self.hash_marker = Some(marker);
         true
     }
     /// False when received content equals what we last sent/applied and the clipboard hasn't
-    /// changed since (rewriting would only drop richer formats the source app put there).
-    pub fn should_apply(&self, hash: Option<u64>, marker: u64) -> bool {
-        !(hash.is_some() && hash == self.last_hash && Some(marker) == self.hash_marker)
+    /// changed since (rewriting would only drop richer formats the source app put there), unless
+    /// it is `formatted` and what is there isn't.
+    pub fn should_apply(&self, hash: Option<u64>, formatted: bool, marker: u64) -> bool {
+        !(hash.is_some() && hash == self.last_hash && Some(marker) == self.hash_marker) || formatted && self.look == Look::Plain
     }
     /// Something else took the content's place on the clipboard (files copied on the Mac): copying
     /// the same content again is a new copy.
     pub fn forget(&mut self) {
         self.last_hash = None;
         self.hash_marker = None;
+        self.look = Look::Plain;
     }
     pub fn owns(&self, marker: u64) -> bool { self.own_marker == Some(marker) }
     /// After writing received content locally; `marker` is the OS marker right after the write.
-    pub fn did_apply(&mut self, hash: Option<u64>, marker: u64) {
+    pub fn did_apply(&mut self, hash: Option<u64>, formatted: bool, marker: u64) {
         if hash.is_some() {
             self.last_hash = hash;
+            self.look = if formatted { Look::Applied } else { Look::Plain };
         }
         self.hash_marker = Some(marker);
         self.own_marker = Some(marker);
@@ -459,6 +479,8 @@ pub fn png_trim(data: &[u8]) -> &[u8] {
 pub enum LocalClip {
     /// Already wire-normalized (LF).
     Text(String),
+    /// Text that the program also offers formatted (§5.1).
+    Formatted(Box<Formatted>),
     Clear,
     /// Bytes of the registered "PNG" format (trimmed).
     Png(Vec<u8>),
@@ -466,18 +488,97 @@ pub enum LocalClip {
     Dib(Vec<u8>),
 }
 
+/// Text as `LocalClip::Text`, and what else the program offers of the same: as it is there, not cleaned.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Formatted {
+    pub text: String,
+    pub html: Option<String>,
+    pub rtf: Option<Vec<u8>>,
+    /// Only a PNG that the program itself made.
+    pub png: Option<Vec<u8>>,
+}
+
+/// Nothing formatted is asked for next to a longer text: with its formatting it would be too large
+/// (`FORMATTED_MAX`), and the program that copied it might need long to write that.
+pub const FORMATTED_TEXT_MAX: usize = 1 << 20;
+
+impl Formatted {
+    /// Whether the other side takes any of it (`formats`: CLIP_CAPS_*) next to this text.
+    pub fn wanted(text: &str, formats: u32) -> bool {
+        formats & CLIP_CAPS_FORMATTED != 0 && text.len() <= FORMATTED_TEXT_MAX
+    }
+
+    /// What goes across, cleaned. What is too large is left out as a whole: the picture first, then the
+    /// RTF, then the HTML.
+    fn into_data(self, seq: u32, max: usize, formats: u32) -> ClipboardData {
+        let mut d = ClipboardData { seq, text: Some(self.text), ..Default::default() };
+        d.html = self.html.filter(|_| formats & CLIP_CAPS_HTML != 0).and_then(|h| clean_html(&h));
+        d.rtf = self.rtf.filter(|_| formats & CLIP_CAPS_RTF != 0).and_then(|r| clean_rtf(&r)).map(String::into_bytes);
+        if d.is_formatted() {
+            d.png = self.png.filter(|p| p.len() <= FORMATTED_MAX && png_refusal(p).is_none());
+        }
+        if d.payload_len() > max {
+            d.png = None;
+        }
+        if d.payload_len() > max {
+            d.rtf = None;
+        }
+        if d.payload_len() > max {
+            d.html = None;
+        }
+        d
+    }
+}
+
+impl ClipboardData {
+    pub fn is_formatted(&self) -> bool {
+        self.html.is_some() || self.rtf.is_some()
+    }
+}
+
+/// Received content (§5.1): the formatted text is cleaned here too, whatever the other computer did. There is
+/// none without its text, and none of a secret.
+pub fn take_formatted(d: &mut ClipboardData, privacy: ClipboardPrivacy) {
+    let takes = d.text.is_some() && privacy == ClipboardPrivacy::Ordinary;
+    d.html = d.html.take().filter(|_| takes).and_then(|h| clean_html(&h));
+    d.rtf = d.rtf.take().filter(|_| takes).and_then(|r| clean_rtf(&r)).map(String::into_bytes);
+}
+
+impl From<Formatted> for LocalClip {
+    fn from(f: Formatted) -> LocalClip {
+        if f.html.is_none() && f.rtf.is_none() { LocalClip::Text(f.text) } else { LocalClip::Formatted(Box::new(f)) }
+    }
+}
+
 impl LocalClip {
+    /// The same without any formatting: of a secret only that is sent.
+    pub fn plain(self) -> LocalClip {
+        match self {
+            LocalClip::Formatted(f) => LocalClip::Text(f.text),
+            c => c,
+        }
+    }
+
+    /// A hash of its formatting, if it has any, for the echo guard.
+    pub fn look(&self) -> Option<u64> {
+        let LocalClip::Formatted(f) = self else { return None };
+        let h = f.html.as_ref().map_or(0, |h| content_hash(4, h.as_bytes()));
+        Some(f.rtf.as_ref().map_or(h, |r| fnv1a64(r, h)))
+    }
+
     /// Echo-guard hash (computed before any expensive conversion).
     pub fn hash(&self) -> u64 {
         match self {
             LocalClip::Clear => content_hash(3, &[]),
             LocalClip::Text(t) => content_hash(CLIP_FORMAT_TEXT, t.as_bytes()),
+            LocalClip::Formatted(f) => content_hash(CLIP_FORMAT_TEXT, f.text.as_bytes()),
             LocalClip::Png(p) | LocalClip::Dib(p) => content_hash(CLIP_FORMAT_PNG, p),
         }
     }
 
-    /// Build the message payload (DIB -> PNG here). Err = a log line explaining why nothing is sent.
-    pub fn into_data(self, seq: u32, max_bytes: usize) -> Result<ClipboardData, String> {
+    /// Build the message payload (DIB -> PNG here, and formatted text is cleaned) of the kinds in `formats`
+    /// (CLIP_CAPS_*). Err = a log line explaining why nothing is sent.
+    pub fn into_data(self, seq: u32, max_bytes: usize, formats: u32) -> Result<ClipboardData, String> {
         let max = max_bytes.min(CLIPBOARD_MAX_BYTES);
         let mib = |n: usize| format!("{:.1} MiB", n as f64 / 1_048_576.0);
         match self {
@@ -486,13 +587,15 @@ impl LocalClip {
                 if t.len() > max {
                     return Err(format!("text too large ({} > {}), not sent", mib(t.len()), mib(max)));
                 }
-                Ok(ClipboardData { seq, text: Some(t), png: None })
+                Ok(ClipboardData { seq, text: Some(t), ..Default::default() })
             }
+            LocalClip::Formatted(f) if f.text.len() > max => LocalClip::Text(f.text).into_data(seq, max, formats),
+            LocalClip::Formatted(f) => Ok(f.into_data(seq, max, formats)),
             LocalClip::Png(p) => {
                 if p.len() > max {
                     return Err(format!("image too large ({} PNG > {}), not sent", mib(p.len()), mib(max)));
                 }
-                Ok(ClipboardData { seq, text: None, png: Some(p) })
+                Ok(ClipboardData { seq, text: None, png: Some(p), ..Default::default() })
             }
             LocalClip::Dib(d) => {
                 let img = dib_to_rgba(&d).map_err(|e| format!("image not sent: {e}"))?;
@@ -500,7 +603,7 @@ impl LocalClip {
                 if p.len() > max {
                     return Err(format!("image too large ({}x{}, {} PNG > {}), not sent", img.w, img.h, mib(p.len()), mib(max)));
                 }
-                Ok(ClipboardData { seq, text: None, png: Some(p) })
+                Ok(ClipboardData { seq, text: None, png: Some(p), ..Default::default() })
             }
         }
     }
@@ -521,8 +624,18 @@ pub struct Prepared {
     pub png: Option<Vec<u8>>,
     /// For CF_DIB.
     pub dib: Option<Vec<u8>>,
+    /// For "HTML Format".
+    pub html: Option<Vec<u8>>,
+    /// For "Rich Text Format".
+    pub rtf: Option<Vec<u8>>,
     /// Echo-guard hash of the received content.
     pub hash: Option<u64>,
+}
+
+impl Prepared {
+    pub fn is_formatted(&self) -> bool {
+        self.html.is_some() || self.rtf.is_some()
+    }
 }
 
 pub fn prepare_incoming(c: &ClipboardData) -> Result<Prepared, String> {
@@ -533,7 +646,10 @@ pub fn prepare_with_privacy(c: &ClipboardData, privacy: ClipboardPrivacy) -> Res
     if c.payload_len() > CLIPBOARD_MAX_BYTES {
         return Err(format!("ignoring oversized clipboard ({} bytes)", c.payload_len()));
     }
-    let mut p = Prepared { privacy, applied_bytes: c.text.as_ref().map_or(0, String::len), seq: c.seq, hash: data_hash(c), text_utf16: c.text.as_deref().map(wire_to_utf16_crlf), ..Default::default() };
+    let mut f = ClipboardData { text: c.text.as_ref().map(|_| String::new()), html: c.html.clone(), rtf: c.rtf.clone(), ..Default::default() };
+    take_formatted(&mut f, privacy);
+    let (html, rtf) = (f.html.map(|h| crate::formatted::to_windows(&h)), f.rtf);
+    let mut p = Prepared { html, rtf, privacy, applied_bytes: c.text.as_ref().map_or(0, String::len), seq: c.seq, hash: data_hash(c), text_utf16: c.text.as_deref().map(wire_to_utf16_crlf), ..Default::default() };
     if let Some(png) = &c.png {
         let dib = match png_refusal(png) {
             Some(reason) => Err(reason),
@@ -550,6 +666,7 @@ pub fn prepare_with_privacy(c: &ClipboardData, privacy: ClipboardPrivacy) -> Res
             Err(_) => {} // keep the text
         }
     }
+    p.applied_bytes += [&p.html, &p.rtf].into_iter().flatten().map(Vec::len).sum::<usize>();
     if privacy == ClipboardPrivacy::Concealed { p.hash = p.hash.map(|h| !h); }
     if privacy == ClipboardPrivacy::Clear { p.hash = Some(content_hash(3, &[])); }
     if privacy != ClipboardPrivacy::Clear && p.text_utf16.is_none() && p.png.is_none() {
@@ -600,32 +717,86 @@ mod tests {
     }
 
     #[test]
+    fn a_new_look_of_the_same_text_is_news_once() {
+        let mut g = EchoGuard::default();
+        assert!(g.should_send(1, None, 5) && g.should_send(1, Some(7), 6) && !g.should_send(1, Some(7), 7));
+        assert!(g.should_send(1, Some(8), 8) && !g.should_send(1, None, 9));
+        assert!(!g.should_apply(Some(1), true, 8), "what is there is formatted as well");
+        g.did_apply(Some(2), true, 10);
+        assert!(!g.should_send(2, Some(9), 11) && !g.should_send(2, None, 12));
+        g.did_apply(Some(3), false, 13);
+        assert!(!g.should_apply(Some(3), false, 13) && g.should_apply(Some(3), true, 13));
+        assert!(!g.should_send(3, None, 14) && g.should_send(3, Some(9), 14));
+        g.forget();
+        assert!(g.should_send(3, None, 15));
+    }
+
+    #[test]
+    fn what_is_too_large_is_left_out_in_order() {
+        let png = rgba_to_png(&Rgba { w: 1, h: 1, px: vec![1, 2, 3, 255] }).unwrap();
+        let clip = || LocalClip::from(Formatted { text: "0123456789".into(), html: Some("<b>0123456789</b>".into()), rtf: Some(b"{\\rtf1 \\b 0123456789}".to_vec()), png: Some(png.clone()) });
+        let all = CLIP_CAPS_FORMATTED;
+        let parts = |max, formats| {
+            let d = clip().into_data(1, max, formats).unwrap();
+            assert!(d.payload_len() <= max && d.text.is_some());
+            (d.html.is_some(), d.rtf.is_some(), d.png.is_some())
+        };
+        let whole = 10 + 17 + 21 + png.len();
+        assert_eq!(clip().into_data(1, whole, all).unwrap().payload_len(), whole);
+        assert_eq!(parts(whole, all), (true, true, true));
+        assert_eq!(parts(whole - 1, all), (true, true, false));
+        assert_eq!(parts(47, all), (true, false, false));
+        assert_eq!(parts(26, all), (false, false, false));
+        assert!(clip().into_data(1, 9, all).is_err(), "the text itself");
+        assert_eq!(parts(whole, CLIP_CAPS_RTF), (false, true, true));
+        assert_eq!(parts(whole, 0), (false, false, false), "and no picture without a formatted text");
+        // No picture that isn't one, or is larger than allowed next to a text.
+        for bad in [b"nonsense".to_vec(), [&png[..], &vec![0; FORMATTED_MAX]].concat()] {
+            let f = Formatted { text: "a".into(), html: Some("<b>a</b>".into()), rtf: None, png: Some(bad) };
+            assert_eq!(LocalClip::from(f).into_data(1, CLIPBOARD_MAX_BYTES, all).unwrap().png, None);
+        }
+        assert_eq!(LocalClip::from(Formatted { text: "a".into(), png: Some(png.clone()), ..Default::default() }), LocalClip::Text("a".into()));
+        assert!(Formatted::wanted(&"a".repeat(FORMATTED_TEXT_MAX), CLIP_CAPS_HTML) && !Formatted::wanted(&"a".repeat(FORMATTED_TEXT_MAX + 1), all) && !Formatted::wanted("a", 3));
+    }
+
+    #[test]
+    fn formatted_text_for_windows() {
+        let c = ClipboardData { seq: 1, text: Some("hi".into()), html: Some("<b onclick=x>hi</b>".into()), rtf: Some(b"{\\rtf1 \\b hi}".to_vec()), ..Default::default() };
+        let p = prepare_incoming(&c).unwrap();
+        assert!(p.is_formatted() && p.rtf.is_some());
+        let html = String::from_utf8(p.html.unwrap()).unwrap();
+        assert!(html.starts_with("Version:") && html.contains("<!--StartFragment--><b>hi</b><!--EndFragment-->"), "{html}");
+        assert!(!prepare_with_privacy(&c, ClipboardPrivacy::Concealed).unwrap().is_formatted());
+        assert!(prepare_incoming(&ClipboardData { text: None, ..c }).is_err());
+    }
+
+    #[test]
     fn echo_guard_scenarios() {
         let mut g = EchoGuard::default();
         let h1 = content_hash(CLIP_FORMAT_TEXT, b"one");
-        let two = ClipboardData { seq: 1, text: Some("two".into()), png: None };
+        let two = ClipboardData { seq: 1, text: Some("two".into()), ..Default::default() };
         let h2 = data_hash(&two).unwrap();
         g.baseline(5);
         assert!(!g.changed(5), "baseline content not sent");
-        assert!(g.changed(6) && g.should_send(h1, 6), "local change sent");
+        assert!(g.changed(6) && g.should_send(h1, None, 6), "local change sent");
         assert!(!g.changed(6), "same marker not re-sent");
-        assert!(!g.should_apply(Some(h1), 6), "echo of what we sent not re-applied while unchanged");
-        assert!(g.should_apply(Some(h2), 6), "different content applied");
-        assert!(g.changed(7) && !g.should_send(h1, 7), "identical content not re-sent");
-        assert!(g.should_apply(Some(h1), 7), "same content applied after a local change");
-        g.did_apply(Some(h2), 9);
+        assert!(!g.should_apply(Some(h1), false, 6), "echo of what we sent not re-applied while unchanged");
+        assert!(g.should_apply(Some(h2), false, 6), "different content applied");
+        assert!(g.changed(7) && !g.should_send(h1, None, 7), "identical content not re-sent");
+        assert!(g.should_apply(Some(h1), false, 7), "same content applied after a local change");
+        g.did_apply(Some(h2), false, 9);
         assert!(!g.changed(9), "own write not echoed");
-        assert!(g.changed(10) && !g.should_send(h2, 10), "re-write of received content not echoed");
-        assert!(g.changed(11) && g.should_send(h1, 11), "new local content after apply sent");
+        assert!(g.changed(10) && !g.should_send(h2, None, 10), "re-write of received content not echoed");
+        assert!(g.changed(11) && g.should_send(h1, None, 11), "new local content after apply sent");
         g.forget(); // files copied on the Mac took its place
-        assert!(g.changed(12) && g.should_send(h1, 12), "the same content copied again is sent again");
+        assert!(g.changed(12) && g.should_send(h1, None, 12), "the same content copied again is sent again");
         g.forget();
-        assert!(g.should_apply(Some(h1), 12), "and applied again");
-        g.did_apply(Some(h1), 13);
-        assert!(!g.changed(13) && !g.should_send(h1, 13), "ping-pong stops");
+        assert!(g.should_apply(Some(h1), false, 12), "and applied again");
+        g.did_apply(Some(h1), false, 13);
+        assert!(!g.changed(13) && !g.should_send(h1, None, 13), "ping-pong stops");
         // Hash of a received message == hash of the same content read back locally.
         assert_eq!(LocalClip::Text("two".into()).hash(), h2);
-        let img = ClipboardData { seq: 2, text: None, png: Some(vec![1, 2, 3]) };
+        let img = ClipboardData { seq: 2, text: None, png: Some(vec![1, 2, 3]), ..Default::default() };
         assert_eq!(LocalClip::Png(vec![1, 2, 3]).hash(), data_hash(&img).unwrap());
     }
 
@@ -763,7 +934,7 @@ mod tests {
         idat_first[12..16].copy_from_slice(b"IDAT");
         assert_eq!(png_dimensions(&idat_first), None);
         // prepare_incoming refuses a bomb before decoding; text alongside survives.
-        let bomb = ClipboardData { seq: 1, text: None, png: Some(ihdr(60_000, 60_000)) };
+        let bomb = ClipboardData { seq: 1, text: None, png: Some(ihdr(60_000, 60_000)), ..Default::default() };
         assert!(prepare_incoming(&bomb).unwrap_err().contains("too large"));
         let with_text = ClipboardData { text: Some("t".into()), ..bomb };
         let p = prepare_incoming(&with_text).unwrap();
@@ -805,15 +976,15 @@ mod tests {
     #[test]
     fn outgoing_and_incoming() {
         // Text: limit enforced without truncation.
-        let c = LocalClip::Text("hello".into()).into_data(4, CLIPBOARD_MAX_BYTES).unwrap();
-        assert_eq!(c, ClipboardData { seq: 4, text: Some("hello".into()), png: None });
-        assert!(LocalClip::Text("hello".into()).into_data(1, 4).unwrap_err().contains("too large"));
+        let c = LocalClip::Text("hello".into()).into_data(4, CLIPBOARD_MAX_BYTES, 0).unwrap();
+        assert_eq!(c, ClipboardData { seq: 4, text: Some("hello".into()), ..Default::default() });
+        assert!(LocalClip::Text("hello".into()).into_data(1, 4, 0).unwrap_err().contains("too large"));
         // DIB -> PNG -> (receiver) -> DIB + PNG.
         let img = test_image(4, 4, false);
-        let sent = LocalClip::Dib(rgba_to_dib(&img)).into_data(5, CLIPBOARD_MAX_BYTES).unwrap();
+        let sent = LocalClip::Dib(rgba_to_dib(&img)).into_data(5, CLIPBOARD_MAX_BYTES, 0).unwrap();
         let png = sent.png.clone().unwrap();
         assert_eq!(png_to_rgba(&png).unwrap(), img);
-        assert!(LocalClip::Dib(rgba_to_dib(&img)).into_data(5, 20).unwrap_err().contains("too large"));
+        assert!(LocalClip::Dib(rgba_to_dib(&img)).into_data(5, 20, 0).unwrap_err().contains("too large"));
         let p = prepare_incoming(&sent).unwrap();
         assert_eq!(p.png.as_deref(), Some(&png[..]));
         assert_eq!(dib_to_rgba(p.dib.as_ref().unwrap()).unwrap(), img);
@@ -821,11 +992,11 @@ mod tests {
         // Reading back what we applied (the "PNG" format) hashes the same -> no echo.
         assert_eq!(LocalClip::Png(png).hash(), p.hash.unwrap());
         // Text incoming -> CRLF UTF-16.
-        let t = prepare_incoming(&ClipboardData { seq: 6, text: Some("a\nb".into()), png: None }).unwrap();
+        let t = prepare_incoming(&ClipboardData { seq: 6, text: Some("a\nb".into()), ..Default::default() }).unwrap();
         assert_eq!(t.text_utf16.unwrap(), "a\r\nb\0".encode_utf16().collect::<Vec<_>>());
         // Bad PNG alone is refused; with text, the text is kept.
-        assert!(prepare_incoming(&ClipboardData { seq: 7, text: None, png: Some(vec![1, 2]) }).is_err());
-        let k = prepare_incoming(&ClipboardData { seq: 8, text: Some("x".into()), png: Some(vec![1, 2]) }).unwrap();
+        assert!(prepare_incoming(&ClipboardData { seq: 7, text: None, png: Some(vec![1, 2]), ..Default::default() }).is_err());
+        let k = prepare_incoming(&ClipboardData { seq: 8, text: Some("x".into()), png: Some(vec![1, 2]), ..Default::default() }).unwrap();
         assert!(k.text_utf16.is_some() && k.png.is_none() && k.dib.is_none());
         assert!(prepare_incoming(&ClipboardData::default()).is_err());
     }
