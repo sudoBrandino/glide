@@ -224,8 +224,8 @@ jobs:
     # architecture-specific parts except MacVideo.swift. Releases (release.yml) build for both.
     runs-on: ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
     # A Mac that dies in the middle of a job counts as running until this is over (GitHub adds 10
-    # minutes); ci-retry.yml then starts the job again. The slowest good run took 23 minutes.
-    timeout-minutes: 30
+    # minutes); ci-retry.yml then starts the job again. Good runs take 23 to 26 minutes, one took more than 30.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
