@@ -7,3 +7,4 @@ brand/tokens.ts                       linguist-generated
 brand/contrast-report.json            linguist-generated
 packaging/windows/msix/Assets/**      linguist-generated
 docs/*vectors*.json                   linguist-generated
+THIRD_PARTY_NOTICES.txt               linguist-generated text eol=lf

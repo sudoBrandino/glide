@@ -162,6 +162,7 @@
       <ComponentRef Id="App" />
       <ComponentRef Id="ClientForwarder" />
       <ComponentRef Id="HostForwarder" />
+      <ComponentRef Id="Notices" />
       <ComponentRef Id="InstallMarker" />
     </Feature>
 
@@ -202,6 +203,10 @@
       </Component>
       <Component Id="HostForwarder" Bitness="always64">
         <File Id="GlideHostExe" Source="$(var.ExeDir)\glide-host.exe" KeyPath="yes" />
+      </Component>
+      <!-- The licenses of what Glide contains (tools/third_party.py). -->
+      <Component Id="Notices" Bitness="always64">
+        <File Id="NoticesTxt" Source="$(var.Notices)" Name="THIRD_PARTY_NOTICES.txt" KeyPath="yes" />
       </Component>
       <!-- install.ps1 checks this key to step aside for an MSI install. -->
       <Component Id="InstallMarker" Bitness="always64">

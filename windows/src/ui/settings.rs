@@ -58,6 +58,8 @@ pub enum Action {
     /// Choose the folder for received files.
     Browse,
     OpenConfig,
+    /// Glide's license and those of what it contains.
+    Licenses,
     CopyViewerKey,
     /// Forget a Mac's key (after asking).
     Unpair(String),
@@ -702,6 +704,12 @@ impl Settings {
         card.switch("pin", "Keep the connection bar in sight", "Otherwise it slides in when you move the pointer to the top.", &mut self.draft.values.bar_pinned, true);
         card.line();
         card.switch("stats", "Show connection details", "Speed and delay, in a corner. Ctrl+Alt+Shift+H does the same.", &mut self.draft.values.hud, true);
+        card.end();
+        p.title("About Glide");
+        let mut card = Card::new(p);
+        if card.button("licenses", &format!("Glide {}", crate::version::VERSION), "Open source, with the work of others.", "Licenses…", true) {
+            out.push(Action::Licenses);
+        }
         card.end();
         if before != self.draft.values {
             out.push(Action::Save);

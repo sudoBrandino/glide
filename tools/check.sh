@@ -139,6 +139,7 @@ vector_check() {
   echo "vectors reproduce the committed files"
 }
 
+third_party() { python3 tools/third_party.py --check; }
 clippy_native() { cd windows && cargo clippy --locked --all-targets -- -D warnings; }
 clippy_windows() { cd windows && cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings; }
 meet_check() { cd meet && cargo test --locked && cargo clippy --locked --all-targets -- -D warnings; }
@@ -190,6 +191,12 @@ if [ "$vectors" = false ]; then skip "vectors (Python reference)" "no vectors or
 elif ! python3 -I -c 'import cryptography' 2>/dev/null; then
   record FAIL "vectors (Python reference)" "missing deps: pip install --require-hashes -r tools/requirements.txt"; failed=1
 else gate "vectors (Python reference)" vector_check; fi
+
+# What it reads: Cargo.lock, the fonts, Package.swift, the WiX packages, its own texts.
+if [ "$all" = 0 ] && ! has '^windows/(Cargo\.|assets/|src/)|^mac/Package\.swift$|^packaging/windows/wix/|^tools/(third_party\.py|licenses/)|^THIRD_PARTY_NOTICES\.txt$|^LICENSE$|^brand/fonts/'; then
+  skip "licenses (third_party.py)" "nothing it reads changed"
+elif ! need cargo; then record FAIL "licenses (third_party.py)" "cargo not on PATH"; failed=1
+else gate "licenses (third_party.py)" third_party; fi
 
 if [ "$rust" = false ]; then
   for g in "meeting point server" "cargo clippy (native)" "cargo clippy (windows-gnu)" "cargo test"; do skip "$g" "no viewer changes"; done

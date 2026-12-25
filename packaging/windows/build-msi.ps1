@@ -109,7 +109,7 @@ try {
     Write-Host "==> MSI $MsiVersion from $ExeDir"
     & $Wix build -arch x64 -pdbtype none `
         -ext $FirewallExt `
-        -d "Version=$MsiVersion" -d "ExeDir=$ExeDir" `
+        -d "Version=$MsiVersion" -d "ExeDir=$ExeDir" -d "Notices=$(Join-Path $Root 'THIRD_PARTY_NOTICES.txt')" `
         -o $Msi $Wxs
     if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
 

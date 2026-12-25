@@ -13,7 +13,7 @@ pub const FIREWALL_RULE: &str = "Glide Viewer";
 /// HKCU\Software\Microsoft\Windows\CurrentVersion\Run value name.
 pub const RUN_VALUE: &str = "Glide Viewer";
 /// Files copied next to the exe when installing, if present beside it.
-pub const EXTRA_FILES: [&str; 2] = ["README.txt", "LICENSE.txt"];
+pub const EXTRA_FILES: [&str; 3] = ["README.txt", "LICENSE.txt", crate::licenses::FILE];
 
 /// `%LOCALAPPDATA%\Glide`, the default install folder.
 pub fn default_install_dir(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {

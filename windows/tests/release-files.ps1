@@ -59,7 +59,7 @@ if ($Msi) {
     # "short|long" or just the name.
     $files = @(Read-Column 'File' 'FileName' | ForEach-Object { $_.Split('|')[-1] })
     "MSI: $($tables.Count) tables, files: $($files -join ', ')"
-    Test-Names 'MSI' $files 'Glide.exe', 'glide-client.exe', 'glide-host.exe'
+    Test-Names 'MSI' $files 'Glide.exe', 'glide-client.exe', 'glide-host.exe', 'THIRD_PARTY_NOTICES.txt'
     foreach ($t in 'ServiceInstall', 'ServiceControl', 'MsiServiceConfig', 'MsiServiceConfigFailureActions') {
         if ($t -in $tables -and @(Read-Column $t $(if ($t -eq 'ServiceInstall') { 'Name' } else { $t })).Count) { $problems.Add("MSI: installs or controls a service ($t)") }
     }
@@ -70,7 +70,7 @@ if ($Msi) {
     $p = Start-Process msiexec.exe -ArgumentList '/a', "`"$Msi`"", '/qn', "TARGETDIR=`"$work\msi`"" -Wait -PassThru
     if ($p.ExitCode) { throw "can't unpack the MSI (msiexec $($p.ExitCode))" }
     $out = @(Get-ChildItem "$work\msi" -Recurse -File | Where-Object Extension -ne '.msi')
-    Test-Names 'unpacked MSI' $out.Name 'Glide.exe', 'glide-client.exe', 'glide-host.exe'
+    Test-Names 'unpacked MSI' $out.Name 'Glide.exe', 'glide-client.exe', 'glide-host.exe', 'THIRD_PARTY_NOTICES.txt'
     foreach ($f in $out) { Test-File $f.FullName "MSI, $($f.Name)" }
     $glide = ($out | Where-Object Name -eq 'Glide.exe').FullName
 }

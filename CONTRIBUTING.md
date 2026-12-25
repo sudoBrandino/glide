@@ -147,3 +147,8 @@ them, and the Windows MSI build are described in [`docs/RELEASING.md`](docs/RELE
 
 Glide is released under the [MIT License](LICENSE). By contributing, you agree that your
 contributions are licensed under the same terms.
+
+[`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt) lists what others made that ships with Glide, with the
+license texts. After adding or updating a crate, run `python3 tools/third_party.py` and commit the
+result; CI fails otherwise. Anything else from others (a font, code, a tool's files in a package)
+gets a line in that script. It stops at a license that isn't on its list: read the license first.

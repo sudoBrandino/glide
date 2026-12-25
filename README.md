@@ -281,4 +281,5 @@ which also talks to Glide Cloud. Details: [`docs/PRIVACY.md`](docs/PRIVACY.md).
 
 ## License
 
-[MIT](LICENSE). The bundled brand fonts are under the SIL Open Font License.
+[MIT](LICENSE). The bundled brand fonts are under the SIL Open Font License. What else Glide contains, and
+its licenses: [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).

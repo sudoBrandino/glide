@@ -356,6 +356,7 @@ cmd_viewer_zip() {
   done
   # Text files for Notepad: CRLF line endings.
   sed 's/$/\r/' "$ROOT/LICENSE" > "$stage/LICENSE.txt"
+  sed 's/$/\r/' "$ROOT/THIRD_PARTY_NOTICES.txt" > "$stage/THIRD_PARTY_NOTICES.txt"
   sed 's/$/\r/' > "$stage/README.txt" <<EOF
 Glide $VERSION (Windows 10/11 x64), protocol v2, commit $GLIDE_BUILD_COMMIT
 
@@ -378,9 +379,9 @@ All options: Glide.exe --help
 EOF
   rm -f "$OUT/$VIEWER_ZIP"
   if command -v zip >/dev/null; then
-    (cd "$stage" && zip -X -q "$OUT/$VIEWER_ZIP" "${WINDOWS_EXES[@]}" README.txt LICENSE.txt)
+    (cd "$stage" && zip -X -q "$OUT/$VIEWER_ZIP" "${WINDOWS_EXES[@]}" README.txt LICENSE.txt THIRD_PARTY_NOTICES.txt)
   elif command -v 7z >/dev/null; then   # Windows runners (Git Bash) have 7-Zip, not zip
-    (cd "$stage" && 7z a -tzip -bd -bso0 "$OUT/$VIEWER_ZIP" "${WINDOWS_EXES[@]}" README.txt LICENSE.txt)
+    (cd "$stage" && 7z a -tzip -bd -bso0 "$OUT/$VIEWER_ZIP" "${WINDOWS_EXES[@]}" README.txt LICENSE.txt THIRD_PARTY_NOTICES.txt)
   else
     die "neither zip nor 7z is installed"
   fi
