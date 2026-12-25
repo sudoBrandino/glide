@@ -210,7 +210,7 @@ public enum ManagedPermissions {
             return true
         case .clipboard:
             return hostAcceptsClipboard(p)
-        case .clipboardSwitch:
+        case .clipboardSwitch, .clipboardTakes:
             return effective(p).clipboard != .off  // only concerns what this viewer gets and sends
         case let .file(f):
             return hostAcceptsFile(f, p)
@@ -312,7 +312,7 @@ public enum ManagedPermissions {
         case let .pad(m): return padAllowed(m, p)
         case .releaseAll: return true
         case .clipboard: return p.control && p.clipboard.toHostAllowed
-        case .clipboardSwitch: return effective(p).clipboard != .off
+        case .clipboardSwitch, .clipboardTakes: return effective(p).clipboard != .off
         case let .file(f): return fileAllowed(f, p, fromViewer: true)
         // No audio: the viewer never asks for it; turning it off is always fine (like Windows).
         case let .audioEnable(on): return p.audio || !on

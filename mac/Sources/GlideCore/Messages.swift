@@ -411,12 +411,19 @@ public enum FolderMessage: Equatable, Sendable {
 public struct ClipboardData: Equatable, Sendable {
     public static let formatText: UInt8 = 1
     public static let formatPNG: UInt8 = 2
-    /// `ClipboardCaps.formats` bits.
+    /// An HTML fragment and an RTF document (§5.1), next to the text.
+    public static let formatHTML: UInt8 = 4
+    public static let formatRTF: UInt8 = 5
+    /// `ClipboardCaps.formats` and `ClipboardTakes.formats` bits.
     public static let capsText: UInt32 = 1 << 0
     public static let capsPNG: UInt32 = 1 << 1
     public static let capsPrivacy: UInt32 = 1 << 2
     /// The host follows `ClipboardSwitch`. Only to viewers with `CodecCaps.clipboardSwitch`.
     public static let capsSwitch: UInt32 = 1 << 3
+    public static let capsHTML: UInt32 = 1 << 4
+    public static let capsRTF: UInt32 = 1 << 5
+    /// Formatted text (§5.1). Who takes any of it also takes a picture next to a text.
+    public static let capsFormatted: UInt32 = capsHTML | capsRTF
     public enum Privacy: UInt8, Sendable { case ordinary = 0, concealed = 1, clear = 2 }
     public var privacy: Privacy
     /// Max total item payload (CLIPBOARD_MAX).
@@ -427,26 +434,32 @@ public struct ClipboardData: Equatable, Sendable {
     public var text: String?
     /// A complete PNG file.
     public var png: Data?
+    /// §5.1: an HTML fragment and an RTF document, only next to `text`. As they came: `cleaned` cleans them.
+    public var html: String?
+    public var rtf: Data?
 
-    public init(seq: UInt32 = 0, text: String? = nil, png: Data? = nil, privacy: Privacy = .ordinary) {
+    public init(seq: UInt32 = 0, text: String? = nil, png: Data? = nil, html: String? = nil, rtf: Data? = nil, privacy: Privacy = .ordinary) {
         self.privacy = privacy
-        self.seq = seq; self.text = text; self.png = png
+        self.seq = seq; self.text = text; self.png = png; self.html = html; self.rtf = rtf
     }
 
-    public var isEmpty: Bool { text == nil && png == nil }
+    public var isFormatted: Bool { html != nil || rtf != nil }
     /// Sum of item payload lengths (what the 16 MiB limit applies to).
-    public var payloadBytes: Int { (text?.utf8.count ?? 0) + (png?.count ?? 0) }
+    public var payloadBytes: Int { (text?.utf8.count ?? 0) + (png?.count ?? 0) + (html?.utf8.count ?? 0) + (rtf?.count ?? 0) }
+    private var items: Int { (text != nil ? 1 : 0) + (png != nil ? 1 : 0) + (html != nil ? 1 : 0) + (rtf != nil ? 1 : 0) }
 
     /// Exact wire byte length of this ClipboardData payload (without the 1-byte message type).
     var encodedSize: Int {
-        5 + (privacy == .ordinary ? 0 : 6) + (text.map { 5 + $0.utf8.count } ?? 0) + (png.map { 5 + $0.count } ?? 0)
+        5 + (privacy == .ordinary ? 0 : 6) + 5 * items + payloadBytes
     }
 
     func write(_ w: inout ByteWriter) {
         w.u32(seq)
-        w.u8(UInt8((text != nil ? 1 : 0) + (png != nil ? 1 : 0) + (privacy == .ordinary ? 0 : 1)))
+        w.u8(UInt8(items + (privacy == .ordinary ? 0 : 1)))
         if let text { w.u8(Self.formatText); w.u32(UInt32(text.utf8.count)); w.utf8(text) }
         if let png { w.u8(Self.formatPNG); w.u32(UInt32(png.count)); w.bytes(png) }
+        if let html { w.u8(Self.formatHTML); w.u32(UInt32(html.utf8.count)); w.utf8(html) }
+        if let rtf { w.u8(Self.formatRTF); w.u32(UInt32(rtf.count)); w.bytes(rtf) }
         if privacy != .ordinary { w.u8(3); w.u32(1); w.u8(privacy.rawValue) }
     }
 
@@ -464,6 +477,8 @@ public struct ClipboardData: Equatable, Sendable {
                 c.privacy = privacy
             case formatText where c.text == nil: c.text = String(decoding: b, as: UTF8.self)
             case formatPNG where c.png == nil: c.png = b
+            case formatHTML where c.html == nil: c.html = String(decoding: b, as: UTF8.self)
+            case formatRTF where c.rtf == nil: c.rtf = b
             default: break  // unknown format or duplicate: skip
             }
         }
@@ -592,6 +607,9 @@ public enum ClientMessage {
     /// Clipboard sync on (1) or off (0) for this session, only to a host with `capsSwitch` (§5). It
     /// ignores any other value.
     case clipboardSwitch(on: UInt8)
+    /// What this viewer takes, as `ClipboardData.caps…` (§5.1), only to a host whose `ClipboardCaps` has
+    /// `capsFormatted`.
+    case clipboardTakes(formats: UInt32)
     case audioEnable(Bool)
     /// §12.2: a `PowerAction` raw value.
     case powerCommand(action: UInt8)
@@ -645,7 +663,7 @@ public enum ClientMessage {
     public var isInput: Bool {
         switch self {
         case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .pad: return true
-        case .hello, .releaseAll, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .clipboard, .clipboardSwitch, .audioEnable, .pairConfirm, .file,
+        case .hello, .releaseAll, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .clipboard, .clipboardSwitch, .clipboardTakes, .audioEnable, .pairConfirm, .file,
              .latencyEnable, .latencyReport, .setDisplayPreference, .selectDisplay, .securityKey, .usb, .udp, .awayServer, .folder, .filesHello, .powerCommand, .privacySwitch, .sound, .updateHost: return false
         // Input for another display (§13) is input too.
         case let .stream(.data(_, inner)): return (try? ClientMessage.decode(inner))?.isInput ?? true
@@ -676,6 +694,10 @@ public enum ClientMessage {
             w.u8(0x50); c.write(&w)
             return w.data
         case let .clipboardSwitch(on): return Data([0x52, on])
+        case let .clipboardTakes(formats):
+            var w = ByteWriter(capacity: 5)
+            w.u8(0x53); w.u32(formats)
+            return w.data
         case let .powerCommand(a): return Data([0xD1, a])
         case let .privacySwitch(on): return Data([0xD3, on])
         case let .hello(version, caps, vw, vh, mode, fps, name):
@@ -770,6 +792,7 @@ public enum ClientMessage {
         case 0x30: return .ping(clientTimeUs: try r.u64())
         case 0x50: return .clipboard(try ClipboardData.read(&r))
         case 0x52: return .clipboardSwitch(on: try r.u8())
+        case 0x53: return .clipboardTakes(formats: try r.u32())
         case 0x49: return .updateHost
         case 0x62: return .audioEnable(try r.u8() != 0)
         case 0x0A: return .pairConfirm(try r.u8() != 0)

@@ -183,7 +183,8 @@ func fuzzTests(vectorsDir docs: URL) {
         .videoFrame(frameId: 7, captureTimeUs: 9, keyframe: false, rects: [FrameRect(x: 0, y: 16, w: 32, h: 48)], data: Data([0, 0, 0, 1, 0x26, 1])),
         .cursorPos(x: 0.5, y: 0.5, visible: true), .cursorShape(id: 3, w: 2, h: 2, hotX: 1, hotY: 1, bgra: Data(count: 16)),
         .cursorShapeRef(id: 3), .clipboard(ClipboardData(seq: 1, text: "hi\n", png: png)),
-        .clipboardCaps(formats: 3, maxBytes: 16 << 20),
+        .clipboardCaps(formats: 0x3F, maxBytes: 16 << 20),
+        .clipboard(ClipboardData(seq: 2, text: "hi", html: "<b style=\"color:red\">hi</b>", rtf: Data("{\\rtf1 \\b hi}".utf8))),
         .audioFrame(seq: 7, captureTimeUs: 1_000_000, data: Data([1, 0, 0xFF, 0xFF])),
         .frameTiming(FrameTiming(frameId: 7, captureUs: 1_000_000, flags: 1, callback: 1500)),
         .displayInfo(preference: 0, modeW: 1920, modeH: 1080, hidpi: true),
@@ -196,7 +197,7 @@ func fuzzTests(vectorsDir docs: URL) {
         .scroll(precise: true, dx: 1.25, dy: -0.5),
         .key(usage: 4, down: true), .releaseAll, .viewSize(w: 3840, h: 2160), .requestKeyframe,
         .setMode(mode: .hybrid, bitrateKbps: 0, maxFps: 60), .ping(clientTimeUs: 5), .audioEnable(false),
-        .latencyEnable(flags: 1), .setDisplayPreference(mode: 3), .updateHost,
+        .latencyEnable(flags: 1), .setDisplayPreference(mode: 3), .updateHost, .clipboardTakes(formats: 0x33),
         .latencyReport(LatencyReport(samples: 120, flags: 1, hostUs: 1, networkUs: 2, queueUs: 3, decodeUs: 4, renderUs: 5, scanoutUs: 6, totalUs: 7, groundTruthUs: .max)),
         .file(.offer(id: 1, totalBytes: 5, files: [FileEntry(path: "Photos/a.txt", size: 5, mtimeMs: 1)])),
         .sound(.codec(2)), .sound(.micConfig(AudioConfig(codec: .opus, sampleRate: 48_000, channels: 1, frameSamples: 960))),
@@ -226,7 +227,9 @@ func fuzzTests(vectorsDir docs: URL) {
                         namesOK = false; print("    unsafe accepted path: \(comps)")
                     }
                 }
-            case let .clipboard(cd): if let p = cd.png { _ = ClipboardPNG.refusal(p) }
+            case let .clipboard(cd):
+                if let p = cd.png { _ = ClipboardPNG.refusal(p) }
+                if cd.cleaned.cleaned != cd.cleaned { reencodeOK = false; print("    cleaning twice changes something: \(m.hex)") }
             case let .stream(.data(_, inner)):
                 wrapped += 1
                 if let t = inner.first, !StreamMessage.mayCarry(t, from: .viewer) { envelopeOK = false }

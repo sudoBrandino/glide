@@ -1635,6 +1635,9 @@ final class ViewerSession: NSObject, KeySink {
             cursorMoved(visible: visible)
         case let .clipboardCaps(formats, maxBytes):
             guard phase == .streaming else { return }
+            if formats & ClipboardData.capsFormatted != 0 {
+                send(.clipboardTakes(formats: ClipboardData.capsText | ClipboardData.capsPNG | ClipboardData.capsFormatted))
+            }
             if let offer = clip.offered(formats: formats, maxBytes: maxBytes) { startClipboard(offer) }
             tellClipboard()  // it may have changed since the ClientHello
         case let .clipboard(c):
