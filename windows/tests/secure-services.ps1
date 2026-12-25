@@ -989,6 +989,9 @@ try {
     Check 'a program without rights that shows something for a moment ends set-up' ($r -match 'Something else was on the screen' -and $r -contains 'on the screen: true' -and $c -contains 'covered: true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
     Check 'the field for the code is gone, and nobody is allowed' (-not ($r -match '^Edit') -and -not (Get-Allowed).Count) $r
     if (-not $p.Process.HasExited) { $p.Process.Kill() }
+    # Then Windows sometimes leaves no window in front, and typed keys would go nowhere.
+    $r = Probe admin 'set-up-behind'
+    Check 'with no window in front, the window takes the front again' ($r -contains 'the keys: Close' -and $r -contains 'in front: true') $r
     $n = Close-Window $w
     Check 'then it goes' ($n -is [int] -and $w.ExitCode -eq 5) "$($w.ExitCode), Enter pressed: $n"
 
