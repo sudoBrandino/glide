@@ -4,7 +4,7 @@
 
 use super::theme::Palette;
 use super::widgets::ease;
-use egui::{pos2, vec2, Color32, Context, Id, LayerId, Order, Pos2, Rect, Stroke, StrokeKind};
+use egui::{pos2, vec2, Color32, Context, Id, LayerId, Order, Painter, Pos2, Rect, Stroke, StrokeKind};
 
 /// The strip at the top that moves the window. Pages keep it free.
 pub const HEIGHT: f32 = 34.0;
@@ -28,6 +28,11 @@ pub struct Caption {
 }
 
 impl Caption {
+    /// How much of the strip the buttons take.
+    pub fn width(&self) -> f32 {
+        BUTTON.x * self.parts.len() as f32
+    }
+
     fn rect(&self, width: f32, i: usize) -> Rect {
         let right = width - BUTTON.x * (self.parts.len() - 1 - i) as f32;
         Rect::from_min_max(pos2(right - BUTTON.x, 0.0), pos2(right, BUTTON.y))
@@ -43,9 +48,16 @@ impl Caption {
         let width = ctx.content_rect().width();
         // Above a sheet's shade: they work while one is open.
         let p = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::NULL.with("caption")));
+        self.draw(&p, &c, width, |part| ease(ctx, Id::NULL.with(("caption", part)), self.hover == Some(part)));
+    }
+
+    /// The buttons at the right end of a strip `width` points wide. `hover`: how much a button shows
+    /// that the pointer is on it, 0 to 1.
+    pub fn draw(&self, p: &Painter, c: &Palette, width: f32, hover: impl Fn(Part) -> f32) {
+        let ppp = p.pixels_per_point();
         for (i, &part) in self.parts.iter().enumerate() {
             let r = self.rect(width, i);
-            let hover = ease(ctx, Id::NULL.with(("caption", part)), self.hover == Some(part));
+            let hover = hover(part);
             let red = Color32::from_rgb(0xC4, 0x2B, 0x1C);
             let (fill, over) = match part {
                 _ if c.contrast => (c.accent, c.on_accent),
@@ -56,8 +68,8 @@ impl Caption {
             p.rect_filled(r, 0.0, fill.gamma_multiply(hover * if pressed { 0.7 } else { 1.0 }));
             let ink = if self.active { c.text } else { c.faint }.lerp_to_gamma(over, hover);
             // One pixel lines, on the pixels.
-            let px = 1.0 / ctx.pixels_per_point();
-            let line = Stroke::new((ctx.pixels_per_point().round() * px).max(px), ink);
+            let px = 1.0 / ppp;
+            let line = Stroke::new((ppp.round() * px).max(px), ink);
             let m = pos2((r.center().x / px).round() * px, (r.center().y / px).round() * px);
             match part {
                 Part::Minimize => {

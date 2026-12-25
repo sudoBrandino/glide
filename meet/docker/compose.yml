@@ -1,0 +1,46 @@
+# The meeting point behind Caddy, which gets and renews the certificate by itself.
+# How to set it up: ../README.md
+services:
+  meet:
+    build: ..
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    volumes:
+      - ./config.toml:/etc/glide-meet/config.toml:ro
+    ports:
+      - "3478:3478/udp"
+    networks: [web]
+
+  caddy:
+    image: caddy:2@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    restart: unless-stopped
+    mem_limit: 512m
+    command: caddy reverse-proxy --from ${GLIDE_MEET_HOST:?set it to your name, like meet.example.org} --to meet:8080
+    ports:
+      - "443:443"
+      - "80:80"
+    volumes:
+      - caddy:/data
+    networks:
+      web:
+        # The meeting point trusts these two addresses (config.toml, trusted_proxies).
+        ipv4_address: 172.30.83.2
+        ipv6_address: fd47:6c69:6465:83::2
+
+networks:
+  web:
+    # Without it, every computer that comes over IPv6 has the same address here, and they share one's limits.
+    enable_ipv6: true
+    ipam:
+      # Other containers get their addresses from the ranges, so never Caddy's.
+      config:
+        - subnet: 172.30.83.0/28
+          ip_range: 172.30.83.8/29
+        - subnet: fd47:6c69:6465:83::/64
+          ip_range: fd47:6c69:6465:83:1::/80
+
+volumes:
+  caddy:

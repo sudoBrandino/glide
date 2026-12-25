@@ -40,6 +40,7 @@ pub mod annexb;
 pub mod app_args;
 pub mod app_migrate;
 pub mod audio;
+pub mod away;
 pub mod bench;
 pub mod blockcode;
 pub mod clipboard;

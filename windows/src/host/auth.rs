@@ -174,6 +174,8 @@ pub struct HostCtx {
     local_pairing: AtomicBool,
     /// Org setting `lan_mode` / `DisableLANMode`: false = LAN connections are refused.
     lan: AtomicBool,
+    /// Somebody at this computer ended the sharing there (`linux::stopped`): nobody may connect.
+    pub stopped: fn() -> bool,
     /// Failed pre-auth connections are logged within this budget.
     pub log_budget: Mutex<LogBudget>,
     /// Security events before authentication (unknown viewers, pair requests), within their own
@@ -196,6 +198,7 @@ impl HostCtx {
             slot: Arc::new(super::stream::SessionSlot::default()),
             local_pairing: AtomicBool::new(true),
             lan: AtomicBool::new(true),
+            stopped: || false,
             log_budget: Mutex::new(LogBudget::default()),
             event_budget: Mutex::new(LogBudget::default().with_subject("unknown-viewer and pairing-request log lines")),
         }
@@ -292,6 +295,8 @@ pub struct Authed {
     pub grant: Option<Grant>,
     /// Managed session: where what was transferred is recorded.
     pub audit: Option<Arc<crate::cloud::audit::AuditQueue>>,
+    /// The session came through a meeting point: its tunnel.
+    pub away: Option<Arc<crate::away::Carrier>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,7 +428,7 @@ pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, 
     let peer = canonical(peer);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let r = accept_inner(&stream, peer, ctx, id, None);
+    let r = accept_inner(&stream, peer, ctx, id, Via::Network);
     match r {
         Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant)) => {
             ctx.backoff.lock().unwrap().succeeded(peer);
@@ -431,7 +436,7 @@ pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, 
                 super::log(&s);
             }
             let _ = stream.set_read_timeout(None);
-            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant, audit: None })
+            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant, audit: None, away: None })
         }
         Err(f) => {
             let now = Instant::now();
@@ -458,10 +463,10 @@ pub fn accept_relay(stream: TcpStream, session_id: &str, ctx: &HostCtx) -> Resul
     let peer = IpAddr::from([127, 0, 0, 1]);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    match accept_inner(&stream, peer, ctx, id, Some(session_id)) {
+    match accept_inner(&stream, peer, ctx, id, Via::Relay(session_id)) {
         Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant)) => {
             let _ = stream.set_read_timeout(None);
-            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant, audit: None })
+            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant, audit: None, away: None })
         }
         Err(f) => {
             super::log(&format!("conn {id}: managed session {session_id}: {f}"));
@@ -472,18 +477,51 @@ pub fn accept_relay(stream: TcpStream, session_id: &str, ctx: &HostCtx) -> Resul
     }
 }
 
+/// A session through a meeting point (docs/AWAY_PROTOCOL.md §5) on the local end of its tunnel. Only
+/// the paired viewer that rang is accepted. Pairing counts as closed, and nothing is charged to the
+/// rate limiter: nobody but that viewer gets this far.
+pub fn accept_away(stream: TcpStream, viewer: &[u8; 32], ctx: &HostCtx) -> Result<Authed, Failure> {
+    let id = ctx.next_conn_id();
+    let peer = IpAddr::from([127, 0, 0, 1]);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    match accept_inner(&stream, peer, ctx, id, Via::Away(viewer)) {
+        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant)) => {
+            let _ = stream.set_read_timeout(None);
+            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant, audit: None, away: None })
+        }
+        Err(f) => {
+            super::log(&format!("conn {id}: from away: {f}"));
+            close_gracefully(&stream);
+            Err(f)
+        }
+    }
+}
+
+/// How a connection came in.
+#[derive(Clone, Copy)]
+enum Via<'a> {
+    Network,
+    /// Glide Cloud's relay, for this session.
+    Relay(&'a str),
+    /// A meeting point, from this paired viewer.
+    Away(&'a [u8; 32]),
+}
+
 type Accepted = (Sealer, Opener, [u8; 32], String, Hello, bool, Option<Grant>);
 
-fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Option<&str>) -> Result<Accepted, Failure> {
+fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -> Result<Accepted, Failure> {
+    let relay = if let Via::Relay(session) = via { Some(session) } else { None };
+    let network = matches!(via, Via::Network);
     let start = Instant::now();
     let until = start + ctx.preauth_timeout;
     // A LAN viewer sends its first flight at once. Relay sessions get the whole deadline (the
     // bridge may be up before the viewer is).
-    let first = if relay.is_some() { until } else { start + ctx.preauth_timeout.min(FIRST_FLIGHT_TIMEOUT) };
+    let first = if !network { until } else { start + ctx.preauth_timeout.min(FIRST_FLIGHT_TIMEOUT) };
     // The inbound rate limiter is for LAN peers only. A relay connection arrives from 127.0.0.1
     // through the host's own bridge: LAN failures from 127.0.0.1 (any local process) must never
     // refuse a managed session, which is admitted by its single-use grant instead.
-    let blocked = || if relay.is_some() { None } else { ctx.backoff.lock().unwrap().blocked(peer, Instant::now()) };
+    let blocked = || if !network { None } else { ctx.backoff.lock().unwrap().blocked(peer, Instant::now()) };
     let mut pre = [0u8; CLIENT_PREAMBLE_LEN];
     read_exact(s, first, &mut pre[..4])?;
     if &pre[..4] == MAGIC_V1 {
@@ -507,8 +545,9 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         return Err(Failure::Refused(ST_RATE_LIMITED));
     }
     // LAN mode turned off (managed mode) after this connection was accepted: answer "paused"
-    // before any DH, like a host that isn't taking connections (not charged).
-    if relay.is_none() && !ctx.lan_allowed() {
+    // before any DH, like a host that isn't taking connections (not charged). So is one that was
+    // stopped at its computer.
+    if (ctx.stopped)() || relay.is_none() && !ctx.lan_allowed() {
         write_all(s, &host_preamble(VERSION, ST_PAUSED))?;
         return Err(Failure::Refused(ST_PAUSED));
     }
@@ -521,8 +560,8 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         Err(e) => return Err(err(format!("handshake: {e}"))),
     };
     let n_h = hs.nonce;
-    // A relay connection never pairs: its msg2 says the window is closed.
-    let open = relay.is_none() && ctx.local_pairing_allowed() && ctx.window.is_open(Instant::now());
+    // A relay or a meeting point's connection never pairs: its msg2 says the window is closed.
+    let open = network && ctx.local_pairing_allowed() && ctx.window.is_open(Instant::now());
     // A low-order ephemeral key in msg1 fails the `ee` DH here: a charged handshake error.
     let msg2 = hs.write_msg2(if open { HOST_FLAG_PAIRING_OPEN } else { 0 }).map_err(|e| err(format!("handshake: {e}")))?;
     write_all(s, &msg2)?;
@@ -556,6 +595,9 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
                 return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
             }
         }
+    } else if matches!(via, Via::Away(v) if *v != vkey) || !network && info.pair_request() {
+        log_event(ctx, peer, &format!("conn {id}: from away: refused “{name}” ({fp}): not the viewer that rang, or it asked to pair"));
+        return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
     } else if info.pair_request() {
         let who = format!("“{name}” ({fp}) at {peer}");
         match ctx.window.claim_as(id, Some(&vkey), &who, Instant::now()) {

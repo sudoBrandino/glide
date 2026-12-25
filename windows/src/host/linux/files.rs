@@ -2,12 +2,15 @@
 //! where received ones go.
 
 use super::clipboard::{self, Placer};
+use super::gnome_clipboard;
 use crate::host::files::{FileDesk, OnClipboard, Promise};
 use crate::host::folders::Places;
+use crate::lock::Lock;
 use crate::paste::Paste;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub struct Desk;
 
@@ -45,7 +48,10 @@ impl FileDesk for Desk {
     }
 
     fn copied(&self) -> Result<OnClipboard, String> {
-        clipboard::copied_files()
+        clipboard::copied_files().or_else(|e| match gnome_clipboard::Shell::new() {
+            Ok(gnome) => clipboard::copied_files_on(&gnome),
+            Err(_) => Err(e),
+        })
     }
 
     fn promise(&self, paste: Paste) -> Option<Result<Box<dyn Promise>, String>> {
@@ -54,6 +60,31 @@ impl FileDesk for Desk {
 
     fn locked(&self) -> bool {
         super::lock().is_locked("files")
+    }
+}
+
+/// The same on a desktop that asks somebody first. The question also covers the lock.
+pub struct Asking(pub Arc<dyn Fn() -> Lock + Send + Sync>);
+
+impl FileDesk for Asking {
+    fn download_dir(&self, configured: Option<&str>) -> PathBuf {
+        Desk.download_dir(configured)
+    }
+
+    fn places(&self) -> Option<Places> {
+        Desk.places()
+    }
+
+    fn copied(&self) -> Result<OnClipboard, String> {
+        Desk.copied()
+    }
+
+    fn promise(&self, paste: Paste) -> Option<Result<Box<dyn Promise>, String>> {
+        Desk.promise(paste)
+    }
+
+    fn locked(&self) -> bool {
+        (self.0)().is_locked("files")
     }
 }
 

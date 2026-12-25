@@ -27,7 +27,7 @@ pub fn folder() -> Result<PathBuf, String> {
 }
 
 /// The user and process at the other end.
-fn peer(s: &UnixStream) -> Result<libc::ucred, String> {
+pub fn peer(s: &UnixStream) -> Result<libc::ucred, String> {
     let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: an open socket, and a place of `len` bytes for the answer.

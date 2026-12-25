@@ -78,15 +78,20 @@ pub struct PairedViewer {
 
 impl PairedViewer {
     pub fn key_bytes(&self) -> Option<[u8; 32]> {
-        let k = self.key.trim();
-        if k.len() != 64 || !k.chars().all(|c| c.is_ascii_hexdigit()) {
-            return None;
-        }
-        unhex(k).try_into().ok()
+        key_from_hex(&self.key)
     }
     pub fn fingerprint(&self) -> String {
         self.key_bytes().map(|k| fingerprint(&k)).unwrap_or_else(|| "invalid key".into())
     }
+}
+
+/// A public key written as 64 hex digits.
+pub fn key_from_hex(k: &str) -> Option<[u8; 32]> {
+    let k = k.trim();
+    if k.len() != 64 || !k.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    unhex(k).try_into().ok()
 }
 
 /// `%APPDATA%\Glide\host.json`. Unknown fields are kept when the file is rewritten.
@@ -194,7 +199,7 @@ fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
 }
 
 /// Replaces `path` with `bytes` in one step, or leaves it as it is (`HostConfig::save`).
-pub(super) fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }

@@ -5,6 +5,7 @@
 xcuserdata/
 DerivedData/
 windows/target/
+meet/target/
 node_modules/
 dist/
 *.app

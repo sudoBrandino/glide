@@ -253,6 +253,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// It never reconnects on its own: every attempt is a new session request (and approval).
     let cloud: CloudConnector?
 
+    // From anywhere (docs/design/AWAY.md): away.json's server or the one that the computer named.
+    /// This attempt's call through the server, beside the way to the address. nil: there is none, or one of
+    /// the two ways was chosen.
+    private var awayTry: AwayTry?
+    private var awayRests = AwayRests()
+    /// The tunnel of the current connection, when it came through the server.
+    private var carrier: AwayCarrier?
+
     init(target: ViewerTarget, dialCandidates: (() -> [ViewerTarget])? = nil, connectionID: String?, label: String, identity: Curve25519.KeyAgreement.PrivateKey,
          remap: Bool, forcePair: Bool, fullscreen: Bool, settings: ViewerConfig, platform: String?, kind: HostType, cloud: CloudConnector? = nil) {
         self.cloud = cloud
@@ -953,7 +961,144 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let pin = (try? ViewerStore.load())?.pinnedHosts[target.pinKey]
         (dialCandidates, savedIndex) = FindAgain.candidates(candidatesProvider?() ?? [], target: target, pin: pin, skipBefore: skipSubstitutes)
         savedFailure = nil
+        prepareAway()
         connectCandidate(index: 0, gen: gen)
+    }
+
+    // MARK: From anywhere
+
+    private static var awayFile: URL { ViewerPaths.directory.appendingPathComponent(AwaySettings.file) }
+
+    /// Why the way to the address didn't work, and what to do about it if the other way fails too.
+    private struct HomeFailure {
+        var message: String
+        var retryAfter: TimeInterval?
+        /// The computer itself, or another one at its address, was there and refused.
+        var answered = false
+        /// Ends the session, with an alert of this title.
+        var alert: String?
+    }
+
+    private final class AwayTry {
+        let link: AwayLink, learned: Bool, host: Data
+        var start: DispatchWorkItem?
+        var call: AwayCall?
+        var home: HomeFailure?
+        var failed: AwayNoCall?
+        init(link: AwayLink, learned: Bool, host: Data) { (self.link, self.learned, self.host) = (link, learned, host) }
+    }
+
+    private static var uptime: Double { ProcessInfo.processInfo.systemUptime }
+
+    /// Only for a paired computer: the server never helps to pair.
+    private func prepareAway() {
+        cancelAway()
+        guard !forcePair, !repair, !ManagedViewer.shared.isManaged,
+              let pin = (try? ViewerStore.load())?.pinnedHosts[target.pinKey], let host = pin.keyData,
+              let server = AwayRests.server(own: .current(Self.awayFile), learned: pin.away) else { return }
+        let t = AwayTry(link: server.link, learned: server.learned, host: host)
+        awayTry = t
+        guard awayRests.mayCall(t.link, now: Self.uptime) else {
+            t.failed = awayRests.last
+            return
+        }
+        // At home, the address answers within this, and the server hears nothing of the connection.
+        let w = DispatchWorkItem { [weak self] in self?.startAway(t) }
+        t.start = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + AwayRests.headStart, execute: w)
+    }
+
+    private func startAway(_ t: AwayTry) {
+        guard awayTry === t, t.call == nil, t.failed == nil else { return }
+        t.start?.cancel()
+        t.call = AwayCall(t.link, own: identity, host: t.host) { [weak self] r in
+            DispatchQueue.main.async {
+                if let self, self.awayTry === t { return self.awayCame(t, r) }
+                if case let .success(c) = r { c.close() }
+            }
+        }
+    }
+
+    private func cancelAway() {
+        awayTry?.start?.cancel()
+        awayTry?.call?.cancel()
+        awayTry = nil
+    }
+
+    private func awayCame(_ t: AwayTry, _ r: Result<AwayCarrier, AwayNoCall>) {
+        switch r {
+        case let .failure(e):
+            t.failed = e
+            awayRests.failed(e, now: Self.uptime)
+            settleAway(t)
+        case let .success(c):
+            // The address hasn't proven to be this computer by now.
+            awayTry = nil
+            drop("trying the way through \(t.link.name)")
+            phase = .connecting
+            (dialCandidates, candidateIndex, savedIndex, savedFailure) = ([], 0, 0, nil)
+            showBusy(SessionCardText.connecting(label), detail: "from anywhere")
+            let gen = generation
+            carrier = c
+            // Turned off here, or another server: also this connection ends.
+            let was = AwaySettings.current(Self.awayFile)
+            c.end(when: { AwaySettings.current(Self.awayFile).ends(was) })
+            arm(gen, seconds: 10, what: "connecting")
+            c.connect(sessionQueue: net) { [weak self] conn in
+                DispatchQueue.main.async {
+                    guard let self, self.generation == gen, self.phase == .connecting else {
+                        conn?.cancel()
+                        return c.close()
+                    }
+                    guard let conn else { return self.failed(gen, "Can't connect to \(self.label): no local connection", retryAfter: nil) }
+                    self.attach(conn, gen: gen)
+                    conn.stateUpdateHandler = { [weak self] st in
+                        switch st {
+                        case .failed, .cancelled: DispatchQueue.main.async { self?.closed(gen, nil) }
+                        default: break
+                        }
+                    }
+                    self.connected(gen)
+                }
+            }
+        }
+    }
+
+    /// The address didn't work. True while the server may still help; the attempt then goes on.
+    private func waitsForAway(_ gen: Int, _ h: HomeFailure) -> Bool {
+        guard gen == generation, let t = awayTry, t.home == nil, phase == .connecting || phase == .handshaking else { return false }
+        viewerLog("\(h.message); \(t.failed == nil ? "trying from anywhere" : "not reachable from anywhere either")")
+        t.home = h
+        drop(h.message, keepAway: true)
+        phase = .connecting
+        showBusy(SessionCardText.connecting(label), detail: "from anywhere")
+        startAway(t)
+        settleAway(t)
+        return true
+    }
+
+    /// Both ways failed: says what helps most.
+    private func settleAway(_ t: AwayTry) {
+        guard awayTry === t, let h = t.home, let away = t.failed else { return }
+        awayTry = nil
+        guard AwayRests.homeSaysMore(answered: h.answered, learned: t.learned, away: away) else {
+            return failed(generation, "Can't reach \(label) at its address or through the server: \(away)", retryAfter: nil)
+        }
+        guard let title = h.alert else { return failed(generation, h.message, retryAfter: h.retryAfter) }
+        stop(message: h.message)
+        showAlert(title, h.message)
+    }
+
+    /// The computer said where it can be reached from anywhere (PROTOCOL.md §3.9).
+    private func heardAwayServer(_ m: AwayServer) {
+        guard cloud == nil, !ManagedViewer.shared.isManaged, let key = currentPin() else { return }
+        let r = AwayRests.heard(m, own: .current(Self.awayFile), mayOffer: true)
+        let to = target, link = r.learned?.text
+        if (try? ViewerStore.load())?.pinnedHosts[to.pinKey]?.away != link {
+            ViewerStore.update { $0.setAway(to, key: key, link) }
+            viewerLog(r.learned.map { "can be reached from anywhere through \($0.name)" } ?? "can't be reached from anywhere")
+        }
+        if let reply = r.reply { send(.awayServer(reply)) }
     }
 
     /// A pre-auth failure (handshake, wrong key, refusal, close, timeout) while on an address other than
@@ -965,7 +1110,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         guard candidateIndex < savedIndex else { return lookElsewhere(gen, why, orElse: {}) }
         viewerLog("\(why) via \(dialCandidates[candidateIndex].display); trying \(target.display)")
         skipSubstitutes = true
-        drop(why)
+        drop(why, keepAway: true)
         phase = .connecting
         connectCandidate(index: savedIndex, gen: generation)
         return true
@@ -986,7 +1131,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             return true
         }
         viewerLog("\(why); looking for it as \(dialCandidates[next].display)")
-        drop(why)
+        drop(why, keepAway: true)
         phase = .connecting
         connectCandidate(index: next, gen: generation)
         return true
@@ -1131,6 +1276,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             guard let ch else { return }
             self?.received(d, gen: gen, channel: ch, decoder: decoder, sound: sound, files: files, udp: udp, gate: gate, permissions: perms, log: sessionLog)
         }
+        if let carrier { udp?.tunnelPort = { carrier.videoPort(for: $0) } }
         udp?.log = { viewerLog($0) }
         udp?.onReceived = { meter.received(bytes: $0) }
         udp?.onFrame = handle
@@ -1156,7 +1302,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             switch self.phase {
             case .connecting, .handshaking, .pairing, .authenticating:
                 if self.fallBackFromSubstitute(gen, "Timed out \(what)") { return }
-                let hint = self.phase == .connecting && self.cloud == nil ? "\n" + ViewerStatusText.portHint(self.target.port, type: self.adviceType) : ""
+                let hint = self.phase == .connecting && self.cloud == nil && self.carrier == nil ? "\n" + ViewerStatusText.portHint(self.target.port, type: self.adviceType) : ""
                 self.failed(gen, "Timed out \(what) (\(self.label))" + hint, retryAfter: nil)
             default: break
             }
@@ -1199,24 +1345,27 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             case SecureChannel.ViewerFailure.hostKeyChanged(_, let presented) where cloud != nil:
                 stop(message: "The computer presented a key (\(GlideHandshake.fingerprint(presented))) that isn't the one Glide Cloud named. Not connecting.")
             case SecureChannel.ViewerFailure.hostKeyChanged(_, let presented):
-                // Often another computer that got the address: the one that is meant may have a new one.
+                let text = ViewerStatusText.hostKeyChanged(host: target.display, presented: presented, type: adviceType), title = "Host key changed"
+                // Often another computer that got the address: the one that is meant may have a new one, or be somewhere else.
                 let report = { [weak self] in
                     guard let self else { return }
-                    self.stop(message: ViewerStatusText.hostKeyChanged(host: self.target.display, presented: presented, type: self.adviceType))
-                    self.showAlert("Host key changed", ViewerStatusText.hostKeyChanged(host: self.target.display, presented: presented, type: self.adviceType))
+                    if self.waitsForAway(self.generation, HomeFailure(message: text, answered: true, alert: title)) { return }
+                    self.stop(message: text)
+                    self.showAlert(title, text)
                 }
                 if !lookElsewhere(gen, "Another computer answers at \(target.display)", orElse: report) { report() }
             case SecureChannel.ViewerFailure.hostPairingClosed:
                 failed(gen, ViewerStatusText.pairingClosed(host: label, type: adviceType), retryAfter: 3)
             case SecureChannel.ViewerFailure.hostIsV1:
-                failed(gen, "\(label) closed the connection without answering (not a Glide v2 host?)", retryAfter: nil)
+                failed(gen, "\(label) closed the connection without answering (not a Glide v2 host?)", retryAfter: nil, answered: true)
             case GlideHandshake.HandshakeError.status(let version, let st):
                 let text = ViewerStatusText.refused(status: st, version: version, host: label)
-                if st == GlideHandshake.statusUnsupportedVersion { stop(message: text) } else { failed(gen, text, retryAfter: st == GlideHandshake.statusRateLimited ? 5 : nil) }
+                if st == GlideHandshake.statusUnsupportedVersion { stop(message: text) } else { failed(gen, text, retryAfter: st == GlideHandshake.statusRateLimited ? 5 : nil, answered: true) }
             default:
                 failed(gen, "Handshake with \(label) failed: \(e)", retryAfter: nil)
             }
         case .success(let vc):
+            cancelAway()  // this is the computer
             if vc.pairing, !mayPair {
                 // The host started a pairing this Mac may not take part in.
                 stop(message: cloud != nil ? "\(label) asked to pair over Glide Cloud. Not connecting." : pairingOffText)
@@ -1417,6 +1566,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             }
             viewerLog("connected to '\(name)': \(cfg.width)x\(cfg.height) \(cfg.codec)")
             hasStreamed = true
+            awayRests.worked()
+            if let carrier { viewerLog("connected from anywhere\(carrier.direct == nil ? "" : ", directly")") }
             video.clearIfUnframed()
             video.resetHostCursor()
             cursorShapes.removeAll()
@@ -1477,6 +1628,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             viewerLog("host type: \(t)")
             pads.hostType(t)
             tellScreen()  // at once: the host waits a moment for it
+        case let .awayServer(m):
+            guard phase == .streaming else { return }
+            heardAwayServer(m)
         case let .displayInfo(preference, w, h, hidpi):
             guard phase == .streaming else { return }
             hostDisplay = HostDisplay(preference: preference, width: w, height: h, hidpi: hidpi)
@@ -1682,8 +1836,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     /// Ends attempt / session `gen` and, unless told otherwise, reconnects with backoff.
-    private func failed(_ gen: Int, _ message: String, retryAfter: TimeInterval?) {
+    private func failed(_ gen: Int, _ message: String, retryAfter: TimeInterval?, answered: Bool = false) {
         guard gen == generation, phase != .stopped else { return }
+        if waitsForAway(gen, HomeFailure(message: message, retryAfter: retryAfter, answered: answered)) { return }
+        if carrier != nil, phase != .streaming { awayRests.failed(.failed(message), now: Self.uptime) }
         if cloud != nil {
             // No automatic retry: it would be a new session request for the host to approve.
             stop(message: message)
@@ -1723,8 +1879,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     /// Closes the current connection without reporting it. `keepLastFrame`: the last frame
     /// stays on screen, dimmed, behind the status card (not when the window is closing). `why`: for the log.
-    /// `left`: on purpose, so no file transfer goes on later (PROTOCOL.md §6.9).
-    private func drop(_ why: String, keepLastFrame: Bool = true, left: Bool = false) {
+    /// `left`: on purpose, so no file transfer goes on later (PROTOCOL.md §6.9). `keepAway`: the call through the server goes on.
+    private func drop(_ why: String, keepLastFrame: Bool = true, left: Bool = false, keepAway: Bool = false) {
+        if !keepAway { cancelAway() }
         if phase == .streaming, let l = sessionLog {
             let t = hostTimeMicros()
             viewerLog("session ended after \(l.lasted(atUs: t)): \(why)")
@@ -1765,6 +1922,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         clip.ended()
         channel?.close()
         channel = nil
+        carrier = nil  // ends with the connection, when everything has arrived
         cloud?.close(byUser: false)
         pendingPair = nil
         pairConfirmed = false

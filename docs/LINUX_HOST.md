@@ -1,7 +1,7 @@
 # Glide on Linux
 
-**Preview.** On a Linux PC that runs [Omarchy](https://omarchy.org) (4.6 or later), or Hyprland on an
-up-to-date Arch Linux, Glide
+**Preview.** On a Linux PC that runs [Omarchy](https://omarchy.org) (4.6 or later), Hyprland on an
+up-to-date Arch Linux, or [GNOME or KDE Plasma](#gnome-and-kde), Glide
 
 - lets your other computers control the PC ([how](#let-other-computers-in)), and
 - controls your other computers from it ([how](#control-another-computer)).
@@ -64,6 +64,8 @@ After that, the paired computer connects whenever you are logged in.
 | `glide host pair` | Pairs another computer |
 | `glide host paired` | Lists the paired computers |
 | `glide host unpair NAME` | Removes one |
+| `glide host anywhere LINK` | Lets paired computers reach this one from anywhere, through [your own small server](USER_GUIDE.md#from-anywhere-with-your-own-server) |
+| `glide host anywhere`, `glide host anywhere off` | Shows which server that is, or turns it off |
 
 From Glide 0.9.8 on, the picture travels over UDP, from this PC's port 7422, so a lost packet doesn't hold up
 the ones after it. That needs no firewall rule of its own: this PC sends first, and ufw lets the answers in.
@@ -108,8 +110,8 @@ connection as the picture:
   it off with `glide host files off`. [More](USER_GUIDE.md#files-window).
 - **While this PC is locked,** nobody can fetch or paste the files copied here, whenever they were copied. A file
   that is on its way then still arrives, the next one isn't started. Text and pictures that a program copies
-  here meanwhile aren't sent either, also not after unlocking. On other desktops than Hyprland, Glide can't
-  tell that the screen is locked.
+  here meanwhile aren't sent either, also not after unlocking. On other desktops than Hyprland, GNOME and KDE,
+  Glide can't tell that the screen is locked.
 - **To turn it off,** or to choose another folder, edit `~/.config/glide/host.json` and restart the host with
   `systemctl --user try-restart glide-host`: `"files": {"enabled": false}`, `"files": {"receive": false}` to
   send only, `"files": {"downloadDir": "~/Received"}`.
@@ -117,8 +119,9 @@ connection as the picture:
 ### Game controllers, touch and pen
 
 This needs a version after 0.9.8. Controllers, fingers and pens of the computer you sit at can work here as
-what they are. Linux allows that only to root at first, so until you allow it, controllers do nothing here, and
-fingers and pens work as a mouse. To allow it, run this once:
+what they are. On GNOME and KDE fingers do that by themselves. For the rest, Linux asks for root at first: until you
+allow it, controllers do nothing here, and pens (and fingers on Hyprland) work as a mouse. To allow it, run this
+once:
 
 ```sh
 sudo modprobe uinput && echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/70-glide-uinput.rules && sudo udevadm control --reload && sudo udevadm trigger --name-match=uinput
@@ -130,8 +133,9 @@ Then connect again.
 controller, not only Glide. Leave it out if you run programs you don't trust. To take it back, delete
 `/etc/udev/rules.d/70-glide-uinput.rules` and restart the PC.
 
-While another user is at this PC's screen, Glide sends nothing to these devices. On other desktops than Hyprland,
-touch and pen work only if this PC has a single display.
+While another user is at this PC's screen, Glide sends nothing to these devices. On GNOME the pen works only if this
+PC has a single display; otherwise it is a mouse. The same goes for touch and pen on other desktops than Hyprland,
+GNOME and KDE.
 [What works with which computer](USER_GUIDE.md#game-controllers-touch-and-pen).
 
 ## Control another computer
@@ -179,6 +183,112 @@ all of this off, `"file_receive": false` only lets you send, and `"download_dir"
 **If Glide says HOST KEY CHANGED,** the other computer isn't the one you paired. If you reinstalled Glide
 there, `glide forget ADDRESS` lets you pair again. Otherwise somebody may be pretending to be it.
 
+## GNOME and KDE
+
+Glide also runs on GNOME and KDE Plasma 6, with their Wayland sessions. X11 sessions can't be shown.
+`glide host` says so if your desktop doesn't work with Glide.
+
+**What this was tested with:** Ubuntu 26.04 with GNOME 50.1 and with KDE Plasma 6.6, in a virtual machine and
+with test programs on the other side. On Fedora 45 only GNOME 51.2, without a screen: picture, input and
+clipboard. No computer with a real graphics card was tested, and no older version.
+
+### Install it on Ubuntu or Fedora
+
+There is no package for them yet. Build Glide on the computer from this repository's source, with a
+current [Rust](https://rustup.rs):
+
+```sh
+# Ubuntu 26.04
+sudo apt install git clang pkg-config libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libxkbcommon-dev libdbus-1-dev
+# Fedora 45
+sudo dnf install git clang pkgconf libavcodec-free-devel libavutil-free-devel libswscale-free-devel pipewire-devel libxkbcommon-devel dbus-devel
+
+git clone https://github.com/sudoBrandino/glide.git
+cd glide
+cargo build --release --locked --features linux-desktop --bin Glide --manifest-path windows/Cargo.toml
+sudo install -Dm755 windows/target/release/Glide /usr/bin/glide
+sudo install -Dm644 packaging/linux/glide-host.service -t /usr/lib/systemd/user
+sudo install -Dm644 packaging/linux/dev.brandino.glide.desktop -t /usr/share/applications
+```
+
+**Fedora's own FFmpeg doesn't work with Glide yet:** its H.264 encoder wants the picture in another form.
+
+Then log out and in once. KDE lets a program show and control the screen without a question only if its launcher
+entry, the last of those files, says so. The entry names `/usr/bin/glide`, so Glide has to be there.
+
+After that, [let other computers in](#let-other-computers-in) as on Omarchy.
+
+### What each desktop allows
+
+| | KDE Plasma | GNOME |
+|---|---|---|
+| Asks at the computer before each connection | no | no |
+| Fingers | yes | yes |
+| Pen, [once allowed](#game-controllers-touch-and-pen) | yes | with a single display; otherwise as a mouse |
+| Game controllers, once allowed | yes | yes |
+| A screen that fits the other computer | not yet | not yet |
+| Shows that somebody is connected | no | an orange button in the top bar, which [stops Glide](#stop-it-at-the-computer) |
+| Locked | shown, and you can unlock it from the other computer | not shown, and no sound: it goes on when somebody unlocks it at the computer |
+| The screen went dark, without a lock | comes back when you connect | comes back when you connect |
+| Restarted, nobody signed in yet | can't be reached | can't be reached |
+
+**KDE without the launcher entry, and other Wayland desktops:** there Glide uses the desktop's own question
+for sharing the screen, if it has one. When the first computer connects, somebody at this one has to choose the
+display and allow the control. Until then nothing goes in or out: no picture, input, sound, clipboard or files. The
+same holds as soon as the desktop ends the sharing. Glide remembers the answer, also after a restart of the host, but
+the desktop can ask again, for example when a monitor was changed. Fingers and a pen arrive as a mouse there, and game
+controllers don't work, because the question is only about mouse and keyboard. Whoever may only watch gets no files,
+and the file window works only while the screen is open and somebody has allowed the control. If the desktop doesn't say whether it
+is locked, Glide sends no sound, clipboard or files from this computer. That is so on a desktop without GNOME's or KDE's
+screen lock if there is no logind (systemd or elogind), if you are logged in to two graphical sessions at once, or if the
+desktop was started from a text console and logind still lists that login as text. The clipboard isn't shared there if
+the desktop keeps it from programs in the background. So that way isn't for a computer you reach while nobody is there. `glide host off`
+forgets the answer.
+
+### Stop it at the computer
+
+On GNOME, the orange button in the top bar (**Stop Screen Sharing**) ends the connection. After that nobody can connect,
+because the other computer would otherwise be back a few seconds later. It says that this one is paused. Allow it
+again in one of these ways:
+
+- with **Allow again** in the notification that Glide shows,
+- with `glide host on` in a terminal, or
+- by signing out and in again.
+
+After a restart of the computer it is allowed again too, also with automatic sign-in.
+
+`glide host` says when Glide is stopped. A lock, a dark screen or a changed monitor doesn't stop it.
+
+**From the other computer, leave that button alone:** it shuts you out, and only somebody at this computer can let you
+in again.
+
+On KDE, end a connection with `glide host off`.
+
+### A GNOME computer that you reach while nobody is there
+
+GNOME shares nothing while it is locked. Glide keeps it from locking by itself while you are connected, but not
+in between: that ends with the connection, and 15 seconds after the other computer fell silent. You can still
+lock it by hand at any time. So turn off **Settings → Privacy & Security → Screen Lock → Automatic Screen Lock**.
+
+After a restart, somebody has to sign in first, on every desktop. To avoid that, turn on **Automatic Login** in
+**Settings → System → Users** (on KDE: **System Settings → Login Screen**). An encrypted disk still asks for its
+password first.
+
+**Both make the computer less safe:** anybody who stands in front of it can use it, with your files and
+accounts. Do this only where you trust everybody who can reach it. Glide never changes these settings.
+
+### Controlling another computer from GNOME or KDE
+
+It works as [above](#control-another-computer), with three differences on GNOME:
+
+- The first time, GNOME asks whether Glide may take over shortcuts. Allow it, so that the Super key and
+  Alt+Tab go to the other computer. **Super+Esc** gives them back to GNOME.
+- What was copied on one computer can be pasted on the other as soon as Glide's window is active again: GNOME
+  shows its clipboard only to the active window.
+- If a password manager on this computer ends right after you copied a password, GNOME keeps the text but not the
+  mark that it is a secret, and Glide sends it like any other text once its window is active. So leave the password
+  manager open, or turn **Clipboard sync** off.
+
 ## Update
 
 ```sh
@@ -221,12 +331,14 @@ When this PC is controlled:
   [game controllers, touch and pen](#game-controllers-touch-and-pen) once you allow them, choosing which monitor the
   other computer sees, a screen that fits it, and showing it that the PC is locked.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
-  text mode, GNOME, KDE and X11.
+  text mode, and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
   own (some games and design programs) and with a Hyprcursor-only theme: there it is part of the picture.
 - **After a restart** nobody can connect until someone has unlocked the disk and logged in at the PC.
 - **Passwords you copy** are kept from the other computer only when the password manager marks them as
   secret.
+- **On GNOME,** if Glide is stopped by force while a password from the other computer is on the clipboard, it
+  stays there until something else is copied.
 
 When it controls another computer:
 

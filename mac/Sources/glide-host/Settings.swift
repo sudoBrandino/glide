@@ -89,6 +89,12 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var viewer: ViewerConfig? = ViewerConfig()
     @Published private(set) var viewerProblem: String?
     @Published private(set) var viewerManaged = ManagedViewer.shared.isManaged
+    /// away.json (This Computer → From anywhere); nil while it can't be read.
+    @Published private(set) var away: AwaySettings? = AwaySettings()
+    /// The computer whose server went with it, while Settings still shows that.
+    @Published private(set) var awayGone: String?
+    @Published var awayDraft = ""
+    @Published private(set) var awayError: String?
     /// This Mac's viewer key (the PC shows it when pairing); nil until known.
     var viewerFingerprint: String?
     /// Command-line flags of this run that override viewer.json.
@@ -138,6 +144,7 @@ final class SettingsModel: ObservableObject {
         if usbOff != usbManagedOff { usbManagedOff = usbOff }
         if ManagedViewer.shared.isManaged != viewerManaged { viewerManaged = ManagedViewer.shared.isManaged }
         refreshViewer()
+        refreshAway()
         refreshPermissions()
         let dm = DisplayModeController.shared
         dm.loadSettings()
@@ -186,6 +193,48 @@ final class SettingsModel: ObservableObject {
             if viewer != nil { viewer = nil }
             if p != viewerProblem { viewerProblem = p }
         }
+    }
+
+    // MARK: From anywhere
+
+    private func refreshAway() {
+        let a = try? AwaySettings.load(HostAway.file)
+        if a != away { away = a }
+    }
+
+    func setAway() {
+        guard let link = AwayLink(awayDraft) else {
+            awayError = "This isn’t the link of a Glide server. It looks like https://meet.example.org/#KEY."
+            return
+        }
+        do { try AwaySettings.set(HostAway.file, link) } catch {
+            awayError = "Couldn't save it: \(error)."
+            return
+        }
+        log("away: server \(link.name) set in Settings")
+        (awayError, awayDraft, awayGone) = (nil, "", nil)
+        HostAway.shared.changed()
+        refreshAway()
+    }
+
+    func turnAwayOff() {
+        error = HostAway.shared.turnOff()
+        refreshAway()
+    }
+
+    /// The section says it itself, once it is on the screen.
+    func sawAway() {
+        guard let a = away, a.unseen || a.gone != nil else { return }
+        awayGone = a.gone
+        HostAway.shared.seen()
+        refreshAway()
+    }
+
+    var awayStatus: String {
+        guard let a = away, a.link != nil else { return "" }
+        if !allowControl { return "Used to reach your other computers. This one can’t be controlled." }
+        if status.away == .off, config.tailscaleBindOnly, a.from != nil { return "Not used here: this Mac listens on Tailscale only." }
+        return status.away.text ?? "Connecting to the server…"
     }
 
     // MARK: This Computer
@@ -839,6 +888,41 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder private var fromAnywhere: some View {
+        if m.status.managed == nil {
+            Section {
+                if m.away == nil {
+                    Text("Can't read away.json. Fix the file, or move it away to start over.").foregroundStyle(.red).font(.callout)
+                } else if let a = m.away, let link = a.link {
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Through \(link.name)")
+                            note(m.awayStatus + (a.from.map { " “\($0)” gave it to this Mac." } ?? ""))
+                        }
+                        Spacer()
+                        Button("Turn Off") { m.turnAwayOff() }
+                    }
+                    .onAppear { m.sawAway() }
+                    .onChange(of: a.unseen) { _, _ in m.sawAway() }
+                } else {
+                    if let from = m.away?.gone ?? m.awayGone {
+                        Text("This Mac can no longer be reached from anywhere. It used the server of “\(from)”, which was removed.")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                            .onAppear { m.sawAway() }
+                    }
+                    HStack {
+                        TextField("Server link", text: $m.awayDraft, prompt: Text("https://meet.example.org/#KEY")).onSubmit { m.setAway() }
+                        Button("Use") { m.setAway() }.disabled(m.awayDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    if let e = m.awayError { Text(e).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+                    note("Paste the link of your Glide server. Your paired computers then reach each other away from home too.")
+                }
+            } header: {
+                Text("From anywhere")
+            }
+        }
+    }
+
     private var thisComputer: some View {
         let s = m.status
         let open = s.pairingUntil.map { $0 > Date() } ?? false
@@ -910,6 +994,7 @@ struct SettingsView: View {
                     note("Other computers connect to one of these. Reverse connect (this Mac connecting out) is under Advanced.")
                 }
             }
+            fromAnywhere
             Section {
                 if s.pairedViewers.isEmpty {
                     note("No device is paired yet.")

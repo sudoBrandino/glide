@@ -103,7 +103,7 @@ After 0.9.8, on both computers. What you connect to the computer in front of you
 | You control | Game controller | Touchscreen | Pen |
 |---|---|---|---|
 | a Windows PC | yes, if ViGEmBus is installed there | yes | yes |
-| a Linux computer | yes, [once allowed](LINUX_HOST.md#game-controllers-touch-and-pen) | yes, once allowed | yes, once allowed |
+| a Linux computer | yes, [once allowed](LINUX_HOST.md#game-controllers-touch-and-pen) | on GNOME and KDE yes, on Hyprland once allowed | yes, once allowed |
 | a Mac | not yet | as a mouse | yes |
 
 **Game controllers**
@@ -268,6 +268,23 @@ The firewall lets the Mac reach the PC (192.168.1.60) but blocks the other direc
 - A Windows Firewall rule on the PC admits only 192.168.1.50 to `Glide.exe` at a fixed path.
 
 Nothing listens on the Mac, and the PC accepts the connection only from the Mac.
+
+### From anywhere, with your own server
+
+Besides [Tailscale](TAILSCALE.md), there is a second way to reach your computers when you aren't at home: a **meeting point**, a small server on the internet that you or
+somebody you know runs. [How to set one up](../meet/README.md). No port needs to be opened at home.
+
+1. Paste the server's link into Glide on one of your computers: **This computer → From anywhere** in the settings, or `glide host anywhere LINK` on
+   Linux.
+2. Connect your computers once at home. Those you've paired get the link by themselves, and say so.
+
+From then on you connect as always. At home Glide takes the way through your own network, elsewhere the one over the internet, directly between the two
+computers where the routers allow it and otherwise through the server. The server can't see or change a session
+([what it does learn](PRIVACY.md#meeting-point-only-if-you-set-one)). The window with the other
+computer's files works from anywhere too. Pairing only works at home.
+
+To turn it off, press **Turn off** in the same place (`glide host anywhere off`). No other computer can turn it on again. A host that listens only on
+Tailscale or on one address takes no server from others. Computers that an organization manages don't use one.
 
 ## Mac reference
 

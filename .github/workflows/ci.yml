@@ -92,7 +92,7 @@ jobs:
               all="$(diff_rc)"
               changelog="$(diff_rc CHANGELOG.md)"
               not_windows="$(diff_rc . "${neither[@]}" ':!windows/' \
-                ':!packaging/windows/' ':!packaging/linux/' ':!install.ps1')"
+                ':!packaging/windows/' ':!packaging/linux/' ':!install.ps1' ':!meet/')"
               not_mac="$(diff_rc . "${neither[@]}" ':!mac/' ':!packaging/macos/' \
                 ':!packaging/mdm/' ':!packaging/homebrew/' ':!install.sh')"
               msix_diff="$(diff_rc packaging/windows/msix/ packaging/windows/build-msix.ps1 \
@@ -164,6 +164,9 @@ jobs:
           cmp "$RUNNER_TEMP/g.json" docs/pad-vectors.json
           python3 tools/glide_secure.py --vectors "$RUNNER_TEMP/q.json"      # §10 secure screens: inner connection
           cmp "$RUNNER_TEMP/q.json" docs/secure-vectors.json
+          python3 tools/glide_away.py --vectors "$RUNNER_TEMP/a.json"        # AWAY_PROTOCOL.md: reaching a computer from anywhere
+          cmp "$RUNNER_TEMP/a.json" docs/away-vectors.json
+          python3 tools/glide_away.py --selftest
           python3 tools/glide_udp.py --selftest
           python3 tools/mock_host.py --selftest                               # Python reference self-checks
       - name: Installers and packaging (shellcheck, parse the PowerShell, well-formed XML)
@@ -243,16 +246,18 @@ jobs:
         working-directory: mac
         # With Xcode, plain `swift test` finds swift-testing. The native-backend fallback needs the
         # Testing framework's location spelled out (Command Line Tools-only setups).
+        # Two tests at a time: with six, the default on GitHub's three cores, those that wait for something
+        # with a time limit don't get their turn in time.
         run: |
           set -o pipefail
-          if ! swift test 2>&1 | tee "$RUNNER_TEMP/unit-tests.log"; then
+          if ! swift test --experimental-maximum-parallelization-width 2 2>&1 | tee "$RUNNER_TEMP/unit-tests.log"; then
             # Built, ran and failed: building again would only use up the job's time.
             if grep -q 'Test run with .* failed' "$RUNNER_TEMP/unit-tests.log"; then exit 1; fi
             echo "::warning::default build system failed; retrying with --build-system native"
             DEV="$(xcode-select -p)"
             F="$DEV/Library/Developer/Frameworks"; [ -d "$F" ] || F="$DEV/Platforms/MacOSX.platform/Developer/Library/Frameworks"
             L="$DEV/Library/Developer/usr/lib"; [ -d "$L" ] || L="$DEV/Platforms/MacOSX.platform/Developer/usr/lib"
-            swift test --build-system native -Xswiftc -F -Xswiftc "$F" -Xlinker -F -Xlinker "$F" \
+            swift test --experimental-maximum-parallelization-width 2 --build-system native -Xswiftc -F -Xswiftc "$F" -Xlinker -F -Xlinker "$F" \
               -Xlinker -rpath -Xlinker "$F" -Xlinker -rpath -Xlinker "$L"
           fi
       - name: Start at login after an install (real, on this throwaway Mac)
@@ -286,7 +291,7 @@ jobs:
     steps:
       - name: Install FFmpeg, PipeWire, xkbcommon, clang and Rust
         working-directory: /
-        run: pacman -Syu --noconfirm --needed ffmpeg fuse3 libpipewire libxkbcommon clang pkgconf rust git
+        run: pacman -Syu --noconfirm --needed ffmpeg fuse3 libpipewire libxkbcommon dbus clang pkgconf rust git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -298,7 +303,16 @@ jobs:
       - name: Build
         run: |
           cargo build --locked --features linux-desktop --bin Glide
-          ldd target/debug/Glide | tee /dev/stderr | grep -q libavcodec || { echo "::error::not linked to FFmpeg"; exit 1; }
+          # Not into `grep -q`: it stops reading at the first match, and what writes to it then fails.
+          ldd target/debug/Glide > /tmp/ldd; cat /tmp/ldd
+          grep -q libavcodec /tmp/ldd || { echo "::error::not linked to FFmpeg"; exit 1; }
+      - name: On a real GNOME Shell, without a screen
+        # The interfaces Glide uses there aren't promised to stay. Arch has the newest GNOME.
+        run: |
+          pacman -S --noconfirm --needed gnome-shell wireplumber wl-clipboard python-gobject python-cryptography
+          cargo build --locked --features linux-desktop,test-hooks --bin Glide --target-dir /tmp/hooks
+          useradd -m tester
+          runuser -u tester -- python3 -W ignore ../tools/test_gnome.py /tmp/hooks/debug/Glide
       - name: The service file is valid
         run: |
           install -m755 target/debug/Glide /usr/bin/glide
@@ -362,8 +376,15 @@ jobs:
       # push gained from it, and 3 GB for each pull request pushed main's out of the 10 GB there are.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: windows
+          workspaces: |
+            windows
+            meet
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: The meeting point server (cargo test + clippy)
+        working-directory: meet
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
       - name: cargo test
         # Includes the seeded fuzz tests (src/fuzz_tests.rs); GLIDE_FUZZ_SEED reproduces a failure.
         run: |

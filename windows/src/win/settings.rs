@@ -311,6 +311,16 @@ impl Window {
             Action::EndFiles(id) => super::glide_app::end_files(id),
             Action::Pairing(open) => super::glide_app::pairing(open),
             Action::Remove(key) => self.host(|x| x.remove(&key)),
+            Action::Anywhere(text) => match crate::away::link::Link::parse(&text) {
+                Some(l) => {
+                    self.view.borrow_mut().link_taken();
+                    self.host(|x| x.anywhere(|p| crate::away::settings::set(p, &l)));
+                }
+                None if text.is_empty() => self.view.borrow_mut().link_taken(),
+                None => self.view.borrow_mut().refused_link(crate::ui::settings::NO_LINK.into()),
+            },
+            Action::AnywhereOff => self.host(|x| x.anywhere(crate::away::settings::turn_off)),
+            Action::AnywhereSeen => self.host(|x| x.anywhere(crate::away::settings::seen)),
             Action::CheckFirewall => self.host(|x| {
                 x.check_firewall(h, false);
                 Ok(())

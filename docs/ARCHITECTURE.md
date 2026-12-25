@@ -90,6 +90,8 @@ else uses TCP. See [Transport and security](#transport-and-security).
 | Viewer | `windows/src/displays.rs` | Mac display picker logic (§3.5): identity matching, cycling, remembered display, toasts. |
 | Viewer | `windows/src/win/*` | Windows only: D3D11 device, Media Foundation decoders, renderer, window and input, cursor, `--probe`. |
 | Both (Windows) | `windows/src/cloud/` | Managed mode for the Windows viewer and host: managed config from the registry, WinHTTP API and WebSocket transport, enrollment (DPAPI), hub, relay bridge, grants, permissions, audit, sign-in. |
+| Both (Windows, Linux) | `windows/src/away/` | From anywhere, through a meeting point ([AWAY_PROTOCOL.md](AWAY_PROTOCOL.md), [design](design/AWAY.md)): link and pair keys, calls to the server, and the tunnel (`tunnel.rs`, `flow.rs`, without sockets or a clock, tested in a simulated network; `carrier.rs` has the sockets). A session runs over it unchanged. |
+| Server | `meet/` | `glide-meet`, the meeting point: its own crate and lock file, one binary ([README](../meet/README.md)). |
 | Host (Windows) | `windows/src/host/`, `src/bin/glide-host.rs` | `glide-host.exe` ([WINDOWS_HOST.md](WINDOWS_HOST.md)): trust store and pairing window, host side of the handshake with pre-auth limits, DXGI capture, Media Foundation encode, SendInput. |
 
 ## Host video pipeline

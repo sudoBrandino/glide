@@ -3905,6 +3905,10 @@ impl Platform for Win {
         super::managed::lan_allowed()
     }
 
+    fn elsewhere_allowed(&self) -> bool {
+        !super::managed::managed()
+    }
+
     fn pairing_allowed(&self) -> bool {
         super::managed::local_pairing_allowed()
     }

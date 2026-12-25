@@ -186,12 +186,24 @@ pub struct AgentStatus {
     /// Live host session kind (direct, Glide Cloud relayed/reserved, or none).
     #[serde(default)]
     pub host_session: HostSession,
+    /// Whether paired computers can reach this one from anywhere (`away::host::Reach`); None = no server
+    /// is set. Left out then: an app of another version may not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away: Option<AwayStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files_open: Vec<FilesOpen>,
     /// This PC's name as the other computer sees it.
     pub name: String,
     /// This PC's key fingerprint.
     pub key: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AwayStatus {
+    pub ready: bool,
+    /// A sentence.
+    pub text: String,
 }
 
 /// What a session window is doing.
@@ -375,7 +387,7 @@ impl Msg {
                 for f in &s.files_open {
                     line_ok(&f.name, MAX_NAME)?;
                 }
-                for t in [&s.tailscale, &s.cloud_status, &s.cloud_session].into_iter().flatten() {
+                for t in [&s.tailscale, &s.cloud_status, &s.cloud_session, &s.away.as_ref().map(|a| a.text.clone())].into_iter().flatten() {
                     line_ok(t, MAX_NAME * 2)?;
                 }
                 Ok(())
@@ -584,6 +596,7 @@ mod tests {
                     cloud_session: None,
                     host_session: HostSession::Files,
                     files_open: vec![FilesOpen { id: 4, name: "dino-mbp".into() }],
+                    away: Some(AwayStatus { ready: true, text: "Ready.".into() }),
                     name: "Gaming PC".into(),
                     key: "ab12-cd34".into(),
                 },

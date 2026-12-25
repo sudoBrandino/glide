@@ -5,6 +5,7 @@ mod ask;
 mod bar;
 mod contacts;
 mod files;
+mod focused_clipboard;
 mod keys;
 mod menu;
 mod pane;
@@ -19,7 +20,8 @@ use crate::hotkeys::Action;
 use crate::files::Notice;
 use crate::hud;
 use crate::host::clipboard::ClipSync;
-use crate::host::linux::{clipboard::Clipboard, seat, wl::Wake};
+use crate::host::linux::clipboard::{self, Board, Clipboard};
+use crate::host::linux::{seat, wl::Wake};
 use crate::host::session::ClipboardTask;
 use crate::input::WheelState;
 use crate::menu_model::{self, Cmd, MenuState};
@@ -44,6 +46,7 @@ use menu::OpenMenu;
 use keys::{Key, Keyboard, Outcome};
 use crate::pace::{self, Level, Pace, Totals};
 use picture::Screen;
+pub use picture::{steps, SCALE_ONE};
 use sound::Sound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -165,6 +168,8 @@ struct Desk {
     pairing: Arc<Asking>,
     sound: Option<Arc<Sound>>,
     clipboards: Arc<Mutex<Clipboards>>,
+    /// The window's connection to the desktop.
+    window: wayland_client::Connection,
     files: Option<Arc<Files>>,
     pads: Option<Arc<pads::Running>>,
     /// The way to decode takes HEVC in time.
@@ -207,7 +212,7 @@ impl Platform for Desk {
         if let Some(p) = &self.pads {
             p.connected();
         }
-        Arc::new(Beside { pads: self.pads.clone(), sender: conn.sender.clone(), clipboards: self.clipboards.clone(), files: self.files.clone() })
+        Arc::new(Beside { pads: self.pads.clone(), sender: conn.sender.clone(), clipboards: self.clipboards.clone(), window: self.window.clone(), files: self.files.clone() })
     }
     fn lan_allowed(&self) -> bool {
         self.lan_allowed
@@ -253,8 +258,19 @@ impl PairingUi for Asking {
 struct Beside {
     sender: Sender,
     clipboards: Arc<Mutex<Clipboards>>,
+    window: wayland_client::Connection,
     files: Option<Arc<Files>>,
     pads: Option<Arc<pads::Running>>,
+}
+
+/// This computer's clipboard. Where only the window with the keyboard may see it, through the window. Not on
+/// Hyprland and KDE, which show it to every program: there the window wouldn't notice what was copied while
+/// the computer was locked.
+fn open_clipboard(window: &wayland_client::Connection) -> Result<Box<dyn Board>, String> {
+    clipboard::open().or_else(|e| match crate::host::linux::shows_clipboard() {
+        true => Err(e),
+        false => Ok(Box::new(focused_clipboard::Focused::new(window)?) as _),
+    })
 }
 
 impl Extras for Beside {
@@ -277,7 +293,8 @@ impl Extras for Beside {
                 if let Some(f) = &self.files {
                     sync.with_files(f.copied.clone());
                 }
-                all.current = Clipboard::start(sync).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();
+                let window = self.window.clone();
+                all.current = Clipboard::start_on(sync, Box::new(move || open_clipboard(&window)), false).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();
             }
             HostMsg::Clipboard(d) => all.current.iter().for_each(|c| c.apply(d.clone(), ClipboardPrivacy::Ordinary)),
             HostMsg::ClipboardWithPrivacy(d, p) => all.current.iter().for_each(|c| c.apply(d.clone(), p)),
@@ -355,6 +372,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         pairing: Arc::new(Asking { post: post.clone(), shared: shared.clone(), cancel: Mutex::default() }),
         sound: sound.clone(),
         clipboards: clipboards.clone(),
+        window: window.stage().lock().unwrap().conn.clone(),
         files: files.clone(),
         hevc: AtomicBool::new(choice.hevc),
         lan_allowed: o.lan_allowed,
@@ -674,6 +692,7 @@ impl View {
         let on = self.held == 0 && self.bar.point(self.pointer.filter(|_| !self.taken()), width, tab, now);
         self.look |= std::mem::replace(&mut self.on_bar, on) != on;
         self.bar.look.fullscreen = window.full_screen();
+        self.bar.look.frameless = !window.minimizes();
         if let Some(b) = self.bar.change(now) {
             self.tx.send(RenderCmd::Bar(b));
         }
@@ -880,7 +899,10 @@ impl View {
             Cmd::Disconnect => self.pause(true),
             Cmd::Connect => self.pause(false),
             Cmd::ToggleClipboard => self.switch_clipboard(window),
-            Cmd::SendFiles => self.send_files(Files::send_copied),
+            Cmd::SendFiles => {
+                let window = self.desk.window.clone();
+                self.send_files(move |f| f.send_copied(&window));
+            }
             Cmd::ReceiveFiles => self.act(window, Action::PullFiles),
             Cmd::CancelFiles => self.act(window, Action::CancelFiles),
             Cmd::OpenReceived => {
@@ -1201,6 +1223,7 @@ impl View {
                 self.ours &= !bit(button);
                 match self.bar.lift().filter(|_| button == 0) {
                     Some(Part::Fullscreen) => self.act(window, Action::ToggleFullscreen),
+                    Some(Part::Minimize) => window.minimize(),
                     Some(Part::Close) => self.closing = true,
                     _ => {}
                 }

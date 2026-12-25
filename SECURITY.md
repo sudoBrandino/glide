@@ -65,8 +65,11 @@ In managed mode also: reaching a device or session without a grant from its orga
 from one organization to another, getting session contents out of the relay or the cloud, and
 getting around an organization's policy (permissions, approval, LAN mode off) or audit log.
 
+With a meeting point ([`meet/`](meet/README.md)) also: a server, or somebody with its link, reading, changing or starting a session,
+reaching a computer they aren't paired with, or using Glide computers to send traffic at others.
+
 Out of scope: an attacker who already controls an account on either machine or holds a paired
 device's key, and denial of service from the local network.
 
 LAN mode is designed for a trusted LAN. Do not expose its ports to the internet; for remote access
-use managed mode (outbound HTTPS only) or a VPN.
+use a meeting point or managed mode (both only dial out) or a VPN.

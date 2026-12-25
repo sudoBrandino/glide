@@ -135,8 +135,8 @@ PC with an NVIDIA GPU. It works well there and has had little testing elsewhere.
 | **Full-color sharp text** | Works | A Mac with Apple silicon, a recent NVIDIA or Intel GPU in the PC, and Microsoft's HEVC Video Extensions. Otherwise Glide sends the fast video only |
 | **Mac without a monitor** | Works, new | Passes its self-test on real hardware; still being checked in everyday sessions |
 | **Control a PC from a Mac** | Preview | Picture, sound, keyboard, mouse, clipboard and files. No full-color sharp text yet. Tested on one Mac and one PC. [Details](docs/WINDOWS_HOST.md) |
-| **Control a Linux PC** | Early preview | [Omarchy](https://omarchy.org) only, and you build the package yourself. So far tried only in a virtual machine. [Details](docs/LINUX_HOST.md) |
-| **Away from home** | With [Tailscale](docs/TAILSCALE.md) | Glide finds your Tailscale devices by itself. It has no relay of its own for personal use |
+| **Control a Linux PC** | Early preview | [Omarchy](https://omarchy.org), or GNOME and KDE Plasma, and you build Glide yourself. So far tried only in a virtual machine. [Details](docs/LINUX_HOST.md) |
+| **Away from home** | With [Tailscale](docs/TAILSCALE.md), or new: [your own small server](meet/README.md) | Glide finds your Tailscale devices by itself. The server only introduces your computers, and carries encrypted data where they can't connect directly. There is no public one. Not yet tried between real home networks |
 
 Intel Macs are new in 0.9.9. No real one with a graphics encoder has been tried yet, only GitHub's virtual ones.
 [What they can do](docs/INSTALL.md#before-you-start).
@@ -156,7 +156,7 @@ Glide does one job. If you need more than that, one of these may suit you better
 | Price | Free | Free on Windows; the Mac app is a one-time purchase[^jump-price] | Free for personal use; paid plans add features[^parsec-price] | Free; paid self-hosted plans[^rd-price] |
 | Account | None | Required[^jump-start] | Required[^parsec-account] | Needed to connect through its public server[^rd-login] |
 | Full color (4:4:4) from a Mac | Yes, once the picture settles | Yes[^jump-codec] | No, Windows hosts only[^parsec-444] | Has a 4:4:4 setting, off by default[^rd-444] |
-| Over the internet without a VPN | No | Yes[^jump-net] | Yes[^parsec-net] | Yes[^rd-net] |
+| Over the internet without a VPN | With your own server | Yes[^jump-net] | Yes[^parsec-net] | Yes[^rd-net] |
 | Phones and tablets | No | Yes[^jump-price] | Android[^parsec-444] | Yes[^rd-net] |
 
 <sub>From each project's own pages, read on 22 December 2026. Something out of date? <a href="https://github.com/sudoBrandino/glide/issues/new/choose">Tell us</a>.</sub>
@@ -185,7 +185,7 @@ Glide does one job. If you need more than that, one of these may suit you better
 Control is off until you turn it on. Then only computers you've paired can connect: pairing needs
 someone at both screens to confirm the same six digits, and each side remembers the other's key.
 There is no password to guess. Everything is encrypted between the two computers. Keep Glide on a
-network you trust or on Tailscale, and don't forward its port to the internet. The
+network you trust, on Tailscale or behind your own [meeting point](meet/README.md), and don't forward its port to the internet. The
 [threat model](docs/THREAT_MODEL.md) says what Glide protects against and what it doesn't.
 
 </details>

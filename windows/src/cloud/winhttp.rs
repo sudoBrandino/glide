@@ -64,7 +64,12 @@ impl Default for WinHttp {
 
 impl WinHttp {
     pub fn new() -> WinHttp {
-        let agent = wide(&format!("Glide/{} (Windows)", env!("CARGO_PKG_VERSION")));
+        Self::named(&format!("Glide/{} (Windows)", env!("CARGO_PKG_VERSION")))
+    }
+
+    /// `agent`: what it calls itself to servers.
+    pub fn named(agent: &str) -> WinHttp {
+        let agent = wide(agent);
         let session = unsafe {
             let mut h = WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0);
             if h.is_null() {

@@ -28,6 +28,10 @@ pub struct Contacts {
     touch: Option<wl_touch::WlTouch>,
     /// Those that are down.
     fingers: Vec<i32>,
+    /// The one on the window's own title bar or edges, the newest if there are several.
+    on_frame: Option<i32>,
+    /// The same for a pen.
+    pen_on_frame: Option<ZwpTabletToolV2>,
     /// What the pointer looks like under each pen.
     looks: Vec<(ZwpTabletToolV2, WpCursorShapeDeviceV1)>,
 }
@@ -52,23 +56,40 @@ pub fn ask_for_pens(globals: &GlobalList, seat: &wl_seat::WlSeat, qh: &QueueHand
 }
 
 impl Dispatch<wl_touch::WlTouch, ()> for State {
-    fn event(s: &mut Self, _: &wl_touch::WlTouch, ev: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+    fn event(s: &mut Self, _: &wl_touch::WlTouch, ev: wl_touch::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         use wl_touch::Event as E;
         // Wayland has no pressure.
         let finger = |id: i32, phase, at| Event::Finger(Finger { key: id.into(), phase, at, pressure: 0 });
         match ev {
-            E::Down { id, x, y, .. } => {
+            E::Down { serial, surface, id, x, y, .. } => {
+                if s.frame_enter(&surface, (x, y), qh).is_some() {
+                    s.contacts.on_frame = Some(id);
+                    return s.frame_pressed(serial, true, qh);
+                }
                 s.contacts.fingers.push(id);
                 s.events.push(finger(id, Phase::Down, (x, y)));
             }
-            E::Motion { id, x, y, .. } => s.events.push(finger(id, Phase::Moved, (x, y))),
-            E::Up { id, .. } => {
+            E::Motion { id, x, y, .. } if s.contacts.on_frame == Some(id) => s.frame_moved((x, y), qh),
+            E::Up { serial, id, .. } if s.contacts.on_frame == Some(id) => {
+                s.contacts.on_frame = None;
+                s.frame_pressed(serial, false, qh);
+                s.frame_leave(qh);
+            }
+            E::Motion { id, x, y, .. } if s.contacts.fingers.contains(&id) => s.events.push(finger(id, Phase::Moved, (x, y))),
+            E::Up { id, .. } if s.contacts.fingers.contains(&id) => {
                 s.contacts.fingers.retain(|f| *f != id);
                 s.events.push(finger(id, Phase::Up, (0.0, 0.0)));
+                // GNOME 50 sends no frame after the last one until a finger comes down again.
+                if s.contacts.fingers.is_empty() {
+                    s.events.push(Event::Touched);
+                }
             }
             E::Frame => s.events.push(Event::Touched),
             // The desktop made a gesture of its own out of them. No frame follows.
             E::Cancel => {
+                if s.contacts.on_frame.take().is_some() {
+                    s.frame_leave(qh);
+                }
                 let all = std::mem::take(&mut s.contacts.fingers);
                 s.events.extend(all.into_iter().map(|id| finger(id, Phase::Cancelled, (0.0, 0.0))));
                 s.events.push(Event::Touched);
@@ -137,12 +158,33 @@ impl Tool {
 }
 
 impl Dispatch<ZwpTabletToolV2, Mutex<Tool>> for State {
-    fn event(s: &mut Self, tool: &ZwpTabletToolV2, ev: zwp_tablet_tool_v2::Event, pen: &Mutex<Tool>, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(s: &mut Self, tool: &ZwpTabletToolV2, ev: zwp_tablet_tool_v2::Event, pen: &Mutex<Tool>, _: &Connection, qh: &QueueHandle<Self>) {
         use zwp_tablet_tool_v2::Event as E;
-        match ev {
-            E::ProximityIn { serial, .. } => {
+        if s.contacts.pen_on_frame.as_ref() == Some(tool) {
+            match ev {
+                E::Motion { x, y } => s.frame_moved((x, y), qh),
+                E::Down { serial } => s.frame_pressed(serial, true, qh),
+                E::Up => s.frame_pressed(0, false, qh),
+                E::ProximityOut | E::Removed => {
+                    s.contacts.pen_on_frame = None;
+                    s.frame_leave(qh);
+                }
+                _ => {}
+            }
+            if !matches!(ev, E::Removed) {
+                return;
+            }
+        }
+        match &ev {
+            E::ProximityIn { serial, surface, .. } => {
+                // Where on it comes next.
+                let frame = s.frame_enter(surface, (-1.0, -1.0), qh);
                 if let Some((_, look)) = s.contacts.looks.iter().find(|(t, _)| t == tool) {
-                    look.set_shape(serial, Shape::Crosshair);
+                    look.set_shape(*serial, frame.unwrap_or(Shape::Crosshair));
+                }
+                if frame.is_some() {
+                    s.contacts.pen_on_frame = Some(tool.clone());
+                    return;
                 }
             }
             E::Removed => {

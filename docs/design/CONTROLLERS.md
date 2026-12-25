@@ -93,7 +93,8 @@ The same three rules hold for fingers, the pen, controllers and rumble:
 
 1. What is held is confirmed every 500 ms.
 2. Whoever hears nothing for 2 seconds lets go of it: the host of a button, the viewer of a motor.
-3. The end of a session, a locked screen or another display lets go at once.
+3. The end of a session or another display lets go at once. So does a locked screen on a PC and on GNOME, where
+   the viewer can't use it. On Hyprland and KDE the lock screen takes the viewer's input, so controllers go on there.
 
 ## Tested
 
