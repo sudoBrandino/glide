@@ -11,6 +11,7 @@ use super::wl::{wait, wait_until, Desktop, Output, Setup};
 use super::Source;
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
 use crate::host::session::OutputInfo;
+use crate::linux::replaced;
 use std::sync::Arc;
 use std::time::Duration;
 use wayland_client::globals::{GlobalList, GlobalListContents};
@@ -33,11 +34,20 @@ pub fn usable(globals: &GlobalList) -> Option<Result<(), String>> {
     match (cast, input) {
         (Some(_), Some(v)) if v >= INPUT_VERSION => Some(Ok(())),
         (Some(_), Some(_)) => Some(Err("this version of KDE is too old for Glide (it needs Plasma 6)".into())),
-        _ if version("org_kde_plasma_shell").or(version("kde_output_order_v1")).is_some() => Some(Err(
+        _ if version("org_kde_plasma_shell").or(version("kde_output_order_v1")).is_some() => Some(Err(refused(
             "KDE doesn't let Glide show and control the screen, because its launcher entry isn't installed. Install Glide's package, or copy packaging/linux/dev.brandino.glide.desktop to /usr/share/applications and log in again".into(),
-        )),
+        ))),
         _ => None,
     }
+}
+
+/// `why` KDE keeps Glide from the screen. Some versions of KWin know a program by its file, and no longer after an
+/// update has replaced that.
+fn refused(why: String) -> String {
+    if replaced::shuts_out() {
+        return "Glide was updated, and KDE shows the screen only to the new version. This host starts again with it in a moment".into();
+    }
+    why
 }
 
 #[derive(Default)]
@@ -86,7 +96,11 @@ impl Capture {
         let Setup { conn, globals, output, .. } = Setup::new(display)?;
         let mut q = conn.new_event_queue::<State>();
         let qh = q.handle();
-        let manager: ZkdeScreencastUnstableV1 = globals.bind(&qh, 1..=4, ()).map_err(|e| format!("KDE doesn't share the screen with Glide ({e})"))?;
+        let manager: ZkdeScreencastUnstableV1 = globals.bind(&qh, 1..=4, ()).map_err(|e| {
+            let e = format!("KDE doesn't share the screen with Glide ({e})");
+            // Without one more display somebody still has a picture.
+            if cursor.is_some() { refused(e) } else { e }
+        })?;
         let stream = manager.stream_output(&output.proxy, if cursor.is_some() { Pointer::Metadata } else { Pointer::Embedded } as u32, &qh, ());
         let mut state = State::default();
         wait_until(&mut q, &mut state, START, "screen sharing", |s| s.node.is_some() || s.ended.is_some())?;

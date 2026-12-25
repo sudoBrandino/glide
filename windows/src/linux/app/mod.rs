@@ -14,6 +14,7 @@ use crate::app_args::AppLaunch;
 use crate::host::linux::wl::Wake;
 use crate::linux::decode::{self, Kind};
 use crate::linux::host_command::Firewall;
+use crate::linux::replaced::Files;
 use crate::linux::socket;
 use crate::linux::viewer::APP_ID;
 use crate::seckey::confirm::{display_safe, CONFIRM_ARM_DELAY};
@@ -100,6 +101,7 @@ fn run(l: AppLaunch, token: Option<String>) -> Result<(), String> {
     let wake = Arc::new(Wake::new().map_err(|e| e.to_string())?);
     let post = Post(tx, wake.clone());
     let hub = Hub::new(post.clone());
+    let files = Files::here();
     let started = Instant::now();
     let _server = loop {
         let clients = hub.clone();
@@ -137,6 +139,7 @@ fn run(l: AppLaunch, token: Option<String>) -> Result<(), String> {
             }
         },
         computers: computers::Page::new(lan, pairing, post.clone()),
+        files,
         settings: None,
         question: None,
         known: Known::default(),
@@ -160,6 +163,8 @@ struct App {
     /// Above everything else.
     question: Option<Question>,
     this: ThisComputer,
+    /// What this window runs from.
+    files: Files,
     known: Known,
     focused: bool,
     hub: Arc<Hub>,
@@ -214,6 +219,7 @@ impl App {
         self.this.follow(status.is_some());
         let mut changed = self.computers.sharing(self.this.sharing(status.as_ref()));
         changed |= self.computers.look_nearby();
+        changed |= self.computers.replaced(self.files.replaced());
         let opening = self.hub.opening();
         if self.computers.view.facts.opening != opening {
             self.computers.refresh(&self.hub, None);

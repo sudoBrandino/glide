@@ -10,6 +10,7 @@ use crate::nearby::{self, List, Look};
 use crate::tailscale::{self, Status, TS_ROW_PREFIX};
 use crate::ui::computers::{Action, Computers, Facts, Near, Tone};
 use crate::ui::System;
+use crate::update::shown::Shown;
 use crate::viewer::power;
 use std::time::{Duration, SystemTime};
 
@@ -71,6 +72,16 @@ impl Page {
 
     pub fn sharing(&mut self, now: (String, Tone)) -> bool {
         std::mem::replace(&mut self.view.facts.sharing, now.clone()) != now
+    }
+
+    /// An update has replaced the program that this window runs from. It works on, with the old version.
+    pub fn replaced(&mut self, yes: bool) -> bool {
+        let say = yes.then(|| Shown {
+            title: "Glide was updated".into(),
+            text: "This window still runs the old version. Close it and open Glide again to use the new one.".into(),
+            ..Default::default()
+        });
+        std::mem::replace(&mut self.view.facts.update, say.clone()) != say
     }
 
     /// Looks for computers on Tailscale, on another thread.

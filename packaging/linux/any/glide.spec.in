@@ -55,8 +55,10 @@ run this as yourself, not as root:
 END
 else
   cat <<'END'
-A Glide host that is running keeps the old version until you log in again, or run this (it ends the
-current connection):
+A Glide host that is running starts again with this version by itself, once nobody is connected. An open
+Glide window keeps the old version until you close it.
+
+To start the host again right away (it ends the current connection):
 
   systemctl --user try-restart glide-host.service
 END

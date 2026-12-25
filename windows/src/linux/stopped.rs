@@ -29,6 +29,11 @@ pub fn stop() {
     }
 }
 
+/// It is stopped, and forgotten when this process ends.
+pub fn only_here() -> bool {
+    UNWRITTEN.load(Ordering::SeqCst)
+}
+
 /// True = it was stopped.
 pub fn allow() -> bool {
     let removed = file().is_ok_and(|f| std::fs::remove_file(f).is_ok());

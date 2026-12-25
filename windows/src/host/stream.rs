@@ -549,6 +549,18 @@ impl SessionSlot {
         self.state.lock().unwrap().taken()
     }
 
+    /// A restart of the host would disturb somebody: one who is connected in any way, or whose transfer waits for them.
+    /// `blind`: whoever has the screen gets no picture, and has one again after a restart.
+    pub fn in_use(&self, blind: bool) -> bool {
+        let g = self.state.lock().unwrap();
+        if blind {
+            return g.reserved || g.files.iter().any(|f| (f.moving)());
+        }
+        let here = g.taken() || !g.files.is_empty() || !g.door.is_empty();
+        drop(g);
+        here || self.kept.any() || self.files_kept.any()
+    }
+
     /// A managed session holds or has reserved the slot: LAN viewers are refused (busy).
     pub fn managed_busy(&self) -> bool {
         self.state.lock().unwrap().managed_busy()
@@ -863,6 +875,24 @@ mod tests {
             t.join().unwrap();
         }
         assert!(slot.state.lock().unwrap().current.is_none());
+    }
+
+    /// A host that starts again after an update asks this first.
+    #[test]
+    fn whoever_is_connected_uses_it() {
+        let slot = SessionSlot::default();
+        assert!(!slot.in_use(false));
+        slot.enter(1, Duration::ZERO).unwrap();
+        assert!(slot.in_use(false) && !slot.in_use(true), "without a picture there is nothing to disturb");
+        slot.leave(1);
+        assert!(!slot.in_use(false));
+        slot.enter_files(2, [2; 32], Duration::ZERO).unwrap();
+        assert!(slot.in_use(false) && !slot.busy(), "files are open, and nothing is copied");
+        slot.leave(2);
+        assert!(!slot.in_use(false));
+        assert!(slot.reserve_managed() && slot.in_use(false) && slot.in_use(true));
+        slot.release_managed();
+        assert!(!slot.in_use(false));
     }
 
     /// Connections for files leave the screen alone: one for each viewer, four in all, and all end with a stop.

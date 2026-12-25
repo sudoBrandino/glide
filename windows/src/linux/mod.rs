@@ -17,6 +17,7 @@ pub mod promised;
 pub(crate) mod pipe;
 #[cfg(feature = "linux-desktop")]
 pub(crate) mod sign;
+pub mod replaced;
 pub mod restart;
 #[cfg(feature = "linux-desktop")]
 pub mod session_link;

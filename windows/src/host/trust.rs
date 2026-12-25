@@ -440,6 +440,11 @@ impl PairingWindow {
         let g = self.inner.lock().unwrap();
         g.until.filter(|u| now < *u).map(|u| u - now)
     }
+    /// It is open, or somebody still pairs.
+    pub fn in_use(&self, now: Instant) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.until.is_some_and(|u| now < u) || (g.holder.is_some() && g.holder_generation == g.generation)
+    }
     /// Connection `id` asks to pair. A second device asking while another one is pairing gets
     /// `Busy`, and the window closes: two devices pairing at once may be an attack (the first
     /// one may be an impostor that raced the real viewer), so both stop and the user opens
@@ -787,6 +792,22 @@ mod tests {
         assert_eq!(w.claim(3, t0 + Duration::from_secs(2)), Claim::Closed);
         w.close();
         assert_eq!(w.remaining(t0), None);
+    }
+
+    /// A host that starts again after an update asks this first.
+    #[test]
+    fn a_pairing_uses_it_also_after_its_time() {
+        let w = PairingWindow::default();
+        let t0 = Instant::now();
+        let late = t0 + PAIRING_WINDOW * 2;
+        assert!(!w.in_use(t0));
+        w.open(t0, PAIRING_WINDOW);
+        assert!(w.in_use(t0) && !w.in_use(late));
+        assert_eq!(w.claim(1, t0), Claim::Granted);
+        assert!(w.in_use(late), "somebody still compares the code");
+        w.release(1, true);
+        w.close();
+        assert!(!w.in_use(late));
     }
 
     #[test]

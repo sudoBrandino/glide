@@ -5,6 +5,7 @@
 use super::bus::Bus;
 use super::{gnome, kde, portal};
 use crate::host::log;
+use crate::linux::replaced;
 use std::sync::Mutex;
 use wayland_client::globals::GlobalList;
 
@@ -82,7 +83,8 @@ fn find() -> Result<(Way, Option<String>), String> {
     };
     // As if the desktop had no way of its own.
     let own = own.filter(|_| crate::util::test_hook("GLIDE_TEST_PORTAL").is_none());
-    choose(own, bus.is_ok_and(|b| portal::usable(&b)))
+    // Nobody is asked for the few seconds until the host starts again.
+    choose(own, !replaced::is_shut_out() && bus.is_ok_and(|b| portal::usable(&b)))
 }
 
 fn choose(own: Option<Result<Way, String>>, portal: bool) -> Result<(Way, Option<String>), String> {

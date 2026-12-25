@@ -423,8 +423,14 @@ update, run the same command as for [installing](#install) (from 1.0 on; before 
 release](#build-it-yourself)). If you have the latest release, it says so and changes nothing. `glide update` says
 which version you have. A computer that controls this one can't update it.
 
-A host that is running keeps the old version until you log in again or run
-`systemctl --user try-restart glide-host`, which ends the current connection.
+A host that is running goes on with the old version while somebody is connected, pairs, copies files or has hidden the
+screen. Once that is over and the package manager is done, it starts again with the new version by itself, within
+about half a minute, and the other computers connect again without a new code. Some versions of KDE show the screen
+only to the new version: whoever connects in that half minute gets the picture once the host has started again. Until
+then `glide host` says that it still runs the old version. To do it right away, run
+`systemctl --user try-restart glide-host`, which ends the current connection. A host that you started yourself in a
+terminal (`glide --host-agent`) keeps the old version until you end it. So does an open Glide window until you close
+it: it says so.
 
 ### When a system update stops
 
