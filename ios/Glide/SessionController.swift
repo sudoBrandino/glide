@@ -123,11 +123,6 @@ final class SessionController: UIViewController {
         // A floating keyboard covers what it covers; one at the bottom takes the space.
         let atBottom = f.maxY >= view.bounds.maxY - 1 && f.width >= view.bounds.width - 1
         surface.covered = atBottom ? max(view.bounds.maxY - f.minY, 0) : 0
-        if !model.showsKeyboard, f.minY < view.bounds.maxY - 1 {
-            FirstResponder.found = nil
-            UIApplication.shared.sendAction(#selector(UIResponder.glideIsFirst), to: nil, from: nil, for: nil)
-            viewerLog("TEST keyboard without being asked for: \(FirstResponder.found.map { String(describing: type(of: $0)) } ?? "nobody") bar=\(model.showsBar) picture=\(surface.isFirstResponder) typing=\(surface.keyboardIsShown)")
-        }
         // Dismissed with the system's own key.
         DispatchQueue.main.async { if self.model.showsKeyboard, !self.surface.keyboardIsShown { self.model.showsKeyboard = false } }
     }
@@ -246,11 +241,4 @@ private struct Cover: View {
             Ribbons().aspectRatio(ScreenRows.unseen, contentMode: .fit)
         }
     }
-}
-
-@MainActor
-private enum FirstResponder { static weak var found: UIResponder? }
-
-private extension UIResponder {
-    @objc func glideIsFirst() { FirstResponder.found = self }
 }

@@ -170,6 +170,8 @@ struct PairingPage: View {
     var body: some View {
         GeometryReader { g in
             let wide = g.size.width > g.size.height
+            // With large text the question needs the height: the digits stand in one row, so that all six are always seen.
+            let inRow = wide || typeSize > .xLarge
             ScrollView {
                 VStack(alignment: wide ? .center : .leading, spacing: 0) {
                     // On a wide screen the question is right above the digits, on an upright phone at the top.
@@ -181,8 +183,8 @@ struct PairingPage: View {
                         .padding(.top, wide ? 0 : 44)
                     if !wide { Spacer(minLength: 16) }
                     // As large as the screen lets them be: they are read from an arm's length, next to the other screen.
-                    let size = wide ? min(g.size.width / 4.6, g.size.height * 0.42) : min(g.size.width / 2.05, g.size.height * 0.27)
-                    (wide ? AnyLayout(HStackLayout(spacing: size * 0.35)) : AnyLayout(VStackLayout(alignment: .leading, spacing: -size * 0.12))) {
+                    let size = inRow ? min(g.size.width / (wide ? 4.6 : 5), g.size.height * 0.42) : min(g.size.width / 2.05, g.size.height * 0.27)
+                    (inRow ? AnyLayout(HStackLayout(spacing: size * 0.35)) : AnyLayout(VStackLayout(alignment: .leading, spacing: -size * 0.12))) {
                         ForEach(digits, id: \.self) { Text($0) }
                     }
                     .font(.system(size: size, weight: .semibold).monospacedDigit())
@@ -221,6 +223,8 @@ struct PairingPage: View {
                 Button(words.no) { model.link.confirmPairing(false) }.buttonStyle(PillButton(isBlue: false, fills: true)).keyboardShortcut(.defaultAction)
                 Button(words.yes) { model.link.confirmPairing(true) }.buttonStyle(PillButton(fills: true)).disabled(!ready).accessibilityIdentifier("pairing-yes")
             }
+            // Larger, they would cover the digits.
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         }
     }
 }

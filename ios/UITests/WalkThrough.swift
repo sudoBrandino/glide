@@ -38,6 +38,17 @@ final class WalkThrough: XCTestCase {
         e.firstMatch.tap()
     }
 
+    /// Taps what opens the sheet for an address. A tap was lost once on a busy simulator: then a second one, and the log says so.
+    @MainActor
+    private func openSheet(_ button: XCUIElement, _ what: String) throws {
+        let address = app.textFields["address"]
+        try tap(button, what)
+        if address.waitForExistence(timeout: 5) { return }
+        print("SECOND TAP NEEDED: \(what) opened nothing within 5 s")
+        if button.isHittable { button.tap() }
+        guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the sheet") }
+    }
+
     @MainActor
     private var controls: XCUIElement { app.descendants(matching: .any)["session-controls"].firstMatch }
 
@@ -117,9 +128,8 @@ final class WalkThrough: XCTestCase {
             if isPad { app.typeKey("n", modifierFlags: .command) }
             if !address.waitForExistence(timeout: isPad ? 10 : 1) {
                 XCTAssertFalse(isPad, "⌘N adds a computer")
-                try tap(type, "Type its address")
+                try openSheet(type, "Type its address")
             }
-            guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the sheet") }
             pause(1)
             shot("add-dark")
             spoken("add a computer", ["Pair with Studio Mac", "Close", "Connect"])
@@ -353,8 +363,7 @@ final class WalkThrough: XCTestCase {
 
         // A computer that isn't there.
         step("no answer") {
-            try tap(app.buttons["Add a Computer"], "Add a Computer")
-            guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the sheet") }
+            try openSheet(app.buttons["Add a Computer"], "Add a Computer")
             address.tap()
             address.typeText("127.0.0.1:9")
             try tap(app.navigationBars.buttons["Connect"], "Connect")
@@ -378,8 +387,7 @@ final class WalkThrough: XCTestCase {
         // Five computers, light and dark.
         step("many computers") {
             for port in 10...13 {
-                try tap(app.buttons["Add a Computer"], "Add a Computer")
-                guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the sheet") }
+                try openSheet(app.buttons["Add a Computer"], "Add a Computer")
                 address.tap()
                 address.typeText("127.0.0.1:\(port)")
                 try tap(app.navigationBars.buttons["Connect"], "Connect")
@@ -397,8 +405,7 @@ final class WalkThrough: XCTestCase {
         step("asks there") {
             guard let asks = Self.env["ASKS"] else { return }
             appearance("dark")
-            try tap(app.buttons["Add a Computer"], "Add a Computer")
-            guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the sheet") }
+            try openSheet(app.buttons["Add a Computer"], "Add a Computer")
             address.tap()
             address.typeText(asks)
             try tap(app.navigationBars.buttons["Connect"], "Connect")
@@ -430,7 +437,7 @@ final class WalkThrough: XCTestCase {
         XCTAssert(add.waitForExistence(timeout: 30))
         shot("large-first-start")
         reach(add)
-        add.tap()
+        try openSheet(add, "Type its address")
         let address = app.textFields["address"]
         reach(address)
         shot("large-add")
@@ -444,6 +451,8 @@ final class WalkThrough: XCTestCase {
         let match = app.buttons["pairing-yes"]
         guard match.waitForExistence(timeout: 30) else { return XCTFail("no pairing code") }
         shot("large-pairing")
+        let code = app.descendants(matching: .any)["pairing-code"].firstMatch
+        XCTAssert(code.exists && code.frame.maxY <= app.buttons["No"].frame.minY, "all six digits are above the buttons")
         pause(1.5)
         reach(match)
         match.tap()

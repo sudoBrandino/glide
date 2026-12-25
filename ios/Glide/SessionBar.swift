@@ -121,6 +121,8 @@ struct SessionBar: View {
         .labelStyle(.iconOnly)
         .buttonBorderShape(.capsule)
         .tint(Color(white: 0.2))
+        // It grows with the text, the bar doesn't.
+        .dynamicTypeSize(.large)
         .frame(width: Self.button, height: Self.button)
     }
 }
