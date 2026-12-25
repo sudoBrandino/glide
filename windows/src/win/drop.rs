@@ -237,6 +237,9 @@ impl IDropTarget_Impl for Target_Impl {
         match what(d) {
             Some(What::Paths) => {
                 let m = Medium::get(d, format(CF_HDROP.0, -1, TYMED_HGLOBAL))?;
+                if m.0.tymed != TYMED_HGLOBAL.0 as u32 {
+                    return Err(DV_E_TYMED.into());
+                }
                 // SAFETY: CF_HDROP comes as such a block, which `m` keeps.
                 files::on_paths(unsafe { files::dropped(HDROP(m.0.u.hGlobal.0)) });
             }

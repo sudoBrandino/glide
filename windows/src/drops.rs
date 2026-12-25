@@ -189,13 +189,20 @@ impl Store {
         let path = self.place(v).map_err(|e| e.to_string())?;
         let mut f = File::create_new(&path).map_err(|e| e.to_string())?;
         let mut buf = vec![0; 256 << 10];
+        let mut got = 0;
         loop {
             let n = read(&mut buf)?;
             if n == 0 {
                 break;
             }
+            let part = buf.get(..n).ok_or("the program they come from says that it handed over more than was asked for")?;
             self.left = self.left.checked_sub(n as u64).ok_or_else(|| self.too_much())?;
-            f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            f.write_all(part).map_err(|e| e.to_string())?;
+            got += n as u64;
+        }
+        // A part of a file must never look like the whole.
+        if v.size.is_some_and(|s| got < s) {
+            return Err(format!("the program they come from stopped in the middle of “{}”", v.path.last().expect("a name")));
         }
         if let Some(t) = v.mtime_ms {
             let _ = f.set_modified(UNIX_EPOCH + Duration::from_millis(t as u64));
@@ -294,6 +301,14 @@ mod tests {
         let dir = folder.dir.clone();
         drop(folder);
         assert!(!dir.exists() && !lock_of(&dir).exists());
+    }
+
+    #[test]
+    fn a_part_never_looks_like_the_whole() {
+        let mut s = Store::new(Limits { max_total_bytes: 20, max_files: 10 }).unwrap();
+        assert_eq!(s.file(&file("short", Some(2)), from(b"1")), Err("the program they come from stopped in the middle of “short”".into()));
+        s.file(&file("longer than announced", Some(2)), from(b"123")).unwrap();
+        assert!(s.file(&file("wrong", None), |b| Ok(b.len() + 1)).is_err(), "more than the buffer holds");
     }
 
     #[test]
