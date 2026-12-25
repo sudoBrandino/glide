@@ -35,6 +35,11 @@ const ASK_WHO: Duration = Duration::from_secs(5);
 const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// When the service stops, the helper has so long to clear up and end.
 const LAST_WORDS: Duration = Duration::from_millis(1500);
+/// So long it tries to lock what a computer has unlocked, when it stops. `scm::report` tells Windows that it can take this
+/// long, and `scm::STOPS` has room for it.
+const LAST_LOCK: Duration = Duration::from_secs(4);
+/// The first try alone usually takes 0.2 s.
+const LOCK_AGAIN: Duration = Duration::from_secs(1);
 /// A helper that hasn't ended after so long is stuck in Windows. Then the event log says why no other one starts.
 const STUCK: Duration = Duration::from_secs(10);
 /// So many different reasons why the helper stopped go to the event log, each of them once.
@@ -223,39 +228,49 @@ pub fn run() -> Result<()> {
             if let Some(list) = service.last_write() {
                 disk.save_last(list);
             }
-            // What a computer has unlocked doesn't stay open: after a removal nobody would lock it any more. It may have
-            // been unlocked since the last look.
-            let look = |service: &mut Service, session| {
-                if let Some(seen) = wts::lock_state(session) {
-                    service.lock_state(session, seen, tick());
-                }
-            };
-            service.to_lock(wts::at_the_screen()).into_iter().for_each(|s| look(&mut service, s));
-            let open = service.stopping();
-            for session in open.clone() {
-                let inbox = inbox.clone();
-                let _ = std::thread::Builder::new().name("lock".into()).spawn(move || lock_again(session, Do::Lock, &inbox));
-            }
             // Nothing that was typed stays in a field.
             if helper.is_some() {
                 let (last, _) = service.helper_ends();
                 let_go(helper.take(), Some(last));
                 ending = Some(Ending::new(helpers));
             }
-            let until = Instant::now() + LAST_WORDS;
-            while (ending.is_some() || !service.stopping().is_empty()) && Instant::now() < until {
-                open.iter().for_each(|s| look(&mut service, *s));
+            // What a computer has unlocked doesn't stay open: after a removal nobody would lock it any more. A password that was
+            // sent off just now can still unlock it.
+            let began = Instant::now();
+            let (mut tries, mut disconnected) = (BTreeMap::<u32, (u32, Instant)>::new(), false);
+            let open = loop {
                 for e in inbox.take() {
                     match e {
                         Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
                         Event::Helper(m, Some(FromHelper::Clean { n, clean, seen })) if ending.as_ref().is_some_and(|e| e.n == m) => service.last_word(n, clean, seen),
                         Event::Helper(n, None) if ending.as_ref().is_some_and(|e| e.n == n) => ending = None,
+                        Event::Disconnected => disconnected = true,
                         _ => {}
                     }
                 }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            for session in service.stopping() {
+                let screen = wts::at_the_screen();
+                for session in service.to_lock(screen) {
+                    if let Some(seen) = wts::lock_state(session) {
+                        service.lock_state(session, seen, tick());
+                    }
+                }
+                // Whoever wants a session back that was taken off the screen has to sign in.
+                let open: Vec<u32> = service.stopping().into_iter().filter(|s| !disconnected || screen == Some(*s)).collect();
+                for session in &open {
+                    let (n, last) = tries.entry(*session).or_insert((0, Instant::now()));
+                    if *n == 0 || last.elapsed() >= LOCK_AGAIN {
+                        (*n, *last) = (*n + 1, Instant::now());
+                        let (session, inbox, what) = (*session, inbox.clone(), if *n == 1 { Do::Lock } else { Do::LockOrDisconnect });
+                        let _ = std::thread::Builder::new().name("lock".into()).spawn(move || lock_again(session, what, &inbox));
+                    }
+                }
+                let locks = !open.is_empty() || service.on_its_way(tick());
+                if (ending.is_none() || began.elapsed() >= LAST_WORDS) && (!locks || began.elapsed() >= LAST_LOCK) {
+                    break open;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            for session in open {
                 log(SERVICE, &format!("Session {session} couldn't be locked before this service stopped. When it starts again, it locks it."));
             }
             keep(&mut kept, &service);

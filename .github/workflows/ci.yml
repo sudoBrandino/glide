@@ -181,7 +181,7 @@ jobs:
           pwsh -NoProfile -File windows/tests/install-address.ps1  # how install.ps1 reads an address
           # WiX source, MSIX manifest template & PRI config, ADMX/ADML, pkg distribution template, LaunchAgent and profiles
           python3 -c 'import sys, xml.dom.minidom as m; [m.parse(f) for f in sys.argv[1:]]' \
-            packaging/windows/wix/Glide.wxs packaging/windows/msix/AppxManifest.xml.in \
+            packaging/windows/wix/Glide.wxs packaging/windows/wix/SecureScreens.wxs packaging/windows/msix/AppxManifest.xml.in \
             packaging/windows/msix/priconfig.xml packaging/windows/admx/Glide.admx \
             packaging/windows/admx/en-US/Glide.adml packaging/macos/distribution.xml.in \
             packaging/macos/*.plist packaging/macos/*.entitlements packaging/mdm/*.mobileconfig \

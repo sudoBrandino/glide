@@ -189,6 +189,12 @@
       <ComponentRef Id="SignIn" />
       <ComponentRef Id="HostAutostartMarker" />
     </Feature>
+    <?ifdef Secure?>
+    <!-- wix/SecureScreens.wxs. In no release yet. -->
+    <Feature Id="SecureScreens" Title="Lock screen and administrator prompts" Level="1" AllowAbsent="no" Display="hidden">
+      <ComponentGroupRef Id="SecureScreens" />
+    </Feature>
+    <?endif?>
   </Package>
 
   <Fragment>

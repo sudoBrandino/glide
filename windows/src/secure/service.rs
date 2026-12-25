@@ -700,6 +700,11 @@ impl Service {
         self.again.stopping()
     }
 
+    /// Whether a viewer sent something off that can still unlock the PC.
+    pub fn on_its_way(&self, now: Tick) -> bool {
+        self.again.on_its_way(now)
+    }
+
     pub fn disconnected(&mut self, now: Tick) {
         self.again.disconnected(now);
     }

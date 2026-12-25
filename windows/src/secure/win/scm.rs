@@ -72,7 +72,7 @@ fn report(state: SERVICE_STATUS_CURRENT_STATE, failure: u32) {
         dwWin32ExitCode: if failure == 0 { NO_ERROR.0 } else { ERROR_SERVICE_SPECIFIC_ERROR.0 },
         dwServiceSpecificExitCode: failure,
         dwCheckPoint: 0,
-        dwWaitHint: if state == SERVICE_STOP_PENDING { 5000 } else { 0 },
+        dwWaitHint: if state == SERVICE_STOP_PENDING { 8000 } else { 0 },
     };
     // SAFETY: the handle is the one Windows gave for this service.
     let _ = unsafe { SetServiceStatus(SERVICE_STATUS_HANDLE(*h as *mut _), &status) };
@@ -122,7 +122,7 @@ pub fn wait(until: Option<Instant>, mut ready: impl FnMut() -> bool) -> Told {
 
 // ---- on and off ----
 
-/// Both services together have this long to stop. The helper needs up to 1.5 s of it.
+/// Both services together have this long to stop. The helper needs up to 1.5 s of it, and locking up to 4 s.
 const STOPS: Duration = Duration::from_secs(10);
 
 /// Closed when dropped.

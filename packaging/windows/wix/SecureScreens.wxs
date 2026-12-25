@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The services for the lock screen and administrator prompts (docs/design/SECURE_DESKTOP.md, "Installing
+  and updating"). Only in an MSI that build-msi.ps1 builds with -SecureScreens. No release has it yet.
+
+  Both services are installed disabled; "Set up…" in Glide turns them on. If they were on, an update
+  leaves them on and starts them. There are no custom actions.
+
+  The program goes to %ProgramFiles%\Glide Secure, whatever INSTALLFOLDER says: a folder that
+  somebody chose could be one that users can write to. That is also why the names of the two folders
+  here aren't in capitals: such names can't be set on the command line.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <!-- How the services start now. "#2": with Windows, so somebody has set them up. Read before the old version is
+         removed. -->
+    <Property Id="SECURE_START" Secure="yes">
+      <RegistrySearch Id="FindSecureStart" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\GlideSecure" Name="Start" Type="raw" />
+    </Property>
+    <Property Id="SECURE_BROKER_START" Secure="yes">
+      <RegistrySearch Id="FindSecureBrokerStart" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\GlideSecureBroker" Name="Start" Type="raw" />
+    </Property>
+
+    <!-- Key and list are made by the service, not by the installer, so an update leaves them. When Glide is really removed, they
+         go too: then, and only then, this property names their folder. -->
+    <SetProperty Id="SecureDataToRemove" Value="[SecureData]" After="CostFinalize" Sequence="execute"
+                 Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+
+    <!-- With a service that runs as SYSTEM, an installed Glide can only be removed or updated to another version. -->
+    <Launch Condition="NOT Installed OR (REMOVE = &quot;ALL&quot; AND NOT REINSTALL AND NOT ADDLOCAL AND NOT PATCH)"
+            Message="Glide can't be changed or repaired. Install the newest version from getglide.dev, or remove Glide." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="SecureFolder" Name="Glide Secure">
+        <Directory Id="SecureData" Name="Data" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="SecureScreens">
+      <ComponentRef Id="SecureServicesOff" />
+      <ComponentRef Id="SecureServicesOn" />
+      <ComponentRef Id="SecureServiceRights" />
+      <ComponentRef Id="SecureDataFolder" />
+      <ComponentRef Id="SecureEventLog" />
+      <ComponentRef Id="SecureNoReports" />
+    </ComponentGroup>
+
+    <!-- How a service starts can't depend on a property. So there are two components with the same file, and only one of
+         them is ever installed. -->
+    <?foreach How in Off;On?>
+    <?if $(var.How) = "On"?>
+      <?define Start = auto?>
+      <?define Guid = D0A5B7B4-1D0C-4D7C-8B63-5B0E0C1C7A11?>
+      <?define When = SECURE_START = "#2" AND SECURE_BROKER_START = "#2"?>
+    <?else?>
+      <?define Start = disabled?>
+      <?define Guid = 5C6A3E52-7E0B-4B0F-9C39-0C6E6F1B2D27?>
+      <?define When = NOT (SECURE_START = "#2" AND SECURE_BROKER_START = "#2")?>
+    <?endif?>
+    <DirectoryRef Id="SecureFolder">
+      <Component Id="SecureServices$(var.How)" Bitness="always64" Guid="$(var.Guid)" Condition="$(var.When)">
+        <File Id="GlideSecureExe$(var.How)" Source="$(var.ExeDir)\glide-secure.exe" Name="glide-secure.exe" ShortName="GLIDES~1.EXE" KeyPath="yes" />
+
+        <ServiceInstall Id="Secure$(var.How)" Name="GlideSecure" DisplayName="Glide: lock screen and administrator prompts"
+                        Description="Shows the lock screen of this PC to computers that were allowed in Glide, and passes on what is typed there."
+                        Type="ownProcess" Start="$(var.Start)" ErrorControl="normal" Arguments="--service" />
+        <ServiceInstall Id="SecureBroker$(var.How)" Name="GlideSecureBroker" DisplayName="Glide: connections to the lock screen"
+                        Description="Checks which computers may see the lock screen of this PC through Glide."
+                        Type="ownProcess" Start="$(var.Start)" ErrorControl="normal" Arguments="--broker"
+                        Account="NT SERVICE\GlideSecureBroker">
+          <ServiceDependency Id="GlideSecure" />
+        </ServiceInstall>
+        <!-- The service locks what a computer had unlocked before it stops. The broker needs it, so it stops first. -->
+        <ServiceControl Id="ControlSecureBroker$(var.How)" Name="GlideSecureBroker" Stop="both" Remove="uninstall" Wait="yes" />
+        <ServiceControl Id="ControlSecure$(var.How)" Name="GlideSecure" Stop="both" Remove="uninstall" Wait="yes" />
+        <?if $(var.How) = "On"?>
+        <!-- Not waiting: a damaged list, for example, must not keep Glide from being updated. -->
+        <ServiceControl Id="StartSecure" Name="GlideSecure" Start="install" Wait="no" />
+        <ServiceControl Id="StartSecureBroker" Name="GlideSecureBroker" Start="install" Wait="no" />
+        <?endif?>
+      </Component>
+    </DirectoryRef>
+    <?undef Start?>
+    <?undef Guid?>
+    <?undef When?>
+    <?endforeach?>
+
+    <!-- SYSTEM and administrators, and the broker reads (its SID: secure::win::BROKER_SID, `sc showsid GlideSecureBroker`).
+         The service sets the same again when it starts. -->
+    <DirectoryRef Id="SecureData">
+      <Component Id="SecureDataFolder" Bitness="always64" Guid="0E2F4C1A-6B1D-4F0E-9A53-2D8E7C5B9F34">
+        <CreateFolder>
+          <PermissionEx Sddl="O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;S-1-5-80-3393030058-3183954665-2114228310-3795664430-1133536673)" />
+        </CreateFolder>
+        <RemoveFile Id="SecureDataFiles" Name="*" Property="SecureDataToRemove" On="uninstall" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="SecureScreens" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <DirectoryRef Id="SecureFolder">
+      <!-- The service's own log: only SYSTEM writes there, only administrators read it. The service sets that again when it
+           starts, because Windows doesn't look here any more once it has noticed the log. -->
+      <Component Id="SecureEventLog" Bitness="always64">
+        <RegistryKey Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Glide Secure">
+          <RegistryValue Name="CustomSD" Type="string" Value="O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)" KeyPath="yes" />
+          <RegistryValue Name="MaxSize" Type="integer" Value="16777216" />
+          <RegistryValue Name="Retention" Type="integer" Value="0" />
+          <RegistryValue Key="GlideSecure" Name="EventMessageFile" Type="expandable" Value="[SecureFolder]glide-secure.exe" />
+          <RegistryValue Key="GlideSecure" Name="TypesSupported" Type="integer" Value="7" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\GlideSecureBroker">
+          <RegistryValue Name="EventMessageFile" Type="expandable" Value="[SecureFolder]glide-secure.exe" />
+          <RegistryValue Name="TypesSupported" Type="integer" Value="7" />
+        </RegistryKey>
+      </Component>
+      <!-- For both ways to start. -->
+      <Component Id="SecureServiceRights" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="SecureServices" Type="integer" Value="1" KeyPath="yes" />
+        <!-- The last two are for the programs that it starts in the user's session. -->
+        <ServiceConfig ServiceName="GlideSecure" OnInstall="yes" ServiceSid="unrestricted" FailureActionsWhen="failedToStopOrReturnedError">
+          <RequiredPrivilege Name="SeTcbPrivilege" />
+          <RequiredPrivilege Name="SeChangeNotifyPrivilege" />
+          <RequiredPrivilege Name="SeAssignPrimaryTokenPrivilege" />
+          <RequiredPrivilege Name="SeIncreaseQuotaPrivilege" />
+        </ServiceConfig>
+        <ServiceConfigFailureActions ServiceName="GlideSecure" OnInstall="yes" ResetPeriod="86400">
+          <Failure Action="restartService" Delay="1000" />
+          <Failure Action="restartService" Delay="1000" />
+          <Failure Action="restartService" Delay="1000" />
+        </ServiceConfigFailureActions>
+        <ServiceConfig ServiceName="GlideSecureBroker" OnInstall="yes" ServiceSid="restricted" FailureActionsWhen="failedToStopOrReturnedError">
+          <RequiredPrivilege Name="SeChangeNotifyPrivilege" />
+        </ServiceConfig>
+        <ServiceConfigFailureActions ServiceName="GlideSecureBroker" OnInstall="yes" ResetPeriod="86400">
+          <Failure Action="restartService" Delay="1000" />
+          <Failure Action="restartService" Delay="1000" />
+          <Failure Action="restartService" Delay="1000" />
+        </ServiceConfigFailureActions>
+      </Component>
+      <!-- What someone types must not get into a crash report. -->
+      <Component Id="SecureNoReports" Bitness="always64">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\Windows Error Reporting\ExcludedApplications"
+                       Name="glide-secure.exe" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+  </Fragment>
+</Wix>

@@ -265,6 +265,11 @@ impl Again {
         self.sessions.iter().filter(|(_, e)| e.locked == Some(false) && (e.note || e.due.is_some())).map(|(s, _)| *s).collect()
     }
 
+    /// Whether a viewer sent something off that Windows can still unlock a session on.
+    pub fn on_its_way(&self, now: Tick) -> bool {
+        self.sessions.values().any(|e| e.locked != Some(false) && e.touched && e.sent.is_some_and(|t| now.saturating_sub(t) <= SLOW))
+    }
+
     /// The session was disconnected instead of locked.
     pub fn disconnected(&mut self, now: Tick) {
         self.swapped = Some(now);
@@ -692,15 +697,16 @@ mod tests {
         pc.locked.insert(1, Some(false));
         pc.pass(1000);
         assert!(pc.a.stopping().is_empty());
-        // Letters alone: still locked, and there is nothing to lock.
+        // Letters alone unlock nothing. After Enter it can still happen.
         let mut pc = Pc::new();
         pc.a.input(1, &LETTER, pc.now);
+        assert_eq!((pc.a.stopping(), pc.a.on_its_way(pc.now)), (vec![], false));
         pc.a.input(1, &ENTER, pc.now);
-        assert!(pc.a.stopping().is_empty());
+        assert_eq!((pc.a.stopping(), pc.a.on_its_way(pc.now), pc.a.on_its_way(pc.now + SLOW + 1)), (vec![], true, false));
         // Unlocked, with the viewer connected.
         pc.locked.insert(1, Some(false));
         pc.pass(1000);
-        assert_eq!((pc.a.stopping(), pc.done.len()), (vec![1], 0));
+        assert_eq!((pc.a.stopping(), pc.a.on_its_way(pc.now), pc.done.len()), (vec![1], false, 0));
         // Once it is locked there is nothing to keep, and nothing to do.
         pc.locked.insert(1, Some(true));
         pc.pass(250);
