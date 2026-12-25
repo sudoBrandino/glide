@@ -11,7 +11,7 @@ use crate::host::evdev::{button_to_evdev, hid_to_evdev};
 use crate::host::input::{describe, Held, Release};
 use crate::host::log;
 use crate::host::pointer::{Contacts, PointerDevice};
-use crate::host::session::{InputSink, OutputInfo, VIEWER_SILENT};
+use crate::host::session::{Hold, InputSink, OutputInfo, VIEWER_SILENT};
 use crate::host::stream::InputEvent;
 use crate::host::uinput::{self, TouchPen};
 use crate::pointer::{Contact, PenState, Phase, TOUCH_MAX};
@@ -345,6 +345,9 @@ impl Injector {
 }
 
 impl InputSink for Injector {
+    fn hold(&self) -> Hold {
+        super::curtain::hold()
+    }
     fn handle(&mut self, ev: &InputEvent) {
         self.active.note();
         match *ev {

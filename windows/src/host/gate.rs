@@ -54,6 +54,11 @@ impl Gate {
         self.0.is_none() || only_the_session(a) || itself(pt, streams::From::Viewer).is_some_and(|pt| self.permits(Flow::FromViewer, pt))
     }
 
+    /// The same for what was let in and had to wait since then.
+    pub fn still_lets_in(&self, a: &Action) -> bool {
+        self.allows() == Allows::Everything || only_the_session(a)
+    }
+
     /// A message to the viewer.
     pub fn lets_out(&self, pt: &[u8]) -> bool {
         self.0.is_none() || itself(pt, streams::From::Host).is_some_and(|pt| says_nothing(pt) || self.permits(Flow::FromHost, pt))

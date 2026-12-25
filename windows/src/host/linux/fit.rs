@@ -220,9 +220,9 @@ impl<H: Hypr> Hyprland<H> {
     /// Hyprland takes what Glide does with its displays for input. If nobody was here before `f`, that
     /// was nobody either.
     fn unnoticed<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        // Behind a privacy screen, that would be somebody who takes the computer back. This can wait a moment.
-        let busy = super::curtain::busy();
         let nobody = !(self.idle)().is_some_and(|i| used_here(i, since_remote_input()));
+        // Behind a privacy screen, that would be somebody who takes the computer back.
+        let busy = super::curtain::busy();
         let r = f(self);
         drop(busy);
         if nobody {
@@ -474,6 +474,10 @@ impl<H: Hypr> Fitter for Hyprland<H> {
     fn ready(&mut self) -> bool {
         let Some(a) = self.hypr.ask("j/locked") else { return false };
         !serde_json::from_str::<Value>(&a).is_ok_and(|v| v["locked"] == true)
+    }
+
+    fn later(&mut self) -> bool {
+        super::curtain::listens_soon()
     }
 
     fn full_screen(&mut self) -> bool {

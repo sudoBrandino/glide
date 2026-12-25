@@ -62,6 +62,10 @@ pub trait Fitter: Send {
     fn ready(&mut self) -> bool {
         true
     }
+    /// Not now, but in a few seconds. Nothing waits for that: it is asked again soon.
+    fn later(&mut self) -> bool {
+        false
+    }
     /// A full-screen game or a presentation runs, which a switch would disturb.
     fn full_screen(&mut self) -> bool;
     /// Somebody uses this computer, or did a moment ago. `remote`: how long ago the viewer last did
@@ -209,7 +213,7 @@ impl Keeper {
         let flashes = i.fitter.flashes();
         drop(i);
         let now = Instant::now();
-        SessionFit { keeper: self.clone(), id, pref: self.pref, view, screen: None, calm_at: None, started: now, decided: None, again: false, flashes, hold: false, unseen_since: None }
+        SessionFit { keeper: self.clone(), id, pref: self.pref, view, screen: None, calm_at: None, started: now, decided: None, again: false, flashes, hold: false, unseen_since: None, later: false }
     }
 
     fn finish(&self) {
@@ -271,10 +275,11 @@ impl Inner {
             self.hands_off = true;
             self.undo_all();
         }
-        if let Some(f) = self.record.fitted.as_mut().filter(|_| self.session.is_some() && self.undo_at.is_none()) {
+        let later = self.record != Record::default() && self.fitter.later();
+        if let Some(f) = self.record.fitted.as_mut().filter(|_| self.session.is_some() && self.undo_at.is_none() && !later) {
             self.fitter.hold(&mut f.kept);
         }
-        if due(self.undo_at) {
+        if due(self.undo_at) && !later {
             if self.fitter.flashes() && self.fitter.full_screen() {
                 self.later("a full-screen program runs".into());
                 self.undo_at = Some(now + RETRY);
@@ -283,7 +288,7 @@ impl Inner {
                 self.undo_at = self.record.fitted.is_some().then(|| now + RETRY);
             }
         }
-        if due(self.retry_at) {
+        if due(self.retry_at) && !later {
             let mut left = std::mem::take(&mut self.record.waiting);
             let before = left.len();
             left.retain_mut(|f| self.fitter.undo(&mut f.kept) != Undo::Done);
@@ -400,6 +405,8 @@ pub struct SessionFit {
     hold: bool,
     /// Switched, without a picture since.
     unseen_since: Option<Instant>,
+    /// Something new has to wait for the platform (`Fitter::later`).
+    later: bool,
 }
 
 impl SessionFit {
@@ -417,7 +424,12 @@ impl SessionFit {
     }
 
     pub fn held(&self) -> bool {
-        self.hold
+        self.hold && !self.later
+    }
+
+    /// Nothing can be changed at the moment.
+    pub fn later(&self) -> bool {
+        self.keeper.lock().fitter.later()
     }
 
     /// SetDisplayPreference. False = not a choice there is, or not now.
@@ -462,7 +474,8 @@ impl SessionFit {
         if same || (self.screen.is_none() && self.pref() == DISPLAY_PREF_AUTOMATIC && self.started.elapsed() < SAYS_NOTHING) {
             return None;
         }
-        if !self.keeper.lock().fitter.ready() {
+        self.later = self.later();
+        if self.later || !self.keeper.lock().fitter.ready() {
             self.calm_at = Some(now + LOOK_AFTER);
             return None;
         }
@@ -783,6 +796,77 @@ mod tests {
         assert!(!go(&mut s, 1));
         s.wish(DISPLAY_PREF_CRISP);
         assert!(go(&mut s, 1), "but the viewer may choose");
+    }
+
+    /// The platform listens to who uses the computer, and nothing may disturb that.
+    struct NotNow(Switch<Fake>, Arc<std::sync::atomic::AtomicBool>);
+
+    impl Fitter for NotNow {
+        fn flashes(&self) -> bool {
+            false
+        }
+        fn look(&mut self, device: Option<&str>) -> Option<Look> {
+            self.0.look(device)
+        }
+        fn save(&mut self, device: Option<&str>, look: &Look) -> Result<Value, String> {
+            self.0.save(device, look)
+        }
+        fn switch(&mut self, kept: &mut Value, to: &Setting) -> Result<(), String> {
+            assert!(!self.later());
+            self.0.switch(kept, to)
+        }
+        fn hold(&mut self, _: &mut Value) {
+            assert!(!self.later());
+        }
+        fn ours(&mut self, kept: &Value) -> bool {
+            self.0.ours(kept)
+        }
+        fn undo(&mut self, kept: &mut Value) -> Undo {
+            assert!(!self.later());
+            self.0.undo(kept)
+        }
+        fn later(&mut self) -> bool {
+            self.1.load(Ordering::SeqCst)
+        }
+        fn full_screen(&mut self) -> bool {
+            false
+        }
+        fn somebody_here(&mut self, _: Option<Duration>) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn what_can_wait_waits_and_is_done_later() {
+        let mut t = Test::new("later");
+        let later = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        t.keeper.lock().fitter = Box::new(NotNow(Switch(t.pc.clone()), later.clone()));
+        let mut s = t.session();
+        s.viewer_screen(LAPTOP);
+        assert!(!go(&mut s, 1), "not now");
+        later.store(false, Ordering::SeqCst);
+        s.calm_at = None;
+        assert!(go(&mut s, 1), "it wasn't forgotten");
+        assert_eq!(t.main(), (1920, 100));
+        // Every display at once: the others don't start before this one has its own mode again.
+        later.store(true, Ordering::SeqCst);
+        t.keeper.lock().tick();
+        s.hold(true);
+        assert!(!go(&mut s, 1) && !s.held());
+        later.store(false, Ordering::SeqCst);
+        s.calm_at = None;
+        assert!(go(&mut s, 1) && s.held());
+        assert_eq!(t.main(), (3840, 150));
+        s.hold(false);
+        assert!(go(&mut s, 1));
+        // And after the session.
+        later.store(true, Ordering::SeqCst);
+        drop(s);
+        t.pass();
+        assert_eq!(t.main(), (1920, 100));
+        later.store(false, Ordering::SeqCst);
+        t.pass();
+        assert_eq!((t.main(), t.file()), ((3840, 150), false));
     }
 
     /// Somebody always sits there.

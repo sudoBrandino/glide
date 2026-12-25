@@ -3328,8 +3328,10 @@ unlocked.
   who used them. It asks the desktop whether it is done with the viewer's last input: whatever is used after that is
   used by somebody there, also between two key presses of the viewer. If the viewer hasn't paused for 1.2 seconds
   within the last 25, the host holds its input back for 2.6 seconds (at most 4) and listens then;
-  it doesn't change its displays for the viewer during that, nor in the 3 seconds before. So somebody who
-  presses a key every 2 seconds is noticed within 30 seconds, or a minute if the computer is very busy.
+  it doesn't change its displays for the viewer during that, nor in the 3 seconds before. Everything else goes on
+  meanwhile, and the input arrives afterwards in its order; only a key that is down already is let go of at once. If
+  the computer was locked in between, only releases still arrive. So somebody who presses a key every 2 seconds is
+  noticed within 30 seconds, or a minute if the computer is very busy.
 - **Whoever takes it back is left alone.** For 10 minutes, the host refuses every viewer (`reason` 8). A viewer never
   asks for the privacy screen by itself, also not after an interruption.
 - **Nothing in the session holds the way out up.** The host doesn't wait for the network there: a viewer that stops

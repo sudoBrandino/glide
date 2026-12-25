@@ -27,6 +27,7 @@
 //!   of its own (`streams`).
 
 mod streams;
+mod waiting;
 
 use super::audio::{AudioOut, AudioSwitch};
 use super::auth::Authed;
@@ -153,9 +154,21 @@ pub trait Pipeline {
     fn idle(&mut self, out: &mut Vec<EncodedFrame>) -> Result<(), Fault>;
 }
 
-/// The viewer's input, applied to this computer.
+/// Whether this computer takes the viewer's input now.
+#[derive(Clone, Copy, Default)]
+pub struct Hold {
+    /// It has to wait, for a few seconds at most. The session doesn't.
+    pub on: bool,
+    /// Another number: what waited before was meant for a desktop that is locked now, and only releases count.
+    pub turn: u32,
+}
+
+/// The viewer's input, applied to this computer. Nothing here may wait: the picture would, too.
 pub trait InputSink: Send {
     fn handle(&mut self, ev: &InputEvent);
+    fn hold(&self) -> Hold {
+        Hold::default()
+    }
     /// The input extensions `handle` applies (`protocol::INPUT_CAPS_*`, §3.6).
     fn caps(&self) -> u32 {
         0
@@ -843,48 +856,73 @@ fn receive<I: InputSink, C: ClipboardTask>(
     perms: Option<crate::cloud::Permissions>,
     mut handover: Option<(crate::away::settings::Handover, String, [u8; 32])>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let listen = |ms| {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(ms)));
+    };
+    listen(500);
     let mut r = &stream;
     let mut reader = RecordReader::default();
+    let mut waiting = waiting::Waiting::default();
+    let mut soon = false;
+    let hold = || input.lock().unwrap_or_else(|e| e.into_inner()).hold();
     let mut ignored: HashSet<&'static str> = HashSet::new();
     let mut dropped = 0u32;
     // Logged only when they change (a resizing viewer sends many).
     let mut last_view = None;
     let mut last_mode = None;
     while !stop.load(Ordering::SeqCst) {
-        let pt = match reader.poll(&mut r, &mut opener) {
-            Ok(Some(pt)) => pt,
-            // Read timeout: check the stop flag; framing progress is kept.
-            Ok(None) => {
-                let silent = reader.silent_for();
-                if silent >= VIEWER_SILENT {
-                    input.lock().unwrap_or_else(|e| e.into_inner()).viewer_silent();
-                }
-                if silent < VIEWER_LOST {
-                    continue;
-                }
-                *control.end.lock().unwrap() = Some(Closed::Lost(format!("nothing from the viewer for {} s", VIEWER_LOST.as_secs())));
-                break;
+        let waited = waiting.next(hold);
+        if soon == waiting.is_empty() {
+            soon = !soon;
+            listen(if soon { 10 } else { 500 });
+        }
+        let action = if let Some(a) = waited {
+            if !gate.still_lets_in(&a) {
+                continue;
             }
-            Err(e) => {
-                if !stop.load(Ordering::SeqCst) {
-                    *control.end.lock().unwrap() = Some(Closed::from_read(&e, &tx));
+            Ok(a)
+        } else {
+            let pt = match reader.poll(&mut r, &mut opener) {
+                Ok(Some(pt)) => pt,
+                // Read timeout: check the stop flag; framing progress is kept.
+                Ok(None) => {
+                    let silent = reader.silent_for();
+                    if silent >= VIEWER_SILENT {
+                        input.lock().unwrap_or_else(|e| e.into_inner()).viewer_silent();
+                    }
+                    if silent < VIEWER_LOST {
+                        continue;
+                    }
+                    *control.end.lock().unwrap() = Some(Closed::Lost(format!("nothing from the viewer for {} s", VIEWER_LOST.as_secs())));
+                    break;
                 }
-                break;
+                Err(e) => {
+                    if !stop.load(Ordering::SeqCst) {
+                        *control.end.lock().unwrap() = Some(Closed::from_read(&e, &tx));
+                    }
+                    break;
+                }
+            };
+            let action = dispatch_permitted(&pt, perms.as_ref());
+            if action.as_ref().is_ok_and(|a| !gate.lets_in(&pt, a)) {
+                match (&action, &files) {
+                    (Ok(Action::File(m)), Some(f)) => f.refuse(m),
+                    (Ok(Action::Folder(m)), Some(f)) => f.refuse_folder(m),
+                    _ => {}
+                }
+                if ignored.insert("gate") {
+                    log(&format!("session {id}: what the viewer sends has no effect until somebody at this computer allows it"));
+                }
+                continue;
+            }
+            match action {
+                Ok(a) => match waiting.takes(a, hold) {
+                    Some(a) => Ok(a),
+                    None => continue,
+                },
+                e => e,
             }
         };
-        let action = dispatch_permitted(&pt, perms.as_ref());
-        if action.as_ref().is_ok_and(|a| !gate.lets_in(&pt, a)) {
-            match (&action, &files) {
-                (Ok(Action::File(m)), Some(f)) => f.refuse(m),
-                (Ok(Action::Folder(m)), Some(f)) => f.refuse_folder(m),
-                _ => {}
-            }
-            if ignored.insert("gate") {
-                log(&format!("session {id}: what the viewer sends has no effect until somebody at this computer allows it"));
-            }
-            continue;
-        }
         match action {
             Ok(Action::Input(ev)) => {
                 if let (InputEvent::ReleaseAll, Some(p)) = (&ev, &pads) {
@@ -1761,6 +1799,7 @@ pub(crate) mod tests {
     use std::sync::MutexGuard;
 
     mod streams;
+    mod waiting;
 
     /// A desktop that exists only here: what the session asked of it, and the pictures it shows.
     #[derive(Default)]
@@ -1792,6 +1831,7 @@ pub(crate) mod tests {
         pipelines: u32,
         configured: Vec<EncodeParams>,
         input: Vec<InputEvent>,
+        hold: Hold,
         finished: bool,
         input_caps: u32,
         pointer_caps: u32,
@@ -2110,6 +2150,9 @@ pub(crate) mod tests {
     impl InputSink for Fake {
         fn handle(&mut self, ev: &InputEvent) {
             self.desk().input.push(ev.clone());
+        }
+        fn hold(&self) -> Hold {
+            self.desk().hold
         }
         fn caps(&self) -> u32 {
             self.desk().input_caps

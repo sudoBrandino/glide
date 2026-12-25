@@ -9,6 +9,7 @@
 use super::power;
 use super::wl::{take_arrived, wait, Desktop, Output};
 use crate::host::privacy::{in_background, Curtain, Event};
+use crate::host::session::Hold;
 use crate::util::now_us;
 use std::io::{Seek, Write};
 use std::os::fd::{AsFd, FromRawFd};
@@ -59,23 +60,34 @@ static WORKED: AtomicU64 = AtomicU64::new(0);
 /// The displays are black now.
 static COVERS: AtomicBool = AtomicBool::new(false);
 
-/// The viewer's input has to wait.
-static HELD: AtomicBool = AtomicBool::new(false);
-/// Glide's own changes to the displays have to wait.
-static NO_WORK: AtomicBool = AtomicBool::new(false);
+/// Until then (`now_us`) the viewer's input has to wait. `look` keeps it up: a desktop that hangs holds nothing back.
+static HELD: AtomicU64 = AtomicU64::new(0);
+/// The same for Glide's own changes to the displays.
+static NO_WORK: AtomicU64 = AtomicU64::new(0);
+const KEPT_UP: Duration = Duration::from_secs(2);
+/// How often the black ended.
+static ENDED: AtomicU32 = AtomicU32::new(0);
 
-/// Before the viewer's input goes to the desktop: waits while it is held back.
-pub fn note_injected() {
-    wait_for(&HELD, HOLD_MAX);
-    INJECTED.store(now_us(), Ordering::SeqCst);
+/// For the session, which keeps the input meanwhile.
+pub fn hold() -> Hold {
+    // In this order: `Cover::drop` does it the other way round.
+    let on = now_us() < HELD.load(Ordering::SeqCst);
+    Hold { on, turn: ENDED.load(Ordering::SeqCst) }
 }
 
-/// At most a little longer than `usual`.
-fn wait_for(flag: &AtomicBool, usual: Duration) {
-    let end = Instant::now() + usual + Duration::from_secs(1);
-    while flag.load(Ordering::SeqCst) && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+/// Glide shouldn't change a display now: it would spoil the moment in which only somebody here can be the one who
+/// uses the computer.
+pub fn listens_soon() -> bool {
+    now_us() < NO_WORK.load(Ordering::SeqCst)
+}
+
+fn keep_up(flag: &AtomicU64, on: bool) {
+    flag.store(if on { now_us() + KEPT_UP.as_micros() as u64 } else { 0 }, Ordering::SeqCst);
+}
+
+/// Before the viewer's input goes to the desktop.
+pub fn note_injected() {
+    INJECTED.store(now_us(), Ordering::SeqCst);
 }
 
 /// While it lives, what the desktop takes for input is Glide's own work on its displays, for the viewer.
@@ -85,17 +97,13 @@ pub struct Busy(());
 static BUSY: AtomicU32 = AtomicU32::new(0);
 
 pub fn busy() -> Busy {
-    // It would spoil the moment in which only somebody here can be the one who uses the computer.
-    if BUSY.load(Ordering::SeqCst) == 0 {
-        wait_for(&NO_WORK, BEFORE_HOLD + HOLD_MAX);
-    }
     BUSY.fetch_add(1, Ordering::SeqCst);
     Busy(())
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        // Not `note_injected`: nothing waits here. What the desktop has yet to say counts as that work, too.
+        // What the desktop has yet to say counts as that work, too.
         INJECTED.store(now_us(), Ordering::SeqCst);
         WORKED.store(now_us(), Ordering::SeqCst);
         BUSY.fetch_sub(1, Ordering::SeqCst);
@@ -189,8 +197,9 @@ struct Cover {
 
 impl Drop for Cover {
     fn drop(&mut self) {
-        HELD.store(false, Ordering::SeqCst);
-        NO_WORK.store(false, Ordering::SeqCst);
+        ENDED.fetch_add(1, Ordering::SeqCst);
+        keep_up(&HELD, false);
+        keep_up(&NO_WORK, false);
     }
 }
 
@@ -368,8 +377,8 @@ impl Cover {
         let own_work = BUSY.load(Ordering::SeqCst) > 0 || since(&WORKED) < SETTLES;
         let done = if own_work { None } else { self.heard.done(INJECTED.load(Ordering::SeqCst)) };
         let used = self.watch.see(idle, since_viewer().min(self.since.elapsed()), done, Instant::now());
-        HELD.store(self.watch.held.is_some(), Ordering::SeqCst);
-        NO_WORK.store(self.watch.no_work(Instant::now()), Ordering::SeqCst);
+        keep_up(&HELD, self.watch.held.is_some());
+        keep_up(&NO_WORK, self.watch.no_work(Instant::now()));
         if used {
             return Ok(true);
         }
@@ -653,6 +662,9 @@ mod tests {
             let mut n = 0;
             while Instant::now() < end {
                 n += 1;
+                while hold().on {
+                    std::thread::sleep(MS * 5);
+                }
                 note_injected();
                 d.motion(0.4 + 0.001 * (n % 100) as f32, 0.5);
                 d.flush().unwrap();
