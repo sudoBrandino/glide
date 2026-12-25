@@ -254,7 +254,8 @@ struct HelpSheet: View {
             .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() } } }
         }
-        .presentationDetents([.medium, .large])
+        // Half of an iPad on its side is too low for the four steps of pairing.
+        .presentationDetents([UIDevice.current.userInterfaceIdiom == .pad ? .height(480) : .medium, .large])
         // Not of glass: the words behind it would show through these.
         .presentationBackground(scheme == .dark ? Color(white: 0.11) : .white)
     }

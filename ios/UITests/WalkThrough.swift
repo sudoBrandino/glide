@@ -373,7 +373,15 @@ final class WalkThrough: XCTestCase {
             try tap(app.buttons["Back to Computers"], "Back to Computers")
             pause(1)
             shot("list-two")
-            app.buttons.matching(NSPredicate(format: "label == '127.0.0.1'")).firstMatch.press(forDuration: 1.2)
+            let tile = app.buttons.matching(NSPredicate(format: "label == '127.0.0.1'")).firstMatch
+            tile.press(forDuration: 1.2)
+            if !app.buttons["Remove…"].waitForExistence(timeout: 3), app.buttons["Back to Computers"].exists {
+                // A very busy simulator took the long press for a tap once, and it connected.
+                print("SECOND PRESS NEEDED: a long press on a computer connected")
+                try tap(app.buttons["Back to Computers"], "Back to Computers")
+                pause(1)
+                tile.press(forDuration: 2.5)
+            }
             pause(1)
             shot("list-menu")
             try tap(app.buttons["Remove…"], "Remove…")
@@ -409,8 +417,10 @@ final class WalkThrough: XCTestCase {
             address.tap()
             address.typeText(asks)
             try tap(app.navigationBars.buttons["Connect"], "Connect")
-            let accepted = app.buttons["Yes, accepted"]
+            // By the port it is known to be a Linux computer; with another port it isn't yet, and the page says both.
+            let accepted = app.buttons["pairing-yes"]
             guard accepted.waitForExistence(timeout: 30) else { throw Missing(what: "the code") }
+            XCTAssert(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Type these digits on'")).firstMatch.exists, "the digits are typed there")
             shot("pairing-linux-dark")
             for _ in 0..<20 where !accepted.isEnabled { pause(0.5) }
             accepted.tap()

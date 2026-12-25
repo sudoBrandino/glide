@@ -29,6 +29,8 @@ struct ComputerList: View {
                 StartPage(nearby: nearby, pair: pair, settings: { open(.settings) }, add: { open(.add) })
             } else { list }
         }
+        // Only a sheet has a field: what is behind it stays where it is.
+        .ignoresSafeArea(.keyboard)
         .background(Theme.page.ignoresSafeArea())
         .background(WindowReader { window = $0 })
         .sheet(item: $sheet) { s in
