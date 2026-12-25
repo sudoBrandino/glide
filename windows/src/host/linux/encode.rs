@@ -346,7 +346,7 @@ mod tests {
                 if ink { [40, 40, 50, 0] } else { [250, 250, 252, 0] }
             }).collect();
             let speed = |what: &str, step: usize| {
-                let p = EncodeParams { width: w as u32, height: h as u32, codec: Codec::H264, kbps, fps: 60 };
+                let p = EncodeParams { width: w as u32, height: h as u32, codec: Codec::H264, kbps, fps: 60, mode: Mode::Fast };
                 let mut e = Encoder::new(wl_shm::Format::Xrgb8888, (w as u32, h as u32), &p).unwrap();
                 let mut from = 0.0;
                 for i in 0..70 {

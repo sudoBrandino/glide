@@ -257,7 +257,7 @@ impl Hybrid {
             return None;
         }
         let small = self.small.map(|t| {
-            let after = |quiet, gap| (t + quiet).max(self.last.map_or(t, |l| l + gap));
+            let after = |quiet: Duration, gap: Duration| (t + quiet).max(self.last.map_or(t, |l| l + gap));
             let rest = after(REST_QUIET, REST_AFTER);
             if self.small_area * 100 > self.pixels() * 3 { rest.min(after(SMALL_QUIET, SMALL_AFTER)) } else { rest }
         });
