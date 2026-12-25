@@ -12,7 +12,7 @@
 //!
 //! Received files are never opened or executed.
 
-use crate::protocol::{FileEntry, FileMsg, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND, FILE_CHUNK_MAX, FILE_HOST_ID_BIT, FILE_SEND_WINDOW, FILE_WINDOW};
+use crate::protocol::{FileEntry, FileMsg, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND, FILE_CHUNK_MAX, FILE_HOST_FETCH_ID_BIT, FILE_HOST_ID_BIT, FILE_SEND_WINDOW, FILE_WINDOW};
 use crate::copied::{LOCKED, LOCK_ASKED_EVERY};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
@@ -1210,6 +1210,11 @@ impl Outgoing {
         Outgoing { id, total, files, first, strict: true, resumed: false, idx: first, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false }
     }
 
+    /// Of a `fetch`: how many files it asked for.
+    pub fn wanted(&self) -> u32 {
+        (self.files.len() - self.first) as u32
+    }
+
     /// Of a `fetch`: how many files are out completely, and the bytes of the first `n` of them.
     pub fn used(&self, n: u32) -> (u32, u64) {
         let used = &self.files[self.first..self.idx];
@@ -2129,7 +2134,8 @@ fn send_new(sh: &Arc<Shared>, line: Line, paths: Vec<PathBuf>, locked: Option<Lo
     } else {
         let mut st = sh.st.lock().unwrap();
         let id = st.next_id;
-        st.next_id = if id >= !FILE_HOST_ID_BIT { 1 } else { id + 1 };
+        // The ids from there on are those of the host's fetches (§6.8).
+        st.next_id = if id >= FILE_HOST_FETCH_ID_BIT - 1 { 1 } else { id + 1 };
         id
     };
     let og = Outgoing::new(id, c);

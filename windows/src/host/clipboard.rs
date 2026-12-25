@@ -3,7 +3,6 @@
 //! is sent and applied, echo suppression and the privacy rules. The platform reads and writes the
 //! clipboard, and names each state of it with a marker that changes when the content does.
 
-use super::files::SessionFiles;
 use super::log;
 use crate::clipboard::{content_hash, data_hash, png_refusal, EchoGuard, LocalClip};
 use crate::lock::{Ask, Lock, Question, Sent, Watch};
@@ -106,6 +105,19 @@ pub fn secrets_gone(limit: Duration) {
     let _ = SECRETS.1.wait_timeout_while(SECRETS.0.lock().unwrap(), limit, |n| *n > 0);
 }
 
+/// Who tells the other computer about files copied here (§6.7, §6.8). Called on the clipboard's thread.
+pub trait CopiedFiles: Send + Sync {
+    /// The other computer can paste them.
+    fn announces(&self) -> bool;
+    fn announce(&self, paths: Vec<PathBuf>);
+    /// They are no longer on the clipboard.
+    fn withdraw(&self);
+    /// Clipboard sync has begun, and said so.
+    fn begin(&self) {}
+    /// Everything that was copied until now was reported.
+    fn look(&self) {}
+}
+
 /// Clipboard sync of one session.
 pub struct ClipSync {
     tx: Sender,
@@ -134,7 +146,7 @@ pub struct ClipSync {
     /// The user turned sync off meanwhile (`set_sharing`).
     off: bool,
     /// The session's files, with either direction of pasting (§6.7, §6.8) negotiated or not.
-    files: Option<Arc<SessionFiles>>,
+    files: Option<Arc<dyn CopiedFiles>>,
     /// The viewer was told about files that are still on the clipboard.
     announced: bool,
     /// Whether this computer is locked: then nothing that is copied here goes out, now or later.
@@ -226,13 +238,13 @@ impl ClipSync {
         }
     }
 
-    pub fn with_files(&mut self, files: Arc<SessionFiles>) {
+    pub fn with_files(&mut self, files: Arc<dyn CopiedFiles>) {
         self.files = Some(files);
     }
 
     /// The files, if those copied here are announced.
-    fn announces(&self) -> Option<&Arc<SessionFiles>> {
-        self.files.as_ref().filter(|f| self.to_viewer && f.announces())
+    fn announces(&self) -> Option<&Arc<dyn CopiedFiles>> {
+        self.files.as_ref().filter(|f| self.to_viewer && !self.off && f.announces())
     }
 
     fn transferred(&self, to_host: bool, image: bool, bytes: usize) {
@@ -258,7 +270,7 @@ impl ClipSync {
         let formats = CLIP_CAPS_TEXT | CLIP_CAPS_PNG | if self.privacy { CLIP_CAPS_PRIVACY } else { 0 } | if self.switch.is_some() { CLIP_CAPS_SWITCH } else { 0 };
         let _ = self.tx.send_plaintext(&HostMsg::ClipboardCaps { formats, max_bytes: CLIPBOARD_MAX_BYTES as u32 }.encode());
         if let Some(f) = &self.files {
-            f.begin(true);
+            f.begin();
         }
     }
 
@@ -283,6 +295,13 @@ impl ClipSync {
         self.guard.baseline(marker);
         self.stays_here();
         false
+    }
+
+    /// Every change until now was looked at.
+    pub fn up_to_date(&self) {
+        if let Some(f) = &self.files {
+            f.look();
+        }
     }
 
     /// Before something that can hold this thread up: until it is done, no change is noticed. None =

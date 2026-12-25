@@ -600,6 +600,8 @@ public final class FileTransferEngine: @unchecked Sendable {
         public var receive: Bool
         /// Files may go to the other side. (Whoever calls `sendItems` asks for itself.)
         public var send = true
+        /// Files that were copied here may go to the other side.
+        public var sendCopied = true
         /// Our transfer ids get bit 31 (the host).
         public var hostRole: Bool
         /// Quarantine hook (tests); nil: `Quarantine` (files through their descriptor).
@@ -1045,7 +1047,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                 return answer(kept.others(who) ? FileStatus.later : FileStatus.nothing, "", 0, 0)
             }
             // Going on is a new request, so what is allowed now counts.
-            guard config.send else {
+            guard config.send, config.sendCopied || !k.copied else {
                 answer(FileStatus.declined, "", 0, 0)
                 return kept.over(k)
             }

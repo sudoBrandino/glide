@@ -2075,6 +2075,7 @@ fn set_focus_state(hwnd: HWND, active: bool) {
     }
     STATE.with(|s| s.borrow_mut().focused = active);
     look_at_pads();
+    files::set_keyboard(active);
     if active {
         if !STATE.with(|s| s.borrow().kb_released) {
             install_hook();
@@ -3545,6 +3546,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         clipboard::WM_APP_CLIPBOARD => {
             clipboard::on_app_clipboard(hwnd);
+            LRESULT(0)
+        }
+        clipboard::WM_APP_LOOK => {
+            clipboard::on_look();
             LRESULT(0)
         }
         WM_DROPFILES => {

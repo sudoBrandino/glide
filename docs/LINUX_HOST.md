@@ -163,7 +163,8 @@ computer can be pasted on the other; **Clipboard sync** in the menu turns that o
 `--no-clipboard` for one connection. What a program copies on a computer while it is locked stays there.
 
 **Files and folders:** drag them from a file manager onto the window, or copy them and choose **Files → Send
-files copied here** in the menu. The other computer saves them. Hyprland and Sway don't pass on drags from
+files copied here** in the menu. The other computer saves them. On a Windows PC you can also paste files you
+copied here straight into any folder; clipboard sync has to be on. Hyprland and Sway don't pass on drags from
 programs that run under Xwayland: copy there instead. To get files, copy them there and press
 Ctrl+Alt+Shift+V here. They land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
 never opens them or makes them executable. Nothing is overwritten. In `~/.config/glide/config.json`, `"file_transfer": false` turns

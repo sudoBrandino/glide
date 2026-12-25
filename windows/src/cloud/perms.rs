@@ -63,6 +63,11 @@ impl Permissions {
         }
     }
 
+    /// May files copied on the viewer's computer be pasted on the host (§6.8)?
+    pub fn allows_copied_files_to_host(self) -> bool {
+        self.effective().file_clip(Flow::FromViewer)
+    }
+
     /// One line for prompts and status: what the session allows, from the host's point of view.
     pub fn describe(self) -> String {
         let p = self.effective();

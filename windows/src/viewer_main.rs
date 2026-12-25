@@ -662,7 +662,8 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         }
         // File transfer (§6): GUI viewer only (drag & drop, hotkeys, notifications).
         if store.config.file_transfer && args.bench.is_none() {
-            caps |= protocol::CAP_FILES;
+            // Files copied here paste in any folder there (§6.8).
+            caps |= protocol::CAP_FILES | protocol::CAP_VIEWER_FILE_CLIP;
             // Files copied on the Mac paste in Explorer (§6.7).
             if store.config.file_receive {
                 caps |= protocol::CAP_FILE_CLIP;

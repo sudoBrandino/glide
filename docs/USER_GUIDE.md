@@ -140,10 +140,13 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   files in Finder (Cmd+C) and press **Ctrl+Alt+Shift+V** in the viewer (Glide menu: *Files ▸
   Receive files copied on the Mac*). They land in
   `%USERPROFILE%\Downloads\Glide\`; a Windows notification opens the folder when clicked. While the
-  Mac is locked, Ctrl+Alt+Shift+V gets nothing: unlock it first.
+  Mac is locked, or clipboard sync is off in its **Settings → Sharing**, Ctrl+Alt+Shift+V gets nothing and says why.
 - **Mac → PC, into any folder:** copy files or folders in Finder (Cmd+C), then press **Ctrl+V** in
   Windows Explorer. Their contents are sent only when you paste. Needs clipboard sync on, and
   Glide 0.9.4 or later on both computers.
+- **Into any folder of a Windows PC that you control:** copy files or folders on your own computer, in
+  Explorer, Finder or a Linux file manager, then paste them there. That PC gets their names and contents only
+  when something there pastes them. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-mac-files-on-the-pc).
 - **While a computer is locked,** nothing that a program copies on it reaches the other one, neither files nor
   text or pictures, also not after unlocking. What you copy on the other computer still arrives.
 - **A Mac that controls a PC** sends and gets files too, by drag, from the Controls menu or with ⌃⌥⇧V: see

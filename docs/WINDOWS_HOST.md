@@ -433,6 +433,9 @@ a Mac.
 
 This needs Glide 0.9.7 or later on both computers. Pasting Mac files on the PC needs 0.9.8 or later.
 
+A Windows PC or a Linux computer that controls this PC can paste its files here in the same way, by the same
+rules, with Glide 0.9.9 or later on it. There, Ctrl+Alt+Shift+X cancels.
+
 ### Relative mouse
 
 Normally the PC's pointer goes where the Mac's pointer is. Games and 3D programs that turn the view

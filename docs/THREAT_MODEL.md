@@ -69,17 +69,17 @@ security step.** Decline any pairing prompt you didn't start.
   everything a viewer would, and can send the viewer hostile video, cursor images, clipboard data
   and files. If the PC is compromised, the attacker holds a paired viewer key: full control of
   the Mac. Pairing authenticates *machines*, not the person at them.
-- **Files you copied and brought along into a session.** When a Mac controls a PC, files copied on the
-  Mac can be pasted on the PC (PROTOCOL.md §6.8). A compromised PC doesn't have to wait for a paste: it
+- **Files you copied and brought along into a session.** When you control a Windows PC, files copied on
+  your own computer can be pasted on it (PROTOCOL.md §6.8). A compromised PC doesn't have to wait for a paste: it
   can read every copy that was announced to it. A copy is announced only while the session window has the
   keyboard. Files copied while another window is in front wait until you return to the session, and are
   never announced if something else was copied by then. Once a copy is announced, the PC can ask for its
   list until the clipboard changes, also while another window is in front. A copy that it has listed
   stays readable after the clipboard has changed, so that a running paste can finish. That ends with
   Cancel, when clipboard sync goes off, with the session, or once four newer copies were announced. The PC
-  can't reach anything else on the Mac. Every read is shown in the session with its size and a Cancel
-  that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on the
-  Mac before controlling a PC you don't trust.
+  can't reach anything else on your computer. Every read is shown in the session with its size and a Cancel
+  that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on
+  your computer before controlling a PC you don't trust.
 - **What a clipboard history puts back.** What is copied on a locked computer isn't sent, also not after
   unlocking (PROTOCOL.md §5). If a clipboard manager there puts such an item on the clipboard again once
   the computer is unlocked, that is a new copy, and clipboard sync sends it.

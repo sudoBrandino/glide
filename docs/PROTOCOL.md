@@ -1357,7 +1357,9 @@ over the existing encrypted record layer, only inside an authenticated session.
    `FileCaps` right after `ServerHello` (after `ClipboardCaps`, if any). The host never sends
    `0x70–0x7F` to a viewer without bit 11.
 3. The viewer sends file messages only after it received `FileCaps`, offers files only if `flags`
-   bit 0 is set, and sends `FilePull` only if bit 1 is set.
+   bit 0 is set, and sends `FilePull` only if bit 1 is set. Copied files are what is on the host's
+   clipboard: with clipboard sync turned off on the host, it leaves out bit 1 or answers `FilePull` with
+   status 1 and says so in `detail`.
 
 ### 6.2 Messages
 
@@ -1638,7 +1640,7 @@ reads. Here the controlled computer asks, so the viewer gives away less by itsel
 A host that can't put a promise on its clipboard doesn't set bit 3. The viewer then sends copied files as
 an ordinary transfer into the host's download folder when the user asks for it.
 
-**Status:** the Windows host and the Mac viewer since 0.9.8.
+**Status:** the Windows host and the Mac viewer since 0.9.8, the Windows and Linux viewers since 0.9.9.
 
 ### Reference bytes
 
@@ -1683,8 +1685,9 @@ both connections. Only the viewer asks. Without the bit it never sends `0x7E`, a
      host that is locked answers this for files that were copied on it: going on is a new request, and
      a locked host sends none of them (§6.7). A host may also answer it while it still sends something
      else, or while it is putting the last connection away.
-   - Status 1: files aren't allowed in that direction any more. Going on is a new request, so the host
-     goes by the settings and permissions of now.
+   - Status 1: files aren't allowed in that direction any more, or clipboard sync is off on the host now and
+     these were copied there. Going on is a new request, so the host goes by the settings and permissions
+     of now.
    - Any other status (11 if it isn't kept, for example after a restart): the transfer is over on both sides.
    - A position that doesn't fit the offer, or that is beyond what was sent, ends the transfer: the host
      answers with status 9, the viewer sends `FileCancel` (reason 9).
