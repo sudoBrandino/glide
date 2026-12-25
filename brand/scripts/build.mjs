@@ -805,7 +805,7 @@ function exportSocialKit() {
     ${renderBannerBg(1500, 500, 'xh', 0.72, 0.45)}
     ${lockupInline(400, 96, 1.12, { primary: dk.primary, accent: dk.accent, textFill: dk.primary })}
     <text x="402" y="276" fill="${d.text}" font-family="Plus Jakarta Sans" font-weight="700" font-size="44" letter-spacing="-1.2">
-      Control your Mac from Windows.
+      Sit at one computer. Use any other.
     </text>
     <text x="402" y="328" fill="${d.textMuted}" font-family="Inter" font-weight="400" font-size="24">
       Text stays sharp. Direct, encrypted, free and open source.
@@ -825,7 +825,7 @@ function exportSocialKit() {
       Sharp text at rest. Fast motion in flight.
     </text>
     <text x="458" y="274" fill="${d.textMuted}" font-family="Inter" font-weight="400" font-size="22">
-      Native remote desktop for your Mac, from Windows · Direct, encrypted, open source
+      One remote desktop for all your computers · Direct, encrypted, open source
     </text>
     <text x="458" y="328" fill="${dk.accentRight}" font-family="JetBrains Mono" font-weight="500" font-size="22">
       getglide.dev
@@ -840,7 +840,7 @@ function exportSocialKit() {
     ${lockupInline(112, 68, 1.02, { primary: dk.primary, accent: dk.accent, textFill: dk.primary })}
     <line x1="510" y1="68" x2="510" y2="188" stroke="#243047" stroke-width="1.5"/>
     <text x="556" y="114" fill="${d.text}" font-family="Plus Jakarta Sans" font-weight="700" font-size="34" letter-spacing="-0.8">
-      Control your Mac from Windows.
+      Sit at one computer. Use any other.
     </text>
     <text x="556" y="158" fill="${d.textMuted}" font-family="Inter" font-weight="400" font-size="21">
       Text stays sharp · Direct &amp; encrypted · Free and open source
@@ -862,7 +862,7 @@ function exportSocialKit() {
     <!-- ALL branding and text strictly inside x: 560..1990, y: 540..900, zero overlap -->
     ${lockupInline(616, 560, 1.38, { primary: dk.primary, accent: dk.accent, textFill: dk.primary })}
     <text x="620" y="766" fill="${d.text}" font-family="Plus Jakarta Sans" font-weight="700" font-size="52" letter-spacing="-1.3">
-      Control your Mac from Windows.
+      Sit at one computer. Use any other.
     </text>
     <text x="620" y="828" fill="${d.textMuted}" font-family="Inter" font-weight="400" font-size="28">
       Text stays sharp. Direct, encrypted, free and open source.
@@ -879,7 +879,7 @@ function exportSocialKit() {
     ${renderBannerBg(960, 540, 'dcs', 0.72, 0.56)}
     ${lockupInline(78, 134, 1.15, { primary: dk.primary, accent: dk.accent, textFill: dk.primary })}
     <text x="80" y="316" fill="${d.text}" font-family="Plus Jakarta Sans" font-weight="700" font-size="42" letter-spacing="-1.1">
-      Control your Mac from Windows.
+      Sit at one computer. Use any other.
     </text>
     <text x="80" y="368" fill="${d.textMuted}" font-family="Inter" font-weight="400" font-size="24">
       Text stays sharp. Direct, encrypted, free and open source.
@@ -896,7 +896,7 @@ function exportSocialKit() {
     ${renderBannerBg(680, 240, 'dcp', 0.78, 0.5)}
     ${lockupInline(204, 38, 0.78, { primary: dk.primary, accent: dk.accent, textFill: dk.primary })}
     <text x="206" y="154" fill="${d.text}" font-family="Plus Jakarta Sans" font-weight="700" font-size="24" letter-spacing="-0.5">
-      Sharp remote desktop for Mac.
+      Sit at one computer. Use any other.
     </text>
     <text x="206" y="192" fill="${dk.accentRight}" font-family="JetBrains Mono" font-weight="500" font-size="18">
       getglide.dev
@@ -921,10 +921,10 @@ function exportSocialKit() {
       Fast motion in flight.
     </text>
     <text x="80" y="420" fill="${d.textMuted}" font-family="Inter" font-weight="400" font-size="25">
-      Control your Mac from Windows, directly.
+      Sit at one computer, use any other.
     </text>
     <text x="80" y="456" fill="${d.textMuted}" font-family="Inter" font-weight="400" font-size="25">
-      Encrypted, native, free and open source.
+      Direct, encrypted, free and open source.
     </text>
 
     <text x="80" y="546" fill="${dk.accentRight}" font-family="JetBrains Mono" font-weight="500" font-size="26">
@@ -935,10 +935,10 @@ function exportSocialKit() {
     <g transform="translate(808, 108)">
       <rect width="392" height="424" rx="20" fill="#0D1320" stroke="#222E44" stroke-width="1.5"/>
 
-      <!-- Step 1: Your Mac -->
+      <!-- Step 1: The computer you use -->
       <rect x="28" y="34" width="336" height="94" rx="14" fill="#131B2B" stroke="#26334D"/>
-      <text x="52" y="75" fill="${d.text}" font-family="Plus Jakarta Sans" font-weight="600" font-size="23">Your Mac</text>
-      <text x="52" y="106" fill="${d.textMuted}" font-family="Inter" font-size="18">Native Swift · Hardware video</text>
+      <text x="52" y="75" fill="${d.text}" font-family="Plus Jakarta Sans" font-weight="600" font-size="23">There</text>
+      <text x="52" y="106" fill="${d.textMuted}" font-family="Inter" font-size="18">The computer you use</text>
 
       <!-- Connector 1 -->
       <line x1="196" y1="128" x2="196" y2="168" stroke="${dk.accent}" stroke-width="2.5" stroke-dasharray="5 5"/>
@@ -951,10 +951,10 @@ function exportSocialKit() {
       <!-- Connector 2 -->
       <line x1="196" y1="254" x2="196" y2="294" stroke="${dk.accent}" stroke-width="2.5" stroke-dasharray="5 5"/>
 
-      <!-- Step 3: Your Windows PC -->
+      <!-- Step 3: The computer you sit at -->
       <rect x="28" y="294" width="336" height="94" rx="14" fill="#131B2B" stroke="#26334D"/>
-      <text x="52" y="335" fill="${d.text}" font-family="Plus Jakarta Sans" font-weight="600" font-size="23">Your Windows PC</text>
-      <text x="52" y="366" fill="${d.textMuted}" font-family="Inter" font-size="18">Native Rust · Crisp 1:1 display</text>
+      <text x="52" y="335" fill="${d.text}" font-family="Plus Jakarta Sans" font-weight="600" font-size="23">Here</text>
+      <text x="52" y="366" fill="${d.textMuted}" font-family="Inter" font-size="18">Where you sit</text>
     </g>
   </svg>`;
   writeFile(path.join(dir, 'github-social-preview-1280x640.svg'), ghSvg);
@@ -966,14 +966,14 @@ function exportSocialKit() {
     ${lockupInline(84, 82, 1.32, { primary: dk.primary, accent: dk.accent, textFill: dk.primary })}
 
     <text x="86" y="302" fill="${d.text}" font-family="Plus Jakarta Sans" font-weight="700" font-size="56" letter-spacing="-1.6">
-      Control your Mac from Windows.
+      Sit at one computer.
     </text>
     <text x="86" y="370" fill="${d.text}" font-family="Plus Jakarta Sans" font-weight="700" font-size="56" letter-spacing="-1.6">
-      Text stays sharp.
+      Use any other.
     </text>
 
     <text x="86" y="446" fill="${d.textMuted}" font-family="Inter" font-weight="400" font-size="27">
-      Direct between your own computers. Encrypted, native, free and open source.
+      Text stays sharp. Direct, encrypted, free and open source.
     </text>
 
     <text x="86" y="538" fill="${dk.accentRight}" font-family="JetBrains Mono" font-weight="500" font-size="28">
@@ -993,7 +993,7 @@ function exportSocialKit() {
     <rect x="72" y="138" width="1456" height="656" rx="22" fill="#0B101A" fill-opacity="0.72" stroke="#222E44" stroke-width="1.5"/>
     <!-- Footer bar (32px on 1600w = 24px at 1200w) -->
     <text x="72" y="852" fill="${d.textMuted}" font-family="Inter" font-weight="400" font-size="28">
-      Control your Mac from Windows · Direct, encrypted, open source
+      Sit at one computer. Use any other. Text stays sharp.
     </text>
     <text x="1528" y="852" text-anchor="end" fill="${d.textSubtle}" font-family="JetBrains Mono" font-weight="500" font-size="26">
       github.com/sudoBrandino/glide

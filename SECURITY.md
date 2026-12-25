@@ -33,11 +33,11 @@ an upgrade:
 
 | Version | Security fixes |
 |---|---|
-| Latest minor (e.g. 0.5.x) | Yes, for everyone |
-| Previous minor (e.g. 0.4.x) | Yes, for managed (Glide Cloud) deployments; others should update |
+| Latest minor (e.g. 1.1.x) | Yes, for everyone |
+| Previous minor (e.g. 1.0.x) | Yes, for managed (Glide Cloud) deployments; others should update |
 | Older | No: update to a supported version |
 
-While the version is 0.x, a minor release may change behaviour; the
+A minor release may change behaviour; the
 [changelog](CHANGELOG.md) says what. A fix for a supported version comes with an advisory naming
 the fixed releases. The hosted Glide Cloud service always runs the latest version; the console's
 `min_app_version` setting lets an organization refuse managed sessions from apps that are too old.

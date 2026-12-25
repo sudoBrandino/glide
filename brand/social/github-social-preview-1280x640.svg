@@ -47,10 +47,10 @@
       Fast motion in flight.
     </text>
     <text x="80" y="420" fill="#9AA5B8" font-family="Inter" font-weight="400" font-size="25">
-      Control your Mac from Windows, directly.
+      Sit at one computer, use any other.
     </text>
     <text x="80" y="456" fill="#9AA5B8" font-family="Inter" font-weight="400" font-size="25">
-      Encrypted, native, free and open source.
+      Direct, encrypted, free and open source.
     </text>
 
     <text x="80" y="546" fill="#6B95FF" font-family="JetBrains Mono" font-weight="500" font-size="26">
@@ -61,10 +61,10 @@
     <g transform="translate(808, 108)">
       <rect width="392" height="424" rx="20" fill="#0D1320" stroke="#222E44" stroke-width="1.5"/>
 
-      <!-- Step 1: Your Mac -->
+      <!-- Step 1: The computer you use -->
       <rect x="28" y="34" width="336" height="94" rx="14" fill="#131B2B" stroke="#26334D"/>
-      <text x="52" y="75" fill="#F5F7FA" font-family="Plus Jakarta Sans" font-weight="600" font-size="23">Your Mac</text>
-      <text x="52" y="106" fill="#9AA5B8" font-family="Inter" font-size="18">Native Swift · Hardware video</text>
+      <text x="52" y="75" fill="#F5F7FA" font-family="Plus Jakarta Sans" font-weight="600" font-size="23">There</text>
+      <text x="52" y="106" fill="#9AA5B8" font-family="Inter" font-size="18">The computer you use</text>
 
       <!-- Connector 1 -->
       <line x1="196" y1="128" x2="196" y2="168" stroke="#4F7DFF" stroke-width="2.5" stroke-dasharray="5 5"/>
@@ -77,9 +77,9 @@
       <!-- Connector 2 -->
       <line x1="196" y1="254" x2="196" y2="294" stroke="#4F7DFF" stroke-width="2.5" stroke-dasharray="5 5"/>
 
-      <!-- Step 3: Your Windows PC -->
+      <!-- Step 3: The computer you sit at -->
       <rect x="28" y="294" width="336" height="94" rx="14" fill="#131B2B" stroke="#26334D"/>
-      <text x="52" y="335" fill="#F5F7FA" font-family="Plus Jakarta Sans" font-weight="600" font-size="23">Your Windows PC</text>
-      <text x="52" y="366" fill="#9AA5B8" font-family="Inter" font-size="18">Native Rust · Crisp 1:1 display</text>
+      <text x="52" y="335" fill="#F5F7FA" font-family="Plus Jakarta Sans" font-weight="600" font-size="23">Here</text>
+      <text x="52" y="366" fill="#9AA5B8" font-family="Inter" font-size="18">Where you sit</text>
     </g>
   </svg>

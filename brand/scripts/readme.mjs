@@ -106,13 +106,13 @@ function hero(t, small) {
     [['text', '}']],
   ];
   const code = lines.map((p, i) => codeLine(p, l + 54, top + 70 + i * 43, small ? 24 : 23, t)).join('');
-  const headline = ['Control your Mac', 'from Windows.', 'Text stays sharp.']
-    .map((line, i) => text(font.display, line, small ? 9 : 14, (small ? 178 : 222) + i * 76, small ? 70 : 66, t.text, { tracking: -0.035 }))
+  const headline = ['Sit at one computer.', 'Use any other.', 'Text stays sharp.']
+    .map((line, i) => text(font.display, line, small ? 9 : 14, (small ? 178 : 222) + i * 76, small ? 61 : 66, t.text, { tracking: -0.035 }))
     .join('');
   return svg(
     W,
     H,
-    'Glide. Control your Mac from Windows. Text stays sharp.',
+    'Glide. Sit at one computer. Use any other. Text stays sharp.',
     lockup(small ? 14 : 18, small ? 14 : 50, 62, t) + headline + ribbon(bezel, t.primary, 15) + code + ribbon(blade, t.accent, 15, 'b'),
     '@media (prefers-reduced-motion:no-preference){.b{stroke-dasharray:1 1.2;animation:d 1.1s .5s cubic-bezier(.2,.7,.2,1) backwards}}@keyframes d{from{stroke-dashoffset:1.1}to{stroke-dashoffset:0}}',
     t.page,
@@ -224,12 +224,12 @@ function lanes(t, small) {
   return svg(
     W,
     H,
-    'Screen and sound go from your Mac to your PC. Keyboard and mouse go back. Clipboard and files go both ways.',
+    'Screen and sound go from the computer you use to the one you sit at. Keyboard and mouse go back. Clipboard and files go both ways.',
     [
       ribbon(mac, t.primary, 15),
       ribbon(pc, t.accent, 15),
-      name(-1, 'Your Mac', small ? 'runs your apps' : 'where your apps run'),
-      name(1, 'Your PC', 'where you sit'),
+      name(-1, 'There', small ? 'the one you use' : 'the computer you use'),
+      name(1, 'Here', 'where you sit'),
       ...[['Screen', 'right'], ['Sound', 'right'], ['Clipboard', 'both'], ['Files', 'both'], ['Keyboard and mouse', 'left']].map(lane),
       ...foot.map((l, i) => text(font.medium, l, W / 2, (small ? 586 : 474) + i * 36, 27, t.textMuted, { anchor: 'middle' })),
     ].join(''),
@@ -266,5 +266,5 @@ for (const name of ['light', 'dark']) {
   }
 }
 write('download-windows.svg', button('Download for Windows', 'Windows 10 or 11, 64-bit', true));
-write('download-mac.svg', button('Download for Mac', 'macOS 14 or later, Apple silicon', false));
+write('download-mac.svg', button('Download for Mac', 'macOS 14 or later', false));
 console.log('Wrote README artwork to brand/readme/');

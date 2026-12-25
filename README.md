@@ -3,17 +3,18 @@
     <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/readme/hero-dark-small.svg">
     <source media="(max-width: 640px)" srcset="brand/readme/hero-light-small.svg">
     <source media="(prefers-color-scheme: dark)" srcset="brand/readme/hero-dark.svg">
-    <img src="brand/readme/hero-light.svg" width="100%" alt="Glide. Control your Mac from Windows. Text stays sharp.">
+    <img src="brand/readme/hero-light.svg" width="100%" alt="Glide. Sit at one computer. Use any other. Text stays sharp.">
   </picture>
 </p>
 
-Glide is a free, open source remote desktop. Sit at your Windows PC and use your Mac: its screen,
-sound, clipboard and files, over a direct, encrypted connection between your own two computers.
-There is no account to create and nothing to subscribe to.
+Glide is one remote desktop for all your computers. Sit at any of them and use any other, Mac,
+Windows or Linux: its screen, sound, clipboard and files, over a direct, encrypted connection between
+the two. It is free and open source, with no account to create and nothing to subscribe to.
 
 <p>
   <a href="https://getglide.dev/download/windows"><img src="brand/readme/download-windows.svg" height="60" alt="Download for Windows 10 or 11, 64-bit"></a>
-  <a href="https://getglide.dev/download/mac"><img src="brand/readme/download-mac.svg" height="60" alt="Download for Mac: macOS 14 or later, Apple silicon"></a>
+  <a href="https://getglide.dev/download/mac"><img src="brand/readme/download-mac.svg" height="60" alt="Download for Mac: macOS 14 or later"></a>
+  <a href="https://apps.microsoft.com/detail/9P877TKWC1LW"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20light.svg"><img src="https://get.microsoft.com/images/en-us%20dark.svg" height="60" alt="Get it from Microsoft"></picture></a>
 </p>
 
 [![Latest release](https://img.shields.io/github/v/release/sudoBrandino/glide?label=release&color=2450E0&labelColor=161D2B)](https://github.com/sudoBrandino/glide/releases/latest)
@@ -39,7 +40,7 @@ Video is built for movies, so it throws away three quarters of the color detail.
 notice. On code, a spreadsheet or a web page, colored letters smear.
 
 Glide does both. While the screen moves, it sends fast video. As soon as it settles, it sends the
-picture again with the full color of every pixel.
+picture again with the full color of every pixel, if [both computers can](#what-works-today).
 
 <picture>
   <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/readme/sharpness-dark-small.svg">
@@ -56,47 +57,55 @@ picture again with the full color of every pixel.
   <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/readme/lanes-dark-small.svg">
   <source media="(max-width: 640px)" srcset="brand/readme/lanes-light-small.svg">
   <source media="(prefers-color-scheme: dark)" srcset="brand/readme/lanes-dark.svg">
-  <img src="brand/readme/lanes-light.svg" width="100%" alt="Your Mac sends its screen and sound to your PC. Your PC sends keyboard and mouse back. Clipboard and files go both ways, directly over your network or Tailscale, encrypted end to end.">
+  <img src="brand/readme/lanes-light.svg" width="100%" alt="The computer you use sends its screen and sound to the one where you sit. Keyboard and mouse go back. Clipboard and files go both ways, directly over your network or Tailscale, encrypted end to end.">
 </picture>
 
-- **It feels like the PC you're sitting at.** Ctrl works as Cmd, so Ctrl+C copies. The Mac's pointer
-  is drawn as your Windows pointer, touchpads scroll smoothly, and F11 goes full screen.
-- **Things move between them.** Copy text or images on one and paste on the other. Drag files onto
-  the window to send them to the Mac; copy files in Finder and paste them in Windows Explorer. The
-  Mac's sound plays on your PC.
-- **Every display.** Switch between the Mac's monitors, or see them all at once, each in its own window. A Mac with no monitor,
-  or a laptop with its lid closed, gets a virtual one that matches yours.
-- **Private by design.** You pair the two computers once by comparing a six-digit code. After that
+- **Your hands know it already.** Between a Mac and the others, the shortcuts are translated: Ctrl+C on
+  a PC copies on the Mac, and ⌘C on the Mac copies on the PC. The other computer's pointer is drawn as
+  your own.
+- **Things move between them.** Copy text, pictures or files on one and paste them on the other, or drag
+  files onto the window. You hear what plays there. From a Mac, **Show Files** opens the other computer's
+  folders in a window.
+- **Every display.** Switch between the other computer's monitors, or see them all at once, each in its
+  own window. A PC's monitor takes the size that suits yours while you are connected. A Mac without a monitor, or a
+  laptop with its lid closed, gets a virtual one that matches yours.
+- **As if you were there.** Wake it in your own network, lock it, restart it, and hide its screen while you work.
+  Touchscreens, pens and game controllers go along, [as far as the other system takes them](#what-works-today).
+- **Private by design.** You pair two computers once by comparing a six-digit code. After that
   each only accepts the other's key. Glide has [no telemetry](docs/PRIVACY.md) and no account, and it
   looks for new versions only if you say so.
 
-Under the hood both apps are native: Swift, ScreenCaptureKit and VideoToolbox on the Mac; Rust,
-Media Foundation and Direct3D 11 on Windows. [Architecture](docs/ARCHITECTURE.md) explains the
+Under the hood the apps are native: Swift, ScreenCaptureKit and VideoToolbox on the Mac; Rust with
+Media Foundation and Direct3D 11 on Windows, and with PipeWire and Wayland on Linux. [Architecture](docs/ARCHITECTURE.md) explains the
 pipeline, and [Protocol](docs/PROTOCOL.md) specifies every byte.
 
 ## Quick start
 
 You need Glide on both computers. It takes a few minutes.
 
+1. **Install it on each.**
+   - **Mac:** download the `.dmg` from the [latest release](https://github.com/sudoBrandino/glide/releases/latest),
+     drag Glide to Applications and open it.
+   - **Windows:** get it from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), which also
+     keeps it up to date, or download the `.zip`, extract it to a folder you'll keep and run `Glide.exe`.
+   - **Linux** (preview): packages for Omarchy, Arch, Ubuntu, Debian and Fedora, [with a page of their own](docs/LINUX_HOST.md).
+2. **On the computer you want to use,** turn on **Allow this computer to be controlled** (in Settings, under
+   This Computer). A Mac then asks for two permissions: Screen Recording and Accessibility.
+3. **Start pairing there:** **Pair New Viewer…** on a Mac, **Pair a computer** on Windows and Linux.
+4. **On the computer you sit at,** add a computer. In the same network, the other one is already in the list and one click
+   fills in the form. Otherwise type its name or address, or pick it from your Tailscale devices. Then connect. If the six
+   digits match, confirm on both. A Linux PC doesn't show them: type them there.
+
 > [!IMPORTANT]
-> Glide isn't signed by Apple or Microsoft yet, so both systems warn you the first time.
-> **Mac:** open System Settings → Privacy & Security and click **Open Anyway**.
-> **Windows:** SmartScreen shows an unknown publisher; click **More info**, then **Run anyway**.
+> **Windows warns you about the `.zip`,** because it isn't signed yet: SmartScreen shows an unknown publisher. Click
+> **More info**, then **Run anyway**. The app from the Microsoft Store opens
+> without that. On a Mac, macOS only asks once whether to open an app from the internet.
 > To check a file first, compare it with `SHA256SUMS` in the release, or run
 > `gh attestation verify <file> --repo sudoBrandino/glide`.
 
-1. **On the Mac,** download the `.dmg` from the
-   [latest release](https://github.com/sudoBrandino/glide/releases/latest), drag Glide to
-   Applications and open it. In **Settings → This Computer**, turn on **Allow this computer to be
-   controlled** and grant the two permissions it asks for. Glide shows you where.
-2. **On the PC,** download the Windows `.zip`, extract it to a folder you'll keep and run
-   `Glide.exe`. Add your Mac by its address, or pick it from your Tailscale devices.
-3. **Pair them.** On the Mac click **Pair New Viewer…**, and on the PC click **Pair**. If both
-   screens show the same six digits, confirm on both.
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/readme/app-windows-dark.webp">
-  <img src="brand/readme/app-windows-light.webp" width="100%" alt="Glide on Windows, with a list of computers: three saved Macs, two office computers and one found on Tailscale. Each has a button, Connect or Pair, and a dot shows which are online.">
+  <img src="brand/readme/app-windows-light.webp" width="100%" alt="Glide on Windows, with a list of computers: Macs, Windows PCs and a Linux PC. Each has a button, Connect or Pair, and a dot shows which are online.">
 </picture>
 <sub>Glide on Windows, with sample computers.</sub>
 
@@ -122,26 +131,39 @@ The scripts check the download against the release's checksums. Read
 
 </details>
 
+From 1.0 on, the Mac app and the Windows `.zip` can install later versions themselves, if you say yes when Glide asks.
 The [install guide](docs/INSTALL.md) covers firewalls, updating, uninstalling and troubleshooting.
 
 ## What works today
 
-Glide is young. Its author uses it every day on one pair of computers, an Apple silicon Mac and a
-PC with an NVIDIA GPU. It works well there and has had little testing elsewhere.
+Glide is young, also at 1.0. Its author uses it every day on an Apple silicon Mac and a PC with an NVIDIA graphics
+card. It works well there and has had little testing elsewhere. Much in 1.0 is new, and what hasn't been tried on real
+computers yet says so here. Left: where you sit. Top: what you use.
 
-| | Status | Needs |
-|---|---|---|
-| **Control a Mac from Windows** | Works | Mac: macOS 14 or later, Apple silicon or (from 0.9.9) Intel<br>PC: Windows 10 or 11 (x64). A GPU that decodes HEVC and Microsoft's HEVC Video Extensions make the picture sharper; up to version 0.9.8 Glide needs both |
-| **Full-color sharp text** | Works | A Mac with Apple silicon, a recent NVIDIA or Intel GPU in the PC, and Microsoft's HEVC Video Extensions. Otherwise Glide sends the fast video only |
-| **Mac without a monitor** | Works, new | Passes its self-test on real hardware; still being checked in everyday sessions |
-| **Control a PC from a Mac** | Preview | Picture, sound, keyboard, mouse, clipboard and files. Full-color sharp text after version 0.9.8, if the PC has an NVIDIA graphics card. Tested on one Mac and one PC. [Details](docs/WINDOWS_HOST.md) |
-| **Control a Linux PC** | Early preview | [Omarchy](https://omarchy.org), or GNOME and KDE Plasma. From 1.0 on, the release has packages for Arch, Ubuntu, Debian and Fedora. So far tried only in virtual machines. [Details](docs/LINUX_HOST.md) |
-| **Away from home** | With [Tailscale](docs/TAILSCALE.md), or new: [your own small server](meet/README.md) | Glide finds your Tailscale devices by itself. The server only introduces your computers, and carries encrypted data where they can't connect directly. There is no public one. Not yet tried between real home networks |
+| | A Mac | A Windows PC | A Linux PC |
+|---|---|---|---|
+| **At a Mac** | New: not yet tried with two real Macs | Works. Newer than the other way round, tried with one Mac and one PC | Preview, tried with Linux in a virtual machine |
+| **At a Windows PC** | Works, in daily use | New: not yet tried with two real PCs | Preview, not yet tried |
+| **At a Linux PC** | Preview, tried with Linux in a virtual machine | Preview, not yet tried | Preview, not yet tried |
 
-Intel Macs are new in 0.9.9. No real one with a graphics encoder has been tried yet, only GitHub's virtual ones.
-[What they can do](docs/INSTALL.md#before-you-start).
+| | Status |
+|---|---|
+| **Full-color sharp text** | The computer you use must send it: a Mac with Apple silicon, or a PC with an NVIDIA graphics card. Yours must show it: most Macs with Apple silicon, or a PC with a recent NVIDIA or Intel graphics card and Microsoft's HEVC Video Extensions. Otherwise you get the fast video only |
+| **A Mac without a monitor** | Works, and is new: it passes its self-test on real hardware and is still being checked in everyday use |
+| **A PC without a graphics card** | New: it can be used, and can show other computers. The processor makes the picture, so a large display is less smooth |
+| **Every display at once** | New. Not yet tried with several real monitors, and [not on every Linux desktop](docs/USER_GUIDE.md#every-display-at-once) |
+| **Away from home** | With [Tailscale](docs/TAILSCALE.md), or new: [a small server of your own](meet/README.md). It only introduces your computers, and carries encrypted data where they can't connect directly. **Glide doesn't offer a public one.** Not yet tried between real home networks |
+| **Microphone** | New: programs on a Linux computer can use yours. Macs and Windows PCs can't take one yet |
+| **Game controllers, touch and pen** | New, not yet tried with real devices. A Mac takes pens, and touch as a mouse, but no controllers. A Windows PC takes controllers only if the ViGEmBus driver is already there. [All the details](docs/USER_GUIDE.md#game-controllers-touch-and-pen) |
+| **Hiding the screen** | New. Not on GNOME or KDE Plasma. [What it can't hide](docs/USER_GUIDE.md#hide-the-screen) |
+| **Administrator prompts and sign-in screens on Windows** | Not yet. Glide says when the PC shows one, and somebody there has to answer it |
+| **iPhone and iPad** | An app is in testing. It can't be downloaded yet |
 
-Not supported: Linux as the computer you sit at, phones and tablets, and more than one viewer at a time.
+**What you need:** a Mac with macOS 14 or later (Intel Macs are new and [can do a little less](docs/INSTALL.md#before-you-start)),
+Windows 10 or 11 (64-bit), or Linux with [Omarchy, GNOME or KDE Plasma](docs/LINUX_HOST.md). On Windows, a graphics
+card that decodes HEVC and Microsoft's HEVC Video Extensions make the picture better, but Glide works without.
+
+Not supported: Android, and more than one viewer at a time.
 
 The [roadmap](docs/ROADMAP.md) lists every feature and what's next, and the
 [changelog](CHANGELOG.md) says what changed in each release.
@@ -156,8 +178,8 @@ Glide does one job. If you need more than that, one of these may suit you better
 | Price | Free | Free on Windows; the Mac app is a one-time purchase[^jump-price] | Free for personal use; paid plans add features[^parsec-price] | Free; paid self-hosted plans[^rd-price] |
 | Account | None | Required[^jump-start] | Required[^parsec-account] | Needed to connect through its public server[^rd-login] |
 | Full color (4:4:4) from a Mac | Yes, once the picture settles | Yes[^jump-codec] | No, Windows hosts only[^parsec-444] | Has a 4:4:4 setting, off by default[^rd-444] |
-| Over the internet without a VPN | With your own server | Yes[^jump-net] | Yes[^parsec-net] | Yes[^rd-net] |
-| Phones and tablets | No | Yes[^jump-price] | Android[^parsec-444] | Yes[^rd-net] |
+| Over the internet without a VPN | Only with a server of your own | Yes[^jump-net] | Yes[^parsec-net] | Yes[^rd-net] |
+| Phones and tablets | Not yet: iPhone and iPad are in testing | Yes[^jump-price] | Android[^parsec-444] | Yes[^rd-net] |
 
 <sub>From each project's own pages, read on 22 December 2026. Something out of date? <a href="https://github.com/sudoBrandino/glide/issues/new/choose">Tell us</a>.</sub>
 
@@ -179,7 +201,7 @@ Glide does one job. If you need more than that, one of these may suit you better
 ## Questions
 
 <details>
-<summary><b>Is it safe to leave my Mac open to remote control?</b></summary>
+<summary><b>Is it safe to leave my computer open to remote control?</b></summary>
 <br>
 
 Control is off until you turn it on. Then only computers you've paired can connect: pairing needs
@@ -191,12 +213,11 @@ network you trust, on Tailscale or behind your own [meeting point](meet/README.m
 </details>
 
 <details>
-<summary><b>Why does Windows or macOS warn me about it?</b></summary>
+<summary><b>Why does Windows warn me about it?</b></summary>
 <br>
 
-The releases aren't code-signed by a certificate those systems know. The Mac app carries the
-project's own certificate and isn't notarized by Apple; the Windows files are unsigned. Each release
-says so at the top of its notes. Every file is built from this repository by GitHub Actions and has a
+The Windows files outside the Microsoft Store aren't code-signed; the Store signs what it delivers. The Mac app is
+signed with an Apple Developer ID and notarized by Apple, so macOS opens it. Every file is built from this repository by GitHub Actions and has a
 build attestation you can check. See the [code signing policy](docs/CODE_SIGNING.md).
 
 </details>
@@ -205,10 +226,10 @@ build attestation you can check. See the [code signing policy](docs/CODE_SIGNING
 <summary><b>The picture looks soft. Why?</b></summary>
 <br>
 
-Usually the Mac's resolution doesn't match your monitor's, so the picture is scaled. Pick **Crisp** or
-**Retina** under the Mac's display mode in the Glide menu. If text is sharp in black and white but
-smeared in color, your PC doesn't decode full-color HEVC: its GPU can't, or Microsoft's HEVC Video
-Extensions are missing (**Settings → Picture and sound** says so).
+Usually the other computer's resolution doesn't match your monitor's, so the picture is scaled. On a Mac you
+use, pick **Crisp** or **Retina** under its display mode in the Glide menu. If text is sharp in black and white
+but smeared in color, one of the two computers can't do [full color](#what-works-today). On a Windows PC,
+**Settings → Picture and sound** says whether only Microsoft's HEVC Video Extensions are missing.
 [Troubleshooting](docs/USER_GUIDE.md#troubleshooting) has the steps for 1440p and 4K monitors.
 
 </details>
@@ -228,8 +249,9 @@ hardware. [Latency](docs/LATENCY.md) has the method and all the numbers.
 <summary><b>Do I need Tailscale?</b></summary>
 <br>
 
-No. On the same network, add the Mac by its address. Tailscale is the easy way to reach it from
-somewhere else, and Glide lists your Tailscale devices if it's installed.
+No. In the same network, computers that wait to be paired show up by themselves. Tailscale is the easy way to reach one
+from somewhere else, and Glide lists your Tailscale devices if it's installed. The other way is
+[a small server of your own](meet/README.md): Glide doesn't run one for you.
 
 </details>
 
@@ -237,10 +259,10 @@ somewhere else, and Glide lists your Tailscale devices if it's installed.
 <summary><b>Which ports does it use?</b></summary>
 <br>
 
-The Mac listens on port 7420, TCP and UDP. Video uses UDP and falls back to TCP if UDP is blocked. If
-only the Mac can reach the PC, the Mac can
-[open the connection instead](docs/USER_GUIDE.md#network-model). A PC you control from a Mac listens
-on port 7421: TCP only in 0.9.7, and video over UDP too from 0.9.8 on.
+A computer that may be controlled listens on one port, TCP and UDP: 7420 on a Mac, 7421 on Windows, 7422 on
+Linux. You don't have to type it: Glide finds the right one. Video uses UDP and falls back to TCP if UDP is
+blocked. If only a Mac can reach your PC, and not the other way round, the Mac can
+[open the connection instead](docs/USER_GUIDE.md#network-model).
 
 </details>
 
@@ -252,7 +274,7 @@ on port 7421: TCP only in 0.9.7, and video over UDP too from 0.9.8 on.
 | [User guide](docs/USER_GUIDE.md): features, settings, troubleshooting | [Protocol](docs/PROTOCOL.md) and [threat model](docs/THREAT_MODEL.md) |
 | [Tailscale](docs/TAILSCALE.md) | [Latency](docs/LATENCY.md): measurements and method |
 | [Displays](docs/DISPLAY_MANAGEMENT.md) and the [virtual display](docs/VIRTUAL_DISPLAY.md) | [Building from source](docs/BUILDING.md) |
-| Control [a PC from a Mac](docs/WINDOWS_HOST.md) or [a Linux PC](docs/LINUX_HOST.md) (previews) | [Windows app reference](windows/README.md) |
+| Using [a Windows PC from a Mac](docs/WINDOWS_HOST.md), and [Linux](docs/LINUX_HOST.md) (preview) | [Windows app reference](windows/README.md) |
 | [Security keys](docs/SECURITY_KEYS.md) (experimental) | [Roadmap](docs/ROADMAP.md) |
 | [For organizations](docs/DEPLOYMENT.md): MDM, Intune, Group Policy | [Brand guide](brand/BRAND_GUIDE.md) |
 
@@ -269,15 +291,15 @@ author doesn't have. Start with [CONTRIBUTING.md](CONTRIBUTING.md); everyone tak
 
 ## Signing and privacy
 
-The Windows files are unsigned today, and the Mac app isn't notarized by Apple. Every download is
+The Mac app is signed with an Apple Developer ID and notarized by Apple. The Windows files are unsigned today (the Microsoft Store signs its own). Every download is
 built from this repository by GitHub Actions, listed in the release's `SHA256SUMS` and covered by a
 build attestation you can check. [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md) says how releases are
 built, who approves them and how to verify a file.
 
 **Privacy:** this program will not transfer any information to other networked systems unless
 specifically requested by the user or the person installing or operating it. In normal use Glide
-talks only to the computers you pair; an organization's administrator can turn on managed mode,
-which also talks to Glide Cloud. Details: [`docs/PRIVACY.md`](docs/PRIVACY.md).
+talks only to the computers you pair. If you ask for it, it also uses a server of your own and looks for new versions
+on GitHub. An organization's administrator can turn on managed mode, which talks to Glide Cloud. Details: [`docs/PRIVACY.md`](docs/PRIVACY.md).
 
 ## License
 

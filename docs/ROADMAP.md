@@ -28,7 +28,12 @@
 | Security v2: Noise XX, key pinning, pairing with a code confirmed on both screens | done (PROTOCOL.md §1–2) |
 | Virtual display matching the viewer (pixels and refresh rate) on a headless Mac (or beside your monitors, opt-in); physical displays never mirrored | done (needs a live-session check on real hardware) |
 | Video over encrypted UDP on direct connections, falling back to TCP | done in 0.9 (§9; forward error correction later) |
-| Self-hosted rendezvous or relay for NAT traversal (managed mode already relays through Glide Cloud) | planned |
+| From anywhere through a small server of your own ([meet/](../meet/README.md)), which introduces the computers and relays where they can't connect directly | built, not yet tried between real home networks. No public server |
+| Any computer to any other: Mac, Windows and Linux, each as host and viewer | built; [which pairs were tried](../README.md#what-works-today) |
+| Computers that wait to be paired show up in the same network | built, not yet tried between two real computers |
+| Every display at once, each in its own window | built, not yet tried with several real monitors |
+| Administrator prompts and sign-in screens of a Windows PC | in progress ([design](design/SECURE_DESKTOP.md)) |
+| iPhone and iPad app | in testing |
 
 ## Security v2 (done)
 
@@ -127,10 +132,11 @@ Next:
   real PC. GNOME, KDE and a PC without a monitor follow ([design](design/FITTED_SCREEN.md))
 - [x] **UDP video transport**, because TCP head-of-line blocking hurts on loss: NACK, pacing and rate
   control shipped in 0.9; FEC may follow. [Design](design/UDP_VIDEO.md), PROTOCOL.md §9
-- [x] Multi-monitor support and a display picker (PROTOCOL.md §3.5; one display at a time, no spanning)
+- [x] Multi-monitor support and a display picker (PROTOCOL.md §3.5), and every display at once, each in its own window
 - [ ] Glass-to-glass latency measurement on the real LAN
 - [x] Clipboard: delayed-render virtual files on Windows paste (Explorer Ctrl+V of Mac files, PROTOCOL.md §6.7)
-- [ ] Clipboard: paste PC files in Finder; big clipboard images could reuse the chunked file path so
+- [x] Clipboard: paste PC files in Finder (macOS 15 or later)
+- [ ] Clipboard: big clipboard images could reuse the chunked file path so
   they don't stall video
 - [x] Send files and folders to the Mac from either the tray or the Glide menu
 - [x] Windows Connections: multi-word search and a favorites filter

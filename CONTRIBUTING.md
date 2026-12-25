@@ -13,23 +13,23 @@ problems privately, as described in [SECURITY.md](SECURITY.md), not in a public 
 
 | Path | What |
 |---|---|
-| `mac/` | The Mac app, Glide (host and viewer in one process): a Swift package with `GlideCore` (protocol, crypto, logic), `glide-host` (the app's executable; viewer code in `Viewer/`), `glide-probe` and `glide-selftest` |
-| `windows/` | The viewer: a Rust crate. Everything outside `src/win/` is platform-independent and unit-tested |
+| `mac/` | Glide for the Mac (host and viewer in one process): a Swift package with `GlideCore` (protocol, crypto, logic), `glide-host` (the app's executable; viewer code in `Viewer/`), `glide-probe` and `glide-selftest` |
+| `windows/` | Glide for Windows and Linux (host and viewer): a Rust crate. Everything outside `src/win/` and `src/linux/` is platform-independent and unit-tested |
 | `docs/PROTOCOL.md` | The wire protocol. It is **normative**: the code follows the document |
 | `docs/*.json` | Test vectors that both implementations are checked against |
 | `tools/` | The Python reference implementation and vector generator, a mock host, and packaging scripts |
 
 ## Setup
 
-- **Host:** macOS 14 or later, with Swift 6 from Xcode or the Command Line Tools.
-- **Viewer:** Rust. With rustup, `windows/rust-toolchain.toml` picks the version CI uses and its
+- **Mac app:** macOS 14 or later, with Swift 6 from Xcode or the Command Line Tools.
+- **Windows and Linux app:** Rust. With rustup, `windows/rust-toolchain.toml` picks the version CI uses and its
   Windows target; without it, use the current stable. To cross-compile from macOS or Linux you also need MinGW-w64
   (`brew install mingw-w64`, or `apt install gcc-mingw-w64-x86-64`) and the Rust target
   `x86_64-pc-windows-gnu`.
 - **Vector checks:** Python 3 with the pinned dependencies:
   `pip install --require-hashes -r tools/requirements.txt`.
 
-You can work on the viewer without a Mac: `tools/mock_host.py` plays the host's side of the
+You can work on the Windows and Linux app without a Mac: `tools/mock_host.py` plays the host's side of the
 protocol (see [`windows/README.md`](windows/README.md)).
 
 ## Checks to run before a pull request
@@ -47,17 +47,17 @@ never runs the installer, `launchctl` or `--selftest-ui`. `tools/pr-map.sh` prin
 your branch (diffstat by area, sensitive paths touched) to paste into the pull request.
 
 ```sh
-# 1. Host: release build. With only the Command Line Tools installed, the native build system
+# 1. Mac app: release build. With only the Command Line Tools installed, the native build system
 #    is required; with Xcode, plain `swift build -c release` also works.
 cd mac && swift build -c release --build-system native
 
-# 2. Host: protocol self-test against the vectors (run from mac/)
+# 2. Mac app: protocol self-test against the vectors (run from mac/)
 .build/release/glide-selftest ../docs/test-vectors.json
 
-# 3. Viewer: unit tests (they run on macOS, Linux and Windows)
+# 3. Windows and Linux app: unit tests (they run on macOS, Linux and Windows)
 cd ../windows && cargo test
 
-# 4. Viewer: Windows build
+# 4. Windows app: build
 cargo build --target x86_64-pc-windows-gnu
 
 # 5. Test vectors: the Python reference must reproduce the committed files (run from the repo root)
@@ -66,8 +66,8 @@ python3 tools/gen_vectors.py /tmp/glide-vectors.json && cmp /tmp/glide-vectors.j
 python3 tools/gen_vectors.py --check docs/test-vectors-rust.json
 ```
 
-The host has no XCTest target, because XCTest is not available with the Command Line Tools alone.
-Host tests live in the `glide-selftest` executable; add yours there.
+The Mac app has no XCTest target, because XCTest is not available with the Command Line Tools alone.
+Its tests live in the `glide-selftest` executable; add yours there.
 
 ## Protocol changes
 
