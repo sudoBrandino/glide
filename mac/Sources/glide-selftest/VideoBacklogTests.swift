@@ -78,13 +78,18 @@ func videoBacklogTests() {
     c.start(100)
     var t = 100.0
     ok = true
-    while t < 104 { t += 0.5; ok = abs(c.tick(t) - (t - 100)) < 1e-9 && ok }
+    while t < 104 { t += 0.5; ok = abs(c.tick(t, received: nil) - (t - 100)) < 1e-9 && ok }
     check(ok, "the host's silence counts from the start")
     t += 20
-    check(c.tick(t) < 5, "20 s in which this app stood still don't")
+    check(c.tick(t, received: 20) < 5 && !c.gone, "20 s in which this app stood still don't")
     c.heard(t)
-    check(abs(c.tick(t + 0.5) - 0.5) < 1e-9, "an answer ends it")
+    check(abs(c.tick(t + 0.5, received: 0) - 0.5) < 1e-9, "an answer ends it")
     var quiet = 0.0
-    for i in 2 ... 20 { quiet = c.tick(t + Double(i) * 0.5) }
-    check(abs(quiet - 10) < 1e-9, "a host that is gone is noticed in time")
+    for i in 2 ... 14 { quiet = c.tick(t + Double(i) * 0.5, received: Double(i - 1) * 0.5) }
+    check(abs(quiet - 7) < 1e-9 && c.gone, "a host that is gone is noticed in time")
+    c.start(t)
+    for i in 1 ... 40 { quiet = c.tick(t + Double(i) * 0.5, received: 0.1) }
+    check(abs(quiet - 20) < 1e-9 && !c.gone, "one whose video still arrives isn't gone")
+    _ = c.tick(t + 20.5, received: 0.1)
+    check(c.gone, "unless it doesn't answer at all")
 }

@@ -45,6 +45,7 @@ use super::fit::task::{FitTask, Step};
 use super::fit::ViewerScreen;
 use super::gate::{Allows, Gate};
 use super::input::PxRect;
+use super::lines::{Learned, Line};
 use super::log;
 use super::microphone::Microphone;
 use super::pads::{PadDesk, SessionPads};
@@ -63,8 +64,9 @@ use crate::cloud::audit::AuditQueue;
 use crate::net::{Closed, Sender};
 use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, FolderMsg, HostMsg, HostType, MacDisplay, Mode, Rect, VideoConfig, CAP_AUDIO_OPUS, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_DISPLAYS, CAP_HEVC_444, CAP_MICROPHONE, CAP_POINTER_INPUT, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP, PROTOCOL_VERSION};
 use crate::streams::CAP_STREAMS;
+use crate::udp::TcpLine;
 use crate::util::now_us;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -396,7 +398,9 @@ const DISPLAYS_EVERY: Duration = Duration::from_secs(1);
 const SWITCH_TRIES: u32 = 4;
 /// Capture that couldn't start is tried again after this long, or as soon as the desktop is back.
 const CAPTURE_RETRY: Duration = Duration::from_millis(500);
-/// A bitrate for the UDP path that needs a new encoder waits until the last one is this old, and
+/// Before the picture's size is known, bits/s: more than any mode asks for.
+const MOST_BPS: u64 = 200_000_000;
+/// A bitrate for the line that needs a new encoder waits until the last one is this old, and
 /// has to differ by a quarter.
 const BITRATE_REBUILD: Duration = Duration::from_secs(3);
 /// An encoder that fails again this soon is broken.
@@ -501,6 +505,11 @@ struct VideoOut {
     stream: u8,
     q: Option<mpsc::Sender<Vec<u8>>>,
     queued: Arc<AtomicUsize>,
+    /// Bytes of the messages that wait.
+    waiting: Arc<AtomicU64>,
+    /// The end of each message on the connection, and its size, until it is confirmed.
+    left: Arc<Mutex<VecDeque<(u64, u64)>>>,
+    tx: Sender,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -508,17 +517,27 @@ impl VideoOut {
     fn start(tx: Sender, stream: u8) -> VideoOut {
         let (q, rx) = mpsc::channel::<Vec<u8>>();
         let queued = Arc::new(AtomicUsize::new(0));
-        let n = queued.clone();
+        let waiting = Arc::new(AtomicU64::new(0));
+        let left = Arc::new(Mutex::new(VecDeque::new()));
+        let (n, bytes, out, ends) = (queued.clone(), waiting.clone(), tx.clone(), left.clone());
         let thread = thread::spawn(move || {
             for pt in rx {
+                let size = pt.len() as u64;
+                ends.lock().unwrap().push_back((u64::MAX, size));
+                bytes.fetch_sub(size, Ordering::SeqCst);
                 let r = tx.send_plaintext(&pt);
+                let sent = tx.under_way().map(|(sent, _)| sent);
+                let mut e = ends.lock().unwrap();
+                e.pop_back();
+                e.extend(sent.map(|sent| (sent, size)));
+                drop(e);
                 n.fetch_sub(1, Ordering::SeqCst);
                 if r.is_err() && tx.is_closed() {
                     break; // the write failed: the connection is shut down, the loop sees it
                 }
             }
         });
-        VideoOut { stream, q: Some(q), queued, thread: Some(thread) }
+        VideoOut { stream, q: Some(q), queued, waiting, left, tx: out, thread: Some(thread) }
     }
 
     /// Queues an encoded message. False = the sender thread is gone (connection closed).
@@ -529,12 +548,34 @@ impl VideoOut {
     /// The same for a message that never goes in a `StreamData`.
     fn send_plain(&self, pt: Vec<u8>) -> bool {
         let Some(q) = &self.q else { return false };
+        let n = pt.len() as u64;
         self.queued.fetch_add(1, Ordering::SeqCst);
+        self.waiting.fetch_add(n, Ordering::SeqCst);
         if q.send(pt).is_err() {
             self.queued.fetch_sub(1, Ordering::SeqCst);
+            self.waiting.fetch_sub(n, Ordering::SeqCst);
             return false;
         }
         true
+    }
+
+    /// Bytes given to the connection so far, and those that haven't arrived. None = the system
+    /// doesn't say.
+    fn under_way(&self) -> Option<(u64, u64)> {
+        let (sent, left) = self.tx.under_way()?;
+        let waiting = self.waiting.load(Ordering::SeqCst);
+        Some((sent + waiting, left + waiting))
+    }
+
+    /// Bytes of this stream's messages that haven't arrived, without what else is on its way (a
+    /// file). None = the system doesn't say.
+    fn unconfirmed(&self) -> Option<u64> {
+        let (sent, left) = self.tx.under_way()?;
+        let mut ends = self.left.lock().unwrap();
+        while ends.front().is_some_and(|e| e.0 <= sent - left) {
+            ends.pop_front();
+        }
+        Some(self.waiting.load(Ordering::SeqCst) + ends.iter().map(|e| e.1).sum::<u64>())
     }
 
     /// The sender is behind: don't encode new frames now.
@@ -581,7 +622,7 @@ fn clamp_fps(fps: u8) -> u32 {
 /// Runs the session until the viewer leaves or `stop` is set (also by whoever finds the viewer no
 /// longer authorized).
 pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
-    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, viewer_key, grant, audit, away, .. } = a;
+    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, viewer_key, grant, audit, away, rtt, .. } = a;
     if hello.files_only {
         return log(&format!("session {id}: it is only for files and gets no screen")); // `run_files` is for these
     }
@@ -713,9 +754,19 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         Err(e) => return log(&format!("session {id}: cursor: {e}")),
     };
 
-    let udp = SessionUdp::new(id.to_string(), &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp, away);
+    // What the last session showed about this line.
+    let place = Line::of(viewer_key, &stream);
+    let learned = place.and_then(|p| p.recall(rtt));
+    if let Some(l) = &learned {
+        let carries = l.known.capacity.map_or("not slow".into(), |c| format!("{:.1} Mbps", c / 1e6));
+        log(&format!("session {id}: this line is known: {carries}, {} UDP path(s) failed", l.failures));
+    }
+    let udp = SessionUdp::new(id.to_string(), &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp, away, learned.map_or(0, |l| l.failures));
     let mut v = Video::<P>::new(id.to_string(), 0, VideoOut::start(tx.clone(), 0), control.clone(), cfg, base, udp, gate.clone(), streams.clone());
     (v.can_sharpen, v.sent_mode) = (can_sharpen, mode);
+    v.place = place;
+    v.line = TcpLine::new(MOST_BPS, learned.map(|l| l.known), 0);
+    v.line.rate.round_trip(rtt);
     v.files = files.clone();
     v.tell_server = tell_server;
     v.tell_app = tell_app;
@@ -1280,8 +1331,16 @@ struct Video<P: Platform> {
     failing: Option<Instant>,
     /// What the other streams leave of the bitrate: halved this many times.
     step: u32,
-    /// The UDP path had to lower its bitrate, to this many bits/s.
-    cut_to: Option<u64>,
+    /// What the TCP connection carries, while it carries the video.
+    line: TcpLine,
+    /// The bitrate now, bits/s. `cut`: the line doesn't carry more.
+    rate: u64,
+    cut: bool,
+    /// Where what the line showed is kept, and when it was last.
+    place: Option<Line>,
+    kept: Instant,
+    /// The UDP path works, and waits for what is still on its way on TCP.
+    path_waits: Option<Instant>,
     /// A picture has been waiting for the network or the encoder since then.
     waiting: Option<Instant>,
     out: VideoOut,
@@ -1369,7 +1428,12 @@ impl<P: Platform> Video<P> {
             tell_config: false,
             failing: None,
             step: 0,
-            cut_to: None,
+            line: TcpLine::new(MOST_BPS, None, 0),
+            rate: MOST_BPS,
+            cut: false,
+            place: None,
+            kept: Instant::now(),
+            path_waits: None,
             waiting: None,
             out,
             control,
@@ -1660,7 +1724,10 @@ impl<P: Platform> Video<P> {
 
     /// The sender is behind: don't encode new frames now.
     fn busy(&self) -> bool {
-        if self.udp.on() { self.udp.backed_up() } else { self.out.busy() }
+        if self.udp.on() {
+            return self.udp.backed_up();
+        }
+        self.out.busy() || self.out.unconfirmed().is_some_and(|left| self.line.backed_up(left))
     }
 
     fn need_keyframe(&mut self) {
@@ -1668,7 +1735,7 @@ impl<P: Platform> Video<P> {
         self.control.request_keyframe();
     }
 
-    /// The bitrate without the UDP path's limit.
+    /// The bitrate without the line's limit.
     fn kbps(&self) -> u32 {
         Limit { fps: 0, step: self.step }.kbps(self.full_kbps)
     }
@@ -1683,10 +1750,53 @@ impl<P: Platform> Video<P> {
         let l = s.share.limit(self.stream, fps);
         if l.step != self.step {
             self.step = l.step;
-            let kbps = self.udp.set_ceiling(self.full_bps()).map_or(self.kbps(), |bps| (bps / 1000) as u32);
-            self.set_bitrate(kbps);
+            self.follow_ceiling();
         }
         l.fps
+    }
+
+    /// The bitrate without the line's limit has changed, or what carries the video.
+    fn follow_ceiling(&mut self) {
+        let full = self.full_bps();
+        let bps = self.udp.set_ceiling(full).unwrap_or_else(|| {
+            self.line.rate.set_ceiling(full);
+            self.line.rate.bitrate()
+        });
+        self.follow_line(bps);
+    }
+
+    fn follow_line(&mut self, bps: u64) {
+        self.rate = bps;
+        self.cut = if self.udp.on() { self.udp.limited() } else { self.line.rate.limited() };
+        self.set_bitrate((bps / 1000) as u32);
+    }
+
+    /// Looks at how fast the TCP connection takes the video, and keeps what is known of the line.
+    fn check_line(&mut self) {
+        if !self.udp.on() {
+            if let Some((sent, left)) = self.out.under_way() {
+                if self.line.look(now_us(), sent, left) {
+                    self.follow_line(self.line.rate.bitrate());
+                }
+            }
+        }
+        if let Some(p) = self.place.filter(|_| self.kept.elapsed() >= Duration::from_secs(1)) {
+            self.kept = Instant::now();
+            let known = self.udp.known().unwrap_or(self.line.rate.known());
+            p.remember(Learned { known, failures: self.udp.failures() });
+        }
+    }
+
+    /// The viewer learns on TCP that the video moves to the path: only after what is still on its way
+    /// there. Until then the video may as well stay.
+    fn may_move(&mut self) -> bool {
+        let since = *self.path_waits.get_or_insert_with(Instant::now);
+        let left = self.out.under_way().map_or(0, |(_, left)| left);
+        let may = left < 32 << 10 || since.elapsed() >= Duration::from_secs(2);
+        if may {
+            self.path_waits = None;
+        }
+        may
     }
 
     /// Tells the others how this stream gets on: `sent` = a picture was encoded in this time, None =
@@ -1695,7 +1805,7 @@ impl<P: Platform> Video<P> {
         let Some(s) = &self.streams else { return };
         let now = Instant::now();
         let waited = self.waiting.take().map(|t| now.duration_since(t));
-        let cut = self.udp.on() && self.cut_to.is_some_and(|b| b * 10 < self.full_bps() * 6);
+        let cut = self.cut && self.rate * 10 < self.full_bps() * 6;
         s.share.note(self.stream, sent.map(|t| cut || t > period || waited.is_some_and(|w| w > period / 2)), now);
     }
 
@@ -1716,34 +1826,35 @@ impl<P: Platform> Video<P> {
                 Todo::Tell(m) => {
                     self.out.send(m);
                 }
-                Todo::Down(m) => {
+                Todo::Down(m, known) => {
                     self.out.send(m);
                     self.send_config();
                     self.need_keyframe();
-                    self.set_bitrate(self.kbps());
-                    self.cut_to = None;
+                    let sent = self.out.under_way().map_or(0, |(sent, _)| sent);
+                    self.line = TcpLine::new(self.full_bps(), Some(known), sent);
+                    self.follow_ceiling();
                 }
-                Todo::Bitrate(bps) => {
-                    let before = self.cut_to.unwrap_or(self.full_bps());
-                    self.cut_to = Some(bps).filter(|b| *b < before);
-                    self.set_bitrate((bps / 1000) as u32);
-                }
+                Todo::Bitrate(bps) => self.follow_line(bps),
                 // Unless one was made in the meantime.
                 Todo::Keyframe if self.udp.keyframe_unsent() => {}
                 Todo::Keyframe => self.need_keyframe(),
             }
         }
         // Not before there is a picture to send: only then is the bitrate known.
-        if self.udp.ready() && self.params.is_some() {
-            if let Some(m) = self.udp.begin(self.full_bps()) {
+        if self.udp.ready() && self.params.is_some() && self.may_move() {
+            if let Some(m) = self.udp.begin(self.full_bps(), Some(self.line.rate.known_elsewhere())) {
+                self.follow_ceiling();
                 self.send_config();
                 self.out.send(m);
                 self.need_keyframe();
             }
         }
+        self.check_line();
         if let Some(p) = self.params {
             let want = self.path_kbps.unwrap_or(self.full_kbps);
-            if want.abs_diff(p.kbps) > p.kbps / 4 && self.built.elapsed() >= BITRATE_REBUILD {
+            // At the start it rises fast.
+            let wait = if want / 2 >= p.kbps { BITRATE_REBUILD / 6 } else { BITRATE_REBUILD };
+            if want.abs_diff(p.kbps) > p.kbps / 4 && self.built.elapsed() >= wait {
                 self.control.reconfig.store(true, Ordering::SeqCst);
             }
         }
@@ -1758,6 +1869,9 @@ impl<P: Platform> Video<P> {
     fn set_bitrate(&mut self, kbps: u32) {
         if self.pipe.as_mut().is_some_and(|p| p.set_bitrate(kbps)) {
             self.path_kbps = None;
+            if let Some(p) = &mut self.params {
+                p.kbps = self.full_kbps;
+            }
         } else {
             self.path_kbps = Some(kbps).filter(|k| *k < self.full_kbps);
         }
@@ -1936,8 +2050,7 @@ impl<P: Platform> Video<P> {
             && self.control.keyframe_req.load(Ordering::SeqCst) <= self.keyframe_acked
             && !self.busy()
             && self.out.queued.load(Ordering::SeqCst) == 0;
-        let path = self.cut_to.map_or(u32::MAX, |bps| (bps / 1000) as u32);
-        let limit = size_limit(self.kbps().min(path).min(self.path_kbps.unwrap_or(u32::MAX)));
+        let limit = size_limit(self.kbps().min((self.rate / 1000) as u32));
         let Some(p) = self.pipe.as_mut() else { return };
         if !self.hybrid.pending() {
             if !settled || !self.hybrid.wanted(now) {
@@ -2028,7 +2141,9 @@ impl<P: Platform> Video<P> {
         let bitrate = self.control.bitrate.load(Ordering::SeqCst);
         let size = |codec| encode_size(nw, o.rect.height() as u32, view_w, codec);
         let full = |codec, mode| if bitrate == 0 { default_bitrate_kbps(size(codec).0, size(codec).1, fps, codec, mode) } else { bitrate };
-        let limit = self.path_kbps.filter(|_| self.udp.on() || self.step > 0).unwrap_or(u32::MAX);
+        // The first one starts at what the line is known to take: its first picture is a big one.
+        let first = (self.full_kbps == 0).then(|| (self.line.rate.bitrate() / 1000) as u32);
+        let limit = self.path_kbps.or(first).unwrap_or(u32::MAX);
         let params = |codec, mode| EncodeParams { width: size(codec).0, height: size(codec).1, codec, kbps: full(codec, mode).min(limit), fps, mode };
         let mut want = params(codec_for(mode, self.codec), mode);
         if self.params == Some(want) {
@@ -2057,11 +2172,7 @@ impl<P: Platform> Video<P> {
         self.built = Instant::now();
         self.full_kbps = full(used, mode);
         self.hybrid.reset((width, height));
-        if let Some(bps) = self.udp.set_ceiling(self.full_bps()) {
-            self.set_bitrate((bps / 1000) as u32);
-        } else if self.step > 0 {
-            self.set_bitrate(self.kbps());
-        }
+        self.follow_ceiling();
         if let Some(s) = &self.streams {
             s.share.set(self.stream, width, height, fps);
         }
@@ -2087,7 +2198,7 @@ impl<P: Platform> Video<P> {
         // Its frames are a new epoch, which starts with a keyframe (§9.6). Last, because they may
         // be there before anything else that goes on TCP.
         if new && self.udp.on() {
-            if let Some(m) = self.udp.begin(self.full_bps()) {
+            if let Some(m) = self.udp.begin(self.full_bps(), None) {
                 self.out.send(m);
             }
             self.await_keyframe = true;
@@ -2661,6 +2772,7 @@ pub(crate) mod tests {
                 hello,
                 paired_now: false,
                 conn_id: 1,
+                rtt: 1000,
                 grant,
                 audit,
                 away: None,
@@ -5222,7 +5334,7 @@ pub(crate) mod tests {
         receiver.join().unwrap();
     }
 
-    /// Reports a queue on the path until the encoder's bitrate falls.
+    /// Reports that half of it is lost until the encoder's bitrate falls. Returns all bitrates.
     fn congested(live: bool) -> Vec<u32> {
         use crate::udp::{crypto, wire::*};
         let desk = Fake::default();
@@ -5250,12 +5362,16 @@ pub(crate) mod tests {
             seq += 1;
         };
         let start = Instant::now();
-        let first = desk.desk().configured.len();
         let mut buf = [0; 1453];
         loop {
-            let done = { let d = desk.desk(); !d.bitrates.is_empty() || d.configured.len() > first.max(1) };
-            if done {
-                break;
+            let all: Vec<u32> = {
+                let d = desk.desk();
+                if live { d.bitrates.clone() } else { d.configured.iter().map(|p| p.kbps).collect() }
+            };
+            if all.last().zip(all.iter().max()).is_some_and(|(last, most)| *last < most / 4 * 3) {
+                v.stop.store(true, Ordering::SeqCst);
+                v.join();
+                return all;
             }
             assert!(start.elapsed() < Duration::from_secs(12), "the bitrate never fell");
             us += 1;
@@ -5269,24 +5385,16 @@ pub(crate) mod tests {
                 _ => {}
             }
             if let Some((epoch, next)) = next {
-                say(Payload::Feedback(Feedback { epoch, next, highest: replay.highest, packets, bytes: 0, delay: 40_000, resync_after: u32::MAX, nacks: vec![] }));
+                say(Payload::Feedback(Feedback { epoch, next, highest: replay.highest, packets: packets / 2, bytes: packets * 600, delay: 0, resync_after: u32::MAX, nacks: vec![] }));
             }
         }
-        v.stop.store(true, Ordering::SeqCst);
-        v.join();
-        let d = desk.desk();
-        let full = d.configured[0].kbps;
-        assert!(d.configured.iter().all(|p| p.kbps <= full));
-        [vec![full], d.bitrates.clone(), d.configured[1..].iter().map(|p| p.kbps).collect()].concat()
     }
 
     #[test]
     fn the_encoder_follows_the_udp_path_s_bitrate() {
-        let r = congested(true);
-        assert_eq!(r[1], (f64::from(r[0]) * 0.8) as u32, "{r:?}");
+        congested(true);
         // One that can't is built again, once the difference is worth it.
-        let r = congested(false);
-        assert!(r[1] < r[0] * 3 / 4, "{r:?}");
+        congested(false);
     }
 
     /// PROTOCOL.md §3.11: who updates this Glide, a viewer's request, and what comes back.

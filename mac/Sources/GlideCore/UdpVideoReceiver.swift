@@ -13,7 +13,10 @@ struct UdpFrameStream {
 
     static func rtt(_ srtt: UInt64?) -> UInt64 { srtt ?? 40_000 }
     static func silence(_ srtt: UInt64?) -> UInt64 { max(rtt(srtt), 5000) }
-    static func deadline(_ srtt: UInt64?) -> UInt64 { min(max(4 * rtt(srtt) + 20_000, 40_000), 250_000) }
+    static func deadline(_ srtt: UInt64?) -> UInt64 { 
+        // Far away, a repair takes a round trip and more.
+        min(max(4 * rtt(srtt) + 20_000, 40_000), min(max(rtt(srtt) * 3 / 2 + 40_000, 250_000), 800_000))
+    }
 
     /// A run of missing fragments. A keyframe that is still coming has just one (its rest), so
     /// looking for gaps needn't go through all of it.
@@ -321,6 +324,10 @@ public final class UdpVideoReceiver {
     }
 
     public var srttUs: UInt64? { srtt }
+    /// When something of the host's last arrived, or the path began.
+    public var heardUs: UInt64 { lastRx }
+    /// How long a keyframe is waited for: far away it is asked for, sent and repaired in several round trips.
+    private var keyframePatience: UInt64 { 2 * Self.second + min(5 * (srtt ?? 0), 2 * Self.second) }
 
     private func send(_ p: UdpPayload) {
         guard txSeq != .max else { return }
@@ -369,7 +376,9 @@ public final class UdpVideoReceiver {
         let waiting = early
         early = waiting.filter { $0.f.epoch > e }
         earlyCount = early.reduce(0) { $0 + $1.f.data.count }
-        for (at, f) in waiting where f.epoch == e { insert(f, at) }
+        // As if it came now: the host sends only so much before it hears from the viewer, so the rest of a
+        // keyframe couldn't come yet, and that is no reason to give it up.
+        for (_, f) in waiting where f.epoch == e { insert(f, now) }
         tick(nowUs: now)
         return false
     }
@@ -430,7 +439,7 @@ public final class UdpVideoReceiver {
         if active { stream.expire(now, srtt: srtt) }
         if txSeq == .max { fail(UdpPathMessage.closeProtocol) }
         else if now >= lastRx + 3 * Self.second { fail(UdpPathMessage.closeSilent) }
-        else if let t = stream.waitingSince, now >= t + 2 * Self.second { fail(UdpPathMessage.closeNoResync) }
+        else if let t = stream.waitingSince, now >= t + keyframePatience { fail(UdpPathMessage.closeNoResync) }
     }
 
     /// When `tick` has something to do.
@@ -442,7 +451,7 @@ public final class UdpVideoReceiver {
             let urgent = reportedResync != stream.resyncAfter ? now : stream.nackTime(srtt: srtt)
             at = min(at, feedbackAt + (dirty ? 10_000 : 250_000), max(urgent, feedbackAt + 2000))
             if let t = stream.expiresAt(srtt: srtt) { at = min(at, t) }
-            if let t = stream.waitingSince { at = min(at, t + 2 * Self.second) }
+            if let t = stream.waitingSince { at = min(at, t + keyframePatience) }
         }
         return max(at, now)
     }

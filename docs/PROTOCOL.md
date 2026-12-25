@@ -2856,7 +2856,8 @@ Each frame is cut into fragments, one per datagram:
 - Fragments of an epoch other than the current one are dropped, and so are fragments below the
   viewer's `next_seq` (they still count in `rx_packets`). Fragments of a later epoch the viewer
   hasn't seen `VideoPath` for yet may arrive first, because UDP can beat the TCP record: the viewer
-  buffers them (at most 4 MiB, at most 1 s) and replays them when that `VideoPath` arrives.
+  buffers them (at most 4 MiB, at most 1 s) and replays them when that `VideoPath` arrives, as if they arrived
+  then: without `Feedback` the host sends no more than a window (§9.8), so no clock runs before.
 - A viewer buffers at most **64 MiB** (counted by `msg_len`) of incomplete or undelivered messages
   and at most 512 messages ahead of `next_seq`. Past either limit it abandons (below) the oldest.
 - **Abandoning.** Each undelivered message has a **deadline clock**. It starts at the earliest of:
@@ -2866,16 +2867,17 @@ Each frame is cut into fragments, one per datagram:
   silence is withdrawn when a fragment of the message with bit2 clear arrives with an index above
   every index received for it before: its first pass is still under way, and a later silence starts
   the clock again. Retransmissions (bit2 set) never withdraw it. The message is abandoned when it's
-  still incomplete `clamp(4 · srtt + 20 ms, 40 ms, 250 ms)` after its clock started; abandoning is
-  final. A viewer judges this when its timers run: datagrams it read before then count as in time,
+  still incomplete `clamp(4 · srtt + 20 ms, 40 ms, most)` after its clock started, with
+  `most = clamp(1.5 · srtt + 40 ms, 250 ms, 800 ms)`: far away, a repair takes a round trip and more.
+  Abandoning is final. A viewer judges this when its timers run: datagrams it read before then count as in time,
   since it has no arrival timestamps (so a fragment read just past a deadline may still complete
   its message). So a large keyframe sent at the pace rate is never abandoned for being large, nor for one
   gap in arrivals while it is still coming. `srtt` is the viewer's smoothed RTT from its probes,
   40 ms until it has one (for every rule in this section).
 - An abandoned message is skipped. If it was **independent** (bit3), delivery simply continues.
   Otherwise, the viewer delivers nothing more of the epoch until a resync point (bit1) is complete,
-  and asks for one through `Feedback.resync_after` (§9.4). A viewer that has waited 2 s for a resync
-  point sends `UdpClose(epoch, 2)` (§9.7).
+  and asks for one through `Feedback.resync_after` (§9.4). A viewer that has waited
+  `2 s + min(5 · srtt, 2 s)` for a resync point sends `UdpClose(epoch, 2)` (§9.7).
 - **Host retransmission buffer.** The host keeps each message's fragments until `Feedback`
   acknowledges it (`next_seq` past it), and at most 1 s after its last fragment was first sent (so a
   large message paced out slowly still gets its full second of repair) or 32 MiB in all, the oldest
@@ -2935,7 +2937,8 @@ The viewer reports what it has with `Feedback`:
   value until a resync point above it is delivered, then sends `0xFFFFFFFF`.
 - **Tail probe.** While the host's newest message is unacknowledged, it resends that message's
   last fragment `max(2 · srtt, 20 ms)` after the last one was sent, then at doubling intervals up
-  to 250 ms. If the whole message was lost, the probe tells the viewer it exists.
+  to 250 ms (100 ms while the line stands still, §9.8). If the whole message was lost, the probe tells the
+  viewer it exists.
 - **RTT.** Each side measures RTT from `ProbeAck`s of its own probes and keeps
   `srtt = 7/8 · srtt + 1/8 · sample` (the first sample sets it). Once the path is up, each side
   sends a `Probe` every 1 s.
@@ -2976,16 +2979,19 @@ carries video starts a new **epoch**:
 
 The host moves the video back to TCP (§9.6), dropping the path, when any of these happens:
 - it has authenticated nothing from the viewer for **3 s**;
-- `Feedback` shows that none of the last 50 datagrams it sent more than `max(2 · srtt, 300 ms)`
-  ago arrived (all their `seq`s are above the latest `highest_rx`); datagrams sent more recently
-  don't count, since no `Feedback` could report them yet;
+- `Feedback` shows that none of the last 20 datagrams it sent more than `max(2 · srtt, 300 ms)` ago
+  arrived (all their `seq`s are above the latest `highest_rx`), and `highest_rx` hasn't moved for as long
+  either; datagrams sent more recently don't count, since no `Feedback` could report them yet. Once the
+  viewer has had a fragment on this path, it is `max(4 · srtt, 1 s)`: a line that stands still for a moment
+  (Wi-Fi, mobile data and VPNs do) is no failed path. TCP stands still there, too, and needs longer to
+  recover;
 - loss stays above 20% for 2 s while the rate controller is at its floor;
 - it gets `UdpClose` from the viewer, whatever its reason (a receiver treats a reason it doesn't
   know as a close; senders use only 1–3);
 - its send `seq` would wrap.
 
 The viewer sends `UdpClose(epoch, reason)` on TCP and stops expecting UDP video when it has
-authenticated nothing for 3 s (reason 1), has waited 2 s for a resync point (reason 2), or sees a
+authenticated nothing for 3 s (reason 1), has waited too long for a resync point (§9.3, reason 2), or sees a
 protocol error (reason 3). It keeps the path's state until `VideoPath(0)` arrives, which the host
 sends at once on `UdpClose`. Once the viewer has sent `UdpClose`, any `VideoPath(0)` ends the path,
 whatever its epoch: the host's own fallback may cross the close. For a path that hasn't carried an
@@ -2994,7 +3000,13 @@ ignores `UdpClose`, so a close that crosses the end of a path can't start an exc
 
 After a fallback, or a path that never came up, the host may retry with a **new offer** (fresh
 `conn_id` and keys, both sides probe again, §9.1) after 10 s, then 30 s, then 90 s. After the third
-retry the session stays on TCP.
+retry the session stays on TCP. Paths that failed in the viewer's last session over the same line count, too
+(§9.8): the first offer then waits as well. After a path that carried the video for 2 minutes the count
+starts again.
+
+A viewer counts everything of the host's that arrives, TCP bytes and authentic datagrams, as a sign of life:
+on a slow line a `Pong` can wait behind the video. The iPhone, iPad and Mac viewers end the session after 6 s
+in which nothing arrives, or 20 s without a `Pong`; the Windows and Linux viewers after 15 s without a byte on TCP.
 
 When the TCP session ends, the path ends with it. Both sides forget the keys and `conn_id`.
 
@@ -3002,32 +3014,63 @@ When the TCP session ends, the path ends with it. Both sides forget the keys and
 
 The viewer's rules don't depend on this section; it describes what Glide's host does.
 
-- **Pacing.** The host releases fragments through a token bucket at
-  `pace = clamp(4 × bitrate, 8 Mbps, 1 Gbps)`, where `bitrate` is the encoder's current target,
-  with a burst of 64 KiB. A 1.5 MB keyframe at 4K's auto bitrate (about 200 Mbps) leaves in about
-  15 ms, at a steady rate instead of as one burst that overflows a switch or Wi-Fi buffer.
-- **Backpressure.** The host skips encoding a new frame (as it does for a slow TCP connection)
-  while more than 50 ms of data at the pace rate, or more than 2 MiB, waits in the pacer.
-- **Rate control** (every processed `Feedback`). Loss and queueing delay are judged over the
-  shortest recent window that spans at least 200 ms and holds at least 100 sent datagrams; at low
-  rates it widens up to 2 s, and a 2 s window is judged however few datagrams it holds (so the
-  bitrate can recover from the floor, and the floor's loss can be measured at all). A window
-  holding fewer than 20 datagrams (an idle screen's keepalives) never lowers the bitrate and doesn't
-  count toward the floor-loss fallback (§9.7); it can still count toward an increase:
-  - *Congestion:* `queue_delay_us` is over 25 ms, or loss is over 5% by more than two standard
-    deviations of the window's `n` sent datagrams: `lost > 0.05 · n + 2 · √(0.0475 · n)` (10 of
-    100, 64 of 1000). A few percent of random loss, which NACKs repair, is not congestion: in a
-    small window it crosses 5% by chance, and judged as congestion it would ratchet the bitrate down
-    with no clean second to win it back.
-  - *Decrease:* on congestion, set `bitrate = max(0.8 × bitrate, floor)`, at most once per
-    `max(2 · srtt, 100 ms)`. The next window starts at the decrease, so the loss behind one decrease
-    never causes another (a light stream's 2 s window would otherwise be judged again at every
-    `Feedback`).
-  - *Increase:* when no window shows congestion and queueing delay stays under 8 ms for a whole
-    second, add 5% of the ceiling, up to the ceiling.
-  - `floor` = 2 Mbps. `ceiling` = the bitrate the session would use on TCP (auto or the viewer's
-    `SetMode` bitrate). Loss counts each datagram once, whether or not it was a retransmission.
-  - A `SetMode` or a new capture sets `bitrate = min(bitrate, new ceiling)`.
+A host starts carefully, finds out within a few round trips what the line carries, and stays just below
+that. The rules are the same for video on UDP and on TCP, and in both hosts: `Rate` in
+`windows/src/udp/rate.rs` and `LineRate` in `mac/Sources/GlideCore/LineRate.swift`.
+`docs/rate-vectors.json` holds recorded lines, and what both have to make of every look at them.
+
+- **What is measured.** On UDP, every processed `Feedback`: the bytes sent up to `highest_rx`,
+  `rx_bytes`, how long ago `highest_rx` was sent (if it was a new fragment) and `queue_delay_us`. On
+  TCP, at most every 5 ms, how many bytes the viewer's system has acknowledged, and how long that took.
+  `base` is the shortest round trip of the last 10 to 20 s, the handshake's included; the *queue* is what
+  a round trip takes longer than that (and 12 ms, 10 ms on TCP), or `queue_delay_us` if that is more.
+- **Window.** At most so many bytes are under way at a time. On an unknown line it starts at 32 KiB, and
+  doubles with every round trip in which at least a third of it was used and no queue came up. Until the
+  line turns out slow, `bitrate = window / (base + 20 ms)`. So a line at home reaches the ceiling in
+  about 0.1 s, and a slow one never gets seconds of video at once.
+- **A slow line.** A queue over 25 ms (60 ms on TCP) is measured: what arrives in the next 100 ms or
+  more is what the line carries, `capacity`. Then `bitrate = 0.85 × capacity`, and the window becomes
+  `capacity × (base + 30 ms)`, half of that while a queue is being measured. A queue that stays between
+  8 ms (30 ms on TCP) and that counts after 400 ms. Time in which nothing arrives at all for over 30 ms and
+  a round trip doesn't count: Wi-Fi stands still at times and isn't slow. If four decreases in a row
+  leave the queue as long as it was, it isn't Glide's, and `base` is measured again.
+- **Loss** (UDP) is judged over the shortest recent window that spans at least 200 ms and holds at least
+  100 sent datagrams; at low rates it widens up to 2 s, and a 2 s window is judged however few datagrams
+  it holds. A window holding fewer than 20 datagrams (an idle screen's keepalives) never lowers the
+  bitrate and doesn't count toward the floor-loss fallback (§9.7). Loss is congestion when it is over 5%
+  by more than two standard deviations of the window's `n` sent datagrams:
+  `lost > 0.05 · n + 2 · √(0.0475 · n)` (10 of 100, 64 of 1000). A few percent of random loss, which NACKs
+  repair, is not congestion. If it is, `capacity` is what arrived, and at most 0.94 × `bitrate`. This
+  needs no known queue. Loss counts each datagram once, whether or not it was a retransmission.
+- **Back up.** While no queue shows and the window is used, the bitrate rises by 5% every 200 ms (or round
+  trip, if that is longer): in the first 5 s after a decrease up to 0.9 × `capacity`, then beyond it. At 1.3 ×
+  `capacity` or the ceiling the line counts as unknown again, and the window doubles as at the start.
+- `floor` = 1 Mbps, or the ceiling if that is lower. `ceiling` = auto or the viewer's `SetMode` bitrate.
+  With a new one, `bitrate = min(bitrate, new ceiling)`.
+- **What is known already.** Video that moves between TCP and UDP goes on at the bitrate it had. For 10
+  minutes a host also remembers, in memory only, what a line carried and how many UDP paths failed on it,
+  for the same viewer key between the same two addresses. A viewer that connects again starts there,
+  unless the new connection's round trip is very different.
+- **The move to UDP** waits until less than 32 KiB of what went on TCP is under way, or 2 s: `VideoPath`
+  would arrive late behind it.
+- **Pacing.** The host releases fragments through a token bucket with a burst of 64 KiB, at
+  `clamp(4 × bitrate, 8 Mbps, 1 Gbps)`, or on a slow line at `max(1.1 × capacity, 1.25 × bitrate, 1 Mbps)`:
+  faster, they would only wait in the line's queue, in front of `Pong` and everything else. A 1.5 MB
+  keyframe at 4K's auto bitrate (about 200 Mbps) leaves in about 15 ms, at a steady rate instead of as one
+  burst that overflows a switch or Wi-Fi buffer.
+- **Backpressure.** The host skips encoding a new frame while more than 50 ms of data at the pace rate, or
+  more than 2 MiB, waits in the pacer; on TCP, while the window is full.
+- **Old frames.** If the bitrate falls and what waits would take over 300 ms at the new pace, the frames of
+  which nothing was sent yet are dropped, and the next one is a resync point.
+- **Lost altogether.** If nothing that is under way passes for `2 · base + 300 ms`, it counts as lost, and
+  the window halves. If it was 20 datagrams or more, the line stands still: frames of which nothing was sent
+  yet are dropped, none is encoded until `highest_rx` moves, and the next one is a resync point. So the
+  viewer gets the newest picture then, not all that were made in between. Meanwhile the tail probe (§9.4)
+  goes out at least every 100 ms, so that the host soon learns when the line goes on.
+- **Lost in a pause.** If `highest_rx` moves for the first time in `srtt + 150 ms` or more, and 20 or more
+  of the datagrams it passed are missing, the line stood still and lost them. That says nothing about what it
+  carries: loss is measured anew from there. If no frames were encoded meanwhile, the messages from before are
+  not repaired any more.
 
 ### 9.9 Local switches
 

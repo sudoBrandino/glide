@@ -185,8 +185,10 @@ impl Receiver {
                     self.early.push_back((t, buf));
                     continue;
                 }
+                // As if it came now: the host sends only so much before it hears from the viewer, so the rest
+                // of a keyframe couldn't come yet, and that is no reason to give it up.
                 if f.epoch == self.epoch {
-                    self.fragment(f, t);
+                    self.fragment(f, now);
                 }
             }
             self.early_bytes -= buf.len();
@@ -271,6 +273,11 @@ impl Receiver {
         }
     }
 
+    /// Far away a keyframe is asked for, sent and repaired in several round trips.
+    fn keyframe_patience(&self) -> u64 {
+        2 * SECOND + (5 * self.srtt.unwrap_or(0)).min(2 * SECOND)
+    }
+
     fn check_timeout(&mut self, now: u64) {
         if self.failed {
             return;
@@ -282,7 +289,7 @@ impl Receiver {
             self.fail(3);
         } else if now.saturating_sub(self.last_rx) >= 3 * SECOND {
             self.fail(1);
-        } else if self.stream.waiting_since.is_some_and(|t| now.saturating_sub(t) >= 2 * SECOND) {
+        } else if self.stream.waiting_since.is_some_and(|t| now.saturating_sub(t) >= self.keyframe_patience()) {
             self.fail(2);
         }
     }
@@ -304,7 +311,7 @@ impl Receiver {
                 at = at.min(t);
             }
             if let Some(t) = self.stream.waiting_since {
-                at = at.min(t + 2 * SECOND);
+                at = at.min(t + self.keyframe_patience());
             }
         }
         at.saturating_sub(now).div_ceil(1000) as u32

@@ -67,11 +67,18 @@ final class StreamGate: @unchecked Sendable {
     /// How long the host hasn't answered. Kept on the network queue, where the Pongs arrive: neither a
     /// busy main thread (menu tracking, a modal sheet) nor a pause of that queue looks like silence.
     private var clock = SilenceClock()
-    private var quiet = 0.0
+    private var quiet = 0.0, over = false
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     func pongReceived() { lock.withLock { clock.heard(now) } }
     /// Every `SilenceClock.every` seconds, on the network queue.
-    func tick() { lock.withLock { quiet = clock.tick(now) } }
+    func tick(received: TimeInterval?) {
+        lock.withLock {
+            quiet = clock.tick(now, received: received)
+            over = clock.gone
+        }
+    }
+    /// At the last `tick`, the host was gone.
+    var isGone: Bool { lock.withLock { over } }
     /// Seconds without an answer at the last `tick`.
     var silence: TimeInterval { lock.withLock { quiet } }
 
@@ -2442,8 +2449,11 @@ final class ViewerSession: NSObject, KeySink {
         let t = Timer(timeInterval: SilenceClock.every, repeats: true) { [weak self] _ in
             guard let self, self.phase == .streaming else { return }
             let gate = self.main.feed?.gate, silence = gate?.silence ?? 0
-            self.net.async { gate?.tick() }
-            if silence > ConnectionSilence.dead {
+            // On a slow line the answers wait behind the video: what arrives is a sign of life, too.
+            self.net.async { [udp = self.main.feed?.udp, ch = self.channel] in
+                gate?.tick(received: [ch?.secondsSinceLastReceive, udp?.secondsSinceLastReceive].compactMap { $0 }.min())
+            }
+            if gate?.isGone == true {
                 self.failed(self.generation, "Connection to \(self.label) timed out", retryAfter: nil)
                 return
             }

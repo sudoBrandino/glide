@@ -196,7 +196,7 @@ private let hasMetal = SharpCanvas() != nil
             let m = r.messages[i]
             i = i + 1 < r.messages.count ? i + 1 : 2  // from the keyframe again
             onNet { self.feed(m, d) }
-            if step % 30 == 0 { onNet { gate.tick(); quiet = max(quiet, gate.silence) } }
+            if step % 30 == 0 { onNet { gate.tick(received: nil); quiet = max(quiet, gate.silence) } }
             if step % 60 == 30 { onNet { gate.pongReceived() } }
             step += 1
             try await Task.sleep(for: .milliseconds(16))

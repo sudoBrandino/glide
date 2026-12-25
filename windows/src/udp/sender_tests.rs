@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 const MS: u64 = 1000;
 const NONE: u32 = u32::MAX;
+const SECOND: u64 = 1000 * MS;
 
 /// The same in the whole test, with keys of its own in each run.
 fn offer() -> Offer {
@@ -339,19 +340,31 @@ fn paces_and_says_when_it_is_backed_up() {
     assert!(s.backed_up() && s.keyframe_unsent());
     let mut bytes = 0;
     for ms in 0..200 {
+        // Without word of what arrives, only a little is under way.
+        if ms == 10 {
+            assert!((32_000..34_000).contains(&bytes), "{bytes}");
+        }
+        if ms >= 10 {
+            let f = v.feedback(0, NONE, &[]);
+            hear(&mut s, f, home(), t + ms * MS);
+        }
         let o = s.poll(t + ms * MS);
+        v.fragments(&o);
         bytes += o.datagrams.iter().map(|d| d.0.len()).sum::<usize>();
         for p in v.probes(&o, home()) {
             let a = v.ack(p);
             hear(&mut s, a, home(), t + ms * MS);
         }
     }
-    let want = 65536 + 995_000;
+    let want = 65536 + 945_000;
     assert!(bytes.abs_diff(want) < want / 20, "{bytes}");
     let mut now = t + 200 * MS;
     let mut polls = 0;
     while s.keyframe_unsent() {
-        s.poll(now);
+        let o = s.poll(now);
+        v.fragments(&o);
+        let f = v.feedback(0, NONE, &[]);
+        hear(&mut s, f, home(), now);
         now = s.next_wake(now);
         polls += 1;
         assert!(polls < 5000);
@@ -362,7 +375,7 @@ fn paces_and_says_when_it_is_backed_up() {
     let (mut s, mut v) = streaming(2_000_000, t);
     s.enqueue(vec![1; 1151 * 60], false, false);
     let o = s.poll(t);
-    assert!((50..60).contains(&v.fragments(&o).len()));
+    assert_eq!(v.fragments(&o).len(), 28);
     let f = v.feedback(0, NONE, &[(0, 0, 1), (0, 59, 1)]); // the second was never sent
     hear(&mut s, f, home(), t + 3000);
     let o = s.poll(t + 6000);
@@ -513,4 +526,145 @@ fn the_real_receiver_gets_lost_frames_repaired() {
         assert!(r.shown.windows(2).all(|w| w[0] < w[1]), "in order");
         assert!(sent > 0 && r.keyframes <= 2, "{loss}: {sent} resent, {} keyframes", r.keyframes);
     }
+}
+
+/// Datagrams that leave at 3 a ms, with a report every 10 ms. From `t` on none arrives any more. Returns
+/// how long until the sender gives up, and when a keyframe was asked for.
+fn into_nothing(s: &mut Sender, v: &mut Viewer, t: u64) -> (u64, Vec<u64>) {
+    let mut asked = Vec::new();
+    for ms in 1..3000 {
+        let now = t + ms * MS;
+        for _ in 0..3 {
+            if !s.backed_up() {
+                s.enqueue(vec![5; 1151], false, false);
+            }
+        }
+        if ms % 10 == 0 {
+            let d = v.feedback(0, NONE, &[]);
+            hear(s, d, home(), now);
+        }
+        for e in s.poll(now).events {
+            match e {
+                Event::Failed { why, .. } => {
+                    assert!(why.contains("none of the last 20"), "{why}");
+                    return (ms, asked);
+                }
+                Event::Resync => asked.push(ms),
+                _ => {}
+            }
+        }
+    }
+    panic!("goes on");
+}
+
+#[test]
+fn a_path_that_worked_gets_more_time() {
+    let (mut s, mut v) = streaming(50_000_000, SECOND);
+    let (new, _) = into_nothing(&mut s, &mut v, SECOND);
+    assert!((300..=400).contains(&new), "nothing ever arrived: {new} ms");
+
+    let (mut s, mut v) = streaming(50_000_000, SECOND);
+    s.enqueue(vec![5; 1151], true, false);
+    assert_eq!(v.fragments(&s.poll(SECOND + MS)).len(), 1);
+    let d = v.feedback(1, NONE, &[]);
+    hear(&mut s, d, home(), SECOND + 3 * MS);
+    let (worked, asked) = into_nothing(&mut s, &mut v, SECOND + 3 * MS);
+    assert!((1000..=1100).contains(&worked), "a picture had arrived: {worked} ms");
+    assert!(asked.len() == 1 && (300..=320).contains(&asked[0]), "{asked:?}");
+}
+
+#[test]
+fn nothing_new_is_made_while_the_line_stands_still() {
+    let (mut s, mut v) = streaming(50_000_000, SECOND);
+    let mut now = SECOND;
+    // One that gets lost is no reason to wait.
+    s.enqueue(vec![5; 100], true, false);
+    s.poll(now);
+    for _ in 0..500 {
+        now += MS;
+        s.poll(now);
+        assert!(!s.backed_up());
+    }
+    // A good number of them is.
+    for _ in 0..30 {
+        s.enqueue(vec![5; 1100], false, false);
+    }
+    v.fragments(&s.poll(now));
+    v.highest -= 25;
+    let d = v.feedback(1, NONE, &[]);
+    hear(&mut s, d, home(), now);
+    now += 290 * MS;
+    s.poll(now);
+    assert!(!s.backed_up());
+    now += 30 * MS;
+    s.poll(now);
+    assert!(s.backed_up());
+    // Word of one that was given up is word all the same.
+    v.highest += 1;
+    let d = v.feedback(1, NONE, &[]);
+    hear(&mut s, d, home(), now);
+    assert!(!s.backed_up());
+    assert_eq!((s.stats.stills, s.stats.longest_still), (1, 320 * MS));
+}
+
+#[test]
+fn what_a_pause_lost_neither_lowers_the_bitrate_nor_is_repaired() {
+    struct Run {
+        s: Sender,
+        v: Viewer,
+        now: u64,
+        /// What the viewer had.
+        packets: u32,
+        keyframes: usize,
+        /// When the newest frame's last part left again in the pause.
+        again: Vec<u64>,
+        least: u64,
+    }
+    impl Run {
+        fn report(&mut self, highest: u64, nacks: &[Range]) {
+            let f = Feedback { epoch: 1, next: 0, highest, packets: self.packets, bytes: self.packets * 1200, delay: 0, resync_after: NONE, nacks: nacks.to_vec() };
+            let d = self.v.seal(&Payload::Feedback(f));
+            hear(&mut self.s, d, home(), self.now);
+        }
+        /// For `ms`: 5 datagrams a ms, which arrive or don't, and a report every 10 ms.
+        fn go(&mut self, ms: u64, arrive: bool) {
+            let had = self.v.highest;
+            for i in 1..=ms {
+                self.now += MS;
+                for k in 0..5 {
+                    if !self.s.backed_up() {
+                        self.s.enqueue(vec![5; 1151], arrive && i == 1 && k == 0, false);
+                    }
+                }
+                let o = self.s.poll(self.now);
+                self.keyframes += o.events.iter().filter(|e| **e == Event::Resync).count();
+                let parts = self.v.fragments(&o);
+                if self.s.backed_up() && parts.iter().any(|p| p.2) {
+                    self.again.push(self.now);
+                }
+                if arrive {
+                    self.packets += o.datagrams.len() as u32;
+                }
+                if i % 10 == 0 {
+                    self.report(if arrive { self.v.highest } else { had }, &[]);
+                }
+                self.least = self.least.min(self.s.rate.bitrate());
+            }
+        }
+    }
+    let (s, v) = streaming(50_000_000, SECOND);
+    let mut r = Run { s, packets: v.highest as u32 + 1, v, now: SECOND, keyframes: 0, again: vec![], least: u64::MAX };
+    r.go(500, true);
+    r.go(700, false);
+    let gaps: Vec<_> = r.again.windows(2).map(|w| w[1] - w[0]).collect();
+    assert!(gaps.len() >= 2 && gaps.iter().all(|&g| g <= 101 * MS), "{gaps:?}");
+    // The last one arrives, and nothing before it.
+    let (bitrate, resent) = (r.s.rate.bitrate(), r.s.stats.resent);
+    r.packets += 1;
+    r.report(r.v.highest, &(2500..2520).map(|seq| (seq, 0, 1)).collect::<Vec<_>>());
+    r.keyframes += r.s.poll(r.now + 500).events.iter().filter(|e| **e == Event::Resync).count();
+    assert!(!r.s.backed_up() && r.s.stats.resent == resent && r.keyframes == 1, "{} keyframes", r.keyframes);
+    r.least = u64::MAX;
+    r.go(400, true);
+    assert!(r.least >= bitrate, "{} after {bitrate}", r.least);
 }

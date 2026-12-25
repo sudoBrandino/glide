@@ -158,7 +158,7 @@ private final class StreamReader: @unchecked Sendable {
         t.schedule(deadline: .now(), repeating: SilenceClock.every)
         t.setEventHandler { [unowned self] in
             guard gate.isStreaming else { return }
-            gate.tick()
+            gate.tick(received: nil)
             lock.withLock { quiet = max(quiet, gate.silence) }
             ch.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
         }

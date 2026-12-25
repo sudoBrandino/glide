@@ -312,6 +312,23 @@ fn shuffled_delivery_is_ordered() {
     }
 }
 
+/// The host sends only the first part of a keyframe before it hears from the viewer, which says nothing
+/// before `VideoPath`: late on TCP, that costs no keyframe.
+#[test]
+fn a_late_video_path_keeps_the_keyframe() {
+    let parts = fragments(0, RESYNC, &frame(0, 1, 100_000));
+    let mut r = Receiver::new(&offer(), None, 0, 0);
+    for (i, p) in parts.iter().enumerate() {
+        if i == 28 {
+            r.path(path(true, 1), 300_000);
+            assert!(ids(&r).is_empty());
+        }
+        send(&mut r, i as u64, p, if i < 28 { 1000 } else { 303_000 });
+    }
+    r.tick(303_000);
+    assert_eq!(ids(&r), [0]);
+}
+
 #[test]
 fn early_buffer_expiry_retries_and_dead_paths() {
     let mut r = Receiver::new(&offer(), None, 0, 0);

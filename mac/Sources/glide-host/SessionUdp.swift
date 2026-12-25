@@ -116,7 +116,16 @@ final class SessionUdp: @unchecked Sendable {
     var backedUp: Bool { lock.withLock { sender?.backedUp ?? false } }
     var keyframeUnsent: Bool { lock.withLock { sender?.keyframeUnsent ?? false } }
 
-    /// A SetMode or a new capture: `bitrate = min(bitrate, ceiling)`. Returns the bitrate.
+    /// Before the first epoch. `known`: what TCP showed about the line.
+    func startRate(ceiling: Int, known: LineKnown) { lock.withLock { sender?.startRate(ceiling: ceiling, known: known) } }
+
+    /// What the path showed about the line so far.
+    var known: LineKnown? { lock.withLock { sender?.rate.known } }
+    var knownElsewhere: LineKnown? { lock.withLock { sender?.rate.knownElsewhere } }
+    /// The line is what limits the bitrate.
+    var limited: Bool { lock.withLock { sender?.rate.limited ?? false } }
+
+    /// A SetMode or a new capture. Returns the bitrate.
     func newCeiling(_ bps: Int) -> Int? {
         lock.withLock { sender?.newCeiling(bps) }
     }
@@ -128,11 +137,12 @@ final class SessionUdp: @unchecked Sendable {
             let st = s.stats
             let loss = s.rate.loss.map { String(format: "%.1f%%", $0 * 100) } ?? "-"
             let rtt = s.srttUs.map { String(format: "%.1f ms", $0 / 1000) } ?? "-"
+            let still = ", stood still \(st.stills) times (at most \(st.longestStillUs / 1000) ms)"
             return "udp: \(s.isStreaming ? "epoch \(s.epoch ?? 0)" : "\(s.phase)") to \(s.destination), rtt \(rtt), loss \(loss), queue delay "
-                + String(format: "%.1f", Double(s.rate.queueDelayUs) / 1000)
+                + String(format: "%.1f", Double(s.rate.delay) / 1000)
                 + " ms, bitrate \(s.rate.bitrate / 1_000_000)/\(s.rate.ceiling / 1_000_000) Mbps, \(st.datagrams) datagrams (\(st.bytes / 1024) KiB, "
                 + "\(st.retransmits) resent, \(st.tailProbes) tail probes), \(st.feedbacks) feedbacks with \(st.nackRanges) NACK ranges, "
-                + "\(st.resyncRequests) resyncs, \(st.roams) address changes, \(st.rxDropped) received datagrams dropped"
+                + "\(st.resyncRequests) resyncs, \(st.roams) address changes, \(st.rxDropped) received datagrams dropped" + still
         }
     }
 

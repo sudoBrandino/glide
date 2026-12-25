@@ -39,123 +39,6 @@ public struct UdpPacer: Sendable {
     }
 }
 
-/// The host's rate controller (PROTOCOL.md §9.8): every processed Feedback, judged over the last
-/// 200 ms (when it holds at least 100 sent datagrams), turns the encoder's bitrate down on
-/// congestion (significant loss over 5%, or queueing delay) and slowly back up otherwise.
-public struct UdpRateController: Sendable {
-    public static let floorBps = 2_000_000
-    /// The judging window spans at least `windowUs` and `minWindowPackets` sent datagrams,
-    /// widening up to `maxWindowUs`; a window that long is judged however few it holds (§9.8).
-    public static let windowUs: UInt64 = 200_000
-    public static let minWindowPackets: UInt64 = 100
-    public static let maxWindowUs: UInt64 = 2_000_000
-    /// A window with fewer datagrams than this may raise the rate but never lowers it: on an idle
-    /// path one lost keepalive is no evidence of congestion.
-    public static let sparseWindowPackets: UInt64 = 20
-
-    /// Loss is congestion only when it is over 5% by more than two standard deviations of a
-    /// window of `sent` datagrams: `lost > 0.05·n + 2·√(0.0475·n)` (10 of 100, 64 of 1000). A few
-    /// percent of random loss, which NACKs repair, would otherwise cross 5% by chance in a small
-    /// window and ratchet the bitrate down, with no clean second to win it back (§9.8).
-    public static func lossIsCongestion(lost: Double, sent: Double) -> Bool {
-        lost > 0.05 * sent + 2 * (0.05 * 0.95 * sent).squareRoot()
-    }
-
-    public private(set) var ceiling: Int
-    public private(set) var bitrate: Int
-    /// Loss over the last judged window (nil: not judged yet), and the queueing delay last reported.
-    public private(set) var loss: Double?
-    public private(set) var queueDelayUs: UInt32 = 0
-    private var lastDecreaseUs: UInt64?
-    private var goodSinceUs: UInt64?
-    private var highLossAtFloorSinceUs: UInt64?
-    /// The newest judged window over 20% loss at the floor (the run started at `highLossAtFloorSinceUs`).
-    private var lastLossyAtFloorUs: UInt64?
-    private var samples: [(us: UInt64, highestRx: UInt64, rxPackets: UInt32)] = []
-
-    public init(ceiling: Int) {
-        self.ceiling = max(ceiling, 1)
-        bitrate = self.ceiling
-    }
-
-    /// `min(2 Mbps, ceiling)`: a viewer that asked for less than the floor keeps its rate.
-    public var floor: Int { min(Self.floorBps, ceiling) }
-
-    /// A SetMode or a new capture: `bitrate = min(bitrate, new ceiling)`.
-    public mutating func newCeiling(_ c: Int) {
-        ceiling = max(c, 1)
-        bitrate = min(bitrate, ceiling)
-    }
-
-    /// One processed Feedback. Returns true if `bitrate` changed.
-    @discardableResult
-    public mutating func feedback(nowUs: UInt64, highestRx: UInt64, rxPackets: UInt32, queueDelayUs qd: UInt32, srttUs: Double?) -> Bool {
-        samples.append((nowUs, highestRx, rxPackets))
-        // The baseline is the newest sample that still leaves a window of 200 ms and 100 datagrams,
-        // and never older than 2 s.
-        while samples.count > 1, samples[1].us + Self.maxWindowUs <= nowUs
-                || (samples[1].us + Self.windowUs <= nowUs && highestRx >= samples[1].highestRx + Self.minWindowPackets) {
-            samples.removeFirst()
-        }
-        queueDelayUs = qd
-        let base = samples[0]
-        guard highestRx > base.highestRx, nowUs >= base.us + Self.windowUs,
-              highestRx - base.highestRx >= Self.minWindowPackets || nowUs >= base.us + Self.maxWindowUs else { return false }
-        let sent = Double(highestRx - base.highestRx)
-        let rx = Double(rxPackets &- base.rxPackets)
-        let l = max(0, min(1, 1 - rx / sent))
-        loss = l
-        let congested = Self.lossIsCongestion(lost: max(0, sent - rx), sent: sent) || qd > 25_000
-        let before = bitrate
-        let sparse = highestRx - base.highestRx < Self.sparseWindowPackets
-        if sparse && (l > 0.05 || qd > 25_000) {
-            // No decrease and nothing toward the floor trigger; it still isn't a clean window.
-            goodSinceUs = nil
-            highLossAtFloorSinceUs = nil
-            lastLossyAtFloorUs = nil
-            return false
-        }
-        if congested {
-            goodSinceUs = nil
-            let gap = UInt64(max(2 * (srttUs ?? 0), 100_000))
-            if lastDecreaseUs.map({ nowUs >= $0 + gap }) ?? true {
-                bitrate = max(Int(Double(bitrate) * 0.8), floor)
-                lastDecreaseUs = nowUs
-                // The next window starts here, so the loss behind one decrease never causes another.
-                samples = [(nowUs, highestRx, rxPackets)]
-            }
-        } else if qd < 8_000 {
-            // Not congested and no queue building: loss that isn't congestion doesn't hold it back.
-            if let g = goodSinceUs {
-                if nowUs >= g + 1_000_000 {
-                    bitrate = min(ceiling, bitrate + max(ceiling / 20, 1))
-                    goodSinceUs = nowUs
-                }
-            } else {
-                goodSinceUs = nowUs
-            }
-        } else {
-            goodSinceUs = nil
-        }
-        if l > 0.2 && bitrate <= floor && !sparse {
-            if highLossAtFloorSinceUs == nil { highLossAtFloorSinceUs = nowUs }
-            lastLossyAtFloorUs = nowUs
-        } else {
-            highLossAtFloorSinceUs = nil
-            lastLossyAtFloorUs = nil
-        }
-        return bitrate != before
-    }
-
-    /// Loss has stayed above 20% for `forUs` while at the floor (a fallback trigger, §9.7): judged
-    /// windows show it, the newest at least `forUs` after the first. Time alone proves nothing (a
-    /// light stream's next window can be 2 s away), so one lossy window never triggers it.
-    public func lossyAtFloor(forUs: UInt64 = 2_000_000) -> Bool {
-        guard let since = highLossAtFloorSinceUs, let last = lastLossyAtFloorUs else { return false }
-        return last >= since + forUs
-    }
-}
-
 public enum UdpSenderEvent: Equatable, Sendable {
     /// The path came up (§9.1 step 5): move the frames with VideoPath(1).
     case pathUp
@@ -200,8 +83,12 @@ public final class UdpVideoSender {
         /// Backpressure (§9.8): this much data at the pace rate, or `backlogMaxBytes`.
         public var backlogUs: UInt64 = 50_000
         public var backlogMaxBytes = 2 * 1024 * 1024
+        /// What waits for longer than this at a new pace is dropped.
+        public var staleUs = 300_000.0
         /// Tail probes back off up to this interval (§9.4).
         public var tailMaxUs: UInt64 = 250_000
+        /// While the line stands still: this is how the host learns that it goes on.
+        public var tailStillUs: UInt64 = 100_000
         /// Probes to a candidate address (roaming, §9.2): every probeSetupUs, at most this many,
         /// then every candidateProbeSlowUs while it keeps sending.
         public var candidateProbeMax = 50
@@ -257,7 +144,7 @@ public final class UdpVideoSender {
     /// a replayed datagram named once).
     private var candidateLastRxUs: UInt64 = 0
     public private(set) var srttUs: Double?
-    public private(set) var rate: UdpRateController
+    public private(set) var rate: LineRate
     public private(set) var pacer: UdpPacer
     private var replay = UdpReplayWindow()
     private var txSeq: UInt64 = 0
@@ -294,6 +181,35 @@ public final class UdpVideoSender {
     private var sentCheckpoints = [(us: UInt64, seq: UInt64)](repeating: (0, 0), count: 512)
     private var sentCheckpointCount = 0
     private static let checkpointGapUs: UInt64 = 10_000
+    /// So many datagrams, all lost and nothing else heard of, show that a path carries nothing (§9.7).
+    /// A path nothing is known about yet has no more than 27 under way.
+    private static let allLost: UInt64 = 20
+    /// And nothing for so long, µs, or two round trips. Once a path has carried pictures: four. Wi-Fi, mobile
+    /// data and VPNs stand still for a good part of a second now and then. That is over sooner than TCP, which
+    /// stood still as well, is back at speed.
+    private static let allLostFor = 300_000.0
+    private static let allLostLater = 1_000_000.0
+    /// Nothing for so long, µs, and a round trip: the line stood still.
+    private static let pauseUs = 150_000.0
+    /// Datagrams that left and that no report has passed yet, the newest last (`txSeq - 1`), and their
+    /// bytes. `fresh`: a fragment for the first time. The viewer reports it soon, so its report times
+    /// the round trip.
+    private var underWay: ArraySlice<(bytes: Int, us: UInt64, fresh: Bool)> = []
+    public private(set) var underWayBytes: UInt64 = 0
+    /// The newest that the viewer has, and how many it had then (it wraps).
+    private var highest: (seq: UInt64, packets: UInt32)?
+    /// The viewer had a part of a picture.
+    private var carried = false
+    /// The line stands still, with a good number of datagrams under way: nothing new is made for it.
+    private var still = false
+    /// When something last passed, or began to be under way after everything had.
+    private var passedUs: UInt64
+    /// What was under way was given up without word of it.
+    private var unheard = false
+    /// From when on what is under way now is waited for.
+    private var patientFromUs: UInt64
+    /// The same count as the viewer's `rx_bytes`, which wraps.
+    private var arrivedBytes: UInt64 = 0
     /// The time of the poll or receive in progress (stamps the checkpoints).
     private var clockUs: UInt64 = 0
     private var outbox: [(Data, UdpPeer)] = []
@@ -303,6 +219,8 @@ public final class UdpVideoSender {
     public struct Stats: Sendable {
         public var datagrams = 0, bytes = 0, fragments = 0, retransmits = 0, tailProbes = 0
         public var nackRanges = 0, feedbacks = 0, rxDropped = 0, messages = 0, resyncRequests = 0, roams = 0
+        /// How often the line stood still, and the longest time.
+        public var stills = 0, longestStillUs: UInt64 = 0
     }
     public private(set) var stats = Stats()
 
@@ -317,7 +235,9 @@ public final class UdpVideoSender {
         self.destination = destination
         self.limits = limits
         startUs = nowUs
-        rate = UdpRateController(ceiling: ceilingBps)
+        passedUs = nowUs
+        patientFromUs = nowUs
+        rate = .udp(ceiling: ceilingBps, known: nil)
         pacer = UdpPacer(rateBps: UdpPacer.paceBps(bitrate: ceilingBps))
     }
 
@@ -348,6 +268,7 @@ public final class UdpVideoSender {
     }
 
     private func clearStream() {
+        still = false  // the first frame of an epoch goes out in any case
         messages.removeAll()
         retx.removeAll(); retxHead = 0
         pendingBytes = 0
@@ -386,10 +307,10 @@ public final class UdpVideoSender {
     public var backlogBytes: Int { pendingBytes }
 
     /// Backpressure (§9.8): skip encoding while more than `backlogUs` of data at the pace rate,
-    /// or `backlogMaxBytes`, waits in the pacer.
+    /// or `backlogMaxBytes`, waits in the pacer, or while nothing gets through.
     public var backedUp: Bool {
         let paced = Int(Double(pacer.rateBps) / 8 * Double(limits.backlogUs) / 1e6)
-        return pendingBytes > min(paced, limits.backlogMaxBytes)
+        return still || pendingBytes > min(paced, limits.backlogMaxBytes)
     }
 
     /// A base keyframe still has fragments that never left (a viewer's RequestKeyframe is
@@ -399,12 +320,49 @@ public final class UdpVideoSender {
     /// Messages held for retransmission (sent or not), for tests and the log.
     public var heldMessages: Int { messages.count }
 
-    /// A SetMode or a new capture: `bitrate = min(bitrate, new ceiling)` (§9.8). Returns it.
+    /// Before the first epoch. `known`: what the line did so far, on TCP or another path.
+    public func startRate(ceiling: Int, known: LineKnown?) {
+        rate = .udp(ceiling: ceiling, known: known)
+        if let srttUs { rate.roundTrip(UInt64(srttUs)) }
+        pacer.rateBps = rate.pace
+    }
+
+    /// The viewer's settings or the picture changed (§9.8). Returns the bitrate to use.
     @discardableResult
     public func newCeiling(_ bps: Int) -> Int {
-        rate.newCeiling(bps)
-        pacer.rateBps = UdpPacer.paceBps(bitrate: rate.bitrate)
+        rate.setCeiling(bps)
+        pacer.rateBps = rate.pace
         return rate.bitrate
+    }
+
+    /// Something about the line may change the bitrate and the pace.
+    private func news(_ change: (inout LineRate) -> Void) {
+        let before = rate.bitrate
+        change(&rate)
+        if rate.bitrate != before { pendingEvents.append(.bitrate(rate.bitrate)) }
+        pacer.rateBps = rate.pace
+        if rate.bitrate < before, Double(pendingBytes) * 8e6 / Double(pacer.rateBps) > limits.staleUs { dropUnsent() }
+    }
+
+    /// The line became much slower, or stands still, and what waits was made before. Nobody has seen any
+    /// of it: a new keyframe is there sooner.
+    private func dropUnsent() {
+        guard let i = messages.firstIndex(where: { $0.nextNew == 0 }) else { return }
+        nextMsgSeq = messages[i].seq
+        messages.removeSubrange(i...)
+        if let s = lastResyncSeq, s >= nextMsgSeq { lastResyncSeq = nil }
+        recountPending()
+        resyncRequested = false
+        requestResync()
+    }
+
+    /// A new keyframe instead of repairing pictures from before a pause.
+    private func forget() {
+        guard !messages.isEmpty else { return }
+        messages.removeAll()
+        lastResyncSeq = nil
+        recountPending()
+        requestResync()
     }
 
     private func index(of seq: UInt32) -> Int? {
@@ -491,11 +449,14 @@ public final class UdpVideoSender {
         lastFeedbackSeq = seq
         stats.feedbacks += 1
         lastFeedbackUs = nowUs
-        // §9.7: of the datagrams sent long enough ago for a Feedback to report them, the newest 50
-        // all lie above highest_rx: none arrived.
-        let settledBefore = nowUs >= UInt64(max(2 * (srttUs ?? 0), 300_000)) ? nowUs - UInt64(max(2 * (srttUs ?? 0), 300_000)) : 0
-        if let settled = lastSent(atOrBefore: settledBefore), settled >= 49, settled - 49 > f.highestRx {
-            fail("the viewer's Feedback shows none of the last 50 datagrams sent arrived")
+        // §9.7: of the datagrams sent long enough ago for a Feedback to report them, the newest
+        // `allLost` all lie above highest_rx: none arrived.
+        // One that comes late, through a long queue, still comes: so nothing passed for as long, either.
+        let (passed, rtt) = pass(f.highestRx, packets: f.rxPackets, nowUs: nowUs)
+        let srtt = srttUs ?? 0
+        let patience = UInt64(carried ? max(4 * srtt, Self.allLostLater) : max(2 * srtt, Self.allLostFor))
+        if nowUs >= patience, passedUs <= nowUs - patience, let settled = lastSent(atOrBefore: nowUs - patience), settled >= f.highestRx + Self.allLost {
+            fail("the viewer's Feedback shows none of the last \(Self.allLost) datagrams sent arrived")
             return
         }
         // Acknowledged: every message below next_seq was delivered or abandoned.
@@ -505,10 +466,10 @@ public final class UdpVideoSender {
             dropped = true
         }
         if dropped { recountPending() }
-        if rate.feedback(nowUs: nowUs, highestRx: f.highestRx, rxPackets: f.rxPackets, queueDelayUs: f.queueDelayUs, srttUs: srttUs) {
-            pacer.rateBps = UdpPacer.paceBps(bitrate: rate.bitrate)
-            pendingEvents.append(.bitrate(rate.bitrate))
-        }
+        arrivedBytes += UInt64(f.rxBytes &- UInt32(truncatingIfNeeded: arrivedBytes))
+        let seen = LineSeen(sent: UInt64(stats.bytes), passed: passed, arrived: arrivedBytes, rtt: rtt, delay: f.queueDelayUs,
+                            datagrams: (f.highestRx, f.rxPackets))
+        news { $0.seen(nowUs: nowUs, seen) }
         if f.resyncAfter != UdpVideo.noResync, !(lastResyncSeq.map { $0 > f.resyncAfter } ?? false) { requestResync() }
         stats.nackRanges += f.nacks.count
         let gap = UInt64(max(srttUs ?? 0, 2_000))
@@ -528,6 +489,40 @@ public final class UdpVideoSender {
                 pendingBytes += fragBytes(messages[i], k) + overhead
             }
         }
+    }
+
+    /// The viewer has datagram `highest`, and `packets` in all. Returns the bytes sent up to it, and how
+    /// long it took.
+    private func pass(_ highest: UInt64, packets: UInt32, nowUs: UInt64) -> (bytes: UInt64, rtt: UInt64?) {
+        let first = txSeq - UInt64(underWay.count)
+        var rtt: UInt64?
+        // Also one that was given up.
+        if self.highest.map({ highest > $0.seq }) ?? true {
+            let quiet = nowUs - min(passedUs, nowUs)
+            let missing = self.highest.map { Int64(highest - $0.seq) - Int64(packets &- $0.packets) } ?? 0
+            self.highest = (highest, packets)
+            // A pause that lost what was sent in it, instead of holding it back.
+            if missing >= Int64(Self.allLost), Double(quiet) >= (srttUs ?? 0) + Self.pauseUs {
+                rate.resumed()
+                if still { forget() }
+            }
+            if still {
+                stats.stills += 1
+                stats.longestStillUs = max(stats.longestStillUs, quiet)
+            }
+            (passedUs, patientFromUs, unheard, still) = (nowUs, nowUs, false, false)
+        }
+        if highest >= first {
+            let n = Int(min(highest - first + 1, UInt64(underWay.count)))
+            for d in underWay.prefix(n) { underWayBytes -= UInt64(d.bytes) }
+            if n > 0 {
+                let newest = underWay[underWay.startIndex + n - 1]
+                rtt = newest.fresh ? nowUs - min(newest.us, nowUs) : nil
+                if newest.fresh { carried = true }
+            }
+            underWay = underWay.dropFirst(n)
+        }
+        return (UInt64(stats.bytes) - underWayBytes, rtt)
     }
 
     private func fragBytes(_ m: Message, _ k: Int) -> Int { min(fragSize, m.data.count - k * fragSize) }
@@ -551,7 +546,7 @@ public final class UdpVideoSender {
 
     private func seal(_ p: UdpPayload) -> Data? { sealRaw(p.encoded) }
 
-    private func sealRaw(_ payload: Data) -> Data? {
+    private func sealRaw(_ payload: Data, fresh: Bool = false) -> Data? {
         guard phase != .dead else { return nil }
         guard txSeq < UInt64.max else {
             fail("the send sequence number would wrap")
@@ -565,6 +560,12 @@ public final class UdpVideoSender {
         txSeq += 1
         stats.datagrams += 1
         stats.bytes += d.count
+        if underWay.isEmpty {
+            if !unheard { passedUs = clockUs }
+            patientFromUs = clockUs
+        }
+        underWay.append((d.count, clockUs, fresh))
+        underWayBytes += UInt64(d.count)
         return d
     }
 
@@ -660,7 +661,20 @@ public final class UdpVideoSender {
     private var candidateProbeGapUs: UInt64 { candidateProbesSent < limits.candidateProbeMax ? limits.probeSetupUs : limits.candidateProbeSlowUs }
 
     private func streamChecks(nowUs: UInt64) {
-        if rate.lossyAtFloor() {
+        // No word of what is under way: the viewer hears nothing, or can't say so.
+        if !underWay.isEmpty, nowUs >= patientFromUs + rate.patience {
+            unheard = true
+            if underWay.count >= Int(Self.allLost) {
+                // The newest picture then, not all that were made in between.
+                still = true
+                dropUnsent()
+            }
+            let bytes = underWayBytes
+            underWay = []
+            underWayBytes = 0
+            news { $0.stalled(nowUs: nowUs, underWay: bytes) }
+        }
+        if rate.lossyAtFloor {
             fail(String(format: "loss stayed above 20%% for 2 s at the %.0f Mbps floor", Double(rate.floor) / 1e6))
             return
         }
@@ -695,7 +709,7 @@ public final class UdpVideoSender {
                 retx.append((messages[last].seq, k))
                 pendingBytes += fragBytes(messages[last], k) + overhead
                 stats.tailProbes += 1
-                tailIntervalUs = min(tailIntervalUs * 2, limits.tailMaxUs)
+                tailIntervalUs = min(tailIntervalUs * 2, still ? limits.tailStillUs : limits.tailMaxUs)
                 tailDueUs = nowUs + tailIntervalUs
             }
         }
@@ -705,7 +719,7 @@ public final class UdpVideoSender {
         guard case let .streaming(epoch) = phase else { return }
         pacer.refill(nowUs: nowUs)
         let sentUs = UInt32(truncatingIfNeeded: nowUs)
-        while pacer.mayRelease {
+        while pacer.mayRelease, underWayBytes < rate.maxUnderWay {
             if retxHead < retx.count {
                 let r = retx[retxHead]
                 retxHead += 1
@@ -728,7 +742,7 @@ public final class UdpVideoSender {
             let k = messages[i].nextNew
             let p = UdpFragment.encode(message: messages[i].data, fragSize: fragSize, index: k, flags: messages[i].flags,
                                        epoch: epoch, msgSeq: messages[i].seq, sentUs: sentUs)
-            guard let d = sealRaw(p) else { return }
+            guard let d = sealRaw(p, fresh: true) else { return }
             messages[i].nextNew += 1
             messages[i].lastSentUs = nowUs
             pendingBytes -= fragBytes(messages[i], k) + overhead
@@ -756,7 +770,11 @@ public final class UdpVideoSender {
         }
         if candidate != nil { t = min(t, (lastCandidateProbeUs ?? nowUs) + candidateProbeGapUs, candidateLastRxUs + limits.deadPathUs) }
         if isStreaming {
-            if pendingBytes > 0 { t = min(t, nowUs + max(pacer.waitUs, 500)) }
+            if underWayBytes >= rate.maxUnderWay {
+                t = min(t, patientFromUs + rate.patience)  // or the next Feedback
+            } else if pendingBytes > 0 {
+                t = min(t, nowUs + max(pacer.waitUs, 500))
+            }
             // Not while the last fragment is already queued for resend: the pacer's term above
             // wakes for it, and a due tail probe would otherwise poll every 200 µs until it leaves.
             if let m = messages.last, m.fullySent, !m.resendPending.contains(m.fragCount - 1) {
@@ -806,14 +824,15 @@ public struct UdpLateAnswers: Sendable {
 }
 
 public struct UdpRetrySchedule: Sendable {
-    public private(set) var retries = 0
-    public init() {}
+    public private(set) var retries: Int
+
+    /// After `failures`, in this session or the viewer's last ones.
+    public init(after failures: Int = 0) { retries = failures }
 
     /// Seconds until the next offer, or nil (given up).
     public mutating func next() -> TimeInterval? {
         let delays: [TimeInterval] = [10, 30, 90]
-        guard retries < delays.count else { return nil }
         defer { retries += 1 }
-        return delays[retries]
+        return retries < delays.count ? delays[retries] : nil
     }
 }

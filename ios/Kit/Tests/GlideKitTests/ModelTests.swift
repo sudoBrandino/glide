@@ -673,16 +673,25 @@ final class SilenceTests: XCTestCase {
         var c = SilenceClock()
         c.start(100)
         var t = 100.0
-        while t < 104 { t += 0.5; XCTAssertEqual(c.tick(t), t - 100, accuracy: 1e-9) }
+        while t < 104 { t += 0.5; XCTAssertEqual(c.tick(t, received: nil), t - 100, accuracy: 1e-9) }
         // This app stood still for 20 s; then the answers are read.
         t += 20
-        XCTAssertLessThan(c.tick(t), 5)
+        XCTAssertLessThan(c.tick(t, received: 20), 5)
+        XCTAssertFalse(c.gone)
         c.heard(t)
-        XCTAssertEqual(c.tick(t + 0.5), 0.5, accuracy: 1e-9)
+        XCTAssertEqual(c.tick(t + 0.5, received: 0), 0.5, accuracy: 1e-9)
         // Nobody answers: noticed in time.
         var quiet = 0.0
-        for i in 2...20 { quiet = c.tick(t + Double(i) * 0.5) }
-        XCTAssertEqual(quiet, 10, accuracy: 1e-9)
+        for i in 2...14 { quiet = c.tick(t + Double(i) * 0.5, received: Double(i - 1) * 0.5) }
+        XCTAssertEqual(quiet, 7, accuracy: 1e-9)
+        XCTAssertTrue(c.gone)
+        // The video still arrives, but no answer: a slow line, until it takes too long.
+        c.start(t)
+        for i in 1...40 { quiet = c.tick(t + Double(i) * 0.5, received: 0.1) }
+        XCTAssertEqual(quiet, 20, accuracy: 1e-9)
+        XCTAssertFalse(c.gone)
+        _ = c.tick(t + 20.5, received: 0.1)
+        XCTAssertTrue(c.gone)
     }
 }
 

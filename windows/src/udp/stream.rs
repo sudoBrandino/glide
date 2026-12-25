@@ -12,7 +12,9 @@ fn rtt(srtt: Option<u64>) -> u64 {
 }
 
 pub(super) fn deadline(srtt: Option<u64>) -> u64 {
-    (4 * rtt(srtt) + 20_000).clamp(40_000, 250_000)
+    // Far away, a repair takes a round trip and more.
+    let most = (rtt(srtt) * 3 / 2 + 40_000).clamp(250_000, 800_000);
+    (4 * rtt(srtt) + 20_000).clamp(40_000, most)
 }
 
 // One entry per contiguous run of missing fragments. A paced keyframe normally has

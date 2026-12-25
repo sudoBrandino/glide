@@ -1003,8 +1003,9 @@ public final class SessionLink: @unchecked Sendable {
 
     private func pingTick() {
         guard state.phase == .streaming else { return }
-        let quiet = silence.tick(now)
-        if quiet > ConnectionSilence.dead {
+        // On a slow line the answers wait behind the video: what arrives is a sign of life, too.
+        let quiet = silence.tick(now, received: [channel?.secondsSinceLastReceive, udp?.secondsSinceLastReceive].compactMap { $0 }.min())
+        if silence.gone {
             failed("\(state.name) stopped answering.")
             return
         }
