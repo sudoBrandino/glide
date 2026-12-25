@@ -1449,6 +1449,23 @@ try {
     # the last input, and nobody knows whose they were: then the next viewer waits for a minute.
     Wait-Until { (Peek-Probe $v) -match 'frame' }
 
+    # ---- unlocked at the PC, and locked again at once ----
+
+    # Nobody types there now, so the next viewer doesn't wait a minute. The helper of the one before is just ending, and the
+    # new lock screen may have no window yet. When that is depends on the PC: so with and without a pause.
+    foreach ($pause in 0, 100, 0, 100) {
+        $null = Probe-System 'attention'
+        Start-Sleep 2
+        Type-AtThePc "$secret`$"
+        Wait-Until { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' }
+        $v.Process.Kill()
+        Start-Sleep -Milliseconds $pause
+        rundll32.exe user32.dll,LockWorkStation
+        Wait-Until $isLocked
+        $v = Start-Probe admin 'viewer', '1', '150', "$work\pics"
+        Check "nobody waits for whoever unlocked the PC and locked it again ($pause ms)" (Wait-For { (Peek-Probe $v) -match 'frame' }) (Peek-Probe $v)
+    }
+
     # ---- wrong passwords: the viewer has to wait, longer each time ----
 
     # The count starts anew with the service. All the passwords above were less than ten minutes apart.
