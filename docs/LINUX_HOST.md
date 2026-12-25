@@ -145,7 +145,7 @@ monitors black while it works here. [How that works](USER_GUIDE.md#wake-lock-res
 for every computer. On Linux:
 
 - Only what the system allows without a password is offered. GNOME and KDE lock themselves. On other desktops, locking
-  needs hyprlock or swaylock.
+  needs hyprlock, swaylock or Omarchy's own lock screen.
 - **Logging out, restarting and shutting down close your programs without asking.** Unsaved work can be lost. The
   other computer says so first.
 - Where this PC asks you to allow each connection, nothing of this is offered before you do.

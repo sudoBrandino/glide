@@ -206,7 +206,7 @@ Somebody at the computer can always take it back:
 Taking it back locks the computer first, so whoever does it has to sign in. The same happens when your connection
 ends, unless you are back within 10 seconds, when you restart it, shut it down, sign out or put it to sleep, and when
 Glide quits, crashes or hangs there. For 10 minutes after somebody took it back, nobody can hide that screen again. A computer without a
-password, or a Linux computer without a screen locker (hyprlock, swaylock), can't be protected that way: Glide tells
+password, or a Linux computer without a screen locker (hyprlock, swaylock or Omarchy's own), can't be protected that way: Glide tells
 you before it starts. A Mac that is set never to ask for a password after locking (System Settings → **Lock Screen**)
 doesn't hide its screen.
 

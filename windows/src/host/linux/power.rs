@@ -151,8 +151,13 @@ fn locks_itself() -> bool {
 
 /// `locker` where the privacy screen is possible, so neither on GNOME nor on KDE.
 fn locker_here() -> Option<&'static str> {
-    let name = if hyprland::is_here() { "hyprlock" } else { "swaylock" };
-    installed(name).then_some(name)
+    locker_of(hyprland::is_here(), installed)
+}
+
+/// Omarchy's own shell locks since version 4, and hyprlock isn't there any more.
+fn locker_of(hyprland: bool, installed: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let known: &[&str] = if hyprland { &["hyprlock", "omarchy-system-lock"] } else { &["swaylock"] };
+    known.iter().copied().find(|name| installed(name))
 }
 
 fn installed(name: &str) -> bool {
@@ -224,7 +229,7 @@ fn lock() -> Result<(), String> {
 
 fn lock_here() -> Result<(), String> {
     ask_for_lock(Duration::from_secs(2), locked_here).or_else(|_| {
-        let name = locker_here().ok_or("this desktop didn't lock, and there is no program that does it (hyprlock or swaylock)")?;
+        let name = locker_here().ok_or("this desktop didn't lock, and there is no program that does it (hyprlock, swaylock or Omarchy's own)")?;
         // Or it is about to.
         if locker_runs(name) { Ok(()) } else { start(name) }
     })
@@ -360,6 +365,14 @@ mod tests {
         assert!(!counts("swaylock", 1001, Some(env)), "another account's program with that name");
         assert!(!counts("swaylock", 1000, Some("XDG_RUNTIME_DIR=/run/user/1000\0WAYLAND_DISPLAY=wayland-2\0")), "another desktop");
         assert!(!counts("sway", 1000, Some(env)));
+    }
+
+    #[test]
+    fn every_desktop_has_its_own_lockers() {
+        let all = |_: &str| true;
+        assert_eq!((locker_of(true, all), locker_of(false, all)), (Some("hyprlock"), Some("swaylock")));
+        let omarchy = |n: &str| n == "omarchy-system-lock";
+        assert_eq!((locker_of(true, omarchy), locker_of(false, omarchy)), (Some("omarchy-system-lock"), None));
     }
 
     #[test]
