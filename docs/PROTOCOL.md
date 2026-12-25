@@ -972,6 +972,23 @@ Hosts ignore kinds they don't know.
     character. A Linux host types those that a key of the layout in use has; on GNOME, on KDE and through
     the desktop's own question for remote control it doesn't set bit 4 yet.
 
+**Typing the clipboard.** A viewer may offer to type its own clipboard's text, for fields that take no paste. It is
+nothing new on the wire: `Text`, and `Key` presses of Return (`0x28`) and Tab (`0x2B`) between them. Because the text
+may be long and nobody presses each key, a viewer keeps to this:
+
+- One click by the person types the text that is on the clipboard then, once. Nothing the host sends starts it.
+- At most 5000 characters, or nothing. Every kind of line break is one Return, other control characters are left
+  out, and so are line breaks at the end.
+- With a line break or a tab in it, the person is asked first and told what those keys can do.
+- Pieces of at most 20 characters (more only so as not to tear one apart) with 50 ms between them, so that little is
+  on its way when it is stopped. Held keys are released first.
+- It ends, and doesn't go on by itself, with any key, click or touch in the session, when the session's window loses
+  the keyboard, when the connection ends, also if another one follows, and when `HostState` (§3.7) says anything but the
+  desktop. The key or click that ended it does nothing else.
+- It needs `InputCaps` bit 4 and control. In a managed session it also needs the clipboard allowed toward the
+  host, and is recorded like a clipboard transfer. It doesn't need clipboard sync: the host's clipboard isn't touched.
+- Text that a password manager marked may be typed, since the person asked for exactly this. It is never logged.
+
 **Windows host and Mac viewer.** The rules above hold for every host, with these differences where
 the host is a Windows PC or the viewer a Mac:
 

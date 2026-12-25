@@ -193,6 +193,11 @@ On a Mac, Ctrl acts as Command, so Ctrl+C copies as usual. The menu turns that o
 computer can be pasted on the other, text with its fonts, colors, tables and links if both have a version after 0.9.8. **Clipboard
 sync** in the menu turns that off, and `--no-clipboard` for one connection. What a program copies on a computer while it is locked stays there.
 
+**Where pasting doesn't work,** click into the field on the other computer and choose **Type the clipboard** in the menu. Glide
+types the text you copied here, up to 5000 characters. Any key or click stops it. If the text has line breaks or tabs, Glide asks
+first: Return can send a message or run a command. The other computer needs a version after 0.9.8, and GNOME and KDE don't take
+typed text yet.
+
 **Your microphone:** while you control another Linux computer, **Use your microphone on the other computer** in the menu lets
 programs on it use the microphone here, for calls or dictation. It is off in every new session. A
 microphone stays in the bar while it's on, and is red while a program there listens. Click it, or choose the

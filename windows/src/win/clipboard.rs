@@ -742,6 +742,26 @@ fn read_now(hwnd: HWND) -> bool {
     true
 }
 
+/// The text on the clipboard, also one that is marked private: the user has just chosen to have it typed
+/// (`viewer::typing`). Empty: none.
+pub fn text(hwnd: HWND) -> Result<String, &'static str> {
+    // SAFETY: opened for this window of this thread, and closed again.
+    unsafe {
+        let open = (0..5).any(|i| {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            OpenClipboard(Some(hwnd)).is_ok()
+        });
+        if !open {
+            return Err("Another program is using the clipboard. Try again");
+        }
+        let b = read_global(CF_UNICODETEXT, 4 * crate::protocol::CLIPBOARD_MAX_BYTES);
+        let _ = CloseClipboard();
+        Ok(b.map_or_else(String::new, |b| utf16_to_wire(&b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>())))
+    }
+}
+
 fn next_seq(c: &Clip) -> u32 {
     c.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1)
 }

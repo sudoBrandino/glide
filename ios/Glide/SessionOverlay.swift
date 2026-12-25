@@ -540,6 +540,23 @@ private struct Panel: View {
                     .tint(Theme.accent)
                 }
             }
+            if state.typesClipboard {
+                (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout())) {
+                    Text("Type it instead, where pasting doesn’t work").font(.subheadline).foregroundStyle(Theme.muted)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    PasteButton(payloadType: String.self) { texts in
+                        DispatchQueue.main.async { if let t = texts.first { model.typeOut(t) } }
+                    }
+                    .buttonBorderShape(.capsule)
+                    .tint(Theme.accent)
+                    .accessibilityLabel("Type the clipboard")
+                }
+                .confirmationDialog(model.toType?.question.title ?? "", isPresented: Binding(get: { model.toType != nil }, set: { if !$0 { model.toType = nil } }), titleVisibility: .visible) {
+                    if let t = model.toType { Button(t.question.yes) { model.typeOut(t.text) } }
+                } message: {
+                    Text(model.toType?.question.text ?? "")
+                }
+            }
             if let d = state.displays, d.offersChoice {
                 Section2("Displays") { DisplayPicker(displays: d) { model.link.selectDisplay($0); model.showsPanel = false } }
             }

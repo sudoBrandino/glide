@@ -163,6 +163,24 @@ final class SessionTests: XCTestCase {
         wait(for: [got], timeout: 5)
     }
 
+    func testTypesTheClipboard() throws {
+        let (host, c) = try session()
+        XCTAssertTrue(until(5) { c.state.typesClipboard }, "\(c.state)")
+        c.link.type(try ClipboardTyping.Text("one ß\ntwo\n"))
+        XCTAssertTrue(until(5) { host.log.contains("Text 'two'") }, host.log)
+        XCTAssertTrue(host.log.contains("Text 'one ß'") && host.log.contains("Key usage=0x28 down"), host.log)
+        XCTAssertFalse(host.log.contains("ClipboardSwitch") || host.log.contains(#"'one ß\ntwo"#), "nothing goes to the clipboard there")
+        // A key stops it, and types nothing itself.
+        c.link.type(try ClipboardTyping.Text(String(repeating: "x", count: 4000) + "END"))
+        XCTAssertTrue(until(5) { host.log.contains("Text 'xxxx") }, host.log)
+        for down in [true, false] { c.link.send(.key(0x05, down: down)) }
+        c.link.send(.key(0x06, down: true))
+        XCTAssertTrue(until(5) { host.log.contains("Key usage=0x06 down") }, host.log)
+        let typed = host.log.components(separatedBy: "Text 'xxxx").count
+        XCTAssertFalse(until(0.5) { host.log.components(separatedBy: "Text 'xxxx").count > typed })
+        XCTAssertFalse(host.log.contains("Key usage=0x05 down") || host.log.contains("END"))
+    }
+
     func testCopyGivesUp() throws {
         let (_, c) = try session()
         let got = expectation(description: "gave up")

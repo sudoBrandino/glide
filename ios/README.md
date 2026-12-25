@@ -17,6 +17,9 @@ account; for a device choose your team under Signing & Capabilities, without com
 
 The logic alone, on a Mac or on Linux: `cd ios/Kit && swift test`.
 
+On a Mac that deletes `ios/Kit/Package.resolved`, because the package needs other packages only on Linux. Don't commit
+that: `git checkout ios/Kit/Package.resolved` brings it back. CI fails without the file.
+
 ## Test
 
 `.github/workflows/ios.yml` builds the app and runs `UITests` on an iPhone and an iPad simulator against

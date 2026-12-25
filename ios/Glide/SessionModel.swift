@@ -21,6 +21,8 @@ final class SessionModel: ObservableObject {
     /// There is something to gain by zooming with one tap: an upright iPhone, or a zoomed picture.
     @Published private(set) var offersZoom = false
     @Published private(set) var isBusyCopying = false
+    /// The clipboard, to be typed there after a yes.
+    @Published var toType: (text: ClipboardTyping.Text, question: ClipboardTyping.Question)?
     @Published var showsStats = false
     @Published var showsPanel = false { didSet { if showsPanel, !oldValue { controls.releaseAll() } } }
     @Published var showsKeyboard = false
@@ -183,6 +185,20 @@ final class SessionModel: ObservableObject {
         guard state.clipboard else { return }
         showsPanel = false
         link.paste(text)
+    }
+
+    /// For a field that takes no paste. Asks first if keys are pressed for it.
+    func typeOut(_ text: String) {
+        do {
+            let t = try ClipboardTyping.Text(text)
+            if let q = t.question(on: state.name) { toType = (t, q) } else { typeOut(t) }
+        } catch { say((error as? ClipboardTyping.Refused)?.why ?? "\(error)") }
+    }
+
+    func typeOut(_ text: ClipboardTyping.Text) {
+        toType = nil
+        showsPanel = false
+        link.type(text)
     }
 
     func copy() {

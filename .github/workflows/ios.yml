@@ -42,7 +42,8 @@ jobs:
         with:
           persist-credentials: false
       - run: swift --version
-      - run: swift test --parallel
+      # Fails if Package.resolved is missing: a Mac deletes it (ios/README.md).
+      - run: swift test --parallel --force-resolved-versions
         working-directory: ios/Kit
 
   app:

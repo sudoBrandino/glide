@@ -105,10 +105,12 @@ pub enum Cmd {
     ToggleMicrophone,
     /// A newer Glide on the other computer (PROTOCOL.md §3.11).
     UpdateHost,
+    /// This computer's clipboard, typed there as if by hand (`viewer::typing`).
+    TypeClipboard,
 }
 
 // New commands go at the end: ids are positions in this list.
-const ALL: [Cmd; 56] = [
+const ALL: [Cmd; 57] = [
     Cmd::ModeFast,
     Cmd::ModeHybrid,
     Cmd::ModeSharp,
@@ -165,6 +167,7 @@ const ALL: [Cmd; 56] = [
     Cmd::TogglePrivacy,
     Cmd::ToggleMicrophone,
     Cmd::UpdateHost,
+    Cmd::TypeClipboard,
 ];
 
 /// Menu ids: 0x2000 + 16·index. Low nibble zero and below 0xF000, so the same ids work as
@@ -339,6 +342,8 @@ pub struct MenuState {
     /// None = the connected host takes no microphone (no item); Some(on for this session).
     pub microphone: Option<bool>,
     pub clipboard_on: bool,
+    /// Typing the clipboard there: None = not with this host or in this session (no item); Some(possible now).
+    pub types_clipboard: Option<bool>,
     pub hud: bool,
     pub fullscreen: bool,
     pub keyboard_released: bool,
@@ -691,8 +696,11 @@ pub fn build(s: &MenuState) -> Vec<Item> {
     if let Some(hidden) = power.and_then(|p| p.hidden) {
         v.push(cmd(Cmd::TogglePrivacy, &format!("Hid&e the screen of {}", HostType::the(s.host_type)), hidden, true));
     }
+    v.push(cmd(Cmd::ToggleClipboard, "&Clipboard sync", s.clipboard_on, true));
+    if let Some(now) = s.types_clipboard {
+        v.push(cmd(Cmd::TypeClipboard, "T&ype the clipboard", false, live && now));
+    }
     v.extend([
-        cmd(Cmd::ToggleClipboard, "&Clipboard sync", s.clipboard_on, true),
         cmd(Cmd::ToggleMute, "M&ute audio\tCtrl+Alt+Shift+A", s.audio_muted == Some(true), s.audio_muted.is_some()),
         cmd(Cmd::ToggleFullscreen, "Fu&llscreen\tCtrl+Alt+Shift+F", s.fullscreen, true),
         cmd(Cmd::PinBar, "Pin connection &bar", s.bar_pinned, true),
@@ -862,6 +870,18 @@ mod tests {
         assert_eq!(state(&build(&s), Cmd::ToggleMicrophone), (false, true));
         s.microphone = Some(true);
         assert!(to_text(&build(&s)).contains(&format!("[x] Use your microphone on {}\n", HostType::the(s.host_type))));
+    }
+
+    /// Only for a host that takes text, and not while it shows something else than its desktop.
+    #[test]
+    fn typing_the_clipboard() {
+        let mut s = MenuState { connected: true, ..Default::default() };
+        assert!(find(&build(&s), Cmd::TypeClipboard).is_none());
+        for now in [true, false] {
+            s.types_clipboard = Some(now);
+            assert_eq!(state(&build(&s), Cmd::TypeClipboard), (false, now));
+        }
+        assert!(to_text(&build(&s)).contains("Type the clipboard"));
     }
 
     /// USB_REDIRECTION.md §2.2: security keys and smart cards first, the rest behind "Show all

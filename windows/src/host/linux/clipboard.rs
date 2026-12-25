@@ -714,6 +714,14 @@ pub fn copied_files_on(board: &dyn Board) -> Result<OnClipboard, String> {
     Ok(OnClipboard { paths, concealed: types.iter().any(|t| t == SECRET) })
 }
 
+/// The text on the clipboard, also a secret: the user has just chosen to have it typed (`viewer::typing`). Empty: none.
+pub fn text_on(board: &dyn Board) -> Result<String, String> {
+    let types = board.types().unwrap_or_default();
+    let Some(mime) = TEXT.iter().find(|t| types.iter().any(|m| m == *t)) else { return Ok(String::new()) };
+    let b = read(board.ask(mime)?, CLIPBOARD_MAX_BYTES, Duration::from_secs(2), &AtomicBool::new(false))?;
+    Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
 /// Reads until the end, `max` bytes, or `limit`.
 pub fn read(mut r: PipeReader, max: usize, limit: Duration, ended: &AtomicBool) -> Result<Vec<u8>, String> {
     let end = Instant::now() + limit;

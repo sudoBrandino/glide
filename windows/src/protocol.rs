@@ -1174,7 +1174,7 @@ impl InputText {
 
     /// Not text: control characters (Enter, Tab, Backspace and Esc are keys), line and paragraph separators, and
     /// the private characters from U+F700, which macOS uses for arrow and function keys.
-    fn allows(c: char) -> bool {
+    pub fn allows(c: char) -> bool {
         !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}' | '\u{F700}'..='\u{F8FF}')
     }
 

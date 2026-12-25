@@ -51,7 +51,7 @@ public enum SessionCommand: Hashable, Sendable {
     case resolution(StreamResolution)
     case frameRate(FrameRateLimit)
     case sendShortcut(PCShortcut)
-    case toggleStats, toggleMute, toggleMicrophone, toggleClipboard, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
+    case toggleStats, toggleMute, toggleMicrophone, toggleClipboard, typeClipboard, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
     case showFiles, sendFiles, getFiles, cancelFiles, showReceivedFiles
     case power(PowerAction)
     /// The other computer's own screens go black, or show the desktop again (PROTOCOL.md §12.4).
@@ -181,6 +181,8 @@ public struct SessionMenuState: Equatable, Sendable {
     public var microphoneSign: Bool?
     /// Whether clipboard sync is on; nil when this session has none (an older Glide, or not allowed).
     public var clipboard: Bool?
+    /// Typing the clipboard there: nil = not with this computer or in this session; else whether it is possible now.
+    public var typesClipboard: Bool?
     /// What file transfer can do; nil when this session has none (an older Glide, turned off or not allowed).
     public var files: ViewerFiles.State?
     /// Power commands and the privacy screen; nil when this session has neither.
@@ -232,6 +234,7 @@ public enum SessionMenu {
         if let m = s.muted { out.append(.command(.toggleMute, "Mute Sound", checked: m, enabled: s.streaming)) }
         if let m = s.microphone { out.append(.command(.toggleMicrophone, "Use Your Microphone on \(s.hostType.theOther.titled)", checked: m, enabled: s.streaming)) }
         if let c = s.clipboard { out.append(.command(.toggleClipboard, "Clipboard Sync", checked: c)) }
+        if s.control, let now = s.typesClipboard { out.append(.command(.typeClipboard, "Type the Clipboard", enabled: s.streaming && now)) }
         if s.control, let hidden = s.power?.hidden {
             let pc = s.hostType == .mac || s.hostType == .windows ? "the \(s.hostType.noun)" : "the Other Computer"
             out.append(.command(.togglePrivacyScreen, "Hide \(pc)’s Screen", checked: hidden, enabled: s.streaming))

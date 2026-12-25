@@ -55,6 +55,9 @@ public struct LinkState: Equatable, Sendable {
     /// iOS keeps the app from the local network: only the user can change that, in Settings.
     public var localNetworkOff = false
     public var inputReaches = true
+    /// The other computer shows its desktop and takes typed text: the clipboard could be typed there.
+    public var typesClipboard: Bool { phase == .streaming && atDesktop && caps.contains(.text) }
+    var atDesktop = true
     /// The other computer is locked and takes the password from here.
     public var unlocksHere = false
     public var caps: InputCaps = []
@@ -162,6 +165,7 @@ public final class SessionLink: @unchecked Sendable {
     private var leaving: DispatchWorkItem?
     private var over = false
     private var gate = HostInputGate()
+    private var typing = ClipboardTyping()
     private var input = ViewerInput()
     private var scroll = ScrollAccumulator()
     private var size: PictureSize
@@ -253,7 +257,7 @@ public final class SessionLink: @unchecked Sendable {
         }
     }
 
-    public func send(_ i: LinkInput) { queue.async { self.apply(i) } }
+    public func send(_ i: LinkInput) { queue.async { if !self.stopsTyping(i) { self.apply(i) } } }
 
     public func setMuted(_ on: Bool) {
         queue.async {
@@ -356,6 +360,44 @@ public final class SessionLink: @unchecked Sendable {
             _ = self.after(0.1) { if gen == self.generation, self.copying != nil { self.chord(Key.c) } }
             timeout = self.after(2.1) { self.copying?(nil) }
         }
+    }
+
+    // MARK: Typing the clipboard (§3.6)
+
+    /// Types it there as if by hand, for a field that takes no paste. Any key or touch on the picture stops it.
+    public func type(_ text: ClipboardTyping.Text) {
+        queue.async {
+            guard self.state.typesClipboard else { return }
+            self.typing.start(text, window: 0, connection: self.generation, at: ProcessInfo.processInfo.systemUptime)
+            self.onNotice(ClipboardTyping.started)
+            self.typeOn()
+        }
+    }
+
+    private func typeOn() {
+        let streaming = state.phase == .streaming
+        switch typing.step(.init(window: visible ? 0 : nil, takes: state.typesClipboard, connection: streaming ? generation : nil), at: ProcessInfo.processInfo.systemUptime) {
+        case .wait: break
+        case let .send(m):
+            for m in m { if case .releaseAll = m { apply(.releaseAll) } else { write(m) } }
+        case .stopped: onNotice(ClipboardTyping.stopped)
+        }
+        if typing.isOn { _ = after(ClipboardTyping.pace) { [weak self] in self?.typeOn() } }
+    }
+
+    private func stopsTyping(_ i: LinkInput) -> Bool {
+        let what: Int, down: Bool
+        switch i {
+        case let .key(usage, d): (what, down) = (Int(usage), d)
+        case let .button(b, d): (what, down) = (0x10000 + Int(b), d)
+        // Of the keyboard on the screen: there is no release.
+        case .text: (what, down) = (-1, true)
+        case .move, .delta, .scroll, .capsLock, .releaseAll: return false
+        }
+        let p = typing.press(what, down: down, at: ProcessInfo.processInfo.systemUptime)
+        if what < 0 { _ = typing.press(what, down: false, at: ProcessInfo.processInfo.systemUptime) }
+        if p == .stops { onNotice(ClipboardTyping.stopped) }
+        return p != .passes
     }
 
     private func chord(_ key: UInt16) {
@@ -717,6 +759,7 @@ public final class SessionLink: @unchecked Sendable {
         state.video = cfg
         state.hasStreamed = true
         state.inputReaches = true
+        state.atDesktop = true
         state.overlay.streamStarted()
         gate = HostInputGate()
         input = ViewerInput()
@@ -748,6 +791,7 @@ public final class SessionLink: @unchecked Sendable {
             scroll.reset()
         }
         state.inputReaches = open
+        state.atDesktop = s.screen == .desktop
         state.overlay.hostScreenChanged(s, on: state.host)
         state.screenWords = HostScreenText.shown(s, on: state.host, control: true)
         state.unlocksHere = s.screen == .lock && open && (state.host == .mac || state.host == .linux)

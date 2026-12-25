@@ -110,6 +110,13 @@ or dictation. It is off in every new session. A microphone stays in the bar whil
 while a program there listens; click it to turn it off. It also goes off when the PC is locked or sleeps. If Windows doesn't let Glide listen, allow it in **Settings
 > Privacy & security > Microphone**. Macs and Windows PCs [can't take a microphone yet](design/MICROPHONE.md).
 
+### Where pasting doesn't work
+
+Some fields take no paste. Click into the field, then choose **Type the clipboard** in the session's menu: Glide types the
+text you copied on your own computer, up to 5000 characters. Any key or click stops it. It asks first if the text has line
+breaks or tabs, since Return can send a message or run a command. On iPhone and iPad it is a button next to
+Paste. The other computer needs a version after 0.9.8; GNOME and KDE on Linux don't take typed text yet.
+
 ## Every display at once
 
 If the other computer has several displays, you can see them all. Open Glide's menu in the session window,

@@ -104,6 +104,11 @@ security step.** Decline any pairing prompt you didn't start.
   Links to the web and to mail addresses stay, and a link can say one thing and lead to another, as in a mail. The program that you paste into
   reads the result with its own code. The marks of a password manager come from that program: if it copies a secret without a mark, the
   secret is sent like other text.
+- **The typed clipboard.** The other computer can't start it, and gets only the text of that one click, also if a password
+  manager marked it. But Glide can't see which field there takes the characters: they go to whatever has the
+  keyboard, and a compromised computer can put anything there. A program that opens its own window in the middle gets the
+  rest until the person stops it. Glide stops by itself when that computer shows a lock screen or an administrator prompt,
+  as soon as its message says so: up to 20 characters or so may already be on their way.
 - **A stolen key.** Copying `host-key` or the viewer's `identity.dpapi` (with the user's DPAPI
   secrets) allows impersonation. Unpair (Mac: *Paired Viewers ▸ Remove…*; viewer: *Forget host*)
   and re-pair to rotate.
