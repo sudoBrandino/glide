@@ -231,7 +231,7 @@ impl Heard {
         if answers != self.sent {
             return Step::Wait;
         }
-        let known = self.asked.is_some() && self.sent % 2 == 0;
+        let known = self.asked.is_some() && self.sent.is_multiple_of(2);
         if known {
             self.answered(now);
             return Step::Known;
