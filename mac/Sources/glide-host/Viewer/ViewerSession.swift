@@ -697,8 +697,8 @@ final class ViewerSession: NSObject, KeySink {
         s.mayAnnounceFiles = { [weak self] in self?.isKey == true && NSApp.isActive }
         if secure != nil, let gate = main.feed?.gate {
             // Nothing that is copied during a secure screen goes to the PC, now or later: as if this Mac was locked.
-            s.isLocked = { gate.isBlocked ? true : ScreenLock.answer }
-            s.isLockedMeanwhile = { gate.isBlocked ? true : ScreenLock.answer }
+            s.isLocked = { gate.isBlocked ? true : ClipboardSync.lockAnswer() }
+            s.isLockedMeanwhile = { gate.isBlocked ? true : ClipboardSync.lockAnswer() }
         }
         clipSync = s
         s.start()

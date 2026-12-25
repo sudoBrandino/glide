@@ -78,7 +78,7 @@ public struct SecureScreensText: Equatable, Sendable {
         case .policy: return "The settings of your organization don't allow this. Someone at the PC has to answer it."
         case .otherWindow: return "Another program has a window on that screen, so Glide doesn't send it. Someone at the PC has to answer it."
         case .accessibilityMenu: return "The accessibility menu is open there. Someone has to close it at the PC."
-        case .clock: return "Press any key to go on. If the PC then asks for a password, type it only while Glide shows the lock frame around the picture."
+        case .clock: return "Press any key to go on. If the PC then asks for a password, type it only while Glide shows the lock frame with your two words above the picture."
         case .clockNeedsPC: return "It wants Ctrl+Alt+Del first, and its settings don't let Glide send that. Someone has to press it at the PC. The Windows policy for it is “Disable or enable software Secure Attention Sequence”."
         }
     }
@@ -95,9 +95,9 @@ public struct SecureScreensText: Equatable, Sendable {
     }
 
     /// Before the set-up starts. `again`: this Mac was set up with that PC already.
-    public static func start(pc: String, again: Bool) -> SecureScreensText {
+    public static func start(pc: String, again: Bool, words: String? = nil) -> SecureScreensText {
         SecureScreensText(title: again ? "Set up \(pc) again?" : "Use \(pc)'s administrator prompts and lock screen here?",
-                          detail: (again ? "This Mac is already set up for them. " : "Then you can answer administrator prompts and unlock \(pc) from this Mac. ")
+                          detail: (again ? "This Mac is already set up for them\(words.map { ", and your two words are “\($0)”" } ?? ""). " : "Then you can answer administrator prompts and unlock \(pc) from this Mac. ")
                               + "For the set-up someone has to be at \(pc) and know an administrator's password. There, open Glide, This Computer, then the button for administrator prompts. When its window is open, choose Start here.")
     }
 
@@ -117,7 +117,7 @@ public struct SecureScreensText: Equatable, Sendable {
     }
 
     /// The set-up on the Mac.
-    public static func pairing(_ p: SecureScreens.Pairing, pc: String) -> SecureScreensText {
+    public static func pairing(_ p: SecureScreens.Pairing, pc: String, words: String? = nil) -> SecureScreensText {
         switch p {
         case .connecting: return SecureScreensText(title: "Connecting to \(pc)…", detail: "")
         case let .typing(c): return SecureScreensText(title: GlideHandshake.sasText(c), detail: "Type this code in Glide's window on \(pc).")
@@ -125,7 +125,8 @@ public struct SecureScreensText: Equatable, Sendable {
             return SecureScreensText(title: GlideHandshake.sasText(c), detail: "Now press Ctrl+Alt+Del on \(pc)'s own keyboard. The code has to appear there by itself, next to “Glide”, right after you press them. Is it the same one? If it's another one or none, if Windows' menu stays without a code, if a clock comes first, or if you have to press Esc before it appears, choose Doesn't Match.")
         case .saving: return SecureScreensText(title: "Finishing…", detail: "")
         case .done:
-            return SecureScreensText(title: "This Mac can now use \(pc)'s prompts and lock screen", detail: "Type a password for them only while Glide shows the lock frame around the picture.")
+            return SecureScreensText(title: "This Mac can now use \(pc)'s prompts and lock screen", detail: words.map { "Your two words: “\($0)”. Glide shows them in the lock frame above the picture. A program on \(pc) can copy the frame, but it doesn't know the words. Type a password for them only while you see both." }
+                                         ?? "Type a password for them only while Glide shows the lock frame around the picture.")
         case let .failed(end): return SecureScreensText(title: "The set-up didn't work", detail: failed(end, pc))
         case let .refused(left):
             let min = max(1, Int((left / 60).rounded(.up)))

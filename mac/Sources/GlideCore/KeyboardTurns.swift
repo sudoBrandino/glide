@@ -33,6 +33,9 @@ public final class KeyboardTurns<Session: Hashable> {
 
     private var held: Bool { last.map { protected[$0] == true } ?? false }
 
+    /// A session shows a protected screen that the others wait for.
+    public var isAnyProtected: Bool { protected.values.contains(true) }
+
     /// The person may still be typing: `look` has to be called, about ten times a second.
     public var isPausing: Bool { pause != nil }
 

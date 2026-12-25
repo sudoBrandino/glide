@@ -530,7 +530,9 @@ private func keyboardTurnTests() {
 
     ask(1, "question")
     check(take() == ["1 question"], "keyboard: at once without a protected screen")
+    check(!t.isAnyProtected, "keyboard: no session shows a protected screen")
     set(1, true, keys: true)
+    check(t.isAnyProtected, "keyboard: one session does")
     ask(1, "question"); ask(1, "alert"); ask(2, "pairing")
     pass(5)
     check(take() == [] && !t.isFree(for: 1) && !t.isFree(for: 2) && !t.isPausing, "keyboard: nothing comes up, in no session")
