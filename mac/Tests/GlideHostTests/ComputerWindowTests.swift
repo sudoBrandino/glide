@@ -1,5 +1,6 @@
 import AppKit
 import GlideCore
+import Network
 import SwiftUI
 import Testing
 @testable import glide_host
@@ -55,6 +56,27 @@ import Testing
         window(news, saved: "100 100 210 300 0 0 1512 944 ") { #expect($0.frame.size == $0.minSize) }
     }
 
+    /// An update, its progress and an error come and go while the window is open.
+    @Test func theWindowKeepsItsSizeWhileNewsComesAndGoes() throws {
+        let news = UpdatesModel(card: UpdateCard(state: UpdateShown(title: "Glide")), banner: nil)
+        let list = ConnectionListController(updates: news, load: { ViewerConfig() }), w = list.window
+        defer { w.setFrameAutosaveName("") }
+        let banner = try #require(views(NSHostingView<UpdateBanner>.self, in: w.contentView).first)
+        let shown: [UpdateShown?] = [Self.news(lines: 1), UpdateShown(title: "Downloading…", busy: .share(0.4)), nil,
+                                     UpdateShown(title: "The update failed", text: "No connection to getglide.dev.", problem: true, buttons: [.init(.install, "Try Again")], close: .later), nil]
+        for size in [w.minSize, NSSize(width: 800, height: 600)] {
+            resize(w, size.width, size.height)
+            for b in shown {
+                news.banner = b
+                RunLoop.main.run(until: Date() + 0.1)
+                w.layoutIfNeeded()
+                #expect(w.frame.size == size)
+                #expect(banner.frame.width == size.width)
+                #expect(b == nil ? banner.frame.height == 0 : banner.frame.height > 30)
+            }
+        }
+    }
+
     @Test func newsThatWrapsHasTheRoom() throws {
         func height(_ lines: Int, _ width: CGFloat) throws -> CGFloat {
             try window(Self.news(lines: lines)) { w in
@@ -84,6 +106,30 @@ import Testing
             let table = try #require(views(NSTableView.self, in: w.contentView).first)
             #expect(table.selectedRow == 1)
             #expect(table.visibleRect.minY <= table.rect(ofRow: 0).minY)
+        }
+    }
+
+    @Test func nearbyIsAsWideAsTheFields() throws {
+        let editor = ConnectionEditor(title: "Add Computer", saveTitle: "Add", draft: ConnectionDraft(), groups: [], looksNearby: true)
+        editor.panel.layoutIfNeeded()
+        let address = try #require(views(NSTextField.self, in: editor.panel.contentView).first { $0.placeholderString?.contains("gaming-pc.local") == true })
+        #expect(editor.nearby?.frame.width == address.frame.width)
+    }
+
+    @Test func aFailedConnectionIsToldInWords() {
+        #expect(NWError.posix(.ECONNREFUSED).words == "Connection refused")
+    }
+
+    @Test func theCardsButtonsAreInItsMiddle() throws {
+        let card = SessionCardView()
+        card.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        for shown in [SessionCard.retrying(title: "Can't connect", detail: "No answer", secondsRemaining: 2), .stopped(title: "Can't connect", detail: "No answer")] {
+            card.render(shown)
+            card.layoutSubtreeIfNeeded()
+            let buttons = views(NSButton.self, in: card).map { $0.convert($0.bounds, to: card) }
+            #expect(buttons.count == 2)
+            let left = try #require(buttons.map(\.minX).min()), right = try #require(buttons.map(\.maxX).max())
+            #expect(abs(left - (420 - right)) <= 1)
         }
     }
 }

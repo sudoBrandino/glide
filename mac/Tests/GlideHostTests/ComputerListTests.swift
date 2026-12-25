@@ -15,7 +15,7 @@ import Testing
         let pc = SavedConnection(name: "Gaming PC", address: "192.168.1.20", system: .windows)
         let r = try #require(rows([pc]).first)
         let look = ComputerRowLook.saved(r, kind: pc.kind, lanBlocked: nil)
-        #expect(look.symbol == "pc")
+        #expect(look.symbol == "display")
         #expect(look.kind == "Windows PC")
         #expect(look.title == "Gaming PC")
         #expect(look.subtitle == r.address)
@@ -25,12 +25,12 @@ import Testing
         #expect(!look.dimmed)
     }
 
-    /// Every computer that was typed in got a PC's icon and was called one.
-    @Test func eachKindHasItsIconAndName() {
+    /// Every computer that was typed in was called a PC. The icon is a plain display for each.
+    @Test func eachKindHasItsName() {
         let looks = HostType.allCases.map { ComputerRowLook.icon($0) }
         #expect(looks.map(\.kind) == ["Computer", "Mac", "Windows PC", "Linux computer"])
-        #expect(Set(looks.map(\.symbol)).count == looks.count)
-        for l in looks { #expect(NSImage(systemSymbolName: l.symbol, accessibilityDescription: nil) != nil) }
+        #expect(Set(looks.map(\.symbol)) == ["display"])
+        #expect(NSImage(systemSymbolName: "display", accessibilityDescription: nil) != nil)
     }
 
     @Test func macFavoriteRecentlyUsed() throws {
@@ -39,7 +39,7 @@ import Testing
         let r = try #require(rows([SavedConnection(name: "Studio", platform: "mac", address: "studio.local", favorite: true,
                                                    lastConnected: used)], now: now).first)
         let look = ComputerRowLook.saved(r, kind: .mac, lanBlocked: nil)
-        #expect(look.symbol == "desktopcomputer")
+        #expect(look.symbol == "display")
         #expect(look.favorite)
         #expect(look.detail == "Last used 3 hours ago")
     }

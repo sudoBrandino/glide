@@ -1364,9 +1364,9 @@ final class ViewerSession: NSObject, KeySink {
             case .ready:
                 DispatchQueue.main.async { if isCurrent() { self?.connected(gen) } }
             case .failed(let e):
-                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e))", refused(e)) }
+                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e.words))", refused(e)) }
             case .waiting(let e):
-                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e))", refused(e)) }
+                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e.words))", refused(e)) }
             default:
                 break
             }
@@ -2208,7 +2208,7 @@ final class ViewerSession: NSObject, KeySink {
     private func displayName(_ p: ViewerPanes.Pane) -> String? {
         guard !panes.single else { return nil }
         let id = panes.display(of: p)
-        if id != 0, let name = displays?.name(id) { return name }
+        if id != 0, let name = displays?.distinctName(id) { return name }
         if case let .side(n) = p { return panes.name(of: n) }
         return nil
     }
@@ -2352,11 +2352,12 @@ final class ViewerSession: NSObject, KeySink {
         sides[id] = w
         if let to {
             let size = mine?.size ?? CGSize(width: 16, height: 9)
-            w.place(on: to, after: n, display: size)
+            w.place(on: to, after: n, display: size, beside: windows.filter { $0 !== w && $0.window.screen == to }.map(\.window.frame))
             w.lastAppliedSize = size
         }
-        // The one in use stays in front.
-        w.window.order(.below, relativeTo: used.window.windowNumber)
+        // The one in use stays in front, unless nothing of the new one could be seen then. It keeps the keyboard.
+        let hidden = !used.isFullScreen && used.window.frame.contains(w.window.frame)
+        w.window.order(hidden ? .above : .below, relativeTo: used.window.windowNumber)
         w.window.makeFirstResponder(w.video)
         viewerLog("a window for “\(panes.name(of: id) ?? "")”")
         if used.isFullScreen, n == 0, NSScreen.screensHaveSeparateSpaces { followIntoFullScreen(w) }
@@ -2722,12 +2723,13 @@ final class ViewerSession: NSObject, KeySink {
     private func showPairing(_ gen: Int, code: String, hostKey: Data, channel ch: SecureChannel) {
         let alert = NSAlert()
         alert.messageText = "Pairing code: \(code)"
+        let who = [target.display, target.host].contains(label) ? target.display : "\(label) (\(target.display))"
         alert.informativeText = """
-        Pair this Mac with \(target.display)?
+        Pair this Mac with \(who)?
 
-        Check that the PC shows the same code, then confirm on both. If the codes differ, cancel: someone may be intercepting the connection.
+        Check that \(adviceType.theOther) shows the same code, then confirm on both. If the codes differ, cancel: someone may be intercepting the connection.
 
-        PC key:     \(GlideHandshake.fingerprint(hostKey))
+        Its key:    \(GlideHandshake.fingerprint(hostKey))
         This Mac:  \(GlideHandshake.fingerprint(identity.publicKey.rawRepresentation))
         """
         alert.alertStyle = .warning

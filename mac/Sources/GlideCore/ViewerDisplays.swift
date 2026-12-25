@@ -105,6 +105,19 @@ public struct ViewerDisplays: Equatable, Sendable {
         return named.summary + (d.isMain ? " · main" : d.isBuiltIn ? " · built-in" : "")
     }
 
+    /// The name with a number where several displays have the same one: "DELL U2723QE (2)", from the left.
+    public func distinctName(_ id: UInt32) -> String {
+        let n = name(id), same = list.filter { name($0.id) == n }
+        guard same.count > 1, let i = same.firstIndex(where: { $0.id == id }) else { return n }
+        return "\(n) (\(i + 1))"
+    }
+
+    /// `label` with that name, for the menu.
+    public func distinctLabel(_ d: DisplayDescriptor) -> String {
+        let n = name(d.id), l = label(d)
+        return l.hasPrefix(n) ? distinctName(d.id) + l.dropFirst(n.count) : l
+    }
+
     /// "DELL U2723QE (2/3)" for the connection bar, or nil with nothing to choose from. 0 = the streamed
     /// display.
     public var barLabel: String? { barLabel(of: 0) }

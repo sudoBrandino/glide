@@ -340,6 +340,15 @@ private final class TestBar {
         #expect(ShortcutBindings.label(.previousDisplay) == "⌃⌥⇧←")
     }
 
+    /// Two monitors of one model: their windows and menu items get a number.
+    @Test func equalMonitorsGetANumber() {
+        let two = [Self.display(1, serial: 11, name: "DELL A", main: true), Self.display(2, serial: 22, name: "LG B"), Self.display(3, serial: 33, name: "DELL A")]
+        let d = ViewerDisplays(streamed: 1, selected: 0, list: two)
+        #expect(two.map { d.distinctName($0.id) } == ["DELL A (1)", "LG B", "DELL A (2)"])
+        #expect(d.distinctLabel(two[2]).hasPrefix("DELL A (2) — 2560×1440"))
+        #expect(d.barLabel(of: 3) == "DELL A (3/3)")
+    }
+
     @Test func aChoiceIsRememberedAndRestored() throws {
         var d = ViewerDisplays(streamed: 1, selected: 0, list: three)
         d.update(streamed: 2, selected: 2, list: three)

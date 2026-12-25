@@ -522,7 +522,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             viewersMenu.addItem(item)
         }
         viewersMenu.addItem(.separator())
-        let me = NSMenuItem(title: "This Mac's key: \(hostFingerprint ?? "?")", action: nil, keyEquivalent: "")
+        let me = NSMenuItem(title: hostFingerprint.map { "This Mac's key: \($0)" } ?? "This Mac's key is shown when sharing is on", action: nil, keyEquivalent: "")
         me.isEnabled = false
         viewersMenu.addItem(me)
     }
@@ -707,6 +707,14 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         switch m {
         case .stream: return "Use physical displays (virtual display only when headless)"
         case .extend: return "Add an extra virtual display alongside physical displays"
+        }
+    }
+
+    /// The same for Settings, where the choice has less room, and what the line under it says.
+    static func monitorModeShort(_ m: VirtualDisplayMonitorMode) -> (title: String, note: String) {
+        switch m {
+        case .stream: return ("Use Physical Displays", "A virtual display is made only while no physical one is on.")
+        case .extend: return ("Add a Virtual Display", "An extra display, sized to the viewer, beside the physical ones.")
         }
     }
 

@@ -598,6 +598,7 @@ struct SettingsView: View {
                 sharing.tabItem { Label("Sharing", systemImage: SettingsModel.Tab.sharing.symbol) }.tag(SettingsModel.Tab.sharing)
                 advanced.tabItem { Label("Advanced", systemImage: SettingsModel.Tab.advanced.symbol) }.tag(SettingsModel.Tab.advanced)
             }
+            .tabsAboveContent()
             .padding(.top, 8)
             footer
         }
@@ -768,11 +769,13 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var connectionSections: some View {
-            Section {
-                note(connectionStatus)
-                if let g = m.status.managed, !g.lanAllowed {
-                    Text("LAN connections are \(g.lanOffReason ?? "off"). These settings apply again if that changes.")
-                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            if !connectionStatus.isEmpty || m.status.managed?.lanAllowed == false {
+                Section {
+                    if !connectionStatus.isEmpty { note(connectionStatus) }
+                    if let g = m.status.managed, !g.lanAllowed {
+                        Text("LAN connections are \(g.lanOffReason ?? "off"). These settings apply again if that changes.")
+                            .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             Section {
@@ -857,9 +860,10 @@ struct SettingsView: View {
                     Text("Not available on this Mac: \(why)").font(.callout).foregroundStyle(.red)
                 }
                 Picker("With a physical display attached", selection: Binding(get: { m.virtual.monitorMode }, set: { m.setMonitorMode($0) })) {
-                    ForEach(VirtualDisplayMonitorMode.allCases, id: \.self) { mode in Text(StatusMenu.monitorModeTitle(mode)).tag(mode) }
+                    ForEach(VirtualDisplayMonitorMode.allCases, id: \.self) { mode in Text(StatusMenu.monitorModeShort(mode).title).tag(mode) }
                 }
                 .disabled(!m.virtual.isEnabled)
+                note(StatusMenu.monitorModeShort(m.virtual.monitorMode).note)
                 if m.virtual.isEnabled && m.virtualModePending { note(StatusMenu.appliesNextConnection) }
                 if m.virtual.monitorMode == .extend {
                     toggle("Make it the main display", m.virtual.wantsMain) { m.setMakeMain($0) }
@@ -871,7 +875,7 @@ struct SettingsView: View {
             } header: {
                 Text("Virtual display")
             } footer: {
-                note("Glide never mirrors or rearranges your physical displays. By default it streams them as they are and creates a virtual display with the viewer's exact pixels and refresh rate only when this Mac is headless (no monitor, or the lid closed); it is removed half a second after a physical display is back. “Add an extra virtual display” puts one beside your displays instead (docs/DISPLAY_MANAGEMENT.md). Turning it on or off applies now when no viewer is connected; the physical-display choice and “Make it the main display” apply from the next connection.")
+                note("Glide never mirrors or rearranges your physical displays. By default it streams them as they are and creates a virtual display with the viewer's exact pixels and refresh rate only when this Mac is headless (no monitor, or the lid closed); it is removed half a second after a physical display is back. “Add an extra virtual display” puts one beside your displays instead. Turning it on or off applies now when no viewer is connected; the physical-display choice and “Make it the main display” apply from the next connection.")
             }
         }
         .formStyle(.grouped)
@@ -927,7 +931,7 @@ struct SettingsView: View {
                             .onAppear { m.sawAway() }
                     }
                     HStack {
-                        TextField("Server link", text: $m.awayDraft, prompt: Text("https://meet.example.org/#KEY")).onSubmit { m.setAway() }
+                        TextField("Server link", text: $m.awayDraft, prompt: Text(verbatim: "https://meet.example.org/#KEY")).onSubmit { m.setAway() }
                         Button("Use") { m.setAway() }.disabled(m.awayDraft.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                     if let e = m.awayError { Text(e).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
@@ -1047,7 +1051,8 @@ struct SettingsView: View {
                     else { Button("Pair New Viewer…") { m.pair() }.disabled(!m.allowControl || s.pairingWith != nil || s.managed?.pairingAllowed == false) }
                 }
                 LabeledContent("This Mac's key") {
-                    Text(s.hostFingerprint ?? "?").font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                    if let key = s.hostFingerprint { Text(key).font(.system(.body, design: .monospaced)).textSelection(.enabled) }
+                    else { Text("Shown when sharing is on").foregroundStyle(.secondary) }
                 }
             } header: {
                 Text("Paired devices")
@@ -1166,6 +1171,14 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+private extension View {
+    /// The tabs stay in the window. Left to itself, macOS 27 moves them into the title bar, where they
+    /// don't fit: it folded all five into a "»" menu.
+    @ViewBuilder func tabsAboveContent() -> some View {
+        if #available(macOS 15, *) { tabViewStyle(.grouped) } else { self }
     }
 }
 

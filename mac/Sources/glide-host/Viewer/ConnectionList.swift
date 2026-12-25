@@ -1188,6 +1188,7 @@ final class ConnectionEditor: NSObject {
             let row = grid.insertRow(at: 0, with: [label("Nearby:"), nearby])
             row.rowAlignment = .none
             row.yPlacement = .top
+            row.cell(at: 1).xPlacement = .fill  // as wide as the fields below it
             row.bottomPadding = 8
             nearby.onTake = { [weak self] f in self?.take(f) }
         }
@@ -1297,11 +1298,12 @@ struct ComputerRowLook: Equatable {
     var dimmed = false
     var toolTip: String?
 
+    /// One symbol for all of them: macOS draws "pc" as an old monitor with a sad face on it.
     static func icon(_ kind: HostType) -> (symbol: String, kind: String) {
         switch kind {
-        case .mac: return ("desktopcomputer", "Mac")
-        case .windows: return ("pc", "Windows PC")
-        case .linux: return ("terminal", "Linux computer")
+        case .mac: return ("display", "Mac")
+        case .windows: return ("display", "Windows PC")
+        case .linux: return ("display", "Linux computer")
         case .unknown: return ("display", "Computer")
         }
     }
