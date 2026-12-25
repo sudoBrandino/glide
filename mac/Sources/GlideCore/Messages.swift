@@ -51,6 +51,8 @@ public struct CodecCaps: OptionSet, Sendable {
     /// The viewer sends `ClipboardSwitch` (§5). Where a negotiation asks for `clipboard`, this does
     /// too; `clipboard` then says whether sync starts on.
     public static let clipboardSwitch = CodecCaps(rawValue: 1 << 24)
+    /// Power commands, waking and the privacy screen (§12).
+    public static let power = CodecCaps(rawValue: 1 << 25)
     /// USB redirection (§8): the viewer understands UsbCaps and the device-channel messages.
     public static let usb = CodecCaps(rawValue: 1 << 18)
     /// Game controllers (§11): the viewer understands PadCaps and the other messages.
@@ -538,6 +540,10 @@ public enum ClientMessage {
     /// ignores any other value.
     case clipboardSwitch(on: UInt8)
     case audioEnable(Bool)
+    /// §12.2: a `PowerAction` raw value.
+    case powerCommand(action: UInt8)
+    /// §12.4: 1 hides the host's screen, 0 shows it. It ignores any other value.
+    case privacySwitch(on: UInt8)
     /// Pairing (§2.4): the user compared the codes (true = they match).
     case pairConfirm(Bool)
     case file(FileMessage)
@@ -596,6 +602,8 @@ public enum ClientMessage {
             w.u8(0x50); c.write(&w)
             return w.data
         case let .clipboardSwitch(on): return Data([0x52, on])
+        case let .powerCommand(a): return Data([0xD1, a])
+        case let .privacySwitch(on): return Data([0xD3, on])
         case let .hello(version, caps, vw, vh, mode, fps, name):
             var w = ByteWriter(capacity: 15 + min(name.utf8.count, Int(UInt16.max)))
             w.u8(0x01); w.u16(version); w.u32(caps.rawValue); w.u16(vw); w.u16(vh); w.u8(mode.rawValue); w.u8(fps); w.str(name)
@@ -693,6 +701,8 @@ public enum ClientMessage {
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
         case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d, anyCloseReason: true))
+        case 0xD1: return .powerCommand(action: try r.u8())
+        case 0xD3: return .privacySwitch(on: try r.u8())
         case 0x1B: return .touch(try TouchContact.read(&r))
         case 0x1C: return .pen(try PenState.read(&r))
         case 0xD8...0xDD: return .pad(try PadMessage.decode(d))
@@ -899,9 +909,18 @@ public enum HostMessage {
     case folder(FolderMessage)
     /// §13 (0xE8–0xEF), only to viewers with caps bits 13 and 29.
     case stream(StreamMessage)
+    /// §12 (these three), only to viewers with caps bit 25.
+    case powerCaps(PowerCaps)
+    /// `status`: a `PowerStatus`.
+    case powerResult(action: UInt8, status: UInt8)
+    /// `reason`: a `PrivacyReason`.
+    case privacyState(on: Bool, reason: UInt8)
 
     public var encoded: Data {
         switch self {
+        case let .powerCaps(c): return c.encoded
+        case let .powerResult(a, s): return Data([0xD2, a, s])
+        case let .privacyState(on, reason): return Data([0xD4, on ? 1 : 0, reason])
         case let .videoFrame(id, t, key, refresh, sharp, rects, data):
             let cap = 14 + (rects.map { 2 + $0.count * 8 } ?? 0) + data.count
             var w = ByteWriter(capacity: cap)
@@ -1019,6 +1038,9 @@ public enum HostMessage {
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
         case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d))
+        case 0xD0: return .powerCaps(try PowerCaps.read(&r))
+        case 0xD2: return .powerResult(action: try r.u8(), status: try r.u8())
+        case 0xD4: return .privacyState(on: try r.u8() != 0, reason: try r.u8())
         case 0xD8...0xDD: return .pad(try PadMessage.decode(d))
         case 0xF0...0xF5: return .folder(try FolderMessage.read(type: t, &r))
         case StreamMessage.types: return .stream(try StreamMessage.decode(d, from: .host))

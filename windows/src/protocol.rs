@@ -50,6 +50,8 @@ pub const CAP_VIEWER_FILE_CLIP: u32 = 1 << 22;
 /// The viewer sends `ClipboardSwitch` (§5). Where a negotiation asks for `CAP_CLIPBOARD`, this does too;
 /// `CAP_CLIPBOARD` then says whether sync starts on.
 pub const CAP_CLIPBOARD_SWITCH: u32 = 1 << 24;
+/// Power commands, waking and the privacy screen (§12).
+pub const CAP_POWER: u32 = 1 << 25;
 /// Game controllers (§11): the viewer understands `PadCaps` and lends its controllers.
 pub const CAP_GAMEPADS: u32 = 1 << 26;
 /// Touch and pen (§3.10): the viewer sends them to a host whose `InputCaps` has their bits.
@@ -241,6 +243,12 @@ impl AwayServer {
 
 pub const MSG_CLIPBOARD_CAPS: u8 = 0x51;
 pub const MSG_CLIPBOARD_SWITCH: u8 = 0x52;
+// Power, wake and privacy screen (§12): PowerCommand and PrivacySwitch come from the viewer.
+pub const MSG_POWER_CAPS: u8 = 0xD0;
+pub const MSG_POWER_COMMAND: u8 = 0xD1;
+pub const MSG_POWER_RESULT: u8 = 0xD2;
+pub const MSG_PRIVACY_SWITCH: u8 = 0xD3;
+pub const MSG_PRIVACY_STATE: u8 = 0xD4;
 /// Per-frame host pipeline timestamps (§3.4), host -> client.
 pub const MSG_FRAME_TIMING: u8 = 0x81;
 
@@ -1016,6 +1024,10 @@ pub enum ClientMsg {
     LockState { locks: u8 },
     /// §3.6 KeyExtra kind 1: HID Consumer page usage (media keys).
     ConsumerKey { usage: u16, down: bool },
+    /// §12.2: `power::Action` as a number.
+    PowerCommand { action: u8 },
+    /// §12.4: the privacy screen on (1) or off (0); other values mean nothing.
+    PrivacySwitch { on: u8 },
     /// §3.9: the viewer's meeting point, for a host that said it has none.
     AwayServer(AwayServer),
     /// §3.10: the fingers that changed.
@@ -1126,6 +1138,12 @@ pub enum HostMsg {
     /// USB redirection (§8): `UsbCaps`, `UsbData`, `UsbAck`, `UsbDetach`. A §8 message too short
     /// for its fields decodes as `Unknown` (dropped, the session stays up, §8.6).
     Usb(crate::usb::UsbMsg),
+    /// §12.1: what the host offers.
+    PowerCaps(crate::power::PowerCaps),
+    /// §12.2: the answer to a PowerCommand.
+    PowerResult { action: u8, status: u8 },
+    /// §12.4.
+    PrivacyState { on: bool, reason: u8 },
     /// Game controllers (§11): `PadCaps`, `PadRumble`, `PadResult`. A malformed one decodes as `Unknown`.
     Pad(PadMsg),
     /// Unknown message type: ignored for forward compatibility.
@@ -1346,6 +1364,8 @@ impl ClientMsg {
             }
             ClientMsg::AwayServer(a) => a.encode(),
             ClientMsg::ClipboardSwitch { on } => Writer::new(MSG_CLIPBOARD_SWITCH).u8(*on).finish(),
+            ClientMsg::PowerCommand { action } => vec![MSG_POWER_COMMAND, *action],
+            ClientMsg::PrivacySwitch { on } => vec![MSG_PRIVACY_SWITCH, *on],
             ClientMsg::AudioEnable { enabled } => Writer::new(MSG_AUDIO_ENABLE).u8(*enabled as u8).finish(),
             ClientMsg::PairConfirm { matched } => Writer::new(MSG_PAIR_CONFIRM).u8(*matched as u8).finish(),
             ClientMsg::File(m) => m.encode(),
@@ -1415,6 +1435,8 @@ impl ClientMsg {
                 (c, p) => ClientMsg::ClipboardWithPrivacy(c, p),
             },
             MSG_CLIPBOARD_SWITCH => ClientMsg::ClipboardSwitch { on: r.u8()? },
+            MSG_POWER_COMMAND => ClientMsg::PowerCommand { action: r.u8()? },
+            MSG_PRIVACY_SWITCH => ClientMsg::PrivacySwitch { on: r.u8()? },
             t @ MSG_AWAY_SERVER => AwayServer::read(&mut r).map(ClientMsg::AwayServer).ok_or(DecodeError::BadLength(t))?, // unknown state: a host ignores it
             MSG_AUDIO_ENABLE => ClientMsg::AudioEnable { enabled: r.u8()? != 0 },
             MSG_PAIR_CONFIRM => ClientMsg::PairConfirm { matched: r.u8()? != 0 },
@@ -1546,6 +1568,9 @@ impl HostMsg {
             MSG_INPUT_CAPS => HostMsg::InputCaps { flags: r.u32()? },
             MSG_HOST_STATE => HostMsg::HostState { screen: r.u8()?, access: r.u8()? },
             MSG_HOST_TYPE => HostMsg::HostType(HostType::from_wire(r.u8()?)),
+            MSG_POWER_CAPS => HostMsg::PowerCaps(crate::power::PowerCaps::read(&mut r)?),
+            MSG_POWER_RESULT => HostMsg::PowerResult { action: r.u8()?, status: r.u8()? },
+            MSG_PRIVACY_STATE => HostMsg::PrivacyState { on: r.u8()? != 0, reason: r.u8()? },
             t @ MSG_AWAY_SERVER => AwayServer::read(&mut r).map_or(HostMsg::Unknown { msg_type: t }, HostMsg::AwayServer),
             t if crate::seckey::SkMsg::is_sk_type(t) => match crate::seckey::SkMsg::decode(buf) {
                 Ok(m) => HostMsg::Sk(m),
@@ -1666,6 +1691,9 @@ impl HostMsg {
             HostMsg::AwayServer(a) => a.encode(),
             HostMsg::Sk(m) => m.encode(),
             HostMsg::Usb(m) => m.encode(),
+            HostMsg::PowerCaps(c) => c.encode(),
+            HostMsg::PowerResult { action, status } => vec![MSG_POWER_RESULT, *action, *status],
+            HostMsg::PrivacyState { on, reason } => vec![MSG_PRIVACY_STATE, u8::from(*on), *reason],
             HostMsg::Pad(m) => m.encode(),
             HostMsg::Unknown { msg_type } => vec![*msg_type],
         }

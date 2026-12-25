@@ -257,6 +257,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let env = ProcessInfo.processInfo.environment
         self.noDiff = env["GLIDE_NO_DIFF"] == "1"
         self.noSharpStream = env["GLIDE_NO_SHARP_STREAM"] == "1"
+        super.init()
+        CaptureCover.register(self)
     }
 
     // Latency tuning knobs (docs/LATENCY.md hypothesis a): SCK's queue depth and frame-rate cap.
@@ -480,7 +482,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             sharpVC = VideoConfig(width: UInt16(pw), height: UInt16(ph), codec: .hevc, chroma: .yuv444, scale: scale)
         }
 
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let filter = try CaptureCover.filter(display, content)
         let baseCfg = streamConfig(width: pw, height: ph, bgra: baseChroma == .yuv444, fps: fps)
         audio?.configure(baseCfg)
         let base = SCStream(filter: filter, configuration: baseCfg, delegate: self)
@@ -566,6 +568,24 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         try await base.startCapture()
         queue.sync { self.sessionGen &+= 1; self.baseStream = base }
         log("capture: the viewer closed the main window; only the sound goes on")
+    }
+
+    /// The privacy screen began or ended (`CaptureCover`): the running capture follows. One that starts
+    /// later does so by itself, and nobody gets the picture of one that is only there for the sound.
+    func coverChanged() async throws {
+        try await lifecycle.run {
+            guard let stream = self.queue.sync(execute: { self.running ? self.baseStream : nil }) else { return }
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            // Without its display the capture is about to start again.
+            guard let display = content.displays.first(where: { $0.displayID == self.options.displayID }) else { return }
+            let filter = try CaptureCover.filter(display, content)
+            try await stream.updateContentFilter(filter)
+            self.queue.sync {
+                guard self.baseStream === stream else { return }
+                if self.sharpFilter != nil { self.sharpFilter = filter }
+                self.sharpSuspended?.filter = filter
+            }
+        }
     }
 
     /// Inside `lifecycle`.

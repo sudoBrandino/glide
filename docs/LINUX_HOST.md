@@ -138,6 +138,25 @@ PC has a single display; otherwise it is a mouse. The same goes for touch and pe
 GNOME and KDE.
 [What works with which computer](USER_GUIDE.md#game-controllers-touch-and-pen).
 
+### Power and hiding the screen
+
+The computer that controls this PC can lock it, put it to sleep, log out, restart and shut it down, and make its
+monitors black while it works here. [How that works](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) is the same
+for every computer. On Linux:
+
+- Only what the system allows without a password is offered. GNOME and KDE lock themselves. On other desktops, locking
+  needs hyprlock or swaylock.
+- **Logging out, restarting and shutting down close your programs without asking.** Unsaved work can be lost. The
+  other computer says so first.
+- Where this PC asks you to allow each connection, nothing of this is offered before you do.
+- Hiding the screen needs Hyprland, Sway or another desktop with `wlr-gamma-control` and `ext-idle-notify`. GNOME and
+  KDE don't have it, so it isn't offered there. Any key or mouse movement at this PC takes it back and locks it. A
+  black monitor can't show a text that says so. While a color filter such as hyprsunset runs, it can't start: only
+  one program can use the monitors' color tables.
+  [More limits](USER_GUIDE.md#hide-the-screen).
+- To turn it off, set `"power": {"enabled": false}` or `"privacyScreen": {"enabled": false}` in
+  `~/.config/glide/host.json`. Both apply at once.
+
 ## Control another computer
 
 This needs Glide 0.9.8 or later on this PC. Allow it on the other computer first: in Glide's settings on a
@@ -329,8 +348,8 @@ When this PC is controlled:
 
 - **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound,
   [game controllers, touch and pen](#game-controllers-touch-and-pen) once you allow them, choosing which monitor the
-  other computer sees or [showing all of them](USER_GUIDE.md#every-display-at-once), a screen that fits it, and showing
-  it that the PC is locked.
+  other computer sees or [showing all of them](USER_GUIDE.md#every-display-at-once), a screen that fits it, showing
+  it that the PC is locked, and [power commands and hiding the screen](#power-and-hiding-the-screen).
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
   text mode, and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
@@ -345,7 +364,7 @@ When it controls another computer:
 
 - **Works:** picture, keyboard, mouse and cursor, game controllers, touch and pen, sound, clipboard, files, choosing the display or
   [showing all of them](USER_GUIDE.md#every-display-at-once), full screen,
-  reconnecting by itself, and saying so while the other computer shows its lock screen or a prompt that can't be
+  reconnecting by itself, waking a computer that sleeps, power commands, hiding its screen, and saying so while the other computer shows its lock screen or a prompt that can't be
   answered from here.
 - **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
   Without that, the processor does it, and Glide asks for at most 1920 pixels across and 60 frames a second.

@@ -154,6 +154,10 @@ pub struct Config {
     pub last_display: BTreeMap<String, crate::displays::DisplayIdentity>,
     /// Targets (`pin_target`) that are shown with every display at once (§13). Absent = one.
     pub all_displays: BTreeMap<String, bool>,
+    /// The network cards of paired computers, per target (`pin_target`), to wake them (PROTOCOL.md
+    /// §12.3). They go with the pairing (`Store::try_update`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub wake: BTreeMap<String, Vec<Value>>,
     /// Saved connections (Connections window, `--connection`; see `connections`). The active
     /// one is mirrored into `host` / `accept_incoming`.
     pub connections: Vec<crate::connections::SavedConnection>,
@@ -231,6 +235,7 @@ impl Default for Config {
             windows: BTreeMap::new(),
             last_display: BTreeMap::new(),
             all_displays: BTreeMap::new(),
+            wake: BTreeMap::new(),
             connections: Vec::new(),
             active_connection: None,
             prefer_tailscale: true,
@@ -479,6 +484,12 @@ pub fn parse(text: &str) -> Loaded {
             c.usb_shared = a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
         }
         Some(_) => bad.push("usb_shared"),
+    }
+    // Optional (absent = none).
+    match obj.remove("wake").map(serde_json::from_value) {
+        None => {}
+        Some(Ok(w)) => c.wake = w,
+        Some(Err(_)) => bad.push("wake"),
     }
     // Optional (absent = not asked yet).
     match obj.remove("usb_keep_wsl") {
@@ -780,6 +791,8 @@ impl Store {
         let pending = self.unsaved.is_some();
         let before = self.unsaved.take().unwrap_or_else(|| self.config.clone());
         f(&mut self.config);
+        let c = &mut self.config;
+        c.wake.retain(|target, _| c.pinned_hosts.contains_key(target));
         if self.config == before && !pending {
             return Ok(());
         }
@@ -846,6 +859,13 @@ fn merge_config(before: &Config, after: &Config, disk: &Config) -> io::Result<Co
         let updated = after.remove(key).expect("config map");
         let current = disk.get_mut(key).and_then(Value::as_object_mut).expect("config map");
         merge(prior.as_object().expect("config map"), updated.as_object().expect("config map"), current);
+    }
+    // The same for one that is only there if it holds something.
+    let map = |o: &mut Map<String, Value>| o.remove("wake").and_then(|mut v| v.as_object_mut().map(std::mem::take)).unwrap_or_default();
+    let (prior, updated, mut current) = (map(&mut before), map(&mut after), map(&mut disk));
+    merge(&prior, &updated, &mut current);
+    if !current.is_empty() {
+        disk.insert("wake".into(), Value::Object(current));
     }
     merge(&before, &after, &mut disk);
     Ok(serde_json::from_value(Value::Object(disk))?)
@@ -1259,6 +1279,29 @@ mod tests {
         st.update(|c| c.hud = true);
         assert!(st.config.hud && st.path().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What wakes a computer is kept with its pairing, goes with it, and two processes don't lose each
+    /// other's.
+    #[test]
+    fn network_cards_go_with_the_pairing() {
+        let dir = crate::cloud::store::temp_dir("store-wake");
+        let mut one = Store::open(Some(dir.clone())).0;
+        for host in ["a:7420", "b:7420"] {
+            one.pin_host(host, &[7; 32], "Studio").unwrap();
+        }
+        let mut two = Store::open(Some(dir.clone())).0;
+        let card = |m: &str| vec![Value::from(m)];
+        one.update(|c| _ = c.wake.insert("a:7420".into(), card("one")));
+        two.update(|c| _ = c.wake.insert("b:7420".into(), card("two")));
+        one.update(|c| _ = c.wake.insert("stranger:7420".into(), card("no pairing")));
+        let saved = Store::open(Some(dir.clone())).0.config.wake;
+        assert_eq!(saved, [("a:7420".into(), card("one")), ("b:7420".into(), card("two"))].into());
+        one.update(|c| _ = c.pinned_hosts.remove("a:7420"));
+        two.update(|c| c.wake.clear());
+        let text = fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(!text.contains("wake"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Keys this version doesn't know survive every save path: present at open, and added on disk

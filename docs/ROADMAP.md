@@ -14,6 +14,7 @@
 | Either side connects: both listen and dial once they know the other's address (one-way firewalls), auto-redial | done |
 | One signed `Glide.app` (control other computers; allow this Mac to be controlled) + LaunchAgent (stable TCC grants), `host.json` config | done |
 | Power management: no idle sleep while hosting, display kept awake during a session | done |
+| Wake a sleeping computer; lock, sleep, sign out, restart and shut down from the viewer; privacy screen | done (needs checks on real hardware, §12) |
 | CI: Swift build + selftest, Rust tests, Windows cross-build artifact, vector check | done |
 | Clipboard sync (text + images, both directions) | done |
 | Audio (SCK system audio → PCM → WASAPI, jitter buffer) | done (§3.2) |

@@ -164,6 +164,9 @@ jobs:
           cmp "$RUNNER_TEMP/g.json" docs/pad-vectors.json
           python3 tools/glide_secure.py --vectors "$RUNNER_TEMP/q.json"      # §10 secure screens: inner connection
           cmp "$RUNNER_TEMP/q.json" docs/secure-vectors.json
+          python3 tools/glide_power.py --vectors "$RUNNER_TEMP/w.json"       # §12 power, wake, privacy screen
+          cmp "$RUNNER_TEMP/w.json" docs/power-vectors.json
+          python3 tools/glide_power.py --selftest
           python3 tools/glide_away.py --vectors "$RUNNER_TEMP/a.json"        # AWAY_PROTOCOL.md: reaching a computer from anywhere
           cmp "$RUNNER_TEMP/a.json" docs/away-vectors.json
           python3 tools/glide_away.py --selftest

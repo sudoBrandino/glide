@@ -201,7 +201,8 @@ public enum ManagedPermissions {
     /// mode, so it needs control.
     public static func hostAccepts(_ m: ClientMessage, _ p: CloudPermissions) -> Bool {
         switch m {
-        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .setDisplayPreference:
+        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .setDisplayPreference,
+             .powerCommand, .privacySwitch:
             return hostAcceptsInput(p)
         case let .pad(m):
             return padAllowed(m, p)
@@ -302,7 +303,8 @@ public enum ManagedPermissions {
     /// Whether the viewer may send `m` to the host.
     public static func viewerMaySend(_ m: ClientMessage, _ p: CloudPermissions) -> Bool {
         switch m {
-        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .setDisplayPreference:
+        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .setDisplayPreference,
+             .powerCommand, .privacySwitch:
             return p.control
         case let .pad(m): return padAllowed(m, p)
         case .releaseAll: return true
@@ -337,6 +339,7 @@ public enum ManagedPermissions {
         case let .usb(u): return usbAllowed(u)
         case .awayServer: return false
         case let .folder(f): return folderAllowed(f, p, fromViewer: false)
+        case .powerCaps, .powerResult, .privacyState: return p.control  // PROTOCOL.md §12.5
         case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
              .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .hostState, .hostType, .udp, .stream:
             return true
@@ -355,6 +358,7 @@ public enum ManagedPermissions {
         if !p.control { c.subtract([.gamepads, .pointerInput]) }
         // Bit 17 only for a granted kind this build implements (PROTOCOL.md §7.2 step 1).
         if effective(p).securityKeys.kinds & SecurityKeyPolicy.implementedKinds == 0 { c.remove(.securityKeys) }
+        if !p.control { c.remove(.power) }  // PROTOCOL.md §12.5
         c.remove(.usb)  // no grant allows USB yet (PROTOCOL.md §8.6, `usbAllowed`)
         return c
     }

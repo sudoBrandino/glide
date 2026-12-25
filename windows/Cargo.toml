@@ -147,6 +147,8 @@ features = [
     "Win32_System_EventLog",                # what the services report (secure::win)
     "Win32_System_ErrorReporting",          # what Windows mustn't report about them
     "Win32_System_Environment",
+    "Win32_System_Power",                   # sleep (host::win::power)
+    "Win32_System_Shutdown",
     "Win32_System_Diagnostics_Debug",     # the exes' load configuration (`system32_imports!`)
     "Win32_System_Kernel",                  # SetUnhandledExceptionFilter's types (secure::win)
     # The app's per-user named pipe to its host agent and sessions (win::pipe).

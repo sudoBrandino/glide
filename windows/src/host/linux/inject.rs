@@ -46,6 +46,12 @@ const DEVICE_READY: Duration = Duration::from_secs(1);
 /// of this length says it again.
 const BIND_AGAIN: Duration = Duration::from_secs(10);
 
+/// Asked before anything goes to a device of the kernel's: `Injector::with` doesn't see that.
+fn before_writing() -> bool {
+    super::curtain::note_injected();
+    seat::is_ours()
+}
+
 /// Called with a device's name; returns once the desktop takes its input, on the right display.
 type Ready = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
 /// Has the desktop tie the pen of a stream (§13; 0 = the main one), and its touchscreen where there is one, to
@@ -66,7 +72,7 @@ pub struct Pointing {
 
 impl Pointing {
     fn new(fingers: bool, bind: Bind, ready: Ready) -> Pointing {
-        Pointing { fingers, bind, frame: Vec::new(), kernel: Some(TouchPen::new(ready, seat::is_ours)) }
+        Pointing { fingers, bind, frame: Vec::new(), kernel: Some(TouchPen::new(ready, before_writing)) }
     }
 
     /// Where somebody was asked for mouse and keyboard, and nothing else.
@@ -238,6 +244,7 @@ impl Injector {
             self.connect();
         }
         let Some(d) = self.devices.as_mut() else { return false };
+        super::curtain::note_injected();
         f(d.as_mut());
         match d.flush() {
             Ok(()) => true,

@@ -1200,6 +1200,7 @@ mod tests {
                 favorite: i == 0,
                 supported: true,
                 online: Some(true),
+                wakes: false,
             })
             .collect()
     }

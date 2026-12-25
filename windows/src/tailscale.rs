@@ -907,6 +907,7 @@ pub fn peer_rows(status: &Status, cfg: &Config, filter: &str, lan_allowed: bool,
                 favorite: false,
                 supported: lan_allowed,
                 online: Some(p.online),
+                wakes: false,
             })
         })
         .collect()

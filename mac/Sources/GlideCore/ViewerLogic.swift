@@ -189,7 +189,7 @@ public enum ViewerHello {
     /// on HEVC 4:2:0, so not without `hevc`.
     public static func caps(clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false) -> CodecCaps {
         var c: CodecCaps = [.h264, .audioPCM, .inputExt, .displays, .streams, .hostState, .clipboardPrivacy, .clipboardSwitch,
-                            .gamepads, .pointerInput]
+                            .power, .gamepads, .pointerInput]
         if hevc { c.insert(.hevc420) }
         if clipboard { c.insert(.clipboard) }
         if files { c.formUnion([.files, .viewerFileClip]) }

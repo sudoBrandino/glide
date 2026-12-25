@@ -392,7 +392,8 @@ public struct AuditEvent: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey { case type, ts, sessionId = "session_id", detail }
 
     /// The only types a client may report (§9).
-    public static let clientTypes: Set<String> = ["session.file_sent", "session.file_received", "session.clipboard", "session.local_end", "client.error"]
+    public static let clientTypes: Set<String> = ["session.file_sent", "session.file_received", "session.clipboard", "session.local_end", "session.power", "session.privacy_screen",
+                                                  "client.error"]
 }
 
 public struct AuditBatch: Codable, Equatable, Sendable {

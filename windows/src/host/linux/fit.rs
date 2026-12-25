@@ -221,7 +221,10 @@ impl<H: Hypr> Hyprland<H> {
     /// was nobody either.
     fn unnoticed<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let nobody = !(self.idle)().is_some_and(|i| used_here(i, since_remote_input()));
+        // Behind a privacy screen, that would be somebody who takes the computer back.
+        let busy = super::curtain::busy();
         let r = f(self);
+        drop(busy);
         if nobody {
             note_remote_input();
         }
@@ -443,12 +446,14 @@ impl<H: Hypr> Fitter for Hyprland<H> {
         let mut r = Ok(());
         // Reading its configuration again (a new theme does that) makes Hyprland forget what it was told.
         if !self.is(&to) {
+            let _busy = super::curtain::busy();
             log("Hyprland changed the viewer's screen; setting it up again");
             r = self.rule(&to).and_then(|_| self.wait_for(&to));
         }
         // Rules that tie workspaces to the monitor took one there.
         if let (true, Some(m)) = (r.is_ok(), monitor) {
             if self.monitor(&m).and_then(|m| m.active).is_some_and(|w| w != format!("name:{EMPTY}")) {
+                let _busy = super::curtain::busy();
                 log("a workspace went to the monitor; bringing it to the viewer's screen");
                 r = self.take(&m);
             }

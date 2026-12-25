@@ -7,6 +7,7 @@ mod capture;
 mod cast;
 pub(crate) mod clipboard;
 mod cursor;
+mod curtain;
 pub(crate) mod desktop;
 mod displays;
 mod encode;
@@ -19,6 +20,7 @@ mod inject;
 mod kde;
 pub(crate) mod lock;
 pub(crate) mod portal;
+pub(crate) mod power;
 pub(crate) mod seat;
 mod sound;
 pub(crate) mod stop;
@@ -298,6 +300,10 @@ impl Platform for Linux {
             _ => clipboard::Clipboard::start(sync),
         }
         .map(Some)
+    }
+
+    fn power(&self) -> Option<Arc<dyn crate::host::power::PowerDesk>> {
+        Some(Arc::new(power::Desk(self.way.as_ref().ok().copied())))
     }
 
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<sound::Sound>, String> {

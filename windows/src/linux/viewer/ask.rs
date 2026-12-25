@@ -1,4 +1,5 @@
-//! A question in the viewer's window, above the picture: whether the pairing codes match. The rules
+//! A question in the viewer's window, above the picture: whether the pairing codes match, or before
+//! something happens on the other computer. The rules
 //! that keep a stray key or click from allowing something are `ui::prompt`'s, and as on Windows the
 //! window must have been in front for a while before a yes counts.
 
@@ -9,6 +10,7 @@ use crate::seckey::confirm::CONFIRM_ARM_DELAY;
 use crate::ui::prompt::{Answer, Mark, Middle, Prompt, Shown, WIDTH};
 use crate::ui::session::Picture;
 use crate::ui::widgets::Kind;
+use crate::viewer::power::Chosen;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -21,9 +23,16 @@ pub struct Request {
     pub reply: mpsc::Sender<bool>,
 }
 
-/// A request while it is on the screen.
+/// What it is about.
+enum About {
+    Pairing(Request),
+    /// Something in the menu.
+    Command(Chosen),
+}
+
+/// A question while it is on the screen.
 pub struct Question {
-    request: Request,
+    about: About,
     asked: Asked,
     pane: Pane,
     /// Since when it has been in front of the user, in a window with the keyboard.
@@ -76,13 +85,44 @@ impl Question {
     /// `focused`: the window has the keyboard.
     pub fn new(request: Request, focused: bool, now: Instant) -> Question {
         let hook = crate::util::test_hook("GLIDE_PAIR_CONFIRM").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "y" | "yes"));
-        let asked = Asked { shown: Shown::floating(prompt(&request.prompt)), answer: None };
-        Question { request, asked, pane: Pane::new(now), front: focused.then_some(now), armed: false, hook }
+        let p = prompt(&request.prompt);
+        Question { hook, ..Question::about(About::Pairing(request), p, focused, now) }
     }
 
-    /// Nobody waits for the answer any more.
-    pub fn over(&self) -> bool {
-        self.request.cancel.load(Ordering::SeqCst)
+    /// Before `c` is done.
+    pub fn before(c: Chosen, q: crate::viewer::power::Question, focused: bool, now: Instant) -> Question {
+        let p = Prompt {
+            heading: q.title,
+            text: q.text,
+            mark: Mark::Attention,
+            middle: Middle::None,
+            facts: Vec::new(),
+            note: String::new(),
+            answers: vec![(q.yes.into(), if q.danger { Kind::Danger } else { Kind::Primary })],
+            no: "Cancel".into(),
+            guarded: true,
+        };
+        Question::about(About::Command(c), p, focused, now)
+    }
+
+    fn about(about: About, p: Prompt, focused: bool, now: Instant) -> Question {
+        Question { about, asked: Asked { shown: Shown::floating(p), answer: None }, pane: Pane::new(now), front: focused.then_some(now), armed: false, hook: None }
+    }
+
+    /// What a yes is for; None: pairing, which has its answer already.
+    pub fn command(&self) -> Option<Chosen> {
+        match &self.about {
+            About::Pairing(_) => None,
+            About::Command(c) => Some(*c),
+        }
+    }
+
+    /// Nobody waits for the answer any more. `stands`: the connection it was chosen for does.
+    pub fn over(&self, stands: impl Fn(Chosen) -> bool) -> bool {
+        match &self.about {
+            About::Pairing(r) => r.cancel.load(Ordering::SeqCst),
+            About::Command(c) => !stands(*c),
+        }
     }
 
     /// `corner`: where it is in the window.
@@ -119,7 +159,9 @@ impl Question {
         let picture = self.pane.draw(&mut self.asked, window, scale, self.front.is_some(), now);
         let answer = hook.or(self.asked.answer.take().map(|a| a != Answer::No));
         if let Some(yes) = answer {
-            let _ = self.request.reply.send(yes);
+            if let About::Pairing(r) = &self.about {
+                let _ = r.reply.send(yes);
+            }
         }
         Look { picture, answer }
     }

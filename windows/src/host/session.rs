@@ -42,6 +42,7 @@ use super::input::PxRect;
 use super::log;
 use super::pads::{PadDesk, SessionPads};
 use super::person::{Person, Visitor};
+use super::power::{PowerDesk, SessionPower, Switches};
 use super::screen::{Screen, ScreenState};
 use super::share::{Limit, Share};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader, SessionSlot, StreamAction};
@@ -77,6 +78,8 @@ pub struct SessionOpts {
     /// Fits the display to the viewer; None = this computer can't.
     pub fit: Option<Arc<Keeper>>,
     pub person: Arc<dyn Person>,
+    /// The power commands and the privacy screen: what the person here allows, asked each time.
+    pub power: Switches,
 }
 
 /// The display being streamed.
@@ -296,6 +299,10 @@ pub trait Platform {
     }
     /// Game controllers; None = this kind of computer offers no way to present them.
     fn pads(&self) -> Option<Arc<dyn PadDesk>> {
+        None
+    }
+    /// Power commands and the privacy screen; None = this platform's host has none yet.
+    fn power(&self) -> Option<Arc<dyn PowerDesk>> {
         None
     }
     /// As `clipboard`, for sound.
@@ -548,7 +555,11 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         codec.name(),
         out.scale
     ));
+    // Screens that are black for another viewer: that viewer's desktop is locked before this one sees it.
+    let able = hello.codec_caps & crate::protocol::CAP_POWER != 0 && perms.is_none_or(|p| p.control) && (opts.power)().privacy;
+    super::privacy::claim(viewer_key, able);
     let info = SessionInfo { id, viewer: viewer_name, caps: hello.codec_caps, perms, audit: audit.clone(), who, files_only: false };
+    let power_audit = audit.clone();
     let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info, opts.slot.kept.clone(), opts.person.clone()));
     // Stopped here (Disconnect, the pairing is gone, quitting) ends transfers. A lost connection doesn't, nor the
     // same viewer that is back before that was noticed.
@@ -606,9 +617,10 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     v.pads = pads.clone();
     // Whoever may only watch changes nothing here.
     v.fit = opts.fit.as_ref().filter(|_| perms.is_none_or(|p| p.control)).map(|k| FitTask::start(k, id, super::video::clamp_view(hello.view_w, hello.view_h)));
+    let power = platform.power().and_then(|d| SessionPower::start(id, d, opts.power.clone(), hello.codec_caps, perms, platform.lock_usable(), viewer_key, power_audit, gate.clone(), tx.clone(), stop.clone()));
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_switch.flatten(), sound_switch, files, pads, perms, handover))
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_switch.flatten(), sound_switch, files, pads, power, perms, handover))
     };
     // Last, so that it is dropped first: before the pipelines, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
@@ -827,6 +839,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     sound: Arc<AudioSwitch>,
     files: Option<Arc<SessionFiles>>,
     pads: Option<Arc<SessionPads>>,
+    power: Option<SessionPower>,
     perms: Option<crate::cloud::Permissions>,
     mut handover: Option<(crate::away::settings::Handover, String, [u8; 32])>,
 ) {
@@ -913,6 +926,19 @@ fn receive<I: InputSink, C: ClipboardTask>(
                         c.switched();
                     }
                     log(&format!("session {id}: the viewer turned clipboard sync {}", if on { "on" } else { "off" }));
+                }
+            }
+            Ok(Action::Power(action)) => match &power {
+                Some(p) => p.command(action),
+                None => {
+                    if ignored.insert("power") {
+                        log(&format!("session {id}: ignoring power commands (not negotiated)"));
+                    }
+                }
+            },
+            Ok(Action::Privacy(on)) => {
+                if let Some(p) = &power {
+                    p.privacy(on);
                 }
             }
             Ok(Action::File(m)) => match &files {
@@ -1781,6 +1807,7 @@ pub(crate) mod tests {
         files_here: Vec<std::path::PathBuf>,
         /// They are marked as a secret.
         secret_here: bool,
+        power: Option<Arc<crate::host::power::tests::FakeDesk>>,
         /// This desk can promise files, and what it was given.
         promises: bool,
         /// What a viewer may look through (§15).
@@ -1887,6 +1914,10 @@ pub(crate) mod tests {
         fn gate(&self) -> Gate {
             let f = self.clone();
             if self.desk().allows.is_some() { Gate::new(move || f.desk().allows.unwrap()) } else { Gate::default() }
+        }
+
+        fn power(&self) -> Option<Arc<dyn PowerDesk>> {
+            self.desk().power.clone().map(|p| p as Arc<dyn PowerDesk>)
         }
         fn screen(&self) -> Screen {
             self.desk().screen.unwrap_or(Screen::Desktop)
@@ -2219,7 +2250,7 @@ pub(crate) mod tests {
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2, fit) = (desk.clone(), stop.clone(), desk.desk().fit.clone());
             let host = thread::spawn(move || {
-                let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files, udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, fit, slot: Default::default(), person, handover };
+                let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files, udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, power: Arc::new(|| crate::host::power::PowerOptions { commands: true, privacy: true }), fit, slot: Default::default(), person, handover };
                 if files_only { run_files(&desk, authed, &opts, stop2) } else { run(&desk, authed, &opts, stop2) }
             });
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
@@ -2270,7 +2301,7 @@ pub(crate) mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
         });
-        let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: false, files: FileOptions::default(), udp: UdpOptions::default(), pads: false, fit: None, slot: Default::default(), person: Arc::new(Nobody), handover };
+        let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: false, files: FileOptions::default(), udp: UdpOptions::default(), pads: false, power: Arc::new(|| crate::host::power::PowerOptions { commands: false, privacy: false }), fit: None, slot: Default::default(), person: Arc::new(Nobody), handover };
         run(&desk, a, &opts, stop.clone());
         stop.store(true, Ordering::SeqCst);
         moving.join().unwrap();
@@ -2361,6 +2392,92 @@ pub(crate) mod tests {
         assert_eq!(desk.desk().pipelines, 2);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
+    }
+
+    #[test]
+    fn power_commands_and_the_privacy_screen() {
+        let _turn = crate::host::power::tests::my_turn();
+        use crate::power::*;
+        use crate::protocol::CAP_POWER;
+        let (desk, power) = (Fake::default(), Arc::new(crate::host::power::tests::FakeDesk::default()));
+        desk.desk().power = Some(power.clone());
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_POWER);
+        let next = |v: &mut Viewer| loop {
+            match v.recv() {
+                m @ (HostMsg::PowerCaps(_) | HostMsg::PowerResult { .. } | HostMsg::PrivacyState { .. }) => return m,
+                _ => continue,
+            }
+        };
+        let HostMsg::PowerCaps(c) = next(&mut v) else { panic!("what is possible comes first") };
+        assert_eq!((c.actions, c.cards.len()), (0b1011, 1));
+        let result = |a: Action, status| HostMsg::PowerResult { action: a.wire(), status };
+        v.send(ClientMsg::PowerCommand { action: Action::ShutDown.wire() });
+        assert_eq!(next(&mut v), result(Action::ShutDown, STATUS_NOT_POSSIBLE));
+        v.send(ClientMsg::PowerCommand { action: 77 });
+        assert_eq!(next(&mut v), HostMsg::PowerResult { action: 77, status: STATUS_NOT_POSSIBLE });
+        v.send(ClientMsg::PowerCommand { action: Action::Restart.wire() });
+        assert_eq!(next(&mut v), result(Action::Restart, STATUS_OK));
+        v.send(ClientMsg::PowerCommand { action: Action::Lock.wire() });
+        assert_eq!(next(&mut v), result(Action::Restart, STATUS_NEEDS_PERMISSION), "accepted, but it didn't work");
+        assert_eq!(next(&mut v), result(Action::Lock, STATUS_FAILED), "too soon");
+        // This test program can't be the second process, and nothing is hidden without one.
+        v.send(ClientMsg::PrivacySwitch { on: 1 });
+        assert_eq!(next(&mut v), HostMsg::PrivacyState { on: false, reason: PRIVACY_NO_GUARD });
+        thread::sleep(Duration::from_secs(2));
+        v.send(ClientMsg::PowerCommand { action: Action::Sleep.wire() });
+        assert_eq!(next(&mut v), result(Action::Sleep, STATUS_OK));
+        v.join(); // the session ends before the network does
+        assert_eq!(*power.done.lock().unwrap(), [Action::Restart, Action::Sleep]);
+        assert_eq!(*power.hid_nothing_after.lock().unwrap(), [0, 1], "a privacy screen is over before each of them");
+    }
+
+    /// Where somebody at the computer is asked first (the portal), nothing is offered until then.
+    #[test]
+    fn power_waits_for_somebody_here_too() {
+        let _turn = crate::host::power::tests::my_turn();
+        use crate::power::*;
+        use crate::protocol::CAP_POWER;
+        let (desk, power) = (Fake::default(), Arc::new(crate::host::power::tests::FakeDesk::default()));
+        (desk.desk().power, desk.desk().allows) = (Some(power.clone()), Some(Allows::Nothing));
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_POWER);
+        let of_power = |m: &HostMsg| matches!(m, HostMsg::PowerCaps(_) | HostMsg::PowerResult { .. } | HostMsg::PrivacyState { .. });
+        for allows in [Allows::Nothing, Allows::ToWatch] {
+            desk.desk().allows = Some(allows);
+            v.send(ClientMsg::PowerCommand { action: Action::Restart.wire() });
+            v.send(ClientMsg::PrivacySwitch { on: 1 });
+            thread::sleep(Duration::from_millis(1200));
+            let got: Vec<_> = all_messages(&mut v).into_iter().filter(of_power).collect();
+            assert_eq!(got, [], "not even an empty offer: the viewer would forget the network cards it has");
+        }
+        desk.desk().allows = Some(Allows::Everything);
+        let next = |v: &mut Viewer| v.next(|m| of_power(&m).then_some(m));
+        assert!(matches!(next(&mut v), HostMsg::PowerCaps(c) if c.actions == 0b1011 && c.cards.len() == 1));
+        desk.desk().allows = Some(Allows::Nothing);
+        assert_eq!(next(&mut v), HostMsg::PowerCaps(PowerCaps::default()));
+        v.send(ClientMsg::PowerCommand { action: Action::Restart.wire() });
+        v.send(ClientMsg::PrivacySwitch { on: 1 });
+        assert!(!all_messages(&mut v).iter().any(of_power));
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        assert_eq!(*power.done.lock().unwrap(), []);
+    }
+
+    /// The connection for the file window (§15.1) ends at a message about anything else.
+    #[test]
+    fn a_connection_only_for_files_has_no_power_commands() {
+        use crate::protocol::CAP_POWER;
+        for m in [ClientMsg::PowerCommand { action: 3 }, ClientMsg::PrivacySwitch { on: 1 }, ClientMsg::PrivacySwitch { on: 0 }] {
+            let (dir, desk) = looks("power");
+            let power = Arc::new(crate::host::power::tests::FakeDesk::default());
+            desk.desk().power = Some(power.clone());
+            let person = Arc::new(Here { shows: AtomicBool::new(true), said: Default::default() });
+            let mut v = Viewer::start(&desk, crate::protocol::CAP_FILES | CAP_POWER, None, None, FileOptions::default(), true, person, None);
+            assert!(matches!((v.recv(), v.recv(), v.recv()), (HostMsg::ServerHello { .. }, HostMsg::HostType(_), HostMsg::File(_))));
+            v.send(m);
+            v.join();
+            assert!(power.done.lock().unwrap().is_empty() && power.hid_nothing_after.lock().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     fn two_displays() -> Fake {

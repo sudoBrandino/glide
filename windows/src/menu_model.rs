@@ -2,6 +2,7 @@
 //! checked/enabled state for a given `MenuState`. `win::menu` turns this into a Win32 popup (and
 //! the window's system menu); keeping it pure makes the contents unit-testable on any OS.
 
+use crate::power::Action;
 use crate::protocol::{HostType, Mode, DISPLAY_PREF_AUTOMATIC, DISPLAY_PREF_CRISP, DISPLAY_PREF_MANUAL, DISPLAY_PREF_RETINA, DISPLAY_PREF_SMOOTH};
 use crate::view_size::StreamResolution;
 
@@ -81,10 +82,18 @@ pub enum Cmd {
     UsbStopSharing,
     /// Display submenu: every display at once, each in a window of its own (PROTOCOL.md §13).
     ShowAllDisplays,
+    /// Power submenu (PROTOCOL.md §12.2): what the host offers.
+    PowerLock,
+    PowerSleep,
+    PowerSignOut,
+    PowerRestart,
+    PowerShutDown,
+    /// The host's own screens go black (§12.4).
+    TogglePrivacy,
 }
 
 // New commands go at the end: ids are positions in this list.
-const ALL: [Cmd; 48] = [
+const ALL: [Cmd; 54] = [
     Cmd::ModeFast,
     Cmd::ModeHybrid,
     Cmd::ModeSharp,
@@ -133,6 +142,12 @@ const ALL: [Cmd; 48] = [
     Cmd::UsbRepair,
     Cmd::UsbStopSharing,
     Cmd::ShowAllDisplays,
+    Cmd::PowerLock,
+    Cmd::PowerSleep,
+    Cmd::PowerSignOut,
+    Cmd::PowerRestart,
+    Cmd::PowerShutDown,
+    Cmd::TogglePrivacy,
 ];
 
 /// Menu ids: 0x2000 + 16·index. Low nibble zero and below 0xF000, so the same ids work as
@@ -197,6 +212,16 @@ impl Cmd {
             Cmd::Resolution1920 => Some(StreamResolution::Max1920),
             _ => None,
         }
+    }
+    pub fn power(self) -> Option<Action> {
+        Some(match self {
+            Cmd::PowerLock => Action::Lock,
+            Cmd::PowerSleep => Action::Sleep,
+            Cmd::PowerSignOut => Action::SignOut,
+            Cmd::PowerRestart => Action::Restart,
+            Cmd::PowerShutDown => Action::ShutDown,
+            _ => return None,
+        })
     }
     /// SetDisplayPreference value.
     pub fn display_pref(self) -> Option<u8> {
@@ -327,6 +352,17 @@ pub struct MenuState {
     /// USB redirection (PROTOCOL.md §8): None = this PC's switch is off or not connected (no
     /// item); else the submenu's contents.
     pub usb: Option<UsbMenu>,
+    /// Power commands and the privacy screen; None = the connected host offers neither.
+    pub power: Option<PowerMenu>,
+}
+
+/// What the connected host offers (PROTOCOL.md §12).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PowerMenu {
+    /// Its power commands, and whether they ask first.
+    pub actions: Vec<(Action, bool)>,
+    /// None: this host has no privacy screen. Some(on).
+    pub hidden: Option<bool>,
 }
 
 /// The "USB devices on <host>" submenu (USB_REDIRECTION.md §2.2): the picker's groups.
@@ -439,6 +475,20 @@ pub(crate) fn file_send_items(host: Option<HostType>, connected: bool, host_rece
 
 fn radio(cmd: Cmd, label: &str, checked: bool, enabled: bool) -> Item {
     Item::Cmd { cmd, label: label.to_string(), checked, radio: true, enabled }
+}
+
+fn power_items(p: &PowerMenu) -> Vec<Item> {
+    let item = |&(a, asks): &(Action, bool)| {
+        let (c, label) = match a {
+            Action::Lock => (Cmd::PowerLock, "&Lock"),
+            Action::Sleep => (Cmd::PowerSleep, "&Sleep"),
+            Action::SignOut => (Cmd::PowerSignOut, "Sign &out"),
+            Action::Restart => (Cmd::PowerRestart, "&Restart"),
+            Action::ShutDown => (Cmd::PowerShutDown, "Shut &down"),
+        };
+        cmd(c, &format!("{label}{}", if asks { "…" } else { "" }), false, true)
+    };
+    p.actions.iter().map(item).collect()
 }
 
 fn stream_mode_items(s: &MenuState) -> Vec<Item> {
@@ -586,12 +636,19 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         let host = crate::seckey::confirm::display_safe(&u.host, 40).replace('&', "&&");
         v.push(Item::Sub { label: format!("USB de&vices on {host}"), enabled: true, items: usb_items(u, live) });
     }
+    let power = s.power.as_ref().filter(|_| live);
+    if let Some(p) = power.filter(|p| !p.actions.is_empty()) {
+        v.push(Item::Sub { label: "Po&wer".into(), enabled: true, items: power_items(p) });
+    }
     let mut input = input_items(s);
     input.extend([Item::Separator, cmd(Cmd::ToggleKeyboard, "Release &keyboard\tCtrl+Alt+Shift+K", s.keyboard_released, true)]);
     v.extend([Item::Sub { label: "&Input".into(), enabled: true, items: input }, Item::Separator]);
     if let Some((host, on)) = &s.security_keys {
         let host = crate::seckey::confirm::display_safe(host, 40).replace('&', "&&");
         v.push(cmd(Cmd::ToggleSecurityKeys, &format!("Use t&his PC's security keys on {host}"), *on, live));
+    }
+    if let Some(hidden) = power.and_then(|p| p.hidden) {
+        v.push(cmd(Cmd::TogglePrivacy, &format!("Hid&e the screen of {}", HostType::the(s.host_type)), hidden, true));
     }
     v.extend([
         cmd(Cmd::ToggleClipboard, "&Clipboard sync", s.clipboard_on, true),
@@ -683,6 +740,25 @@ mod tests {
         match find(items, c) {
             Some(Item::Cmd { checked, enabled, .. }) => (*checked, *enabled),
             _ => panic!("{c:?} missing"),
+        }
+    }
+
+    #[test]
+    fn power_only_where_it_is_offered() {
+        let mut s = MenuState { connected: true, host_type: Some(HostType::Mac), ..MenuState::default() };
+        assert!(!to_text(&build(&s)).contains("Power"));
+        s.power = Some(PowerMenu { actions: vec![(Action::Lock, false), (Action::Restart, true)], hidden: Some(true) });
+        let m = build(&s);
+        assert!(to_text(&m).contains("Power ▸\n  Lock\n  Restart…\n"), "{}", to_text(&m));
+        assert_eq!(state(&m, Cmd::TogglePrivacy), (true, true));
+        assert!(find(&m, Cmd::PowerSleep).is_none());
+        s.power = Some(PowerMenu { actions: Vec::new(), hidden: Some(false) });
+        assert!(!to_text(&build(&s)).contains("Power"), "turned off there");
+        assert_eq!(state(&build(&s), Cmd::TogglePrivacy), (false, true));
+        s.connected = false;
+        assert!(find(&build(&s), Cmd::TogglePrivacy).is_none());
+        for a in Action::ALL {
+            assert_eq!(ALL.iter().filter(|c| c.power() == Some(a)).count(), 1);
         }
     }
 

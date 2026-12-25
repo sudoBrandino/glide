@@ -682,6 +682,8 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             caps |= protocol::CAP_INPUT_EXT;
             // What its screen shows, where the stream or the input ends (§3.7).
             caps |= protocol::CAP_HOST_STATE;
+            // Power commands, waking and the privacy screen (§12).
+            caps |= protocol::CAP_POWER;
             // Controllers (§11), touch and pen (§3.10). Controllers can be turned on during a session, so this
             // doesn't depend on the setting.
             caps |= protocol::CAP_GAMEPADS | protocol::CAP_POINTER_INPUT;

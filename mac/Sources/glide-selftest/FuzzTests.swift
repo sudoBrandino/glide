@@ -146,6 +146,9 @@ func fuzzTests(vectorsDir docs: URL) {
         for m in dv["view_sizes"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
         for m in dv["messages"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
     } else { check(false, "fuzz: load display-vectors.json") }
+    if let pv = loadJSON(docs.appendingPathComponent("power-vectors.json").path) {
+        for m in pv["messages"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
+    } else { check(false, "fuzz: load power-vectors.json") }
     if let sv = loadJSON(docs.appendingPathComponent("sk-vectors.json").path) {
         for m in sv["messages"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
     } else { check(false, "fuzz: load sk-vectors.json") }

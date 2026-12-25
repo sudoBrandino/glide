@@ -17,7 +17,7 @@ use windows::core::{s, w, Error, BOOL, PWSTR};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSSessionInfoEx, WTSINFOEXW, WTS_CURRENT_SESSION, WTS_INFO_CLASS, WTS_PROCESS_INFOW, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
+    ProcessIdToSessionId, WTSDisconnected, WTSGetActiveConsoleSessionId, WTSSessionInfoEx, WTSINFOEXW, WTSINFOEX_LEVEL1_W, WTS_CURRENT_SESSION, WTS_INFO_CLASS, WTS_PROCESS_INFOW, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
 };
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
@@ -80,18 +80,40 @@ fn secure_screen() -> Screen {
     Screen::Protected
 }
 
+/// Somebody pressed Ctrl+Alt+Del at this PC: the screen that this leads to is up, and Windows isn't
+/// locked. An administrator prompt never counts, whatever else runs.
+pub(super) fn asks_for_windows() -> bool {
+    // SAFETY: a plain open; the handle is closed right away.
+    match unsafe { OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS) } {
+        Ok(d) => {
+            // SAFETY: opened above.
+            let _ = unsafe { CloseDesktop(d) };
+            false
+        }
+        Err(_) if !at_console() || locked() => false,
+        Err(_) => session_of(std::process::id()).zip(programs().ok()).is_some_and(|(mine, all)| only_sign_in(mine, &all)),
+    }
+}
+
+fn only_sign_in(mine: u32, all: &[Program]) -> bool {
+    let runs = |s| all.iter().any(|(session, exe)| *session == mine && drawn_by(exe) == Some(s));
+    runs(Screen::Lock) && !runs(Screen::AdminPrompt)
+}
+
 /// A running program: its session and file name.
 type Program = (u32, String);
 
-/// `WTSEnumerateProcessesW`, `WTSQuerySessionInformationW` and `WTSFreeMemory`.
+/// `WTSEnumerateProcessesW`, `WTSQuerySessionInformationW`, `WTSDisconnectSession` and `WTSFreeMemory`.
 #[derive(Clone, Copy)]
 struct Wts {
     list: ListPrograms,
     query: QuerySession,
+    disconnect: Disconnect,
     free: FreeMemory,
 }
 type ListPrograms = unsafe extern "system" fn(HANDLE, u32, u32, *mut *mut WTS_PROCESS_INFOW, *mut u32) -> BOOL;
 type QuerySession = unsafe extern "system" fn(HANDLE, u32, WTS_INFO_CLASS, *mut PWSTR, *mut u32) -> BOOL;
+type Disconnect = unsafe extern "system" fn(HANDLE, u32, BOOL) -> BOOL;
 type FreeMemory = unsafe extern "system" fn(*mut std::ffi::c_void);
 
 /// Loaded when it's needed, from System32, and kept. Glide must not be linked to wtsapi32.dll: that
@@ -108,11 +130,13 @@ fn wts() -> Result<Wts, Error> {
         let lib = LoadLibraryExW(w!("wtsapi32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
         let list = GetProcAddress(lib, s!("WTSEnumerateProcessesW")).ok_or_else(Error::from_thread)?;
         let query = GetProcAddress(lib, s!("WTSQuerySessionInformationW")).ok_or_else(Error::from_thread)?;
+        let disconnect = GetProcAddress(lib, s!("WTSDisconnectSession")).ok_or_else(Error::from_thread)?;
         let free = GetProcAddress(lib, s!("WTSFreeMemory")).ok_or_else(Error::from_thread)?;
         let list: ListPrograms = std::mem::transmute(list);
         let query: QuerySession = std::mem::transmute(query);
+        let disconnect: Disconnect = std::mem::transmute(disconnect);
         let free: FreeMemory = std::mem::transmute(free);
-        Wts { list, query, free }
+        Wts { list, query, disconnect, free }
     };
     Ok(*WTS.get_or_init(|| f))
 }
@@ -144,6 +168,25 @@ pub(super) fn locked() -> bool {
 
 /// None: Windows doesn't say whether this session is locked.
 fn lock_state() -> Option<bool> {
+    match session()?.SessionFlags as u32 {
+        WTS_SESSIONSTATE_LOCK => Some(true),
+        WTS_SESSIONSTATE_UNLOCK => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether this session has no screen, neither here nor somewhere else.
+pub(super) fn disconnected() -> bool {
+    session().is_some_and(|i| i.SessionState == WTSDisconnected)
+}
+
+/// Takes this session off the screen. Its programs go on.
+pub(super) fn disconnect() -> Result<(), Error> {
+    // SAFETY: no handle means this PC; otherwise numbers.
+    unsafe { (wts()?.disconnect)(HANDLE::default(), WTS_CURRENT_SESSION, false.into()) }.ok()
+}
+
+fn session() -> Option<WTSINFOEX_LEVEL1_W> {
     let wts = wts().ok()?;
     let (mut p, mut len) = (PWSTR::null(), 0u32);
     // SAFETY: no handle means this PC; valid out pointers. The buffer holds `len` bytes and is read
@@ -154,11 +197,7 @@ fn lock_state() -> Option<bool> {
         }
         let info = (len as usize >= std::mem::size_of::<WTSINFOEXW>()).then(|| p.0.cast::<WTSINFOEXW>().read_unaligned());
         (wts.free)(p.0.cast());
-        match info.filter(|i| i.Level == 1)?.Data.WTSInfoExLevel1.SessionFlags as u32 {
-            WTS_SESSIONSTATE_LOCK => Some(true),
-            WTS_SESSIONSTATE_UNLOCK => Some(false),
-            _ => None,
-        }
+        info.filter(|i| i.Level == 1).map(|i| i.Data.WTSInfoExLevel1)
     }
 }
 
@@ -247,6 +286,11 @@ mod tests {
         let locked = [p(1, "consent.exe"), p(1, "LogonUI.exe"), p(2, "consent.exe")];
         assert_eq!(drawn_in(1, &locked), Some(Screen::Lock), "locked while a prompt was open");
         assert_eq!(drawn_in(2, &locked), Some(Screen::AdminPrompt));
+
+        // Ctrl+Alt+Del, for the privacy screen.
+        assert!(only_sign_in(1, &[p(1, "winlogon.exe"), p(1, "LogonUI.exe"), p(2, "consent.exe")]));
+        assert!(!only_sign_in(1, &prompt) && !only_sign_in(1, &locked), "never while an administrator prompt is open");
+        assert!(!only_sign_in(1, &[p(2, "LogonUI.exe")]), "somebody else's");
 
         assert_eq!(unclear_because(Some(1), &Ok(vec![p(1, "winlogon.exe")])), "1 programs run, neither LogonUI.exe nor consent.exe; this is session 1");
         assert_eq!(unclear_because(Some(1), &Ok(vec![p(2, "consent.exe")])), "1 programs run, consent.exe in session 2; this is session 1");

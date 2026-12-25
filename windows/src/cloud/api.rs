@@ -996,6 +996,8 @@ pub mod audit_type {
     pub const FILE_RECEIVED: &str = "session.file_received";
     pub const CLIPBOARD: &str = "session.clipboard";
     pub const LOCAL_END: &str = "session.local_end";
+    pub const POWER: &str = "session.power";
+    pub const PRIVACY_SCREEN: &str = "session.privacy_screen";
     pub const CLIENT_ERROR: &str = "client.error";
 }
 

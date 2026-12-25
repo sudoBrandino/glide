@@ -9,6 +9,7 @@
 //! | `Glide.exe --session ID [viewer options]` | One viewer session (a saved computer), started by the app on Connect. |
 //! | `Glide.exe --host-agent [host options]` | The host core (lets other computers control this one), headless, started by the app while the switch is on. |
 //! | `Glide.exe --viewer [glide-client options]` | The old glide-client command line (what `glide-client.exe` forwards). |
+//! | `Glide.exe --privacy-guard` | Locks this computer if the host dies while its screens are black, and ends a host that hangs then (`host::privacy`). |
 //! | `Glide.exe --usb-setup …` | The elevated USB sharing step (one UAC prompt, `usb::setup`). |
 
 /// One saved computer per process: `--session ID`.
@@ -52,6 +53,8 @@ pub enum Role {
     HostCommand(Vec<String>),
     /// All arguments, the flag included (what `win::usb_setup::setup_main` takes).
     UsbSetup(Vec<String>),
+    /// The privacy screen's second process (`host::privacy`).
+    PrivacyGuard,
     /// Ask the running app whether any host or viewer session is live.
     Sessions,
     Version,
@@ -102,6 +105,7 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
         SESSION_FLAG => return Ok(Role::Session(argv.to_vec())),
         VIEWER_FLAG => return Ok(Role::Viewer(argv[1..].to_vec())),
         HOST_AGENT_FLAG => return Ok(Role::HostAgent(argv[1..].to_vec())),
+        crate::host::privacy::GUARD_ARG if argv.len() == 1 => return Ok(Role::PrivacyGuard),
         #[cfg(target_os = "linux")]
         "host" => return Ok(Role::HostCommand(argv[1..].to_vec())),
         #[cfg(target_os = "linux")]
@@ -250,6 +254,8 @@ mod tests {
         assert!(role(&v(&["--repair-firewall", "--port", "7421"])).is_err());
         assert_eq!(role(&v(&["--usb-setup", "--rule", "block"])).unwrap(), Role::UsbSetup(v(&["--usb-setup", "--rule", "block"])));
         assert_eq!(role(&v(&["--sessions"])).unwrap(), Role::Sessions);
+        assert_eq!(role(&v(&["--privacy-guard"])).unwrap(), Role::PrivacyGuard);
+        assert!(role(&v(&["--privacy-guard", "x"])).is_err());
         assert!(role(&v(&["--sessions", "--background"])).is_err());
         assert!(role(&v(&["--background", "--sessions"])).is_err());
         assert_eq!(role(&v(&["--version"])).unwrap(), Role::Version);

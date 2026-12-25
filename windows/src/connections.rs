@@ -464,6 +464,8 @@ pub struct Row {
     pub supported: bool,
     /// Whether the computer is on, where Tailscale or the organization says so.
     pub online: Option<bool>,
+    /// Something is known to wake it with (PROTOCOL.md §12.3).
+    pub wakes: bool,
 }
 
 /// Every search word must match the same computer, but words may match different fields.
@@ -523,6 +525,7 @@ pub fn saved_rows(c: &Config, filter: &str, favorites_only: bool, now: std::time
                 favorite: s.favorite,
                 supported: s.is_supported(),
                 online: None,
+                wakes: s.is_supported() && c.wake.contains_key(&s.pin_key(c.listen_port)),
             }
         })
         .collect()

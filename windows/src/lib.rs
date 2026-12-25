@@ -81,6 +81,7 @@ mod paste_mock_tests;
 mod pace;
 pub mod peers;
 pub mod pointer;
+pub mod power;
 pub mod protocol;
 pub mod reverse;
 pub mod seckey;

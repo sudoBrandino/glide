@@ -282,7 +282,7 @@ impl TrustStore {
     /// here, the tray / console, and `glide-host --unpair` in another process never lose each
     /// other's changes. `f` returns (result, changed); the file is written only when changed. A
     /// host.json that can't be read is an error (never replaced with the last good copy).
-    fn update<T>(&self, f: impl FnOnce(&mut HostConfig) -> (T, bool)) -> Result<T, String> {
+    pub(super) fn update<T>(&self, f: impl FnOnce(&mut HostConfig) -> (T, bool)) -> Result<T, String> {
         let _lock = match &self.path {
             Some(p) => Some(lock_config(p)?),
             None => None,
