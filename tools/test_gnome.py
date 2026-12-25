@@ -268,8 +268,15 @@ class Desktop:
         return self.run("wl-paste", "-n", limit=4)
 
     def copy(self, text):
-        self.start("wl-copy", "wl-copy", text)
-        wait("the copied text", lambda: self.copied() == text)
+        for _ in range(3):  # on a busy computer its window sometimes doesn't get the keyboard
+            p = self.start("wl-copy", "wl-copy", text)
+            end = time.monotonic() + 5
+            while time.monotonic() < end:
+                if self.copied() == text:
+                    return
+                time.sleep(0.1)
+            p.terminate()
+        raise AssertionError(f"wl-copy didn't get through: {text}")
 
     def stop(self):
         for p in reversed(self.all):
@@ -654,10 +661,14 @@ class Tests:
         try:
             got = lambda: re.findall(r"Clipboard <- client .* bytes '(.*?)'", log())
             wait("the session", lambda: "clipboard sync negotiated" in log(), 20)
-            time.sleep(1)  # until its window is there
             self.d.allow()
-            self.d.copy("open")
-            wait("the viewer's text", lambda: "open" in got())
+            # What was copied before its window first had the keyboard isn't sent.
+            for i in range(10):
+                self.d.copy(f"open {i}")
+                time.sleep(1)
+                if got():
+                    break
+            assert got(), "the viewer's text never came"
             v.send_signal(signal.SIGSTOP)
             self.d.lock(True)
             self.d.copy("while locked")

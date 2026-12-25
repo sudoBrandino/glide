@@ -239,6 +239,11 @@ impl Saw {
         !heard || std::mem::replace(&mut s.was_on, on)
     }
 
+    /// Still.
+    pub fn on(&self) -> bool {
+        self.0.hear() && held(&self.0.said).on
+    }
+
     /// For a sharing that has just begun, so it isn't locked: GNOME still says so while its lock screen
     /// slides away.
     pub fn begin(&self) {

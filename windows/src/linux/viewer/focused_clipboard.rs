@@ -22,6 +22,8 @@ use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, E
 
 const START: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_secs(60);
+/// While GNOME's lock screen slides away.
+const SLIDING: Duration = Duration::from_millis(100);
 /// Takes the place of a secret: GNOME keeps a copy of what it knows, but not of this.
 const NOTHING: &str = "application/x-glide-nothing";
 
@@ -46,6 +48,9 @@ struct State {
     /// What `offer` was when it could be looked at last (`Focused::look`). None = it never could: the
     /// next isn't sent, as it can be from before this connection.
     known: Option<Vec<u64>>,
+    /// What was read of it then, by its types, until it was sent (`Board::ask`): the window can lose the
+    /// keyboard any moment, and then nothing comes any more.
+    read: Vec<(String, Arc<[u8]>)>,
     /// See `Board::unknown`.
     unknown: bool,
     /// See `Board::sends`.
@@ -72,6 +77,8 @@ pub struct Focused {
     device: wl_data_device::WlDataDevice,
     seat: wl_seat::WlSeat,
     saw: Option<Saw>,
+    /// The window has been told what is there, and GNOME still says locked: its lock screen slides away.
+    sliding: bool,
 }
 
 impl Focused {
@@ -89,7 +96,7 @@ impl Focused {
             let sync = conn.display().sync(&qh, ());
             wait_until(&mut q, &mut st, START, "clipboard", |_| !sync.is_alive())?;
         }
-        Ok(Focused { q, st, conn: conn.clone(), manager, device, seat, saw: Saw::new() })
+        Ok(Focused { q, st, conn: conn.clone(), manager, device, seat, saw: Saw::new(), sliding: false })
     }
 
     fn flush(&self) -> Result<(), String> {
@@ -113,6 +120,7 @@ impl Focused {
             return;
         }
         self.st.locked |= self.saw.as_ref().is_some_and(Saw::locked);
+        self.sliding = self.saw.as_ref().is_some_and(Saw::on);
         let mut types = self.st.types.clone().unwrap_or_default();
         self.st.kept.look(&mut types);
         let (any, secrets) = self.st.sends;
@@ -121,7 +129,9 @@ impl Focused {
             self.st.known = None;
         }
         let read = any && (secrets || !is_secret(&types));
-        let now = if is_own(&types) { Some(Vec::new()) } else { read.then(|| self.sums(&types)).flatten() };
+        let read = if is_own(&types) { Some(Vec::new()) } else { read.then(|| self.read(&types)).flatten() };
+        let now = read.as_deref().map(sums);
+        self.st.read = read.unwrap_or_default();
         self.st.types = self.st.types.as_ref().map(|_| types);
         if is_new(self.st.known.as_deref(), now.as_deref()) {
             self.st.changes += 1;
@@ -135,16 +145,37 @@ impl Focused {
         }
     }
 
-    /// Of each form that Glide reads. None = the app didn't hand it over.
-    fn sums(&self, types: &[String]) -> Option<Vec<u64>> {
+    /// Once the lock is over, what is copied next isn't from then. Only if this window still has the keyboard
+    /// and has seen everything until here: otherwise the lock counts for what comes.
+    fn slid(&mut self) {
+        let Some(saw) = self.saw.as_ref().filter(|_| self.sliding) else { return };
+        let locked = saw.locked();
+        self.sliding = saw.on();
+        let sync = self.conn.display().sync(&self.q.handle(), ());
+        let told = wait_until(&mut self.q, &mut self.st, START, "clipboard", |_| !sync.is_alive());
+        self.st.locked |= locked && (told.is_err() || self.st.told || self.st.focused.is_none());
+        self.look();
+    }
+
+    /// Each form that Glide sends. None = the app didn't hand it over.
+    fn read(&self, types: &[String]) -> Option<Vec<(String, Arc<[u8]>)>> {
         let forms = [&FILE_LISTS[..], &TEXT[..], &[PNG]];
         let forms = forms.iter().filter_map(|f| f.iter().find(|t| types.iter().any(|m| m == *t)));
         forms.map(|t| {
-            let data = read(self.ask(t).ok()?, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &AtomicBool::new(false)).ok()?;
-            let mut h = DefaultHasher::new();
-            data.hash(&mut h);
-            (!data.is_empty()).then(|| h.finish())
+            let data = read(self.receive(t).ok()?, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &AtomicBool::new(false)).ok()?;
+            (!data.is_empty()).then(|| (t.to_string(), data.into()))
         }).collect()
+    }
+
+    /// Nothing comes when the window has lost the keyboard meanwhile. What is there is told again when
+    /// it has it back.
+    fn receive(&self, mime: &str) -> Result<PipeReader, String> {
+        let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+        if let Some(o) = &self.st.offer {
+            o.receive(mime.into(), w.as_fd());
+        }
+        self.flush()?;
+        Ok(r)
     }
 
     /// A secret doesn't outlive the connection it came over, in GNOME's copy either.
@@ -157,6 +188,15 @@ impl Focused {
             old.data::<Copied>().cloned().into_iter().for_each(gnome_clipboard::forget);
         }
     }
+}
+
+fn sums(read: &[(String, Arc<[u8]>)]) -> Vec<u64> {
+    let sum = |data: &Arc<[u8]>| {
+        let mut h = DefaultHasher::new();
+        data.hash(&mut h);
+        h.finish()
+    };
+    read.iter().map(|(_, data)| sum(data)).collect()
 }
 
 /// `now` is something else than `known`, for sure. When the app closes that it was copied in, GNOME
@@ -178,14 +218,11 @@ impl Board for Focused {
         Some(types.clone()).filter(|t| !t.iter().any(|t| t == NOTHING))
     }
 
-    /// Nothing comes when the window has lost the keyboard meanwhile. What is there is told again when
-    /// it has it back.
+    /// What was compared is what is sent.
     fn ask(&self, mime: &str) -> Result<PipeReader, String> {
+        let Some((_, data)) = self.st.read.iter().find(|(t, _)| t == mime) else { return self.receive(mime) };
         let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-        if let Some(o) = &self.st.offer {
-            o.receive(mime.into(), w.as_fd());
-        }
-        self.flush()?;
+        paste(data.clone(), w.into(), &self.st.pastes, |_| ());
         Ok(r)
     }
 
@@ -227,8 +264,11 @@ impl Board for Focused {
     }
 
     fn wait(&mut self, wake: &Wake) -> Result<(), String> {
-        wait(&mut self.q, &mut self.st, IDLE, Some(wake))?;
+        // It was sent, or never will be.
+        self.st.read = Vec::new();
+        wait(&mut self.q, &mut self.st, if self.sliding { SLIDING } else { IDLE }, Some(wake))?;
         self.look();
+        self.slid();
         if self.st.pending.is_some() {
             self.settle();
             self.flush()?;
