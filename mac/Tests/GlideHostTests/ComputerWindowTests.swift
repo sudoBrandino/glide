@@ -98,4 +98,17 @@ import Testing
     @Test func aFailedConnectionIsToldInWords() {
         #expect(NWError.posix(.ECONNREFUSED).words == "Connection refused")
     }
+
+    @Test func theCardsButtonsAreInItsMiddle() throws {
+        let card = SessionCardView()
+        card.widthAnchor.constraint(equalToConstant: 420).isActive = true
+        for shown in [SessionCard.retrying(title: "Can't connect", detail: "No answer", secondsRemaining: 2), .stopped(title: "Can't connect", detail: "No answer")] {
+            card.render(shown)
+            card.layoutSubtreeIfNeeded()
+            let buttons = views(NSButton.self, in: card).map { $0.convert($0.bounds, to: card) }
+            #expect(buttons.count == 2)
+            let left = try #require(buttons.map(\.minX).min()), right = try #require(buttons.map(\.maxX).max())
+            #expect(abs(left - (420 - right)) <= 1)
+        }
+    }
 }

@@ -120,7 +120,7 @@ final class SessionCardView: NSVisualEffectView {
             b.controlSize = .large
             b.keyEquivalent = a.key(late: late)
             b.tag = SessionCardAction.allCases.firstIndex(of: a) ?? 0
-            buttonRow.addArrangedSubview(b)
+            buttonRow.addView(b, in: .center)  // the row is as wide as the card
         }
     }
 
