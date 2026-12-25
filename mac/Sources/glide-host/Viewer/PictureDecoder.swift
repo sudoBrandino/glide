@@ -20,8 +20,8 @@ final class PictureDecoder: @unchecked Sendable {
     /// failing, so ask the host for fast mode, else for a keyframe (the sharp layer follows it).
     var onSharpError: ((_ why: String, _ giveUp: Bool) -> Void)?
 
-    private let base = VideoDecoder()
-    private let sharp: VideoDecoder?
+    let base = VideoDecoder()
+    let sharp: VideoDecoder?
     private let canvas: SharpCanvas?
     private let lock = NSLock()
     // Under `lock`:
@@ -64,12 +64,16 @@ final class PictureDecoder: @unchecked Sendable {
         sharp?.reset(codec: .hevc)
     }
 
-    /// `rects`: the parts of a base frame that changed; nil = all of it.
-    func decode(_ annexB: Data, sharp isSharp: Bool, rects: [FrameRect]?, _ arrival: FrameArrival) {
+    /// The base layer left pictures out and waits for a keyframe (`onError` has said so before).
+    var needsKeyframe: Bool { base.needsKeyframe }
+
+    /// `keyframe`: of its own layer; every sharp frame is one. `rects`: the parts of a base frame that
+    /// changed; nil = all of it.
+    func decode(_ annexB: Data, sharp isSharp: Bool, keyframe: Bool, rects: [FrameRect]?, _ arrival: FrameArrival) {
         if isSharp {
             guard let sharp else { return }
             let seq = lock.withLock { order.arrived(sharp: true, rects: nil) }
-            sharp.decode(annexB, wanted: { [weak self] in self?.lock.withLock { self?.order.isWanted(seq) ?? false } ?? false }) { [weak self] pb, took in
+            sharp.decode(annexB, keyframe: true, wanted: { [weak self] in self?.lock.withLock { self?.order.isWanted(seq) ?? false } ?? false }) { [weak self] pb, took in
                 self?.sharpDecoded(pb, seq, took, arrival)
             }
         } else {
@@ -77,7 +81,7 @@ final class PictureDecoder: @unchecked Sendable {
                 let r = rects.map { FrameRect.limited($0, width: size.w, height: size.h) }
                 return (order.arrived(sharp: false, rects: r), r)
             }
-            base.decode(annexB, wanted: nil) { [weak self] pb, took in
+            base.decode(annexB, keyframe: keyframe, wanted: nil) { [weak self] pb, took in
                 guard let self, let pb else { return }
                 self.lock.withLock { self.perform(self.order.decoded(base: pb, seq, rects: changed), took, arrival) }
             }
@@ -426,7 +430,7 @@ final class SharpSupport: @unchecked Sendable {
             result(problem)
         }
         decoder.onError = { answer.error = $0 }
-        decoder.decode(clip, wanted: nil) { pb, _ in
+        decoder.decode(clip, keyframe: true, wanted: nil) { pb, _ in
             if let pb { finish(SharpClip.problem(pb)) } else { finish(answer.error ?? "no picture") }
         }
         DispatchQueue.global().asyncAfter(deadline: .now() + 5) { finish("no answer from the decoder") }

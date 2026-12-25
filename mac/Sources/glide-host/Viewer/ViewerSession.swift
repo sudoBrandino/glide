@@ -50,18 +50,25 @@ final class StreamGate: @unchecked Sendable {
     /// A ServerHello arrived: true if it is allowed (ClientHello was sent), and streaming starts.
     func acceptServerHello() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        if helloSent { streaming = true }
+        if helloSent {
+            streaming = true
+            clock.start(now)
+        }
         return helloSent
     }
 
     var isStreaming: Bool { lock.lock(); defer { lock.unlock() }; return streaming }
 
-    /// When the last Pong arrived (system uptime), stamped on the network queue: the ping timer
-    /// measures liveness from here, so a busy main thread (menu tracking, a modal sheet) that
-    /// handles the Pong late doesn't make a live connection look dead.
-    private var pongAt = 0.0
-    func pongReceived() { lock.withLock { pongAt = ProcessInfo.processInfo.systemUptime } }
-    var lastPongAt: Double { lock.withLock { pongAt } }
+    /// How long the host hasn't answered. Kept on the network queue, where the Pongs arrive: neither a
+    /// busy main thread (menu tracking, a modal sheet) nor a pause of that queue looks like silence.
+    private var clock = SilenceClock()
+    private var quiet = 0.0
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    func pongReceived() { lock.withLock { clock.heard(now) } }
+    /// Every `SilenceClock.every` seconds, on the network queue.
+    func tick() { lock.withLock { quiet = clock.tick(now) } }
+    /// Seconds without an answer at the last `tick`.
+    var silence: TimeInterval { lock.withLock { quiet } }
 
     func close() {
         lock.lock()
@@ -123,7 +130,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     private let net = DispatchQueue(label: "glide.viewer.net", qos: .userInteractive)
     private var channel: SecureChannel?
-    private var decoder: PictureDecoder?
+    private(set) var decoder: PictureDecoder?
     /// What this connection asks for: hybrid where this Mac shows the sharp layer (PROTOCOL.md §3.1).
     private var mode: StreamMode = .fast
     /// One for each connection, like the decoder.
@@ -150,7 +157,6 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var retryWork: DispatchWorkItem?
     private var deadlineWork: DispatchWorkItem?
     private var closing = false
-    private var lastPong = 0.0
     private var streamStart = 0.0
     private var lastAppliedSize: CGSize?
     private var pingTimer: Timer?
@@ -209,6 +215,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var sessionLog: SessionLog?
     /// Whether to decode while the window can't be seen.
     private var hidden = HiddenWindow(visible: true)
+    /// For tests, where macOS may call the window covered: pictures are decoded and shown anyway.
+    var countsAsSeen = false
+    private var isSeen: Bool { countsAsSeen || window.occlusionState.contains(.visible) }
     /// The UDP video path; nil when it's off, or the session is relayed by Glide Cloud.
     private var udp: UdpViewer?
     private var videoOnUdp = false
@@ -1065,7 +1074,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         self.gate.close()  // frames still in flight from an earlier attempt are dropped
         let gate = StreamGate()
         self.gate = gate
-        hidden = HiddenWindow(visible: window.occlusionState.contains(.visible))
+        hidden = HiddenWindow(visible: isSeen)
         gate.setVisible(hidden.decodes)
         video.beginStream()
         let sharp = SharpSupport.shared.isAvailable
@@ -1252,7 +1261,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     }
 
     /// Channel callback, on `net`. Video frames are handed off asynchronously to `PictureDecoder`'s
-    /// serial decode queues so `net` never blocks; non-video messages go to the main thread.
+    /// serial decode queues, so `net` doesn't wait for a picture (`VideoBacklog`); non-video messages
+    /// go to the main thread.
     private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: PictureDecoder, sound: SoundPlayer, files: ViewerFiles?, udp: UdpViewer?, gate: StreamGate,
                           permissions: CloudPermissions?, log: SessionLog) {
         let m: HostMessage
@@ -1275,7 +1285,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         switch m {
         case let .videoFrame(_, captureUs, keyframe, refresh, sharp, rects, data):
             guard gate.acceptsFrames else { return }
-            decoder.decode(data, sharp: sharp, rects: keyframe ? nil : rects, log.received(captureUs: captureUs, refresh: refresh, nowUs: hostTimeMicros()))
+            decoder.decode(data, sharp: sharp, keyframe: keyframe, rects: keyframe ? nil : rects, log.received(captureUs: captureUs, refresh: refresh, nowUs: hostTimeMicros()))
             return
         case let .udp(p):
             guard gate.isStreaming else { return }
@@ -1376,7 +1386,6 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             phase = .streaming
             deadlineWork?.cancel()
             streamStart = ProcessInfo.processInfo.systemUptime
-            lastPong = streamStart
             hostName = name
             if cloud == nil {
                 let t = target, id = connectionID, key = currentPin()
@@ -1411,9 +1420,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .videoConfig(cfg):
             applyConfig(cfg)
         case let .pong(c, _):
-            lastPong = ProcessInfo.processInfo.systemUptime
             show(silence: nil)
-            if lastPong - streamStart >= 10 { backoff.reset() }
+            if ProcessInfo.processInfo.systemUptime - streamStart >= 10 { backoff.reset() }
             let now = hostTimeMicros()
             if now >= c {
                 rttMs = Double(now - c) / 1000
@@ -1620,15 +1628,18 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private func startPing() {
         pingTimer?.invalidate()
         pingTicks = 0
-        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: SilenceClock.every, repeats: true) { [weak self] _ in
             guard let self, self.phase == .streaming else { return }
-            let silence = ProcessInfo.processInfo.systemUptime - Swift.max(self.lastPong, self.gate.lastPongAt)
+            let gate = self.gate, silence = gate.silence
+            self.net.async { gate.tick() }
             if silence > ConnectionSilence.dead {
                 self.failed(self.generation, "Connection to \(self.label) timed out", retryAfter: nil)
                 return
             }
             self.show(silence: ConnectionSilence.text(after: silence, on: self.hostType))
             self.lookAtPads()
+            // The request after catching up may have been lost or come too soon after another one.
+            if gate.acceptsFrames, self.decoder?.needsKeyframe == true { self.decodeError(self.generation, "pictures left out") }
             self.pingTicks += 1
             guard self.pingTicks % 2 == 0 else { return }  // once a second
             self.sampleStats()
@@ -2093,8 +2104,7 @@ extension ViewerSession: NSWindowDelegate {
         [.fullScreen, .hideMenuBar, .hideDock]
     }
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        let visible = window.occlusionState.contains(.visible)
-        switch hidden.changed(visible: visible) {
+        switch hidden.changed(visible: isSeen) {
         case .none: break
         case .wait:
             guard let hiding = hidden.waiting else { return }

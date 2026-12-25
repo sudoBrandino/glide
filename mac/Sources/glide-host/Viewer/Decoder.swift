@@ -7,9 +7,10 @@ import VideoToolbox
 /// VideoToolbox decoder for the host's Annex-B HEVC / H.264 stream (PROTOCOL.md §3: parameter
 /// sets in-band on keyframes, 4-byte start codes, no B-frames). Parsing, format updates, and
 /// asynchronous decompression submission run on a dedicated serial `decodeQueue` so the network
-/// receive queue never blocks on VideoToolbox.
+/// receive queue doesn't wait for VideoToolbox (but see `VideoBacklog`).
 final class VideoDecoder: @unchecked Sendable {
-    private let decodeQueue = DispatchQueue(label: "glide.viewer.decode", qos: .userInteractive)
+    /// Not private for the tests, which make the decoder stand still.
+    let decodeQueue = DispatchQueue(label: "glide.viewer.decode", qos: .userInteractive)
     private var session: VTDecompressionSession?
     private var format: CMVideoFormatDescription?
     private var codec: Codec = .hevc
@@ -42,36 +43,39 @@ final class VideoDecoder: @unchecked Sendable {
     var onError: ((String) -> Void)?
 
     func reset(codec: Codec) {
+        backlog.reset()
         decodeQueue.async { [weak self] in
             self?.resetOnQueue(codec: codec)
         }
     }
 
-    /// At most this many frames wait for the decode queue; past that `decode` blocks its caller
-    /// (the network queue), so a slow decoder still pushes back on TCP instead of queueing
-    /// without bound.
-    static let maxQueuedFrames = 8
-    private let slots = DispatchSemaphore(value: VideoDecoder.maxQueuedFrames)
+    private let backlog = VideoBacklog()
 
-    func decode(_ annexB: Data, _ arrival: FrameArrival) {
-        decode(annexB, wanted: nil) { [weak self] pb, took in
+    /// Pictures were left out because the decoder stood still. `onError` has said so already, but the
+    /// keyframe hasn't come.
+    var needsKeyframe: Bool { backlog.needsKeyframe }
+
+    func decode(_ annexB: Data, keyframe: Bool, _ arrival: FrameArrival) {
+        decode(annexB, keyframe: keyframe, wanted: nil) { [weak self] pb, took in
             if let pb { self?.onFrame?(pb, took, arrival) }
         }
     }
 
-    /// `done` is called once: with the picture and how long it took to decode in µs, or with nil when
-    /// there is none (`onError` has the reason, unless the frame was no longer `wanted` when its turn
-    /// came, or belonged to an earlier stream). On any thread.
-    func decode(_ annexB: Data, wanted: (() -> Bool)?, done: @escaping (CVPixelBuffer?, UInt64) -> Void) {
-        let slots = self.slots
-        slots.wait()
+    /// `keyframe`: it needs no earlier frame. `done` is called once: with the picture and how long it
+    /// took to decode in µs, or with nil when there is none (`onError` has the reason, unless the frame
+    /// was no longer `wanted` when its turn came, belonged to an earlier stream, or was left out
+    /// because too many wait). On any thread.
+    func decode(_ annexB: Data, keyframe: Bool, wanted: (() -> Bool)?, done: @escaping (CVPixelBuffer?, UInt64) -> Void) {
+        let backlog = self.backlog
+        guard backlog.take(keyframe: keyframe) else { return done(nil, 0) }
         decodeQueue.async { [weak self] in
-            defer { slots.signal() }
+            defer { if backlog.done() { self?.onError?("too slow, pictures left out") } }
             guard let self, wanted?() ?? true, self.decodeOnQueue(annexB, done) else { return done(nil, 0) }
         }
     }
 
     func invalidate() {
+        backlog.close()
         // Right away, not on the decode queue: the epoch check stops deliveries of frames
         // VideoToolbox is still decompressing. A callback already past the check may still finish
         // its delivery (Session's StreamGate drops it once the stream is closed).
