@@ -57,6 +57,13 @@ private final class Sent {
     }
 }
 
+/// Until it is so, up to a minute: a busy Mac takes that long. Then a moment more, in which nothing further may come.
+private func settled(_ isSo: () -> Bool) async {
+    let end = ContinuousClock.now + .seconds(60)
+    while !isSo(), ContinuousClock.now < end { try? await Task.sleep(nanoseconds: 10_000_000) }
+    try? await Task.sleep(nanoseconds: 800_000_000)
+}
+
 @Suite struct HostPowerTests {
     private let desk = FakeDesk(), curtain = FakeCurtain(), sent = Sent()
 
@@ -102,7 +109,7 @@ private final class Sent {
         s.hide(true)
         s.stop()
         goOn.signal()
-        try? await Task.sleep(nanoseconds: 800_000_000)
+        await settled { !desk.done.isEmpty }
         #expect(desk.done == [.lock] && !curtain.isBlack)
         #expect(sent.all.count == 2)  // PowerCaps, and the first command's answer
     }
@@ -115,7 +122,7 @@ private final class Sent {
         #expect(await sent.has(.powerResult(action: PowerAction.lock.rawValue, status: PowerStatus.ok)))
         for _ in 0..<100 { s.command(9) }
         goOn.signal()
-        try? await Task.sleep(nanoseconds: 800_000_000)
+        await settled { sent.all.count >= 2 + SessionPower.most }
         #expect(sent.all.count == 2 + SessionPower.most)
     }
 
