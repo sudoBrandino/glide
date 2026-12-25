@@ -90,7 +90,8 @@ final class WalkThrough: XCTestCase {
         let surface = app.descendants(matching: .any)["surface"].firstMatch
 
         // The one that waits to be paired shows up by itself.
-        let nearby = app.buttons["nearby"].firstMatch, type = app.buttons["Type its address"]
+        // Only the mock host: a real computer in the same network isn't touched.
+        let nearby = app.buttons.matching(identifier: "nearby").matching(NSPredicate(format: "label CONTAINS %@", "Studio Mac")).firstMatch, type = app.buttons["Type its address"]
         step("first start") {
             guard type.waitForExistence(timeout: 30) else { throw Missing(what: "Type its address") }
             shot("first-start")
@@ -119,7 +120,7 @@ final class WalkThrough: XCTestCase {
             spoken("add a computer", ["Pair with Studio Mac", "Close", "Connect"])
             audit("add a computer")
             if isPad {
-                let near = app.buttons.matching(identifier: "nearby").allElementsBoundByIndex.last { $0.isHittable }
+                let near = app.buttons.matching(identifier: "nearby").matching(NSPredicate(format: "label CONTAINS %@", "Studio Mac")).allElementsBoundByIndex.last { $0.isHittable }
                 guard let near else { throw Missing(what: "the computer nearby") }
                 near.tap()
                 return
