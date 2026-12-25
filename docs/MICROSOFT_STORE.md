@@ -36,7 +36,7 @@ Where the workflows put it:
   run summary shows its SHA-256 and whether the Partner Center identity was set. Download it from
   the run (or `gh run download <run-id> -n release-windows-msix`) and upload it to Partner
   Center.
-- **CI** ([`ci.yml`](../.github/workflows/ci.yml), job `msix`): when MSIX packaging, packaged-mode
+- **CI** ([`ci.yml`](../.github/workflows/ci.yml), job `packages`): when MSIX packaging, packaged-mode
   code, the icon generator or workflow files change, CI builds the package, validates it, signs a
   throwaway copy with a self-signed certificate to sideload-test it, and uploads the unsigned
   package as `glide-msix-x64`.
