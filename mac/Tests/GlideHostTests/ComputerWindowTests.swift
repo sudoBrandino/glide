@@ -54,4 +54,18 @@ import Testing
         // Too small: as small as it may be.
         window(news, saved: "100 100 210 300 0 0 1512 944 ") { #expect($0.frame.size == $0.minSize) }
     }
+
+    @Test func newsThatWrapsHasTheRoom() throws {
+        func height(_ lines: Int, _ width: CGFloat) throws -> CGFloat {
+            try window(Self.news(lines: lines)) { w in
+                resize(w, width, 480)
+                RunLoop.main.run(until: Date() + 0.1)
+                w.layoutIfNeeded()
+                return try #require(views(NSHostingView<UpdateBanner>.self, in: w.contentView).first).frame.height
+            }
+        }
+        let one = try height(1, 1400)
+        #expect(try height(3, 1400) == one)
+        #expect(try height(3, 540) > one + 20)
+    }
 }
