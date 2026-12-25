@@ -111,7 +111,12 @@ final class SoundPlayer: @unchecked Sendable {
 
     /// nil = it runs.
     private func open(rate: UInt32) -> String? {
-        var kind = AudioComponentDescription(componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_DefaultOutput,
+        #if os(iOS)
+        let output = kAudioUnitSubType_RemoteIO
+        #else
+        let output = kAudioUnitSubType_DefaultOutput
+        #endif
+        var kind = AudioComponentDescription(componentType: kAudioUnitType_Output, componentSubType: output,
                                              componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
         guard let component = AudioComponentFindNext(nil, &kind) else { return "this Mac has no sound output" }
         var new: AudioUnit?

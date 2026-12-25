@@ -12,8 +12,8 @@
 set -euo pipefail
 
 # --areas: true unless every path is outside the area. Markdown other than CHANGELOG.md (which the
-# version check reads), brand/, site/ and the issue and discussion forms are outside both. No paths
-# at all fails open (both true).
+# version check reads), brand/, site/, the issue and discussion forms and ios/ (ios.yml checks it) are
+# outside both. No paths at all fails open (both true).
 #   mac  is skipped only when every path is for Windows or Linux or the server's: windows/, packaging/{windows,linux}/,
 #        install.ps1, meet/ (the Mac doesn't build it; the viewer's tests run it, so it counts as rust)
 #   rust (the Linux and Windows viewer jobs) is skipped only when every path is Mac-only: mac/,
@@ -25,7 +25,7 @@ areas() {
     any=true
     case "$p" in
       CHANGELOG.md) mac=true; rust=true; continue ;;
-      *.md|brand/*|site/*|.github/ISSUE_TEMPLATE/*|.github/DISCUSSION_TEMPLATE/*) continue ;;
+      *.md|brand/*|site/*|ios/*|.github/workflows/ios.yml|.github/ISSUE_TEMPLATE/*|.github/DISCUSSION_TEMPLATE/*) continue ;;
     esac
     case "$p" in
       windows/*|packaging/windows/*|packaging/linux/*|install.ps1|meet/*) ;;
@@ -92,6 +92,7 @@ printf '%s\n' "$numstat" | RULES="$rules" awk -F'\t' '
 function area(p) {
   if (p ~ /^mac\//) return "mac/"
   if (p ~ /^windows\//) return "windows/"
+  if (p ~ /^ios\//) return "ios/"
   if (p ~ /^tools\//) return "tools/"
   if (p ~ /^packaging\//) return "packaging/"
   if (p ~ /^docs\//) return "docs/"
@@ -102,7 +103,7 @@ function num(s) { return s == "-" ? 0 : s + 0 }
 BEGIN {
   n_rules = split(ENVIRON["RULES"], lines, "\n")
   for (i = 1; i <= n_rules; i++) { split(lines[i], kv, "\t"); label[i] = kv[1]; re[i] = kv[2] }
-  n_areas = split("mac/ windows/ tools/ packaging/ docs/ .github/ (root)", order, " ")
+  n_areas = split("mac/ windows/ ios/ tools/ packaging/ docs/ .github/ (root)", order, " ")
 }
 {
   p = $3; a = area(p)
