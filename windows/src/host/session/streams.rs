@@ -40,7 +40,7 @@ pub(super) struct Link {
 
 impl Link {
     pub fn udp(&self, who: &str) -> SessionUdp {
-        SessionUdp::new(who, &self.tcp, self.udp_can, self.direct, self.udp, None)
+        SessionUdp::new(who, &self.tcp, self.udp_can, self.direct, self.udp, None, 0)
     }
 }
 

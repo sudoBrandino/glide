@@ -111,6 +111,7 @@ mod test_input;
 pub mod streams;
 mod udp;
 pub mod ui;
+pub mod unacked;
 pub mod update;
 pub mod usb;
 pub mod util;

@@ -45,8 +45,23 @@ final class VideoLink: @unchecked Sendable {
     /// is already closed completes a send synchronously, inside `drainVideo`.
     private let videoLock = NSRecursiveLock()
     private var videoQueue: VideoSendQueue<VideoPipeline.Frame>
-    /// The socket's share of the backlog (`videoLock`).
-    private var linkBacklog = LinkBacklog()
+    /// `videoLock`: what the TCP connection carries, while it carries the video (§9.8), where each frame
+    /// ends on it until it is acknowledged, and whether somebody looks at it every few ms.
+    private var line = TcpLine(ceiling: VideoLink.mostBps, known: nil, written: 0)
+    private var frameEnds: [(end: Int, bytes: Int)] = []
+    private var watching = false
+    /// Before the picture's size is known: more than any mode asks for.
+    private static let mostBps = 250_000_000
+    /// `videoLock`: the bitrate now, and whether the line is what limits it.
+    private var lineBps = VideoLink.mostBps
+    private var lineLimited = false
+    /// `videoLock`: where what the line showed is kept (nil: nowhere), when it was last, and the UDP
+    /// paths that failed, with the ones of the viewer's last sessions.
+    private var place: KnownLines.Line?
+    private var keptUs: UInt64 = 0
+    private var failures = 0
+    private static let knownLock = NSLock()
+    nonisolated(unsafe) private static var knownLines = KnownLines()
     /// The UDP video path, when offered: made after ServerHello (or the stream's VideoConfig) for a
     /// direct viewer with caps bit 19. Set on the session queue, read under `videoLock` too.
     private var udpValue: SessionUdp?
@@ -67,14 +82,17 @@ final class VideoLink: @unchecked Sendable {
     private var awaitingKeyframe = false
     /// `videoLock`: FrameTiming of frames on UDP, sent once their last fragment left the pacer.
     private var udpTimings: [UInt64: FrameTiming] = [:]
-    /// Session queue: when a failed or fallen-back path is offered again (§9.7).
+    /// Session queue: when a failed or fallen-back path is offered again (§9.7), how long the first
+    /// offer waits after failures in the last sessions, and since when the path carries the video.
     private var udpRetry = UdpRetrySchedule()
+    private var firstOfferWait: TimeInterval?
+    private var onUdpSince: UInt64?
+    /// A path that carried the video for so long was good: failures before it don't count any more.
+    private static let goodUs: UInt64 = 120_000_000
     /// Session queue: offers that timed out whose UdpAnswer may still come.
     private var udpLateAnswers = UdpLateAnswers()
-    /// `videoLock`: how the displays share the link (§13): the bitrate is halved this many times, and
-    /// what UDP's rate control allows, if it is less.
+    /// `videoLock`: how the displays share the link (§13): the bitrate is halved this many times.
     private var limit = StreamShare.Limit(fps: .max, step: 0)
-    private var udpBps: Int?
     /// `videoLock`: with a lowered frame rate, the shortest time between two pictures, and when the
     /// latest one went to the encoder.
     private var minGapUs: UInt64 = 0
@@ -92,6 +110,41 @@ final class VideoLink: @unchecked Sendable {
         videoQueue = VideoSendQueue(maxChannelBytes: maxChannelBytes)
     }
 
+    /// Who the viewer is and how far away, before the first picture: what the last session showed
+    /// about the line counts for this one too.
+    func connected(viewer: Data, rttUs: UInt64) {
+        let there = Session.hostString(channel.connection.endpoint)
+        let here = channel.connection.currentPath?.localEndpoint.flatMap(Session.hostString)
+        videoLock.lock()
+        defer { videoLock.unlock() }
+        var learned: KnownLines.Learned?
+        if let there, let here, !UdpPeer.isLoopback(there) {
+            let p = KnownLines.Line(viewer: viewer, here: here, there: there)
+            place = p
+            learned = Self.knownLock.withLock { Self.knownLines.recall(p, rtt: rttUs, nowUs: hostTimeMicros()) }
+        }
+        line = TcpLine(ceiling: Self.mostBps, known: learned?.known, written: 0)
+        line.rate.roundTrip(rttUs)
+        failures = learned?.failures ?? 0
+        udpRetry = UdpRetrySchedule(after: failures)
+        if failures > 0 {
+            var last = UdpRetrySchedule(after: failures - 1)
+            firstOfferWait = last.next() ?? 90
+        }
+        if let k = learned?.known {
+            log("\(name): this line is known: \(k.capacity.map { String(format: "%.1f Mbps", $0 / 1e6) } ?? "not slow"), \(failures) UDP path(s) failed")
+        }
+    }
+
+    /// `videoLock` held: keeps what the line showed for the viewer's next session.
+    private func rememberLine(now: UInt64) {
+        guard let place else { return }
+        keptUs = now
+        let known = (videoOnUdp ? udp?.known : nil) ?? line.rate.known
+        let l = KnownLines.Learned(known: known, failures: failures)
+        Self.knownLock.withLock { Self.knownLines.remember(place, l, nowUs: now) }
+    }
+
     /// A message about this stream.
     func send(_ m: HostMessage) {
         guard maySend(m) else { return }
@@ -102,7 +155,12 @@ final class VideoLink: @unchecked Sendable {
 
     /// The session or the stream ended: the path's keys and conn_id are forgotten (§9.7).
     func stop() {
-        videoLock.withLock { videoOnUdp = false; _ = videoQueue.dropAll() }
+        videoLock.withLock {
+            rememberLine(now: hostTimeMicros())
+            place = nil
+            videoOnUdp = false
+            _ = videoQueue.dropAll()
+        }
         udp?.stop()
         udp = nil
     }
@@ -112,25 +170,55 @@ final class VideoLink: @unchecked Sendable {
 
     // MARK: Backpressure
 
-    /// Whether encoding another frame is worthwhile now. Everything on its way counts: frames waiting
-    /// here, records the network stack hasn't taken (`bytesInFlight`), and bytes in the socket the
-    /// viewer hasn't acknowledged.
+    /// Bytes given to the connection, those the network stack hasn't taken, and those the viewer has
+    /// acknowledged. Both the last ones of what was counted first: never more than it is.
+    private func onTcp() -> (total: Int, inFlight: Int, passed: Int) {
+        let (total, inFlight) = channel.outbound
+        return (total, inFlight, total - inFlight - channel.socketUnackedBytes)
+    }
+
+    /// Whether encoding another frame is worthwhile now. All of this stream's frames on their way count:
+    /// those waiting here, in the network stack and in the socket.
     func canSend() -> Bool {
-        let inFlight = channel.bytesInFlight, processed = channel.bytesProcessedTotal
-        let unacked = channel.socketUnackedBytes
+        let tcp = onTcp()
         let now = hostTimeMicros()
         return videoLock.withLock {
             func free() -> Bool {
                 // On UDP the pacer is the link (§9.8): its backlog replaces the TCP checks.
                 if videoOnUdp, let u = udp { return videoQueue.isEmpty && !u.backedUp }
-                linkBacklog.sample(nowUs: now, processedTotal: processed, unacked: unacked)
-                return videoQueue.canEncode(nowUs: now, channelBytesInFlight: inFlight)
-                    && !linkBacklog.backedUp(pending: unacked + inFlight + videoQueue.queuedBytes)
+                frameEnds.removeFirst(frameEnds.firstIndex { $0.end > tcp.passed } ?? frameEnds.count)
+                let left = frameEnds.reduce(videoQueue.queuedBytes) { $0 + $1.bytes }
+                return videoQueue.canEncode(nowUs: now, channelBytesInFlight: tcp.inFlight) && !line.backedUp(video: UInt64(left))
             }
             guard free() else { waitingSince = waitingSince ?? now; return false }
             waitingSince = nil
             return minGapUs == 0 || now >= latestUs + minGapUs
         }
+    }
+
+    /// `videoLock` held: how fast the connection takes the video, now and every 5 ms until all of it was
+    /// acknowledged.
+    private func lookAtLine() {
+        guard !videoOnUdp else { return }
+        let tcp = onTcp()
+        if line.look(nowUs: hostTimeMicros(), written: UInt64(tcp.total), unacked: UInt64(max(tcp.total - tcp.passed, 0))) {
+            follow(line.rate.bitrate, limited: line.rate.limited)
+        }
+        guard !watching, !line.quiet else { return }
+        watching = true
+        queue.asyncAfter(deadline: .now() + .microseconds(Int(TcpLine.everyUs))) { [weak self] in
+            guard let self, !self.isOver() else { return }
+            self.videoLock.withLock {
+                self.watching = false
+                self.lookAtLine()
+            }
+        }
+    }
+
+    /// `videoLock` held: the line's bitrate changed.
+    private func follow(_ bps: Int, limited: Bool) {
+        (lineBps, lineLimited) = (bps, limited)
+        pipeline()?.setLiveBitrate(bps)
     }
 
     /// How long a picture has been waiting for the network.
@@ -142,10 +230,10 @@ final class VideoLink: @unchecked Sendable {
     /// For the statistics: frames dropped as stale since the last time, and KB waiting here.
     func takeDropped() -> (stale: Int, queuedKB: Int) { videoLock.withLock { (videoQueue.takeDropped(), videoQueue.queuedBytes / 1024) } }
 
-    /// UDP's rate control allows under 60% of the ceiling (§13, *When it gets tight*).
+    /// The line carries under 60% of the ceiling (§13, *When it gets tight*).
     var cut: Bool {
         guard let full = pipeline()?.ceilingBps else { return false }
-        return videoLock.withLock { videoOnUdp && (udpBps ?? .max) < limit.bps(full) / 10 * 6 }
+        return videoLock.withLock { lineLimited && lineBps < limit.bps(full) / 10 * 6 }
     }
 
     /// What the other displays leave for this stream, which would send `fps` pictures a second.
@@ -157,17 +245,22 @@ final class VideoLink: @unchecked Sendable {
             return limit.step != l.step
         }
         guard changed, let p = pipeline() else { return }
-        p.setLiveBitrate(newCeiling(p.ceilingBps) ?? l.bps(p.ceilingBps))
+        p.setLiveBitrate(newCeiling(p.ceilingBps))
     }
 
-    /// The encoder's ceiling changed: the bitrate it may have now, nil = that ceiling (§9.8).
-    func newCeiling(_ full: Int) -> Int? {
-        let (l, onUdp) = videoLock.withLock { (limit, videoOnUdp) }
-        let bps = l.bps(full)
-        let rate = udp?.newCeiling(bps)
-        guard onUdp, let rate else { return l.step == 0 ? nil : bps }
-        videoLock.withLock { udpBps = rate }
-        return rate
+    /// The encoder's ceiling changed, or what carries the video: the bitrate it may have now (§9.8).
+    @discardableResult
+    func newCeiling(_ full: Int) -> Int {
+        videoLock.withLock {
+            let bps = limit.bps(full)
+            if videoOnUdp, let u = udp, let rate = u.newCeiling(bps) {
+                (lineBps, lineLimited) = (rate, u.limited)
+            } else {
+                line.rate.setCeiling(bps)
+                (lineBps, lineLimited) = (line.rate.bitrate, line.rate.limited)
+            }
+            return lineBps
+        }
     }
 
     // MARK: Frames
@@ -181,8 +274,8 @@ final class VideoLink: @unchecked Sendable {
             return videoQueue.dropAll()
         }
         if stale > 0 { log("\(name): capture restarted; dropped \(stale) queued video frame(s) instead of sending them") }
-        // A new capture (or SetMode): the UDP bitrate is capped by its new ceiling (§9.8).
-        if let p = pipeline(), let bps = newCeiling(p.ceilingBps) { p.setLiveBitrate(bps) }
+        // A new capture (or SetMode): the bitrate is capped by its new ceiling (§9.8).
+        if let p = pipeline() { p.setLiveBitrate(newCeiling(p.ceilingBps)) }
     }
 
     /// Tells the viewer about them. Configs always go on TCP; on UDP each one starts a new epoch (§9.6).
@@ -208,6 +301,8 @@ final class VideoLink: @unchecked Sendable {
             latestUs = max(latestUs, f.submitUs ?? 0)
             videoQueue.push(f, bytes: f.data.count, baseKeyframe: f.keyframe && !f.sharp)
             drainVideo()
+            let now = hostTimeMicros()
+            if now >= keptUs + 1_000_000 { rememberLine(now: now) }
         }
     }
 
@@ -233,6 +328,8 @@ final class VideoLink: @unchecked Sendable {
                     self.drainVideo()
                 }
             }
+            frameEnds.append((channel.outbound.total, f.data.count))
+            lookAtLine()
         }
     }
 
@@ -296,6 +393,12 @@ final class VideoLink: @unchecked Sendable {
     /// the TCP connection's local address (§9.1 step 2, §9.2).
     func offerUdp() {
         guard !isOver(), udp == nil else { return }
+        if let wait = firstOfferWait {
+            firstOfferWait = nil
+            log("\(name): udp: \(udpRetry.retries) path(s) to this viewer failed lately; offering one in \(Int(wait)) s")
+            queue.asyncAfter(deadline: .now() + wait) { [weak self] in self?.offerUdp() }
+            return
+        }
         // Answers are matched to offers by order, which holds only while no offer follows one that
         // timed out (a timeout schedules no retry). Any change that retries after a timeout must
         // first give UdpAnswer a per-offer match (§9.1).
@@ -332,12 +435,9 @@ final class VideoLink: @unchecked Sendable {
         }
         u.onPathUp = { [weak self, weak u] in self?.queue.async { if let u { self?.moveVideoToUdp(u) } } }
         u.onFailed = { [weak self, weak u] why, setup in self?.queue.async { if let u { self?.udpPathFailed(u, why, setup: setup) } } }
-        u.onBitrate = { [weak self] bps in
-            guard let self, self.videoLock.withLock({ () -> Bool in
-                self.udpBps = bps
-                return self.videoOnUdp
-            }) else { return }
-            self.pipeline()?.setLiveBitrate(bps)
+        u.onBitrate = { [weak self, weak u] bps in
+            guard let self, let u else { return }
+            self.videoLock.withLock { if self.videoOnUdp, self.udp === u { self.follow(bps, limited: u.limited) } }
         }
         u.onResyncNeeded = { [weak self] in
             guard let self else { return }
@@ -415,8 +515,17 @@ final class VideoLink: @unchecked Sendable {
 
     /// The path is up (session queue): configs and VideoPath(1) on TCP, then the epoch's frames
     /// on UDP from a fresh base keyframe (§9.6).
-    private func moveVideoToUdp(_ u: SessionUdp) {
+    ///
+    /// The viewer learns of it on TCP: only after what is still on its way there. Until then the video
+    /// may as well stay.
+    private func moveVideoToUdp(_ u: SessionUdp, waitedMs: Int = 0) {
         guard !isOver(), udp === u else { return }
+        let tcp = onTcp()
+        if tcp.total - tcp.passed >= 32 << 10, waitedMs < 2000 {
+            queue.asyncAfter(deadline: .now() + .milliseconds(5)) { [weak self, weak u] in if let u { self?.moveVideoToUdp(u, waitedMs: waitedMs + 5) } }
+            return
+        }
+        let full = pipeline()?.ceilingBps ?? 20_000_000
         enum Move { case moved, already, failed }
         let move = videoLock.withLock { () -> Move in
             guard !videoOnUdp else { return .already }
@@ -425,13 +534,17 @@ final class VideoLink: @unchecked Sendable {
             // awaited so far may be among the dropped frames: request a fresh one.
             let awaiting = awaitingKeyframe
             awaitingKeyframe = false
+            u.startRate(ceiling: limit.bps(full), known: line.rate.knownElsewhere)
             guard startUdpEpochLocked(u) else { awaitingKeyframe = awaiting; return .failed }
             videoQueue.dropAll()
+            frameEnds = []
             videoOnUdp = true
+            pipeline()?.setLiveBitrate(newCeiling(full))
             return .moved
         }
         if move == .failed { udpPathFailed(u, "couldn't start an epoch on the path", setup: false) }
         guard move == .moved else { return }
+        onUdpSince = hostTimeMicros()
         log("\(name): udp: video moved to UDP (epoch \(videoLock.withLock { udpEpoch }))")
         onPath(true)
     }
@@ -440,10 +553,15 @@ final class VideoLink: @unchecked Sendable {
     /// if it was on UDP, the path dropped, and a new offer later (§9.7).
     private func udpPathFailed(_ u: SessionUdp, _ why: String, setup: Bool) {
         guard !isOver(), udp === u else { return }
+        if let s = onUdpSince, hostTimeMicros() >= s + Self.goodUs { udpRetry = UdpRetrySchedule() }
+        onUdpSince = nil
+        let retry = udpRetry.next()
+        let known = u.knownElsewhere
         let wasOnUdp = videoLock.withLock { () -> Bool in
-            udpBps = nil
+            failures = udpRetry.retries
             guard videoOnUdp else { return false }
             videoOnUdp = false
+            line = TcpLine(ceiling: lineBps, known: known ?? line.rate.known, written: UInt64(channel.outbound.total))
             udpTimings.removeAll()
             send(.udp(.videoPath(path: UdpPathMessage.pathTCP, epoch: udpEpoch, firstSeq: 0)))
             if let cfg = currentConfig {
@@ -462,13 +580,13 @@ final class VideoLink: @unchecked Sendable {
         u.stop()
         udp = nil
         if wasOnUdp {
-            if let p = pipeline() { p.setLiveBitrate(videoLock.withLock { limit }.bps(p.ceilingBps)) }
+            if let p = pipeline() { p.setLiveBitrate(newCeiling(p.ceilingBps)) }
             log("\(name): udp: video moved back to TCP (\(why))")
             onPath(false)
         } else {
             log("\(name): udp: \(setup ? "the path never came up" : "path dropped") (\(why))")
         }
-        guard !videoLock.withLock({ udpEpochsUsedUp }), let delay = udpRetry.next() else {
+        guard !videoLock.withLock({ udpEpochsUsedUp }), let delay = retry else {
             log("\(name): udp: no more retries; video stays on TCP")
             return
         }

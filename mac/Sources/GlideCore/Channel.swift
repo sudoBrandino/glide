@@ -32,6 +32,8 @@ public final class SecureChannel: @unchecked Sendable {
     private var processedTotal = 0
     /// Every byte the network stack has processed (taken into the socket) so far.
     public var bytesProcessedTotal: Int { inFlightLock.lock(); defer { inFlightLock.unlock() }; return processedTotal }
+    /// Every byte given to this channel so far, and those of them that the network stack hasn't processed.
+    public var outbound: (total: Int, inFlight: Int) { inFlightLock.withLock { (processedTotal + inFlight, inFlight) } }
     /// Bytes in the kernel's send buffer the peer hasn't acknowledged yet (TCP metadata; 0 before
     /// the connection is established). With `bytesInFlight`, the whole outbound backlog.
     public var socketUnackedBytes: Int {
@@ -181,6 +183,8 @@ public final class SecureChannel: @unchecked Sendable {
         /// n_h, to reveal if this connection pairs.
         public let hostNonce: Data
         public let handshakeHash: Data
+        /// The connection's round trip, µs, with the viewer's part of the handshake in it.
+        public let rttUs: UInt64
     }
 
     private func readFrame(_ done: @escaping (Result<Data, Error>) -> Void) {
@@ -236,17 +240,19 @@ public final class SecureChannel: @unchecked Sendable {
                     } catch { completion(.failure(error)); return }
                     let flight: Data
                     do { flight = try host.writeMsg2(flags: flags) } catch { completion(.failure(error)); return }
+                    let sentAt = clock()
                     writeRaw(flight)
                     readFrame { [self] res in
                         switch res {
                         case .failure(let e): completion(.failure(e))
                         case .success(let msg3):
                             do {
+                                let rtt = UInt64(min(max(clock() - sentAt, 0), 2) * 1e6)
                                 let (key, info) = try host.readMsg3(msg3)
                                 let est = host.finish()
                                 sendCipher = RecordCipher(key: est.sendKey)
                                 recvCipher = RecordCipher(key: est.recvKey)
-                                completion(.success(HostAccepted(viewerKey: key, info: info, hostNonce: host.nonce, handshakeHash: est.handshakeHash)))
+                                completion(.success(HostAccepted(viewerKey: key, info: info, hostNonce: host.nonce, handshakeHash: est.handshakeHash, rttUs: rtt)))
                             } catch { completion(.failure(error)) }
                         }
                     }

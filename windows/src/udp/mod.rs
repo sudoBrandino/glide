@@ -12,10 +12,12 @@ mod unix_wait;
 pub(crate) mod wire;
 
 pub(crate) use host::HostPath;
-pub(crate) use rate::Retry;
+pub(crate) use rate::{Known, Retry, TcpLine};
 pub(crate) use sender::{Event, Sender};
 pub(crate) use transport::{Change, Path};
 
+#[cfg(test)]
+mod line_tests;
 #[cfg(test)]
 mod sender_tests;
 #[cfg(test)]

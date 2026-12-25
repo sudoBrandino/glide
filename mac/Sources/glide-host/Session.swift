@@ -1110,6 +1110,7 @@ final class Session: @unchecked Sendable {
         let fps = maxFps > 0 ? min(Int(maxFps), settings.fps) : settings.fps
         // Never send more pixels than the viewer can show 1:1 (e.g. a 5K HiDPI desktop to a 4K monitor).
         let viewerW = lastViewSize?.0 ?? (viewW > 0 ? viewW : settings.maxWidth)
+        if let a = accepted { self.video.connected(viewer: a.viewerKey, rttUs: a.rttUs) }
         let p = VideoPipeline(options: .init(displayID: ActiveDisplay.current(), mode: m, codec: video.codec, fps: fps, bitrateKbps: settings.bitrateKbps, maxWidth: min(settings.maxWidth, viewerW)))
         pipeline = p
         let maxInFlight = settings.maxInFlightBytes

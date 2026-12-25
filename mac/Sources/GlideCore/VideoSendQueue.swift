@@ -106,7 +106,8 @@ public struct VideoSendQueue<Item> {
     }
 }
 
-/// How much video may be on its way before encoding another frame only adds delay.
+/// How much may be on its way before more only adds delay: for what a viewer uploads. The host's video
+/// goes by `TcpLine`.
 ///
 /// `VideoSendQueue` sees the records the network stack hasn't taken; once taken they sit in the
 /// kernel's socket buffer, which autotunes to megabytes, until the viewer acknowledges them

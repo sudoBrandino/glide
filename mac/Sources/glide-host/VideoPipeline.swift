@@ -81,7 +81,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let fps: Int?
     }
     private var pendingAdaptive: AdaptiveChange?
-    /// Update the UDP pacer and return the current congestion-limited rate if sending on UDP.
+    /// A new ceiling: returns what the line takes of it.
     var onCeilingChanged: ((Int) -> Int?)?
     /// Inside `lifecycle`, before a display is captured: ends the extra stream that shows it (§13).
     var makeRoom: ((CGDirectDisplayID) async -> Void)?
@@ -119,12 +119,11 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var encoder: VideoEncoder?
     private var sharpEncoder: VideoEncoder?
     /// The base encoder's current ceiling (bits/s): auto or the viewer's
-    /// SetMode rate. The UDP rate controller's ceiling (PROTOCOL.md §9.8). `optionsLock`.
+    /// SetMode rate. The rate controller's ceiling (PROTOCOL.md §9.8). `optionsLock`.
     private var ceilingBpsValue = 0
     var ceilingBps: Int { optionsLock.withLock { ceilingBpsValue } }
 
-    /// Sets the running base encoder's target bitrate (the UDP rate controller). A new capture
-    /// starts again at `ceilingBps`.
+    /// Sets the running base encoder's target bitrate (the rate controller).
     func setLiveBitrate(_ bps: Int) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -472,7 +471,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let bps = opts.ceiling(width: pw, height: ph, chroma: baseChroma)
         optionsLock.withLock { ceilingBpsValue = bps }
 
-        let enc = try VideoEncoder(.init(width: pw, height: ph, codec: opts.codec, chroma: baseChroma, fps: fps, bitrate: bps))
+        // Its first picture is a big one: no more than what the line is known to take.
+        let enc = try VideoEncoder(.init(width: pw, height: ph, codec: opts.codec, chroma: baseChroma, fps: fps, bitrate: onCeilingChanged?(bps) ?? bps))
         let vc = VideoConfig(width: UInt16(pw), height: UInt16(ph), codec: opts.codec, chroma: baseChroma, scale: scale)
         var sharpEnc: VideoEncoder?
         var sharpVC: VideoConfig?

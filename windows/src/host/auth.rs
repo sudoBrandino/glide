@@ -297,6 +297,8 @@ pub struct Authed {
     /// This connection paired the viewer.
     pub paired_now: bool,
     pub conn_id: u64,
+    /// The connection's round trip, µs, with the viewer's part of the handshake in it.
+    pub rtt: u64,
     /// Managed session: the grant this viewer was admitted with (permissions, user).
     pub grant: Option<Grant>,
     /// Managed session: where what was transferred is recorded.
@@ -436,13 +438,13 @@ pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, 
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let r = accept_inner(&stream, peer, ctx, id, Via::Network);
     match r {
-        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant)) => {
+        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt)) => {
             ctx.backoff.lock().unwrap().succeeded(peer);
             if let Some(s) = ctx.log_budget.lock().unwrap().flush(Instant::now()) {
                 super::log(&s);
             }
             let _ = stream.set_read_timeout(None);
-            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant, audit: None, away: None })
+            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, rtt, grant, audit: None, away: None })
         }
         Err(f) => {
             let now = Instant::now();
@@ -470,9 +472,9 @@ pub fn accept_relay(stream: TcpStream, session_id: &str, ctx: &HostCtx) -> Resul
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     match accept_inner(&stream, peer, ctx, id, Via::Relay(session_id)) {
-        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant)) => {
+        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt)) => {
             let _ = stream.set_read_timeout(None);
-            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant, audit: None, away: None })
+            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, rtt, grant, audit: None, away: None })
         }
         Err(f) => {
             super::log(&format!("conn {id}: managed session {session_id}: {f}"));
@@ -492,9 +494,9 @@ pub fn accept_away(stream: TcpStream, viewer: &[u8; 32], ctx: &HostCtx) -> Resul
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     match accept_inner(&stream, peer, ctx, id, Via::Away(viewer)) {
-        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant)) => {
+        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt)) => {
             let _ = stream.set_read_timeout(None);
-            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, grant, audit: None, away: None })
+            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, rtt, grant, audit: None, away: None })
         }
         Err(f) => {
             super::log(&format!("conn {id}: from away: {f}"));
@@ -514,7 +516,7 @@ enum Via<'a> {
     Away(&'a [u8; 32]),
 }
 
-type Accepted = (Sealer, Opener, [u8; 32], String, Hello, bool, Option<Grant>);
+type Accepted = (Sealer, Opener, [u8; 32], String, Hello, bool, Option<Grant>, u64);
 
 fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -> Result<Accepted, Failure> {
     let relay = if let Via::Relay(session) = via { Some(session) } else { None };
@@ -570,9 +572,11 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
     let open = network && ctx.local_pairing_allowed() && ctx.window.is_open(Instant::now());
     // A low-order ephemeral key in msg1 fails the `ee` DH here: a charged handshake error.
     let msg2 = hs.write_msg2(if open { HOST_FLAG_PAIRING_OPEN } else { 0 }).map_err(|e| err(format!("handshake: {e}")))?;
+    let sent = Instant::now();
     write_all(s, &msg2)?;
     // EOF here = the viewer has another key pinned for this address (or its pairing gate said no).
     let msg3 = read_frame(s, until).map_err(|e| err(format!("viewer left after msg2 ({e})")))?;
+    let rtt = sent.elapsed().min(Duration::from_secs(2)).as_micros() as u64;
     let (vkey, info) = hs.read_msg3(&msg3).map_err(|e| err(format!("handshake: {e}")))?;
     let est = hs.finish();
     let mut sealer = Sealer::new(est.send_key());
@@ -694,7 +698,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
     }
     let pt = read_record(s, &mut opener, hello_until).map_err(|e| err(format!("waiting for ClientHello: {e}")))?;
     let hello = Hello::decode(&pt).map_err(err)?;
-    Ok((sealer, opener, vkey, name, hello, paired_now, grant))
+    Ok((sealer, opener, vkey, name, hello, paired_now, grant, rtt))
 }
 
 /// Releases connection `id`'s claim on the pairing window when dropped; `paired` closes the window.

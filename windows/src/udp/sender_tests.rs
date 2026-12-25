@@ -339,19 +339,31 @@ fn paces_and_says_when_it_is_backed_up() {
     assert!(s.backed_up() && s.keyframe_unsent());
     let mut bytes = 0;
     for ms in 0..200 {
+        // Without word of what arrives, only a little is under way.
+        if ms == 10 {
+            assert!((32_000..34_000).contains(&bytes), "{bytes}");
+        }
+        if ms >= 10 {
+            let f = v.feedback(0, NONE, &[]);
+            hear(&mut s, f, home(), t + ms * MS);
+        }
         let o = s.poll(t + ms * MS);
+        v.fragments(&o);
         bytes += o.datagrams.iter().map(|d| d.0.len()).sum::<usize>();
         for p in v.probes(&o, home()) {
             let a = v.ack(p);
             hear(&mut s, a, home(), t + ms * MS);
         }
     }
-    let want = 65536 + 995_000;
+    let want = 65536 + 945_000;
     assert!(bytes.abs_diff(want) < want / 20, "{bytes}");
     let mut now = t + 200 * MS;
     let mut polls = 0;
     while s.keyframe_unsent() {
-        s.poll(now);
+        let o = s.poll(now);
+        v.fragments(&o);
+        let f = v.feedback(0, NONE, &[]);
+        hear(&mut s, f, home(), now);
         now = s.next_wake(now);
         polls += 1;
         assert!(polls < 5000);
@@ -362,7 +374,7 @@ fn paces_and_says_when_it_is_backed_up() {
     let (mut s, mut v) = streaming(2_000_000, t);
     s.enqueue(vec![1; 1151 * 60], false, false);
     let o = s.poll(t);
-    assert!((50..60).contains(&v.fragments(&o).len()));
+    assert_eq!(v.fragments(&o).len(), 28);
     let f = v.feedback(0, NONE, &[(0, 0, 1), (0, 59, 1)]); // the second was never sent
     hear(&mut s, f, home(), t + 3000);
     let o = s.poll(t + 6000);

@@ -20,6 +20,7 @@
   "renack_min_ms": 5,
   "deadline_min_ms": 40,
   "deadline_max_ms": 250,
+  "deadline_far_max_ms": 800,
   "deadline_default_srtt_ms": 40,
   "feedback_active_ms": 10,
   "feedback_idle_ms": 250,
@@ -9453,6 +9454,14 @@
   {
    "srtt_ms": 100,
    "deadline_ms": 250
+  },
+  {
+   "srtt_ms": 300,
+   "deadline_ms": 490
+  },
+  {
+   "srtt_ms": 1000,
+   "deadline_ms": 800
   }
  ]
 }

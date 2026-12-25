@@ -23,6 +23,13 @@ public final class UdpViewer: @unchecked Sendable {
 
     /// The video comes over UDP: frames still on TCP are old.
     public private(set) var active = false
+    /// Seconds since something of the host's arrived on the path; nil = no path.
+    public var secondsSinceLastReceive: TimeInterval? {
+        path.map { p in
+            let now = hostTimeMicros()
+            return now > p.receiver.heardUs ? Double(now - p.receiver.heardUs) / 1e6 : 0
+        }
+    }
     /// A whole `VideoFrame` message, in order.
     public var onFrame: ((Data) -> Void)?
     public var onPath: ((_ udp: Bool) -> Void)?

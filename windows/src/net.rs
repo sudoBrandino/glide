@@ -59,6 +59,10 @@ struct SenderInner {
 struct SenderState {
     /// Same socket, for shutdown (None for in-memory test writers).
     closer: Option<TcpStream>,
+    /// Bytes of all records so far, and those of them the system took.
+    sealed: AtomicU64,
+    written: AtomicU64,
+    unacked: Option<crate::unacked::Unacked>,
     dead: AtomicBool,
     /// When the write in progress started (µs since `epoch`, at least 1); 0 when idle.
     writing_since: AtomicU64,
@@ -83,6 +87,9 @@ impl Sender {
             inner: Arc::new(Mutex::new(SenderInner { out, sealer, scratch: Vec::new() })),
             urgent: Arc::new(AtomicUsize::new(0)),
             state: Arc::new(SenderState {
+                sealed: AtomicU64::new(0),
+                written: AtomicU64::new(0),
+                unacked: closer.as_ref().map(crate::unacked::Unacked::new),
                 closer,
                 dead: AtomicBool::new(false),
                 writing_since: AtomicU64::new(0),
@@ -120,7 +127,12 @@ impl Sender {
         g.sealer.seal_into(pt, &mut g.scratch);
         let st = &self.state;
         st.writing_since.store((st.epoch.elapsed().as_micros() as u64).max(1), Ordering::SeqCst);
-        let r = g.scratch.chunks(WRITE_PIECE).try_for_each(|piece| g.out.write_all(piece));
+        st.sealed.fetch_add(g.scratch.len() as u64, Ordering::SeqCst);
+        let r: std::io::Result<()> = g.scratch.chunks(WRITE_PIECE).try_for_each(|piece| {
+            g.out.write_all(piece)?;
+            st.written.fetch_add(piece.len() as u64, Ordering::SeqCst);
+            Ok(())
+        });
         st.writing_since.store(0, Ordering::SeqCst);
         if g.scratch.capacity() > MAX_RETAINED_SCRATCH {
             g.scratch = Vec::new();
@@ -218,6 +230,15 @@ impl Sender {
         if let Some(c) = &st.closer {
             let _ = c.shutdown(Shutdown::Both);
         }
+    }
+
+    /// Bytes sent so far, and those the other end hasn't confirmed. None = the system doesn't say.
+    pub fn under_way(&self) -> Option<(u64, u64)> {
+        let st = &self.state;
+        let confirmed = st.unacked.as_ref()?.confirmed(st.closer.as_ref()?, &st.written, &st.sealed)?;
+        // Read last: more may have been sealed since, never less.
+        let sealed = st.sealed.load(Ordering::SeqCst);
+        Some((sealed, sealed.saturating_sub(confirmed)))
     }
 
     /// `shutdown` was called or a write failed.

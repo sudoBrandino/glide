@@ -5,11 +5,13 @@
 use super::log;
 use crate::away::Carrier;
 use crate::udp::wire::{self, Control, VideoPath};
-use crate::udp::{Event, HostPath, Retry};
+use crate::udp::{Event, HostPath, Known, Retry};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// A path that carried the video for so long was good: failures before it don't count any more.
+const GOOD: Duration = Duration::from_secs(120);
 /// How long an offer waits for its answer before the session stays on TCP.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -63,7 +65,7 @@ pub enum Todo {
     Tell(Vec<u8>),
     /// The path is gone while it carried the video: send this, the configuration and a keyframe,
     /// and go on over TCP.
-    Down(Vec<u8>),
+    Down(Vec<u8>, Known),
     /// The encoder's new bitrate, bits/s.
     Bitrate(u64),
     /// The next frame must be a keyframe.
@@ -91,8 +93,8 @@ pub struct SessionUdp {
     epoch: u16,
     /// The path works.
     up: bool,
-    /// It carries the video.
-    on: bool,
+    /// It carries the video, since then.
+    on: Option<Instant>,
     /// The path can't go on, found while using it.
     broken: Option<&'static str>,
 }
@@ -111,7 +113,8 @@ fn tcp(epoch: u16) -> Vec<u8> {
 
 impl SessionUdp {
     /// `viewer_can`: capability bit 19. `direct`: not a session through Glide Cloud's relay.
-    pub fn new(who: impl Into<String>, stream: &std::net::TcpStream, viewer_can: bool, direct: bool, o: UdpOptions, away: Option<Arc<Carrier>>) -> SessionUdp {
+    /// `failures`: of paths to this viewer in its last sessions. The first offer then waits.
+    pub fn new(who: impl Into<String>, stream: &std::net::TcpStream, viewer_can: bool, direct: bool, o: UdpOptions, away: Option<Arc<Carrier>>, failures: usize) -> SessionUdp {
         let who = who.into();
         let route = stream.local_addr().and_then(|l| Ok((plain(l), plain(stream.peer_addr()?))));
         let no = match &route {
@@ -127,17 +130,33 @@ impl SessionUdp {
         }
         let now = Instant::now();
         let route = route.ok().filter(|_| viewer_can && no.is_none());
-        SessionUdp { who, offer_at: route.map(|_| now), route, away, path: None, offered: now, accepted: false, late: false, retry: Retry::default(), epoch: 0, up: false, on: false, broken: None }
+        let wait = if failures == 0 { Duration::ZERO } else { Retry::after(failures - 1).next_in().unwrap_or(Duration::from_secs(90)) };
+        SessionUdp { who, offer_at: route.map(|_| now + wait), route, away, path: None, offered: now, accepted: false, late: false, retry: Retry::after(failures), epoch: 0, up: false, on: None, broken: None }
     }
 
     /// The path carries the video.
     pub fn on(&self) -> bool {
-        self.on
+        self.on.is_some()
+    }
+
+    /// Paths that failed, with the ones before this session.
+    pub fn failures(&self) -> usize {
+        self.retry.failures()
+    }
+
+    /// What the path showed about the line so far.
+    pub fn known(&self) -> Option<Known> {
+        self.ask(|s| s.rate.known())
+    }
+
+    /// The line is what limits the bitrate.
+    pub fn limited(&self) -> bool {
+        self.ask(|s| s.rate.limited()).unwrap_or(false)
     }
 
     /// The path works and doesn't carry the video yet: `begin` moves it.
     pub fn ready(&self) -> bool {
-        self.up && !self.on
+        self.up && self.on.is_none()
     }
 
     /// Takes the viewer's messages and does what is due.
@@ -165,8 +184,8 @@ impl SessionUdp {
             match e {
                 Event::Up => self.up = true,
                 Event::Failed { why, .. } => self.end(&why, &mut todo),
-                Event::Bitrate(b) if self.on => todo.push(Todo::Bitrate(b)),
-                Event::Resync if self.on => todo.push(Todo::Keyframe),
+                Event::Bitrate(b) if self.on() => todo.push(Todo::Bitrate(b)),
+                Event::Resync if self.on() => todo.push(Todo::Keyframe),
                 Event::Bitrate(_) | Event::Resync => {}
             }
         }
@@ -243,10 +262,15 @@ impl SessionUdp {
         if let Some(s) = path.summary() {
             log(&format!("session {}: udp: last of the path: {s}", self.who));
         }
+        let known = path.with(|s| s.rate.known_elsewhere());
         drop(path);
         self.up = false;
-        if std::mem::take(&mut self.on) {
-            todo.push(Todo::Down(tcp(self.epoch)));
+        let on = self.on.take();
+        if on.is_some_and(|t| t.elapsed() >= GOOD) {
+            self.retry = Retry::default();
+        }
+        if let (Some(_), Some(known)) = (on, known) {
+            todo.push(Todo::Down(tcp(self.epoch), known));
         } else if self.accepted {
             todo.push(Todo::Tell(tcp(0)));
         }
@@ -259,11 +283,11 @@ impl SessionUdp {
 
     /// Starts an epoch on the path: the frames after this go to `send`, a keyframe first. Returns
     /// the message to send after the configuration. None = the video stays where it is. `ceiling`:
-    /// the bitrate without the path's limit, bits/s.
-    pub fn begin(&mut self, ceiling: u64) -> Option<Vec<u8>> {
+    /// the bitrate without the path's limit, bits/s. `known`: what TCP showed about the line.
+    pub fn begin(&mut self, ceiling: u64, known: Option<Known>) -> Option<Vec<u8>> {
         let path = self.path.as_ref()?;
-        if !self.on {
-            path.with(|s| s.start_rate(ceiling));
+        if self.on.is_none() {
+            path.with(|s| s.start_rate(ceiling, known));
         }
         let epoch = self.epoch.checked_add(1);
         let begun = epoch.filter(|&e| path.with(|s| s.begin(e)) == Some(true));
@@ -272,7 +296,8 @@ impl SessionUdp {
             return None;
         };
         self.epoch = epoch;
-        if !std::mem::replace(&mut self.on, true) {
+        if self.on.is_none() {
+            self.on = Some(Instant::now());
             log(&format!("session {}: udp: video moved to UDP", self.who));
         }
         Some(Control::Path(VideoPath { udp: true, epoch, first_seq: 0 }).encode())
@@ -287,7 +312,7 @@ impl SessionUdp {
     }
 
     fn ask<T>(&self, f: impl FnOnce(&mut crate::udp::Sender) -> T) -> Option<T> {
-        self.path.as_ref().filter(|_| self.on)?.with(f)
+        self.path.as_ref().filter(|_| self.on())?.with(f)
     }
 
     /// Encoding another frame now only adds delay.
@@ -308,7 +333,7 @@ impl SessionUdp {
 
 impl Drop for SessionUdp {
     fn drop(&mut self) {
-        if let Some(s) = self.path.as_ref().filter(|_| self.on).and_then(HostPath::summary) {
+        if let Some(s) = self.path.as_ref().filter(|_| self.on()).and_then(HostPath::summary) {
             log(&format!("session {}: udp: {s}", self.who));
         }
     }
@@ -333,7 +358,7 @@ mod tests {
     }
 
     fn session(viewer_can: bool, direct: bool, o: UdpOptions) -> SessionUdp {
-        SessionUdp::new("1", &pair().0, viewer_can, direct, o, None)
+        SessionUdp::new("1", &pair().0, viewer_can, direct, o, None, 0)
     }
 
     const TEST: UdpOptions = UdpOptions { enabled: true, loopback: true };
@@ -402,7 +427,7 @@ mod tests {
             let t = s.step(vec![]);
             let Some(Control::Offer(o)) = told(&t).pop() else { panic!() };
             assert!(ids.insert(o.h2c) && ids.insert(o.c2h), "new keys");
-            assert!(s.begin(1).is_none(), "not before it works");
+            assert!(s.begin(1, None).is_none(), "not before it works");
             let t = s.step(vec![FromViewer::Answer(9)]);
             assert!(matches!(told(&t)[..], [Control::Path(VideoPath { udp: false, epoch: 0, .. })]), "nothing to begin on");
             let left = s.offer_at.map(|t| t.duration_since(Instant::now()).as_secs_f32().round() as u64);

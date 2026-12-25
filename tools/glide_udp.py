@@ -37,7 +37,7 @@ ANSWER_ACCEPT, ANSWER_DECLINE = 0, 1
 REORDER_MS = 2
 TAIL_MIN_MS = 5
 RENACK_MIN_MS = 5
-DEADLINE_MIN_MS, DEADLINE_MAX_MS, DEADLINE_DEFAULT_SRTT_MS = 40, 250, 40
+DEADLINE_MIN_MS, DEADLINE_MAX_MS, DEADLINE_FAR_MAX_MS, DEADLINE_DEFAULT_SRTT_MS = 40, 250, 800, 40
 FEEDBACK_ACTIVE_MS, FEEDBACK_IDLE_MS = 10, 250
 PROBE_SETUP_MS, PROBE_SETUP_MAX, PROBE_KEEPALIVE_MS = 20, 150, 1000
 SETUP_TIMEOUT_MS, DEAD_PATH_MS, RESYNC_TIMEOUT_MS = 3000, 3000, 2000
@@ -254,7 +254,9 @@ def dec_payload(pt, fsize, from_host):
 
 def deadline_ms(srtt_ms):
     s = DEADLINE_DEFAULT_SRTT_MS if srtt_ms is None else srtt_ms
-    return min(max(4 * s + 20, DEADLINE_MIN_MS), DEADLINE_MAX_MS)
+    # Far away, a repair takes a round trip and more.
+    most = min(max(s * 3 // 2 + 40, DEADLINE_MAX_MS), DEADLINE_FAR_MAX_MS)
+    return min(max(4 * s + 20, DEADLINE_MIN_MS), most)
 
 
 def srtt_or_default(srtt_ms):
@@ -394,6 +396,7 @@ def vectors():
         "max_max_datagram": MAX_MAX_DATAGRAM, "max_msg_len": MAX_MSG_LEN, "replay_window": REPLAY_WINDOW,
         "max_nack_ranges": MAX_NACK_RANGES, "whole_message": WHOLE_MESSAGE, "reorder_ms": REORDER_MS, "tail_min_ms": TAIL_MIN_MS,
         "renack_min_ms": RENACK_MIN_MS, "deadline_min_ms": DEADLINE_MIN_MS, "deadline_max_ms": DEADLINE_MAX_MS,
+        "deadline_far_max_ms": DEADLINE_FAR_MAX_MS,
         "deadline_default_srtt_ms": DEADLINE_DEFAULT_SRTT_MS, "feedback_active_ms": FEEDBACK_ACTIVE_MS,
         "feedback_idle_ms": FEEDBACK_IDLE_MS, "probe_setup_ms": PROBE_SETUP_MS, "probe_setup_max": PROBE_SETUP_MAX,
         "probe_keepalive_ms": PROBE_KEEPALIVE_MS, "setup_timeout_ms": SETUP_TIMEOUT_MS,
@@ -539,7 +542,7 @@ def vectors():
     ]
     out["abandon"] = [{"name": n, "arrivals": [list(a) for a in arr], "now_ms": now, "srtt_ms": srtt,
                        "abandoned": abandoned(arr, now, srtt)} for n, arr, now, srtt in ab]
-    out["deadline"] = [{"srtt_ms": s, "deadline_ms": deadline_ms(s)} for s in (None, 1, 5, 20, 100)]
+    out["deadline"] = [{"srtt_ms": s, "deadline_ms": deadline_ms(s)} for s in (None, 1, 5, 20, 100, 300, 1000)]
     return out
 
 

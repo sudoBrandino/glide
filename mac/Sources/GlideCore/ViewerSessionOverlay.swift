@@ -225,8 +225,11 @@ public struct ViewerSessionOverlay: Equatable, Sendable {
 public enum ConnectionSilence {
     /// Seconds without a Pong until the window says so.
     public static let unsteady = 3.0
-    /// Seconds without a Pong until the viewer gives the connection up.
+    /// Seconds in which nothing at all arrives until the viewer gives the connection up.
     public static let dead = 6.0
+    /// Seconds without a Pong until it does so although something arrives: on a slow line an answer can
+    /// wait behind the video, but not for so long.
+    public static let unanswered = 20.0
 
     /// The line over the picture after `seconds` without a Pong. nil: nothing to say.
     public static func text(after seconds: Double, on host: HostType) -> String? {
@@ -240,20 +243,25 @@ public enum ConnectionSilence {
 public struct SilenceClock {
     /// Seconds between two calls of `tick`.
     public static let every = 0.5
-    private var heardAt = 0.0, tickedAt = 0.0
+    private var heardAt = 0.0, receivedAt = 0.0, tickedAt = 0.0
 
     public init() {}
 
-    public mutating func start(_ now: TimeInterval) { (heardAt, tickedAt) = (now, now) }
-    public mutating func heard(_ now: TimeInterval) { heardAt = now }
+    public mutating func start(_ now: TimeInterval) { (heardAt, receivedAt, tickedAt) = (now, now, now) }
+    public mutating func heard(_ now: TimeInterval) { (heardAt, receivedAt) = (now, now) }
 
-    /// Seconds without an answer.
-    public mutating func tick(_ now: TimeInterval) -> TimeInterval {
+    /// Seconds without an answer. `received`: seconds since anything of the host's arrived, on TCP or UDP;
+    /// nil = nothing yet.
+    public mutating func tick(_ now: TimeInterval, received: TimeInterval?) -> TimeInterval {
         let late = now - tickedAt - Self.every
-        if late > Self.every { heardAt = min(heardAt + late, now) }
+        if late > Self.every { (heardAt, receivedAt) = (min(heardAt + late, now), min(receivedAt + late, now)) }
+        if let received { receivedAt = max(receivedAt, now - received) }
         tickedAt = now
         return now - heardAt
     }
+
+    /// At the last `tick`, the host was gone.
+    public var gone: Bool { tickedAt - receivedAt > ConnectionSilence.dead || tickedAt - heardAt > ConnectionSilence.unanswered }
 }
 
 /// What a viewer says while the host shows a screen the stream can't, or that input can't reach.
