@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   # Decide whether Swift CodeQL needs to run on this PR. Fails open: every non-PR
-  # event, a missing base, any git error, or any change touching mac/ or this
+  # event, an unexpected checkout, any git error, or any change touching mac/ or this
   # workflow runs Swift.
   changes:
     name: CodeQL scope
@@ -41,7 +41,7 @@ jobs:
         id: scope
         env:
           EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # Pathspecs, not parsed file names: git's quoting of non-ASCII names
           # can't hide a change. Exit 0 = nothing under them changed; 1 =
@@ -49,11 +49,16 @@ jobs:
           # Swift too.
           swift=true
           if [ "$EVENT" = pull_request ]; then
-            if [ -z "$BASE_SHA" ]; then
-              echo "::warning::no pull request base commit; running Swift CodeQL"
+            # HEAD is the merge into the base branch as it is now; the event's
+            # `base.sha` can be older (ci.yml, job `changes`).
+            base=
+            read -r _ first second more < <(git rev-list --parents -n 1 HEAD) || true
+            if [ -n "$HEAD_SHA" ] && [ "${second:-}" = "$HEAD_SHA" ] && [ -z "${more:-}" ]; then base="$first"; fi
+            if [ -z "$base" ]; then
+              echo "::warning::HEAD isn't the merge of this pull request; running Swift CodeQL"
             else
               rc=0
-              git diff --quiet "$BASE_SHA...HEAD" -- mac/ .github/workflows/codeql.yml || rc=$?
+              git diff --quiet "$base" HEAD -- mac/ .github/workflows/codeql.yml || rc=$?
               case "$rc" in
                 0) swift=false ;;
                 1) ;;
