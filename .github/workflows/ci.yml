@@ -198,20 +198,20 @@ jobs:
     # Pull requests build on Intel: GitHub is short of arm64 Macs, and a job that gets none within
     # about 15 minutes is cancelled. Same macOS, Xcode and Swift, and the code has no
     # architecture-specific parts except MacVideo.swift. Releases (release.yml) build for both.
-    runs-on: ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
+    runs-on: &mac ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
     # A Mac that dies in the middle of a job counts as running until this is over (GitHub adds 10
-    # minutes); ci-retry.yml then starts the job again. Good runs take 23 to 26 minutes, one took more than 30.
+    # minutes); ci-retry.yml then starts the job again. Good runs take 18 to 21 minutes.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Toolchain
+      - &swift
+        name: Toolchain
         run: |
           sw_vers
           xcode-select -p
           swift --version
-      # One build after the other: at the same time, on the Mac's four cores, both together took longer.
       - name: Build (release)
         working-directory: mac
         # The default build backend is used when it works; fall back to the native backend
@@ -236,6 +236,34 @@ jobs:
           "$MAC_BIN/glide-selftest" ../docs/test-vectors.json
       - name: Installer checks passed
         wait: installer
+      - name: Start at login after an install (real, on this throwaway Mac)
+        # Alone: it counts the running Glides and waits for macOS to notice each change.
+        run: tools/test-login-item.sh "$MAC_BIN/glide-host"
+      - name: Tools compile / syntax check
+        run: |
+          swiftc -O tools/display-mode.swift -o "$RUNNER_TEMP/glide-display-mode"
+          swiftc -O tools/compare.swift -o "$RUNNER_TEMP/glide-compare"
+          for f in tools/*.sh install.sh packaging/macos/uninstall.sh packaging/macos/scripts/host/{common.sh,preinstall,postinstall}; do bash -n "$f"; done
+          plutil -lint packaging/macos/*.plist packaging/macos/*.entitlements packaging/mdm/*.mobileconfig packaging/mdm/*.plist
+          python3 -m py_compile tools/mock_host.py tools/gen_vectors.py tools/glide_noise.py
+      - name: Signing (provisioning profiles, restricted-entitlement guard, launch check on stand-ins; signs ad hoc)
+        run: tools/test-mac-sign.sh
+
+  # The debug build and the unit tests share nothing with the job above. On one Mac at the same time, the
+  # two builds took longer than one after the other.
+  mac-tests:
+    permissions:
+      contents: read
+    name: Mac host (unit tests)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' && !inputs.without_mac }}
+    runs-on: *mac
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *swift
       - name: Unit tests (GlideHostTests)
         working-directory: mac
         # With Xcode, plain `swift test` finds swift-testing. The native-backend fallback needs the
@@ -254,18 +282,6 @@ jobs:
             swift test --experimental-maximum-parallelization-width 2 --build-system native -Xswiftc -F -Xswiftc "$F" -Xlinker -F -Xlinker "$F" \
               -Xlinker -rpath -Xlinker "$F" -Xlinker -rpath -Xlinker "$L"
           fi
-      - name: Start at login after an install (real, on this throwaway Mac)
-        # Alone: it counts the running Glides and waits for macOS to notice each change.
-        run: tools/test-login-item.sh "$MAC_BIN/glide-host"
-      - name: Tools compile / syntax check
-        run: |
-          swiftc -O tools/display-mode.swift -o "$RUNNER_TEMP/glide-display-mode"
-          swiftc -O tools/compare.swift -o "$RUNNER_TEMP/glide-compare"
-          for f in tools/*.sh install.sh packaging/macos/uninstall.sh packaging/macos/scripts/host/{common.sh,preinstall,postinstall}; do bash -n "$f"; done
-          plutil -lint packaging/macos/*.plist packaging/macos/*.entitlements packaging/mdm/*.mobileconfig packaging/mdm/*.plist
-          python3 -m py_compile tools/mock_host.py tools/gen_vectors.py tools/glide_noise.py
-      - name: Signing (provisioning profiles, restricted-entitlement guard, launch check on stand-ins; signs ad hoc)
-        run: tools/test-mac-sign.sh
 
   # The Linux host's Wayland and FFmpeg code (feature `linux-desktop`), on Arch as on Omarchy: the
   # newest FFmpeg, which the package will depend on. The tests encode and decode for real.
@@ -866,7 +882,7 @@ jobs:
     # Mac job must not say "CI OK": the commit would look ready to merge.
     name: ${{ inputs.without_mac && 'CI without a Mac (not enough to merge)' || 'CI OK' }}
     if: always()
-    needs: [changes, vectors, mac, rust, cross, cross-secure, cross-update, update, linux, linux-package, windows, windows-release, secure, packages]
+    needs: [changes, vectors, mac, mac-tests, rust, cross, cross-secure, cross-update, update, linux, linux-package, windows, windows-release, secure, packages]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
