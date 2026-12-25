@@ -19,7 +19,7 @@
 
 use super::ui_window::{self, Page, Spec, WM_PAGE};
 use crate::connections::{self as logic, Draft, Row};
-use crate::ui::computers::{Action, Computers, Facts, Tone};
+use crate::ui::computers::{Action, Computers, Facts, Near, Tone};
 use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
@@ -35,6 +35,8 @@ const WM_TESTED: u32 = WM_PAGE + 2;
 /// Whether this computer can be controlled changed.
 const WM_SHARING: u32 = WM_PAGE + 3;
 const WM_DUMP: u32 = WM_PAGE + 4;
+/// Computers nearby came or went.
+const WM_NEARBY: u32 = WM_PAGE + 5;
 
 const RESTART_NOTE: &str = "Glide will reconnect when you close this window.";
 
@@ -189,6 +191,7 @@ pub fn manage(hwnd: HWND) {
         connect: RefCell::new(None),
         connect_org: RefCell::new(None),
         ts_status: RefCell::new(None),
+        look: RefCell::new(None),
     };
     let app = app_side().is_some();
     let spec = Spec { title: if app { "Glide" } else { "Glide — Computers" }, size: (980.0, 680.0), min: (560.0, 440.0), owner: Some(hwnd), main: app, prompt: None, menu: None };
@@ -230,6 +233,8 @@ struct Connections {
     connect_org: RefCell<Option<(crate::cloud::api::HostEntry, bool)>>,
     /// Latest Tailscale status (discovered in the background).
     ts_status: RefCell<Option<crate::tailscale::Status>>,
+    /// Looks for computers nearby while one is being added. None inside: this PC can't.
+    look: RefCell<Option<Option<crate::nearby::Look>>>,
 }
 
 /// An organization host's row (managed mode).
@@ -280,16 +285,18 @@ impl Page for Connections {
             view.facts.opening = (side.opening)();
         }
         let chosen = view.ui(ui);
+        let look = view.adding() != self.look.borrow().is_some();
         drop(view);
         let mut actions = self.actions.borrow_mut();
         actions.extend(chosen);
-        !actions.is_empty()
+        look || !actions.is_empty()
     }
 
     fn act(&self, h: HWND) {
         for a in self.actions.take() {
             self.do_action(h, a);
         }
+        self.look_nearby(h);
     }
 
     fn opened(&self, h: HWND) {
@@ -311,6 +318,7 @@ impl Page for Connections {
     }
 
     fn closed(&self, h: HWND) {
+        self.look.take();
         let _ = APP_WINDOW.compare_exchange(h.0 as isize, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -330,6 +338,14 @@ impl Page for Connections {
             WM_SHARING => {
                 let (text, tone) = *SHARING.lock().unwrap_or_else(|e| e.into_inner());
                 self.view.borrow_mut().facts.sharing = (text.into(), tone);
+            }
+            WM_NEARBY => {
+                let Some(list) = super::uimsg::take::<crate::nearby::List>(h, WM_NEARBY) else { return };
+                let c = snapshot();
+                let mut v = self.view.borrow_mut();
+                if v.facts.nearby.is_some() {
+                    v.facts.nearby = Some(list.0.into_iter().map(|found| Near { saved: found.saved(&c).map(Into::into), found }).collect());
+                }
             }
             WM_DUMP => {
                 if let Some(p) = crate::util::test_hook("GLIDE_CONNS_DUMP") {
@@ -394,6 +410,25 @@ impl Connections {
             Action::Update(what) => super::update::choose(what),
             Action::Close => ui_window::close(h),
         }
+    }
+
+    /// Asks the network for computers that wait to be paired, only while the form for a new one is open.
+    fn look_nearby(&self, h: HWND) {
+        let adding = self.view.borrow().adding();
+        if adding == self.look.borrow().is_some() {
+            return;
+        }
+        let look = (adding && super::managed::lan_allowed()).then(|| {
+            let hh = h.0 as isize;
+            crate::nearby::look(move |list| {
+                super::uimsg::post(hh, WM_NEARBY, list);
+            })
+                .inspect_err(|e| crate::viewer_log!("computers nearby: can't look ({e})"))
+                .ok()
+        });
+        let look = look.flatten();
+        self.view.borrow_mut().facts.nearby = look.is_some().then(Vec::new);
+        self.look.replace(adding.then_some(look));
     }
 
     fn wake(&self, id: &str) {

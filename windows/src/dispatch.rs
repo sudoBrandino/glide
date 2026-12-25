@@ -40,6 +40,14 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         #[cfg(target_os = "linux")]
         Ok(Role::HostCommand(a)) => crate::linux::host_command::main(&a),
         #[cfg(target_os = "linux")]
+        Ok(Role::ConnectNearby(mut a)) => match crate::linux::nearby::choose() {
+            Ok(address) => {
+                a.push(address);
+                crate::viewer_main::main(a)
+            }
+            Err(code) => code,
+        },
+        #[cfg(target_os = "linux")]
         Ok(Role::Update) => {
             println!("{}", crate::update::words::LINUX);
             ExitCode::SUCCESS

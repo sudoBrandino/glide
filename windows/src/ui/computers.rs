@@ -7,6 +7,7 @@ use super::surface::keyboard_used;
 use super::theme::{Palette, Type, H_CONTROL, R_CARD, R_CONTROL};
 use super::widgets::{self as w, Ask, Button, Field as TextField, Kind, MenuItem, MenuResult};
 use crate::connections::{Draft, Field, Row, MAX_NAME};
+use crate::nearby::Found;
 use crate::update::shown::{Do, Shown};
 use egui::accesskit::Role;
 use egui::{pos2, vec2, Align2, Color32, Context, Event, EventFilter, Id, Key, Modifiers, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo};
@@ -74,8 +75,18 @@ pub struct Facts {
     pub opening: Vec<String>,
     /// The groups in use, for the form.
     pub groups: Vec<String>,
+    /// The computers in this network that wait to be paired, while one is being added. None: not looking.
+    pub nearby: Option<Vec<Near>>,
     /// The app: something about updates.
     pub update: Option<Shown>,
+}
+
+/// A computer that announces itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Near {
+    pub found: Found,
+    /// The name of the saved computer that it is.
+    pub saved: Option<String>,
 }
 
 enum Sheet {
@@ -91,6 +102,8 @@ struct Form {
     error: Option<(Field, String)>,
     test: Option<Test>,
     fresh: bool,
+    /// A computer nearby was chosen in the last frame: the button is next.
+    taken: bool,
 }
 
 enum Test {
@@ -179,7 +192,12 @@ impl Computers {
     /// The form for a saved computer (`editing`), or a new one.
     pub fn edit(&mut self, editing: Option<String>, draft: Draft) {
         let more = editing.is_some() && (!draft.group.is_empty() || draft.accept_incoming || draft.open_when_called || draft.favorite);
-        self.sheet = Some(Sheet::Form(Box::new(Form { editing, draft, more, error: None, test: None, fresh: true })));
+        self.sheet = Some(Sheet::Form(Box::new(Form { editing, draft, more, error: None, test: None, fresh: true, taken: false })));
+    }
+
+    /// A computer is being added now, so computers nearby are of use.
+    pub fn adding(&self) -> bool {
+        matches!(&self.sheet, Some(Sheet::Form(f)) if f.editing.is_none())
     }
 
     /// Ask before `then`. Escape and the button that has the keyboard both say no.
@@ -866,6 +884,7 @@ impl Computers {
         let fresh = std::mem::take(&mut f.fresh);
         let title = if f.editing.is_some() { "Edit computer" } else { "Add a computer" };
         let groups = self.facts.groups.clone();
+        let nearby = self.facts.nearby.clone().filter(|_| f.editing.is_none());
         w::sheet(ctx, me, 460.0, title, |ui, r| {
             let c = Palette::of(ctx);
             w::heading(ui, me.with("title"), pos2(r.left(), r.top() + 11.0), Align2::LEFT_CENTER, title, Type::Heading);
@@ -875,6 +894,29 @@ impl Computers {
                 w::text(ui.painter(), pos2(r.left(), y + 8.0), Align2::LEFT_CENTER, s, Type::Label, c.text);
             };
             let note = |ui: &Ui, key: &'static str, y: f32, s: &str, ink: Color32| w::paragraph(ui, me.with(key), pos2(r.left(), y), s, Type::Caption, ink, r.width());
+
+            let taken = std::mem::take(&mut f.taken);
+            if let Some(nearby) = nearby {
+                label(ui, y, "Waiting to be paired nearby");
+                y += 24.0;
+                for n in &nearby {
+                    let at = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), NEAR));
+                    if near(ui, me.with(("near", &n.found.id)), at, n).clicked() {
+                        self.turn += 1;
+                        (f.draft.name, f.draft.address) = (n.found.name.clone(), n.found.address());
+                        (f.test, f.error, f.taken) = (None, None, true);
+                        ctx.request_repaint();
+                    }
+                    y += NEAR + 6.0;
+                }
+                if nearby.is_empty() {
+                    // As high as one computer, so that nothing moves when the first one comes.
+                    let text = "Looking… Start pairing on the other computer, and it shows up here. If it’s in another network, type its address.";
+                    note(ui, "nearby-note", y + 2.0, text, c.faint);
+                    y += NEAR + 6.0;
+                }
+                y += 10.0;
+            }
 
             // The address, with a way to try it.
             label(ui, y, "Address");
@@ -988,6 +1030,9 @@ impl Computers {
                 to.request_focus();
                 select_all(ctx, to.id, if to.id == name.id { &f.draft.name } else { &f.draft.address });
             }
+            if taken {
+                b[1].request_focus();
+            }
             // Enter saves from any field.
             let in_field = [Some(&address), Some(&name), group.as_ref()].into_iter().flatten().any(|e| e.has_focus() || e.lost_focus());
             save |= in_field && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -1067,6 +1112,33 @@ fn chip(ui: &Ui, me: Id, at: Rect, name: &str) -> Response {
     ui.painter().rect(at, 13.0, c.subtle.lerp_to_gamma(c.elevated, hover), Stroke::new(1.0, c.border), StrokeKind::Inside);
     w::text_in(ui.painter(), at.center(), Align2::CENTER_CENTER, name, Type::Caption, c.muted.lerp_to_gamma(c.text, hover), at.width() - 12.0);
     w::focus_ring(ui, &r, at, 13.0);
+    r
+}
+
+const NEAR: f32 = 48.0;
+
+/// A computer that waits to be paired: a click fills in the form.
+fn near(ui: &Ui, me: Id, at: Rect, n: &Near) -> Response {
+    let c = Palette::of(ui.ctx());
+    let new = n.saved.is_none();
+    let r = ui.interact(at, me, if new { Sense::click() } else { Sense::hover() });
+    let what = match &n.saved {
+        Some(s) => format!("Already in your list as “{s}”"),
+        None => [n.found.system().unwrap_or_default(), &n.found.host].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "),
+    };
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, new, format!("{}, {what}", n.found.name)));
+    let hover = w::ease(ui.ctx(), me.with("hover"), new && r.hovered());
+    let p = ui.painter();
+    p.rect(at, R_CONTROL, c.surface.lerp_to_gamma(c.subtle, hover), Stroke::new(1.0, c.border.lerp_to_gamma(c.accent, hover)), StrokeKind::Inside);
+    let ink = if !new { c.faint } else if c.contrast { c.text } else if c.dark { c.accent_hover } else { c.accent };
+    icons::DESKTOP.draw(p, pos2(at.left() + 24.0, at.center().y), 20.0, ink);
+    let width = at.width() - 48.0 - 36.0;
+    w::text_in(p, pos2(at.left() + 46.0, at.top() + 16.0), Align2::LEFT_CENTER, &n.found.name, Type::Label, if new { c.text } else { c.muted }, width);
+    w::text_in(p, pos2(at.left() + 46.0, at.top() + 33.0), Align2::LEFT_CENTER, &what, Type::Caption, c.muted, width);
+    if new {
+        icons::PLUS.draw(p, pos2(at.right() - 20.0, at.center().y), 16.0, c.muted.lerp_to_gamma(c.text, hover));
+    }
+    w::focus_ring(ui, &r, at, R_CONTROL);
     r
 }
 
@@ -1184,6 +1256,13 @@ mod tests {
         v
     }
 
+    fn nearby() -> Vec<Near> {
+        let mut l = crate::nearby::List::default();
+        l.add("Workshop PC", "workshop.local", None, 7421);
+        l.add("Studio Mac", "studio.local", None, 7420);
+        l.0.into_iter().zip([None, Some("Studio Mac".into())]).map(|(found, saved)| Near { found, saved }).collect()
+    }
+
     fn key(key: Key, modifiers: Modifiers) -> Event {
         Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
     }
@@ -1274,6 +1353,14 @@ mod tests {
                 let mut v = view();
                 v.edit(None, Draft::new_default());
                 show("add", size, v, vec![]);
+                let mut v = view();
+                v.edit(None, Draft::new_default());
+                v.facts.nearby = Some(vec![]);
+                show("add-looking", size, v, vec![]);
+                let mut v = view();
+                v.edit(None, Draft::new_default());
+                v.facts.nearby = Some(nearby());
+                show("add-nearby", size, v, click(pos2(480.0, 180.0), egui::PointerButton::Primary));
                 let mut v = view();
                 v.edit(Some("d".into()), Draft { name: "Front desk".into(), address: "10.0.4.18".into(), group: "Reception".into(), favorite: true, ..Default::default() });
                 v.refused(Field::Name, "Another computer already has this name.".into());
@@ -1523,6 +1610,31 @@ mod tests {
             assert_eq!(got, want);
             assert!(v.sheet.is_none());
         }
+    }
+
+    #[test]
+    fn a_computer_nearby_fills_in_the_form() {
+        let mut w = Window::new(LIGHT, (960.0, 640.0), 1.0);
+        let mut v = view();
+        assert!(!v.adding());
+        press(&mut w, &mut v, vec![key(Key::N, Modifiers::COMMAND)]);
+        assert!(v.adding());
+        v.facts.nearby = Some(nearby());
+        press(&mut w, &mut v, vec![]);
+        let at = |v: &str, w: &Window| w.surface.ctx.read_response(id("form").with(("near", v))).unwrap().rect.center();
+        for s in click(at("Studio Mac", &w), egui::PointerButton::Primary) {
+            press(&mut w, &mut v, s);
+        }
+        let Some(Sheet::Form(f)) = &v.sheet else { panic!() };
+        assert_eq!(f.draft, Draft::new_default(), "that one is saved already");
+        for s in click(at("Workshop PC", &w), egui::PointerButton::Primary) {
+            press(&mut w, &mut v, s);
+        }
+        let got = press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]);
+        let draft = Draft { name: "Workshop PC".into(), address: "workshop.local:7421".into(), ..Draft::new_default() };
+        assert_eq!(got, vec![Action::Save { editing: None, draft }], "one click and Enter");
+        v.edit(Some("a".into()), Draft::default());
+        assert!(!v.adding());
     }
 
     #[test]

@@ -98,10 +98,18 @@ pub fn system(name: &str, port: u16) -> Start {
     })
 }
 
+/// This computer's name in the network, without ".local".
+#[cfg(any(windows, target_os = "linux"))]
+pub use sys::host_name;
+
 #[cfg(target_os = "linux")]
 mod sys {
     use std::os::unix::process::CommandExt;
     use std::process::{Child, Command, Stdio};
+
+    pub fn host_name() -> Result<String, String> {
+        std::fs::read_to_string("/proc/sys/kernel/hostname").map(|n| n.trim().to_string()).map_err(|e| e.to_string())
+    }
 
     /// `avahi-publish-service` announces for as long as it runs.
     pub struct Announced(Child);
@@ -169,7 +177,7 @@ mod sys {
         }
     }
 
-    fn host_name() -> Result<String, String> {
+    pub fn host_name() -> Result<String, String> {
         let mut buf = [0u16; 256];
         let mut n = buf.len() as u32;
         // SAFETY: `buf` has room for `n` characters.

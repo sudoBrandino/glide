@@ -1026,7 +1026,7 @@ fn connect_any(addresses: Vec<std::net::SocketAddr>, timeout: Duration) -> Resul
 }
 
 /// Resolve all addresses within the caller's deadline. A slow lookup finishes on its own thread.
-fn resolve_within(addr: &str, timeout: Duration) -> Result<Vec<std::net::SocketAddr>, ConnectError> {
+pub(crate) fn resolve_within(addr: &str, timeout: Duration) -> Result<Vec<std::net::SocketAddr>, ConnectError> {
     if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
         return Ok(vec![sa]);
     }
