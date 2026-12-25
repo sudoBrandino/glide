@@ -31,16 +31,19 @@ private func picture(_ chroma: Chroma, _ w: Int, _ h: Int, _ value: (_ plane: In
     return pb!
 }
 
+/// Recorded sessions in hybrid mode, and what is on screen after each message.
 struct Recording {
+    /// `hybrid`: made in software. `nvenc`: from a PC, its base layer by Windows' encoder and its sharp one by an NVIDIA card.
+    static let names = ["hybrid", "nvenc"]
     struct Screen: Decodable { let chroma: String, y: String, c: String }
     struct Screens: Decodable { let width: Int, height: Int, screens: [Screen?] }
     let messages: [HostMessage]
     let screens: [Screen?]
 
-    init() throws {
+    init(_ name: String = "hybrid") throws {
         let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Streams")
-        screens = try JSONDecoder().decode(Screens.self, from: Data(contentsOf: dir.appendingPathComponent("hybrid.json"))).screens
-        let d = try Data(contentsOf: dir.appendingPathComponent("hybrid.glidestream"))
+        screens = try JSONDecoder().decode(Screens.self, from: Data(contentsOf: dir.appendingPathComponent(name + ".json"))).screens
+        let d = try Data(contentsOf: dir.appendingPathComponent(name + ".glidestream"))
         var out: [HostMessage] = [], at = 0
         while at + 4 <= d.count {
             let n = (0 ..< 4).reduce(0) { $0 | Int(d[at + $1]) << (8 * $1) }
@@ -105,8 +108,8 @@ private let hasMetal = SharpCanvas() != nil
         return d
     }
 
-    @Test(.enabled(if: decodes444 && hasMetal)) func aHybridSessionIsShownBitForBit() async throws {
-        let r = try Recording(), screen = Screen(), d = decoder(screen)
+    @Test(.enabled(if: decodes444 && hasMetal), arguments: Recording.names) func aHybridSessionIsShownBitForBit(_ name: String) async throws {
+        let r = try Recording(name), screen = Screen(), d = decoder(screen)
         #expect(r.messages.count == r.screens.count)
         for (i, m) in r.messages.enumerated() {
             let before = screen.count
@@ -124,8 +127,8 @@ private let hasMetal = SharpCanvas() != nil
         d.invalidate()
     }
 
-    @Test(.enabled(if: decodes444 && hasMetal)) func framesAllAtOnceEndTheSame() async throws {
-        let r = try Recording(), slow = Screen(), one = decoder(slow)
+    @Test(.enabled(if: decodes444 && hasMetal), arguments: Recording.names) func framesAllAtOnceEndTheSame(_ name: String) async throws {
+        let r = try Recording(name), slow = Screen(), one = decoder(slow)
         var fed = 0, exact = true
         // Up to each frame, everything sent in one go, as after a network stall.
         for end in Array(3 ... 12) + [r.messages.count] {
