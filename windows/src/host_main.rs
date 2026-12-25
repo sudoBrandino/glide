@@ -605,7 +605,7 @@ fn watch_authorization(id: u64, authorized: Box<dyn Fn() -> bool + Send>, stop: 
             }
             waited = Duration::ZERO;
             if !done.load(Ordering::SeqCst) && !authorized() {
-                log(&format!("session {id}: the viewer is no longer authorized (unpaired, LAN mode off, or the managed session ended); ending the session"));
+                log(&format!("session {id}: the viewer is no longer authorized (unpaired, LAN mode off, stopped at this computer, or the managed session ended); ending the session"));
                 stop.store(true, Ordering::SeqCst);
             }
         }
@@ -953,7 +953,20 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     #[cfg(not(any(windows, target_os = "linux")))]
     let confirm: Arc<dyn LocalConfirm> = console.clone();
     let fp = identity.fingerprint();
-    let ctx = Arc::new(HostCtx::new(identity, TrustStore::new(Some(cfg_path.clone()), cfg), confirm));
+    #[allow(unused_mut)]
+    let mut ctx = HostCtx::new(identity, TrustStore::new(Some(cfg_path.clone()), cfg), confirm);
+    #[cfg(target_os = "linux")]
+    {
+        use crate::linux::stopped;
+        stopped::begin();
+        ctx.stopped = stopped::is;
+        if stopped::is() {
+            log("Glide was stopped at this computer: nobody can connect until it is allowed again (glide host on)");
+            #[cfg(feature = "linux-desktop")]
+            crate::host::linux::stop::tell();
+        }
+    }
+    let ctx = Arc::new(ctx);
 
     // Tailscale-only fails closed: with Tailscale down nothing listens (Lan::start says why and
     // is retried); a managed host with LAN mode off still serves through Glide Cloud.
@@ -993,7 +1006,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {
-        let (slot, test_mode, host_name) = (slot.clone(), args.test_mode, host_name.clone());
+        let (slot, test_mode, host_name, stopped) = (slot.clone(), args.test_mode, host_name.clone(), ctx.stopped);
         #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
         let opts = opts.clone();
         Arc::new(move |mut a: Authed, authorized: Box<dyn Fn() -> bool + Send>| {
@@ -1001,8 +1014,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             // A managed session takes the slot its agent reserved; a LAN session replaces a LAN
             // session but is refused while a managed one holds or reserved the slot.
             let stop = if a.grant.is_some() { slot.enter_managed(id) } else { slot.enter(id, Duration::from_secs(10)) };
-            let Some(stop) = stop else {
-                log(&format!("session {id}: refused (busy with a managed session)"));
+            // It may have been stopped at this computer during the handshake.
+            let Some(stop) = stop.filter(|_| !stopped()) else {
+                log(&format!("session {id}: refused ({})", if stopped() { "stopped at this computer" } else { "busy with a managed session" }));
                 // Where ServerHello would come: AuthResult 5 (busy).
                 let rec = a.sealer.seal(&crate::protocol::HostMsg::AuthResult { code: crate::protocol::AUTH_BUSY }.encode());
                 let _ = std::io::Write::write_all(&mut &a.stream, &rec);
@@ -1012,7 +1026,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             // Only once the slot is ours: leaves it even if the session panics (else busy() stays
             // true and managed offers are declined), and ends the watcher.
             let _lease = SlotLease { slot: slot.clone(), id, stop: stop.clone(), done: Arc::new(AtomicBool::new(false)) };
-            watch_authorization(id, authorized, stop.clone(), _lease.done.clone());
+            watch_authorization(id, Box::new(move || !stopped() && authorized()), stop.clone(), _lease.done.clone());
             if test_mode {
                 run_test_session(a, &host_name, stop);
             } else {
@@ -1077,8 +1091,8 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             let ui: Arc<dyn chost::HostUi> = Arc::new(NoPrompt);
             let hooks = chost::HostHooks {
                 busy: Box::new({
-                    let slot = slot.clone();
-                    move || slot.busy()
+                    let (slot, stopped) = (slot.clone(), ctx.stopped);
+                    move || slot.busy() || stopped()
                 }),
                 reserve: Box::new({
                     let slot = slot.clone();

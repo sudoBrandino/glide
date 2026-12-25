@@ -4,16 +4,14 @@
 
 use super::bus::{options, Bus};
 use super::cast::{Cast, CursorFeed};
-use super::gnome::streamed;
 use super::inject::{Devices, Scroll, NOTCH};
 use super::wl::{Desktop, Output};
-use super::Source;
+use super::{gnome, lock, stop, Source};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
 use crate::host::log;
 use crate::host::session::OutputInfo;
 use crate::host::trust::config_dir;
 use dbus::arg::{AppendAll, PropMap, RefArg, Variant};
-use dbus::message::MatchRule;
 use dbus::Path;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -55,6 +53,13 @@ struct Session {
     size: Option<(i32, i32)>,
     at: Option<(i32, i32)>,
     ended: Arc<AtomicBool>,
+    /// The desktop as it was, for `was_stopped`.
+    displays: Option<Vec<OutputInfo>>,
+    saw: Option<lock::Saw>,
+}
+
+fn displays() -> Option<Vec<OutputInfo>> {
+    Desktop::open().ok().map(|(.., d)| d.outputs.iter().map(Output::info).collect())
 }
 
 impl Session {
@@ -87,14 +92,15 @@ impl Session {
         let (node, size, at) = started.get("streams").and_then(|v| stream(&v.0)).ok_or("no display was chosen")?;
         let ended = Arc::new(AtomicBool::new(false));
         let e = ended.clone();
-        a.bus
-            .0
-            .add_match(MatchRule::new_signal(SESSION, "Closed").with_path(path.clone()), move |(): (), _, _| {
-                e.store(true, Ordering::SeqCst);
-                true
-            })
-            .map_err(|e| e.to_string())?;
-        Ok(Session { bus: a.bus, path, node, size, at, ended })
+        a.bus.on(NAME, Some(&path), SESSION, "Closed", move |(): (), _| e.store(true, Ordering::SeqCst))?;
+        Ok(Session { bus: a.bus, path, node, size, at, ended, displays: displays(), saw: lock::Saw::new() })
+    }
+
+    /// The desktop ended it, and not because it locked, went dark or got other displays: somebody at this
+    /// computer wanted that.
+    fn was_stopped(&self) -> bool {
+        let dark = || self.saw.as_ref().is_some_and(lock::Saw::locked) || !matches!(lock::answer(), None | Some(Ok(false))) || gnome::shares(&self.bus) == Some(false);
+        self.ended.load(Ordering::SeqCst) && self.bus.has(NAME) && self.displays.is_some() && self.displays == displays() && !dark()
     }
 
     fn check(&self) -> Result<(), String> {
@@ -159,14 +165,9 @@ fn with<const N: usize>(mut o: PropMap, more: [(&str, Box<dyn RefArg>); N]) -> P
 impl Asking {
     fn listen(&self) -> Result<(), String> {
         let a = self.answer.clone();
-        self.bus
-            .0
-            .add_match(MatchRule::new_signal("org.freedesktop.portal.Request", "Response"), move |(code, results): (u32, PropMap), _, m| {
-                a.lock().unwrap_or_else(PoisonError::into_inner).push((m.path().map(|p| p.to_string()).unwrap_or_default(), code, results));
-                true
-            })
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.bus.on(NAME, None, "org.freedesktop.portal.Request", "Response", move |(code, results): (u32, PropMap), m| {
+            a.lock().unwrap_or_else(PoisonError::into_inner).push((m.path().map(|p| p.to_string()).unwrap_or_default(), code, results));
+        })
     }
 
     fn request<A: AppendAll>(&mut self, interface: &str, method: &str, limit: Duration, args: impl FnOnce(PropMap) -> A) -> Result<PropMap, String> {
@@ -184,6 +185,13 @@ impl Asking {
             (_, 1, _) => Err("somebody at this computer declined it".into()),
             _ => Err(format!("the desktop refused it ({method})")),
         }
+    }
+}
+
+/// Nobody needs the permission any more (`glide host off`). Any program of this user could use it.
+pub fn forget() {
+    if let Some(f) = token_file() {
+        let _ = std::fs::remove_file(f);
     }
 }
 
@@ -228,9 +236,15 @@ impl Link {
 
     fn session(self: &Arc<Self>) -> Result<Arc<Session>, String> {
         let mut st = self.state();
-        if matches!(&*st, State::Allowed(s) if s.check().is_err()) {
-            *st = State::New;
+        if let State::Allowed(s) = &*st {
+            if s.check().is_err() {
+                if s.was_stopped() {
+                    stop::stop();
+                }
+                *st = State::New;
+            }
         }
+        stop::check()?;
         if let State::New = *st {
             *st = State::Asking;
             let me = Arc::downgrade(self);
@@ -287,7 +301,7 @@ impl Source for Capture {
     }
 
     fn info(&self) -> OutputInfo {
-        streamed(&self.output, self.cast.size)
+        gnome::streamed(&self.output, self.cast.size)
     }
 
     fn format(&self) -> wl_shm::Format {

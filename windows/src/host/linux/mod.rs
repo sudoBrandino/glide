@@ -17,14 +17,15 @@ mod hyprland;
 mod inject;
 mod kde;
 pub(crate) mod lock;
-mod portal;
+pub(crate) mod portal;
 pub(crate) mod seat;
 mod sound;
+pub(crate) mod stop;
 mod theme;
 pub(crate) mod wl;
 
 use super::screen::Screen;
-use super::session::{CursorTask, EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform, VIEWER_SILENT};
+use super::session::{CursorTask, EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform};
 use crate::lock::Lock;
 use crate::net::Sender;
 use crate::protocol::{Codec, HostType, MacDisplay};
@@ -32,7 +33,7 @@ use crate::util::now_us;
 use desktop::Way;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wayland_client::protocol::wl_shm;
 
@@ -47,16 +48,10 @@ pub struct CursorMode {
     in_video: AtomicBool,
 }
 
-/// A viewer that has sent nothing for this long isn't there any more, although the connection may look
-/// alive for much longer. Viewers give up on a silent host after half of it.
-const VIEWER_GONE: Duration = Duration::from_secs(30);
-
 #[derive(Default)]
 pub struct Activity {
     /// When the viewer last did something (`now_us`), connecting included: wakes a display that is asleep.
     last: AtomicU64,
-    /// Its silence: when it was first noticed, and last.
-    silence: Mutex<Option<(Instant, Instant)>>,
 }
 
 impl Activity {
@@ -66,19 +61,6 @@ impl Activity {
 
     fn is_recent(&self) -> bool {
         now_us().saturating_sub(self.last.load(Ordering::SeqCst)) < 2_000_000
-    }
-
-    /// Nothing has come for `VIEWER_SILENT`. Said about twice a second while that lasts, so a longer
-    /// gap means that the viewer was back in between.
-    fn silent(&self, now: Instant) {
-        let mut s = self.silence.lock().unwrap_or_else(|e| e.into_inner());
-        let first = s.filter(|(_, last)| now.duration_since(*last) < VIEWER_SILENT).map_or(now, |(first, _)| first);
-        *s = Some((first, now));
-    }
-
-    fn viewer_gone(&self, now: Instant) -> bool {
-        let s = *self.silence.lock().unwrap_or_else(|e| e.into_inner());
-        s.is_some_and(|(first, last)| now.duration_since(last) < VIEWER_SILENT && now.duration_since(first) + VIEWER_SILENT >= VIEWER_GONE)
     }
 }
 
@@ -107,6 +89,8 @@ pub struct Linux {
     cursor: Arc<CursorMode>,
     active: Arc<Activity>,
     displays: RefCell<displays::Displays>,
+    /// No sound goes out: see `screen`.
+    quiet: Arc<AtomicBool>,
 }
 
 impl Linux {
@@ -123,8 +107,9 @@ impl Linux {
             gnome: Arc::default(),
             portal: Arc::default(),
             cursor: Arc::new(CursorMode { viewer_can: AtomicBool::new(false), in_video: AtomicBool::new(true) }),
-            active: Arc::new(Activity { last: AtomicU64::new(now_us()), ..Activity::default() }),
+            active: Arc::new(Activity { last: AtomicU64::new(now_us()) }),
             displays: RefCell::default(),
+            quiet: Arc::default(),
         }
     }
 }
@@ -163,8 +148,10 @@ impl Platform for Linux {
     }
 
     fn screen(&self) -> Screen {
-        self.lock.keep_awake(!self.active.viewer_gone(Instant::now()));
-        screen_of(seat::shows_someone_else(), || self.lock.locked().or_else(hyprland::locked))
+        let shows = screen_of(seat::shows_someone_else(), || self.lock.locked().or_else(hyprland::locked));
+        // A locked GNOME shares nothing. It has no say in the sound, so that ends here.
+        self.quiet.store(shows.locked() && !self.lock_usable(), Ordering::SeqCst);
+        shows
     }
 
     fn lock(&self) -> crate::lock::Ask {
@@ -232,7 +219,8 @@ impl Platform for Linux {
     }
 
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<sound::Sound>, String> {
-        sound::Sound::start(out).map(Some)
+        self.screen(); // sets `quiet`
+        sound::Sound::start(out, self.quiet.clone()).map(Some)
     }
 }
 
@@ -263,6 +251,11 @@ pub fn lock() -> Lock {
         true => Some(hyprland::lock_answer().or_else(|_| hyprland::lock_answer())),
         false => lock::answer(),
     })
+}
+
+/// This desktop shows its clipboard to every program, so if that fails now, it will work again.
+pub fn shows_clipboard() -> bool {
+    hyprland::is_here() || lock::is_kde()
 }
 
 /// Hyprland, GNOME and KDE can always tell, so their silence is no reason to give anything away. Other
@@ -346,21 +339,6 @@ fn failed(e: String) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_viewer_is_gone_after_a_long_silence() {
-        let (a, t) = (Activity::default(), Instant::now());
-        let ms = |n| t + Duration::from_millis(n);
-        assert!(!a.viewer_gone(t));
-        // Silent for 2 s when it is first noticed.
-        (0..56).for_each(|i| a.silent(ms(i * 500)));
-        assert!(!a.viewer_gone(ms(27_900)));
-        assert!(a.viewer_gone(ms(28_000)));
-        // Nobody says so any more: it is back. The next silence starts anew.
-        assert!(!a.viewer_gone(ms(29_600)));
-        a.silent(ms(31_000));
-        assert!(!a.viewer_gone(ms(31_100)));
-    }
 
     #[test]
     fn locked_when_the_desktop_says_so_or_shows_someone_else() {

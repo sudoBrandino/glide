@@ -7,6 +7,7 @@ pub mod decode;
 pub mod frame;
 pub mod host_command;
 pub mod socket;
+pub mod stopped;
 #[cfg(feature = "linux-desktop")]
 pub mod viewer;
 

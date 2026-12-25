@@ -35,7 +35,7 @@ pub const TEXT: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/pl
 pub const PNG: &str = "image/png";
 /// Password managers mark secrets with it (value `secret`), and clipboard histories skip those.
 /// The type alone counts, whatever its value: when in doubt, it is a secret.
-const SECRET: &str = "x-kde-passwordManagerHint";
+pub const SECRET: &str = "x-kde-passwordManagerHint";
 /// Marks what Glide itself put on the clipboard; the number names the content.
 const OWN: &str = "application/x-glide-copy-";
 
@@ -56,6 +56,8 @@ pub trait Board: Send {
     fn unknown(&mut self) -> bool {
         false
     }
+    /// Whether anything of it is sent, and secrets too. What isn't sent has no reason to be read.
+    fn sends(&mut self, _any: bool, _secrets: bool) {}
     /// This computer was locked since the content before this one, which the desktop reported only now.
     fn was_locked(&mut self) -> bool {
         false
@@ -264,6 +266,11 @@ fn own_marker(mimes: &[String]) -> Option<u64> {
     mimes.iter().find_map(|m| m.strip_prefix(OWN)?.parse::<u64>().ok()).map(|n| n | OWN_MARKER)
 }
 
+/// A password manager marked it.
+pub fn is_secret(types: &[String]) -> bool {
+    types.iter().any(|t| t == SECRET)
+}
+
 /// Glide put it there.
 pub fn is_own(types: &[String]) -> bool {
     own_marker(types).is_some()
@@ -412,6 +419,8 @@ fn run(board: &mut dyn Board, shared: &Shared, wake: &Wake, sync: &mut ClipSync)
         }
         if !ended {
             shared.apply_sharing(sync);
+            let (any, secrets) = sync.sends();
+            board.sends(any, secrets);
             if let Some((d, privacy)) = shared.incoming.lock().unwrap().take() {
                 apply(board, sync, d, privacy)?;
             }
@@ -475,7 +484,7 @@ fn changed(board: &dyn Board, shared: &Shared, sync: &mut ClipSync) -> Result<()
         sync.emptied(marker);
         return Ok(());
     };
-    let concealed = types.iter().any(|t| t == SECRET);
+    let concealed = is_secret(&types);
     let list = FILE_LISTS.iter().find(|t| types.iter().any(|m| m == *t));
     let announce = list.is_some() && sync.changed_to_files(marker, concealed);
     if !announce && !sync.changed(marker, concealed) {

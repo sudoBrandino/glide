@@ -17,6 +17,7 @@ use pw::spa;
 use spa::param::video::VideoFormat;
 use spa::pod::Pod;
 use std::os::fd::OwnedFd;
+use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -31,12 +32,18 @@ const CURSOR_USUAL: u32 = 384;
 const SIDE_MAX: u32 = 16_384;
 
 /// One picture. Rows without padding, 4 bytes a pixel.
-#[derive(Default)]
 pub struct Picture {
     pub pixels: Vec<u8>,
     pub size: (u32, u32),
+    format: wl_shm::Format,
     /// When it was made (`now_us` clock).
     us: u64,
+}
+
+impl Default for Picture {
+    fn default() -> Picture {
+        Picture { pixels: Vec::new(), size: (0, 0), format: wl_shm::Format::Xrgb8888, us: 0 }
+    }
 }
 
 impl Picture {
@@ -117,6 +124,15 @@ impl Cast {
         Ok(c)
     }
 
+    /// Takes the picture of another stream of the same display as its own. False = that has none of this kind.
+    pub fn adopt(&mut self, other: &mut Cast) -> bool {
+        let fits = (self.format, self.size) == (other.format, other.size) && other.front.is_some();
+        if fits {
+            self.front = other.front.take();
+        }
+        fits
+    }
+
     /// The last picture from `acquire`.
     pub fn front(&self) -> Option<&Picture> {
         self.front.as_ref()
@@ -134,7 +150,8 @@ impl Cast {
             if let Some((_, (w, h))) = st.format.filter(|f| *f != (self.format, self.size)) {
                 return Err(format!("the display changed to {w}x{h}"));
             }
-            if let Some(p) = st.newest.take() {
+            // One of another size that came in between, before it was this one again, is no use.
+            if let Some(p) = st.newest.take().filter(|p| (p.format, p.size) == (self.format, self.size)) {
                 let us = p.us;
                 st.spare = self.front.replace(p);
                 return Ok(Some(us));
@@ -314,12 +331,11 @@ fn run(node: u32, remote: Option<OwnedFd>, shared: &Arc<Shared>, cursor: &Arc<Cu
             move |stream, ()| {
                 // Only the last picture counts, but every cursor does: its picture comes once.
                 let mut last = None;
-                while let Some(b) = stream.dequeue_buffer() {
-                    if let Some(c) = b.find_meta::<spa::buffer::meta::MetaCursor>() {
+                while let Some(mut b) = Buffer::next(stream) {
+                    if let Some(c) = b.meta(spa::sys::SPA_META_Cursor) {
                         cursor.update(c);
                     }
-                    let mut b = b;
-                    if has_picture(&mut b) {
+                    if b.has_picture() {
                         last = Some(b);
                     }
                 }
@@ -338,20 +354,59 @@ fn run(node: u32, remote: Option<OwnedFd>, shared: &Arc<Shared>, cursor: &Arc<Cu
     Ok(())
 }
 
-/// A buffer can also come only for the cursor.
-fn has_picture(b: &mut pw::buffer::Buffer) -> bool {
-    b.datas_mut().first().is_some_and(|d| d.chunk().size() > 0 && !d.chunk().flags().contains(spa::buffer::ChunkFlags::CORRUPTED))
+/// A buffer of the stream, which gets it back. The crate's own doesn't tell how long the metadata is.
+struct Buffer<'s>(NonNull<pw::sys::pw_buffer>, &'s pw::stream::Stream);
+
+impl<'s> Buffer<'s> {
+    fn next(stream: &'s pw::stream::Stream) -> Option<Buffer<'s>> {
+        // SAFETY: a running stream. The buffer goes back in `drop`.
+        NonNull::new(unsafe { stream.dequeue_raw_buffer() }).map(|b| Buffer(b, stream))
+    }
+
+    fn meta(&self, kind: u32) -> Option<&[u8]> {
+        // SAFETY: PipeWire's buffer, which is there until it is given back: `metas` has `n_metas` parts,
+        // and each part's `data` has `size` bytes.
+        unsafe {
+            let b = self.0.as_ref().buffer.as_ref().filter(|b| b.n_metas > 0 && !b.metas.is_null())?;
+            let m = std::slice::from_raw_parts(b.metas, b.n_metas as usize).iter().find(|m| m.type_ == kind && !m.data.is_null())?;
+            Some(std::slice::from_raw_parts(m.data.cast(), m.size as usize))
+        }
+    }
+
+    fn data(&mut self) -> Option<&mut spa::buffer::Data> {
+        // SAFETY: as in `meta`; `Data` is a `spa_data`. Without a chunk the crate would panic.
+        unsafe { self.0.as_ref().buffer.as_ref().filter(|b| b.n_datas > 0)?.datas.as_ref().filter(|d| !d.chunk.is_null())?; }
+        unsafe { (*self.0.as_ref().buffer).datas.cast::<spa::buffer::Data>().as_mut() }
+    }
+
+    /// A buffer can also come only for the cursor.
+    fn has_picture(&mut self) -> bool {
+        self.data().is_some_and(|d| d.chunk().size() > 0 && !d.chunk().flags().contains(spa::buffer::ChunkFlags::CORRUPTED))
+    }
 }
 
-fn keep(b: &mut pw::buffer::Buffer, shared: &Shared) {
-    let made = b.find_meta::<spa::buffer::meta::MetaHeader>().map(|h| h.pts()).filter(|t| *t > 0);
-    let Some(d) = b.datas_mut().first_mut() else { return };
+impl Drop for Buffer<'_> {
+    fn drop(&mut self) {
+        // SAFETY: it came from this stream.
+        unsafe { self.1.queue_raw_buffer(self.0.as_ptr()) }
+    }
+}
+
+/// The 4 bytes at `at` in memory that the desktop filled.
+fn word(m: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_ne_bytes(m.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+fn keep(b: &mut Buffer, shared: &Shared) {
+    // `spa_meta_header`: the time comes after flags and an offset.
+    let made = b.meta(spa::sys::SPA_META_Header).and_then(|m| Some(i64::from_ne_bytes(m.get(8..16)?.try_into().ok()?))).filter(|t| *t > 0);
+    let Some(d) = b.data() else { return };
     let (at, stride) = (d.chunk().offset() as usize, d.chunk().stride());
     let mut p = {
         let mut st = lock(&shared.state);
-        let Some((_, size)) = st.format else { return };
+        let Some((format, size)) = st.format else { return };
         // The oldest memory there is: a picture nobody took, or the one before the encoder's.
-        Picture { size, ..st.spare.take().or_else(|| st.newest.take()).unwrap_or_default() }
+        Picture { format, size, ..st.spare.take().or_else(|| st.newest.take()).unwrap_or_default() }
     };
     let Some(from) = d.data().and_then(|m| m.get(at..)) else { return };
     if !copy_rows(from, stride, p.size, &mut p.pixels) {
@@ -400,14 +455,19 @@ pub struct CursorFeed {
 }
 
 impl CursorFeed {
-    fn update(&self, c: &spa::buffer::meta::MetaCursor) {
+    /// `c`: a `spa_meta_cursor` (the numbers are id, flags, position, hotspot, where its picture is), and
+    /// what comes with it.
+    fn update(&self, c: &[u8]) {
+        let n = |i: usize| word(c, 4 * i);
+        let (Some(id), Some(x), Some(y), Some(hot_x), Some(hot_y), Some(at)) = (n(0), n(2), n(3), n(4), n(5), n(6)) else { return };
         let mut s = lock(&self.seen);
         // Without an id there is no cursor on this display.
-        let on = c.id() != 0;
+        let on = id != 0;
         if on {
-            s.pos = (c.position().x, c.position().y);
-            if let Some(b) = c.bitmap() {
-                s.picture = picture(b, (c.hotspot().x, c.hotspot().y)).map(|p| (image_key(&p), Arc::new(p)));
+            s.pos = (x as i32, y as i32);
+            // Otherwise its picture is the last one.
+            if at as usize >= std::mem::size_of::<spa::sys::spa_meta_cursor>() {
+                s.picture = picture(c.get(at as usize..).unwrap_or(&[]), (hot_x as i32, hot_y as i32)).map(|p| (image_key(&p), Arc::new(p)));
             }
         }
         s.shown = on && s.picture.is_some();
@@ -427,17 +487,19 @@ impl CursorFeed {
     }
 }
 
+/// `b`: a `spa_meta_bitmap` (format, size, bytes per row, where the pixels are), and what comes with it.
 /// None = nothing to see: the cursor is hidden.
-fn picture(b: &spa::buffer::meta::MetaBitmap, hotspot: (i32, i32)) -> Option<CursorImage> {
-    let (w, h) = (b.size().width, b.size().height);
-    if w == 0 || h == 0 || w > CURSOR_MAX || h > CURSOR_MAX || b.stride().unsigned_abs() > CURSOR_MAX * 4 {
+fn picture(b: &[u8], hotspot: (i32, i32)) -> Option<CursorImage> {
+    let n = |i: usize| word(b, 4 * i);
+    let (format, w, h, stride, at) = (n(0)?, n(1)?, n(2)?, n(3)? as i32, n(4)? as usize);
+    if w == 0 || h == 0 || w > CURSOR_MAX || h > CURSOR_MAX || stride.unsigned_abs() > CURSOR_MAX * 4 || at < std::mem::size_of::<spa::sys::spa_meta_bitmap>() {
         return None;
     }
     let mut px = Vec::new();
-    if !copy_rows(b.bitmap_data()?, b.stride(), (w, h), &mut px) {
+    if !copy_rows(b.get(at..)?, stride, (w, h), &mut px) {
         return None;
     }
-    let bgra = straight_bgra(&px, wayland_format(b.format())?)?;
+    let bgra = straight_bgra(&px, wayland_format(VideoFormat(format))?)?;
     let (hot_x, hot_y) = clamp_hotspot(hotspot, w, h);
     Some(CursorImage { w, h, hot_x, hot_y, bgra })
 }
@@ -541,6 +603,30 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_that_claims_too_much_is_none() {
+        let told = |id: u32, at: u32, b: [u32; 5], pixels: usize| {
+            let words = [id, 0, 7, 8, 1, 1, at].into_iter().chain(b).flat_map(u32::to_ne_bytes);
+            words.chain(std::iter::repeat_n(255, pixels)).collect::<Vec<u8>>()
+        };
+        let bgra = VideoFormat::BGRA.0;
+        let seen = |m: &[u8]| {
+            let f = CursorFeed::default();
+            f.update(m);
+            let s = lock(&f.seen);
+            (s.pos, s.shown, s.changes)
+        };
+        assert_eq!(seen(&told(1, 28, [bgra, 2, 2, 8, 20], 16)), ((7, 8), true, 1));
+        assert_eq!(seen(&told(0, 28, [bgra, 2, 2, 8, 20], 16)), ((0, 0), false, 1), "on another display");
+        let hidden = ((7, 8), false, 1);
+        assert_eq!(seen(&told(1, 28, [bgra, 2, 2, 8, 20], 15)), hidden, "more rows than there are");
+        assert_eq!(seen(&told(1, 28, [bgra, 2, 2, 8, u32::MAX], 16)), hidden);
+        assert_eq!(seen(&told(1, 28, [bgra, 2, 2, 8, 0], 16)), hidden, "no pixels");
+        assert_eq!(seen(&told(1, 28, [0, 2, 2, 8, 20], 16)), hidden, "no format");
+        assert_eq!(seen(&told(1, u32::MAX, [bgra, 2, 2, 8, 20], 16)), hidden);
+        assert_eq!(seen(&told(1, 28, [bgra, 2, 2, 8, 20], 16)[..20]), ((0, 0), false, 0), "cut off");
+    }
+
+    #[test]
     fn parameters_can_be_written() {
         for b in buffers().unwrap().iter().chain([&wanted().unwrap()]) {
             assert!(Pod::from_bytes(b).is_some());
@@ -552,11 +638,13 @@ mod tests {
     #[test]
     fn a_newer_picture_replaces_one_nobody_took() {
         let shared = Shared::default();
-        *lock(&shared.state) = State { format: Some((wl_shm::Format::Xrgb8888, (1, 1))), newest: Some(Picture { us: 1, ..Default::default() }), ..Default::default() };
+        *lock(&shared.state) = State { format: Some((wl_shm::Format::Xrgb8888, (1, 1))), newest: Some(Picture { us: 1, size: (1, 1), ..Default::default() }), ..Default::default() };
         let (stop, _stopped) = pw::channel::channel();
         let mut c = Cast { shared: Arc::new(shared), format: wl_shm::Format::Xrgb8888, size: (1, 1), front: None, stop, thread: None };
         assert_eq!(c.acquire(Duration::ZERO), Ok(Some(1)));
         assert_eq!(c.acquire(Duration::ZERO), Ok(None));
+        lock(&c.shared.state).newest = Some(Picture { us: 2, size: (2, 1), ..Default::default() });
+        assert_eq!(c.acquire(Duration::ZERO), Ok(None), "it was larger for a moment");
         lock(&c.shared.state).format = Some((wl_shm::Format::Xrgb8888, (2, 1)));
         assert_eq!(c.acquire(Duration::ZERO), Err("the display changed to 2x1".into()));
         c.shared.end("over".into());

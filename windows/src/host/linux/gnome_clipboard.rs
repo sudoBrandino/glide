@@ -5,11 +5,10 @@
 //! That goes for secrets too, so those are replaced before the session ends.
 
 use super::bus::{options, Bus};
-use super::clipboard::{paste, read, Board, Copied, PNG, READ_LIMIT, TEXT};
+use super::clipboard::{is_secret, paste, read, Board, Copied, PNG, READ_LIMIT, SECRET, TEXT};
 use super::gnome::{REMOTE, REMOTE_PATH, REMOTE_SESSION};
 use super::wl::{wait_fd, Wake};
 use dbus::arg::{PropMap, RefArg};
-use dbus::message::MatchRule;
 use dbus::Path;
 use crate::protocol::CLIPBOARD_MAX_BYTES;
 use std::cell::Cell;
@@ -28,9 +27,30 @@ const RETRY: Duration = Duration::from_secs(2);
 struct Seen {
     changes: u64,
     types: Vec<String>,
+    kept: Kept,
     /// Pastes to serve: the type and Mutter's number.
     wanted: Vec<(String, u32)>,
     closed: bool,
+}
+
+/// When the program ends that something was copied in, GNOME puts its own copy there, in one form only. The
+/// mark of a secret is lost with the others.
+#[derive(Default)]
+pub struct Kept {
+    secret: bool,
+}
+
+impl Kept {
+    /// What is there now comes in `types`: marks GNOME's copy of a secret again.
+    pub fn look(&mut self, types: &mut Vec<String>) {
+        if is_secret(types) {
+            self.secret = true;
+        } else if self.secret && types.len() == 1 && types[0] != NOTHING {
+            types.push(SECRET.into());
+        } else if !types.is_empty() {
+            self.secret = false;
+        }
+    }
 }
 
 pub struct Shell {
@@ -50,30 +70,24 @@ fn lock(s: &Mutex<Seen>) -> MutexGuard<'_, Seen> {
 
 impl Shell {
     pub fn new() -> Result<Shell, String> {
+        super::stop::check()?;
         let bus = Bus::session()?;
         let (path,): (Path,) = bus.call(REMOTE, REMOTE_PATH, REMOTE, "CreateSession", ())?;
         // The next one goes on counting: `ClipSync` must not take its content for the last one's.
         static OPENED: AtomicU64 = AtomicU64::new(0);
         let seen = Arc::new(Mutex::new(Seen { changes: OPENED.fetch_add(1 << 32, Ordering::Relaxed), ..Seen::default() }));
-        let rule = |signal| MatchRule::new_signal(REMOTE_SESSION, signal).with_path(path.clone());
-        let failed = |e: dbus::Error| e.to_string();
         let s = seen.clone();
-        bus.0.add_match(rule("SelectionOwnerChanged"), move |(about,): (PropMap,), _, _| {
+        bus.on(REMOTE, Some(&path), REMOTE_SESSION, "SelectionOwnerChanged", move |(about,): (PropMap,), _| {
             let mut s = lock(&s);
-            s.types = about.get("mime-types").map(|v| texts(&*v.0)).unwrap_or_default();
+            let mut types = about.get("mime-types").map(|v| texts(&*v.0)).unwrap_or_default();
+            s.kept.look(&mut types);
+            s.types = types;
             s.changes += 1;
-            true
-        }).map_err(failed)?;
+        })?;
         let s = seen.clone();
-        bus.0.add_match(rule("SelectionTransfer"), move |(mime, serial): (String, u32), _, _| {
-            lock(&s).wanted.push((mime, serial));
-            true
-        }).map_err(failed)?;
+        bus.on(REMOTE, Some(&path), REMOTE_SESSION, "SelectionTransfer", move |(mime, serial): (String, u32), _| lock(&s).wanted.push((mime, serial)))?;
         let s = seen.clone();
-        bus.0.add_match(rule("Closed"), move |(): (), _, _| {
-            lock(&s).closed = true;
-            true
-        }).map_err(failed)?;
+        bus.on(REMOTE, Some(&path), REMOTE_SESSION, "Closed", move |(): (), _| lock(&s).closed = true)?;
         bus.call::<()>(REMOTE, &path, REMOTE_SESSION, "Start", ())?;
         bus.call::<()>(REMOTE, &path, REMOTE_SESSION, "EnableClipboard", (options([]),))?;
         // Mutter reports the current content before this answer. It isn't a change.
@@ -211,6 +225,23 @@ pub fn forget(secret: Copied) {
 mod tests {
     use super::*;
     use dbus::arg::Variant;
+
+    #[test]
+    fn gnomes_copy_of_a_secret_is_one_too() {
+        let mut k = Kept::default();
+        let mut look = |t: &[&str]| {
+            let mut t = t.iter().map(|t| t.to_string()).collect();
+            k.look(&mut t);
+            is_secret(&t)
+        };
+        assert!(!look(&[TEXT[0]]));
+        assert!(look(&[TEXT[0], TEXT[2], SECRET]));
+        assert!(!look(&[]), "for a moment nothing is there");
+        assert!(look(&[TEXT[0]]) && look(&[TEXT[0]]));
+        assert!(!look(&[TEXT[0], TEXT[2]]), "something else was copied");
+        assert!(!look(&[TEXT[0]]));
+        assert!(look(&[PNG, SECRET]) && !look(&[NOTHING]) && !look(&[TEXT[0]]));
+    }
 
     #[test]
     fn finds_the_types_in_mutters_answer() {

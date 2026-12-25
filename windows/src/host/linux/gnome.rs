@@ -8,16 +8,16 @@ use super::bus::{missing, options, Bus};
 use super::cast::{Cast, CursorFeed};
 use super::inject::{Devices, Fingers, Scroll, NOTCH};
 use crate::pointer::{Contact, Phase};
+use super::lock::Saw;
 use super::wl::{Output, Setup};
-use super::{Activity, Source};
+use super::{stop, Activity, Source};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
 use crate::host::input::PxRect;
 use crate::host::session::OutputInfo;
 use dbus::arg::PropMap;
-use dbus::message::MatchRule;
 use dbus::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use wayland_client::protocol::{wl_seat, wl_shm};
 
@@ -28,9 +28,16 @@ const CAST: &str = "org.gnome.Mutter.ScreenCast";
 const CAST_PATH: &str = "/org/gnome/Mutter/ScreenCast";
 const CAST_SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
 const CAST_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
+/// No cursor at all.
+const CURSOR_HIDDEN: u32 = 0;
 /// The stream tells where the cursor is and what it looks like, beside the picture.
 const CURSOR_METADATA: u32 = 2;
+const DISPLAYS: &str = "org.gnome.Mutter.DisplayConfig";
+const DISPLAYS_PATH: &str = "/org/gnome/Mutter/DisplayConfig";
 const START: Duration = Duration::from_secs(5);
+/// How long the first picture may take (`Capture::first`), and until it isn't asked for any more.
+const FIRST: Duration = Duration::from_millis(150);
+const FIRST_GIVE_UP: Duration = Duration::from_secs(5);
 /// `NotifyPointerAxis`: the end of a scroll, and what scrolls.
 const AXIS_FINISH: u32 = 1;
 const AXIS_FINGER: u32 = 4;
@@ -75,11 +82,11 @@ fn try_out(bus: &Bus) -> Result<(), String> {
 
 /// The connector of the main display. None = this isn't GNOME.
 pub fn main_display() -> Option<String> {
-    let bus = Bus::session().ok().filter(|b| b.has("org.gnome.Mutter.DisplayConfig"))?;
+    let bus = Bus::session().ok().filter(|b| b.has(DISPLAYS))?;
     type Id = (String, String, String, String);
     type Mode = (String, i32, i32, f64, f64, Vec<f64>, PropMap);
     type State = (u32, Vec<(Id, Vec<Mode>, PropMap)>, Vec<(i32, i32, f64, u32, bool, Vec<Id>, PropMap)>, PropMap);
-    let s: State = bus.call("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig", "org.gnome.Mutter.DisplayConfig", "GetCurrentState", ()).ok()?;
+    let s: State = bus.call(DISPLAYS, DISPLAYS_PATH, DISPLAYS, "GetCurrentState", ()).ok()?;
     s.2.into_iter().find(|l| l.4)?.5.into_iter().next().map(|id| id.0)
 }
 
@@ -87,51 +94,89 @@ pub fn main_display() -> Option<String> {
 struct Session {
     bus: Bus,
     path: Path<'static>,
+    cast: Path<'static>,
     stream: Path<'static>,
     /// The display in the units of the stream's positions.
     size: (f64, f64),
     ended: Arc<AtomicBool>,
+    /// The displays were changed. The stream can stand still then, without an end (GNOME 50.1, after turning
+    /// a display).
+    moved: Arc<AtomicBool>,
 }
 
 impl Session {
     /// Returns the session and the PipeWire node with the picture of display `name`.
     fn start(name: &str) -> Result<(Session, u32), String> {
+        stop::check()?;
         let bus = Bus::session()?;
         let (path,): (Path,) = bus.call(REMOTE, REMOTE_PATH, REMOTE, "CreateSession", ())?;
         let ended = Arc::new(AtomicBool::new(false));
         let e = ended.clone();
-        bus.0
-            .add_match(MatchRule::new_signal(REMOTE_SESSION, "Closed").with_path(path.clone()), move |(): (), _, _| {
-                e.store(true, Ordering::SeqCst);
-                true
-            })
-            .map_err(|e| e.to_string())?;
+        bus.on(REMOTE, Some(&path), REMOTE_SESSION, "Closed", move |(): (), _| e.store(true, Ordering::SeqCst))?;
+        let moved = Arc::new(AtomicBool::new(false));
+        let m = moved.clone();
+        bus.on(DISPLAYS, Some(DISPLAYS_PATH), DISPLAYS, "MonitorsChanged", move |(): (), _| m.store(true, Ordering::SeqCst))?;
         let id: String = bus.get(REMOTE, &path, REMOTE_SESSION, "SessionId")?;
         let (cast,): (Path,) = bus.call(CAST, CAST_PATH, CAST, "CreateSession", (options([("remote-desktop-session-id", Box::new(id))]),))?;
-        let (stream,): (Path,) = bus.call(CAST, &cast, CAST_SESSION, "RecordMonitor", (name, options([("cursor-mode", Box::new(CURSOR_METADATA))])))?;
-        let node = Arc::new(Mutex::new(None::<u32>));
-        let n = node.clone();
-        bus.0
-            .add_match(MatchRule::new_signal(CAST_STREAM, "PipeWireStreamAdded").with_path(stream.clone()), move |(id,): (u32,), _, _| {
-                *n.lock().unwrap_or_else(PoisonError::into_inner) = Some(id);
-                true
-            })
-            .map_err(|e| e.to_string())?;
+        let (stream, node) = record(&bus, &cast, name, CURSOR_METADATA)?;
         let about: PropMap = bus.get(CAST, &stream, CAST_STREAM, "Parameters")?;
         let size = dbus::arg::prop_cast::<(i32, i32)>(&about, "size").copied();
         bus.call::<()>(REMOTE, &path, REMOTE_SESSION, "Start", ())?;
-        let node = bus.wait_for(START, "screen sharing", || *node.lock().unwrap_or_else(PoisonError::into_inner))?;
+        let node = bus.wait_for(START, "screen sharing", || node.get().copied())?;
         let (w, h) = size.or_else(|| size_in(&about)).ok_or("GNOME doesn't say how large the display is")?;
-        Ok((Session { bus, path, stream, size: (w as f64, h as f64), ended }, node))
+        Ok((Session { bus, path, cast, stream, size: (w as f64, h as f64), ended, moved }, node))
     }
 
     fn check(&self) -> Result<(), String> {
         self.bus.read()?;
-        if self.ended.load(Ordering::SeqCst) { Err("GNOME ended the screen sharing".into()) } else { Ok(()) }
+        if self.ended.load(Ordering::SeqCst) {
+            Err("GNOME ended the screen sharing".into())
+        } else if self.moved.load(Ordering::SeqCst) {
+            Err("the displays changed".into())
+        } else {
+            Ok(())
+        }
     }
 
     fn tell(&self, method: &str, args: impl dbus::arg::AppendAll) -> Result<(), String> {
         self.bus.tell(REMOTE, &self.path, REMOTE_SESSION, method, args)
+    }
+}
+
+/// A new stream of display `name`, not started yet. Its PipeWire node comes with the start.
+fn record(bus: &Bus, cast: &Path<'static>, name: &str, cursor: u32) -> Result<(Path<'static>, Arc<OnceLock<u32>>), String> {
+    let (stream,): (Path,) = bus.call(CAST, cast, CAST_SESSION, "RecordMonitor", (name, options([("cursor-mode", Box::new(cursor))])))?;
+    let node = Arc::new(OnceLock::new());
+    let n = node.clone();
+    bus.on(CAST, Some(&stream), CAST_STREAM, "PipeWireStreamAdded", move |(id,): (u32,), _| drop(n.set(id)))?;
+    Ok((stream, node))
+}
+
+/// One more stream of a session that runs.
+struct Extra {
+    // Dropped before its stream ends.
+    cast: Cast,
+    _stream: Stream,
+}
+
+struct Stream(Arc<Session>, Path<'static>);
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self.0.bus.call::<()>(CAST, &self.1, CAST_STREAM, "Stop", ());
+    }
+}
+
+impl Extra {
+    /// An ended session refuses it.
+    fn start(session: &Arc<Session>, name: &str, cursor: u32) -> Result<Extra, String> {
+        stop::check()?;
+        session.check()?;
+        let (path, node) = record(&session.bus, &session.cast, name, cursor)?;
+        let stream = Stream(session.clone(), path);
+        session.bus.call::<()>(CAST, &stream.1, CAST_STREAM, "Start", ())?;
+        let node = session.bus.wait_for(START, "screen sharing", || node.get().copied())?;
+        Ok(Extra { cast: Cast::start(node, None, Arc::default())?, _stream: stream })
     }
 }
 
@@ -149,13 +194,81 @@ impl Drop for Session {
     }
 }
 
+/// A Mutter session without a picture, for as long as the viewer's. GNOME's "Stop Screen Sharing" ends all of
+/// them. So do a lock and a dark screen, but GNOME says those too, and starts no new one then. A change
+/// of the displays only ends the session with the picture.
+struct Guard {
+    bus: Bus,
+    path: Path<'static>,
+    ended: Arc<AtomicBool>,
+    saw: Option<Saw>,
+}
+
+impl Guard {
+    fn new() -> Result<Guard, String> {
+        let bus = Bus::session()?;
+        let (path,): (Path,) = bus.call(REMOTE, REMOTE_PATH, REMOTE, "CreateSession", ())?;
+        let ended = Arc::new(AtomicBool::new(false));
+        let e = ended.clone();
+        bus.on(REMOTE, Some(&path), REMOTE_SESSION, "Closed", move |(): (), _| e.store(true, Ordering::SeqCst))?;
+        bus.call::<()>(REMOTE, &path, REMOTE_SESSION, "Start", ())?;
+        Ok(Guard { bus, path, ended, saw: Saw::new() })
+    }
+
+    fn runs(&self) -> bool {
+        // With the answer everything has come that Mutter said before. It is an error if the session is gone.
+        let there = self.bus.get::<String>(REMOTE, &self.path, REMOTE_SESSION, "SessionId").is_ok();
+        let heard = self.bus.read().is_ok();
+        there && heard && !self.ended.load(Ordering::SeqCst)
+    }
+
+    /// It doesn't run any more, and somebody wanted that.
+    fn was_stopped(&self, lock: &super::lock::Lock) -> bool {
+        // Not when the whole desktop went away.
+        self.ended.load(Ordering::SeqCst) && shares(&self.bus) == Some(true) && !self.saw.as_ref().is_some_and(Saw::locked) && lock.locked() != Some(true)
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.bus.call::<()>(REMOTE, &self.path, REMOTE_SESSION, "Stop", ());
+    }
+}
+
+/// GNOME would start a session now: it doesn't while it is locked or dark. None = this isn't GNOME.
+pub fn shares(bus: &Bus) -> Option<bool> {
+    if !bus.has(REMOTE) {
+        return None;
+    }
+    let made = bus.call::<(Path,)>(REMOTE, REMOTE_PATH, REMOTE, "CreateSession", ());
+    Some(made.map(|(p,)| bus.call::<()>(REMOTE, &p, REMOTE_SESSION, "Stop", ())).is_ok())
+}
+
 /// The session that runs now: the pipeline starts it, the input uses it.
 #[derive(Default)]
-pub struct Link(Mutex<Option<Arc<Session>>>);
+pub struct Link(Mutex<Option<Arc<Session>>>, Mutex<Option<Guard>>);
 
 impl Link {
     fn set(&self, s: Option<Arc<Session>>) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = s;
+    }
+
+    /// Notices that somebody stopped the sharing since the last picture.
+    fn check(&self, lock: &super::lock::Lock) -> Result<(), String> {
+        let mut g = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(old) = g.take_if(|g| !g.runs()) {
+            if old.was_stopped(lock) {
+                stop::stop();
+            }
+        }
+        stop::check()
+    }
+
+    fn guard(&self) {
+        let mut g = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.is_none() {
+            *g = Guard::new().inspect_err(|e| crate::host::log(&format!("GNOME's button that stops the sharing may not stop Glide: {e}"))).ok();
+        }
     }
 
     /// For the `Injector`. An empty error = not yet.
@@ -176,15 +289,27 @@ impl Link {
 }
 
 pub struct Capture {
-    // Dropped in this order: the stream before the session it comes from.
+    // Dropped in this order: the streams before the session they come from.
     cast: Cast,
+    /// None = the first picture is here.
+    waits: Option<First>,
     session: Arc<Session>,
     link: Arc<Link>,
     output: Output,
 }
 
+/// A stream that tells about the cursor begins with that alone: on a still screen GNOME 50 sends no
+/// picture until something changes. A stream without a cursor begins with one, so that is asked for it.
+struct First {
+    since: Instant,
+    asked: bool,
+    /// None = not asked yet, or in vain.
+    other: Option<Extra>,
+}
+
 impl Capture {
     pub fn new(display: Option<&str>, link: Arc<Link>, cursor: Arc<CursorFeed>, lock: &super::lock::Lock, active: &Activity) -> Result<Capture, String> {
+        link.check(lock)?;
         if active.is_recent() {
             lock.wake();
         }
@@ -193,7 +318,23 @@ impl Capture {
         let session = Arc::new(session);
         let cast = Cast::start(node, None, cursor)?;
         link.set(Some(session.clone()));
-        Ok(Capture { cast, session, link, output })
+        link.guard();
+        Ok(Capture { cast, waits: Some(First { since: Instant::now(), asked: false, other: None }), session, link, output })
+    }
+
+    /// While there was no picture yet.
+    fn first(&mut self, w: &mut First) -> Option<u64> {
+        if !w.asked && w.since.elapsed() >= FIRST {
+            w.asked = true;
+            let other = Extra::start(&self.session, &self.output.name, CURSOR_HIDDEN);
+            w.other = other.inspect_err(|e| crate::host::log(&format!("no first picture of {}: {e}", self.output.name))).ok();
+        }
+        match w.other.as_mut()?.cast.acquire(Duration::ZERO) {
+            Ok(Some(us)) if self.cast.adopt(&mut w.other.as_mut()?.cast) => return Some(us),
+            Ok(None) if w.since.elapsed() < FIRST_GIVE_UP => {}
+            _ => w.other = None,
+        }
+        None
     }
 }
 
@@ -216,7 +357,12 @@ impl Source for Capture {
 
     fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, String> {
         self.session.check()?;
-        self.cast.acquire(timeout)
+        let Some(mut w) = self.waits.take() else { return self.cast.acquire(timeout) };
+        let us = self.cast.acquire(timeout.min(Duration::from_millis(20)))?.or_else(|| self.first(&mut w));
+        if us.is_none() {
+            self.waits = Some(w);
+        }
+        Ok(us)
     }
 
     fn front(&self) -> Option<(&[u8], usize)> {
@@ -235,8 +381,8 @@ pub fn streamed(o: &Output, size: (u32, u32)) -> OutputInfo {
     OutputInfo { rect: PxRect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }, ..o.info() }
 }
 
-/// Programs have heard of a new touchscreen by then.
-const TOUCH_READY: Duration = Duration::from_millis(100);
+/// Programs have heard of a new touchscreen by then, unless they are very slow. Once per session.
+const TOUCH_READY: Duration = Duration::from_millis(250);
 
 /// A place on the stream. The far edge belongs to the next display.
 fn within(v: f32, size: f64) -> f64 {

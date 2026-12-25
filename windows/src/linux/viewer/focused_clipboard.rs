@@ -4,7 +4,7 @@
 //!
 //! It shares the window's connection to the desktop, because the keyboard belongs to that.
 
-use crate::host::linux::clipboard::{is_own, paste, read, Board, Copied, PNG, READ_LIMIT, TEXT};
+use crate::host::linux::clipboard::{is_own, is_secret, paste, read, Board, Copied, PNG, READ_LIMIT, TEXT};
 use crate::host::linux::files::FILE_LISTS;
 use crate::host::linux::gnome_clipboard;
 use crate::host::linux::lock::Saw;
@@ -48,6 +48,9 @@ struct State {
     known: Option<Vec<u64>>,
     /// See `Board::unknown`.
     unknown: bool,
+    /// See `Board::sends`.
+    sends: (bool, bool),
+    kept: gnome_clipboard::Kept,
     /// The computer was locked since `known`; and since what was `known` before.
     locked: bool,
     was_locked: bool,
@@ -110,8 +113,16 @@ impl Focused {
             return;
         }
         self.st.locked |= self.saw.as_ref().is_some_and(Saw::locked);
-        let types = self.st.types.clone().unwrap_or_default();
-        let now = if is_own(&types) { Some(Vec::new()) } else { self.sums(&types) };
+        let mut types = self.st.types.clone().unwrap_or_default();
+        self.st.kept.look(&mut types);
+        let (any, secrets) = self.st.sends;
+        if !any {
+            // The first after this counts as copied meanwhile.
+            self.st.known = None;
+        }
+        let read = any && (secrets || !is_secret(&types));
+        let now = if is_own(&types) { Some(Vec::new()) } else { read.then(|| self.sums(&types)).flatten() };
+        self.st.types = self.st.types.as_ref().map(|_| types);
         if is_new(self.st.known.as_deref(), now.as_deref()) {
             self.st.changes += 1;
         }
@@ -195,6 +206,16 @@ impl Board for Focused {
 
     fn unknown(&mut self) -> bool {
         std::mem::take(&mut self.st.unknown)
+    }
+
+    fn sends(&mut self, any: bool, secrets: bool) {
+        let on = any && !self.st.sends.0;
+        self.st.sends = (any, secrets);
+        if on && self.st.offer.is_some() {
+            // What is there now is from before.
+            self.st.told = true;
+            self.look();
+        }
     }
 
     fn was_locked(&mut self) -> bool {

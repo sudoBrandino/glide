@@ -10,7 +10,7 @@ Runs everything in a session of its own: nothing of yours is touched. Needs gnom
 pipewire, wireplumber, wl-clipboard, python3-gi and python3-cryptography, and must not run as root in
 a real session. The logs stay in the folder it prints when something fails.
 """
-import json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, wave
 
 import gi  # noqa: F401
 from gi.repository import Gio, GLib
@@ -29,6 +29,21 @@ MANAGER = """<node><interface name="org.gnome.SessionManager">
 SAVER = """<node><interface name="org.gnome.ScreenSaver"><method name="GetActive"><arg type="b" direction="out"/></method>
 <signal name="ActiveChanged"><arg type="b"/></signal></interface></node>"""
 IDLE = 8
+SECRET = """
+import sys, gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, GLib, Gtk
+def start(app):
+    w = Gtk.ApplicationWindow(application=app, title="secrets")
+    of = lambda kind, b: Gdk.ContentProvider.new_for_bytes(kind, GLib.Bytes.new(b))
+    text = sys.argv[1].encode()
+    all = Gdk.ContentProvider.new_union([of("text/plain;charset=utf-8", text), of("text/plain", text), of("x-kde-passwordManagerHint", b"secret")])
+    w.connect("notify::is-active", lambda *_: w.is_active() and GLib.timeout_add(200, lambda: w.get_clipboard().set_content(all) and False))
+    w.present()
+a = Gtk.Application(application_id="t.secrets")
+a.connect("activate", start)
+a.run([])
+"""
 
 
 def wait(what, check, limit=10.0):
@@ -134,6 +149,29 @@ class Desktop:
         r = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", GLib.Variant("(su)", (name, 4)))
         assert r[0] == 1, f"{name} is taken"
 
+    def rotate(self, transform):
+        """Turns the display, as GNOME's settings do."""
+        name, path = "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig"
+        serial, monitors, logical, _ = self.call(name, path, name, "GetCurrentState")
+        mode = next(m[0] for m in monitors[0][1] if m[6].get("is-current"))
+        self.call(name, path, name, "ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, [(0, 0, logical[0][2], transform, True, [(monitors[0][0][0], mode, {})])], {})))
+
+    def forge(self, pid, path, interface, signal, args):
+        """A signal from a program that isn't GNOME: to everybody, and to each connection of process `pid`."""
+        bus = "org.freedesktop.DBus"
+        other = Gio.DBusConnection.new_for_address_sync(self.env["DBUS_SESSION_BUS_ADDRESS"], Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION, None, None)
+        def pid_of(name):
+            try:
+                return self.call(bus, "/org/freedesktop/DBus", bus, "GetConnectionUnixProcessID", GLib.Variant("(s)", (name,)))[0]
+            except GLib.Error:
+                return None
+        its = [n for n in self.call(bus, "/org/freedesktop/DBus", bus, "ListNames")[0] if n.startswith(":") and pid_of(n) == pid]
+        assert its, "the host has no connection"
+        for to in [None, *its]:
+            other.emit_signal(to, path, interface, signal, args)
+        other.flush_sync(None)
+        other.close_sync(None)
+
     def be_screen_saver(self):
         self.locked = False
         self.bus.register_object("/org/gnome/ScreenSaver", Gio.DBusNodeInfo.new_for_xml(SAVER).interfaces[0],
@@ -225,7 +263,109 @@ class Tests:
         p.kill()
         p.wait()
 
+    def refused(self):
+        """A viewer that tries now is told that the computer is paused."""
+        p, out = self.probe("", 1)
+        p.wait(20)
+        return "status 2" in out()
+
+    def stopped(self):
+        return os.path.exists(f"{self.d.dir}/host/stopped")
+
     # The tests.
+
+    def test_stop_button(self):
+        """GNOME's own, at the top of the screen, pressed by the viewer itself."""
+        p, _ = self.connected()
+        time.sleep(1)  # its place depends on what else is shown during a session
+        at = json.loads(json.loads(self.d.eval("(() => { const b = Main.panel.statusArea.screenSharing; const [x, y] = b.get_transformed_position(); return JSON.stringify([b.visible, x + b.width / 2, y + b.height / 2]); })()")))
+        assert at[0], "GNOME doesn't show its button"
+        self.end(p)
+        p, out = self.connected(f"wait:1 tap:{at[1] / 1280:.4f},{at[2] / 720:.4f}")
+        try:
+            wait("the session's end", lambda: p.poll() is not None or '"end"' in out(), 8)
+            assert self.stopped() and self.refused() and self.refused(), self.d.log("host")[-2000:]
+            self.end(self.h)
+            self.host()
+            assert self.refused(), "a new start of the host allowed it"
+            os.remove(f"{self.d.dir}/host/stopped")
+            self.d.keyboard()  # it went too
+            p, out = self.connected()
+            self.d.eval("Main.panel.statusArea.screenSharing._stopSharing()")
+            wait("the session's end", lambda: '"end"' in out(), 8)
+            assert self.refused()
+            ours = "[...Main.notificationDaemon._fdoNotificationDaemon._notifications.values()].filter(n => n.title === 'Glide is stopped')"
+            # GNOME keeps the one of the host that ended.
+            wait("the notification", lambda: int(self.d.eval(f"{ours}.length")) >= 2)
+            self.d.eval(f"{ours}.forEach(n => n.actions[0].activate())")
+            wait("connections allowed again", lambda: not self.stopped())
+            self.d.keyboard()
+            self.end(self.connected()[0])
+        finally:
+            if self.stopped():
+                os.remove(f"{self.d.dir}/host/stopped")
+
+    def test_only_the_button_stops_it(self):
+        """Not a screen that is dark or locked, or a display that changes."""
+        p, out = self.connected()
+        frames = lambda: out().count('"VideoConfig"')
+        for transform in (1, 0):
+            n = frames()
+            self.d.rotate(transform)
+            wait("the picture after the display was turned", lambda: frames() > n)
+        for locked in (False, True):
+            if locked:
+                self.d.lock(True)
+            self.d.sharing(False)
+            time.sleep(2)
+            if locked:
+                self.d.lock(False)
+            self.d.sharing(True)
+            time.sleep(3)
+        assert p.poll() is None and '"end"' not in out() and not self.stopped(), self.d.log("host")[-2000:]
+        self.end(p)
+
+    def test_signals_of_other_programs(self):
+        name, no = "org.gnome.Mutter.RemoteDesktop", GLib.Variant("()", ())
+        p, out = self.connected()
+        time.sleep(1)
+        sessions = Gio.DBusNodeInfo.new_for_xml(self.d.call(name, "/org/gnome/Mutter/RemoteDesktop/Session", "org.freedesktop.DBus.Introspectable", "Introspect")[0]).nodes
+        assert len(sessions) > 1, "Mutter has no session of Glide"
+        before = self.d.log("host").count("\n")
+        for s in sessions:
+            self.d.forge(self.h.pid, f"/org/gnome/Mutter/RemoteDesktop/Session/{s.path}", f"{name}.Session", "Closed", no)
+        time.sleep(2)
+        assert '"end"' not in out() and not self.stopped(), out()
+        assert "GNOME ended the screen sharing" not in "\n".join(self.d.log("host").split("\n")[before:]), self.d.log("host")[-2000:]
+        self.d.lock(True)
+        self.d.forge(self.h.pid, "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver", "ActiveChanged", GLib.Variant("(b)", (False,)))
+        self.d.copy("while locked")
+        time.sleep(1.5)
+        self.d.lock(False)
+        self.end(p)
+        assert "while locked" not in out(), out()
+
+    def test_no_sound_while_locked(self):
+        wav = f"{self.d.dir}/sound.wav"
+        with wave.open(f"{self.d.dir}/tone.wav", "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(48000)
+            w.writeframes(b"".join(struct.pack("<h", 9000 if i // 60 % 2 else -9000) for i in range(48000 * 20)))
+        self.d.start("sink", "pw-cli", "-m", "create-node", "adapter", "{ factory.name=support.null-audio-sink node.name=test media.class=Audio/Sink audio.position=[FL FR] }", stdin=subprocess.PIPE)
+        time.sleep(1)
+        tone = self.d.start("tone", "pw-play", f"{self.d.dir}/tone.wav")
+        p, out = self.connected("", 9, "--wav", wav)
+        time.sleep(3)
+        self.d.lock(True)
+        time.sleep(3)
+        self.d.lock(False)
+        p.wait(20)
+        self.end(tone)
+        with wave.open(wav, "rb") as w:
+            per, pcm = w.getframerate() * w.getnchannels() * 2 // 2, w.readframes(w.getnframes())
+        loud = [max(map(abs, struct.unpack(f"<{per // 2}h", pcm[i:i + per]))) > 1000 for i in range(0, len(pcm) - per, per)]
+        assert len(loud) > 8 and loud[2] and loud[-1], f"no sound in the session: {loud}"
+        # Whether silence is sent or nothing: 3 s of 9 aren't there.
+        assert loud.count(True) <= 14, f"sound while locked: {loud}"
 
     def test_picture_and_input(self):
         p, out = self.connected("key:0xE3 wait:2 key:0xE3 wait:1", 4)
@@ -233,6 +373,17 @@ class Tests:
         wait("the Super key closing the overview", lambda: not self.d.get("OverviewActive"))
         p.wait(20)
         assert int(re.search(r'"video": (\d+)', out())[1]) > 1, out()
+
+    def test_a_first_picture_although_nothing_moves(self):
+        """Three times: each ends what GNOME did for the one before."""
+        for _ in range(3):
+            p, out = self.probe("", 2.5)
+            p.wait(20)
+            assert int(re.search(r'"video": (\d+)', out())[1]) > 0, out() + self.d.log("host")[-1500:]
+        assert "no first picture" not in self.d.log("host"), self.d.log("host")[-1500:]
+        name = "org.gnome.Mutter.ScreenCast"
+        left = lambda: Gio.DBusNodeInfo.new_for_xml(self.d.call(name, "/org/gnome/Mutter/ScreenCast/Stream", "org.freedesktop.DBus.Introspectable", "Introspect")[0]).nodes
+        wait("the streams' end", lambda: not left())
 
     def test_fingers(self):
         """On GNOME's own Activities button, then in the picture and on the title bar of Glide's viewer."""
@@ -249,7 +400,8 @@ class Tests:
             x, y, w, h = json.loads(json.loads(self.d.eval("""(() => { const r = global.get_window_actors().map(a => a.meta_window).find(w => w.title?.includes('Glide') || w.get_wm_class()?.includes('glide')).get_frame_rect(); return JSON.stringify([r.x, r.y, r.width, r.height]); })()""")))
             at = lambda dx, dy: f"{(x + dx) / 1280:.4f},{(y + dy) / 720:.4f}"
             a, b = at(w / 2, h / 2), at(w / 2 + 40, h / 2)
-            p, out = self.connected(f"finger-down:{a} wait:0.2 finger-down:{b},1 wait:0.2 finger-move:{b} wait:0.2 finger-up:{b} finger-up:{b},1 wait:2 tap:{at(w - 20, 17)}")
+            # First its title bar, which isn't the other computer's: a slow window misses a new touchscreen's first finger.
+            p, out = self.connected(f"tap:{at(w / 2, 17)} wait:1 finger-down:{a} wait:0.2 finger-down:{b},1 wait:0.2 finger-move:{b} wait:0.2 finger-up:{b} finger-up:{b},1 wait:2 tap:{at(w - 20, 17)}")
             # Finger, phase (0 down, 1 moved, 2 up).
             wait("the viewer's fingers", lambda: re.findall(r"\((\d+), (\d+), [^)]*\)", "".join(re.findall(r"touch \{.*", log())))[-1:] == [("1", "2")])
             seen = [c[:2] for c in re.findall(r"\((\d+), (\d+), [^)]*\)", "".join(re.findall(r"touch \{.*", log())))]
@@ -287,6 +439,31 @@ class Tests:
         time.sleep(1)
         self.d.sharing(True)
         wait("the marked text gone", lambda: self.d.copied() is None)
+
+    def secret(self, text):
+        """A password manager of this computer: a window that copies something marked as a secret."""
+        p = self.d.start("secret", sys.executable, "-c", SECRET, text)
+        wait("the password manager's text", lambda: self.d.allow() or self.d.copied() == text)
+        return p
+
+    def test_a_secret_stays_here(self):
+        """Also when the program it is from ends: GNOME then offers a copy without the mark."""
+        p, out = self.connected()
+        mock, v, log = self.viewer()
+        try:
+            wait("the session", lambda: "clipboard sync negotiated" in log(), 20)
+            s = self.secret("hunter2")
+            time.sleep(1)
+            self.end(s)
+            wait("GNOME's copy", lambda: self.d.copied() == "hunter2")
+            time.sleep(1.5)
+            self.d.copy("ordinary")
+            wait("ordinary text", lambda: '"ordinary"' in out())
+            assert "hunter2" not in out(), out()
+            self.end(p)
+        finally:
+            self.end(mock)
+            self.end(v)
 
     def viewer(self, *more):
         """Glide's own viewer, and a computer that it controls: returns that, the viewer and the computer's log."""

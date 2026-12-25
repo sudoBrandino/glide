@@ -21,13 +21,13 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `$XDG_RUNTIME_DIR/glide`; with GLIDE_CONFIG_DIR that folder, so that a second configuration
 /// stays apart.
-fn folder() -> Result<PathBuf, String> {
+pub fn folder() -> Result<PathBuf, String> {
     let var = |n| std::env::var_os(n).filter(|d| !d.is_empty()).map(PathBuf::from);
     var("GLIDE_CONFIG_DIR").or_else(|| var("XDG_RUNTIME_DIR").map(|d| d.join("glide"))).ok_or_else(|| "XDG_RUNTIME_DIR is not set".into())
 }
 
 /// The user and process at the other end.
-fn peer(s: &UnixStream) -> Result<libc::ucred, String> {
+pub fn peer(s: &UnixStream) -> Result<libc::ucred, String> {
     let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: an open socket, and a place of `len` bytes for the answer.

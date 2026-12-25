@@ -4,6 +4,7 @@ use dbus::arg::{AppendAll, PropMap, ReadAll, RefArg, Variant};
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use dbus::blocking::SyncConnection;
 use dbus::channel::{BusType, Channel, Sender};
+use dbus::message::MatchRule;
 use dbus::{Message, Path};
 use std::os::fd::BorrowedFd;
 use std::time::Duration;
@@ -60,6 +61,24 @@ impl Bus {
     /// The description of an object: which interfaces and methods it has.
     pub fn describe(&self, to: &str, path: &str) -> Result<String, String> {
         self.call::<(String,)>(to, path, "org.freedesktop.DBus.Introspectable", "Introspect", ()).map(|r| r.0)
+    }
+
+    /// Calls `f` with every `signal` that the program behind the name `from` sends. Any program can send a
+    /// signal that looks the same, even one in a sandbox. The bus passes on only those of `from`, except
+    /// for those addressed to this connection: their sender is looked at here.
+    pub fn on<A: ReadAll + 'static>(&self, from: &str, path: Option<&str>, interface: &str, signal: &str, mut f: impl FnMut(A, &Message) + Send + Sync + 'static) -> Result<(), String> {
+        let owner = self.call::<(String,)>("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", (from,)).ok().map(|o| o.0);
+        let mut rule = MatchRule::new_signal(interface, signal).with_sender(from);
+        if let Some(p) = path {
+            rule = rule.with_path(Path::new(p)?);
+        }
+        let told = move |args: A, _: &SyncConnection, m: &Message| {
+            if m.destination().is_none() || m.sender().is_some_and(|s| owner.as_deref() == Some(&*s)) {
+                f(args, m);
+            }
+            true
+        };
+        self.0.add_match(rule.static_clone(), told).map(|_| ()).map_err(text)
     }
 
     /// Reads signals that have come in and hands them to their matches, without waiting.

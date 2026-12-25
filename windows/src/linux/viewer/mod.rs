@@ -258,9 +258,14 @@ struct Beside {
     pads: Option<Arc<pads::Running>>,
 }
 
-/// This computer's clipboard. Where only the window with the keyboard may see it, through the window.
+/// This computer's clipboard. Where only the window with the keyboard may see it, through the window. Not on
+/// Hyprland and KDE, which show it to every program: there the window wouldn't notice what was copied while
+/// the computer was locked.
 fn open_clipboard(window: &wayland_client::Connection) -> Result<Box<dyn Board>, String> {
-    clipboard::open().or_else(|_| Ok(Box::new(focused_clipboard::Focused::new(window)?)))
+    clipboard::open().or_else(|e| match crate::host::linux::shows_clipboard() {
+        true => Err(e),
+        false => Ok(Box::new(focused_clipboard::Focused::new(window)?) as _),
+    })
 }
 
 impl Extras for Beside {

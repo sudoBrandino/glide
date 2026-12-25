@@ -28,10 +28,12 @@ Consent stays where it is on Hyprland: the host is off until its user runs `glid
 paired with a code that is compared at both.
 
 - **GNOME** offers it on the session bus to every program of the user that isn't in a sandbox. While it is
-  used, GNOME shows its orange screen sharing sign in the top bar, whose menu can end it.
+  used, GNOME shows an orange button in the top bar that ends it ([below](#stopped-at-the-computer)).
 - **KDE** gives it only to programs whose launcher entry asks for it by name (`X-KDE-Wayland-Interfaces`) ✔.
-  So it needs Glide's package, with `dev.brandino.glide.desktop`. A Glide that was only built and copied
-  somewhere gets the portal.
+  So it needs Glide's package, with `dev.brandino.glide.desktop`. The entry has to name the program's whole path: with
+  `Exec=glide` KDE refused, also the host that systemd starts ✔. A Glide that was only built and copied
+  somewhere gets the portal. That is no protection from the user's own programs: each of them can install such an entry
+  for itself. KDE shows no sign while somebody is connected.
 
 Both are the desktops' own interfaces and can change with a new version. Then the portal takes over, with its
 question, and the log says why.
@@ -45,6 +47,17 @@ question, and the log says why.
   displays the pen isn't offered there, and the viewer sends a mouse.
 - **Controllers** are the kernel's on every desktop.
 
+## Stopped at the computer
+
+GNOME's button ends all screen sharing. Viewers connect again by themselves, so ending the session isn't enough: Glide
+then refuses everybody, with the answer of a paused host, which every viewer can show. A file in the user's runtime
+folder says so, `stopped` (`linux/stopped.rs`), so a restart of the host doesn't change it. It ends with
+**Allow again** in the notification, with `glide host on`, or when somebody signs in again.
+
+GNOME doesn't tell a program *why* its session ended. A lock, a dark screen and a changed display end it as well. So Glide
+keeps a second session without a picture for as long as the viewer's, which a changed display leaves alone. If that one
+ends although GNOME would start a new one, and neither the lock nor the screen saver was on, somebody pressed the button.
+
 ## Choosing at run time
 
 Once per session, by what the desktop offers and not by its name: the capture protocol → KDE's → GNOME's → the
@@ -56,6 +69,10 @@ Xorg” when you sign in."
 
 - **Pictures:** PipeWire, shared memory, 4 bytes a pixel. The same encoder as on Hyprland. Pictures that stay
   on the graphics card (dmabuf) come with the graphics card's encoder.
+- **The first picture on GNOME:** a stream that tells about the cursor begins without a picture, and on a still screen
+  none came until something changed ✔. After 150 ms Glide takes the first one from a second stream of the same
+  session, without a cursor, and ends that stream. Both end together when GNOME locks or somebody stops the sharing.
+- **A turned or resized display:** the capture starts again. GNOME's old stream would stand still without an end ✔.
 - **Cursor:** both desktops send its position and its picture beside the video, so the viewer draws it, without
   the picture's delay, from the first moment. None of the search that Hyprland needs.
 - **Displays:** names, sizes and scales come over Wayland as on Hyprland. The main display is the one the
@@ -75,8 +92,9 @@ Xorg” when you sign in."
   comes back by itself after somebody unlocked it.
 - While somebody is connected, Glide keeps GNOME from locking by itself: that would end the session in the
   middle. Afterwards the desktop's own time starts again ✔. "Afterwards" is when the session ends, when the host
-  dies, because GNOME drops the request with its D-Bus connection, or when nothing has come from the viewer for 30
-  seconds: a connection whose other end is gone can look alive for much longer. A lock by hand always works ✔.
+  dies, because GNOME drops the request with its D-Bus connection. A viewer from which nothing has come for 15 seconds
+  loses its session. A lock by hand always works ✔.
+- GNOME has no say in the sound, so Glide sends none while it is locked.
 - For a GNOME computer that has to be reached at any time, its owner turns off the automatic lock. The guide
   says so, and what that means for somebody who stands in front of it.
 - A sign-in screen belongs to the system, not to the user. Showing it needs a service with more rights. That is

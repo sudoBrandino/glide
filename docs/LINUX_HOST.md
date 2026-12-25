@@ -188,8 +188,8 @@ sudo install -Dm644 packaging/linux/dev.brandino.glide.desktop -t /usr/share/app
 
 **Fedora's own FFmpeg doesn't work with Glide yet:** its H.264 encoder wants the picture in another form.
 
-Then log out and in once. KDE lets a program show and control the screen only if its launcher entry, the last
-of those files, says so.
+Then log out and in once. KDE lets a program show and control the screen without a question only if its launcher
+entry, the last of those files, says so. The entry names `/usr/bin/glide`, so Glide has to be there.
 
 After that, [let other computers in](#let-other-computers-in) as on Omarchy.
 
@@ -201,8 +201,8 @@ After that, [let other computers in](#let-other-computers-in) as on Omarchy.
 | Fingers | yes | yes |
 | Pen, [once allowed](#game-controllers-touch-and-pen) | yes | with a single display; otherwise as a mouse |
 | Game controllers, once allowed | yes | yes |
-| Shows that somebody is connected | no | an orange sign in the top bar, whose menu can end it |
-| Locked | shown, and you can unlock it from the other computer | not shown: the connection stops until somebody unlocks it at the computer |
+| Shows that somebody is connected | no | an orange button in the top bar, which [stops Glide](#stop-it-at-the-computer) |
+| Locked | shown, and you can unlock it from the other computer | not shown, and no sound: it goes on when somebody unlocks it at the computer |
 | The screen went dark, without a lock | comes back when you connect | comes back when you connect |
 | Restarted, nobody signed in yet | can't be reached | can't be reached |
 
@@ -210,12 +210,30 @@ After that, [let other computers in](#let-other-computers-in) as on Omarchy.
 for sharing the screen, if it has one. When the first computer connects, somebody at this one has to choose the
 display and allow the control. Glide remembers the answer, also after a restart of the host, but the desktop can
 ask again, for example when a monitor was changed. The clipboard isn't shared there if the desktop keeps it from
-programs in the background. So that way isn't for a computer you reach while nobody is there.
+programs in the background. So that way isn't for a computer you reach while nobody is there. `glide host off`
+forgets the answer.
+
+### Stop it at the computer
+
+On GNOME, the orange button in the top bar (**Stop Screen Sharing**) ends the connection. After that nobody can connect,
+because the other computer would otherwise be back a few seconds later. It says that this one is paused. Allow it
+again in one of these ways:
+
+- with **Allow again** in the notification that Glide shows,
+- with `glide host on` in a terminal, or
+- by signing out and in again.
+
+`glide host` says when Glide is stopped. A lock, a dark screen or a changed monitor doesn't stop it.
+
+**From the other computer, leave that button alone:** it shuts you out, and only somebody at this computer can let you
+in again.
+
+On KDE, end a connection with `glide host off`.
 
 ### A GNOME computer that you reach while nobody is there
 
 GNOME shares nothing while it is locked. Glide keeps it from locking by itself while you are connected, but not
-in between: that ends with the connection, and half a minute after the other computer fell silent. You can still
+in between: that ends with the connection, and 15 seconds after the other computer fell silent. You can still
 lock it by hand at any time. So turn off **Settings → Privacy & Security → Screen Lock → Automatic Screen Lock**.
 
 After a restart, somebody has to sign in first, on every desktop. To avoid that, turn on **Automatic Login** in
@@ -227,12 +245,15 @@ accounts. Do this only where you trust everybody who can reach it. Glide never c
 
 ### Controlling another computer from GNOME or KDE
 
-It works as [above](#control-another-computer), with two differences on GNOME:
+It works as [above](#control-another-computer), with three differences on GNOME:
 
 - The first time, GNOME asks whether Glide may take over shortcuts. Allow it, so that the Super key and
   Alt+Tab go to the other computer. **Super+Esc** gives them back to GNOME.
 - What was copied on one computer can be pasted on the other as soon as Glide's window is active again: GNOME
   shows its clipboard only to the active window.
+- If a password manager on this computer ends right after you copied a password, GNOME keeps the text but not the
+  mark that it is a secret, and Glide sends it like any other text once its window is active. So leave the password
+  manager open, or turn **Clipboard sync** off.
 
 ## Update
 

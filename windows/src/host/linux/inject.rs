@@ -366,7 +366,6 @@ impl InputSink for Injector {
 
     /// Programs repeat a held key until they are told that it was released.
     fn viewer_silent(&mut self) {
-        self.active.silent(Instant::now());
         let keys = self.held.typing();
         if !keys.is_empty() {
             log(&format!("input: nothing from the viewer for {} s; releasing {}", VIEWER_SILENT.as_secs(), describe(&keys)));

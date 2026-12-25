@@ -66,6 +66,8 @@ impl Drop for Frame {
 struct Scaler {
     ctx: *mut ff::SwsContext,
     in_h: u32,
+    /// A row's bytes.
+    row: usize,
 }
 
 impl Scaler {
@@ -94,12 +96,12 @@ impl Scaler {
             let bt709 = ff::sws_getCoefficients(ff::SWS_CS_ITU709 as c_int);
             // Source: full range; result: limited.
             ff::sws_setColorspaceDetails(ctx, bt709, 1, bt709, 0, 0, 1 << 16, 1 << 16);
-            Ok(Scaler { ctx, in_h: ih })
+            Ok(Scaler { ctx, in_h: ih, row: iw as usize * 4 })
         }
     }
 
     fn convert(&mut self, pixels: &[u8], stride: usize, out: &Frame) -> Result<(), String> {
-        assert!(pixels.len() >= stride * self.in_h as usize);
+        assert!(stride >= self.row && pixels.len() >= stride * self.in_h as usize);
         let (src, strides) = ([pixels.as_ptr(), null(), null(), null()], [stride as c_int, 0, 0, 0]);
         // SAFETY: the source covers `in_h` rows (above) and `out` was allocated for the size the
         // context was made for; made writable first, as the encoder may still hold the last one.
