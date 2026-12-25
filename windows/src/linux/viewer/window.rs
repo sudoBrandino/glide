@@ -325,6 +325,13 @@ impl Window {
         Ok(Window { q, st, shm, presentation, toplevel, surface, seat, inhibit, inhibitor: None, cursor_surface, cursor_view, cursor_pictures: [None, None], menu: [None, None], question: [None, None], _black: black })
     }
 
+    /// Takes it off the screen. Its connection stays: the thread that draws may still use it.
+    pub fn close(&self) {
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        let _ = self.st.stage.lock().unwrap().conn.flush();
+    }
+
     pub fn stage(&self) -> Arc<Mutex<Stage>> {
         self.st.stage.clone()
     }

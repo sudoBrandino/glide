@@ -39,7 +39,7 @@ use crate::util::{letterbox, now_us, present_rect};
 use crate::view_size;
 use crate::viewer::session::{
     hello_for, hello_name, run_connection, session_thread, set_status, short_error, sk_usable, start_input_thread, usb_usable, Event, Extras,
-    ManagedRun, Platform, RenderCmd, Session, Shared, SkSetup, Sound, Start, FINISH_LIMIT,
+    ManagedRun, Platform, RenderCmd, Session, Shared, SkSetup, Sound, Start, DRAWING_LIMIT, FINISH_LIMIT,
 };
 pub use crate::viewer::session::{Connector, Target};
 use crate::viewer::pads;
@@ -951,6 +951,13 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
     // GLIDE_LOSE_DEVICE=N (test hook): acts N times as if the graphics device were lost, every 60 pictures.
     let mut lose: u32 = crate::util::test_hook("GLIDE_LOSE_DEVICE").and_then(|n| n.parse().ok()).unwrap_or(0);
     let mut seen = 0u32;
+    // GLIDE_STUCK_DRAWING=1 (test hook): from here on a graphics driver that never answers.
+    if crate::util::test_hook("GLIDE_STUCK_DRAWING").is_some() {
+        crate::viewer_log!("test hook: drawing stands still for good");
+        loop {
+            std::thread::park();
+        }
+    }
     let finish = |renderer: &Renderer| {
         if let Some(p) = &dump {
             match renderer.dump_bmp(p) {
@@ -4307,7 +4314,9 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     if let Some(a) = &audio {
         a.shutdown();
     }
-    let _ = rt.join();
+    if !crate::util::join_within(rt, DRAWING_LIMIT) {
+        crate::viewer_log!("the graphics driver doesn't answer: closing without it");
+    }
     // The process ends right after this. Without waiting, the log lacked how the session ended.
     shared.finish_work(FINISH_LIMIT);
     if shared.latency_test.load(Ordering::Relaxed) {

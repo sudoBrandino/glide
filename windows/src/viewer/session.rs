@@ -50,6 +50,10 @@ pub(crate) type AtWork = Arc<()>;
 /// How long the program waits for that when it ends. Longer than it takes on a working connection.
 pub(crate) const FINISH_LIMIT: Duration = Duration::from_secs(1);
 
+/// How long a closed window waits for the thread that draws. It is usually done at once; a graphics driver
+/// that stands still must not keep the program alive.
+pub(crate) const DRAWING_LIMIT: Duration = Duration::from_secs(3);
+
 /// One managed session (Glide Cloud), ready to run. Returns true on quit.
 pub(crate) type ManagedRun = Box<dyn FnOnce(&Session) -> bool + Send>;
 
