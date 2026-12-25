@@ -217,7 +217,14 @@ impl Platform for Linux {
     fn clipboard(&self, sync: crate::host::clipboard::ClipSync) -> Result<Option<clipboard::Clipboard>, String> {
         match self.way {
             // Not while GNOME is locked or blank.
-            Ok(Way::Gnome) => clipboard::Clipboard::start_on(sync, Box::new(|| Ok(Box::new(gnome_clipboard::Shell::new()?))), true),
+            Ok(Way::Gnome) => {
+                let link = self.gnome.clone();
+                let open = move || {
+                    link.guarded()?;
+                    Ok(Box::new(gnome_clipboard::Shell::new()?) as _)
+                };
+                clipboard::Clipboard::start_on(sync, Box::new(open), true)
+            }
             _ => clipboard::Clipboard::start(sync),
         }
         .map(Some)

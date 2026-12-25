@@ -93,7 +93,12 @@ impl Session {
         let ended = Arc::new(AtomicBool::new(false));
         let e = ended.clone();
         a.bus.on(NAME, Some(&path), SESSION, "Closed", move |(): (), _| e.store(true, Ordering::SeqCst))?;
-        Ok(Session { bus: a.bus, path, node, size, at, ended, displays: displays(), saw: lock::Saw::new() })
+        let saw = lock::Saw::new();
+        a.bus.read()?;
+        if !ended.load(Ordering::SeqCst) {
+            saw.iter().for_each(lock::Saw::begin);
+        }
+        Ok(Session { bus: a.bus, path, node, size, at, ended, displays: displays(), saw })
     }
 
     /// The desktop ended it, and not because it locked, went dark or got other displays: somebody at this

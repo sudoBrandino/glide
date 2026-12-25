@@ -214,7 +214,11 @@ impl Guard {
         let e = ended.clone();
         bus.on(REMOTE, Some(&path), REMOTE_SESSION, "Closed", move |(): (), _| e.store(true, Ordering::SeqCst))?;
         bus.call::<()>(REMOTE, &path, REMOTE_SESSION, "Start", ())?;
-        Ok(Guard { bus, path, ended, saw: Saw::new() })
+        let g = Guard { bus, path, ended, saw: Saw::new() };
+        if g.runs() {
+            g.saw.iter().for_each(Saw::begin);
+        }
+        Ok(g)
     }
 
     fn runs(&self) -> bool {
@@ -273,6 +277,14 @@ impl Link {
             *g = Some(Guard::new()?);
         }
         Ok(())
+    }
+
+    /// Before anything else is shared, which shows the button too. Err = also until `check` has seen why the
+    /// last guard ended.
+    pub fn guarded(&self) -> Result<(), String> {
+        self.guard()?;
+        let g = self.1.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.as_ref().is_some_and(Guard::runs) { Ok(()) } else { Err("GNOME ended the screen sharing".into()) }
     }
 
     /// For the `Injector`. An empty error = not yet.

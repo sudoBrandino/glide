@@ -210,6 +210,12 @@ impl Saw {
         let on = s.on;
         !heard || std::mem::replace(&mut s.was_on, on)
     }
+
+    /// For a sharing that has just begun, so it isn't locked: GNOME still says so while its lock screen
+    /// slides away.
+    pub fn begin(&self) {
+        held(&self.0.said).was_on = false;
+    }
 }
 
 fn stay_awake() -> Result<Bus, String> {

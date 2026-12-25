@@ -240,6 +240,8 @@ again in one of these ways:
 - with `glide host on` in a terminal, or
 - by signing out and in again.
 
+After a restart of the computer it is allowed again too, also with automatic sign-in.
+
 `glide host` says when Glide is stopped. A lock, a dark screen or a changed monitor doesn't stop it.
 
 **From the other computer, leave that button alone:** it shuts you out, and only somebody at this computer can let you

@@ -318,6 +318,22 @@ class Tests:
                 os.remove(f"{self.d.dir}/host/stopped")
             self.d.keyboard()
 
+    def test_stop_right_after_unlocking(self):
+        """GNOME shares again at once, but says that it is locked until its lock screen has gone."""
+        self.d.locked = True
+        p, out = self.connected()
+        time.sleep(1)
+        self.d.lock(False)
+        self.d.eval("Main.panel.statusArea.screenSharing._stopSharing()")
+        try:
+            wait("the stop", self.stopped)
+            assert self.refused()
+            self.end(p)
+        finally:
+            if self.stopped():
+                os.remove(f"{self.d.dir}/host/stopped")
+            self.d.keyboard()
+
     def test_only_the_button_stops_it(self):
         """Not a screen that is dark or locked, or a display that changes."""
         p, out = self.connected()
