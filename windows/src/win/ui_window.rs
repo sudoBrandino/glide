@@ -276,9 +276,10 @@ impl Host<'_> {
         unsafe {
             match msg {
                 WM_PAINT => {
-                    self.frame(h);
                     let mut ps = PAINTSTRUCT::default();
+                    // First: it drops a wish for another frame, and the frame may have one.
                     let dc = BeginPaint(h, &mut ps);
+                    self.frame(h);
                     // Only what Windows lost; what changed is there already.
                     self.show(dc, &[area(&ps.rcPaint)]);
                     let _ = EndPaint(h, &ps);
@@ -1184,6 +1185,18 @@ mod tests {
             self.post(WM_KEYDOWN, k.0 as usize, 0);
             self.post(WM_KEYUP, k.0 as usize, 0);
         }
+        /// How bright the window's bottom left corner is, as it is on the screen.
+        fn corner(self) -> u32 {
+            unsafe {
+                let h = HWND(self.0 as *mut _);
+                let mut r = RECT::default();
+                let _ = GetClientRect(h, &mut r);
+                let dc = GetDC(Some(h));
+                let c = GetPixel(dc, 3, r.bottom - 4).0;
+                ReleaseDC(Some(h), dc);
+                c.to_le_bytes()[..3].iter().map(|v| *v as u32).sum()
+            }
+        }
         fn at(x: i32, y: i32) -> isize {
             ((y as isize) << 16) | x as isize
         }
@@ -1261,22 +1274,41 @@ mod tests {
         assert!(chosen.len() > 1 && chosen[1..].iter().all(|a| matches!(a, Action::Connect { .. })), "{chosen:?}");
     }
 
-    /// A screen reader's press, with no key or mouse after it: the form it opens is drawn too.
+    /// A screen reader's press, with no key or mouse after it: the window itself shows the form it opens, also
+    /// while another program is in front and nothing has been drawn for a while.
     #[test]
     fn a_screen_reader_presses_a_button() {
+        static SHOWN: AtomicUsize = AtomicUsize::new(0);
         let _screen = screen();
-        let t = open(None, 5, |d| {
-            d.rest(1000);
-            d.post(WM_PAGE, 0, 0);
-            let add = egui::Id::NULL.with(("computers", "add"));
-            let press = ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: add.accesskit_id(), data: None };
-            assert!(crate::win::uimsg::post(d.0, WM_ACCESS, press));
-            d.rest(1000);
-            d.post(WM_PAGE, 0, 0);
-        });
-        // One for the first message, one for the press, one that measures the form, and the form.
-        let frames = t.phases.borrow()[1].len();
-        assert!(frames >= 4, "{frames}");
+        SHOWN.store(0, Ordering::SeqCst);
+        for behind in [false, true] {
+            let t = open(None, 5, move |d| {
+                d.rest(1000);
+                let other = behind.then(|| unsafe {
+                    let other = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("In front"), WS_POPUP | WS_VISIBLE, 0, 0, 200, 200, None, None, None, None);
+                    other.inspect(|o| _ = SetForegroundWindow(*o))
+                });
+                d.rest(if behind { 3000 } else { 0 });
+                let in_front = unsafe { GetForegroundWindow() } == HWND(d.0 as *mut _);
+                let before = d.corner();
+                let add = egui::Id::NULL.with(("computers", "add"));
+                crate::win::uimsg::post(d.0, WM_ACCESS, ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: add.accesskit_id(), data: None });
+                // What is behind the form gets darker with it.
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_secs(20) {
+                    if d.corner() * 10 < before * 8 && !(behind && in_front) {
+                        SHOWN.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    d.rest(20);
+                }
+                if let Some(Ok(o)) = other {
+                    let _ = unsafe { DestroyWindow(o) };
+                }
+            });
+            assert!(t.view.borrow().adding(), "it was pressed (behind another: {behind})");
+            assert_eq!(SHOWN.load(Ordering::SeqCst), behind as usize + 1, "the form is on the screen (behind another: {behind})");
+        }
     }
 
     /// Nothing is drawn while nothing happens.

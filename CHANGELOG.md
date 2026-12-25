@@ -228,6 +228,8 @@ A test version of 1.0.0, not for everyday use. 0.9.8 was never published; its ch
 - Mac: a computer's name that can't be found is said so, instead of advice about the port and the firewall.
 - Mac: the pairing code is as large where you connect from as on the Mac that is controlled.
 - Mac: *Files → Show Received Files* is there also when only the other computer's folders can be opened.
+- Windows: a question or a form that a screen reader's press opens in Glide's window appears at once. Before, it stayed
+  invisible until the mouse was moved or a key pressed.
 - Windows: when the display can't be captured, the log and the viewer no longer always blame the secure desktop. They
   name it only when that is the reason.
 - Windows and Linux viewers: the computer you control always learns at once how large your screen is. Sometimes that got
