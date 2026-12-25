@@ -805,19 +805,30 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
 struct Slots {
     total: usize,
     per_key: std::collections::HashMap<IpAddr, usize>,
+    /// From this computer itself.
+    own: usize,
 }
 
 /// One of the `MAX_PREAUTH_CONNECTIONS` handshake slots (at most `MAX_PREAUTH_PER_ADDRESS` per
-/// address); given back when dropped (also on unwind).
+/// address); given back when dropped (also on unwind). This computer has its own ones (`own`): however
+/// many strangers hold a slot, Glide can still find out whether it answers (`update::proof`).
 struct PreauthSlot {
     slots: Arc<Mutex<Slots>>,
-    key: IpAddr,
+    /// None: this computer's own.
+    key: Option<IpAddr>,
 }
 
 impl PreauthSlot {
-    fn take(slots: &Arc<Mutex<Slots>>, peer: IpAddr) -> Result<PreauthSlot, &'static str> {
+    fn take(slots: &Arc<Mutex<Slots>>, peer: IpAddr, own: bool) -> Result<PreauthSlot, &'static str> {
         let key = backoff_key(peer);
         let mut g = slots.lock().unwrap_or_else(|e| e.into_inner());
+        if own {
+            if g.own >= MAX_PREAUTH_PER_ADDRESS {
+                return Err("too many handshakes from this address");
+            }
+            g.own += 1;
+            return Ok(PreauthSlot { slots: slots.clone(), key: None });
+        }
         if g.total >= MAX_PREAUTH_CONNECTIONS {
             return Err("too many handshakes in progress");
         }
@@ -827,18 +838,27 @@ impl PreauthSlot {
         }
         *n += 1;
         g.total += 1;
-        Ok(PreauthSlot { slots: slots.clone(), key })
+        Ok(PreauthSlot { slots: slots.clone(), key: Some(key) })
     }
+}
+
+/// `peer` is this computer: nobody else can have the address the connection came in at.
+fn is_own(stream: &TcpStream, peer: IpAddr) -> bool {
+    peer.is_loopback() || stream.local_addr().is_ok_and(|a| canonical(a.ip()) == peer)
 }
 
 impl Drop for PreauthSlot {
     fn drop(&mut self) {
         let mut g = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(key) = self.key else {
+            g.own -= 1;
+            return;
+        };
         g.total -= 1;
-        if let Some(n) = g.per_key.get_mut(&self.key) {
+        if let Some(n) = g.per_key.get_mut(&key) {
             *n -= 1;
             if *n == 0 {
-                g.per_key.remove(&self.key);
+                g.per_key.remove(&key);
             }
         }
     }
@@ -961,7 +981,7 @@ pub fn serve_until(
             }
             continue;
         }
-        let slot = match PreauthSlot::take(&slots, peer) {
+        let slot = match PreauthSlot::take(&slots, peer, is_own(&stream, peer)) {
             Ok(s) => s,
             Err(why) => {
                 log_preauth(&ctx, peer, &format!("{peer}: {why}; closing"));
@@ -1649,45 +1669,64 @@ mod tests {
     fn preauth_slots_link_local_per_address() {
         let slots = Arc::new(Mutex::new(Slots::default()));
         let a: IpAddr = "fe80::1".parse().unwrap();
-        let held: Vec<PreauthSlot> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| PreauthSlot::take(&slots, a).unwrap()).collect();
-        assert!(PreauthSlot::take(&slots, a).is_err());
-        let neighbour = PreauthSlot::take(&slots, "fe80::2".parse().unwrap());
+        let held: Vec<PreauthSlot> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| PreauthSlot::take(&slots, a, false).unwrap()).collect();
+        assert!(PreauthSlot::take(&slots, a, false).is_err());
+        let neighbour = PreauthSlot::take(&slots, "fe80::2".parse().unwrap(), false);
         assert!(neighbour.is_ok(), "a neighbour on the link still gets a slot");
         drop((held, neighbour));
         assert_eq!(slots.lock().unwrap().total, 0);
+    }
+
+    /// Strangers that hold every slot don't keep this computer from finding out whether it answers.
+    #[test]
+    fn preauth_slots_of_this_computer() {
+        let slots = Arc::new(Mutex::new(Slots::default()));
+        let held: Vec<PreauthSlot> = (0..MAX_PREAUTH_CONNECTIONS as u8).map(|n| PreauthSlot::take(&slots, IpAddr::from([10, 0, n, 1]), false).unwrap()).collect();
+        assert!(PreauthSlot::take(&slots, IpAddr::from([10, 0, 99, 1]), false).is_err());
+        let here = IpAddr::from([10, 0, 0, 7]);
+        let own: Vec<PreauthSlot> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| PreauthSlot::take(&slots, here, true).unwrap()).collect();
+        assert!(PreauthSlot::take(&slots, here, true).is_err(), "but not without end");
+        drop((held, own));
+        let g = slots.lock().unwrap();
+        assert_eq!((g.total, g.own, g.per_key.len()), (0, 0, 0));
+        drop(g);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, a) = l.accept().unwrap();
+        assert!(is_own(&s, a.ip()) && !is_own(&s, IpAddr::from([10, 0, 0, 1])));
     }
 
     #[test]
     fn preauth_slots_total_and_per_address() {
         let slots = Arc::new(Mutex::new(Slots::default()));
         let a = IpAddr::from([10, 0, 0, 1]);
-        let mut held: Vec<PreauthSlot> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| PreauthSlot::take(&slots, a).unwrap()).collect();
-        assert_eq!(PreauthSlot::take(&slots, a).err(), Some("too many handshakes from this address"));
+        let mut held: Vec<PreauthSlot> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| PreauthSlot::take(&slots, a, false).unwrap()).collect();
+        assert_eq!(PreauthSlot::take(&slots, a, false).err(), Some("too many handshakes from this address"));
         // IPv4-mapped is the same address; an IPv6 /64 is one address.
         let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
-        assert!(PreauthSlot::take(&slots, mapped).is_err());
+        assert!(PreauthSlot::take(&slots, mapped, false).is_err());
         let v6: Vec<IpAddr> = ["2001:db8::1", "2001:db8::2:3", "2001:db8::ffff", "2001:db8::4", "2001:db8::5"].iter().map(|s| s.parse().unwrap()).collect();
         for ip in &v6[..4] {
-            held.push(PreauthSlot::take(&slots, *ip).unwrap());
+            held.push(PreauthSlot::take(&slots, *ip, false).unwrap());
         }
-        assert!(PreauthSlot::take(&slots, v6[4]).is_err(), "one /64");
+        assert!(PreauthSlot::take(&slots, v6[4], false).is_err(), "one /64");
         // Tailscale IPv6 (fd7a:115c:a1e0::/48): every tailnet node is in one /64, so slots are per
         // address there (one busy node can't take its peers' slots).
         let ts: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
         for _ in 0..MAX_PREAUTH_PER_ADDRESS {
-            held.push(PreauthSlot::take(&slots, ts).unwrap());
+            held.push(PreauthSlot::take(&slots, ts, false).unwrap());
         }
-        assert!(PreauthSlot::take(&slots, ts).is_err());
-        held.push(PreauthSlot::take(&slots, "fd7a:115c:a1e0::2".parse().unwrap()).expect("another tailnet node"));
+        assert!(PreauthSlot::take(&slots, ts, false).is_err());
+        held.push(PreauthSlot::take(&slots, "fd7a:115c:a1e0::2".parse().unwrap(), false).expect("another tailnet node"));
         // Fill the rest from distinct addresses.
         let mut i = 2u8;
         while held.len() < MAX_PREAUTH_CONNECTIONS {
-            held.push(PreauthSlot::take(&slots, IpAddr::from([10, 0, 0, i])).unwrap());
+            held.push(PreauthSlot::take(&slots, IpAddr::from([10, 0, 0, i]), false).unwrap());
             i += 1;
         }
-        assert_eq!(PreauthSlot::take(&slots, IpAddr::from([10, 0, 1, 1])).err(), Some("too many handshakes in progress"));
+        assert_eq!(PreauthSlot::take(&slots, IpAddr::from([10, 0, 1, 1]), false).err(), Some("too many handshakes in progress"));
         held.pop();
-        assert!(PreauthSlot::take(&slots, IpAddr::from([10, 0, 1, 1])).is_ok());
+        assert!(PreauthSlot::take(&slots, IpAddr::from([10, 0, 1, 1]), false).is_ok());
         held.clear();
         let g = slots.lock().unwrap();
         assert_eq!(g.total, 0);

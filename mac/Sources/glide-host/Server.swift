@@ -65,6 +65,7 @@ final class Server: @unchecked Sendable {
     private var tailscaleProbed = false
     /// The address the listener is bound to in tailscale-only mode (nil: all addresses).
     private var listenerBindIP: String?
+    var listensOnlyOn: String? { lock.withLock { listenerBindIP } }
     /// The PC's substituted Tailscale address failed before authenticating: dial only the
     /// configured address until the target changes.
     private var skipTailscaleSubstitute = false

@@ -206,6 +206,7 @@ ever; CLI flags that print keep working by attaching to the parent console with
 | `Glide.exe` (**app**) | Start menu, HKCU Run (`--background`) when the switch is on | Main window, Settings, onboarding, tray icon, pairing prompts, firewall check. Single instance per user session (named mutex); a second launch brings the window forward. | Until Quit, or until the last window closes with the switch off |
 | `Glide.exe --host-agent` | The app, when the switch is on | Today's `glide-host` core: listener on 7421, Noise responder, DXGI capture, MF encode, `SendInput`, Glide Cloud host hub. **No window, no tray, no dialogs.** | Until the switch is turned off or the user signs out. Restarted by the app if it exits (backoff 1 s → 60 s) |
 | `Glide.exe --session <id>` | The app, on Connect | Today's viewer session: one connection, its window, D3D11/MF decode, input, clipboard, files, audio. | Until the session window closes |
+| `Glide.exe --finish-update` | The app, when an update is ready; from a copy in `.update\run` | Exchanges the files, starts the new version, checks it, and goes back if it doesn't run ([UPDATES.md](UPDATES.md)). | A minute at most |
 
 App ↔ agent and app ↔ session talk over a per-user named pipe
 (`\\.\pipe\glide-<user SID>`, ACL: current user only, `PIPE_REJECT_REMOTE_CLIENTS`), carrying

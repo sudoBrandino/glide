@@ -116,6 +116,8 @@ pub enum Action {
     AwayServer(crate::protocol::AwayServer),
     /// Every display at once (§13); only from a viewer that got `StreamCaps`, otherwise it is ignored.
     Stream(StreamAction),
+    /// Update this computer's Glide (§3.11). Never in a managed session.
+    UpdateHost,
     /// Valid but unused here (not negotiated or not implemented); logged at most once per type.
     Ignore(&'static str),
 }
@@ -205,6 +207,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::SetDisplayPreference { mode } if super::fit::is_pref(mode) => Action::DisplayPreference(mode),
         ClientMsg::SetDisplayPreference { .. } => Action::Ignore("SetDisplayPreference with an unknown value"),
         ClientMsg::SelectDisplay { display_id } => Action::SelectDisplay(display_id),
+        ClientMsg::UpdateHost => Action::UpdateHost,
         ClientMsg::Sk(_) => Action::Ignore("security keys (this host offers none, PROTOCOL.md §7.7)"),
         ClientMsg::Touch(contacts) => Action::Input(InputEvent::Touch(contacts)),
         ClientMsg::Pen(p) => Action::Input(InputEvent::Pen(p)),
@@ -234,6 +237,7 @@ pub fn dispatch_permitted(pt: &[u8], perms: Option<&crate::cloud::Permissions>) 
                 Some(MSG_SET_DISPLAY_PREFERENCE) => "SetDisplayPreference (view-only session)",
                 Some(MSG_POWER_COMMAND | MSG_PRIVACY_SWITCH) => "power commands (view-only session)",
                 Some(MSG_PAD_CAPS..=MSG_PAD_RESULT) => "game controllers (view-only session)",
+                Some(MSG_UPDATE_HOST) => "UpdateHost (managed session)",
                 Some(MSG_AUDIO_ENABLE) => "AudioEnable (no audio in this session)",
                 Some(crate::audio::wire::MSG_AUDIO_CODEC) => "AudioCodec (no audio in this session)",
                 Some(crate::audio::wire::MSG_MIC_CONFIG..=crate::audio::wire::MSG_MIC_STATE) => "microphone (not allowed in this session)",
@@ -474,6 +478,11 @@ impl SessionSlot {
         }
     }
 
+    /// Files are copied on a connection that is only for them.
+    pub fn copies_files(&self) -> bool {
+        self.state.lock().unwrap().files.iter().any(|f| (f.moving)())
+    }
+
     /// Who has the files here open, without the screen.
     pub fn files_open(&self) -> Vec<(u64, String)> {
         self.state.lock().unwrap().files.iter().filter(|f| !f.stop.load(Ordering::SeqCst)).filter_map(|f| Some((f.id, f.name.clone()?))).collect()
@@ -640,6 +649,10 @@ mod tests {
         let view = Permissions { control: false, clipboard: Direction::Both, files: Direction::Both, audio: true, ..Default::default() };
         let key = ClientMsg::Key { hid_usage: 4, down: true }.encode();
         assert_eq!(dispatch_permitted(&key, Some(&view)), Ok(Action::Ignore("input (view-only session)")));
+        for p in [&view, &crate::cloud::Permissions { control: true, ..view }] {
+            assert_eq!(dispatch_permitted(&ClientMsg::UpdateHost.encode(), Some(p)), Ok(Action::Ignore("UpdateHost (managed session)")));
+        }
+        assert_eq!(dispatch_permitted(&ClientMsg::UpdateHost.encode(), None), Ok(Action::UpdateHost));
         assert_eq!(dispatch_permitted(&key, None), Ok(Action::Input(InputEvent::Key { usage: 4, down: true })));
         let full = Permissions { control: true, ..view };
         assert_eq!(dispatch_permitted(&key, Some(&full)), Ok(Action::Input(InputEvent::Key { usage: 4, down: true })));
@@ -890,9 +903,9 @@ mod tests {
         slot.leave(2);
         let copies = Arc::new(AtomicBool::new(true));
         slot.files_moving(12, Box::new({ let c = copies.clone(); move || c.load(Ordering::SeqCst) }));
-        assert!(slot.busy() && !slot.reserve_managed() && on(&files[2]) && on(&files[3]));
+        assert!(slot.busy() && slot.copies_files() && !slot.reserve_managed() && on(&files[2]) && on(&files[3]));
         copies.store(false, Ordering::SeqCst);
-        assert!(!slot.busy() && on(&files[2]), "asking ends nothing");
+        assert!(!slot.busy() && !slot.copies_files() && on(&files[2]), "asking ends nothing");
         assert!(slot.reserve_managed() && !on(&files[2]) && !on(&files[3]));
         assert_eq!((slot.was_ended(12), slot.was_ended(11)), (Some(ENDED_BY_MANAGED), Some(ENDED_BY_PERSON)));
         for id in [11, 12, 13, 30] {

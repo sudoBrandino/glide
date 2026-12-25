@@ -103,6 +103,7 @@ pub fn show_at(owner: Option<HWND>, place: Place) {
     let default_dir = super::files::default_download_dir().display().to_string();
     let config_path = store.path();
     let facts = Facts {
+        updates: host.is_some().then(super::update::card),
         host: host.as_ref().map(|h| h.facts()),
         signin,
         has444: found.sharp(),
@@ -248,12 +249,13 @@ impl Window {
                 v.say(text, problem);
             }
         }
-        let (facts, signin) = (host.facts(), signin(true));
+        let (facts, signin, updates) = (host.facts(), signin(true), Some(super::update::card()));
         // Drawing it? The next tick is soon.
         let Ok(mut v) = self.view.try_borrow_mut() else { return };
-        let same = v.facts.host.as_ref() == Some(&facts) && v.facts.signin == signin;
+        let same = v.facts.host.as_ref() == Some(&facts) && v.facts.signin == signin && v.facts.updates == updates;
         if !same {
             v.facts.host = Some(facts);
+            v.facts.updates = updates;
             self.saved.borrow_mut().autostart = signin.on;
             v.set_signin(signin);
             drop(v);
@@ -301,6 +303,7 @@ impl Window {
             Action::CopyAddress => self.copy(h, Action::CopyAddress, self.view.borrow().facts.host.as_ref().and_then(|x| x.address.clone())),
             Action::CopyKey => self.copy(h, Action::CopyKey, self.view.borrow().facts.host.as_ref().and_then(|x| x.key.clone())),
             Action::Close => ui_window::close(h),
+            Action::Update(what) => super::update::choose(what),
             Action::Allow(on) => self.host(|x| {
                 x.allow(on)?;
                 if on {

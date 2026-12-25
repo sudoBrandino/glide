@@ -96,6 +96,7 @@ import glide_noise as gn  # noqa: E402
 import glide_streams as gs  # noqa: E402
 import glide_udp as gu  # noqa: E402
 import glide_pads as gpads  # noqa: E402
+import glide_update  # noqa: E402
 T0 = time.monotonic_ns()
 
 
@@ -3846,6 +3847,8 @@ class Session:
             self.send_msg(bytes([0x02]) + struct.pack("<H", 2) + struct.pack("<H", len(host)) + host + self.config_body(st))
             if self.args.host_type != "none":  # none = a host before 0.9.6
                 self.send_msg(host_type(HOST_TYPES[self.args.host_type]))
+            if self.args.glide_version:
+                self.send_msg(glide_update.host_app(glide_update.HOW[self.args.updated_by], self.args.glide_version))
             if self.hybrid:
                 sharp = self.streams["hevc444"]
                 self.sharp_idrs = [au for au, k in sharp.aus if k]
@@ -4729,6 +4732,24 @@ class Session:
             self.send_display_list()
             self.send_msg(display_changed(self.streamed, REASON_RESTORED, back["id"]))
 
+    def on_update_host(self):
+        """§3.11: plays an update to --update-to; the next connection has the new version."""
+        a, tell = self.args, lambda *s: self.send_msg(glide_update.update_state(*s))
+        if a.updated_by != "itself":
+            log(f"{self.addr}: UpdateHost -> refused")
+            return tell(19, 0, "")
+        log(f"{self.addr}: UpdateHost -> {a.update_to or 'nothing newer'}")
+        tell(1, 0, "")
+        if not a.update_to:
+            return tell(4, 100, a.glide_version)
+        for percent in range(0, 101, 20):
+            tell(2, percent, a.update_to)
+            time.sleep(0.5)
+        tell(3, 100, a.update_to)
+        time.sleep(0.5)
+        a.glide_version, a.update_to = a.update_to, None
+        self.sock.shutdown(socket.SHUT_RDWR)
+
     def input_loop(self):
         def input_ok(vals, limit):
             # PROTOCOL.md §3: NaN/inf, |coordinate| > 1000 or |wheel| > 10000 notches is malformed.
@@ -4829,6 +4850,8 @@ class Session:
                 self.on_udp_close(m)
             elif 0xE8 <= t <= 0xEF:
                 self.on_stream(m)
+            elif m == glide_update.UPDATE_HOST:
+                self.on_update_host()
             elif t == 0x20:
                 log(f"{self.addr}: RequestKeyframe -> restarting stream at first keyframe")
                 self.restart.set()
@@ -5001,6 +5024,9 @@ def main():
     ap.add_argument("--name", default="mock-host")
     ap.add_argument("--host-type", choices=[*HOST_TYPES, "none"], default="mac",
                     help="the computer to say this is (§3.8); none = say nothing, like a host before 0.9.6")
+    ap.add_argument("--glide-version", metavar="X.Y.Z", help="say this is the host's Glide (§3.11); without it, nothing, like an older host")
+    ap.add_argument("--updated-by", choices=[*glide_update.HOW], default="itself", help="who updates it there")
+    ap.add_argument("--update-to", metavar="X.Y.Z", help="what UpdateHost installs, played; without it, nothing newer is found")
     ap.add_argument("--hevc", default=os.path.join(HERE, "streams/hevc420_1440p.h265"))
     ap.add_argument("--hevc444", default=os.path.join(HERE, "streams/hevc444_1440p.h265"))
     ap.add_argument("--h264", default=os.path.join(HERE, "streams/h264_1440p.h264"))

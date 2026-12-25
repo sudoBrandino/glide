@@ -581,6 +581,7 @@ final class SettingsModel: ObservableObject {
 
 struct SettingsView: View {
     @ObservedObject var m: SettingsModel
+    @StateObject private var updates = UpdatesModel()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -677,6 +678,7 @@ struct SettingsView: View {
     private var general: some View {
         let v = m.viewer
         return Form {
+            UpdateSection(model: updates)
             viewerOrganization
             Section {
                 if let p = m.viewerProblem {
@@ -1050,6 +1052,7 @@ struct SettingsView: View {
             } header: {
                 Text("Paired devices")
             }
+            Section { UpdateFromViewersToggle(model: updates) }
             Section {
                 LabeledContent("Setup checklist") {
                     Button("Set Up This Computer…") { m.actions.showSetup() }.disabled(!m.allowControl)

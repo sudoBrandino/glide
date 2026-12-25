@@ -2,6 +2,7 @@
 
 pub mod copied;
 mod elsewhere;
+pub mod host_app;
 pub mod host_screen;
 #[cfg(target_os = "linux")]
 pub mod joysticks;

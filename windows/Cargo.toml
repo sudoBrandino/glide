@@ -62,6 +62,10 @@ egui = { version = "=0.38.1", default-features = false }
 skrifa = { version = "0.49", default-features = false, features = ["std"] }
 # Arabic and Hebrew names in the right order (src/ui/bidi.rs); egui lays out left to right only.
 unicode-bidi = { version = "0.3", default-features = false, features = ["hardcoded-data"] }
+# The signature on the list of a release's files (src/update); on the curve25519-dalek above.
+ed25519-dalek = { version = "3", default-features = false }
+# Unpacks an update that is already checked (src/update/zip.rs); `png` brings it along.
+miniz_oxide = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2" # poll a UDP socket and a wake descriptor in headless builds
@@ -140,6 +144,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_WindowsProgramming",      # QueryUnbiasedInterruptTime: whether the PC slept (util::slept)
+    "Win32_System_Time",                    # when Glide last looked for a new version (win::update)
     # Glide Cloud (managed mode): HTTPS + WebSocket through the system proxy and certificate store.
     "Win32_Networking_WinHttp",
     # Setup windows: Windows Firewall check and repair through INetFwPolicy2 (no PowerShell).

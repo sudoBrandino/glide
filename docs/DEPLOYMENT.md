@@ -260,6 +260,10 @@ Common problems:
 
 ## 7. Update
 
+Glide doesn't update itself on a computer that was set up this way, and doesn't look for new versions there:
+neither with the pkg or the MSI, nor where a Glide policy or profile is set. Somebody who controls the computer
+can't update it either.
+
 Deploy the newer pkg or MSI the same way; both upgrade in place and keep settings, enrollment and
 pairings. On the Mac the pkg replaces the app and restarts the host; the Screen Recording grant
 carries over because the code requirement doesn't change between releases. The Windows MSI's

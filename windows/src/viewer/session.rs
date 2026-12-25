@@ -376,6 +376,8 @@ pub(crate) struct Shared {
     pub(crate) input_caps: AtomicU32,
     /// What the connected host says it is (§3.8); None while disconnected or for hosts before 0.9.6.
     pub(crate) host_type: Mutex<Option<protocol::HostType>>,
+    /// The Glide that runs there, and an update of it (§3.11).
+    pub(crate) host_app: Mutex<super::host_app::HostApp>,
     /// What its screen shows (§3.7); the desktop while disconnected or for hosts that never say.
     pub(crate) host_screen: Mutex<HostScreen>,
     /// What it can be told to do, and what was asked of it (§12).
@@ -529,6 +531,7 @@ impl Shared {
             display_restoring: Mutex::new(None),
             input_caps: AtomicU32::new(0),
             host_type: Mutex::new(None),
+            host_app: Mutex::default(),
             host_screen: Mutex::default(),
             power: Mutex::default(),
             paused_because: Mutex::default(),
@@ -542,6 +545,18 @@ impl Shared {
     /// Per-frame latency tracking is wanted: the HUD is visible or the latency test runs.
     pub(crate) fn latency_active(&self) -> bool {
         self.hud_on.load(Ordering::Relaxed) || self.latency_test.load(Ordering::Relaxed)
+    }
+
+    /// The other computer's name, for a sentence.
+    fn host_shown(&self) -> String {
+        crate::seckey::confirm::display_safe(&self.host_name.lock().unwrap(), 40)
+    }
+
+    /// The user wants a newer Glide on the other computer (§3.11).
+    pub(crate) fn update_host(&self) {
+        if self.host_app.lock().unwrap().ask(Instant::now()) {
+            self.send(ClientMsg::UpdateHost);
+        }
     }
 
     /// How long the host has left pings unanswered, once that is long enough to tell the user.
@@ -1378,7 +1393,7 @@ pub(crate) fn session_thread(mut s: Session) {
                     }
                     None => {}
                 }
-                note = Some("Connection lost".into());
+                note = Some(if shared.host_app.lock().unwrap().restarting() { "Glide is being updated there" } else { "Connection lost" }.into());
                 if let Target::Connect(_) = connector.target {
                     if sleep_or_quit(shared, Duration::from_secs(2)) {
                         return;
@@ -1772,6 +1787,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     shared.input_caps.store(0, Ordering::Relaxed); // until this host sends InputCaps
     *shared.host_type.lock().unwrap() = None; // until this host sends HostType (§3.8)
     *shared.sent_screen.lock().unwrap() = ViewerScreen::default();
+    shared.host_app.lock().unwrap().connected();
     shared.set_host_screen(None, tx);
     shared.power.lock().unwrap().connected();
     *shared.clock.lock().unwrap() = Some(conn.clock.clone());
@@ -1951,6 +1967,23 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 if let Some(own) = super::elsewhere::heard(platform.store(), &shared.pin_target, shared.pin_fallback.as_deref(), &m) {
                     crate::viewer_log!("offering this computer's meeting point to the host");
                     let _ = sender.send(&ClientMsg::AwayServer(own));
+                }
+            }
+            // Not from an organization's session: nothing there can be updated through one.
+            NetEvent::Msg(HostMsg::HostApp { updates, version }) if !platform.managed_active() => {
+                let version = crate::seckey::confirm::display_safe(&version, 40);
+                crate::viewer_log!("the host has Glide {version}, updated by {updates:?}");
+                let said = shared.host_app.lock().unwrap().is(&shared.host_shown(), &version, updates, &super::host_app::newest(), Instant::now());
+                if let Some(t) = said {
+                    tx.send(RenderCmd::Toast(t));
+                }
+            }
+            NetEvent::Msg(HostMsg::UpdateState { step, percent, version }) if !platform.managed_active() => {
+                let version = crate::seckey::confirm::display_safe(&version, 40);
+                let said = shared.host_app.lock().unwrap().state(&shared.host_shown(), step, percent, &version);
+                if let Some(t) = said {
+                    crate::viewer_log!("the host's update: {step:?} {percent} % {version}");
+                    tx.send(RenderCmd::Toast(t));
                 }
             }
             NetEvent::Msg(HostMsg::HostState { screen, access }) => {
@@ -2201,6 +2234,9 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 }
                 // A held keyframe request: the renderer's after a decoder rebuild, or an overflow
                 // request held back by the cooldown on a stream that went static.
+                if let Some(t) = shared.host_app.lock().unwrap().due(&shared.host_shown(), Instant::now()) {
+                    tx.send(RenderCmd::Toast(t));
+                }
                 if tx.poll_keyframe_request_at(Instant::now()) {
                     crate::viewer_log!("video queue: sending the held keyframe request");
                     request_keyframe(0);
@@ -2459,7 +2495,7 @@ mod tests {
             self.desk.seen.lock().unwrap().clone()
         }
 
-        fn until(&self, what: &str, f: impl Fn(&Rig) -> bool) {
+        fn until(&self, what: &str, mut f: impl FnMut(&Rig) -> bool) {
             let end = Instant::now() + Duration::from_secs(10);
             while !f(self) {
                 assert!(Instant::now() < end, "{what}: status {:?}, seen {:?}", self.status(), self.seen());
@@ -2658,6 +2694,48 @@ mod tests {
         assert!(!io(std::io::ErrorKind::TimedOut).shows_it_is_awake());
         assert!(!io(std::io::ErrorKind::HostUnreachable).shows_it_is_awake());
         assert!(!Attempt::Again.shows_it_is_awake());
+    }
+
+    #[test]
+    fn an_older_host_is_updated_and_comes_back() {
+        let mut r = Rig::new(true, false);
+        r.start();
+        let toasts = |r: &Rig| {
+            let mut all = Vec::new();
+            r.drawn.recv_batch(&mut all, Some(Duration::from_millis(50)));
+            all.into_iter().filter_map(|c| if let RenderCmd::Toast(t) = c { Some(t) } else { None }).collect::<Vec<_>>()
+        };
+        let app = |version: &str| HostMsg::HostApp { updates: protocol::Updates::Itself, version: version.into() };
+        let (s, _) = r.host.accept().unwrap();
+        serve_with(s, &r.cfg(true), |mut s, mut seal, mut open| {
+            r.until("connected", |r| r.seen().last().is_some_and(|s| s == "connected"));
+            r.shared.update_host();
+            send(&mut s, &mut seal, &[app("0.0.1")]);
+            r.until("the version arrives", |r| r.shared.host_app.lock().unwrap().menu().is_some());
+            r.shared.update_host();
+            let state = |step, percent| HostMsg::UpdateState { step, percent, version: "0.9.9".into() };
+            send(&mut s, &mut seal, &[state(protocol::UpdateStep::Downloading, 40), state(protocol::UpdateStep::Restarting, 100)]);
+            r.until("it restarts", |r| r.shared.host_app.lock().unwrap().restarting());
+            assert_eq!(toasts(&r), ["Updating Glide on fake: 40 %", "Glide restarts on fake. You’ll be connected again in a moment."]);
+            s.shutdown(Shutdown::Write).unwrap();
+            let asked = rest(&mut s, &mut open).into_iter().filter(|m| matches!(m, ClientMsg::UpdateHost)).count();
+            assert_eq!(asked, 1, "only after the host said what it has");
+        });
+        r.until("it notices", |r| r.status().is_some());
+        assert_eq!(r.status().unwrap(), "Glide is being updated there — Reconnecting to fake…");
+        let (s, _) = r.host.accept().unwrap();
+        serve_with(s, &r.cfg(true), |mut s, mut seal, _| {
+            send(&mut s, &mut seal, &[app(crate::update::running())]);
+            let mut said = Vec::new();
+            r.until("it is newer", |r| {
+                said.extend(toasts(r));
+                !said.is_empty()
+            });
+            assert_eq!(said, [format!("Glide on fake is now {}", crate::update::running())]);
+            s.shutdown(Shutdown::Write).unwrap();
+            drop(std::io::copy(&mut s, &mut std::io::sink()));
+        });
+        r.quit();
     }
 
     #[test]

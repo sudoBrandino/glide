@@ -118,6 +118,10 @@ enum Instance {
     /// reads: `handoff`, `sessions`, `viewer-sessions`).
     static let windowsOpen = AtomicBool()
     static let viewerSessionsOpen = AtomicBool()
+    /// Windows with another computer's files are open (GlideApp).
+    static let filesWindowsOpen = AtomicBool()
+    /// Glide has a window to another computer.
+    static var windowsToOthers: Bool { viewerSessionsOpen.isSet || filesWindowsOpen.isSet }
 
     /// Thread-safe provider for the running host's session state (control socket's `sessions`, #104).
     private static let hostSessionLock = NSLock()
@@ -140,6 +144,8 @@ enum Instance {
             return HostInstance.sessionsReply(.init(host: hostSessionState, viewer: viewerSessionsOpen.isSet))
         case "viewer-sessions":
             return "viewer-sessions \(viewerSessionsOpen.isSet ? "open" : "none")"
+        case "health":  // the update's helper (UpdateMac.swift)
+            return AppUpdates.standing().reply
         case "show-setup":
             DispatchQueue.main.async(execute: showSetup)
             return "ok"

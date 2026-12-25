@@ -95,6 +95,8 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     $RunValue = 'Glide'
     $OldRunValue = 'Glide Viewer'
+    $RunOnceKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+    $RunOnceValue = 'GlideUpdate'
     $ConfigDir = Join-Path $env:APPDATA 'Glide'
     $ConfigFile = Join-Path $ConfigDir 'config.json'
     $HostConfigFile = Join-Path $ConfigDir 'host.json'
@@ -530,6 +532,11 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             if (-not $c) { continue }
             try { if (-not (Test-Path -LiteralPath $c -PathType Leaf)) { continue } } catch { continue }
             $folder = [IO.Path]::GetDirectoryName($c)
+            # Glide is updating itself: the program that does it is in a folder of the installed one.
+            if ($folder -match '^(.+)\\\.update(\\[^\\]+)?$') {
+                $folder = $Matches[1]
+                if (-not (Test-Path -LiteralPath (Join-Path $folder $ExeName) -PathType Leaf)) { continue }
+            }
             if ($MsiDir -and (Test-SamePath $folder $MsiDir)) { continue }
             if (@($avoid | Where-Object { Test-UnderFolder $folder $_ }).Count -gt 0) { continue }
             if ($folder -match '\\target\\(?:[^\\]+\\)?(?:release|debug)$') { continue }
@@ -665,6 +672,41 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         }
         Ok 'closed Glide'
         return $true
+    }
+
+    # Glide may be in the middle of updating itself in $Folder (docs/design/UPDATES.md): a helper works in
+    # its folder .update, and goes on at the next sign-in if it is stopped. What this script does counts
+    # from now on, so nothing may put other files back later. After Stop-Viewer.
+    function Stop-OwnUpdate([string]$Folder) {
+        $helper = Join-Path $Folder ".update\run\$ExeName"
+        for ($i = 0; $i -lt 5; $i++) {
+            $work = @(Get-Process -Name $ProcessNames -ErrorAction SilentlyContinue | Where-Object {
+                $path = $null
+                try { $path = $_.Path } catch { }
+                $path -and (Test-SamePath $path $helper)
+            })
+            if ($work.Count -eq 0) { break }
+            # It had closed Glide, or was about to start it.
+            $script:GlideWasRunning = $true
+            foreach ($proc in $work + @(Get-GlideProcesses $Folder)) {
+                try { $proc.Kill() } catch { }
+                try { [void]$proc.WaitForExit(10000) } catch { }
+            }
+        }
+        $command = [string](Get-ItemProperty -Path $RunOnceKey -Name $RunOnceValue -ErrorAction SilentlyContinue | ForEach-Object { $_.$RunOnceValue })
+        if ($command.IndexOf($helper, [StringComparison]::OrdinalIgnoreCase) -ge 0) { Remove-ItemProperty -Path $RunOnceKey -Name $RunOnceValue }
+        if (@(Get-GlideProcesses $Folder).Count -gt 0) { throw 'Glide is still running; quit it (notification area) and run this again' }
+    }
+
+    # What that update left behind.
+    function Remove-OwnUpdate([string]$Folder) {
+        $work = Join-Path $Folder '.update'
+        if (-not (Test-Path -LiteralPath $work)) { return }
+        try {
+            # Not Remove-Item: Windows PowerShell's follows a link out of the folder.
+            $link = [bool]([IO.File]::GetAttributes($work) -band [IO.FileAttributes]::ReparsePoint)
+            [IO.Directory]::Delete($work, -not $link)
+        } catch { Warn "couldn't remove ${work}: $($_.Exception.Message)" }
     }
 
     # Start Glide in the background, as the sign-in entry does: it takes over a 0.7 setup, and
@@ -940,6 +982,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             $old = Get-ExeVersion $exe
             if (-not $old) { $old = Get-ExeVersion $legacyExes[0] }
             if (-not (Stop-Viewer $target -CheckSessions)) { throw 'Glide is still running; quit it (notification area) and run this again' }
+            Stop-OwnUpdate $target
             [void][IO.Directory]::CreateDirectory($target)
             $files = @(Get-ChildItem -LiteralPath $newExe.DirectoryName -File)
             foreach ($f in $files) {
@@ -948,6 +991,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 # Only the files just copied: no "Windows protected your PC" prompt for them.
                 Unblock-File -LiteralPath $dest
             }
+            Remove-OwnUpdate $target
             $new = Get-ExeVersion $exe
             if ($old) { Ok "updated $old -> $new" } else { Ok "installed $new ($source)" }
             Info $exe
@@ -1113,6 +1157,8 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             return
         }
         if (-not (Stop-Viewer $target -CheckSessions -Action 'uninstall')) { throw 'Glide is still running' }
+        Stop-OwnUpdate $target
+        Remove-OwnUpdate $target
         $exe = Join-Path $target $ExeName
         $legacyExes = @($LegacyExeNames | ForEach-Object { Join-Path $target $_ })
         $programs = @($exe) + $legacyExes
@@ -1152,7 +1198,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             Ok "removed $ConfigDir (settings, this PC's keys, the pairings)"
             $logDir = Join-Path $env:LOCALAPPDATA 'Glide'
             Get-ChildItem -LiteralPath $logDir -File -Force -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match '^(app|viewer|host)\.log(\.1)?$' } |
+                Where-Object { $_.Name -match '^(app|viewer|host|update)\.log(\.1)?$' } |
                 Remove-Item -Force -ErrorAction SilentlyContinue
             if ((Test-Path -LiteralPath $logDir) -and -not (Get-ChildItem -LiteralPath $logDir -Force)) { Remove-Item -LiteralPath $logDir -Force }
             Ok "removed the logs in $logDir"

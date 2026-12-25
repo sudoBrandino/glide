@@ -1,0 +1,300 @@
+# Updating Glide
+
+Status: **built, switched off until the signing key exists** ([The key](#the-key-the-maintainers-step)).
+Without the two keys in the app, Glide neither asks about new versions nor installs any.
+
+## What it does
+
+1. **This computer.** Glide says when a newer version exists, shows what changed and installs it with one
+   click, on Mac and Windows. On Linux it names the package manager.
+2. **The computer you control.** If it runs an older Glide, the viewer offers to update it. The session comes
+   back by itself.
+3. Glide installed by the Microsoft Store, Homebrew, an `.msi`, a `.pkg` or an organization is updated by
+   them. Glide says so and stays out of it.
+
+## What must hold
+
+- Nothing runs that didn't come from this project's release.
+- An older version is never passed off as a new one.
+- A broken download changes nothing.
+- A session somebody is using is never cut.
+- If the new version doesn't start, the old one comes back by itself, and it stays there to come back until the
+  new one has proved itself.
+- A version that somebody installs meanwhile is theirs: no old one ever takes its place.
+- Glide asks nobody about updates unless the user said yes or pressed a button.
+- Paired devices, settings, "open at login" and the Mac's privacy permissions stay as they were.
+
+## Who vouches for a download
+
+| Way | Good | Bad |
+|---|---|---|
+| **A. Same signer as the running app** (macOS code signature) | Exists today. Also what makes macOS keep the privacy permissions | Mac only: the Windows files are not signed. The same key signs every build, so it says nothing about which release is the newest |
+| **B. A signature made in the release workflow** (Ed25519 over a list of files) | The same on every system, works offline, about 100 lines, no dependency on a service. Covers version, file, size and hash together | A new key somebody has to make, keep and replace |
+| **C. GitHub's build attestations, checked in the app** | No key to keep. Names repository, workflow and tag | The app would need X.509, Sigstore's transparency log and its changing root keys, in Rust and in Swift. An app that isn't updated for a year may no longer be able to check anything, and then can't update. Another request to GitHub for every file |
+
+**Chosen: B for every system, plus A on the Mac. C is checked in the release workflow, right before B signs.**
+
+So the app has one small check, and the signature still says what C says: this file was built from a tag of
+this repository by its release workflow. On the Mac a stolen update key alone isn't enough, because the app
+must also carry the signature of the running one.
+
+## The signed list
+
+One file per release, `glide-update.txt`, next to the downloads. One file, so that list and signature can't
+come from two different releases.
+
+```
+glide-update-v1 <base64 Ed25519 signature>
+{"type":"glide-update","version":"1.0.1","date":"2027-01-20","number":1800000000,
+ "files":[{"for":"macos-arm64","name":"Glide-1.0.1-macos-arm64.zip","size":3401952,"sha256":"…"},
+          {"for":"windows-x64","name":"Glide-1.0.1-windows-x64.zip","size":5469244,"sha256":"…",
+           "contents":[{"name":"Glide.exe","size":13207552,"sha256":"…"}, …]}],
+ "notes":[{"kind":"new","text":"…"},{"kind":"fixed","text":"…"}]}
+```
+
+The signature covers every byte after the first line, with the first line's `glide-update-v1` and a line
+break in front. The app checks it **before** it parses anything. Limits: 64 KiB in all, 8 files, 40 notes of
+300 characters, a download of at most 200 MiB. Unknown fields are ignored, so the list can grow.
+
+- `version` is `X.Y.Z`. Release candidates are never offered.
+- `number` is when the list was signed, in seconds since 1970. It only ever rises. A list from more than two days
+  ahead of the computer's clock is refused.
+- `contents` names every file inside the Windows download. Windows files carry no signature of their own, so
+  this is what the unpacked files are checked against. On the Mac the app's code signature covers every file.
+- `name` must be the exact name for that version and system. The address is built from version and name, never
+  taken from the list.
+- `notes` comes from the version's section in `CHANGELOG.md`: the first sentence of each entry. A
+  subsection `### In short` replaces that when there is one.
+
+**Where it comes from:** `https://github.com/sudoBrandino/glide/releases/latest/download/glide-update.txt`.
+GitHub answers with the newest published release that isn't a pre-release. Drafts are never offered.
+
+**Never backwards.** A version is offered only if it is newer than the running one. Glide also remembers the
+highest `number` and the highest version it has seen from each key. A list that is behind either of them is
+refused, and Glide says *Couldn't check*, not *Up to date*.
+
+**The spare key has the last word.** The keys in the app have an order. A valid list from a later one withdraws all
+before it for good on that computer, with everything they had signed. So a list signed by mistake, for example with
+a far too high version, or a stolen key is put right with the next release, signed with the spare.
+
+**Not frozen either.** A list that was signed more than a year ago is too old to say that nothing newer exists:
+also *Couldn't check*. A year without a release is possible, so the signing job can be run again for the same
+release and gives its list a new number. Between two releases somebody who breaks TLS to GitHub could still show
+yesterday's list for up to a year. A shorter limit would mean signing every few weeks.
+
+## Asking: privacy
+
+PRIVACY.md promised "no automatic update checks". The new promise: **Glide looks for new versions only if you
+say so.**
+
+- The computer list shows one question, once: *Let Glide look for new versions?* It says that Glide then asks
+  GitHub once a day, and that GitHub sees your IP address, as with any download. **Yes** or **No thanks**.
+  Until it is answered, nothing is sent. It doesn't block anything, and Settings can change it.
+- **Look now** in Settings works whatever the answer was.
+- The request is a plain download of a public file. It carries no version, system, name, number or cookie, and
+  its `User-Agent` is just `Glide`.
+- Updating the other computer makes *that* computer ask GitHub. Pressing the button there is the consent.
+- No question and no daily request where Glide isn't the one who updates (Store, Homebrew, `.msi`, `.pkg`,
+  organization) and in test builds. A Glide that doesn't have both keys of the project sends no request at all,
+  whoever asks for one.
+
+## Who updates this copy
+
+| Found | Glide says | Updates itself |
+|---|---|---|
+| Mac: `/Library/LaunchAgents` entry, app not writable, or managed settings | your organization updates it | no |
+| Mac: a Homebrew cask folder for `glide-host` | `brew upgrade --cask glide-host` | no |
+| Mac: outside Applications, or a test build (another signature or none) | install it from getglide.dev | no |
+| Mac: anything else | | **yes** |
+| Windows: Store package | the Microsoft Store updates it | no |
+| Windows: a Glide policy | your organization updates it | no |
+| Windows: the `.msi`'s folder | get the newer `.msi` | no |
+| Windows: folder not writable, build folder, or running as administrator | download it | no |
+| Windows: anything else | | **yes** |
+| Linux | the package manager | no |
+
+Glide never asks for administrator rights to update. That keeps the known weak spot of steps that run as
+administrator from a folder the user can write to (#129) exactly as it is.
+
+## Installing
+
+Everything up to step 4 happens while the old version keeps running.
+
+1. Get the list, check the signature, compare versions.
+2. Download into a new private folder on the same disk as the app. Stop as soon as it is larger than the list
+   says. Compare size and SHA-256.
+3. Unpack. Windows: only the files Glide has, by name. Mac: first look through the names in the archive: all below
+   `Glide.app`, no `..`, none twice, links only to a name next to them and never with anything below a link. Every
+   entry is also unpacked in memory (at most 512 MB in all): it must end exactly where the table says, with the size
+   and checksum given there. So a program that reads the archive from the start finds nothing else in it. Only
+   then `ditto`, and then check the app's signature: complete,
+   valid, **satisfies the running app's own requirement** (same signer and bundle id, so macOS keeps the
+   permissions), and its version is the one in the list.
+4. Wait until nobody uses Glide here (below).
+5. A helper takes over. It is a copy of the version that runs now, so the code that can go back is code that is
+   known to work. It writes down how this computer stands (next section), **checks the
+   signed list and every new file once more**, waits for Glide to end, swaps the files, and starts the new version
+   the way the old one was started. On Windows the entry for the next sign-in is made first, and Glide leaves only
+   when the helper has said that it is ready.
+6. The new version has to prove itself within 60 seconds, and still be there 5 seconds later (next section).
+7. If it doesn't, the helper stops it, puts the old files back and starts the old version. That version says
+   what happened, and doesn't offer the failed one again by itself for three days. Settings still has it, with
+   *Try again*. Another computer can't have it tried again for a day.
+
+### What the new version has to prove
+
+| | Before and after must be the same |
+|---|---|
+| It is the right one | version and place |
+| It can be controlled | the switch is as it was. If it was on, it listens, **and the helper gets in**: it connects to it like a viewer, up to the point where the host shows its key (PROTOCOL.md §1.2, message 2). That must be the key it had before |
+| Pairings | the same number of paired computers |
+| Opens at login | as before |
+| Mac: Screen Recording and Accessibility | a permission it had is still there |
+
+The helper connects on the computer itself, to an address Glide listens on. Whether the network lets somebody
+in from outside isn't checked: the update changes no address, port or program path, so the firewall rules and
+the router see no difference. A viewer that asked for the update and can't come back is no reason to go back,
+since its own network may be the reason.
+
+### Stopped half way
+
+| Stopped | What is there |
+|---|---|
+| Glide's helper, before it is ready | the old version, which still runs |
+| Before the swap (full disk, no network, kill, power) | the old version, untouched. Leftovers are deleted at the next start |
+| Mac, during the swap | the old or the new app: it is one step of the file system |
+| Windows, between two files | each file is replaced in one step, and a note in `.update` says how far it got. The first Glide that starts, old or new, sees the note and puts **all** old files back |
+| After the swap, before the proof | Windows: the note is still there, and a one-time entry for the next sign-in lets the helper finish: prove or go back. Mac: the new app is complete and starts at the next login. It finds the note and lets the old one, from the working folder, finish: prove or go back |
+| While going back, or something holds an old file | what is there now runs. The old files stay in the working folder, and every start of Glide goes on (Windows: also every sign-in). Glide says that the old version isn't back yet |
+| Somebody installs another version meanwhile, by hand or with the installer | theirs stays, and the update ends without news. Windows: `Glide.exe` names a version that is neither the old nor the new one. Mac: another app folder, or another version |
+| A new file is damaged after the swap | the old version comes back. A `Glide.exe` that names no version, or an app that doesn't, is damaged and not somebody's other version |
+
+The way back is given up only when it worked, when the new version has proved itself, or when the old files are
+damaged. Glide then says that it has to be installed again.
+
+What is left on the Mac: a power cut within about a minute, together with a new version that doesn't start at
+all. Then nobody is there to find the note.
+
+Until all of this is over, the working folder has the only way back, so no other update begins. An update that is
+given up before the exchange leaves nothing behind. `install.ps1` ends an update that is under way, removes its folder and
+its entry for the next sign-in, and never takes the working folder for Glide's.
+
+macOS refuses to start an app whose certificate was revoked. Then the new version never answers, and the old one
+comes back, if macOS still starts that one.
+
+`windows/tests/update.ps1` does all of it on a real Windows, as a user without administrator rights: the update,
+versions that don't start, a killed or changed helper, one that ends too early, a computer switched off half way
+(also twice), a changed file or list, an older list, one from the future, one signed by mistake and the spare key
+that puts it right, a damaged new `Glide.exe`, a file in use, an old file that can't go back at once, another version
+installed over an unfinished update, a Glide without keys and a full disk. The code that decides is tested by stopping
+it before every single step (`update::swap`, `UpdateFolder`).
+
+**Mac.** The app is swapped in one step (`RENAME_SWAP`), so there is always a whole app in its place. macOS
+ties "open at login" to one build: after the swap the install script's LaunchAgent is written again (same
+content, a new file) and loaded, as `install.sh` does since 0.9.7. The app's own login item is registered
+again by the new version, as today after a manual update. Nothing turns a login item off, and one the user
+switched off in System Settings stays off. The helper doesn't start the app itself: `launchd` or `open` does,
+so macOS sees Glide and not a child of something else.
+
+**Windows.** Programs in use can't be overwritten, so the helper runs from a copy. It keeps the old files
+until the new version is well. A new version that Windows can't run at all is an error for it, not a window that
+waits for a click. The folder stays the same, and with it the firewall rules and the sign-in entry.
+The working folder `.update` belongs to this user only, whatever the folder around it allows.
+
+### The settings
+
+What Glide knows about updates is in `updates.json`: the two answers, the newest list, which keys are out of use,
+and how the last update went. If the file is there but can't be opened, nobody knows what it says. Then Glide saves
+nothing over it, looks for nothing, installs nothing and lets no other computer start an update, until it can be
+read. It tries again each time it needs it. A file that can be opened but is broken counts as empty, except that
+other computers can't start an update until somebody allows it again.
+
+## Never cutting a session
+
+| Who is using Glide here | Click on this computer | Asked by the viewer |
+|---|---|---|
+| Nobody | now | – |
+| Another computer controls this one | after that session has ended | now, if it is that session that asks |
+| This computer controls another one | asks: **When I'm done** or **Now** | refused: *in use there* |
+| A file is being transferred, also on a connection only for files (PROTOCOL.md §15.1), a pairing is open | when it is done | refused: *in use there* |
+
+The computer that asks must also be the one that is connected: if another one has connected since, nothing is
+installed. It is checked again right before Glide ends. Waiting is shown and can be cancelled. Without a session for ten
+seconds counts as ended, so that a short loss of the network doesn't start an update in the middle of
+somebody's work.
+
+## Updating the other computer
+
+No capability bit is needed. As with `HostType`, older viewers ignore an unknown message from the host. The
+viewer sends its message only to a host that has sent the first one (PROTOCOL.md §3.11).
+
+| Message | Direction | Content |
+|---|---|---|
+| `0x49` HostApp | host → viewer | the host's version, and who updates it |
+| `0x49` UpdateHost | viewer → host | nothing: "update yourself" |
+| `0x4A` UpdateState | host → viewer | what it is doing: looking, downloading (percent), restarting, or why not |
+
+- The viewer offers it when the host's version is older than its own, or than the newest version it knows.
+- **The viewer names no version, no address and sends no file.** The other computer gets the list itself and
+  checks it with its own keys. A viewer that was taken over can at most cause an update to the newest genuine
+  Glide.
+- The host accepts it only from a paired viewer in a direct session with control. Not view-only, and not in a
+  session through Glide Cloud: there the organization decides.
+- **The host has a switch**: *Let paired computers update Glide here*. It is on, because a computer nobody sits
+  at is the reason for this feature. Off, the host says so in `HostApp` and refuses.
+- At most one at a time. For a minute after it ended, however it ended, every request gets the same answer. That
+  includes *in use there*, if somebody came while it was downloaded.
+- If somebody at the computer cancels an update, no other computer can start one for an hour. The answer is *in use
+  there*. Whoever sits there can start it at any time, and that ends the hour.
+- Who asked is known by the key, not by the name: two computers can have the same name.
+- The viewer shows what the host says about an update only after it has asked for one. Without that it shows only
+  that the last update went back, once per connection.
+- **The host shows it on its own screen**: *Glide was updated to 1.0.1 by "Laptop" at 14:05*, until somebody
+  closes it. The same is in its log.
+- The viewer says *Updating Glide on …* over the last picture and keeps connecting, as after any lost
+  connection. When the host is back it says which version runs there now. If that is the old one, it says so.
+- A host without `HostApp` is older than this feature and can't be updated from the viewer. The viewer says
+  nothing it doesn't know.
+
+## Threats
+
+| Who | Tries | What stops it |
+|---|---|---|
+| Somebody on the network, or a false GitHub | another file | the signature, checked before anything is parsed |
+| | an old, signed version with known holes | only newer than what runs, never behind the newest list seen |
+| | keep a computer at its version | a list behind the last one or older than a year is "couldn't check" |
+| | another system's file, or a file from another release | system, exact name, size and hash are in one signed list |
+| | an endless or broken download | size limits while reading, time limits, hash |
+| | a list dated far ahead, so that no honest one comes after it | refused, and the spare key withdraws the other one |
+| Somebody with write access to the releases, without the key | a changed download, a new release | the signature. The signing tool itself first checks that the tag's commit is on `main`, that the release is the newest, and each file's build attestation: from this commit, by the release workflow, on GitHub's machines |
+| Somebody with the update key | needs to get in between as well: a false release, or TLS. On the Mac also the signing certificate. On Windows that would be enough | the key is on the maintainer's own computer, not on GitHub or a server. Every app trusts two keys from the start: this one and a spare that stays offline. With the spare the project can move to a new key without anybody reinstalling |
+| A taken-over viewer | make the host run its file | it can send none |
+| | restart the host again and again, or keep it busy | it can only update to something newer, and a version that went back not again for a day. For a minute the answer is the same and costs nothing |
+| | update against the wish of the person there | it could do that today with the mouse. Somebody using Glide there isn't interrupted |
+| Another user of the computer | swap a file between check and use | the working folder belongs to the user alone. The helper checks every file again right before the swap |
+| A program of the same user | the same | not a boundary Glide has: that program can replace Glide itself (THREAT_MODEL.md). No step runs with more rights than it already has |
+| A list that lies in its text | commands or links in the notes | plain text only, limited, control characters removed. Links aren't clickable |
+
+## The key: the maintainer's step
+
+In [RELEASING.md](../RELEASING.md#the-update-key). In short: two key pairs, made on a computer of the maintainer's
+own. The first signs the releases, the second stays offline as the spare. **Both** public halves go into
+`packaging/update-keys.txt`. With only one key in that file one-click updates stay off.
+
+`tools/glide_update.py release` signs on that computer (recommended): then neither a stolen token nor a server is
+enough. The workflow `update-list.yml` can do the same with the key in an environment `update-signing`. It is off
+until the variable `GLIDE_UPDATE_SIGNING` says `on`. A workflow that names an environment that doesn't exist makes
+GitHub create one **without protection**, which is why the job waits for the variable and not only for the key.
+
+The key never belongs into the `release` environment, because the jobs there run code from others (signing actions,
+package tools).
+
+## Decided against
+
+- **Installing without asking.** A remote desktop that restarts by itself is a remote desktop you can't rely on.
+- **Sending the update through the session.** It would help a computer without internet, and would make the
+  viewer a source of programs.
+- **Running `install.sh` or `install.ps1` from the app.** They ask questions, turn control on, and check only
+  a checksum that comes from the same place as the file.
+- **Updating the `.msi` from the app.** It needs administrator rights and a file from the user's folder.
+- **Asking getglide.dev.** GitHub already sees Glide's downloads. This way nobody new does.

@@ -1143,6 +1143,9 @@ uninstall() {
         info "the app was installed with Homebrew: remove it with  brew uninstall --cask glide-host"
       else
         rm -rf "$app"; ok "removed $app"
+        # What an update of Glide itself may have left (docs/design/UPDATES.md).
+        from="$(dirname "$app")/.Glide-update-$(id -u)"
+        if [[ -d "$from" && ! -L "$from" ]]; then rm -rf "$from"; fi
       fi
     fi
     if [[ $OPT_PURGE == 1 ]]; then

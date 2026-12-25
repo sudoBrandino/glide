@@ -135,6 +135,9 @@ vector_check() {
   python3 tools/glide_away.py --vectors "$t/a.json"
   cmp "$t/a.json" docs/away-vectors.json
   python3 tools/glide_away.py --selftest >/dev/null
+  python3 tools/glide_update.py --vectors "$t/l.json"
+  cmp "$t/l.json" docs/update-vectors.json
+  python3 tools/glide_update.py --selftest >/dev/null
   python3 tools/mock_host.py --selftest >/dev/null
   echo "vectors reproduce the committed files"
 }

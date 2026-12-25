@@ -636,6 +636,9 @@ public enum ClientMessage {
     /// §3.2 (AudioCodec, after SoundCaps) and §14 (MicConfig, MicFrame).
     case sound(SoundMessage)
 
+    /// §3.11 (0x49): install the newest Glide on yourself. Only to a host that sent `hostApp`.
+    case updateHost
+
     /// Whether it presses, moves or types something on the host. Every case is named, so that a new message
     /// can't be left out (§10.5: none of these while a secure screen is up). `releaseAll` isn't one: it only
     /// lets go.
@@ -643,7 +646,7 @@ public enum ClientMessage {
         switch self {
         case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .pad: return true
         case .hello, .releaseAll, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .clipboard, .clipboardSwitch, .audioEnable, .pairConfirm, .file,
-             .latencyEnable, .latencyReport, .setDisplayPreference, .selectDisplay, .securityKey, .usb, .udp, .awayServer, .folder, .filesHello, .powerCommand, .privacySwitch, .sound: return false
+             .latencyEnable, .latencyReport, .setDisplayPreference, .selectDisplay, .securityKey, .usb, .udp, .awayServer, .folder, .filesHello, .powerCommand, .privacySwitch, .sound, .updateHost: return false
         // Input for another display (§13) is input too.
         case let .stream(.data(_, inner)): return (try? ClientMessage.decode(inner))?.isInput ?? true
         case .stream: return false
@@ -656,6 +659,7 @@ public enum ClientMessage {
         case let .touch(c): return TouchContact.encode(c)
         case let .pen(p): return p.encoded
         case let .pad(m): return m.encoded
+        case .updateHost: return Data([0x49])
         case let .securityKey(m): return m.encoded
         case let .usb(m): return m.encoded
         case let .udp(m): return m.encoded
@@ -766,6 +770,7 @@ public enum ClientMessage {
         case 0x30: return .ping(clientTimeUs: try r.u64())
         case 0x50: return .clipboard(try ClipboardData.read(&r))
         case 0x52: return .clipboardSwitch(on: try r.u8())
+        case 0x49: return .updateHost
         case 0x62: return .audioEnable(try r.u8() != 0)
         case 0x0A: return .pairConfirm(try r.u8() != 0)
         case 0x70...0x7F: return .file(try FileMessage.read(type: t, &r))
@@ -976,6 +981,10 @@ public enum HostMessage {
     case awayServer(AwayServer)
     /// Game controllers (§11).
     case pad(PadMessage)
+    /// §3.11, to every viewer in a direct session: the host's version, and who updates it.
+    case hostApp(by: UpdatedBy, version: String)
+    /// §3.11, to a viewer that sent `updateHost`: how the update goes.
+    case updateState(UpdateStep, percent: UInt8, version: String)
     /// §7 (0x90–0x95), only to viewers with caps bit 17.
     case securityKey(SecurityKeyMessage)
     /// §8 (0xA0–0xA4), only to viewers with caps bit 18.
@@ -1079,6 +1088,10 @@ public enum HostMessage {
         case let .awayServer(m):
             return m.encoded
         case let .pad(m): return m.encoded
+        case let .hostApp(by, version):
+            var w = ByteWriter(capacity: 4 + version.utf8.count); w.u8(0x49); w.u8(by.rawValue); w.str(version); return w.data
+        case let .updateState(step, percent, version):
+            var w = ByteWriter(capacity: 5 + version.utf8.count); w.u8(0x4A); w.u8(step.wire); w.u8(percent); w.str(version); return w.data
         }
     }
 
@@ -1136,6 +1149,8 @@ public enum HostMessage {
         case 0x46: return .hostState(HostScreenState(screen: HostScreen(rawValue: try r.u8()) ?? .protected, access: HostScreenAccess(rawValue: try r.u8())))
         case 0x47: return .hostType(HostType(rawValue: try r.u8()) ?? .unknown)
         case AwayServer.messageType: return .awayServer(try AwayServer.read(&r))
+        case 0x49: return .hostApp(by: UpdatedBy(wire: try r.u8()), version: try r.str())
+        case 0x4A: return .updateState(UpdateStep(wire: try r.u8()), percent: min(try r.u8(), 100), version: try r.str())
         default: throw WireError.unknownMessage(t)
         }
     }

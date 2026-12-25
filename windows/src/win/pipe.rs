@@ -219,6 +219,11 @@ impl Conn {
 
     /// Reads one message, failing after `timeout_ms` or when the peer closes.
     pub fn read_one(&self, timeout_ms: u32) -> Result<Msg, String> {
+        ipc::parse(&self.read_line(timeout_ms)?).inspect_err(|_| self.close())
+    }
+
+    /// The same, but the line as it is: from another version of Glide.
+    pub fn read_line(&self, timeout_ms: u32) -> Result<String, String> {
         let mut lines = LineReader::default();
         let mut buf = vec![0u8; 4096];
         let ev = Event::new()?;
@@ -249,8 +254,7 @@ impl Conn {
                     return Err(e);
                 }
             };
-            let msgs = lines.push(&buf[..n]).and_then(|ls| ls.iter().map(|l| ipc::parse(l)).collect::<Result<Vec<_>, _>>());
-            match msgs {
+            match lines.push(&buf[..n]) {
                 Ok(mut v) if !v.is_empty() => return Ok(v.remove(0)),
                 Ok(_) => continue,
                 Err(e) => {

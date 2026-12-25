@@ -55,6 +55,7 @@ use super::share::{Limit, Share};
 use super::sharp::{size_limit, Finished, Hybrid, NoSharp};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader, SessionSlot, StreamAction};
 use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
+use super::updates::HostUpdates;
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use super::video_log::{why, VideoLog};
 use crate::audio::wire::{SoundMsg, SOUND_CAPS_MICROPHONE, SOUND_CAPS_OPUS};
@@ -91,6 +92,8 @@ pub struct SessionOpts {
     pub person: Arc<dyn Person>,
     /// The power commands and the privacy screen: what the person here allows, asked each time.
     pub power: Switches,
+    /// Who updates Glide here, and how a viewer asks for it.
+    pub updates: Option<Arc<HostUpdates>>,
 }
 
 /// The display being streamed.
@@ -642,6 +645,17 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     // same viewer that is back before that was noticed.
     let ended_here = Arc::new(AtomicBool::new(false));
     let _files = Ending { files: files.clone(), lost: Box::new({ let e = ended_here.clone(); move || !e.load(Ordering::SeqCst) }) };
+    // An organization updates its computers itself.
+    let updates = opts.updates.clone().filter(|_| perms.is_none());
+    if let Some(u) = &updates {
+        u.joined(id, &name, &viewer_key, &tx, files.as_ref());
+    }
+    let mut tell_app = updates.clone().map(|u| (id, u));
+    if gate.allows() == Allows::Everything {
+        if let Some((id, u)) = tell_app.take() {
+            u.says(id);
+        }
+    }
     let clipboard = opts.clipboard.enabled.then(|| start_clipboard(platform, id, &tx, hello.codec_caps, perms, audit, opts.clipboard, files.as_ref())).flatten();
     let (clipboard, clip_switch) = clipboard.unzip();
     if let Some(f) = &files {
@@ -700,6 +714,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     (v.can_sharpen, v.sent_mode) = (can_sharpen, mode);
     v.files = files.clone();
     v.tell_server = tell_server;
+    v.tell_app = tell_app;
     v.screen = ScreenState::new(platform.lock_usable());
     v.tell_screen = hello.codec_caps & crate::protocol::CAP_HOST_STATE != 0;
     v.displays = displays.map(|d| SessionDisplays::new(hello.codec_caps & CAP_DISPLAYS != 0, d));
@@ -708,8 +723,8 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     v.fit = opts.fit.as_ref().filter(|_| perms.is_none_or(|p| p.control)).map(|k| FitTask::start(k, id, super::video::clamp_view(hello.view_w, hello.view_h)));
     let power = platform.power().and_then(|d| SessionPower::start(id, d, opts.power.clone(), hello.codec_caps, perms, platform.lock_usable(), viewer_key, power_audit, gate.clone(), tx.clone(), stop.clone()));
     let receiver = {
-        let (tx, stop, input, microphone) = (tx.clone(), stop.clone(), input.clone(), microphone.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_switch.flatten(), sound_switch, microphone, files, pads, power, perms, handover, secure))
+        let (tx, stop, input, microphone, updates) = (tx.clone(), stop.clone(), input.clone(), microphone.clone(), updates.clone());
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_switch.flatten(), sound_switch, microphone, files, pads, power, perms, handover, secure, updates))
     };
     // Last, so that it is dropped first: before the pipelines, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
@@ -719,6 +734,9 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     let told = stop.load(Ordering::SeqCst) && !tx.is_closed() && v.control.end.lock().unwrap().is_none();
     ended_here.store(told && !opts.slot.was_replaced(id), Ordering::SeqCst);
     drop(teardown);
+    if let Some(u) = updates {
+        u.left(id);
+    }
     // Read by the receiver, or else what broke the sending; `Local` if neither.
     let end = v.control.end.lock().unwrap().take().unwrap_or_else(|| tx.closed());
     log(&format!("session {id}: {}", v.stats.total(now_us(), &v.sent_video())));
@@ -970,6 +988,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     perms: Option<crate::cloud::Permissions>,
     mut handover: Option<(crate::away::settings::Handover, String, [u8; 32])>,
     secure: Option<Carries>,
+    updates: Option<Arc<HostUpdates>>,
 ) {
     // However this ends, also by a panic: a session that hears its viewer no more is over.
     struct Stop(Arc<AtomicBool>);
@@ -1197,6 +1216,11 @@ fn receive<I: InputSink, C: ClipboardTask>(
                     }
                 }
             },
+            Ok(Action::UpdateHost) => {
+                if let Some(u) = &updates {
+                    u.asked(id);
+                }
+            }
             Ok(Action::SetMode { mode, bitrate_kbps, max_fps }) => {
                 if last_mode.replace((mode, bitrate_kbps, max_fps)) != Some((mode, bitrate_kbps, max_fps)) {
                     log(&format!("session {id}: SetMode mode {mode}, bitrate {bitrate_kbps} kbps, fps {max_fps}"));
@@ -1277,6 +1301,8 @@ struct Video<P: Platform> {
     allows: Allows,
     /// The viewer wasn't told of the meeting point yet: only once `allows` is `Everything`.
     tell_server: Option<crate::away::settings::Handover>,
+    /// Hasn't been told yet which Glide this is (§3.11), as nobody here has allowed the control.
+    tell_app: Option<(u64, Arc<HostUpdates>)>,
     files: Option<Arc<SessionFiles>>,
     screen_checked: Option<Instant>,
     /// The viewer's input had to wait then.
@@ -1352,6 +1378,7 @@ impl<P: Platform> Video<P> {
             allows: gate.allows(),
             gate,
             tell_server: None,
+            tell_app: None,
             files: None,
             tell_screen: false,
             capture_retry: None,
@@ -1463,6 +1490,9 @@ impl<P: Platform> Video<P> {
         }
         if let Some(h) = self.tell_server.take_if(|_| allows == Allows::Everything) {
             self.out.send(HostMsg::AwayServer(h.says()).encode());
+        }
+        if let Some((id, u)) = self.tell_app.take_if(|_| allows == Allows::Everything) {
+            u.says(id);
         }
         if let (true, Some(f)) = (allows != Allows::Everything && allowed == Allows::Everything, &self.files) {
             f.cancel();
@@ -2109,6 +2139,7 @@ pub(crate) mod tests {
         sharpened: u32,
         changed: Option<Vec<Rect>>,
         copied: Vec<String>,
+        updates: Option<Arc<HostUpdates>>,
         /// On this computer, when the session starts.
         copied_here: Option<String>,
         /// The same for files, and what a `FilePull` finds.
@@ -2611,9 +2642,10 @@ pub(crate) mod tests {
                 away: None,
             };
             let stop = Arc::new(AtomicBool::new(false));
+            let updates = desk.desk().updates.clone();
             let (desk, stop2, fit) = (desk.clone(), stop.clone(), desk.desk().fit.clone());
             let host = thread::spawn(move || {
-                let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, microphone: true, files, udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, power: Arc::new(|| crate::host::power::PowerOptions { commands: true, privacy: true }), fit, slot: Default::default(), person, handover };
+                let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, microphone: true, files, udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, power: Arc::new(|| crate::host::power::PowerOptions { commands: true, privacy: true }), fit, slot: Default::default(), person, handover, updates };
                 if files_only { run_files(&desk, authed, &opts, stop2) } else { run(&desk, authed, &opts, stop2) }
             });
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
@@ -2664,7 +2696,7 @@ pub(crate) mod tests {
                 thread::sleep(Duration::from_millis(10));
             }
         });
-        let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: false, microphone: false, files: FileOptions::default(), udp: UdpOptions::default(), pads: false, power: Arc::new(|| crate::host::power::PowerOptions { commands: false, privacy: false }), fit: None, slot: Default::default(), person: Arc::new(Nobody), handover };
+        let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: false, microphone: false, files: FileOptions::default(), udp: UdpOptions::default(), pads: false, power: Arc::new(|| crate::host::power::PowerOptions { commands: false, privacy: false }), fit: None, slot: Default::default(), person: Arc::new(Nobody), handover, updates: None };
         run(&desk, a, &opts, stop.clone());
         stop.store(true, Ordering::SeqCst);
         moving.join().unwrap();
@@ -3020,6 +3052,56 @@ pub(crate) mod tests {
             assert!(desk.desk().microphone.is_none());
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// §3.11: a viewer hears of this Glide once it may control the computer, and only then can it ask for an
+    /// update. Not on a connection for files, and not in a managed session.
+    #[test]
+    fn updates_are_for_direct_sessions_with_control() {
+        use crate::protocol::Updates;
+        let asked = Arc::new(AtomicU32::new(0));
+        let with = |desk: &Fake| {
+            let asked = asked.clone();
+            let ask = move |_: &str, _: &str| asked.fetch_add(1, Ordering::SeqCst) < 100;
+            desk.desk().updates = Some(Arc::new(HostUpdates::new(|| Updates::Itself, ask, Default::default)));
+        };
+        let told = |v: &mut Viewer| all_messages(v).into_iter().filter(|m| matches!(m, HostMsg::HostApp { .. } | HostMsg::UpdateState { .. })).count();
+
+        let desk = Fake::default();
+        with(&desk);
+        desk.desk().allows = Some(Allows::Nothing);
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        for now in [Allows::Nothing, Allows::ToWatch] {
+            desk.desk().allows = Some(now);
+            v.send(ClientMsg::UpdateHost);
+            assert_eq!((told(&mut v), asked.load(Ordering::SeqCst)), (0, 0), "{now:?}");
+        }
+        desk.desk().allows = Some(Allows::Everything);
+        desk.wait("the desktop", |d| d.recovered == 1);
+        assert_eq!(told(&mut v), 1);
+        v.send(ClientMsg::UpdateHost);
+        assert_eq!((told(&mut v), asked.load(Ordering::SeqCst)), (0, 1), "once");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+
+        let (dir, desk) = looks("updates");
+        with(&desk);
+        let mut v = Viewer::files(&desk, FileOptions::default(), Arc::new(Here { shows: AtomicBool::new(true), said: Default::default() }));
+        assert!(matches!((v.recv(), v.recv(), v.recv()), (HostMsg::ServerHello { .. }, HostMsg::HostType(_), HostMsg::File(_))));
+        v.send(ClientMsg::Ping { client_time_us: 4 });
+        assert!(matches!(v.recv(), HostMsg::Pong { client_time_us: 4, .. }), "nothing about updates");
+        v.send(ClientMsg::UpdateHost);
+        v.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let desk = Fake::default();
+        with(&desk);
+        let all = crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, audio: true, security_keys: Default::default() };
+        let mut v = Viewer::with(&desk, CAP_H264_420, Some(grant(all)), None);
+        v.send(ClientMsg::UpdateHost);
+        assert_eq!((told(&mut v), asked.load(Ordering::SeqCst)), (0, 1), "the organization updates it");
+        drop(v.s);
+        v.host.take().unwrap().join().unwrap();
     }
 
     fn two_displays() -> Fake {
@@ -5115,5 +5197,82 @@ pub(crate) mod tests {
         // One that can't is built again, once the difference is worth it.
         let r = congested(false);
         assert!(r[1] < r[0] * 3 / 4, "{r:?}");
+    }
+
+    /// PROTOCOL.md §3.11: who updates this Glide, a viewer's request, and what comes back.
+    #[test]
+    fn a_viewer_asks_for_an_update() {
+        use crate::protocol::{UpdateStep, Updates};
+        use crate::update::memory::{Memory, News};
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (who, there) = (Arc::new(Mutex::new(Updates::Itself)), Arc::new(AtomicBool::new(true)));
+        let updates = {
+            let (asked, who, there) = (asked.clone(), who.clone(), there.clone());
+            let news = News { version: "9.9.9".into(), by: Some("test".into()), by_key: Some(crate::util::hex(&[3; 32])), at: crate::update::now(), why: Some("it didn't start".into()), ..Default::default() };
+            Arc::new(HostUpdates::new(
+                move || *who.lock().unwrap(),
+                move |by, key| {
+                    assert_eq!(key, crate::util::hex(&[3; 32]));
+                    asked.lock().unwrap().push(by.into());
+                    there.load(Ordering::SeqCst)
+                },
+                move || Memory { news: Some(news.clone()), ..Default::default() },
+            ))
+        };
+        let desk = Fake::default();
+        desk.desk().updates = Some(updates.clone());
+        let next = |v: &mut Viewer| loop {
+            if let m @ (HostMsg::HostApp { .. } | HostMsg::UpdateState { .. }) = v.recv() {
+                return m;
+            }
+        };
+        let state = |step, percent, version: &str| HostMsg::UpdateState { step, percent, version: version.into() };
+
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        assert_eq!(next(&mut v), HostMsg::HostApp { updates: Updates::Itself, version: crate::version::VERSION.into() });
+        assert_eq!(next(&mut v), state(UpdateStep::WentBack, 0, "9.9.9"), "its last try failed");
+        updates.tell(UpdateStep::Looking, 0, ""); // nobody asked: not told
+        v.send(ClientMsg::UpdateHost);
+        while asked.lock().unwrap().is_empty() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        updates.tell(UpdateStep::Downloading, 40, "1.2.0");
+        assert_eq!(next(&mut v), state(UpdateStep::Downloading, 40, "1.2.0"));
+        assert_eq!(*asked.lock().unwrap(), ["test"]);
+        // Not updated from here, or nobody there who could.
+        *who.lock().unwrap() = Updates::NotFromViewers;
+        v.send(ClientMsg::UpdateHost);
+        assert_eq!(next(&mut v), state(UpdateStep::Refused, 0, ""));
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        *who.lock().unwrap() = Updates::Itself;
+        there.store(false, Ordering::SeqCst);
+        v.send(ClientMsg::UpdateHost);
+        assert_eq!(next(&mut v), state(UpdateStep::OtherEnd, 0, ""));
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        updates.tell(UpdateStep::Looking, 0, ""); // that session is over
+        assert!(!updates.hold());
+        // Somebody else has connected since: an update must not end that session. Its name proves
+        // nothing: it also isn't told about the other one's update.
+        let link = crate::host::clipboard::tests::Peer::link();
+        updates.joined(77, "test", &crate::handshake::random32(), &link.0, None);
+        assert!(updates.hold());
+        updates.left(77);
+        updates.joined(78, "renamed", &[3; 32], &link.0, None);
+        assert!(!updates.hold());
+        updates.left(78);
+
+        // The next session isn't told about the old failure again.
+        there.store(true, Ordering::SeqCst);
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        assert!(matches!(next(&mut v), HostMsg::HostApp { .. }));
+        v.send(ClientMsg::UpdateHost);
+        while asked.lock().unwrap().len() < 3 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        updates.tell(UpdateStep::Restarting, 100, "1.2.0");
+        assert_eq!(next(&mut v), state(UpdateStep::Restarting, 100, "1.2.0"));
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
     }
 }

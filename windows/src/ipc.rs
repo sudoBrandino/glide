@@ -14,6 +14,9 @@
 //! | any client → app | `hello` (first, once: its role, pid, version) |
 //! | second launch → app | `activate` (bring a window forward, see `app_args::activation`) |
 //! | agent → app | `agent_status` (every 2 s and on changes), `pair_prompt`, `cloud_prompt`, `prompt_done` |
+//! | agent → app | `update_asked` (the viewer wants Glide updated here) |
+//! | app → agent | `update_state` (how that goes) |
+//! | update helper → app | `query_health`; answer `health` |
 //! | app → agent | `pair_answer`, `cloud_answer`, `open_pairing`, `close_pairing`, `end_cloud_session`, `end_files`, `quit` |
 //! | session → app | `open_app` (the session window's Computers… / Open Glide) |
 //! | app → session | `focus` (Connect on a computer whose session is already open) |
@@ -192,6 +195,10 @@ pub struct AgentStatus {
     pub away: Option<AwayStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files_open: Vec<FilesOpen>,
+    /// An update a viewer asked for has to wait: files are on their way, also without the screen, or
+    /// the session isn't the one that asked.
+    #[serde(default)]
+    pub hold: bool,
     /// This PC's name as the other computer sees it.
     pub name: String,
     /// This PC's key fingerprint.
@@ -312,6 +319,24 @@ pub enum Msg {
     SessionState {
         state: SessionState,
     },
+    /// Agent → app: the computer `by`, with this key (in hex), controls this one and wants its Glide
+    /// updated (PROTOCOL.md §3.11).
+    UpdateAsked {
+        by: String,
+        key: String,
+    },
+    /// App → agent: how an update goes, for that computer.
+    UpdateState {
+        step: crate::protocol::UpdateStep,
+        percent: u8,
+        version: String,
+    },
+    /// Update helper → app: how do you stand? Another version asks, so this and `hello` stay as they
+    /// are, and the answer (`Health`) may only grow.
+    QueryHealth {},
+    Health {
+        standing: crate::update::proof::Standing,
+    },
     /// Launch (`Glide.exe --sessions`) → app: ask whether any host or viewer session is live (#104).
     QuerySessions {},
     /// App → launch: answer to `QuerySessions`.
@@ -428,6 +453,16 @@ impl Msg {
                     line_ok(t, MAX_NAME * 2)?;
                 }
                 Ok(())
+            }
+            Msg::UpdateAsked { by, key } => {
+                line_ok(key, 64)?;
+                line_ok(by, MAX_NAME)
+            }
+            Msg::UpdateState { percent, version, .. } => {
+                if *percent > 100 {
+                    return Err("percent out of range".into());
+                }
+                line_ok(version, 64)
             }
             Msg::PromptDone { seq } | Msg::PairAnswer { seq, .. } | Msg::CloudAnswer { seq, .. } if *seq == 0 => Err("seq 0".into()),
             _ => Ok(()),
@@ -585,6 +620,7 @@ mod tests {
             Msg::Activate { background: false, this_computer: true, pair: true },
             Msg::AgentStatus {
                 status: AgentStatus {
+                    hold: true,
                     port: 7421,
                     lan_allowed: true,
                     pairing_allowed: true,

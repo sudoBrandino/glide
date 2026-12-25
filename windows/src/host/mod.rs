@@ -67,6 +67,7 @@ pub mod trust;
 #[cfg(target_os = "linux")]
 pub mod uinput;
 pub mod udp;
+pub mod updates;
 pub mod video;
 pub mod video_log;
 

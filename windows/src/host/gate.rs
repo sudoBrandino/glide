@@ -120,7 +120,7 @@ fn only_the_session(a: &Action) -> bool {
         Action::Sound(SoundMsg::Codec { .. }) => true,
         Action::Sound(SoundMsg::MicConfig(c)) => c.codec == AUDIO_CODEC_OFF,
         Action::Sound(SoundMsg::MicFrame { .. } | SoundMsg::Caps { .. } | SoundMsg::MicState { .. }) => false,
-        Action::DisplayPreference(_) | Action::Folder(_) | Action::AwayServer(_) => false,
+        Action::DisplayPreference(_) | Action::Folder(_) | Action::AwayServer(_) | Action::UpdateHost => false,
     }
 }
 
@@ -206,13 +206,16 @@ mod tests {
             }
             assert_eq!(moves > 0, allows != Allows::Everything, "a pointer move needs everything");
         }
-        // The meeting point (§3.9): only with everything allowed, and never in an envelope.
+        // The meeting point (§3.9) and updates (§3.11): only with everything allowed, and never in an envelope.
         let away = crate::protocol::AwayServer::None;
-        for (pt, from) in [(ClientMsg::AwayServer(away.clone()).encode(), streams::From::Viewer), (HostMsg::AwayServer(away).encode(), streams::From::Host)] {
-            let a = dispatch(&pt).unwrap();
+        let app = HostMsg::HostApp { updates: Updates::Itself, version: "1.2.3".into() };
+        let state = HostMsg::UpdateState { step: UpdateStep::Looking, percent: 0, version: String::new() };
+        let (viewer, host) = (streams::From::Viewer, streams::From::Host);
+        for (pt, from) in [(ClientMsg::AwayServer(away.clone()).encode(), viewer), (HostMsg::AwayServer(away).encode(), host), (ClientMsg::UpdateHost.encode(), viewer), (app.encode(), host), (state.encode(), host)] {
             for allows in [Allows::Nothing, Allows::ToWatch, Allows::Everything] {
                 let gate = Gate::new(move || allows);
-                assert_eq!((gate.lets_in(&pt, &a), gate.lets_out(&pt)), (allows == Allows::Everything, allows == Allows::Everything), "{allows:?}");
+                let passes = if from == viewer { gate.lets_in(&pt, &dispatch(&pt).unwrap()) } else { gate.lets_out(&pt) };
+                assert_eq!(passes, allows == Allows::Everything, "{allows:?} {pt:?}");
             }
             let w = streams::wrap(1, &pt);
             assert!(streams::Msg::decode(&w, from).is_none() && !Gate::new(|| Allows::Everything).lets_out(&w));

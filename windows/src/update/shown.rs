@@ -1,0 +1,257 @@
+//! What the windows show about updates: a card in Settings, and a banner over the computers when
+//! there is something to say or to answer.
+
+use super::flow::Doing;
+use super::list::List;
+use super::memory::Memory;
+use super::words;
+use crate::protocol::{UpdateStep, Updates};
+
+/// What the user can choose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Do {
+    /// The answer to "Let Glide look for new versions?", also as a switch in Settings.
+    Daily(bool),
+    FromViewers(bool),
+    Look,
+    Install,
+    /// Close the windows to other computers and go on.
+    Now,
+    Cancel,
+    /// Close the message.
+    Dismiss,
+    /// Not now: hidden until Glide starts again.
+    Later,
+    /// Settings has the whole list.
+    Whatsnew,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub title: String,
+    pub text: String,
+    /// Something went wrong.
+    pub problem: bool,
+    /// Working on it: how far (0–1), or None while that isn't known.
+    pub busy: Option<Option<f32>>,
+    /// The first is the one to choose.
+    pub buttons: Vec<(Do, String)>,
+    /// What closes it with ×.
+    pub close: Option<Do>,
+}
+
+/// The part of Settings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Card {
+    pub state: Shown,
+    /// "New in 1.0.1", then one line for each change.
+    pub notes: Option<(String, Vec<String>)>,
+    /// The daily look. None: Glide isn't the one who updates.
+    pub daily: Option<bool>,
+}
+
+/// Everything there is to know.
+pub struct Known<'a> {
+    pub who: Updates,
+    pub running: &'a str,
+    pub doing: &'a Doing,
+    pub memory: &'a Memory,
+    pub newer: Option<&'a List>,
+    /// That version didn't run here, and it is too soon to say again that it is there.
+    pub failed: bool,
+    /// Waiting only for windows to other computers.
+    pub windows: bool,
+    pub later: bool,
+    /// "14:05", or "15 January, 14:05".
+    pub clock: &'a dyn Fn(u64) -> String,
+}
+
+pub const DAILY: &str = "Glide asks GitHub, which sees your IP address, as with any download. It sends nothing about you or this computer.";
+pub const FROM_VIEWERS: &str = "They only start it: this computer gets the new version itself and checks that it comes from the Glide project.";
+
+fn ours(who: Updates) -> bool {
+    matches!(who, Updates::Itself | Updates::NotFromViewers)
+}
+
+fn working(k: &Known) -> Option<Shown> {
+    let d = k.doing;
+    let step = d.step.filter(|_| d.busy())?;
+    let cancel = vec![(Do::Cancel, "Cancel".to_string())];
+    let v = &d.version;
+    Some(match step {
+        _ if d.waiting && k.windows => Shown {
+            title: format!("Glide {v} is ready"),
+            text: "It is installed when you have closed your windows to other computers.".into(),
+            buttons: vec![(Do::Now, "Close them now".into()), cancel[0].clone()],
+            ..Default::default()
+        },
+        _ if d.waiting => Shown { title: format!("Glide {v} is ready"), text: "It is installed as soon as nobody is using Glide on this computer.".into(), buttons: cancel, ..Default::default() },
+        UpdateStep::Downloading => Shown { title: format!("Downloading Glide {v}"), text: format!("{} %", d.percent), busy: Some(Some(f32::from(d.percent) / 100.0)), buttons: cancel, ..Default::default() },
+        UpdateStep::Restarting => Shown { title: format!("Installing Glide {v}"), text: "Glide closes and opens again.".into(), busy: Some(None), ..Default::default() },
+        _ => Shown { title: "Looking for a new version…".into(), busy: Some(None), ..Default::default() },
+    })
+}
+
+fn failure(k: &Known) -> Option<Shown> {
+    let step = k.doing.step.filter(|s| s.failed())?;
+    Some(Shown { title: words::here(step).into(), text: k.doing.why.clone(), problem: true, buttons: vec![(Do::Install, "Try again".into())], close: Some(Do::Dismiss), ..Default::default() })
+}
+
+pub fn card(k: &Known) -> Card {
+    let title = format!("Glide {}", k.running);
+    if !ours(k.who) {
+        return Card { state: Shown { title, text: words::owner(k.who).unwrap_or_default().into(), ..Default::default() }, ..Default::default() };
+    }
+    let look = vec![(Do::Look, "Look now".to_string())];
+    let state = working(k).or_else(|| failure(k).map(|f| Shown { close: None, buttons: if k.newer.is_some() { f.buttons } else { look.clone() }, ..f })).unwrap_or_else(|| match k.newer {
+        Some(l) if k.memory.failed.as_ref().is_some_and(|f| f.version == l.version) => {
+            Shown { title: format!("Glide {} is here", l.version), text: words::FAILED_BEFORE.into(), buttons: vec![(Do::Install, "Try again".into())], ..Default::default() }
+        }
+        Some(l) => Shown { title: format!("Glide {} is here", l.version), text: format!("You have {}.", k.running), buttons: vec![(Do::Install, "Update".into())], ..Default::default() },
+        None => {
+            let text = match k.memory.looked {
+                0 => String::new(),
+                at => format!("Up to date. Last looked: {}.", (k.clock)(at)),
+            };
+            Shown { title, text, buttons: look, ..Default::default() }
+        }
+    });
+    let notes = k.newer.filter(|l| !l.notes.is_empty()).map(|l| (format!("New in {}", l.version), l.notes.iter().map(|n| n.text.clone()).collect()));
+    Card { state, notes, daily: Some(k.memory.look == Some(true)) }
+}
+
+pub fn banner(k: &Known) -> Option<Shown> {
+    let news = k.memory.news.as_ref().map(|n| {
+        let (title, text) = words::news(n, &(k.clock)(n.at));
+        Shown { title, text, problem: n.why.is_some(), close: Some(Do::Dismiss), ..Default::default() }
+    });
+    // Looking is no news here, and nothing found neither: Settings says so.
+    let working = working(k).filter(|_| k.doing.step != Some(UpdateStep::Looking));
+    if let Some(s) = working.or(news) {
+        return Some(s);
+    }
+    if !ours(k.who) {
+        return None;
+    }
+    if let Some(s) = failure(k) {
+        return Some(s);
+    }
+    if let Some(l) = k.newer.filter(|_| !k.later && !k.failed) {
+        return Some(Shown {
+            title: format!("Glide {} is here", l.version),
+            text: l.notes.first().map(|n| n.text.clone()).unwrap_or_else(|| format!("You have {}.", k.running)),
+            buttons: vec![(Do::Install, "Update".into()), (Do::Whatsnew, "What’s new".into())],
+            close: Some(Do::Later),
+            ..Default::default()
+        });
+    }
+    k.memory.look.is_none().then(|| Shown {
+        title: "Let Glide look for new versions?".into(),
+        text: format!("Once a day. {DAILY} You can change this in Settings."),
+        buttons: vec![(Do::Daily(true), "Yes".into()), (Do::Daily(false), "No thanks".into())],
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::super::list::{Kind, Note};
+    use super::super::memory::News;
+    use super::*;
+
+    fn list() -> List {
+        List { key: String::new(), version: "1.0.1".into(), date: String::new(), number: 1, files: vec![], notes: vec![Note { kind: Kind::New, text: "Several screens.".into() }] }
+    }
+
+    fn with(who: Updates, doing: Doing, memory: Memory, newer: Option<List>, mut f: impl FnMut(&Known)) {
+        f(&Known { who, running: "1.0.0", doing: &doing, memory: &memory, newer: newer.as_ref(), failed: false, windows: false, later: false, clock: &|_| "14:05".into() });
+    }
+
+    /// What the windows show at some moments, for their pictures.
+    pub fn moments() -> Vec<(&'static str, Card, Option<Shown>)> {
+        let mut all = Vec::new();
+        let mut add = |name, who, doing, memory, newer| with(who, doing, memory, newer, |k| all.push((name, card(k), banner(k))));
+        let yes = Memory { look: Some(true), looked: 5, ..Default::default() };
+        let mut new = list();
+        new.notes.push(Note { kind: Kind::New, text: "Glide updates itself. It tells you when there is a new version, and installs it when you say so.".into() });
+        let loading = Doing { step: Some(UpdateStep::Downloading), percent: 40, version: "1.0.1".into(), ..Default::default() };
+        let failed = Doing { step: Some(UpdateStep::BadDownload), why: "Glide-1.0.1-windows-x64.zip isn’t the file the Glide project published".into(), ..Default::default() };
+        let news = News { version: "1.0.0".into(), by: Some("Studio Mac".into()), at: 5, ..Default::default() };
+        add("ask", Updates::Itself, Doing::default(), Memory::default(), None);
+        add("current", Updates::Itself, Doing::default(), yes.clone(), None);
+        add("new", Updates::Itself, Doing::default(), yes.clone(), Some(new.clone()));
+        add("loading", Updates::Itself, loading, yes.clone(), Some(new.clone()));
+        add("failed", Updates::Itself, failed, yes.clone(), Some(new));
+        add("updated", Updates::Itself, Doing::default(), Memory { news: Some(news), ..yes }, None);
+        add("store", Updates::Store, Doing::default(), Memory::default(), None);
+        all
+    }
+
+    #[test]
+    fn asks_once_and_only_where_glide_updates_itself() {
+        with(Updates::Itself, Doing::default(), Memory::default(), None, |k| {
+            let b = banner(k).unwrap();
+            assert!(b.text.contains("GitHub") && b.text.contains("IP address"), "says who is asked and what they see");
+            assert_eq!(b.buttons[0].0, Do::Daily(true));
+            assert_eq!(card(k).daily, Some(false));
+        });
+        for look in [Some(true), Some(false)] {
+            with(Updates::Itself, Doing::default(), Memory { look, ..Default::default() }, None, |k| assert_eq!(banner(k), None));
+        }
+        for who in [Updates::Store, Updates::Organization, Updates::Homebrew, Updates::Packages, Updates::ByHand] {
+            with(who, Doing::default(), Memory::default(), Some(list()), |k| {
+                assert_eq!(banner(k), None);
+                let c = card(k);
+                assert!(c.state.buttons.is_empty() && c.daily.is_none() && !c.state.text.is_empty(), "{who:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_new_version() {
+        let m = Memory { look: Some(true), ..Default::default() };
+        with(Updates::NotFromViewers, Doing::default(), m.clone(), Some(list()), |k| {
+            let b = banner(k).unwrap();
+            assert_eq!((b.title.as_str(), b.text.as_str(), b.buttons[0].0), ("Glide 1.0.1 is here", "Several screens.", Do::Install));
+            assert_eq!(banner(&Known { later: true, ..*k }), None);
+            assert_eq!(card(k).notes.unwrap().1, ["Several screens."]);
+        });
+        let d = Doing { step: Some(UpdateStep::Downloading), percent: 40, version: "1.0.1".into(), ..Default::default() };
+        with(Updates::Itself, d.clone(), m.clone(), Some(list()), |k| assert_eq!(banner(k).unwrap().busy, Some(Some(0.4))));
+        with(Updates::Itself, Doing { waiting: true, ..d }, m.clone(), Some(list()), |k| {
+            assert_eq!(banner(k).unwrap().buttons.len(), 1);
+            assert_eq!(banner(&Known { windows: true, ..*k }).unwrap().buttons[0].0, Do::Now);
+        });
+        with(Updates::Itself, Doing { step: Some(UpdateStep::NoRoom), why: "disk".into(), ..Default::default() }, m, Some(list()), |k| {
+            assert!(banner(k).unwrap().problem && card(k).state.problem);
+        });
+    }
+
+    /// Settings has it at once, so "Look now" never finds something and says nothing.
+    #[test]
+    fn a_version_that_failed() {
+        let failed = super::super::memory::Failed { version: "1.0.1".into(), at: 5 };
+        let m = Memory { look: Some(true), failed: Some(failed), ..Default::default() };
+        with(Updates::Itself, Doing::default(), m, Some(list()), |k| {
+            for failed in [true, false] {
+                let k = Known { failed, ..*k };
+                assert_eq!(banner(&k).is_none(), failed);
+                let s = card(&k).state;
+                assert_eq!((s.text.as_str(), s.buttons), (words::FAILED_BEFORE, vec![(Do::Install, "Try again".to_string())]));
+            }
+        });
+    }
+
+    #[test]
+    fn says_that_it_was_updated() {
+        let news = News { version: "1.0.0".into(), by: Some("Laptop".into()), at: 5, ..Default::default() };
+        let m = Memory { look: Some(true), news: Some(news), ..Default::default() };
+        // Also where a policy came meanwhile.
+        for who in [Updates::Itself, Updates::Organization] {
+            with(who, Doing::default(), m.clone(), None, |k| {
+                let b = banner(k).unwrap();
+                assert!(b.title.contains("“Laptop”") && b.text.contains("14:05") && b.close == Some(Do::Dismiss));
+            });
+        }
+    }
+}

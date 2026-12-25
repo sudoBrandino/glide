@@ -32,6 +32,7 @@
 //!   with the `session.usb` audit events, USB_REDIRECTION.md §8 phase U3), and a missing one
 //!   allows nothing: only `UsbDetach` and a withdrawing `UsbCaps` (`speeds` 0) pass, and only in
 //!   their own direction.
+//! - Updating the host (PROTOCOL.md §3.11, 0x49, 0x4A): never, the organization does that.
 
 use super::api::{Direction, Permissions};
 use crate::audio::wire::{MSG_AUDIO_CODEC, MSG_MIC_CONFIG, MSG_MIC_STATE, MSG_SOUND_CAPS, SOUND_CAPS_OPUS};
@@ -232,6 +233,8 @@ impl Permissions {
             MSG_USB_ATTACH..=MSG_USB_ACK => false,
             // The two aren't paired.
             MSG_AWAY_SERVER => false,
+            // The organization decides about updates, not whoever connects (PROTOCOL.md §3.11).
+            MSG_UPDATE_HOST | MSG_UPDATE_STATE => false,
             MSG_FILE_PULL_RESULT if !viewer => p.files.to_viewer() || pt.get(1).is_some_and(|&s| s != 0),
             _ => true,
         }
@@ -533,6 +536,18 @@ mod tests {
                 assert_eq!(s.allows(Flow::FromHost, m), control);
                 assert!(!s.allows(Flow::FromViewer, m));
             }
+        }
+    }
+
+    /// PROTOCOL.md §3.11: an organization updates its computers, whatever else is allowed.
+    #[test]
+    fn nothing_about_updates() {
+        use crate::protocol::{UpdateStep, Updates};
+        let all = Permissions { control: true, clipboard: Direction::Both, files: Direction::Both, audio: true, security_keys: Default::default() };
+        let app = HostMsg::HostApp { updates: Updates::Itself, version: "1.2.3".into() }.encode();
+        let state = HostMsg::UpdateState { step: UpdateStep::Looking, percent: 0, version: String::new() }.encode();
+        for (flow, pt) in [(Flow::FromViewer, ClientMsg::UpdateHost.encode()), (Flow::FromHost, app), (Flow::FromHost, state)] {
+            assert!(!all.allows(flow, &pt), "{pt:?}");
         }
     }
 

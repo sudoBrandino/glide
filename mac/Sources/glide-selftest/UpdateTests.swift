@@ -1,0 +1,836 @@
+import CryptoKit
+import Foundation
+import GlideCore
+
+// Updates (docs/design/UPDATES.md): the signed list against docs/update-vectors.json (made by
+// tools/glide_update.py --vectors, which the Rust tests check too), the way from the question to the
+// restart with a made-up web, and what is said about it.
+
+private struct UpdateVectors: Decodable {
+    struct Note: Decodable { let kind: String, text: String }
+    struct Case: Decodable {
+        let name: String, data: Data, running: String, seen_number: UInt64, seen_version: String, now: UInt64, result: String
+        let version: String?, date: String?, number: UInt64?, notes: [Note]?, names: [String: String]?
+    }
+    struct Message: Decodable { let name: String, hex: String }
+    struct Seen: Decodable, Equatable { let number: UInt64, version: String }
+    struct Step: Decodable { let data: Data, running: String, now: UInt64, result: String, withdrawn: [String], seen: [String: Seen] }
+    struct History: Decodable { let name: String, steps: [Step] }
+    struct MacZip: Decodable { let name: String, data: Data, good: Bool }
+    let histories: [History], mac_zips: [MacZip]
+    let keys: String, cases: [Case], messages: [Message], versions_in_order: [String], not_versions: [String]
+}
+
+/// A release that GitHub could have, signed with a key of its own.
+private final class FakeRelease: UpdateSystem {
+    let zip = Data("the new app".utf8), key = Curve25519.Signing.PrivateKey(), keys: UpdateKeys
+    var list = Data(), served: Data?
+    var updater: Updater!
+    private let lock = NSLock()
+    private var _steps: [UpdateDoing] = [], _used = 0
+    var steps: [UpdateDoing] { lock.withLock { _steps } }
+    /// In use for so many questions.
+    var used: Int { get { lock.withLock { _used } } set { lock.withLock { _used = newValue } } }
+    var full = false, offline = false
+    /// Questions to the web.
+    var gets = 0
+    /// Somebody starts to use Glide in the last moment, so often.
+    var late = 0
+    /// Somebody here cancels while it is prepared.
+    var cancels = false
+    /// How much later it is.
+    var later: UInt64 = 0
+    private(set) var prepared: String?, restarted: UpdateAsked?
+
+    init(running: String, version: String = "1.2.0", file: URL? = nil) {
+        let spare = Curve25519.Signing.PrivateKey()
+        keys = UpdateKeys("current \(key.publicKey.rawRepresentation.base64EncodedString())\nspare \(spare.publicKey.rawRepresentation.base64EncodedString())\n")
+        list = make(version, number: UInt64(Date().timeIntervalSince1970))
+        updater = Updater(file: file, running: running, keys: keys, now: now, quiet: 0.04)
+    }
+
+    func make(_ v: String, number: UInt64) -> Data {
+        let hash = SHA256.hash(data: zip).map { String(format: "%02x", $0) }.joined()
+        let body = Data(#"{"type":"glide-update","version":"\#(v)","date":"2027-01-15","number":\#(number),"files":[{"for":"macos-arm64","name":"Glide-\#(v)-macos-arm64.zip","size":\#(zip.count),"sha256":"\#(hash)"}],"notes":[{"kind":"new","text":"Several screens."}]}"#.utf8)
+        let signature = try! key.signature(for: Data("glide-update-v1\n".utf8) + body)
+        return Data("glide-update-v1 \(signature.base64EncodedString())\n".utf8) + body
+    }
+
+    var now: UInt64 { UInt64(Date().timeIntervalSince1970) + later }
+    func get(_ url: String, max: Int, progress: @escaping (Int) -> Bool) throws -> Data {
+        gets += 1
+        if offline { throw UpdateFailure(.unchecked, "no network") }
+        if url == Updater.latest { return list }
+        guard url == "https://github.com/sudoBrandino/glide/releases/download/v1.2.0/Glide-1.2.0-macos-arm64.zip", progress(1) else { throw UpdateFailure(.badDownload, "not found") }
+        return served ?? zip
+    }
+    func inUse(_ asked: UpdateAsked) -> Bool {
+        lock.withLock {
+            if asked == .hereNow || _used == 0 { return false }
+            _used -= 1
+            return true
+        }
+    }
+    func prepare(_ text: Data, _ list: UpdateList, zip: Data, asked: UpdateAsked) throws {
+        if full { throw CocoaError(.fileWriteOutOfSpace) }
+        guard try UpdateList.open(text, keys: keys) == list, zip == self.zip else { throw UpdateFailure(.badDownload, "not what was signed") }
+        prepared = list.version
+        if cancels { updater.cancel() }
+    }
+    func restart(_ asked: UpdateAsked) throws -> Bool {
+        if late > 0 { late -= 1; return false }
+        restarted = asked
+        return true
+    }
+    func forget() { check(prepared != nil, "only what was prepared is forgotten"); prepared = nil }
+    func changed() { let d = updater.doing; lock.withLock { _steps.append(d) } }
+    func log(_ line: String) {}
+
+    var last: UpdateStep? { steps.last?.step }
+
+    /// Installs in the background until it waits, and then does `then`.
+    func waiting(_ then: () -> Void) {
+        let done = DispatchSemaphore(value: 0)
+        Thread.detachNewThread { self.updater.install(self, .here); done.signal() }
+        let end = Date().addingTimeInterval(10)
+        while !updater.doing.waiting, Date() < end { Thread.sleep(forTimeInterval: 0.005) }
+        then()
+        check(done.wait(timeout: .now() + 10) == .success, "waiting for an update ends")
+    }
+}
+
+/// A Glide that doesn't know both keys: whoever asks what, it asks nobody.
+private final class NoWeb: UpdateSystem {
+    let keys: UpdateKeys
+    var said: UpdateStep?
+    var updater: Updater!
+    init(_ keys: UpdateKeys) { self.keys = keys; updater = Updater(file: nil, running: "1.0.0", keys: keys, now: now, quiet: 0.01) }
+    var now: UInt64 { UInt64(Date().timeIntervalSince1970) }
+    func get(_ url: String, max: Int, progress: @escaping (Int) -> Bool) throws -> Data { check(false, "asked for \(url)"); throw CocoaError(.fileReadUnknown) }
+    func inUse(_ asked: UpdateAsked) -> Bool { false }
+    func prepare(_ text: Data, _ list: UpdateList, zip: Data, asked: UpdateAsked) throws { check(false, "prepared") }
+    func restart(_ asked: UpdateAsked) throws -> Bool { check(false, "restarted"); return true }
+    func forget() {}
+    func changed() { said = updater.doing.step ?? said }
+    func log(_ line: String) {}
+}
+
+private let laptop = UpdateAsked.viewer("Laptop", key: "the laptop’s key")
+
+func updateTests(vectorsDir: URL) throws {
+    print("Updates")
+    try vectorTests(vectorsDir)
+    memoryTests()
+    unreadTests()
+    updateViewerTests()
+    flowTests()
+    proofTests()
+    ownerTests()
+    exchangeTests()
+    knockTests()
+    textTests()
+    offerTests()
+}
+
+private func vectorTests(_ dir: URL) throws {
+    let v = try JSONDecoder().decode(UpdateVectors.self, from: Data(contentsOf: dir.appendingPathComponent("update-vectors.json")))
+    let keys = UpdateKeys(v.keys)
+    check(keys.isComplete && !UpdateKeys(String(v.keys.split(separator: "\n")[0])).isComplete, "two keys, never one alone")
+    check(UpdateKeys(v.keys + "third rubbish\n").count == 0, "a damaged keys file counts as none")
+    var wrong: [String] = []
+    for c in v.cases {
+        var got: String, list: UpdateList?
+        do {
+            list = try UpdateList.open(c.data, keys: keys)
+            got = try list!.isNewer(than: c.running, seenNumber: c.seen_number, seenVersion: c.seen_version, now: c.now) ? "newer" : "current"
+        } catch { got = (error as? UpdateList.Refused)?.rawValue ?? "\(error)" }
+        var ok = got == c.result
+        if ok, got == "newer", let l = list {
+            ok = l.version == c.version && l.date == c.date && l.number == c.number
+                && l.notes == (c.notes ?? []).map { UpdateList.Note(kind: $0.kind, text: $0.text) }
+                && Dictionary(l.files.map { ($0.system, $0.name) }, uniquingKeysWith: { a, _ in a }) == c.names
+        }
+        if !ok { wrong.append("\(c.name): \(got), not \(c.result)") }
+    }
+    check(v.cases.count >= 60 && wrong.isEmpty, "\(v.cases.count) lists as in the reference \(wrong)")
+
+    // What one computer sees, one list after the other.
+    let ids = Dictionary(uniqueKeysWithValues: v.keys.split(separator: "\n").map { $0.split(separator: " ").map(String.init) }.filter { $0.count == 2 }.map { ($0[0], $0[1]) })
+    for h in v.histories {
+        var m = UpdateMemory(), ok = true
+        for s in h.steps {
+            var got: String
+            do { got = try m.take(s.data, keys: keys, running: s.running, now: s.now) == nil ? "current" : "newer" } catch { got = (error as? UpdateList.Refused)?.rawValue ?? "\(error)" }
+            let seen = Dictionary(uniqueKeysWithValues: s.seen.map { (ids[$0]!, UpdateMemory.Seen(number: $1.number, version: $1.version)) })
+            ok = ok && got == s.result && m.withdrawn == s.withdrawn.map { ids[$0]! } && m.seen == seen
+        }
+        check(ok, h.name)
+    }
+    check(v.histories.count >= 5, "\(v.histories.count) histories")
+
+    wrong = v.mac_zips.filter { (UpdateZip.problem($0.data) == nil) != $0.good }.map(\.name)
+    check(v.mac_zips.count >= 30 && v.mac_zips.contains { $0.good } && wrong.isEmpty, "\(v.mac_zips.count) downloads for the Mac \(wrong)")
+
+    let order = v.versions_in_order.map { ReleaseVersion($0) }
+    check(!order.contains(nil), "versions are read")
+    check(order.indices.allSatisfy { i in order.indices.allSatisfy { k in (order[i]! < order[k]!) == (i < k) } }, "versions in order")
+    check(v.not_versions.allSatisfy { ReleaseVersion($0) == nil }, "not versions")
+
+    let hosts: [String: HostMessage] = [
+        "HostAppItself": .hostApp(by: .itself, version: "1.2.3"), "HostAppStore": .hostApp(by: .store, version: "1.0.0-rc.1"),
+        "UpdateStateLooking": .updateState(.looking, percent: 0, version: ""), "UpdateStateDownloading": .updateState(.downloading, percent: 40, version: "1.3.0"),
+        "UpdateStateInUse": .updateState(.inUse, percent: 0, version: "1.3.0"),
+    ]
+    for m in v.messages {
+        let bytes = Data(hex: m.hex) ?? Data()
+        if m.name == "UpdateHost" {
+            check(ClientMessage.updateHost.encoded == bytes && (try? ClientMessage.decode(bytes))?.encoded == bytes, "UpdateHost")
+        } else if let h = hosts[m.name] {
+            check(h.encoded == bytes && (try? HostMessage.decode(bytes)).map { "\($0)" == "\(h)" } == true, m.name)
+        } else { check(false, "unknown vector \(m.name)") }
+    }
+}
+
+/// A name says nothing: two computers may have the same one.
+private func updateViewerTests() {
+    let first = UpdateViewer(session: 1, key: "a"), second = UpdateViewer(session: 2, key: "b")
+    check(!UpdateViewer.isAnother(1, asker: "a", known: first) && !UpdateViewer.isAnother(nil, asker: "a", known: first), "the session of the computer that asked may end for its update")
+    check(UpdateViewer.isAnother(2, asker: "a", known: second), "another computer’s session doesn’t end for it")
+    check(UpdateViewer.isAnother(2, asker: "a", known: first) && UpdateViewer.isAnother(2, asker: "a", known: nil), "nor one that hasn’t said yet who it is")
+    var n = UpdateMemory.News(version: "1.2.0", by: "Laptop", byKey: "a", at: 1000, why: "it ended")
+    check(first.hears(n, now: 1599) && !first.hears(n, now: 1600) && !second.hears(n, now: 1001), "only the computer that asked hears that it went back, for ten minutes")
+    n.why = nil
+    check(!first.hears(n, now: 1001), "and nothing if it worked")
+}
+
+private func memoryTests() {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("glide-updates-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    check((try? UpdateMemory.read(file)) == UpdateMemory() && !UpdateMemory().isDue(now: 1_800_000_000), "nothing is asked before the user says yes")
+    try? Data("{\"look\":true,\"something\":1}".utf8).write(to: file)
+    check((try? UpdateMemory.read(file))?.look == true && (try? UpdateMemory.read(file))?.allowsViewers == true, "a file of another version is read")
+    try? Data("rubbish".utf8).write(to: file)
+    var broken = UpdateMemory()
+    broken.fromViewers = false
+    check((try? UpdateMemory.read(file)) == broken, "a broken file: nothing remembered, but other computers can’t update Glide")
+
+    var m = UpdateMemory()
+    (m.look, m.looked) = (true, 1_800_000_000)
+    check(!m.isDue(now: m.looked + 86399) && m.isDue(now: m.looked + 86400) && m.isDue(now: m.looked - 1), "once a day")
+
+    let f = FakeRelease(running: "1.1.0", file: file)
+    f.updater.look(f, quiet: true)
+    let again = Updater(file: file, running: "1.1.0", keys: f.keys, now: f.now)
+    check(again.newer(offer: true)?.version == "1.2.0", "what was found is still there after a restart")
+    check(Updater(file: file, running: "1.1.0", keys: UpdateKeys(), now: f.now).newer(offer: true) == nil, "and is checked again")
+    check(Updater(file: file, running: "1.2.0", keys: f.keys, now: f.now).newer(offer: true) == nil, "not once it is installed")
+    // An older list, correctly signed, is out of date.
+    f.list = f.make("1.1.9", number: f.now + 5)
+    f.updater.look(f, quiet: false)
+    check(f.last == .unchecked && f.updater.newer(offer: true)?.version == "1.2.0", "an older list doesn’t count as up to date")
+    // One that failed isn't offered again by itself.
+    try? f.updater.ended(.init(version: "1.2.0", by: nil, at: f.now, why: "it didn’t start"))
+    check(f.updater.newer(offer: true) == nil && f.updater.newer(offer: false) != nil, "a version that failed here")
+    check((try? UpdateMemory.read(file))?.news?.why != nil, "the news is saved")
+    let mode = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.posixPermissions] as? Int
+    check(mode == 0o600 && !FileManager.default.fileExists(atPath: file.path + ".new"), "for this user alone")
+    let gets = f.gets
+    f.list = f.make("1.2.0", number: f.now + 10)
+    f.updater = Updater(file: file, running: "1.1.0", keys: f.keys, now: f.now)
+    f.updater.install(f, laptop)
+    check(f.last == .wentBack && f.gets == gets + 1 && f.restarted == nil, "another computer can’t have it tried over and over")
+    try? f.updater.ended(.init(version: "1.2.0", by: nil, at: f.now - 3 * 86400, why: "it didn’t start"))
+    check(f.updater.newer(offer: true) != nil, "after some days it is offered again")
+    m = UpdateMemory()
+    m.failed = .init(version: "1.2.0", at: 1_800_000_000)
+    check(!m.viewerMay("1.2.0", now: 1_800_000_000 + 86399) && m.viewerMay("1.2.0", now: 1_800_000_000 + 86400) && m.viewerMay("1.2.1", now: 1_800_000_000), "a day for other computers")
+    check(!m.offers("1.2.0", now: 1_800_000_000 - 5) && m.offers("1.2.0", now: 1_700_000_000), "a clock that was set back")
+}
+
+/// The settings can't be opened when Glide starts, but could be replaced. What they say is never lost, and
+/// nothing is done as if they said nothing.
+private func unreadTests() {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("glide-updates-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    for ended in [false, true] {
+        let f = FakeRelease(running: "1.1.0")
+        var before = UpdateMemory()
+        _ = try? before.take(f.list, keys: f.keys, running: "1.1.0", now: f.now)
+        (before.look, before.withdrawn) = (false, ["a key"])
+        try? before.save(file)
+        chmod(file.path, 0)
+        // The administrator may read everything.
+        guard (try? Data(contentsOf: file)) == nil else { return }
+        f.updater = Updater(file: file, running: "1.1.0", keys: f.keys, now: f.now)
+        check(!f.updater.memory.allowsViewers, "other computers can’t update it meanwhile")
+        check((try? f.updater.remember { $0.look = true }) == nil, "nothing is saved")
+        f.updater.install(f, .here)
+        check(f.last == .noRoom && f.gets == 0 && f.prepared == nil && f.updater.newer(offer: true) == nil, "nor looked for: nobody knows which keys count")
+        let news = UpdateMemory.News(version: "1.1.0", by: "Laptop", at: 7, why: nil)
+        if ended {
+            check((try? f.updater.ended(news)) == nil && f.updater.memory.news == news, "how it ended is said all the same")
+        }
+        chmod(file.path, 0o600)
+        check((try? UpdateMemory.read(file)) == before, "nothing was saved over it")
+        check(f.updater.newer(offer: true)?.version == "1.2.0", "now they are read")
+        if ended { before.news = news }
+        check(f.updater.memory == before && (try? UpdateMemory.read(file)) == before, "and are as they were")
+        try? f.updater.remember { $0.look = true }
+        before.look = true
+        check((try? UpdateMemory.read(file)) == before, "what is chosen now is saved")
+        f.updater.install(f, .here)
+        check(f.restarted == .here, "and it can be updated")
+    }
+}
+
+private func flowTests() {
+    var f = FakeRelease(running: "1.1.0")
+    f.updater.install(f, .here)
+    check(f.steps.map(\.step) == [.looking, .downloading, .restarting] && f.prepared == "1.2.0" && f.restarted == .here, "looks, downloads, restarts")
+    f.updater.install(f, .here)
+    check(f.steps.count == 3, "one at a time")
+    f.updater.stillHere(f, why: "Glide was still running")
+    check(f.last == .noRoom && !f.updater.doing.isBusy, "a restart that doesn’t happen is told")
+
+    f = FakeRelease(running: "1.2.0")
+    f.updater.install(f, laptop)
+    check(f.last == .current && f.restarted == nil, "nothing newer")
+    f.updater.stillHere(f, why: "")
+    check(f.last == .current, "only a restart can fail to happen")
+    let gets = f.gets, told = f.steps.count
+    for _ in 0..<20 { f.updater.install(f, laptop) }
+    check(f.gets == gets && f.steps.count == told + 20 && f.last == .current, "asking often gets the same answer, and asks GitHub nothing")
+    f.updater.dismiss()
+    check(f.updater.doing == UpdateDoing(), "the message is closed")
+
+    f = FakeRelease(running: "1.1.0")
+    f.used = 1
+    f.updater.install(f, laptop)
+    check(f.last == .inUse && f.prepared == nil, "a viewer is refused while somebody uses Glide")
+    f.updater.install(f, laptop)
+    check(f.last == .restarting, "and may try again soon")
+
+    f = FakeRelease(running: "1.1.0")
+    f.used = 9
+    f.updater.install(f, .here)
+    check(f.steps.contains { $0.waiting } && f.used == 0 && f.last == .restarting, "somebody here waits until nobody uses it")
+
+    f = FakeRelease(running: "1.1.0")
+    f.used = .max
+    f.waiting { f.updater.cancel() }
+    check(f.restarted == nil && f.updater.doing == UpdateDoing() && f.prepared == nil, "waiting can be cancelled, and nothing stays")
+    f = FakeRelease(running: "1.1.0")
+    f.used = .max
+    f.waiting { f.updater.now() }
+    check(f.restarted == .hereNow, "close them now")
+
+    f = FakeRelease(running: "1.1.0")
+    f.late = 2
+    f.updater.install(f, .here)
+    check(f.restarted == .here && f.steps.contains { $0.waiting } && f.last == .restarting, "somebody who came in the last moment is waited for")
+    f = FakeRelease(running: "1.1.0")
+    f.late = 1
+    f.updater.install(f, laptop)
+    check(f.restarted == nil && f.prepared == nil && f.last == .inUse, "and ends an update that a viewer asked for")
+    var before = f.gets
+    for _ in 0..<3 { f.updater.install(f, laptop) }
+    check(f.gets == before && f.last == .inUse && f.restarted == nil, "which isn’t downloaded again and again")
+    f.updater.install(f, .here)
+    check(f.restarted == .here, "somebody here may at once")
+
+    // Somebody here says no: other computers don't get it done by asking on and on.
+    for asked in [laptop, .here] {
+        f = FakeRelease(running: "1.1.0")
+        f.cancels = true
+        f.updater.install(f, asked)
+        check(f.updater.doing == UpdateDoing() && f.prepared == nil && f.steps.contains { $0.step == .inUse } == (asked == laptop), "cancelled, and the computer that asked hears it")
+        f.cancels = false
+        before = f.gets
+        for t in [0, 61, 3599] as [UInt64] { f.later = t; f.updater.install(f, laptop) }
+        check(f.gets == before && f.last == .inUse && f.restarted == nil, "for an hour no other computer can start it")
+        f.later = 3602
+        f.updater.install(f, laptop)
+        check(f.restarted == laptop, "and then it can")
+    }
+    f = FakeRelease(running: "1.1.0")
+    (f.cancels, f.full) = (true, false)
+    f.updater.install(f, laptop)
+    (f.cancels, f.full) = (false, true)
+    f.updater.install(f, .here)
+    check(f.last == .noRoom, "somebody here changes their mind")
+    f.updater.install(f, laptop)
+    check(f.last == .noRoom, "and that counts for the others too")
+
+    let one = "current \(Data(repeating: 1, count: 32).base64EncodedString())\n"
+    for (name, keys) in [("none", UpdateKeys()), ("one", UpdateKeys(one)), ("rubbish", UpdateKeys("x\n"))] {
+        let n = NoWeb(keys)
+        n.updater.look(n, quiet: true)
+        n.updater.look(n, quiet: false)
+        n.updater.install(n, .here)
+        check(n.said == nil && n.updater.doing == UpdateDoing(), "no keys (\(name)): no question to anybody")
+        n.updater.install(n, laptop)
+        check(n.said == .refused, "and a viewer is refused (\(name))")
+    }
+
+    f = FakeRelease(running: "1.1.0")
+    f.served = Data("the bad app".utf8)
+    f.updater.install(f, laptop)
+    check(f.last == .badDownload && f.prepared == nil, "another file is not installed")
+    f.served = nil
+    f.updater.install(f, laptop)
+    check(f.last == .badDownload && f.prepared == nil, "a viewer gets the same answer for a while")
+    f.updater.install(f, .here)
+    check(f.last == .restarting, "somebody here may try at once")
+
+    f = FakeRelease(running: "1.1.0")
+    f.full = true
+    f.updater.install(f, .here)
+    check(f.last == .noRoom && f.restarted == nil && !f.updater.doing.why.isEmpty, "a full disk")
+    f = FakeRelease(running: "1.1.0")
+    f.list[f.list.count - 3] ^= 1
+    f.updater.look(f, quiet: false)
+    check(f.last == .unchecked && f.updater.newer(offer: true) == nil, "a changed list")
+    f = FakeRelease(running: "1.1.0")
+    f.offline = true
+    f.updater.look(f, quiet: true)
+    check(f.last == nil, "the daily look says nothing without a network")
+    f.updater.look(f, quiet: false)
+    check(f.last == .unchecked, "somebody who asks is told")
+}
+
+private func proofTests() {
+    var b = UpdateStanding()
+    (b.version, b.allow, b.port, b.key, b.paired, b.login, b.screenRecording, b.accessibility) = ("1.0.0", true, 47801, "ab", 2, true, true, true)
+    var n = b
+    n.version = "1.0.1"
+    check(n.wrong(before: b, version: "1.0.1") == nil && UpdateStanding(reply: n.reply) == n, "the new version stands as the old one did")
+    check(UpdateStanding(reply: "health {\"version\":\"9\",\"more\":[1]}")?.version == "9" && UpdateStanding(reply: "error unknown") == nil, "an answer of another version")
+    let changes: [(String, (inout UpdateStanding) -> Void)] = [
+        ("another version", { $0.version = "1.0.0" }), ("control switched off", { $0.allow = false }), ("not at login", { $0.login = false }),
+        ("a pairing is gone", { $0.paired = 1 }), ("no Screen Recording", { $0.screenRecording = false }), ("no Accessibility", { $0.accessibility = false }),
+        ("doesn’t listen", { $0.port = 0 }), ("another key", { $0.key = "cd" }),
+    ]
+    for (what, change) in changes {
+        var m = n
+        change(&m)
+        check(m.wrong(before: b, version: "1.0.1") != nil, "goes back: \(what)")
+    }
+    var off = b
+    (off.allow, off.port) = (false, 0)
+    check(n.wrong(before: off, version: "1.0.1") != nil, "an update never allows control by itself")
+
+    var j = UpdateJob(from: "1.0.0", to: "1.0.1", app: "/Applications/Glide.app", before: b, by: "Laptop")
+    check(j.outcome(running: "1.0.0") == nil, "stopped before the exchange: nothing to tell")
+    j.phase = .proving
+    check(j.outcome(running: "1.0.1")?.why == nil && j.outcome(running: "1.0.0")?.why != nil, "stopped after the exchange: the version tells")
+    j.phase = .back
+    check(j.outcome(running: "1.0.1")?.old == .gone && j.outcome(running: "1.0.0")?.old == nil && j.outcome(running: "1.0.0")?.why != nil, "stopped on the way back")
+    for p in [UpdateJob.Phase.ready, .proving, .back, .dropped] { j.phase = p; check(j.outcome(running: "1.0.2") == nil, "somebody installed another one: \(p)") }
+    (j.phase, j.why) = (.done, "it didn’t start")
+    check(j.outcome(running: "1.0.0")?.why == "it didn’t start", "went back")
+}
+
+/// A Mac with one Glide, whose apps are folders with a version in them.
+private final class FakeMac: UpdateHands {
+    enum Kind { case good, silent, dies, deaf, forgets, damaged }
+    let root: URL, kind: Kind
+    private(set) var folder: UpdateFolder
+    var before = UpdateStanding()
+    /// The version that runs.
+    var running: String?
+    var stubborn = false, forged = false
+    var clock = 0.0
+    var hook: (String) throws -> Void = { _ in }
+    /// So often the old app can't be put back.
+    var locked = 0
+    /// The old app is damaged after the exchange.
+    var damage = false
+    /// What somebody installs meanwhile (nil: removes Glide), and at which second of the helper's work.
+    var byHand: (version: String?, at: Double)?
+    /// It was told to start what isn't there.
+    var triedToStart = false
+
+    init(_ kind: Kind) {
+        self.kind = kind
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("glide-exchange-\(UUID().uuidString)", isDirectory: true)
+        let app = root.appendingPathComponent("Glide.app", isDirectory: true)
+        folder = UpdateFolder(app: app)
+        folder.waitsForDisk = false
+        Self.put("1.0.0", app)
+        (before.version, before.allow, before.port, before.key, before.paired, before.login) = ("1.0.0", true, 47801, "ab", 2, true)
+        running = "1.0.0"
+    }
+
+    static func put(_ version: String, _ app: URL) {
+        try? FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        for f in ["one", "two"] { try? Data(version.utf8).write(to: app.appendingPathComponent(f)) }
+    }
+
+    static func version(_ app: URL) -> String? {
+        let v = ["one", "two"].map { (try? Data(contentsOf: app.appendingPathComponent($0))).map { String(decoding: $0, as: UTF8.self) } }
+        return v[0] == v[1] ? v[0] : nil
+    }
+    var installed: String? { Self.version(folder.app) }
+
+    /// What the app does up to the restart.
+    func prepare() throws {
+        var f = folder
+        f.step = hook
+        try f.make()
+        try f.write(Data("zip".utf8), to: f.zip)
+        try hook("unpacking")
+        Self.put("1.1.0", f.other)
+        try f.keep(list: Data("list".utf8))
+        try f.note(UpdateJob(from: "1.0.0", to: "1.1.0", app: f.app.path, before: before, by: "Laptop"))
+    }
+
+    func help() throws {
+        guard let l = folder.lock() else { return }
+        defer { close(l) }
+        var f = folder
+        f.step = { [self] what in
+            try hook(what)
+            if what == "the exchange", installed == "1.1.0", locked > 0 { locked -= 1; throw UpdateFolder.Problem("something holds it") }
+        }
+        try UpdateFinish(f, self) { self.installed }.run()
+    }
+
+    /// As install.sh or the Finder does it: another folder in the same place.
+    func install(_ version: String?) {
+        let old = root.appendingPathComponent("trash-\(UUID().uuidString)")
+        try? FileManager.default.moveItem(at: folder.app, to: old)
+        if let version { Self.put(version, folder.app) }
+    }
+
+    /// Glide is opened, or the login item starts it (glide-host/Updates.swift, `settle`). nil: nothing
+    /// runs afterwards, or the helper is at work.
+    func boot() throws -> (news: Bool, why: String?, old: OldGlide?)? {
+        start()
+        for _ in 0..<2 {
+            guard let v = running else { return nil }
+            switch folder.found(running: v) {
+            case .nothing: return (false, nil, nil)
+            case .helper: return nil
+            case let .unproved(job):
+                if job.phase == .back, let t = job.tried, now - t < 300 { return (true, job.why, .later) }
+                try help()
+            case let .over(end):
+                try folder.clear()
+                return (end != nil, end?.why, end?.old)
+            }
+        }
+        return nil
+    }
+
+    // The new version is as `kind` says; the old one is always fine.
+    private var isNew: Bool { running == "1.1.0" }
+    func check(_ app: URL, _ folder: UpdateFolder) throws {
+        if forged || Self.version(app) != "1.1.0" { throw UpdateFolder.Problem("not from the Glide project") }
+    }
+    func isWhole(_ app: URL) -> Bool { Self.version(app) == "1.0.0" }
+    var now: UInt64 { 1_800_000_000 + UInt64(clock) }
+    func quit() -> Bool { if stubborn { return false }; running = nil; return true }
+    func end() { running = nil }
+    func start() {
+        triedToStart = triedToStart || installed == nil
+        // Something changes it in its place before it runs.
+        if kind == .damaged, installed == "1.1.0" { try? Data("x".utf8).write(to: folder.app.appendingPathComponent("one")) }
+        running = installed == "1.1.0" && kind == .dies ? nil : installed
+    }
+    var runs: Bool { running != nil }
+    func standing() -> UpdateStanding? {
+        guard let v = running, !(isNew && kind == .silent) else { return nil }
+        var s = before
+        s.version = v
+        if v != "1.0.0", v != "1.1.0" { s.port = 0 }
+        if isNew, kind == .forgets { s.paired = 0 }
+        return s
+    }
+    func locked(out s: UpdateStanding) -> String? {
+        if damage { try? Data("x".utf8).write(to: folder.other.appendingPathComponent("one")) }
+        return isNew && kind == .deaf ? "nobody answers there" : nil
+    }
+    func wait(_ seconds: Double) {
+        clock += seconds
+        if let b = byHand, clock >= b.at { byHand = nil; install(b.version); running = installed }
+    }
+    func log(_ line: String) {}
+    deinit { try? FileManager.default.removeItem(at: root) }
+}
+
+private func ownerTests() {
+    func by(_ change: (inout MacCopy) -> Void) -> UpdatedBy { var c = MacCopy(); change(&c); return c.updatedBy }
+    check(by { _ in } == .itself, "Glide updates itself")
+    check(by { $0.managed = true; $0.homebrew = true } == .organization && by { $0.writable = false } == .organization, "an organization does")
+    check(by { $0.homebrew = true } == .homebrew, "Homebrew does")
+    check(by { $0.installed = false } == .byHand && by { $0.signed = false } == .byHand && by { $0.updatable = false; $0.writable = false } == .byHand, "nobody does")
+}
+
+private func exchangeTests() {
+    func run(_ m: FakeMac) { try? m.prepare(); try? m.help() }
+    let good = FakeMac(.good)
+    run(good)
+    check(good.installed == "1.1.0" && good.running == "1.1.0" && good.folder.job?.phase == .done && good.folder.job?.why == nil, "the new version is in its place")
+    let news = try? good.boot()
+    check(news?.news == true && news?.why == nil && !good.folder.exists, "it says so, and the folder is gone")
+    for k in [FakeMac.Kind.silent, .dies, .deaf, .forgets, .damaged] {
+        let m = FakeMac(k)
+        run(m)
+        check(m.installed == "1.0.0" && m.running == "1.0.0" && m.folder.job?.why != nil && m.clock < 90, "a version that is \(k): the old one is back")
+    }
+    let busy = FakeMac(.good)
+    busy.stubborn = true
+    run(busy)
+    check(busy.installed == "1.0.0" && busy.running == "1.0.0" && busy.folder.job?.why != nil, "a Glide that doesn’t end stays")
+    let forged = FakeMac(.good)
+    forged.forged = true
+    run(forged)
+    check(forged.installed == "1.0.0" && forged.running == "1.0.0", "an app that isn’t the signed one is not installed")
+
+    // The old app can't be put back at once: it stays, and the next start of Glide goes on.
+    let slow = FakeMac(.deaf)
+    slow.locked = 25
+    run(slow)
+    var j = slow.folder.job
+    check(slow.installed == "1.1.0" && slow.running == "1.1.0" && j?.phase == .back && j?.old == .later && FakeMac.version(slow.folder.other) == "1.0.0", "the way back stays while it is needed")
+    check((try? slow.folder.clear()) == nil && (try? slow.folder.make()) == nil && slow.folder.exists, "and no other update takes its place")
+    var end = try? slow.boot()
+    check(end?.old == .later && end?.why != nil && slow.folder.exists && slow.locked == 5, "Glide says so")
+    slow.clock += 600
+    end = try? slow.boot()
+    check(slow.installed == "1.0.0" && slow.running == "1.0.0" && end?.news == true && end?.why != nil && end?.old == nil && !slow.folder.exists, "the next start puts it back")
+
+    let lost = FakeMac(.deaf)
+    try? lost.prepare()
+    lost.damage = true
+    try? lost.help()
+    j = lost.folder.job
+    check(lost.installed == "1.1.0" && lost.running == "1.1.0" && j?.phase == .done && j?.old == .gone && j?.why != nil, "a damaged old app is not put back")
+    end = try? lost.boot()
+    check(end?.old == .gone && !lost.folder.exists, "and Glide says so")
+
+    // Somebody installs a Glide by hand while an update isn't over: another version, the same one again
+    // or an older one. It is never replaced, and nothing is said about the update.
+    var tried = 0, wrongs: [String] = []
+    for kind in [FakeMac.Kind.good, .silent, .deaf, .dies] {
+        for version in ["1.2.0", "1.1.0", "0.9.0"] {
+            for at in [0.0, 0.5, 5, 30] {
+                let m = FakeMac(kind == .dies && version == "1.1.0" ? .silent : kind)
+                try? m.prepare()
+                m.byHand = (version, at)
+                try? m.help()
+                guard m.byHand == nil else { continue }
+                tried += 1
+                let id = UpdateFolder.id(m.folder.app)
+                let news = try? m.boot()
+                if m.installed != version || UpdateFolder.id(m.folder.app) != id || m.running != version || news?.news != false || m.folder.exists {
+                    wrongs.append("\(kind), \(version) at \(at): \(m.installed ?? "a mix"), \(m.running ?? "nothing runs"), \(String(describing: news))")
+                }
+            }
+            // After a power cut at every step.
+            for first in 1...20 {
+                let m = FakeMac(kind)
+                try? m.prepare()
+                var left = first, cut = false
+                m.hook = { _ in left -= 1; if left == 0 { cut = true; throw UpdateFinish.PowerCut() } }
+                try? m.help()
+                guard cut else { break }
+                m.hook = { _ in }
+                m.install(version)
+                let id = UpdateFolder.id(m.folder.app)
+                // The same version is only known from the app itself, by the helper.
+                if kind == .dies, version == "1.1.0" { continue }
+                tried += 1
+                for _ in 0..<2 { m.running = nil; _ = try? m.boot(); m.clock += 600 }
+                if m.installed != version || UpdateFolder.id(m.folder.app) != id || m.running != version || m.folder.exists { wrongs.append("\(kind), \(version) after \(first)") }
+            }
+        }
+    }
+    check(tried > 60 && wrongs.isEmpty, "installed by hand meanwhile, \(tried) times: it stays \(wrongs.prefix(5))")
+
+    // Glide is removed while the helper works.
+    let removed = FakeMac(.silent)
+    try? removed.prepare()
+    removed.byHand = (nil, 5)
+    try? removed.help()
+    check(removed.installed == nil && removed.running == nil && !removed.triedToStart, "a Glide that was removed stays removed")
+
+    // The plug is pulled before every step in turn, twice over: also while the rest is being done.
+    var stops = 0, wrong: [String] = []
+    for kind in [FakeMac.Kind.good, .deaf, .dies] {
+        for first in 1...40 {
+            for second in [0, 1, 2, 3, 4] {
+                let m = FakeMac(kind)
+                var left = first, cut: String?
+                m.hook = { what in
+                    left -= 1
+                    if left == 0 { cut = what; throw UpdateFinish.PowerCut() }
+                }
+                do { try m.prepare(); try m.help() } catch {}
+                guard cut != nil else { continue }
+                stops += 1
+                left = second
+                var news: (news: Bool, why: String?, old: OldGlide?)?
+                for _ in 0..<4 {
+                    m.running = nil
+                    m.clock += 600
+                    if let n = try? m.boot() { if n.news { news = n }; if !m.folder.exists { break } }
+                }
+                let v = m.installed
+                // Only a version that doesn’t even start, and only cut off right after the exchange, stays.
+                let stuck = kind == .dies && v == "1.1.0" && m.folder.job?.isOpen == true
+                let right = v == "1.0.0" || (kind == .good && v == "1.1.0" && news?.why == nil)
+                if !(stuck || (right && m.running == v && !m.folder.exists)) { wrong.append("\(kind), \(first)+\(second), before \(cut ?? "?"): \(v ?? "a mix"), \(m.running ?? "nothing runs")") }
+            }
+        }
+    }
+    check(stops > 100 && wrong.isEmpty, "stopped \(stops) times at every step: the old or the new one, and it runs \(wrong.prefix(5))")
+
+    // Somebody else's folder, or a link, is not used.
+    let m = FakeMac(.good)
+    let elsewhere = m.root.appendingPathComponent("elsewhere", isDirectory: true)
+    try? FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+    try? FileManager.default.createSymbolicLink(at: m.folder.url, withDestinationURL: elsewhere)
+    check((try? m.prepare()) == nil && m.folder.found(running: "1.0.0") == .nothing && FileManager.default.fileExists(atPath: elsewhere.path), "a link in place of the folder")
+    unlink(m.folder.url.path)
+    mkdir(m.folder.url.path, 0o755)
+    chmod(m.folder.url.path, 0o755)
+    check((try? m.prepare()) == nil && !m.folder.isMine, "a folder that is open to others")
+    rmdir(m.folder.url.path)
+    try? m.prepare()
+    let held = m.folder.lock()
+    check(held != nil && m.folder.lock() == nil && m.folder.isLocked, "one helper at a time")
+    if case .helper = m.folder.found(running: "1.0.0") { check(true, "a start sees the helper") } else { check(false, "a start sees the helper") }
+    if let held { close(held) }
+}
+
+/// The knock against a host that is only its first two messages.
+private func knockTests() {
+    let id = Curve25519.KeyAgreement.PrivateKey(), key = GlideHandshake.fingerprint(id.publicKey.rawRepresentation)
+    func host(_ answer: @escaping (Data) -> Data) -> UInt16 {
+        #if canImport(Darwin)
+        let kind = SOCK_STREAM
+        #else
+        let kind = Int32(SOCK_STREAM.rawValue)
+        #endif
+        let s = socket(AF_INET, kind, 0)
+        var a = sockaddr_in()
+        a.sin_family = sa_family_t(AF_INET)
+        a.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        withUnsafeMutablePointer(to: &a) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { _ = bind(s, $0, len); listen(s, 1); getsockname(s, $0, &len) }
+        }
+        Thread.detachNewThread {
+            let c = accept(s, nil, nil)
+            var buf = [UInt8](repeating: 0, count: 200), got = Data()
+            while got.count < GlideHandshake.clientPreambleSize + 2 + 32 { let n = recv(c, &buf, buf.count, 0); if n <= 0 { break }; got.append(contentsOf: buf[..<n]) }
+            let out = answer(got)
+            _ = out.withUnsafeBytes { send(c, $0.baseAddress, out.count, 0) }
+            close(c)
+            close(s)
+        }
+        return UInt16(bigEndian: a.sin_port)
+    }
+    func standing(_ port: UInt16, _ key: String) -> UpdateStanding { var s = UpdateStanding(); (s.port, s.key) = (port, key); return s }
+    let good: (Data) -> Data = { got in
+        let n = GlideHandshake.clientPreambleSize
+        guard let h = try? GlideHandshake.Host(identity: id, preamble: got.prefix(n), msg1: Data(got.dropFirst(n + 2))), let m = try? h.writeMsg2(flags: 0) else { return Data() }
+        return m
+    }
+    check(UpdateKnock.locked(out: standing(host(good), key)) == nil, "a viewer gets in")
+    check(UpdateKnock.locked(out: standing(host(good), "0000")) != nil, "another host answers")
+    check(UpdateKnock.locked(out: standing(host { _ in GlideHandshake.hostPreamble(status: GlideHandshake.statusRateLimited) }, key)) == nil, "a host that is careful is a host")
+    check(UpdateKnock.locked(out: standing(host { _ in Data("HTTP/1.1 200 OK".utf8) }, key)) != nil, "something else answers")
+    check(UpdateKnock.locked(out: standing(host { _ in Data() }, key)) != nil && UpdateKnock.locked(out: standing(1, key)) != nil, "nobody answers")
+}
+
+private func textTests() {
+    let list = UpdateList(version: "1.0.1", date: "", number: 1, files: [], notes: [.init(kind: "new", text: "Several screens.")])
+    func known(_ by: UpdatedBy = .itself, _ change: (inout UpdateKnown) -> Void = { _ in }) -> UpdateKnown {
+        var k = UpdateKnown(by: by, running: "1.0.0") { _ in "14:05" }
+        change(&k)
+        return k
+    }
+    let ask = known().banner
+    check(ask?.buttons.first?.choice == .daily(true) && ask?.text.contains("IP address") == true && known().card.daily == false, "asks before the first look, and says what GitHub sees")
+    check([true, false].allSatisfy { l in known(.itself) { $0.memory.look = l }.banner == nil }, "asks once")
+    for by in [UpdatedBy.store, .organization, .homebrew, .packages, .byHand] {
+        let k = known(by) { $0.newer = list }
+        check(k.banner == nil && k.card.state.buttons.isEmpty && k.card.daily == nil && !k.card.state.text.isEmpty, "stays out of it: \(by)")
+    }
+    let new = known(.notFromViewers) { $0.memory.look = true; $0.newer = list }
+    check(new.banner?.title == "Glide 1.0.1 is here" && new.banner?.buttons.first?.choice == .install && new.card.notes == ["Several screens."], "a new version")
+    var k = new
+    k.later = true
+    check(k.banner == nil, "not now")
+    k = new
+    k.doing = UpdateDoing(.downloading, percent: 40, version: "1.0.1")
+    check(k.banner?.busy == .share(0.4), "how far it is")
+    k.doing.waiting = true
+    check(k.banner?.buttons.map(\.choice) == [.cancel], "waits for a session here")
+    k.windows = true
+    check(k.banner?.buttons.first?.choice == .now, "waits for windows")
+    k.doing = UpdateDoing(.noRoom, why: "disk")
+    check(k.banner?.problem == true && k.card.state.problem, "a failure")
+    k = new
+    (k.failed, k.memory.failed) = (true, .init(version: "1.0.1", at: 5))
+    check(k.banner == nil && k.card.state.text == UpdateWords.failedBefore && k.card.state.buttons == [.init(.install, "Try again")], "a version that failed: only Settings has it")
+    for (old, says) in [(nil, "is back"), (.later, "isn’t back yet"), (.gone, "can’t be put back")] as [(OldGlide?, String)] {
+        let (title, text) = UpdateWords.news(.init(version: "1.0.1", by: nil, at: 5, why: "it doesn’t listen", old: old), clock: "14:05")
+        check(title.contains("didn’t run") && text.contains(says) && text.contains("it doesn’t listen"), "where the old one is: \(says)")
+    }
+    for by in [UpdatedBy.itself, .organization] {
+        let b = known(by) { $0.memory.look = true; $0.memory.news = .init(version: "1.0.0", by: "Laptop", at: 5, why: nil) }.banner
+        check(b?.title.contains("“Laptop”") == true && b?.text.contains("14:05") == true && b?.close == .dismiss, "says who updated it")
+    }
+}
+
+private func offerTests() {
+    let t = Date(timeIntervalSince1970: 1_800_000_000)
+    var h = HostGlide()
+    h.connected(now: t)
+    check(h.item == nil && !h.ask(now: t), "an older host without the message: no offer")
+    check(h.isAt("0.9.9", by: .itself, newest: "1.0.0", host: "Studio", now: t) == nil && h.item == .offer("0.9.9"), "an older Glide there")
+    check(h.due(host: "Studio", now: t) == nil && h.due(host: "Studio", now: t + 5) != nil && h.due(host: "Studio", now: t + 9) == nil, "offered once")
+    check(h.ask(now: t) && !h.ask(now: t), "asked once")
+    _ = h.state(.downloading, percent: 40, version: "1.0.0", host: "Studio")
+    check(h.item == .busy("Updating Glide There: 40 %"), "how far it is there")
+    _ = h.state(.restarting, percent: 100, version: "1.0.0", host: "Studio")
+    check(h.isRestarting(now: t) && !h.isRestarting(now: t + 3600), "the connection ends for the restart")
+    h.connected(now: t + 20)
+    check(h.isAt("1.0.0", by: .itself, newest: "1.0.0", host: "Studio", now: t + 20) == "Glide on Studio is now 1.0.0" && h.item == nil, "back with the new one")
+    var still = HostGlide()
+    _ = still.isAt("0.9.9", by: .itself, newest: "1.0.0", host: "Studio", now: t)
+    _ = still.ask(now: t)
+    still.connected(now: t + 20)
+    check(still.isAt("0.9.9", by: .itself, newest: "1.0.0", host: "Studio", now: t + 20) == "Glide on Studio is still 0.9.9", "back with the old one")
+    var busy = HostGlide()
+    _ = busy.isAt("0.9.9", by: .itself, newest: "1.0.0", host: "Studio", now: t)
+    _ = busy.ask(now: t)
+    check(busy.state(.inUse, percent: 0, version: "1.0.0", host: "Studio")?.contains("Somebody") == true && busy.item == .offer("0.9.9"), "refused: can be asked again")
+    var loud = HostGlide()
+    _ = loud.isAt("0.9.9", by: .itself, newest: "1.0.0", host: "Studio", now: t)
+    let steps: [UpdateStep] = [.looking, .downloading, .restarting, .current, .unchecked, .badDownload, .inUse, .refused, .noRoom]
+    check(steps.allSatisfy { loud.state($0, percent: 1, version: "1.0.0", host: "Studio") == nil }, "a host can’t talk without being asked")
+    check(loud.state(.wentBack, percent: 0, version: "1.0.0", host: "Studio") != nil && loud.state(.wentBack, percent: 0, version: "1.0.0", host: "Studio") == nil, "but says once that it went back")
+    loud.connected(now: t)
+    check(loud.state(.wentBack, percent: 0, version: "1.0.0", host: "Studio") != nil, "once per connection")
+    for by in UpdatedBy.allCases where by != .itself {
+        var o = HostGlide()
+        _ = o.isAt("0.9.9", by: by, newest: "1.0.0", host: "Studio", now: t)
+        if case .info = o.item, !o.ask(now: t), o.due(host: "Studio", now: t + 60) == nil { check(true, "only told: \(by)") } else { check(false, "only told: \(by)") }
+    }
+    var menu = SessionMenuState(computer: "Studio", streaming: true)
+    check(SessionMenu.submenu(.updateGlide, menu) == nil, "nothing to update: not in the menu")
+    menu.hostGlide = .offer("0.9.9")
+    check(SessionMenu.submenu(.updateGlide, menu)?.last == .command(.updateHost, "Update Now"), "the menu offers it")
+    check(SessionMenu.build(menu).contains { if case .submenu(.updateGlide, _) = $0 { return true } else { return false } }, "the offer is in the Controls menu")
+    menu.hostGlide = .info("It has an older Glide")
+    check(SessionMenu.submenu(.updateGlide, menu) == nil && SessionMenu.build(menu).contains(.info("It has an older Glide")), "only told in the menu")
+    menu.streaming = false
+    check(!SessionMenu.build(menu).contains(.info("It has an older Glide")), "not while disconnected")
+    var m = UpdateMemory()
+    m.seen = ["a": .init(number: 1, version: "1.1.0"), "b": .init(number: 2, version: "1.0.9")]
+    check(HostGlide.newest(own: "1.0.0", memory: m) == "1.1.0" && HostGlide.newest(own: "1.2.0", memory: m) == "1.2.0", "the newest version known here")
+}

@@ -18,7 +18,7 @@ fn offered(c: Cmd, card: bool) -> bool {
         C::SendSpotlight | C::SendMissionControl | C::SendAppSwitcher | C::SendForceQuit | C::SendLockScreen | C::SendScreenshot => true,
         C::ShowDefaultDisplay | C::ShowDisplay(_) | C::NextDisplay | C::PrevDisplay | C::ShowAllDisplays => true,
         C::ToggleMute | C::ToggleMicrophone | C::ToggleClipboard | C::ToggleFullscreen | C::ToggleKeyboard | C::ToggleCtrlAsCmd | C::ToggleNaturalScroll => true,
-        C::PinBar | C::ToggleHud | C::RefreshPicture | C::Reconnect | C::Disconnect | C::Connect => true,
+        C::PinBar | C::ToggleHud | C::RefreshPicture | C::UpdateHost | C::Reconnect | C::Disconnect | C::Connect => true,
         C::ModeFast | C::ModeHybrid | C::ModeSharp | C::LatencyTest | C::ToggleRelativeMouse => false,
         C::Settings | C::SetUp | C::Connections | C::OpenMenu => false,
         C::SendFiles | C::ReceiveFiles | C::CancelFiles | C::OpenReceived => true,

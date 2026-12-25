@@ -390,6 +390,8 @@ impl Connections {
                 }
             }
             Action::Organization => self.organization(h),
+            Action::Update(crate::update::shown::Do::Whatsnew) => super::settings::show(h),
+            Action::Update(what) => super::update::choose(what),
             Action::Close => ui_window::close(h),
         }
     }
@@ -447,6 +449,7 @@ impl Connections {
         v.facts.pairing_allowed = super::managed::local_pairing_allowed();
         v.facts.note = self.restart.get().then(|| RESTART_NOTE.into());
         v.facts.groups = logic::groups(&c);
+        v.facts.update = app_side().and_then(|_| super::update::banner());
         v.set_rows(rows, prefer);
     }
 

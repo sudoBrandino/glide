@@ -189,13 +189,14 @@ func fuzzTests(vectorsDir docs: URL) {
         .displayInfo(preference: 0, modeW: 1920, modeH: 1080, hidpi: true),
         .audioConfig(AudioConfig(codec: .opus, sampleRate: 48_000, channels: 2, frameSamples: 960)),
         .sound(.caps([.opus, .microphone])), .sound(.micState(.recording)), .sound(.micState(.off(why: 2))),
+        .hostApp(by: .itself, version: "1.2.3"), .updateState(.downloading, percent: 40, version: "1.3.0"),
     ]
     let client: [ClientMessage] = [
         .mouseMove(x: 0.25, y: 0.75), .mouseButton(button: 0, down: true), .mouseWheel(dx: 0, dy: 1),
         .scroll(precise: true, dx: 1.25, dy: -0.5),
         .key(usage: 4, down: true), .releaseAll, .viewSize(w: 3840, h: 2160), .requestKeyframe,
         .setMode(mode: .hybrid, bitrateKbps: 0, maxFps: 60), .ping(clientTimeUs: 5), .audioEnable(false),
-        .latencyEnable(flags: 1), .setDisplayPreference(mode: 3),
+        .latencyEnable(flags: 1), .setDisplayPreference(mode: 3), .updateHost,
         .latencyReport(LatencyReport(samples: 120, flags: 1, hostUs: 1, networkUs: 2, queueUs: 3, decodeUs: 4, renderUs: 5, scanoutUs: 6, totalUs: 7, groundTruthUs: .max)),
         .file(.offer(id: 1, totalBytes: 5, files: [FileEntry(path: "Photos/a.txt", size: 5, mtimeMs: 1)])),
         .sound(.codec(2)), .sound(.micConfig(AudioConfig(codec: .opus, sampleRate: 48_000, channels: 1, frameSamples: 960))),

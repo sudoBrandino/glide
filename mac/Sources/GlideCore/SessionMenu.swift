@@ -59,6 +59,8 @@ public enum SessionCommand: Hashable, Sendable {
     /// Sets this Mac up for the PC's administrator prompts and lock screen.
     case secureScreens
     case refreshPicture, reconnect, disconnect
+    /// A newer Glide on the other computer (PROTOCOL.md §3.11).
+    case updateHost
     case showComputers, showSettings
 
     /// For the log.
@@ -96,10 +98,11 @@ public indirect enum SessionMenuItem: Equatable, Sendable {
 
 /// The submenus, which the Connection menu in the menu bar shows too.
 public enum SessionSubmenu: String, CaseIterable, Sendable {
-    case display, displayMode, resolution, frameRate, sendToPC, files, power, input
+    case updateGlide, display, displayMode, resolution, frameRate, sendToPC, files, power, input
 
     public var title: String {
         switch self {
+        case .updateGlide: return "Update Glide There"
         case .display: return "Display"
         case .displayMode: return "Display Mode"
         case .resolution: return "Stream Resolution"
@@ -190,6 +193,8 @@ public struct SessionMenuState: Equatable, Sendable {
     public var secureScreens: Bool?
     public var resolution = StreamResolution.display
     public var frameRate = FrameRateLimit.display
+    /// The Glide on the other computer is older, or is being updated.
+    public var hostGlide: HostGlide.Item?
 
     public init(computer: String, streaming: Bool) { self.computer = computer; self.streaming = streaming }
 
@@ -215,6 +220,13 @@ public enum SessionMenu {
             .info(s.streaming ? "Connected to \(s.computer)" : "Not connected to \(s.computer)"),
             .separator,
         ]
+        if s.streaming {
+            switch s.hostGlide {
+            case .offer?: if let items = submenu(.updateGlide, s) { out += [.submenu(.updateGlide, items), .separator] }
+            case let .busy(text)?, let .info(text)?: out += [.info(text), .separator]
+            case nil: break
+            }
+        }
         for m in [SessionSubmenu.display, .displayMode, .resolution, .frameRate, .sendToPC, .files, .power] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
         out.append(.separator)
         if let m = s.muted { out.append(.command(.toggleMute, "Mute Sound", checked: m, enabled: s.streaming)) }
@@ -248,6 +260,11 @@ public enum SessionMenu {
     /// One submenu's items, or nil when it doesn't apply to this session.
     public static func submenu(_ m: SessionSubmenu, _ s: SessionMenuState) -> [SessionMenuItem]? {
         switch m {
+        case .updateGlide:
+            // Opening the submenu and choosing there is the question and the answer.
+            guard s.streaming, case let .offer(version)? = s.hostGlide else { return nil }
+            return [.info("It has \(version). A newer one is out."), .info("The connection closes for a moment and comes back by itself."),
+                    .separator, .command(.updateHost, "Update Now")]
         case .display:
             guard let d = s.displays, d.offersChoice else { return nil }
             // With all of them: which have a window. Choosing one brings it to the front, or back.

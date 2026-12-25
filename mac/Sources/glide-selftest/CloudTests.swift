@@ -458,6 +458,10 @@ func permissionTests() {
     check(ManagedPermissions.hostMaySend(.audioConfig(.off), toHost) && !ManagedPermissions.hostMaySend(.audioFrame(seq: 1, captureTimeUs: 0, data: Data()), toHost)
           && !ManagedPermissions.hostMaySend(.clipboard(clip), toHost) && ManagedPermissions.hostMaySend(.clipboard(clip), toViewer),
           "permissions: the host filters what it sends")
+    check(!ManagedPermissions.viewerMaySend(.updateHost, .full) && !ManagedPermissions.hostAccepts(.updateHost, .full)
+          && !ManagedPermissions.hostMaySend(.hostApp(by: .itself, version: "1.2.3"), .full) && !ManagedPermissions.viewerAccepts(.hostApp(by: .itself, version: "1.2.3"), .full)
+          && !ManagedPermissions.hostMaySend(.updateState(.looking, percent: 0, version: ""), .full) && !ManagedPermissions.viewerAccepts(.updateState(.looking, percent: 0, version: ""), .full),
+          "permissions: an organization updates its computers")
     let voice = ClientMessage.sound(.micFrame(seq: 0, captureTimeUs: 0, data: Data()))
     check(ManagedPermissions.viewerMaySend(.sound(.codec(2)), .full) && !ManagedPermissions.viewerMaySend(.sound(.codec(2)), toHost)
           && ManagedPermissions.hostMaySend(.sound(.caps(.opus)), .full) && !ManagedPermissions.hostMaySend(.sound(.caps(.opus)), toHost)
