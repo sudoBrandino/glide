@@ -77,4 +77,13 @@ import Testing
             }
         }
     }
+
+    @Test func theFirstComputerIsNotUnderItsGroup() throws {
+        let many = (1...20).map { SavedConnection(name: "Computer \($0)", address: "192.0.2.\($0)", group: "Home") }
+        try window(nil, many) { w in
+            let table = try #require(views(NSTableView.self, in: w.contentView).first)
+            #expect(table.selectedRow == 1)
+            #expect(table.visibleRect.minY <= table.rect(ofRow: 0).minY)
+        }
+    }
 }

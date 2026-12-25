@@ -318,6 +318,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             guard let self, self.editor == nil else { return }
             self.reload()
         }
+        // Before there is room for it, the first computer is scrolled to, and lies under its group's name.
+        content.layoutSubtreeIfNeeded()
         reload()
     }
 
