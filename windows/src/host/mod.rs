@@ -42,6 +42,7 @@ pub mod evdev;
 pub mod file_window;
 pub mod files;
 pub mod fit;
+pub mod gate;
 pub mod folders;
 pub mod person;
 pub mod hdr;

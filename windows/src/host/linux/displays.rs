@@ -22,8 +22,10 @@ impl Displays {
         let same = self.watch.as_mut().is_some_and(|(q, d)| wait(q, d, Duration::ZERO, None).is_ok() && !d.changed);
         if !same {
             self.watch = Desktop::open().ok().map(|(_, _, q, d)| (q, d));
-            let outputs = self.watch.as_ref().map_or(&[][..], |(_, d)| &d.outputs);
-            self.listed = describe(outputs, stands_for().as_deref(), |name| edid(name).as_deref().and_then(Edid::read));
+            self.listed = match &self.watch {
+                Some((_, d)) => describe(&d.outputs, d.main(), stands_for().as_deref(), |name| edid(name).as_deref().and_then(Edid::read)),
+                None => vec![],
+            };
         }
         self.listed.iter().map(|(d, _)| d.clone()).collect()
     }
@@ -39,11 +41,12 @@ impl Displays {
 
 /// `stood_for`: the monitor whose place Glide's own output has while that is there (`fit`). The viewer
 /// sees that monitor, in the output's size.
-fn describe(outputs: &[Output], stood_for: Option<&str>, edid: impl Fn(&str) -> Option<Edid>) -> Vec<(MacDisplay, String)> {
+fn describe(outputs: &[Output], main: Option<&Output>, stood_for: Option<&str>, edid: impl Fn(&str) -> Option<Edid>) -> Vec<(MacDisplay, String)> {
     let own = outputs.iter().find(|o| o.is_on() && o.name == OUTPUT);
     let stood_for = stood_for.filter(|s| own.is_some() && outputs.iter().any(|o| o.is_on() && o.name == *s));
     let outputs: Vec<Output> = outputs.iter().filter(|o| o.name != NO_MONITOR && (o.name != OUTPUT || stood_for.is_none())).cloned().collect();
-    let Some(main) = main_output(&outputs) else { return vec![] };
+    let main = main.filter(|m| outputs.iter().any(|o| o.name == m.name)).or_else(|| main_output(&outputs, None));
+    let Some(main) = main else { return vec![] };
     let mut ids = Vec::new();
     let mut out: Vec<(MacDisplay, String)> = outputs
         .iter()
@@ -169,20 +172,20 @@ mod tests {
         let conn = wayland_client::Connection::from_socket(socket).unwrap();
         let on = |name: &str, x| output(&conn, name, "TV", (x, 0));
         let mut all = vec![on("DP-1", 0), on("DP-2", 2560)];
-        let before = describe(&all, None, |_| None);
+        let before = describe(&all, None, None, |_| None);
         let mut own = on(OUTPUT, 5120);
         own.mode = (1920, 1200);
         all.push(own);
-        let list = describe(&all, Some("DP-2"), |_| None);
+        let list = describe(&all, None, Some("DP-2"), |_| None);
         let got: Vec<_> = list.iter().map(|(d, n)| (n.as_str(), d.id, d.x, d.width, d.name.as_str())).collect();
         assert_eq!(got, [("DP-1", before[0].0.id, 0, 2560, "TV (1)"), (OUTPUT, before[1].0.id, 2560, 1920, "TV (2)")]);
         // The monitor was unplugged, or there never was one.
         for stood_for in [Some("DP-9"), None] {
-            assert_eq!(describe(&all[2..], stood_for, |_| None).iter().map(|(d, n)| (n.as_str(), d.name.as_str())).collect::<Vec<_>>(), [(OUTPUT, "Made by Glide")]);
+            assert_eq!(describe(&all[2..], None, stood_for, |_| None).iter().map(|(d, n)| (n.as_str(), d.name.as_str())).collect::<Vec<_>>(), [(OUTPUT, "Made by Glide")]);
         }
         // It is gone.
-        assert_eq!(describe(&all[..2], Some("DP-2"), |_| None), before);
-        assert!(describe(&[on(NO_MONITOR, 0)], None, |_| None).is_empty());
+        assert_eq!(describe(&all[..2], None, Some("DP-2"), |_| None), before);
+        assert!(describe(&[on(NO_MONITOR, 0)], None, None, |_| None).is_empty());
     }
 
     /// `at` in logical pixels, 2560x1440.
@@ -203,7 +206,7 @@ mod tests {
         off.mode = (0, 0);
         let all = [on("DP-2", "ignored", 2560), off, on("eDP-1", "0x1234", 100), on("DP-3", "", 6000), on("HEADLESS-2", "", 9000), on("HDMI-A-1", "TV", 12_000)];
         let same = || Edid { vendor: 1, model: 2, serial: 3, name: "Twin".into() };
-        let list = describe(&all, None, |n| ["DP-2", "DP-3"].contains(&n).then(same));
+        let list = describe(&all, None, None, |n| ["DP-2", "DP-3"].contains(&n).then(same));
         let got: Vec<_> = list.iter().map(|(d, n)| (n.as_str(), d.name.as_str(), d.x, d.flags, d.serial)).collect();
         assert_eq!(
             got,
@@ -218,6 +221,6 @@ mod tests {
         );
         assert_eq!((list[0].0.width, list[0].0.pixel_height, list[0].0.refresh), (2560, 1440, 5995));
         assert!(list.iter().all(|(d, _)| d.id != 0));
-        assert!(describe(&all[1..2], None, |_| None).is_empty());
+        assert!(describe(&all[1..2], None, None, |_| None).is_empty());
     }
 }

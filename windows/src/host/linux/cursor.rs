@@ -609,7 +609,7 @@ fn send(out: &mut CursorOut, s: &State, showing: bool, picture: &Option<(u64, Cu
     Ok(())
 }
 
-fn clamp_hotspot((x, y): (i32, i32), w: u32, h: u32) -> (u32, u32) {
+pub fn clamp_hotspot((x, y): (i32, i32), w: u32, h: u32) -> (u32, u32) {
     ((x.max(0) as u32).min(w - 1), (y.max(0) as u32).min(h - 1))
 }
 
@@ -621,7 +621,7 @@ fn to_image(b: &ShmBuffer, hotspot: (i32, i32)) -> Option<CursorImage> {
 }
 
 /// Wayland's buffers have premultiplied alpha; the wire has straight alpha.
-fn straight_bgra(px: &[u8], format: wl_shm::Format) -> Option<Vec<u8>> {
+pub fn straight_bgra(px: &[u8], format: wl_shm::Format) -> Option<Vec<u8>> {
     let swap = match format {
         wl_shm::Format::Argb8888 => false,
         wl_shm::Format::Abgr8888 => true,

@@ -103,7 +103,7 @@ After 0.9.8, on both computers. What you connect to the computer in front of you
 | You control | Game controller | Touchscreen | Pen |
 |---|---|---|---|
 | a Windows PC | yes, if ViGEmBus is installed there | yes | yes |
-| a Linux computer | yes, [once allowed](LINUX_HOST.md#game-controllers-touch-and-pen) | yes, once allowed | yes, once allowed |
+| a Linux computer | yes, [once allowed](LINUX_HOST.md#game-controllers-touch-and-pen) | on GNOME and KDE yes, on Hyprland once allowed | yes, once allowed |
 | a Mac | not yet | as a mouse | yes |
 
 **Game controllers**

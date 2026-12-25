@@ -8,6 +8,7 @@ encoders it uses. It shows no picture.
 Steps, separated by spaces (_ stands for a space in texts):
   wait:SECONDS  copy:TEXT  secret:TEXT  copy-png:FILE  clear  sound:on|off  key:USAGE[+USAGE...]  down:USAGE  up:USAGE  move:X,Y
   button:N (0 left, 1 right, 2 middle)  press:N  release:N  wheel:DX,DY
+  tap:X,Y  finger-down:X,Y[,FINGER]  finger-move:…  finger-up:…  pen:FLAGS,X,Y,PRESSURE
   display:N (of the last list, 0 = automatic)
   screen:W,H,SCALE (this viewer's screen, in pixels and percent)  mode:N (display mode, 0 automatic ... 4 don't change)
   with --files: send:PATH  pull (the files copied there)  paste (those it announced last)
@@ -19,6 +20,7 @@ import argparse, hashlib, json, os, socket, struct, sys, threading, time, wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import glide_noise as gn  # noqa: E402
+import glide_pads as pads  # noqa: E402
 import mock_host as mh  # noqa: E402
 from cryptography.hazmat.primitives import serialization as ser  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey  # noqa: E402
@@ -114,7 +116,7 @@ def main():
     a = ap.parse_args()
     v = Viewer(a.host, load_key(a.key))
     v.handshake(a.pair, a.yes, "probe viewer")
-    caps = CAP_H264 | CAP_AUDIO_PCM | CAP_HOST_STATE | mh.CAP_CLIPBOARD | (0 if a.no_privacy else mh.CAP_CLIPBOARD_PRIVACY) | mh.CAP_DISPLAYS | (mh.CAP_FILES | mh.CAP_FILE_CLIP if a.files else 0)
+    caps = CAP_H264 | CAP_AUDIO_PCM | CAP_HOST_STATE | mh.CAP_CLIPBOARD | (0 if a.no_privacy else mh.CAP_CLIPBOARD_PRIVACY) | mh.CAP_DISPLAYS | mh.CAP_INPUT_EXT | pads.CAP_POINTER_INPUT | (mh.CAP_FILES | mh.CAP_FILE_CLIP if a.files else 0)
     v.send(b"\x01" + struct.pack("<HIHHBB", gn.VERSION, caps, 1920, 1080, 0, 60) + gn.pstr("probe viewer"))
     v.sock.settimeout(0.2)
     t0, stop = time.monotonic(), threading.Event()
@@ -223,6 +225,8 @@ def main():
                 shapes[i] = (*struct.unpack("<4H", m[5:13]), hashlib.sha256(m[13:]).hexdigest()[:16])
             w, h, hx, hy, sha = shapes[i]
             say("CursorShape", id=i, new=t == 0x42, w=w, h=h, hot=[hx, hy], sha256=sha, frames=seen["video"])
+        elif t == 0x44:
+            say("InputCaps", flags=struct.unpack_from("<I", m, 1)[0])
         elif t == 0x46:
             say("HostState", screen=m[1], access=m[2], frames=seen["video"])
         elif t == 0x47:
@@ -282,6 +286,16 @@ def main():
 
     th = threading.Thread(target=receive, daemon=True)  # an unknown step ends the program
     th.start()
+
+    # As every viewer does, about once a second: the host takes a long silence for a lost viewer.
+    def ping():
+        while not stop.wait(1):
+            try:
+                v.send(b"\x30" + struct.pack("<Q", time.monotonic_ns() // 1000))
+            except OSError:
+                return
+
+    threading.Thread(target=ping, daemon=True).start()
     seq = 0
     for step in a.steps.split():
         if stop.is_set():
@@ -323,6 +337,14 @@ def main():
         elif k in ("button", "press", "release"):
             for down in {"button": (1, 0), "press": (1,), "release": (0,)}[k]:
                 v.send(bytes([0x11, int(arg), down]))
+        elif k in ("tap", "finger-down", "finger-move", "finger-up"):
+            x, y, *n = arg.split(",")
+            for phase in {"tap": (pads.DOWN, pads.UP), "finger-down": (pads.DOWN,), "finger-move": (pads.MOVED,), "finger-up": (pads.UP,)}[k]:
+                v.send(pads.touch((int(n[0]) if n else 0, phase, float(x), float(y), 0)))
+                stop.wait(0.05)
+        elif k == "pen":
+            f, x, y, pressure = arg.split(",")
+            v.send(pads.pen(int(f), float(x), float(y), int(pressure)))
         elif k == "wheel":
             v.send(bytes([0x12]) + struct.pack("<ff", *map(float, arg.split(","))))
         else:

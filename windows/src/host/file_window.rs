@@ -57,6 +57,11 @@ impl FileWindow {
         Some(FileWindow { inner, jobs })
     }
 
+    /// `m` has no effect: tells the viewer.
+    pub fn refuse(&self, m: &FolderMsg, status: u8, why: &str) {
+        self.inner.refuse(m, status, why);
+    }
+
     /// A message from the viewer (receive thread; returns quickly).
     pub fn on_message(&self, m: FolderMsg) {
         let i = &self.inner;
@@ -122,7 +127,7 @@ impl Inner {
             FolderMsg::Open { request, .. } => {
                 let _ = (self.tell)(&FolderMsg::Listing { request: *request, status, detail: why.into(), more: false, entries: vec![] }, true);
             }
-            FolderMsg::Get { request, .. } | FolderMsg::New { request, .. } => self.result(*request, status, why, 0),
+            FolderMsg::Get { request, .. } | FolderMsg::New { request, .. } | FolderMsg::Put { request, .. } => self.result(*request, status, why, 0),
             _ => {}
         }
     }

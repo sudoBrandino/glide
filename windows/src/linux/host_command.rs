@@ -2,6 +2,7 @@
 //! computers. The app window will offer the same; both use the link in `linux::socket`.
 
 use super::socket::{self, Conn};
+use super::stopped;
 use crate::host::trust::{config_dir, HostConfig, CONFIG_FILE};
 use crate::host_main::typed_answer;
 use crate::ipc::{AgentStatus, HostSession, Msg, Role, VERSION};
@@ -95,6 +96,7 @@ fn config() -> Result<HostConfig, String> {
 }
 
 fn on() -> Result<(), String> {
+    stopped::allow();
     systemctl(&["enable", "--now", SERVICE]).map_err(|e| format!("Glide couldn't be turned on: {e}"))?;
     // Its status, not only the running process: the host ends right after its start when it can't
     // listen, for example because another program has the port.
@@ -112,6 +114,9 @@ fn on() -> Result<(), String> {
     };
     if std::fs::read_to_string("/etc/ufw/ufw.conf").is_ok_and(|c| ufw_on(&c)) {
         say!("\nThe firewall of this computer blocks incoming connections. Allow Glide once, only from\nprivate networks and Tailscale:\n\n  {}", ufw_command(port));
+    }
+    if let Some(n) = desktop_notes() {
+        say!("\n{n}");
     }
     if config()?.paired_viewers.is_empty() {
         say!("\nThen pair the other computer: glide host pair");
@@ -134,8 +139,22 @@ fn off() -> Result<(), String> {
             return Err("Glide won't start at login any more, but a host that was started by hand (glide --host-agent) still runs,\nand paired computers can still control this one. End it where it was started.".into());
         }
     }
+    #[cfg(feature = "linux-desktop")]
+    crate::host::linux::portal::forget();
     say!("This computer can't be controlled any more. Paired computers stay paired for the next time.");
     Ok(())
+}
+
+/// What the user should know about this desktop. A build without the desktop's code can't tell.
+fn desktop_notes() -> Option<String> {
+    #[cfg(feature = "linux-desktop")]
+    {
+        crate::host::linux::desktop::notes()
+    }
+    #[cfg(not(feature = "linux-desktop"))]
+    {
+        None
+    }
 }
 
 fn files(on: bool) -> Result<(), String> {
@@ -151,6 +170,7 @@ fn status() -> Result<(), String> {
     say!(
         "{}",
         match (on, service) {
+            _ if running && stopped::is() => "Stopped at this computer: nobody can connect. Allow it again with: glide host on",
             _ if by_hand => "Running, started by hand (glide --host-agent): paired computers can control this one. End it with: glide host off",
             (true, true) => "On: paired computers can control this one.",
             (true, false) => "On, but not running. It starts with your desktop session (see: journalctl --user -u glide-host.service -n 20).",
@@ -171,6 +191,9 @@ fn status() -> Result<(), String> {
         }
     }
     say!("Paired computers: {}", config()?.paired_viewers.len());
+    if let Some(n) = desktop_notes().filter(|_| on || running) {
+        say!("{n}");
+    }
     Ok(())
 }
 
@@ -264,6 +287,9 @@ impl Agent {
 }
 
 fn pair() -> Result<(), String> {
+    if stopped::is() {
+        return Err("Glide was stopped at this computer. Allow it again first: glide host on".into());
+    }
     // The code is the proof that a person is at both computers. Nothing else can answer here.
     if !std::io::stdin().is_terminal() {
         return Err("Pairing needs someone at this computer: run this in a terminal.".into());
