@@ -10,6 +10,7 @@ struct ComputerList: View {
     @State private var editing: Editing?
     @State private var showsSettings = false
     @State private var removing: SavedConnection?
+    @State private var unpairing: SavedConnection?
 
     enum Editing: Identifiable {
         case new, old(SavedConnection)
@@ -39,7 +40,10 @@ struct ComputerList: View {
         .alert("Glide", isPresented: Binding(get: { app.problem != nil }, set: { if !$0 { app.problem = nil } })) { Button("OK") {} } message: { Text(app.problem ?? "") }
         .confirmationDialog("Remove “\(removing?.name ?? "")”?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
             Button("Remove", role: .destructive) { if let c = removing { app.remove(c) } }
-        } message: { Text("This \(app.words.device) also forgets its key. To connect again, you compare the six digits again.") }
+        } message: { Text(removing.map { app.words.removing(twin: app.twins[$0.id]) } ?? "") }
+        .confirmationDialog("Unpair “\(unpairing?.name ?? "")”?", isPresented: Binding(get: { unpairing != nil }, set: { if !$0 { unpairing = nil } }), titleVisibility: .visible) {
+            Button("Unpair", role: .destructive) { if let c = unpairing { app.unpair(c) } }
+        } message: { Text(app.words.unpairing) }
     }
 
     /// The first start. Next to each other where there is room, else one below the other.
@@ -113,11 +117,12 @@ struct ComputerList: View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 12) {
                 ForEach(app.computers, id: \.id) { c in
-                    ComputerCard(computer: c, isPaired: app.isPaired(c), connect: { connect(c) }) {
+                    ComputerCard(computer: c, isPaired: app.isPaired(c), twin: app.twins[c.id], connect: { connect(c) }) {
                         Button { connect(c) } label: { Label("Connect", systemImage: "play") }
                         Button { app.setFavorite(c, !c.favorite) } label: { Label(c.favorite ? "Remove from Favorites" : "Favorite", systemImage: c.favorite ? "star.slash" : "star") }
                         Button { editing = .old(c) } label: { Label("Edit", systemImage: "pencil") }
-                        if app.isPaired(c) { Button { app.unpair(c) } label: { Label("Unpair", systemImage: "lock.open") } }
+                        if let twin = app.twins[c.id] { Button { app.combine(c) } label: { Label("Combine with “\(twin)”", systemImage: "arrow.triangle.merge") } }
+                        if app.isPaired(c) { Button { unpairing = c } label: { Label("Unpair", systemImage: "lock.open") } }
                         Button(role: .destructive) { removing = c } label: { Label("Remove", systemImage: "trash") }
                     }
                 }
@@ -141,6 +146,7 @@ struct ComputerList: View {
 private struct ComputerCard<Actions: View>: View {
     var computer: SavedConnection
     var isPaired: Bool
+    var twin: String?
     var connect: () -> Void
     @ViewBuilder var actions: Actions
 
@@ -177,6 +183,7 @@ private struct ComputerCard<Actions: View>: View {
 
     private var detail: String {
         guard isPaired else { return "Not paired yet" }
+        if let twin { return "Same computer as “\(twin)”" }
         guard let s = computer.lastConnected, let d = ISO8601DateFormatter().date(from: s) else { return computer.address }
         return "Used \(d.formatted(.relative(presentation: .named)))"
     }

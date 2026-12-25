@@ -129,8 +129,9 @@ public final class UdpSocket: @unchecked Sendable {
     }
 
     /// Binds `ip` (nil: every address, dual-stack) at `port`; if that port is taken and
-    /// `fallbackEphemeral`, an ephemeral port. `sendBuffer`: SO_SNDBUF to ask for.
-    public init(ip: String? = nil, port: UInt16, fallbackEphemeral: Bool = true, sendBuffer: Int = 4 << 20, receiveBuffer: Int = 1 << 20,
+    /// `fallbackEphemeral`, an ephemeral port. `interface`: IPv4 goes out there, whatever a VPN wants.
+    /// `sendBuffer`: SO_SNDBUF to ask for.
+    public init(ip: String? = nil, port: UInt16, interface: String? = nil, fallbackEphemeral: Bool = true, sendBuffer: Int = 4 << 20, receiveBuffer: Int = 1 << 20,
                 queue: DispatchQueue = DispatchQueue(label: "glide.udp", qos: .userInteractive)) throws {
         var family = AF_INET6
         var bindAddr: UdpPeer?
@@ -147,6 +148,10 @@ public final class UdpSocket: @unchecked Sendable {
         var off: Int32 = 0, on: Int32 = 1
         if family == AF_INET6 && ip == nil { setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, socklen_t(MemoryLayout<Int32>.size)) }
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        if let interface, case var index = if_nametoindex(interface), index != 0 {
+            let size = socklen_t(MemoryLayout<UInt32>.size)
+            if family == AF_INET6 { setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &index, size) } else { setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, size) }
+        }
         // The kernel caps these (kern.ipc.maxsockbuf); ask for less until one is taken.
         var sb = Int32(sendBuffer)
         while sb >= 256 << 10, setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sb, socklen_t(MemoryLayout<Int32>.size)) != 0 { sb /= 2 }

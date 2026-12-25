@@ -229,9 +229,15 @@ public struct PowerCaps: Equatable, Sendable {
 public struct WakeNetwork: Equatable, Sendable {
     public var ip: IPv4
     public var prefix: Int
+    /// The interface.
+    public var name: String?
+    /// A VPN's.
+    public var isTunnel: Bool
 
-    public init(ip: IPv4, prefix: Int) { self.ip = ip; self.prefix = prefix }
-    public init(ip: IPv4, mask: IPv4) { self.init(ip: ip, prefix: (~mask.value).leadingZeroBitCount) }
+    public init(ip: IPv4, prefix: Int, name: String? = nil, isTunnel: Bool = false) { self.ip = ip; self.prefix = prefix; self.name = name; self.isTunnel = isTunnel }
+    public init(ip: IPv4, mask: IPv4, name: String? = nil, isTunnel: Bool = false) {
+        self.init(ip: ip, prefix: (~mask.value).leadingZeroBitCount, name: name, isTunnel: isTunnel)
+    }
 
     private var mask: UInt32 { prefix <= 0 ? 0 : ~UInt32(0) << UInt32(32 - min(prefix, 32)) }
     /// Something else can be in it: not a tunnel's own address or a link between two.
@@ -292,7 +298,9 @@ public enum Wake {
             let flags = Int32(bitPattern: UInt32(a.pointee.ifa_flags))
             guard flags & Int32(IFF_UP) != 0, flags & Int32(IFF_LOOPBACK) == 0,
                   let ip = IPv4(a.pointee.ifa_addr), let mask = IPv4(a.pointee.ifa_netmask) else { continue }
-            out.append(WakeNetwork(ip: ip, mask: mask))
+            // `pdp_ip`: an iPhone's mobile network, which looks like a tunnel.
+            let name = String(cString: a.pointee.ifa_name)
+            out.append(WakeNetwork(ip: ip, mask: mask, name: name, isTunnel: flags & Int32(IFF_POINTOPOINT) != 0 && !name.hasPrefix("pdp_ip")))
         }
         return out
     }
