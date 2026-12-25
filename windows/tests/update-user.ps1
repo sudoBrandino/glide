@@ -330,6 +330,12 @@ try {
     Restart-Computer-Pretended
     Check-Standing 'install.ps1' '91.1.0'
 
+    # And once more, as people update: no update of Glide's own was cut off.
+    $zip = "$Feed\by-installer\Glide-91.1.0-windows-x64.zip"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\install.ps1" -Zip $zip -Yes -Force | ForEach-Object { "     $_" }
+    Check 'install.ps1 again went through' ($LASTEXITCODE -eq 0) $LASTEXITCODE
+    Check-Standing 'install.ps1 again' '91.1.0'
+
     # A Glide without the project's keys: it asks nobody, and what looks like an update isn't touched.
     ''
     '---- no keys'
@@ -376,6 +382,22 @@ try {
     Check-Standing 'full disk' '90.0.0'
     $left = (New-Object IO.DriveInfo $Small).AvailableFreeSpace
     Check 'the space is given back' ([Math]::Abs($free - $left) -lt 1MB) "$free -> $left"
+
+    # On a computer without Glide, and gone again, with both PowerShells. After all others: it changes
+    # the Start menu and what opens at sign-in.
+    ''
+    '---- install and uninstall'
+    Stop-All
+    foreach ($shell in "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", "$env:ProgramFiles\PowerShell\7\pwsh.exe") {
+        $name = Split-Path $shell -Leaf
+        $fresh = "$env:TEMP\glide-fresh"
+        & $shell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\install.ps1" -Zip $zip -Dir $fresh -Yes -NoLaunch | ForEach-Object { "     $_" }
+        Check "${name}: a first install goes through" ($LASTEXITCODE -eq 0) $LASTEXITCODE
+        Check "${name}: Glide is there" ((Get-Version $fresh) -eq '91.1.0')
+        & $shell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\install.ps1" -Dir $fresh -Uninstall -Yes | ForEach-Object { "     $_" }
+        Check "${name}: uninstalling goes through" ($LASTEXITCODE -eq 0) $LASTEXITCODE
+        Check "${name}: Glide is gone" (-not (Test-Path "$fresh\Glide.exe"))
+    }
 } catch {
     $problems.Add("$_")
     "FAIL $_"
