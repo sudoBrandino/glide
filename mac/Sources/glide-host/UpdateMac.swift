@@ -46,6 +46,39 @@ enum UpdateSignature {
     }
 }
 
+/// The second place for keys that are out of use: this app's preferences.
+struct UpdatePreferences: UpdateSecond {
+    static let key = "WithdrawnUpdateKeys"
+    /// Whose preferences. A bare binary (tests, `swift build`) stays away from those of the installed Glide.
+    var app = Instance.isAppBundle ? Instance.bundleID : "\(Instance.bundleID).bare"
+    private struct Problem: LocalizedError { var errorDescription: String? { "macOS can’t read or save Glide’s preferences" } }
+
+    // By name, for this user on every Mac: not what an organization or another program set.
+    private func value() -> CFPropertyList? {
+        CFPreferencesCopyValue(Self.key as CFString, app as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+    }
+
+    private func synchronize() throws {
+        guard CFPreferencesSynchronize(app as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) else { throw Problem() }
+    }
+
+    func read() throws -> [String] {
+        try synchronize()
+        guard let v = value() else { return [] }
+        let all = v as? [Any], keys = (all ?? []).compactMap { $0 as? String }
+        // Nothing that Glide wrote: as with a settings file that is broken.
+        if keys.count != all?.count { updateLog("update: the list of old keys in the preferences is broken") }
+        return keys
+    }
+
+    func add(_ keys: [String]) throws {
+        let had = try read(), new = keys.filter { !had.contains($0) }
+        if new.isEmpty { return }
+        CFPreferencesSetValue(Self.key as CFString, (had + new) as CFArray, app as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        try synchronize()
+    }
+}
+
 /// Downloads. They say nothing about this Mac or its user: no cookies, no cache, no language, and
 /// `Glide` as the only name.
 final class UpdateFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
@@ -68,7 +101,8 @@ final class UpdateFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         c.httpAdditionalHeaders = ["User-Agent": "Glide", "Accept-Language": "en"]
         c.timeoutIntervalForRequest = 30
-        c.timeoutIntervalForResource = 30 * 60
+        // All of it, however slowly it comes.
+        c.timeoutIntervalForResource = max <= UpdateList.maxBytes ? 60 : 30 * 60
         let f = UpdateFetch(max: max, progress: progress)
         let s = URLSession(configuration: c, delegate: f, delegateQueue: nil)
         defer { s.invalidateAndCancel() }
@@ -173,7 +207,7 @@ final class UpdateHelper: UpdateHands {
         // launchd ends what is left of a job's group when the job ends.
         _ = setsid()
         // Not known which keys count: then none does, and nothing new is installed.
-        let keys = (try? UpdateMemory.read(AppUpdates.memoryFile)).map { AppUpdates.keys.without($0.withdrawn) } ?? UpdateKeys()
+        let keys = (try? AppUpdates.store.read()).map { AppUpdates.keys.without($0.withdrawn) } ?? UpdateKeys()
         let h = UpdateHelper(app: app, pid: pid, keys: keys, requirement: own)
         do { try UpdateFinish(mine, h) { UpdateSignature.version(of: app) }.run() } catch { updateLog("update: \(error.localizedDescription)"); return 1 }
         return 0

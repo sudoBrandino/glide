@@ -9,9 +9,9 @@ use super::pipe;
 use crate::ipc::{self, HostSession, Msg, Role};
 use crate::protocol::{UpdateStep, Updates};
 use crate::update::flow::{Asked, System, Updater};
-use crate::update::get::{redirect, Net, REDIRECTS};
+use crate::update::get::{redirect, time_for, within, Net, REDIRECTS};
 use crate::update::list::{Keys, List, Member};
-use crate::update::memory::{self, Memory, News};
+use crate::update::memory::{self, Memory, News, Second, Store};
 use crate::update::proof::{reachable, wrong, Standing};
 use crate::update::shown::{self, Card, Do, Known, Shown};
 use crate::update::swap::{self, resume, Access, Found, Job, OldOne, Phase, Place, Resume};
@@ -35,6 +35,9 @@ pub const FINISH_FLAG: &str = "--finish-update";
 const STARTED_BY: &str = "GLIDE_AFTER_UPDATE";
 const RUN_ONCE: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\RunOnce");
 const RUN_ONCE_NAME: PCWSTR = w!("GlideUpdate");
+/// The second place for keys that are out of use, in this user's registry.
+const OWN: PCWSTR = w!(r"Software\Glide");
+const WITHDRAWN: PCWSTR = w!("WithdrawnUpdateKeys");
 
 /// How long the new version has to prove itself, and how long it must stay after that.
 const PROVE: Duration = Duration::from_secs(60);
@@ -199,22 +202,75 @@ fn place(dir: &Path) -> Place {
 // ---------------------------------------------------------------------------------------------
 // Fetching
 
-struct Web(crate::cloud::winhttp::Plain);
+struct Web;
 
 impl Net for Web {
     fn get(&self, url: &str, max: u64, progress: &mut dyn FnMut(u64) -> bool) -> Result<Vec<u8>, String> {
         let mut url = url.to_string();
-        for _ in 0..=REDIRECTS {
-            let a = self.0.get(&url, max, progress)?;
-            match (a.status, a.location) {
-                (200, _) => return Ok(a.body),
-                (301 | 302 | 303 | 307 | 308, Some(l)) => url = redirect(&url, &l)?,
-                (404, _) => return Err("GitHub has no such file".into()),
-                (s, _) => return Err(format!("GitHub answered with error {s}")),
+        within(time_for(max), progress, move |tell| {
+            for _ in 0..=REDIRECTS {
+                let a = crate::cloud::winhttp::Plain.get(&url, max, tell)?;
+                match (a.status, a.location) {
+                    (200, _) => return Ok(a.body),
+                    (301 | 302 | 303 | 307 | 308, Some(l)) => url = redirect(&url, &l)?,
+                    (404, _) => return Err("GitHub has no such file".into()),
+                    (s, _) => return Err(format!("GitHub answered with error {s}")),
+                }
+            }
+            Err("GitHub sent us from one address to the next".into())
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keys that are out of use
+
+/// A value with a list of texts in this user's registry.
+struct Registry(PCWSTR);
+
+// The name is a constant.
+unsafe impl Send for Registry {}
+unsafe impl Sync for Registry {}
+
+impl Second for Registry {
+    fn read(&self) -> io::Result<Vec<String>> {
+        let mut bytes = 0u32;
+        let ask = |to: Option<*mut core::ffi::c_void>, bytes: &mut u32| unsafe { RegGetValueW(HKEY_CURRENT_USER, OWN, self.0, RRF_RT_REG_MULTI_SZ, None, to, Some(bytes)) };
+        match ask(None, &mut bytes) {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(Vec::new()),
+            // Nothing that Glide wrote: as with a settings file that is broken.
+            ERROR_UNSUPPORTED_TYPE => {
+                crate::viewer_log!("update: the list of old keys in the registry is broken");
+                return Ok(Vec::new());
+            }
+            r => r.ok()?,
+        }
+        let mut text = vec![0u16; bytes as usize / 2 + 2];
+        bytes = (text.len() * 2) as u32;
+        ask(Some(text.as_mut_ptr().cast()), &mut bytes).ok()?;
+        text.truncate(bytes as usize / 2);
+        Ok(text.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect())
+    }
+
+    fn add(&self, keys: &[String]) -> io::Result<()> {
+        let mut all = self.read()?;
+        let had = all.len();
+        for k in keys {
+            if !all.contains(k) {
+                all.push(k.clone());
             }
         }
-        Err("GitHub sent us from one address to the next".into())
+        if all.len() == had {
+            return Ok(());
+        }
+        let text: Vec<u16> = all.iter().flat_map(wide).chain(Some(0)).collect();
+        Ok(unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, OWN, self.0, REG_MULTI_SZ.0, Some(text.as_ptr().cast()), (text.len() * 2) as u32) }.ok()?)
     }
+}
+
+/// What decides which keys count.
+fn store() -> Option<Store> {
+    memory::path().map(|p| Store::new(p, Registry(WITHDRAWN)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -232,7 +288,7 @@ struct Here {
 
 fn here() -> &'static Here {
     static HERE: OnceLock<Here> = OnceLock::new();
-    HERE.get_or_init(|| Here { web: Web(crate::cloud::winhttp::Plain) })
+    HERE.get_or_init(|| Here { web: Web })
 }
 
 impl System for Here {
@@ -334,7 +390,7 @@ impl System for Here {
 }
 
 fn updater() -> &'static Updater {
-    UPDATER.get_or_init(|| Updater::new(memory::path(), crate::update::running(), &keys(), crate::update::now()))
+    UPDATER.get_or_init(|| Updater::new(store(), crate::update::running(), &keys(), crate::update::now()))
 }
 
 fn run(name: &str, f: impl FnOnce() + Send + 'static) {
@@ -855,7 +911,7 @@ pub fn finish() -> ExitCode {
     }
     let end = if job.phase == Phase::Ready {
         // Without the settings nobody knows which of the keys still count.
-        let memory = memory::path().map(|p| Memory::read(&p, memory::PATIENCE)).transpose().map_err(|e| format!("the settings can’t be read: {e}"));
+        let memory = store().map(|s| s.read(memory::PATIENCE)).transpose().map_err(|e| format!("the settings can’t be read: {e}"));
         let signed = memory.and_then(|m| p.signed(&job, &keys.without(&m.unwrap_or_default().withdrawn)));
         let fine = once.map_err(|e| format!("Windows wouldn’t go on with it after a restart: {e}")).and(signed).and_then(|_| p.ready(&job).map_err(|e| e.to_string()));
         // Glide waits for this word before it leaves.
@@ -971,4 +1027,32 @@ fn back(dir: &Path, p: &Place, job: &mut Job, why: String) -> End {
         crate::viewer_log!("update: {e}");
     }
     if job.old == OldOne::Gone { End::Old } else { End::Later }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_keys_in_the_registry() {
+        let name = w!("WithdrawnUpdateKeysTest");
+        let r = Registry(name);
+        let clear = || {
+            let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, OWN, name) };
+        };
+        clear();
+        assert!(r.read().unwrap().is_empty());
+        let (a, b) = ("a+/=".to_string(), "b".repeat(44));
+        r.add(std::slice::from_ref(&a)).unwrap();
+        r.add(&[a.clone(), b.clone()]).unwrap();
+        r.add(&[]).unwrap();
+        assert_eq!(r.read().unwrap(), [a.clone(), b]);
+        // Something else under this name: nothing is known, and the next key makes it right.
+        let text = wide("x");
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, OWN, name, REG_SZ.0, Some(text.as_ptr().cast()), 4) }.ok().unwrap();
+        assert!(r.read().unwrap().is_empty());
+        r.add(std::slice::from_ref(&a)).unwrap();
+        assert_eq!(r.read().unwrap(), [a]);
+        clear();
+    }
 }

@@ -1151,6 +1151,7 @@ uninstall() {
     if [[ $OPT_PURGE == 1 ]]; then
       tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || true
       tccutil reset Accessibility "$l" >/dev/null 2>&1 || true
+      defaults delete "$l" WithdrawnUpdateKeys >/dev/null 2>&1 || true
     fi
   done
   if [[ $OPT_PURGE == 1 ]]; then

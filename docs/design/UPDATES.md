@@ -74,7 +74,8 @@ highest `number` and the highest version it has seen from each key. A list that 
 refused, and Glide says *Couldn't check*, not *Up to date*.
 
 **The spare key has the last word.** The keys in the app have an order. A valid list from a later one withdraws all
-before it for good on that computer, with everything they had signed. So a list signed by mistake, for example with
+before it for good on that computer, with everything they had signed. That is kept in two places
+([The settings](#the-settings)). So a list signed by mistake, for example with
 a far too high version, or a stolen key is put right with the next release, signed with the spare.
 
 **Not frozen either.** A list that was signed more than a year ago is too old to say that nothing newer exists:
@@ -209,6 +210,12 @@ nothing over it, looks for nothing, installs nothing and lets no other computer 
 read. It tries again each time it needs it. A file that can be opened but is broken counts as empty, except that
 other computers can't start an update until somebody allows it again.
 
+**Which keys are out of use is also kept in a second place**: `WithdrawnUpdateKeys` in this user's registry
+(`HKCU\Software\Glide`) on Windows, and in the app's preferences on the Mac. A key is out of use if either place says so.
+So a settings file that is lost, broken or comes out of a backup brings no key back, and the place that has lost it
+gets it again at the next start. If the second place can't be read, that counts as settings that can't be opened.
+Only removing both, as uninstalling with `-Purge` or `--purge` does, makes Glide forget.
+
 ## Never cutting a session
 
 | Who is using Glide here | Click on this computer | Asked by the viewer |
@@ -264,9 +271,9 @@ viewer sends its message only to a host that has sent the first one (PROTOCOL.md
 | | an old, signed version with known holes | only newer than what runs, never behind the newest list seen |
 | | keep a computer at its version | a list behind the last one or older than a year is "couldn't check" |
 | | another system's file, or a file from another release | system, exact name, size and hash are in one signed list |
-| | an endless or broken download | size limits while reading, time limits, hash |
+| | an endless, very slow or broken download | size limits while reading, a time limit for the whole answer (about a minute for the list), hash |
 | | a list dated far ahead, so that no honest one comes after it | refused, and the spare key withdraws the other one |
-| Somebody with write access to the releases, without the key | a changed download, a new release | the signature. The signing tool itself first checks that the tag's commit is on `main`, that the release is the newest, and each file's build attestation: from this commit, by the release workflow, on GitHub's machines |
+| Somebody with write access to the releases, without the key | a changed download, a new release | the signature. The signing tool itself first checks that the tag's commit is on `main`, that the release is the newest, and each file's build attestation: from this commit, by the release workflow, on GitHub's machines. It also signs only if that commit has exactly the keys that the maintainer made |
 | Somebody with the update key | needs to get in between as well: a false release, or TLS. On the Mac also the signing certificate. On Windows that would be enough | the key is on the maintainer's own computer, not on GitHub or a server. Every app trusts two keys from the start: this one and a spare that stays offline. With the spare the project can move to a new key without anybody reinstalling |
 | A taken-over viewer | make the host run its file | it can send none |
 | | restart the host again and again, or keep it busy | it can only update to something newer, and a version that went back not again for a day. For a minute the answer is the same and costs nothing |
@@ -277,14 +284,19 @@ viewer sends its message only to a host that has sent the first one (PROTOCOL.md
 
 ## The key: the maintainer's step
 
-In [RELEASING.md](../RELEASING.md#the-update-key). In short: two key pairs, made on a computer of the maintainer's
+In [RELEASING.md](../RELEASING.md#the-update-key). The file `packaging/update-keys.txt` is plain ASCII with the line ends of
+Unix or Windows: per line a name, spaces and the key in base64, and `#` begins a comment. With anything else in it, a
+name or key that is there twice, or a weak key, it has no keys at all. The signing tool and both apps read it
+in the same way (`key_files` in `docs/update-vectors.json`). In short: two key pairs, made on a computer of the maintainer's
 own. The first signs the releases, the second stays offline as the spare. **Both** public halves go into
 `packaging/update-keys.txt`. With only one key in that file one-click updates stay off.
 
-`tools/glide_update.py release` signs on that computer (recommended): then neither a stolen token nor a server is
-enough. The workflow `update-list.yml` can do the same with the key in an environment `update-signing`. It is off
-until the variable `GLIDE_UPDATE_SIGNING` says `on`. A workflow that names an environment that doesn't exist makes
-GitHub create one **without protection**, which is why the job waits for the variable and not only for the key.
+`tools/glide_update.py release` signs on that computer (recommended). It compares the keys in the release's commit
+with `public.txt` next to the key: the same names and keys in the same order, or nothing is signed. Then neither a
+stolen token nor a server is enough. The workflow `update-list.yml` can do the same with the key in an environment
+`update-signing`. It is off until the variable `GLIDE_UPDATE_SIGNING` says `on`. A workflow that names an
+environment that doesn't exist makes GitHub create one **without protection**, which is why the job waits for the
+variable and not only for the key.
 
 The key never belongs into the `release` environment, because the jobs there run code from others (signing actions,
 package tools).

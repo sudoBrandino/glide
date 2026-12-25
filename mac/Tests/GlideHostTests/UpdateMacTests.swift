@@ -114,6 +114,31 @@ import Testing
         }
     }
 
+    @Test func keysOutOfUseAreInThePreferences() throws {
+        // Always the same name: macOS writes an empty file for it some seconds later, whoever deletes it here.
+        let app = "dev.example.glide-test", p = UpdatePreferences(app: app)
+        #expect(UpdatePreferences().app.hasSuffix(".bare"))  // not the installed Glide’s
+        func clear() {
+            CFPreferencesSetValue(UpdatePreferences.key as CFString, nil, app as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+            CFPreferencesSynchronize(app as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        }
+        clear()
+        defer { clear() }
+        #expect(try p.read() == [])
+        try p.add(["a+/="])
+        try p.add(["a+/=", "b"])
+        try p.add([])
+        #expect(try p.read() == ["a+/=", "b"])
+        // Something else under this name: nothing is known, and the next key makes it right.
+        CFPreferencesSetValue(UpdatePreferences.key as CFString, "x" as CFString, app as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        #expect(try p.read() == [])
+        try p.add(["b"])
+        #expect(try p.read() == ["b"])
+        // What is a key in it still counts.
+        CFPreferencesSetValue(UpdatePreferences.key as CFString, ["b", 1] as [Any] as CFArray, app as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        #expect(try p.read() == ["b"])
+    }
+
     @Test func healthIsAnswered() throws {
         let reply = try #require(Instance.handle("health", showSetup: {}, quit: { _ in }))
         let s = try #require(UpdateStanding(reply: reply))

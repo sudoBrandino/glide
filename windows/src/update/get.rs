@@ -4,6 +4,8 @@ use super::list::{Download, Keys, List, Member, Refused, MAX_LIST};
 use super::memory::Memory;
 use super::zip;
 use crate::protocol::UpdateStep;
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 /// Plain downloads: `GET`, https, a few redirects, nothing about the user or this computer.
 pub trait Net {
@@ -29,6 +31,47 @@ pub fn redirect(at: &str, location: &str) -> Result<String, String> {
         return Ok(to);
     }
     Err("the server sent us to an address that isn't encrypted".into())
+}
+
+/// How long a download of at most `max` bytes may take, with all redirects: for a line of at least 10 kB/s.
+pub fn time_for(max: u64) -> Duration {
+    Duration::from_secs(60 + max / 10_000)
+}
+
+/// Runs `work` on a thread of its own and waits for it no longer than `time`, whatever it hangs on: a
+/// server can answer so slowly that no single read takes too long. `work` tells the bytes so far, and
+/// ends when nobody listens any more. `progress` gets them here; false stops.
+pub fn within<T: Send + 'static>(
+    time: Duration,
+    progress: &mut dyn FnMut(u64) -> bool,
+    work: impl FnOnce(&mut dyn FnMut(u64) -> bool) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    enum Said<T> {
+        Bytes(u64),
+        End(Result<T, String>),
+    }
+    let end = Instant::now() + time;
+    let (say, heard) = sync_channel(4);
+    let thread = std::thread::Builder::new().name("glide-download".into());
+    thread
+        .spawn(move || {
+            let r = work(&mut |n| say.send(Said::Bytes(n)).is_ok());
+            let _ = say.send(Said::End(r));
+        })
+        .map_err(|e| format!("no thread for the download: {e}"))?;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        match heard.recv_timeout(left) {
+            Ok(Said::End(r)) => return r,
+            Ok(Said::Bytes(n)) if !left.is_zero() => {
+                if !progress(n) {
+                    return Err("stopped".into());
+                }
+            }
+            Ok(_) | Err(RecvTimeoutError::Timeout) => return Err("the download takes too long".into()),
+            Err(RecvTimeoutError::Disconnected) => return Err("the download broke off".into()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,6 +179,43 @@ mod tests {
             assert_eq!(download(&Web::default().with(url, bad), None, "1.2.0", d, &mut |_| true).unwrap_err().step, UpdateStep::BadDownload);
         }
         assert!(download(&Web::default().with(url, zip), None, "1.2.0", d, &mut |_| false).is_err(), "cancelled");
+    }
+
+    /// A server that sends a byte now and then, or nothing, can't make it take longer.
+    #[test]
+    fn a_slow_server_ends_in_time() {
+        let long = Duration::from_secs(20);
+        let start = Instant::now();
+        for quiet in [false, true] {
+            let r = within(Duration::from_millis(200), &mut |_| true, move |tell| {
+                let mut n = 0;
+                while quiet || tell(n) {
+                    std::thread::sleep(Duration::from_millis(if quiet { 3000 } else { 5 }));
+                    if quiet {
+                        break;
+                    }
+                    n += 1;
+                }
+                Ok(())
+            });
+            assert_eq!(r.unwrap_err(), "the download takes too long");
+        }
+        assert!(start.elapsed() < Duration::from_millis(2500), "{:?}", start.elapsed());
+
+        let mut seen = Vec::new();
+        let all = |tell: &mut dyn FnMut(u64) -> bool| (1..=9).all(tell).then_some("all of it").ok_or_else(|| "nobody listens".to_string());
+        let r = within(
+            long,
+            &mut |n| {
+                seen.push(n);
+                true
+            },
+            all,
+        );
+        assert_eq!((r, seen), (Ok("all of it"), (1..=9).collect()));
+        assert_eq!(within(long, &mut |n| n < 3, all).unwrap_err(), "stopped");
+        assert_eq!(within::<()>(long, &mut |_| true, |_| Err("no network".into())).unwrap_err(), "no network");
+        assert_eq!(time_for(MAX_LIST as u64).as_secs(), 66);
     }
 
     #[test]

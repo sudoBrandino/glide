@@ -269,27 +269,39 @@ no app updates itself**: a copy that doesn't know both keys asks nobody anything
 ### Once
 
 1. **Two key pairs**, on your own computer, never on a shared one or a server. The first signs the releases. The
-   second is the spare for the day the first one is lost or leaks. Each asks for a password of its own.
+   second is the spare for the day the first one is lost or leaks. Each asks for a password of its own, three times:
+   the third time shows that the key can be opened again. Take five or more words for each, really chosen at random
+   (dice, a password manager): whoever gets the file can try a great many passwords per second.
 
    ```sh
+   (
+   set -e -o pipefail
    umask 077; mkdir ~/glide-update-keys; cd ~/glide-update-keys
    for k in current spare; do
      openssl genpkey -algorithm ed25519 -aes-256-cbc -out $k.pem
-     echo "$k $(openssl pkey -in $k.pem -pubout -outform DER | tail -c 32 | base64)" >> public.txt
+     p=$(openssl pkey -in $k.pem -pubout -outform DER | tail -c 32 | base64)
+     test ${#p} -eq 44
+     echo "$k $p" >> public.txt
    done
    cat public.txt
+   )
    ```
+
+   If it doesn't end with two lines, delete the folder and do it again.
 
    On a Mac use Homebrew's OpenSSL (`$(brew --prefix openssl@3)/bin/openssl`): the one from macOS can't make
    these keys. `glide_update.py` finds it by itself.
 2. **Public halves into the app.** The two lines (`current …`, `spare …`) go to the end of
    [`packaging/update-keys.txt`](../packaging/update-keys.txt), as a pull request, `current` first. They aren't
    secret. Check: `python3 tools/glide_update.py keys packaging/update-keys.txt` says `keys: current, spare`.
-   Compare them with `public.txt` once more in the merged file: whoever has the keys that are in there decides
-   what every Glide installs.
+   Whoever has the keys that are in there decides what every Glide installs. So compare the merged file with yours
+   once more, with the copy of the tool from step 3:
+   `python3 -I glide_update.py keys update-keys.txt public.txt` says `They are yours.` Comparing by eye isn't enough.
 3. **A copy of the tool next to the key.** Read [`tools/glide_update.py`](../tools/glide_update.py) once and copy
    it into the folder. Sign with this copy, never with the one from a release's checkout: that one could have been
-   changed together with the release. Take a new copy only after you have read what changed.
+   changed together with the release. Take a new copy only after you have read what changed. Run it with
+   `python3 -I`, so that Python takes no other file from the folder. `public.txt` stays there too: the tool compares
+   every release with it.
 4. **Put the spare away**: `spare.pem` onto something offline, apart from the first one, and its password not in
    the same place. Delete it from the folder.
 
@@ -307,13 +319,15 @@ and to upload to a release):
 
 ```sh
 cd ~/glide-update-keys
-python3 glide_update.py release vX.Y.Z --key current.pem
+python3 -I glide_update.py release vX.Y.Z --key current.pem
 ```
 
-It checks that the tag's commit is on `main`, that no newer release is out, that the two files were built by
+It checks that the keys in the tag's commit are exactly those in `public.txt` next to the key, in the same order,
+that the commit is on `main`, that no newer release is out, that the two files were built by
 `release.yml` from exactly this commit on GitHub's machines, and what is in the files. Then it shows the list, asks
 for the version and for the key's password, signs, checks the result as the apps do, and uploads it. Read the
-commit and the version before you type it. With `--no-upload` it leaves `glide-update.txt` in the folder instead.
+commit and the version before you type it. If it ends with an error, don't publish: an upload that broke off may
+have changed the list in the draft. With `--no-upload` it leaves `glide-update.txt` in the folder instead.
 
 **Publish the draft only when `glide-update.txt` is in it.** A release without it can be downloaded as always, but
 Glide says *Couldn't check* instead of offering it. What people read about the new version comes from its
@@ -321,7 +335,7 @@ Glide says *Couldn't check* instead of offering it. What people read about the n
 
 If the key should never be on a computer with a network, `fetch` and `to-sign` make the few hundred bytes to sign on
 one computer, `openssl pkeyutl -sign -rawin -inkey current.pem -in message -out signature` signs them on the other,
-and `wrap` and `check` finish the list on the first.
+and `wrap` and `check` finish the list on the first. Give `fetch` and `check` your own `public.txt` as `--keys`.
 
 **After a year without a release** apps no longer take the list as fresh. The same command with the newest release's
 tag gives it a new date.
@@ -345,7 +359,7 @@ environment that doesn't exist makes GitHub create one without protection.
 3. `gh variable set GLIDE_UPDATE_SIGNING --body on`
 
 Then the run of [*Update list*](../.github/workflows/update-list.yml) waits for a second approval with every release,
-and does the same checks. After a year without a release: `gh workflow run update-list.yml --ref vX.Y.Z` with the
+and does the same checks, except that it has no `public.txt` to compare the keys with. After a year without a release: `gh workflow run update-list.yml --ref vX.Y.Z` with the
 newest release's tag. To go back to signing on your own computer, set the variable to `off` and delete the secret.
 
 ### If the key leaks or is lost, or a list was signed by mistake
@@ -355,8 +369,9 @@ sees one list from the spare key never again takes one from the key before it, w
 this can't be undone: from then on the spare is the key in use.
 
 Before you tag that release, change `packaging/update-keys.txt`: the old `spare` line becomes `current` and stays
-above a new pair, which becomes `spare`. The tool signs only with the key that comes first in the tag's file, so a
-spare taken by mistake is refused before anything is uploaded.
+above a new pair, which becomes `spare`. The same two lines go into a new `public.txt` next to the key that signs
+now. The tool signs only with the key that comes first in the tag's file, so a spare taken by mistake is refused
+before anything is uploaded.
 
 **The Mac's signing certificate matters too.** A Mac takes an update only if it is signed like the running app. When
 releases move from the self-signed certificate to a Developer ID, that one version has to be installed by hand, and

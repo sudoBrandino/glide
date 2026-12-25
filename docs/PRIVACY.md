@@ -180,6 +180,10 @@ Mac, `%APPDATA%\Glide` on Windows) and logs (`~/Library/Logs/glide-host.log`,
 Microsoft Store version keeps its files in its own app folder, which Windows removes with the app).
 Glide never uploads logs.
 
+If the project ever has to take an update key out of use ([design/UPDATES.md](design/UPDATES.md)), Glide notes that key
+in a second place too, outside its settings: the preferences of `dev.brandino.glide.host` on the Mac,
+`HKCU\Software\Glide` on Windows. It is a public key and says nothing about you.
+
 For each computer you have paired with, the settings also hold the hardware (MAC) and IP addresses of its network
 cards, to wake it. They are deleted when you remove the computer or its pairing, and never stored for sessions through
 Glide Cloud.
