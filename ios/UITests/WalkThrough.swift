@@ -72,7 +72,7 @@ final class WalkThrough: XCTestCase {
     }
 
     /// The mock host stands still, or goes on (ios/walk.sh does it).
-    private func host(_ signal: String) {
+    private func mockHost(_ signal: String) {
         guard let dir = Self.env["SHOTS"] else { return }
         let file = dir + "/../host-signal"
         try? signal.write(toFile: file, atomically: true, encoding: .utf8)
@@ -292,8 +292,8 @@ final class WalkThrough: XCTestCase {
         // The other computer falls silent, and comes back.
         step("lost") {
             try session()
-            host("STOP")
-            defer { host("CONT") }
+            mockHost("STOP")
+            defer { mockHost("CONT") }
             guard app.buttons["try-now"].waitForExistence(timeout: 20) else { throw Missing(what: "that the connection is lost") }
             pause(1)
             shot("lost")
@@ -303,7 +303,7 @@ final class WalkThrough: XCTestCase {
             pause(1)
             shot("lost-help")
             try tap(app.buttons["close"], "Close")
-            host("CONT")
+            mockHost("CONT")
             guard controls.waitForExistence(timeout: 40) else { throw Missing(what: "the session again") }
         }
 
