@@ -191,7 +191,7 @@ final class ConnectionBarView: NSVisualEffectView {
             row.leadingAnchor.constraint(equalTo: leadingAnchor),
             row.trailingAnchor.constraint(equalTo: trailingAnchor),
             row.centerYAnchor.constraint(equalTo: centerYAnchor),
-            name.widthAnchor.constraint(lessThanOrEqualToConstant: 260),
+            name.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
             // A steady width, so the bar doesn't twitch as the delay changes.
             delay.widthAnchor.constraint(greaterThanOrEqualToConstant: 52),
             heightNow,
