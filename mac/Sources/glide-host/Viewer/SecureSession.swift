@@ -104,6 +104,13 @@ final class SecureSession: NSObject, VideoViewInput {
     var menuState: Bool? { screens.storedKey != nil ? true : screens.isOffered ? false : nil }
     /// A picture of a secure screen is up.
     var showsPicture: Bool { view.showsPicture }
+    /// The PC's protected part says that the lock screen is up.
+    var showsLockScreen: Bool {
+        switch shows {
+        case let .screen(s), let .waiting(s): return s.kind == .lock
+        default: return false
+        }
+    }
     /// The card over the picture.
     var card: SecureScreensText? { SecureScreensText.card(shows, pc: pc) }
 

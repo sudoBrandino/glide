@@ -494,6 +494,96 @@ private func secureShownTests() {
     check(SecureScreensText.windowTitle("🔒 PC 🔐🔓", protected: false) == " PC " && SecureScreensText.windowTitle("🔒 PC", protected: true) == "🔒  PC" && SecureScreensText.windowTitle("Büro 🖥", protected: false) == "Büro 🖥", "secure shown: only Glide puts a lock into a title")
     let other = { (m: ClientMessage) in ClientMessage.stream(.data(stream: 1, inner: m.encoded)) }
     check(other(.mouseMove(x: 0, y: 0)).isInput && !other(.requestKeyframe).isInput && !ClientMessage.stream(.focus(stream: 1)).isInput, "secure shown: input for another display is input")
+    keyboardTurnTests()
+}
+
+/// Nothing that another computer causes takes the keyboard from somebody who types on a protected screen.
+private func keyboardTurnTests() {
+    let t = KeyboardTurns<Int>()
+    var up: [String] = []
+    func ask(_ s: Int, _ what: String, _ text: String? = nil) { t.ask(s, what) { up.append(text ?? "\(s) \(what)") } }
+    func take() -> [String] { defer { up = [] }; return up }
+
+    ask(1, "question")
+    check(take() == ["1 question"], "keyboard: at once without a protected screen")
+    t.set(1, shown: true, keys: true)
+    ask(1, "question"); ask(1, "alert"); ask(2, "pairing")
+    check(take() == [] && !t.isFree(for: 1) && !t.isFree(for: 2), "keyboard: nothing comes up, in no session")
+    ask(1, "question", "newer")
+    t.set(1, shown: true, keys: true)
+    check(take() == [], "keyboard: still nothing")
+    t.set(1, shown: true, keys: false)
+    check(take() == ["2 pairing"] && !t.isFree(for: 1), "keyboard: the person went to another session: that one may ask, this one not")
+    t.set(2, shown: true, keys: true)
+    t.set(1, shown: false, keys: true)
+    check(take() == [] && !t.isFree(for: 1), "keyboard: gone here, but somebody types on the other one")
+    t.set(2, shown: false, keys: true)
+    check(take() == ["1 alert", "newer"], "keyboard: then in turn, each once, and the latest of a kind")
+
+    // What comes up can bring a protected screen with it, or ask for more.
+    t.set(1, shown: true, keys: true)
+    t.ask(2, "first") { up.append("first"); t.set(3, shown: true, keys: true); t.ask(2, "more") { up.append("more") } }
+    ask(2, "second")
+    t.set(1, shown: false, keys: false)
+    check(take() == ["first"], "keyboard: the rest waits again")
+    t.set(3, shown: false, keys: false)
+    check(take() == ["2 second", "more"], "keyboard: and comes after that")
+
+    t.set(1, shown: true, keys: true)
+    ask(1, "question"); ask(2, "question")
+    t.forget(1)
+    check(take() == ["2 question"] && t.isFree(for: 1), "keyboard: a session that is over asks nothing and holds nothing up")
+
+    // A connection that ends doesn't take the protected screen away.
+    t.lost(1)
+    ask(1, "question")
+    check(take() == ["1 question"], "keyboard: nothing was protected there")
+    t.set(1, shown: true, keys: true)
+    ask(1, "question"); ask(2, "question")
+    t.lost(1)
+    t.set(1, shown: false, keys: true)
+    check(take() == [] && !t.isFree(for: 1) && !t.isFree(for: 2), "keyboard: the connection is lost, and the person may still be typing")
+    t.set(1, shown: false, keys: false)
+    check(take() == ["2 question"] && !t.isFree(for: 1), "keyboard: they went to another session")
+    t.set(1, shown: true, keys: true)
+    t.set(1, shown: false, keys: true)
+    check(take() == ["1 question"], "keyboard: the new connection showed a protected screen, and that is gone")
+    for settle in [{ t.set(1, shown: false, keys: true, settled: true) }, { t.forget(1) }] {
+        t.set(1, shown: true, keys: true)
+        t.lost(1)
+        ask(2, "question")
+        check(take() == [], "keyboard: lost again")
+        settle()
+        check(take() == ["2 question"] && t.isFree(for: 1), "keyboard: a new connection without one, or none any more")
+    }
+
+    // "It is NOT locked" after it had to wait.
+    func open() -> HostPower {
+        var p = HostPower()
+        p.connected()
+        p.offered(PowerCaps(actions: 0xFF), near: true)
+        _ = p.privacy(on: false, reason: PrivacyReason.notLocked, on: .windows)
+        return p
+    }
+    var p = open()
+    check(p.notLockedNow(on: "PC")?.question?.title == "“PC” is NOT locked" && p.notLockedNow(on: "PC") == nil, "keyboard: “not locked” is asked once")
+    p.notLockedLater()
+    check(p.notLockedNow(on: "PC") != nil, "keyboard: and again after it was taken away")
+    let ends: [(String, (inout HostPower) -> Void)] = [
+        ("the lock screen came", { $0.isLocked() }),
+        ("it was locked from here", { _ = $0.answered(action: PowerAction.lock.rawValue, status: PowerStatus.ok, on: .windows, now: 1) }),
+        ("its screens are black again", { _ = $0.privacy(on: true, reason: 0, on: .windows) }),
+        ("it says something newer", { _ = $0.privacy(on: false, reason: PrivacyReason.locked, on: .windows) }),
+        ("another connection", { $0.connected(); $0.offered(PowerCaps(actions: 0xFF), near: true) }),
+    ]
+    for (why, end) in ends {
+        var p = open()
+        end(&p)
+        check(p.notLockedNow(on: "PC") == nil, "keyboard: “not locked” is dropped: \(why)")
+    }
+    var failed = open()
+    _ = failed.answered(action: PowerAction.lock.rawValue, status: PowerStatus.notPossible, on: .windows, now: 1)
+    check(failed.notLockedNow(on: "PC") != nil, "keyboard: not when locking it didn't work")
 }
 
 // MARK: - The session
