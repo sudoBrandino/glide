@@ -206,7 +206,7 @@ To control the Mac from this PC:
 
 To control this PC from the Mac:
 1. On the PC, open Settings > This computer, turn on "Allow this computer to be controlled", then choose "Pair a computer".
-2. On the Mac, add the PC's address (shown in This computer), connect, and confirm the code on both screens.
+2. On the Mac, add the PC's address (shown in This computer), and connect. The Mac shows a 6-digit code: type it on the PC, and confirm on the Mac.
 
 Dependencies: none. With Microsoft's "HEVC Video Extensions" from the Store and a graphics card that decodes HEVC, the picture is sharper; without them Glide uses H.264, which is part of Windows. The package adds an inbound Windows Firewall rule for TCP 7421 on Private and Domain networks only.
 

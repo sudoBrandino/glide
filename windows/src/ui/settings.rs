@@ -1287,7 +1287,7 @@ mod tests {
                 anywhere: Some(Anywhere { server: Some("meet.example.org".into()), from: None, gone: None, unseen: false, status: ("Paired computers can reach this one from anywhere.".into(), Tone::Good) }),
                 power: true,
                 privacy: Some(true),
-                pairing_note: "Opens pairing for two minutes. Both screens show the same code.".into(),
+                pairing_note: "Pairing stays open for two minutes. The other computer shows a code to type here.".into(),
                 firewall: Some(Firewall { text: "Windows Firewall lets Glide in on private networks.".into(), tone: Tone::Good, can_check: true, ..Default::default() }),
                 ..Default::default()
             }),

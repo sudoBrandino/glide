@@ -2731,9 +2731,10 @@ final class ViewerSession: NSObject, KeySink {
     private func showPairing(_ gen: Int, code: String, hostKey: Data, channel ch: SecureChannel) {
         let alert = NSAlert()
         let who = [target.display, target.host].contains(label) ? target.display : "\(label) (\(target.display))"
+        let words = ViewerStatusText.pairing(adviceType)
         alert.messageText = "Pair this Mac with \(who)?"
         alert.informativeText = """
-        Type this code on \(adviceType.theOther), or check that it shows the same one, then confirm on both. If the codes differ, or it refuses the code, cancel: someone may be intercepting the connection.
+        \(words.text)
 
         Its key:    \(GlideHandshake.fingerprint(hostKey))
         This Mac:  \(GlideHandshake.fingerprint(identity.publicKey.rawRepresentation))
@@ -2742,7 +2743,7 @@ final class ViewerSession: NSObject, KeySink {
         alert.alertStyle = .warning
         let cancel = alert.addButton(withTitle: "Cancel")
         cancel.keyEquivalent = "\r"
-        let pair = alert.addButton(withTitle: "Codes Match — Pair")
+        let pair = alert.addButton(withTitle: words.confirm)
         pair.keyEquivalent = ""
         Self.enableLater(pair)  // no accidental Return-through
         pairingAlert = alert

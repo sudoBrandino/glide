@@ -61,6 +61,17 @@ import Testing
         #expect(!ViewerStatusText.portHint(7422, type: .unknown).contains("Linux uses port"))
     }
 
+    /// Windows and Linux ask for the code, only a Mac shows it, too.
+    @Test func pairingAsksForWhatTheOtherComputerDoes() {
+        for t in HostType.allCases {
+            let w = ViewerStatusText.pairing(t)
+            #expect(w.text.contains("Type this code on") == (t != .mac))
+            #expect(w.text.contains("shows the same") == (t == .mac || t == .unknown))
+            #expect(w.text.contains("differ, or it refuses the code, cancel"))
+            #expect(w.confirm == (t == .windows || t == .linux ? "Code Accepted — Pair" : "Codes Match — Pair"))
+        }
+    }
+
     @Test func tailscaleKnowsAComputerThatNeverSaid() throws {
         let (_, s, t) = try added("box")
         let box = TailscaleNode(id: "box", hostName: "box", dnsName: "box.example.ts.net", os: .linux, tailscaleIPs: ["100.64.0.22"], online: true)

@@ -228,6 +228,9 @@ func tailscaleTests() throws {
     check(hint("old-pc").contains("Offline"), "PC setup: offline peer")
     check(hint("100.64.0.20").contains("Pair a computer") && hint("100.64.0.20", type: .mac).contains("Pair New Viewer")
           && hint("100.64.0.20", type: .linux).contains("glide host pair"), "PC setup: unpaired Tailscale IP")
+    check(hint("100.64.0.20").hasSuffix("type the code there.") && hint("100.64.0.20", type: .linux).hasSuffix("type the code there.")
+          && hint("100.64.0.20", type: .mac).hasSuffix("compare the codes.") && hint("100.64.0.20", type: .unknown).hasSuffix("type or compare the code."),
+          "PC setup: only a Mac shows the code")
     check(hint("gaming-pc", paired: true).contains("Paired."), "PC setup: previously paired")
     check(!hint("gaming-pc", allowed: false).contains("Pair a computer"), "PC setup: managed pairing restriction")
     check(HostType.allCases.allSatisfy { ViewerStatusText.portHint(7531, type: $0).contains("7531") }, "PC setup: custom listener port")

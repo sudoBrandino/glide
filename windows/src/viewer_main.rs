@@ -270,7 +270,7 @@ impl PairingUi for ConsolePairing {
             return yes;
         }
         use std::io::Write;
-        eprint!("{} Do the codes match? [y/N] ", crate::net::PAIR_CODE);
+        eprint!("{} Was it accepted, or the same? [y/N] ", crate::net::PAIR_CODE);
         let _ = std::io::stderr().flush();
         let mut s = String::new();
         let _ = std::io::stdin().read_line(&mut s);

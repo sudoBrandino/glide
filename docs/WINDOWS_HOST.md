@@ -24,9 +24,9 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 3. On the Mac, open Glide. Select the PC in its computer list, either saved or discovered on Tailscale. **Test Connection** tries
    its TCP port without starting a session. A reply only establishes TCP reachability.
 4. For a new pairing, click **Pair a computer** on the PC (This computer, or **Pair a new
-   device…** in the tray menu), then **Connect** on the Mac within the countdown. Confirm only
-   if both screens show the same six digits. Paired computers are listed on the same page, with
-   **Unpair**.
+   device…** in the tray menu), then **Connect** on the Mac within the countdown. The Mac
+   shows six digits. Type them on the PC, and confirm on the Mac. If the PC refuses them, cancel.
+   Paired computers are listed on the same page, with **Unpair**.
 
 The firewall check looks at enabled inbound rules for `Glide.exe` and its port (TCP 7421, and
 7420 too when one of your saved computers uses reverse connect). Repair can disable a local TCP
