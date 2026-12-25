@@ -8,8 +8,14 @@ pub mod frame;
 pub mod host_command;
 pub mod notify;
 pub mod promised;
+#[cfg(feature = "linux-desktop")]
+pub(crate) mod pipe;
+#[cfg(feature = "linux-desktop")]
+pub(crate) mod sign;
 pub mod socket;
 pub mod stopped;
+#[cfg(feature = "linux-desktop")]
+pub(crate) mod sources;
 #[cfg(feature = "linux-desktop")]
 pub mod viewer;
 

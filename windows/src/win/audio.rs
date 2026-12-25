@@ -13,12 +13,12 @@
 //!   such as `AUDCLNT_E_DEVICE_INVALIDATED`) reopens on the new default device.
 //! - The device is only open while the host is sending audio and the viewer isn't muted.
 
-use crate::audio::{decode_s16le, fill_cap_frames, speaker_mask, JitterBuffer, JitterParams};
+use crate::audio::player::Player;
+use crate::audio::{fill_cap_frames, speaker_mask, JitterParams};
 use crate::net::ClockSync;
 use crate::protocol::{AudioConfig, AUDIO_CODEC_PCM_S16};
 use crate::session_log::{AudioState, AudioTotals};
 use crate::util::{json_opt, json_str, now_us, percentile};
-use std::cell::RefCell;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, Interface, PWSTR};
@@ -60,7 +60,7 @@ struct RunStats {
 }
 
 struct Control {
-    /// Some((rate, channels)) while the host is sending PCM.
+    /// Some((rate, channels)) while the host is sending sound.
     format: Option<(u32, u16)>,
     generation: u64,
     muted: bool,
@@ -73,18 +73,8 @@ impl Control {
     }
 }
 
-/// The jitter buffer plus whether frames may go into it, under one lock so a mute or a new
-/// AudioConfig can't race a frame that is being pushed.
-struct Stream {
-    jb: JitterBuffer,
-    /// True from an AudioConfig until the next mute / disconnect. After an unmute, frames still in
-    /// flight from before belong to no stream: dropped until the host's fresh AudioConfig.
-    accept: bool,
-    muted: bool,
-}
-
 struct Inner {
-    jb: Mutex<Stream>,
+    player: Player,
     control: Mutex<Control>,
     wake: Condvar,
     clock: Mutex<Option<Arc<Mutex<ClockSync>>>>,
@@ -113,11 +103,10 @@ impl Audio {
         let fill_ms = std::env::var("GLIDE_AUDIO_FILL_MS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(16.0).clamp(2.0, 500.0);
         let mut params = JitterParams::default();
         if let Some(t) = std::env::var("GLIDE_AUDIO_TARGET_MS").ok().and_then(|v| v.parse::<f64>().ok()) {
-            params.target_ms = t.clamp(5.0, 500.0);
-            params.max_target_ms = params.max_target_ms.max(params.target_ms);
+            params.min_delay_ms = t.clamp(5.0, 400.0);
         }
         let inner = Arc::new(Inner {
-            jb: Mutex::new(Stream { jb: JitterBuffer::new(48_000, 2, params), accept: false, muted: false }),
+            player: Player::new(params, false),
             control: Mutex::new(Control { format: None, generation: 0, muted: false, quit: false }),
             wake: Condvar::new(),
             clock: Mutex::new(None),
@@ -137,59 +126,30 @@ impl Audio {
 
     pub fn on_connected(&self, clock: Arc<Mutex<ClockSync>>) {
         *self.inner.clock.lock().unwrap() = Some(clock);
+        self.inner.player.connected();
     }
 
     pub fn on_disconnected(&self) {
         *self.inner.clock.lock().unwrap() = None;
-        let mut st = self.inner.jb.lock().unwrap();
-        st.accept = false;
-        // Lock order: jb, then control (nothing takes jb while holding control).
+        self.inner.player.disconnected();
         let mut ctl = self.inner.control.lock().unwrap();
         ctl.format = None;
         ctl.generation = ctl.generation.wrapping_add(1);
         self.inner.wake.notify_all();
     }
 
-    /// AudioConfig: a new stream (flush), or codec 0 = no audio from this host.
+    /// AudioConfig: a new stream, or codec 0 = no audio from this host.
     pub fn on_config(&self, c: &AudioConfig) {
-        let ok = c.codec == AUDIO_CODEC_PCM_S16 && (1..=8).contains(&c.channels) && (8_000..=192_000).contains(&c.sample_rate);
-        if !ok && c.codec != 0 {
-            crate::viewer_log!("audio: unsupported AudioConfig {c:?}; ignoring audio");
-        }
-        let fmt = ok.then_some((c.sample_rate, c.channels as u16));
-        crate::viewer_log!("audio: stream {}", match fmt {
-            Some((r, ch)) => format!("PCM {r} Hz {ch} ch, {} samples/frame", c.frame_samples),
-            None => "off".into(),
-        });
-        // Buffer and control change together (jb held across both): the render thread never sees
-        // a buffer in the new format while the control still says the old one.
-        let mut st = self.inner.jb.lock().unwrap();
-        if let Some((r, ch)) = fmt {
-            st.jb.reset(r, ch as usize);
-        }
-        st.accept = fmt.is_some() && !st.muted;
+        // (The device may still be in the old format for a moment; `render_loop` looks.)
+        let format = self.inner.player.on_config(c);
         let mut ctl = self.inner.control.lock().unwrap();
-        ctl.format = fmt;
+        ctl.format = format;
         ctl.generation = ctl.generation.wrapping_add(1);
         self.inner.wake.notify_all();
     }
 
     pub fn on_frame(&self, seq: u32, capture_time_us: u64, data: &[u8]) {
-        let mut st = self.inner.jb.lock().unwrap();
-        if !st.accept {
-            return;
-        }
-        let frame_bytes = st.jb.channels() * size_of::<i16>();
-        let max_frames = (self.inner.params.max_frame_ms * st.jb.rate() as f64 / 1000.0).ceil() as usize;
-        if !data.len().is_multiple_of(frame_bytes) || data.len() / frame_bytes > max_frames {
-            st.jb.stats.malformed += 1;
-            return;
-        }
-        thread_local!(static SAMPLES: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) });
-        SAMPLES.with_borrow_mut(|samples| {
-            decode_s16le(data, samples);
-            st.jb.push_samples(seq, capture_time_us, samples);
-        });
+        self.inner.player.on_frame(seq, capture_time_us, data, now_us());
     }
 
     pub fn muted(&self) -> bool {
@@ -198,15 +158,7 @@ impl Audio {
 
     /// Returns the new muted state. The caller tells the host (AudioEnable).
     pub fn set_muted(&self, m: bool) -> bool {
-        let mut st = self.inner.jb.lock().unwrap();
-        st.muted = m;
-        // Muting stops the stream; unmuting starts fresh when the host re-sends AudioConfig (which
-        // resets the buffer and accepts frames again), not with frames still in flight.
-        st.accept = false;
-        if m {
-            let (r, c) = (st.jb.rate(), st.jb.channels());
-            st.jb.reset(r, c);
-        }
+        self.inner.player.set_muted(m);
         let mut ctl = self.inner.control.lock().unwrap();
         ctl.muted = m;
         self.inner.wake.notify_all();
@@ -220,8 +172,8 @@ impl Audio {
     /// Running totals and state for the session log.
     pub fn log_state(&self) -> (AudioTotals, AudioState) {
         let (gaps, lost_packets) = {
-            let st = self.inner.jb.lock().unwrap();
-            (st.jb.gaps(), st.jb.stats.lost_packets)
+            let jb = self.inner.player.buffer();
+            (jb.gaps(), jb.stats.lost_packets)
         };
         let (muted, stream) = {
             let ctl = self.inner.control.lock().unwrap();
@@ -278,6 +230,9 @@ impl crate::viewer::session::Sound for Audio {
     }
     fn on_frame(&self, seq: u32, capture_time_us: u64, data: &[u8]) {
         Audio::on_frame(self, seq, capture_time_us, data);
+    }
+    fn codec(&self, rtt_ms: f64) -> Option<u8> {
+        self.inner.player.codec(now_us(), rtt_ms)
     }
     fn on_disconnected(&self) {
         Audio::on_disconnected(self);
@@ -455,7 +410,7 @@ fn render_loop(inner: &Inner, e: &IMMDeviceEnumerator, dev: &Device, gen: u64) -
     let ch = dev.channels as usize;
     let mut buf: Vec<f32> = Vec::with_capacity(dev.buffer_frames as usize * ch);
     // Fill cap: GLIDE_AUDIO_FILL_MS, at least one (actual) engine period + 1 ms, at most the whole
-    // buffer, and below the max jitter target.
+    // buffer, and below the longest delay.
     let fill_cap = fill_cap_frames(inner.fill_ms, dev.period_ms, &inner.params, dev.rate, dev.buffer_frames);
     // Start from the steady-state fill level of silence; the loop tops it up on each event.
     let pre = fill_cap;
@@ -509,15 +464,14 @@ fn render_loop(inner: &Inner, e: &IMMDeviceEnumerator, dev: &Device, gen: u64) -
             buf.clear();
             buf.resize(avail * ch, 0.0); // within the capacity reserved above: no allocation
             let (playing, ts, level, target, underruns, lost, trims, resampling) = {
-                let mut st = inner.jb.lock().unwrap();
-                // on_config switches buffer and control together; if the buffer is already in a
-                // new format, this device is stale: never pull with the wrong channel count.
-                if st.jb.rate() != dev.rate || st.jb.channels() != ch {
+                let mut jb = inner.player.buffer();
+                // on_config has just put the buffer in a new format: never pull with the wrong
+                // channel count.
+                if jb.rate() != dev.rate || jb.channels() != ch {
                     return Stop::FormatChanged;
                 }
-                let jb = &mut st.jb;
                 let ts = jb.next_play_ts_us();
-                jb.pull(&mut buf);
+                jb.pull(&mut buf, now_us());
                 (jb.is_playing(), ts, jb.level_ms(), jb.target_ms(), jb.stats.underruns, jb.stats.lost_packets, jb.stats.trims, jb.ratio() != 1.0)
             };
             let queued_ms = padding as f64 * 1000.0 / dev.rate as f64;
@@ -655,8 +609,6 @@ fn audio_thread(inner: Arc<Inner>) {
             st.error = None;
             st.opens += 1;
         }
-        // Audio that piled up while the device was closed or reopening is latency now.
-        inner.jb.lock().unwrap().jb.trim_to_target();
         let why = render_loop(&inner, e, &dev, gen);
         drop(dev);
         match why {
@@ -735,8 +687,8 @@ pub fn selftest_json(seconds: f64) -> String {
     }
     let st = audio.status();
     let (frames_out, level) = {
-        let st = audio.inner.jb.lock().unwrap();
-        (st.jb.stats.frames_out, st.jb.level_ms())
+        let jb = audio.inner.player.buffer();
+        (jb.stats.frames_out, jb.level_ms())
     };
     let rs = std::mem::take(&mut *audio.inner.run_stats.as_ref().unwrap().lock().unwrap());
     audio.shutdown();

@@ -51,6 +51,7 @@ pub mod folders;
 pub mod person;
 pub mod hdr;
 pub mod input;
+pub mod microphone;
 pub mod pads;
 pub mod pointer;
 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]

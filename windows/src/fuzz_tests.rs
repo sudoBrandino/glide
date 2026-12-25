@@ -249,7 +249,7 @@ fn tiny_png() -> Vec<u8> {
 /// One of every message either side sends, plus the reference encodings of PROTOCOL.md.
 fn message_corpus() -> Vec<Vec<u8>> {
     let mut v = transcripts().records;
-    for doc in [include_str!("../../docs/file-transfer-vectors.json"), include_str!("../../docs/display-vectors.json"), include_str!("../../docs/sk-vectors.json"), include_str!("../../docs/usb-vectors.json"), include_str!("../../docs/pad-vectors.json"), include_str!("../../docs/stream-vectors.json"), include_str!("../../docs/power-vectors.json")] {
+    for doc in [include_str!("../../docs/file-transfer-vectors.json"), include_str!("../../docs/display-vectors.json"), include_str!("../../docs/sk-vectors.json"), include_str!("../../docs/usb-vectors.json"), include_str!("../../docs/pad-vectors.json"), include_str!("../../docs/stream-vectors.json"), include_str!("../../docs/power-vectors.json"), include_str!("../../docs/sound-vectors.json")] {
         let doc = json(doc);
         for m in doc["messages"].as_array().into_iter().chain(doc["view_sizes"].as_array()).flatten() {
             v.push(unhex(m["hex"].as_str().unwrap()));
@@ -509,10 +509,42 @@ fn fuzz_media_parsers() {
             if rng.below(64) == 0 {
                 jb.reset([8000, 44100, 48000, 96000][rng.below(4)], 1 + rng.below(8));
             }
-            let _ = jb.push(rng.next() as u32, rng.next(), &pcm);
+            let _ = jb.push(rng.next() as u32, rng.next(), &pcm, rng.next());
             let mut out = vec![0f32; 480 * jb.channels()];
-            jb.pull(&mut out);
+            jb.pull(&mut out, rng.next());
         });
+    }
+}
+
+/// Opus packets from the other computer, damaged and invented: no panic inside the decoder (`Decoder` catches one,
+/// so it is asked), and nothing but samples comes out.
+#[test]
+fn fuzz_opus() {
+    use crate::audio::codec::{Decoder, OPUS_FRAME};
+    let v = json(include_str!("../../docs/opus-vectors.json"));
+    let all: Vec<(u8, Vec<Vec<u8>>)> = v["streams"].as_array().unwrap().iter().map(|s| (s["channels"].as_u64().unwrap() as u8, s["packets"].as_array().unwrap().iter().map(|p| unhex(p.as_str().unwrap())).collect())).collect();
+    let (mut rng, _seed) = fuzz_rng(21);
+    let new = |channels| Decoder::new(&AudioConfig { codec: AUDIO_CODEC_OPUS, sample_rate: 48_000, channels, frame_samples: 960 }).unwrap();
+    let mut decoders: Vec<Decoder> = all.iter().map(|(c, _)| new(*c)).collect();
+    for i in 0..iters() {
+        let at = i % all.len();
+        let (channels, packets) = &all[at];
+        let mut p = mutate(&packets[rng.below(packets.len())], &mut rng, packets);
+        if rng.below(2) == 0 {
+            // Every kind of packet, as long as it holds 20 ms: otherwise nobody decodes it.
+            let kinds = [0x08, 0x28, 0x48, 0x68, 0x78, 0x98, 0xB8, 0xD8, 0xF8, 0xF1, 0xF2, 0x01, 0x61];
+            p.splice(..p.len().min(1), [kinds[rng.below(kinds.len())] | (rng.byte() & 4)]);
+        }
+        guard("Opus", &p, || {
+            let d = &mut decoders[at];
+            if let Some(s) = d.decode(&p) {
+                assert!(s.len() <= OPUS_FRAME * *channels as usize && s.iter().all(|s| (-1.0..=1.0).contains(s)));
+            }
+            assert_eq!(d.panics(), 0, "inside the decoder");
+        });
+        if rng.below(200) == 0 {
+            decoders[at] = new(*channels);
+        }
     }
 }
 
@@ -980,8 +1012,8 @@ mod regressions {
         assert_eq!(ft.at(5), None);
         // Audio frame stamped near u64::MAX.
         let mut jb = JitterBuffer::new(48000, 2, JitterParams::default());
-        assert!(jb.push(1, u64::MAX - 4, &[0; 8]));
-        assert!(jb.push(2, u64::MAX, &[0; 8]));
+        assert!(jb.push(1, u64::MAX - 4, &[0; 8], 0));
+        assert!(jb.push(2, u64::MAX, &[0; 8], u64::MAX));
     }
 
     #[test]

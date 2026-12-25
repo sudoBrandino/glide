@@ -45,6 +45,8 @@ pub const INFO: Icon = Icon("M 20 12 C 20 16.4 16.4 20 12 20 C 7.6 20 4 16.4 4 1
 /// A key, and a USB plug: this PC's are in use on the other computer.
 pub const KEY: Icon = Icon("M 12 9 C 12 11.5 10 13.5 7.5 13.5 C 5 13.5 3 11.5 3 9 C 3 6.5 5 4.5 7.5 4.5 C 10 4.5 12 6.5 12 9 Z M 10.7 12.2 L 18.5 20 M 15 16.5 L 17.5 14 M 17.5 19 L 20 16.5");
 pub const USB: Icon = Icon("M 9 3.5 V 8 M 15 3.5 V 8 M 6.5 8 H 17.5 V 11.5 C 17.5 14.5 15 17 12 17 C 9 17 6.5 14.5 6.5 11.5 V 8 Z M 12 17 V 20.5");
+/// This computer's microphone is on for the other one.
+pub const MICROPHONE: Icon = Icon("M 9 6.5 C 9 4.8 10.3 3.5 12 3.5 C 13.7 3.5 15 4.8 15 6.5 V 11.5 C 15 13.2 13.7 14.5 12 14.5 C 10.3 14.5 9 13.2 9 11.5 V 6.5 Z M 5.5 11.5 C 5.5 15 8.4 17.5 12 17.5 C 15.6 17.5 18.5 15 18.5 11.5 M 12 17.5 V 20.5 M 9 20.5 H 15");
 pub const PIN: Icon = Icon("M 9 4 H 15 M 10 4 V 10 L 7 13.5 H 17 L 14 10 V 4 M 12 13.5 V 20");
 pub const MINIMIZE: Icon = Icon("M 6 12.5 H 18");
 /// Corners pointing out: full screen. Pointing in: back to a window.

@@ -704,7 +704,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     }
     let audio_on = args.audio.unwrap_or(store.config.audio);
     if audio_on {
-        caps |= protocol::CAP_AUDIO_PCM;
+        caps |= protocol::CAP_AUDIO_PCM | protocol::CAP_AUDIO_OPUS;
+    }
+    // (Only where a window can show that it is on.)
+    if cfg!(windows) && args.bench.is_none() {
+        caps |= protocol::CAP_MICROPHONE;
     }
     let has444 = caps & protocol::CAP_HEVC_444 != 0;
     let (mode, note) = config::resolve_mode(args.mode, &store.config, has444);

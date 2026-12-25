@@ -90,10 +90,12 @@ pub enum Cmd {
     PowerShutDown,
     /// The host's own screens go black (§12.4).
     TogglePrivacy,
+    /// This computer's microphone, for programs on the host, in this session (PROTOCOL.md §14).
+    ToggleMicrophone,
 }
 
 // New commands go at the end: ids are positions in this list.
-const ALL: [Cmd; 54] = [
+const ALL: [Cmd; 55] = [
     Cmd::ModeFast,
     Cmd::ModeHybrid,
     Cmd::ModeSharp,
@@ -148,6 +150,7 @@ const ALL: [Cmd; 54] = [
     Cmd::PowerRestart,
     Cmd::PowerShutDown,
     Cmd::TogglePrivacy,
+    Cmd::ToggleMicrophone,
 ];
 
 /// Menu ids: 0x2000 + 16·index. Low nibble zero and below 0xF000, so the same ids work as
@@ -319,6 +322,8 @@ pub struct MenuState {
     pub display: Option<DisplayInfo>,
     /// None = audio disabled (--no-audio); Some(muted).
     pub audio_muted: Option<bool>,
+    /// None = the connected host takes no microphone (no item); Some(on for this session).
+    pub microphone: Option<bool>,
     pub clipboard_on: bool,
     pub hud: bool,
     pub fullscreen: bool,
@@ -647,6 +652,9 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         let host = crate::seckey::confirm::display_safe(host, 40).replace('&', "&&");
         v.push(cmd(Cmd::ToggleSecurityKeys, &format!("Use t&his PC's security keys on {host}"), *on, live));
     }
+    if let Some(on) = s.microphone {
+        v.push(cmd(Cmd::ToggleMicrophone, &format!("Use your micropho&ne on {}", HostType::the(s.host_type)), on, live));
+    }
     if let Some(hidden) = power.and_then(|p| p.hidden) {
         v.push(cmd(Cmd::TogglePrivacy, &format!("Hid&e the screen of {}", HostType::the(s.host_type)), hidden, true));
     }
@@ -794,6 +802,17 @@ mod tests {
         s.connected = false;
         assert_eq!(state(&build(&s), Cmd::ToggleSecurityKeys), (true, false));
         assert!(find(&system_items(&s), Cmd::ToggleSecurityKeys).is_none(), "the full menu only");
+    }
+
+    /// Only where the host takes one, and off until it is turned on.
+    #[test]
+    fn microphone_switch() {
+        let mut s = MenuState { host_type: Some(HostType::Linux), connected: true, ..Default::default() };
+        assert!(find(&build(&s), Cmd::ToggleMicrophone).is_none());
+        s.microphone = Some(false);
+        assert_eq!(state(&build(&s), Cmd::ToggleMicrophone), (false, true));
+        s.microphone = Some(true);
+        assert!(to_text(&build(&s)).contains(&format!("[x] Use your microphone on {}\n", HostType::the(s.host_type))));
     }
 
     /// USB_REDIRECTION.md §2.2: security keys and smart cards first, the rest behind "Show all

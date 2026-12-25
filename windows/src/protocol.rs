@@ -22,7 +22,7 @@ pub const CAP_CLIPBOARD_PRIVACY: u32 = 1 << 16;
 pub const CLIP_CAPS_PRIVACY: u32 = 1 << 2;
 /// Viewer plays PCM s16le audio (§3.2).
 pub const CAP_AUDIO_PCM: u32 = 1 << 9;
-/// Reserved: Opus audio.
+/// Viewer plays Opus too (§3.2).
 pub const CAP_AUDIO_OPUS: u32 = 1 << 10;
 /// File transfer in both directions (§6).
 pub const CAP_FILES: u32 = 1 << 11;
@@ -56,6 +56,8 @@ pub const CAP_POWER: u32 = 1 << 25;
 pub const CAP_GAMEPADS: u32 = 1 << 26;
 /// Touch and pen (§3.10): the viewer sends them to a host whose `InputCaps` has their bits.
 pub const CAP_POINTER_INPUT: u32 = 1 << 28;
+/// The viewer could send a microphone (§14).
+pub const CAP_MICROPHONE: u32 = 1 << 27;
 
 /// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
 pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
@@ -1020,6 +1022,8 @@ pub enum ClientMsg {
     Sk(crate::seckey::SkMsg),
     /// USB redirection (§8): `UsbAttach`, `UsbData`, `UsbAck`, `UsbDetach`.
     Usb(crate::usb::UsbMsg),
+    /// Choice of codec (§3.2) and microphone (§14).
+    Sound(crate::audio::wire::SoundMsg),
     /// §3.6: relative motion in device counts (pointer-lock mode).
     MouseDelta { dx: i16, dy: i16 },
     /// §3.6 KeyExtra kind 0: lock-key state (`LOCK_*` bits).
@@ -1143,7 +1147,7 @@ pub enum HostMsg {
     /// Host accepts clipboard sync (§5): `formats` = CLIP_CAPS_* bits, `max_bytes` payload limit.
     ClipboardCaps { formats: u32, max_bytes: u32 },
     AudioConfig(AudioConfig),
-    /// `data`: interleaved s16le PCM (codec 1); `capture_time_us` is the first sample's host time.
+    /// `data`: interleaved s16le PCM (codec 1) or an Opus packet (2); `capture_time_us` is the first sample's host time.
     AudioFrame { seq: u32, capture_time_us: u64, data: Vec<u8> },
     /// File transfer (§6).
     File(FileMsg),
@@ -1180,6 +1184,8 @@ pub enum HostMsg {
     PrivacyState { on: bool, reason: u8 },
     /// Game controllers (§11): `PadCaps`, `PadRumble`, `PadResult`. A malformed one decodes as `Unknown`.
     Pad(PadMsg),
+    /// Choice of codec (§3.2) and microphone (§14).
+    Sound(crate::audio::wire::SoundMsg),
     /// Unknown message type: ignored for forward compatibility.
     Unknown { msg_type: u8 },
 }
@@ -1422,6 +1428,7 @@ impl ClientMsg {
             ClientMsg::SelectDisplay { display_id } => Writer::new(MSG_SELECT_DISPLAY).u32(*display_id).finish(),
             ClientMsg::Sk(m) => m.encode(),
             ClientMsg::Usb(m) => m.encode(),
+            ClientMsg::Sound(m) => m.encode(),
             ClientMsg::Scroll { flags, dx, dy } => Writer::new(MSG_SCROLL).u8(*flags).f32(*dx).f32(*dy).finish(),
             ClientMsg::MouseDelta { dx, dy } => Writer::new(MSG_MOUSE_DELTA).u16(*dx as u16).u16(*dy as u16).finish(),
             ClientMsg::LockState { locks } => Writer::new(MSG_KEY_EXTRA).u8(KEY_EXTRA_LOCKS).u8(*locks).finish(),
@@ -1506,6 +1513,7 @@ impl ClientMsg {
             MSG_TOUCH => ClientMsg::Touch(pointer::decode_touch(body)?),
             MSG_PEN => ClientMsg::Pen(pointer::decode_pen(body)?),
             t if PadMsg::is_pad_type(t) => ClientMsg::Pad(PadMsg::decode(buf)?),
+            t if crate::audio::wire::SoundMsg::from_viewer(t) => ClientMsg::Sound(crate::audio::wire::SoundMsg::read(t, &mut r)?),
             _ => return Err(DecodeError::BadLength(t)),
         })
     }
@@ -1612,6 +1620,7 @@ impl HostMsg {
                 Ok(m) => HostMsg::Sk(m),
                 Err(_) => HostMsg::Unknown { msg_type: t }, // malformed: dropped (§7.7)
             },
+            t if crate::audio::wire::SoundMsg::from_host(t) => HostMsg::Sound(crate::audio::wire::SoundMsg::read(t, &mut r)?),
             t if crate::usb::UsbMsg::is_usb_type(t) => match crate::usb::UsbMsg::decode(buf) {
                 Ok(m) => HostMsg::Usb(m),
                 Err(_) => HostMsg::Unknown { msg_type: t }, // malformed: dropped (§8.6)
@@ -1731,6 +1740,7 @@ impl HostMsg {
             HostMsg::PowerResult { action, status } => vec![MSG_POWER_RESULT, *action, *status],
             HostMsg::PrivacyState { on, reason } => vec![MSG_PRIVACY_STATE, u8::from(*on), *reason],
             HostMsg::Pad(m) => m.encode(),
+            HostMsg::Sound(m) => m.encode(),
             HostMsg::Unknown { msg_type } => vec![*msg_type],
         }
     }

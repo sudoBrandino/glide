@@ -19,6 +19,7 @@ mod hyprland;
 mod inject;
 mod kde;
 pub(crate) mod lock;
+pub(crate) mod microphone;
 pub(crate) mod portal;
 pub(crate) mod power;
 pub(crate) mod seat;
@@ -311,6 +312,10 @@ impl Platform for Linux {
         self.screen(); // sets `quiet`
         sound::Sound::start(out, self.quiet.clone()).map(Some)
     }
+
+    fn microphone(&self) -> Option<crate::host::microphone::Open> {
+        Some(microphone::open())
+    }
 }
 
 pub enum Cursor {
@@ -336,15 +341,39 @@ impl CursorTask for Cursor {
 /// Whether this computer is locked, for what may be taken from it: its files and its clipboard. The one
 /// place where a desktop answers that.
 pub fn lock() -> Lock {
-    lock_of(seat::shows_someone_else(), || match hyprland::is_here() {
+    lock_of(seat::shows_someone_else(), says_locked)
+}
+
+/// What the desktop itself says. None = it can't tell.
+fn says_locked() -> Option<Result<bool, &'static str>> {
+    match hyprland::is_here() {
         true => Some(hyprland::lock_answer().or_else(|_| hyprland::lock_answer())),
         false => lock::answer(),
-    })
+    }
 }
 
 /// This desktop shows its clipboard to every program, so if that fails now, it will work again.
 pub fn shows_clipboard() -> bool {
     hyprland::is_here() || lock::is_kde()
+}
+
+/// As `lock`, for the microphone of this computer (`viewer::microphone`): only while it is clear that nobody else is
+/// at the screen, and on a desktop that says whether it is locked.
+pub fn lock_for_microphone() -> Lock {
+    clearly(seat::can_tell(), seat::is_ours(), says_locked)
+}
+
+fn clearly(can_tell: bool, ours: bool, answer: impl FnOnce() -> Option<Result<bool, &'static str>>) -> Lock {
+    if !can_tell {
+        return Lock::Unknown("systemd-logind can’t be asked who is at the screen");
+    }
+    if !ours {
+        return Lock::Locked;
+    }
+    match answer() {
+        None => Lock::Unknown("this desktop doesn’t say whether it is locked"),
+        said => lock_of(false, || said),
+    }
 }
 
 /// Hyprland, GNOME and KDE can always tell, so their silence is no reason to give anything away. Other
@@ -428,6 +457,15 @@ fn failed(e: String) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_microphone_needs_a_clear_answer() {
+        let says = |a: Option<Result<bool, &'static str>>| clearly(true, true, || a);
+        assert_eq!([says(Some(Ok(false))), says(Some(Ok(true)))], [Lock::Open, Lock::Locked]);
+        assert!(matches!(says(None), Lock::Unknown(_)) && matches!(says(Some(Err("no"))), Lock::Unknown(_)));
+        assert_eq!(clearly(true, false, || Some(Ok(false))), Lock::Locked);
+        assert!(matches!(clearly(false, false, || Some(Ok(false))), Lock::Unknown(_)));
+    }
 
     #[test]
     fn locked_when_the_desktop_says_so_or_shows_someone_else() {

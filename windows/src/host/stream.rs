@@ -96,6 +96,8 @@ pub enum Action {
     /// Only from a viewer that got `ClipboardCaps`; otherwise it is ignored.
     Clipboard(crate::protocol::ClipboardData, crate::protocol::ClipboardPrivacy),
     AudioEnable(bool),
+    /// Which codec the viewer wants, or about its microphone (§14).
+    Sound(crate::audio::wire::SoundMsg),
     /// Clipboard sync on or off (§5).
     ClipboardSwitch(bool),
     /// §12.2: the action's number.
@@ -193,6 +195,7 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::PowerCommand { action } => Action::Power(action),
         ClientMsg::PrivacySwitch { on: on @ (0 | 1) } => Action::Privacy(on == 1),
         ClientMsg::PrivacySwitch { .. } => Action::Ignore("PrivacySwitch with an unknown value"),
+        ClientMsg::Sound(m) => Action::Sound(m),
         ClientMsg::File(m) => Action::File(m),
         ClientMsg::AwayServer(m) => Action::AwayServer(m),
         ClientMsg::Folder(m) => Action::Folder(m),
@@ -232,6 +235,8 @@ pub fn dispatch_permitted(pt: &[u8], perms: Option<&crate::cloud::Permissions>) 
                 Some(MSG_POWER_COMMAND | MSG_PRIVACY_SWITCH) => "power commands (view-only session)",
                 Some(MSG_PAD_CAPS..=MSG_PAD_RESULT) => "game controllers (view-only session)",
                 Some(MSG_AUDIO_ENABLE) => "AudioEnable (no audio in this session)",
+                Some(crate::audio::wire::MSG_AUDIO_CODEC) => "AudioCodec (no audio in this session)",
+                Some(crate::audio::wire::MSG_MIC_CONFIG..=crate::audio::wire::MSG_MIC_STATE) => "microphone (not allowed in this session)",
                 _ => "input (view-only session)",
             }));
         }

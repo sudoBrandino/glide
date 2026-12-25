@@ -151,6 +151,14 @@ impl Sender {
         self.write_locked(&mut g, pt)
     }
 
+    /// `send`, unless `still` says no when its turn has come: Ok(false), and nothing was sent.
+    pub fn send_if(&self, msg: &ClientMsg, still: impl FnOnce() -> bool) -> std::io::Result<bool> {
+        self.urgent.fetch_add(1, Ordering::SeqCst);
+        let mut g = self.inner.lock().unwrap();
+        self.urgent.fetch_sub(1, Ordering::SeqCst);
+        if still() { self.write_locked(&mut g, &msg.encode()).map(|()| true) } else { Ok(false) }
+    }
+
     /// Send a low-priority message (a file chunk): waits until no normal send is pending.
     pub fn send_bulk(&self, msg: &ClientMsg) -> std::io::Result<()> {
         self.send_bulk_plaintext(&msg.encode())

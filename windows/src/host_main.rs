@@ -966,9 +966,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     let prefer_tailscale = !args.no_tailscale && cfg.prefer_tailscale.unwrap_or(true);
     let tailscale_only = args.tailscale_only || cfg.tailscale_only.unwrap_or(false);
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
-    let (clipboard, audio, files, udp, pads, power) = (
+    let (clipboard, audio, microphone, files, udp, pads, power) = (
         crate::host::clipboard::ClipOptions::from_config(&cfg),
         crate::host::audio::enabled_in(&cfg),
+        crate::host::microphone::enabled_in(&cfg),
         crate::host::files::FileOptions::from_config(&cfg),
         crate::host::udp::UdpOptions::from_config(&cfg),
         crate::host::pads::enabled_in(&cfg),
@@ -1081,7 +1082,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         Arc::new(crate::host::person::Here::new(ctx.clone(), slot.clone(), tell, sign))
     };
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
-    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, pads, power, fit, slot: slot.clone(), person: person.clone(), handover: handover.clone() });
+    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, microphone, files, udp, pads, power, fit, slot: slot.clone(), person: person.clone(), handover: handover.clone() });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {

@@ -5,6 +5,7 @@ mod elsewhere;
 pub mod host_screen;
 #[cfg(target_os = "linux")]
 pub mod joysticks;
+pub mod microphone;
 pub mod pads;
 pub mod panes;
 pub mod pointer;
