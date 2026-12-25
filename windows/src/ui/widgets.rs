@@ -6,7 +6,7 @@ use super::icons::{self, Icon};
 use super::surface::{keyboard_used, motion};
 use super::theme::{Palette, Type, DISPLAY, FAST, H_CONTROL, R_CONTROL, R_SHEET};
 use egui::accesskit::Role;
-use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat, TextWrapping};
 use egui::scroll_area::ScrollBarVisibility;
 use egui::{pos2, vec2, Align2, Area, Color32, Context, CursorIcon, FontFamily, Frame, Galley, Id, Key, Modifiers, Order, Painter, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, WidgetInfo};
 use std::sync::Arc;
@@ -23,16 +23,30 @@ fn job(text: &str, t: Type, color: Color32) -> LayoutJob {
     let size = font.size;
     let format = TextFormat { extra_letter_spacing: if display { -0.02 * size } else { 0.0 }, font_id: font, color, ..Default::default() };
     let text = bidi::visual(text);
-    // Right-to-left words are parts of their own: egui shapes each part in one direction.
+    // Right-to-left words are sections of their own: egui shapes each piece of a section that has
+    // one font in one direction. `LayoutJob::append` would join them again.
     let mut job = LayoutJob::default();
+    let mut add = |part: &str, space: f32| {
+        let start = job.text.len();
+        job.text.push_str(part);
+        let range = ByteIndex(start)..ByteIndex(job.text.len());
+        job.sections.push(LayoutSection { leading_space: space, ..LayoutSection::new(range, format.clone()) });
+    };
+    let mut spaced = false;
     for part in bidi::parts(&text) {
+        if part.starts_with(bidi::is_turned_digit) {
+            add(&part.chars().rev().collect::<String>(), if spaced { 0.07 * size } else { 0.0 });
+            spaced = false;
+            continue;
+        }
         if !display {
-            job.append(part, 0.0, format.clone());
+            add(part, 0.0);
             continue;
         }
         // The display font's space is narrow for letters set this tight: as much more as on the site.
         for word in part.split_inclusive(' ') {
-            job.append(word, if job.text.ends_with(' ') { 0.07 * size } else { 0.0 }, format.clone());
+            add(word, if spaced { 0.07 * size } else { 0.0 });
+            spaced = word.ends_with(' ');
         }
     }
     if job.sections.is_empty() {
@@ -268,7 +282,7 @@ impl Field<'_> {
             let mut j = job(s.as_str(), Type::Body, c.text);
             j.wrap.max_width = f32::INFINITY;
             let g = ui.painter().layout_job(j);
-            if bidi::has_rtl(s.as_str()) { one_glyph_each(ui.painter(), g, s.as_str()) } else { g }
+            if s.as_str().contains(|c| bidi::is_rtl(c) || bidi::is_turned_digit(c)) { one_glyph_each(ui.painter(), g, s.as_str()) } else { g }
         };
         let mut edit = ui.new_child(UiBuilder::new().id_salt(id).max_rect(inner));
         if rtl {
@@ -809,7 +823,7 @@ fn arrows_follow_the_eye(ctx: &Context, id: Id, value: &str) {
 }
 
 /// `g`, the layout of `value`, with exactly one glyph entry for each character: egui counts them to
-/// move the cursor, but gives a right-to-left word some too many. The picture stays as it is.
+/// move the cursor, but gives a right-to-left word or an Arabic number some too many. The picture stays as it is.
 fn one_glyph_each(p: &Painter, g: Arc<Galley>, value: &str) -> Arc<Galley> {
     let mut g = (*g).clone();
     let Some(placed) = g.rows.first_mut() else { return Arc::new(g) };
@@ -819,6 +833,11 @@ fn one_glyph_each(p: &Painter, g: Arc<Galley>, value: &str) -> Arc<Galley> {
     for part in bidi::parts(&text) {
         let count = p.layout_job(job(part, Type::Body, Color32::WHITE)).rows.first().map_or(0, |r| r.glyphs.len());
         let mut glyphs: Vec<_> = old.by_ref().take(count).collect();
+        if part.starts_with(bidi::is_turned_digit) && !glyphs.is_empty() {
+            let any = glyphs[0];
+            glyphs.retain(|g| g.advance_width > 0.0);
+            glyphs.resize(part.chars().count(), any);
+        }
         if !bidi::has_rtl(part) || glyphs.is_empty() {
             row.glyphs.extend(glyphs);
             continue;
@@ -974,5 +993,44 @@ mod tests {
             step(vec![Event::Text("لا".into())], &mut value);
         }
         assert_eq!(value.chars().count(), 7 + 24);
+        for c in " ١٢".chars() {
+            step(vec![Event::Text(c.into())], &mut value);
+        }
+        assert!(value.contains(" ١٢"), "{value}");
+        for name in ["Mac ١٢", "مكتب ١٢", "۱۲:۳۰ Mac"] {
+            w.frame(0.1, vec![], |ui| {
+                let g = ui.painter().layout_job(job(name, Type::Body, Color32::WHITE));
+                let g = one_glyph_each(ui.painter(), g, name);
+                assert_eq!(g.rows[0].glyphs.len(), name.chars().count(), "{name}");
+            });
+        }
+    }
+
+    /// The characters of `text` as they are drawn, from left to right.
+    fn drawn(fonts: &mut egui::epaint::text::Fonts, text: &str, t: Type) -> String {
+        let g = fonts.with_pixels_per_point(1.0).layout_job(job(text, t, Color32::WHITE));
+        let mut glyphs: Vec<_> = g.rows[0].glyphs.iter().filter(|g| g.advance_width > 0.0).map(|g| (g.pos.x, g.chr)).collect();
+        glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        glyphs.into_iter().map(|g| g.1).collect()
+    }
+
+    /// The words of a name are where a reader looks for them, and Latin words and numbers run from
+    /// left to right, whatever fonts the system has.
+    #[test]
+    fn names_are_drawn_in_reading_order() {
+        // No font here has the right-to-left letters, as on a computer without one.
+        let mut fonts = egui::epaint::text::Fonts::new(Default::default(), super::super::fonts::definitions());
+        for t in [Type::Strong, Type::Body, Type::Title] {
+            for (name, seen) in [
+                ("Studio Mac 12", "Studio Mac 12"),
+                ("مكتب Mac (משרד 12)", "بتكم Mac (12 דרשמ)"),
+                ("Mac של דנה (בית)", "Mac (תיב) הנד לש"),
+                ("مكتب ١٢", "١٢ بتكم"),
+                ("مكتب۱۲", "۱۲بتكم"),
+                ("Mac ١٢:٣٠", "Mac ١٢:٣٠"),
+            ] {
+                assert_eq!(drawn(&mut fonts, name, t), seen, "{name}");
+            }
+        }
     }
 }

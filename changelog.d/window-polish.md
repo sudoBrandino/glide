@@ -14,3 +14,5 @@
 - Windows and Linux: the window to add or edit a computer showed a scroll bar, or its content too high, although
   everything fit.
 - Windows and Linux: selected text was hard to read in the light look.
+- Windows and Linux: in names with Arabic digits the number was written backwards, and without a font for Arabic or
+  Hebrew also the Latin words beside it.

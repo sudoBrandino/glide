@@ -11,6 +11,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub fn install(ctx: &Context) {
+    ctx.set_fonts(definitions());
+    ctx.add_font_provider(Arc::new(System));
+}
+
+/// The built-in fonts alone.
+pub(super) fn definitions() -> FontDefinitions {
     let mut d = FontDefinitions::empty();
     for (name, bytes) in [
         (REGULAR, &include_bytes!("../../assets/fonts/Inter-400.ttf")[..]),
@@ -23,8 +29,7 @@ pub fn install(ctx: &Context) {
     }
     d.families.insert(FontFamily::Proportional, vec![REGULAR.into()]);
     d.families.insert(FontFamily::Monospace, vec![MONO.into()]);
-    ctx.set_fonts(d);
-    ctx.add_font_provider(Arc::new(System));
+    d
 }
 
 /// Finds a system font for a character the built-in ones don't have, reading it only then.
