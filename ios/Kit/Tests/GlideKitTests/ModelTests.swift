@@ -895,25 +895,71 @@ final class PictureRuleTests: XCTestCase {
         XCTAssertNil(r.ended())
     }
 
-    func testTheKeptOnes() throws {
+    private let a = Data(repeating: 1, count: 32), b = Data(repeating: 2, count: 32)
+
+    /// A list with an entry for each name, paired with its key, and the folder for the pictures.
+    private func list(_ entries: [(String, Data)]) throws -> (ComputerStore, KeptPictures) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let k = KeptPictures(directory: dir), a = Data(repeating: 1, count: 32), b = Data(repeating: 2, count: 32)
-        XCTAssertNoThrow(try k.keepOnly([]), "nothing there yet")
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let s = ComputerStore(directory: dir)
+        for (name, key) in entries {
+            let c = try s.add(XCTUnwrap(ComputerDraft(name: name, address: "\(name).local:7420").saved())).get()
+            XCTAssertNil(s.update { $0.pin(c.target!, key: key, name: name, at: Date()) })
+        }
+        return (s, KeptPictures(directory: dir))
+    }
+
+    private func files(_ k: KeptPictures) -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: k.folder.path)) ?? [] }
+
+    func testTheKeptOnes() throws {
+        let (s, k) = try list([("a", a), ("b", b)]), c = try s.load()
+        XCTAssertNoThrow(try k.tidy(wanted: true, c), "nothing there yet")
         XCTAssertNil(k.picture(of: a))
-        try k.save(Data("a".utf8), of: a)
-        try k.save(Data("b".utf8), of: b)
-        try k.save(Data("a2".utf8), of: a)
+        for (jpeg, key) in [("a", a), ("b", b), ("a2", a)] { XCTAssertTrue(try k.save(Data(jpeg.utf8), of: key, wanted: true, c)) }
         XCTAssertEqual(k.picture(of: a), Data("a2".utf8))
-        let names = try FileManager.default.contentsOfDirectory(atPath: k.folder.path)
-        XCTAssertEqual(names.count, 2)
-        XCTAssertFalse(names.contains { $0.contains(a.hex) }, "a file's name doesn't say which key")
+        XCTAssertEqual(files(k).count, 2)
+        XCTAssertFalse(files(k).contains { $0.contains(a.hex) }, "a file's name doesn't say which key")
         try Data().write(to: k.folder.appendingPathComponent("left over"))
-        try k.keepOnly([b])
+        try k.tidy(wanted: true, c)
+        XCTAssertEqual(files(k).count, 2)
+    }
+
+    func testSwitchedOffDuringASession() throws {
+        let (s, k) = try list([("a", a), ("b", b)])
+        XCTAssertTrue(try k.save(Data("a".utf8), of: a, wanted: true, s.load()))
+        // A session with `a` is open, and in another window the switch goes off.
+        try k.tidy(wanted: false, s.load())
+        XCTAssertEqual(files(k), [], "all at once")
+        // That session ends.
+        XCTAssertFalse(try k.save(Data("a2".utf8), of: a, wanted: false, s.load()))
+        XCTAssertEqual(files(k), [])
+    }
+
+    func testOnePictureForTwoEntriesOfOneComputer() throws {
+        let (s, k) = try list([("a", a), ("a-tailscale", a), ("b", b)])
+        for key in [a, b] { XCTAssertTrue(try k.save(Data("x".utf8), of: key, wanted: true, s.load())) }
+        XCTAssertNil(s.remove(id: try s.load().connections[0].id))
+        try k.tidy(wanted: true, s.load())
+        XCTAssertNotNil(k.picture(of: a), "the other entry is the same computer")
+        XCTAssertNil(s.remove(id: try s.load().connections[0].id))
+        try k.tidy(wanted: true, s.load())
         XCTAssertNil(k.picture(of: a))
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: k.folder.path).count, 1)
-        try k.keepOnly([])
-        XCTAssertNil(k.picture(of: b))
+        XCTAssertNotNil(k.picture(of: b))
+        XCTAssertFalse(try k.save(Data("late".utf8), of: a, wanted: true, s.load()), "its session ends later")
+        // Unpaired, it stays in the list.
+        XCTAssertNil(s.update { c in _ = c.forget(c.connections[0].target!) })
+        try k.tidy(wanted: true, s.load())
+        XCTAssertEqual(files(k), [])
+    }
+
+    func testAKeyThatWasLeftBehindKeepsNoPicture() throws {
+        let (s, k) = try list([("a", a)])
+        XCTAssertTrue(try k.save(Data("x".utf8), of: a, wanted: true, s.load()))
+        XCTAssertNil(s.update { $0.connections = [] })
+        XCTAssertEqual(try s.load().pairedKeys, [a])
+        try k.tidy(wanted: true, s.load())
+        XCTAssertEqual(files(k), [])
+        XCTAssertFalse(try k.save(Data("x".utf8), of: a, wanted: true, s.load()))
     }
 }
 

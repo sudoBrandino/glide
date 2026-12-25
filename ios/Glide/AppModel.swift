@@ -56,9 +56,8 @@ final class AppModel: ObservableObject {
             return
         }
         // A picture goes with the key of its computer, and all of them with the switch.
-        let keys = Preferences.keepsPicture ? config.pairedKeys : []
-        do { try kept.keepOnly(keys) } catch { viewerLog("old pictures: \(ConfigFile.describe(error))") }
-        pictures = keys.reduce(into: [:]) { p, k in p[k] = pictures[k] ?? kept.picture(of: k).flatMap { UIImage(data: $0) } }
+        do { try kept.tidy(wanted: Preferences.keepsPicture, config) } catch { viewerLog("old pictures: \(ConfigFile.describe(error))") }
+        pictures = (Preferences.keepsPicture ? config.listedKeys : []).reduce(into: [:]) { p, k in p[k] = pictures[k] ?? kept.picture(of: k).flatMap { UIImage(data: $0) } }
     }
 
     func key(_ c: SavedConnection) -> Data? { c.target.flatMap(config.pinnedKey) }
@@ -66,12 +65,10 @@ final class AppModel: ObservableObject {
     func picture(_ c: SavedConnection) -> UIImage? { key(c).flatMap { pictures[$0] } }
     func isSaved(_ f: NearbyList.Found) -> Bool { f.saved(in: config) != nil }
 
-    /// `key`: of the computer that the picture is from. Only while it is paired, and pictures are kept.
+    /// The picture of a session that ends, if it may be kept now.
     func keep(_ jpeg: Data, of key: Data) {
-        guard Preferences.keepsPicture, let c = try? store.load(), c.pairedKeys.contains(key) else { return }
         do {
-            try kept.save(jpeg, of: key)
-            pictures[key] = UIImage(data: jpeg)
+            if try kept.save(jpeg, of: key, wanted: Preferences.keepsPicture, store.load()) { pictures[key] = UIImage(data: jpeg) }
         } catch { viewerLog("the picture wasn't kept: \(ConfigFile.describe(error))") }
     }
 
