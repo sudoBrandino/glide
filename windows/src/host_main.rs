@@ -1023,8 +1023,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             // A managed session takes the slot its agent reserved; a LAN session replaces a LAN
             // session but is refused while a managed one holds or reserved the slot.
             let stop = if a.grant.is_some() { slot.enter_managed(id) } else { slot.enter(id, Duration::from_secs(10)) };
+            // From the moment the slot is ours: leaves it even if the session panics (else busy() stays
+            // true and managed offers are declined), and ends the watcher.
+            let lease = stop.map(|stop| SlotLease { slot: slot.clone(), id, stop, done: Arc::new(AtomicBool::new(false)) });
             // It may have been stopped at this computer during the handshake.
-            let Some(stop) = stop.filter(|_| !stopped()) else {
+            let Some(lease) = lease.filter(|_| !stopped()) else {
                 log(&format!("session {id}: refused ({})", if stopped() { "stopped at this computer" } else { "busy with a managed session" }));
                 // Where ServerHello would come: AuthResult 5 (busy).
                 let rec = a.sealer.seal(&crate::protocol::HostMsg::AuthResult { code: crate::protocol::AUTH_BUSY }.encode());
@@ -1032,10 +1035,8 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 crate::host::auth::close_gracefully(&a.stream);
                 return;
             };
-            // Only once the slot is ours: leaves it even if the session panics (else busy() stays
-            // true and managed offers are declined), and ends the watcher.
-            let _lease = SlotLease { slot: slot.clone(), id, stop: stop.clone(), done: Arc::new(AtomicBool::new(false)) };
-            watch_authorization(id, Box::new(move || !stopped() && authorized()), stop.clone(), _lease.done.clone());
+            let stop = lease.stop.clone();
+            watch_authorization(id, Box::new(move || !stopped() && authorized()), stop.clone(), lease.done.clone());
             if test_mode {
                 run_test_session(a, &host_name, stop);
             } else {

@@ -266,11 +266,13 @@ impl Link {
         stop::check()
     }
 
-    fn guard(&self) {
+    /// Before the first picture, so that no click on the button goes unnoticed. No picture without it.
+    fn guard(&self) -> Result<(), String> {
         let mut g = self.1.lock().unwrap_or_else(PoisonError::into_inner);
         if g.is_none() {
-            *g = Guard::new().inspect_err(|e| crate::host::log(&format!("GNOME's button that stops the sharing may not stop Glide: {e}"))).ok();
+            *g = Some(Guard::new()?);
         }
+        Ok(())
     }
 
     /// For the `Injector`. An empty error = not yet.
@@ -315,12 +317,14 @@ impl Capture {
         if active.is_recent() {
             lock.wake();
         }
+        link.guard()?;
         let output = Setup::new(display)?.output;
         let (session, node) = Session::start(&output.name)?;
+        // Between the two somebody can have ended only the first.
+        link.check(lock)?;
         let session = Arc::new(session);
         let cast = Cast::start(node, None, cursor)?;
         link.set(Some(session.clone()));
-        link.guard();
         Ok(Capture { cast, waits: Some(First { since: Instant::now(), asked: false, other: None }), session, link, output })
     }
 

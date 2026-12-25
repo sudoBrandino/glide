@@ -71,6 +71,11 @@ fn lock(s: &Mutex<Seen>) -> MutexGuard<'_, Seen> {
 impl Shell {
     pub fn new() -> Result<Shell, String> {
         super::stop::check()?;
+        Shell::open()
+    }
+
+    /// Also after somebody stopped the sharing: a secret still has to go.
+    fn open() -> Result<Shell, String> {
         let bus = Bus::session()?;
         let (path,): (Path,) = bus.call(REMOTE, REMOTE_PATH, REMOTE, "CreateSession", ())?;
         // The next one goes on counting: `ClipSync` must not take its content for the last one's.
@@ -203,7 +208,7 @@ pub fn forget(secret: Copied) {
     let mut unread = 0;
     // Without a session bus the desktop is gone, and the clipboard with it.
     while unread < 5 && Bus::session().is_ok_and(|b| b.has(REMOTE)) {
-        if let Ok(s) = Shell::new() {
+        if let Ok(s) = Shell::open() {
             let types = s.types().unwrap_or_default();
             let Some(mime) = [TEXT[0], PNG].into_iter().find(|m| types.iter().any(|t| t == m)) else { return };
             match s.ask(mime).and_then(|r| read(r, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &AtomicBool::new(false))) {

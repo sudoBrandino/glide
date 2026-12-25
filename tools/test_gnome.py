@@ -305,6 +305,19 @@ class Tests:
             if self.stopped():
                 os.remove(f"{self.d.dir}/host/stopped")
 
+    def test_marked_text_goes_when_somebody_stops_the_sharing(self):
+        p, _ = self.connected("secret:marked")
+        wait("the marked text", lambda: self.d.copied() == "marked")
+        self.d.eval("Main.panel.statusArea.screenSharing._stopSharing()")
+        try:
+            wait("the stop", self.stopped)
+            wait("the marked text gone", lambda: self.d.copied() is None)
+            self.end(p)
+        finally:
+            if self.stopped():
+                os.remove(f"{self.d.dir}/host/stopped")
+            self.d.keyboard()
+
     def test_only_the_button_stops_it(self):
         """Not a screen that is dark or locked, or a display that changes."""
         p, out = self.connected()
@@ -457,8 +470,8 @@ class Tests:
             self.end(s)
             wait("GNOME's copy", lambda: self.d.copied() == "hunter2")
             time.sleep(1.5)
-            self.d.copy("ordinary")
-            wait("ordinary text", lambda: '"ordinary"' in out())
+            self.d.start("wl-copy", "wl-copy", "ordinary")
+            wait("ordinary text", lambda: self.d.allow() or '"ordinary"' in out())
             assert "hunter2" not in out(), out()
             self.end(p)
         finally:

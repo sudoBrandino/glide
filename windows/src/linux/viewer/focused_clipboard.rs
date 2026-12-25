@@ -209,9 +209,7 @@ impl Board for Focused {
     }
 
     fn sends(&mut self, any: bool, secrets: bool) {
-        let on = any && !self.st.sends.0;
-        self.st.sends = (any, secrets);
-        if on && self.st.offer.is_some() {
+        if self.st.sends_now(any, secrets) && self.st.offer.is_some() {
             // What is there now is from before.
             self.st.told = true;
             self.look();
@@ -273,6 +271,17 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
 }
 
 impl State {
+    /// True = more is sent than before. What was copied until then stays here, also if this window learns of
+    /// it only later.
+    fn sends_now(&mut self, any: bool, secrets: bool) -> bool {
+        let before = std::mem::replace(&mut self.sends, (any, secrets));
+        let more = any && !before.0 || secrets && !before.1;
+        if more {
+            self.known = None;
+        }
+        more
+    }
+
     fn lost(&mut self) {
         self.focused = None;
         if let Some(o) = self.offer.take() {
@@ -362,5 +371,17 @@ mod tests {
         assert!(is_new(Some(&[1]), Some(&[2])));
         assert!(is_new(Some(&[]), Some(&[2])), "after what the other computer copied");
         assert!(is_new(Some(&[1]), Some(&[])), "emptied");
+    }
+
+    #[test]
+    fn what_was_copied_while_nothing_was_sent_stays_here() {
+        let mut s = State { sends: (true, false), known: Some(vec![1]), ..State::default() };
+        assert!(!s.sends_now(true, false) && s.known.is_some());
+        // Turned off and on while another window had the keyboard: it copied 2 meanwhile.
+        assert!(!s.sends_now(false, false) && s.sends_now(true, false));
+        assert!(!is_new(s.known.as_deref(), Some(&[2])));
+        // The same for secrets alone.
+        s.known = Some(vec![2]);
+        assert!(s.sends_now(true, true) && s.known.is_none());
     }
 }
