@@ -90,19 +90,43 @@ public struct UpdateKeys: Sendable {
 
     public init() { keys = [] }
 
-    /// A name and the key in base64 on each line, `#` for comments. Anything wrong in it: no keys at all.
-    public init(_ text: String) {
-        var found: [Data] = []
-        for raw in text.split(whereSeparator: \.isNewline) {
-            let line = raw.prefix { $0 != "#" }.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
-            let parts = line.split(separator: " ", maxSplits: 1)
-            guard parts.count == 2, let k = UpdateList.base64(parts[1].trimmingCharacters(in: .whitespaces)), k.count == 32, !found.contains(k),
-                  (try? Curve25519.Signing.PublicKey(rawRepresentation: k)) != nil else { keys = []; return }
+    /// A name and the key in base64 on each line, `#` for comments. The file is plain ASCII with the line
+    /// ends of Unix or Windows: what looks like one line is one line for everybody who reads it. Anything
+    /// wrong in it: no keys at all.
+    public init(_ file: Data) { keys = Self.read(file) ?? [] }
+    public init(_ text: String) { self.init(Data(text.utf8)) }
+
+    /// By bytes: for Swift's text, more than these are line ends and spaces.
+    private static func read(_ file: Data) -> [Data]? {
+        var names: Set<String> = [], found: [Data] = []
+        let lines = file.split(separator: 0x0A, omittingEmptySubsequences: false)
+        for (i, raw) in lines.enumerated() {
+            let line = i < lines.count - 1 && raw.last == 0x0D ? raw.dropLast() : raw
+            guard line.allSatisfy({ (0x20...0x7E).contains($0) }) else { return nil }
+            let parts = line.prefix { $0 != 0x23 }.split(separator: 0x20).map { String(decoding: $0, as: UTF8.self) }
+            if parts.isEmpty { continue }
+            guard parts.count == 2, let k = UpdateList.base64(parts[1]), k.count == 32, !isWeak(k), !found.contains(k), names.insert(parts[0]).inserted,
+                  (try? Curve25519.Signing.PublicKey(rawRepresentation: k)) != nil else { return nil }
             found.append(k)
         }
-        keys = found
+        return found
     }
+
+    /// The points of small order, by their y: anybody can sign for such a key.
+    private static let weak: Set<String> = {
+        let end = String(repeating: "f", count: 60)
+        return [String(repeating: "0", count: 64), "01" + String(repeating: "0", count: 62), "ec" + end + "7f", "ed" + end + "7f", "ee" + end + "7f",
+                "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"]
+    }()
+
+    private static func isWeak(_ key: Data) -> Bool {
+        var y = Data(key)
+        y[31] &= 0x7F
+        return weak.contains(y.hex)
+    }
+
+    /// In base64, in the order of the file.
+    public var names: [String] { keys.map { $0.base64EncodedString() } }
 
     public var count: Int { keys.count }
 
@@ -119,7 +143,7 @@ public struct UpdateKeys: Sendable {
 
     /// The keys that a list from `key` withdraws: all before it. So a mistake with the key in use, or its
     /// theft, can be put right with the spare, whatever it has signed until then.
-    func before(_ key: String) -> [String] { Array(keys.map { $0.base64EncodedString() }.prefix { $0 != key }) }
+    func before(_ key: String) -> [String] { Array(names.prefix { $0 != key }) }
 
     /// The key that signed it.
     func signer(_ message: Data, _ signature: Data) -> String? {

@@ -163,6 +163,26 @@ try {
     Check 'an older list is refused' (Test-Logged 'out of date') 'nothing in the log'
     Check-Standing 'older list' '90.2.0'
 
+    # The settings are lost, broken or come out of a backup: the first key still counts no more.
+    $known = [IO.File]::ReadAllText("$config\updates.json")
+    Check 'the first key is noted in the second place' (@(Get-Value 'HKCU:\Software\Glide' 'WithdrawnUpdateKeys').Count -eq 1) (Get-Value 'HKCU:\Software\Glide' 'WithdrawnUpdateKeys')
+    $backup = $known | ConvertFrom-Json
+    $backup.withdrawn = @()
+    foreach ($was in @{ n = 'lost'; t = $null }, @{ n = 'broken'; t = '{' }, @{ n = 'out of a backup'; t = ($backup | ConvertTo-Json -Depth 9) }) {
+        Stop-All
+        Remove-Item "$config\updates.json"
+        if ($was.t) { [IO.File]::WriteAllText("$config\updates.json", $was.t) }
+        Start-Glide
+        [void](Wait-For { Test-Listens } 60)
+        Install 'good'
+        Check "settings $($was.n): the first key counts no more" (Test-Logged "it isn't signed by the Glide project") 'nothing in the log'
+        Check "settings $($was.n): they know it again" (@((Read-Json "$config\updates.json").withdrawn).Count -eq 1)
+    }
+    Stop-All
+    [IO.File]::WriteAllText("$config\updates.json", $known)
+    Start-Glide
+    [void](Wait-For { Test-Listens } 60)
+
     foreach ($bad in @{ r = 'ends-at-once'; v = '90.3.0' }, @{ r = 'not-a-program'; v = '90.3.1' }, @{ r = 'other-version'; v = '90.3.2' }) {
         Install $bad.r
         Wait-Over $bad.v

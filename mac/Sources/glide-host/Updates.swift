@@ -13,14 +13,14 @@ extension Notification.Name {
 final class AppUpdates: UpdateSystem, @unchecked Sendable {
     static let shared = AppUpdates()
     static let keys: UpdateKeys = Bundle.main.url(forResource: "update-keys", withExtension: "txt")
-        .flatMap { try? String(contentsOf: $0, encoding: .utf8) }.map { UpdateKeys($0) } ?? UpdateKeys()
+        .flatMap { try? Data(contentsOf: $0) }.map { UpdateKeys($0) } ?? UpdateKeys()
 
     /// This copy updates itself: it knows both keys, and it isn't the administrator who runs it. If not,
     /// it asks nobody anything and touches no update that it finds.
     static let isOn = keys.isComplete && geteuid() != 0
-    static let memoryFile = HostConfig.dir.appendingPathComponent(UpdateMemory.fileName)
+    static let store = UpdateStore(file: HostConfig.dir.appendingPathComponent(UpdateMemory.fileName), second: UpdatePreferences())
 
-    private let updater = Updater(file: memoryFile, running: GlideVersion.version,
+    private let updater = Updater(store: store, running: GlideVersion.version,
                                   keys: AppUpdates.keys, now: UInt64(Date().timeIntervalSince1970))
     private var folder: UpdateFolder { UpdateFolder(app: Bundle.main.bundleURL) }
     private let lock = NSLock()

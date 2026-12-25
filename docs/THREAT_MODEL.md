@@ -590,7 +590,8 @@ rests on:
   the user's rights. So the key belongs on a computer of the maintainer's own, with a password, and not on GitHub
   or a server ([RELEASING.md](RELEASING.md#the-update-key)).
 - **The second key takes the first one out of use.** Once a computer has seen a list signed with the spare key, it
-  never again takes one from the key before it. That is how a stolen key or a list signed by mistake is put right.
+  never again takes one from the key before it. It notes that in two places, its settings and the registry or the Mac's
+  preferences, so that a lost or old settings file doesn't bring the first key back. That is how a stolen key or a list signed by mistake is put right.
 - **Never backwards.** Glide installs only something newer than itself, and refuses a list that is behind the newest
   one it has seen from the same key, or that is dated more than two days ahead of the computer's clock. When a new
   version doesn't run well, only the version it replaced comes back, and only if nobody has installed another one

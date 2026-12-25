@@ -88,6 +88,7 @@ cask "glide-host" do
     "~/Library/Application Support/Glide",
     "~/Library/Logs/glide-host.log",
     "~/Library/Logs/glide-host.log.1",
+    "~/Library/Preferences/dev.brandino.glide.host.plist",
   ]
 
   caveats <<~EOS

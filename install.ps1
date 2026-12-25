@@ -1195,6 +1195,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         }
         if ($Purge) {
             Remove-Item -LiteralPath $ConfigDir -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-ItemProperty 'HKCU:\Software\Glide' WithdrawnUpdateKeys -ErrorAction SilentlyContinue
             Ok "removed $ConfigDir (settings, this PC's keys, the pairings)"
             $logDir = Join-Path $env:LOCALAPPDATA 'Glide'
             Get-ChildItem -LiteralPath $logDir -File -Force -ErrorAction SilentlyContinue |

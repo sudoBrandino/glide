@@ -43,7 +43,7 @@ public struct UpdateMemory: Codable, Equatable, Sendable {
     public var fromViewers: Bool?
     /// What was correctly signed, by key.
     public var seen: [String: Seen] = [:]
-    /// Keys that a list from a later key took out of use.
+    /// Keys that a list from a later key took out of use. They are kept in a second place too (`UpdateStore`).
     public var withdrawn: [String] = []
     /// When GitHub last gave a usable answer, in seconds since 1970.
     public var looked: UInt64 = 0
@@ -144,6 +144,45 @@ public struct UpdateMemory: Codable, Equatable, Sendable {
     public func offers(_ version: String, now: UInt64) -> Bool { !failed(version, within: 3 * 86400, now: now) }
     /// Another computer may start the update to this version.
     public func viewerMay(_ version: String, now: UInt64) -> Bool { !failed(version, within: 86400, now: now) }
+}
+
+/// The second place for `UpdateMemory.withdrawn`. A settings file that is gone, broken or out of a backup
+/// brings no key back: one is out of use if either place says so.
+public protocol UpdateSecond: Sendable {
+    /// Empty: nothing was kept there. An error: it can't be read right now.
+    func read() throws -> [String]
+    /// Adds to what is there.
+    func add(_ keys: [String]) throws
+}
+
+/// The settings file and the second place, for those who decide which keys count.
+public struct UpdateStore: Sendable {
+    private let file: URL, second: any UpdateSecond
+    public init(file: URL, second: any UpdateSecond) { self.file = file; self.second = second }
+
+    /// As `UpdateMemory.read`, with the withdrawn keys of both places. An error of either: nobody knows
+    /// which keys count.
+    public func read() throws -> UpdateMemory {
+        var m = try UpdateMemory.read(file)
+        for k in try second.read() {
+            m.seen[k] = nil
+            if !m.withdrawn.contains(k) { m.withdrawn.append(k) }
+        }
+        return m
+    }
+
+    /// In both places when this returns. If one fails, the other still has it.
+    public func save(_ m: UpdateMemory) throws {
+        let kept = Result { if !m.withdrawn.isEmpty { try second.add(m.withdrawn) } }
+        try m.save(file)
+        try kept.get()
+    }
+
+    /// `m` was just read: a place that has lost a withdrawn key gets it again.
+    func mend(_ m: UpdateMemory) {
+        func lacks(_ had: [String]?) -> Bool { had.map { had in m.withdrawn.contains { !had.contains($0) } } ?? false }
+        if lacks(try? second.read()) || lacks((try? UpdateMemory.read(file))?.withdrawn) { try? save(m) }
+    }
 }
 
 /// The old version, after the new one didn't run well.
@@ -257,7 +296,7 @@ public final class Updater: @unchecked Sendable {
     /// "Close them now" was chosen while it waited.
     private var isNow = false
 
-    private let file: URL?
+    private let store: UpdateStore?
     private let running: String
     private let keys: UpdateKeys
     /// How long nobody must have used Glide before an update that had to wait begins: a short loss of
@@ -265,20 +304,24 @@ public final class Updater: @unchecked Sendable {
     private let quiet: TimeInterval
     private var time: UInt64 { UInt64(Date().timeIntervalSince1970) }
 
-    public init(file: URL?, running: String, keys: UpdateKeys, now: UInt64, quiet: TimeInterval = 10) {
-        self.file = file; self.running = running; self.keys = keys; self.quiet = quiet
-        do { _memory = try file.map(UpdateMemory.read) ?? UpdateMemory() } catch { (_memory, isUnread) = (.careful, true) }
+    public init(store: UpdateStore?, running: String, keys: UpdateKeys, now: UInt64, quiet: TimeInterval = 10) {
+        self.store = store; self.running = running; self.keys = keys; self.quiet = quiet
+        do {
+            _memory = try store?.read() ?? UpdateMemory()
+            store?.mend(_memory)
+        } catch { (_memory, isUnread) = (.careful, true) }
         _newer = _memory.newer(keys: keys, running: running, now: now)
     }
 
     /// Tries again to read the settings, if they couldn't be opened before. With the lock.
     private func readAgain() {
-        guard isUnread, let file, let m = try? UpdateMemory.read(file) else { return }
+        guard isUnread, let store, let m = try? store.read() else { return }
+        store.mend(m)
         (_memory, isUnread) = (m, false)
         if let n = late {
             late = nil
             note(n)
-            try? _memory.save(file)
+            try? store.save(_memory)
         }
         _newer = _memory.newer(keys: keys, running: running, now: time)
     }
@@ -305,7 +348,7 @@ public final class Updater: @unchecked Sendable {
             readAgain()
             guard !isUnread else { throw Self.unread }
             change(&_memory)
-            if let file { try _memory.save(file) }
+            try store?.save(_memory)
         }
     }
 
@@ -315,7 +358,7 @@ public final class Updater: @unchecked Sendable {
             readAgain()
             note(news)
             if isUnread { late = news; throw Self.unread }
-            if let file { try _memory.save(file) }
+            try store?.save(_memory)
         }
     }
 

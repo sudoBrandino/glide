@@ -45,7 +45,7 @@ pub struct Memory {
     pub from_viewers: Option<bool>,
     /// The highest number and version that were correctly signed, by key.
     pub seen: BTreeMap<String, Seen>,
-    /// Keys that a list from a later key took out of use.
+    /// Keys that a list from a later key took out of use. They are kept in a `Second` place too.
     pub withdrawn: Vec<String>,
     /// When GitHub last gave a usable answer, in seconds since 1970.
     pub looked: u64,
@@ -171,9 +171,124 @@ impl Memory {
     }
 }
 
+/// The second place for `Memory::withdrawn`. A settings file that is gone, broken or out of a backup
+/// brings no key back: one is out of use if either place says so.
+pub trait Second: Send + Sync {
+    /// Empty: nothing was kept there. An error: it can't be read right now.
+    fn read(&self) -> io::Result<Vec<String>>;
+    /// Adds to what is there.
+    fn add(&self, keys: &[String]) -> io::Result<()>;
+}
+
+/// The settings file and the second place, for those who decide which keys count.
+pub struct Store {
+    path: PathBuf,
+    second: Box<dyn Second>,
+}
+
+impl Store {
+    pub fn new(path: PathBuf, second: impl Second + 'static) -> Store {
+        Store { path, second: Box::new(second) }
+    }
+
+    /// As `Memory::read`, with the withdrawn keys of both places. An error of either: nobody knows
+    /// which keys count.
+    pub fn read(&self, patience: Duration) -> io::Result<Memory> {
+        let mut m = Memory::read(&self.path, patience)?;
+        for k in self.second.read()? {
+            m.seen.remove(&k);
+            if !m.withdrawn.contains(&k) {
+                m.withdrawn.push(k);
+            }
+        }
+        Ok(m)
+    }
+
+    /// In both places when this returns. If one fails, the other still has it.
+    pub fn save(&self, m: &Memory) -> io::Result<()> {
+        let second = if m.withdrawn.is_empty() { Ok(()) } else { self.second.add(&m.withdrawn) };
+        m.save(&self.path).and(second).map_err(|e| io::Error::new(e.kind(), format!("can't save {}: {e}", self.path.display())))
+    }
+
+    /// `m` was just read: a place that has lost a withdrawn key gets it again.
+    pub fn mend(&self, m: &Memory) {
+        let lacks = |had: io::Result<Vec<String>>| had.is_ok_and(|had| m.withdrawn.iter().any(|k| !had.contains(k)));
+        if lacks(self.second.read()) || lacks(Memory::read(&self.path, Duration::ZERO).map(|f| f.withdrawn)) {
+            if let Err(e) = self.save(m) {
+                crate::viewer_log!("update: {e}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// A second place that a test can look into. None: it can't be read.
+    #[derive(Clone)]
+    pub struct Kept(pub Arc<Mutex<Option<Vec<String>>>>);
+
+    impl Default for Kept {
+        fn default() -> Kept {
+            Kept(Arc::new(Mutex::new(Some(Vec::new()))))
+        }
+    }
+
+    impl Second for Kept {
+        fn read(&self) -> io::Result<Vec<String>> {
+            self.0.lock().unwrap().clone().ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+        }
+        fn add(&self, keys: &[String]) -> io::Result<()> {
+            let mut all = self.read()?;
+            all.extend(keys.iter().filter(|k| !all.contains(k)).cloned().collect::<Vec<_>>());
+            *self.0.lock().unwrap() = Some(all);
+            Ok(())
+        }
+    }
+
+    /// The file is gone, broken or an old one, or the second place is empty: the key stays out of use.
+    #[test]
+    fn a_withdrawn_key_is_kept_in_two_places() {
+        let d = std::env::temp_dir().join(format!("glide-two-places-{}", std::process::id()));
+        let p = d.join(FILE);
+        let kept = Kept::default();
+        let s = Store::new(p.clone(), kept.clone());
+        let read = || s.read(Duration::ZERO).unwrap();
+        assert_eq!(read(), Memory::default());
+        let first = Memory { look: Some(true), seen: BTreeMap::from([("a".to_string(), Seen { number: 7, version: "9.0.0".into() })]), ..Default::default() };
+        s.save(&first).unwrap();
+        assert_eq!(*kept.0.lock().unwrap(), Some(vec![]), "nothing to keep");
+        let m = Memory { withdrawn: vec!["a".into()], seen: BTreeMap::new(), ..first.clone() };
+        s.save(&m).unwrap();
+        assert_eq!((read(), kept.read().unwrap()), (m.clone(), m.withdrawn.clone()));
+
+        for (what, text) in [("gone", None), ("broken", Some(b"{".to_vec())), ("out of a backup", Some(serde_json::to_vec(&first).unwrap()))] {
+            match text {
+                Some(t) => std::fs::write(&p, t).unwrap(),
+                None => std::fs::remove_file(&p).unwrap(),
+            }
+            assert!(Memory::load(&p).withdrawn.is_empty());
+            let m = read();
+            assert_eq!((&m.withdrawn, m.seen.len(), m.newest()), (&vec!["a".to_string()], 0, ""), "{what}");
+            s.mend(&m);
+            assert_eq!(Memory::load(&p), m, "{what}: the file has it again");
+        }
+
+        *kept.0.lock().unwrap() = Some(vec!["b".into()]);
+        let m = read();
+        assert_eq!(m.withdrawn, ["a", "b"], "either place counts");
+        s.mend(&m);
+        assert_eq!((kept.read().unwrap(), Memory::load(&p).withdrawn), (vec!["b".to_string(), "a".into()], m.withdrawn.clone()));
+
+        *kept.0.lock().unwrap() = None;
+        assert!(s.read(Duration::ZERO).is_err(), "nobody knows which keys count");
+        let more = Memory { withdrawn: vec!["a".into(), "b".into(), "c".into()], ..m };
+        assert!(s.save(&more).is_err());
+        assert_eq!(Memory::load(&p), more, "the other place has it all the same");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn nothing_is_sent_before_a_yes() {

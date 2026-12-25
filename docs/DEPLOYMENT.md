@@ -300,5 +300,5 @@ Start-Process msiexec.exe -Wait -ArgumentList "/x $($p.PSChildName) /qn"
 
 This removes the programs, shortcuts, firewall rules, sign-in entries and the policy values the
 MSI wrote (values set by Group Policy or Intune stay until the policy is removed). Each user's
-`%APPDATA%\Glide` (settings, keys, enrollment) is left behind; delete it if needed, and revoke the
+`%APPDATA%\Glide` (settings, keys, enrollment) and `HKCU\Software\Glide` are left behind; delete them if needed, and revoke the
 devices in the console.

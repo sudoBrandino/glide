@@ -2,9 +2,8 @@
 
 use super::get::{self, Failure, Net};
 use super::list::{Keys, List, Member};
-use super::memory::{Failed, Memory, News, PATIENCE};
+use super::memory::{Failed, Memory, News, Store, PATIENCE};
 use crate::protocol::UpdateStep;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -98,7 +97,7 @@ impl Inner {
 }
 
 pub struct Updater {
-    path: Option<PathBuf>,
+    store: Option<Store>,
     running: String,
     keys: Keys,
     url: String,
@@ -109,13 +108,13 @@ pub struct Updater {
 }
 
 impl Updater {
-    pub fn new(path: Option<PathBuf>, running: &str, keys: &Keys, now: u64) -> Updater {
-        let read = path.as_deref().map(|p| Memory::read(p, PATIENCE).inspect_err(|e| crate::viewer_log!("update: {} can't be read: {e}", p.display()))).transpose();
+    pub fn new(store: Option<Store>, running: &str, keys: &Keys, now: u64) -> Updater {
+        let read = store.as_ref().map(|s| s.read(PATIENCE).inspect(|m| s.mend(m)).inspect_err(|e| crate::viewer_log!("update: the settings can't be read: {e}"))).transpose();
         let unread = read.is_err();
         let memory = read.map_or_else(|_| Memory::careful(), Option::unwrap_or_default);
         let newer = memory.newer(keys, running, now);
         Updater {
-            path,
+            store,
             running: running.into(),
             keys: keys.clone(),
             url: super::test_server().map_or(get::LATEST.into(), |u| format!("{u}/glide-update.txt")),
@@ -137,13 +136,14 @@ impl Updater {
     /// tries again.
     fn known(&self) -> MutexGuard<'_, Inner> {
         let mut i = self.inner();
-        if let Some(p) = self.path.as_deref().filter(|_| i.unread) {
-            if let Ok(m) = Memory::read(p, Duration::ZERO) {
+        if let Some(s) = self.store.as_ref().filter(|_| i.unread) {
+            if let Ok(m) = s.read(Duration::ZERO) {
+                s.mend(&m);
                 (i.memory, i.unread) = (m, false);
                 if let Some(n) = i.late.take() {
                     i.note(n);
-                    if let Err(e) = i.memory.save(p) {
-                        crate::viewer_log!("update: can't save {}: {e}", p.display());
+                    if let Err(e) = s.save(&i.memory) {
+                        crate::viewer_log!("update: {e}");
                     }
                 }
                 i.newer = i.memory.newer(&self.keys, &self.running, super::now());
@@ -172,10 +172,7 @@ impl Updater {
     }
 
     fn save(&self, i: &Inner) -> Result<(), String> {
-        match &self.path {
-            Some(p) => i.memory.save(p).map_err(|e| format!("can't save {}: {e}", p.display())),
-            None => Ok(()),
-        }
+        self.store.as_ref().map_or(Ok(()), |s| s.save(&i.memory).map_err(|e| e.to_string()))
     }
 
     /// The last update is over: what is said about it until somebody closes it.
@@ -427,6 +424,7 @@ impl Updater {
 
 #[cfg(test)]
 mod tests {
+    use super::super::memory::tests::Kept;
     use super::super::tests::{Signer, Web};
     use super::super::zip;
     use super::*;
@@ -652,7 +650,7 @@ mod tests {
             if std::fs::read(&p).is_ok() {
                 return; // The administrator may read everything.
             }
-            let u = Updater { quiet: Duration::from_millis(40), ..Updater::new(Some(p.clone()), "1.1.0", &signer.keys, now) };
+            let u = Updater { quiet: Duration::from_millis(40), ..Updater::new(Some(Store::new(p.clone(), Kept::default())), "1.1.0", &signer.keys, now) };
             let mut f = fake(&u);
             assert!(!u.memory().from_viewers(), "other computers can't update it meanwhile");
             assert!(u.remember(|m| m.look = Some(true)).is_err());
@@ -784,6 +782,42 @@ mod tests {
         f.web = Web::default().with(get::LATEST, Signer::spare().list("1.0.0", 100, b"zip", &[("Glide.exe", b"new")]));
         u.look(&f, false);
         assert_eq!((last(&f), u.newer(false), u.memory().withdrawn.len()), (Unchecked, None, 1));
+    }
+
+    /// And it stays that way: without the settings file, with an older one, and while the second place
+    /// can't be read nothing is looked for.
+    #[test]
+    fn a_withdrawn_key_stays_withdrawn() {
+        let d = std::env::temp_dir().join(format!("glide-withdrawn-{}", std::process::id()));
+        let p = d.join("updates.json");
+        let (kept, signer) = (Kept::default(), Signer::new());
+        let new = || Updater { quiet: Duration::from_millis(40), ..Updater::new(Some(Store::new(p.clone(), kept.clone())), "1.1.0", &signer.keys, super::super::now()) };
+        let u = new();
+        let mut f = fake(&u);
+        u.look(&f, true);
+        assert!(u.newer(true).is_some());
+        let before = std::fs::read(&p).unwrap();
+        f.web = Web::default().with(get::LATEST, Signer::spare().list("1.0.0", 100, b"zip", &[("Glide.exe", b"new")]));
+        u.look(&f, false);
+        assert_eq!(kept.0.lock().unwrap().as_ref().unwrap().len(), 1);
+        for text in [None, Some(before)] {
+            match text {
+                Some(t) => std::fs::write(&p, t).unwrap(),
+                None => std::fs::remove_file(&p).unwrap(),
+            }
+            let u = new();
+            let mut f = fake(&u);
+            assert!(u.newer(false).is_none());
+            u.install(&f, Asked::Here);
+            assert_eq!((last(&f), f.restarted.load(Ordering::SeqCst), u.memory().withdrawn.len()), (Unchecked, false, 1));
+            f.web = Web::default();
+            let had = kept.0.lock().unwrap().take();
+            let u = new();
+            u.install(&Fake { updater: &u, ..f }, Asked::Here);
+            assert_eq!((u.doing().step, u.doing().why.as_str(), u.memory().from_viewers()), (Some(NoRoom), UNREAD, false));
+            *kept.0.lock().unwrap() = had;
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

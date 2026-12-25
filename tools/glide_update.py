@@ -3,12 +3,12 @@
 the signature in, checks it, and is the reference for what the apps decide about one.
 
   glide_update.py release vX.Y.Z --key current.pem     all of it, on the maintainer's own computer
-  glide_update.py fetch vX.Y.Z --dir OUT               only the checks, the downloads and OUT/list.json
+  glide_update.py fetch vX.Y.Z --dir OUT [--keys public.txt]    only the checks, the downloads and OUT/list.json
   glide_update.py make --dir DIST --changelog CHANGELOG.md [--number N] [--date D] VERSION > list.json
   glide_update.py to-sign list.json > message          what the key signs
   glide_update.py wrap list.json signature > glide-update.txt
   glide_update.py check --dir DIST --keys packaging/update-keys.txt VERSION glide-update.txt
-  glide_update.py keys packaging/update-keys.txt       are there two different keys?
+  glide_update.py keys packaging/update-keys.txt [public.txt]   are there two different keys, and are they those?
   glide_update.py --vectors docs/update-vectors.json   test vectors for the apps (needs cryptography)
   glide_update.py --selftest
 
@@ -317,18 +317,51 @@ def mac_zip(b):
 
 # --- keys ----------------------------------------------------------------------------------------
 
-def read_keys(text):
-    """[(name, 32 bytes)]: one "name base64" per line, # for comments."""
+KEY_FILE = re.compile(rb"(?:[\x20-\x7e]|\r?\n)*")
+P = 2 ** 255 - 19
+# The points of small order, by their y: anybody can sign for such a key.
+WEAK = {0, 1, P - 1, P, P + 1, *(int.from_bytes(bytes.fromhex(h), "little") for h in (
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"))}
+
+
+def is_key(raw):
+    """32 bytes that are a point of the curve, and none of the weak ones."""
+    y = int.from_bytes(raw, "little") & (2 ** 255 - 1)
+    d = -121665 * pow(121666, -1, P)
+    return len(raw) == 32 and y not in WEAK and pow((y * y - 1) * pow(d * y * y + 1, -1, P), (P - 1) // 2, P) == 1
+
+
+def read_keys(data):
+    """[(name, 32 bytes)]: one "name base64" per line, # for comments. The file is plain ASCII with the
+    line ends of Unix or Windows: what looks like one line is one line for everybody who reads it. The
+    apps read it the same way (`key_files` in docs/update-vectors.json)."""
+    if not KEY_FILE.fullmatch(data):
+        raise SystemExit("error: the key file has a character that doesn't belong there")
     out = []
-    for line in text.splitlines():
-        line = line.split("#")[0].strip()
-        if line:
-            name, key = line.split()
-            raw = base64.b64decode(key, validate=True)
-            if len(raw) != 32 or name in [n for n, _ in out] or raw in [k for _, k in out]:
+    for line in data.decode("ascii").split("\n"):
+        parts = line.split("#")[0].split()
+        if parts:
+            try:
+                name, key = parts
+                raw = base64.b64decode(key, validate=True)
+            except ValueError:
+                raise SystemExit(f"error: “{line.strip()}” is not a name and a key")
+            if base64.b64encode(raw).decode() != key or not is_key(raw) or name in [n for n, _ in out] or raw in [k for _, k in out]:
                 raise SystemExit(f"error: key “{name}” is wrong or there twice")
             out.append((name, raw))
     return out
+
+
+def key_lines(keys):
+    return "".join(f"  {n} {base64.b64encode(k).decode()}\n" for n, k in keys)
+
+
+def same_keys(found, own, where):
+    """The same names and keys in the same order: the first one signs, and a list from a later one can't be undone."""
+    if len(own) < 2:
+        raise SystemExit("error: your own list of keys must have both")
+    if found != own:
+        raise SystemExit(f"error: the keys in {where} are not yours. Sign and publish nothing.\nThere:\n{key_lines(found)}Yours:\n{key_lines(own)}")
 
 
 SPKI = bytes.fromhex("302a300506032b6570032100")  # SubjectPublicKeyInfo of an Ed25519 key, up to the key
@@ -395,6 +428,7 @@ def check(directory, keys, version, path):
 # --- a release on GitHub ---------------------------------------------------------------------------
 
 REPO = "sudoBrandino/glide"
+KEYS = "packaging/update-keys.txt"
 
 
 def gh(*args):
@@ -404,9 +438,10 @@ def gh(*args):
     return r.stdout
 
 
-def fetch(tag, directory, commit=None, number=None, date=None, ask=gh):
+def fetch(tag, directory, commit=None, number=None, date=None, ask=gh, own=None):
     """Everything that must be true of a release before its list is signed, and then the list. Asks GitHub
-    for all of it, so it doesn't matter where this runs. `commit`: the one that is expected."""
+    for all of it, so it doesn't matter where this runs. `commit`: the one that is expected. `own`: the keys
+    that must be in it. The tag is looked up once: everything after that is asked of its commit."""
     version = tag[1:]
     if tag[:1] != "v" or not VERSION.fullmatch(version):
         raise SystemExit(f"error: {tag} is not the tag of a release (vX.Y.Z)")
@@ -416,12 +451,15 @@ def fetch(tag, directory, commit=None, number=None, date=None, ask=gh):
         raise SystemExit(f"error: {tag} is {sha}, not {commit}")
     if api(f"compare/main...{sha}", "--jq", ".status").strip() not in ("identical", "behind"):
         raise SystemExit(f"error: {sha} is not on main")
-    text = lambda path: api(f"contents/{path}?ref={sha}", "-H", "Accept: application/vnd.github.raw+json")
+    content = lambda path: ask("api", f"repos/{REPO}/contents/{path}?ref={sha}", "-H", "Accept: application/vnd.github.raw+json")
+    text = lambda path: content(path).decode()
     if text("VERSION").strip() != version:
         raise SystemExit(f"error: VERSION at {tag} is {text('VERSION').strip()}")
-    keys = read_keys(text("packaging/update-keys.txt"))
+    keys = read_keys(content(KEYS))
     if len(keys) < 2:
         raise SystemExit(f"error: {tag} has {len(keys)} of the two keys (docs/RELEASING.md, “The update key”)")
+    if own is not None:
+        same_keys(keys, own, tag)
     draft = json.loads(ask("release", "view", tag, "--repo", REPO, "--json", "isDraft"))["isDraft"]
     newest = json.loads(ask("release", "view", "--repo", REPO, "--json", "tagName"))["tagName"]
     if draft and not version_key(newest[1:]) < version_key(version):
@@ -442,9 +480,17 @@ def today():
 
 
 def release(tag, key, upload=True, ask=gh, confirm=input):
-    """`fetch`, the signature and the upload, on a computer that has the key."""
+    """`fetch`, the signature and the upload, on a computer that has the key. Next to the key is
+    public.txt, with the public halves as they were made: the release must have exactly these."""
+    public = os.path.join(os.path.dirname(os.path.abspath(key)), "public.txt")
+    try:
+        with open(public, "rb") as f:
+            own = read_keys(f.read())
+    except OSError as e:
+        raise SystemExit(f"error: can't read your own list of keys: {e}")
     with tempfile.TemporaryDirectory() as d:
-        payload, keys, sha = fetch(tag, d, ask=ask)
+        payload, keys, sha = fetch(tag, d, ask=ask, own=own)
+        print(f"The keys in {tag} are yours.")
         print(f"\n{payload.decode()}\n{tag} is commit {sha}, on main:")
         print("  " + ask("api", f"repos/{REPO}/commits/{sha}", "--jq", '.commit.committer.date + "  " + (.commit.message | split("\n")[0])').decode().strip())
         if confirm(f"Every Glide will offer this version. Sign it? Type {tag[1:]}: ").strip() != tag[1:]:
@@ -636,13 +682,63 @@ def vectors():
     history("an old list of the spare key withdraws the other one too", (at("1.2.0", T), "1.2.0", T), (at("1.1.0", T - 2 * MAX_AGE, spare), "1.2.0", T), (at("1.3.0", T + H), "1.2.0", T + H))
     history("the spare key's lists go forward only", (at("1.3.0", T, spare), "1.1.0", T), (at("1.2.0", T + H, spare), "1.1.0", T + H), (at("1.3.0", T - H, spare), "1.1.0", T + H))
     history("the key in use doesn't withdraw the spare", (at("1.2.0", T), "1.1.0", T), (at("1.1.5", T - H, spare), "1.1.0", T + H))
+    files = []
+    for name, data in key_files(*(base64.b64encode(raw(k)).decode() for k in (current, spare, other))):
+        try:
+            found = read_keys(data)
+        except SystemExit:
+            found = []
+        files.append({"name": name, "data": base64.b64encode(data).decode(), "keys": [base64.b64encode(k).decode() for _, k in found]})
     zips = [{"name": n, "data": base64.b64encode(b).decode(), "good": mac_zip(b) is None} for n, b in mac_zips()]
     versions = ["0.9.9", "0.9.10", "0.10.0", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-rc.2", "1.0.0-rc.10", "1.0.0", "1.0.1", "2.0.0"]
     assert sorted(versions, key=version_key) == versions
     return {"comment": "Generated by tools/glide_update.py --vectors. The keys are for tests only.",
-            "keys": "".join(f"{n} {base64.b64encode(k).decode()}\n" for n, k in keys), "cases": out, "histories": histories, "mac_zips": zips,
+            "keys": "".join(f"{n} {base64.b64encode(k).decode()}\n" for n, k in keys), "key_files": files, "cases": out, "histories": histories, "mac_zips": zips,
             "messages": [{"name": n, "hex": b.hex()} for n, b in MESSAGES],
             "versions_in_order": versions, "not_versions": ["", "1", "1.2", "1.2.3.4", "01.2.3", "v1.2.3", "1.2.3-", "1.2.x", "1.2.3 "]}
+
+
+def key_files(a, b, c):
+    """(name, file): how a key file can look. `a`, `b`, `c`: three keys in base64. No keys: not one of it counts."""
+    two = f"current {a}\nspare {b}\n"
+    third = f"late {c}\n"
+    enc = lambda s: s.encode()
+    yield "two keys", enc(two)
+    yield "the other way round", enc(f"spare {b}\ncurrent {a}\n")
+    yield "comments and empty lines", enc(f"# The keys\n\n  # more\n{two}   \n")
+    yield "a comment after a key", enc(f"current {a} # in use\nspare {b}#offline\n")
+    yield "line ends from Windows", enc("# The keys\n" + two).replace(b"\n", b"\r\n")
+    yield "no line end at the end", enc(two[:-1])
+    yield "more spaces", enc(f"  current   {a}  \nspare  {b}\n")
+    yield "three keys", enc(two + third)
+    yield "one key", enc(f"current {a}\n")
+    yield "nothing", b""
+    yield "only comments", b"# The keys\n"
+    for name, end in (("the line separator U+2028", "\u2028"), ("the paragraph separator U+2029", "\u2029"), ("U+0085", "\u0085"), ("a vertical tab", "\v"), ("a form feed", "\f"),
+                      ("a carriage return alone", "\r"), ("a file separator", "\x1c")):
+        yield f"{name} in a comment, and a key after it", enc(f"{two}# note{end}{third}")
+    yield "a carriage return at the end", enc(two[:-1] + "\r")
+    yield "two carriage returns", enc(two.replace("\n", "\r\r\n"))
+    yield "a tab", enc(two.replace(" ", "\t"))
+    yield "a space that doesn't break", enc(two.replace(" ", "\u00a0"))
+    yield "a comment that isn't ASCII", enc(f"# The k\u00e9ys\n{two}")
+    yield "a mark at the start", b"\xef\xbb\xbf" + enc(two)
+    yield "not UTF-8", b"# \xff\n" + enc(two)
+    yield "a zero in a comment", enc(f"{two}# \0\n")
+    yield "a delete in a comment", enc(f"{two}# \x7f\n")
+    yield "the same key twice", enc(f"current {a}\nspare {a}\n")
+    yield "the same name twice", enc(f"current {a}\ncurrent {b}\n")
+    yield "a key without a name", enc(f"current {a}\n{b}\n")
+    yield "a word too many", enc(f"current {a}\nspare {b} old\n")
+    yield "rubbish after the keys", enc(two + "third rubbish\n")
+    yield "a key that is too short", enc(f"current {a}\nspare {base64.b64encode(bytes(range(31))).decode()}\n")
+    yield "a key without its padding", enc(f"current {a}\nspare {b[:-1]}\n")
+    # 32 bytes leave two bits of the last letter over, which must be zero.
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    yield "a key that is written in another way", enc(f"current {a}\nspare {b[:-2]}{letters[letters.index(b[-2]) + 1]}=\n")
+    for y in sorted(WEAK):
+        for top in (0, 1 << 255):
+            yield f"a weak key ({y % 1000}{', negative' if top else ''})", enc(f"current {a}\nspare {base64.b64encode((y | top).to_bytes(32, 'little')).decode()}\n")
 
 
 # 150000 zeros, packed. As bytes, because not every zlib makes the same ones.
@@ -763,6 +859,12 @@ def selftest():
     assert steps["an old list of the spare key withdraws the other one too"] == ["current", "old", "signature"], steps
     assert steps["the key in use doesn't withdraw the spare"] == ["newer", "newer"], steps
     assert [z["name"] for z in v["mac_zips"] if z["good"]] == ["as macOS makes it", "one file that isn't packed", "really packed", "one more file"]
+    assert len({f["name"] for f in v["key_files"]}) == len(v["key_files"]), "a name twice"
+    assert {f["name"]: len(f["keys"]) for f in v["key_files"] if f["keys"]} == {
+        "two keys": 2, "the other way round": 2, "comments and empty lines": 2, "a comment after a key": 2, "line ends from Windows": 2,
+        "no line end at the end": 2, "more spaces": 2, "three keys": 3, "one key": 1}
+    for not_a_point in (bytes([2]) + bytes(31), bytes([7]) + bytes(31), b"", bytes(31)):
+        assert not is_key(not_a_point)
     for bad in v["not_versions"]:
         assert version_key(bad) is None, bad
     for name, b in MESSAGES:
@@ -831,23 +933,31 @@ def selftest_release(d, raws, log):
     import contextlib, io, shutil
     sha = "ab" * 20
     good = {"sha": sha, "status": "behind", "VERSION": "1.2.0\n", "newest": "v1.1.0", "draft": True, "CHANGELOG.md": log,
-            "packaging/update-keys.txt": "".join(f"{n} {base64.b64encode(k).decode()}\n" for n, k in raws)}
-
+            KEYS: key_lines(raws).replace("  ", "")}
+    public = os.path.join(d, "public.txt")
     uploaded = []
 
-    def go(key="a", typed="1.2.0", tag="v1.2.0", commit=None, **other):
+    def go(key="a", typed="1.2.0", tag="v1.2.0", commit=None, own=good[KEYS], **other):
+        """`own`: public.txt next to the key. None: there is none."""
         said = {**good, **other}
+        said[KEYS] = said[KEYS] if isinstance(said[KEYS], bytes) else said[KEYS].encode()
         uploaded.clear()
+        if own is None:
+            os.unlink(public)
+        else:
+            with open(public, "wb") as f:
+                f.write(own if isinstance(own, bytes) else own.encode())
+        tags = iter([said["sha"]])  # asked once: later it may be another commit
 
         def ask(*a):
             if a[0] == "api":
                 path = a[1].removeprefix(f"repos/{REPO}/")
                 if path == f"commits/refs/tags/{tag}":
-                    return said["sha"].encode()
+                    return next(tags).encode()
                 if path.startswith("contents/"):
                     name, _, ref = path.removeprefix("contents/").partition("?ref=")
                     assert ref == sha
-                    return said[name].encode()
+                    return said[name] if name == KEYS else said[name].encode()
                 return {f"compare/main...{sha}": said["status"], f"commits/{sha}": "2027-01-15  Release"}[path].encode()
             if a[:2] == ("release", "view"):
                 return json.dumps({"isDraft": said["draft"]} if a[2] == tag else {"tagName": said["newest"]}).encode()
@@ -871,10 +981,27 @@ def selftest_release(d, raws, log):
         return list(uploaded)
     assert open_list(go()[0], openssl_verify(raws))["key"] == "a"
     assert len(go(draft=False, newest="v1.2.0")) == 1, "a new date for the newest release"
-    lines = good["packaging/update-keys.txt"].splitlines(True)
-    assert open_list(go("b", **{"packaging/update-keys.txt": lines[1] + lines[0]})[0], openssl_verify(raws))["key"] == "b", "a change of keys"
+    lines = good[KEYS].splitlines(True)
+    swapped = lines[1] + lines[0]
+    assert open_list(go("b", own=swapped, **{KEYS: swapped})[0], openssl_verify(raws))["key"] == "b", "a change of keys"
+    # The same keys, written in another way.
+    for text in (good[KEYS].replace("\n", "\r\n"), "# The keys\n\n" + lines[0].replace("\n", " # in use\n") + lines[1]):
+        assert len(go(**{KEYS: text})) == 1 and len(go(own=text)) == 1, text
+    third = f"late {base64.b64encode(bytes([0x58]) + b'f' * 31).decode()}\n"
+    assert read_keys(third.encode()), "a key like any other"
+    other_spare = lines[0] + third.replace("late", "spare")
+    not_mine = {"swapped": swapped, "another spare": other_spare, "another first key": third.replace("late", "current") + lines[1], "one line more": good[KEYS] + third,
+                "another name": good[KEYS].replace(lines[1][:2], "c "), "one key in a comment": lines[0] + "# " + lines[1],
+                **{f"hidden behind {end!r}": f"{good[KEYS]}# note{end}{third}" for end in ("\u2028", "\u0085", "\v", "\r")}}
+    for why, text in not_mine.items():
+        for where in ({KEYS: text}, {"own": text}):
+            try:
+                go(**where)
+                raise AssertionError(f"{why}: signed")
+            except SystemExit:
+                assert not uploaded, why
     for why, other in {"the spare by mistake": {"key": "b"}, "not on main": {"status": "diverged"}, "ahead of main": {"status": "ahead"}, "a moved tag": {"commit": "cd" * 20}, "an old draft": {"newest": "v1.2.0"},
-                       "an older draft": {"newest": "v1.10.0"}, "not the newest": {"draft": False, "newest": "v1.3.0"}, "one key": {"packaging/update-keys.txt": good["packaging/update-keys.txt"].splitlines()[0]},
+                       "an older draft": {"newest": "v1.10.0"}, "not the newest": {"draft": False, "newest": "v1.3.0"}, "one key": {KEYS: lines[0]}, "one key everywhere": {KEYS: lines[0], "own": lines[0]}, "no public.txt": {"own": None}, "an empty public.txt": {"own": ""},
                        "another VERSION": {"VERSION": "1.2.1"}, "not confirmed": {"typed": "yes"}, "not attested": {"attested": False}, "a candidate": {"tag": "v1.2.0-rc.1"}}.items():
         try:
             go(**other)
@@ -906,6 +1033,7 @@ def main():
     a = sub.add_parser("fetch")
     a.add_argument("--dir", required=True)
     a.add_argument("--commit", help="the tag must be this commit")
+    a.add_argument("--keys", help="the release must have exactly the keys in this file")
     a.add_argument("tag")
     a = sub.add_parser("to-sign")
     a.add_argument("list")
@@ -919,6 +1047,7 @@ def main():
     a.add_argument("file")
     a = sub.add_parser("keys")
     a.add_argument("file")
+    a.add_argument("own", nargs="?", help="it must have exactly the keys in this one")
     o = ap.parse_args()
 
     def read(p):
@@ -930,7 +1059,7 @@ def main():
     elif o.cmd == "release":
         release(o.tag, o.key, not o.no_upload)
     elif o.cmd == "fetch":
-        payload, _, _ = fetch(o.tag, o.dir, o.commit)
+        payload, _, _ = fetch(o.tag, o.dir, o.commit, own=read_keys(read(o.keys)) if o.keys else None)
         with open(os.path.join(o.dir, "list.json"), "wb") as f:
             f.write(payload)
     elif o.cmd == "to-sign":
@@ -939,15 +1068,17 @@ def main():
         out.write(wrap(read(o.list), read(o.signature)))
     elif o.cmd == "check":
         try:
-            found = check(o.dir, read_keys(read(o.keys).decode()), o.version, o.file)
+            found = check(o.dir, read_keys(read(o.keys)), o.version, o.file)
         except Refused as e:
             raise SystemExit(f"error: the apps would refuse this list ({e})")
         print(f"{o.file}: Glide {found['version']}, {len(found['notes'])} notes, signed by a key the apps know")
     elif o.cmd == "keys":
-        keys = read_keys(read(o.file).decode())
+        keys = read_keys(read(o.file))
         if len(keys) < 2:
             raise SystemExit(f"error: {o.file} has {len(keys)} of the two keys (docs/RELEASING.md, “The update key”)")
-        print("keys: " + ", ".join(n for n, _ in keys))
+        if o.own:
+            same_keys(keys, read_keys(read(o.own)), o.file)
+        print("keys: " + ", ".join(n for n, _ in keys) + (". They are yours." if o.own else ""))
 
 
 if __name__ == "__main__":

@@ -15,19 +15,36 @@ pub struct Keys {
 }
 
 impl Keys {
-    /// packaging/update-keys.txt: a name and the key in base64 on each line, `#` for comments.
-    /// Anything wrong in it: no keys at all.
+    /// packaging/update-keys.txt: a name and the key in base64 on each line, `#` for comments. The file is
+    /// plain ASCII with the line ends of Unix or Windows: what looks like one line is one line for everybody
+    /// who reads it. Anything wrong in it: no keys at all.
     pub fn parse(text: &str) -> Keys {
+        Self::read(text).map_or_else(Keys::default, |all| Keys { all, withdrawn: Vec::new() })
+    }
+
+    fn read(text: &str) -> Option<Vec<(String, VerifyingKey)>> {
+        let mut names: Vec<&str> = Vec::new();
         let mut all: Vec<(String, VerifyingKey)> = Vec::new();
-        for line in text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).filter(|l| !l.is_empty()) {
-            let text = line.split_once(' ').map_or("", |(_, k)| k.trim());
-            let key = base64(text.as_bytes()).and_then(|b| VerifyingKey::from_bytes(&b.try_into().ok()?).ok());
-            match key {
-                Some(k) if all.iter().all(|(_, o)| *o != k) && !k.is_weak() => all.push((text.into(), k)),
-                _ => return Keys::default(),
+        for line in text.split_inclusive('\n') {
+            let line = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(line);
+            if !line.bytes().all(|b| matches!(b, b' '..=b'~')) {
+                return None;
+            }
+            let parts: Vec<&str> = line.split('#').next()?.split(' ').filter(|p| !p.is_empty()).collect();
+            match parts[..] {
+                [] => {}
+                [name, text] => {
+                    let key = VerifyingKey::from_bytes(&base64(text.as_bytes())?.try_into().ok()?).ok()?;
+                    if key.is_weak() || names.contains(&name) || all.iter().any(|(t, _)| t == text) {
+                        return None;
+                    }
+                    names.push(name);
+                    all.push((text.into(), key));
+                }
+                _ => return None,
             }
         }
-        Keys { all, withdrawn: Vec::new() }
+        Some(all)
     }
 
     /// The same, but nothing that these keys signed counts any more.
@@ -377,6 +394,21 @@ mod tests {
             assert_eq!(Version::parse(bad.as_str().unwrap()), None, "{bad}");
         }
         assert!(Version::parse(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    #[test]
+    fn key_files_as_the_reference() {
+        let v = vectors();
+        let files = v["key_files"].as_array().unwrap();
+        for f in files {
+            // The apps have the file as text; one that isn't can't be built in.
+            let data = f["data"].as_str().filter(|d| !d.is_empty()).map_or_else(Vec::new, |d| base64(d.as_bytes()).unwrap());
+            let keys = std::str::from_utf8(&data).map_or_else(|_| Keys::default(), Keys::parse);
+            let got: Vec<&str> = keys.all.iter().map(|(k, _)| k.as_str()).collect();
+            let want: Vec<&str> = f["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+            assert_eq!(got, want, "{}", f["name"]);
+        }
+        assert!(files.len() >= 40);
     }
 
     #[test]

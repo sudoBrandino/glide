@@ -17,13 +17,14 @@ private struct UpdateVectors: Decodable {
     struct Step: Decodable { let data: Data, running: String, now: UInt64, result: String, withdrawn: [String], seen: [String: Seen] }
     struct History: Decodable { let name: String, steps: [Step] }
     struct MacZip: Decodable { let name: String, data: Data, good: Bool }
-    let histories: [History], mac_zips: [MacZip]
+    struct KeyFile: Decodable { let name: String, data: Data, keys: [String] }
+    let histories: [History], mac_zips: [MacZip], key_files: [KeyFile]
     let keys: String, cases: [Case], messages: [Message], versions_in_order: [String], not_versions: [String]
 }
 
 /// A release that GitHub could have, signed with a key of its own.
 private final class FakeRelease: UpdateSystem {
-    let zip = Data("the new app".utf8), key = Curve25519.Signing.PrivateKey(), keys: UpdateKeys
+    let zip = Data("the new app".utf8), key = Curve25519.Signing.PrivateKey(), spare = Curve25519.Signing.PrivateKey(), keys: UpdateKeys
     var list = Data(), served: Data?
     var updater: Updater!
     private let lock = NSLock()
@@ -42,17 +43,16 @@ private final class FakeRelease: UpdateSystem {
     var later: UInt64 = 0
     private(set) var prepared: String?, restarted: UpdateAsked?
 
-    init(running: String, version: String = "1.2.0", file: URL? = nil) {
-        let spare = Curve25519.Signing.PrivateKey()
+    init(running: String, version: String = "1.2.0", store: UpdateStore? = nil) {
         keys = UpdateKeys("current \(key.publicKey.rawRepresentation.base64EncodedString())\nspare \(spare.publicKey.rawRepresentation.base64EncodedString())\n")
         list = make(version, number: UInt64(Date().timeIntervalSince1970))
-        updater = Updater(file: file, running: running, keys: keys, now: now, quiet: 0.04)
+        updater = Updater(store: store, running: running, keys: keys, now: now, quiet: 0.04)
     }
 
-    func make(_ v: String, number: UInt64) -> Data {
+    func make(_ v: String, number: UInt64, spare isSpare: Bool = false) -> Data {
         let hash = SHA256.hash(data: zip).map { String(format: "%02x", $0) }.joined()
         let body = Data(#"{"type":"glide-update","version":"\#(v)","date":"2027-01-15","number":\#(number),"files":[{"for":"macos-arm64","name":"Glide-\#(v)-macos-arm64.zip","size":\#(zip.count),"sha256":"\#(hash)"}],"notes":[{"kind":"new","text":"Several screens."}]}"#.utf8)
-        let signature = try! key.signature(for: Data("glide-update-v1\n".utf8) + body)
+        let signature = try! (isSpare ? spare : key).signature(for: Data("glide-update-v1\n".utf8) + body)
         return Data("glide-update-v1 \(signature.base64EncodedString())\n".utf8) + body
     }
 
@@ -104,7 +104,7 @@ private final class NoWeb: UpdateSystem {
     let keys: UpdateKeys
     var said: UpdateStep?
     var updater: Updater!
-    init(_ keys: UpdateKeys) { self.keys = keys; updater = Updater(file: nil, running: "1.0.0", keys: keys, now: now, quiet: 0.01) }
+    init(_ keys: UpdateKeys) { self.keys = keys; updater = Updater(store: nil, running: "1.0.0", keys: keys, now: now, quiet: 0.01) }
     var now: UInt64 { UInt64(Date().timeIntervalSince1970) }
     func get(_ url: String, max: Int, progress: @escaping (Int) -> Bool) throws -> Data { check(false, "asked for \(url)"); throw CocoaError(.fileReadUnknown) }
     func inUse(_ asked: UpdateAsked) -> Bool { false }
@@ -122,6 +122,7 @@ func updateTests(vectorsDir: URL) throws {
     try vectorTests(vectorsDir)
     memoryTests()
     unreadTests()
+    withdrawnTests()
     updateViewerTests()
     flowTests()
     proofTests()
@@ -137,7 +138,9 @@ private func vectorTests(_ dir: URL) throws {
     let keys = UpdateKeys(v.keys)
     check(keys.isComplete && !UpdateKeys(String(v.keys.split(separator: "\n")[0])).isComplete, "two keys, never one alone")
     check(UpdateKeys(v.keys + "third rubbish\n").count == 0, "a damaged keys file counts as none")
-    var wrong: [String] = []
+    var wrong = v.key_files.filter { UpdateKeys($0.data).names != $0.keys }.map(\.name)
+    check(v.key_files.count >= 40 && wrong.isEmpty, "\(v.key_files.count) key files as in the reference \(wrong)")
+    wrong = []
     for c in v.cases {
         var got: String, list: UpdateList?
         do {
@@ -218,12 +221,13 @@ private func memoryTests() {
     (m.look, m.looked) = (true, 1_800_000_000)
     check(!m.isDue(now: m.looked + 86399) && m.isDue(now: m.looked + 86400) && m.isDue(now: m.looked - 1), "once a day")
 
-    let f = FakeRelease(running: "1.1.0", file: file)
+    let store = UpdateStore(file: file, second: Kept())
+    let f = FakeRelease(running: "1.1.0", store: store)
     f.updater.look(f, quiet: true)
-    let again = Updater(file: file, running: "1.1.0", keys: f.keys, now: f.now)
+    let again = Updater(store: store, running: "1.1.0", keys: f.keys, now: f.now)
     check(again.newer(offer: true)?.version == "1.2.0", "what was found is still there after a restart")
-    check(Updater(file: file, running: "1.1.0", keys: UpdateKeys(), now: f.now).newer(offer: true) == nil, "and is checked again")
-    check(Updater(file: file, running: "1.2.0", keys: f.keys, now: f.now).newer(offer: true) == nil, "not once it is installed")
+    check(Updater(store: store, running: "1.1.0", keys: UpdateKeys(), now: f.now).newer(offer: true) == nil, "and is checked again")
+    check(Updater(store: store, running: "1.2.0", keys: f.keys, now: f.now).newer(offer: true) == nil, "not once it is installed")
     // An older list, correctly signed, is out of date.
     f.list = f.make("1.1.9", number: f.now + 5)
     f.updater.look(f, quiet: false)
@@ -236,7 +240,7 @@ private func memoryTests() {
     check(mode == 0o600 && !FileManager.default.fileExists(atPath: file.path + ".new"), "for this user alone")
     let gets = f.gets
     f.list = f.make("1.2.0", number: f.now + 10)
-    f.updater = Updater(file: file, running: "1.1.0", keys: f.keys, now: f.now)
+    f.updater = Updater(store: store, running: "1.1.0", keys: f.keys, now: f.now)
     f.updater.install(f, laptop)
     check(f.last == .wentBack && f.gets == gets + 1 && f.restarted == nil, "another computer can’t have it tried over and over")
     try? f.updater.ended(.init(version: "1.2.0", by: nil, at: f.now - 3 * 86400, why: "it didn’t start"))
@@ -261,7 +265,7 @@ private func unreadTests() {
         chmod(file.path, 0)
         // The administrator may read everything.
         guard (try? Data(contentsOf: file)) == nil else { return }
-        f.updater = Updater(file: file, running: "1.1.0", keys: f.keys, now: f.now)
+        f.updater = Updater(store: UpdateStore(file: file, second: Kept()), running: "1.1.0", keys: f.keys, now: f.now)
         check(!f.updater.memory.allowsViewers, "other computers can’t update it meanwhile")
         check((try? f.updater.remember { $0.look = true }) == nil, "nothing is saved")
         f.updater.install(f, .here)
@@ -281,6 +285,52 @@ private func unreadTests() {
         f.updater.install(f, .here)
         check(f.restarted == .here, "and it can be updated")
     }
+}
+
+/// A second place that a test can look into. nil: it can't be read.
+private final class Kept: UpdateSecond, @unchecked Sendable {
+    var keys: [String]? = []
+    func read() throws -> [String] {
+        guard let keys else { throw CocoaError(.fileReadNoPermission) }
+        return keys
+    }
+    func add(_ new: [String]) throws { let had = try read(); keys = had + new.filter { !had.contains($0) } }
+}
+
+/// A key that is out of use stays out of use when the settings file is gone, broken or an old one.
+private func withdrawnTests() {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("glide-updates-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    let kept = Kept(), store = UpdateStore(file: file, second: kept), f = FakeRelease(running: "1.1.0", store: store)
+    f.updater.look(f, quiet: true)
+    check(f.updater.newer(offer: true) != nil && kept.keys == [], "nothing is out of use")
+    let first = f.list, old = try? Data(contentsOf: file), key = f.key.publicKey.rawRepresentation.base64EncodedString()
+    f.list = f.make("1.0.0", number: 100, spare: true)
+    f.updater.look(f, quiet: false)
+    check(f.last == .unchecked && f.updater.newer(offer: false) == nil && kept.keys == [key], "the spare key withdraws the first one, in both places")
+    f.list = first
+    for (what, data) in [("gone", nil), ("broken", Data("{".utf8)), ("out of a backup", old)] {
+        try? FileManager.default.removeItem(at: file)
+        try? data?.write(to: file)
+        check((try? UpdateMemory.read(file))?.withdrawn == [], "\(what): the file doesn’t know it")
+        check((try? store.read()).map { $0.withdrawn == [key] && $0.seen[key] == nil } == true, "the helper does")
+        f.updater = Updater(store: store, running: "1.1.0", keys: f.keys, now: f.now, quiet: 0.04)
+        check((try? UpdateMemory.read(file))?.withdrawn == [key], "and it is put right")
+        check(f.updater.newer(offer: false) == nil, "nothing of that key is offered")
+        f.updater.install(f, .here)
+        check(f.last == .unchecked && f.restarted == nil, "nor installed")
+    }
+    kept.keys = []
+    f.updater = Updater(store: store, running: "1.1.0", keys: f.keys, now: f.now)
+    check(kept.keys == [key], "the second place gets it again too")
+    kept.keys = nil
+    let gets = f.gets
+    f.updater = Updater(store: store, running: "1.1.0", keys: f.keys, now: f.now)
+    f.updater.install(f, .here)
+    check(f.last == .noRoom && f.gets == gets && !f.updater.memory.allowsViewers, "one that can’t be read: nobody knows which keys count")
+    var m = UpdateMemory()
+    m.withdrawn = [key, "another"]
+    check((try? store.save(m)) == nil && (try? UpdateMemory.read(file)) == m, "the file has it all the same")
 }
 
 private func flowTests() {

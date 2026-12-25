@@ -218,11 +218,10 @@ pub struct Answer {
 pub struct Plain;
 
 impl Plain {
-    /// At most `max` bytes. `progress` gets the bytes so far; false stops.
+    /// At most `max` bytes. `progress` gets the bytes so far; false stops. A slow server can make this
+    /// take very long: `update::get::within` has the clock.
     pub fn get(&self, url: &str, max: u64, progress: &mut dyn FnMut(u64) -> bool) -> Result<Answer, String> {
         let http = WinHttp::named("Glide");
-        // For a line of at least 10 kB/s.
-        let end = std::time::Instant::now() + Duration::from_secs(60 + max / 10_000);
         let (_conn, req, status) = http.exchange("GET", url, &[], None, Duration::from_secs(30), false)?;
         if status != 200 {
             return Ok(Answer { status, location: location(&req), body: Vec::new() });
@@ -230,17 +229,18 @@ impl Plain {
         let mut body: Vec<u8> = Vec::new();
         let mut part = vec![0u8; 64 << 10];
         loop {
-            let mut read = 0u32;
-            unsafe { WinHttpReadData(req.0, part.as_mut_ptr() as *mut _, part.len() as u32, &mut read) }.map_err(|e| format!("the download broke off: {e}"))?;
+            // What is there already: asked for more, WinHTTP would wait until it has all of it.
+            let (mut there, mut read) = (0u32, 0u32);
+            unsafe { WinHttpQueryDataAvailable(req.0, &mut there) }.map_err(|e| format!("the download broke off: {e}"))?;
+            if there > 0 {
+                unsafe { WinHttpReadData(req.0, part.as_mut_ptr() as *mut _, there.min(part.len() as u32), &mut read) }.map_err(|e| format!("the download broke off: {e}"))?;
+            }
             if read == 0 {
                 return Ok(Answer { status, location: None, body });
             }
             body.extend_from_slice(&part[..read as usize]);
             if body.len() as u64 > max {
                 return Err("the download is larger than it should be".into());
-            }
-            if std::time::Instant::now() > end {
-                return Err("the download takes too long".into());
             }
             if !progress(body.len() as u64) {
                 return Err("stopped".into());
@@ -390,5 +390,43 @@ pub fn os_version() -> String {
         format!("{major}.{minor}")
     } else {
         format!("{major}.{minor}.{build}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update::get::within;
+    use std::io::{Read, Write};
+    use std::time::Instant;
+
+    /// A server that sends one byte after the other: the download ends in time, and soon after that nobody
+    /// reads any more.
+    #[test]
+    fn a_server_that_drips() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", server.local_addr().unwrap());
+        let gone = std::thread::spawn(move || {
+            let (mut c, _) = server.accept().unwrap();
+            let _ = c.read(&mut [0; 4096]);
+            c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n").unwrap();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(30) && c.write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            start.elapsed()
+        });
+        let mut parts = Vec::new();
+        let r = within(
+            Duration::from_secs(3),
+            &mut |n| {
+                parts.push(n);
+                true
+            },
+            move |tell| Plain.get(&url, 100_000, tell),
+        );
+        assert_eq!(r.err().unwrap(), "the download takes too long");
+        assert!(parts.len() > 3, "it hears of every byte: {parts:?}");
+        assert!(gone.join().unwrap() < Duration::from_secs(20));
     }
 }
