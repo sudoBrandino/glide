@@ -93,7 +93,7 @@ import Testing
             #expect(Self.ranges(s.nacks(Self.num(c["now_ms"])! * 1000, srtt: srtt)) == (c["ranges"] as? [[NSNumber]])?.map { $0.map(\.intValue) }, "\(c["name"] ?? "")")
             checked += 1
         }
-        #expect(checked == 5 + 16 + 9)
+        #expect(checked == 7 + 16 + 9)
     }
 
     @Test func missingPiecesAreAskedForAgainAndOnlyThose() {
@@ -288,6 +288,20 @@ import Testing
             #expect(s.insert(f, fragSize: 1151, now: 0, srtt: nil))
         }
         #expect(s.s.next == 1)
+    }
+
+    /// The host sends only the first part of a keyframe before it hears from the viewer, which says
+    /// nothing before `VideoPath`: late on TCP, that costs no keyframe.
+    @Test func aLateVideoPathKeepsTheKeyframe() {
+        let parts = Self.fragments(0, UdpFragment.resync, Self.frame(0, key: true, 100_000)), rig = Rig()
+        for (i, p) in parts.enumerated() {
+            if i == 28 {
+                rig.path(true, 1, at: 300_000)
+                #expect(rig.ids.isEmpty)
+            }
+            rig.send(UInt64(i), p, i < 28 ? 1000 : 303_000)
+        }
+        #expect(rig.ids == [0] && rig.reports.allSatisfy { $0.resyncAfter == UdpVideo.noResync })
     }
 
     // MARK: The host's sender on the other end

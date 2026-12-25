@@ -2821,7 +2821,8 @@ Each frame is cut into fragments, one per datagram:
 - Fragments of an epoch other than the current one are dropped, and so are fragments below the
   viewer's `next_seq` (they still count in `rx_packets`). Fragments of a later epoch the viewer
   hasn't seen `VideoPath` for yet may arrive first, because UDP can beat the TCP record: the viewer
-  buffers them (at most 4 MiB, at most 1 s) and replays them when that `VideoPath` arrives.
+  buffers them (at most 4 MiB, at most 1 s) and replays them when that `VideoPath` arrives, as if they arrived
+  then: without `Feedback` the host sends no more than a window (§9.8), so no clock runs before.
 - A viewer buffers at most **64 MiB** (counted by `msg_len`) of incomplete or undelivered messages
   and at most 512 messages ahead of `next_seq`. Past either limit it abandons (below) the oldest.
 - **Abandoning.** Each undelivered message has a **deadline clock**. It starts at the earliest of:

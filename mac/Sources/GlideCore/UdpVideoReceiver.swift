@@ -376,7 +376,9 @@ public final class UdpVideoReceiver {
         let waiting = early
         early = waiting.filter { $0.f.epoch > e }
         earlyCount = early.reduce(0) { $0 + $1.f.data.count }
-        for (at, f) in waiting where f.epoch == e { insert(f, at) }
+        // As if it came now: the host sends only so much before it hears from the viewer, so the rest of a
+        // keyframe couldn't come yet, and that is no reason to give it up.
+        for (_, f) in waiting where f.epoch == e { insert(f, now) }
         tick(nowUs: now)
         return false
     }

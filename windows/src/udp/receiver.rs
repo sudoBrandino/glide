@@ -185,8 +185,10 @@ impl Receiver {
                     self.early.push_back((t, buf));
                     continue;
                 }
+                // As if it came now: the host sends only so much before it hears from the viewer, so the rest
+                // of a keyframe couldn't come yet, and that is no reason to give it up.
                 if f.epoch == self.epoch {
-                    self.fragment(f, t);
+                    self.fragment(f, now);
                 }
             }
             self.early_bytes -= buf.len();
