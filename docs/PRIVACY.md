@@ -45,6 +45,15 @@ direct session needs a key pinned by pairing, or a new pairing during a window y
 confirmed on both screens. (Managed mode adds sessions that the organization's Glide Cloud
 authorizes instead; see below.) See [THREAT_MODEL.md](THREAT_MODEL.md).
 
+### The iPhone and iPad app
+
+The app only controls other computers. It follows the same rules as the other viewers: it talks to the
+computers you add, and to nobody else. Its key is in the iPhone's or iPad's Keychain and never leaves the
+device. The saved computers (name, address, key fingerprint) stay in the app; like any app's data they are
+part of the device's own backup. What you copied on the device reaches the other computer only when you tap
+**Paste**, and the app takes what is copied there only when you tap **Copy**. iOS asks once whether Glide may
+find devices in the local network. It needs that to reach a computer there.
+
 ### Tailscale (only if you have it)
 
 If Tailscale is installed, Glide runs the local `tailscale status --json` command to show your
