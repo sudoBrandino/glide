@@ -38,7 +38,8 @@ final class SessionController: UIViewController {
         let c = SessionController(model)
         model.onClose = { [weak c] in
             c?.view.endEditing(true)
-            c?.dismiss(animated: true)
+            // Together with a sheet that may be open over it.
+            c?.presentingViewController?.dismiss(animated: true)
             AppModel.shared.reload()
         }
         root.present(c, animated: !UIAccessibility.isReduceMotionEnabled)
@@ -60,8 +61,9 @@ final class SessionController: UIViewController {
         model.$showsKeyboard.removeDuplicates().sink { [weak self] on in self?.surface.showKeyboard(on) }.store(in: &changes)
         model.$state.map(\.asksForPassword).removeDuplicates().sink { [weak self] on in self?.surface.typesSecret = on }.store(in: &changes)
         model.$isCaptured.removeDuplicates().sink { [weak self] _ in DispatchQueue.main.async { self?.setNeedsUpdateOfPrefersPointerLocked() } }.store(in: &changes)
-        model.$showsPanel.combineLatest(model.$showsHelp).map { $0 || $1 }.removeDuplicates().sink { [weak self] on in
-            // The panel gets the keys, then the picture again.
+        model.$showsBar.removeDuplicates().sink { [weak self] _ in DispatchQueue.main.async { self?.barChanged() } }.store(in: &changes)
+        model.$showsHelp.removeDuplicates().sink { [weak self] on in
+            // The sheet gets the keys, then the picture again.
             DispatchQueue.main.async { if on { self?.view.endEditing(true) } else { self?.surface.takeKeys() } }
         }.store(in: &changes)
         model.$state.map(\.phase).removeDuplicates().sink { [weak self] p in if p == .paused { self?.endBackground() } }.store(in: &changes)
@@ -101,6 +103,20 @@ final class SessionController: UIViewController {
 
     // MARK: The keyboard on the screen
 
+    /// A menu of the bar brought up iOS's keyboard when the picture had the keys (seen on iOS 27.2). With a real
+    /// keyboard none comes up, and its keys go on reaching the other computer.
+    private func barChanged() {
+        if !model.showsBar { if !model.showsHelp { surface.takeKeys() } } else if !hasRealKeyboard, surface.isFirstResponder { surface.resignFirstResponder() }
+    }
+
+    private var hasRealKeyboard: Bool {
+        #if targetEnvironment(simulator)
+        false  // it reports the Mac's
+        #else
+        GCKeyboard.coalesced != nil
+        #endif
+    }
+
     @objc private func keyboardMoves(_ n: Notification) {
         guard let end = n.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect, let w = view.window else { return }
         let f = view.convert(w.convert(end, from: w.screen.coordinateSpace), from: w)
@@ -128,6 +144,7 @@ final class SessionController: UIViewController {
                 self?.model.link.leaveNow { DispatchQueue.main.async { self?.endBackground() } }
             }
         }
+        model.keepPicture()
         model.link.enterBackground()
     }
 
@@ -220,8 +237,8 @@ private final class OverlayHolder: UIView {
 private struct Cover: View {
     var body: some View {
         ZStack {
-            Theme.background.ignoresSafeArea()
-            GlideMark().frame(width: 72, height: 72)
+            Theme.page.ignoresSafeArea()
+            Ribbons().aspectRatio(ScreenRows.unseen, contentMode: .fit)
         }
     }
 }

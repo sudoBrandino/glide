@@ -36,11 +36,18 @@ public final class ComputerStore: @unchecked Sendable {
     public func add(_ new: SavedConnection, announced: Bool = false) -> Result<SavedConnection, Error> {
         var out = new
         let e = update { cfg in
-            guard let t = new.target, let i = cfg.connections.firstIndex(where: { $0.target?.pinKey == t.pinKey }) else { cfg.connections.append(new); return }
+            guard let t = new.target else { cfg.connections.append(new); return }
+            var same = cfg.connections.indices.filter { cfg.connections[$0].target?.pinKey == t.pinKey }
+            // Without a port it is the one that is saved with that name and any port, if there is only one.
+            if same.isEmpty, !t.portGiven {
+                same = cfg.connections.indices.filter { cfg.connections[$0].target?.host.lowercased() == t.host.lowercased() }
+                if same.count > 1 { same = [] }
+            }
+            guard let i = same.first else { cfg.connections.append(new); return }
             if !announced {
                 cfg.change(i) {
                     if new.name != t.host { $0.name = new.name }
-                    ($0.system, $0.platform) = (new.system, new.platform)
+                    if let s = new.system { $0.system = s }
                 }
             }
             out = cfg.connections[i]
@@ -58,44 +65,44 @@ public final class ComputerStore: @unchecked Sendable {
     }
 }
 
-/// What is typed into "Add a computer".
+/// What is typed into "Add a computer". Which system it is, nobody has to say: Glide tries the ports of all three
+/// (`PortFinder`), and the computer says it in its first session.
 public struct ComputerDraft: Equatable, Sendable {
     public var name = "", address = ""
-    public var system = HostType.windows
 
-    public init(name: String = "", address: String = "", system: HostType = .windows) { self.name = name; self.address = address; self.system = system }
-
-    public init(_ c: SavedConnection) {
-        name = c.name
-        address = c.address
-        system = c.system ?? c.kind
-        if system == .unknown { system = .windows }
-    }
-
-    public static func port(_ system: HostType) -> UInt16 {
-        switch system {
-        case .mac: return ViewerTarget.macDefaultPort
-        case .linux: return ViewerTarget.linuxDefaultPort
-        case .windows, .unknown: return ViewerTarget.defaultPort
-        }
-    }
+    public init(name: String = "", address: String = "") { self.name = name; self.address = address }
+    public init(_ c: SavedConnection) { name = c.name; address = c.address }
 
     /// nil = not an address.
     public var target: ViewerTarget? {
-        guard let t = ViewerTarget.parse(address, defaultPort: Self.port(system)), t.host.count <= 253,
-              !t.host.contains(where: { $0.isWhitespace || $0 == "/" }) else { return nil }
+        guard let t = ViewerTarget.parse(address), t.host.count <= 253, !t.host.contains(where: { $0.isWhitespace || $0 == "/" }) else { return nil }
         return t
     }
 
-    /// The entry to save. `old`: the one being edited. The port is always written out: `platform` alone can't say Linux.
+    /// The entry to save. `old`: the one being edited.
     public func saved(_ old: SavedConnection? = nil) -> SavedConnection? {
         guard let t = target else { return nil }
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var c = old ?? SavedConnection(name: "", address: "")
         c.name = String((n.isEmpty ? t.host : n).prefix(64))
-        c.address = t.display
-        c.platform = system == .mac ? "mac" : "windows"
-        c.system = system
+        if old == nil || address.trimmingCharacters(in: .whitespacesAndNewlines) != c.address {
+            c.address = t.typed
+            c.system = t.portGiven ? HostType.ofPort(t.port) : nil
+            c.platform = c.system == .mac ? "mac" : "windows"
+        }
         return c
     }
+}
+
+extension ViewerConfig {
+    /// A computer that was added by its address alone gets the name that it has itself.
+    mutating func nameByHost(_ name: String, id: String?, target: ViewerTarget) {
+        guard !name.isEmpty, let i = connections.firstIndex(where: { $0.id == id }), connections[i].name.lowercased() == target.host.lowercased() else { return }
+        connections[i].name = String(name.prefix(64))
+    }
+}
+
+extension HostType {
+    /// The system whose standard port this is. nil: another port was chosen.
+    static func ofPort(_ port: UInt16) -> HostType? { [HostType.mac, .windows, .linux].first { ViewerTarget.standardPort($0) == port } }
 }

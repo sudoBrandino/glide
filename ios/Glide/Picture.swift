@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import CoreMedia
 import GlideCore
 import GlideKit
@@ -15,6 +16,9 @@ final class PictureLayer: @unchecked Sendable {
     private var format: CMVideoFormatDescription?
     private var last: CVPixelBuffer?
     private var restore = LayerRestorePolicy()
+    /// For the list (`PictureRule`): one that may turn out to show a lock screen, and the last good one, each with the
+    /// key of its computer.
+    private var taken: (picture: CVPixelBuffer, key: Data)?, good: (picture: CVPixelBuffer, key: Data)?
 
     init() {
         layer.videoGravity = .resize  // the frame has the picture's shape already
@@ -38,6 +42,34 @@ final class PictureLayer: @unchecked Sendable {
             layer.flush()
             enqueue(last)
         }
+    }
+
+    /// The last picture, for a page that has none. nil: there was none.
+    func still() -> CGImage? {
+        guard let small = lock.withLock({ last }).map(Self.small) else { return nil }
+        return Self.context.createCGImage(small, from: small.extent)
+    }
+
+    func keep(_ step: PictureRule.Step, of key: Data) {
+        lock.withLock {
+            if step == .keep, let taken, taken.key == key { good = taken }
+            taken = step == .take ? last.map { ($0, key) } : nil
+        }
+    }
+
+    /// The last good picture as a JPEG.
+    func kept() -> (jpeg: Data, key: Data)? {
+        guard let good = lock.withLock({ good }), let rgb = CGColorSpace(name: CGColorSpace.sRGB),
+              let jpeg = Self.context.jpegRepresentation(of: Self.small(good.picture), colorSpace: rgb) else { return nil }
+        return (jpeg, good.key)
+    }
+
+    /// Without the graphics card: an app in the background may not use it.
+    private static let context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+
+    private static func small(_ pb: CVPixelBuffer) -> CIImage {
+        let i = CIImage(cvPixelBuffer: pb), k = min(1200 / max(i.extent.width, 1), 1)
+        return i.transformed(by: CGAffineTransform(scaleX: k, y: k))
     }
 
     func clear() {
@@ -74,7 +106,8 @@ final class PictureLayer: @unchecked Sendable {
 final class PictureView: UIView {
     nonisolated let picture = PictureLayer()
     private let pointer = CALayer()
-    private let shade = CALayer()
+    /// Around the pointer while a tap clicks there.
+    private let ring = CAShapeLayer()
     private var hot = CGPoint.zero
     private var pixels = CGSize(width: 1, height: 1)
     private var shapeVisible = true
@@ -84,11 +117,16 @@ final class PictureView: UIView {
         super.init(frame: frame)
         backgroundColor = .black
         isUserInteractionEnabled = false
-        shade.backgroundColor = UIColor.black.withAlphaComponent(0.55).cgColor
-        shade.isHidden = true
+        ring.path = UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: 44, height: 44)).cgPath
+        ring.bounds = CGRect(x: 0, y: 0, width: 44, height: 44)
+        ring.fillColor = UIColor.white.withAlphaComponent(0.14).cgColor
+        ring.strokeColor = UIColor.white.cgColor
+        ring.lineWidth = 2
+        (ring.shadowColor, ring.shadowOpacity, ring.shadowRadius, ring.shadowOffset) = (UIColor.black.cgColor, 0.6, 2, .zero)
+        ring.opacity = 0
         layer.addSublayer(picture.layer)
+        layer.addSublayer(ring)
         layer.addSublayer(pointer)
-        layer.addSublayer(shade)
         setStandardPointer()
         NotificationCenter.default.addObserver(self, selector: #selector(layerFailed), name: .AVSampleBufferDisplayLayerFailedToDecode, object: picture.layer)
     }
@@ -99,8 +137,6 @@ final class PictureView: UIView {
         guard picture.failed() else { return }
         DispatchQueue.main.async { self.picture.showAgain() }
     }
-
-    var isDimmed = false { didSet { quietly { shade.isHidden = !isDimmed } } }
 
     func setPointer(_ c: SessionLink.Cursor) {
         switch c {
@@ -139,15 +175,38 @@ final class PictureView: UIView {
         quietly { pointer.contents = image.cgImage }
     }
 
+    /// `place` moves the picture there instead of putting it there.
+    var glides = false
+
     /// `rect`: the picture. `at`: the pointer in it, 0...1; nil = don't draw one.
-    func place(_ rect: CGRect, content: CGSize, pointer at: CGPoint?) {
+    func place(_ rect: CGRect, content: CGSize, ring aims: Bool, pointer at: CGPoint?) {
+        // It comes at once and fades away.
+        let ringed = aims && at != nil
+        if ringed != (ring.opacity > 0) {
+            CATransaction.begin()
+            if ringed { CATransaction.setDisableActions(true) } else { CATransaction.setAnimationDuration(0.25) }
+            ring.opacity = ringed ? 1 : 0
+            CATransaction.commit()
+        }
         quietly {
-            if picture.layer.frame != rect { picture.layer.frame = rect }
-            shade.frame = bounds
+            if picture.layer.frame != rect {
+                if glides {
+                    let from = picture.layer.presentation() ?? picture.layer
+                    let move = CASpringAnimation(perceptualDuration: 0.3, bounce: 0), size = CASpringAnimation(perceptualDuration: 0.3, bounce: 0)
+                    (move.keyPath, move.fromValue) = ("position", from.position)
+                    (size.keyPath, size.fromValue) = ("bounds", from.bounds)
+                    for a in [move, size] {
+                        a.duration = a.settlingDuration
+                        picture.layer.add(a, forKey: a.keyPath)
+                    }
+                }
+                picture.layer.frame = rect
+            }
             guard let at, shapeVisible, content.width > 0 else { pointer.isHidden = true; return }
             // As large as on the other screen, but never too small to find.
             let k = max(rect.width / content.width, isStandard ? 0.75 : 22 / max(pixels.height, 1))
             pointer.isHidden = false
+            ring.position = CGPoint(x: rect.minX + at.x * rect.width, y: rect.minY + at.y * rect.height)
             pointer.frame = CGRect(x: rect.minX + at.x * rect.width - hot.x * k, y: rect.minY + at.y * rect.height - hot.y * k, width: pixels.width * k, height: pixels.height * k)
         }
     }

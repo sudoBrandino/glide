@@ -53,7 +53,7 @@ final class MonitorView: UIView {
         model.picture.frame = bounds
         fit.setContent(model.controls.viewport.content)
         fit.setBounds(bounds)
-        model.picture.place(fit.rect, content: fit.content, pointer: model.state.phase == .streaming ? model.controls.pointer.position : nil)
+        model.picture.place(fit.rect, content: fit.content, ring: false, pointer: model.state.phase == .streaming ? model.controls.pointer.position : nil)
     }
 }
 

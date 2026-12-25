@@ -5,6 +5,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage(Preferences.nameKey) private var name = ""
     @AppStorage(Preferences.swapKey) private var swap = true
+    @AppStorage(Preferences.keepKey) private var keeps = true
+    @State private var showsGestures = false
     @State private var key = ""
     private var device: String { AppModel.shared.words.device }
 
@@ -13,30 +15,42 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Group {
-                    Section {
-                        TextField("Name", text: $name, prompt: Text(UIDevice.current.name)).autocorrectionDisabled()
-                    } header: { Text("Name of this \(device)") } footer: { Text("Computers show it when you pair, and in their list of paired devices.") }
-                    Section {
-                        Toggle("Swap ⌘ and ⌃ for PCs", isOn: $swap)
-                    } header: { Text("Hardware keyboard") } footer: { Text("⌘C then copies on a PC, too. A Mac always gets the keys as they are.") }
-                    Section {
-                        LabeledContent("Key") { Text(key).font(.caption.monospaced()).textSelection(.enabled) }
-                        LabeledContent("Version", value: "\(info("CFBundleShortVersionString")) (\(info("CFBundleVersion")))")
-                        Link("getglide.dev", destination: URL(string: "https://getglide.dev")!)
-                        Link("Privacy", destination: URL(string: "https://github.com/sudoBrandino/glide/blob/main/docs/PRIVACY.md")!)
-                        Link("Source code", destination: URL(string: "https://github.com/sudoBrandino/glide")!)
-                    } header: { Text("About") } footer: { Text("Glide is free and open source. The connection to your computers is encrypted from end to end. There is no account and no tracking.") }
+                Section {
+                    LabeledContent("Name") { TextField("Name", text: $name, prompt: Text(UIDevice.current.name)).multilineTextAlignment(.trailing).autocorrectionDisabled() }
+                } footer: { Text("Your computers show it when you pair, and in their list of paired devices.") }
+                Section {
+                    Toggle("Keep the last picture", isOn: $keeps).accessibilityIdentifier("keep-picture")
+                } footer: { Text(AppModel.shared.words.keepsPicture) }
+                Section {
+                    Toggle("Swap ⌘ and ⌃ for PCs", isOn: $swap)
+                } footer: { Text("For a hardware keyboard: ⌘C then copies on a PC, too.") }
+                Section {
+                    Button { showsGestures = true } label: { row("Gestures") }
+                    Link(destination: URL(string: "https://github.com/sudoBrandino/glide/blob/main/docs/PRIVACY.md")!) { row("Privacy") }
+                    Link(destination: URL(string: "https://github.com/sudoBrandino/glide")!) { row("Source code") }
+                    Link(destination: URL(string: "https://getglide.dev")!) { row("Glide for your computers") }
+                    LabeledContent("Version", value: "\(info("CFBundleShortVersionString")) (\(info("CFBundleVersion")))")
                 }
-                .listRowBackground(Theme.surface)
+                Section {
+                    Text(key).font(.footnote.monospaced()).textSelection(.enabled)
+                } header: { Text("Key of this \(device)") } footer: { Text("Your computers know this \(device) by it.") }
             }
-            .scrollContentBackground(.hidden)
-            .background(Theme.background)
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() }.keyboardShortcut(.cancelAction) } }
         }
         .tint(Theme.accent)
+        .sheet(isPresented: $showsGestures) { GestureSheet(mode: Preferences.touchMode) }
+        // Off deletes the pictures at once.
+        .onChange(of: keeps) { _, _ in AppModel.shared.reload() }
         .onAppear { key = (try? Identity.load()).map { GlideHandshake.fingerprint($0.publicKey.rawRepresentation) } ?? "–" }
+    }
+
+    private func row(_ title: String) -> some View {
+        HStack {
+            Text(title).foregroundStyle(Theme.ink)
+            Spacer()
+            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.faint).accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
     }
 }

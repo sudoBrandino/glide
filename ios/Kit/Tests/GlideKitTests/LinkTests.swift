@@ -95,6 +95,30 @@ final class PairingTests: XCTestCase {
     }
 }
 
+/// An address without a port. These need the three systems' own ports.
+final class PortTests: XCTestCase {
+    func testFindsThePort() throws {
+        // The tests run next to each other, also in other folders on this computer: an address of their own.
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes", "--host-type", "linux"], port: ViewerTarget.linuxDefaultPort, bind: "127.0.7.22")
+        let open = try XCTUnwrap(ViewerTarget.parse("127.0.7.22"))
+        let c = Client(host, target: open)
+        XCTAssertTrue(until(10) { c.state.pairing != nil }, "\(c.state)")
+        XCTAssertEqual(c.state.host, .linux, "its port says so, before the digits are there")
+        c.link.confirmPairing(true)
+        XCTAssertTrue(until(10) { c.state.phase == .streaming })
+        XCTAssertEqual(try c.store.load().pinnedHosts[open.pinKey]?.port, 7422)
+        c.link.reconnect()
+        XCTAssertTrue(until(10) { c.phases.filter { $0 == .streaming }.count == 2 }, host.log)
+    }
+
+    func testNobodyThere() throws {
+        let host = try MockHost()
+        let c = Client(host, target: ViewerTarget.parse("127.0.7.23"))
+        XCTAssertTrue(until(5) { c.state.trouble == .refused }, "\(c.state)")
+        XCTAssertFalse(c.state.overlay.card.detail.contains("7421 "), c.state.overlay.card.detail)
+    }
+}
+
 final class SessionTests: XCTestCase {
     private func session(_ options: [String] = []) throws -> (MockHost, Client) {
         let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"] + options)
@@ -259,6 +283,25 @@ final class SessionTests: XCTestCase {
         c.link.send(.key(0x28, down: true)); c.link.send(.key(0x28, down: false))
         XCTAssertTrue(until(5) { !c.state.unlocksHere && c.state.screenWords == nil })
         XCTAssertFalse(c.state.asksForPassword)
+    }
+
+    func testKeepsAPictureOnlyOfTheDesktop() throws {
+        let (host, c) = try session(["--lock-on-key"])
+        XCTAssertTrue(until(8) { c.pictures == [.take, .keep] }, "\(c.pictures) \(host.log)")
+        XCTAssertEqual(c.pictureKeys, try c.store.load().pairedKeys)
+        // The next one is taken, and then the computer says that it is locked.
+        XCTAssertTrue(until(8) { c.pictures.count == 3 })
+        c.link.send(.key(0x14, down: true)); c.link.send(.key(0x14, down: false))
+        XCTAssertTrue(until(1.5) { c.pictures == [.take, .keep, .take, .drop] }, "\(c.pictures)")
+        Thread.sleep(forTimeInterval: 6)
+        XCTAssertEqual(c.pictures.count, 4, "nothing while it is locked")
+    }
+
+    func testKeepsNoPictureOfAComputerThatDoesNotSay() throws {
+        let (_, c) = try session()
+        Thread.sleep(forTimeInterval: 6)
+        XCTAssertGreaterThan(c.frames, 0)
+        XCTAssertEqual(c.pictures, [])
     }
 
     func testBackground() throws {

@@ -158,6 +158,27 @@ public enum KeyNames {
     }
 }
 
+extension KeyNames {
+    /// What goes with the modifiers that are held in the key row: the key to press now, and what it does.
+    public static func hints(_ host: HostType, _ latch: ModifierLatch) -> [NamedKeys] {
+        let held = Set(ModifierLatch.Modifier.allCases.filter { latch[$0] != .off }.map(\.rawValue))
+        guard !held.isEmpty else { return [] }
+        let main: ModifierLatch.Modifier = host == .mac ? .command : .control
+        let more = [("C", "Copy"), ("X", "Cut"), ("V", "Paste"), ("S", "Save"), ("F", "Find"), ("N", "New"), ("T", "New tab")].map { c, name in
+            NamedKeys(title(main, host) + (host == .mac ? "" : "+") + c, name, KeyStroke.chord([main.rawValue], TypedText.strokes(for: Character(c.lowercased()))![0].usage))
+        }
+        return (shortcuts(host) + more).compactMap { k in
+            let down = k.strokes.filter(\.down).map(\.usage)
+            guard let key = down.last, key < 0xE0, held.isSubset(of: down) else { return nil }
+            let left = down.dropLast().filter { !held.contains($0) }
+            // The names of the modifiers that are held already are cut off.
+            var name = k.title
+            for m in ModifierLatch.Modifier.allCases where held.contains(m.rawValue) { name = name.replacingOccurrences(of: title(m, host) + (host == .mac ? "" : "+"), with: "") }
+            return NamedKeys(name, k.spoken, KeyStroke.chord(left, key))
+        }
+    }
+}
+
 /// The keys of a keyboard on the iPad. `UIKey.keyCode` is the HID usage already.
 public enum HardwareKeys {
     /// ⌘ and ⌃ change places for a PC, as in the Mac app; a Mac gets them as they are.

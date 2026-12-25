@@ -12,15 +12,25 @@ test=${3:-testWalkThrough}
 if [ "$test" = testLargestText ]; then xcrun simctl ui "$1" content_size accessibility-extra-extra-extra-large; fi
 code=0
 # The walk asks for light or dark in a file: the simulator takes it only from outside.
-rm -f out/appearance
+rm -f out/appearance out/host-signal
+pkill -f "dns-sd -P Studio Mac _glide" || true
+host=${TEST_RUNNER_HOST:-:0}; port=${host##*:}
 (while :; do
+  # Its host falls silent, or goes on.
+  # Or a computer that waits to be paired shows up, and stays until the next walk.
+  if [ -f out/host-signal ]; then
+    s=$(tr -cd '[:upper:]' < out/host-signal)
+    if [ "$s" = ANNOUNCE ]; then dns-sd -P "Studio Mac" _glide._tcp local 7420 studio-mac.local 127.0.0.1 > out/announce.log 2>&1 &
+    else pkill "-$s" -f "mock_host.py .*--port $port " || true; fi
+    rm -f out/host-signal
+  fi
   if [ -f out/appearance ]; then xcrun simctl ui "$1" appearance "$(cat out/appearance)" || true; rm -f out/appearance; fi
   sleep 0.3
 done) &
-trap 'kill %1 2> /dev/null || true' EXIT
+trap 'kill %1 2> /dev/null || true; pkill -f "dns-sd -P Studio Mac _glide" || true; pkill -CONT -f "mock_host.py .*--port $port " || true' EXIT
 xcodebuild test-without-building -project ios/Glide.xcodeproj -scheme Glide -derivedDataPath out/dd \
   -destination "id=$1" -only-testing:"GlideUITests/WalkThrough/$test" -parallel-testing-enabled NO > "$log" 2>&1 || code=$?
-grep -E "error:|AUDIT|Test Case.*(passed|failed)|crash" "$log" | sort -u | head -80 || true
+grep -E "error:|AUDIT|SECOND TAP|Test Case.*(passed|failed)|crash" "$log" | sort -u | head -80 || true
 [ $code = 0 ] || tail -n 15 "$log"
 # What the app itself logged.
 xcrun simctl spawn "$1" log show --last 6m --style compact --predicate 'subsystem == "dev.getglide.ios"' > "out/app-$2.log" 2>&1 || true

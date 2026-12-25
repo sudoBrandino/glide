@@ -18,7 +18,7 @@ source. No account.
 > Glide shows the screen of your computer on your iPhone or iPad and lets you use it, with sound.
 >
 > TOUCH THAT FEELS RIGHT
-> • Tap directly on the picture, or use the whole screen as a trackpad
+> • Tap directly on the picture. On an iPhone one finger also moves the pointer; the whole screen can be a trackpad, too
 > • Scroll with two fingers, pinch to zoom, hold for a right-click
 > • Esc, Tab, Ctrl, Alt, Cmd or Windows, arrows and F keys above the keyboard
 >
@@ -26,14 +26,17 @@ source. No account.
 > • Keyboard, trackpad, mouse and Apple Pencil
 > • Split View, several windows and external displays
 >
+> YOUR COMPUTERS AT A GLANCE
+> • The list shows each computer's own screen as you left it, only on your device. You can turn that off
+>
 > YOURS ALONE
 > • Your computer, your device. No account, and nobody in between can look in
-> • Every connection is encrypted from end to end. You pair once by comparing six digits
+> • Every connection is encrypted from end to end. You pair once with six digits
 > • No tracking, no ads, no data collected
 > • The clipboard is only used when you tap Paste or Copy
 >
 > You need Glide on the computer you want to control. It is free: getglide.dev. Both devices must be in the
-> same network, or connected with a VPN such as Tailscale.
+> same network, or connected with a VPN.
 >
 > Glide is open source.
 
@@ -46,7 +49,7 @@ source. No account.
 
 **Notes for the review:** Glide needs a computer to connect to. The review team can install the free
 app from getglide.dev on a Mac, allow it to be controlled in Glide → Settings → This Computer, choose Glide →
-Pair New Viewer…, and add the address shown there. A video of pairing and a session helps, because
+Pair New Viewer…, and tap Pair in the app, or type the address shown there. A video of pairing and a session helps, because
 the review may have no second computer at hand.
 
 ## Encryption

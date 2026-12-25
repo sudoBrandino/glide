@@ -101,26 +101,26 @@ jobs:
               --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 3 --lock-on-key "${opus[@]}" \
               --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
           done
-          # A Linux desktop that asks somebody there first, and takes no typed text.
-          for p in 7530 7531; do
+          # A Linux desktop that asks somebody there first, and takes no typed text. On Linux's own port: the walk
+          # types an address without one.
+          # One for each walk: it pairs only once.
+          for p in 7422 7424; do
             "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port $p --name "Linux PC" --host-type linux \
               --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 1 --no-text \
               --first-picture-after 15 --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
           done
-          # Announced like a computer that waits to be paired.
-          dns-sd -P "Studio Mac" _glide._tcp local 7420 studio-mac.local 127.0.0.1 > "$OUT/announce.log" 2>&1 &
           sleep 3; tail -n 3 "$OUT"/host-*.log
       - name: iPhone
         env:
           TEST_RUNNER_HOST: 127.0.0.1:7520
-          TEST_RUNNER_ASKS: 127.0.0.1:7530
+          TEST_RUNNER_ASKS: localhost
           TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
         run: ios/walk.sh "$IPHONE" iphone
       - name: iPad
         if: ${{ !cancelled() && steps.build.outcome == 'success' && env.IPAD != '' }}
         env:
           TEST_RUNNER_HOST: 127.0.0.1:7420
-          TEST_RUNNER_ASKS: 127.0.0.1:7531
+          TEST_RUNNER_ASKS: 127.0.0.1:7424
           TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
         run: |
           xcrun simctl shutdown "$IPHONE" || true

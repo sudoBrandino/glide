@@ -114,8 +114,8 @@ while a program there listens; click it to turn it off. It also goes off when th
 
 Some fields take no paste. Click into the field, then choose **Type the clipboard** in the session's menu: Glide types the
 text you copied on your own computer, up to 5000 characters. Any key or click stops it. It asks first if the text has line
-breaks or tabs, since Return can send a message or run a command. On iPhone and iPad it is a button next to
-Paste. The other computer needs a version after 0.9.8; GNOME and KDE on Linux don't take typed text yet.
+breaks or tabs, since Return can send a message or run a command. On iPhone and iPad it is in
+**More**. The other computer needs a version after 0.9.8; GNOME and KDE on Linux don't take typed text yet.
 
 ## Every display at once
 
