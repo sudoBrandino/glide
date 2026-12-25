@@ -99,6 +99,9 @@ connection as the picture:
   [Windows](WINDOWS_HOST.md#file-transfer). They land in the folder `Glide` in this PC's Downloads folder.
   Nothing is overwritten, every file is checked after it arrives, and Glide never opens one or makes it
   executable. Linux has no mark for downloaded files, so nothing warns you when you open one.
+- **Into any folder of this PC:** copy files or folders on the Mac or PC you sit at, then paste them in the file
+  manager here. Only a paste gets the contents. Needs clipboard sync, Glide 0.9.9 or later on both computers, and
+  the package `fuse3`, which comes with Glide.
 - **From this PC:** copy them in the file manager here, then paste them on a Windows PC, or press ⌃⌥⇧V on a Mac.
 - **While this PC is locked,** nobody can fetch or paste the files copied here, whenever they were copied. A file
   that is on its way then still arrives, the next one isn't started. Text and pictures that a program copies
@@ -165,8 +168,8 @@ computer can be pasted on the other; **Clipboard sync** in the menu turns that o
 **Files and folders:** drag them from a file manager onto the window, or copy them and choose **Files → Send
 files copied here** in the menu. The other computer saves them. On a Windows PC you can also paste files you
 copied here straight into any folder; clipboard sync has to be on. Hyprland and Sway don't pass on drags from
-programs that run under Xwayland: copy there instead. To get files, copy them there and press
-Ctrl+Alt+Shift+V here. They land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
+programs that run under Xwayland: copy there instead. To get files, copy them there and paste them here in any
+folder of the file manager, with clipboard sync on. Or press Ctrl+Alt+Shift+V: then they land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
 never opens them or makes them executable. Nothing is overwritten. In `~/.config/glide/config.json`, `"file_transfer": false` turns
 all of this off, `"file_receive": false` only lets you send, and `"download_dir"` names another folder.
 
@@ -229,7 +232,7 @@ When it controls another computer:
   answered from here.
 - **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
   Without that, the processor does it, and Glide asks for at most 1920 pixels across and 60 frames a second.
-- **Not yet:** a list of your computers and a settings window, sharp text mode, pasting files copied on the
-  other computer directly into a folder, the relative mouse for games, security keys and USB devices.
+- **Not yet:** a list of your computers and a settings window, sharp text mode, the relative mouse for games,
+  security keys and USB devices.
 - **After you close the window,** Glide keeps running as long as what you copied on the other computer is on
   the clipboard: on Wayland it would be gone otherwise. Ctrl+C in the terminal ends it.

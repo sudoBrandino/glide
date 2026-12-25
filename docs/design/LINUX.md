@@ -139,6 +139,11 @@ clipboard history skips such items ✔. Glide treats an offer with that type as 
   when that app closes. The viewer then keeps ordinary content and only loses secrets (PROTOCOL.md
   §5). For what the viewer copied, that app is Glide: it keeps handing the content out after the
   session, until something else is copied.
+- Files copied on the other computer are offered as paths (`text/uri-list` and GNOME's own list), because no
+  file manager takes files that are only promised. The paths lead into a read-only FUSE file system of Glide's,
+  mounted by `fusermount3` under `$XDG_RUNTIME_DIR/glide` without `allow_other`. The host's service has
+  `NoNewPrivileges`, which stops that helper, so there the user's systemd starts it. The offer carries the
+  secret hint, so that histories don't keep paths that lead nowhere later.
 - Omarchy's clipboard history puts content back a moment after its app closed ✔. Glide doesn't take
   that for a new copy.
 - KeePassXC sets the hint ✔. A search of Bitwarden's source didn't find it, so what Bitwarden,

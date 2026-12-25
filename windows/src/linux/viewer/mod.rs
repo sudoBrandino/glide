@@ -26,7 +26,7 @@ use crate::menu_model::{self, Cmd, MenuState};
 use crate::net::{Connection, PairPrompt, PairingUi, Sender};
 use crate::pointer::Phase;
 use crate::protocol::{
-    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, ViewerScreen, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_POINTER_INPUT, CAP_UDP_VIDEO, CAP_VIEWER_FILE_CLIP, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
+    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, ViewerScreen, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_POINTER_INPUT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
 };
 use crate::render_queue::RenderQueue;
 use crate::session_log::LocalClose;
@@ -119,8 +119,9 @@ fn resolution(asked: StreamResolution, kind: Kind) -> StreamResolution {
 }
 
 /// The clipboard's bit stands for what Glide can do; the session drops it while sync is off.
-fn codec_caps(c: Choice, udp: bool, audio: bool, files: bool, pads: bool) -> u32 {
-    CAP_H264_420 | CAP_INPUT_EXT | CAP_POINTER_INPUT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | if files { CAP_FILES | CAP_VIEWER_FILE_CLIP } else { 0 } | if pads { CAP_GAMEPADS } else { 0 }
+/// `files`: `Files::caps`.
+fn codec_caps(c: Choice, udp: bool, audio: bool, files: u32, pads: bool) -> u32 {
+    CAP_H264_420 | CAP_INPUT_EXT | CAP_POINTER_INPUT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | files | if pads { CAP_GAMEPADS } else { 0 }
 }
 
 /// The clipboards of the sessions so far. On Wayland, content copied on the other computer is on the
@@ -328,7 +329,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let top = window.refresh().unwrap_or(60).clamp(30, 240) as u8;
     let pace = pace(top, choice.kind);
     if let ClientMsg::ClientHello { codec_caps: caps, mode, max_fps, view_w, view_h, .. } = &mut connector.hello {
-        (*caps, *mode, *max_fps) = (codec_caps(choice, o.udp_video, sound.is_some(), files.is_some(), sticks.is_some()), Mode::Fast as u8, pace.level().fps);
+        (*caps, *mode, *max_fps) = (codec_caps(choice, o.udp_video, sound.is_some(), files.as_ref().map_or(0, |f| f.caps()), sticks.is_some()), Mode::Fast as u8, pace.level().fps);
         (*view_w, *view_h) = asked_size(&window, o.store.config.stream_resolution(), choice.kind, &pace).unwrap_or((1920, 1080));
     }
     let start = Start { host_label: o.label.clone(), connect_label: o.label.clone(), mode: Mode::Fast, paused: false, view_override: None };
@@ -1103,7 +1104,7 @@ impl View {
                 c.set_sharing(now.on, now.secrets);
             }
             if let Some(f) = &self.desk.files {
-                f.copied.switch(now.on);
+                f.switch(now.on);
             }
         }
     }
@@ -1379,6 +1380,7 @@ fn pace(top: u8, kind: Kind) -> Pace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{CAP_FILES, CAP_VIEWER_FILE_CLIP};
 
     #[test]
     fn clipboard_sync_that_was_turned_off_is_off() {
@@ -1408,8 +1410,8 @@ mod tests {
     fn what_the_processor_asks_for() {
         let card = Choice { kind: Kind::Vulkan, hevc: true };
         let none = Choice { kind: Kind::Processor, hevc: false };
-        assert_eq!(codec_caps(card, true, true, true, true), CAP_GAMEPADS | CAP_POINTER_INPUT | CAP_FILES | CAP_VIEWER_FILE_CLIP | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
-        assert_eq!(codec_caps(none, false, false, false, false), CAP_POINTER_INPUT | CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS);
+        assert_eq!(codec_caps(card, true, true, CAP_FILES | CAP_VIEWER_FILE_CLIP, true), CAP_GAMEPADS | CAP_POINTER_INPUT | CAP_FILES | CAP_VIEWER_FILE_CLIP | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
+        assert_eq!(codec_caps(none, false, false, 0, false), CAP_POINTER_INPUT | CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS);
         assert_eq!(resolution(StreamResolution::Window, card.kind), StreamResolution::Window);
         for r in StreamResolution::ALL {
             assert_eq!(resolution(r, none.kind), StreamResolution::Max1920);

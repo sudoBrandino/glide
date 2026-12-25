@@ -423,6 +423,10 @@ pub trait Waiter {
     fn waker(&self) -> Waker;
     /// Returns after `waker` was called (possibly before this call) or `timeout`.
     fn wait(&self, timeout: Duration);
+    /// Nobody waits for the answer any more: a read ends as if the user had cancelled it.
+    fn given_up(&self) -> bool {
+        false
+    }
 }
 
 /// Something the rest of the viewer should do or tell.
@@ -1013,6 +1017,9 @@ impl Reader {
                     (self.piece, self.at) = (std::mem::take(&mut self.held), 0);
                 }
                 Step::Wait(last_rx) => {
+                    if w.given_up() {
+                        return Err(self.fail(PasteError::Cancelled, Some(status::CANCELLED)));
+                    }
                     if last_rx.unwrap_or(since).max(since).elapsed() >= READ_TIMEOUT {
                         return Err(self.fail(PasteError::TimedOut, Some(status::CANCELLED)));
                     }
@@ -1197,17 +1204,15 @@ impl Drop for Reader {
 }
 
 /// A `Waiter` for ordinary threads.
-#[cfg(test)]
-pub(crate) struct ThreadWaiter(Arc<(Mutex<bool>, std::sync::Condvar)>);
+#[derive(Default)]
+pub struct ThreadWaiter(Arc<(Mutex<bool>, std::sync::Condvar)>);
 
-#[cfg(test)]
 impl ThreadWaiter {
-    pub(crate) fn new() -> Self {
-        ThreadWaiter(Arc::default())
+    pub fn new() -> Self {
+        ThreadWaiter::default()
     }
 }
 
-#[cfg(test)]
 impl Waiter for ThreadWaiter {
     fn waker(&self) -> Waker {
         let s = self.0.clone();
