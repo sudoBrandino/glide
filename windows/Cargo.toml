@@ -67,12 +67,14 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 rustls-native-certs = "0.8"
 
 # The Linux host (`linux-desktop`): Wayland protocols in pure Rust, and the system's xkbcommon and
-# FFmpeg (libavcodec, libavutil, libswscale).
+# FFmpeg (libavcodec, libavutil, libswscale), PipeWire and D-Bus.
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"], optional = true }
 wayland-protocols-wlr = { version = "0.3", features = ["client"], optional = true }
 wayland-protocols-misc = { version = "0.3", features = ["client"], optional = true }
+wayland-protocols-plasma = { version = "0.3", features = ["client"], optional = true }  # KDE: screen capture and input
+dbus = { version = "0.9", optional = true }  # GNOME's own interfaces, the portals, the lock (the system's libdbus)
 xkbcommon = { version = "0.9", optional = true }
 pipewire = { version = "0.10", features = ["v0_3_49"], optional = true }
 ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "swscale"], optional = true }
@@ -188,6 +190,8 @@ linux-desktop = [
     "dep:wayland-protocols",
     "dep:wayland-protocols-wlr",
     "dep:wayland-protocols-misc",
+    "dep:wayland-protocols-plasma",
+    "dep:dbus",
     "dep:xkbcommon",
     "dep:ffmpeg-sys-next",
     "dep:pipewire",

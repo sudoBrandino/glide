@@ -187,6 +187,12 @@ impl ClipSync {
         (self.off, self.sync_concealed) = (!on, concealed);
     }
 
+    /// Whether anything that is copied here is sent, and secrets too.
+    pub fn sends(&self) -> (bool, bool) {
+        let any = self.on() && !self.off && self.to_viewer;
+        (any, any && self.sync_concealed && self.privacy)
+    }
+
     pub fn on_transfer(&mut self, f: OnTransfer) {
         self.on_transfer = Some(f);
     }

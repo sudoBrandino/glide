@@ -5,19 +5,20 @@
 //! has the client work out the modifier state as well, which xkbcommon does from the same keymap.
 
 use super::Activity;
-use super::{hyprland, seat};
+use super::{hyprland, kde, seat};
 use super::wl::{monotonic_us, wait, wait_until, Desktop, Setup};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
 use crate::host::input::{describe, Held, Release};
 use crate::host::log;
-use crate::host::pointer::Contacts;
+use crate::host::pointer::{Contacts, PointerDevice};
 use crate::host::session::{InputSink, OutputInfo, VIEWER_SILENT};
 use crate::host::stream::InputEvent;
 use crate::host::uinput::{self, TouchPen};
+use crate::pointer::{Contact, PenState, Phase, TOUCH_MAX};
 use crate::protocol::{INPUT_CAPS_PEN, INPUT_CAPS_TOUCH};
 use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::{wl_callback, wl_keyboard, wl_pointer, wl_registry, wl_seat};
@@ -31,13 +32,11 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use xkbcommon::xkb;
 
 /// Scroll distance Wayland gives one wheel notch.
-const NOTCH: f64 = 15.0;
+pub const NOTCH: f64 = 15.0;
 /// A touchpad's scrolling is over after this long without more of it. Programs work out their own
 /// momentum from what came in the last 200 ms before the end (Chrome; GTK 150). The viewer's has
 /// been in what it sent, so the end has to come later than that.
 const SCROLL_OVER: Duration = Duration::from_millis(250);
-/// Shift, Ctrl, Alt and Super, left and right (HID usages).
-const MODIFIERS: std::ops::RangeInclusive<u16> = 0xE0..=0xE7;
 /// A lost connection is tried again at most this often.
 const RETRY: Duration = Duration::from_secs(1);
 /// A new touchscreen or pen is in use by then.
@@ -46,44 +45,145 @@ const DEVICE_READY: Duration = Duration::from_secs(1);
 /// of this length says it again.
 const BIND_AGAIN: Duration = Duration::from_secs(10);
 
-/// Called with a device's name; returns once the desktop takes its input.
+/// Called with a device's name; returns once the desktop takes its input, on the right display.
 type Ready = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
+/// Has the desktop tie the pen, and the touchscreen where there is one, to the display of that name. False = it can't.
+type Bind = Box<dyn Fn(&str) -> bool + Send>;
 
-fn touch_and_pen() -> Contacts<TouchPen<Ready>> {
-    Contacts::new(TouchPen::new(Box::new(|name| {
-        let end = Instant::now() + DEVICE_READY;
-        while hyprland::has_device(name) != Some(true) {
-            if Instant::now() >= end {
-                // Other desktops don't say. Hyprland should have it by now.
-                return if hyprland::is_here() { Err("the desktop doesn't take the new touchscreen or pen".into()) } else { Ok(()) };
-            }
-            std::thread::sleep(Duration::from_millis(10));
+/// Fingers and the pen of the viewer: the desktop's own way for fingers where it has one, and devices of the
+/// kernel's (`uinput`) for the rest.
+pub struct Pointing {
+    /// The desktop takes fingers from Glide (`Devices::touch`). They stay in this session and need no permission.
+    fingers: bool,
+    bind: Bind,
+    /// For `Devices::touch`.
+    frame: Vec<Contact>,
+    /// None = not here: fingers and the pen come as a mouse.
+    kernel: Option<TouchPen<Ready>>,
+}
+
+impl Pointing {
+    fn new(fingers: bool, bind: Bind, ready: Ready) -> Pointing {
+        Pointing { fingers, bind, frame: Vec::new(), kernel: Some(TouchPen::new(ready, seat::is_ours)) }
+    }
+
+    /// Where somebody was asked for mouse and keyboard, and nothing else.
+    pub fn mouse_only() -> Pointing {
+        Pointing { fingers: false, bind: Box::new(|_| false), frame: Vec::new(), kernel: None }
+    }
+
+    /// Hyprland, and desktops that can't tie a device to a display.
+    pub fn usual() -> Pointing {
+        let bind = |display: &str| [uinput::TOUCH_NAME, uinput::PEN_NAME].iter().all(|d| hyprland::bind(d, display));
+        Pointing::new(false, Box::new(bind), Box::new(|name| {
+            // Other desktops don't say. Hyprland should have it by now.
+            let late = if hyprland::is_here() { Err("the desktop doesn't take the new touchscreen or pen".into()) } else { Ok(()) };
+            if wait_for(|| hyprland::has_device(name) == Some(true)) { Ok(()) } else { late }
+        }))
+    }
+
+    pub fn gnome() -> Pointing {
+        Pointing { fingers: true, ..Pointing::usual() }
+    }
+
+    pub fn kde() -> Pointing {
+        // Where the pen belongs, for when KDE has it.
+        let on = Arc::new(Mutex::new(String::new()));
+        let to = on.clone();
+        let bind = move |display: &str| {
+            *to.lock().unwrap_or_else(|e| e.into_inner()) = display.into();
+            kde::bind(uinput::PEN_NAME, display);
+            kde::binds()
+        };
+        Pointing::new(true, Box::new(bind), Box::new(move |name| {
+            let display = on.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if wait_for(|| kde::bind(name, &display)) { Ok(()) } else { Err("KDE doesn't take the new pen".into()) }
+        }))
+    }
+}
+
+fn wait_for(mut done: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + DEVICE_READY;
+    while !done() {
+        if Instant::now() >= end {
+            return false;
         }
-        Ok(())
-    }), seat::is_ours))
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
-/// Ties touchscreen and pen to a display.
-fn bind(display: &str) -> bool {
-    [uinput::TOUCH_NAME, uinput::PEN_NAME].iter().all(|d| hyprland::bind(d, display))
+impl PointerDevice for Pointing {
+    fn touch(&mut self, frame: &[Contact]) -> Result<(), String> {
+        if self.fingers {
+            self.frame = frame.to_vec();
+            return Ok(());
+        }
+        self.kernel.as_mut().map_or(Ok(()), |k| k.touch(frame))
+    }
+
+    fn pen(&mut self, pen: &PenState) -> Result<(), String> {
+        self.kernel.as_mut().map_or(Ok(()), |k| k.pen(pen))
+    }
 }
+
+/// Numbers fingers from 0, as desktops want it.
+#[derive(Default)]
+pub struct Fingers([Option<u8>; TOUCH_MAX]);
+
+impl Fingers {
+    /// None = nobody told this desktop that it is down, or there is no room.
+    pub fn number(&mut self, c: &Contact) -> Option<u32> {
+        let own = self.0.iter().position(|f| *f == Some(c.id));
+        let place = if c.phase == Phase::Down { own.or_else(|| self.0.iter().position(Option::is_none)) } else { own }?;
+        self.0[place] = (!c.phase.ends()).then_some(c.id);
+        Some(place as u32)
+    }
+
+    pub fn none(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+}
+
+/// What takes the input on this desktop. Mistakes come out in `flush`.
+pub trait Devices: Send {
+    fn key(&mut self, usage: u16, down: bool);
+    /// A place on the streamed display, 0 to 1.
+    fn motion(&mut self, x: f32, y: f32);
+    fn button(&mut self, b: u8, down: bool);
+    /// Notches as on the wire. With a fraction it is a touchpad's.
+    fn wheel(&mut self, dx: f32, dy: f32);
+    /// How long until a touchpad's scrolling counts as over; None = there is none.
+    fn scroll_over_in(&self, _now: Instant) -> Option<Duration> {
+        None
+    }
+    fn scroll_over(&mut self) {}
+    /// Fingers, as `PointerDevice::touch` has them. Only for desktops with a way of their own (`Pointing`).
+    fn touch(&mut self, _frame: &[Contact]) {}
+    /// Sends what is queued, without waiting for the desktop.
+    fn flush(&mut self) -> Result<(), String>;
+}
+
+/// Makes the devices for the display of that name. An empty error = not yet, which isn't worth a word.
+pub type Connect = Box<dyn Fn(&str) -> Result<Box<dyn Devices>, String> + Send>;
 
 pub struct Injector {
     held: Held,
-    devices: Option<Devices>,
+    connect_to: Connect,
+    devices: Option<Box<dyn Devices>>,
     last_try: Option<Instant>,
     last_error: Option<String>,
     active: Arc<Activity>,
     /// The streamed display's name.
     display: String,
-    pointers: Contacts<TouchPen<Ready>>,
+    pointers: Contacts<Pointing>,
     /// The last touch or pen; None = not since `display` was picked.
     pointed: Option<Instant>,
 }
 
 impl Injector {
-    pub fn new(active: Arc<Activity>, out: &OutputInfo) -> Injector {
-        let mut i = Injector { display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active, pointers: touch_and_pen(), pointed: None };
+    pub fn new(active: Arc<Activity>, out: &OutputInfo, connect_to: Connect, contacts: Pointing) -> Injector {
+        let mut i = Injector { connect_to, display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active, pointers: Contacts::new(contacts), pointed: None };
         i.connect();
         i
     }
@@ -93,7 +193,7 @@ impl Injector {
             return;
         }
         self.last_try = Some(Instant::now());
-        match Devices::new(&self.display) {
+        match (self.connect_to)(&self.display) {
             Ok(d) => {
                 self.devices = Some(d);
                 self.last_error = None;
@@ -104,19 +204,19 @@ impl Injector {
 
     fn failed(&mut self, e: String) {
         self.devices = None;
-        if self.last_error.as_ref() != Some(&e) {
+        if !e.is_empty() && self.last_error.as_ref() != Some(&e) {
             log(&format!("input: {e}; the viewer's input has no effect until this works again"));
             self.last_error = Some(e);
         }
     }
 
     /// Runs `f` on the devices, then sends it. False = it didn't reach the desktop.
-    fn with(&mut self, f: impl FnOnce(&mut Devices)) -> bool {
+    fn with(&mut self, f: impl FnOnce(&mut dyn Devices)) -> bool {
         if self.devices.is_none() {
             self.connect();
         }
         let Some(d) = self.devices.as_mut() else { return false };
-        f(d);
+        f(d.as_mut());
         match d.flush() {
             Ok(()) => true,
             Err(e) => {
@@ -139,7 +239,7 @@ impl Injector {
     fn point(&mut self, ev: &InputEvent) {
         let now = Instant::now();
         if !self.pointers.any() && self.pointed.is_none_or(|t| now - t > BIND_AGAIN) {
-            bind(&self.display);
+            (self.pointers.device.bind)(&self.display);
         }
         self.pointed = Some(now);
         let r = match ev {
@@ -150,7 +250,14 @@ impl Injector {
         self.point_failed(r);
     }
 
+    /// After everything asked of `pointers`: hands on what the desktop takes itself, and says what went wrong.
     fn point_failed(&mut self, r: Result<(), String>) {
+        let frame = std::mem::take(&mut self.pointers.device.frame);
+        if !frame.is_empty() && !self.with(|d| d.touch(&frame)) {
+            // The fingers went with the connection.
+            let _ = self.pointers.release_all();
+            self.pointers.device.frame.clear();
+        }
         match r {
             Ok(()) => {}
             Err(e) if self.last_error.as_ref() == Some(&e) => {}
@@ -164,15 +271,15 @@ impl Injector {
     /// Tells programs that the touchpad's scrolling is over, once it is: otherwise what they do with
     /// it, like swiping back a page, stays half done.
     fn end_scroll(&mut self) {
-        if self.devices.as_ref().is_some_and(|d| d.scroll.over_in(Instant::now()) == Some(Duration::ZERO)) {
-            self.with(Devices::scroll_over);
+        if self.devices.as_ref().is_some_and(|d| d.scroll_over_in(Instant::now()) == Some(Duration::ZERO)) {
+            self.with(|d| d.scroll_over());
         }
     }
 
     /// Before the devices go.
     fn close(&mut self) {
         self.release_all();
-        if let Some(rest) = self.devices.as_ref().and_then(|d| d.scroll.over_in(Instant::now())) {
+        if let Some(rest) = self.devices.as_ref().and_then(|d| d.scroll_over_in(Instant::now())) {
             std::thread::sleep(rest);
             self.end_scroll();
         }
@@ -231,20 +338,20 @@ impl InputSink for Injector {
     }
 
     fn pointer_caps(&self) -> u32 {
+        if self.pointers.device.kernel.is_none() {
+            return 0;
+        }
         // Alone, a display gets them anyway.
         let alone = || Desktop::open().is_ok_and(|(_, _, _, d)| d.outputs.iter().filter(|o| o.is_on()).count() == 1);
         let usable = if seat::can_tell() { uinput::usable() } else { Err("systemd-logind can’t be asked who is at the screen".into()) };
+        let own = if self.pointers.device.fingers { INPUT_CAPS_TOUCH } else { 0 };
+        let rest = if own != 0 { "the pen arrives" } else { "touch and pen arrive" };
         match usable {
-            Ok(()) if bind(&self.display) || alone() => INPUT_CAPS_TOUCH | INPUT_CAPS_PEN,
-            Ok(()) => {
-                log("input: touch and pen arrive as a mouse: this desktop can't tie them to one of its displays");
-                0
-            }
-            Err(e) => {
-                log(&format!("input: touch and pen arrive as a mouse: {e}"));
-                0
-            }
+            Ok(()) if (self.pointers.device.bind)(&self.display) || alone() => return INPUT_CAPS_TOUCH | INPUT_CAPS_PEN,
+            Ok(()) => log(&format!("input: {rest} as a mouse: this desktop can't tie such a device to one of its displays")),
+            Err(e) => log(&format!("input: {rest} as a mouse: {e}")),
         }
+        own
     }
 
     fn set_output(&mut self, out: &OutputInfo) {
@@ -266,12 +373,9 @@ impl InputSink for Injector {
         }
     }
 
-    /// Programs repeat a held key until they are told that it was released. If the viewer comes back
-    /// with the key still held, its own repeat presses it again. Mouse buttons and the keys that type
-    /// nothing stay as they are: they do no harm meanwhile, and a drag would end in the wrong place.
+    /// Programs repeat a held key until they are told that it was released.
     fn viewer_silent(&mut self) {
-        let types = |r: &Release| matches!(r, Release::Key(usage) if !MODIFIERS.contains(usage));
-        let keys: Vec<Release> = self.held.all().into_iter().filter(types).collect();
+        let keys = self.held.typing();
         if !keys.is_empty() {
             log(&format!("input: nothing from the viewer for {} s; releasing {}", VIEWER_SILENT.as_secs(), describe(&keys)));
             keys.into_iter().for_each(|r| self.release(r));
@@ -322,26 +426,33 @@ delegate_noop!(State: ZwlrVirtualPointerV1);
 struct Xkb(xkb::State);
 
 // SAFETY: xkbcommon isn't thread-safe because its reference counts aren't atomic. This state holds
-// the only references to its keymap and context (`Devices::new` drops its own before this can
+// the only references to its keymap and context (`Virtual::new` drops its own before this can
 // move to another thread), and it is used by one thread at a time (`&mut`).
 unsafe impl Send for Xkb {}
 
 /// A touchpad's scrolling that programs haven't been told the end of.
 #[derive(Default)]
-struct Scroll {
+pub struct Scroll {
     last: Option<Instant>,
     vertical: bool,
     horizontal: bool,
 }
 
 impl Scroll {
+    pub fn moved(&mut self, horizontal: bool, vertical: bool) {
+        self.last = Some(Instant::now());
+        self.horizontal |= horizontal;
+        self.vertical |= vertical;
+    }
+
     /// How long until it counts as over; None = there is none.
-    fn over_in(&self, now: Instant) -> Option<Duration> {
+    pub fn over_in(&self, now: Instant) -> Option<Duration> {
         self.last.map(|t| SCROLL_OVER.saturating_sub(now.saturating_duration_since(t)))
     }
 }
 
-struct Devices {
+/// Hyprland's way: its virtual keyboard and pointer.
+pub struct Virtual {
     conn: Connection,
     q: EventQueue<State>,
     state: State,
@@ -353,8 +464,8 @@ struct Devices {
     scroll: Scroll,
 }
 
-impl Devices {
-    fn new(display: &str) -> Result<Devices, String> {
+impl Virtual {
+    pub fn new(display: &str) -> Result<Virtual, String> {
         let s = Setup::new(Some(display))?;
         let mut q: EventQueue<State> = s.conn.new_event_queue();
         let qh = q.handle();
@@ -385,7 +496,7 @@ impl Devices {
             .flatten()
             .ok_or("the desktop's keyboard layout can't be read")?;
         let pointer = pointers.create_virtual_pointer_with_output(Some(&seat), Some(&s.output.proxy), &qh, ());
-        let mut d = Devices { conn: s.conn, q, state, keyboard, pointer, xkb: Xkb(xkb::State::new(&keymap)), mods: (0, 0, 0, 0), scroll: Scroll::default() };
+        let mut d = Virtual { conn: s.conn, q, state, keyboard, pointer, xkb: Xkb(xkb::State::new(&keymap)), mods: (0, 0, 0, 0), scroll: Scroll::default() };
         d.flush()?;
         Ok(d)
     }
@@ -393,7 +504,9 @@ impl Devices {
     fn time() -> u32 {
         (monotonic_us() / 1000) as u32
     }
+}
 
+impl Devices for Virtual {
     fn key(&mut self, usage: u16, down: bool) {
         let Some(code) = hid_to_evdev(usage) else { return };
         self.keyboard.key(Self::time(), code, down as u32);
@@ -442,16 +555,17 @@ impl Devices {
                 // 12), which Omarchy evens out there, for each program.
                 self.pointer.axis(Self::time(), axis, notches * NOTCH);
                 self.pointer.axis_source(wl_pointer::AxisSource::Finger);
-                self.scroll.last = Some(Instant::now());
-                match axis {
-                    wl_pointer::Axis::VerticalScroll => self.scroll.vertical = true,
-                    _ => self.scroll.horizontal = true,
-                }
+                let vertical = axis == wl_pointer::Axis::VerticalScroll;
+                self.scroll.moved(!vertical, vertical);
             }
         }
         if any {
             self.pointer.frame();
         }
+    }
+
+    fn scroll_over_in(&self, now: Instant) -> Option<Duration> {
+        self.scroll.over_in(now)
     }
 
     fn scroll_over(&mut self) {
@@ -494,7 +608,7 @@ fn seat_version(seat: &wl_seat::WlSeat) -> u32 {
     wayland_client::Proxy::version(seat)
 }
 
-impl Drop for Devices {
+impl Drop for Virtual {
     fn drop(&mut self) {
         self.pointer.destroy();
         self.keyboard.destroy();
@@ -529,14 +643,58 @@ mod tests {
     fn without_desktop() -> Injector {
         Injector {
             held: Held::default(),
+            connect_to: Box::new(|_| Err(String::new())),
             devices: None,
             last_try: Some(Instant::now()),
             last_error: None,
-            active: Arc::new(Activity(Default::default())),
+            active: Arc::default(),
             display: String::new(),
-            pointers: touch_and_pen(),
+            pointers: Contacts::new(Pointing::usual()),
             pointed: None,
         }
+    }
+
+    #[test]
+    fn fingers_have_numbers_from_0() {
+        let c = |id, phase| Contact { id, phase, x: 0.5, y: 0.5, pressure: 0 };
+        let mut f = Fingers::default();
+        assert_eq!(f.number(&c(7, Phase::Moved)), None, "it never went down here");
+        assert_eq!([200, 7].map(|id| f.number(&c(id, Phase::Down))), [Some(0), Some(1)]);
+        assert_eq!(f.number(&c(200, Phase::Up)), Some(0));
+        assert_eq!((f.number(&c(9, Phase::Down)), f.number(&c(7, Phase::Moved))), (Some(0), Some(1)));
+        assert_eq!((f.number(&c(9, Phase::Cancelled)), f.number(&c(7, Phase::Up)), f.none()), (Some(0), Some(1), true));
+        assert_eq!((0..11).filter_map(|id| f.number(&c(id, Phase::Down))).count(), TOUCH_MAX);
+    }
+
+    /// Where the desktop takes fingers itself, they never reach the kernel; and nothing stays down after a failure.
+    #[test]
+    fn fingers_go_the_desktops_own_way() {
+        use std::sync::mpsc;
+        struct Fake(mpsc::Sender<Vec<Phase>>, bool);
+        impl Devices for Fake {
+            fn key(&mut self, _: u16, _: bool) {}
+            fn motion(&mut self, _: f32, _: f32) {}
+            fn button(&mut self, _: u8, _: bool) {}
+            fn wheel(&mut self, _: f32, _: f32) {}
+            fn touch(&mut self, frame: &[Contact]) {
+                self.0.send(frame.iter().map(|c| c.phase).collect()).unwrap();
+            }
+            fn flush(&mut self) -> Result<(), String> {
+                if self.1 { Err("gone".into()) } else { Ok(()) }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut i = without_desktop();
+        i.pointers = Contacts::new(Pointing::gnome());
+        assert!(i.pointer_caps() & INPUT_CAPS_TOUCH != 0, "needs no permission");
+        i.devices = Some(Box::new(Fake(tx.clone(), false)));
+        let c = |phase| InputEvent::Touch(vec![Contact { id: 3, phase, x: 0.5, y: 0.5, pressure: 0 }]);
+        i.handle(&c(Phase::Down));
+        i.release_all();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [[Phase::Down], [Phase::Cancelled]]);
+        i.devices = Some(Box::new(Fake(tx, true)));
+        i.handle(&c(Phase::Down));
+        assert!(!i.pointers.any());
     }
 
     /// Ctrl+Backspace and a mouse button held while the viewer falls silent.

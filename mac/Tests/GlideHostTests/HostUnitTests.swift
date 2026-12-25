@@ -177,8 +177,10 @@ import Testing
         let hevc = try? VideoEncoder(.init(width: 1280, height: 720, codec: .hevc, chroma: .yuv420, fps: 30, bitrate: 4_000_000))
         if !onProcessor, hevc != nil { #expect(enc.hardware) }
         #endif
-        let calls = Calls(), end = ContinuousClock.now + .seconds(30)
+        let calls = Calls()
         for i in 1...10 {
+            // For each picture: one limit for all is used up when the machine stands still once, and then nothing waits any more.
+            let end = ContinuousClock.now + .seconds(30)
             enc.encode(Self.pixelBuffer(1280, 720), pts: CMTime(value: CMTimeValue(i), timescale: 30)) { r, _, _ in calls.add(r) }
             // No picture waits for the next one. The first one that does ends the test.
             while calls.snapshot.count < i, ContinuousClock.now < end { try await Task.sleep(nanoseconds: 10_000_000) }

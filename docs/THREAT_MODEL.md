@@ -108,6 +108,20 @@ security step.** Decline any pairing prompt you didn't start.
 - **The person at the viewer.** A paired viewer is trusted to control the Mac. There is no
   per-session approval and no restricted (view-only) mode in LAN mode; managed mode has both
   ([below](#managed-mode-glide-cloud)).
+- **Other programs on a Linux computer.** To show and control the screen, Glide uses what the desktop gives
+  programs. On GNOME, every program the signed-in user runs outside a sandbox can use the same interfaces, with
+  or without Glide. On KDE, a program needs a launcher entry that asks for them. Glide's entry asks for
+  `/usr/bin/glide`, but every program outside a sandbox can install an entry of its own. Other programs may also be able
+  to read the picture that the desktop hands to Glide. Neither lets another computer in: Glide listens only after the
+  user turned it on (`glide host on`), and only paired computers can connect.
+- **What somebody at a Linux computer sees and can do.** GNOME shows an orange button while a computer is connected.
+  Pressing it ends the session, and nobody can connect until somebody at the computer allows it again or signs in
+  again. KDE shows nothing. On KDE and Hyprland, a paired computer sees the lock screen and can type there.
+- **A Linux computer that never locks.** GNOME ends screen sharing when it locks, so its owner may turn off
+  the automatic lock or turn on automatic sign-in to reach it from away. Then anybody who stands in front of it
+  can use it. Glide changes neither setting. While somebody is connected, it only keeps GNOME from locking
+  because nobody is at the computer. That ends with the connection, with Glide itself, and 15 seconds after the
+  last sign of life from the viewer. A lock that somebody asks for always works.
 - **Denial of service** from the local network: anyone who can reach the port can keep it busy
   or reset connections. A paired peer can also overload the other side (for example a host
   flooding video reconfigurations); the caps above prevent crashes and unbounded memory from

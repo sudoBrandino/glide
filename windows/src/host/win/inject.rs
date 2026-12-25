@@ -26,7 +26,7 @@ use super::desktop::locked;
 use super::pointer::Pointers;
 use super::saver;
 use crate::host::log;
-use crate::host::session::{InputSink, OutputInfo};
+use crate::host::session::{InputSink, OutputInfo, VIEWER_SILENT};
 use crate::host::stream::InputEvent;
 use crate::protocol::{
     INPUT_CAPS_CONSUMER, INPUT_CAPS_LOCKS, INPUT_CAPS_PEN, INPUT_CAPS_RELATIVE, INPUT_CAPS_SCROLL, INPUT_CAPS_TOUCH, LOCK_CAPS, LOCK_NUM, MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE,
@@ -592,6 +592,18 @@ impl InputSink for Injector {
         }
         self.retry_releases();
         press_locks(&mut self.locks);
+    }
+    fn viewer_silent(&mut self) {
+        let keys = self.held.typing();
+        if keys.is_empty() {
+            return;
+        }
+        log(&format!("input: nothing from the viewer for {} s; releasing {}", VIEWER_SILENT.as_secs(), describe(&keys)));
+        if self.past_saver() {
+            self.release(&keys);
+        } else {
+            keys.into_iter().for_each(|r| self.release_later(r));
+        }
     }
     fn retry_due(&mut self) {
         Injector::retry_due(self);

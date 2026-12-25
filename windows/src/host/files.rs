@@ -109,6 +109,9 @@ pub trait FileDesk: Send + Sync {
     fn notice(&self, _viewer: &str, _n: &Notice) {}
 }
 
+/// Why `gate` keeps something out.
+pub const NOBODY: &str = "Nobody at the other computer has allowed it";
+
 /// Who a session is with, and what it may do.
 pub struct SessionInfo {
     pub id: u64,
@@ -267,12 +270,21 @@ impl SessionFiles {
         service.set_peer_caps(if to_viewer || (places.is_some() && ways.get) { FILE_CAPS_RECEIVE } else { 0 }, any);
         let window = places.and_then(|p| {
             let tell = Arc::new(move |m: &FolderMsg, bulk: bool| {
-                let pt = HostMsg::Folder(m.clone()).encode();
-                if bulk {
-                    tell.send_bulk_plaintext(&pt)
-                } else {
-                    tell.send_plaintext(&pt)
+                let say = |m: FolderMsg| match bulk {
+                    true => tell.send_bulk_plaintext(&HostMsg::Folder(m).encode()),
+                    false => tell.send_plaintext(&HostMsg::Folder(m).encode()),
+                };
+                let said = say(m.clone());
+                if said.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+                    // The connection stays, so the viewer still gets an answer.
+                    let (status, detail) = (status::LATER, files::NOT_ALLOWED.to_string());
+                    let _ = match *m {
+                        FolderMsg::Listing { request, .. } => say(FolderMsg::Listing { request, status, detail, more: false, entries: vec![] }),
+                        FolderMsg::Result { request, .. } => say(FolderMsg::Result { request, status, detail, id: 0 }),
+                        _ => Ok(()),
+                    };
                 }
+                said
             });
             FileWindow::start(visitor, !s.files_only, p, ways, service.clone(), locked, person, tell)
         });
@@ -314,6 +326,38 @@ impl SessionFiles {
                 (_, Some(p)) if p.paste.wants(&m) => p.paste.on_message(m),
                 _ => self.service.on_message(m),
             },
+        }
+    }
+
+    /// For what `gate` keeps out, so that the viewer doesn't wait for an answer.
+    pub fn refuse_folder(&self, m: &FolderMsg) {
+        if let Some(w) = &self.window {
+            w.refuse(m, status::LATER, NOBODY);
+        }
+    }
+
+    /// The same.
+    pub fn refuse(&self, m: &FileMsg) {
+        let (status, detail) = (status::DECLINED, NOBODY.to_string());
+        let no = match *m {
+            FileMsg::Offer { id, .. } => FileMsg::Answer { id, status, detail },
+            FileMsg::Pull => FileMsg::PullResult { status, detail },
+            FileMsg::ClipList { clip } => FileMsg::ClipListing { clip, status, detail, total_bytes: 0, files: vec![] },
+            FileMsg::ClipFetch { id, .. } => FileMsg::Cancel { id, reason: status, detail },
+            // It goes on once somebody has.
+            FileMsg::Resume { id, .. } => FileMsg::ResumeAt { id, status: status::LATER, detail, index: 0, offset: 0 },
+            _ => return,
+        };
+        let _ = (self.send)(&no, false);
+    }
+
+    /// It isn't allowed any more: ends what is on its way. (`copied` asks for itself, `FileDesk::locked`.)
+    pub fn cancel(&self) {
+        self.service.cancel_all();
+        if let Some(p) = &self.pasting {
+            p.paste.cancel_all();
+            // Nor is anything promised to the programs here any more.
+            p.paste.on_message(FileMsg::Clip { clip: 0, items: 0 });
         }
     }
 

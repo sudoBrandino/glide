@@ -373,7 +373,7 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x11` | MouseButton | `u8 button` (0 L, 1 R, 2 M, 3 back, 4 fwd), `u8 down` (1/0) |
 | `0x12` | MouseWheel | `f32 dx`, `f32 dy` — in wheel notches (1.0 = one notch, fractional OK). `dy > 0` = wheel pushed away from user (scroll up). `dx > 0` = scroll right |
 | `0x13` | Key | `u16 hid_usage` (USB HID Keyboard page 0x07), `u8 down` (1/0). A down for an already-held key is an autorepeat |
-| `0x14` | ReleaseAll | (none) — host releases every held key/button |
+| `0x14` | ReleaseAll | (none) — host releases every held key/button. Viewers send a `Ping` at least once a second. After 2 seconds without a byte a Windows or Linux host lets go of held keys, except Shift, Ctrl, Alt and Super and except mouse buttons; after 15 seconds every host ends the session, which releases the rest |
 | `0x15` | ViewSize | `u16 view_w`, `u16 view_h` — physical pixels of the monitor/area the viewer will present on (the window's current monitor in fullscreen). Sent whenever it changes (window moved to another monitor, display mode change). The host re-captures so the encoded width ≤ `view_w` and follows with `VideoConfig` + keyframe. Optionally followed by `u16 screen_w`, `u16 screen_h`, `u16 scale`, see §3.3 |
 | `0x16` | SetDisplayPreference | `u8 mode` — display-mode preference for this session, see §3.3 |
 | `0x17` | Scroll | `u8 flags`, `f32 dx`, `f32 dy` — wheel/touchpad scroll with its source, see §3.6 (only after `InputCaps` bit0) |
@@ -1032,7 +1032,8 @@ runs ([AWAY_PROTOCOL.md](AWAY_PROTOCOL.md)). They tell each other about it in a 
 
 Rules:
 - A host that knows this message sends it once, right after `HostType`, also when it has no server. It has no caps
-  bit: older viewers ignore it. `2` means that a person turned this off there, or that the host listens only on some networks on purpose.
+  bit: older viewers ignore it. Where the host's desktop asks somebody there first ([LINUX_HOST.md](LINUX_HOST.md#what-each-desktop-allows)),
+  it is sent only once they have allowed the control, and an offer that comes before that is ignored. `2` means that a person turned this off there, or that the host listens only on some networks on purpose.
 - A viewer sends one only after it got one with state 0, at most once in a session, and only with state 1. An older host would drop it, but viewers don't
   rely on that (§3.6). It offers only a link that a person set on the viewer, never one that it got from another computer. A view-only viewer offers
   nothing.
@@ -1721,7 +1722,7 @@ both connections. Only the viewer asks. Without the bit it never sends `0x7E`, a
    - Status 12: not now. Both keep everything, and the viewer asks again after a few seconds. A
      host that is locked answers this for files that were copied on it: going on is a new request, and
      a locked host sends none of them (§6.7). A host may also answer it while it still sends something
-     else, or while it is putting the last connection away.
+     else, while it is putting the last connection away, or until somebody there has allowed the connection.
    - Status 1: files aren't allowed in that direction any more, or clipboard sync is off on the host now and
      these were copied there. Going on is a new request, so the host goes by the settings and permissions
      of now.

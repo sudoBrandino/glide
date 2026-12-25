@@ -174,6 +174,8 @@ pub struct HostCtx {
     local_pairing: AtomicBool,
     /// Org setting `lan_mode` / `DisableLANMode`: false = LAN connections are refused.
     lan: AtomicBool,
+    /// Somebody at this computer ended the sharing there (`linux::stopped`): nobody may connect.
+    pub stopped: fn() -> bool,
     /// Failed pre-auth connections are logged within this budget.
     pub log_budget: Mutex<LogBudget>,
     /// Security events before authentication (unknown viewers, pair requests), within their own
@@ -196,6 +198,7 @@ impl HostCtx {
             slot: Arc::new(super::stream::SessionSlot::default()),
             local_pairing: AtomicBool::new(true),
             lan: AtomicBool::new(true),
+            stopped: || false,
             log_budget: Mutex::new(LogBudget::default()),
             event_budget: Mutex::new(LogBudget::default().with_subject("unknown-viewer and pairing-request log lines")),
         }
@@ -542,8 +545,9 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
         return Err(Failure::Refused(ST_RATE_LIMITED));
     }
     // LAN mode turned off (managed mode) after this connection was accepted: answer "paused"
-    // before any DH, like a host that isn't taking connections (not charged).
-    if relay.is_none() && !ctx.lan_allowed() {
+    // before any DH, like a host that isn't taking connections (not charged). So is one that was
+    // stopped at its computer.
+    if (ctx.stopped)() || relay.is_none() && !ctx.lan_allowed() {
         write_all(s, &host_preamble(VERSION, ST_PAUSED))?;
         return Err(Failure::Refused(ST_PAUSED));
     }

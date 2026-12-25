@@ -216,18 +216,23 @@ pub fn sender(stream: &TcpStream, sealer: Sealer) -> std::io::Result<Sender> {
 /// Reads records from a socket that has a read timeout (so the caller can poll a stop flag)
 /// without losing framing: bytes of a partly received length prefix or body are kept across
 /// timeouts, and only complete records are decrypted.
-#[derive(Default)]
 pub struct RecordReader {
     buf: Vec<u8>,
     filled: usize,
-    /// When the last bytes came, of whatever message.
-    heard: Option<std::time::Instant>,
+    /// When the last bytes came, of whatever message, or when it started to wait for the first.
+    heard: std::time::Instant,
+}
+
+impl Default for RecordReader {
+    fn default() -> RecordReader {
+        RecordReader { buf: Vec::new(), filled: 0, heard: std::time::Instant::now() }
+    }
 }
 
 impl RecordReader {
     /// How long nothing at all has come. A message still on its way over a slow line isn't silence.
     pub fn silent_for(&self) -> Duration {
-        self.heard.map_or(Duration::ZERO, |t| t.elapsed())
+        self.heard.elapsed()
     }
 
     /// The next record's plaintext; `Ok(None)` when the read timed out (state kept, call again).
@@ -257,7 +262,7 @@ impl RecordReader {
                 Ok(0) => return Err(CryptoError::Io(std::io::ErrorKind::UnexpectedEof.into())),
                 Ok(k) => {
                     self.filled += k;
-                    self.heard = Some(std::time::Instant::now());
+                    self.heard = std::time::Instant::now();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(None),
@@ -533,6 +538,8 @@ pub fn run_test_session(a: Authed, host_name: &str, stop: Arc<AtomicBool>) {
     if let Some(p) = perms {
         tx.set_filter(crate::cloud::perms::filter(p, crate::cloud::perms::Flow::FromHost));
     }
+    // Nobody is asked, so nothing is allowed.
+    tx.set_gate(super::gate::Gate::new(|| super::gate::Allows::Nothing));
     let cfg = VideoConfig { width: 640, height: 360, codec: Codec::H264, chroma: 0, color: 0, scale: 1.0 };
     if tx
         .send_plaintext(&HostMsg::ServerHello { version: crate::protocol::PROTOCOL_VERSION, host_name: host_name.into(), config: cfg }.encode())

@@ -8,7 +8,8 @@ use pipewire as pw;
 use pw::spa;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -24,10 +25,11 @@ pub struct Sound {
 }
 
 impl Sound {
-    pub fn start(out: AudioOut) -> Result<Sound, String> {
+    /// `quiet`: nothing is sent while it is set.
+    pub fn start(out: AudioOut, quiet: Arc<AtomicBool>) -> Result<Sound, String> {
         let (stop, stopped) = pw::channel::channel::<()>();
         let (ready, is_ready) = mpsc::channel();
-        let thread = std::thread::Builder::new().name("glide-sound".into()).spawn(move || run(out, stopped, ready)).map_err(|e| format!("thread: {e}"))?;
+        let thread = std::thread::Builder::new().name("glide-sound".into()).spawn(move || run(out, quiet, stopped, ready)).map_err(|e| format!("thread: {e}"))?;
         let s = Sound { stop, thread: Some(thread) };
         is_ready.recv().map_err(|_| "the sound thread ended".to_string())??;
         Ok(s)
@@ -44,7 +46,7 @@ impl Drop for Sound {
 }
 
 /// Captures until stopped. `ready` hears whether it worked the first time; if not, that was it.
-fn run(out: AudioOut, stopped: pw::channel::Receiver<()>, ready: mpsc::Sender<Result<(), String>>) {
+fn run(out: AudioOut, quiet: Arc<AtomicBool>, stopped: pw::channel::Receiver<()>, ready: mpsc::Sender<Result<(), String>>) {
     pw::init();
     let main = match pw::main_loop::MainLoopRc::new(None) {
         Ok(m) => m,
@@ -65,7 +67,7 @@ fn run(out: AudioOut, stopped: pw::channel::Receiver<()>, ready: mpsc::Sender<Re
     let mut ready = Some(ready);
     let mut last_error = String::new();
     while !stop.get() {
-        let Err(e) = capture(&main, &out, &mut ready) else { continue };
+        let Err(e) = capture(&main, &out, &quiet, &mut ready) else { continue };
         if let Some(r) = ready.take() {
             let _ = r.send(Err(e));
             return;
@@ -79,7 +81,7 @@ fn run(out: AudioOut, stopped: pw::channel::Receiver<()>, ready: mpsc::Sender<Re
 }
 
 /// Runs one connection to PipeWire until the loop is told to quit (Ok) or it fails.
-fn capture(main: &pw::main_loop::MainLoopRc, out: &Rc<RefCell<AudioOut>>, ready: &mut Option<mpsc::Sender<Result<(), String>>>) -> Result<(), String> {
+fn capture(main: &pw::main_loop::MainLoopRc, out: &Rc<RefCell<AudioOut>>, quiet: &Arc<AtomicBool>, ready: &mut Option<mpsc::Sender<Result<(), String>>>) -> Result<(), String> {
     let err = |e: pw::Error| format!("PipeWire: {e}");
     let context = pw::context::ContextRc::new(main, None).map_err(err)?;
     let core = context.connect_rc(None).map_err(err)?;
@@ -122,9 +124,12 @@ fn capture(main: &pw::main_loop::MainLoopRc, out: &Rc<RefCell<AudioOut>>, ready:
             }
         })
         .process({
-            let out = out.clone();
+            let (out, quiet) = (out.clone(), quiet.clone());
             move |stream, ()| {
                 while let Some(mut buffer) = stream.dequeue_buffer() {
+                    if quiet.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     let Some(d) = buffer.datas_mut().first_mut() else { continue };
                     let (at, len) = (d.chunk().offset() as usize, d.chunk().size() as usize);
                     let Some(bytes) = d.data().and_then(|b| b.get(at..at + len)) else { continue };
