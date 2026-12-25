@@ -653,8 +653,8 @@ pub(crate) mod tests {
     pub(crate) fn with_files(c: &mut ClipSync) -> crate::host::files::Ending {
         use crate::host::files::*;
         let caps = crate::protocol::CAP_CLIPBOARD | crate::protocol::CAP_FILES | crate::protocol::CAP_FILE_CLIP;
-        let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None, who: crate::files::kept::Who { key: [1; 32], user: None } };
-        let f = SessionFiles::start(Arc::new(NoDesk), &FileOptions::default(), ClipOptions::default(), &c.tx, info, Default::default()).unwrap();
+        let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None, who: crate::files::kept::Who { key: [1; 32], user: None }, files_only: false };
+        let f = SessionFiles::start(Arc::new(NoDesk), &FileOptions::default(), ClipOptions::default(), &c.tx, info, Default::default(), Arc::new(crate::host::person::Nobody)).unwrap();
         c.with_files(f.clone());
         Ending { files: Some(f), lost: Box::new(|| false) }
     }
@@ -1307,9 +1307,9 @@ pub(crate) mod tests {
         let (c, mut p) = Peer::sync(true, false, true);
         let caps = crate::protocol::CAP_CLIPBOARD | crate::protocol::CAP_FILES | crate::protocol::CAP_FILE_CLIP;
         let start = |receive| {
-            let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None, who: crate::files::kept::Who { key: [1; 32], user: None } };
+            let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None, who: crate::files::kept::Who { key: [1; 32], user: None }, files_only: false };
             let clip = ClipOptions { enabled: false, ..ClipOptions::default() };
-            SessionFiles::start(Arc::new(NoDesk), &FileOptions { receive, ..FileOptions::default() }, clip, &c.tx, info, Default::default())
+            SessionFiles::start(Arc::new(NoDesk), &FileOptions { receive, ..FileOptions::default() }, clip, &c.tx, info, Default::default(), Arc::new(crate::host::person::Nobody))
         };
         assert!(start(false).is_none(), "nothing left to do");
         let f = start(true).unwrap();

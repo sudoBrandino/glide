@@ -101,7 +101,7 @@ impl CopiedHere {
         let (locked, settled, hooks, session) = (self.hooks.clone(), self.hooks.clone(), self.hooks.clone(), link.session.clone());
         let notify = move |e| match e {
             Event::Started { files, bytes } => (hooks.notify)(Notice::Started { incoming: false, files, bytes }),
-            Event::Sent(what) => (hooks.notify)(Notice::Audit { session: session.clone(), sent: true, what }),
+            Event::Sent(what) => (hooks.notify)(Notice::Audit { session: session.clone(), sent: true, what, dir: None }),
             Event::Pasted { files, bytes } => (hooks.notify)(Notice::Sent { files, bytes }),
             Event::Failed(why) => (hooks.notify)(Notice::Failed(why)),
             // Nobody here did anything.
@@ -330,7 +330,7 @@ mod tests {
         let told: Vec<Notice> = t.told.try_iter().collect();
         assert_eq!(told.len(), 3, "{told:?}");
         assert_eq!(told[0], Notice::Started { incoming: false, files: 1, bytes: 5 });
-        assert!(matches!(&told[1], Notice::Audit { session: Some(s), sent: true, what } if s == "s" && what.names == ["a.txt"] && what.bytes == 5));
+        assert!(matches!(&told[1], Notice::Audit { session: Some(s), sent: true, what, .. } if s == "s" && what.names == ["a.txt"] && what.bytes == 5));
         assert_eq!(told[2], Notice::Sent { files: 1, bytes: 5 });
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -395,6 +395,8 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0xB1`, `0xB3` | UDP video | `UdpAnswer`, `UdpClose`, see §9 (only after the host sent `UdpOffer`) |
 | `0xC1`–`0xC3` | Secure screens | `SecureOpen`, inner data/closes, see §10 (only after the host sent `SecureCaps`; specified, not implemented) |
 | `0xD9`–`0xDB` | Game controllers | `PadAttach`, `PadState`, `PadDetach`, see §11 (only after a `PadCaps` with `status` 0) |
+| `0xF0`, `0xF2`, `0xF4`, `0xF5` | The host's files | see §15 (only after the host set `FileCaps` bit 5) |
+| `0xF6` | FilesHello | `u16 version` (= 2), `u32 flags` (0), `str client_name` — in the place of ClientHello: only files, no screen, see §15 |
 
 `codec_caps` bits (despite the name, a general capability mask): bits 0–7 are video codecs —
 `0` HEVC 4:2:0, `1` HEVC 4:4:4, `2` H.264 4:2:0; bits 8+ are non-video features — `8` clipboard
@@ -463,6 +465,7 @@ dimensions separately.
 | `0xB0`, `0xB2` | UDP video | `UdpOffer`, `VideoPath`, see §9 (only to clients with caps bit 19) |
 | `0xC0`, `0xC2`–`0xC3` | Secure screens | `SecureCaps`, inner data/closes, see §10 (only to clients with caps bit 23; specified, not implemented) |
 | `0xD8`, `0xDC`, `0xDD` | Game controllers | `PadCaps`, `PadRumble`, `PadResult`, see §11 (only to clients with caps bit 26) |
+| `0xF1`, `0xF3` | The host's files | answers to `0xF0` and `0xF2`–`0xF6`, see §15 |
 
 Rules:
 - Host sends `ServerHello` after it accepted the viewer (§2.3) and received `ClientHello`.
@@ -1016,7 +1019,7 @@ HostType {Windows}  47 02
 HostType {Linux}    47 03
 ```
 
-## 3.10 Touch and pen (v1.x)
+## 3.10 Touch and pen (v1.18)
 
 A touchscreen or pen in front of the user arrives on the host as touch and as a pen, with pressure and
 tilt, not as a mouse. An iPad sends the same messages.
@@ -1367,7 +1370,7 @@ over the existing encrypted record layer, only inside an authenticated session.
 
 | type | name | dir | payload |
 |----|----|----|----|
-| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files, bit2 it announces copied files, §6.7, bit3 it can paste the viewer's copied files, §6.8, bit4 it goes on with a transfer after a lost connection, §6.9), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
+| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files, bit2 it announces copied files, §6.7, bit3 it can paste the viewer's copied files, §6.8, bit4 it goes on with a transfer after a lost connection, §6.9, bit5 the viewer may look through its files, §15), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
 | `0x71` | FileOffer | S→R | `u32 transfer_id`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) |
 | `0x72` | FileAnswer | R→S | `u32 transfer_id`, `u8 status` (0 = accept, else a decline reason, §6.5), `str detail` |
 | `0x73` | FileChunk | S→R | `u32 transfer_id`, `u32 file_index`, `u64 offset`, then 1..262144 bytes of file data (the rest of the message) |
@@ -1439,9 +1442,10 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
 2. After an accept, S sends the files in offer order. For each file: `FileChunk`s with
    contiguous offsets starting at 0 (each 1..262144 bytes, summing to the file's size), then
    `FileEnd` with the SHA-256 — also for empty files (no chunks).
-3. R writes each file to a temp file (`.glide-<id>-<index>-<random>.part`) in its own hidden
-   staging folder, `.glide-staging` in the download folder (removed again once empty; leftovers
-   of a crash are swept only from there, never from the download folder itself). On `FileEnd`
+3. R writes each file to a temp file (`.glide-<id>-<index>-<random>.tmp`) in its own hidden
+   staging folder, `.glide-staging` in the download folder (removed again when the transfer ends;
+   leftovers of a crash are swept only from there, never from the download folder itself). The name
+   ends in `.tmp` because OneDrive and iCloud Drive don't upload such files. On `FileEnd`
    it checks the size and SHA-256; only then it applies `mtime`, marks the file as downloaded
    (§6.6) and renames it into its final folder (§6.3). A chunk for the wrong file, a gap, an
    overlap, data beyond the declared size, or a mismatch at `FileEnd` → R sends `FileCancel`
@@ -1481,7 +1485,8 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
 | 9 | protocol error (bad id, order, offsets, flow control) |
 | 10 | a source file changed while it was being sent |
 | 11 | nothing to send (FilePull with no files on the pasteboard; FileResume for a transfer that isn't kept) |
-| 12 | not now: ask again in a few seconds (FileResumeAt only) |
+| 12 | not now: ask again in a few seconds (FileResumeAt, and §15 while the host is locked) |
+| 13 | no access: the host's operating system refuses it (§15) |
 
 ### 6.6 Receiver safety
 
@@ -3030,7 +3035,7 @@ for byte, each message, messages that must be refused, and which phase accepts w
 both check all of it. The rules with times and with more than one connection are tests of the side that
 has them: `windows/src/secure/broker_tests.rs` and `glide-selftest/SecureScreenTests.swift`.
 
-## 11. Game controllers (v1.x)
+## 11. Game controllers (v1.19)
 
 Message types `0xD8`–`0xDF` are reserved for game controllers. A controller connected to the viewer's
 computer works in games on the host, which presents a controller of its own to them and sends
@@ -3151,3 +3156,132 @@ PadDetach {pad 0}                                     db 00
 PadRumble {pad 0, strong full, weak half}             dc 00 ffff 0080
 PadResult {pad 0, connected}                          dd 00 00
 ```
+
+## 15. Looking through the host's files (v1.20)
+
+A window on the viewer that shows the host's folders. Files go from there to the viewer and from the viewer into the
+folder that is open. It works inside a session with the screen, or on a connection of its own without the screen.
+
+**Offered** with `FileCaps` bit 5, on both kinds of connection. The host sets it only if the person there has left the
+switch in Sharing on, the session may control the host (not view-only) and, with Glide Cloud, files may go in at
+least one direction. Without the bit the viewer sends none of `0xF0`–`0xF5`, and the host answers none.
+
+| type | name | dir | payload |
+|----|----|----|----|
+| `0xF0` | FolderOpen | C→H | `u32 request`, `u32 folder` (0 = the starting points), `u8 flags` (bit0 hidden files too) |
+| `0xF1` | FolderListing | H→C | `u32 request`, `u8 status` (§6.5), `str detail`, `u8 more` (1 = another part follows), `u16 count`, then `count` × (`u32 id`, `u8 kind`, `u64 size`, `i64 mtime_ms`, `str name`) |
+| `0xF2` | FilesGet | C→H | `u32 request`, `u16 count`, then `count` × `u32 id` |
+| `0xF3` | FilesResult | H→C | `u32 request`, `u8 status`, `str detail`, `u32 id` (FilesGet: the transfer that follows; FolderNew: the new folder; else 0) |
+| `0xF4` | FilesPut | C→H | `u32 request`, `u32 folder`, `u32 transfer_id` (the `FileOffer` with this id, which follows, goes into this folder) |
+| `0xF5` | FolderNew | C→H | `u32 request`, `u32 folder`, `str name` |
+| `0xF6` | FilesHello | C→H | `u16 version` (= 2), `u32 flags` (0), `str client_name` |
+
+`request` is a number that the viewer picks; the answers repeat it. Invalid UTF-8 in a `str` is replaced, except in
+`FilesHello`, which is read like `ClientHello`.
+
+### 15.1 A connection for files only
+
+1. The viewer sends `FilesHello` in the place of `ClientHello` (§2.4). It goes through **every** check that
+   `ClientHello` goes through: pairing, view-only, PIN or lock, paused sharing, the organization's rules and the
+   limits on attempts. An implementation uses one function for both, so that a later check can't be forgotten here.
+2. The host answers with `ServerHello` with no display (width and height 0), then `FileCaps`. If it refuses, or
+   `FileCaps` bit 5 wouldn't be set, it sends `FilesResult` with request 0, a status and a detail, and closes.
+3. It starts no capture, sound, input or clipboard. A message other than Ping, `0x70`–`0x7F` and `0xF0`–`0xF5` ends
+   the connection.
+4. It is a session of its own: it doesn't end or replace the one that has the screen, and isn't ended by a new one. A
+   host allows one for each viewer (a new one replaces the old one, once that has left, and only the newest waits for
+   that) and four in all. A fifth gets
+   AuthResult 5 (busy) in the place of `ServerHello`, and so does one while a managed session has the host. A managed
+   session ends the connections that only are open, when it is accepted: they get `FilesResult` with request 0 and
+   status 7. While one of them has a transfer, the managed session is refused as busy (ENTERPRISE.md §6.7). Transfers
+   that wait for it to come back (§6.9) are apart from those of a session with a screen.
+5. An older host accepts only `ClientHello` here and closes. It never starts its screen for such a connection. The
+   viewer then says that Glide on the host needs an update, and doesn't try again by itself.
+6. The viewer sends a Ping at least every 10 seconds. A host that hears nothing for 60 seconds ends the connection.
+7. When the connection is ended on purpose (its person's Disconnect, or a managed session), the host sends
+   `FilesResult` with request 0 and status 7 first. The viewer then doesn't connect again by itself, as it does after a
+   lost connection. Whatever ends it on the host, the socket is shut within 2 seconds: a viewer that reads slowly, or
+   nothing, can't stay longer.
+8. Glide Cloud grants sessions with a screen only, so far: over the relay, a host refuses `FilesHello`. In a managed
+   session the file window uses the session's own connection, within its permissions.
+
+### 15.2 What the viewer can name
+
+1. **Ids, never paths.** The host numbers what it lists, for this connection only. So the viewer can't name anything
+   that the host didn't list. The host keeps at most 200,000 ids. When there are more, the oldest listings go, and
+   an id from them gets status 11.
+2. **Starting points:** home, Desktop, Documents, Downloads, and the drives (Windows) or volumes (Mac, Linux). None is
+   on the network, or a link to something there.
+3. **Checked again at every use:** the host opens what the id stands for without following a last link. It must be of the
+   kind that was listed, still inside a starting point after all links are resolved, and not on a network file system.
+   Glide's own folders with settings and keys are never listed and never sent, whatever leads to them: on Linux and the
+   Mac a second path to the same folder (another mount) is recognized by the file system's number for it, and Windows
+   says one path for all. A folder named `glide` that has files named like Glide's keys in it counts as one too: it can
+   be in a snapshot, on a backup disk or in another system's home folder.
+4. **Kinds:** 0 folder, 1 file, 2 link to a folder, 3 link to a file, 4 something else (shown, but nothing can be done
+   with it; the same for a value that the viewer doesn't know), 5 starting point. A link can be opened if rule 3
+   allows its target.
+
+### 15.3 Listing
+
+1. A listing never opens a file. What exists only in the cloud (OneDrive, iCloud) is shown and not downloaded; it is
+   fetched only when somebody asks for that file.
+2. Parts are at most 256 KB. The viewer sorts. A new `FolderOpen` ends the one that still runs.
+3. After 100,000 entries the host stops with status 2. What it sent up to there counts. A viewer keeps no more than that
+   of any host.
+4. The viewer cleans each name (§6.3) when the listing arrives, and uses the cleaned one everywhere, so that its person
+   sees the name that a download would have. (A starting point is never saved: only its control and format characters are
+   replaced.)
+
+### 15.4 Getting and putting files
+
+1. **Getting:** the host answers with `FilesResult` 0 and the id of the transfer, and sends the normal `FileOffer`. From
+   there §6 applies unchanged. The viewer accepts this offer without asking and saves the files into the folder that its
+   person chose. Each thing has the name that the listing gave it (a link its own, not its target's), and the viewer
+   refuses the whole offer if anything else is in it, a picked file more than once, or a folder where a file was picked:
+   the chosen folder can be one where a file with the right name would be run. The offer can follow its answer at once,
+   so a viewer handles both in the order in which they arrive. On a connection for files only it refuses every offer
+   that it didn't ask for; in a session with a screen that goes where received files always go. The answer can take a
+   while: it comes when the transfers before it are over. If something was left out (links, special files, folders that
+   are never shown), `detail` says how much.
+2. **Putting:** `FilesPut` first, then a `FileOffer` with that id. Names are cleaned (§6.3) and nothing is
+   overwritten ("name (2)").
+3. The host holds the target folder open from the check to the end, and works with that handle, not with the path
+   again. Partial files are in the hidden `.glide-staging` folder inside the target, as for received files (§6.4), and
+   get their real name only when they are complete and verified. So nothing is copied between drives, and the free space
+   that counts is the target's. The staging folder must be the user's own, because others may write to the target.
+   While a transfer runs, a list in Glide's own folder says which folders have one. After a crash, the next start goes
+   through it and deletes the partial files of the process that crashed, and only those. The viewer does the same for
+   the folders that its person chose.
+4. The host checks the folder when the offer arrives. If it refuses, `FilesResult` has the status, and the answer to the
+   offer has the same one. The files go nowhere else then.
+
+### 15.5 Who may, and who sees it
+
+1. While the host is locked, shows its sign-in screen or has another user at the screen, `0xF0`, `0xF2`, `0xF4` and `0xF5`
+   get status 12. A host that can't tell counts as locked. Transfers that run are treated as §6 says.
+2. Files turned off, or not allowed in that direction: status 1. The operating system says no: status 13.
+3. The host shows its session sign for the whole time ("NAME is looking at files on this computer", with
+   Disconnect). NAME is the one saved when the viewer was paired, not what it calls itself now. Every transfer is in the
+   log, in Recent Transfers where the host has them, and in the audit of a managed session. A new folder is in the log.
+4. The host tells its person about each new window with a notification that has Disconnect too, and says where the switch
+   is. It doesn't when the same viewer is back within 5 minutes after its connection got lost (not closed in order).
+   Files that arrive are told as well ("NAME put 3 files into Documents", with a way to see them), those that follow each
+   other within a few seconds together, also when the rest of their transfer didn't come. When the window is closed, its
+   notification stays as "NAME looked at files on this computer", without Disconnect. Each viewer is told about at most
+   three times in 5 minutes, visits and files each, and then once for all others. Where the system shows no
+   notifications, the sign has to be enough.
+   The switch (host.json `files.folders`, on unless it was turned off) counts at once, also for a window that is open:
+   its questions get status 1, and a connection for files only ends together with its transfers.
+   (Windows: while a transfer waits for its viewer (§6.9), the target folder stays open for up to 30 minutes, so it can't be
+   renamed or deleted. Found again by its name it could be another folder, which would then get the rest.)
+5. A computer that is paired with control can put a file where the host's system starts programs from. It can do the
+   same with the screen, but there it is easier to see. There is no list of forbidden folders, because it would only
+   look safe: the sign and the log are what shows it.
+6. A Mac asks its person before Glide may see some folders, and the look at the folder waits until they answer. Nothing
+   else on the host waits for that. For each viewer one listing, one read of what it wants to get and one opening of a
+   target folder run at a time, whatever happens to its connections: a further `FileOffer` gets status 4 meanwhile.
+   `~/Library/Containers` and `~/Library/Group Containers` are listed with kind "other" and never opened, because macOS
+   may ask about them each time. A folder that they are in is sent without them.
+
+Vectors: `docs/file-transfer-vectors.json`, from FolderOpenStart to FilesHello.

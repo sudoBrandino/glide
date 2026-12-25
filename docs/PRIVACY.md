@@ -20,7 +20,7 @@ is no Glide account.
 
 | What | Sent to | When | How to stop it |
 |---|---|---|---|
-| Screen video, the sound the computer plays, cursor, clipboard (if on), files you transfer | the viewer you paired | while a session runs | end the session, or quit Glide |
+| Screen video, the sound the computer plays, cursor, clipboard (if on), files you transfer, the names, sizes and dates in the folders that the viewer opens | the viewer you paired | while a session runs | end the session, or quit Glide |
 | Keyboard and mouse input, clipboard (if on), files you transfer, the viewer's screen size | the host you connect to | while a session runs | disconnect |
 | The handshake: public keys and the viewer's name. The 6-digit code you compare is worked out on each computer, not sent | the other computer | when you connect or pair | don't connect |
 | A lookup of the computer's address in DNS, to learn its name | your network's DNS (usually your router); for a `.local` name the computers in your local network | after connecting to a computer with a private address such as 192.168.1.20 | save the computer by its name or its Tailscale address |

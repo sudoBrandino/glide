@@ -395,6 +395,9 @@ Files and folders go both ways over the session's encrypted connection.
 - **PC → Mac:** copy them on the PC (Ctrl+C in Explorer), then press ⌃⌥⇧V in the session, or choose
   **Files → Get Files Copied on the PC**. They land in the folder chosen in Settings → Sharing,
   `~/Downloads/Glide` unless you change it. A notification shows them in Finder.
+- **The PC's files in a window,** also without its screen: right-click the PC in the list and choose **Show Files**, or
+  **Files → Show Files on the PC** in a session. What the PC's person sees and how to turn it off is in the
+  [user guide](USER_GUIDE.md#files-window).
 - The title bar and the connection bar show how far a transfer is. ⌃⌥⇧X cancels it.
 - Nothing is overwritten: a second `a.txt` becomes `a (2).txt`. Every file is checked after it arrives, and
   marked as downloaded from the internet. Glide never opens received files.

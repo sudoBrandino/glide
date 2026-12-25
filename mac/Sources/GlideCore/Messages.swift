@@ -132,6 +132,8 @@ public enum FileMessage: Equatable, Sendable {
     public static let capsPaste: UInt32 = 1 << 3
     /// The host goes on with transfers after a lost connection (§6.9).
     public static let capsResume: UInt32 = 1 << 4
+    /// The viewer may look through the host's files (§15).
+    public static let capsFolders: UInt32 = 1 << 5
     /// Largest FileChunk payload.
     public static let chunkMax = 256 * 1024
     /// A sender keeps at most this many chunk bytes unacknowledged (protocol maximum).
@@ -248,6 +250,103 @@ public enum FileMessage: Equatable, Sendable {
         var r = ByteReader(d)
         let t = try r.u8()
         return try read(type: t, &r)
+    }
+}
+
+/// One thing in a folder of the host (§15).
+public struct FolderEntry: Equatable, Sendable {
+    public enum Kind: UInt8, Sendable {
+        case folder = 0, file = 1, linkToFolder = 2, linkToFile = 3
+        /// Shown, but nothing can be done with it. Also every kind of a later version.
+        case other = 4
+        /// One of the places to start from.
+        case start = 5
+    }
+
+    /// The host's number for it, on this connection only.
+    public var id: UInt32
+    public var kind: Kind
+    public var size: UInt64
+    /// Modification time, ms since the Unix epoch (0 = unknown).
+    public var mtimeMs: Int64
+    /// For showing only: the viewer never sends it back.
+    public var name: String
+
+    public init(id: UInt32, kind: Kind, size: UInt64, mtimeMs: Int64, name: String) {
+        self.id = id; self.kind = kind; self.size = size; self.mtimeMs = mtimeMs; self.name = name
+    }
+
+    /// With the name that it would get on this Mac, so that a person sees exactly what a download saves: the host's can
+    /// hide what kind of file it is. A place to start from is never saved, and keeps its "C:".
+    var named: FolderEntry {
+        var e = self
+        e.name = kind == .start ? LogText.oneLine(name, max: 200) : FileNames.sanitizeComponent(name)
+        return e
+    }
+}
+
+/// Looking through the host's files (PROTOCOL.md §15). `request` is the viewer's number for its question, which the
+/// answers repeat.
+public enum FolderMessage: Equatable, Sendable {
+    /// 0xF0 C->H: what is in `folder` (`start`: the places to start from)?
+    case open(request: UInt32, folder: UInt32, flags: UInt8)
+    /// 0xF1 H->C: a part of the answer. The last one has `more` false.
+    case listing(request: UInt32, status: UInt8, detail: String, more: Bool, entries: [FolderEntry])
+    /// 0xF2 C->H: send these files and folders.
+    case get(request: UInt32, ids: [UInt32])
+    /// 0xF3 H->C: the answer to `get` (`id`: the transfer that follows), `put` and `new` (`id`: the new folder).
+    case result(request: UInt32, status: UInt8, detail: String, id: UInt32)
+    /// 0xF4 C->H: the offer with the id `transfer`, which follows, goes into `folder`.
+    case put(request: UInt32, folder: UInt32, transfer: UInt32)
+    /// 0xF5 C->H: make a folder in `folder`.
+    case new(request: UInt32, folder: UInt32, name: String)
+
+    public static let start: UInt32 = 0
+    /// `open`: hidden files too.
+    public static let hidden: UInt8 = 1 << 0
+
+    public var encoded: Data {
+        var w = ByteWriter(capacity: 32)
+        switch self {
+        case let .open(rq, folder, flags): w.u8(0xF0); w.u32(rq); w.u32(folder); w.u8(flags)
+        case let .listing(rq, st, d, more, entries):
+            let e = entries.prefix(Int(UInt16.max))
+            w.u8(0xF1); w.u32(rq); w.u8(st); w.str(d); w.u8(more ? 1 : 0); w.u16(UInt16(e.count))
+            for x in e { w.u32(x.id); w.u8(x.kind.rawValue); w.u64(x.size); w.u64(UInt64(bitPattern: x.mtimeMs)); w.str(x.name) }
+        case let .get(rq, ids):
+            let i = ids.prefix(Int(UInt16.max))
+            w.u8(0xF2); w.u32(rq); w.u16(UInt16(i.count))
+            for x in i { w.u32(x) }
+        case let .result(rq, st, d, id): w.u8(0xF3); w.u32(rq); w.u8(st); w.str(d); w.u32(id)
+        case let .put(rq, folder, transfer): w.u8(0xF4); w.u32(rq); w.u32(folder); w.u32(transfer)
+        case let .new(rq, folder, name): w.u8(0xF5); w.u32(rq); w.u32(folder); w.str(name)
+        }
+        return w.data
+    }
+
+    static func read(type t: UInt8, _ r: inout ByteReader) throws -> FolderMessage {
+        switch t {
+        case 0xF0: return .open(request: try r.u32(), folder: try r.u32(), flags: try r.u8())
+        case 0xF1:
+            let rq = try r.u32(), st = try r.u8(), d = try r.str(), more = try r.u8() != 0, n = Int(try r.u16())
+            // Each entry is at least 23 bytes: don't trust `n` for the allocation.
+            guard n <= r.remaining / 23 else { throw WireError.truncated }
+            var entries: [FolderEntry] = []
+            entries.reserveCapacity(n)
+            for _ in 0..<n {
+                let id = try r.u32(), kind = FolderEntry.Kind(rawValue: try r.u8()) ?? .other
+                entries.append(FolderEntry(id: id, kind: kind, size: try r.u64(), mtimeMs: Int64(bitPattern: try r.u64()), name: try r.str()))
+            }
+            return .listing(request: rq, status: st, detail: d, more: more, entries: entries)
+        case 0xF2:
+            let rq = try r.u32(), n = Int(try r.u16())
+            guard n <= r.remaining / 4 else { throw WireError.truncated }
+            return .get(request: rq, ids: try (0..<n).map { _ in try r.u32() })
+        case 0xF3: return .result(request: try r.u32(), status: try r.u8(), detail: try r.str(), id: try r.u32())
+        case 0xF4: return .put(request: try r.u32(), folder: try r.u32(), transfer: try r.u32())
+        case 0xF5: return .new(request: try r.u32(), folder: try r.u32(), name: try r.str())
+        default: throw WireError.unknownMessage(t)
+        }
     }
 }
 
@@ -465,6 +564,10 @@ public enum ClientMessage {
     case usb(USBMessage)
     /// §9 (0xB0–0xB3): the viewer's UdpAnswer and UdpClose (the host ignores the other types from a viewer).
     case udp(UdpPathMessage)
+    /// §15 (0xF0–0xF5), only after `FileMessage.capsFolders`.
+    case folder(FolderMessage)
+    /// §15 (0xF6), in the place of `hello`: only the host's files, without the screen.
+    case filesHello(version: UInt16, flags: UInt32, name: String)
 
     public var encoded: Data {
         switch self {
@@ -475,6 +578,11 @@ public enum ClientMessage {
         case let .securityKey(m): return m.encoded
         case let .usb(m): return m.encoded
         case let .udp(m): return m.encoded
+        case let .folder(m): return m.encoded
+        case let .filesHello(version, flags, name):
+            var w = ByteWriter(capacity: 9 + min(name.utf8.count, Int(UInt16.max)))
+            w.u8(0xF6); w.u16(version); w.u32(flags); w.str(name)
+            return w.data
         case let .clipboard(c):
             var w = ByteWriter(capacity: 1 + c.encodedSize)
             w.u8(0x50); c.write(&w)
@@ -580,6 +688,8 @@ public enum ClientMessage {
         case 0x1B: return .touch(try TouchContact.read(&r))
         case 0x1C: return .pen(try PenState.read(&r))
         case 0xD8...0xDD: return .pad(try PadMessage.decode(d))
+        case 0xF0...0xF5: return .folder(try FolderMessage.read(type: t, &r))
+        case 0xF6: return .filesHello(version: try r.u16(), flags: try r.u32(), name: try r.str())
         case 0x80: return .latencyEnable(flags: try r.u8())
         case 0x82:
             let n = try r.u16(), f = try r.u8()
@@ -728,6 +838,8 @@ public enum HostMessage {
     case usb(USBMessage)
     /// §9 (UdpOffer, VideoPath), only to viewers with caps bit 19.
     case udp(UdpPathMessage)
+    /// §15 (0xF1, 0xF3): answers to the viewer that looks through this host's files.
+    case folder(FolderMessage)
 
     public var encoded: Data {
         switch self {
@@ -753,6 +865,8 @@ public enum HostMessage {
         case let .usb(m):
             return m.encoded
         case let .udp(m):
+            return m.encoded
+        case let .folder(m):
             return m.encoded
         case let .cursorPos(x, y, vis):
             var w = ByteWriter(capacity: 10); w.u8(0x41); w.f32(x); w.f32(y); w.u8(vis ? 1 : 0); return w.data
@@ -843,6 +957,7 @@ public enum HostMessage {
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
         case 0xB0...0xB3: return .udp(try UdpPathMessage.decode(d))
         case 0xD8...0xDD: return .pad(try PadMessage.decode(d))
+        case 0xF0...0xF5: return .folder(try FolderMessage.read(type: t, &r))
         case 0x81: return .frameTiming(try FrameTiming.read(&r))
         case 0x05: return .displayInfo(preference: try r.u8(), modeW: try r.u16(), modeH: try r.u16(), hidpi: try r.u8() != 0)
         case 0x06:

@@ -253,6 +253,29 @@ pub const FILE_CAPS_CLIP: u32 = 1 << 2;
 pub const FILE_CAPS_PASTE: u32 = 1 << 3;
 /// FileCaps.flags: the host goes on with a transfer after a lost connection (§6.9).
 pub const FILE_CAPS_RESUME: u32 = 1 << 4;
+/// FileCaps.flags: the viewer may look through the host's files (§15).
+pub const FILE_CAPS_FOLDERS: u32 = 1 << 5;
+
+// Looking through files (§15): 0xF0-0xF6.
+/// C→H only.
+pub const MSG_FOLDER_OPEN: u8 = 0xF0;
+/// H→C only.
+pub const MSG_FOLDER_LISTING: u8 = 0xF1;
+/// C→H only.
+pub const MSG_FILES_GET: u8 = 0xF2;
+/// H→C only.
+pub const MSG_FILES_RESULT: u8 = 0xF3;
+/// C→H only.
+pub const MSG_FILES_PUT: u8 = 0xF4;
+/// C→H only.
+pub const MSG_FOLDER_NEW: u8 = 0xF5;
+/// C→H only, in the place of ClientHello.
+pub const MSG_FILES_HELLO: u8 = 0xF6;
+/// FolderOpen.folder: the places to start from.
+pub const FOLDER_START: u32 = 0;
+/// FolderOpen.flags: hidden files too.
+pub const FOLDER_HIDDEN: u8 = 1 << 0;
+
 /// Host-chosen transfer ids have bit 31 set; viewer ids are 1..=0x7FFF_FFFF.
 pub const FILE_HOST_ID_BIT: u32 = 0x8000_0000;
 /// Fetches of copied files (§6.7) have bits 31 and 30 set. The viewer picks these ids, the host sends the data.
@@ -681,6 +704,148 @@ fn read_entries(t: u8, r: &mut Reader) -> Result<Vec<FileEntry>, DecodeError> {
     Ok(files)
 }
 
+/// What a `FolderEntry` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderKind {
+    Folder,
+    File,
+    LinkToFolder,
+    LinkToFile,
+    /// Shown, but nothing can be done with it. Also every kind of a later version.
+    Other,
+    /// One of the places to start from.
+    Start,
+}
+
+impl FolderKind {
+    fn code(self) -> u8 {
+        self as u8
+    }
+
+    fn from_code(c: u8) -> FolderKind {
+        match c {
+            0 => FolderKind::Folder,
+            1 => FolderKind::File,
+            2 => FolderKind::LinkToFolder,
+            3 => FolderKind::LinkToFile,
+            5 => FolderKind::Start,
+            _ => FolderKind::Other,
+        }
+    }
+}
+
+/// One thing in a folder of the host (§15). `id` is the host's number for it, on this connection only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub id: u32,
+    pub kind: FolderKind,
+    pub size: u64,
+    /// Modification time, ms since the Unix epoch (0 = unknown).
+    pub mtime_ms: i64,
+    /// For showing only: the viewer never sends it back.
+    pub name: String,
+}
+
+/// Messages for looking through the host's files (§15). `request` is the viewer's number for its question, which
+/// the answers repeat.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FolderMsg {
+    /// 0xF0, C→H: what is in `folder` (`FOLDER_START`: the places to start from)?
+    Open { request: u32, folder: u32, flags: u8 },
+    /// 0xF1, H→C: a part of the answer. The last one has `more` false.
+    Listing { request: u32, status: u8, detail: String, more: bool, entries: Vec<FolderEntry> },
+    /// 0xF2, C→H: send these files and folders.
+    Get { request: u32, ids: Vec<u32> },
+    /// 0xF3, H→C: the answer to Get (`id`: the transfer that follows), Put and New (`id`: the new folder).
+    Result { request: u32, status: u8, detail: String, id: u32 },
+    /// 0xF4, C→H: the FileOffer with the id `transfer`, which follows, goes into `folder`.
+    Put { request: u32, folder: u32, transfer: u32 },
+    /// 0xF5, C→H: make a folder in `folder`.
+    New { request: u32, folder: u32, name: String },
+}
+
+impl fmt::Debug for FolderMsg {
+    /// What a log may hold (PRIVACY.md): no names, which a detail can have too.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FolderMsg::Open { request, folder, flags } => write!(f, "FolderOpen {{ request: {request}, folder: {folder}, flags: {flags:#x} }}"),
+            FolderMsg::Listing { request, status, more, entries, .. } => {
+                write!(f, "FolderListing {{ request: {request}, status: {status}, more: {more}, entries: {} }}", entries.len())
+            }
+            FolderMsg::Get { request, ids } => write!(f, "FilesGet {{ request: {request}, ids: {} }}", ids.len()),
+            FolderMsg::Result { request, status, id, .. } => write!(f, "FilesResult {{ request: {request}, status: {status}, id: {id:#x} }}"),
+            FolderMsg::Put { request, folder, transfer } => write!(f, "FilesPut {{ request: {request}, folder: {folder}, transfer: {transfer:#x} }}"),
+            FolderMsg::New { request, folder, .. } => write!(f, "FolderNew {{ request: {request}, folder: {folder} }}"),
+        }
+    }
+}
+
+impl FolderMsg {
+    pub fn is_folder_type(t: u8) -> bool {
+        (MSG_FOLDER_OPEN..=MSG_FOLDER_NEW).contains(&t)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            FolderMsg::Open { request, folder, flags } => Writer::new(MSG_FOLDER_OPEN).u32(*request).u32(*folder).u8(*flags).finish(),
+            FolderMsg::Listing { request, status, detail, more, entries } => {
+                let n = entries.len().min(u16::MAX as usize);
+                let mut w = Writer::new(MSG_FOLDER_LISTING);
+                w.u32(*request).u8(*status).str(detail).u8((*more).into()).u16(n as u16);
+                for e in &entries[..n] {
+                    w.u32(e.id).u8(e.kind.code()).u64(e.size).u64(e.mtime_ms as u64).str(&e.name);
+                }
+                w.finish()
+            }
+            FolderMsg::Get { request, ids } => {
+                let n = ids.len().min(u16::MAX as usize);
+                let mut w = Writer::new(MSG_FILES_GET);
+                w.u32(*request).u16(n as u16);
+                for id in &ids[..n] {
+                    w.u32(*id);
+                }
+                w.finish()
+            }
+            FolderMsg::Result { request, status, detail, id } => Writer::new(MSG_FILES_RESULT).u32(*request).u8(*status).str(detail).u32(*id).finish(),
+            FolderMsg::Put { request, folder, transfer } => Writer::new(MSG_FILES_PUT).u32(*request).u32(*folder).u32(*transfer).finish(),
+            FolderMsg::New { request, folder, name } => Writer::new(MSG_FOLDER_NEW).u32(*request).u32(*folder).str(name).finish(),
+        }
+    }
+
+    /// The type byte `t` is already read.
+    fn read(t: u8, r: &mut Reader) -> Result<FolderMsg, DecodeError> {
+        Ok(match t {
+            MSG_FOLDER_OPEN => FolderMsg::Open { request: r.u32()?, folder: r.u32()?, flags: r.u8()? },
+            MSG_FOLDER_LISTING => {
+                let (request, status, detail, more) = (r.u32()?, r.u8()?, r.str_lossy()?, r.u8()? != 0);
+                let n = r.u16()? as usize;
+                // Each entry is at least 23 bytes: don't trust `n` for the allocation.
+                if n > r.remaining() / 23 {
+                    return Err(DecodeError::BadLength(t));
+                }
+                let mut entries = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let (id, kind, size, mtime_ms) = (r.u32()?, FolderKind::from_code(r.u8()?), r.u64()?, r.u64()? as i64);
+                    entries.push(FolderEntry { id, kind, size, mtime_ms, name: r.str_lossy()? });
+                }
+                FolderMsg::Listing { request, status, detail, more, entries }
+            }
+            MSG_FILES_GET => {
+                let request = r.u32()?;
+                let n = r.u16()? as usize;
+                if n > r.remaining() / 4 {
+                    return Err(DecodeError::BadLength(t));
+                }
+                FolderMsg::Get { request, ids: (0..n).map(|_| r.u32()).collect::<Result<_, _>>()? }
+            }
+            MSG_FILES_RESULT => FolderMsg::Result { request: r.u32()?, status: r.u8()?, detail: r.str_lossy()?, id: r.u32()? },
+            MSG_FILES_PUT => FolderMsg::Put { request: r.u32()?, folder: r.u32()?, transfer: r.u32()? },
+            MSG_FOLDER_NEW => FolderMsg::New { request: r.u32()?, folder: r.u32()?, name: r.str_lossy()? },
+            _ => return Err(DecodeError::BadLength(t)),
+        })
+    }
+}
+
 /// "Unknown" marker for `FrameTiming` / `LatencyReport` fields.
 pub const TIMING_UNKNOWN: u32 = u32::MAX;
 
@@ -781,6 +946,10 @@ pub enum ClientMsg {
     PairConfirm { matched: bool },
     /// File transfer (§6).
     File(FileMsg),
+    /// Looking through the host's files (§15).
+    Folder(FolderMsg),
+    /// In the place of `ClientHello`: only the host's files, without the screen (§15).
+    FilesHello { version: u16, flags: u32, client_name: String },
     /// Ask the host for `FrameTiming` messages (§3.4). `flags` bit0 = enabled.
     LatencyEnable { flags: u8 },
     LatencyReport(LatencyReport),
@@ -879,6 +1048,8 @@ pub enum HostMsg {
     AudioFrame { seq: u32, capture_time_us: u64, data: Vec<u8> },
     /// File transfer (§6).
     File(FileMsg),
+    /// Looking through the host's files (§15).
+    Folder(FolderMsg),
     FrameTiming(FrameTiming),
     /// Current Mac display preference (`DISPLAY_PREF_*`) and mode ("looks like" size in points,
     /// `hidpi` = Retina backing). Sent after ServerHello and whenever either changes.
@@ -1108,6 +1279,8 @@ impl ClientMsg {
             ClientMsg::AudioEnable { enabled } => Writer::new(MSG_AUDIO_ENABLE).u8(*enabled as u8).finish(),
             ClientMsg::PairConfirm { matched } => Writer::new(MSG_PAIR_CONFIRM).u8(*matched as u8).finish(),
             ClientMsg::File(m) => m.encode(),
+            ClientMsg::Folder(m) => m.encode(),
+            ClientMsg::FilesHello { version, flags, client_name } => Writer::new(MSG_FILES_HELLO).u16(*version).u32(*flags).str(client_name).finish(),
             ClientMsg::LatencyEnable { flags } => Writer::new(MSG_LATENCY_ENABLE).u8(*flags).finish(),
             ClientMsg::LatencyReport(r) => Writer::new(MSG_LATENCY_REPORT)
                 .u16(r.samples)
@@ -1173,6 +1346,8 @@ impl ClientMsg {
             MSG_AUDIO_ENABLE => ClientMsg::AudioEnable { enabled: r.u8()? != 0 },
             MSG_PAIR_CONFIRM => ClientMsg::PairConfirm { matched: r.u8()? != 0 },
             t if FileMsg::is_file_type(t) => ClientMsg::File(FileMsg::read(t, &mut r)?),
+            t if FolderMsg::is_folder_type(t) => ClientMsg::Folder(FolderMsg::read(t, &mut r)?),
+            MSG_FILES_HELLO => ClientMsg::FilesHello { version: r.u16()?, flags: r.u32()?, client_name: r.str()? },
             MSG_LATENCY_ENABLE => ClientMsg::LatencyEnable { flags: r.u8()? },
             MSG_LATENCY_REPORT => ClientMsg::LatencyReport(LatencyReport {
                 samples: r.u16()?,
@@ -1275,6 +1450,7 @@ impl HostMsg {
             }),
             MSG_AUDIO_FRAME => HostMsg::AudioFrame { seq: r.u32()?, capture_time_us: r.u64()?, data: r.rest().to_vec() },
             t if FileMsg::is_file_type(t) => HostMsg::File(FileMsg::read(t, &mut r)?),
+            t if FolderMsg::is_folder_type(t) => HostMsg::Folder(FolderMsg::read(t, &mut r)?),
             MSG_FRAME_TIMING => HostMsg::FrameTiming(FrameTiming {
                 frame_id: r.u32()?,
                 capture_us: r.u64()?,
@@ -1384,6 +1560,7 @@ impl HostMsg {
                 w.u32(*seq).u64(*capture_time_us).bytes(data).finish()
             }
             HostMsg::File(m) => m.encode(),
+            HostMsg::Folder(m) => m.encode(),
             HostMsg::FrameTiming(t) => Writer::new(MSG_FRAME_TIMING)
                 .u32(t.frame_id)
                 .u64(t.capture_us)
@@ -1860,6 +2037,59 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(include_str!("../../docs/file-transfer-vectors.json")).unwrap();
         let m = v["messages"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap_or_else(|| panic!("no vector {name}"));
         crate::util::unhex(m["hex"].as_str().unwrap())
+    }
+
+    /// §15, from the same file.
+    #[test]
+    fn folder_messages_match_reference_bytes() {
+        let entry = |id, kind, size, mtime_ms, name: &str| FolderEntry { id, kind, size, mtime_ms, name: name.into() };
+        let cases = [
+            ("FolderOpenStart", FolderMsg::Open { request: 1, folder: FOLDER_START, flags: 0 }),
+            ("FolderOpenHidden", FolderMsg::Open { request: 2, folder: 17, flags: FOLDER_HIDDEN }),
+            (
+                "FolderListing",
+                FolderMsg::Listing {
+                    request: 2,
+                    status: 0,
+                    detail: String::new(),
+                    more: true,
+                    entries: vec![
+                        entry(18, FolderKind::Folder, 0, 1_700_000_000_123, "Photos"),
+                        entry(19, FolderKind::File, 5, -1, "a \u{fc}.txt"),
+                        entry(20, FolderKind::LinkToFolder, 0, 0, "l"),
+                        entry(21, FolderKind::LinkToFile, 9, 0, "m"),
+                        entry(22, FolderKind::Other, 0, 0, "pipe"),
+                        entry(23, FolderKind::Start, 0, 0, "Documents"),
+                    ],
+                },
+            ),
+            ("FolderListingRefused", FolderMsg::Listing { request: 3, status: 13, detail: "no access".into(), more: false, entries: vec![] }),
+            ("FilesGet", FolderMsg::Get { request: 4, ids: vec![18, 19] }),
+            ("FilesResult", FolderMsg::Result { request: 4, status: 0, detail: String::new(), id: 0x8000_0002 }),
+            ("FilesResultRefused", FolderMsg::Result { request: 0, status: 1, detail: "off".into(), id: 0 }),
+            ("FilesPut", FolderMsg::Put { request: 5, folder: 18, transfer: 3 }),
+            ("FolderNew", FolderMsg::New { request: 6, folder: 18, name: "New folder".into() }),
+        ];
+        for (name, m) in cases {
+            let want = file_vector(name);
+            assert_eq!(m.encode(), want, "{name}");
+            assert_eq!(ClientMsg::decode(&want).unwrap(), ClientMsg::Folder(m.clone()), "{name}");
+            assert_eq!(HostMsg::decode(want.clone()).unwrap(), HostMsg::Folder(m.clone()), "{name}");
+            for n in 1..want.len() {
+                assert!(HostMsg::decode(want[..n].to_vec()).is_err(), "{name}: {n} bytes of it");
+            }
+            let log = format!("{m:?}");
+            assert!(!log.contains("Photos") && !log.contains("New folder") && !log.contains("no access"), "{log}");
+        }
+        let hello = ClientMsg::FilesHello { version: 2, flags: 0, client_name: "PC".into() };
+        assert_eq!(hello.encode(), file_vector("FilesHello"));
+        assert_eq!(ClientMsg::decode(&file_vector("FilesHello")).unwrap(), hello);
+        // A kind of a later version is shown and can't be used.
+        let mut later = file_vector("FolderListing");
+        let at = later.windows(5).position(|w| w == [23, 0, 0, 0, 5]).unwrap();
+        later[at + 4] = 200;
+        let HostMsg::Folder(FolderMsg::Listing { entries, .. }) = HostMsg::decode(later).unwrap() else { panic!() };
+        assert_eq!(entries[5].kind, FolderKind::Other);
     }
 
     #[test]

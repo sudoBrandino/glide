@@ -56,6 +56,8 @@ public final class KeptTransfers: @unchecked Sendable {
     /// queue; set it before the first session.
     public var onOver: (_ incoming: Bool) -> Void = { _ in }
 
+    /// Shared by all connections that could make the person here wait for the same question.
+    let asks: FileWaits
     private let keepFor: TimeInterval
     private let lock = NSLock()
     private var out: [Out] = [], inc: [In] = [], waiting: [Waiting] = [], finished: [Finished] = []
@@ -67,7 +69,10 @@ public final class KeptTransfers: @unchecked Sendable {
     private let queue = DispatchQueue(label: "glide.files.kept", qos: .utility)
     private var scheduled = false
 
-    public init(keepFor: TimeInterval = KeptTransfers.keepFor) { self.keepFor = keepFor }
+    public init(keepFor: TimeInterval = KeptTransfers.keepFor) { self.keepFor = keepFor; asks = FileWaits() }
+
+    /// Transfers of its own, for the same computers as `other`.
+    public init(beside other: KeptTransfers) { keepFor = other.keepFor; asks = other.asks }
 
     /// Goes on while the Mac sleeps, whatever happens to the clock on the wall.
     static func now() -> TimeInterval {

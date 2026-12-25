@@ -537,6 +537,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         crate::viewer_log::start();
     }
 
+    if gui {
+        config::config_dir().inspect(|d| crate::files::staging::start(d));
+    }
+
     // Persistent settings.
     let (mut store, warnings) = Store::open(config::config_dir());
     for w in &warnings {

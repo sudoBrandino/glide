@@ -11,11 +11,13 @@ public final class ViewerFiles: @unchecked Sendable {
         public var sends: Bool
         /// It can send the files copied there.
         public var gets: Bool
+        /// It shows its folders (§15).
+        public var shows = false
         public var busy = false
         /// "Sending 3 files, 45%" while something is on its way.
         public var progress: String?
-        public init(sends: Bool, gets: Bool, busy: Bool = false, progress: String? = nil) {
-            self.sends = sends; self.gets = gets; self.busy = busy; self.progress = progress
+        public init(sends: Bool, gets: Bool, shows: Bool = false, busy: Bool = false, progress: String? = nil) {
+            self.sends = sends; self.gets = gets; self.shows = shows; self.busy = busy; self.progress = progress
         }
     }
 
@@ -55,6 +57,8 @@ public final class ViewerFiles: @unchecked Sendable {
         public var permissions: CloudPermissions?
         /// What earlier connections of this window left.
         public var kept: KeptTransfers
+        /// See `FileTransferEngine.Config.onlyWanted`.
+        public var onlyWanted = false
         public init(downloadDir: URL, limits: FileLimits = FileLimits(), peer: String, permissions: CloudPermissions? = nil, kept: KeptTransfers = KeptTransfers()) {
             self.downloadDir = downloadDir; self.limits = limits; self.peer = peer; self.permissions = permissions; self.kept = kept
         }
@@ -105,7 +109,9 @@ public final class ViewerFiles: @unchecked Sendable {
             }
             return c
         }
-        let e = FileTransferEngine(config: .init(downloadDir: o.downloadDir, limits: o.limits, receive: mayGet, hostRole: false, peer: o.peer, kept: o.kept))
+        var config = FileTransferEngine.Config(downloadDir: o.downloadDir, limits: o.limits, receive: mayGet, hostRole: false, peer: o.peer, kept: o.kept)
+        config.onlyWanted = o.onlyWanted
+        let e = FileTransferEngine(config: config)
         engine = e
         e.canSendBulk = canSendBulk
         e.send = { [weak e] m, bulk in filtered(m, bulk ? { e?.kick() } : nil) }
@@ -119,8 +125,9 @@ public final class ViewerFiles: @unchecked Sendable {
         let sends = maySend && c & FileMessage.capsReceive != 0, gets = mayGet && c & FileMessage.capsSend != 0
         let p = engine.progress + (copied?.progress ?? [])
         // What is on its way shows, with Cancel, whatever the other computer says about itself.
-        guard sends || gets || !p.isEmpty || engine.waits else { return nil }
-        return State(sends: sends, gets: gets, busy: !p.isEmpty || engine.waits, progress: Self.text(p))
+        let shows = c & FileMessage.capsFolders != 0
+        guard sends || gets || shows || !p.isEmpty || engine.waits else { return nil }
+        return State(sends: sends, gets: gets, shows: shows, busy: !p.isEmpty || engine.waits, progress: Self.text(p))
     }
 
     /// Whom this connection turned out to be with: what an earlier one to it left goes on (§6.9).
@@ -136,10 +143,22 @@ public final class ViewerFiles: @unchecked Sendable {
         }.joined(separator: " · ")
     }
 
-    /// `held`: where they are, if only for this.
-    public func send(_ urls: [URL], held: DropFolder? = nil) {
+    /// The file window is about to ask for something that goes into `dir`: see `FileTransferEngine.want`.
+    public func want(_ request: UInt32, into dir: URL, only: FileTransferEngine.Asked, done: (([URL]?) -> Void)? = nil) {
+        engine.want(request, into: dir, only: only, done: done)
+    }
+
+    /// Every message about folders, on the queue that `handle` is called on: the offer that follows the answer to a
+    /// `get` finds its folder then, however long the main thread takes to show anything.
+    public func heard(_ m: FolderMessage) {
+        if case let .result(request, status, _, id) = m, request != 0 { engine.answered(request, id: status == FileStatus.ok ? id : 0) }
+    }
+
+    /// `held`: where they are, if only for this. `into`: tells the other computer the folder they go into there
+    /// (`FileBrowser.putting`).
+    public func send(_ urls: [URL], held: DropFolder? = nil, into: ((UInt32) -> Void)? = nil) {
         guard state?.sends == true else { return onNotice(.failed("\(engine.peerCapitalized) doesn't accept files")) }
-        engine.sendItems(urls, held: held)
+        engine.sendItems(urls, held: held, into: into)
     }
 
     /// Asks for the files copied on the other computer.
@@ -221,6 +240,7 @@ public final class ViewerFiles: @unchecked Sendable {
         case let .received(files, bytes, _, items): onNotice(.received(files: files, bytes: bytes, items: items))
         case let .sent(files, bytes): onNotice(.sent(files: files, bytes: bytes))
         case let .transferred(incoming, t): onAudit?(!incoming, t)
+        case .arrived: break  // `received` or `failed` says how it ended
         case let .failed(why): onNotice(.failed(why))
         case let .info(m): onNotice(.info(m))
         case .paused: onNotice(.paused)

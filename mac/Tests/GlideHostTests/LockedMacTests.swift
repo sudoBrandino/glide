@@ -206,14 +206,14 @@ import Testing
     @Test @MainActor func lockedWhileAPullWaits() async throws {
         let p = try Pull()
         p.files.send(p.urls)
-        p.settle()
+        try #require(try await ViewerClipboardTests.wait { p.offers.count == 1 })
         p.files.handle(.pull)
         #expect(try await ViewerClipboardTests.wait { p.results == ["\(FileStatus.ok) "] })
         p.settle()
         p.mac.locked = true
         #expect(p.offers.count == 1)
         #expect(p.take(p.offers[0]) == [0, 1], "what somebody here sent arrives, locked or not")
-        p.settle()
+        #expect(try await ViewerClipboardTests.wait { p.results.count == 2 })
         #expect(p.results == ["\(FileStatus.ok) ", Self.refused] && p.offers.count == 1, "nothing of the pull, not even the names")
         #expect(p.files.progress.isEmpty)
     }

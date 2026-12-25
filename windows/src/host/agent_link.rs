@@ -24,6 +24,8 @@ pub struct Handlers {
     pub open_pairing: Box<dyn Fn() + Send + Sync>,
     pub close_pairing: Box<dyn Fn() + Send + Sync>,
     pub end_cloud_session: Box<dyn Fn() + Send + Sync>,
+    /// End a connection that is only for files, by its number.
+    pub end_files: Box<dyn Fn(u64) + Send + Sync>,
     /// Stop serving and exit.
     pub quit: Box<dyn Fn() + Send + Sync>,
     pub status: Box<dyn Fn() -> AgentStatus + Send + Sync>,
@@ -120,6 +122,10 @@ impl AppLink {
                 self.push_status(true);
             }
             Msg::EndCloudSession {} => (h.end_cloud_session)(),
+            Msg::EndFiles { id } => {
+                (h.end_files)(id);
+                self.push_status(true);
+            }
             Msg::Quit {} => (h.quit)(),
             other => log(&format!("app link: ignored {other:?}")),
         }
@@ -151,6 +157,11 @@ impl AppLink {
             *last = Some(st.clone());
         }
         let _ = c.send(&Msg::AgentStatus { status: st });
+    }
+
+    /// Shows the person here a notification. False: no app is there to do it.
+    pub fn notice(&self, title: &str, text: &str, button: Option<crate::ipc::NoticeButton>) -> bool {
+        self.conn().is_some_and(|c| c.send(&Msg::Notice { title: title.into(), text: text.into(), button }).is_ok())
     }
 
     /// Asks the app (`make` builds the prompt from its seq). None: no app connected. Some(false)

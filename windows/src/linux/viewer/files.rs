@@ -177,12 +177,7 @@ impl Files {
     pub fn open_folder(&self) -> Result<(), String> {
         let dir = self.service.download_dir();
         crate::files::create_download_dir(&dir).map_err(|e| format!("Can’t open the folder: {e}"))?;
-        let quiet = std::process::Stdio::null;
-        let mut open = std::process::Command::new("xdg-open");
-        let child = open.arg(&dir).stdin(quiet()).stdout(quiet()).stderr(quiet()).spawn();
-        let mut child = child.map_err(|e| format!("Can’t open the folder: xdg-open: {e}"))?;
-        std::thread::spawn(move || child.wait());
-        Ok(())
+        crate::linux::notify::show_folder(&dir).map_err(|e| format!("Can’t open the folder: xdg-open: {e}"))
     }
 }
 

@@ -156,6 +156,9 @@ features = [
     "ApplicationModel",
     "ApplicationModel_Activation",
     "Foundation",
+    # Notifications with a button (win::toast).
+    "UI_Notifications",
+    "Data_Xml_Dom",
 ]
 
 # `#[implement]` (win::paste, a COM data object) expands to `windows_core` paths; keep it the version

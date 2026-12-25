@@ -36,6 +36,7 @@ use super::fit::ViewerScreen;
 use super::input::PxRect;
 use super::log;
 use super::pads::{PadDesk, SessionPads};
+use super::person::{Person, Visitor};
 use super::screen::{Screen, ScreenState};
 use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader, SessionSlot};
 use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
@@ -43,7 +44,7 @@ use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_d
 use super::video_log::{why, VideoLog};
 use crate::cloud::audit::AuditQueue;
 use crate::net::{Closed, Sender};
-use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_POINTER_INPUT, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, FolderMsg, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_POINTER_INPUT, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
 use crate::util::now_us;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -65,6 +66,7 @@ pub struct SessionOpts {
     pub slot: Arc<SessionSlot>,
     /// Fits the display to the viewer; None = this computer can't.
     pub fit: Option<Arc<Keeper>>,
+    pub person: Arc<dyn Person>,
 }
 
 /// The display being streamed.
@@ -378,6 +380,9 @@ fn clamp_fps(fps: u8) -> u32 {
 /// longer authorized).
 pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
     let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, viewer_key, grant, audit, .. } = a;
+    if hello.files_only {
+        return log(&format!("session {id}: it is only for files and gets no screen")); // `run_files` is for these
+    }
     let who = Who { key: viewer_key, user: grant.as_ref().map(|g| g.user.id.clone()) };
     let perms = grant.as_ref().map(|g| g.permissions);
     // Managed session: records what was transferred.
@@ -412,8 +417,8 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         codec.name(),
         out.scale
     ));
-    let info = SessionInfo { id, viewer: viewer_name, caps: hello.codec_caps, perms, audit: audit.clone(), who };
-    let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info, opts.slot.kept.clone()));
+    let info = SessionInfo { id, viewer: viewer_name, caps: hello.codec_caps, perms, audit: audit.clone(), who, files_only: false };
+    let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info, opts.slot.kept.clone(), opts.person.clone()));
     // Stopped here (Disconnect, the pairing is gone, quitting) ends transfers. A lost connection doesn't, nor the
     // same viewer that is back before that was noticed.
     let ended_here = Arc::new(AtomicBool::new(false));
@@ -515,6 +520,136 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     let end = v.control.end.lock().unwrap().take().unwrap_or_else(|| tx.closed());
     log(&format!("session {id}: {}", v.stats.total(now_us(), &v.sent_video())));
     log(&format!("session {id}: ended: {}", why(&end, perms.is_some())));
+}
+
+/// A connection that ends after this long without a message (§15.1). Nothing is sent to an idle one, so nothing else
+/// says that the viewer is gone.
+const FILES_SILENT: Duration = Duration::from_secs(60);
+
+/// How long such a connection has to say goodbye once it has to end.
+const FILES_GOODBYE: Duration = Duration::from_millis(1500);
+
+/// Shuts the connection `FILES_GOODBYE` after `stop`, whatever waits for it then: a viewer that reads slowly holds up
+/// neither "Disconnect", nor the switch, nor unpairing. Until this is dropped.
+struct Cut(Option<(std::sync::mpsc::Sender<()>, thread::JoinHandle<()>)>);
+
+impl Cut {
+    fn after(stop: Arc<AtomicBool>, tx: Sender) -> std::io::Result<Cut> {
+        let (over, ended) = std::sync::mpsc::channel::<()>();
+        let watch = move || {
+            let gone = |wait| !matches!(ended.recv_timeout(wait), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            while !stop.load(Ordering::SeqCst) {
+                if gone(Duration::from_millis(200)) {
+                    return;
+                }
+            }
+            if !gone(FILES_GOODBYE) {
+                tx.shutdown();
+            }
+        };
+        Ok(Cut(Some((over, thread::Builder::new().name("glide-files-cut".into()).spawn(watch)?))))
+    }
+}
+
+impl Drop for Cut {
+    fn drop(&mut self) {
+        if let Some((over, t)) = self.0.take() {
+            drop(over);
+            let _ = t.join();
+        }
+    }
+}
+
+/// Runs a connection that is only for files (§15.1): no capture, sound, input or clipboard.
+pub fn run_files<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
+    let Authed { stream, sealer, mut opener, hello, conn_id: id, viewer_name, viewer_key, grant, audit, .. } = a;
+    let who = Who { key: viewer_key, user: grant.as_ref().map(|g| g.user.id.clone()) };
+    let perms = grant.as_ref().map(|g| g.permissions);
+    let audit = audit.zip(grant.map(|g| g.session_id));
+    let tx = match sender(&stream, sealer) {
+        Ok(t) => t,
+        Err(e) => return log(&format!("session {id}: {e}")),
+    };
+    if let Some(p) = perms {
+        tx.set_filter(crate::cloud::perms::filter(p, crate::cloud::perms::Flow::FromHost));
+    }
+    let _cut = match Cut::after(stop.clone(), tx.clone()) {
+        Ok(c) => c,
+        Err(e) => return log(&format!("session {id}: {e}")),
+    };
+    let config = VideoConfig { width: 0, height: 0, codec: Codec::H264, chroma: 0, color: 0, scale: 1.0 };
+    let hello_msg = HostMsg::ServerHello { version: PROTOCOL_VERSION, host_name: opts.host_name.clone(), config };
+    if let Err(e) = tx.send_plaintext(&hello_msg.encode()).and_then(|()| tx.send_plaintext(&HostMsg::HostType(P::TYPE).encode())) {
+        return log(&format!("session {id}: ServerHello failed: {e}"));
+    }
+    let info = SessionInfo { id, viewer: viewer_name.clone(), caps: hello.codec_caps, perms, audit, who, files_only: true };
+    let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info, opts.slot.files_kept.clone(), opts.person.clone()));
+    let lost = Arc::new(AtomicBool::new(true));
+    let visitor = Visitor { id, key: viewer_key, name: viewer_name.clone() };
+    let _ending = Ending { files: files.clone(), lost: Box::new({ let l = lost.clone(); move || l.load(Ordering::SeqCst) }) };
+    let Some(files) = files.filter(|f| f.has_window()) else {
+        lost.store(false, Ordering::SeqCst);
+        log(&format!("session {id}: “{viewer_name}” wants to look through the files here: turned off or not allowed"));
+        let no = FolderMsg::Result { request: 0, status: crate::files::status::DECLINED, detail: super::file_window::OFF.into(), id: 0 };
+        let _ = tx.send_plaintext(&HostMsg::Folder(no).encode());
+        return super::auth::close_gracefully(&stream);
+    };
+    log(&format!("session {id}: “{viewer_name}” has the files of this computer open"));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let _open = opts.person.files_open(&visitor, interrupted.clone());
+    opts.slot.files_moving(id, Box::new({ let f = files.clone(); move || f.moves() }));
+    files.begin(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let (mut r, mut reader, mut heard) = (&stream, RecordReader::default(), Instant::now());
+    let mut dropped = 0u32;
+    let end = loop {
+        if stop.load(Ordering::SeqCst) {
+            // Turned off here, not a viewer that is back already.
+            let back = opts.slot.was_replaced(id);
+            lost.store(back, Ordering::SeqCst);
+            interrupted.store(back, Ordering::SeqCst);
+            if let Some(why) = opts.slot.was_ended(id) {
+                // Else the viewer thinks the connection was lost, and is back in a moment.
+                let bye = FolderMsg::Result { request: 0, status: crate::files::status::CANCELLED, detail: why.into(), id: 0 };
+                let _ = tx.send_plaintext(&HostMsg::Folder(bye).encode());
+            }
+            break "stopped here".to_string();
+        }
+        let pt = match reader.poll(&mut r, &mut opener) {
+            Ok(Some(pt)) => {
+                heard = Instant::now();
+                pt
+            }
+            Ok(None) if heard.elapsed() >= FILES_SILENT => {
+                interrupted.store(true, Ordering::SeqCst);
+                break "the viewer is silent".into();
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                let c = Closed::from_read(&e, &tx);
+                interrupted.store(matches!(c, Closed::Lost(_)), Ordering::SeqCst);
+                break why(&c, perms.is_some());
+            }
+        };
+        match dispatch_permitted(&pt, perms.as_ref()) {
+            Ok(Action::File(m)) => files.on_message(m),
+            Ok(Action::Folder(m)) => files.on_folder(m),
+            Ok(Action::Pong { client_time_us }) => drop(tx.send_plaintext(&HostMsg::Pong { client_time_us, host_time_us: now_us() }.encode())),
+            // Nothing else has a meaning here, so the other side isn't what it says it is.
+            Ok(_) => {
+                lost.store(false, Ordering::SeqCst);
+                break "it sent something that isn't about files".into();
+            }
+            Err(e) => {
+                dropped += 1;
+                if dropped <= 20 || dropped.is_power_of_two() {
+                    log(&format!("session {id}: dropped a message ({e}; {dropped} so far)"));
+                }
+            }
+        }
+    };
+    tx.shutdown();
+    log(&format!("session {id}: files closed: {end}"));
 }
 
 /// None = the viewer or the managed session has no clipboard sync, or the desktop can't.
@@ -663,6 +798,14 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 None => {
                     if ignored.insert("pads") {
                         log(&format!("session {id}: ignoring a game controller (not negotiated)"));
+                    }
+                }
+            },
+            Ok(Action::Folder(m)) => match &files {
+                Some(f) => f.on_folder(m),
+                None => {
+                    if ignored.insert("folders") {
+                        log(&format!("session {id}: ignoring the file window (not negotiated)"));
                     }
                 }
             },
@@ -1237,6 +1380,7 @@ impl<P: Platform> Video<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::person::Nobody;
     use crate::crypto::{Opener, Sealer};
     use crate::host::auth::Hello;
     use crate::lock::Lock;
@@ -1290,6 +1434,8 @@ mod tests {
         secret_here: bool,
         /// This desk can promise files, and what it was given.
         promises: bool,
+        /// What a viewer may look through (§15).
+        places: Option<crate::host::folders::Places>,
         promised: Option<crate::paste::Paste>,
         /// How often the promise changed, and whether it was taken off at the end.
         promise_changes: u32,
@@ -1435,6 +1581,9 @@ mod tests {
     impl FileDesk for Fake {
         fn download_dir(&self, _: Option<&str>) -> std::path::PathBuf {
             self.desk().downloads.clone().unwrap()
+        }
+        fn places(&self) -> Option<crate::host::folders::Places> {
+            self.desk().places.clone()
         }
         fn copied(&self) -> Result<crate::host::files::OnClipboard, String> {
             let d = self.desk();
@@ -1610,13 +1759,22 @@ mod tests {
         }
 
         fn with(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>) -> Viewer {
+            Viewer::start(desk, caps, grant, audit, FileOptions::default(), false, Arc::new(Nobody))
+        }
+
+        /// A connection that is only for files.
+        fn files(desk: &Fake, files: FileOptions, person: Arc<dyn Person>) -> Viewer {
+            Viewer::start(desk, crate::protocol::CAP_FILES, None, None, files, true, person)
+        }
+
+        fn start(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>, files: FileOptions, files_only: bool, person: Arc<dyn Person>) -> Viewer {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let (stream, peer) = l.accept().unwrap();
             let random = || crate::identity::Identity::generate().public();
             let (to_viewer, to_host) = (random(), random());
-            let hello = Hello { version: PROTOCOL_VERSION, codec_caps: caps, view_w: 1920, view_h: 1080, mode: 0, max_fps: 60, client_name: "test".into() };
+            let hello = Hello { version: PROTOCOL_VERSION, codec_caps: caps, view_w: 1920, view_h: 1080, mode: 0, max_fps: 60, client_name: "test".into(), files_only };
             let authed = Authed {
                 stream,
                 sealer: Sealer::new(&to_viewer),
@@ -1632,7 +1790,10 @@ mod tests {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2, fit) = (desk.clone(), stop.clone(), desk.desk().fit.clone());
-            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, fit, slot: Default::default() }, stop2));
+            let host = thread::spawn(move || {
+                let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files, udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, fit, slot: Default::default(), person };
+                if files_only { run_files(&desk, authed, &opts, stop2) } else { run(&desk, authed, &opts, stop2) }
+            });
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
         }
 
@@ -2403,6 +2564,259 @@ mod tests {
         fn drop(&mut self) {
             self.service.stop();
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn looks(name: &str) -> (std::path::PathBuf, Fake) {
+        let dir = std::env::temp_dir().join(format!("glide-looks-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("home/In")).unwrap();
+        std::fs::write(dir.join("home/a.txt"), "from the host").unwrap();
+        let desk = Fake::default();
+        desk.desk().downloads = Some(dir.join("downloads"));
+        desk.desk().places = Some(crate::host::folders::Places { starts: vec![("Home".into(), dir.join("home"))], own: vec![] });
+        (dir, desk)
+    }
+
+    impl Viewer {
+        fn folder(&mut self, m: FolderMsg) -> FolderMsg {
+            self.send(ClientMsg::Folder(m));
+            match self.recv() {
+                HostMsg::Folder(m) => m,
+                m => panic!("expected an answer about folders, got {m:?}"),
+            }
+        }
+        fn look(&mut self, folder: u32) -> (u8, Vec<(String, u32)>) {
+            match self.folder(FolderMsg::Open { request: 9, folder, flags: 0 }) {
+                FolderMsg::Listing { request: 9, status, more: false, entries, .. } => (status, entries.into_iter().map(|e| (e.name, e.id)).collect()),
+                m => panic!("{m:?}"),
+            }
+        }
+    }
+
+    /// The file window on a connection of its own (§15.1): folders, a file each way, and nothing else.
+    #[test]
+    fn a_connection_only_for_files() {
+        use crate::files::status;
+        use crate::protocol::{FileMsg, FILE_CAPS_FOLDERS, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME};
+        use sha2::{Digest, Sha256};
+        let (dir, desk) = looks("only");
+        let person = Arc::new(Here { shows: AtomicBool::new(true), said: Default::default() });
+        let mut v = Viewer::files(&desk, FileOptions::default(), person.clone());
+        assert!(matches!(v.recv(), HostMsg::ServerHello { config: VideoConfig { width: 0, height: 0, .. }, .. }));
+        assert_eq!(v.recv(), HostMsg::HostType(HostType::Linux));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Caps { flags, .. }) if flags == FILE_CAPS_FOLDERS | FILE_CAPS_RECEIVE | FILE_CAPS_RESUME));
+        v.send(ClientMsg::Ping { client_time_us: 4 });
+        assert!(matches!(v.recv(), HostMsg::Pong { client_time_us: 4, .. }));
+
+        let (s, starts) = v.look(0);
+        assert_eq!((s, starts[0].0.as_str()), (0, "Home"));
+        let (_, mut l) = v.look(starts[0].1);
+        l.sort();
+        assert_eq!(l.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["In", "a.txt"]);
+        let (inside, a) = (l[0].1, l[1].1);
+
+        // Get: the answer with the number of the transfer, then its offer.
+        let FolderMsg::Result { request: 1, status: 0, id, .. } = v.folder(FolderMsg::Get { request: 1, ids: vec![a] }) else { panic!() };
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Offer { id: i, files, .. }) if i == id && files[0].path == "a.txt"));
+        v.send(ClientMsg::File(FileMsg::Answer { id, status: 0, detail: String::new() }));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Chunk { data, .. }) if data == b"from the host"));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::End { .. })));
+        v.send(ClientMsg::File(FileMsg::Ack { id, bytes: 13 }));
+        v.send(ClientMsg::File(FileMsg::Done { id, files: 1 }));
+
+        // Put, into a folder made for it.
+        let FolderMsg::Result { request: 2, status: 0, id: new, .. } = v.folder(FolderMsg::New { request: 2, folder: inside, name: "new".into() }) else { panic!() };
+        v.send(ClientMsg::Folder(FolderMsg::Put { request: 3, folder: new, transfer: 5 }));
+        v.send(ClientMsg::File(FileMsg::Offer { id: 5, total_bytes: 2, files: vec![crate::protocol::FileEntry { path: "b.txt".into(), size: 2, mtime_ms: 1 }] }));
+        assert!(matches!(v.recv(), HostMsg::Folder(FolderMsg::Result { request: 3, status: 0, .. })));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Answer { id: 5, status: 0, .. })));
+        v.send(ClientMsg::File(FileMsg::Chunk { id: 5, index: 0, offset: 0, data: b"hi".to_vec() }));
+        v.send(ClientMsg::File(FileMsg::End { id: 5, index: 0, sha256: Sha256::digest(b"hi").into() }));
+        while !matches!(v.recv(), HostMsg::File(FileMsg::Done { id: 5, .. })) {}
+        assert_eq!(std::fs::read(dir.join("home/In/new/b.txt")).unwrap(), b"hi");
+        assert!(!dir.join("downloads").exists());
+
+        // Locked: nothing at all, and all of it again afterwards.
+        desk.desk().screen = Some(Screen::Lock);
+        assert_eq!(v.look(0), (status::LATER, vec![]));
+        for m in [FolderMsg::Get { request: 4, ids: vec![a] }, FolderMsg::New { request: 4, folder: inside, name: "x".into() }] {
+            assert!(matches!(v.folder(m), FolderMsg::Result { request: 4, status: status::LATER, .. }));
+        }
+        v.send(ClientMsg::Folder(FolderMsg::Put { request: 4, folder: inside, transfer: 6 }));
+        v.send(ClientMsg::File(FileMsg::Offer { id: 6, total_bytes: 0, files: vec![crate::protocol::FileEntry { path: "c".into(), size: 0, mtime_ms: 1 }] }));
+        assert!(matches!(v.recv(), HostMsg::Folder(FolderMsg::Result { request: 4, status: status::LATER, .. })));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Answer { id: 6, status: status::LATER, .. })));
+        desk.desk().screen = None;
+        assert_eq!(v.look(inside).1[0].0, "new");
+
+        // The switch counts at once. Of what is on its way, only the file that has begun gets through, either way.
+        std::fs::create_dir(dir.join("home/In/two")).unwrap();
+        for (n, size) in [("1", 3 << 20), ("2", 1)] {
+            std::fs::write(dir.join("home/In/two").join(n), vec![7u8; size]).unwrap();
+        }
+        let two = v.look(inside).1.iter().find(|e| e.0 == "two").unwrap().1;
+        assert!(matches!(v.folder(FolderMsg::Get { request: 7, ids: vec![two] }), FolderMsg::Result { request: 7, status: 0, .. }));
+        let HostMsg::File(FileMsg::Offer { id, .. }) = v.recv() else { panic!() };
+        v.send(ClientMsg::File(FileMsg::Answer { id, status: 0, detail: String::new() }));
+        let HostMsg::File(FileMsg::Chunk { index: 0, .. }) = v.recv() else { panic!() };
+        person.shows.store(false, Ordering::SeqCst);
+        v.send(ClientMsg::File(FileMsg::Ack { id, bytes: 4 << 20 }));
+        let mut ended = 0;
+        loop {
+            match v.recv() {
+                HostMsg::File(FileMsg::Chunk { index: 0, .. }) => v.send(ClientMsg::File(FileMsg::Ack { id, bytes: 4 << 20 })),
+                HostMsg::File(FileMsg::End { index: 0, .. }) => ended += 1,
+                HostMsg::File(FileMsg::Cancel { reason: status::DECLINED, .. }) => break,
+                m => panic!("{m:?}"),
+            }
+        }
+        assert_eq!(ended, 1);
+        person.shows.store(true, Ordering::SeqCst);
+        v.send(ClientMsg::Folder(FolderMsg::Put { request: 8, folder: inside, transfer: 8 }));
+        let files = ["p", "q"].map(|p| crate::protocol::FileEntry { path: p.into(), size: 1, mtime_ms: 1 }).to_vec();
+        v.send(ClientMsg::File(FileMsg::Offer { id: 8, total_bytes: 2, files }));
+        assert!(matches!(v.recv(), HostMsg::Folder(FolderMsg::Result { request: 8, status: 0, .. })));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Answer { id: 8, status: 0, .. })));
+        v.send(ClientMsg::File(FileMsg::Chunk { id: 8, index: 0, offset: 0, data: b"p".to_vec() }));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Ack { .. })));
+        person.shows.store(false, Ordering::SeqCst);
+        v.send(ClientMsg::File(FileMsg::End { id: 8, index: 0, sha256: Sha256::digest(b"p").into() }));
+        v.send(ClientMsg::File(FileMsg::Chunk { id: 8, index: 1, offset: 0, data: b"q".to_vec() }));
+        while !matches!(v.recv(), HostMsg::File(FileMsg::Cancel { id: 8, reason: status::DECLINED, .. })) {}
+        assert!(dir.join("home/In/p").exists() && !dir.join("home/In/q").exists());
+        assert_eq!(v.look(inside), (status::DECLINED, vec![]));
+        v.send(ClientMsg::Folder(FolderMsg::Put { request: 9, folder: inside, transfer: 7 }));
+        v.send(ClientMsg::File(FileMsg::Offer { id: 7, total_bytes: 0, files: vec![crate::protocol::FileEntry { path: "c".into(), size: 0, mtime_ms: 1 }] }));
+        assert!(matches!(v.recv(), HostMsg::Folder(FolderMsg::Result { request: 9, status: status::DECLINED, .. })));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Answer { id: 7, status: status::DECLINED, .. })));
+
+        // Something that isn't about files ends it. Nothing here was captured, played or typed.
+        v.send(ClientMsg::MouseMove { x: 0.5, y: 0.5 });
+        v.join();
+        let d = desk.desk();
+        assert!(d.pipelines == 0 && d.input.is_empty() && d.clip.is_none());
+        drop(d);
+        // The first of two files stayed there, though the second one was refused.
+        assert_eq!(*person.said.lock().unwrap(), ["open 1 test", "test put 1 into new", "test put 1 into In", "closed"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// It has to end while the viewer reads nothing: soon, though every single write could take much longer.
+    #[test]
+    fn a_viewer_that_doesnt_read_cant_stay() {
+        let (dir, desk) = looks("stuck");
+        let person = Arc::new(Here { shows: AtomicBool::new(true), said: Default::default() });
+        std::fs::write(dir.join("home/big"), vec![1u8; 48 << 20]).unwrap();
+        let mut v = Viewer::files(&desk, FileOptions::default(), person.clone());
+        for _ in 0..3 {
+            v.recv();
+        }
+        let start = v.look(0).1[0].1;
+        let big = v.look(start).1.iter().find(|e| e.0 == "big").unwrap().1;
+        assert!(matches!(v.folder(FolderMsg::Get { request: 1, ids: vec![big] }), FolderMsg::Result { status: 0, .. }));
+        let HostMsg::File(crate::protocol::FileMsg::Offer { id, .. }) = v.recv() else { panic!() };
+        v.send(ClientMsg::File(crate::protocol::FileMsg::Answer { id, status: 0, detail: String::new() }));
+        // Nothing is read from here on, until this computer can't write its answers any more and so reads nothing either.
+        v.s.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut full = false;
+        for _ in 0..4000 {
+            let many: Vec<u8> = (0..1000).flat_map(|n| v.sealer.seal(&ClientMsg::Ping { client_time_us: n }.encode())).collect();
+            full = v.s.write_all(&many).is_err();
+            if full {
+                break;
+            }
+        }
+        assert!(full);
+        let asked = Instant::now();
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        // (On its own it gives up 5 s after it got stuck.)
+        assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+        assert_eq!(person.said.lock().unwrap().last().unwrap(), "closed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The person at the computer whose files are shown.
+    struct Here {
+        shows: AtomicBool,
+        said: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Person for Here {
+        fn allows_files(&self) -> bool {
+            self.shows.load(Ordering::SeqCst)
+        }
+        fn looked(&self, who: &Visitor) {
+            self.said.lock().unwrap().push(format!("looked {}", who.name));
+        }
+        fn files_open(&self, who: &Visitor, lost: Arc<AtomicBool>) -> Box<dyn Send> {
+            struct Over(Arc<Mutex<Vec<String>>>, Arc<AtomicBool>);
+            impl Drop for Over {
+                fn drop(&mut self) {
+                    self.0.lock().unwrap().push(if self.1.load(Ordering::SeqCst) { "lost" } else { "closed" }.into());
+                }
+            }
+            self.said.lock().unwrap().push(format!("open {} {}", who.id, who.name));
+            Box::new(Over(self.said.clone(), lost))
+        }
+        fn got_files(&self, who: &Visitor, files: u32, dir: &std::path::Path) {
+            self.said.lock().unwrap().push(format!("{} put {files} into {}", who.name, dir.file_name().unwrap().to_string_lossy()));
+        }
+    }
+
+    #[test]
+    fn a_host_that_shows_no_files_says_so() {
+        for (name, change) in [("off", (|_, _, p| p.shows = false.into()) as fn(&Fake, &mut FileOptions, &mut Here)), ("no-files", |_, o, _| o.enabled = false), ("old", |f, _, _| f.desk().places = None)] {
+            let (dir, desk) = looks(name);
+            let mut o = FileOptions::default();
+            let mut p = Here { shows: AtomicBool::new(true), said: Default::default() };
+            change(&desk, &mut o, &mut p);
+            let said = p.said.clone();
+            let mut v = Viewer::files(&desk, o, Arc::new(p));
+            assert!(matches!((v.recv(), v.recv()), (HostMsg::ServerHello { .. }, HostMsg::HostType(_))));
+            assert!(matches!(v.recv(), HostMsg::Folder(FolderMsg::Result { request: 0, status: crate::files::status::DECLINED, .. })), "{name}");
+            v.join();
+            assert!(said.lock().unwrap().is_empty(), "{name}: nothing was shown");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// In a session with a screen the file window is there with the permission to control and to move files.
+    #[test]
+    fn the_file_window_follows_the_permissions() {
+        use crate::cloud::{Direction, Permissions};
+        use crate::protocol::{CAP_FILES, FILE_CAPS_FOLDERS};
+        let p = |control, files| Some(Permissions { control, files, ..Default::default() });
+        for (i, (perms, there)) in [(None, true), (p(true, Direction::Both), true), (p(false, Direction::Both), false), (p(true, Direction::Off), false)].into_iter().enumerate() {
+            let (dir, desk) = looks(&format!("perms-{i}"));
+            let mut v = Viewer::with(&desk, CAP_H264_420 | CAP_FILES, perms.map(grant), None);
+            let mut flags = 0;
+            loop {
+                match v.recv() {
+                    HostMsg::File(crate::protocol::FileMsg::Caps { flags: f, .. }) => flags = f,
+                    HostMsg::VideoFrame { .. } => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(flags & FILE_CAPS_FOLDERS != 0, there, "{i}");
+            // Asked all the same.
+            v.send(ClientMsg::Folder(FolderMsg::Open { request: 1, folder: 0, flags: 0 }));
+            v.send(ClientMsg::Ping { client_time_us: 7 });
+            let mut listed = false;
+            for _ in 0..if there { 2 } else { 1 } {
+                loop {
+                    match v.recv() {
+                        HostMsg::Folder(_) => break listed = true,
+                        HostMsg::Pong { .. } => break,
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(listed, there, "{i}");
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 

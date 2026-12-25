@@ -7,17 +7,26 @@ import Foundation
 /// "busy"): the host reserves the slot when it accepts the offer (`reserveManaged`, refused while
 /// any session is active), and until `releaseManaged` a LAN viewer that authenticates is refused
 /// instead of replacing anything.
+///
+/// Connections that are only for files (PROTOCOL.md §15.1) have places of their own beside the active session: one
+/// for each viewer and `maxFiles` in all.
 public final class SessionRegistry<S: AnyObject>: @unchecked Sendable {
     public let maxPending: Int
     public let maxPendingPerSource: Int
     private let lock = NSLock()
-    private var pending: [(s: S, source: String, protected: Bool)] = []
+    /// `door`: it is only for files, and waits for an earlier one of the same viewer to leave.
+    private var pending: [(s: S, source: String, protected: Bool, door: (viewer: Data, id: Int)?)] = []
     public var current: S? { lock.lock(); defer { lock.unlock() }; return _current }
     private var _current: S?
     /// `_current` is a managed session.
     private var currentManaged = false
     /// A managed session was accepted and owns the slot until `releaseManaged`.
     private var reserved = false
+    public static var maxFiles: Int { 4 }
+    private var files: [(s: S, id: Int, viewer: Data)] = []
+    /// Whether a connection for files copies some now. Asked under the lock, so it has to answer without waiting for
+    /// anything. Set once, before anything connects.
+    public var isMoving: (S) -> Bool = { _ in false }
 
     public init(maxPending: Int = 4, maxPendingPerSource: Int = 2) {
         self.maxPending = maxPending
@@ -48,7 +57,7 @@ public final class SessionRegistry<S: AnyObject>: @unchecked Sendable {
             guard mayEvict || protected, let i = victim else { return s }
             evicted = pending.remove(at: i).s
         }
-        pending.append((s, source, protected))
+        pending.append((s, source, protected, nil))
         return evicted
     }
 
@@ -79,11 +88,47 @@ public final class SessionRegistry<S: AnyObject>: @unchecked Sendable {
         return (true, old === s ? nil : old, false)
     }
 
-    /// The host accepted a managed session: reserve the slot. False while a session is active or
-    /// another managed session holds the reservation.
+    public enum FilesPlace {
+        case entered
+        /// The caller ends this one, an earlier one of the same viewer, and asks again when it has ended.
+        case after(S)
+        /// There are too many, a newer one of the same viewer is there, or a managed session has this computer.
+        case refused
+    }
+
+    /// `s` authenticated and is only for files. It affects no other viewer's session. Ignored (refused) if it isn't
+    /// pending. `id` counts up with each connection.
+    public func enterFiles(_ s: S, id: Int, viewer: Data) -> FilesPlace {
+        lock.lock(); defer { lock.unlock() }
+        guard let i = pending.firstIndex(where: { $0.s === s }) else { return .refused }
+        let newer = files.contains { $0.viewer == viewer && $0.id > id } || pending.contains { $0.door.map { $0.viewer == viewer && $0.id > id } ?? false }
+        if managedBusyLocked || newer { pending.remove(at: i); return .refused }
+        if let old = files.first(where: { $0.viewer == viewer }) {
+            // One of each viewer waits, the newest. An earlier one hears that when it asks again, and has no right to its
+            // room until then.
+            for j in pending.indices where pending[j].door?.viewer == viewer { pending[j].protected = false }
+            pending[i].door = (viewer, id)
+            pending[i].protected = true  // nothing pushes it out
+            return .after(old.s)
+        }
+        pending.remove(at: i)
+        guard files.count < Self.maxFiles else { return .refused }
+        files.append((s, id, viewer))
+        return .entered
+    }
+
+    /// The connections that are only for files.
+    public var filesOpen: [S] { lock.lock(); defer { lock.unlock() }; return files.map(\.s) }
+
+    /// Files are copied on one of them: a managed session is answered busy.
+    public var filesMoving: Bool { filesOpen.contains(where: isMoving) }
+
+    /// The host accepted a managed session: reserve the slot. False while a session is active,
+    /// another managed session holds the reservation, or files are copied without the screen. The caller ends the
+    /// `filesOpen`.
     public func reserveManaged() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        guard _current == nil, !reserved else { return false }
+        guard _current == nil, !reserved, !files.contains(where: { isMoving($0.s) }) else { return false }
         reserved = true
         return true
     }
@@ -103,13 +148,14 @@ public final class SessionRegistry<S: AnyObject>: @unchecked Sendable {
     public func ended(_ s: S) -> Bool {
         lock.lock(); defer { lock.unlock() }
         pending.removeAll { $0.s === s }
+        files.removeAll { $0.s === s }
         if _current === s { _current = nil; currentManaged = false; return true }
         return false
     }
 
-    /// Everything (active + pending), e.g. to end all on pause.
+    /// Everything (active, pending and only for files), e.g. to end all on pause.
     public var all: [S] {
         lock.lock(); defer { lock.unlock() }
-        return (_current.map { [$0] } ?? []) + pending.map(\.s)
+        return (_current.map { [$0] } ?? []) + files.map(\.s) + pending.map(\.s)
     }
 }

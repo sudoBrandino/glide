@@ -76,7 +76,7 @@ import Testing
             sent.wait("contents") { $0.contains { if case .end(id, _, _) = $0 { return true }; return false } }
             files.handle(.done(id: id, files: 1))
             files.send([dir.appendingPathComponent("\(word)-gone")])
-            files.engine.queue.sync {}
+            while files.engine.busy { usleep(1_000) }
 
             // Copied, pasted there, and then changed.
             let copied = try #require(files.copied)

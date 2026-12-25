@@ -24,6 +24,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod kept;
+pub mod staging;
 #[cfg(test)]
 mod kept_tests;
 use kept::{Kept, KeptIn, KeptOut, Who};
@@ -44,6 +45,8 @@ pub mod status {
     pub const NOTHING: u8 = 11;
     /// FileResumeAt: not now, ask again (§6.9).
     pub const LATER: u8 = 12;
+    /// The operating system doesn't let the person signed in there have it (§15).
+    pub const NO_ACCESS: u8 = 13;
 
     pub fn text(s: u8) -> &'static str {
         match s {
@@ -60,6 +63,7 @@ pub mod status {
             SOURCE_CHANGED => "a file changed while it was being sent",
             NOTHING => "nothing to send",
             LATER => "not now",
+            NO_ACCESS => "no access",
             _ => "error",
         }
     }
@@ -341,9 +345,12 @@ pub type MarkFn = fn(&Path, bool) -> io::Result<()>;
 /// receiver's own staging folder `<download folder>/<STAGING_DIR>`, then renamed into its final
 /// folder (same volume). Only the receiver writes there, so cleaning up can never remove a
 /// received or a user's file, whatever its name. The folder is removed again once empty.
+/// `.tmp`: OneDrive and iCloud Drive leave such files alone, and take the finished one when it gets its name.
 const STAGING_DIR: &str = ".glide-staging";
 const PART_PREFIX: &str = ".glide-";
-const PART_SUFFIX: &str = ".part";
+const PART_SUFFIX: &str = ".tmp";
+/// Until 0.9.8.
+const PART_SUFFIX_OLD: &str = ".part";
 /// Temp files untouched this long are leftovers of a crashed transfer (`Incoming::new` removes them).
 const STALE_PART_AGE: Duration = Duration::from_secs(10 * 60 + kept::KEEP_FOR.as_secs());
 
@@ -390,9 +397,35 @@ fn ensure_staging(root: &Path) -> io::Result<PathBuf> {
     }
     let m = fs::symlink_metadata(&d)?;
     if m.file_type().is_symlink() || !m.is_dir() {
-        return Err(io::Error::other(format!("{} is not a folder", d.display())));
+        return Err(io::Error::other(format!("{STAGING_DIR} is not a folder")));
+    }
+    // In a folder that others can write to, it could be theirs, and so would be what is in it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: no arguments, can't fail.
+        let me = unsafe { libc::geteuid() };
+        let seen = |m: &fs::Metadata| (m.uid(), m.gid(), m.mode() & 0o7777);
+        let mut m = m;
+        if m.uid() == me && m.mode() & 0o022 != 0 {
+            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+            m = fs::symlink_metadata(&d)?;
+        }
+        if !staging_is_safe(me, seen(&m), seen(&fs::metadata(root)?)) {
+            return Err(io::Error::other(format!("{STAGING_DIR} belongs to somebody else")));
+        }
     }
     Ok(d)
+}
+
+/// May parts be written in this staging folder? (owner, group, mode), also of the folder it is in.
+/// Only the user may be able to change it. A drive without permissions of its own (exFAT, NTFS, some network
+/// drives) gives every folder the same ones: there it may be as open as the folder that the files end up in,
+/// because whoever can change that one can change the finished files as well. Not in a folder like `/tmp`,
+/// where each user's things are safe from the others.
+#[cfg(unix)]
+fn staging_is_safe(me: u32, staging: (u32, u32, u32), root: (u32, u32, u32)) -> bool {
+    (staging.0 == me && staging.2 & 0o022 == 0) || (staging == root && root.2 & 0o1000 == 0)
 }
 
 /// Removes `root`'s staging folder if it is empty (it stays while anything is in it).
@@ -410,22 +443,11 @@ fn hide(p: &Path) {
     }
 }
 
-/// Creates the temp file for file `index` of transfer `id` in `root`'s staging folder. The
-/// random part keeps a leftover from a crashed session (transfer ids restart every session) from
-/// blocking it.
-fn create_part_staged(root: &Path, id: u32, index: u32) -> io::Result<(PathBuf, File)> {
-    // Twice: another transfer's cleanup may remove the (empty) folder in between.
-    match create_part(&ensure_staging(root)?, id, index) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => create_part(&ensure_staging(root)?, id, index),
-        r => r,
-    }
-}
-
 fn create_part(dir: &Path, id: u32, index: u32) -> io::Result<(PathBuf, File)> {
     for _ in 0..8 {
-        let mut r = [0u8; 8];
+        let mut r = [0u8; 4];
         getrandom::fill(&mut r).map_err(|e| io::Error::other(format!("OS RNG unavailable: {e}")))?;
-        let tmp = dir.join(format!("{PART_PREFIX}{id:08x}-{index}-{:016x}{PART_SUFFIX}", u64::from_le_bytes(r)));
+        let tmp = dir.join(format!("{PART_PREFIX}{id:08x}-{index}-{:08x}{:08x}{PART_SUFFIX}", staging::tag(), u32::from_le_bytes(r)));
         match part_options().open(&tmp) {
             Ok(f) => return Ok((tmp, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -435,10 +457,10 @@ fn create_part(dir: &Path, id: u32, index: u32) -> io::Result<(PathBuf, File)> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temp file name"))
 }
 
-/// A temp file name this code generates: `.glide-<8 hex>-<index>-<16 hex>.part`, or the older
-/// `.glide-<8 hex>-<index>.part`. Anything else (e.g. a received file named `.glide-x.part`) is not.
+/// A temp file name this code generates: `.glide-<8 hex>-<index>-<16 hex>.tmp`, or an older one, with `.part` and
+/// without the last number. Anything else (e.g. a received file named `.glide-x.part`) is not.
 fn is_part_name(name: &str) -> bool {
-    let Some(mid) = name.strip_prefix(PART_PREFIX).and_then(|n| n.strip_suffix(PART_SUFFIX)) else { return false };
+    let Some(mid) = name.strip_prefix(PART_PREFIX).and_then(|n| n.strip_suffix(PART_SUFFIX).or_else(|| n.strip_suffix(PART_SUFFIX_OLD))) else { return false };
     let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
     let fields: Vec<&str> = mid.split('-').collect();
     let index_ok = |s: &str| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit());
@@ -453,29 +475,26 @@ fn is_part_name(name: &str) -> bool {
 /// what a crash left behind. Nothing in `root` itself is ever touched. Then removes the staging
 /// folder if that left it empty.
 fn sweep_stale_parts(root: &Path, age: Duration) {
+    let now = SystemTime::now();
+    sweep(root, &|_, m| m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|d| d >= age));
+}
+
+/// The same for the temp files that `stale` picks.
+fn sweep(root: &Path, stale: &dyn Fn(&str, &fs::Metadata) -> bool) {
     let dir = root.join(STAGING_DIR);
     // Not a real folder (a link or junction someone put there): not ours, never followed.
     if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
         return;
     }
-    sweep_parts_in(&dir, age);
-    remove_staging_if_empty(root);
-}
-
-fn sweep_parts_in(dir: &Path, age: Duration) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let now = SystemTime::now();
-    for e in rd.flatten() {
+    for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = e.file_name();
-        if !name.to_str().is_some_and(is_part_name) {
-            continue;
-        }
+        let Some(name) = name.to_str().filter(|n| is_part_name(n)) else { continue };
         // DirEntry::metadata doesn't follow links.
-        let stale = e.metadata().is_ok_and(|m| m.is_file() && m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|d| d >= age));
-        if stale && fs::remove_file(e.path()).is_ok() {
+        if e.metadata().is_ok_and(|m| m.is_file() && stale(name, &m)) && fs::remove_file(e.path()).is_ok() {
             eprintln!("files: removed a stale incomplete file");
         }
     }
+    remove_staging_if_empty(root);
 }
 
 /// `\\?\` form of `p` (absolute), so Win32 calls taking it aren't limited to MAX_PATH.
@@ -522,8 +541,26 @@ fn rename_noreplace(file: &File, _from: &Path, to: &Path) -> io::Result<()> {
 /// Renames the temp file to `to`, failing (AlreadyExists) instead of replacing anything.
 #[cfg(not(windows))]
 fn rename_noreplace(_file: &File, from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(r) = renameat2_noreplace(from, to) {
+        return r;
+    }
     fs::hard_link(from, to)?;
     fs::remove_file(from)
+}
+
+/// Also on a USB stick, which has no hard links. None = this file system or kernel doesn't know how.
+#[cfg(target_os = "linux")]
+fn renameat2_noreplace(from: &Path, to: &Path) -> Option<io::Result<()>> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (Ok(f), Ok(t)) = (c(from), c(to)) else { return Some(Err(io::ErrorKind::InvalidInput.into())) };
+    // SAFETY: both are NUL-terminated and outlive the call.
+    if unsafe { libc::renameat2(libc::AT_FDCWD, f.as_ptr(), libc::AT_FDCWD, t.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+        return Some(Ok(()));
+    }
+    let e = io::Error::last_os_error();
+    (!matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS))).then_some(Err(e))
 }
 
 /// File types Explorer acts on just by listing or selecting them (icons or targets fetched from a
@@ -582,9 +619,13 @@ pub(crate) fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
-/// Renames `from` to `to` unless `to` exists (tests and bench builds only: not atomic).
+/// Renames `from` to `to` unless `to` exists.
 #[cfg(not(windows))]
 pub(crate) fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(r) = renameat2_noreplace(from, to) {
+        return r;
+    }
     if fs::symlink_metadata(to).is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
@@ -628,7 +669,21 @@ pub fn free_space(dir: &Path) -> Option<u64> {
         unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None) }.ok()?;
         Some(free)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut p = dir;
+        while !p.is_dir() {
+            p = p.parent()?;
+        }
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+        // SAFETY: all zeros is a valid value of this plain struct.
+        let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: the path is NUL-terminated, and `v` is what the call fills.
+        // Some network and FUSE file systems say 0 of 0: unknown.
+        (unsafe { libc::statvfs(c.as_ptr(), &mut v) } == 0 && v.f_blocks > 0).then(|| v.f_bavail as u64 * v.f_frsize as u64)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = dir;
         None
@@ -678,6 +733,7 @@ struct Current {
 pub struct Incoming {
     pub id: u32,
     root: PathBuf,
+    staging: staging::Staging,
     entries: Vec<FileEntry>,
     rel: Vec<Vec<String>>,
     /// Top-level folder (as offered) → its folder on disk, while it is still incomplete.
@@ -701,6 +757,20 @@ pub struct Incoming {
     sync_age: Duration,
     /// Completed files that `transferred` already told about (an earlier connection's).
     told: usize,
+    /// `root` is a path through this folder, which stays open (§15.4).
+    target: Option<Target>,
+}
+
+/// An open folder that a transfer goes into.
+pub struct Target {
+    /// A path that leads to it whatever happens to its name.
+    pub dir: PathBuf,
+    /// Where the user finds it.
+    pub shown: PathBuf,
+    /// It is open for as long as this lives.
+    pub open: Box<dyn std::any::Any + Send>,
+    /// Asked before each file: why nothing more may go into it.
+    pub still: Box<dyn Fn() -> Result<(), &'static str> + Send>,
 }
 
 /// Files at least this big are flushed (and closed) on their own, before the rename.
@@ -709,6 +779,9 @@ const SYNC_NOW_BYTES: u64 = 1 << 20;
 const SYNC_BATCH: usize = 64;
 /// ...and the longest one waits (checked on each chunk and file end).
 const SYNC_MAX_AGE: Duration = Duration::from_secs(2);
+/// The longest of the waits, each twice the one before, for a folder that can't get its name yet. Only Windows refuses
+/// that for an open file.
+const RENAME_WAIT_MAX: Duration = Duration::from_millis(if cfg!(windows) { 3200 } else { 400 });
 /// Threads flushing a batch (FlushFileBuffers / fsync calls overlap).
 const SYNC_THREADS: usize = 8;
 
@@ -733,6 +806,7 @@ impl Incoming {
         Ok(Incoming {
             id,
             root: root.to_path_buf(),
+            staging: staging::Staging::new(root),
             entries,
             rel,
             tops: HashMap::new(),
@@ -748,7 +822,14 @@ impl Incoming {
             sync_batch: SYNC_BATCH,
             sync_age: SYNC_MAX_AGE,
             told: 0,
+            target: None,
         })
+    }
+
+    /// The folder it goes into and what is there now, as the user finds them.
+    fn shown(&self) -> (PathBuf, Vec<PathBuf>) {
+        let Some(t) = &self.target else { return (self.root.clone(), self.saved.clone()) };
+        (t.shown.clone(), self.saved.iter().map(|p| p.strip_prefix(&self.root).map_or_else(|_| p.clone(), |rest| t.shown.join(rest))).collect())
     }
 
     /// Where it is: the file that is next to complete, and how much of it is here (§6.9).
@@ -776,9 +857,6 @@ impl Incoming {
     }
     pub fn file_count(&self) -> u32 {
         self.entries.len() as u32
-    }
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 
     fn dir_for(&mut self, index: usize) -> io::Result<PathBuf> {
@@ -830,8 +908,11 @@ impl Incoming {
     }
 
     fn open(&mut self, index: u32) -> Result<(), Fail> {
+        if let Some(t) = &self.target {
+            (t.still)().map_err(|why| (status::DECLINED, why.to_string()))?;
+        }
         let dir = self.dir_for(index as usize).map_err(|e| io_fail("cannot create folder", &e))?;
-        let (tmp, file) = create_part_staged(&self.root, self.id, index).map_err(|e| io_fail("cannot create file", &e))?;
+        let (tmp, file) = self.staging.part(self.id, index).map_err(|e| io_fail("cannot create file", &e))?;
         self.cur = Some(Current { tmp, dir, file, written: 0, hash: Sha256::new() });
         Ok(())
     }
@@ -904,12 +985,11 @@ impl Incoming {
             // renaming or deleting meanwhile).
             finalize(&file, &tmp, &dir, &name).map(|p| (p, (!big).then_some(file))).map_err(|err| io_fail("cannot save file", &err))
         })();
-        match &res {
-            Ok(_) => remove_staging_if_empty(&self.root),
-            Err(_) => {
-                let _ = fs::remove_file(&tmp);
-                remove_staging_if_empty(&self.root);
-            }
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        if res.is_err() || index as usize + 1 == self.entries.len() {
+            self.staging.done();
         }
         match res {
             Ok((p, mut small)) => {
@@ -952,7 +1032,7 @@ impl Incoming {
     }
 
     /// Every file of top-level folder `top` arrived: rename "<top> (incomplete)" to "<top>" (or
-    /// "<top> (2)" …), retrying briefly if something (a scanner) holds a handle inside. If it still
+    /// "<top> (2)" …), retrying a while if something (a scanner, OneDrive uploading) holds a handle inside. If it still
     /// fails the folder keeps its "(incomplete)" name: safe, if pessimistic. Returns `file` (a
     /// path inside it) moved along.
     fn complete_top(&mut self, top: &str, file: PathBuf) -> PathBuf {
@@ -972,7 +1052,7 @@ impl Incoming {
                 }
             });
             match r {
-                Some(Err(_)) if delay <= Duration::from_millis(400) => {
+                Some(Err(_)) if delay <= RENAME_WAIT_MAX => {
                     std::thread::sleep(delay);
                     delay *= 2;
                 }
@@ -1017,8 +1097,8 @@ impl Incoming {
         if let Some(c) = self.cur.take() {
             drop(c.file);
             let _ = fs::remove_file(&c.tmp);
-            remove_staging_if_empty(&self.root);
         }
+        self.staging.done();
         if let Err((s, _)) = self.flush_saved(true) {
             eprintln!("files: can't keep what has arrived: {}", status::text(s));
         }
@@ -1070,6 +1150,12 @@ fn mtime_ms(m: &fs::Metadata) -> i64 {
 /// Dropped/picked paths → the files to send, folders recursively with relative paths. Symlinks
 /// (and junctions) and special files are refused, never followed.
 pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
+    collect_from(paths.iter().map(|p| (p, None)), limits, &|_| true)
+}
+
+/// Each path with the name it is sent under, if that isn't its own. `enter`: may what is in this folder be sent? Else
+/// it is left out.
+fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>)>, limits: &Limits, enter: &dyn Fn(&Path) -> bool) -> Result<Collected, Fail> {
     fn add(out: &mut Collected, abs: PathBuf, rel: String, m: &fs::Metadata, limits: &Limits) -> Result<(), Fail> {
         out.total += m.len();
         out.files.push(SourceFile { abs, entry: FileEntry { path: rel, size: m.len(), mtime_ms: mtime_ms(m) } });
@@ -1081,7 +1167,11 @@ pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
         }
         Ok(())
     }
-    fn walk(out: &mut Collected, dir: &Path, rel: &str, depth: usize, limits: &Limits) -> Result<(), Fail> {
+    fn walk(out: &mut Collected, dir: &Path, rel: &str, depth: usize, limits: &Limits, enter: &dyn Fn(&Path) -> bool) -> Result<(), Fail> {
+        if !enter(dir) {
+            out.skipped.push(format!("{rel} (not available)"));
+            return Ok(());
+        }
         let rd = match fs::read_dir(dir) {
             Ok(r) => r,
             Err(e) => {
@@ -1104,7 +1194,7 @@ pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
                 if depth + 1 >= MAX_DEPTH {
                     out.skipped.push(format!("{r} (too deeply nested)"));
                 } else {
-                    walk(out, &e.path(), &r, depth + 1, limits)?;
+                    walk(out, &e.path(), &r, depth + 1, limits, enter)?;
                 }
             } else if ft.is_file() {
                 add(out, e.path(), r, &m, limits)?;
@@ -1115,8 +1205,8 @@ pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
         Ok(())
     }
     let mut out = Collected::default();
-    for p in paths {
-        let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+    for (p, name) in paths {
+        let Some(name) = name.cloned().or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned())) else {
             out.skipped.push(format!("{} (no name)", p.display()));
             continue;
         };
@@ -1131,7 +1221,7 @@ pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
         if ft.is_symlink() {
             out.skipped.push(format!("{name} (link)"));
         } else if ft.is_dir() {
-            walk(&mut out, p, &name, 1, limits)?;
+            walk(&mut out, p, &name, 1, limits, enter)?;
         } else if ft.is_file() {
             add(&mut out, p.clone(), name, &m, limits)?;
         } else {
@@ -1197,19 +1287,21 @@ pub struct Outgoing {
     buf: Vec<u8>,
     /// `Notice::Audit` was given.
     reported: bool,
+    /// May this file, which is open now, be sent?
+    may: Option<MayFn>,
     /// Kept for as long as this is.
     _held: Held,
 }
 
 impl Outgoing {
     pub fn new(id: u32, c: Collected) -> Outgoing {
-        Outgoing { id, total: c.total, files: Arc::new(c.files), first: 0, strict: false, resumed: false, idx: 0, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, _held: None }
+        Outgoing { id, total: c.total, files: Arc::new(c.files), first: 0, strict: false, resumed: false, idx: 0, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, may: None, _held: None }
     }
 
     /// The files of an earlier list from `first` on, exactly as they were then (§6.7).
     pub fn fetch(id: u32, files: Arc<Vec<SourceFile>>, first: usize) -> Outgoing {
         let total = files[first..].iter().map(|f| f.entry.size).sum();
-        Outgoing { id, total, files, first, strict: true, resumed: false, idx: first, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, _held: None }
+        Outgoing { id, total, files, first, strict: true, resumed: false, idx: first, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, may: None, _held: None }
     }
 
     /// Of a `fetch`: how many files it asked for.
@@ -1264,6 +1356,9 @@ impl Outgoing {
             Err(_) if self.strict && !fs::symlink_metadata(&f.abs).is_ok_and(|m| m.is_file()) => return Err(self.changed("is gone")),
             Err(e) => return Err((status::IO, format!("cannot read '{}': {e}", f.entry.path))),
         };
+        if !self.may.as_ref().map_or(Ok(true), |may| may(&file)).map_err(|why| (status::DECLINED, why.to_string()))? {
+            return Err((status::NO_ACCESS, format!("'{}' is not where it was", f.entry.path)));
+        }
         if !file.metadata().is_ok_and(|m| m.len() == f.entry.size && self.same_time(&m)) {
             return Err(self.changed("changed"));
         }
@@ -1399,6 +1494,28 @@ pub type SendFn = Arc<dyn Fn(&FileMsg, bool) -> io::Result<()> + Send + Sync>;
 /// Whether this computer is locked, so that nobody may take what was copied on it.
 pub type LockedFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Whether an open file may be sent, or why nothing may be sent any more.
+pub type MayFn = Arc<dyn Fn(&File) -> Result<bool, &'static str> + Send + Sync>;
+
+/// What goes over because of the file window (§15.4). Host: what the viewer picked. Viewer: what goes into a folder
+/// of the host.
+pub struct Pick {
+    /// Each with the name that it has for the other side: a link's own, not its target's.
+    pub items: Vec<(PathBuf, String)>,
+    /// May what is in this folder be sent? Asked for each one on the way.
+    pub enter: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+    /// Asked for each file once it is open.
+    pub may: MayFn,
+    /// Told right before the offer: a status, what to say, and the id of the transfer. Or why there is no offer.
+    pub tell: Box<dyn Fn(u8, String, u32) + Send + Sync>,
+}
+
+/// Opens the folder that an offer goes into, or says why not.
+pub type PutFn = Box<dyn FnOnce() -> Result<Target, Fail> + Send>;
+
+/// Answers to `FilesPut` that wait for their offer. A sender runs one transfer at a time.
+const PUTS_MAX: usize = 4;
+
 /// What a transfer that ended because of `LockedFn` says on this computer.
 pub const KEPT: &str = "This computer is locked, so the copied files weren\u{2019}t sent";
 
@@ -1424,7 +1541,8 @@ pub enum Notice {
     Sent { files: u32, bytes: u64 },
     /// For the audit log, not the user: what was sent or received in `session`, however the
     /// transfer ended and whatever the peer said about it.
-    Audit { session: Option<String>, sent: bool, what: Transferred },
+    /// `dir`: where files that arrived are now, as the user finds them.
+    Audit { session: Option<String>, sent: bool, what: Transferred, dir: Option<PathBuf> },
     /// A transfer started (incoming = from the peer).
     Started { incoming: bool, files: u32, bytes: u64 },
     Failed(String),
@@ -1510,6 +1628,7 @@ struct Given {
     /// The other side asked for them (`send_copied`).
     locked: Option<LockedFn>,
     held: Held,
+    pick: Option<Pick>,
 }
 
 struct Fetching {
@@ -1589,6 +1708,8 @@ struct Shared {
     kept: Kept,
     /// Whether this computer is locked now, for kept transfers of what was copied here.
     locked: Mutex<Option<LockedFn>>,
+    /// Transfers that are about to be offered, and where they go.
+    puts: Mutex<VecDeque<(u32, PutFn)>>,
 }
 
 impl Shared {
@@ -1694,6 +1815,7 @@ impl Service {
             pending_offers: AtomicU32::new(0),
             kept,
             locked: Mutex::new(None),
+            puts: Mutex::new(VecDeque::new()),
         });
         {
             let sh = sh.clone();
@@ -1764,6 +1886,7 @@ impl Service {
             self.sh.cv.notify_all();
             (had, who)
         };
+        self.sh.puts.lock().unwrap().clear();
         let _ = self.sh.inc_tx.lock().unwrap().send(IncJob::Abort { notify: false });
         // A viewer has one host at a time. A host's other viewers may still come back.
         let kept = match (&who, host_role) {
@@ -1799,6 +1922,7 @@ impl Service {
             self.sh.cv.notify_all();
             had
         };
+        self.sh.puts.lock().unwrap().clear();
         let _ = self.sh.inc_tx.lock().unwrap().send(IncJob::Lost);
         if had {
             (self.sh.notify)(Notice::Paused);
@@ -1836,7 +1960,7 @@ impl Service {
     /// Queue files/folders to send to the peer. Somebody at this computer chose them, so they are sent
     /// even if it is locked meanwhile.
     pub fn send_paths(&self, paths: Vec<PathBuf>) {
-        self.send(Given { paths, locked: None, held: None }, None);
+        self.send(Given { paths, locked: None, held: None, pick: None }, None);
     }
 
     /// Files are about to be fetched from another program, to be sent to the computer that is connected now.
@@ -1859,7 +1983,7 @@ impl Service {
         drop(st);
         match got {
             Ok((paths, _)) if paths.is_empty() => (self.sh.notify)(Notice::Failed("Nothing to send".into())),
-            Ok((paths, folder)) => self.send(Given { paths, locked: None, held: Some(Arc::new(folder)) }, Some(f)),
+            Ok((paths, folder)) => self.send(Given { paths, locked: None, held: Some(Arc::new(folder)), pick: None }, Some(f)),
             Err(why) => (self.sh.notify)(Notice::Failed(format!("Files not sent: {why}"))),
         }
     }
@@ -1867,30 +1991,48 @@ impl Service {
     /// Queue what was copied here, because the peer asked for it (§6.2). While this computer is locked,
     /// no further file of it is started.
     pub fn send_copied(&self, paths: Vec<PathBuf>, locked: LockedFn) {
-        self.send(Given { paths, locked: Some(locked), held: None }, None);
+        self.send(Given { paths, locked: Some(locked), held: None, pick: None }, None);
+    }
+
+    /// Queue what was picked in the file window. While `locked` says so, no further file of it is started.
+    pub fn send_picked(&self, pick: Pick, locked: Option<LockedFn>) {
+        self.send(Given { paths: Vec::new(), locked, held: None, pick: Some(pick) }, None);
+    }
+
+    /// The offer `id`, which comes next, goes into the folder that `open` opens, and nowhere if it doesn't.
+    pub fn put(&self, id: u32, open: PutFn) {
+        let mut p = self.sh.puts.lock().unwrap();
+        p.retain(|(i, _)| *i != id);
+        if p.len() == PUTS_MAX {
+            p.pop_front();
+        }
+        p.push_back((id, open));
     }
 
     /// `only`: to the computer these files were fetched for.
     fn send(&self, given: Given, only: Option<Fetching>) {
-        if given.paths.is_empty() {
+        if given.paths.is_empty() && given.pick.is_none() {
             return;
         }
         let msg = {
             let mut st = self.sh.st.lock().unwrap();
             let same = |p: &&Peer| only.as_ref().is_none_or(|f| f.gen == st.gen || f.who.is_some() && f.who == p.who);
-            match st.peer.as_ref().filter(same).map(|p| p.caps) {
+            let why = match st.peer.as_ref().filter(same).map(|p| p.caps) {
                 None => Some("Not connected — files not sent".to_string()),
                 Some(None) | Some(Some((0, _))) => Some(format!("This {} doesn't support file transfer", self.sh.peer)),
                 Some(Some((f, _))) if f & FILE_CAPS_RECEIVE == 0 => Some(format!("This {} doesn't accept files", self.sh.peer)),
-                Some(_) => {
-                    st.queue.push_back(Work::Send(given));
-                    self.sh.cv.notify_all();
-                    None
-                }
-            }
+                Some(_) => None,
+            };
+            let Some(why) = why else {
+                st.queue.push_back(Work::Send(given));
+                self.sh.cv.notify_all();
+                return;
+            };
+            why
         };
-        if let Some(m) = msg {
-            (self.sh.notify)(Notice::Failed(m));
+        match given.pick {
+            Some(p) => (p.tell)(status::DECLINED, msg, 0),
+            None => (self.sh.notify)(Notice::Failed(msg)),
         }
     }
 
@@ -2162,21 +2304,37 @@ fn out_worker(sh: &Arc<Shared>) {
 
 /// Sends them as a new transfer.
 fn send_new(sh: &Arc<Shared>, line: Line, given: Given, peer_limits: Limits) {
-    let Given { paths, locked, held } = &given;
+    let Given { paths, locked, held, pick } = &given;
     let limits = sh.cfg.lock().unwrap().limits.min(peer_limits);
-    let c = match collect(paths, &limits) {
-        Ok(c) => c,
-        Err((_, why)) => return (sh.notify)(Notice::Failed(format!("Files not sent: {why}"))),
+    // The one who picked the files is told, not the one at this computer.
+    let failed = |s: u8, why: String, note: String| match pick {
+        Some(p) => (p.tell)(s, why, 0),
+        None => (sh.notify)(Notice::Failed(note)),
     };
-    if !c.skipped.is_empty() {
-        eprintln!("files: skipped {} (links or special files)", count_files(c.skipped.len() as u32));
+    let c = match pick {
+        Some(p) => collect_from(p.items.iter().map(|(p, n)| (p, Some(n))), &limits, &p.enter),
+        None => collect(paths, &limits),
+    };
+    let c = match c {
+        Ok(c) => c,
+        Err((s, why)) => return failed(s, why.clone(), format!("Files not sent: {why}")),
+    };
+    let skipped = c.skipped.len() as u32;
+    if skipped > 0 {
+        eprintln!("files: skipped {} (links or special files)", count_files(skipped));
+    }
+    if skipped > 0 && pick.is_none() {
         (sh.notify)(Notice::Info(format!("Skipped {} (links or special files): {}", count_files(c.skipped.len() as u32), c.skipped.join(", "))));
     }
     if c.files.is_empty() {
-        return (sh.notify)(Notice::Failed("Nothing to send (only empty folders or links)".into()));
+        let why = "Nothing to send (only empty folders or links)";
+        return failed(status::NOTHING, why.into(), why.into());
     }
     // It may have waited for another transfer. The names stay here too.
     if locked.as_ref().is_some_and(|l| l()) {
+        if pick.is_some() {
+            return failed(status::LATER, LOCKED.into(), String::new());
+        }
         let _ = (line.send)(&FileMsg::PullResult { status: status::DECLINED, detail: LOCKED.into() }, false);
         return (sh.notify)(Notice::Failed(KEPT.into()));
     }
@@ -2189,10 +2347,15 @@ fn send_new(sh: &Arc<Shared>, line: Line, given: Given, peer_limits: Limits) {
         st.next_id = if id >= FILE_HOST_FETCH_ID_BIT - 1 { 1 } else { id + 1 };
         id
     };
-    let og = Outgoing { _held: held.clone(), ..Outgoing::new(id, c) };
+    let og = Outgoing { _held: held.clone(), may: pick.as_ref().map(|p| p.may.clone()), ..Outgoing::new(id, c) };
+    if let Some(p) = pick {
+        let left_out = if skipped > 0 { format!("{} left out (links, special files, or not available)", count_files(skipped)) } else { String::new() };
+        (p.tell)(status::OK, left_out, id);
+    }
     eprintln!("files: offering {} ({}) as transfer {id:#x}", count_files(og.file_count()), human_bytes(og.total));
     let (gen, who, copied) = (line.gen, line.who.clone(), locked.is_some());
-    if !run(sh, line, og, copied, locked.clone(), Begin::Offer, None) {
+    // The numbers of the file window were that connection's.
+    if !run(sh, line, og, copied, locked.clone(), Begin::Offer, None) && given.pick.is_none() {
         sh.requeue(gen, who, given);
     }
 }
@@ -2278,7 +2441,7 @@ fn run(sh: &Arc<Shared>, line: Line, mut og: Outgoing, copied: bool, locked: Opt
 fn report_sent(sh: &Shared, session: &Option<String>, og: &mut Outgoing) {
     if !std::mem::replace(&mut og.reported, true) {
         for what in og.transferred() {
-            (sh.notify)(Notice::Audit { session: session.clone(), sent: true, what });
+            (sh.notify)(Notice::Audit { session: session.clone(), sent: true, what, dir: None });
         }
     }
 }
@@ -2459,6 +2622,10 @@ fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<IncJob>) {
             IncJob::Offer { gen, id, total, files } => {
                 // Decrements when this job is done (any path out of this arm).
                 let _pending = PendingOffer(&sh.pending_offers);
+                let put = {
+                    let mut p = sh.puts.lock().unwrap();
+                    p.iter().position(|(i, _)| *i == id).and_then(|at| p.remove(at)).map(|(_, open)| open)
+                };
                 let Some(send) = peer_send(gen) else { continue };
                 let cfg = sh.cfg.lock().unwrap().clone();
                 let n = files.len() as u32;
@@ -2495,13 +2662,22 @@ fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<IncJob>) {
                         continue;
                     }
                 };
-                if let Err((s, why)) = check_room(&cfg.download_dir, total, files.len(), &free_space) {
+                let target = match put.map(|open| open()).transpose() {
+                    Ok(t) => t,
+                    Err((s, why)) => {
+                        answer(s, why);
+                        continue;
+                    }
+                };
+                let dir = target.as_ref().map_or(&cfg.download_dir, |t| &t.dir).clone();
+                if let Err((s, why)) = check_room(&dir, total, files.len(), &free_space) {
                     answer(s, why.clone());
                     (sh.notify)(Notice::Failed(format!("Cannot receive files: {why}")));
                     continue;
                 }
-                match Incoming::new(id, &cfg.download_dir, files, rel, cfg.mark) {
-                    Ok(inc) => {
+                match Incoming::new(id, &dir, files, rel, cfg.mark) {
+                    Ok(mut inc) => {
+                        inc.target = target;
                         answer(status::OK, String::new());
                         (session, who) = (peer_session(), from);
                         set_progress(Some(Progress { incoming: true, files: n, done: 0, total }), id);
@@ -2640,7 +2816,7 @@ fn go_on(sh: &Shared, inc: &Incoming, set_progress: &dyn Fn(Option<Progress>, u3
 fn end_incoming(sh: &Shared, cur: &mut Option<(u64, Incoming)>, session: &Option<String>) -> Option<Incoming> {
     let (_, mut inc) = cur.take()?;
     if let Some(what) = inc.transferred() {
-        (sh.notify)(Notice::Audit { session: session.clone(), sent: false, what });
+        (sh.notify)(Notice::Audit { session: session.clone(), sent: false, what, dir: Some(inc.shown().0) });
     }
     Some(inc)
 }
@@ -2679,7 +2855,8 @@ fn after_step(
                 send(FileMsg::Done { id, files: inc.file_count() });
                 let inc = end_incoming(sh, cur, session).unwrap();
                 set_progress(None, 0);
-                (sh.notify)(Notice::Received { files: inc.file_count(), bytes: inc.total(), dir: inc.root().to_path_buf(), items: inc.saved.clone() });
+                let (dir, items) = inc.shown();
+                (sh.notify)(Notice::Received { files: inc.file_count(), bytes: inc.total(), dir, items });
             } else if peer.is_some() {
                 set_progress(Some(Progress { incoming: true, files: inc.file_count(), done: inc.received(), total: inc.total() }), id);
             }
@@ -2969,7 +3146,7 @@ pub(crate) mod tests {
         assert!(last == root.join("Photos (2)/X.JPG") || last == root.join("Photos (2)/X (2).JPG"), "{last:?}");
         assert_eq!(inc.saved, vec![root.join("a (2).txt"), root.join("Photos (2)")]);
         // No temp files left.
-        let parts = walk_names(&root).into_iter().filter(|n| n.ends_with(".part")).count();
+        let parts = walk_names(&root).into_iter().filter(|n| n.ends_with(PART_SUFFIX)).count();
         assert_eq!(parts, 0);
         fs::remove_dir_all(&root).unwrap();
     }
@@ -3032,6 +3209,31 @@ pub(crate) mod tests {
         }
         assert_eq!(fs::read(&received).unwrap(), b"a received file", "nothing outside the staging folder is removed");
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"abcd");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_folder_that_others_can_change_is_not_used() {
+        let (me, other, group) = (1000, 1001, 100);
+        let ok = |staging, root| staging_is_safe(me, staging, root);
+        assert!(ok((me, group, 0o700), (0, 0, 0o1777)), "the user's own, also in /tmp");
+        assert!(!ok((other, group, 0o700), (0, 0, 0o1777)), "somebody else's in /tmp");
+        assert!(!ok((other, group, 0o777), (0, 0, 0o777)), "somebody else's in a folder open to all");
+        assert!(!ok((me, group, 0o770), (me, group, 0o700)), "the group could change it");
+        assert!(!ok((0, 0, 0o1777), (0, 0, 0o1777)));
+        // Drives without permissions: everything looks like the drive's own folder.
+        assert!(ok((0, 0, 0o777), (0, 0, 0o777)));
+        assert!(ok((me, group, 0o775), (me, group, 0o775)));
+
+        // One left open by an umask is closed before it is used.
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir("staging-open");
+        let d = root.join(STAGING_DIR);
+        fs::create_dir(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(ensure_staging(&root).unwrap(), d);
+        assert_eq!(fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -3209,13 +3411,10 @@ pub(crate) mod tests {
         assert_eq!(space_needed(0, 0), 64 << 20);
         assert_eq!(space_needed(1000, 2), 1000 + (64 << 20) + 8192);
         assert_eq!(space_needed(u64::MAX, 10_000), u64::MAX);
-        #[cfg(windows)]
-        {
-            let free = free_space(&std::env::temp_dir().join("glide-does-not-exist/sub")).expect("free space of the temp volume");
-            assert!(free > 0);
-        }
-        #[cfg(not(windows))]
-        assert_eq!(free_space(&std::env::temp_dir()), None);
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(free_space(&std::env::temp_dir().join("glide-does-not-exist/sub")).is_some(), "free space of the temp volume");
+        #[cfg(target_os = "linux")]
+        assert_eq!(free_space(Path::new("/proc")), None, "it has no size");
     }
 
     /// Paths past MAX_PATH (260) save like any other (the rename uses the `\\?\` form).
@@ -3311,7 +3510,7 @@ pub(crate) mod tests {
     }
 
     /// Two services back to back (viewer role ↔ host role) through the real wire encoding.
-    fn pair(a_dir: &Path, b_dir: &Path) -> (Service, Service, mpsc::Receiver<Notice>, mpsc::Receiver<Notice>) {
+    pub(crate) fn pair(a_dir: &Path, b_dir: &Path) -> (Service, Service, mpsc::Receiver<Notice>, mpsc::Receiver<Notice>) {
         let (atx, arx) = mpsc::channel();
         let (btx, brx) = mpsc::channel();
         let atx = Mutex::new(atx);
@@ -3359,7 +3558,7 @@ pub(crate) mod tests {
         (a, b, arx, brx)
     }
 
-    fn wait_for(rx: &mpsc::Receiver<Notice>, f: impl Fn(&Notice) -> bool) -> Notice {
+    pub(crate) fn wait_for(rx: &mpsc::Receiver<Notice>, f: impl Fn(&Notice) -> bool) -> Notice {
         let end = Instant::now() + Duration::from_secs(20);
         loop {
             let n = rx.recv_timeout(end.saturating_duration_since(Instant::now())).expect("notice timeout");
@@ -3371,7 +3570,7 @@ pub(crate) mod tests {
 
     /// Polls `cond` until it holds, failing after a generous deadline (cleanup runs on the
     /// engine's threads, after the notice that triggered it).
-    fn eventually(what: &str, cond: impl Fn() -> bool) {
+    pub(crate) fn eventually(what: &str, cond: impl Fn() -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
         while !cond() {
             assert!(Instant::now() < end, "timed out waiting for: {what}");
@@ -3379,7 +3578,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn pseudo_random(n: usize, seed: u32) -> Vec<u8> {
+    pub(crate) fn pseudo_random(n: usize, seed: u32) -> Vec<u8> {
         let mut x = seed;
         (0..n)
             .map(|_| {
@@ -3436,6 +3635,40 @@ pub(crate) mod tests {
                 assert!(Instant::now() < end, "the host doesn't go on");
             }
         }
+    }
+
+    #[test]
+    fn files_that_arrived_are_told_when_the_rest_is_cancelled() {
+        let base = tmpdir("cancel-after-one");
+        let (src, dir) = (base.join("src"), base.join("in"));
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"first").unwrap();
+        fs::write(src.join("b.txt"), b"second").unwrap();
+        let t = ByHand::new(&dir);
+        t.viewer.send_paths(vec![src.join("a.txt"), src.join("b.txt")]);
+        loop {
+            let m = t.from_viewer.recv_timeout(Duration::from_secs(10)).unwrap();
+            let first = matches!(m, FileMsg::End { index: 0, .. });
+            t.host.on_message(m);
+            if first {
+                break;
+            }
+            while let Ok(m) = t.from_host.recv_timeout(Duration::from_millis(20)) {
+                t.viewer.on_message(m);
+            }
+        }
+        assert!(t.viewer.cancel_all());
+        while let Ok(m) = t.from_viewer.recv_timeout(Duration::from_millis(300)) {
+            if matches!(m, FileMsg::Cancel { .. }) {
+                t.host.on_message(m);
+            }
+        }
+        let n = wait_for(&t.host_says, |n| matches!(n, Notice::Audit { .. } | Notice::Received { .. }));
+        let what = Transferred { files: 1, bytes: 5, names: vec!["a.txt".into()], partial: false };
+        assert_eq!(n, Notice::Audit { session: None, sent: false, what, dir: Some(dir.clone()) });
+        wait_for(&t.host_says, |n| matches!(n, Notice::Failed(_)));
+        assert!(fs::read(dir.join("a.txt")).unwrap() == b"first" && !dir.join("b.txt").exists());
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
@@ -3523,7 +3756,7 @@ pub(crate) mod tests {
         assert_eq!(fs::read(b_dir.join("Album/big.bin")).unwrap(), big);
         assert_eq!(fs::read(b_dir.join("Album/nested/small.txt")).unwrap(), b"small");
         assert_eq!(fs::read(b_dir.join("Album/empty.dat")).unwrap(), b"");
-        let Notice::Audit { session, sent, what } = wait_for(&arx, |n| matches!(n, Notice::Audit { .. })) else { unreachable!() };
+        let Notice::Audit { session, sent, what, .. } = wait_for(&arx, |n| matches!(n, Notice::Audit { .. })) else { unreachable!() };
         assert_eq!((session.as_deref(), sent), (Some("ses_a"), true));
         let names = vec!["Album".to_string(), "single.txt".to_string()];
         assert_eq!(what, Transferred { files: 4, bytes: big.len() as u64 + 5 + 3, names, partial: false }, "the transfer's own top-level names");
@@ -3748,7 +3981,7 @@ pub(crate) mod tests {
             let full = 3000 + if all { 0 } else { FILE_SEND_WINDOW - FILE_CHUNK_MAX as u64 };
             eventually("what the window allows is sent", || sent.load(Ordering::SeqCst) >= full);
             let whole = Transferred { files: 2, bytes: 3000, names: vec!["Set".into()], partial: false };
-            let audit = |what| Notice::Audit { session: Some("ses_1".into()), sent: true, what };
+            let audit = |what| Notice::Audit { session: Some("ses_1".into()), sent: true, what, dir: None };
             if all {
                 // Reported as soon as it is out, not when the peer gets round to confirming it.
                 assert_eq!(wait_for(&rx, |n| matches!(n, Notice::Audit { .. })), audit(whole.clone()));
@@ -3805,7 +4038,7 @@ pub(crate) mod tests {
                 a.disconnected();
             }
             let what = Transferred { files: 2, bytes: 5, names: vec!["one.txt".into(), "Dir".into()], partial: false };
-            assert_eq!(wait_for(&rx, |n| matches!(n, Notice::Audit { .. })), Notice::Audit { session: Some("ses_1".into()), sent: false, what });
+            assert_eq!(wait_for(&rx, |n| matches!(n, Notice::Audit { .. })), Notice::Audit { session: Some("ses_1".into()), sent: false, what, dir: Some(base.clone()) });
             a.settle(Duration::from_secs(20));
             assert!(!a.busy() && !rx.try_iter().any(|n| matches!(n, Notice::Audit { .. } | Notice::Received { .. })));
             fs::remove_dir_all(&base).unwrap();
