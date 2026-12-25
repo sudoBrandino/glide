@@ -375,11 +375,11 @@ final class WalkThrough: XCTestCase {
             shot("list-two")
             let tile = app.buttons.matching(NSPredicate(format: "label == '127.0.0.1'")).firstMatch
             tile.press(forDuration: 1.2)
-            if !app.buttons["Remove…"].waitForExistence(timeout: 3), app.buttons["Back to Computers"].exists {
-                // A very busy simulator took the long press for a tap once, and it connected.
-                print("SECOND PRESS NEEDED: a long press on a computer connected")
-                try tap(app.buttons["Back to Computers"], "Back to Computers")
-                pause(1)
+            if !app.buttons["Remove…"].waitForExistence(timeout: 3) {
+                // The menu may not come while the simulator is very busy, but then nothing else happens either.
+                XCTAssertFalse(app.buttons["Back to Computers"].exists, "a long press doesn't connect")
+                print("SECOND PRESS NEEDED: a long press on a computer opened no menu")
+                if app.buttons["Back to Computers"].exists { try tap(app.buttons["Back to Computers"], "Back to Computers"); pause(1) }
                 tile.press(forDuration: 2.5)
             }
             pause(1)

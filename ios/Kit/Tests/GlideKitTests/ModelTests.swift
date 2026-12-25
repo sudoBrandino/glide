@@ -698,6 +698,21 @@ final class ComputerTests: XCTestCase {
         XCTAssertTrue(both.contains("Type these digits") && both.contains("shows the same"))
     }
 
+    func testALongPressIsNoTap() {
+        var p = PressLength()
+        XCTAssertTrue(p.isTap(at: 5), "VoiceOver presses nothing")
+        p.press(true, at: 10)
+        XCTAssertTrue(p.isTap(at: 10.2))
+        XCTAssertFalse(p.isTap(at: 11.2), "the button acts before it says that it was let go")
+        p.press(false, at: 11.2)
+        XCTAssertFalse(p.isTap(at: 11.3), "or after it")
+        p.forget()
+        XCTAssertTrue(p.isTap(at: 20), "the next one starts anew")
+        p.press(true, at: 30)
+        p.forget()
+        XCTAssertFalse(p.isTap(at: 31.5), "pressed again before the last one was forgotten")
+    }
+
     func testThePageSaysTheLikelyCause() {
         let w = DeviceWords(device: "iPhone"), target = ViewerTarget(host: "10.0.0.5", port: 7420)
         var s = LinkState()
