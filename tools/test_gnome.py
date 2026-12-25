@@ -10,7 +10,7 @@ Runs everything in a session of its own: nothing of yours is touched. Needs gnom
 pipewire, wireplumber, wl-clipboard, python3-gi and python3-cryptography, and must not run as root in
 a real session. The logs stay in the folder it prints when something fails.
 """
-import json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, wave
+import glob, json, os, re, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time, traceback, wave
 
 import gi  # noqa: F401
 from gi.repository import Gio, GLib
@@ -72,7 +72,7 @@ class Desktop:
     """GNOME Shell with one virtual display, in a session of its own."""
 
     def __init__(self, dir):
-        self.dir, self.all, self.awake = dir, [], {}
+        self.dir, self.all, self.awake, self.shares, self.casts = dir, [], {}, True, []
         run = f"{dir}/run"
         for d in (run, f"{dir}/home"):
             os.mkdir(d, 0o700)
@@ -81,7 +81,12 @@ class Desktop:
             "XDG_CURRENT_DESKTOP": "GNOME", "GSETTINGS_BACKEND": "memory", "LIBGL_ALWAYS_SOFTWARE": "1",
             "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={run}/system", "DBUS_SESSION_BUS_ADDRESS": f"unix:path={run}/bus",
             "WAYLAND_DISPLAY": "wayland-glide", "GLIDE_CONFIG_DIR": f"{dir}/host"}
-        services = "<standard_session_servicedirs/>"
+        # What the computer has installed starts when it is asked for, but not its portal: `be_portal` is one.
+        os.mkdir(f"{dir}/services")
+        for f in glob.glob("/usr/share/dbus-1/services/*.service"):
+            if not re.match(r"org\.freedesktop\.(impl\.)?portal\.", os.path.basename(f)):
+                os.symlink(f, f"{dir}/services/{os.path.basename(f)}")
+        services = f"<servicedir>{dir}/services</servicedir>"
         for kind, name, more in (("system", "system", ""), ("session", "bus", services)):
             with open(f"{dir}/{name}.conf", "w") as f:
                 f.write(BUS % (kind, f"{run}/{name}", more))
@@ -152,6 +157,7 @@ class Desktop:
     def sharing(self, on):
         """What GNOME does when it locks or goes blank: it ends all remote control and allows none.
         (Its lock screen itself needs a login manager.)"""
+        self.shares = on
         self.eval(f"global.backend.get_remote_access_controller().{'uninhibit' if on else 'inhibit'}_remote_access()")
         if on:
             self.keyboard()  # it went too
@@ -159,6 +165,15 @@ class Desktop:
     def own(self, name):
         r = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", GLib.Variant("(su)", (name, 4)))
         assert r[0] == 1, f"{name} is taken"
+
+    def no_portal(self):
+        """`be_portal` is over."""
+        self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReleaseName", GLib.Variant("(s)", (PORTAL,)))
+        while self.casts:
+            try:
+                self.call("org.gnome.Mutter.ScreenCast", self.casts.pop(), "org.gnome.Mutter.ScreenCast.Session", "Stop")
+            except GLib.Error:
+                pass  # GNOME ended it before
 
     def rotate(self, transform):
         """Turns the display, as GNOME's settings do."""
@@ -225,6 +240,7 @@ class Desktop:
             stream = self.call(cast, s, f"{cast}.Session", "RecordMonitor", GLib.Variant("(sa{sv})", ("", {"cursor-mode": GLib.Variant("u", 2)})))[0]
             self.bus.signal_subscribe(cast, f"{cast}.Stream", "PipeWireStreamAdded", stream, None, Gio.DBusSignalFlags.NONE, lambda *a: node.append(a[-1].unpack()[0]))
             self.call(cast, s, f"{cast}.Session", "Start")
+            self.casts.append(s)
             return wait("a stream", lambda: node)[0]
 
         self.told, self.asked, count = [], None, [0]
@@ -296,7 +312,7 @@ class Tests:
         with socket.socket() as s, socket.socket() as t:
             s.bind(("127.0.0.1", 0)), t.bind(("127.0.0.1", 0))
             self.port, self.mock_port = s.getsockname()[1], t.getsockname()[1]
-        self.key = f"{desktop.dir}/viewer.key"
+        self.key, self.own = f"{desktop.dir}/viewer.key", len(desktop.all)
         self.host()
 
     def host(self, env=None):
@@ -327,6 +343,19 @@ class Tests:
     def end(self, p):
         p.kill()
         p.wait()
+
+    def again(self):
+        """After a failed test: ends what it left, so that the next one begins like the first."""
+        for p in self.d.all[self.own:]:
+            if p.poll() is None:
+                self.end(p)
+        if self.stopped():
+            os.remove(f"{self.d.dir}/host/stopped")
+        self.d.no_portal()
+        self.d.rotate(0)
+        self.d.lock(False)
+        self.d.sharing(True) if not self.d.shares else self.d.keyboard()
+        self.host()
 
     def refused(self):
         """A viewer that tries now is told that the computer is paused."""
@@ -491,7 +520,7 @@ class Tests:
             wait("the question", lambda: self.d.asked)
             self.d.answer()
             wait("what was allowed", lambda: self.d.log("host").count("allowed at this computer: to watch and control") > 1)
-            self.d.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReleaseName", GLib.Variant("(s)", (PORTAL,)))
+            self.d.no_portal()
             wait("the end of what was allowed", lambda: "allowed at this computer: nothing" in self.d.log("host").split("to watch and control")[-1])
             assert not self.stopped(), "nobody stopped it"
             self.end(p)
@@ -733,12 +762,14 @@ def main():
                 t.overview(False)  # no window has the keyboard there
                 getattr(t, name)()
                 r = "ok"
-            except (AssertionError, GLib.Error) as e:
+            except Exception as e:
                 failed.append(name)
-                r = f"FAILED: {e}"
+                r = f"FAILED: {e}" if isinstance(e, (AssertionError, GLib.Error)) else f"FAILED: {traceback.format_exc()}"
             print(f"{name}: {r} ({time.monotonic() - start:.0f} s)", flush=True)
-    except AssertionError as e:
-        failed.append("setup")
+            if r != "ok":
+                t.again()
+    except (AssertionError, GLib.Error) as e:
+        failed.append("the desktop")
         print("FAILED:", e)
     finally:
         d.stop()
