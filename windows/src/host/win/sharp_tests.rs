@@ -246,6 +246,19 @@ const TURNS: [(DXGI_MODE_ROTATION, [usize; 4]); 4] = [
     (DXGI_MODE_ROTATION_ROTATE270, [1, 3, 0, 2]),
 ];
 
+#[test]
+fn a_graphics_card_turns_the_picture_upright() {
+    let Some(dev) = device(NVIDIA) else { return eprintln!("no NVIDIA card: skipped") };
+    for (by, want) in TURNS {
+        let got = turned(&dev, by, (320, 160), |src| {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { src.GetDesc(&mut d) };
+            Converter::new(&dev.device, &dev.context, d.Width, d.Height, 320, 160, by, Target::Nv12).unwrap().convert(src).unwrap()
+        });
+        assert_eq!(got, want.map(Some), "{by:?}");
+    }
+}
+
 /// Every Windows has the adapter that draws in software: the whole way of a picture on a PC without a graphics card.
 #[test]
 fn a_pc_without_a_graphics_card_has_a_picture() {
