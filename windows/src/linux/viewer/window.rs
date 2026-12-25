@@ -16,7 +16,7 @@ use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use wayland_client::globals::{registry_queue_init, BindError, GlobalList, GlobalListContents};
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
@@ -28,6 +28,7 @@ use wayland_protocols::wp::idle_inhibit::zv1::client::{zwp_idle_inhibit_manager_
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1};
 use wayland_protocols::wp::presentation_time::client::wp_presentation;
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 use wayland_protocols::xdg::decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use xkbcommon::xkb;
@@ -40,6 +41,9 @@ const FIRST_SIZE: (i32, i32) = (1280, 800);
 const OPEN_LIMIT: Duration = Duration::from_secs(5);
 /// How long a new window waits to hear its scale, which some desktops never tell.
 const SCALE_LIMIT: Duration = Duration::from_millis(300);
+
+/// How long the desktop may think about bringing a window to the front.
+const TOKEN_LIMIT: Duration = Duration::from_millis(300);
 
 /// What dragged files are offered as.
 const FILE_LIST: &str = "text/uri-list";
@@ -164,6 +168,27 @@ impl Dropped {
     }
 }
 
+/// A display of this computer.
+struct Monitor {
+    proxy: wl_output::WlOutput,
+    name: String,
+    mode: (i32, i32),
+    /// mHz
+    refresh: i32,
+    /// By a quarter.
+    turned: bool,
+}
+
+impl Monitor {
+    fn new(proxy: wl_output::WlOutput) -> Monitor {
+        Monitor { proxy, name: String::new(), mode: (0, 0), refresh: 0, turned: false }
+    }
+
+    fn pixels(&self) -> (i32, i32) {
+        if self.turned { (self.mode.1, self.mode.0) } else { self.mode }
+    }
+}
+
 pub(super) struct State {
     /// Something dragged is over the window.
     dragged: Option<wl_data_offer::WlDataOffer>,
@@ -193,7 +218,11 @@ pub(super) struct State {
     look_lost: bool,
     scroll: Scroll,
     xkb: Option<xkb::State>,
-    outputs: Vec<Shown>,
+    outputs: Vec<Monitor>,
+    /// Of the last key or button, and what the desktop gave for it: with that another window may come to
+    /// the front.
+    serial: u32,
+    token: Option<String>,
     on_output: Option<wl_output::WlOutput>,
 }
 
@@ -214,7 +243,9 @@ pub struct Window {
     menu: Kept,
     question: Kept,
     /// Shown as long as the window.
-    _black: ShmBuffer,
+    black: ShmBuffer,
+    title: String,
+    activation: Option<xdg_activation_v1::XdgActivationV1>,
     /// The desktop has a place for minimized windows.
     minimizes: bool,
 }
@@ -273,8 +304,7 @@ impl Window {
 
         let xdg = shell.get_xdg_surface(&surface, &qh, ());
         let toplevel = xdg.get_toplevel(&qh, ());
-        toplevel.set_app_id(APP_ID.into());
-        toplevel.set_title(title.into());
+        name(&toplevel, title);
         let decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
         let frame = match &decorations {
             Some(d) => {
@@ -286,7 +316,7 @@ impl Window {
                 Some(Frame::new(parts, crate::ui::theme::DARK, title, &qh)?)
             }
         };
-        toplevel.set_min_size(320, 200 + frame.as_ref().map_or(0, |f| f.height(SCALE_ONE)));
+        set_smallest(&toplevel, frame.as_ref());
         let minimizes = frame.is_some() || globals.contents().with_list(|l| l.iter().any(|g| g.interface.starts_with("org_kde_")));
         let fractional: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
         if let Some(f) = &fractional {
@@ -324,6 +354,8 @@ impl Window {
             scroll: Scroll::default(),
             xkb: None,
             outputs: bind_outputs(&globals, &qh),
+            serial: 0,
+            token: None,
             on_output: None,
         };
         // The first commit asks for the size; only after the answer the window may have a picture.
@@ -331,9 +363,7 @@ impl Window {
         wl::wait_until(&mut q, &mut st, OPEN_LIMIT, "a new window", |s| s.shown)?;
         let mut black = ShmBuffer::new(&shm, &qh, 1, 1, wl_shm::Format::Xrgb8888)?;
         black.pixels_mut().fill(0);
-        surface.attach(Some(&black.buffer), 0, 0);
-        surface.damage_buffer(0, 0, 1, 1);
-        surface.commit();
+        cover(&surface, &black);
         let _ = wl::wait_until(&mut q, &mut st, SCALE_LIMIT, "its scale", |s| s.scaled);
         let presentation = globals.bind(&qh, 1..=1, ()).ok();
         let inhibit = globals.bind(&qh, 1..=1, ()).ok();
@@ -341,7 +371,7 @@ impl Window {
         if let Ok(m) = globals.bind::<zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1, _, _>(&qh, 1..=1, ()) {
             m.create_inhibitor(&surface, &qh, ());
         }
-        Ok(Window { q, st, shm, presentation, toplevel, surface, seat, inhibit, inhibitor: None, cursor_surface, cursor_view, cursor_pictures: [None, None], menu: [None, None], question: [None, None], _black: black, minimizes })
+        Ok(Window { q, st, shm, presentation, toplevel, surface, seat, inhibit, inhibitor: None, cursor_surface, cursor_view, cursor_pictures: [None, None], menu: [None, None], question: [None, None], black, title: title.into(), minimizes, activation: globals.bind(&qh, 1..=1, ()).ok() })
     }
 
     /// Takes it off the screen. Its connection stays: the thread that draws may still use it.
@@ -355,16 +385,62 @@ impl Window {
         self.st.stage.clone()
     }
 
-    /// Waits up to `timeout` for something to happen, here or through `wake`, and moves it to `out`.
-    /// Err = the desktop is gone.
-    pub fn wait(&mut self, timeout: Duration, wake: &Wake, out: &mut Vec<Event>) -> Result<(), String> {
-        let end = Instant::now() + timeout;
+    /// Waits up to `timeout` for something to happen in one of the windows, or through `wake`
+    /// (`take_events`). Err = the desktop is gone.
+    pub fn wait<'a>(windows: impl Iterator<Item = &'a mut Window>, timeout: Duration, wake: &Wake) -> Result<(), String> {
+        let mut all: Vec<_> = windows.map(|w| (&mut w.q, &mut w.st)).collect();
         // What is there already comes first: `wake` may have ended the last wait.
-        if self.st.events.is_empty() {
-            wl::wait(&mut self.q, &mut self.st, end.saturating_duration_since(Instant::now()), Some(wake))?;
+        let timeout = if all.iter().all(|(_, st)| st.events.is_empty()) { timeout } else { Duration::ZERO };
+        wl::wait_all(&mut all, timeout, Some(wake))
+    }
+
+    pub fn take_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.st.events)
+    }
+
+    /// Takes the window off the desktop, or puts it there again. It keeps what it shows.
+    pub fn show(&mut self, on: bool) -> Result<(), String> {
+        if !on {
+            self.surface.attach(None, 0, 0);
+            self.surface.commit();
+            (self.st.shown, self.st.full_screen, self.st.entered) = (false, false, None);
+            self.st.events.clear();
+            return Ok(());
         }
-        out.append(&mut self.st.events);
+        // For the desktop it is a new window, which first hears its size.
+        name(&self.toplevel, &self.title);
+        set_smallest(&self.toplevel, self.st.frame.as_ref());
+        self.surface.commit();
+        wl::wait_until(&mut self.q, &mut self.st, OPEN_LIMIT, "a window that is shown again", |s| s.shown)?;
+        cover(&self.surface, &self.black);
         Ok(())
+    }
+
+    /// The desktop's word that another window may come to the front, on behalf of what the user just did
+    /// in this one.
+    pub fn token(&mut self) -> Option<String> {
+        let token = self.activation.as_ref()?.get_activation_token(&self.q.handle(), ());
+        token.set_serial(self.st.serial, &self.seat);
+        token.set_surface(&self.surface);
+        token.commit();
+        self.st.token = None;
+        let _ = wl::wait_until(&mut self.q, &mut self.st, TOKEN_LIMIT, "bringing a window to the front", |s| s.token.is_some());
+        token.destroy();
+        self.st.token.take()
+    }
+
+    /// Comes to the front with it. Some desktops only mark the window.
+    pub fn activate(&self, token: String) {
+        if let Some(a) = &self.activation {
+            a.activate(token, &self.surface);
+            let _ = self.q.flush();
+        }
+    }
+
+    /// The name of the monitor it is on.
+    pub fn monitor(&self) -> Option<&str> {
+        let on = self.st.on_output.as_ref()?;
+        self.st.outputs.iter().find(|m| m.proxy == *on).map(|m| m.name.as_str())
     }
 
     /// Shows a question above everything else, or takes it away.
@@ -398,23 +474,26 @@ impl Window {
     /// How often the display shows a new picture, per second.
     pub fn refresh(&self) -> Option<u32> {
         let on = self.st.on_output.as_ref()?;
-        self.st.outputs.iter().find(|o| o.output == *on).map(|o| (o.mhz + 500) / 1000).and_then(|hz| u32::try_from(hz).ok()).filter(|&hz| hz > 0)
+        self.st.outputs.iter().find(|m| m.proxy == *on).map(|m| (m.refresh + 500) / 1000).and_then(|hz| u32::try_from(hz).ok()).filter(|&hz| hz > 0)
     }
 
     /// The display the window is on: width and height in its pixels, and its scale in percent.
     pub fn screen(&self) -> Option<(u32, u32, u32)> {
         let on = self.st.on_output.as_ref()?;
-        let (w, h) = self.st.outputs.iter().find(|o| o.output == *on)?.pixels();
+        let (w, h) = self.st.outputs.iter().find(|m| m.proxy == *on)?.pixels();
         // In 120ths.
         let scale = self.st.stage.lock().unwrap().scale;
         Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?, (scale * 5 + 3) / 6))
     }
 
     pub fn set_title(&mut self, title: &str) {
-        self.toplevel.set_title(title.into());
-        if let Some(f) = &mut self.st.frame {
-            f.set_text(title);
-            f.refresh(&self.surface, &self.q.handle());
+        if self.title != title {
+            self.title = title.into();
+            self.toplevel.set_title(title.into());
+            if let Some(f) = &mut self.st.frame {
+                f.set_text(title);
+                f.refresh(&self.surface, &self.q.handle());
+            }
         }
     }
 
@@ -427,12 +506,13 @@ impl Window {
         self.toplevel.set_minimized();
     }
 
-    pub fn toggle_full_screen(&self) {
-        if self.st.full_screen {
-            self.toplevel.unset_fullscreen();
-        } else {
-            self.toplevel.set_fullscreen(None);
+    /// On the monitor of that name, or on the one it is on.
+    pub fn set_full_screen(&self, on: bool, monitor: Option<&str>) {
+        if !on {
+            return self.toplevel.unset_fullscreen();
         }
+        let m = monitor.and_then(|name| self.st.outputs.iter().find(|m| m.name == name));
+        self.toplevel.set_fullscreen(m.map(|m| &m.proxy));
     }
 
     /// Asks the desktop to leave its own shortcuts to this window while it has the keyboard. False =
@@ -480,29 +560,35 @@ impl Window {
     }
 }
 
-/// A display.
-struct Shown {
-    output: wl_output::WlOutput,
-    mode: (i32, i32),
-    mhz: i32,
-    /// Turned by a quarter.
-    turned: bool,
+/// What a window tells the desktop before it is shown.
+fn name(toplevel: &xdg_toplevel::XdgToplevel, title: &str) {
+    toplevel.set_app_id(APP_ID.into());
+    toplevel.set_title(title.into());
 }
 
-impl Shown {
-    fn new(output: wl_output::WlOutput) -> Shown {
-        Shown { output, mode: (0, 0), mhz: 0, turned: false }
-    }
+fn set_smallest(toplevel: &xdg_toplevel::XdgToplevel, frame: Option<&Frame>) {
+    toplevel.set_min_size(320, 200 + frame.map_or(0, |f| f.height(SCALE_ONE)));
+}
 
-    fn pixels(&self) -> (i32, i32) {
-        if self.turned { (self.mode.1, self.mode.0) } else { self.mode }
+impl Drop for Window {
+    fn drop(&mut self) {
+        // The clipboard may hold on to the connection for a moment, which would keep the window there.
+        self.toplevel.destroy();
+        let _ = self.q.flush();
     }
 }
 
-fn bind_outputs(globals: &GlobalList, qh: &QueueHandle<State>) -> Vec<Shown> {
+/// Black all over: with that it is on the screen.
+fn cover(surface: &wl_surface::WlSurface, black: &ShmBuffer) {
+    surface.attach(Some(&black.buffer), 0, 0);
+    surface.damage_buffer(0, 0, 1, 1);
+    surface.commit();
+}
+
+fn bind_outputs(globals: &GlobalList, qh: &QueueHandle<State>) -> Vec<Monitor> {
     let list = globals.contents().clone_list();
     let outputs = list.iter().filter(|g| g.interface == wl_output::WlOutput::interface().name);
-    outputs.map(|g| Shown::new(globals.registry().bind(g.name, g.version.min(4), qh, ()))).collect()
+    outputs.map(|g| Monitor::new(globals.registry().bind(g.name, g.version.min(4), qh, ()))).collect()
 }
 
 impl State {
@@ -530,7 +616,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
         match ev {
             // Another display was plugged in.
             wl_registry::Event::Global { name, interface, version } if interface == wl_output::WlOutput::interface().name => {
-                s.outputs.push(Shown::new(r.bind(name, version.min(4), qh, ())));
+                s.outputs.push(Monitor::new(r.bind(name, version.min(4), qh, ())));
             }
             _ => {}
         }
@@ -539,13 +625,12 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 
 impl Dispatch<wl_output::WlOutput, ()> for State {
     fn event(s: &mut Self, o: &wl_output::WlOutput, ev: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        let Some(shown) = s.outputs.iter_mut().find(|x| x.output == *o) else { return };
+        let Some(m) = s.outputs.iter_mut().find(|m| m.proxy == *o) else { return };
         match ev {
-            wl_output::Event::Mode { flags: WEnum::Value(f), width, height, refresh } if f.contains(wl_output::Mode::Current) => {
-                (shown.mode, shown.mhz) = ((width, height), refresh);
-            }
+            wl_output::Event::Mode { flags: WEnum::Value(f), width, height, refresh } if f.contains(wl_output::Mode::Current) => (m.mode, m.refresh) = ((width, height), refresh),
             // The odd ones are the quarter turns.
-            wl_output::Event::Geometry { transform: WEnum::Value(t), .. } => shown.turned = t as u32 % 2 == 1,
+            wl_output::Event::Geometry { transform: WEnum::Value(t), .. } => m.turned = t as u32 % 2 == 1,
+            wl_output::Event::Name { name } => m.name = name,
             _ => {}
         }
     }
@@ -655,7 +740,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             // Keys held at that moment belong to what came before (Super, to get here).
             wl_keyboard::Event::Enter { .. } => s.events.push(Event::Focus(true)),
             wl_keyboard::Event::Leave { .. } => s.events.push(Event::Focus(false)),
-            wl_keyboard::Event::Key { key, state: WEnum::Value(state), .. } => {
+            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(state), .. } => {
+                s.serial = serial;
                 let code = xkb::Keycode::new(key.saturating_add(8));
                 let (sym, repeats) = s.xkb.as_ref().map_or((0, true), |x| (x.key_get_one_sym(code).raw(), x.get_keymap().key_repeats(code)));
                 s.events.push(Event::Key(Key { code: key, sym, repeats }, state != wl_keyboard::KeyState::Released));
@@ -710,7 +796,8 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 s.events.push(Event::Pointer(Some((surface_x, surface_y))));
             }
             // BTN_LEFT, RIGHT, MIDDLE, SIDE, EXTRA.
-            E::Button { button: b @ 0x110..=0x114, state: WEnum::Value(state), .. } => {
+            E::Button { serial, button: b @ 0x110..=0x114, state: WEnum::Value(state), .. } => {
+                s.serial = serial;
                 s.events.push(Event::Button((b - 0x110) as u8, state == ButtonState::Pressed));
             }
             E::AxisSource { axis_source: WEnum::Value(source) } => s.scroll.smooth = matches!(source, AxisSource::Finger | AxisSource::Continuous),
@@ -844,6 +931,15 @@ impl Dispatch<wl_data_offer::WlDataOffer, Offered> for State {
     }
 }
 
+impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for State {
+    fn event(s: &mut Self, _: &xdg_activation_token_v1::XdgActivationTokenV1, ev: xdg_activation_token_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let xdg_activation_token_v1::Event::Done { token } = ev {
+            s.token = Some(token);
+        }
+    }
+}
+
+delegate_noop!(State: xdg_activation_v1::XdgActivationV1);
 delegate_noop!(State: wl_data_device_manager::WlDataDeviceManager);
 delegate_noop!(State: wl_compositor::WlCompositor);
 delegate_noop!(State: wl_subcompositor::WlSubcompositor);

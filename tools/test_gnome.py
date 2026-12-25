@@ -69,7 +69,7 @@ def wait(what, check, limit=10.0):
 
 
 class Desktop:
-    """GNOME Shell with one virtual display, in a session of its own."""
+    """GNOME Shell with two virtual displays, in a session of its own."""
 
     def __init__(self, dir):
         self.dir, self.all, self.awake, self.shares, self.casts = dir, [], {}, True, []
@@ -95,7 +95,7 @@ class Desktop:
         self.start("pipewire", "pipewire")
         wait("PipeWire", lambda: os.path.exists(f"{run}/pipewire-0"))
         self.start("wireplumber", "wireplumber")
-        self.start("gnome-shell", "gnome-shell", "--headless", "--unsafe-mode", "--virtual-monitor", "1280x720@60", "--wayland-display", "wayland-glide", "--no-x11")
+        self.start("gnome-shell", "gnome-shell", "--headless", "--unsafe-mode", "--virtual-monitor", "1280x720@60", "--virtual-monitor", "1024x768@60", "--wayland-display", "wayland-glide", "--no-x11")
         flags = Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION
         self.bus = Gio.DBusConnection.new_for_address_sync(self.env["DBUS_SESSION_BUS_ADDRESS"], flags, None, None)
         threading.Thread(target=GLib.MainLoop().run, daemon=True).start()
@@ -176,11 +176,16 @@ class Desktop:
                 pass  # GNOME ended it before
 
     def rotate(self, transform):
-        """Turns the display, as GNOME's settings do."""
+        """Turns the first display, as GNOME's settings do. The other one stays beside it."""
         name, path = "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig"
         serial, monitors, logical, _ = self.call(name, path, name, "GetCurrentState")
-        mode = next(m[0] for m in monitors[0][1] if m[6].get("is-current"))
-        self.call(name, path, name, "ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, [(0, 0, logical[0][2], transform, True, [(monitors[0][0][0], mode, {})])], {})))
+        x, all = 0, []
+        for i, (monitor, modes, _) in enumerate(sorted(monitors)):
+            mode, w, h = next(m[:3] for m in modes if m[6].get("is-current"))
+            turn = 0 if i else transform
+            all.append((x, 0, logical[0][2], turn, not i, [(monitor[0], mode, {})]))
+            x += h if turn & 1 else w
+        self.call(name, path, name, "ApplyMonitorsConfig", GLib.Variant("(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, all, {})))
 
     def forge(self, pid, path, interface, signal, args):
         """A signal from a program that isn't GNOME: to everybody, and to each connection of process `pid`."""
@@ -235,9 +240,10 @@ class Desktop:
         """`answer()` allows what was asked last, `end()` takes it back; `told` has the input that arrived."""
         cast = "org.gnome.Mutter.ScreenCast"
         def picture():
+            # With the cursor in the picture: the other way, GNOME sends none until something changes.
             node = []
             s = self.call(cast, "/org/gnome/Mutter/ScreenCast", cast, "CreateSession", GLib.Variant("(a{sv})", ({},)))[0]
-            stream = self.call(cast, s, f"{cast}.Session", "RecordMonitor", GLib.Variant("(sa{sv})", ("", {"cursor-mode": GLib.Variant("u", 2)})))[0]
+            stream = self.call(cast, s, f"{cast}.Session", "RecordMonitor", GLib.Variant("(sa{sv})", ("", {"cursor-mode": GLib.Variant("u", 1)})))[0]
             self.bus.signal_subscribe(cast, f"{cast}.Stream", "PipeWireStreamAdded", stream, None, Gio.DBusSignalFlags.NONE, lambda *a: node.append(a[-1].unpack()[0]))
             self.call(cast, s, f"{cast}.Session", "Start")
             self.casts.append(s)
@@ -560,11 +566,12 @@ class Tests:
 
     def test_a_first_picture_although_nothing_moves(self):
         """Three times: each ends what GNOME did for the one before."""
+        before = len(self.d.log("host"))  # another test may have ended a session before its picture
         for _ in range(3):
             p, out = self.probe("", 2.5)
             p.wait(20)
             assert int(re.search(r'"video": (\d+)', out())[1]) > 0, out() + self.d.log("host")[-1500:]
-        assert "no first picture" not in self.d.log("host"), self.d.log("host")[-1500:]
+        assert "no first picture" not in self.d.log("host")[before:], self.d.log("host")[-1500:]
         name = "org.gnome.Mutter.ScreenCast"
         left = lambda: Gio.DBusNodeInfo.new_for_xml(self.d.call(name, "/org/gnome/Mutter/ScreenCast/Stream", "org.freedesktop.DBus.Introspectable", "Introspect")[0]).nodes
         wait("the streams' end", lambda: not left())
@@ -595,6 +602,35 @@ class Tests:
         finally:
             self.end(mock)
             self.end(v)
+
+    def pointer(self):
+        x, y = self.d.eval("global.get_pointer().slice(0, 2)").strip("[]").split(",")
+        return int(x), int(y)
+
+    def test_every_display_at_once(self):
+        """A picture of each, the pointer on each, and one that goes on without the main one."""
+        steps = ("wait:2 open:2 wait:2 frames 2/move:0.5,0.5 wait:1 move:0.5,0.5 wait:1 2/move:-0.25,0.5 wait:1 2/move:0.25,0.5 wait:1 "
+                 "close:0 wait:1 frames 2/move:0.5,0.5 wait:2 frames open:0 wait:2 frames 2/tap:0.25,0.5 wait:0.5 close:2 wait:1 move:0.25,0.25 wait:1")
+        got = lambda kind: [r for r in map(json.loads, (l for l in out().splitlines() if l.startswith("{"))) if r["got"] == kind]
+        self.d.eval("""globalThis.touched = []; globalThis.touching = global.stage.connect('captured-event', (_, e) => {
+            if (e.type() === imports.gi.Clutter.EventType.TOUCH_BEGIN) touched.push(e.get_coords().slice(-2).map(Math.round)); return false; })""")
+        seen, (p, out) = [], self.connected(steps, 5, "--streams")
+        while p.poll() is None:
+            if not seen or seen[-1] != self.pointer():
+                seen.append(self.pointer())
+            time.sleep(0.05)
+        assert [d.split(": ")[1].split(",")[0] for d in got("DisplayList")[0]["displays"]] == ["1280x720 at 0", "1024x768 at 1280"], out()
+        want = [(1792, 384), (640, 360), (1280, 384), (1536, 384), (1792, 384), (320, 180)]
+        near = lambda a, b: abs(a[0] - b[0]) <= 1 and abs(a[1] - b[1]) <= 1
+        rest = iter(seen)
+        assert all(any(near(s, w) for s in rest) for w in want), (seen, out())
+        assert json.loads(self.d.eval("global.stage.disconnect(touching); touched")) == [[1536, 384]], "a finger on the other display"
+        assert [(s["stream"], s["open"]) for s in got("StreamState")] == [(2, True), (0, False), (0, True), (2, False)], out()
+        assert got("StreamConfig")[0] | {"t": 0, "scale": 0} == {"t": 0, "got": "StreamConfig", "stream": 2, "w": 1024, "h": 768, "scale": 0}, out()
+        first, a, b, c = got("frames")
+        assert first["main"] and first["streams"]["2"], f"a picture of each, although nothing moves: {first}"
+        assert a["main"] == b["main"] < c["main"], f"the main one was closed, then opened again: {a, b, c}"
+        assert 1 < a["streams"]["2"] < b["streams"]["2"], f"the other one goes on: {a, b}"
 
     def test_clipboard_both_ways(self):
         self.d.copy("before")
@@ -654,7 +690,7 @@ class Tests:
         before = len(self.d.log("mock"))
         log = lambda: self.d.log("mock")[before:]
         mock = self.d.start("mock", sys.executable, "-u", f"{HERE}/mock_host.py", "--bind", "127.0.0.1", "--port", str(self.mock_port), "--no-audio", "--pair", "60", "--pair-confirm", "yes",
-                            "--latency-pattern", "--key-file", f"{self.d.dir}/mock.key", "--paired-file", f"{self.d.dir}/mock.paired", *more)
+                            "--key-file", f"{self.d.dir}/mock.key", "--paired-file", f"{self.d.dir}/mock.paired", *([] if "--h264" in more else ["--latency-pattern"]), *more)
         wait("the mock host", lambda: "listening" in log())
         return mock, self.d.start("viewer", self.glide, "connect", f"127.0.0.1:{self.mock_port}", env={"GLIDE_PAIR_CONFIRM": "yes", "GLIDE_CONFIG_DIR": f"{self.d.dir}/viewer"}), log
 
@@ -673,6 +709,40 @@ class Tests:
             self.end(mock)
             self.end(v)
             self.overview(False)
+
+    def test_the_clipboard_with_a_window_for_every_display(self):
+        """The viewer: GNOME tells only the window in front, and each has a connection of its own."""
+        os.makedirs(f"{self.d.dir}/viewer", exist_ok=True)
+        path = f"{self.d.dir}/viewer/config.json"
+        old = open(path).read() if os.path.exists(path) else None
+        with open(path, "w") as f:
+            json.dump(json.loads(old or "{}") | {"all_displays": {f"127.0.0.1:{self.mock_port}": True}}, f)
+        mock, v, log = self.viewer("--displays", "2", "--h264", f"{HERE}/../windows/assets/h264_high_420_8.h264")
+        try:
+            windows = "global.get_window_actors().map(a => a.meta_window).filter(w => w.title?.endsWith('Glide')).sort((a, b) => a.get_stable_sequence() - b.get_stable_sequence())"
+            count = lambda: int(self.d.eval(f"{windows}.length"))
+            got = lambda: re.findall(r"Clipboard <- client .* bytes '(.*?)'", log())
+            wait("both windows", lambda: self.d.allow() or count() == 2, 20)
+            time.sleep(1)
+            for i in (0, 1, 0):
+                self.d.eval(f"{windows}[{i}].activate(global.get_current_time())")
+                time.sleep(0.5)
+                self.d.allow()
+                self.d.copy(f"in front {i} {len(got())}")
+                wait("the viewer's text", lambda: len(got()) and got()[-1] == self.d.copied())
+            assert got() == ["in front 0 0", "in front 1 1", "in front 0 2"], "each text once"
+            self.d.eval(f"{windows}[1].delete(global.get_current_time())")
+            wait("one window", lambda: count() == 1)
+            self.d.copy("one is closed")
+            wait("the viewer's text", lambda: got()[-1] == "one is closed")
+            assert v.poll() is None, "the viewer ended by itself"
+        finally:
+            self.end(mock)
+            self.end(v)
+            with open(path) as f:
+                now = json.load(f)
+            with open(path, "w") as f:
+                json.dump(now | {"all_displays": {}}, f)
 
     def test_a_locked_computer_sends_nothing(self):
         p, out = self.connected()

@@ -122,7 +122,8 @@ extension SessionBusyTests {
         }
 
         /// Input, or anything else that isn't about files, ends it and does nothing.
-        @Test(arguments: [ClientMessage.releaseAll, .requestKeyframe, .audioEnable(true), SessionBusyTests.hello, FilesOnly.filesHello])
+        @Test(arguments: [ClientMessage.releaseAll, .requestKeyframe, .audioEnable(true), .stream(.open(stream: 1, display: 1, viewW: 800, viewH: 600)),
+                          SessionBusyTests.hello, FilesOnly.filesHello])
         func onlyFiles(_ m: ClientMessage) throws {
             let host = try Self.host(), v = Self.paired(host)
             v.say(Self.filesHello)

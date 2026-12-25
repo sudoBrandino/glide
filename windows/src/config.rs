@@ -152,6 +152,8 @@ pub struct Config {
     /// The Mac display last chosen in the display picker, per target (`pin_target`), by stable
     /// identity (PROTOCOL.md §3.5). Absent = the host's default display.
     pub last_display: BTreeMap<String, crate::displays::DisplayIdentity>,
+    /// Targets (`pin_target`) that are shown with every display at once (§13). Absent = one.
+    pub all_displays: BTreeMap<String, bool>,
     /// Saved connections (Connections window, `--connection`; see `connections`). The active
     /// one is mirrored into `host` / `accept_incoming`.
     pub connections: Vec<crate::connections::SavedConnection>,
@@ -228,6 +230,7 @@ impl Default for Config {
             last_monitor: None,
             windows: BTreeMap::new(),
             last_display: BTreeMap::new(),
+            all_displays: BTreeMap::new(),
             connections: Vec::new(),
             active_connection: None,
             prefer_tailscale: true,
@@ -426,6 +429,7 @@ pub fn parse(text: &str) -> Loaded {
     field!(last_monitor);
     field!(windows);
     field!(last_display);
+    field!(all_displays);
     field!(connections);
     field!(active_connection);
     field!(prefer_tailscale);
@@ -837,7 +841,7 @@ fn merge_config(before: &Config, after: &Config, disk: &Config) -> io::Result<Co
     let mut before = object(before);
     let mut after = object(after);
     let mut disk = object(disk);
-    for key in ["pinned_hosts", "windows", "last_display"] {
+    for key in ["pinned_hosts", "windows", "last_display", "all_displays"] {
         let prior = before.remove(key).expect("config map");
         let updated = after.remove(key).expect("config map");
         let current = disk.get_mut(key).and_then(Value::as_object_mut).expect("config map");
@@ -973,6 +977,18 @@ pub fn fit_rect(r: Rect, work: Rect) -> Rect {
     let l = r.l.clamp(work.l, work.r - w);
     let t = r.t.clamp(work.t, work.b - h);
     Rect { l, t, r: l + w, b: t + h }
+}
+
+/// Where a window for another `display` opens on a monitor with `n` of them already: as large as fits
+/// comfortably, in the display's shape. `frame` = what the window's frame adds.
+pub fn place_beside(work: Rect, n: usize, display: (i32, i32), frame: (i32, i32)) -> Rect {
+    let room = |all: i32, frame: i32| (all * 4 / 5 - frame).max(1) as u32;
+    let (_, _, w, h) = crate::util::letterbox(room(work.w(), frame.0), room(work.h(), frame.1), display.0.max(1) as u32, display.1.max(1) as u32);
+    let (w, h) = (w.max(320) + frame.0, h.max(180) + frame.1);
+    // Beside the ones before it, as far as there is room.
+    let step = work.h() / 24 * n.min(8) as i32;
+    let (l, t) = (work.l + (work.w() - w) / 2 + step, work.t + (work.h() - h) / 2 + step);
+    fit_rect(Rect { l, t, r: l + w, b: t + h }, work)
 }
 
 /// Record the window's state on monitor `m`. Returns true if the config changed.
@@ -1486,6 +1502,22 @@ mod tests {
         ];
         let p = choose_placement(&c, &moved, None).unwrap();
         assert_eq!(p.rect, Rect { l: -1760, t: 50, r: -760, b: 650 });
+    }
+
+    #[test]
+    fn another_displays_window_fits_beside_the_others() {
+        let work = Rect { l: 1920, t: 0, r: 3840, b: 1040 };
+        let first = place_beside(work, 0, (1920, 1080), (16, 39));
+        assert_eq!((first.w() - 16) * 9 / 16, first.h() - 39, "in the display's shape");
+        assert_eq!((first.l - work.l, first.t - work.t), (work.r - first.r, work.b - first.b), "in the middle");
+        assert!(first.h() > 700, "of a good size");
+        let second = place_beside(work, 1, (1920, 1080), (16, 39));
+        assert!(second.l > first.l && second.t > first.t, "both can be seen");
+        // An upright one, many of them, and a monitor too small for any: never outside.
+        for (work, n, display) in [(work, 0, (1080, 1920)), (work, 30, (3840, 2160)), (Rect { l: 0, t: 0, r: 300, b: 200 }, 2, (1920, 1080)), (work, 0, (0, 0))] {
+            let r = place_beside(work, n, display, (16, 39));
+            assert!(r.l >= work.l && r.t >= work.t && r.r <= work.r && r.b <= work.b, "{r:?}");
+        }
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub(crate) mod wl;
 
 use super::gate::{Allows, Gate};
 use super::screen::Screen;
-use super::session::{CursorTask, EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform};
+use super::session::{self, CursorTask, EncodeParams, EncodedFrame, Fault, More, OutputInfo, Pipeline, Platform};
 use crate::lock::Lock;
 use crate::net::Sender;
 use crate::protocol::{Codec, HostType, MacDisplay};
@@ -218,11 +218,39 @@ impl Platform for Linux {
         let (name, feed) = (name.as_deref(), self.feed.clone());
         let capture: Box<dyn Source> = match self.way.clone()? {
             Way::Protocols => Box::new(capture::Capture::new(name, self.cursor.clone(), self.active.clone())?),
-            Way::Kde => Box::new(kde::Capture::new(name, feed)?),
-            Way::Gnome => Box::new(gnome::Capture::new(name, self.gnome.clone(), feed, &self.lock, &self.active)?),
+            Way::Kde => Box::new(kde::Capture::new(name, Some(feed))?),
+            Way::Gnome => Box::new(gnome::Capture::new(name, &self.gnome, Some(feed), &self.lock, &self.active)?),
             Way::Portal => Box::new(portal::Capture::new(&self.portal, feed)?),
         };
         Ok(SoftwarePipeline { display: displays.id(capture.name()), capture, encoder: None })
+    }
+
+    fn more(&self) -> Option<More> {
+        // With the portal the person at the computer chose one display.
+        self.way.as_ref().is_ok_and(|w| *w != Way::Portal).then_some(More { streams: 7, pixels_per_second: More::on_the_processor })
+    }
+
+    fn another(&self, display: u32) -> Option<session::Capture<SoftwarePipeline>> {
+        let (way, active, gnome, lock) = (self.way.clone(), self.active.clone(), self.gnome.clone(), self.lock.again());
+        Some(Box::new(move || {
+            let mut displays = displays::Displays::default();
+            displays.list();
+            let name = displays.name(display).ok_or("the display is gone")?;
+            // The desktop draws the cursor into these pictures.
+            let capture: Box<dyn Source> = match way.clone()? {
+                Way::Protocols => {
+                    let cursor = Arc::new(CursorMode { viewer_can: AtomicBool::new(false), in_video: AtomicBool::new(true) });
+                    Box::new(capture::Capture::new(Some(&name), cursor, active.clone())?)
+                }
+                Way::Kde => Box::new(kde::Capture::new(Some(&name), None)?),
+                Way::Gnome => Box::new(gnome::Capture::new(Some(&name), &gnome, None, &lock, &active)?),
+                Way::Portal => return Err("the desktop shares only one display".into()),
+            };
+            if capture.name() != name {
+                return Err("the display is gone".into());
+            }
+            Ok(SoftwarePipeline { display: Some(display), capture, encoder: None })
+        }))
     }
 
     fn input(&self, out: &OutputInfo) -> inject::Injector {
@@ -230,7 +258,7 @@ impl Platform for Linux {
             Ok(Way::Kde) => Box::new(|display| Ok(Box::new(kde::Input::new(display)?))),
             Ok(Way::Gnome) => {
                 let link = self.gnome.clone();
-                Box::new(move |_| link.devices())
+                Box::new(move |display| link.devices(display))
             }
             Ok(Way::Portal) => {
                 let link = self.portal.clone();

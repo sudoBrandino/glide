@@ -8,7 +8,7 @@ use super::pads::{PadDesk, Rumble, Support, VirtualPad};
 use super::pointer::PointerDevice;
 use crate::pads::{button, PadKind, PadState};
 use crate::pointer::{Contact, PenState, Phase, PEN_BARREL, PEN_BARREL_2, TOUCH_MAX};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -118,7 +118,7 @@ struct Axis {
 
 /// What a device looks like to the system.
 struct Spec {
-    name: &'static str,
+    name: String,
     /// Bus, vendor, product, version.
     id: [u16; 4],
     props: &'static [u16],
@@ -278,7 +278,7 @@ fn xbox() -> Spec {
     let axis = |code, min, max, flat| Axis { code, min, max, flat, resolution: 0 };
     let stick = |code| axis(code, -32768, 32767, 128);
     Spec {
-        name: "Microsoft X-Box 360 pad",
+        name: "Microsoft X-Box 360 pad".into(),
         id: [3, 0x045e, 0x028e, 0x0110],
         props: &[],
         keys: PAD_KEYS.iter().map(|(_, k)| *k).collect(),
@@ -485,10 +485,17 @@ fn at(v: f32) -> i32 {
     (v.clamp(0.0, 1.0) * EXTENT as f32).round() as i32
 }
 
-fn touchscreen() -> Spec {
+/// The names of the touchscreen and the pen for the display of stream `on` (§13). A desktop ties a device to
+/// one display, so each display has its own two.
+pub fn names(on: u8) -> [String; 2] {
+    [TOUCH_NAME, PEN_NAME].map(|n| if on == 0 { n.into() } else { format!("{n}-display-{on}") })
+}
+
+fn touchscreen(on: u8) -> Spec {
     let axis = |code, max, resolution| Axis { code, min: 0, max, flat: 0, resolution };
+    let [name, _] = names(on);
     Spec {
-        name: TOUCH_NAME,
+        name,
         id: [6, 0, 0, 1],
         props: &[INPUT_PROP_DIRECT],
         keys: vec![BTN_TOUCH],
@@ -505,10 +512,11 @@ fn touchscreen() -> Spec {
     }
 }
 
-fn pen_tablet() -> Spec {
+fn pen_tablet(on: u8) -> Spec {
     let axis = |code, min, max, resolution| Axis { code, min, max, flat: 0, resolution };
+    let [_, name] = names(on);
     Spec {
-        name: PEN_NAME,
+        name,
         id: [6, 0, 0, 1],
         props: &[INPUT_PROP_DIRECT],
         keys: vec![BTN_TOOL_PEN, BTN_TOOL_RUBBER, BTN_TOUCH, BTN_STYLUS, BTN_STYLUS2],
@@ -524,26 +532,68 @@ fn pen_tablet() -> Spec {
     }
 }
 
-/// A touchscreen and a pen for `Contacts`, made when they are first used: a desktop may treat a computer with a
-/// touchscreen differently. `ready` is called with the new device's name and returns once the desktop
-/// takes its input, on the right display.
+/// A display's touchscreen.
+struct Touchscreen {
+    port: Box<dyn Port>,
+    /// The finger in each of its places.
+    slots: [Option<u8>; TOUCH_MAX],
+}
+
+/// A touchscreen and a pen for each display, for `Contacts`. They are made when they are first used: a desktop may
+/// treat a computer with a touchscreen differently. `ready` is called with the new device's name and returns once
+/// the desktop takes its input, on the right display.
 pub struct TouchPen<R> {
     ready: R,
     at_screen: AtScreen,
-    touch: Option<Box<dyn Port>>,
-    pen: Option<Box<dyn Port>>,
-    /// The finger in each of the touchscreen's places.
-    slots: [Option<u8>; TOUCH_MAX],
+    touch: BTreeMap<u8, Touchscreen>,
+    pen: BTreeMap<u8, Box<dyn Port>>,
     contacts: u16,
     make: fn(&Spec) -> Result<Box<dyn Port>, String>,
 }
 
 impl<R: FnMut(&str) -> Result<(), String>> TouchPen<R> {
     pub fn new(ready: R, at_screen: AtScreen) -> TouchPen<R> {
-        TouchPen { ready, at_screen, touch: None, pen: None, slots: [None; TOUCH_MAX], contacts: 0, make: |s| Ok(Box::new(Device::new(s)?)) }
+        TouchPen { ready, at_screen, touch: BTreeMap::new(), pen: BTreeMap::new(), contacts: 0, make: |s| Ok(Box::new(Device::new(s)?)) }
     }
 
-    fn touch_events(&mut self, frame: &[Contact]) -> Vec<Event> {
+    /// Before anything is written. The devices go: what is held on them would otherwise be held in the other session.
+    fn check(&mut self) -> Result<(), String> {
+        if (self.at_screen)() {
+            return Ok(());
+        }
+        (self.touch, self.pen) = Default::default();
+        Err("another user is at this computer's screen".into())
+    }
+
+    /// Makes a device.
+    fn device(&mut self, spec: Spec) -> Result<Box<dyn Port>, String> {
+        let new = (self.make)(&spec)?;
+        (self.ready)(&spec.name)?;
+        // That took a moment.
+        self.check()?;
+        Ok(new)
+    }
+
+    fn touch_all(&mut self, frame: &[(u8, Contact)]) -> Result<(), String> {
+        let on: BTreeSet<u8> = frame.iter().map(|(on, _)| *on).collect();
+        for on in on {
+            let new = if self.touch.contains_key(&on) { None } else { Some(self.device(touchscreen(on))?) };
+            if let Some(port) = new {
+                self.touch.insert(on, Touchscreen { port, slots: [None; TOUCH_MAX] });
+            }
+            let part: Vec<Contact> = frame.iter().filter(|(o, _)| *o == on).map(|(_, c)| *c).collect();
+            if let Some(t) = self.touch.get_mut(&on) {
+                let events = t.events(&part, &mut self.contacts);
+                t.port.write(&events)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Touchscreen {
+    /// `contacts` numbers those of all touchscreens.
+    fn events(&mut self, frame: &[Contact], contacts: &mut u16) -> Vec<Event> {
         let mut e = Vec::new();
         // The place of each finger; a new one gets the first that is free.
         let mut places = Vec::with_capacity(frame.len());
@@ -564,8 +614,8 @@ impl<R: FnMut(&str) -> Result<(), String>> TouchPen<R> {
         for (place, c) in &places {
             e.push((EV_ABS, ABS_MT_SLOT, *place));
             if c.phase == Phase::Down {
-                self.contacts = self.contacts.wrapping_add(1);
-                e.extend([(EV_ABS, ABS_MT_TRACKING_ID, self.contacts.into()), (EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER)]);
+                *contacts = contacts.wrapping_add(1);
+                e.extend([(EV_ABS, ABS_MT_TRACKING_ID, (*contacts).into()), (EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_FINGER)]);
             }
             if c.phase.ends() {
                 e.push((EV_ABS, ABS_MT_TRACKING_ID, -1));
@@ -581,24 +631,6 @@ impl<R: FnMut(&str) -> Result<(), String>> TouchPen<R> {
         }
         e.push(REPORT);
         e
-    }
-
-    /// Before anything is written. The devices go: what is held on them would otherwise be held in the other session.
-    fn check(&mut self) -> Result<(), String> {
-        if (self.at_screen)() {
-            return Ok(());
-        }
-        (self.touch, self.pen, self.slots) = (None, None, [None; TOUCH_MAX]);
-        Err("another user is at this computer's screen".into())
-    }
-
-    /// Makes a device.
-    fn device(which: &mut Option<Box<dyn Port>>, spec: fn() -> Spec, make: fn(&Spec) -> Result<Box<dyn Port>, String>, ready: &mut R) -> Result<(), String> {
-        let spec = spec();
-        let new = make(&spec)?;
-        ready(spec.name)?;
-        *which = Some(new);
-        Ok(())
     }
 }
 
@@ -623,29 +655,20 @@ fn pen_events(p: &PenState) -> Vec<Event> {
 }
 
 impl<R: FnMut(&str) -> Result<(), String>> PointerDevice for TouchPen<R> {
-    fn touch(&mut self, frame: &[Contact]) -> Result<(), String> {
+    fn touch(&mut self, frame: &[(u8, Contact)]) -> Result<(), String> {
         self.check()?;
-        if self.touch.is_none() {
-            Self::device(&mut self.touch, touchscreen, self.make, &mut self.ready)?;
-            // That took a moment.
-            self.check()?;
-        }
-        let events = self.touch_events(frame);
-        let sent = self.touch.as_mut().map_or(Ok(()), |d| d.write(&events));
-        sent.inspect_err(|_| {
-            self.touch = None;
-            self.slots = [None; TOUCH_MAX];
-        })
+        // With an error nothing is down any more, on no display.
+        self.touch_all(frame).inspect_err(|_| self.touch.clear())
     }
 
-    fn pen(&mut self, p: &PenState) -> Result<(), String> {
+    fn pen(&mut self, on: u8, p: &PenState) -> Result<(), String> {
         self.check()?;
-        if self.pen.is_none() {
-            Self::device(&mut self.pen, pen_tablet, self.make, &mut self.ready)?;
-            self.check()?;
+        if !self.pen.contains_key(&on) {
+            let new = self.device(pen_tablet(on))?;
+            self.pen.insert(on, new);
         }
-        let sent = self.pen.as_mut().map_or(Ok(()), |d| d.write(&pen_events(p)));
-        sent.inspect_err(|_| self.pen = None)
+        let sent = self.pen.get_mut(&on).map_or(Ok(()), |d| d.write(&pen_events(p)));
+        sent.inspect_err(|_| self.pen.clear())
     }
 }
 
@@ -752,13 +775,13 @@ mod tests {
     }
 
     /// What reached the devices made in this test; one test uses it.
-    static WRITTEN: Mutex<Vec<(&str, Vec<Event>)>> = Mutex::new(vec![]);
+    static WRITTEN: Mutex<Vec<(String, Vec<Event>)>> = Mutex::new(vec![]);
 
-    struct Fake(&'static str);
+    struct Fake(String);
 
     impl Port for Fake {
         fn write(&mut self, events: &[Event]) -> Result<(), String> {
-            WRITTEN.lock().unwrap().push((self.0, events.to_vec()));
+            WRITTEN.lock().unwrap().push((self.0.clone(), events.to_vec()));
             if events.contains(&(EV_ABS, ABS_X, at(0.123))) { Err("gone".into()) } else { Ok(()) }
         }
     }
@@ -770,27 +793,39 @@ mod tests {
             made.lock().unwrap().push(name.to_string());
             Ok(())
         }, || true);
-        t.make = |s| Ok(Box::new(Fake(s.name)));
-        let f = |phase, x| [Contact { id: 9, phase, x, y: 1.0, pressure: 0 }];
+        t.make = |s| Ok(Box::new(Fake(s.name.clone())));
+        let f = |phase, x| [(0, Contact { id: 9, phase, x, y: 1.0, pressure: 0 })];
         let made_now = || std::mem::take(&mut *made.lock().unwrap());
         t.touch(&f(Phase::Down, 0.0)).unwrap();
         t.touch(&f(Phase::Moved, 0.5)).unwrap();
         assert_eq!(made_now(), [TOUCH_NAME]);
-        t.pen(&PenState { flags: PEN_IN_RANGE, ..PenState::GONE }).unwrap();
+        t.pen(0, &PenState { flags: PEN_IN_RANGE, ..PenState::GONE }).unwrap();
         assert_eq!(made_now(), [PEN_NAME]);
         // It broke: the next touch gets a new one, with all places free.
         assert!(t.touch(&f(Phase::Moved, 0.123)).is_err());
-        assert_eq!(t.slots, [None; TOUCH_MAX]);
+        assert!(t.touch.is_empty());
         t.touch(&f(Phase::Down, 0.0)).unwrap();
         assert_eq!(made_now(), [TOUCH_NAME]);
         let written = std::mem::take(&mut *WRITTEN.lock().unwrap());
-        assert_eq!(written.iter().map(|w| w.0).collect::<Vec<_>>(), [TOUCH_NAME, TOUCH_NAME, PEN_NAME, TOUCH_NAME, TOUCH_NAME]);
+        assert_eq!(written.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), [TOUCH_NAME, TOUCH_NAME, PEN_NAME, TOUCH_NAME, TOUCH_NAME]);
+        // Fingers on two displays: each touchscreen hears of its own only.
+        let both = |x| [f(Phase::Moved, 0.5)[0], (2, Contact { id: 10, phase: Phase::Down, x, y: 1.0, pressure: 0 })];
+        t.touch(&both(0.75)).unwrap();
+        t.pen(2, &PenState { flags: PEN_IN_RANGE, ..PenState::GONE }).unwrap();
+        assert_eq!(made_now(), ["glide-touchscreen-display-2", "glide-pen-display-2"]);
+        let two = std::mem::take(&mut *WRITTEN.lock().unwrap());
+        assert_eq!(two.iter().map(|w| (w.0.as_str(), value(&w.1, EV_ABS, ABS_MT_POSITION_X))).collect::<Vec<_>>(), [(TOUCH_NAME, vec![at(0.5)]), ("glide-touchscreen-display-2", vec![at(0.75)]), ("glide-pen-display-2", vec![])]);
+        // One of them breaks: nothing is down on the other either.
+        assert!(t.touch(&both(0.123)).is_err() && t.touch.is_empty());
+        t.touch(&f(Phase::Down, 0.0)).unwrap();
+        made_now();
+        WRITTEN.lock().unwrap().clear();
         // Another user came to the screen: nothing reaches them, and nothing stays held.
         t.at_screen = || false;
-        assert!(t.touch(&f(Phase::Moved, 0.5)).is_err() && t.pen(&PenState { flags: PEN_IN_RANGE, ..PenState::GONE }).is_err());
-        assert!(t.touch.is_none() && t.pen.is_none() && WRITTEN.lock().unwrap().is_empty() && made_now().is_empty());
+        assert!(t.touch(&f(Phase::Moved, 0.5)).is_err() && t.pen(0, &PenState { flags: PEN_IN_RANGE, ..PenState::GONE }).is_err());
+        assert!(t.touch.is_empty() && t.pen.is_empty() && WRITTEN.lock().unwrap().is_empty() && made_now().is_empty());
         // Everything was announced.
-        for (spec, name) in [(touchscreen(), TOUCH_NAME), (pen_tablet(), PEN_NAME)] {
+        for (spec, name) in [(touchscreen(0), TOUCH_NAME), (pen_tablet(0), PEN_NAME)] {
             for e in written.iter().filter(|w| w.0 == name).flat_map(|w| &w.1) {
                 assert!(e.0 != EV_KEY || spec.keys.contains(&e.1), "{e:?}");
                 assert!(e.0 != EV_ABS || spec.axes.iter().any(|a| a.code == e.1), "{e:?}");
@@ -800,10 +835,10 @@ mod tests {
 
     #[test]
     fn fingers_keep_their_places() {
-        let mut t = TouchPen::new(|_: &str| Ok(()), || true);
+        let (mut t, mut n) = (Touchscreen { port: Box::new(Fake(String::new())), slots: [None; TOUCH_MAX] }, 0);
         let c = |id, phase, x| Contact { id, phase, x, y: 0.0, pressure: 0 };
         use Phase::*;
-        let e = t.touch_events(&[c(200, Down, 0.5)]);
+        let e = t.events(&[c(200, Down, 0.5)], &mut n);
         assert_eq!(
             e,
             [
@@ -819,18 +854,18 @@ mod tests {
             ]
         );
         let places = |e: &[Event]| (value(e, EV_ABS, ABS_MT_SLOT), value(e, EV_ABS, ABS_MT_TRACKING_ID));
-        let e = t.touch_events(&[c(200, Moved, 0.5), c(3, Down, 1.0)]);
+        let e = t.events(&[c(200, Moved, 0.5), c(3, Down, 1.0)], &mut n);
         assert_eq!(places(&e), (vec![0, 1], vec![2]));
-        let e = t.touch_events(&[c(3, Moved, 1.0), c(200, Up, 0.5)]);
+        let e = t.events(&[c(3, Moved, 1.0), c(200, Up, 0.5)], &mut n);
         assert_eq!((places(&e), value(&e, EV_KEY, BTN_TOUCH)), ((vec![1, 0], vec![-1]), vec![1]));
         assert!(value(&e, EV_ABS, ABS_MT_TOOL_TYPE).is_empty());
-        let e = t.touch_events(&[c(3, Moved, 1.0), c(77, Down, 0.5)]);
+        let e = t.events(&[c(3, Moved, 1.0), c(77, Down, 0.5)], &mut n);
         assert_eq!(places(&e), (vec![1, 0], vec![3]));
         // Cancelled: a palm first, and then gone.
-        let e = t.touch_events(&[c(3, Moved, 1.0), c(77, Cancelled, 0.5)]);
+        let e = t.events(&[c(3, Moved, 1.0), c(77, Cancelled, 0.5)], &mut n);
         assert_eq!(e[..3], [(EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TOOL_TYPE, MT_TOOL_PALM), REPORT]);
         assert_eq!(value(&e, EV_ABS, ABS_MT_TRACKING_ID), [-1]);
-        let e = t.touch_events(&[c(3, Up, 1.0)]);
+        let e = t.events(&[c(3, Up, 1.0)], &mut n);
         assert_eq!((value(&e, EV_KEY, BTN_TOUCH), t.slots), (vec![0], [None; TOUCH_MAX]));
     }
 
@@ -881,7 +916,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         assert_eq!(Pads(|| true).support(), Support::Yes(PADS));
         let mut pad = Pads(|| true).plug(PadKind::Xbox, Box::new(move |s, w| tx.send((s, w)).unwrap())).unwrap();
-        let game = node(xbox().name);
+        let game = node(&xbox().name);
         pad.set(&PadState { buttons: button::SOUTH, left_y: -9, ..Default::default() }).unwrap();
         assert_eq!(read(&game, 3), [(EV_KEY, BTN_SOUTH, 1), (EV_ABS, ABS_Y, -9), REPORT]);
         // As a game does it: EVIOCSFF, then the effect's number and how often.
@@ -896,11 +931,11 @@ mod tests {
         drop(pad);
 
         let mut t = TouchPen::new(|_: &str| Ok(()), || true);
-        t.pen(&PenState::GONE).unwrap();
+        t.pen(0, &PenState::GONE).unwrap();
         let pen = node(PEN_NAME);
-        t.pen(&PenState { flags: PEN_IN_RANGE, x: 1.0, ..PenState::GONE }).unwrap();
+        t.pen(0, &PenState { flags: PEN_IN_RANGE, x: 1.0, ..PenState::GONE }).unwrap();
         assert_eq!(read(&pen, 3), [(EV_ABS, ABS_X, 65535), (EV_KEY, BTN_TOOL_PEN, 1), REPORT]);
-        let f = |phase| [Contact { id: 1, phase, x: 0.5, y: 0.5, pressure: 0 }];
+        let f = |phase| [(0, Contact { id: 1, phase, x: 0.5, y: 0.5, pressure: 0 })];
         t.touch(&f(Phase::Down)).unwrap();
         let screen = node(TOUCH_NAME);
         t.touch(&f(Phase::Up)).unwrap();

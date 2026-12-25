@@ -28,6 +28,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         var adaptiveFps: Int? = nil
         /// The processor encodes: start smaller, and step further down.
         var onProcessor = false
+        /// An extra stream's (PROTOCOL.md §13): captures `displayID` and never another one. The main
+        /// stream follows `ActiveDisplay`.
+        var fixed = false
 
         func changesOnlyRate(from old: Options) -> Bool {
             displayID == old.displayID && mode == old.mode && codec == old.codec &&
@@ -80,6 +83,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var pendingAdaptive: AdaptiveChange?
     /// Update the UDP pacer and return the current congestion-limited rate if sending on UDP.
     var onCeilingChanged: ((Int) -> Int?)?
+    /// Inside `lifecycle`, before a display is captured: ends the extra stream that shows it (§13).
+    var makeRoom: ((CGDirectDisplayID) async -> Void)?
 
     /// System audio rides on the base stream when set (see AudioPipeline). Set before `start()`.
     var audio: AudioPipeline?
@@ -294,6 +299,21 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         await lifecycle.run { await self.stopLocked() }
     }
 
+    /// The viewer closed the main window while others are open (§13): no pictures until
+    /// `hold(false)`. Whatever starts the capture meanwhile only keeps the sound going, which comes from
+    /// the same capture stream.
+    func hold(_ on: Bool) async throws {
+        heldLock.withLock { heldValue = on }
+        epoch.requestStop()
+        try await lifecycle.run {
+            await self.stopLocked()
+            try await self.startLocked()
+        }
+    }
+    private let heldLock = NSLock()
+    private var heldValue = false
+    var held: Bool { heldLock.withLock { heldValue } }
+
     /// Adaptive work belongs to the capture that requested it. Never cancel a newer start
     /// or apply an old display's caps to it.
     func restart(mode: StreamMode? = nil, bitrateKbps: Int? = nil, fps: Int? = nil, maxWidth: Int? = nil, adaptive: AdaptiveChange? = nil) async throws {
@@ -389,7 +409,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         try stillWanted()
         // Re-resolve on every (re)start: the display from the last start may be gone (lid closed).
-        let want = ActiveDisplay.current()
+        let fixed = options.fixed
+        let want = fixed ? options.displayID : ActiveDisplay.current()
         // A just-created virtual display can take a moment to show up in ScreenCaptureKit; don't
         // silently capture another display meanwhile.
         var tries = 0
@@ -403,10 +424,13 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // ScreenCaptureKit may not list a display CoreGraphics already reports (just plugged in, or a
         // virtual display being set up): fall back to the default display, then to any.
         let def = ActiveDisplay.defaultDisplay()
-        guard let display = content.displays.first(where: { $0.displayID == want }) ?? content.displays.first(where: { $0.displayID == def })
-                ?? content.displays.first else {
+        let any = fixed ? nil : content.displays.first(where: { $0.displayID == def }) ?? content.displays.first
+        guard let display = content.displays.first(where: { $0.displayID == want }) ?? any else {
             throw NSError(domain: "Glide", code: 1, userInfo: [NSLocalizedDescriptionKey: "no display to capture"])
         }
+        if held { return try await startSoundOnly(display) }
+        await makeRoom?(display.displayID)
+        try stillWanted()
         let prevDisplay = options.displayID
         if display.displayID != prevDisplay { log("capture: display \(prevDisplay) -> \(display.displayID)") }
         // ActiveDisplay.mode: CoreGraphics reports no mode for our own virtual display.
@@ -528,6 +552,20 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         if let cap = opts.adaptiveCap, cap < opts.maxWidth, cap < nativeW { log("capture: capped at \(cap) px wide (the encoder couldn't keep up at \(min(nativeW, opts.maxWidth)) px)") }
         if fps < opts.nominalFps { log("capture: capped at \(fps) fps (the encoder couldn't keep up at \(opts.nominalFps) fps)") }
         log("capture: display \(display.displayID) \(display.width)x\(display.height)pt (\(nativeW)px wide) -> \(pw)x\(ph)px, mode \(opts.mode), \(opts.codec) base \(baseChroma == .yuv444 ? "4:4:4" : "4:2:0")\(hybrid ? " + 4:4:4 sharp layer (on-demand)" : ""), \(fps)fps, \(bps / 1_000_000) Mbps")
+    }
+
+    /// Inside `lifecycle`, while held: the smallest capture there is, one picture a second that nobody
+    /// gets (`running` stays false), for the sound that rides on it.
+    private func startSoundOnly(_ display: SCDisplay) async throws {
+        guard let audio else { return }
+        let cfg = streamConfig(width: 2, height: 2, bgra: false, fps: 1)
+        audio.configure(cfg)
+        let base = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: self)
+        try base.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try audio.attach(to: base)
+        try await base.startCapture()
+        queue.sync { self.sessionGen &+= 1; self.baseStream = base }
+        log("capture: the viewer closed the main window; only the sound goes on")
     }
 
     /// Inside `lifecycle`.
@@ -652,9 +690,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// What a start would capture now. Any thread.
     func wantedTarget() -> CaptureTarget? {
-        let id = ActiveDisplay.current()
-        guard let m = ActiveDisplay.mode(of: id) else { return nil }
         let o = options
+        let id = o.fixed ? o.displayID : ActiveDisplay.current()
+        guard let m = ActiveDisplay.mode(of: id) else { return nil }
         let (pw, ph) = ViewSizeLimits.captureSize(pixelW: m.pixelWidth, pixelH: m.pixelHeight, maxWidth: o.effectiveMaxWidth, codec: o.codec)
         return CaptureTarget(displayID: id, pointWidth: m.width, pointHeight: m.height, pixelWidth: m.pixelWidth, pixelHeight: m.pixelHeight,
                              captureWidth: pw, captureHeight: ph)
@@ -822,7 +860,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             // Only the live base stream of a running capture; a stream we stopped ourselves (or one
             // from an earlier start) is not news. `start()` returns early while `baseStream` is set,
             // so the owner must stop() + start() (or restart()) to capture again.
-            guard self.running, stream === self.baseStream else { return }
+            guard self.running || self.held, stream === self.baseStream else { return }
             self.running = false
             self.optionsLock.withLock { self.runningTargetValue = nil }
             self.cancelIdleTimer()

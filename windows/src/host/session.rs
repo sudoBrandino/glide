@@ -23,6 +23,10 @@
 //!   before its capture starts.
 //! - What the screen shows (a prompt or lock screen the viewer can't use) is checked every
 //!   `SCREEN_EVERY` and told to the viewer (PROTOCOL.md §3.7).
+//! - A viewer that shows every display at once (PROTOCOL.md §13) gets each other one from a video loop
+//!   of its own (`streams`).
+
+mod streams;
 
 use super::audio::{AudioOut, AudioSwitch};
 use super::auth::Authed;
@@ -39,19 +43,22 @@ use super::log;
 use super::pads::{PadDesk, SessionPads};
 use super::person::{Person, Visitor};
 use super::screen::{Screen, ScreenState};
-use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader, SessionSlot};
+use super::share::{Limit, Share};
+use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader, SessionSlot, StreamAction};
 use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use super::video_log::{why, VideoLog};
 use crate::cloud::audit::AuditQueue;
 use crate::net::{Closed, Sender};
-use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, FolderMsg, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_POINTER_INPUT, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, FolderMsg, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_DISPLAYS, CAP_POINTER_INPUT, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::streams::CAP_STREAMS;
 use crate::util::now_us;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use streams::{Link, Streams, Threads};
 
 pub struct SessionOpts {
     pub host_name: String,
@@ -157,6 +164,14 @@ pub trait InputSink: Send {
     }
     /// Capture runs (again), on this display: input works again if it was refused.
     fn set_output(&mut self, out: &OutputInfo);
+    /// The pointer goes to a place (0..=1) on this display, which is sent next to the main one.
+    /// `fresh`: it was captured (again) since the last time.
+    fn move_on(&mut self, _out: &OutputInfo, _fresh: bool, _x: f32, _y: f32) {}
+    /// Touch or pen (§3.10) on this display, which is sent next to the main one as `stream` (§13). There is one
+    /// set of finger numbers and one pen for all of them.
+    fn point_on(&mut self, _stream: u8, _out: &OutputInfo, _ev: &InputEvent) {}
+    /// That display isn't sent any more, or has another place now: cancels what touches there, and nothing else.
+    fn leave(&mut self, _stream: u8) {}
     /// The desktop is back after a screen that refuses input.
     fn recover(&mut self) {}
     /// Asked every `SCREEN_EVERY`: repeats releases that didn't get through, if there are any.
@@ -174,6 +189,10 @@ pub trait CursorTask {
     fn set_output(&self, out: &OutputInfo);
     /// Encoded / native pixels, at most 1.
     fn set_scale(&self, scale: f32);
+    /// The displays sent next to the main one now: stream number, display, and scale as above. Where
+    /// the pointer isn't in their pictures, its position on them goes to their streams (§13). `main`:
+    /// the main one is sent too.
+    fn set_others(&self, _main: bool, _others: Vec<(u8, OutputInfo, f32)>) {}
 }
 
 /// The running clipboard sync: it sends what is copied here by itself (`ClipSync`). Dropping it ends
@@ -194,8 +213,34 @@ impl ClipboardTask for std::convert::Infallible {
     }
 }
 
+/// What this computer can do for a viewer that shows every display at once (§13).
+#[derive(Clone, Copy, Debug)]
+pub struct More {
+    /// Displays next to the main one.
+    pub streams: u8,
+    /// Encoded, for all of them together. Asked when the viewer opens one.
+    pub pixels_per_second: fn() -> u64,
+}
+
+impl More {
+    /// Four 4K displays at 60 fps.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const GRAPHICS_CARD: u64 = 2_000_000_000;
+
+    /// One processor thread. Measured with `the_speed_of_one_core` (`linux/encode.rs`, x264 as Glide uses it):
+    /// 35 to 51 million on a server processor of 2014 with all its threads busy. Newer ones do more.
+    pub const PER_CORE: u64 = 40_000_000;
+
+    pub fn on_the_processor() -> u64 {
+        Self::PER_CORE * crate::util::cores() as u64
+    }
+}
+
+/// Starts the capture of one display, on the thread that calls it and as often as needed.
+pub type Capture<T> = Box<dyn Fn() -> Result<T, String> + Send>;
+
 pub trait Platform {
-    type Pipeline: Pipeline;
+    type Pipeline: Pipeline + 'static;
     type Input: InputSink + 'static;
     type Cursor: CursorTask;
     type Clipboard: ClipboardTask + 'static;
@@ -231,6 +276,15 @@ pub trait Platform {
     fn lock(&self) -> crate::lock::Ask;
     /// Captures `display` (an id from `displays`), or the main one if that is None or gone.
     fn pipeline(&self, display: Option<u32>) -> Result<Self::Pipeline, String>;
+    /// None = only one display at a time.
+    fn more(&self) -> Option<More> {
+        None
+    }
+    /// Captures `display` next to the one from `pipeline`. Unlike that, it fails rather than show
+    /// another one.
+    fn another(&self, _display: u32) -> Option<Capture<Self::Pipeline>> {
+        None
+    }
     fn input(&self, out: &OutputInfo) -> Self::Input;
     fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<Self::Cursor, String>;
     /// Starts clipboard sync (`ClipSync::start`), or says why this desktop has none. None = this
@@ -305,6 +359,8 @@ struct Control {
     /// is passed on.
     /// Most such screens refuse input themselves, but at the clock of the lock screen Windows takes it.
     no_input: AtomicBool,
+    /// Capture the display again: it moved.
+    restart: AtomicBool,
     /// Why reading from the viewer ended.
     end: Mutex<Option<Closed>>,
 }
@@ -313,6 +369,50 @@ struct Control {
 const MAX_WAITING: usize = 16;
 
 impl Control {
+    fn new(view_w: Option<u32>, bitrate: u32, fps: u32) -> Control {
+        Control {
+            view_w: Mutex::new(view_w),
+            view_due: Mutex::new(None),
+            view_seen: AtomicBool::new(false),
+            keyframe_req: AtomicU64::new(1),
+            reconfig: AtomicBool::new(false),
+            bitrate: AtomicU32::new(bitrate),
+            fps: AtomicU32::new(fps),
+            select: Mutex::default(),
+            display_pref: Mutex::default(),
+            viewer_screen: Mutex::default(),
+            udp: Mutex::default(),
+            no_input: AtomicBool::new(false),
+            restart: AtomicBool::new(false),
+            end: Mutex::default(),
+        }
+    }
+
+    fn view_size(&self, w: u32) {
+        *self.view_w.lock().unwrap() = Some(w);
+        if self.view_seen.swap(true, Ordering::SeqCst) {
+            // Resizing: rebuild once the size settles.
+            *self.view_due.lock().unwrap() = Some(Instant::now() + VIEW_DEBOUNCE);
+        } else {
+            self.reconfig.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn mode(&self, bitrate_kbps: u32, max_fps: u8) {
+        self.bitrate.store(if bitrate_kbps == 0 { 0 } else { bitrate_kbps.clamp(1_000, 200_000) }, Ordering::SeqCst);
+        if max_fps > 0 {
+            self.fps.store(clamp_fps(max_fps), Ordering::SeqCst);
+        }
+        self.reconfig.store(true, Ordering::SeqCst);
+    }
+
+    fn about_udp(&self, m: FromViewer) {
+        let mut q = self.udp.lock().unwrap();
+        if q.len() < MAX_WAITING {
+            q.push(m);
+        }
+    }
+
     fn request_keyframe(&self) {
         self.keyframe_req.fetch_add(1, Ordering::SeqCst);
     }
@@ -320,13 +420,15 @@ impl Control {
 
 /// The sender thread for video messages: writes them in order, off the video loop.
 struct VideoOut {
+    /// Whose messages these are; not 0 = they go in a `StreamData` (§13).
+    stream: u8,
     q: Option<mpsc::Sender<Vec<u8>>>,
     queued: Arc<AtomicUsize>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl VideoOut {
-    fn start(tx: Sender) -> VideoOut {
+    fn start(tx: Sender, stream: u8) -> VideoOut {
         let (q, rx) = mpsc::channel::<Vec<u8>>();
         let queued = Arc::new(AtomicUsize::new(0));
         let n = queued.clone();
@@ -339,11 +441,16 @@ impl VideoOut {
                 }
             }
         });
-        VideoOut { q: Some(q), queued, thread: Some(thread) }
+        VideoOut { stream, q: Some(q), queued, thread: Some(thread) }
     }
 
     /// Queues an encoded message. False = the sender thread is gone (connection closed).
     fn send(&self, pt: Vec<u8>) -> bool {
+        self.send_plain(if self.stream == 0 { pt } else { crate::streams::wrap(self.stream, &pt) })
+    }
+
+    /// The same for a message that never goes in a `StreamData`.
+    fn send_plain(&self, pt: Vec<u8>) -> bool {
         let Some(q) = &self.q else { return false };
         self.queued.fetch_add(1, Ordering::SeqCst);
         if q.send(pt).is_err() {
@@ -464,28 +571,25 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         Ok(s) => s,
         Err(e) => return log(&format!("session {id}: {e}")),
     };
-    let control = Arc::new(Control {
-        view_w: Mutex::new(view_w),
-        view_due: Mutex::new(None),
-        view_seen: AtomicBool::new(false),
-        keyframe_req: AtomicU64::new(1),
-        reconfig: AtomicBool::new(false),
-        bitrate: AtomicU32::new(opts.bitrate_kbps.unwrap_or(0)),
-        fps: AtomicU32::new(fps),
-        select: Mutex::default(),
-        display_pref: Mutex::default(),
-        viewer_screen: Mutex::default(),
-        udp: Mutex::default(),
-        // Before the first message is read, in case the PC is locked now.
-        no_input: AtomicBool::new(gate.allows() != Allows::Everything || !ScreenState::new(platform.lock_usable()).usable(platform.screen())),
-        end: Mutex::default(),
-    });
+    let control = Arc::new(Control::new(view_w, opts.bitrate_kbps.unwrap_or(0), fps));
+    // Before the first message is read, in case the PC is locked now.
+    control.no_input.store(gate.allows() != Allows::Everything || !ScreenState::new(platform.lock_usable()).usable(platform.screen()), Ordering::SeqCst);
     let input = platform.input(&out);
     let allowed = perms.map_or(hello.codec_caps, |p| p.filter_caps(hello.codec_caps));
     let input_caps = input.caps() | if allowed & CAP_POINTER_INPUT != 0 { input.pointer_caps() } else { 0 };
     if hello.codec_caps & crate::protocol::CAP_INPUT_EXT != 0 && input_caps != 0 {
         if let Err(e) = tx.send_plaintext(&HostMsg::InputCaps { flags: input_caps }.encode()) {
             return log(&format!("session {id}: InputCaps failed: {e}"));
+        }
+    }
+    let displays = platform.displays();
+    let link = |tcp| Link { id, tx: tx.clone(), tcp, stop: stop.clone(), udp_can: hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0 && away.is_none(), direct: perms.is_none(), udp: opts.udp, gate: gate.clone() };
+    let several = displays.is_some() && hello.codec_caps & CAP_STREAMS != 0 && hello.codec_caps & CAP_DISPLAYS != 0;
+    let more = if several { platform.more() } else { None };
+    let streams = more.zip(stream.try_clone().ok()).map(|(more, tcp)| Arc::new(Streams::new(link(tcp), more)));
+    if let Some(s) = &streams {
+        if let Err(e) = tx.send_plaintext(&s.caps()) {
+            return log(&format!("session {id}: StreamCaps failed: {e}"));
         }
     }
     let input = Arc::new(Mutex::new(input));
@@ -498,51 +602,21 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         Err(e) => return log(&format!("session {id}: cursor: {e}")),
     };
 
-    let mut v = Video::<P> {
-        id,
-        out: VideoOut::start(tx.clone()),
-        control: control.clone(),
-        sent: cfg,
-        codec,
-        frame_id: 0,
-        pipe: None,
-        params: None,
-        has_frame: false,
-        dirty: false,
-        frame_us: 0,
-        next_due: Instant::now(),
-        last_error: None,
-        keyframe_acked: 0,
-        screen: ScreenState::new(platform.lock_usable()),
-        screen_checked: None,
-        allows: gate.allows(),
-        gate: gate.clone(),
-        tell_server,
-        files: files.clone(),
-        tell_screen: hello.codec_caps & crate::protocol::CAP_HOST_STATE != 0,
-        capture_retry: None,
-        displays: platform.displays().map(|d| SessionDisplays::new(hello.codec_caps & crate::protocol::CAP_DISPLAYS != 0, d)),
-        displays_checked: None,
-        announce: None,
-        switch_failures: 0,
-        pads: pads.clone(),
-        // Whoever may only watch changes nothing here.
-        fit: opts.fit.as_ref().filter(|_| perms.is_none_or(|p| p.control)).map(|k| FitTask::start(k, id, super::video::clamp_view(hello.view_w, hello.view_h))),
-        info_sent: None,
-        udp: SessionUdp::new(id, &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp, away),
-        await_keyframe: false,
-        full_kbps: 0,
-        path_kbps: None,
-        built: Instant::now(),
-        encoder_failed: None,
-        picks: 0,
-        stats: VideoLog::new(now_us()),
-    };
+    let udp = SessionUdp::new(id.to_string(), &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp, away);
+    let mut v = Video::<P>::new(id.to_string(), 0, VideoOut::start(tx.clone(), 0), control.clone(), cfg, codec, udp, gate.clone(), streams.clone());
+    v.files = files.clone();
+    v.tell_server = tell_server;
+    v.screen = ScreenState::new(platform.lock_usable());
+    v.tell_screen = hello.codec_caps & crate::protocol::CAP_HOST_STATE != 0;
+    v.displays = displays.map(|d| SessionDisplays::new(hello.codec_caps & CAP_DISPLAYS != 0, d));
+    v.pads = pads.clone();
+    // Whoever may only watch changes nothing here.
+    v.fit = opts.fit.as_ref().filter(|_| perms.is_none_or(|p| p.control)).map(|k| FitTask::start(k, id, super::video::clamp_view(hello.view_w, hello.view_h)));
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, input, clipboard, clip_switch.flatten(), sound_switch, files, pads, perms, handover, secure))
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_switch.flatten(), sound_switch, files, pads, perms, handover, secure))
     };
-    // Last, so that it is dropped first: before the pipeline, the video sender and the cursor.
+    // Last, so that it is dropped first: before the pipelines, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
     while !stop.load(Ordering::SeqCst) && !tx.is_closed() {
         v.step(platform, &input, &cursor);
@@ -779,6 +853,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     stop: Arc<AtomicBool>,
     control: Arc<Control>,
     gate: Gate,
+    streams: Option<Arc<Streams>>,
     input: Arc<Mutex<I>>,
     clipboard: Option<C>,
     clip_switch: Option<Arc<ClipSwitch>>,
@@ -819,7 +894,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 break;
             }
         };
-        if secure.as_ref().is_some_and(|carries| carries(&pt)) {
+        if gate.lets_in_secure(&pt) && secure.as_ref().is_some_and(|carries| carries(&pt)) {
             continue;
         }
         let action = dispatch_permitted(&pt, perms.as_ref());
@@ -856,13 +931,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 if screen.is_some() {
                     *control.viewer_screen.lock().unwrap() = screen;
                 }
-                *control.view_w.lock().unwrap() = Some(w);
-                if control.view_seen.swap(true, Ordering::SeqCst) {
-                    // Resizing: rebuild once the size settles.
-                    *control.view_due.lock().unwrap() = Some(Instant::now() + VIEW_DEBOUNCE);
-                } else {
-                    control.reconfig.store(true, Ordering::SeqCst);
-                }
+                control.view_size(w);
             }
             Ok(Action::Clipboard(d, privacy)) => match &clipboard {
                 Some(c) => c.apply(d, privacy),
@@ -925,21 +994,49 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 }
             }
             Ok(Action::DisplayPreference(p)) => *control.display_pref.lock().unwrap() = Some(p),
-            Ok(Action::Udp(m)) => {
-                let mut q = control.udp.lock().unwrap();
-                if q.len() < MAX_WAITING {
-                    q.push(m);
+            Ok(Action::Udp(m)) => control.about_udp(m),
+            Ok(Action::Stream(a)) => match &streams {
+                Some(s) => {
+                    let Some((stream, a)) = s.receive(a, &control) else { continue };
+                    match a {
+                        Action::Input(ev) => {
+                            let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
+                            // As for the main one above. The place is read with `input` locked as well:
+                            // `leave` for an earlier one is over then.
+                            let Some(out) = s.place(stream) else { continue };
+                            if ev.only_releases() || !control.no_input.load(Ordering::SeqCst) {
+                                note_remote_input();
+                                match ev {
+                                    InputEvent::MouseMove { x, y } => input.move_on(&out, s.fresh(stream), x, y),
+                                    ev => input.point_on(stream, &out, &ev),
+                                }
+                            }
+                        }
+                        a => {
+                            let Some(c) = s.control(stream) else { continue }; // closed: this crossed it
+                            match a {
+                                Action::ViewSize { w, .. } => c.view_size(w),
+                                Action::RequestKeyframe => c.request_keyframe(),
+                                Action::Udp(m) => c.about_udp(m),
+                                _ => {} // not in a StreamData
+                            }
+                        }
+                    }
                 }
-            }
+                None => {
+                    if ignored.insert("streams") {
+                        log(&format!("session {id}: ignoring other displays (not negotiated)"));
+                    }
+                }
+            },
             Ok(Action::SetMode { mode, bitrate_kbps, max_fps }) => {
                 if last_mode.replace((mode, bitrate_kbps, max_fps)) != Some((mode, bitrate_kbps, max_fps)) {
                     log(&format!("session {id}: SetMode mode {mode} (fast only), bitrate {bitrate_kbps} kbps, fps {max_fps}"));
                 }
-                control.bitrate.store(if bitrate_kbps == 0 { 0 } else { bitrate_kbps.clamp(1_000, 200_000) }, Ordering::SeqCst);
-                if max_fps > 0 {
-                    control.fps.store(clamp_fps(max_fps), Ordering::SeqCst);
+                control.mode(bitrate_kbps, max_fps);
+                for c in streams.iter().flat_map(|s| s.controls()) {
+                    c.mode(bitrate_kbps, max_fps);
                 }
-                control.reconfig.store(true, Ordering::SeqCst);
             }
             Ok(Action::Ignore(what)) => {
                 if ignored.insert(what) {
@@ -958,7 +1055,26 @@ fn receive<I: InputSink, C: ClipboardTask>(
 }
 
 struct Video<P: Platform> {
-    id: u64,
+    /// The session's number, and which of its displays: for the log.
+    who: String,
+    /// 0 = the main one (§13).
+    stream: u8,
+    /// None = the viewer or this computer has only one at a time.
+    streams: Option<Arc<Streams>>,
+    /// The loops of the others.
+    threads: Threads,
+    /// The viewer closed this window, and has others.
+    paused: bool,
+    /// Tell the viewer the next configuration even if it is the old one.
+    tell_config: bool,
+    /// Since when capture or the encoder doesn't start.
+    failing: Option<Instant>,
+    /// What the other streams leave of the bitrate: halved this many times.
+    step: u32,
+    /// The UDP path had to lower its bitrate, to this many bits/s.
+    cut_to: Option<u64>,
+    /// A picture has been waiting for the network or the encoder since then.
+    waiting: Option<Instant>,
     out: VideoOut,
     control: Arc<Control>,
     /// The configuration the viewer was last told (ServerHello / VideoConfig).
@@ -1020,10 +1136,62 @@ struct Video<P: Platform> {
 }
 
 impl<P: Platform> Video<P> {
+    fn new(who: String, stream: u8, out: VideoOut, control: Arc<Control>, sent: VideoConfig, codec: Codec, udp: SessionUdp, gate: Gate, streams: Option<Arc<Streams>>) -> Video<P> {
+        Video {
+            who,
+            stream,
+            streams,
+            threads: Threads::default(),
+            paused: false,
+            tell_config: false,
+            failing: None,
+            step: 0,
+            cut_to: None,
+            waiting: None,
+            out,
+            control,
+            sent,
+            codec,
+            frame_id: 0,
+            pipe: None,
+            params: None,
+            has_frame: false,
+            dirty: false,
+            frame_us: 0,
+            next_due: Instant::now(),
+            last_error: None,
+            keyframe_acked: 0,
+            // Only the main stream looks at the screen; `run` knows what this computer's allows.
+            screen: ScreenState::new(true),
+            screen_checked: None,
+            allows: gate.allows(),
+            gate,
+            tell_server: None,
+            files: None,
+            tell_screen: false,
+            capture_retry: None,
+            displays: None,
+            displays_checked: None,
+            announce: None,
+            switch_failures: 0,
+            pads: None,
+            fit: None,
+            info_sent: None,
+            udp,
+            await_keyframe: false,
+            full_kbps: 0,
+            path_kbps: None,
+            built: Instant::now(),
+            encoder_failed: None,
+            picks: 0,
+            stats: VideoLog::new(now_us()),
+        }
+    }
+
     /// Logs `e` once until a different error (or success) happens.
     fn error(&mut self, e: String) {
         if self.last_error.as_deref() != Some(&e) {
-            log(&format!("session {}: {e}", self.id));
+            log(&format!("session {}: {e}", self.who));
             self.last_error = Some(e);
         }
     }
@@ -1063,7 +1231,7 @@ impl<P: Platform> Video<P> {
                 // own, and every PC has one for H.264.
                 let again = self.encoder_failed.replace(Instant::now()).is_some_and(|t| t.elapsed() < ENCODER_FAILS_AGAIN);
                 if again && self.codec == Codec::Hevc {
-                    log(&format!("session {}: the HEVC encoder keeps failing; using H.264", self.id));
+                    log(&format!("session {}: the HEVC encoder keeps failing; using H.264", self.who));
                     self.codec = Codec::H264;
                 }
                 self.configure_again();
@@ -1082,6 +1250,9 @@ impl<P: Platform> Video<P> {
     /// going away: tells the viewer, releases what it held, and lets input and capture recover at
     /// once when the desktop is back.
     fn check_screen(&mut self, platform: &P, input: &Mutex<P::Input>) {
+        if self.stream != 0 {
+            return; // the main one looks
+        }
         let now = Instant::now();
         let (allowed, allows) = (self.allows, self.gate.allows());
         if allows == allowed && self.screen_checked.is_some_and(|t| now.duration_since(t) < SCREEN_EVERY) {
@@ -1090,7 +1261,7 @@ impl<P: Platform> Video<P> {
         self.screen_checked = Some(now);
         self.allows = allows;
         if allows != allowed {
-            log(&format!("session {}: allowed at this computer: {}", self.id, allows.describe()));
+            log(&format!("session {}: allowed at this computer: {}", self.who, allows.describe()));
         }
         if let Some(h) = self.tell_server.take_if(|_| allows == Allows::Everything) {
             self.out.send(HostMsg::AwayServer(h.says()).encode());
@@ -1103,8 +1274,11 @@ impl<P: Platform> Video<P> {
         let (before, shows) = (self.screen.seen(), platform.screen());
         let (took, takes) = (takes(before, allowed), takes(shows, allows));
         let msg = self.screen.observe(shows, now);
+        if let Some(s) = &self.streams {
+            s.set_usable(self.screen.usable(shows) && allows != Allows::Nothing);
+        }
         if shows != before {
-            log(&format!("session {}: this PC shows {}", self.id, shows.describe()));
+            log(&format!("session {}: this PC shows {}", self.who, shows.describe()));
         }
         if shows != before || allows != allowed {
             {
@@ -1144,19 +1318,22 @@ impl<P: Platform> Video<P> {
         let picked = std::mem::take(&mut *self.control.select.lock().unwrap());
         let now = Instant::now();
         // A new capture starts from the current list.
-        let fresh = self.pipe.is_some() && self.displays_checked.is_some_and(|t| now.duration_since(t) < DISPLAYS_EVERY);
+        let fresh = (self.pipe.is_some() || self.paused) && self.displays_checked.is_some_and(|t| now.duration_since(t) < DISPLAYS_EVERY);
         if fresh && picked.is_empty() {
             return;
         }
         let mut msgs = vec![];
         if let Some(list) = platform.displays() {
             msgs = d.refresh(list);
+            if let Some(s) = &self.streams {
+                s.displays(d.all());
+            }
         }
         self.displays_checked = Some(now);
         for id in picked {
             self.picks += 1;
             if self.picks <= 20 || self.picks.is_power_of_two() {
-                log(&format!("session {}: the viewer picked display {id}", self.id));
+                log(&format!("session {}: the viewer picked display {id}", self.who));
             }
             msgs.extend(d.select(id));
             self.switch_failures = 0;
@@ -1178,7 +1355,7 @@ impl<P: Platform> Video<P> {
         }
         self.switch_failures += 1;
         if self.switch_failures >= SWITCH_TRIES {
-            log(&format!("session {}: the picked display can't be captured; going back", self.id));
+            log(&format!("session {}: the picked display can't be captured; going back", self.who));
             d.give_up();
         }
     }
@@ -1188,7 +1365,7 @@ impl<P: Platform> Video<P> {
     fn check_fit(&mut self, platform: &P) -> bool {
         let Some(fit) = &mut self.fit else { return true };
         if let Some(p) = self.control.display_pref.lock().unwrap().take() {
-            log(&format!("session {}: the viewer chose display mode {p}", self.id));
+            log(&format!("session {}: the viewer chose display mode {p}", self.who));
             fit.wish(p);
             // Always answered: the viewer's menu then shows what holds.
             self.info_sent = None;
@@ -1240,8 +1417,45 @@ impl<P: Platform> Video<P> {
         self.control.request_keyframe();
     }
 
+    /// The bitrate without the UDP path's limit.
+    fn kbps(&self) -> u32 {
+        Limit { fps: 0, step: self.step }.kbps(self.full_kbps)
+    }
+
     fn full_bps(&self) -> u64 {
-        u64::from(self.full_kbps) * 1000
+        u64::from(self.kbps()) * 1000
+    }
+
+    /// Goes by what the other streams leave for this one.
+    fn follow_share(&mut self, fps: u32) -> u32 {
+        let Some(s) = &self.streams else { return fps };
+        let l = s.share.limit(self.stream, fps);
+        if l.step != self.step {
+            self.step = l.step;
+            let kbps = self.udp.set_ceiling(self.full_bps()).map_or(self.kbps(), |bps| (bps / 1000) as u32);
+            self.set_bitrate(kbps);
+        }
+        l.fps
+    }
+
+    /// Tells the others how this stream gets on: `sent` = a picture was encoded in this time, None =
+    /// there is none to encode.
+    fn note(&mut self, sent: Option<Duration>, period: Duration) {
+        let Some(s) = &self.streams else { return };
+        let now = Instant::now();
+        let waited = self.waiting.take().map(|t| now.duration_since(t));
+        let cut = self.udp.on() && self.cut_to.is_some_and(|b| b * 10 < self.full_bps() * 6);
+        s.share.note(self.stream, sent.map(|t| cut || t > period || waited.is_some_and(|w| w > period / 2)), now);
+    }
+
+    /// A picture is due and can't be sent.
+    fn wait_for_room(&mut self) {
+        let Some(s) = &self.streams else { return };
+        let now = Instant::now();
+        if now.duration_since(*self.waiting.get_or_insert(now)) >= Duration::from_millis(100) {
+            s.share.note(self.stream, Some(true), now);
+            self.waiting = Some(now);
+        }
     }
 
     fn check_udp(&mut self) {
@@ -1255,9 +1469,14 @@ impl<P: Platform> Video<P> {
                     self.out.send(m);
                     self.out.send(HostMsg::VideoConfig(self.sent).encode());
                     self.need_keyframe();
-                    self.set_bitrate(self.full_kbps);
+                    self.set_bitrate(self.kbps());
+                    self.cut_to = None;
                 }
-                Todo::Bitrate(bps) => self.set_bitrate((bps / 1000) as u32),
+                Todo::Bitrate(bps) => {
+                    let before = self.cut_to.unwrap_or(self.full_bps());
+                    self.cut_to = Some(bps).filter(|b| *b < before);
+                    self.set_bitrate((bps / 1000) as u32);
+                }
                 // Unless one was made in the meantime.
                 Todo::Keyframe if self.udp.keyframe_unsent() => {}
                 Todo::Keyframe => self.need_keyframe(),
@@ -1291,11 +1510,21 @@ impl<P: Platform> Video<P> {
         let now = now_us();
         if self.stats.due(now) {
             let video = self.sent_video();
-            log(&format!("session {}: {}", self.id, self.stats.period(now, &video)));
+            log(&format!("session {}: {}", self.who, self.stats.period(now, &video)));
         }
         self.check_screen(platform, input);
         self.check_displays(platform);
+        self.check_streams(platform, input, cursor);
         self.check_udp();
+        if self.control.restart.swap(false, Ordering::SeqCst) {
+            self.drop_pipe();
+        }
+        if self.paused || self.held_back() {
+            self.drop_pipe();
+            self.failing = None;
+            thread::sleep(Duration::from_millis(20));
+            return;
+        }
         if !self.check_fit(platform) {
             thread::sleep(Duration::from_millis(5));
             return;
@@ -1305,13 +1534,20 @@ impl<P: Platform> Video<P> {
                 thread::sleep(Duration::from_millis(50));
                 return;
             }
-            match platform.pipeline(self.displays.as_ref().and_then(|d| d.target())) {
+            let target = self.displays.as_ref().and_then(|d| d.target());
+            if let (Some(s), Some(t)) = (self.streams.as_ref().filter(|_| self.stream == 0), target) {
+                if !s.make_room(t) || self.threads.has(t) {
+                    thread::sleep(Duration::from_millis(5));
+                    return;
+                }
+            }
+            match platform.pipeline(target) {
                 Ok(p) => {
                     self.announce = p.display();
                     let o = p.output();
                     log(&format!(
                         "session {}: capturing {} ({}x{} at {},{}, scale {})",
-                        self.id,
+                        self.who,
                         o.name,
                         o.rect.width(),
                         o.rect.height(),
@@ -1332,6 +1568,7 @@ impl<P: Platform> Video<P> {
                     self.error(format!("capture unavailable: {e}; retrying"));
                     self.switch_failed();
                     self.capture_retry = Some(Instant::now() + CAPTURE_RETRY);
+                    self.failing.get_or_insert_with(Instant::now);
                     return;
                 }
             }
@@ -1348,15 +1585,17 @@ impl<P: Platform> Video<P> {
                 self.error(format!("encoder setup failed: {e}; retrying"));
                 self.switch_failed();
                 self.drop_pipe();
+                self.failing.get_or_insert_with(Instant::now);
                 thread::sleep(SETUP_RETRY);
                 return;
             }
+            self.failing = None;
         }
         if !self.await_keyframe && self.udp.keyframe_unsent() {
             // It answers every request made so far.
             self.keyframe_acked = self.control.keyframe_req.load(Ordering::SeqCst);
         }
-        let fps = self.control.fps.load(Ordering::SeqCst).max(1);
+        let fps = self.follow_share(self.control.fps.load(Ordering::SeqCst).max(1));
         let period = Duration::from_micros(1_000_000 / fps as u64);
         let want = self.has_frame && (self.dirty || self.control.keyframe_req.load(Ordering::SeqCst) > self.keyframe_acked);
         let timeout = match (want, self.busy()) {
@@ -1387,6 +1626,11 @@ impl<P: Platform> Video<P> {
             // Nothing to encode now: still collect a frame the encoder finished late, or the viewer
             // would keep the previous picture until the screen changes again.
             let r = p.idle(&mut frames);
+            if !(self.has_frame && (self.dirty || keyframe)) {
+                self.note(None, period);
+            } else if busy && Instant::now() >= self.next_due {
+                self.wait_for_room();
+            }
             self.send_frames(frames);
             if let Err(f) = r {
                 self.fault(f);
@@ -1397,6 +1641,9 @@ impl<P: Platform> Video<P> {
         if let Ok(Some(start)) = r {
             self.dirty = false;
             self.next_due = next_frame_due(self.next_due, start, period);
+            self.note(Some(start.elapsed()), period);
+        } else if r.is_ok() {
+            self.wait_for_room();
         }
         // Not started: busy with an earlier picture, this one is encoded on a later step.
         self.send_frames(frames);
@@ -1449,7 +1696,7 @@ impl<P: Platform> Video<P> {
         let bitrate = self.control.bitrate.load(Ordering::SeqCst);
         let size = |codec| encode_size(nw, o.rect.height() as u32, view_w, codec);
         let full = |codec| if bitrate == 0 { default_bitrate_kbps(size(codec).0, size(codec).1, fps, codec) } else { bitrate };
-        let limit = self.path_kbps.filter(|_| self.udp.on()).unwrap_or(u32::MAX);
+        let limit = self.path_kbps.filter(|_| self.udp.on() || self.step > 0).unwrap_or(u32::MAX);
         let params = |codec| EncodeParams { width: size(codec).0, height: size(codec).1, codec, kbps: full(codec).min(limit), fps };
         if self.params == Some(params(self.codec)) {
             return Ok(());
@@ -1457,7 +1704,7 @@ impl<P: Platform> Video<P> {
         self.params = None;
         let used = match p.configure(&params(self.codec)) {
             Err(Fault::Encoder(e)) if self.codec == Codec::Hevc => {
-                log(&format!("session {}: no working HEVC encoder ({e}); using H.264", self.id));
+                log(&format!("session {}: no working HEVC encoder ({e}); using H.264", self.who));
                 self.codec = Codec::H264;
                 p.configure(&params(Codec::H264))
             }
@@ -1474,6 +1721,11 @@ impl<P: Platform> Video<P> {
         self.full_kbps = full(used);
         if let Some(bps) = self.udp.set_ceiling(self.full_bps()) {
             self.set_bitrate((bps / 1000) as u32);
+        } else if self.step > 0 {
+            self.set_bitrate(self.kbps());
+        }
+        if let Some(s) = &self.streams {
+            s.share.set(self.stream, width, height, fps);
         }
         cursor.set_scale(cursor_scale(width, nw));
         let cfg = video_config(width, height, used, o.scale);
@@ -1482,9 +1734,9 @@ impl<P: Platform> Video<P> {
         self.control.request_keyframe();
         let announce = self.announce.take();
         let other_display = self.displays.as_ref().is_some_and(|d| announce.is_some() && d.streamed().is_some() && d.streamed() != announce);
-        let new = cfg != self.sent || other_display;
+        let new = std::mem::take(&mut self.tell_config) || cfg != self.sent || other_display;
         if new {
-            log(&format!("session {}: new video configuration {} {width}x{height}", self.id, used.name()));
+            log(&format!("session {}: new video configuration {} {width}x{height}", self.who, used.name()));
             // Through the sender thread: it must reach the viewer before the frames that use it.
             if self.out.send(HostMsg::VideoConfig(cfg).encode()) {
                 self.sent = cfg;
@@ -1518,6 +1770,8 @@ pub(crate) mod tests {
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::sync::MutexGuard;
+
+    mod streams;
 
     /// A desktop that exists only here: what the session asked of it, and the pictures it shows.
     #[derive(Default)]
@@ -1582,6 +1836,26 @@ pub(crate) mod tests {
         cursor_stopped: bool,
         /// What shows administrator prompts and the lock screen.
         broker: Option<Arc<crate::secure::agent::tests::Fake>>,
+        /// What it can do for several displays at once.
+        more: Option<More>,
+        /// The displays next to the main one: pictures that weren't returned yet, how many captures
+        /// run, and whether the next `acquire` panics.
+        others: std::collections::BTreeMap<u32, Other>,
+        /// Pointer moves on them.
+        moved_on: Vec<(String, bool, f32, f32)>,
+        /// Touch and pen on them, and the streams that nothing touches any more.
+        pointed_on: Vec<(u8, String, InputEvent)>,
+        left: Vec<u8>,
+        /// What the pointer thread was told last: the main one is sent, and streams with scales.
+        pointer: (bool, Vec<(u8, String, f32)>),
+    }
+
+    #[derive(Default)]
+    struct Other {
+        pictures: Vec<u64>,
+        running: u32,
+        started: u32,
+        broken: bool,
     }
 
     #[derive(Clone, Default)]
@@ -1676,10 +1950,25 @@ pub(crate) mod tests {
                 let mode = m.pc().monitors[0].mode;
                 (out.rect.right, out.rect.bottom) = (mode.w as i32, mode.h as i32);
             }
-            Ok(FakePipe(self.clone(), display, out))
+            Ok(FakePipe(self.clone(), display, false, out))
         }
         fn device(&self, display: Option<u32>) -> Option<String> {
             Some(format!("DISPLAY{}", display?))
+        }
+        fn more(&self) -> Option<More> {
+            self.desk().more
+        }
+        fn another(&self, display: u32) -> Option<Capture<FakePipe>> {
+            let desk = self.clone();
+            Some(Box::new(move || {
+                let mut d = desk.desk();
+                let Some(at) = d.displays.iter().find(|x| x.id == display && d.dead != Some(display)).cloned() else { return Err("no picture".into()) };
+                let rect = PxRect { left: at.x, top: at.y, right: at.x + i32::from(at.width), bottom: at.y + i32::from(at.height) };
+                let o = d.others.entry(display).or_default();
+                (o.running, o.started) = (o.running + 1, o.started + 1);
+                o.pictures = vec![1000 * u64::from(display) + u64::from(o.started)];
+                Ok(FakePipe(desk.clone(), Some(display), true, OutputInfo { name: format!("TEST-{display}"), rect, scale: 1.5 }))
+            }))
         }
         fn input(&self, _: &OutputInfo) -> Fake {
             self.clone()
@@ -1760,12 +2049,20 @@ pub(crate) mod tests {
         }
     }
 
-    /// Capture of the desk, and the display asked for.
-    struct FakePipe(Fake, Option<u32>, OutputInfo);
+    /// Capture of the desk, the display asked for, and whether that is one next to the main one, and where it is.
+    struct FakePipe(Fake, Option<u32>, bool, OutputInfo);
+
+    impl Drop for FakePipe {
+        fn drop(&mut self) {
+            if let (true, Some(id)) = (self.2, self.1) {
+                self.0.desk().others.get_mut(&id).unwrap().running -= 1;
+            }
+        }
+    }
 
     impl Pipeline for FakePipe {
         fn output(&self) -> OutputInfo {
-            self.2.clone()
+            self.3.clone()
         }
         fn display(&self) -> Option<u32> {
             self.1
@@ -1783,6 +2080,20 @@ pub(crate) mod tests {
             d.live_bitrate
         }
         fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault> {
+            if let (true, Some(id)) = (self.2, self.1) {
+                let mut d = self.0.desk();
+                let o = d.others.get_mut(&id).unwrap();
+                if std::mem::take(&mut o.broken) {
+                    drop(d);
+                    panic!("bug in the video code (expected by a test)");
+                }
+                if !o.pictures.is_empty() {
+                    return Ok(Some(o.pictures.remove(0)));
+                }
+                drop(d);
+                thread::sleep(timeout.min(Duration::from_millis(2)));
+                return Ok(None);
+            }
             if self.0.desk().broken {
                 panic!("bug in the video code (expected by a test)");
             }
@@ -1799,7 +2110,7 @@ pub(crate) mod tests {
             Ok(None)
         }
         fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {
-            out.push(EncodedFrame { data: vec![7; 9], keyframe, capture_us, request_gen });
+            out.push(EncodedFrame { data: capture_us.to_be_bytes().to_vec(), keyframe, capture_us, request_gen });
             Ok(Some(Instant::now()))
         }
         fn idle(&mut self, _: &mut Vec<EncodedFrame>) -> Result<(), Fault> {
@@ -1818,6 +2129,15 @@ pub(crate) mod tests {
             self.desk().pointer_caps
         }
         fn set_output(&mut self, _: &OutputInfo) {}
+        fn move_on(&mut self, out: &OutputInfo, fresh: bool, x: f32, y: f32) {
+            self.desk().moved_on.push((out.name.clone(), fresh, x, y));
+        }
+        fn point_on(&mut self, stream: u8, out: &OutputInfo, ev: &InputEvent) {
+            self.desk().pointed_on.push((stream, out.name.clone(), ev.clone()));
+        }
+        fn leave(&mut self, stream: u8) {
+            self.desk().left.push(stream);
+        }
         fn recover(&mut self) {
             self.desk().recovered += 1;
         }
@@ -1878,6 +2198,9 @@ pub(crate) mod tests {
         fn set_output(&self, _: &OutputInfo) {}
         fn set_scale(&self, scale: f32) {
             self.0.desk().cursor_scale = scale;
+        }
+        fn set_others(&self, main: bool, others: Vec<(u8, OutputInfo, f32)>) {
+            self.0.desk().pointer = (main, others.into_iter().map(|(s, o, scale)| (s, o.name, scale)).collect());
         }
     }
 
@@ -1977,10 +2300,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// A session with a desktop where something moves all the time.
+    /// A session with two displays; on the main one something moves all the time.
     #[cfg(unix)]
     pub(crate) fn run_busy(a: Authed, handover: Option<crate::away::settings::Handover>, stop: Arc<AtomicBool>) {
-        let desk = Fake::default();
+        let desk = two_displays();
+        desk.desk().more = Some(More { streams: 7, pixels_per_second: || More::GRAPHICS_CARD });
         let (d, s) = (desk.clone(), stop.clone());
         let moving = thread::spawn(move || {
             while !s.load(Ordering::SeqCst) {

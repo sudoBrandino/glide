@@ -73,6 +73,9 @@ GNOME doesn't tell a program *why* its session ended. A lock, a dark screen and 
 keeps a second session without a picture for as long as the viewer's, which a changed display leaves alone. If that one
 ends although GNOME would start a new one, and neither the lock nor the screen saver was on, somebody pressed the button.
 
+KDE has no such button for the way Glide uses there. KWin (read in 6.6) ends a stream only when Glide closes it, when its
+display is gone, or when PipeWire fails. So an end there is never somebody's wish, and Glide tries again.
+
 ## Choosing at run time
 
 Once per session, by what the desktop offers and not by its name: the capture protocol → KDE's → GNOME's → the
@@ -92,6 +95,11 @@ Xorg” when you sign in."
   the picture's delay, from the first moment. None of the search that Hyprland needs.
 - **Displays:** names, sizes and scales come over Wayland as on Hyprland. The main display is the one the
   desktop says is.
+- **Every display at once** ([ALL_DISPLAYS.md](ALL_DISPLAYS.md)): one PipeWire stream for each. On GNOME they all
+  belong to the one session that also has the mouse and keyboard, because a pointer position there is one on a
+  stream. The first display starts the session, and the end of the last one ends it ✔. On KDE each stream stands
+  for itself ✔. The cursor's position comes beside the main picture and is drawn into the others, as on Hyprland.
+  With the portal there is one display, the one that somebody chose at the computer.
 - **Sound:** as it is. Ubuntu and Fedora use PipeWire too.
 
 ## Locked, asleep, restarted

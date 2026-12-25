@@ -11,7 +11,7 @@ use crate::win::pipe::{self, Conn};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use windows::Win32::Foundation::*;
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, PostMessageW};
 
 static CONN: Mutex<Option<Arc<Conn>>> = Mutex::new(None);
 /// What this session is doing, and whether the app wants to know.
@@ -33,8 +33,8 @@ pub fn report(now: SessionState) {
 }
 
 /// Starts the link for saved computer `id`; `focus_msg` is posted to `hwnd` when the app asks
-/// for this window.
-pub fn start(id: String, hwnd: isize, focus_msg: u32) {
+/// for this window, `end_msg` when it ends the session.
+pub fn start(id: String, hwnd: isize, focus_msg: u32, end_msg: u32) {
     if STARTED.set(()).is_err() || !crate::ipc::id_ok(&id) {
         return;
     }
@@ -52,9 +52,9 @@ pub fn start(id: String, hwnd: isize, focus_msg: u32) {
                         st.1 = true;
                         let _ = c.send(&Msg::SessionState { state: st.0 });
                     }
-                    // Cancel in the app's list: as if this window were closed.
+                    // Cancel in the app's list: as if all its windows were closed.
                     Msg::Quit {} => unsafe {
-                        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(Some(HWND(hwnd as *mut _)), end_msg, WPARAM(0), LPARAM(0));
                     },
                     other => crate::viewer_log!("app link: ignored {other:?}"),
                 });

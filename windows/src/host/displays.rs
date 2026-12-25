@@ -27,6 +27,8 @@ pub struct SessionDisplays {
     not_selected: Vec<u32>,
     /// The display being captured; None before the first capture.
     streamed: Option<u32>,
+    /// The viewer closed the window that shows it, and others are open (§13).
+    paused: bool,
     /// A SelectDisplay waiting for its capture.
     requested: Option<Request>,
     /// Capture was to show this display and showed another one: not tried again until the
@@ -45,7 +47,7 @@ struct Request {
 
 impl SessionDisplays {
     pub fn new(enabled: bool, displays: Vec<MacDisplay>) -> SessionDisplays {
-        SessionDisplays { enabled, displays: ordered(displays), selection: None, not_selected: vec![], streamed: None, requested: None, unobtainable: None, sent: None }
+        SessionDisplays { enabled, displays: ordered(displays), selection: None, not_selected: vec![], streamed: None, paused: false, requested: None, unobtainable: None, sent: None }
     }
 
     /// The displays changed (plugged, unplugged, rearranged, another mode). The caller then checks
@@ -58,7 +60,7 @@ impl SessionDisplays {
             self.note_others();
         }
         // Not while a switch is under way: the list then comes with the new capture.
-        if self.streamed.is_some() && self.streamed == self.target() {
+        if self.paused || self.streamed.is_some() && self.streamed == self.target() {
             self.list()
         } else {
             vec![]
@@ -86,6 +88,21 @@ impl SessionDisplays {
         if let Some(id) = self.selected_now() {
             self.not_selected = self.displays.iter().map(|d| d.id).filter(|&d| d != id).collect();
         }
+    }
+
+    pub fn all(&self) -> &[MacDisplay] {
+        &self.displays
+    }
+
+    /// Nothing is captured until `go_on`.
+    pub fn pause(&mut self) -> Vec<HostMsg> {
+        self.streamed = None;
+        self.paused = true;
+        self.list()
+    }
+
+    pub fn go_on(&mut self) {
+        self.paused = false;
     }
 
     /// The display being captured.
@@ -183,7 +200,7 @@ impl SessionDisplays {
 
     /// DisplayList, if it says something new.
     fn list(&mut self) -> Vec<HostMsg> {
-        let (true, Some(streamed)) = (self.enabled, self.streamed) else { return vec![] };
+        let (true, Some(streamed)) = (self.enabled, self.streamed.or(self.paused.then_some(0))) else { return vec![] };
         // The selection's current id; while it is away, its last one.
         let now = self.selected_now();
         if let (Some(s), Some(id)) = (&mut self.selection, now) {

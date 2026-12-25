@@ -36,6 +36,15 @@ final class CursorMonitor {
         set { scaleLock.withLock { _scale = newValue } }
     }
 
+    /// The displays next to the main one (§13): the image is for the one the pointer is on.
+    private var otherScales: [CGDirectDisplayID: CGFloat] = [:]  // scaleLock
+    func setScale(_ scale: CGFloat?, of display: CGDirectDisplayID) { scaleLock.withLock { otherScales[display] = scale } }
+    private var scaleAtPointer: CGFloat {
+        let (main, others) = scaleLock.withLock { (_scale, otherScales) }
+        guard !others.isEmpty, let p = CGEvent(source: nil)?.location else { return main }
+        return others.first { CGDisplayBounds($0.key).contains(p) }?.value ?? main
+    }
+
     func start() {
         DispatchQueue.main.async { [self] in
             timer?.invalidate()
@@ -70,7 +79,7 @@ final class CursorMonitor {
     }
 
     private func tick() {
-        let currentScale = self.scale
+        let currentScale = scaleAtPointer
         let seed: Int32?
         if let seedFn = Self.currentCursorSeed {
             let s = seedFn()

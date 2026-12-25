@@ -18,6 +18,7 @@ use crate::session_log::{self, Arrival, AudioState, AudioTotals, LocalClose, Ses
 use crate::ui::session::Bar;
 use crate::util::now_us;
 use crate::viewer::host_screen::{HostScreen, InputGate};
+use crate::viewer::panes::{Pane, Panes};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
@@ -40,6 +41,8 @@ pub(crate) enum Event {
     HostScreen,
     /// DisplayList or DisplayChanged arrived (§3.5).
     Displays,
+    /// Other windows are needed than there are, or one got a picture (`Shared::panes`, §13).
+    Panes,
     /// Paired, but the pairing couldn't be saved: the text for the user.
     PairingNotSaved(String),
 }
@@ -225,6 +228,13 @@ pub(crate) struct CursorState {
     pub(crate) visible: bool,
 }
 
+impl CursorState {
+    /// Whether that is a change. The newest word counts, whichever display it is about (§13).
+    fn show(&mut self, visible: bool) -> bool {
+        std::mem::replace(&mut self.visible, visible) != visible
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Stats {
     pub(crate) udp_video: AtomicBool,
@@ -241,7 +251,45 @@ pub(crate) struct Stats {
     pub(crate) session: SessionStats,
 }
 
+/// One stream's picture (§13): how it arrives, and how its window wants it.
+pub(crate) struct Feed {
+    /// Zero-sized until the first connection.
+    pub(crate) config: Mutex<VideoConfig>,
+    /// (w, h, max_fps): the view size to ask the host for (`view_size::request`: the window's
+    /// client area, physical pixels, within Stream resolution) and the window's monitor refresh
+    /// rate. What the next ClientHello carries. UI-thread owned.
+    pub(crate) view: Mutex<(u16, u16, u8)>,
+    /// Last view size the host was told (ClientHello or ViewSize).
+    pub(crate) sent_view: Mutex<(u16, u16)>,
+    pub(crate) decoder_desc: Mutex<String>,
+    pub(crate) stats: Stats,
+}
+
+impl Feed {
+    pub(crate) fn new(view: (u16, u16, u8)) -> Feed {
+        Feed {
+            config: Mutex::new(VideoConfig { width: 0, height: 0, codec: protocol::Codec::Hevc, chroma: 0, color: 0, scale: 1.0 }),
+            view: Mutex::new(view),
+            sent_view: Mutex::new((0, 0)),
+            decoder_desc: Mutex::new(String::new()),
+            stats: Stats::default(),
+        }
+    }
+
+    /// What the stats overlay's rates are made of.
+    pub(crate) fn counters(&self) -> hud::Counters {
+        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let st = &self.stats;
+        hud::Counters { t_us: now_us(), decoded: n(&st.decoded), presented: n(&st.presented), bytes: n(&st.bytes), decode_us: n(&st.decode_us_total) }
+    }
+}
+
+/// The session, and as itself (`Deref`) the main stream's picture.
 pub(crate) struct Shared {
+    /// The main stream's.
+    pub(crate) main: Feed,
+    /// Which windows there are, and what they show (§13).
+    panes: Mutex<Panes>,
     pub(crate) host_name: Mutex<String>,
     /// Current stream mode (`Mode as u8`); changed by Ctrl+Alt+Shift+M, used for (re)connects.
     pub(crate) mode: AtomicU8,
@@ -274,28 +322,18 @@ pub(crate) struct Shared {
     pub(crate) pin_target: String,
     /// Pin-store key tried when `pin_target` has none (`config::pin_fallback`).
     pub(crate) pin_fallback: Option<String>,
-    /// Zero-sized until the first connection.
-    pub(crate) config: Mutex<VideoConfig>,
     /// Current connection's writer; None while disconnected.
     pub(crate) sender: Mutex<Option<Sender>>,
     pub(crate) clock: Mutex<Option<Arc<Mutex<ClockSync>>>>,
     /// Status text shown in the window while not connected.
     pub(crate) status: Mutex<Option<String>>,
     pub(crate) quit: AtomicBool,
-    /// (w, h, max_fps): the view size to ask the host for (`view_size::request`: the window's
-    /// client area, physical pixels, within Stream resolution) and the window's monitor refresh
-    /// rate. What the next ClientHello carries. UI-thread owned.
-    pub(crate) view: Mutex<(u16, u16, u8)>,
-    /// Last view size the host was told (ClientHello or ViewSize).
-    pub(crate) sent_view: Mutex<(u16, u16)>,
     /// The screen the window is on (`view_size::screen`), and what this connection's host was told of it.
     pub(crate) screen: Mutex<ViewerScreen>,
     pub(crate) sent_screen: Mutex<ViewerScreen>,
     /// GLIDE_VIEW override: report a fixed view size and never send ViewSize.
     pub(crate) view_override: Option<(u16, u16)>,
-    pub(crate) decoder_desc: Mutex<String>,
     pub(crate) cursor: Mutex<CursorState>,
-    pub(crate) stats: Stats,
     /// Mac display preference/mode from the host (DisplayInfo, §3.3); None until received.
     pub(crate) display_info: Mutex<Option<menu_model::DisplayInfo>>,
     /// The Mac's displays (DisplayList, §3.5); None until received (old hosts never send it).
@@ -351,6 +389,69 @@ pub(crate) struct Start {
     pub(crate) view_override: Option<(u16, u16)>,
 }
 
+impl std::ops::Deref for Shared {
+    type Target = Feed;
+    fn deref(&self) -> &Feed {
+        &self.main
+    }
+}
+
+/// A window's picture, for the thread that draws it.
+#[derive(Clone)]
+pub(crate) struct Source {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) pane: Pane,
+}
+
+impl Source {
+    pub(crate) fn feed(&self) -> &Feed {
+        match &self.pane {
+            Pane::Main => &self.shared.main,
+            Pane::Side(s) => &s.feed,
+        }
+    }
+
+    /// What the window says over its picture from the start.
+    pub(crate) fn card(&self) -> Option<String> {
+        match &self.pane {
+            Pane::Main => self.shared.status.lock().unwrap().clone(),
+            Pane::Side(s) => s.card(),
+        }
+    }
+
+    /// Its frames are measured: hosts send their times only for the main stream.
+    pub(crate) fn latency_active(&self) -> bool {
+        self.pane == Pane::Main && self.shared.latency_active()
+    }
+
+    pub(crate) fn counters(&self) -> hud::Counters {
+        self.feed().counters()
+    }
+
+    /// `m` about this window's stream. None = it has none now.
+    pub(crate) fn about(&self, m: ClientMsg) -> Option<ClientMsg> {
+        match &self.pane {
+            Pane::Main => Some(m),
+            Pane::Side(s) => Some(m.on(s.stream()?)),
+        }
+    }
+
+    /// The pointer is at `x`, `y` over this window's picture; outside it (0..1) during a drag.
+    pub(crate) fn pointer(&self, x: f64, y: f64) -> Option<ClientMsg> {
+        let (stream, x, y) = self.shared.panes.lock().unwrap().position(&self.pane, x, y)?;
+        Some(ClientMsg::MouseMove { x: x as f32, y: y as f32 }.on(stream))
+    }
+
+    /// What the stats overlay says in this window.
+    pub(crate) fn hud_info(&self, rates: hud::Rates, audio: Option<hud::AudioHud>, latency: Option<Summary>, keyboard_captured: bool) -> hud::HudInfo {
+        let mut info = self.shared.hud_of(self.feed(), rates, audio, latency, keyboard_captured);
+        if self.pane != Pane::Main {
+            info.display = self.shared.name_of(&self.pane).filter(|_| info.status.is_none());
+        }
+        info
+    }
+}
+
 impl Shared {
     pub(crate) fn new(connector: &Connector, start: Start) -> Shared {
         let initial_status = match &connector.target {
@@ -362,6 +463,11 @@ impl Shared {
             Target::Connect(addr) | Target::Both { addr, .. } => format!("Connecting to {addr}…"),
         };
         Shared {
+            main: Feed::new(match &connector.hello {
+                ClientMsg::ClientHello { view_w, view_h, max_fps, .. } => (*view_w, *view_h, *max_fps),
+                _ => (0, 0, 60),
+            }),
+            panes: Mutex::default(),
             host_name: Mutex::new(start.host_label),
             mode: AtomicU8::new(start.mode as u8),
             repair: AtomicBool::new(false),
@@ -384,22 +490,14 @@ impl Shared {
             just_paired: Mutex::new(None),
             pin_target: connector.pin_target.clone(),
             pin_fallback: connector.pin_fallback.clone(),
-            config: Mutex::new(VideoConfig { width: 0, height: 0, codec: protocol::Codec::Hevc, chroma: 0, color: 0, scale: 1.0 }),
             sender: Mutex::new(None),
             clock: Mutex::new(None),
             status: Mutex::new(Some(initial_status)),
             quit: AtomicBool::new(false),
-            view: Mutex::new(match &connector.hello {
-                ClientMsg::ClientHello { view_w, view_h, max_fps, .. } => (*view_w, *view_h, *max_fps),
-                _ => (0, 0, 60),
-            }),
-            sent_view: Mutex::new((0, 0)),
             screen: Mutex::default(),
             sent_screen: Mutex::default(),
             view_override: start.view_override,
-            decoder_desc: Mutex::new(String::new()),
             cursor: Mutex::new(CursorState { visible: true, ..Default::default() }),
-            stats: Stats::default(),
             latency: Mutex::new(Tracker::new(true)),
             hud_on: AtomicBool::new(false),
             latency_test: AtomicBool::new(false),
@@ -438,17 +536,69 @@ impl Shared {
         Some(format!("Connection unsteady: no answer from {} for {} s", protocol::HostType::the(*self.host_type.lock().unwrap()), silent.as_secs()))
     }
 
-    /// What the stats overlay's rates are made of.
-    pub(crate) fn counters(&self) -> hud::Counters {
-        let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        let st = &self.stats;
-        hud::Counters { t_us: now_us(), decoded: n(&st.decoded), presented: n(&st.presented), bytes: n(&st.bytes), decode_us: n(&st.decode_us_total) }
+    /// Changes something about the windows, and tells the host what follows from it. The platform then
+    /// looks which windows there should be.
+    pub(crate) fn panes<R>(&self, change: impl FnOnce(&mut Panes) -> R) -> R {
+        let status = self.status.lock().unwrap().clone();
+        let session = status.or_else(|| self.screen_card());
+        let host = *self.host_type.lock().unwrap();
+        let mut panes = self.panes.lock().unwrap();
+        let r = change(&mut panes);
+        // Before the connection is ready there is nobody to tell; `run_connection` comes back to it.
+        if self.sender.lock().unwrap().is_some() {
+            let (w, h, _) = *self.view.lock().unwrap();
+            for m in panes.next((w, h), Instant::now()) {
+                if matches!(m, crate::streams::Msg::Open { stream: 0, .. }) {
+                    *self.sent_view.lock().unwrap() = (w, h);
+                }
+                self.send(ClientMsg::Stream(m));
+            }
+        }
+        panes.cards(session.as_deref(), host);
+        drop(panes);
+        self.tell_screen();
+        r
     }
 
-    /// What the stats overlay says.
-    pub(crate) fn hud_info(&self, rates: hud::Rates, audio: Option<hud::AudioHud>, latency: Option<Summary>, keyboard_captured: bool) -> hud::HudInfo {
-        let cfg = *self.config.lock().unwrap();
-        let (vw, vh, _) = *self.view.lock().unwrap();
+    /// *Show all displays*, for this session and the next ones with this computer.
+    pub(crate) fn show_all_displays(&self, on: bool, store: &Mutex<Store>) {
+        store.lock().unwrap().update(|c| {
+            if on {
+                c.all_displays.insert(self.pin_target.clone(), true);
+            } else {
+                c.all_displays.remove(&self.pin_target);
+            }
+        });
+        self.panes(|p| p.turn(on));
+    }
+
+    /// For the menu: whether every display is shown (None = that isn't possible), and which of them have a
+    /// window.
+    pub(crate) fn all_displays(&self) -> (Option<bool>, Vec<u32>) {
+        let p = self.panes.lock().unwrap();
+        (p.possible().then(|| p.on()), p.places().iter().map(|(pane, _)| p.display_of(pane)).collect())
+    }
+
+    /// The host's screen has a card of its own now (§3.7).
+    fn screen_card(&self) -> Option<String> {
+        let screen = *self.host_screen.lock().unwrap();
+        screen.card(*self.host_type.lock().unwrap())
+    }
+
+    /// What the display in a window is called, once that is known.
+    pub(crate) fn name_of(&self, p: &Pane) -> Option<String> {
+        let (display, kept) = {
+            let panes = self.panes.lock().unwrap();
+            (panes.display_of(p), if let Pane::Side(s) = p { panes.name_of(s).map(String::from) } else { None })
+        };
+        let list = self.displays.lock().unwrap();
+        list.as_ref().filter(|_| display != 0).map(|l| l.name(display)).or(kept.map(|n| displays::display_name(&n, None)))
+    }
+
+    /// What the stats overlay says about a picture.
+    fn hud_of(&self, feed: &Feed, rates: hud::Rates, audio: Option<hud::AudioHud>, latency: Option<Summary>, keyboard_captured: bool) -> hud::HudInfo {
+        let cfg = *feed.config.lock().unwrap();
+        let (vw, vh, _) = *feed.view.lock().unwrap();
         let (host_name, status) = (self.host_name.lock().unwrap().clone(), self.status.lock().unwrap().clone());
         // "DELL U2723QE · 1920×1080 Retina (automatic)": which display (§3.5) and its mode (§3.3).
         let name = self.displays.lock().unwrap().as_ref().map(|d| d.name(d.streamed));
@@ -460,17 +610,17 @@ impl Shared {
         hud::HudInfo {
             host_name,
             video: (cfg.width, cfg.height),
-            udp_video: self.stats.udp_video.load(Ordering::Relaxed),
+            udp_video: feed.stats.udp_video.load(Ordering::Relaxed),
             codec: cfg.codec.name().to_string(),
             chroma: cfg.chroma_name().to_string(),
-            decoder: self.decoder_desc.lock().unwrap().clone(),
+            decoder: feed.decoder_desc.lock().unwrap().clone(),
             rates,
             rtt_ms: self.clock.lock().unwrap().as_ref().and_then(|c| c.lock().unwrap().last_rtt_ms),
             mode: Some(Mode::from_u8(self.mode.load(Ordering::Relaxed))),
-            showing_sharp: self.stats.showing_sharp.load(Ordering::Relaxed) == 1,
-            sharp_frames: self.stats.sharp.load(Ordering::Relaxed),
-            rect_frames: self.stats.rect_frames.load(Ordering::Relaxed),
-            decode_errors: self.stats.decode_errors.load(Ordering::Relaxed),
+            showing_sharp: feed.stats.showing_sharp.load(Ordering::Relaxed) == 1,
+            sharp_frames: feed.stats.sharp.load(Ordering::Relaxed),
+            rect_frames: feed.stats.rect_frames.load(Ordering::Relaxed),
+            decode_errors: feed.stats.decode_errors.load(Ordering::Relaxed),
             view: (vw, vh),
             keyboard_captured,
             audio,
@@ -579,6 +729,8 @@ impl Shared {
         if now.is_some() {
             tx.send(RenderCmd::Status(screen.card(*self.host_type.lock().unwrap())));
         }
+        drop(screen);
+        self.panes(|_| ());
     }
 
     /// Its screen's card again, if it has one: the connection's own status was just taken away.
@@ -590,22 +742,26 @@ impl Shared {
     }
 
     /// Tells the host this view size. One that isn't a Mac hears of the screen too, to fit its display
-    /// to it.
+    /// to it, once only one display is shown (§13).
     pub(crate) fn send_view(&self, (view_w, view_h): (u16, u16)) {
         *self.sent_view.lock().unwrap() = (view_w, view_h);
-        let screen = *self.screen.lock().unwrap();
-        self.send(if HostType::is_mac(*self.host_type.lock().unwrap()) || screen.w == 0 {
-            ClientMsg::ViewSize { view_w, view_h }
-        } else {
-            *self.sent_screen.lock().unwrap() = screen;
-            ClientMsg::ViewSizeOnScreen { view_w, view_h, screen }
+        self.send(match self.screen_to_fit() {
+            None => ClientMsg::ViewSize { view_w, view_h },
+            Some(screen) => {
+                *self.sent_screen.lock().unwrap() = screen;
+                ClientMsg::ViewSizeOnScreen { view_w, view_h, screen }
+            }
         });
     }
 
-    /// Tells a host that isn't a Mac of the screen, if it doesn't know this one.
+    fn screen_to_fit(&self) -> Option<ViewerScreen> {
+        let can = !HostType::is_mac(*self.host_type.lock().unwrap()) && self.panes.lock().unwrap().shows_one();
+        Some(*self.screen.lock().unwrap()).filter(|s| can && s.w != 0)
+    }
+
+    /// Tells the host of the screen it may fit its display to, if it doesn't know this one.
     pub(crate) fn tell_screen(&self) {
-        let screen = *self.screen.lock().unwrap();
-        if !HostType::is_mac(*self.host_type.lock().unwrap()) && screen.w != 0 && screen != *self.sent_screen.lock().unwrap() {
+        if self.screen_to_fit().is_some_and(|s| s != *self.sent_screen.lock().unwrap()) {
             let sent = *self.sent_view.lock().unwrap();
             self.send_view(sent);
         }
@@ -778,6 +934,7 @@ pub(crate) fn set_status(s: &Session, text: Option<String>) {
             crate::viewer_log!("status: {t}");
         }
         s.tx.send(RenderCmd::Status(text));
+        shared.panes(|_| ()); // the other windows say it, too
         s.platform.post(Event::Title);
     }
 }
@@ -852,6 +1009,8 @@ pub(crate) fn session_thread(mut s: Session) {
     let mut elsewhere = super::elsewhere::Elsewhere::default();
     // `Platform::left` was told since the user last asked for a connection.
     let mut left = false;
+    let all = s.platform.store().lock().unwrap().config.all_displays.get(&shared.pin_target) == Some(&true);
+    shared.panes(|p| p.turn(all));
     loop {
         if shared.quit.load(Ordering::Relaxed) {
             return;
@@ -1513,8 +1672,15 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     let mut log = SessionLog::new(&shared.stats.session, now_us(), log_counters(s));
 
     enum SessionEvent {
-        RequestKeyframe,
+        /// Of this stream.
+        RequestKeyframe(u8),
         Closed(Closed),
+    }
+    struct FrameParts {
+        frame_id: u32,
+        flags: u8,
+        rects: Option<Vec<protocol::Rect>>,
+        data: Vec<u8>,
     }
     let (ended_tx, ended_rx) = mpsc::channel::<SessionEvent>();
     // Security keys (§7): off until the host offers them and the user switches them on.
@@ -1523,11 +1689,44 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     {
         let shared = shared.clone();
         let tx = tx.clone();
+        let frames_tx = ended_tx.clone();
         let sender = conn.sender.clone();
         let extras = extras.clone();
         let platform = s.platform.clone();
         let sound = sound.clone();
         let clock = conn.clock.clone();
+        // A picture of any stream, to the thread that draws it.
+        let on_frame = move |stream: u8, feed: &Feed, tx: &RenderQueue<RenderCmd>, generation: u64, capture_time_us: u64, f: FrameParts| {
+            let received = now_us();
+            let FrameParts { frame_id, flags, rects, data } = f;
+            feed.stats.session.received();
+            // A refresh repeats an earlier capture: its age isn't a delay.
+            let captured = if flags & FRAME_FLAG_REFRESH == 0 { clock.lock().unwrap().host_to_client_us(capture_time_us) } else { None };
+            let arrival = Arrival { captured, received };
+            feed.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            let bytes = data.capacity() + rects.as_ref().map_or(0, |r| r.capacity() * std::mem::size_of::<protocol::Rect>());
+            let keyframe = flags & FRAME_FLAG_KEYFRAME != 0;
+            let sharp = flags & FRAME_FLAG_SHARP != 0;
+            let frame = RenderCmd::Frame { frame_id, arrival, data, keyframe, sharp, rects };
+            let sent = tx.send_frame_at(generation, frame, bytes, keyframe && !sharp, Instant::now());
+            if let Some(n) = sent.overflow {
+                feed.stats.session.overflows.fetch_add(1, Ordering::Relaxed);
+                // Once per episode: later deltas are dropped quietly until a keyframe.
+                let next = if sent.request_keyframe {
+                    "requesting a keyframe"
+                } else if keyframe && !sharp {
+                    "resuming at this keyframe"
+                } else {
+                    "keyframe request deferred (cooldown)"
+                };
+                let which = if stream == 0 { String::new() } else { format!(" (stream {stream})") };
+                crate::viewer_log!("video queue overflow #{n}{which}: dropped the decode backlog; {next}");
+            }
+            if sent.request_keyframe {
+                // Keep TCP writes off the UDP receive thread.
+                let _ = frames_tx.send(SessionEvent::RequestKeyframe(stream));
+            }
+        };
         conn.spawn_receiver(move |ev| match ev {
             NetEvent::VideoPath(on) => {
                 shared.stats.udp_video.store(on, Ordering::Relaxed);
@@ -1535,36 +1734,10 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
             }
             NetEvent::UdpLoss { abandoned, resyncs } => shared.stats.session.udp_lost(abandoned, resyncs),
             NetEvent::Msg(HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data }) => {
-                let received = now_us();
                 if shared.latency_active() {
-                    shared.latency.lock().unwrap().on_recv(frame_id, flags, received);
+                    shared.latency.lock().unwrap().on_recv(frame_id, flags, now_us());
                 }
-                shared.stats.session.received();
-                // A refresh repeats an earlier capture: its age isn't a delay.
-                let captured = if flags & FRAME_FLAG_REFRESH == 0 { clock.lock().unwrap().host_to_client_us(capture_time_us) } else { None };
-                let arrival = Arrival { captured, received };
-                shared.stats.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                let bytes = data.capacity() + rects.as_ref().map_or(0, |r| r.capacity() * std::mem::size_of::<protocol::Rect>());
-                let keyframe = flags & FRAME_FLAG_KEYFRAME != 0;
-                let sharp = flags & FRAME_FLAG_SHARP != 0;
-                let frame = RenderCmd::Frame { frame_id, arrival, data, keyframe, sharp, rects };
-                let sent = tx.send_frame_at(generation, frame, bytes, keyframe && !sharp, Instant::now());
-                if let Some(n) = sent.overflow {
-                    shared.stats.session.overflows.fetch_add(1, Ordering::Relaxed);
-                    // Once per episode: later deltas are dropped quietly until a keyframe.
-                    let next = if sent.request_keyframe {
-                        "requesting a keyframe"
-                    } else if keyframe && !sharp {
-                        "resuming at this keyframe"
-                    } else {
-                        "keyframe request deferred (cooldown)"
-                    };
-                    crate::viewer_log!("video queue overflow #{n}: dropped the decode backlog; {next}");
-                }
-                if sent.request_keyframe {
-                    // Keep TCP writes off the UDP receive thread.
-                    let _ = ended_tx.send(SessionEvent::RequestKeyframe);
-                }
+                on_frame(0, &shared.main, &tx, generation, capture_time_us, FrameParts { frame_id, flags, rects, data });
             }
             NetEvent::Msg(HostMsg::SharpLayerConfig(c)) => {
                 tx.send(RenderCmd::SharpConfig(c));
@@ -1618,10 +1791,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 }
             }
             NetEvent::Msg(HostMsg::CursorPos { visible, .. }) => {
-                let mut c = shared.cursor.lock().unwrap();
-                if c.visible != visible {
-                    c.visible = visible;
-                    drop(c);
+                if shared.cursor.lock().unwrap().show(visible) {
                     platform.post(Event::Cursor);
                 }
             }
@@ -1663,6 +1833,8 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                     let switched = st.apply_list(streamed, selected, displays);
                     (st.clone(), switched)
                 };
+                shared.panes(|p| p.on_displays(st.streamed, &st.displays));
+                platform.post(Event::Panes);
                 // After a switch this follows the VideoConfig, before the first new frame (§3.5).
                 if switched {
                     tx.send(RenderCmd::DropHeldPicture);
@@ -1726,6 +1898,42 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 platform.post(Event::Displays);
             }
             // Clipboard, files, security keys and USB devices.
+            // Every display at once (§13).
+            NetEvent::StreamCaps(max) => {
+                crate::viewer_log!("the host shows up to {} displays at once", u32::from(max) + 1);
+                shared.panes(|p| p.on_caps(max));
+                platform.post(Event::Panes);
+            }
+            NetEvent::StreamState { stream, open, display, reason } => {
+                if let Some(line) = shared.panes(|p| p.on_state(stream, open, display, reason, Instant::now())) {
+                    crate::viewer_log!("{line}");
+                }
+                platform.post(Event::Panes);
+            }
+            NetEvent::Stream(stream, ev) => {
+                // One that was closed here may still send for a moment.
+                let Some(side) = shared.panes.lock().unwrap().by_stream(stream) else { return };
+                match *ev {
+                    NetEvent::VideoPath(on) => {
+                        side.feed.stats.udp_video.store(on, Ordering::Relaxed);
+                        crate::viewer_log!("stream {stream}: video over {}", if on { "UDP" } else { "TCP" });
+                    }
+                    NetEvent::UdpLoss { abandoned, resyncs } => side.feed.stats.session.udp_lost(abandoned, resyncs),
+                    NetEvent::Msg(HostMsg::VideoFrame { frame_id, capture_time_us, flags, rects, data }) => {
+                        on_frame(stream, &side.feed, &side.tx, side.generation(), capture_time_us, FrameParts { frame_id, flags, rects, data });
+                    }
+                    NetEvent::Msg(HostMsg::VideoConfig(c)) => {
+                        *side.feed.config.lock().unwrap() = c;
+                        // The picture before a reconnect isn't this one's.
+                        let restart = side.started();
+                        side.tx.send(RenderCmd::Config { cfg: c, restart });
+                        shared.panes(|p| p.on_picture(stream));
+                    }
+                    NetEvent::Msg(HostMsg::SharpLayerConfig(c)) => side.tx.send(RenderCmd::SharpConfig(c)),
+                    NetEvent::Msg(HostMsg::CursorPos { visible, .. }) if shared.cursor.lock().unwrap().show(visible) => platform.post(Event::Cursor),
+                    _ => {}
+                }
+            }
             NetEvent::Msg(m) => extras.incoming(m),
             NetEvent::Closed(reason) => {
                 let _ = ended_tx.send(SessionEvent::Closed(reason));
@@ -1764,14 +1972,16 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     extras.ready();
     set_status(s, None);
     shared.show_host_screen(tx);
+    // What came before anything could be sent.
+    shared.panes(|_| ());
     s.platform.post(Event::Connected);
     if *shared.host_screen.lock().unwrap() != HostScreen::DESKTOP {
         s.platform.post(Event::HostScreen); // its words come after "Connected"
     }
 
-    let request_keyframe = || {
+    let request_keyframe = |stream: u8| {
         shared.stats.session.keyframe_requests.fetch_add(1, Ordering::Relaxed);
-        let _ = conn.sender.send(&ClientMsg::RequestKeyframe);
+        let _ = conn.sender.send(&ClientMsg::RequestKeyframe.on(stream));
     };
     // The longest silence so far, while there is one.
     let mut silent = None;
@@ -1796,7 +2006,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
         }
         match ended_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(SessionEvent::Closed(r)) => break Some(r),
-            Ok(SessionEvent::RequestKeyframe) => request_keyframe(),
+            Ok(SessionEvent::RequestKeyframe(stream)) => request_keyframe(stream),
             Err(mpsc::RecvTimeoutError::Disconnected) => break Some(Closed::Error("the receive thread ended".into())),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if shared.quit.load(Ordering::Relaxed) {
@@ -1806,7 +2016,13 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 // request held back by the cooldown on a stream that went static.
                 if tx.poll_keyframe_request_at(Instant::now()) {
                     crate::viewer_log!("video queue: sending the held keyframe request");
-                    request_keyframe();
+                    request_keyframe(0);
+                }
+                // The other displays' windows: the same for them, and trying again what didn't work.
+                for side in shared.panes(|p| p.sides()) {
+                    if let Some(stream) = side.stream().filter(|_| side.tx.poll_keyframe_request_at(Instant::now())) {
+                        request_keyframe(stream);
+                    }
                 }
                 // Closed on this side (Reconnect, Disconnect, Forget host) or a write timed out:
                 // don't wait for the receive thread, which on Windows can stay blocked in recv()
@@ -1815,7 +2031,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                     // A queued keyframe request may come first: wait for the reason itself.
                     let r = crate::util::recv_within(&ended_rx, Duration::from_millis(200), |ev| match ev {
                         SessionEvent::Closed(r) => Some(r),
-                        SessionEvent::RequestKeyframe => None,
+                        SessionEvent::RequestKeyframe(_) => None,
                     });
                     break Some(r.unwrap_or_else(|| conn.sender.closed()));
                 }
@@ -1824,6 +2040,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     };
     *shared.sender.lock().unwrap() = None;
     *shared.clock.lock().unwrap() = None;
+    shared.panes(|p| p.lost());
     let quit = end.is_none();
     let local = shared.local_close.lock().unwrap().take().or(quit.then_some(LocalClose::Window));
     let end = session_log::End::new(end.unwrap_or(Closed::Local), local);
@@ -1916,6 +2133,7 @@ mod tests {
                 Event::HostType => "host type",
                 Event::HostScreen => "host screen",
                 Event::Displays => "displays",
+                Event::Panes => return,
                 Event::PairingNotSaved(_) => "pairing not saved",
             };
             self.seen.lock().unwrap().push(name.into());
@@ -2268,6 +2486,35 @@ mod tests {
         }
     }
 
+    /// §13: with every display shown none of them is fitted, not even for a moment.
+    #[test]
+    fn a_host_hears_of_this_screen_once_one_display_is_shown() {
+        let mut r = Rig::new(true, false);
+        r.shared.show_all_displays(true, &r.desk.store);
+        *r.shared.view.lock().unwrap() = (800, 600, 60);
+        let screen = ViewerScreen { w: 1920, h: 1080, scale: 125 };
+        *r.shared.screen.lock().unwrap() = screen;
+        r.start();
+        let (s, _) = r.host.accept().unwrap();
+        serve_with(s, &r.cfg(true), |mut s, mut seal, mut open| {
+            let list = |ids: &[u32]| HostMsg::DisplayList {
+                streamed: 1,
+                selected: 0,
+                displays: ids.iter().map(|&id| protocol::MacDisplay { id, name: format!("Display {id}"), ..Default::default() }).collect(),
+            };
+            send(&mut s, &mut seal, &[HostMsg::HostType(HostType::Windows)]);
+            s.write_all(&seal.seal(&crate::streams::Msg::Caps { max: 3 }.encode())).unwrap();
+            send(&mut s, &mut seal, &[list(&[1, 2])]);
+            r.until("the other display", |r| !r.shared.panes.lock().unwrap().single());
+            r.shared.send_view((1000, 700));
+            send(&mut s, &mut seal, &[list(&[1])]);
+            r.until("one display", |r| r.shared.panes.lock().unwrap().single() && *r.shared.sent_screen.lock().unwrap() == screen);
+            r.quit();
+            let got: Vec<_> = rest(&mut s, &mut open).into_iter().filter(|m| matches!(m, ClientMsg::ViewSize { .. } | ClientMsg::ViewSizeOnScreen { .. })).collect();
+            assert_eq!(got, [ClientMsg::ViewSize { view_w: 1000, view_h: 700 }, ClientMsg::ViewSizeOnScreen { view_w: 1000, view_h: 700, screen }]);
+        });
+    }
+
     /// §3.7: a message instead of a stopped picture, and nothing typed at it arrives, then or later.
     #[test]
     fn a_screen_that_takes_no_input_gets_none() {
@@ -2490,7 +2737,7 @@ mod tests {
         let server = Server::start(|t| t);
         let mut r = Rig::new(true, false);
         if let ClientMsg::ClientHello { codec_caps, .. } = &mut r.session.as_mut().unwrap().connector.hello {
-            *codec_caps = protocol::CAP_H264_420 | protocol::CAP_UDP_VIDEO;
+            *codec_caps = protocol::CAP_H264_420 | protocol::CAP_UDP_VIDEO | protocol::CAP_DISPLAYS | crate::streams::CAP_STREAMS;
         }
         settings::set(&r.dir.join(settings::FILE), &server.link).unwrap();
         let theirs = r.dir.join("host").join(settings::FILE);
@@ -2546,6 +2793,19 @@ mod tests {
             r.until("video over UDP", |r| r.shared.stats.udp_video.load(Ordering::Relaxed));
             let before = r.shared.stats.bytes.load(Ordering::Relaxed);
             r.until("pictures", |r| r.shared.stats.bytes.load(Ordering::Relaxed) > before + 90);
+        }
+        // Another display comes too, and leaves the one UDP path through the tunnel to the main one.
+        r.shared.panes(|p| p.turn(true));
+        r.until("a window for the other display", |r| r.shared.panes(|p| p.sides().len()) == 1);
+        let side = r.shared.panes(|p| p.sides()).remove(0);
+        let _rx = side.receiver().unwrap();
+        *side.feed.view.lock().unwrap() = (1280, 720, 60);
+        r.shared.panes(|_| ());
+        r.until("its picture", |_| side.feed.stats.bytes.load(Ordering::Relaxed) > 0);
+        if has_a_network() {
+            let before = r.shared.stats.bytes.load(Ordering::Relaxed);
+            r.until("more pictures", |r| r.shared.stats.bytes.load(Ordering::Relaxed) > before + 900);
+            assert!(r.shared.stats.udp_video.load(Ordering::Relaxed) && !side.feed.stats.udp_video.load(Ordering::Relaxed));
         }
         assert_eq!(learned(&r), Some(server.link.to_string()));
         // Turned off at the viewer's computer: the session ends.

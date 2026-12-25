@@ -109,6 +109,21 @@ public struct HostPen: Sendable {
     public init() {}
     public var inRange: Bool { now != nil }
 
+    /// Where a message says the pen is, when several displays are sent (§13).
+    public enum Place: Equatable, Sendable {
+        case here
+        /// It was over another display: lift it there first.
+        case elsewhere
+        /// It left a display that it isn't on any more: nothing to do.
+        case overtaken
+    }
+
+    /// `is`: the display of the pen as it is now, `new`: the one a message with `p` is about. nil = the main one.
+    public func place(_ p: PenState, is display: UInt32?, new: UInt32?) -> Place {
+        guard inRange, display != new else { return .here }
+        return p.inRange ? .elsewhere : .overtaken
+    }
+
     public mutating func pen(_ new: PenState, at time: Double) -> [Step] {
         guard new.inRange else { return lift() }
         // Another end of the pen is another tool.
@@ -209,5 +224,40 @@ public struct ViewerPen: Sendable {
         guard let s = sent, time - s.at >= PenState.confirmAfter else { return [] }
         sent = (s.state, time)
         return [s.state]
+    }
+}
+
+/// The pen over the windows of one session (§13). There is only one: before it comes to another window it
+/// leaves the last one.
+public struct SessionPen<Window: Equatable> {
+    public typealias Sent = (window: Window, state: PenState)
+    private var pen = ViewerPen()
+    /// Where it was last.
+    private var window: Window?
+
+    public init() {}
+    public var held: Bool { pen.held }
+
+    /// As `ViewerPen.pen`; `send` says which window's stream each state goes to.
+    public mutating func pen(_ p: PenState, in w: Window, takes: Bool, at time: Double) -> (send: [Sent], isMouse: Bool) {
+        var before: [Sent] = []
+        if let last = window, last != w { before = left(last) }
+        window = w
+        let r = pen.pen(p, takes: takes, at: time)
+        return (before + r.send.map { (w, $0) }, r.isMouse)
+    }
+
+    /// It left this window. The next one may have said first that it is there.
+    public mutating func left(_ w: Window) -> [Sent] {
+        guard window == w else { return [] }
+        window = nil
+        return pen.left().map { (w, $0) }
+    }
+
+    public mutating func release() { pen.release() }
+
+    public mutating func tick(at time: Double) -> [Sent] {
+        guard let w = window else { return [] }
+        return pen.tick(at: time).map { (w, $0) }
     }
 }

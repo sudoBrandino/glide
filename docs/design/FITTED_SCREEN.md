@@ -41,7 +41,10 @@ It never switches:
   once, and Automatic leaves it alone from then on. Choosing a mode in the menu tries again;
 - below 1280×720, or to an interlaced mode.
 
-Only the display in the main window is fitted. Further ones (all displays at once) are shown as they are.
+With all displays shown at once (PROTOCOL.md §13) none is fitted. The display gets its own mode back before the
+second one is shown, and the viewer's menu can't choose one meanwhile. When only one is shown again, what was
+chosen before counts again. A game in full screen keeps its mode in this case too, and the others are shown
+next to it.
 
 A session waits up to a quarter of a second for the viewer to say what its screen is like before it shows
 the first picture. So the picture doesn't change its size right after it appeared.
@@ -62,6 +65,7 @@ arrangement and modes of all monitors with refresh rates, HDR, scale, and where 
 | Restart or sign-out of the PC | Windows itself forgets the mode (it is never saved to the registry); Glide puts back the scale, which Windows does save |
 | A monitor is plugged in or unplugged | the old arrangement doesn't fit any more: only the switched monitor gets its own mode back, if it is there. If it comes back later, then |
 | Somebody changes the mode by hand | theirs stays, and Glide doesn't switch again in this session |
+| The viewer shows all displays | restores at once, and fits again when one is left |
 | Another viewer connects or picks another display | restores the first display, then decides again; what is written down stays the very first state |
 | Restoring fails (a prompt or a game is up) | tries again every 3 seconds |
 | Somebody sits down at the computer during a session | Windows: nothing, the picture is the same on both. Hyprland: after about a second of use the monitor gets its workspaces back, and Automatic leaves it alone for the rest of the session |

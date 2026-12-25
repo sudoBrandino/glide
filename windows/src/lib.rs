@@ -103,6 +103,7 @@ pub mod signin;
 pub mod supervisor;
 pub mod tailscale;
 mod test_input;
+pub mod streams;
 mod udp;
 pub mod ui;
 pub mod usb;

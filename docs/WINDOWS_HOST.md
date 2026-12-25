@@ -270,7 +270,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 | Item | What it does |
 |---|---|
-| Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.7 or later on it |
+| Display | Which of the PC's displays you see: **Automatic (Main Display)**, one of them, or all at once. Only with a PC that has several, and Glide 0.9.7 or later on it (0.9.9 for all at once) |
 | Display Mode | How the other computer sets its own display for this session: see [A screen that fits yours](#a-screen-that-fits-yours). Only with one that can change it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
@@ -298,7 +298,8 @@ you connect, unless the session is managed by Glide Cloud. If the monitor is unp
 the picture changes to the PC's main display, and back once the monitor returns. The mouse always
 works on the display you see. Two monitors of the same model are numbered, "DELL U2720Q (1)" and
 "(2)"; the number belongs to the connector, not to the monitor's place on the desk. In full screen, the bar names it. Choosing a display isn't input, so
-view-only sessions have it too.
+view-only sessions have it too. **Show All Displays** in the same menu opens a window for each of them
+([more](USER_GUIDE.md#every-display-at-once)).
 
 ### Session shortcuts
 

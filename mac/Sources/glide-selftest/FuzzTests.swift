@@ -152,6 +152,9 @@ func fuzzTests(vectorsDir docs: URL) {
     if let pv = loadJSON(docs.appendingPathComponent("pad-vectors.json").path) {
         for m in pv["messages"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
     } else { check(false, "fuzz: load pad-vectors.json") }
+    if let sv = loadJSON(docs.appendingPathComponent("stream-vectors.json").path) {
+        for m in sv["messages"] as? [[String: Any]] ?? [] { if let h = m["hex"] as? String, let d = Data(hex: h) { records.append(d) } }
+    } else { check(false, "fuzz: load stream-vectors.json") }
     // USB (§8): the messages, and the URB-phase streams and descriptors the checks parse.
     var usbStreams: [Data] = [], usbDescriptors: [Data] = []
     if let uv = loadJSON(docs.appendingPathComponent("usb-vectors.json").path) {
@@ -197,7 +200,7 @@ func fuzzTests(vectorsDir docs: URL) {
 
     // MARK: messages (ClientMessage on the host, HostMessage in glide-probe; FileOffers.validate on offers)
     fuzzStage = UnsafePointer(strdup("messages"))
-    var decoded = 0, reencodeOK = true, namesOK = true
+    var decoded = 0, reencodeOK = true, namesOK = true, wrapped = 0, envelopeOK = true
     let limits = FileLimits()
     for i in 0..<(iters * 8) {
         fuzzIteration = i
@@ -216,6 +219,10 @@ func fuzzTests(vectorsDir docs: URL) {
                     }
                 }
             case let .clipboard(cd): if let p = cd.png { _ = ClipboardPNG.refusal(p) }
+            case let .stream(.data(_, inner)):
+                wrapped += 1
+                if let t = inner.first, !StreamMessage.mayCarry(t, from: .viewer) { envelopeOK = false }
+                if case .stream? = try? ClientMessage.decode(inner) { envelopeOK = false }
             default: break
             }
         }
@@ -223,6 +230,11 @@ func fuzzTests(vectorsDir docs: URL) {
             decoded += 1
             if (try? HostMessage.decode(h.encoded)) == nil { reencodeOK = false; print("    host re-encode failed: \(m.hex)") }
             if case let .clipboard(cd) = h, let p = cd.png { _ = ClipboardPNG.refusal(p) }
+            if case let .stream(.data(_, inner)) = h {
+                wrapped += 1
+                if let t = inner.first, !StreamMessage.mayCarry(t, from: .host) { envelopeOK = false }
+                if case .stream? = try? HostMessage.decode(inner) { envelopeOK = false }
+            }
         }
         _ = try? FileMessage.decode(m)
         if let k = try? SecurityKeyMessage.decode(m) {
@@ -236,6 +248,7 @@ func fuzzTests(vectorsDir docs: URL) {
     }
     check(decoded > iters, "fuzz: \(iters * 8) mutated messages, \(decoded) decoded, no trap")
     check(reencodeOK, "fuzz: every decoded message re-encodes to a decodable one; input floats finite and bounded")
+    check(envelopeOK && wrapped > 0, "fuzz: \(wrapped) messages in a StreamData, only what a display needs (PROTOCOL.md §13)")
     check(namesOK, "fuzz: every accepted offer path sanitizes to safe components")
 
     // MARK: handshake (host engine on msg1/msg3, viewer engine on msg2, payload decoders, records)

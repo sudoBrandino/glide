@@ -53,6 +53,7 @@ pub mod pointer;
 pub mod linux;
 pub mod screen;
 pub mod session;
+pub mod share;
 pub mod stream;
 pub mod trust;
 #[cfg(target_os = "linux")]

@@ -11,7 +11,7 @@ use crate::identity::Identity;
 use crate::protocol::{ClientMsg, HostMsg, VideoConfig};
 use crate::util::now_us;
 use std::io::{BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -407,6 +407,12 @@ pub enum NetEvent {
     /// to recover (§9.4), since the last event.
     UdpLoss { abandoned: u64, resyncs: u64 },
     Msg(HostMsg),
+    /// The host sends this many displays next to the main one (§13).
+    StreamCaps(u8),
+    /// Another display's stream is open, or closed for this reason.
+    StreamState { stream: u8, open: bool, display: u32, reason: u8 },
+    /// `VideoPath`, `UdpLoss` or `Msg` of another display's stream; only while that is open.
+    Stream(u8, Box<NetEvent>),
     Closed(Closed),
 }
 
@@ -1303,10 +1309,10 @@ impl Connection {
         thread::Builder::new()
             .name("glide-recv".into())
             .spawn(move || {
-                use crate::udp::{wire, Change, Path};
-                use crate::protocol::{MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME};
-                let mut last_epoch = 0;
-                let mut udp: Option<Path> = None;
+                let peer = reader.get_ref().peer_addr();
+                let mut main = Route { stream: 0, udp: None, last_epoch: 0 };
+                let mut others: std::collections::BTreeMap<u8, Route> = Default::default();
+                let net = Net { peer: peer.ok(), away: &away, can_offer, sender: &sender, inbound: &inbound, handler: &handler };
                 let mut buf = Vec::with_capacity(1 << 20);
                 loop {
                     let r = opener.read_record_into(&mut reader, &mut buf);
@@ -1317,7 +1323,7 @@ impl Connection {
                     }
                     if let Err(e) = r {
                         let why = Closed::from_read(&e, &sender);
-                        drop(udp);
+                        drop((main, others));
                         handler.lock().unwrap()(NetEvent::Closed(why));
                         sender.shutdown();
                         return;
@@ -1326,69 +1332,37 @@ impl Connection {
                         refused_inbound(&buf, &sender);
                         continue;
                     }
-                    match buf.first().copied() {
-                        Some(wire::OFFER) if can_offer => {
-                            if let Some(old) = udp.take() {
-                                let was_udp = old.shown();
-                                drop(old);
-                                if was_udp {
-                                    crate::viewer_log!("video path: TCP (new offer)");
-                                    handler.lock().unwrap()(NetEvent::VideoPath(false));
+                    if crate::streams::is_ours(&buf) {
+                        use crate::streams::{From, Msg};
+                        match Msg::decode(&buf, From::Host) {
+                            Some(Msg::Caps { max }) => handler.lock().unwrap()(NetEvent::StreamCaps(max)),
+                            Some(Msg::State { stream, open, display, reason }) => {
+                                // Its path ends before anyone hears that the stream has.
+                                others.remove(&stream);
+                                if open && stream != 0 {
+                                    others.insert(stream, Route { stream, udp: None, last_epoch: 0 });
                                 }
+                                handler.lock().unwrap()(NetEvent::StreamState { stream, open, display, reason });
                             }
-                            let offer = wire::Control::decode(&buf);
-                            use zeroize::Zeroize;
-                            buf.zeroize();
-                            if let Some(wire::Control::Offer(o)) = offer {
-                                if o.acceptable() {
-                                    let h = handler.clone();
-                                    // Through a tunnel, the video goes to it and it passes it on.
-                                    let peer = match &away {
-                                        Some(a) => a.video_address(),
-                                        None => reader.get_ref().peer_addr().map(|mut p| {
-                                            p.set_port(o.port);
-                                            p
-                                        }),
-                                    };
-                                    let bound = |port| {
-                                        if let Some(a) = &away {
-                                            a.set_video_port(port);
-                                        }
-                                    };
-                                    match peer.and_then(|peer| {
-                                        Path::start(peer, bound, o, last_epoch, sender.clone(), inbound.clone(), move |ev| h.lock().unwrap()(ev))
-                                    }) {
-                                        Ok(path) => udp = Some(path),
-                                        Err(e) => crate::viewer_log!("UDP setup failed: {e}"),
+                            Some(Msg::Data { stream, inner }) => {
+                                if let Some(route) = others.get_mut(&stream) {
+                                    if net.about_path(route, inner) {
+                                        zeroize_offer(&mut buf);
+                                        continue;
+                                    }
+                                    match HostMsg::decode_slice(inner) {
+                                        Ok(msg) => handler.lock().unwrap()(route.event(NetEvent::Msg(msg))),
+                                        Err(e) => crate::viewer_log!("display stream {stream}: dropped a message ({e})"),
                                     }
                                 }
                             }
-                            if udp.is_none() {
-                                let _ = sender.send_plaintext(&wire::Control::Answer(0).encode());
-                            }
-                            continue;
+                            _ => crate::viewer_log!("dropped a message about the other displays that doesn't parse"),
                         }
-                        Some(wire::PATH) if can_offer => {
-                            if let Some(worker) = &udp {
-                                let change = match wire::Control::decode(&buf) {
-                                    Some(wire::Control::Path(path)) => Change::Path(path),
-                                    _ => Change::ProtocolError,
-                                };
-                                if worker.change(change, &mut last_epoch) {
-                                    udp = None;
-                                }
-                            } else {
-                                let _ = sender.send_plaintext(&wire::Control::Close { epoch: 0, reason: 3 }.encode());
-                            }
-                            continue;
-                        }
-                        Some(MSG_VIDEO_CONFIG) => {
-                            if let Some(worker) = &udp {
-                                worker.change(Change::Config, &mut last_epoch);
-                            }
-                        }
-                        Some(MSG_VIDEO_FRAME) if udp.as_ref().is_some_and(Path::active) => continue,
-                        _ => {}
+                        continue;
+                    }
+                    if net.about_path(&mut main, &buf) {
+                        zeroize_offer(&mut buf);
+                        continue;
                     }
                     match HostMsg::decode_slice(&buf) {
                         Ok(msg) => {
@@ -1398,7 +1372,7 @@ impl Connection {
                             handler.lock().unwrap()(NetEvent::Msg(msg));
                         }
                         Err(e) => {
-                            drop(udp);
+                            drop((main, others));
                             handler.lock().unwrap()(NetEvent::Closed(Closed::Error(format!("protocol error: {e}"))));
                             sender.shutdown();
                             return;
@@ -1435,6 +1409,115 @@ impl Connection {
     pub fn stop(&self) {
         self.stop.stop();
         self.sender.shutdown();
+    }
+}
+
+/// A new path's keys don't stay in memory.
+fn zeroize_offer(buf: &mut Vec<u8>) {
+    let inner = crate::streams::inner(buf).map_or(&buf[..], |(_, m)| m);
+    if inner.first() == Some(&crate::udp::wire::OFFER) {
+        zeroize::Zeroize::zeroize(buf);
+    }
+}
+
+/// How one display's video comes (§9): each has a UDP path of its own.
+struct Route {
+    /// 0 = the main one.
+    stream: u8,
+    udp: Option<crate::udp::Path>,
+    last_epoch: u16,
+}
+
+impl Route {
+    fn event(&self, e: NetEvent) -> NetEvent {
+        if self.stream == 0 { e } else { NetEvent::Stream(self.stream, Box::new(e)) }
+    }
+
+    fn change(&mut self, c: crate::udp::Change) {
+        if self.udp.as_ref().is_some_and(|p| p.change(c, &mut self.last_epoch)) {
+            self.udp = None;
+        }
+    }
+}
+
+struct Net<'a, F> {
+    peer: Option<SocketAddr>,
+    away: &'a Option<Arc<crate::away::Carrier>>,
+    can_offer: bool,
+    sender: &'a Sender,
+    inbound: &'a Option<crate::cloud::perms::PlainFilter>,
+    handler: &'a Arc<Mutex<F>>,
+}
+
+impl<F: FnMut(NetEvent) + Send + 'static> Net<'_, F> {
+    /// Takes messages about the stream's path, and tells the path of others. False = the message
+    /// is still to be handled.
+    fn about_path(&self, r: &mut Route, pt: &[u8]) -> bool {
+        use crate::protocol::{MSG_VIDEO_CONFIG, MSG_VIDEO_FRAME};
+        use crate::udp::{wire, Change, Path};
+        let tell = |c: wire::Control| {
+            let _ = self.sender.send_plaintext(&wire::on_stream(r.stream, c.encode()));
+        };
+        match pt.first().copied() {
+            Some(wire::OFFER) if self.can_offer => {
+                if let Some(old) = r.udp.take() {
+                    let was_udp = old.shown();
+                    drop(old);
+                    if was_udp {
+                        crate::viewer_log!("video path: TCP (new offer)");
+                        self.handler.lock().unwrap()(r.event(NetEvent::VideoPath(false)));
+                    }
+                }
+                let peer = match self.away {
+                    None => self.peer.ok_or_else(|| "the host's address is unknown".to_string()),
+                    // Through a tunnel, the video goes to it and it passes it on: that of one stream.
+                    Some(a) if r.stream == 0 => a.video_address().map_err(|e| e.to_string()),
+                    Some(_) => Err("the tunnel carries only the main display's".into()),
+                };
+                let peer = peer.inspect_err(|e| crate::viewer_log!("display stream {}: no UDP: {e}", r.stream)).ok();
+                if let (Some(wire::Control::Offer(o)), Some(mut peer)) = (wire::Control::decode(pt), peer) {
+                    if o.acceptable() {
+                        let (h, stream) = (self.handler.clone(), r.stream);
+                        let handle = move |ev| h.lock().unwrap()(if stream == 0 { ev } else { NetEvent::Stream(stream, Box::new(ev)) });
+                        if self.away.is_none() {
+                            peer.set_port(o.port);
+                        }
+                        let bound = |port| {
+                            if let Some(a) = self.away {
+                                a.set_video_port(port);
+                            }
+                        };
+                        match Path::start(peer, bound, o, r.last_epoch, stream, self.sender.clone(), self.inbound.clone(), handle) {
+                            Ok(path) => r.udp = Some(path),
+                            Err(e) => crate::viewer_log!("UDP setup failed: {e}"),
+                        }
+                    }
+                }
+                if r.udp.is_none() {
+                    tell(wire::Control::Answer(0));
+                }
+                true
+            }
+            Some(wire::PATH) if self.can_offer => {
+                if r.udp.is_some() {
+                    r.change(match wire::Control::decode(pt) {
+                        Some(wire::Control::Path(path)) => Change::Path(path),
+                        _ => Change::ProtocolError,
+                    });
+                } else {
+                    tell(wire::Control::Close { epoch: 0, reason: 3 });
+                }
+                true
+            }
+            Some(MSG_VIDEO_CONFIG) => {
+                if let Some(path) = &r.udp {
+                    path.change(Change::Config, &mut r.last_epoch);
+                }
+                false
+            }
+            Some(MSG_VIDEO_FRAME) => r.udp.as_ref().is_some_and(Path::active),
+            _ => false,
+        }
     }
 }
 

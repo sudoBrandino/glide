@@ -63,6 +63,7 @@ else uses TCP. See [Transport and security](#transport-and-security).
 | Host | `glide-host/Trust.swift`, `TrustCLI.swift` | Host key file, paired-viewer list, pairing window + code confirmation (menu-bar alert, `glide-host --pair` over the control socket). |
 | Host | `glide-host/main.swift` | CLI and `host.json` config, permission checks, the listener or dialer, power assertions. |
 | Host | `glide-host/Session.swift` | One viewer connection: authentication, message dispatch, starting capture with retries, re-capture on display-mode changes and `ViewSize`, stats. |
+| Host | `glide-host/VideoLink.swift`, `SessionStreams.swift` | What sends one display's video (TCP or UDP, backpressure, limits), and the extra displays of a session with their share of the encoder and the network (PROTOCOL.md §13, [design/ALL_DISPLAYS.md](design/ALL_DISPLAYS.md)). |
 | Host | `glide-host/VideoPipeline.swift` | ScreenCaptureKit streams, frame scheduling, change tracking, the hybrid sharp layer. |
 | Host | `glide-host/TileDiff.swift` | Pixel diff between consecutive NV12 captures, which produces the dirty rects. |
 | Host | `glide-host/Encoder.swift` | VideoToolbox compression sessions (HEVC 4:2:0 or 4:4:4, H.264). |
@@ -88,6 +89,7 @@ else uses TCP. See [Transport and security](#transport-and-security).
 | Viewer | `windows/src/input.rs` | Key routing (hotkeys, forwarding, keys left to Windows), keypad navigation, media keys, scroll source and direction, relative-motion messages. |
 | Viewer | `windows/src/files.rs`, `files/kept.rs`, `drops.rs`, `win/files.rs`, `win/drop.rs` | File transfer: platform-independent service, transfers that wait for a lost connection to come back (§6.9), Win32 drag & drop (also of files that another program first has to write to a temporary folder) / notifications. |
 | Viewer | `windows/src/displays.rs` | Mac display picker logic (§3.5): identity matching, cycling, remembered display, toasts. |
+| Both | `windows/src/streams.rs`, `host/session/streams.rs`, `host/share.rs`, `viewer/panes.rs`; `GlideCore/Streams.swift`, `ViewerPanes.swift` | Every display at once (§13): the messages, how the displays share what there is, and which windows a viewer has. |
 | Viewer | `windows/src/win/*` | Windows only: D3D11 device, Media Foundation decoders, renderer, window and input, cursor, `--probe`. |
 | Both (Windows) | `windows/src/cloud/` | Managed mode for the Windows viewer and host: managed config from the registry, WinHTTP API and WebSocket transport, enrollment (DPAPI), hub, relay bridge, grants, permissions, audit, sign-in. |
 | Both (Windows, Linux) | `windows/src/away/` | From anywhere, through a meeting point ([AWAY_PROTOCOL.md](AWAY_PROTOCOL.md), [design](design/AWAY.md)): link and pair keys, calls to the server, and the tunnel (`tunnel.rs`, `flow.rs`, without sockets or a clock, tested in a simulated network; `carrier.rs` has the sockets). A session runs over it unchanged. |

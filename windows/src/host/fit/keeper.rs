@@ -10,7 +10,7 @@
 
 use super::{choose, is_pref, Look, Setting, ViewerScreen};
 use crate::host::log;
-use crate::protocol::DISPLAY_PREF_AUTOMATIC;
+use crate::protocol::{DISPLAY_PREF_AUTOMATIC, DISPLAY_PREF_MANUAL};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -209,7 +209,7 @@ impl Keeper {
         let flashes = i.fitter.flashes();
         drop(i);
         let now = Instant::now();
-        SessionFit { keeper: self.clone(), id, pref: self.pref, view, screen: None, calm_at: None, started: now, decided: None, again: false, flashes, unseen_since: None }
+        SessionFit { keeper: self.clone(), id, pref: self.pref, view, screen: None, calm_at: None, started: now, decided: None, again: false, flashes, hold: false, unseen_since: None }
     }
 
     fn finish(&self) {
@@ -369,6 +369,7 @@ impl Inner {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Asked {
     display: Option<u32>,
+    /// The viewer's choice, whether it counted then or not (`hold`).
     pref: u8,
     screen: Option<ViewerScreen>,
 }
@@ -395,18 +396,33 @@ pub struct SessionFit {
     /// The viewer chose something since.
     again: bool,
     flashes: bool,
+    /// Several displays are shown, all as they are: the preference doesn't count.
+    hold: bool,
     /// Switched, without a picture since.
     unseen_since: Option<Instant>,
 }
 
 impl SessionFit {
+    /// The preference that holds.
     pub fn pref(&self) -> u8 {
-        self.pref
+        if self.hold { DISPLAY_PREF_MANUAL } else { self.pref }
     }
 
-    /// SetDisplayPreference. False = not a choice there is.
+    /// Several displays are shown from now on, or one again. A fitted display among them would be shown in a
+    /// shape it doesn't have on the desk, next to others that push it around. The preference stays for later.
+    pub fn hold(&mut self, on: bool) {
+        if self.hold != on {
+            (self.hold, self.again, self.calm_at) = (on, true, None);
+        }
+    }
+
+    pub fn held(&self) -> bool {
+        self.hold
+    }
+
+    /// SetDisplayPreference. False = not a choice there is, or not now.
     pub fn wish(&mut self, pref: u8) -> bool {
-        if !is_pref(pref) {
+        if !is_pref(pref) || self.hold {
             return false;
         }
         self.pref = pref;
@@ -426,7 +442,7 @@ impl SessionFit {
 
     /// Better wait for the viewer's screen before showing anything.
     pub fn should_wait(&self) -> bool {
-        self.decided.is_none() && self.screen.is_none() && self.pref == DISPLAY_PREF_AUTOMATIC && self.started.elapsed() < FIRST_WAIT
+        self.decided.is_none() && self.screen.is_none() && self.pref() == DISPLAY_PREF_AUTOMATIC && self.started.elapsed() < FIRST_WAIT
     }
 
     /// Whether `display` has to be changed now, and to what. `device` gives the platform's name of it.
@@ -443,7 +459,7 @@ impl SessionFit {
             let screen = d.screen == asked.screen || (self.flashes && d.screen.is_some());
             d.display == asked.display && !self.again && screen
         });
-        if same || (self.screen.is_none() && self.pref == DISPLAY_PREF_AUTOMATIC && self.started.elapsed() < SAYS_NOTHING) {
+        if same || (self.screen.is_none() && self.pref() == DISPLAY_PREF_AUTOMATIC && self.started.elapsed() < SAYS_NOTHING) {
             return None;
         }
         if !self.keeper.lock().fitter.ready() {
@@ -452,7 +468,8 @@ impl SessionFit {
         }
         let before = self.decided.replace(asked);
         self.again = false;
-        let automatic = self.pref == DISPLAY_PREF_AUTOMATIC;
+        let pref = self.pref();
+        let automatic = pref == DISPLAY_PREF_AUTOMATIC;
         let device = device();
         let mut i = self.keeper.lock();
         let i = &mut *i;
@@ -473,7 +490,7 @@ impl SessionFit {
         let screen = self.screen.or_else(|| self.view.filter(|_| !automatic || look.now.is_none()).map(|(w, h)| ViewerScreen { w, h, scale: None }));
         // Without a monitor there has to be some picture.
         let screen = screen.or_else(|| look.now.is_none().then_some(ViewerScreen { w: 1920, h: 1080, scale: None }));
-        let mut to = screen.and_then(|s| choose(&look, &s, self.pref, fps));
+        let mut to = screen.and_then(|s| choose(&look, &s, pref, fps));
         // Neither this display nor another one has to change.
         if !by_hand && fitted.map(|f| f.to) == to && i.record.fitted.is_some() == fitted.is_some() {
             return None;
@@ -582,7 +599,7 @@ mod tests {
     use super::super::switch::{tests::Fake, Switch};
     use super::*;
     use crate::host::fit::tests::mode;
-    use crate::protocol::{DISPLAY_PREF_CRISP, DISPLAY_PREF_MANUAL, DISPLAY_PREF_RETINA};
+    use crate::protocol::{DISPLAY_PREF_CRISP, DISPLAY_PREF_RETINA};
 
     const LAPTOP: ViewerScreen = ViewerScreen { w: 1920, h: 1080, scale: Some(120) };
 
@@ -852,6 +869,55 @@ mod tests {
         drop(s);
         t.pass();
         assert_eq!(t.main(), (3840, 150));
+    }
+
+    #[test]
+    fn with_every_display_shown_none_is_fitted() {
+        let mut t = Test::new("hold");
+        let before = t.pc.seen();
+        let mut s = t.laptop();
+        s.viewer_screen(ViewerScreen { w: 1280, h: 720, scale: None }); // and at rest only in 3 s
+        s.hold(true);
+        assert!(go(&mut s, 1));
+        assert_eq!((t.pc.seen(), t.file(), s.pref()), (before.clone(), false, DISPLAY_PREF_MANUAL));
+        assert!(!s.wish(DISPLAY_PREF_CRISP) && !go(&mut s, 1));
+        // Another display in the main window meanwhile, also after somebody changed one by hand.
+        assert!(!go(&mut s, 2) && !go(&mut s, 1));
+        s.hold(false);
+        s.viewer_screen(LAPTOP);
+        s.calm_at = None;
+        assert!(go(&mut s, 1));
+        assert_eq!((t.main(), s.pref()), ((1920, 100), DISPLAY_PREF_AUTOMATIC));
+        // A viewer that shows all of them from the start.
+        drop(s);
+        t.pass();
+        let mut s = t.session();
+        s.hold(true);
+        assert!(!s.should_wait() && !go(&mut s, 1));
+        assert_eq!(t.pc.seen(), before);
+    }
+
+    #[test]
+    fn a_game_keeps_its_mode_with_every_display_shown() {
+        let mut t = Test::new("hold-game");
+        let mut s = t.laptop();
+        s.wish(DISPLAY_PREF_RETINA);
+        assert!(go(&mut s, 1));
+        t.pc.pc().game = true;
+        s.hold(true);
+        assert!(!go(&mut s, 1));
+        assert_eq!(t.main(), (1920, 175));
+        s.hold(false);
+        assert!(!go(&mut s, 1));
+        assert_eq!(s.pref(), DISPLAY_PREF_RETINA, "the viewer's choice outlives it");
+        t.pc.pc().game = false;
+        s.hold(true);
+        assert!(go(&mut s, 1));
+        assert_eq!(t.main(), (3840, 150));
+        t.pc.pc().game = true;
+        s.hold(false);
+        assert!(!go(&mut s, 1));
+        assert_eq!(s.pref(), DISPLAY_PREF_RETINA);
     }
 
     #[test]
