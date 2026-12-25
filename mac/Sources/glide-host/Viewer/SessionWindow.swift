@@ -363,7 +363,8 @@ final class SessionWindow: NSObject, VideoViewInput {
 
     /// Puts it on a screen that has `n` of the session's windows already: as large as fits comfortably,
     /// in the display's shape, beside the ones before it.
-    func place(on screen: NSScreen, after n: Int, display: CGSize) {
+    /// `beside`: those windows, none of which it lies exactly on.
+    func place(on screen: NSScreen, after n: Int, display: CGSize, beside others: [NSRect] = []) {
         let vis = screen.visibleFrame
         let room = window.contentRect(forFrameRect: NSRect(x: 0, y: 0, width: vis.width * 0.8, height: vis.height * 0.8)).size
         let size = PointerMath.fitRect(content: display, in: CGRect(origin: .zero, size: room)).size
@@ -371,7 +372,22 @@ final class SessionWindow: NSObject, VideoViewInput {
         let step = vis.height / 24 * CGFloat(min(n, 8))
         frame.origin.x = max(min(vis.midX - frame.width / 2 + step, vis.maxX - frame.width), vis.minX)
         frame.origin.y = max(min(vis.midY - frame.height / 2 - step, vis.maxY - frame.height), vis.minY)
-        window.setFrame(frame, display: true)
+        window.setFrame(Self.cascade(frame, over: others, in: vis), display: true)
+    }
+
+    /// `frame` moved until its title bar is clear of those of `others`: down and to the right, from the top left
+    /// again where the screen ends.
+    static func cascade(_ frame: NSRect, over others: [NSRect], in vis: NSRect) -> NSRect {
+        let step: CGFloat = 32
+        var f = frame
+        for _ in 0..<64 {
+            guard others.contains(where: { abs($0.minX - f.minX) < step && abs($0.maxY - f.maxY) < step }) else { break }
+            f.origin.x += step
+            f.origin.y -= step
+            if f.maxX > vis.maxX { f.origin.x = vis.minX }
+            if f.minY < vis.minY { f.origin.y = vis.maxY - f.height }
+        }
+        return f
     }
 
     // MARK: The connection bar

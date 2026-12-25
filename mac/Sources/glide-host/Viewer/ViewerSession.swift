@@ -2345,11 +2345,12 @@ final class ViewerSession: NSObject, KeySink {
         sides[id] = w
         if let to {
             let size = mine?.size ?? CGSize(width: 16, height: 9)
-            w.place(on: to, after: n, display: size)
+            w.place(on: to, after: n, display: size, beside: windows.filter { $0 !== w && $0.window.screen == to }.map(\.window.frame))
             w.lastAppliedSize = size
         }
-        // The one in use stays in front.
-        w.window.order(.below, relativeTo: used.window.windowNumber)
+        // The one in use stays in front, unless nothing of the new one could be seen then. It keeps the keyboard.
+        let hidden = !used.isFullScreen && used.window.frame.contains(w.window.frame)
+        w.window.order(hidden ? .above : .below, relativeTo: used.window.windowNumber)
         w.window.makeFirstResponder(w.video)
         viewerLog("a window for “\(panes.name(of: id) ?? "")”")
         if used.isFullScreen, n == 0, NSScreen.screensHaveSeparateSpaces { followIntoFullScreen(w) }
