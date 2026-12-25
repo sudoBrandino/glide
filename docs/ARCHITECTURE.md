@@ -343,6 +343,11 @@ of the fast layer:
 - **Hybrid mode is asked for only if this Mac can show it:** its hardware decoder has to turn a small 4:4:4
   clip into the right pixels first (`SharpSupport`). A sharp picture that fails to decode costs a
   keyframe; after three in a row the viewer asks for fast mode, and the session goes on.
+- **A decoder that falls behind ends nothing** (`GlideCore/VideoBacklog.swift`, one for each layer). The queue that
+  hands it pictures also reads the network. While the decoder is only slow, that queue waits as soon as 8 pictures do,
+  which slows the host down. If the decoder has finished nothing for 0.25 s, the queue goes on: 30 pictures wait at
+  most, further ones are left out, and a keyframe is asked for once the decoder has caught up. Time in which the
+  viewer itself stood still doesn't count as the host's silence either (`SilenceClock`).
 - **On whole pixels:** `PointerMath.videoRect` places the video 1:1, or at a whole multiple (which
   macOS smooths), wherever it fills the window to within about 6%, and resizes it only otherwise.
 

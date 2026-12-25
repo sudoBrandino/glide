@@ -31,7 +31,7 @@ private func picture(_ chroma: Chroma, _ w: Int, _ h: Int, _ value: (_ plane: In
     return pb!
 }
 
-private struct Recording {
+struct Recording {
     struct Screen: Decodable { let chroma: String, y: String, c: String }
     struct Screens: Decodable { let width: Int, height: Int, screens: [Screen?] }
     let messages: [HostMessage]
@@ -92,7 +92,7 @@ private let hasMetal = SharpCanvas() != nil
     private func feed(_ m: HostMessage, _ d: PictureDecoder) {
         switch m {
         case let .videoConfig(c): d.reset(c)
-        case let .videoFrame(_, _, key, _, sharp, rects, data): d.decode(data, sharp: sharp, rects: key ? nil : rects, FrameArrival(capturedUs: nil, receivedUs: 0))
+        case let .videoFrame(_, _, key, _, sharp, rects, data): d.decode(data, sharp: sharp, keyframe: key, rects: key ? nil : rects, FrameArrival(capturedUs: nil, receivedUs: 0))
         default: break
         }
     }
@@ -157,7 +157,7 @@ private let hasMetal = SharpCanvas() != nil
         #expect(await screen.wait { $0.count == 2 })
         // One by one: a sharp picture that a newer one overtook isn't decoded at all.
         for n in 1 ... 3 {
-            d.decode(Data([0, 0, 0, 1, 0x26, 1, 2, 3, 4, 5, 6, 7]), sharp: true, rects: nil, FrameArrival(capturedUs: nil, receivedUs: 0))
+            d.decode(Data([0, 0, 0, 1, 0x26, 1, 2, 3, 4, 5, 6, 7]), sharp: true, keyframe: true, rects: nil, FrameArrival(capturedUs: nil, receivedUs: 0))
             #expect(await screen.wait { $0.errors.count == n }, "\(screen.errors)")
         }
         #expect(screen.errors.allSatisfy { $0.hasPrefix("sharp: ") })
@@ -167,6 +167,55 @@ private let hasMetal = SharpCanvas() != nil
         // The base layer goes on, and so does a sharp layer that recovers.
         for m in r.messages[4 ..< 6] { feed(m, d) }
         #expect(await screen.wait { $0.picture.map { Recording.matches($0, r.screens[5]!) } == true })
+        d.invalidate()
+    }
+
+    /// Both decoders stand still for 7 s in the middle of a stream. What arrives through the same queue
+    /// as the pictures (keys, the host's answers) goes on, pictures are left out, and after the keyframe
+    /// that is asked for the two layers are right again.
+    @Test(.enabled(if: decodes444 && hasMetal)) func aDecoderThatStandsStillHoldsNothingUp() async throws {
+        let r = try Recording(), screen = Screen(), d = decoder(screen), gate = StreamGate()
+        let net = DispatchQueue(label: "test.net", qos: .userInteractive)
+        gate.openHello()
+        #expect(gate.acceptServerHello())
+        for m in r.messages[..<4] { feed(m, d) }
+        #expect(await screen.wait { $0.count == 2 })
+
+        nonisolated(unsafe) var longest = 0.0, quiet = 0.0
+        func onNet(_ work: @escaping @Sendable () -> Void) {
+            let sent = ProcessInfo.processInfo.systemUptime
+            net.async { longest = max(longest, ProcessInfo.processInfo.systemUptime - sent); work() }
+        }
+        for q in [d.base.decodeQueue, try #require(d.sharp).decodeQueue] { q.async { Thread.sleep(forTimeInterval: 7) } }
+        let start = ProcessInfo.processInfo.systemUptime
+        var i = 4, step = 0
+        while ProcessInfo.processInfo.systemUptime < start + 6.5 {
+            let m = r.messages[i]
+            i = i + 1 < r.messages.count ? i + 1 : 2  // from the keyframe again
+            onNet { self.feed(m, d) }
+            if step % 30 == 0 { onNet { gate.tick(); quiet = max(quiet, gate.silence) } }
+            if step % 60 == 30 { onNet { gate.pongReceived() } }
+            step += 1
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        net.sync {}
+        #expect(longest < 1, "\(longest) s")
+        #expect(quiet < ConnectionSilence.unsteady, "\(quiet) s")
+        #expect(screen.count == 2 && screen.errors == [] && !d.needsKeyframe, "it still stands: \(screen.count), \(screen.errors)")
+
+        // It has caught up and asks. Until the keyframe comes nothing else is decoded.
+        #expect(await screen.wait { _ in d.needsKeyframe })
+        #expect(await screen.wait { $0.errors.contains("base: too slow, pictures left out") }, "\(screen.errors)")
+        let shown = screen.count
+        #expect(shown > 2)
+        for m in r.messages[8 ..< 11] { if case .videoFrame(_, _, _, _, false, _, _) = m { feed(m, d) } }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(d.needsKeyframe && screen.count == shown)
+        for i in 2 ..< r.messages.count {
+            feed(r.messages[i], d)
+            if let s = r.screens[i] { #expect(await screen.wait { $0.picture.map { Recording.matches($0, s) } == true }, "message \(i)") }
+        }
+        #expect(!d.needsKeyframe && !screen.errors.contains { $0.hasSuffix(", giving up") }, "\(screen.errors)")
         d.invalidate()
     }
 
