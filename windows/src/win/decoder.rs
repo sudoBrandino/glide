@@ -99,6 +99,8 @@ pub fn codec_subtype(c: Codec) -> GUID {
 /// A decoded frame in our own texture with shader resource views.
 pub struct FrameTex {
     pub tex: ID3D11Texture2D,
+    /// The color of a two-plane format, if the processor decoded it: `tex` is the brightness alone.
+    pub uv: Option<ID3D11Texture2D>,
     pub fmt: OutFormat,
     pub w: u32,
     pub h: u32,
@@ -233,16 +235,16 @@ pub struct Decoder {
     pub last_input_time: i64,
     pub last_output_time: Option<i64>,
     pub frame: Option<FrameTex>,
-    staging: Option<ID3D11Texture2D>,
     /// True if the last output came from a D3D11 texture (vs system memory).
     pub last_output_gpu: bool,
     pub stream_changes: u32,
 }
 
 impl Decoder {
-    /// Create a decoder for `cfg` using the first suitable synchronous MFT.
-    pub fn new(gpu: &Gpu, cfg: &VideoConfig) -> Result<Decoder> {
-        Self::new_with(gpu, cfg.codec, cfg.width as u32, cfg.height as u32, cfg.chroma == 1, None, true)
+    /// Create a decoder for `cfg` using the first suitable synchronous MFT: on the graphics card if
+    /// `card` and it can, else on the processor.
+    pub fn new(gpu: &Gpu, cfg: &VideoConfig, card: bool) -> Result<Decoder> {
+        Self::new_with(gpu, cfg.codec, cfg.width as u32, cfg.height as u32, cfg.chroma == 1, None, card)
     }
 
     pub fn new_with(
@@ -283,8 +285,8 @@ impl Decoder {
             if let Ok(attrs) = mft.GetAttributes() {
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
                 let aware = attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) != 0;
-                if aware && use_d3d {
-                    d3d = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager.as_raw() as usize).is_ok();
+                if let Some(m) = gpu.manager.as_ref().filter(|_| aware && use_d3d) {
+                    d3d = mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, m.as_raw() as usize).is_ok();
                 }
             }
             mft.SetInputType(0, &input_type(codec, w, h, h265_profile)?, 0)?;
@@ -306,7 +308,6 @@ impl Decoder {
                 last_input_time: 0,
                 last_output_time: None,
                 frame: None,
-                staging: None,
                 last_output_gpu: false,
                 stream_changes: 0,
             };
@@ -510,14 +511,13 @@ impl Decoder {
         Ok(n)
     }
 
-    fn ensure_frame(&mut self, fmt: OutFormat, w: u32, h: u32) -> Result<()> {
+    fn ensure_frame(&mut self, fmt: OutFormat, w: u32, h: u32, split: bool) -> Result<()> {
         if w < 2 || h < 2 {
             return Err(windows::core::Error::new(MF_E_INVALIDMEDIATYPE, "decoder output is smaller than 2×2"));
         }
-        let ok = matches!(&self.frame, Some(f) if f.fmt == fmt && f.w == w && f.h == h);
+        let ok = matches!(&self.frame, Some(f) if f.fmt == fmt && f.w == w && f.h == h && f.uv.is_some() == (split && fmt.planar()));
         if !ok {
-            self.frame = Some(create_frame_tex(&self.gpu_device, fmt, w, h)?);
-            self.staging = None;
+            self.frame = Some(create_frame_tex(&self.gpu_device, fmt, w, h, split)?);
         }
         Ok(())
     }
@@ -553,7 +553,7 @@ impl Decoder {
             }
             let w = self.display.0.min(sd.Width) & !1;
             let h = self.display.1.min(sd.Height) & !1;
-            self.ensure_frame(fmt, w, h)?;
+            self.ensure_frame(fmt, w, h, false)?;
             let dst = &self.frame.as_ref().unwrap().tex;
             let bx = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
             self.gpu_context.CopySubresourceRegion(dst, 0, 0, 0, 0, &src, idx, Some(&bx));
@@ -565,33 +565,13 @@ impl Decoder {
         Ok(())
     }
 
-    /// Software-decoder fallback: copy a system-memory frame into our texture via a staging texture.
+    /// Copy a frame that the processor decoded into our texture.
     unsafe fn upload_system_memory(&mut self, buffer: &IMFMediaBuffer, fmt: OutFormat) -> Result<()> {
         let (ow, oh) = self.out_size;
         let w = self.display.0.min(ow) & !1;
         let h = self.display.1.min(oh) & !1;
-        self.ensure_frame(fmt, w, h)?;
-        if self.staging.is_none() {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: fmt.dxgi(),
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-                MiscFlags: 0,
-            };
-            let mut t = None;
-            self.gpu_device.CreateTexture2D(&desc, None, Some(&mut t))?;
-            self.staging = t;
-        }
-        let staging = self.staging.as_ref().unwrap();
-        let size = (w as usize, h as usize);
+        self.ensure_frame(fmt, w, h, true)?;
         let bytes_per_px = fmt.bytes_per_px() as usize;
-        let planar = fmt.planar();
         // Source layout: IMF2DBuffer2 gives the pitch and the locked length; else the contiguous
         // 1D view, tightly packed at out_size.
         let (src, pitch, len, locked2d) = if let Ok(b2) = buffer.cast::<IMF2DBuffer2>() {
@@ -601,50 +581,27 @@ impl Decoder {
             b2.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut scan0, &mut pitch, &mut start, &mut blen)?;
             let len = locked_scan_len(start as usize, blen as usize, scan0 as usize);
             // Refuse bottom-up (negative pitch) layouts.
-            (scan0, usize::try_from(pitch).ok(), len, Some(b2))
+            (scan0, u32::try_from(pitch).ok(), len, Some(b2))
         } else {
             let mut p: *mut u8 = std::ptr::null_mut();
             let (mut max, mut cur) = (0u32, 0u32);
             buffer.Lock(&mut p, Some(&mut max), Some(&mut cur))?;
-            (p, (ow as usize).checked_mul(bytes_per_px), (cur <= max).then_some(cur as usize), None)
+            (p, ow.checked_mul(bytes_per_px as u32), (cur <= max).then_some(cur as usize), None)
         };
-        let upload = (|| {
-            let invalid_source = || windows::core::Error::new(E_UNEXPECTED, "invalid layout for the locked decoder output");
-            let (pitch, len) = pitch.zip(len).ok_or_else(invalid_source)?;
-            let src_layout = validate_upload_layout(size, oh as usize, bytes_per_px, pitch, len, planar)
-                .filter(|_| !src.is_null())
-                .ok_or_else(invalid_source)?;
-            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            self.gpu_context.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut m))?;
-            let dst = m.pData.cast::<u8>();
-            let dp = m.RowPitch as usize;
-            // A mapped texture has a row pitch, but D3D11 need not report its byte length.
-            let dst_layout = validate_upload_layout(size, size.1, bytes_per_px, dp, usize::MAX, planar)
-                .filter(|_| !dst.is_null());
-            if let Some(layout) = &dst_layout {
-                let row = src_layout.row_bytes;
-                for y in 0..size.1 {
-                    std::ptr::copy_nonoverlapping(src.add(y * pitch), dst.add(y * dp), row);
-                }
-                if planar {
-                    let src_uv = src.add(src_layout.uv_offset);
-                    let dst_uv = dst.add(layout.uv_offset);
-                    for y in 0..size.1 / 2 {
-                        std::ptr::copy_nonoverlapping(src_uv.add(y * pitch), dst_uv.add(y * dp), row);
-                    }
-                }
+        let layout = pitch.zip(len).filter(|_| !src.is_null()).and_then(|(pitch, len)| {
+            validate_upload_layout((w as usize, h as usize), oh as usize, bytes_per_px, pitch as usize, len, fmt.planar()).map(|uv| (uv, pitch))
+        });
+        if let (Some((uv_offset, pitch)), Some(f)) = (layout, &self.frame) {
+            self.gpu_context.UpdateSubresource(&f.tex, 0, None, src.cast(), pitch, 0);
+            if let Some(uv) = &f.uv {
+                self.gpu_context.UpdateSubresource(uv, 0, None, src.add(uv_offset).cast(), pitch, 0);
             }
-            self.gpu_context.Unmap(staging, 0);
-            dst_layout.ok_or_else(|| windows::core::Error::new(E_UNEXPECTED, "invalid layout for the mapped decoder texture"))
-        })();
-        let unlocked = match &locked2d {
+        }
+        match &locked2d {
             Some(b2) => b2.Unlock2D(),
             None => buffer.Unlock(),
-        };
-        upload?;
-        unlocked?;
-        self.gpu_context.CopyResource(&self.frame.as_ref().unwrap().tex, staging);
-        Ok(())
+        }?;
+        layout.map(|_| ()).ok_or_else(|| windows::core::Error::new(E_UNEXPECTED, "invalid layout for the locked decoder output"))
     }
 }
 
@@ -658,14 +615,16 @@ impl Drop for Decoder {
     }
 }
 
-pub fn create_frame_tex(device: &ID3D11Device, fmt: OutFormat, w: u32, h: u32) -> Result<FrameTex> {
-    unsafe {
+/// `split`: brightness and color in textures of their own, which every graphics card has. A video
+/// format needs a driver that supports video.
+fn create_frame_tex(device: &ID3D11Device, fmt: OutFormat, w: u32, h: u32, split: bool) -> Result<FrameTex> {
+    let texture = |format: DXGI_FORMAT, w: u32, h: u32| -> Result<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: w,
             Height: h,
             MipLevels: 1,
             ArraySize: 1,
-            Format: fmt.dxgi(),
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -673,24 +632,25 @@ pub fn create_frame_tex(device: &ID3D11Device, fmt: OutFormat, w: u32, h: u32) -
             MiscFlags: 0,
         };
         let mut tex = None;
-        device.CreateTexture2D(&desc, None, Some(&mut tex))?;
-        let tex: ID3D11Texture2D = tex.unwrap();
-        let (f0, f1) = fmt.srv_formats();
-        let srv = |f: DXGI_FORMAT| -> Result<ID3D11ShaderResourceView> {
-            let d = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                Format: f,
-                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 } },
-            };
-            let mut v = None;
-            device.CreateShaderResourceView(&tex, Some(&d), Some(&mut v))?;
-            Ok(v.unwrap())
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }?;
+        Ok(tex.unwrap())
+    };
+    let srv = |tex: &ID3D11Texture2D, f: DXGI_FORMAT| -> Result<ID3D11ShaderResourceView> {
+        let d = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: f,
+            ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 } },
         };
-        let srv0 = srv(f0)?;
-        let srv1 = match f1 {
-            Some(f) => Some(srv(f)?),
-            None => None,
-        };
-        Ok(FrameTex { tex, fmt, w, h, srv0, srv1 })
-    }
+        let mut v = None;
+        unsafe { device.CreateShaderResourceView(tex, Some(&d), Some(&mut v)) }?;
+        Ok(v.unwrap())
+    };
+    let (f0, f1) = fmt.srv_formats();
+    let (tex, uv) = match f1 {
+        Some(f1) if split => (texture(f0, w, h)?, Some(texture(f1, w / 2, h / 2)?)),
+        _ => (texture(fmt.dxgi(), w, h)?, None),
+    };
+    let srv0 = srv(&tex, f0)?;
+    let srv1 = f1.map(|f| srv(uv.as_ref().unwrap_or(&tex), f)).transpose()?;
+    Ok(FrameTex { tex, uv, fmt, w, h, srv0, srv1 })
 }

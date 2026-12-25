@@ -15,11 +15,15 @@
 //!   the viewer was told about the cursor (Linux);
 //! - `agent_link`: the prompts and status the app shows for the host;
 //! - `audio`: captured sound → frames (§3.2); `clipboard`: what clipboard sync sends and applies;
-//!   `files`: file transfer of one session (§6);
+//!   `files`: file transfer of one session (§6); `file_window` and `folders`: the folders here for the viewer (§15),
+//!   and `person`: what this computer's person is told about that;
 //! - `evdev`: HID usage → Linux key code;
 //! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
 //!   the viewer is told (§3.7);
 //! - `displays`: which display a session streams and what the viewer is told about it (§3.5);
+//! - `pads`: the viewer's game controllers (§11); `pointer`: its touchscreen and pen (§3.10); `uinput`: the
+//!   devices for both on Linux;
+//! - `fit`: a screen that fits the viewer, for the length of a session (§3.3);
 //! - `hdr`: HDR desktops (scRGB) → SDR: SDR white level, capture format choice, and a reference
 //!   of the GPU tone-mapping math.
 //!
@@ -35,15 +39,25 @@ pub mod clipboard;
 pub mod cursor;
 pub mod displays;
 pub mod evdev;
+pub mod file_window;
 pub mod files;
+pub mod fit;
+pub mod gate;
+pub mod folders;
+pub mod person;
 pub mod hdr;
 pub mod input;
+pub mod pads;
+pub mod pointer;
 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
 pub mod linux;
 pub mod screen;
 pub mod session;
+pub mod share;
 pub mod stream;
 pub mod trust;
+#[cfg(target_os = "linux")]
+pub mod uinput;
 pub mod udp;
 pub mod video;
 pub mod video_log;

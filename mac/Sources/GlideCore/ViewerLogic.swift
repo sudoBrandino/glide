@@ -110,15 +110,41 @@ public enum PointerMath {
         return CGRect(x: bounds.minX + (bounds.width - w) / 2, y: bounds.minY + (bounds.height - h) / 2, width: w, height: h)
     }
 
+    /// Where to draw a video of `content` pixels in `bounds` (points) on a screen with `scale` pixels per
+    /// point, on whole pixels, and how many of them a video pixel gets each way. A video that nearly
+    /// fills the view, once or as a whole multiple, is drawn exactly so, with a thin black border: that
+    /// beats text blurred by a 1.01x resize (as in the Windows viewer). A multiple is smoothed by macOS, but
+    /// evenly. `times` 0: resized to fit.
+    public static func videoRect(content: CGSize, in bounds: CGRect, scale: CGFloat) -> (rect: CGRect, times: Int) {
+        let bw = (bounds.width * scale).rounded(), bh = (bounds.height * scale).rounded()
+        guard content.width > 0, content.height > 0, bw >= 1, bh >= 1, scale > 0 else { return (bounds, 0) }
+        var times = Int(min(bw / content.width, bh / content.height))
+        var w = content.width * CGFloat(times), h = content.height * CGFloat(times)
+        if times == 0 || bw - w > (bw / 16).rounded(.down) || bh - h > (bh / 16).rounded(.down) {
+            times = 0
+            let k = min(bw / content.width, bh / content.height)
+            w = min((content.width * k).rounded(), bw)
+            h = min((content.height * k).rounded(), bh)
+        }
+        let x = ((bw - w) / 2).rounded(.down), y = ((bh - h) / 2).rounded(.down)
+        return (CGRect(x: bounds.minX + x / scale, y: bounds.minY + y / scale, width: w / scale, height: h / scale), times)
+    }
+
     /// `p` (view points, y down) over the drawn video `rect` (view points), on a screen with
     /// `scale` physical pixels per point: the center of the physical pixel under the pointer,
     /// `(px + 0.5) / rect_width_px`, clamped to 0...1 over letterbox bars.
     public static func normalize(_ p: CGPoint, in rect: CGRect, scale: CGFloat) -> (x: Float, y: Float) {
-        func axis(_ v: CGFloat, _ origin: CGFloat, _ size: CGFloat) -> Float {
+        let n = position(p, in: rect, scale: scale)
+        return (Float(min(max(n.x, 0), 1)), Float(min(max(n.y, 0), 1)))
+    }
+
+    /// The same without the clamp: a drag may be outside the picture (PROTOCOL.md §13).
+    public static func position(_ p: CGPoint, in rect: CGRect, scale: CGFloat) -> (x: Double, y: Double) {
+        func axis(_ v: CGFloat, _ origin: CGFloat, _ size: CGFloat) -> Double {
             let sizePx = (size * scale).rounded()
             guard sizePx >= 1 else { return 0.5 }
             let px = ((v - origin) * scale).rounded(.down)
-            return Float(min(max((px + 0.5) / sizePx, 0), 1))
+            return Double((px + 0.5) / sizePx)
         }
         return (axis(p.x, rect.minX, rect.width), axis(p.y, rect.minY, rect.height))
     }
@@ -153,22 +179,28 @@ public struct ScrollAccumulator {
     public mutating func reset() { rest = (0, 0) }
 }
 
-/// The viewer's ClientHello (PROTOCOL.md §3): HEVC 4:2:0 and H.264, the features the viewer has, fast mode.
+/// The viewer's ClientHello (PROTOCOL.md §3): H.264, HEVC 4:2:0 if this Mac decodes it, the features the
+/// viewer has, fast mode (hybrid where the viewer can show it).
 public enum ViewerHello {
     /// `clipboard`: whether clipboard sync is on. It can go on later in the session, so the rest of it is
     /// asked for either way (PROTOCOL.md §5). `files`: whether file transfer is on (§6), and with it
     /// pasting files copied here on the other computer (§6.8). `udp`: whether the video may come over UDP (§9).
-    public static func caps(clipboard: Bool, files: Bool, udp: Bool) -> CodecCaps {
-        var c: CodecCaps = [.hevc420, .h264, .audioPCM, .inputExt, .displays, .hostState, .clipboardPrivacy, .clipboardSwitch]
+    /// `sharp`: this computer decodes and shows the 4:4:4 layer, so hybrid mode is asked for (§3.1). It lies
+    /// on HEVC 4:2:0, so not without `hevc`.
+    public static func caps(clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false) -> CodecCaps {
+        var c: CodecCaps = [.h264, .audioPCM, .inputExt, .displays, .streams, .hostState, .clipboardPrivacy, .clipboardSwitch,
+                            .gamepads, .pointerInput]
+        if hevc { c.insert(.hevc420) }
         if clipboard { c.insert(.clipboard) }
         if files { c.formUnion([.files, .viewerFileClip]) }
         if udp { c.insert(.udpVideo) }
+        if hevc, sharp { c.insert(.hevc444) }
         return c
     }
 
-    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool, files: Bool, udp: Bool) -> ClientMessage {
-        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard, files: files, udp: udp), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
-               mode: .fast, maxFps: UInt8(clamping: max(maxFps, 1)), name: name)
+    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false) -> ClientMessage {
+        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard, files: files, udp: udp, hevc: hevc, sharp: sharp), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
+               mode: hevc && sharp ? .hybrid : .fast, maxFps: UInt8(clamping: max(maxFps, 1)), name: name)
     }
 }
 

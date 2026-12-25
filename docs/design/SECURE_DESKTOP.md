@@ -99,7 +99,8 @@ screen goes away, the session changes or the broker goes quiet. Its service entr
 `SeTcbPrivilege` to ask for the user's token, `SeAssignPrimaryTokenPrivilege` and `SeIncreaseQuotaPrivilege` to
 start a program with another token, and `SeChangeNotifyPrivilege`. A Glide process runs as SYSTEM in the user's
 session only while an allowed Mac is connected and the desktop isn't confirmed: for a moment after the Mac
-connects, and after that while a secure screen is up.
+connects, and after that while a secure screen is up. During set-up it also runs from the right code until the person has
+compared the codes, and while something else is on the screen than the set-up window.
 
 **Which screen it is,** the service and the helper find out themselves, because the Mac opens the normal
 session on the word "desktop". While an allowed Mac is connected, the service checks at least four times a
@@ -160,7 +161,7 @@ graphics driver into SYSTEM, so it needs a new review first.)*
 | Taken over | Gives an attacker |
 |---|---|
 | Agent, or anything else running as the user | nothing here beyond blocking the feature or removing Macs from the list (R1) |
-| Broker | what the allowed Mac could do: answer prompts, so in effect administrator |
+| Broker | what the allowed Mac could do: answer prompts, so in effect administrator. If somebody sets up a Mac meanwhile and types its code, the broker can put a key of its own on the list under that Mac's name. That entry stays when the broker is itself again, until somebody removes it |
 | Service or helper | SYSTEM |
 | An allowed Mac | administrator of this PC |
 
@@ -308,6 +309,9 @@ waiting times make that hard to use, but don't exclude it.
   only if the broker's account owns it. When someone signs out, the broker cuts off everyone at that place
   before anyone else can get it. If more than 16 are signed in, the last ones wait for a free place, but the
   session at the PC's screen comes first: only that one has anything to show.
+- **An account that is signed in twice can open the pipes of both sessions.** The broker ends a connection from the
+  wrong one without a word. Its first answer therefore tells a program that it found its own, also before it carries
+  anything; until then the program goes on looking.
 - **When Windows gives no answer about who is signed in,** its last one counts for five seconds more. After that
   the person counts as gone, so an error that never ends keeps nobody signed in.
 - **A program that takes a name before the broker starts** only takes that place away; the others work. If all
@@ -351,7 +355,7 @@ waiting times make that hard to use, but don't exclude it.
 
 | Command | Effect |
 |---|---|
-| `Open`, `Data`, `Close` | carries sealed bytes between the Mac and the broker |
+| `Carry`, `Data`, closing the pipe | carries sealed bytes between the Mac and the broker |
 | `Status` | the caller's own account only: the allowed Macs, their permissions, when each was last used, version |
 | `Remove(Mac)`, `RemoveAll` | takes a Mac, or all of them, off the list of the caller's own account |
 
@@ -401,16 +405,64 @@ Two permissions, for each Mac and each Windows account, both off:
 - **Answer administrator prompts**
 - **Use the lock screen.** The password or PIN is still needed. This doesn't include the first.
 
-**Turning it on**, at the PC: *This computer → Administrator prompts and lock screen → Set up…*
-Windows asks for an administrator. Then `glide-secure.exe` opens its set-up window:
+**In the settings,** *This computer → Administrator prompts and lock screen* lists the computers that are allowed for this
+account, each with *Remove*, which needs no administrator. If the services don't answer or can't read the list,
+it says so instead of showing an empty one. While they are off it says only that, because the list can have old entries.
+
+**Turning it on**, at the PC: *Set up…* there. Windows asks for an administrator. Then `glide-secure.exe` opens its set-up window:
 
 - **On a desktop of its own**, like Windows' own prompts. Only administrators and SYSTEM may open that
   desktop, and administrators own it. Its name is random, and `glide-secure.exe` checks owner and access
   list before it shows anything: if a desktop with that name exists, Windows hands out that one instead
-  of creating it. If the screen switches to any desktop but `Winlogon`, set-up is cancelled. Blocking
+  of creating it. If the screen switches to any other desktop, set-up is cancelled. Only while the person compares the codes
+  may it be `Winlogon`. Blocking
   clicks isn't enough: on the normal desktop, any program can draw over an elevated window, for example
   another code. The ordinary Glide and a Mac that controls the PC can't reach it. The helper doesn't
   serve it either: it works on `Winlogon` only.
+  - An administrator's program can't open `Winlogon`, so it can't tell it from a desktop that a program closed to
+    administrators *(CI, Server 2022 and 2025)*. The window only says that its own desktop is off the screen.
+  - **Until a code has been typed, nothing else may be on the screen, however briefly.** Any program of the user can show a
+    copy of the window for a moment, with a code of its own. When its desktop closes, Windows goes back to the real window
+    *(CI, Server 2022 and 2025)*, and the person would type that code there. `Winlogon` is no excuse either: every program can
+    bring up a prompt for an administrator, and show its copy right before or after. So a Ctrl+Alt+Del that comes too early
+    ends set-up too, and so does the prompt of another program. The person can start again. The window ends it itself
+    until the service answers, and after that the service does.
+  - A thread of the window does nothing but look, about every 10 ms, and what it has seen counts before the next key or click.
+    Any program can keep all processors busy with threads of the highest ordinary priority, and show its copy just then. A
+    thread with that same priority then waits up to 200 ms each time, and one with a normal priority for seconds. So the thread
+    has a real-time priority, which only administrators can give: at most 26 ms between two looks, whatever ran beside it
+    *(measured on Server 2022 and 2025)*. More than 100 ms count like something else on the screen. While the codes are
+    compared, the attempt goes on then, but no other one may follow it.
+  - **While the codes are compared,** the helper has to see `Winlogon` before the window is back. If it saw anything else
+    before that, or for more than a second after it, or nobody could tell for ten seconds, set-up is over. If the window can
+    open the other desktop itself, it is over at once. Once the window was off the screen, an attempt that
+    fails ends set-up: what was there can have shown a code for another computer that asks next.
+  - When the window comes to the screen, Space and Enter count only after they were let go, or didn't come for 1.2
+    seconds, and longer if Windows is set to filter keys. Somebody can still hold one that was meant for what was there before. Windows doesn't know that: it takes
+    all keys for released when another desktop comes, and the next repeat for a new key *(tests on Server 2022 and 2025)*.
+  - The window is a process of its own. The one that made the desktop waits for it and then puts the user's desktop
+    on the screen again, also after a crash. While the Ctrl+Alt+Del screen is up, it waits with that.
+  - Esc doesn't close the window, because Esc is the way back from the Ctrl+Alt+Del screen, and somebody can press it twice.
+  - When set-up is over, the window closes by itself after five minutes, or as soon as the user's desktop is back on the
+    screen. Until then the PC can't be used from away.
+  - One at a time: while it is open, a file beside the program is locked, which only administrators and SYSTEM can open. A
+    second one ends before it changes anything.
+  - The field for the code has no menu. Windows' own one would stop every check while it is open.
+  - Limits: no screen reader and no on-screen keyboard runs on that desktop, and the window has colours of its own instead of
+    a contrast theme.
+- **It starts both services** if they are off, as the installer leaves them. They start with Windows only once a computer is
+  allowed: a set-up that is interrupted, for example by a power cut, leaves nothing on after the next start. If nobody was
+  allowed or only one of them started, it turns them off again as soon as set-up is over, before anything that a program can
+  make last. Services that are on but have stopped are started too, and *Cancel* changes nothing about them.
+  Set-up ends when both have stopped: the broker needs the service, so Windows doesn't stop the
+  service before the broker has gone. After ten seconds it gives up and tries no more, so that it can't stop the services of
+  the next set-up. Glide's settings then name the service that still runs and say to restart the PC. Neither of them starts with Windows then. If a policy forbids the feature, they stay off.
+- **It says who is allowed already,** before anybody asks and again at the end: up to three names for this account, and how many
+  there are for others. Old entries can still be in the list when the services were off, and they count again as soon as those run.
+- **The service has the last word.** *Cancel*, and every other end that the window decides, is a message to the service. The
+  window waits up to two seconds for the answer: either set-up is closed, or the computer was allowed just before, and the
+  window says that. If there is no answer after a code was right, it says that nobody knows, and to look in the settings.
+- **What goes wrong** in set-up is in Windows' common event log (Application).
 - **The user types the 6-digit code that the Mac shows.** The window never shows a code itself. The
   broker works out its own code and the service compares the two. With malware between Mac and PC, the
   codes differ and nothing is allowed.
@@ -425,13 +477,19 @@ Windows asks for an administrator. Then `glide-secure.exe` opens its set-up wind
   starts set-up and an administrator types their password, the window runs as the administrator; the
   permission still goes to the standard user's account.
 
-It shows the Mac's name, the account and the two choices:
+It shows the Mac's name, the account and the two choices, both off:
 
-> **Let "Studio Mac" answer administrator prompts for the account *Kim* on this PC?**
-> Whoever uses that Mac can then install software and change anything on this PC. That makes them an
-> administrator of this PC.
+> **What may this computer do?**
+> Computer: *Studio Mac*
+> Account on this PC: *Kim*
 >
-> Type the code that the Mac is showing: `___ ___`
+> ☐ **Use the lock screen**
+> ☐ **Answer administrator prompts**
+>
+> Type the code that the other computer is showing: `___ ___`
+
+Below the second one it says that whoever uses that computer can then install software and change anything on this PC. A name
+never stands in a sentence: with the right name, a sentence could say something else.
 
 **Last step: the Mac checks the PC.** The typed code proves the Mac to the PC, not the other way round.
 Malware in the middle could tell the Mac that all went well, become the broker that the Mac trusts, and
@@ -442,15 +500,24 @@ there. Only then does the Mac store the broker's key. Without the line or with a
 is *Doesn't match*, and nothing is stored. This happens once per Mac. In CI the code shows over that
 screen. *(Windows 11: real PC.)*
 
+**The comparison can be imitated.** A program can show a false set-up, wait until the person has pressed Ctrl+Alt+Del, seen
+Windows' menu and pressed Esc, and only then draw the dark blue screen with the Mac's code. So the window and the Mac both
+say it in plain words: the code appears by itself after Ctrl+Alt+Del. If Windows' menu or a clock is there instead, or the
+code comes only after Esc, the answer is *Doesn't match*, even if the codes are the same.
+
 The user's programs can't draw there, but they can change what everything in the session draws with:
 - **Letters.** Every program can take Windows' own fonts away and add a "Segoe UI" that shows other digits. That is what
   the protected desktop then draws with too *(CI, Server 2022 and 2025)*. So Glide brings its own letters. Windows finds a font only by its name, and
-  Glide gives it a random one each time. If Windows takes another font all the same, nothing is shown. Only a name with
-  letters that Glide's font doesn't have is drawn with Windows' own, and it is cut off at the edges of its place.
+  Glide gives it a random one each time. If Windows takes another font all the same, nothing is shown. Glide's font has
+  Latin, Greek and Cyrillic letters. Any other letter in a name is shown as "•": a font of the session never gets into a
+  process that runs as SYSTEM, because Windows would also lay out the letters with it. Marks that go above or below another
+  letter are left out: a stack of them would reach into the row with the code.
 - **The pointer** can be as large as the whole code, with another one on it *(CI, Server 2022; the machine with 2025 has no
   pointer)*. So during the comparison everything around the
   code is covered by a window that shows no pointer. Clicks do nothing there; Esc leads back.
 - **Colours** can be the same for letters and background. Glide uses its own.
+
+The same holds for the set-up window: its own letters, colours and pointer, and buttons that it draws itself.
 
 A policy that blocks fonts from outside `C:\Windows\Fonts` also blocks Glide's. Then the helper stops, and the event log says
 why.
@@ -713,6 +780,14 @@ Glide.
   screen saver's, says nothing about the field. Without a viewer the service looks every five seconds for that, as long
   as it remembers something.
 
+  The helper goes by the same when it ends. As soon as it sees the normal desktop with the input, nothing is in the field
+  any more, and it says so at once. It doesn't take that back if the PC is locked again in the same moment and the new
+  lock screen has no window yet. Otherwise the next viewer would wait a minute for somebody who has unlocked the PC and
+  locked it again *(seen on Server 2025)*. It then says that it has watched only until it saw that desktop, so what
+  somebody pressed after that counts for the next helper. The Enter that unlocks the PC can also come when no window is
+  in front any more. It counts for the lock screen before, not for the next one. If the same lock screen comes back
+  after its clock, everything counts as before.
+
   If a helper that was told to end is still running after ten seconds, the event log says so: no other one starts
   until it has ended, and nobody gets a secure screen of this PC until then.
 
@@ -720,19 +795,43 @@ Glide.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
   viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every look and right
   before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count.
-  A busy PC can set that time late. If it isn't there right after Glide's own keys, the first new one within a second
-  counts as Glide's. A key
-  from the PC is missed that way only if both fall between two looks, and the next one counts.
+  A busy PC can set that time late. The helper waits up to 0.1 seconds for the time of its own keys. What comes more
+  than 0.04 seconds after the call that sent them counts as somebody's at the PC, although it can still be Glide's:
+  then the next viewer waits for nothing, but no key of theirs is taken for one of Glide's.
   The next viewer waits that long, because it could look at their password with the eye. It gets nothing for as long
-  as somebody goes on typing. If no other viewer comes, there is no helper that could clear the field later, and the
+  as somebody goes on typing. That doesn't depend on whether a viewer had typed anything itself.
+
+  A new helper hasn't seen what was pressed before it started. The one before says until when it has watched, and the
+  service passes that on. If Windows' last input is later than that, or if there was no helper, it can be somebody
+  who is typing: the minute counts from it, and then the field is cleared as well. A prompt doesn't get Escape for
+  that. Nobody waits for input from the first three seconds of a lock screen or a prompt: the keys of Windows+L come up
+  again, and the viewer's mouse still moves on the desktop. Otherwise nearly everyone who locks the PC and goes to the
+  Mac would wait for a minute. But it can be letters, so the helper clears the field once before the first picture, on
+  the lock screen with the round and without Escape, which can bring back its clock *(Windows 11: stage 3)*. Input from
+  before a prompt came up can't be in its field. On the lock screen that is cleared too: Windows says when the program
+  began by the PC's clock, and after that was set back, the lock screen looks newer than it is. *Known limit:* a prompt
+  looks newer then as well, and there it isn't cleared.
+
+  A viewer's Enter doesn't say that letters typed at the PC are gone: whoever typed them can have moved on to the eye,
+  and Enter then only shows them. So the next viewer doesn't wait, but the field is cleared for it. If Windows doesn't
+  say which desktop is on the screen, what is pressed counts as well.
+
+  If no other viewer comes, there is no helper that could clear the field later, and the
   letters stay with the person who is there. When they stay for this reason, or because Windows didn't take the keys,
   the event log says so.
 
   The service keeps what it remembers with its notes for locking again, so a restart doesn't lose it.
 
   *Known limit:* while the viewer keeps moving the pointer, Windows' time of the last input is nearly always the
-  viewer's own, so single keys that somebody presses at the PC can be missed. So can those from right before the
-  helper started, unless the one before had left something in the field.
+  viewer's own, so single keys that somebody presses at the PC can be missed. The next key without that counts. Clearing
+  the field after every viewer that has moved the pointer would close this, but it has its own cost: the keys for that
+  would go to each prompt and lock screen that a viewer only looked at, and could take letters from somebody who is
+  typing there. That viewer sees the screen anyway.
+
+  **A viewer that is connected sees what somebody types at the PC,** like everything else on that screen: dots, and the
+  letters if it opens the eye beside the field. At a prompt that can be the password of another administrator. All of the
+  above is only about the next viewer. The set-up window says so for each of the two permissions, and the line at the
+  top of the screen names whoever is connected.
 - **What is typed doesn't stay in memory.** The three programs wipe every block of memory that they free, and the
   buffers of their pipes after each message. When one of them crashes, it ends itself before Windows can write a
   report with its memory. The installer also puts `glide-secure.exe` on Windows' list of programs that are left out of
@@ -989,6 +1088,12 @@ Left for the later parts by the security review of 2.3:
   only administrators and SYSTEM can write, or the old version locks before it is removed.
 - **2.6:** the installer gives the event log a larger maximum size. With Windows' own, somebody with an allowed Mac can
   push old lines out by connecting again and again.
+- **2.6:** who may read the event log must not depend on the order in which the installer writes the registry. If Windows
+  notices a new log before the rule (`CustomSD`) is there, it never uses the rule, and every user can read who was there
+  and when (measured on Server 2022: 0.3 s too late was enough every time). So the service sets the rule of the log
+  directly each time it starts, as `wevtutil sl` does (this worked 80 times out of 80), and writes nothing there if that
+  fails. It doesn't rely on what Windows says the rule is: that may be the one in the registry, not the one in use. The
+  test reads the log as a user who isn't an administrator.
 - **2.7:** the helper remembers letters in one program only. Half a password at a prompt is forgotten when the PC is
   locked in between, and the clock of that lock screen must not count as "the field has gone" for it.
 - **Before a release:** an allowed Mac that has the PC locked again and again on purpose ([Consent](#consent)).

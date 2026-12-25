@@ -1,7 +1,6 @@
 //! What the line at the top of the secure screen says, and the code there during set-up. `win::line` draws both.
 
-/// A row with the name of the other computer in it, or without. Only the name can be in letters that Glide doesn't have
-/// itself, and then it gets no more room than it needs: the rest is always readable.
+/// A row with the name of the other computer in it, or without. The name has been through `letters::readable`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Said {
     pub before: String,

@@ -61,6 +61,9 @@ pub struct Look {
 pub enum View {
     /// Nobody knows. Never the desktop.
     Unknown,
+    /// Neither the desktop with prompts and the lock screen nor the normal one has the input: a screen saver's, the set-up
+    /// window's, or one that any program made. Or Windows doesn't say. Never the desktop.
+    Other,
     /// The normal desktop has had the input for `for_ms`.
     Elsewhere { for_ms: u32 },
     /// Something on that desktop keeps picture and input away.
@@ -71,6 +74,13 @@ pub enum View {
 
 /// What the numbers are for: a new one each time any of it changes.
 type Shown = (Window, Display, Program);
+
+impl Look {
+    /// For what somebody at the PC presses: if Windows doesn't say which desktop it is, it can be this one.
+    pub fn may_be_here(&self) -> bool {
+        self.winlogon != Some(false)
+    }
+}
 
 /// `Look::winlogon`, by the name of the desktop with the input.
 pub fn is_winlogon(desktop: &str) -> Option<bool> {
@@ -99,7 +109,7 @@ impl<R: FnMut() -> u64> Helper<R> {
             self.away = None;
         }
         let shown = match l.winlogon {
-            None => Err(View::Unknown),
+            None => Err(View::Other),
             Some(false) => Err(View::Elsewhere { for_ms: now.saturating_sub(*self.away.get_or_insert(now)).min(u32::MAX.into()) as u32 }),
             Some(true) => one_program(l),
         };
@@ -251,10 +261,11 @@ pub(crate) mod tests {
     /// Behind any other desktop, such as a screen saver's, the lock screen's field can still have letters.
     #[test]
     fn only_the_normal_desktop_is_elsewhere() {
-        for (name, view) in [("Default", View::Elsewhere { for_ms: 0 }), ("default", View::Elsewhere { for_ms: 0 }), ("Screen-saver", View::Unknown), ("Winlogon2", View::Unknown), ("", View::Unknown)] {
+        for (name, view) in [("Default", View::Elsewhere { for_ms: 0 }), ("default", View::Elsewhere { for_ms: 0 }), ("Screen-saver", View::Other), ("Winlogon2", View::Other), ("", View::Other)] {
             assert_eq!(helper().look(&Look { winlogon: is_winlogon(name), ..Look::default() }, 1), view, "{name}");
         }
         assert_eq!(is_winlogon("WinLogon"), Some(true));
+        assert_eq!(["Winlogon", "Default", "Screen-saver"].map(|d| Look { winlogon: is_winlogon(d), ..Look::default() }.may_be_here()), [true, false, true]);
     }
 
     #[test]
@@ -270,7 +281,7 @@ pub(crate) mod tests {
             ("in front, but not in the list", Look { front: Some((window(3, 100), FULL)), ..l.clone() }, View::Unknown),
             ("no size", Look { front: Some((window(1, 100), Display::default())), ..l.clone() }, View::Unknown),
             ("nothing there yet", Look { winlogon: Some(true), ..Look::default() }, View::Unknown),
-            ("Windows doesn't say", Look::default(), View::Unknown),
+            ("Windows doesn't say", Look::default(), View::Other),
         ] {
             assert_eq!(helper().look(&l, 0), view, "{what}");
         }

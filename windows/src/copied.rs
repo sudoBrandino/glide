@@ -2,10 +2,14 @@
 //! side of `crate::paste`, and what `FileClipHost.swift` is on the Mac. Copying only announces them.
 //! The other side asks for the list, and then for contents, when something there pastes.
 //!
+//! The host uses it for its viewer (§6.7), and the viewer for the computer it controls (§6.8). There the
+//! side that asks is the controlled one, so less is given away: only what is on the clipboard now or was
+//! listed before gets listed, and nothing more of a copy whose paste was cancelled here.
+//!
 //! Independent of `files::Service`: up to `MAX_FETCHES` fetches run at once, in turn. One thread
 //! reads the files and sends; the acknowledgements bound what is on its way.
 
-use crate::files::{collect, count_files, human_bytes, status, Limits, Outgoing, SendFn, SourceFile, Transferred};
+use crate::files::{collect, count_files, human_bytes, status, Limits, Outgoing, Progress, SendFn, SourceFile, Transferred, NOT_ALLOWED};
 use crate::paste::End;
 use crate::protocol::{FileMsg, FILE_CHUNK_MAX, FILE_SEND_WINDOW};
 use std::collections::{HashSet, VecDeque};
@@ -16,6 +20,9 @@ use std::time::{Duration, Instant};
 /// Fetches open at once, and copies remembered so that a running paste goes on (§6.7).
 const MAX_FETCHES: usize = 4;
 const CLIPS_KEPT: usize = 4;
+/// The person is told again that a clip is being read, at the earliest after this long.
+const TOLD_EVERY: Duration = Duration::from_secs(10);
+const CANCELLED: &str = "cancelled on the other computer";
 const GONE: &str = "those files are no longer on the other computer's clipboard";
 /// The answer to whoever asks for copied files while this computer is locked.
 pub const LOCKED: &str = "The other computer is locked";
@@ -24,6 +31,8 @@ pub(crate) const LOCK_ASKED_EVERY: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// Something on the computer that is controlled from here started to read these files (§6.8).
+    Started { files: u32, bytes: u64 },
     /// These files' contents were sent, whatever the other side says about them: for the audit.
     Sent(Transferred),
     /// The other side says a program there read this many files to the end.
@@ -41,7 +50,19 @@ enum Job {
     Cancel { id: u32, reason: u8 },
     /// Clipboard sync went off: every fetch ends and every clip is forgotten.
     Off,
+    /// The user cancelled.
+    CancelAll,
     Stop,
+}
+
+/// The clips announced so far.
+struct Clips {
+    /// The number of the last one.
+    last: u32,
+    /// The one whose files are on the clipboard now.
+    current: Option<u32>,
+    /// Clipboard sync is on.
+    on: bool,
 }
 
 struct Shared {
@@ -49,10 +70,11 @@ struct Shared {
     pasting: End,
     send: SendFn,
     jobs: mpsc::Sender<Job>,
-    /// The number of the last clip, and whether clipboard sync is on.
-    last_clip: Mutex<(u32, bool)>,
-    /// Clips whose list is on its way out. Asking again gets no second copy: lists are long, and a
-    /// peer that reads slowly could make them pile up here.
+    clips: Arc<Mutex<Clips>>,
+    /// The fetches that run.
+    progress: Arc<Mutex<Vec<Progress>>>,
+    /// Clips whose list was asked for and isn't being answered yet. Asking again changes nothing then: lists are
+    /// long, and a peer that reads slowly could make them pile up here.
     listing: Arc<Mutex<HashSet<u32>>>,
     /// Closed when the thread has ended.
     ended: Mutex<mpsc::Receiver<()>>,
@@ -65,14 +87,33 @@ pub struct Copied(Arc<Shared>);
 impl Copied {
     /// `locked`: nobody may take files from this computer now (`host::files::FileDesk::locked`).
     pub fn start(pasting: End, limits: Limits, send: SendFn, locked: impl Fn() -> bool + Send + 'static, notify: impl Fn(Event) + Send + 'static) -> std::io::Result<Copied> {
+        Copied::start_with(pasting, limits, send, locked, || true, notify)
+    }
+
+    /// `settled`: asked before files are listed for the first time. Returns once `announce` and `withdraw`
+    /// were called for what is on the clipboard at that moment; false = that can't be found out.
+    pub fn start_with(
+        pasting: End,
+        limits: Limits,
+        send: SendFn,
+        locked: impl Fn() -> bool + Send + 'static,
+        settled: impl Fn() -> bool + Send + 'static,
+        notify: impl Fn(Event) + Send + 'static,
+    ) -> std::io::Result<Copied> {
         let (jobs, rx) = mpsc::channel();
         let (alive, ended) = mpsc::channel();
         let listing = Arc::<Mutex<HashSet<u32>>>::default();
+        let clips = Arc::new(Mutex::new(Clips { last: 0, current: None, on: true }));
+        let progress = Arc::<Mutex<Vec<Progress>>>::default();
         let mut w = Worker {
             pasting,
             limits,
             send: send.clone(),
             locked: Box::new(locked),
+            settled: Box::new(settled),
+            announced: clips.clone(),
+            cancelled: HashSet::new(),
+            progress: progress.clone(),
             open_at: None,
             notify: Box::new(notify),
             listing: listing.clone(),
@@ -83,7 +124,7 @@ impl Copied {
             let _alive = alive;
             w.run(&rx);
         })?;
-        Ok(Copied(Arc::new(Shared { pasting, send, jobs, last_clip: Mutex::new((0, true)), listing, ended: Mutex::new(ended) })))
+        Ok(Copied(Arc::new(Shared { pasting, send, jobs, clips, progress, listing, ended: Mutex::new(ended) })))
     }
 
     /// Is `m` for this module (rather than for `files::Service`)?
@@ -99,32 +140,48 @@ impl Copied {
     /// the clipboard messages sent from there.
     pub fn announce(&self, paths: Vec<PathBuf>) {
         let items = paths.len().try_into().unwrap_or(u32::MAX);
-        let mut last = self.0.last_clip.lock().unwrap();
-        if !last.1 {
+        let mut c = self.0.clips.lock().unwrap();
+        if !c.on {
             return;
         }
-        last.0 = last.0.checked_add(1).unwrap_or(1);
+        c.last = c.last.checked_add(1).unwrap_or(1);
+        c.current = Some(c.last);
         // Before the message: the answer to it must find the clip.
-        self.job(Job::Copied(last.0, paths));
-        let _ = (self.0.send)(&FileMsg::Clip { clip: last.0, items }, false);
+        self.job(Job::Copied(c.last, paths));
+        let _ = (self.0.send)(&FileMsg::Clip { clip: c.last, items }, false);
     }
 
     /// Clipboard sync goes on or off (§5). Once this returns after an off, no announcement goes out.
     pub fn switch(&self, on: bool) {
-        let mut last = self.0.last_clip.lock().unwrap();
-        if std::mem::replace(&mut last.1, on) && !on {
+        let mut c = self.0.clips.lock().unwrap();
+        if std::mem::replace(&mut c.on, on) && !on {
+            c.current = None;
             self.job(Job::Off);
         }
     }
 
     /// Something else is on the clipboard now. Running pastes go on.
     pub fn withdraw(&self) {
-        let mut last = self.0.last_clip.lock().unwrap();
-        if !last.1 {
+        let mut c = self.0.clips.lock().unwrap();
+        if !c.on {
             return;
         }
-        last.0 = last.0.checked_add(1).unwrap_or(1);
-        let _ = (self.0.send)(&FileMsg::Clip { clip: last.0, items: 0 }, false);
+        c.last = c.last.checked_add(1).unwrap_or(1);
+        c.current = None;
+        let _ = (self.0.send)(&FileMsg::Clip { clip: c.last, items: 0 }, false);
+    }
+
+    /// The user cancelled: every fetch ends, and nothing more is given of what was listed until now.
+    /// False = nothing was on its way.
+    pub fn cancel_all(&self) -> bool {
+        let busy = !self.progress().is_empty();
+        // Always: between two files of a paste nothing may be on its way.
+        self.job(Job::CancelAll);
+        busy
+    }
+
+    pub fn progress(&self) -> Vec<Progress> {
+        self.0.progress.lock().unwrap().clone()
     }
 
     /// A message from the other side (receive thread; returns quickly).
@@ -160,6 +217,8 @@ struct Clip {
     paths: Vec<PathBuf>,
     /// Fixed when it is first asked for: every answer and every fetch sees the same files.
     files: Option<List>,
+    /// When the person was last told that they are being read, and from which file on.
+    told: Option<(Instant, usize)>,
 }
 
 #[derive(Clone)]
@@ -188,6 +247,11 @@ struct Worker {
     limits: Limits,
     send: SendFn,
     locked: Box<dyn Fn() -> bool + Send>,
+    settled: Box<dyn Fn() -> bool + Send>,
+    announced: Arc<Mutex<Clips>>,
+    /// Clips whose paste was cancelled here.
+    cancelled: HashSet<u32>,
+    progress: Arc<Mutex<Vec<Progress>>>,
     /// When this computer was last seen not to be locked.
     open_at: Option<Instant>,
     notify: Box<dyn Fn(Event) + Send>,
@@ -214,10 +278,20 @@ impl Worker {
                 None | Some(Job::Stop) => break,
                 Some(j) => self.handle(j),
             }
+            self.show();
         }
         for f in std::mem::take(&mut self.fetches) {
             self.end(f, 0);
         }
+        self.show();
+    }
+
+    /// For `Copied::progress`.
+    fn show(&self) {
+        let now = self.fetches.iter().map(|f| Progress { incoming: false, files: f.out.wanted(), done: f.acked, total: f.out.total });
+        let mut p = self.progress.lock().unwrap();
+        p.clear();
+        p.extend(now);
     }
 
     fn say(&self, m: &FileMsg) {
@@ -236,14 +310,17 @@ impl Worker {
     fn handle(&mut self, j: Job) {
         match j {
             Job::Copied(id, paths) => {
-                self.clips.push_back(Clip { id, paths, files: None });
+                self.clips.push_back(Clip { id, paths, files: None, told: None });
                 if self.clips.len() > CLIPS_KEPT {
-                    self.clips.pop_front();
+                    if let Some(c) = self.clips.pop_front() {
+                        self.cancelled.remove(&c.id);
+                    }
                 }
             }
             Job::List(clip) => {
-                self.list(clip);
+                // Before the answer: who has it may ask again at once.
                 self.listing.lock().unwrap().remove(&clip);
+                self.list(clip);
             }
             Job::Fetch { id, clip, first } => self.fetch(id, clip, first as usize),
             Job::Ack { id, bytes } => {
@@ -262,8 +339,16 @@ impl Worker {
                     self.end(f, 0);
                 }
             }
+            Job::CancelAll => {
+                self.cancelled.extend(self.clips.iter().filter(|c| c.files.is_some()).map(|c| c.id));
+                for f in std::mem::take(&mut self.fetches) {
+                    self.refuse(f.out.id, status::CANCELLED, CANCELLED);
+                    self.end(f, 0);
+                }
+            }
             Job::Off => {
                 self.clips.clear();
+                self.cancelled.clear();
                 for f in std::mem::take(&mut self.fetches) {
                     self.refuse(f.out.id, status::CANCELLED, "clipboard sync was turned off");
                     self.end(f, 0);
@@ -283,10 +368,41 @@ impl Worker {
         (self.notify)(Event::Info("this computer is locked, the copied files weren't sent".into()));
     }
 
+    /// Its files were listed, and are fixed since.
+    fn listed(&self, clip: u32) -> bool {
+        self.clips.iter().any(|c| c.id == clip && c.files.is_some())
+    }
+
+    /// Why the computer that is controlled from here gets nothing of `clip` (§6.8, privacy 2 and 3).
+    fn withheld(&self, clip: u32) -> Option<crate::files::Fail> {
+        if self.pasting == End::Viewer {
+            return None;
+        }
+        if self.cancelled.contains(&clip) {
+            return Some((status::CANCELLED, CANCELLED.into()));
+        }
+        let current = || (self.settled)() && self.announced.lock().unwrap().current == Some(clip);
+        (!self.listed(clip) && !current()).then(|| (status::NOTHING, GONE.into()))
+    }
+
     fn list(&mut self, clip: u32) {
+        let known = self.listed(clip);
         // Asked again afterwards: a large folder takes a while to read, and its names stay here too.
-        let list = (!self.is_locked()).then(|| self.files_of(clip)).filter(|_| !self.is_locked());
+        let list = if self.is_locked() {
+            None
+        } else if let Some((status, why)) = self.withheld(clip) {
+            // Nobody here did anything, so this is no notice.
+            (self.notify)(Event::Info(format!("a list of files copied earlier was refused ({})", status::text(status))));
+            return self.say(&FileMsg::ClipListing { clip, status, detail: why, total_bytes: 0, files: vec![] });
+        } else {
+            let files = self.files_of(clip);
+            (!self.is_locked()).then_some(files)
+        };
         let Some(list) = list else {
+            // It doesn't count as listed then.
+            for c in self.clips.iter_mut().filter(|c| c.id == clip && !known) {
+                c.files = None;
+            }
             self.not_sent();
             return self.say(&FileMsg::ClipListing { clip, status: status::DECLINED, detail: LOCKED.into(), total_bytes: 0, files: vec![] });
         };
@@ -338,20 +454,36 @@ impl Worker {
             self.not_sent();
             return self.refuse(id, status::DECLINED, LOCKED);
         }
-        let list = self.clips.iter().find(|c| c.id == clip).and_then(|c| c.files.as_ref());
+        let list = self.clips.iter().find(|c| c.id == clip).and_then(|c| c.files.clone());
         let Some(l) = list.filter(|l| first < l.files.len()) else { return self.refuse(id, status::NOTHING, GONE) };
+        if let Some((reason, why)) = self.withheld(clip) {
+            return self.refuse(id, reason, &why);
+        }
         if self.fetches.len() >= MAX_FETCHES {
             return self.refuse(id, status::BUSY, "too many pastes at once");
         }
-        self.fetches.push(Fetch { out: Outgoing::fetch(id, l.files.clone(), first), acked: 0, all_sent: false });
+        let (all, total) = (l.files.len() as u32, l.total);
+        let out = Outgoing::fetch(id, l.files, first);
+        // Once for all fetches of a paste, also when the other computer starts and cancels them again and again.
+        // But never less than what it reads: if it comes back for more, the person hears of the whole clip.
+        if let Some(c) = self.clips.iter_mut().find(|c| c.id == clip).filter(|_| self.pasting == End::Host) {
+            let told = c.told.filter(|(at, _)| at.elapsed() < TOLD_EVERY).map(|(_, from)| from);
+            if told.is_none_or(|from| first < from) {
+                let (from, files, bytes) = if told.is_some() { (0, all, total) } else { (first, out.wanted(), out.total) };
+                c.told = Some((Instant::now(), from));
+                (self.notify)(Event::Started { files, bytes });
+            }
+        }
+        self.fetches.push(Fetch { out, acked: 0, all_sent: false });
     }
 
     /// Sends one message of every fetch that may.
     fn pump(&mut self) {
         for mut f in std::mem::take(&mut self.fetches) {
             if f.ready() {
-                // A file on its way may finish. The next one isn't started on a locked computer.
-                if f.out.between_files() && self.open_at.is_none_or(|t| t.elapsed() >= LOCK_ASKED_EVERY) && self.is_locked() {
+                // A file on its way may finish. The next one isn't started on a locked computer. What another
+                // computer pastes from its viewer arrives whole (§6.8).
+                if self.pasting == End::Viewer && f.out.between_files() && self.open_at.is_none_or(|t| t.elapsed() >= LOCK_ASKED_EVERY) && self.is_locked() {
                     self.not_sent();
                     self.refuse(f.out.id, status::DECLINED, LOCKED);
                     self.end(f, 0);
@@ -363,8 +495,12 @@ impl Worker {
                         if let FileMsg::Chunk { data, .. } = m {
                             f.out.recycle(data);
                         }
-                        if sent.is_err() {
-                            self.end(f, 0); // the connection is gone
+                        if let Err(e) = sent {
+                            // Otherwise the connection is gone.
+                            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                self.refuse(f.out.id, status::DECLINED, NOT_ALLOWED);
+                            }
+                            self.end(f, 0);
                             continue;
                         }
                     }
@@ -445,16 +581,22 @@ mod tests {
         msgs: mpsc::Receiver<FileMsg>,
         events: mpsc::Receiver<Event>,
         locked: Arc<AtomicBool>,
+        /// Contents aren't let out any more.
+        kept: Arc<AtomicBool>,
     }
 
     impl Raw {
         fn new() -> Raw {
             let ((tx, msgs), (etx, events)) = (mpsc::channel(), mpsc::channel());
             let locked = Arc::new(AtomicBool::new(false));
-            let l = locked.clone();
-            let send: SendFn = Arc::new(move |m: &FileMsg, _| tx.send(m.clone()).map_err(|_| std::io::ErrorKind::BrokenPipe.into()));
+            let kept = Arc::new(AtomicBool::new(false));
+            let (l, k) = (locked.clone(), kept.clone());
+            let send: SendFn = Arc::new(move |m: &FileMsg, bulk| match bulk && k.load(Ordering::SeqCst) {
+                true => Err(std::io::ErrorKind::PermissionDenied.into()),
+                false => tx.send(m.clone()).map_err(|_| std::io::ErrorKind::BrokenPipe.into()),
+            });
             let c = Copied::start(End::Viewer, Limits { max_total_bytes: 10 << 20, max_files: 100 }, send, move || l.load(Ordering::SeqCst), move |e| drop(etx.send(e))).unwrap();
-            Raw { c, msgs, events, locked }
+            Raw { c, msgs, events, locked, kept }
         }
         fn next(&self) -> FileMsg {
             self.msgs.recv_timeout(Duration::from_secs(10)).expect("a message")
@@ -587,6 +729,17 @@ mod tests {
     }
 
     #[test]
+    fn the_other_side_is_told_when_the_rest_may_not_be_sent() {
+        let d = Dir::new("kept");
+        let r = Raw::new();
+        r.c.announce(vec![d.file("a.bin", b"first")]);
+        r.next();
+        assert_eq!(r.list(1).0, status::OK);
+        r.kept.store(true, Ordering::SeqCst);
+        assert_eq!(r.refused(ID, 1, 0), (status::DECLINED, NOT_ALLOWED.to_string()));
+    }
+
+    #[test]
     fn a_locked_computer_starts_no_file() {
         let d = Dir::new("locked");
         let files = [d.file("a.bin", &contents(1, 2 * FILE_CHUNK_MAX)), d.file("b.txt", b"second")];
@@ -635,6 +788,134 @@ mod tests {
         assert!(matches!(next(), FileMsg::Clip { .. }));
         c.on_message(FileMsg::ClipList { clip: 1 });
         assert_eq!(next(), FileMsg::ClipListing { clip: 1, status: status::DECLINED, detail: LOCKED.into(), total_bytes: 0, files: vec![] });
+    }
+
+    /// The viewer's side (§6.8): a computer that is controlled from here pastes.
+    fn viewer(settled: bool) -> Raw {
+        let ((tx, msgs), (etx, events)) = (mpsc::channel(), mpsc::channel());
+        let locked = Arc::new(AtomicBool::new(false));
+        let l = locked.clone();
+        let send: SendFn = Arc::new(move |m: &FileMsg, _| tx.send(m.clone()).map_err(|_| std::io::ErrorKind::BrokenPipe.into()));
+        let c = Copied::start_with(End::Host, Limits::default(), send, move || l.load(Ordering::SeqCst), move || settled, move |e| drop(etx.send(e))).unwrap();
+        Raw { c, msgs, events, locked, kept: Arc::default() }
+    }
+
+    const HOST_ID: u32 = crate::protocol::FILE_HOST_FETCH_ID_BIT | 1;
+
+    #[test]
+    fn the_controlled_computer_gets_only_what_is_on_the_clipboard() {
+        let d = Dir::new("current");
+        let f = d.file("a.txt", b"first");
+        let r = viewer(true);
+        for clip in [1, 2] {
+            r.c.announce(vec![f.clone()]);
+            assert_eq!(r.next(), FileMsg::Clip { clip, items: 1 });
+        }
+        assert_eq!(r.list(1).0, status::NOTHING, "something else was copied since");
+        assert_eq!(r.list(2).0, status::OK);
+        r.c.withdraw();
+        assert_eq!(r.next(), FileMsg::Clip { clip: 3, items: 0 });
+        assert_eq!(r.list(2).0, status::OK, "a paste that began can finish");
+        assert_eq!(r.refused(ID, 2, 0).0, status::PROTOCOL, "an id of the other direction");
+        r.c.on_message(FileMsg::ClipFetch { id: HOST_ID, clip: 2, first: 0 });
+        assert!(matches!(r.next(), FileMsg::Chunk { .. }));
+        assert!(matches!(r.next(), FileMsg::End { .. }));
+        r.c.on_message(FileMsg::Done { id: HOST_ID, files: 1 });
+        // Again and again, it is said once.
+        for id in HOST_ID + 1..HOST_ID + 4 {
+            r.c.on_message(FileMsg::ClipFetch { id, clip: 2, first: 0 });
+            assert!(matches!(r.next(), FileMsg::Chunk { .. }));
+            assert!(matches!(r.next(), FileMsg::End { .. }));
+            r.c.on_message(FileMsg::Cancel { id, reason: status::CANCELLED, detail: String::new() });
+        }
+        // Sync goes off: nothing of all that any more.
+        r.c.switch(false);
+        assert_eq!(r.list(2).0, status::NOTHING);
+        let got: Vec<Event> = r.ended().into_iter().filter(|e| !matches!(e, Event::Info(_) | Event::Sent(_))).collect();
+        assert_eq!(got[..2], [Event::Started { files: 1, bytes: 5 }, Event::Pasted { files: 1, bytes: 5 }], "it is shown: {got:?}");
+        assert!(!got[2..].iter().any(|e| matches!(e, Event::Failed(_) | Event::Started { .. })), "nobody here did anything: {got:?}");
+
+        let r = viewer(false);
+        r.c.announce(vec![f]);
+        r.next();
+        assert_eq!(r.list(1).0, status::NOTHING, "it isn't clear what is on the clipboard");
+    }
+
+    #[test]
+    fn the_person_hears_of_everything_that_is_read_but_not_again_and_again() {
+        let d = Dir::new("told");
+        let r = viewer(true);
+        r.c.announce((0..4).map(|i| d.file(&format!("{i}"), b"12345")).collect());
+        r.next();
+        assert_eq!(r.list(1).0, status::OK);
+        for (n, first) in [3, 2, 1, 0, 3, 0].into_iter().enumerate() {
+            let id = HOST_ID + n as u32;
+            r.c.on_message(FileMsg::ClipFetch { id, clip: 1, first });
+            for _ in first..4 {
+                assert!(matches!(r.next(), FileMsg::Chunk { .. }));
+                assert!(matches!(r.next(), FileMsg::End { .. }));
+            }
+            r.c.on_message(FileMsg::Cancel { id, reason: status::CANCELLED, detail: String::new() });
+        }
+        let got: Vec<Event> = r.ended().into_iter().filter(|e| matches!(e, Event::Started { .. })).collect();
+        assert_eq!(got, [Event::Started { files: 1, bytes: 5 }, Event::Started { files: 4, bytes: 20 }], "the last file first, then more of them");
+    }
+
+    #[test]
+    fn cancel_ends_a_paste_and_what_is_left_of_it() {
+        let d = Dir::new("cancel");
+        let files = [d.file("a.bin", &contents(1, 8 << 20)), d.file("b.txt", b"second")];
+        let r = viewer(true);
+        r.c.announce(files.to_vec());
+        r.next();
+        assert_eq!(r.list(1).0, status::OK);
+        assert!(!r.c.cancel_all(), "nothing is on its way");
+        assert_eq!(r.list(1).0, status::CANCELLED, "but it was listed");
+        assert_eq!(r.refused(HOST_ID, 1, 1).0, status::CANCELLED);
+
+        r.c.announce(files.to_vec());
+        r.next();
+        assert_eq!(r.list(2).0, status::OK, "copied again, it works again");
+        r.c.on_message(FileMsg::ClipFetch { id: HOST_ID, clip: 2, first: 0 });
+        assert!(matches!(r.next(), FileMsg::Chunk { .. }));
+        let until = Instant::now() + Duration::from_secs(10);
+        while r.c.progress().is_empty() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert_eq!((r.c.progress()[0].files, r.c.progress()[0].total), (2, (8 << 20) + 6));
+        assert!(r.c.cancel_all());
+        let last = loop {
+            match r.next() {
+                FileMsg::Chunk { .. } => {}
+                m => break m,
+            }
+        };
+        assert!(matches!(last, FileMsg::Cancel { id: HOST_ID, reason: status::CANCELLED, .. }), "{last:?}");
+        assert_eq!(r.refused(HOST_ID + 1, 2, 1).0, status::CANCELLED);
+        assert!(r.c.progress().is_empty());
+    }
+
+    #[test]
+    fn what_another_computer_pastes_from_its_viewer_arrives_whole() {
+        let d = Dir::new("whole");
+        let files = [d.file("a.bin", &contents(1, 2 * FILE_CHUNK_MAX)), d.file("b.txt", b"second")];
+        let r = viewer(true);
+        r.c.announce(files.to_vec());
+        r.next();
+        r.locked.store(true, Ordering::SeqCst);
+        assert_eq!(r.list(1).0, status::DECLINED);
+        r.locked.store(false, Ordering::SeqCst);
+        r.list(1);
+        r.c.on_message(FileMsg::ClipFetch { id: HOST_ID, clip: 1, first: 0 });
+        assert!(matches!(r.next(), FileMsg::Chunk { index: 0, .. }));
+        r.locked.store(true, Ordering::SeqCst);
+        std::thread::sleep(LOCK_ASKED_EVERY);
+        // Both chunks: the next file's bytes must fit into the window.
+        r.c.on_message(FileMsg::Ack { id: HOST_ID, bytes: 2 * FILE_CHUNK_MAX as u64 });
+        let ends = std::iter::from_fn(|| Some(r.next())).filter(|m| !matches!(m, FileMsg::Chunk { .. })).take(2).collect::<Vec<_>>();
+        assert!(matches!(ends[..], [FileMsg::End { index: 0, .. }, FileMsg::End { index: 1, .. }]), "{ends:?}");
+        assert_eq!(r.refused(HOST_ID + 1, 1, 0).0, status::DECLINED, "but a new one isn't begun");
     }
 
     #[test]

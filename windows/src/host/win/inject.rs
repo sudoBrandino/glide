@@ -23,12 +23,13 @@ use crate::host::input::{
     back_inside, consumer_vk, describe, hid_to_key, to_absolute, to_pixel, Held, KeyCode, Leftover, LockKeys, PxRect, Release, SaverGate, WheelAccumulator,
 };
 use super::desktop::locked;
+use super::pointer::Pointers;
 use super::saver;
 use crate::host::log;
-use crate::host::session::{InputSink, OutputInfo};
+use crate::host::session::{InputSink, OutputInfo, VIEWER_SILENT};
 use crate::host::stream::InputEvent;
 use crate::protocol::{
-    INPUT_CAPS_CONSUMER, INPUT_CAPS_LOCKS, INPUT_CAPS_RELATIVE, INPUT_CAPS_SCROLL, LOCK_CAPS, LOCK_NUM, MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE,
+    INPUT_CAPS_CONSUMER, INPUT_CAPS_LOCKS, INPUT_CAPS_PEN, INPUT_CAPS_RELATIVE, INPUT_CAPS_SCROLL, INPUT_CAPS_TOUCH, LOCK_CAPS, LOCK_NUM, MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE,
     MOUSE_RIGHT,
 };
 use crate::win::pipe::{current_integrity, process_integrity};
@@ -48,8 +49,11 @@ pub struct Injector {
     wheel_y: WheelAccumulator,
     locks: LockKeys,
     saver: SaverGate,
+    pointers: Pointers,
     /// The captured output in virtual-desktop pixels.
     pub output: PxRect,
+    /// The pointer was last moved on this display, which is sent next to that one. Relative movement stays there.
+    other: Option<PxRect>,
     failures: u32,
     last_failure_log: Option<Instant>,
     last_retry: Option<Instant>,
@@ -306,7 +310,9 @@ impl Injector {
             saver: SaverGate::default(),
             wheel_x: WheelAccumulator::default(),
             wheel_y: WheelAccumulator::default(),
+            pointers: Pointers::new(output),
             output,
+            other: None,
             failures: 0,
             last_failure_log: None,
             last_retry: None,
@@ -356,12 +362,18 @@ impl Injector {
             InputEvent::ReleaseAll => {
                 self.wheel_x.reset();
                 self.wheel_y.reset();
+                let _ = self.pointers.release_all();
                 for r in self.held.all() {
                     self.release_later(r);
                 }
             }
             InputEvent::Locks(want) => self.locks.follow(want),
             InputEvent::Consumer { down: false, .. } => {}
+            InputEvent::Touch(_) | InputEvent::Pen(_) => {
+                if !ev.only_releases() {
+                    self.end_saver();
+                }
+            }
             InputEvent::Key { .. } | InputEvent::MouseButton { .. } | InputEvent::MouseMove { .. } | InputEvent::MouseDelta { .. } | InputEvent::Wheel { .. } | InputEvent::Consumer { .. } => {
                 self.end_saver()
             }
@@ -371,6 +383,16 @@ impl Injector {
     fn release_later(&mut self, r: Release) {
         if self.held.holds(r) {
             self.held.released(r, false);
+        }
+    }
+
+    /// Touch and pen are over after an error; a screen saver in the way is ended like for a mouse.
+    fn pointed(&mut self, r: Result<(), String>) {
+        if let Err(e) = r {
+            self.end_saver();
+            if !self.saver.closed() {
+                self.failed(&e);
+            }
         }
     }
 
@@ -424,14 +446,27 @@ impl Injector {
     }
 
     pub fn handle(&mut self, ev: &InputEvent) {
+        self.handle_on(0, ev);
+    }
+
+    /// `on`: the stream of the display that a touch or a pen is on (§13; 0 = the main one).
+    fn handle_on(&mut self, on: u8, ev: &InputEvent) {
         if !self.past_saver() {
             return self.at_saver(ev);
         }
         self.retry_due();
         press_locks(&mut self.locks);
         match *ev {
+            InputEvent::Touch(ref contacts) => {
+                let r = self.pointers.touch(on, contacts);
+                self.pointed(r);
+            }
+            InputEvent::Pen(ref p) => {
+                let r = self.pointers.pen(on, p);
+                self.pointed(r);
+            }
             InputEvent::MouseMove { x, y } => {
-                let (px, py) = to_pixel(x, y, self.output);
+                let (px, py) = to_pixel(x, y, self.other.unwrap_or(self.output));
                 let (ax, ay) = to_absolute(px, py, virtual_desktop());
                 self.send(&[mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
             }
@@ -494,12 +529,12 @@ impl Injector {
         }
     }
 
-    /// Relative motion can leave the streamed display for one the viewer doesn't see.
+    /// Relative motion can leave the display for one the viewer doesn't see.
     fn keep_pointer_inside(&self) {
         let mut p = Default::default();
         unsafe {
             if GetCursorPos(&mut p).is_ok() {
-                if let Some((x, y)) = back_inside(p.x, p.y, self.output) {
+                if let Some((x, y)) = back_inside(p.x, p.y, self.other.unwrap_or(self.output)) {
                     // Not SendInput, which programs would take for more motion.
                     let _ = SetCursorPos(x, y);
                 }
@@ -513,6 +548,8 @@ impl Injector {
         let all = self.held.all();
         self.wheel_x.reset();
         self.wheel_y.reset();
+        // Refused (the secure desktop): then nothing touches any more either.
+        let _ = self.pointers.release_all();
         if !all.is_empty() {
             log(&format!("input: releasing {} keys/buttons", all.len()));
         }
@@ -543,13 +580,36 @@ impl Injector {
 
 impl InputSink for Injector {
     fn handle(&mut self, ev: &InputEvent) {
+        if matches!(ev, InputEvent::MouseMove { .. }) {
+            self.other = None;
+        }
         Injector::handle(self, ev);
+    }
+    fn move_on(&mut self, out: &OutputInfo, _: bool, x: f32, y: f32) {
+        self.other = Some(out.rect);
+        Injector::handle(self, &InputEvent::MouseMove { x, y });
+    }
+    fn point_on(&mut self, stream: u8, out: &OutputInfo, ev: &InputEvent) {
+        self.pointers.set_output(stream, out.rect);
+        self.handle_on(stream, ev);
+    }
+    fn leave(&mut self, stream: u8) {
+        if stream != 0 {
+            // It may be on another one that stays: then the next position says so.
+            self.other = None;
+        }
+        // Refused (the secure desktop): then nothing touches any more either.
+        let _ = self.pointers.leave(stream);
     }
     fn caps(&self) -> u32 {
         INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER
     }
+    fn pointer_caps(&self) -> u32 {
+        if super::pointer::available() { INPUT_CAPS_TOUCH | INPUT_CAPS_PEN } else { 0 }
+    }
     fn set_output(&mut self, out: &OutputInfo) {
         self.output = out.rect;
+        self.pointers.set_output(0, out.rect);
         // Back from the secure desktop (or a mode change): input works again.
         self.recover();
     }
@@ -559,6 +619,18 @@ impl InputSink for Injector {
         }
         self.retry_releases();
         press_locks(&mut self.locks);
+    }
+    fn viewer_silent(&mut self) {
+        let keys = self.held.typing();
+        if keys.is_empty() {
+            return;
+        }
+        log(&format!("input: nothing from the viewer for {} s; releasing {}", VIEWER_SILENT.as_secs(), describe(&keys)));
+        if self.past_saver() {
+            self.release(&keys);
+        } else {
+            keys.into_iter().for_each(|r| self.release_later(r));
+        }
     }
     fn retry_due(&mut self) {
         Injector::retry_due(self);

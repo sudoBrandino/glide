@@ -2,9 +2,12 @@
 //! computers. The app window will offer the same; both use the link in `linux::socket`.
 
 use super::socket::{self, Conn};
+use super::stopped;
+use crate::away::link::Link;
+use crate::away::settings::{self as away, Away, News};
 use crate::host::trust::{config_dir, HostConfig, CONFIG_FILE};
 use crate::host_main::typed_answer;
-use crate::ipc::{AgentStatus, Msg, Role, VERSION};
+use crate::ipc::{AgentStatus, HostSession, Msg, Role, VERSION};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -18,11 +21,15 @@ pub const USAGE: &str = "usage: glide host [status]
        glide host pair
        glide host paired
        glide host unpair NAME|KEY
+       glide host anywhere [LINK | off]
+       glide host files on | off
 
-  on      let paired computers see and control this one, now and whenever you log in
-  off     stop that; nothing listens any more
-  pair    pair another computer: confirm it here with the 6-digit code it shows
-  paired  list the paired computers";
+  on        let paired computers see and control this one, now and whenever you log in
+  off       stop that; nothing listens any more
+  pair      pair another computer: confirm it here with the 6-digit code it shows
+  paired    list the paired computers
+  anywhere  reach paired computers away from home too, through the Glide server with this link
+  files     whether paired computers can look through the folders here and copy files";
 
 /// `println!` that doesn't mind when nobody reads on (`glide host | head -1`).
 macro_rules! say {
@@ -40,6 +47,10 @@ pub fn main(args: &[String]) -> ExitCode {
         ["pair"] => pair(),
         ["paired"] => return crate::host_main::main(vec!["--paired".into()]),
         ["unpair", who] => return crate::host_main::main(vec!["--unpair".into(), who.into()]),
+        ["anywhere"] => anywhere(),
+        ["anywhere", "off"] => anywhere_off(),
+        ["anywhere", link] => anywhere_through(link),
+        ["files", on @ ("on" | "off")] => files(on == "on"),
         ["--help" | "-h"] => {
             say!("{USAGE}");
             Ok(())
@@ -92,6 +103,7 @@ fn config() -> Result<HostConfig, String> {
 }
 
 fn on() -> Result<(), String> {
+    stopped::allow();
     systemctl(&["enable", "--now", SERVICE]).map_err(|e| format!("Glide couldn't be turned on: {e}"))?;
     // Its status, not only the running process: the host ends right after its start when it can't
     // listen, for example because another program has the port.
@@ -109,6 +121,9 @@ fn on() -> Result<(), String> {
     };
     if std::fs::read_to_string("/etc/ufw/ufw.conf").is_ok_and(|c| ufw_on(&c)) {
         say!("\nThe firewall of this computer blocks incoming connections. Allow Glide once, only from\nprivate networks and Tailscale:\n\n  {}", ufw_command(port));
+    }
+    if let Some(n) = desktop_notes() {
+        say!("\n{n}");
     }
     if config()?.paired_viewers.is_empty() {
         say!("\nThen pair the other computer: glide host pair");
@@ -131,7 +146,27 @@ fn off() -> Result<(), String> {
             return Err("Glide won't start at login any more, but a host that was started by hand (glide --host-agent) still runs,\nand paired computers can still control this one. End it where it was started.".into());
         }
     }
+    #[cfg(feature = "linux-desktop")]
+    crate::host::linux::portal::forget();
     say!("This computer can't be controlled any more. Paired computers stay paired for the next time.");
+    Ok(())
+}
+
+/// What the user should know about this desktop. A build without the desktop's code can't tell.
+fn desktop_notes() -> Option<String> {
+    #[cfg(feature = "linux-desktop")]
+    {
+        crate::host::linux::desktop::notes()
+    }
+    #[cfg(not(feature = "linux-desktop"))]
+    {
+        None
+    }
+}
+
+fn files(on: bool) -> Result<(), String> {
+    crate::host::trust::set_files_shown(&config_dir().ok_or("$HOME is not set")?.join(CONFIG_FILE), on)?;
+    say!("{}", if on { "Paired computers can look through the folders here and copy files both ways." } else { "Paired computers can't look through the folders here any more." });
     Ok(())
 }
 
@@ -142,6 +177,7 @@ fn status() -> Result<(), String> {
     say!(
         "{}",
         match (on, service) {
+            _ if running && stopped::is() => "Stopped at this computer: nobody can connect. Allow it again with: glide host on",
             _ if by_hand => "Running, started by hand (glide --host-agent): paired computers can control this one. End it with: glide host off",
             (true, true) => "On: paired computers can control this one.",
             (true, false) => "On, but not running. It starts with your desktop session (see: journalctl --user -u glide-host.service -n 20).",
@@ -153,12 +189,97 @@ fn status() -> Result<(), String> {
         if let Ok(s) = Agent::wait(Duration::from_secs(3)).and_then(|mut a| a.status(Duration::from_secs(3))) {
             say!("{}", address(&s));
             say!("Key: {}", s.key);
-            if s.host_session != crate::ipc::HostSession::None {
+            if let Some(a) = &s.away {
+                say!("{}", a.text);
+            }
+            for f in &s.files_open {
+                say!("{} is looking at files here.", f.name);
+            }
+            if !matches!(s.host_session, HostSession::None | HostSession::Files) {
                 say!("Somebody is connected right now.");
             }
         }
     }
     say!("Paired computers: {}", config()?.paired_viewers.len());
+    let a = away::load(&away_file()?)?;
+    if let Some(n) = news(&a) {
+        say!("\n{n}");
+    }
+    if let Some(n) = desktop_notes().filter(|_| on || running) {
+        say!("{n}");
+    }
+    Ok(())
+}
+
+fn away_file() -> Result<std::path::PathBuf, String> {
+    away::path().ok_or("$HOME is not set".into())
+}
+
+/// Another computer gave this one a server, or was removed with it, and nobody here has seen that yet.
+fn news(a: &Away) -> Option<String> {
+    if let Some(from) = &a.gone {
+        return Some(format!(
+            "New: this computer can't be reached from anywhere any more. It used the server of “{from}”, which was removed.\nWith a server of your own: glide host anywhere LINK"
+        ));
+    }
+    a.unseen.then(|| format!(
+        "New: “{}” gave this computer its server, {}. Your paired computers can now reach this one\nover the internet, and nobody else can. To turn that off: glide host anywhere off",
+        a.from.as_deref().unwrap_or("A paired computer"),
+        a.link().map(|l| l.name()).unwrap_or_default()
+    ))
+}
+
+/// On the desktop, until somebody closes it. `glide host` says it too, for a desktop without notices.
+pub fn tell_about_server(news: &News) {
+    let plain = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let (title, text) = match news {
+        News::Given { server, from } => (
+            "This computer can now be reached from anywhere",
+            format!("“{}” gave it the server {}. Only paired computers can connect. To turn it off: glide host anywhere off", plain(from), plain(server)),
+        ),
+        News::Gone { server, from } => (
+            "This computer can no longer be reached from anywhere",
+            format!("It used the server {} of “{}”, which was removed. With a server of your own: glide host anywhere LINK", plain(server), plain(from)),
+        ),
+    };
+    let shown = Command::new("notify-send")
+        .args(["--app-name=Glide", "--urgency=critical", "--", title, &text])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut c) = shown {
+        std::thread::spawn(move || c.wait());
+    }
+}
+
+fn anywhere() -> Result<(), String> {
+    let path = away_file()?;
+    let a = away::load(&path)?;
+    if let Some(n) = news(&a) {
+        say!("{n}");
+        return away::seen(&path);
+    }
+    match a.link() {
+        Some(l) => {
+            let from = a.from.map(|f| format!(", which “{f}” gave to this computer")).unwrap_or_default();
+            say!("Paired computers reach each other from anywhere through {}{from}.\nTurn it off with: glide host anywhere off", l.name());
+        }
+        None => say!("Off: paired computers reach this one only at its address.\nWith a Glide server: glide host anywhere LINK"),
+    }
+    Ok(())
+}
+
+fn anywhere_through(link: &str) -> Result<(), String> {
+    let l = Link::parse(link).ok_or("This isn't the link of a Glide server. It looks like https://meet.example.org/#KEY.")?;
+    away::set(&away_file()?, &l)?;
+    say!("Paired computers now reach each other from anywhere through {}. They get the link by themselves\nthe next time they connect at home.", l.name());
+    Ok(())
+}
+
+fn anywhere_off() -> Result<(), String> {
+    away::turn_off(&away_file()?)?;
+    say!("Off. No other computer can turn it on again, only you: glide host anywhere LINK");
     Ok(())
 }
 
@@ -194,6 +315,7 @@ fn ufw_command(port: u16) -> String {
     )
 }
 
+#[allow(clippy::large_enum_variant)] // a handful in the whole run of a command
 enum Event {
     Agent(Arc<Conn>),
     Msg(Msg),
@@ -252,6 +374,9 @@ impl Agent {
 }
 
 fn pair() -> Result<(), String> {
+    if stopped::is() {
+        return Err("Glide was stopped at this computer. Allow it again first: glide host on".into());
+    }
     // The code is the proof that a person is at both computers. Nothing else can answer here.
     if !std::io::stdin().is_terminal() {
         return Err("Pairing needs someone at this computer: run this in a terminal.".into());
@@ -409,7 +534,8 @@ mod tests {
         assert!(!d.join("host-agent.lock").exists(), "asking creates nothing");
         let held = socket::only_one(&d.join("host-agent.lock")).unwrap();
         assert!(held.is_some() && runs_by_hand(Some(&d)) == Ok(true));
-        drop(held);
+        // Not just closed: a program that another test starts has a copy of it for a moment.
+        held.unwrap().unlock().unwrap();
         assert_eq!(runs_by_hand(Some(&d)), Ok(false), "the file stays, the host is gone");
         std::fs::remove_file(d.join("host-agent.lock")).unwrap();
         std::fs::create_dir(d.join("host-agent.lock")).unwrap();

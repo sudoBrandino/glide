@@ -262,7 +262,8 @@ The host's offer (§6.4) and the `POST /v1/sessions` response carry the same **p
 { "control": true, "clipboard": "both", "files": "both", "audio": true }
 ```
 
-- `control: false` = view only: the host drops all input messages and refuses the viewer's file
+- `control: false` = view only: the host drops all input messages, touch, pen and game controllers
+  ([PROTOCOL.md](PROTOCOL.md) §3.10, §11) included, and refuses the viewer's file
   offers and clipboard pushes.
 - `clipboard`, `files`: `"both"`, `"to_host"`, `"to_viewer"` or `"off"`, from the data's point of
   view (`to_host` = viewer → host). Each side enforces both what it sends and what it accepts, so
@@ -384,7 +385,9 @@ So that the Mac and Windows apps behave the same and fail safe:
   response missing a security field (`session_id`, a public key, `ticket`, `relay_url`) is
   rejected, and an offer is then declined with reason `policy`.
 - **Offers.** A host declines an offer whose `expires_at` has passed (`timeout`), declines with
-  `busy` without prompting while any session (LAN or managed) runs, and declines with `policy` if
+  `busy` without prompting while any session (LAN or managed) runs or files are copied over a
+  connection for files only (PROTOCOL.md §15.1; one that is only open ends when the managed session
+  is accepted), and declines with `policy` if
   `relay_url` isn't `wss://<CloudURL host:port>/v1/relay/<session_id>`. The grant's lifetime
   starts at acceptance and ends at the earlier of `expires_at` and acceptance + 120 s, on a
   monotonic clock (at most 16 grants are kept). After the prompt the host checks again for

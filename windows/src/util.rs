@@ -5,6 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Processor cores, as programs see them.
+pub fn cores() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get())
+}
+
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -27,10 +32,14 @@ pub const TEST_HOOK_VARS: &[&str] = &[
     "GLIDE_CONNS_DUMP",
     "GLIDE_SETTINGS_DUMP",
     "GLIDE_DUMP_FRAME",
+    "GLIDE_CLAIM_HEVC",
     "GLIDE_DUMP_MENU",
+    "GLIDE_LOSE_DEVICE",
+    "GLIDE_STUCK_DRAWING",
     "GLIDE_TEST_ACTIONS",
     "GLIDE_TEST_CARD",
     "GLIDE_TEST_INPUT",
+    "GLIDE_TEST_PORTAL",
     "GLIDE_TEST_SEND_FILES",
     "GLIDE_SECKEY_CONFIRM",
 ];
@@ -77,6 +86,19 @@ pub fn recv_within<T, R>(rx: &std::sync::mpsc::Receiver<T>, timeout: Duration, m
             return Some(r);
         }
     }
+}
+
+/// Waits for a thread that has been told to end, but no longer than `limit`. False: it still runs.
+pub fn join_within(thread: std::thread::JoinHandle<()>, limit: Duration) -> bool {
+    let until = Instant::now() + limit;
+    while !thread.is_finished() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = thread.join();
+    true
 }
 
 /// Nearest-rank percentile over an unsorted slice (`p` in 0..=100).
@@ -241,6 +263,19 @@ mod tests {
         assert!(!flag.sleep(Duration::from_secs(10)), "already-stopped flag returns immediately");
         let fresh = StopFlag::new();
         assert!(fresh.sleep(Duration::from_millis(10)), "unstopped sleep completes normally");
+    }
+    #[test]
+    fn join_within_leaves_a_stuck_thread_behind() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let stuck = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let t0 = Instant::now();
+        assert!(!join_within(stuck, Duration::from_millis(50)));
+        assert!(t0.elapsed() >= Duration::from_millis(50));
+        drop(tx);
+        assert!(join_within(std::thread::spawn(|| std::thread::sleep(Duration::from_millis(20))), Duration::from_secs(30)));
+        assert!(t0.elapsed() < Duration::from_secs(20), "no longer than it takes");
     }
     #[test]
     fn recv_within_skips_other_messages() {

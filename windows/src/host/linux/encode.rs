@@ -66,6 +66,8 @@ impl Drop for Frame {
 struct Scaler {
     ctx: *mut ff::SwsContext,
     in_h: u32,
+    /// A row's bytes.
+    row: usize,
 }
 
 impl Scaler {
@@ -94,12 +96,12 @@ impl Scaler {
             let bt709 = ff::sws_getCoefficients(ff::SWS_CS_ITU709 as c_int);
             // Source: full range; result: limited.
             ff::sws_setColorspaceDetails(ctx, bt709, 1, bt709, 0, 0, 1 << 16, 1 << 16);
-            Ok(Scaler { ctx, in_h: ih })
+            Ok(Scaler { ctx, in_h: ih, row: iw as usize * 4 })
         }
     }
 
     fn convert(&mut self, pixels: &[u8], stride: usize, out: &Frame) -> Result<(), String> {
-        assert!(pixels.len() >= stride * self.in_h as usize);
+        assert!(stride >= self.row && pixels.len() >= stride * self.in_h as usize);
         let (src, strides) = ([pixels.as_ptr(), null(), null(), null()], [stride as c_int, 0, 0, 0]);
         // SAFETY: the source covers `in_h` rows (above) and `out` was allocated for the size the
         // context was made for; made writable first, as the encoder may still hold the last one.
@@ -322,6 +324,42 @@ mod tests {
         assert!(e.set_bitrate(8000));
         let after = second(&mut e, false);
         assert!((6000..10_000).contains(&before) && (1400..3000).contains(&low) && (6000..10_000).contains(&after), "{before}, {low}, {after} kbps");
+    }
+
+    /// Prints how many pixels one core encodes in a second: where `More::on_the_processor` comes from.
+    /// Processor time, so that other programs don't count.
+    #[test]
+    #[ignore = "a measurement"]
+    fn the_speed_of_one_core() {
+        let used = || {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: writes the one value it gets.
+            unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut t) };
+            t.tv_sec as f64 + t.tv_nsec as f64 / 1e9
+        };
+        for (w, h, kbps) in [(1280, 720, 12_000), (1920, 1080, 20_000), (2560, 1440, 30_000), (3840, 2160, 50_000)] {
+            // Lines of "letters" on a light page.
+            let page: Vec<u8> = (0..w * (h + 400)).flat_map(|n| {
+                let (x, y) = (n % w, n / w);
+                let ink = y % 20 < 12 && (x / 9 * 7919 + y / 20 * 104_729) % 7 != 0 && ((x * 31 + y % 20 * 17) ^ (x / 9 * 13)) % 5 < 2;
+                if ink { [40, 40, 50, 0] } else { [250, 250, 252, 0] }
+            }).collect();
+            let speed = |what: &str, step: usize| {
+                let p = EncodeParams { width: w as u32, height: h as u32, codec: Codec::H264, kbps, fps: 60 };
+                let mut e = Encoder::new(wl_shm::Format::Xrgb8888, (w as u32, h as u32), &p).unwrap();
+                let mut from = 0.0;
+                for i in 0..70 {
+                    if i == 10 {
+                        from = used();
+                    }
+                    let y = i * step % 400;
+                    e.encode(&page[y * w * 4..(y + h) * w * 4], w * 4, i == 0, 0, 0).unwrap();
+                }
+                println!("{w}x{h} {what}: {:.0} million pixels per core and second ({})", (w * h * 60) as f64 / (used() - from) / 1e6, e.name);
+            };
+            speed("a page that scrolls", 7);
+            speed("a page that stands still", 0);
+        }
     }
 
     /// No keyframe that nobody asked for, also when the whole picture changes (another window).

@@ -1,11 +1,12 @@
 //! File transfer UI glue (docs/PROTOCOL.md §6; the logic is in `crate::files`):
 //!
-//! - PC → Mac: files/folders dropped from Explorer onto the viewer window (`DragAcceptFiles` /
-//!   WM_DROPFILES) are queued on the `files::Service`.
+//! - PC → Mac: files/folders dropped onto the viewer window (`win::drop`, or `DragAcceptFiles` /
+//!   WM_DROPFILES without it) are queued on the `files::Service`.
 //! - Mac → PC: Ctrl+Alt+Shift+V asks the host for the files copied in Finder (FilePull); the Mac
 //!   menu "Send Files to Viewer…" pushes offers directly. Files land in `<Downloads>\Glide`
 //!   (config `download_dir`), marked with Mark-of-the-Web, and are never opened: the completion
 //!   notification only opens the folder in Explorer (with the item selected).
+//! - Files copied in Explorer can be pasted there (§6.8, `viewer::copied`; `win::clipboard` reads them).
 //! - Files copied in Finder are also on the Windows clipboard (§6.7, `crate::paste`,
 //!   `win::paste`): Ctrl+V in Explorer pastes them there.
 //! - Progress is shown as a toast line; Ctrl+Alt+Shift+X or the tray menu cancels.
@@ -13,10 +14,14 @@
 //! Notices from the service threads are queued and handled on the UI thread (WM_APP_FILES).
 
 use crate::config::Config;
+use crate::drops::Folder;
+use crate::files::kept::{Who, PAUSED};
 use crate::files::{self, count_files, human_bytes, Limits, Notice, Service, ServiceConfig, Transferred};
 use crate::net::Sender;
 use crate::paste::{self, Paste};
-use crate::protocol::{FileMsg, HostType, FILE_CAPS_SEND};
+use crate::host::clipboard::CopiedFiles;
+use crate::viewer::copied::{CopiedHere, Hooks};
+use crate::protocol::{FileMsg, HostType, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -32,7 +37,10 @@ pub const WM_APP_FILES: u32 = WM_APP + 0x70;
 
 struct Ctx {
     service: Service,
+    limits: Limits,
     paste: Paste,
+    /// Files copied here, for the other computer to paste.
+    copied: CopiedHere,
     /// Puts copied files on the clipboard (None: the thread didn't start).
     placer: OnceLock<super::paste::Placer>,
     hwnd: AtomicIsize,
@@ -45,17 +53,22 @@ struct Ctx {
 
 static CTX: OnceLock<Ctx> = OnceLock::new();
 
-/// `<Downloads>\Glide` (the user's real Downloads folder, even if relocated).
-pub(crate) fn default_download_dir() -> PathBuf {
+/// A folder of the user, wherever they moved it.
+pub(crate) fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    // SAFETY: the string is Windows' until it is freed, after it was copied.
     let known = unsafe {
-        SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), None).ok().map(|p| {
+        SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok().map(|p| {
             let s = p.to_string().unwrap_or_default();
             CoTaskMemFree(Some(p.0 as *const _));
             PathBuf::from(s)
         })
     };
-    let downloads = known
-        .filter(|p| !p.as_os_str().is_empty())
+    known.filter(|p| !p.as_os_str().is_empty())
+}
+
+/// `<Downloads>\Glide` (the user's real Downloads folder, even if relocated).
+pub(crate) fn default_download_dir() -> PathBuf {
+    let downloads = known_folder(&FOLDERID_Downloads)
         .or_else(|| std::env::var_os("USERPROFILE").map(|u| PathBuf::from(u).join("Downloads")));
     files::default_download_dir(downloads).unwrap_or_else(|| PathBuf::from("Glide"))
 }
@@ -129,18 +142,17 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
         human_bytes(cfg.limits.max_total_bytes),
         cfg.limits.max_files
     );
+    let hooks = Hooks { limits: cfg.limits, locked: Box::new(|| crate::host::win::desktop::lock().is_locked("files")), settled: Box::new(super::clipboard::settled), notify: Box::new(on_notice) };
+    let copied = CopiedHere::new(hooks, super::clipboard::is_active());
     let paste = Paste::new(paste::End::Viewer, cfg.limits, cfg.receive, on_paste_event);
-    let service = Service::start(cfg, |n| {
-        let Some(ctx) = CTX.get() else { return };
-        if let Notice::Audit { session, sent, what } = n {
-            return audit(session, sent, &what);
-        }
-        ctx.notify(n);
-    });
+    let limits = cfg.limits;
+    let service = Service::start(cfg, on_notice);
     paste.switch(super::clipboard::is_active());
     let _ = CTX.set(Ctx {
         service,
+        limits,
         paste: paste.clone(),
+        copied,
         placer: OnceLock::new(),
         hwnd: AtomicIsize::new(hwnd.0 as isize),
         notices: Mutex::new(VecDeque::new()),
@@ -151,6 +163,8 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
     if !c.file_transfer {
         return None;
     }
+    // It may have got the keyboard before.
+    set_keyboard(unsafe { GetForegroundWindow() } == hwnd);
     if c.file_receive {
         match super::paste::Placer::start(paste) {
             Ok(p) => {
@@ -159,7 +173,8 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
             Err(e) => crate::viewer_log!("paste: no clipboard thread: {e}"),
         }
     }
-    unsafe { DragAcceptFiles(hwnd, true) };
+    accept(hwnd);
+    std::thread::spawn(Folder::clean);
     // The UIPI message filter is deliberately left strict: relaxing it for an elevated viewer
     // would let any lower-integrity process post WM_DROPFILES and make us send arbitrary files to
     // the Mac. Elevated, drops from a normal Explorer are blocked by Windows; say so.
@@ -170,6 +185,12 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
     None
 }
 
+/// UI thread: files can be dropped onto this window.
+pub(super) fn accept(hwnd: HWND) {
+    unsafe { DragAcceptFiles(hwnd, true) };
+    super::drop::register(hwnd);
+}
+
 impl Ctx {
     /// Hands a notice to the UI thread.
     fn notify(&self, n: Notice) {
@@ -178,6 +199,15 @@ impl Ctx {
             let _ = PostMessageW(Some(HWND(self.hwnd.load(Ordering::Relaxed) as *mut _)), WM_APP_FILES, WPARAM(0), LPARAM(0));
         }
     }
+}
+
+/// Any thread.
+fn on_notice(n: Notice) {
+    let Some(ctx) = CTX.get() else { return };
+    if let Notice::Audit { session, sent, what, .. } = n {
+        return audit(session, sent, &what);
+    }
+    ctx.notify(n);
 }
 
 /// Records what went over, for the session it belongs to: that one may have ended, and the next
@@ -213,15 +243,20 @@ fn ctx() -> Option<&'static Ctx> {
 /// Queue `paths`, unless a managed session doesn't allow files toward the host (the transport
 /// filter would refuse them anyway; this says why). Returns the refusal to show.
 fn send_checked(c: &Ctx, paths: Vec<PathBuf>) -> Option<String> {
-    if super::managed::active().is_some_and(|a| !a.permissions.effective().files.to_host()) {
-        return Some("Your organization doesn't allow sending files in this session".into());
+    let refused = refused();
+    if refused.is_none() {
+        c.service.send_paths(paths);
     }
-    c.service.send_paths(paths);
-    None
+    refused
+}
+
+fn refused() -> Option<String> {
+    let no = super::managed::active().is_some_and(|a| !a.permissions.effective().files.to_host());
+    no.then(|| "Your organization doesn't allow sending files in this session".into())
 }
 
 /// Session thread: a connection is up.
-pub fn connected(sender: Sender) {
+pub fn connected(sender: Sender, host_key: [u8; 32]) {
     let Some(c) = ctx() else { return };
     let send: files::SendFn = Arc::new(move |m: &FileMsg, bulk: bool| {
         let pt = m.encode();
@@ -233,12 +268,26 @@ pub fn connected(sender: Sender) {
     });
     let session = super::managed::active().map(|a| a.session_id);
     c.paste.connected(send.clone(), session.clone());
-    c.service.connected(send, session);
+    let allowed = super::managed::active().is_none_or(|a| a.permissions.allows_copied_files_to_host());
+    c.copied.connected(send.clone(), session.clone(), allowed);
+    // A managed session goes on only with what the same signed-in user's session left, never with a direct
+    // connection's. Without a user the session's own id: that matches nothing.
+    let who = Who { key: host_key, user: session.as_ref().map(|s| super::managed::user_id().unwrap_or_else(|| s.clone())) };
+    c.service.connected_to(send, session, Some(who));
 }
 
-pub fn disconnected() {
+/// The connection is gone. Transfers go on when it is back, if the host can (§6.9).
+pub fn lost() {
     if let Some(c) = ctx() {
         c.paste.disconnected();
+        c.copied.disconnected();
+        c.service.lost();
+    }
+}
+
+/// The user disconnected or quits: transfers end, also those that wait for the connection.
+pub fn left() {
+    if let Some(c) = ctx() {
         c.service.disconnected();
     }
 }
@@ -247,22 +296,63 @@ pub fn disconnected() {
 /// transferred is in the audit queue.
 pub(super) fn settle(wait: std::time::Duration) {
     if let Some(c) = ctx() {
+        c.copied.disconnected();
         c.service.disconnected();
         c.service.settle(wait);
     }
 }
 
-/// Clipboard sync was switched: when off, files copied on the Mac leave the clipboard, and a paste of
-/// them ends.
+/// Clipboard sync was switched: when off, files copied on the host leave the clipboard, those copied here
+/// are taken back, and a paste of them ends.
 pub(super) fn switch_copied(on: bool) {
     if let Some(c) = ctx() {
         c.paste.switch(on);
+        c.copied.switch(on);
+    }
+}
+
+/// UI thread: the viewer window got or lost the keyboard. Files copied while another window had it are
+/// announced now, if they are still on the clipboard.
+pub(super) fn set_keyboard(on: bool) {
+    if let Some(c) = ctx() {
+        c.copied.set_keyboard(on);
+        if on {
+            super::clipboard::look();
+        }
+    }
+}
+
+/// The host can paste files copied here.
+pub(super) fn announces() -> bool {
+    ctx().is_some_and(|c| c.copied.announces())
+}
+
+// These three on `win::clipboard`'s thread.
+
+pub(super) fn copied_here(paths: Vec<PathBuf>) {
+    if let Some(c) = ctx() {
+        c.copied.announce(paths);
+    }
+}
+
+/// Something else is on the clipboard now.
+pub(super) fn replaced_here() {
+    if let Some(c) = ctx() {
+        c.copied.withdraw();
+    }
+}
+
+pub(super) fn look_here() {
+    if let Some(c) = ctx() {
+        c.copied.look();
     }
 }
 
 /// UI thread, at exit: nothing may stay on the clipboard that only this process can deliver.
 pub(super) fn shutdown() {
     let Some(c) = ctx() else { return };
+    c.service.disconnected();
+    c.copied.disconnected();
     c.paste.disconnected();
     if let Some(p) = c.placer.get() {
         p.stop();
@@ -281,6 +371,9 @@ pub fn incoming(m: FileMsg) {
         }
         return c.paste.on_message(m);
     }
+    if c.copied.incoming(&m) {
+        return;
+    }
     if let FileMsg::Caps { flags, max_total_bytes, max_files } = &m {
         crate::viewer_log!("files: host caps flags {flags:#x}, accepts up to {} / {max_files} files", human_bytes(*max_total_bytes));
         // Test hook: GLIDE_TEST_SEND_FILES="C:\a;C:\b" sends these once the host is ready
@@ -297,8 +390,9 @@ pub fn incoming(m: FileMsg) {
             }
         }
     }
-    if let FileMsg::Caps { flags, .. } = &m {
-        c.paste.set_caps(*flags);
+    if let FileMsg::Caps { flags, max_total_bytes, max_files } = m {
+        c.paste.set_caps(flags);
+        c.copied.caps(flags, Limits { max_total_bytes, max_files });
     }
     c.service.on_message(m);
 }
@@ -327,6 +421,44 @@ pub fn on_drop(hdrop: HDROP) -> Option<String> {
         DragFinish(hdrop);
         paths
     };
+    send_dropped(paths)
+}
+
+/// UI thread: paths dropped onto the window (`win::drop`).
+pub(super) fn on_paths(paths: Vec<PathBuf>) {
+    if let (Some(c), Some(said)) = (ctx(), send_dropped(paths)) {
+        c.notify(Notice::Info(said));
+    }
+}
+
+/// UI thread: files that aren't on the disk are dropped, and this much may be fetched. None: they can't be
+/// sent, and the user hears why. Else also the number for `on_fetched`.
+pub(super) fn may_fetch() -> Option<(u64, Limits)> {
+    let c = ctx()?;
+    let no = match c.service.peer_flags() {
+        None => Some("Not connected — files not sent".into()),
+        Some(f) if f & FILE_CAPS_RECEIVE == 0 => Some(format!("{} doesn't accept files", capital(the_host()))),
+        Some(_) => refused(),
+    };
+    let said = no.clone().unwrap_or_else(|| "Getting the files from that program…".into());
+    c.notify(Notice::Info(said));
+    no.is_none().then(|| (c.service.fetching(), c.limits))
+}
+
+/// Any thread: they were fetched, or not.
+pub(super) fn on_fetched(id: u64, got: super::drop::Fetched) {
+    let Some(c) = ctx() else { return };
+    crate::viewer_log!("files: a drop of files that aren't on the disk: {} item(s) fetched", got.as_ref().map_or(0, |g| g.0.len()));
+    // Again: getting them may have taken a while.
+    c.service.fetched(id, got.and_then(|g| refused().map_or(Ok(g), Err)));
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+fn send_dropped(paths: Vec<PathBuf>) -> Option<String> {
     let c = ctx()?;
     crate::viewer_log!("files: dropped {} item(s)", paths.len());
     if paths.is_empty() {
@@ -361,8 +493,8 @@ pub fn pull() -> String {
 /// Ctrl+Alt+Shift+X / tray: cancel transfers.
 pub fn cancel() -> String {
     match ctx() {
-        // Both, always: a paste and a transfer can run at once.
-        Some(c) if c.service.cancel_all() | c.paste.cancel_all() => "File transfer cancelled".into(),
+        // All, always: pastes and a transfer can run at once.
+        Some(c) if c.service.cancel_all() | c.paste.cancel_all() | c.copied.cancel_all() => "File transfer cancelled".into(),
         _ => "No file transfer in progress".into(),
     }
 }
@@ -434,7 +566,7 @@ fn pick(hwnd: HWND, folders: bool) -> windows::core::Result<Vec<PathBuf>> {
 }
 
 pub fn busy() -> bool {
-    ctx().is_some_and(|c| c.service.busy() || c.paste.busy())
+    ctx().is_some_and(|c| c.service.busy() || c.paste.busy() || !c.copied.progress().is_empty())
 }
 
 pub fn enabled() -> bool {
@@ -446,6 +578,7 @@ pub fn progress_line() -> Option<String> {
     let c = ctx()?;
     let mut p = c.service.progress();
     p.extend(c.paste.progress());
+    p.extend(c.copied.progress());
     files::progress_line(&p, the_host())
 }
 
@@ -485,7 +618,9 @@ fn shown(n: Notice, host: &str) -> Option<Shown> {
             toast: format!("Sent {} ({}) to {host}", count_files(files), human_bytes(bytes)),
             balloon: None,
         },
-        Notice::Started { .. } | Notice::Audit { .. } => return None, // the progress line takes over
+        // The progress line takes over.
+        Notice::Started { .. } | Notice::GoesOn { .. } | Notice::Audit { .. } => return None,
+        Notice::Paused => Shown { log: "transfers wait for the connection".into(), toast: PAUSED.into(), balloon: None },
         Notice::Failed(m) => {
             Shown { log: "a transfer failed; the reason was shown".into(), toast: m.clone(), balloon: Some(("Glide file transfer".into(), m)) }
         }

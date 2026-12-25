@@ -13,6 +13,17 @@ import Testing
         var all: [String] { lock.withLock { lines } }
     }
 
+    /// The numbers of the offers, in their order. (All sessions of this process count together, so none is known before.)
+    final class Offers: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ids: [UInt32] = []
+        func heard(_ m: FileMessage) { if case let .offer(id, _, _) = m { lock.withLock { ids.append(id) } } }
+        func number(_ n: Int) throws -> UInt32 {
+            for _ in 0..<1000 { if let id = lock.withLock({ ids.count >= n ? ids[n - 1] : nil }) { return id }; usleep(5_000) }
+            return try #require(nil as UInt32?, "offer \(n) was never sent")
+        }
+    }
+
     @Test func sessionEndsDuringAPaste() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-paste-audit-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -57,17 +68,19 @@ import Testing
         let done = DispatchSemaphore(value: 0)
         weak var gone: SessionFiles?
         do {
-            let files = SessionFiles(sessionId: 0, viewerName: "test", config: HostFileConfig(), capsFlags: FileMessage.capsSend, send: { _, _ in }, backlog: { 0 })
+            let offers = Offers()
+            let files = SessionFiles(sessionId: 0, viewerName: "test", config: HostFileConfig(), capsFlags: FileMessage.capsSend, send: { m, _ in offers.heard(m) }, backlog: { 0 })
             files.onAudit = { sent, count, bytes, names, partial in record.add("\(sent) \(count) \(bytes) \(names) \(partial)") }
             let queue = files.engine.queue
             // The second is asked for before the first is answered: each has its own names.
             files.send([small])
             files.send([big])
-            files.handle(.answer(id: FileMessage.hostIdBit | 1, status: FileStatus.ok, detail: ""))
+            let first = try offers.number(1)
+            files.handle(.answer(id: first, status: FileStatus.ok, detail: ""))
             queue.sync {}
             #expect(record.all == ["true 1 10 [\"small.txt\"] false"], "though the viewer hasn't confirmed it")
-            files.handle(.done(id: FileMessage.hostIdBit | 1, files: 1))
-            files.handle(.answer(id: FileMessage.hostIdBit | 2, status: FileStatus.ok, detail: ""))
+            files.handle(.done(id: first, files: 1))
+            files.handle(.answer(id: try offers.number(2), status: FileStatus.ok, detail: ""))
             queue.sync {}
             // Keep the queue busy, so that `stop` runs after the last reference here is gone.
             queue.async { usleep(200_000) }

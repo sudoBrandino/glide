@@ -1,30 +1,43 @@
 //! The Linux host's side of a session (docs/design/LINUX.md): screen and cursor capture through the
 //! desktop's Wayland protocols, encoding through FFmpeg, and input through virtual devices.
-//! Hyprland first (Omarchy); GNOME and KDE need the portals instead.
+//! Hyprland first (Omarchy); GNOME and KDE have their own ways (docs/design/LINUX_DESKTOPS.md).
 
+mod bus;
 mod capture;
+mod cast;
 pub(crate) mod clipboard;
 mod cursor;
+pub(crate) mod desktop;
 mod displays;
 mod encode;
 pub(crate) mod files;
+pub mod fit;
+mod gnome;
+pub(crate) mod gnome_clipboard;
 mod hyprland;
 mod inject;
-mod seat;
+mod kde;
+pub(crate) mod lock;
+pub(crate) mod portal;
+pub(crate) mod seat;
 mod sound;
+pub(crate) mod stop;
 mod theme;
 pub(crate) mod wl;
 
+use super::gate::{Allows, Gate};
 use super::screen::Screen;
+use super::session::{self, CursorTask, EncodeParams, EncodedFrame, Fault, More, OutputInfo, Pipeline, Platform};
 use crate::lock::Lock;
-use super::session::{EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform};
 use crate::net::Sender;
 use crate::protocol::{Codec, HostType, MacDisplay};
 use crate::util::now_us;
+use desktop::Way;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use wayland_client::protocol::wl_shm;
 
 /// Who shows the cursor: the video (the desktop draws it into the picture) or the viewer, never both.
 /// The viewer's has less delay, but needs the cursor's picture, which Hyprland doesn't deliver
@@ -37,33 +50,90 @@ pub struct CursorMode {
     in_video: AtomicBool,
 }
 
-/// When the viewer last did something (`now_us`), connecting included: wakes a display that is asleep.
-pub struct Activity(AtomicU64);
+#[derive(Default)]
+pub struct Activity {
+    /// When the viewer last did something (`now_us`), connecting included: wakes a display that is asleep.
+    last: AtomicU64,
+}
 
 impl Activity {
     fn note(&self) {
-        self.0.store(now_us(), Ordering::SeqCst);
+        self.last.store(now_us(), Ordering::SeqCst);
     }
 
     fn is_recent(&self) -> bool {
-        now_us().saturating_sub(self.0.load(Ordering::SeqCst)) < 2_000_000
+        now_us().saturating_sub(self.last.load(Ordering::SeqCst)) < 2_000_000
     }
+}
+
+/// The pictures of one display, however this desktop gives them.
+pub trait Source {
+    /// The desktop's name for the display.
+    fn name(&self) -> &str;
+    fn info(&self) -> OutputInfo;
+    fn format(&self) -> wl_shm::Format;
+    fn size(&self) -> (u32, u32);
+    /// Waits up to `timeout` for a new picture and returns its capture time (`now_us` clock). Err = it
+    /// is over: the display is gone or has changed.
+    fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, String>;
+    /// The last picture and its bytes per row.
+    fn front(&self) -> Option<(&[u8], usize)>;
 }
 
 /// One session on this desktop.
 pub struct Linux {
+    way: Result<Way, String>,
+    lock: lock::Lock,
+    /// The cursor of a PipeWire stream.
+    feed: Arc<cast::CursorFeed>,
+    gnome: Arc<gnome::Link>,
+    portal: Arc<portal::Link>,
     cursor: Arc<CursorMode>,
     active: Arc<Activity>,
     displays: RefCell<displays::Displays>,
+    /// No sound goes out: see `screen`.
+    quiet: Arc<AtomicBool>,
 }
 
 impl Linux {
     pub fn new() -> Linux {
+        let way = desktop::way();
         Linux {
+            lock: match way {
+                Ok(Way::Gnome) => lock::Lock::new(lock::GNOME),
+                Ok(Way::Kde) => lock::Lock::new(lock::KDE),
+                Ok(Way::Portal) => lock::Lock::of_any(),
+                _ => lock::Lock::default(),
+            },
+            way,
+            feed: Arc::default(),
+            gnome: Arc::default(),
+            portal: Arc::default(),
             cursor: Arc::new(CursorMode { viewer_can: AtomicBool::new(false), in_video: AtomicBool::new(true) }),
-            active: Arc::new(Activity(AtomicU64::new(now_us()))),
+            active: Arc::new(Activity { last: AtomicU64::new(now_us()) }),
             displays: RefCell::default(),
+            quiet: Arc::default(),
         }
+    }
+
+    /// `lock`, for this session. With the portal nothing may be taken before somebody has allowed it.
+    fn asks_lock(&self) -> Arc<dyn Fn() -> Lock + Send + Sync> {
+        if self.way != Ok(Way::Portal) {
+            return Arc::new(lock);
+        }
+        let (gate, own) = (self.gate(), Mutex::new(lock::Lock::of_any()));
+        Arc::new(move || {
+            if gate.allows() == Allows::Nothing {
+                return Lock::Locked;
+            }
+            lock_of(seat::shows_someone_else(), || Some(own.lock().unwrap_or_else(|e| e.into_inner()).ask().ok_or(lock::SILENT)))
+        })
+    }
+}
+
+impl Drop for Linux {
+    fn drop(&mut self) {
+        self.portal.end();
     }
 }
 
@@ -76,7 +146,7 @@ impl Default for Linux {
 impl Platform for Linux {
     type Pipeline = SoftwarePipeline;
     type Input = inject::Injector;
-    type Cursor = cursor::Cursor;
+    type Cursor = Cursor;
     type Clipboard = clipboard::Clipboard;
     type Sound = sound::Sound;
     const TYPE: HostType = HostType::Linux;
@@ -86,76 +156,201 @@ impl Platform for Linux {
     }
 
     fn displays(&self) -> Option<Vec<MacDisplay>> {
-        Some(self.displays.borrow_mut().list())
+        // With the portal the person at the computer chose it.
+        (self.way != Ok(Way::Portal)).then(|| self.displays.borrow_mut().list())
+    }
+
+    fn device(&self, display: Option<u32>) -> Option<String> {
+        self.displays.borrow().name(display?)
     }
 
     fn output(&self) -> Result<OutputInfo, String> {
         Ok(wl::Setup::new(None)?.output.info())
     }
 
-    /// The desktop captures its lock screen like everything else and gives it the viewer's input.
-    const LOCK_USABLE: bool = true;
+    fn gate(&self) -> Gate {
+        if self.way != Ok(Way::Portal) {
+            return Gate::default();
+        }
+        let link = self.portal.clone();
+        Gate::new(move || link.allows())
+    }
+
+    /// The desktop captures its lock screen like everything else and gives it the viewer's input. GNOME
+    /// doesn't: it ends all sharing.
+    fn lock_usable(&self) -> bool {
+        self.way != Ok(Way::Gnome) && !self.lock.hides()
+    }
 
     fn screen(&self) -> Screen {
-        screen()
+        let mut told = None;
+        let shows = screen_of(seat::shows_someone_else(), || {
+            told = self.lock.locked().or_else(hyprland::locked);
+            told
+        });
+        let quiet = match self.way {
+            // Also when nobody can tell.
+            Ok(Way::Portal) => shows.locked() || told.is_none(),
+            // A locked GNOME shares nothing. It has no say in the sound, so that ends here.
+            _ => shows.locked() && !self.lock_usable(),
+        };
+        self.quiet.store(quiet, Ordering::SeqCst);
+        shows
     }
 
     fn lock(&self) -> crate::lock::Ask {
-        Box::new(lock)
+        let ask = self.asks_lock();
+        Box::new(move || ask())
     }
 
     fn files(&self) -> Option<Arc<dyn crate::host::files::FileDesk>> {
-        Some(Arc::new(files::Desk))
+        Some(if self.way == Ok(Way::Portal) { Arc::new(files::Asking(self.asks_lock())) } else { Arc::new(files::Desk) })
+    }
+
+    fn pads(&self) -> Option<Arc<dyn crate::host::pads::PadDesk>> {
+        // The portal's question is about mouse and keyboard only.
+        (self.way != Ok(Way::Portal) && seat::can_tell()).then(|| Arc::new(crate::host::uinput::Pads(seat::is_ours)) as _)
     }
 
     fn pipeline(&self, display: Option<u32>) -> Result<SoftwarePipeline, String> {
         let displays = self.displays.borrow();
         let name = display.and_then(|id| displays.name(id));
-        let capture = capture::Capture::new(name.as_deref(), self.cursor.clone(), self.active.clone())?;
-        Ok(SoftwarePipeline { display: displays.id(&capture.output.name), capture, encoder: None })
+        let (name, feed) = (name.as_deref(), self.feed.clone());
+        let capture: Box<dyn Source> = match self.way.clone()? {
+            Way::Protocols => Box::new(capture::Capture::new(name, self.cursor.clone(), self.active.clone())?),
+            Way::Kde => Box::new(kde::Capture::new(name, Some(feed))?),
+            Way::Gnome => Box::new(gnome::Capture::new(name, &self.gnome, Some(feed), &self.lock, &self.active)?),
+            Way::Portal => Box::new(portal::Capture::new(&self.portal, feed)?),
+        };
+        Ok(SoftwarePipeline { display: displays.id(capture.name()), capture, encoder: None })
+    }
+
+    fn more(&self) -> Option<More> {
+        // With the portal the person at the computer chose one display.
+        self.way.as_ref().is_ok_and(|w| *w != Way::Portal).then_some(More { streams: 7, pixels_per_second: More::on_the_processor })
+    }
+
+    fn another(&self, display: u32) -> Option<session::Capture<SoftwarePipeline>> {
+        let (way, active, gnome, lock) = (self.way.clone(), self.active.clone(), self.gnome.clone(), self.lock.again());
+        Some(Box::new(move || {
+            let mut displays = displays::Displays::default();
+            displays.list();
+            let name = displays.name(display).ok_or("the display is gone")?;
+            // The desktop draws the cursor into these pictures.
+            let capture: Box<dyn Source> = match way.clone()? {
+                Way::Protocols => {
+                    let cursor = Arc::new(CursorMode { viewer_can: AtomicBool::new(false), in_video: AtomicBool::new(true) });
+                    Box::new(capture::Capture::new(Some(&name), cursor, active.clone())?)
+                }
+                Way::Kde => Box::new(kde::Capture::new(Some(&name), None)?),
+                Way::Gnome => Box::new(gnome::Capture::new(Some(&name), &gnome, None, &lock, &active)?),
+                Way::Portal => return Err("the desktop shares only one display".into()),
+            };
+            if capture.name() != name {
+                return Err("the display is gone".into());
+            }
+            Ok(SoftwarePipeline { display: Some(display), capture, encoder: None })
+        }))
     }
 
     fn input(&self, out: &OutputInfo) -> inject::Injector {
-        inject::Injector::new(self.active.clone(), out)
+        let connect: inject::Connect = match self.way {
+            Ok(Way::Kde) => Box::new(|display| Ok(Box::new(kde::Input::new(display)?))),
+            Ok(Way::Gnome) => {
+                let link = self.gnome.clone();
+                Box::new(move |display| link.devices(display))
+            }
+            Ok(Way::Portal) => {
+                let link = self.portal.clone();
+                Box::new(move |_| link.devices())
+            }
+            // The capture says why there is no way.
+            Err(_) => Box::new(|_| Err(String::new())),
+            Ok(Way::Protocols) => Box::new(|display| Ok(Box::new(inject::Virtual::new(display)?))),
+        };
+        let contacts = match self.way {
+            Ok(Way::Kde) => inject::Pointing::kde(),
+            Ok(Way::Gnome) => inject::Pointing::gnome(),
+            Ok(Way::Portal) => inject::Pointing::mouse_only(),
+            _ => inject::Pointing::usual(),
+        };
+        inject::Injector::new(self.active.clone(), out, connect, contacts)
     }
 
-    fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<cursor::Cursor, String> {
-        cursor::Cursor::start(tx, out, scale, self.cursor.clone())
+    fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<Cursor, String> {
+        Ok(match self.way {
+            Ok(Way::Protocols) => Cursor::Protocols(cursor::Cursor::start(tx, out, scale, self.cursor.clone())?),
+            _ => Cursor::Stream(cast::Cursor::start(tx, out, scale, self.feed.clone())?),
+        })
     }
 
     fn clipboard(&self, sync: crate::host::clipboard::ClipSync) -> Result<Option<clipboard::Clipboard>, String> {
-        clipboard::Clipboard::start(sync).map(Some)
+        match self.way {
+            // Not while GNOME is locked or blank.
+            Ok(Way::Gnome) => {
+                let link = self.gnome.clone();
+                let open = move || {
+                    link.guarded()?;
+                    Ok(Box::new(gnome_clipboard::Shell::new()?) as _)
+                };
+                clipboard::Clipboard::start_on(sync, Box::new(open), true)
+            }
+            _ => clipboard::Clipboard::start(sync),
+        }
+        .map(Some)
     }
 
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<sound::Sound>, String> {
-        sound::Sound::start(out).map(Some)
+        self.screen(); // sets `quiet`
+        sound::Sound::start(out, self.quiet.clone()).map(Some)
+    }
+}
+
+pub enum Cursor {
+    Protocols(cursor::Cursor),
+    Stream(cast::Cursor),
+}
+
+impl CursorTask for Cursor {
+    fn set_output(&self, out: &OutputInfo) {
+        match self {
+            Cursor::Protocols(c) => c.set_output(out),
+            Cursor::Stream(c) => c.set_output(out),
+        }
+    }
+    fn set_scale(&self, scale: f32) {
+        match self {
+            Cursor::Protocols(c) => c.set_scale(scale),
+            Cursor::Stream(c) => c.set_scale(scale),
+        }
     }
 }
 
 /// Whether this computer is locked, for what may be taken from it: its files and its clipboard. The one
 /// place where a desktop answers that.
 pub fn lock() -> Lock {
-    lock_of(seat::shows_someone_else(), hyprland::is_here(), || hyprland::lock_answer().or_else(|_| hyprland::lock_answer()))
+    lock_of(seat::shows_someone_else(), || match hyprland::is_here() {
+        true => Some(hyprland::lock_answer().or_else(|_| hyprland::lock_answer())),
+        false => lock::answer(),
+    })
 }
 
-/// Hyprland can always tell, so its silence is no reason to give anything away. Other desktops can't.
-fn lock_of(someone_else: bool, hyprland: bool, answer: impl FnOnce() -> Result<bool, &'static str>) -> Lock {
+/// This desktop shows its clipboard to every program, so if that fails now, it will work again.
+pub fn shows_clipboard() -> bool {
+    hyprland::is_here() || lock::is_kde()
+}
+
+/// Hyprland, GNOME and KDE can always tell, so their silence is no reason to give anything away. Other
+/// desktops can't: None.
+fn lock_of(someone_else: bool, answer: impl FnOnce() -> Option<Result<bool, &'static str>>) -> Lock {
     if someone_else {
         return Lock::Locked;
     }
-    if !hyprland {
-        return Lock::Open;
-    }
     match answer() {
-        Ok(true) => Lock::Locked,
-        Ok(false) => Lock::Open,
-        Err(why) => Lock::Unknown(why),
+        None | Some(Ok(false)) => Lock::Open,
+        Some(Ok(true)) => Lock::Locked,
+        Some(Err(why)) => Lock::Unknown(why),
     }
-}
-
-/// What this computer shows now.
-fn screen() -> Screen {
-    screen_of(seat::shows_someone_else(), hyprland::locked)
 }
 
 /// Without an answer about the lock (another desktop), it counts as not locked.
@@ -172,13 +367,13 @@ fn screen_of(someone_else: bool, locked: impl FnOnce() -> Option<bool>) -> Scree
 /// Shared-memory capture and software encoding.
 pub struct SoftwarePipeline {
     display: Option<u32>,
-    capture: capture::Capture,
+    capture: Box<dyn Source>,
     encoder: Option<encode::Encoder>,
 }
 
 impl Pipeline for SoftwarePipeline {
     fn output(&self) -> OutputInfo {
-        self.capture.output.info()
+        self.capture.info()
     }
 
     fn display(&self) -> Option<u32> {
@@ -205,9 +400,9 @@ impl Pipeline for SoftwarePipeline {
     }
 
     fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {
-        let (Some(e), Some(b)) = (self.encoder.as_mut(), self.capture.front()) else { return Ok(None) };
+        let (Some(e), Some((pixels, stride))) = (self.encoder.as_mut(), self.capture.front()) else { return Ok(None) };
         let start = Instant::now();
-        out.extend(e.encode(b.pixels(), b.stride(), keyframe, capture_us, request_gen).map_err(failed)?);
+        out.extend(e.encode(pixels, stride, keyframe, capture_us, request_gen).map_err(failed)?);
         Ok(Some(start))
     }
 
@@ -235,16 +430,16 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_taken_while_hyprland_is_locked_or_silent() {
-        for (someone_else, hyprland, answer, want) in [
-            (true, false, Err("no"), Lock::Locked),
-            (true, true, Ok(false), Lock::Locked),
-            (false, false, Err("no"), Lock::Open),
-            (false, true, Ok(false), Lock::Open),
-            (false, true, Ok(true), Lock::Locked),
-            (false, true, Err("no"), Lock::Unknown("no")),
+    fn nothing_is_taken_while_the_desktop_is_locked_or_silent() {
+        for (someone_else, answer, want) in [
+            (true, None, Lock::Locked),
+            (true, Some(Ok(false)), Lock::Locked),
+            (false, None, Lock::Open),
+            (false, Some(Ok(false)), Lock::Open),
+            (false, Some(Ok(true)), Lock::Locked),
+            (false, Some(Err("no")), Lock::Unknown("no")),
         ] {
-            assert_eq!(lock_of(someone_else, hyprland, || answer), want, "{someone_else} {hyprland} {answer:?}");
+            assert_eq!(lock_of(someone_else, || answer), want, "{someone_else} {answer:?}");
         }
         assert_eq!([Lock::Open, Lock::Locked, Lock::Unknown("no")].map(|l| l.is_locked("files")), [false, true, true]);
     }

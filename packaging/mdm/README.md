@@ -27,7 +27,7 @@ the Developer ID team that signs Glide. Generate the profiles from the release y
 tools/fill-mdm-profiles.sh \
   --cloud-url https://glide.example.com --token "<enrollment token>" \
   --org "Example Corp" \
-  Glide-<version>-macos-arm64.pkg  out/
+  Glide-<version>-macos-universal.pkg  out/
 ```
 
 It reads the requirement with `codesign -dr -` (refusing anything not signed with a Developer

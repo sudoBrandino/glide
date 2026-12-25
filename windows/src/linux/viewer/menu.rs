@@ -16,7 +16,7 @@ fn offered(c: Cmd, card: bool) -> bool {
         C::ResolutionWindow | C::Resolution2560 | C::Resolution1920 => card,
         C::DisplayAutomatic | C::DisplayCrisp | C::DisplayRetina | C::DisplaySmooth | C::DisplayManual => true,
         C::SendSpotlight | C::SendMissionControl | C::SendAppSwitcher | C::SendForceQuit | C::SendLockScreen | C::SendScreenshot => true,
-        C::ShowDefaultDisplay | C::ShowDisplay(_) | C::NextDisplay | C::PrevDisplay => true,
+        C::ShowDefaultDisplay | C::ShowDisplay(_) | C::NextDisplay | C::PrevDisplay | C::ShowAllDisplays => true,
         C::ToggleMute | C::ToggleClipboard | C::ToggleFullscreen | C::ToggleKeyboard | C::ToggleCtrlAsCmd | C::ToggleNaturalScroll => true,
         C::PinBar | C::ToggleHud | C::RefreshPicture | C::Reconnect | C::Disconnect | C::Connect => true,
         C::ModeFast | C::ModeHybrid | C::ModeSharp | C::LatencyTest | C::ToggleRelativeMouse => false,

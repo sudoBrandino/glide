@@ -30,6 +30,7 @@ mechanism is specified in [`PROTOCOL.md`](PROTOCOL.md) §1–2; how to report a 
 | Unpaired peer that can reach the port | Open TCP connections, send anything | Before the handshake: at most 1 KiB per handshake message, a 5 s deadline, a cap on pending sessions (total and per address or /64; a pairing in progress, dialed and relay sessions are never evicted, and a rate-limited peer can't push anyone out), and a per-address backoff (1 s doubling to 60 s; a whole IPv6 /64 once 8 of its addresses fail within 10 minutes, except link-local addresses and ones that completed a session in the last 24 hours). Until authenticated: 64 KiB records. An unknown key is refused unless the user opened the pairing window *and* confirms the code on both screens |
 | Paired viewer | Full control of the Mac (by design) | Can't go beyond the protocol: file names are sanitized, files land only in the download folder and never overwrite anything, clipboard and image sizes are capped, malformed messages are dropped |
 | Compromised or malicious host | Send the viewer arbitrary video, cursor images, clipboard content, audio and files | Treated as untrusted input by the viewer: same size caps and name sanitizing, bounded caches; received files get Mark-of-the-Web (not on drives that can't store it, and a paste cancelled right after a file can leave that one without) and are never opened; files copied on the host reach the PC only when a program there reads them from the clipboard (a paste, or any local program that asks for the contents; nothing on the host's side can start it), with the same name rules, and a file whose SHA-256 doesn't match fails the paste; it can't make the viewer send input it didn't produce. It can still drop files into `Downloads\Glide` without a prompt (`file_receive`, on by default) and keep the viewer busy |
+| Meeting point, if one is set, and whoever runs it or has its link | See both computers' internet addresses, when they are connected, and sizes and timing of what it carries; block or delay; invent or replay calls | It holds no key of either computer. Only a paired viewer's call opens, and inside runs the same handshake with pinned keys. See [below](#meeting-point) |
 | Another local user on either machine | Read world-readable files, connect to local sockets | Key files and the host's control socket are owner-only (0600 / 0700, DPAPI on Windows) |
 | Code running as the same user | Everything that user can do | Out of scope: it can read the key files, use the control socket, or simply replace the app |
 
@@ -69,17 +70,30 @@ security step.** Decline any pairing prompt you didn't start.
   everything a viewer would, and can send the viewer hostile video, cursor images, clipboard data
   and files. If the PC is compromised, the attacker holds a paired viewer key: full control of
   the Mac. Pairing authenticates *machines*, not the person at them.
-- **Files you copied and brought along into a session.** When a Mac controls a PC, files copied on the
-  Mac can be pasted on the PC (PROTOCOL.md §6.8). A compromised PC doesn't have to wait for a paste: it
+- **Files you copied and brought along into a session.** When you control a Windows or Linux PC, files copied on
+  your own computer can be pasted on it (PROTOCOL.md §6.8). A compromised PC doesn't have to wait for a paste: it
   can read every copy that was announced to it. A copy is announced only while the session window has the
   keyboard. Files copied while another window is in front wait until you return to the session, and are
   never announced if something else was copied by then. Once a copy is announced, the PC can ask for its
   list until the clipboard changes, also while another window is in front. A copy that it has listed
   stays readable after the clipboard has changed, so that a running paste can finish. That ends with
   Cancel, when clipboard sync goes off, with the session, or once four newer copies were announced. The PC
-  can't reach anything else on the Mac. Every read is shown in the session with its size and a Cancel
-  that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on the
-  Mac before controlling a PC you don't trust.
+  can't reach anything else on your computer. Every read is shown in the session with its size and a Cancel
+  that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on
+  your computer before controlling a PC you don't trust.
+- **The file window.** A computer paired with control can look through the folders of a computer that it may control, get files and
+  put files there, also without its screen ([PROTOCOL.md §15](PROTOCOL.md)). That is no more than it can do with the
+  keyboard, but it is less visible, and a file can be put where the system starts programs from. There is no list of
+  forbidden folders, because it would only look safe. Instead that computer shows who has its files open, with Disconnect, notes
+  every transfer in its log, shows a notification for each new window and for files that arrived (after three in 5 minutes, one for
+  the others together), and has a switch that counts at once. Notifications can be off, or missing on a Linux desktop: then only the sign says it. Locked, it shows
+  nothing.
+  Glide's own keys and settings are never listed, sent or replaced. The other way round, a compromised PC can only fill
+  the folder chosen on the viewer with what the viewer picked, under the names that were shown.
+- **Files offered on Linux.** There, copied files of the other computer are paths in a read-only file system of
+  Glide's under `$XDG_RUNTIME_DIR/glide`. The kernel lets only programs of the same user in, not even root. Any
+  program of that user can read them while they are offered, as it could read the clipboard, and a clipboard
+  manager that ignores the mark for secrets learns their names.
 - **What a clipboard history puts back.** What is copied on a locked computer isn't sent, also not after
   unlocking (PROTOCOL.md §5). If a clipboard manager there puts such an item on the clipboard again once
   the computer is unlocked, that is a new copy, and clipboard sync sends it.
@@ -94,6 +108,20 @@ security step.** Decline any pairing prompt you didn't start.
 - **The person at the viewer.** A paired viewer is trusted to control the Mac. There is no
   per-session approval and no restricted (view-only) mode in LAN mode; managed mode has both
   ([below](#managed-mode-glide-cloud)).
+- **Other programs on a Linux computer.** To show and control the screen, Glide uses what the desktop gives
+  programs. On GNOME, every program the signed-in user runs outside a sandbox can use the same interfaces, with
+  or without Glide. On KDE, a program needs a launcher entry that asks for them. Glide's entry asks for
+  `/usr/bin/glide`, but every program outside a sandbox can install an entry of its own. Other programs may also be able
+  to read the picture that the desktop hands to Glide. Neither lets another computer in: Glide listens only after the
+  user turned it on (`glide host on`), and only paired computers can connect.
+- **What somebody at a Linux computer sees and can do.** GNOME shows an orange button while a computer is connected.
+  Pressing it ends the session, and nobody can connect until somebody at the computer allows it again or signs in
+  again. KDE shows nothing. On KDE and Hyprland, a paired computer sees the lock screen and can type there.
+- **A Linux computer that never locks.** GNOME ends screen sharing when it locks, so its owner may turn off
+  the automatic lock or turn on automatic sign-in to reach it from away. Then anybody who stands in front of it
+  can use it. Glide changes neither setting. While somebody is connected, it only keeps GNOME from locking
+  because nobody is at the computer. That ends with the connection, with Glide itself, and 15 seconds after the
+  last sign of life from the viewer. A lock that somebody asks for always works.
 - **Denial of service** from the local network: anyone who can reach the port can keep it busy
   or reset connections. A paired peer can also overload the other side (for example a host
   flooding video reconfigurations); the caps above prevent crashes and unbounded memory from
@@ -115,8 +143,8 @@ Glide is built for a **trusted LAN**. The cryptography doesn't depend on the net
 exposure does: the host listens on all interfaces (TCP 7420 on the Mac, 7421 for the Windows
 host), and its pre-auth defences limit load rather than prevent it. On Tailscale, `--tailscale-only`
 (host.json `tailscale.bindOnly` on the Mac, `tailscaleOnly` on Windows) binds the host to its
-Tailscale address only and listens on nothing while Tailscale is down ([TAILSCALE.md](TAILSCALE.md)). Don't forward the port to the internet. To reach a Mac remotely,
-use a VPN (WireGuard, Tailscale and so on) and treat it as part of the LAN.
+Tailscale address only and listens on nothing while Tailscale is down ([TAILSCALE.md](TAILSCALE.md)). Don't forward the port to the internet. To reach a computer remotely,
+use a VPN (WireGuard, Tailscale and so on) and treat it as part of the LAN, or a [meeting point](#meeting-point).
 
 ## Dial-out mode (host → viewer)
 
@@ -149,6 +177,23 @@ The host redials every 2 s (backing off to 60 s while it is refused), doesn't di
 that dialed in is connected, and doesn't dial at all while it has no paired viewer and its pairing
 window is closed. Its own dialed sessions never count against the inbound rate limiter. It sends nothing about
 itself beyond what any host sends to a connecting viewer.
+
+## Meeting point
+
+With the link of a meeting point set, paired computers reach each other over the internet ([AWAY_PROTOCOL.md](AWAY_PROTOCOL.md); the full threat
+model is in [design/AWAY.md](design/AWAY.md#threat-model)). Off until somebody sets a link. In short:
+
+- **Trust stays with pairing.** The host dials out to the server and listens on nothing new. A call from anyone but a paired
+  viewer can't be opened, so a stranger doesn't even reach Glide's handshake this way. Then the usual handshake runs, with the pinned keys. There is no
+  pairing over this path.
+- **The server is untrusted.** It can refuse, delay, or see what is listed under [What the server learns](design/AWAY.md#what-the-server-learns). It can't
+  read, change or start a session, or use hosts to flood somebody else.
+- **What gets worse:** a stolen paired viewer can now reach the host, and the files it may look through, from anywhere. *Remove* on the host ends that at once, and the host leaves a server that this viewer had given it.
+- **Handing the link over** (PROTOCOL.md §3.9). A paired viewer can give a host that has no server its own. The host then says so on its screen until
+  somebody has seen it, with a button to turn it off, and no viewer can turn it on again. Turning it off ends every session that came this way. A host limited to Tailscale or to one address takes none from
+  others. A host's link counts only for that host, so a compromised host can't send your viewers elsewhere for other
+  computers.
+- **Managed computers** don't use one.
 
 ## Managed mode (Glide Cloud)
 
@@ -390,14 +435,46 @@ because the user approved something of Glide's.
   extensions running inside an ordinary Glide process still follow Windows' default search for what
   they load by name, which includes Glide's folder. Such a library would run with the user's own
   rights, which its author had already.
+- **Setting up administrator prompts and the lock screen** (not in any release yet,
+  [design](design/SECURE_DESKTOP.md)) runs `glide-secure.exe --setup` elevated, by its full path in
+  the machine's own Program Files folder. Only administrators can write there, so another program of
+  the user's can't replace it.
+  - **Residual: the prompt can be somebody else's.** Glide's programs aren't signed yet, so the prompt says
+    "Unknown publisher". Malware can show a prompt of its own that looks the same, just when the user clicks
+    *Set up…*, and whoever approves that one makes it an administrator. It may also be able to put its
+    own program behind Glide's request, through what Windows keeps for each user about starting
+    programs; that wasn't tested. It gains no more by that than with its own prompt. Signed
+    releases make the difference visible, for those who read the name.
 - **Always possible:** any program of the user's can show a UAC prompt of its own at any time. Read
   what the prompt names.
+
+## Game controllers, touch and pen
+
+They follow the same permission as keyboard and mouse: a view-only viewer sends none, and the host drops what comes
+anyway. A paired viewer that may control the host gains nothing by them that it couldn't do with the mouse.
+
+- **Linux: `/dev/uinput`.** Whoever can write to it can type and click as anybody at the computer, so only root
+  can at first, and Glide's package doesn't change that. The command in
+  [LINUX_HOST.md](LINUX_HOST.md#game-controllers-touch-and-pen) gives access to the person signed in at the screen.
+  **Residual:** all programs of that person get it, not only Glide, so one that runs in a sandbox with access to
+  devices, or that Wayland would keep from typing into other windows, can do that then. It is a choice, off by
+  default, and the guide says what it means.
+- **Another user at the screen.** A program keeps a device it has opened, even after the access was taken away. So
+  Glide asks before every write who is at the screen, and writes nothing for anybody else, or if that can't be told.
+  Between question and write there are microseconds in which the screen could change hands.
+- **Windows: ViGEmBus** is a kernel driver without a maintainer. Glide doesn't install it, so the risk is there only
+  where another program has brought it. Glide sends it fixed-size reports and takes back two motor strengths.
+- **The viewer's side.** Controllers are read only while a session wants them, and nothing is sent while the window
+  doesn't have the keyboard or the computer is locked. The host can only run a controller's motors, which stop after
+  2 seconds without a new message.
 
 ## Untrusted input, by side
 
 - **Host** (from any peer): handshake messages (≤ 1 KiB each), records (≤ 64 KiB until
   authenticated, ≤ 32 MiB after), input events (non-finite or absurd coordinates and wheel
-  deltas are dropped), clipboard (≤ 16 MiB, PNG header checked before decoding, ≤ 64 Mpx), file
+  deltas are dropped; at most 10 fingers, one pen and 16 controllers, whose messages have fixed sizes),
+  extra displays (a limit on their number and pixels per second; a wrapped message is taken only from a
+  short list, PROTOCOL.md §13), clipboard (≤ 16 MiB, PNG header checked before decoding, ≤ 64 Mpx), file
   offers (names per §6.3, ≤ 8 GiB and 10 000 files by default, never overwriting, quarantined).
   With USB redirection: USB/IP replies (each matched to a pending request, IN data at
   most the request's length) and the descriptors a redirected device returns (device,
@@ -415,6 +492,10 @@ because the user approved something of Glide's.
   device), checked before usbipd sees them; and usbipd's own replies, parsed to track what is
   pending. The video decoder is the largest parsing surface that Glide
   doesn't control. Its exposure is limited to a host the viewer has paired with.
+
+- **Both, with a meeting point set:** what the server sends (WebSocket messages over HTTPS, with a limit), answers of STUN servers, rings, and tunnel
+  packets from the internet. Nothing in a ring or a tunnel packet is read before its tag has been checked, and every
+  buffer has a limit (AWAY_PROTOCOL.md).
 
 Both sides' decoders are fuzzed in CI: `cargo test` (`windows/src/fuzz_tests.rs`) and
 `glide-selftest` (`FuzzTests.swift`) mutate every message in the test vectors with fixed seeds.

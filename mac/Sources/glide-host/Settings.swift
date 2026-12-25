@@ -89,6 +89,12 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var viewer: ViewerConfig? = ViewerConfig()
     @Published private(set) var viewerProblem: String?
     @Published private(set) var viewerManaged = ManagedViewer.shared.isManaged
+    /// away.json (This Computer → From anywhere); nil while it can't be read.
+    @Published private(set) var away: AwaySettings? = AwaySettings()
+    /// The computer whose server went with it, while Settings still shows that.
+    @Published private(set) var awayGone: String?
+    @Published var awayDraft = ""
+    @Published private(set) var awayError: String?
     /// This Mac's viewer key (the PC shows it when pairing); nil until known.
     var viewerFingerprint: String?
     /// Command-line flags of this run that override viewer.json.
@@ -138,6 +144,7 @@ final class SettingsModel: ObservableObject {
         if usbOff != usbManagedOff { usbManagedOff = usbOff }
         if ManagedViewer.shared.isManaged != viewerManaged { viewerManaged = ManagedViewer.shared.isManaged }
         refreshViewer()
+        refreshAway()
         refreshPermissions()
         let dm = DisplayModeController.shared
         dm.loadSettings()
@@ -186,6 +193,48 @@ final class SettingsModel: ObservableObject {
             if viewer != nil { viewer = nil }
             if p != viewerProblem { viewerProblem = p }
         }
+    }
+
+    // MARK: From anywhere
+
+    private func refreshAway() {
+        let a = try? AwaySettings.load(HostAway.file)
+        if a != away { away = a }
+    }
+
+    func setAway() {
+        guard let link = AwayLink(awayDraft) else {
+            awayError = "This isn’t the link of a Glide server. It looks like https://meet.example.org/#KEY."
+            return
+        }
+        do { try AwaySettings.set(HostAway.file, link) } catch {
+            awayError = "Couldn't save it: \(error)."
+            return
+        }
+        log("away: server \(link.name) set in Settings")
+        (awayError, awayDraft, awayGone) = (nil, "", nil)
+        HostAway.shared.changed()
+        refreshAway()
+    }
+
+    func turnAwayOff() {
+        error = HostAway.shared.turnOff()
+        refreshAway()
+    }
+
+    /// The section says it itself, once it is on the screen.
+    func sawAway() {
+        guard let a = away, a.unseen || a.gone != nil else { return }
+        awayGone = a.gone
+        HostAway.shared.seen()
+        refreshAway()
+    }
+
+    var awayStatus: String {
+        guard let a = away, a.link != nil else { return "" }
+        if !allowControl { return "Used to reach your other computers. This one can’t be controlled." }
+        if status.away == .off, config.tailscaleBindOnly, a.from != nil { return "Not used here: this Mac listens on Tailscale only." }
+        return status.away.text ?? "Connecting to the server…"
     }
 
     // MARK: This Computer
@@ -404,6 +453,13 @@ final class SettingsModel: ObservableObject {
 
     func setReceive(_ on: Bool) {
         saveSharing("the file transfer setting") { c in var s = c.files ?? FileSettings(); s.receive = on ? nil : false; c.files = s }
+    }
+
+    /// host.json `files.folders` (PROTOCOL.md §15.5). Counts at once, also for a window that is open.
+    func setShowFiles(_ on: Bool) {
+        guard let c = save("the setting for this Mac's files", { c in var s = c.files ?? FileSettings(); s.folders = on ? nil : false; c.files = s }) else { return }
+        actions.sharingChanged(c)
+        notice = on ? "Saved. Paired computers can look through this Mac's files." : "Saved. Nobody can look through this Mac's files any more."
     }
 
     /// host.json `securityKeys.enabled` (PROTOCOL.md §7.8). Unlike the rest of Sharing it applies
@@ -638,6 +694,8 @@ struct SettingsView: View {
                 toggle("Exchange files with the other computer", v?.files ?? true) { on in m.setViewer("the file transfer setting") { $0.files = on } }
                     .disabled(v == nil)
                 note("Drop files on the session to send them. What you receive is saved in the folder chosen under Sharing. Applies from the next connection.")
+                toggle("Use game controllers on the other computer", v?.controllers ?? true) { on in m.setViewer("the controller setting") { $0.controllers = on } }
+                    .disabled(v == nil)
                 toggle("Prefer Tailscale when connecting", v?.preferTailscale ?? false) { on in m.setViewer("the Tailscale preference") { $0.preferTailscale = on } }
                     .disabled(v == nil)
                 note("Resolve Tailscale MagicDNS names and prefer Tailscale addresses, with the LAN as fallback. Key pinning still applies.")
@@ -830,6 +888,41 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder private var fromAnywhere: some View {
+        if m.status.managed == nil {
+            Section {
+                if m.away == nil {
+                    Text("Can't read away.json. Fix the file, or move it away to start over.").foregroundStyle(.red).font(.callout)
+                } else if let a = m.away, let link = a.link {
+                    HStack(alignment: .firstTextBaseline) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Through \(link.name)")
+                            note(m.awayStatus + (a.from.map { " “\($0)” gave it to this Mac." } ?? ""))
+                        }
+                        Spacer()
+                        Button("Turn Off") { m.turnAwayOff() }
+                    }
+                    .onAppear { m.sawAway() }
+                    .onChange(of: a.unseen) { _, _ in m.sawAway() }
+                } else {
+                    if let from = m.away?.gone ?? m.awayGone {
+                        Text("This Mac can no longer be reached from anywhere. It used the server of “\(from)”, which was removed.")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                            .onAppear { m.sawAway() }
+                    }
+                    HStack {
+                        TextField("Server link", text: $m.awayDraft, prompt: Text("https://meet.example.org/#KEY")).onSubmit { m.setAway() }
+                        Button("Use") { m.setAway() }.disabled(m.awayDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                    if let e = m.awayError { Text(e).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
+                    note("Paste the link of your Glide server. Your paired computers then reach each other away from home too.")
+                }
+            } header: {
+                Text("From anywhere")
+            }
+        }
+    }
+
     private var thisComputer: some View {
         let s = m.status
         let open = s.pairingUntil.map { $0 > Date() } ?? false
@@ -901,6 +994,7 @@ struct SettingsView: View {
                     note("Other computers connect to one of these. Reverse connect (this Mac connecting out) is under Advanced.")
                 }
             }
+            fromAnywhere
             Section {
                 if s.pairedViewers.isEmpty {
                     note("No device is paired yet.")
@@ -970,6 +1064,8 @@ struct SettingsView: View {
                 toggle("Allow file transfer", files.enabled) { m.setFiles($0) }
                 toggle("Accept files sent from the viewer", files.receive) { m.setReceive($0) }
                     .disabled(!files.enabled)
+                toggle("Show files to paired computers", files.folders) { m.setShowFiles($0) }
+                    .disabled(!files.enabled)
                 LabeledContent("Save received files in") {
                     HStack {
                         Text(m.resolvedDownloadDir.path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~"))
@@ -985,7 +1081,7 @@ struct SettingsView: View {
             } header: {
                 Text("File transfer")
             } footer: {
-                note("Changes apply from the next connection.")
+                note("With “Show files to paired computers”, a paired computer can look through the folders and disks that you can open here, get files and put some there, also without this Mac's screen. You see it in the menu bar each time. That switch counts at once; the others apply from the next connection.")
             }
             Section {
                 toggle("Let a connected PC lend its security keys (SSH)", m.config.offersSecurityKeys) { m.setSecurityKeys($0) }

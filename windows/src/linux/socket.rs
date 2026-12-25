@@ -21,13 +21,13 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `$XDG_RUNTIME_DIR/glide`; with GLIDE_CONFIG_DIR that folder, so that a second configuration
 /// stays apart.
-fn folder() -> Result<PathBuf, String> {
+pub fn folder() -> Result<PathBuf, String> {
     let var = |n| std::env::var_os(n).filter(|d| !d.is_empty()).map(PathBuf::from);
     var("GLIDE_CONFIG_DIR").or_else(|| var("XDG_RUNTIME_DIR").map(|d| d.join("glide"))).ok_or_else(|| "XDG_RUNTIME_DIR is not set".into())
 }
 
 /// The user and process at the other end.
-fn peer(s: &UnixStream) -> Result<libc::ucred, String> {
+pub fn peer(s: &UnixStream) -> Result<libc::ucred, String> {
     let mut c = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: an open socket, and a place of `len` bytes for the answer.
@@ -119,12 +119,14 @@ fn connect_in(dir: &Path) -> Result<Arc<Conn>, String> {
 /// The app's end. Dropping it removes the socket; connections that are open stay so.
 pub struct Server {
     path: PathBuf,
-    _lock: std::fs::File,
+    lock: std::fs::File,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        // Closing alone isn't enough: the lock stays while a program that is being started has a copy.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -166,7 +168,7 @@ fn serve_in(dir: &Path, on_client: impl Fn(Arc<Conn>) + Send + Sync + 'static) -
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(Server { path, _lock: lock })
+    Ok(Server { path, lock })
 }
 
 /// Holds `path` for this process until the file is dropped. None = another process has it.
@@ -225,12 +227,20 @@ mod tests {
         let d = dir("one");
         std::fs::create_dir_all(&d).unwrap();
         drop(UnixListener::bind(d.join("app.sock")).unwrap()); // the file stays
-        assert!(connect_in(&d).is_err());
+        // A program that is being started has a copy of every open file for a moment, so this one can still listen.
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while connect_in(&d).is_ok() {
+            assert!(std::time::Instant::now() < until, "the leftover socket listens");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let first = serve_in(&d, |_| {}).unwrap();
         assert!(serve_in(&d, |_| {}).is_err());
         connect_in(&d).unwrap();
+        // The same with the lock, for sure.
+        let copy = first.lock.try_clone().unwrap();
         drop(first);
         drop(serve_in(&d, |_| {}).unwrap());
+        drop(copy);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

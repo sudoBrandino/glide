@@ -25,13 +25,15 @@
 #   tools/release.sh cask            glide-host.rb, the Homebrew cask, from SHA256SUMS
 #                                    (packaging/homebrew/README.md)
 #   tools/release.sh check           version consistency + CHANGELOG entry, nothing is built
+#   tools/release.sh fold            puts the entries in changelog.d/ under [Unreleased] in
+#                                    CHANGELOG.md and deletes the files (tools/changelog.py)
 #
 # The Windows MSI is built on Windows, after viewer-build: pwsh packaging/windows/build-msi.ps1.
 #
 # Options (environment):
 #   GLIDE_RELEASE_OUT=DIR     output folder (default: dist/release/<version>)
 #   GLIDE_SKIP_TESTS=1        skip glide-selftest and cargo test before packaging
-#   GLIDE_HOST_ARCHS="arm64 x86_64"  universal host binary (default: arm64 only; see docs/INSTALL.md)
+#   GLIDE_HOST_ARCHS=arm64    only for these processors (default: "arm64 x86_64", one universal app)
 #   GLIDE_SIGN_ID, GLIDE_BUNDLE_ID, GLIDE_HARDENED_RUNTIME,
 #   GLIDE_SIGN_KEYCHAIN: see tools/mac-sign.sh and tools/build-env.sh (.dev/build.env is read)
 #   GLIDE_PROVISIONING_PROFILE  optional Developer ID provisioning profile: embedded in Glide.app with
@@ -98,11 +100,15 @@ cmd_check() {
   [[ -n "$(changelog_section "$VERSION" | tr -d '[:space:]')" ]] \
     || die "CHANGELOG.md has no '## [$VERSION]' section with content"
   echo "CHANGELOG.md: [$VERSION] section present"
+  local entries; entries="$(python3 "$ROOT/tools/changelog.py" check)"
+  echo "changelog.d: $entries entry files, all readable"
   # Releasing from a tag: everything under [Unreleased] must have been folded into [$VERSION],
   # or the release notes silently miss it.
   if [[ "${GITHUB_REF:-}" == refs/tags/* || "${GLIDE_RELEASE_STRICT:-0}" == 1 ]]; then
     [[ -z "$(changelog_section Unreleased | { grep -v '^###' || true; } | tr -d '[:space:]')" ]] \
       || die "CHANGELOG.md still has entries under [Unreleased]; fold them into [$VERSION] before tagging"
+    [[ "$entries" == 0 ]] \
+      || die "changelog.d still has $entries entry files; run tools/release.sh fold and move them to [$VERSION] before tagging"
   fi
   if [[ "$GLIDE_BUILD_COMMIT" == *-dirty ]]; then
     echo "warning: the working tree has uncommitted changes; artifacts are stamped $GLIDE_BUILD_COMMIT" >&2
@@ -145,21 +151,18 @@ cmd_host() {
   [[ "$(uname -s)" == Darwin ]] || die "the host app can only be built on macOS"
   check_release_identity GLIDE_BUNDLE_ID "$GLIDE_BUNDLE_ID" "$DEFAULT_BUNDLE_ID"
   mkdir -p "$OUT"
+  export GLIDE_HOST_ARCHS="${GLIDE_HOST_ARCHS:-arm64 x86_64}"
   local stage; stage="$(mktemp -d)"
   say "mac: $MAC_APP (sign id: $GLIDE_SIGN_ID, bundle id: $GLIDE_BUNDLE_ID)"
   GLIDE_APP_OUT="$stage/$MAC_APP" "$ROOT/tools/make-host-app.sh"
   if [[ "${GLIDE_SKIP_TESTS:-0}" != 1 ]]; then
     local selftest=""
-    if [[ -z "${GLIDE_HOST_ARCHS:-}" ]]; then
-      selftest="$ROOT/mac/.build/release/glide-selftest"
+    local host_arch; host_arch="$(uname -m)"
+    if [[ " $GLIDE_HOST_ARCHS " == *" $host_arch "* && -x "$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest" ]]; then
+      selftest="$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest"
     else
-      local host_arch; host_arch="$(uname -m)"
-      if [[ " $GLIDE_HOST_ARCHS " == *" $host_arch "* && -x "$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest" ]]; then
-        selftest="$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest"
-      else
-        (cd "$ROOT/mac" && swift build -c release --build-system native >/dev/null)
-        selftest="$ROOT/mac/.build/release/glide-selftest"
-      fi
+      (cd "$ROOT/mac" && swift build -c release --build-system native >/dev/null)
+      selftest="$ROOT/mac/.build/release/glide-selftest"
     fi
     say "host: selftest"
     local log; log="$(mktemp)"
@@ -192,8 +195,9 @@ cmd_host() {
     || die "Info.plist CFBundleExecutable != Glide"
   local zip="$OUT/$MAC_PREFIX-$arch_name.zip"
   rm -f "$OUT"/"$MAC_PREFIX"-*.zip
-  # ditto keeps the bundle's symlinks, extended attributes and code signature intact.
-  ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
+  # ditto keeps the bundle's symlinks. Without extended attributes: newer versions of macOS put one on
+  # every file, and each would be an entry of its own (._Glide). The signature is in the files themselves.
+  ditto -c -k --norsrc --noextattr --keepParent "$app" "$zip"
   rm -rf "$stage"
   echo "wrote $zip"
 }
@@ -433,7 +437,7 @@ cmd_notes() {
     for z in "$OUT"/"$MAC_PREFIX"-*.dmg "$OUT"/"$MAC_PREFIX"-*.zip "$OUT"/"$MAC_PREFIX"-*.pkg; do
       [[ -e "$z" ]] || continue
       desc="macOS 14+ on Apple silicon"
-      [[ "$z" == *-universal.* ]] && desc="macOS 14+, universal (Apple silicon; Intel untested, see the install guide)"
+      [[ "$z" == *-universal.* ]] && desc="macOS 14+, Apple silicon and Intel"
       case "$(basename "$z")" in
         *.dmg) echo "| \`$(basename "$z")\` | **Mac, start here:** open it, drag Glide to Applications, open it. One app to control other computers and, if you turn it on, to be controlled. Replaces Glide Host and Glide Viewer. $desc |" ;;
         *.zip) echo "| \`$(basename "$z")\` | Glide.app as a zip (install script, Homebrew), $desc$([[ $notarized == 1 ]] || echo ". Not notarized") |" ;;
@@ -571,6 +575,7 @@ cmd_sums() {
 
 case "${1:-all}" in
   check) cmd_check ;;
+  fold) python3 "$ROOT/tools/changelog.py" fold ;;
   host) cmd_host ;;
   mac-viewer) die "Glide Viewer.app is retired: Glide.app (tools/release.sh host) controls other computers too" ;;
   dmg) cmd_dmg ;;

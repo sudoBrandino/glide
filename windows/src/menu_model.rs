@@ -79,10 +79,12 @@ pub enum Cmd {
     /// USB devices submenu: stop sharing the devices Glide shared (one UAC prompt), when Repair
     /// can't help (Windows Firewall off, another firewall in charge).
     UsbStopSharing,
+    /// Display submenu: every display at once, each in a window of its own (PROTOCOL.md §13).
+    ShowAllDisplays,
 }
 
 // New commands go at the end: ids are positions in this list.
-const ALL: [Cmd; 47] = [
+const ALL: [Cmd; 48] = [
     Cmd::ModeFast,
     Cmd::ModeHybrid,
     Cmd::ModeSharp,
@@ -130,6 +132,7 @@ const ALL: [Cmd; 47] = [
     Cmd::UsbInstall,
     Cmd::UsbRepair,
     Cmd::UsbStopSharing,
+    Cmd::ShowAllDisplays,
 ];
 
 /// Menu ids: 0x2000 + 16·index. Low nibble zero and below 0xF000, so the same ids work as
@@ -260,6 +263,21 @@ pub fn display_pref_name(p: u8) -> &'static str {
     }
 }
 
+/// Tells the user what they chose for the host's display.
+pub fn display_pref_note(host: Option<HostType>, p: u8) -> String {
+    if HostType::is_mac(host) {
+        return format!("Mac display: {}", display_pref_name(p));
+    }
+    let what = match p {
+        DISPLAY_PREF_AUTOMATIC => "fits this one",
+        DISPLAY_PREF_CRISP => "text at 100 %",
+        DISPLAY_PREF_SMOOTH => "text at 150 %",
+        DISPLAY_PREF_RETINA => "text at 200 %",
+        _ => "stays as it is",
+    };
+    format!("Screen of {}: {what}", HostType::the(host))
+}
+
 /// Everything the menu needs to know.
 #[derive(Debug, Clone, Default)]
 pub struct MenuState {
@@ -293,6 +311,10 @@ pub struct MenuState {
     pub latency_test: bool,
     /// The Mac's displays (DisplayList, §3.5); None = this host doesn't support choosing.
     pub displays: Option<crate::displays::DisplayState>,
+    /// Every display at once (§13): None = not possible with this host, or it has only one display.
+    pub all_displays: Option<bool>,
+    /// The displays that have a window then.
+    pub open_displays: Vec<u32>,
     /// Ctrl → Command, Win → Control.
     pub ctrl_as_cmd: bool,
     pub natural_scrolling: bool,
@@ -444,12 +466,20 @@ fn display_picker_items(s: &MenuState) -> Vec<Item> {
     let Some(st) = s.displays.as_ref().filter(|_| s.connected) else {
         return vec![Item::Info(if s.connected { "Not supported by this host".into() } else { "Not connected".into() })];
     };
-    let mut v = vec![Item::Info(format!("Showing: {}", st.name(st.streamed))), Item::Separator];
-    let automatic = if HostType::is_mac(s.host_type) { "&Automatic (Mac's main display)" } else { "&Automatic (main display)" };
-    v.push(radio(Cmd::ShowDefaultDisplay, automatic, st.selected == 0, true));
+    let all = s.all_displays == Some(true);
+    let mut v = vec![Item::Info(if all { "Showing all displays".into() } else { format!("Showing: {}", st.name(st.streamed)) }), Item::Separator];
+    if !all {
+        let automatic = if HostType::is_mac(s.host_type) { "&Automatic (Mac's main display)" } else { "&Automatic (main display)" };
+        v.push(radio(Cmd::ShowDefaultDisplay, automatic, st.selected == 0, true));
+    }
     for (i, d) in st.displays.iter().enumerate().take(255) {
         let accel = if i < 9 { format!("&{}  ", i + 1) } else { String::new() };
-        v.push(radio(Cmd::ShowDisplay(i as u8), &format!("{accel}{}", crate::displays::label(d, i + 1).replace('&', "&&")), st.selected != 0 && st.streamed == d.id, true));
+        let label = format!("{accel}{}", crate::displays::label(d, i + 1).replace('&', "&&"));
+        // With all of them: which have a window. Choosing one brings it to the front, or back.
+        v.push(if all { cmd(Cmd::ShowDisplay(i as u8), &label, s.open_displays.contains(&d.id), true) } else { radio(Cmd::ShowDisplay(i as u8), &label, st.selected != 0 && st.streamed == d.id, true) });
+    }
+    if let Some(on) = s.all_displays {
+        v.extend([Item::Separator, cmd(Cmd::ShowAllDisplays, "Show a&ll displays", on, true)]);
     }
     let several = st.displays.len() >= 2;
     v.push(Item::Separator);
@@ -484,15 +514,32 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         Some(d) => format!("Now: {}", d.describe()),
         None => "Not supported by this host".into(),
     })];
+    let mac = HostType::is_mac(s.host_type);
+    // §13: a PC fits its screen to this one, or shows every display as it is.
+    let own_size = !mac && s.all_displays == Some(true);
+    if own_size {
+        display.push(Item::Info("With all displays shown, each keeps its own".into()));
+    }
     display.push(Item::Separator);
-    for (c, label) in [
-        (Cmd::DisplayAutomatic, "&Automatic (keep Mac's resolution)"),
-        (Cmd::DisplayCrisp, "&Crisp (switch Mac to 1:1 pixels)"),
-        (Cmd::DisplayRetina, "&Retina (switch Mac to HiDPI 1:1)"),
-        (Cmd::DisplaySmooth, "&Smooth (switch Mac to HiDPI, more space)"),
-        (Cmd::DisplayManual, "&Don't change Mac's resolution"),
-    ] {
-        display.push(radio(c, label, dp.is_some() && dp == c.display_pref(), live && d.is_some()));
+    let choices = if mac {
+        [
+            (Cmd::DisplayAutomatic, "&Automatic (keep Mac's resolution)"),
+            (Cmd::DisplayCrisp, "&Crisp (switch Mac to 1:1 pixels)"),
+            (Cmd::DisplayRetina, "&Retina (switch Mac to HiDPI 1:1)"),
+            (Cmd::DisplaySmooth, "&Smooth (switch Mac to HiDPI, more space)"),
+            (Cmd::DisplayManual, "&Don't change Mac's resolution"),
+        ]
+    } else {
+        [
+            (Cmd::DisplayAutomatic, "&Automatic (fits this screen)"),
+            (Cmd::DisplayCrisp, "Fits, text at &100 %"),
+            (Cmd::DisplaySmooth, "Fits, text at 1&50 %"),
+            (Cmd::DisplayRetina, "Fits, text at &200 %"),
+            (Cmd::DisplayManual, "&Don't change it"),
+        ]
+    };
+    for (c, label) in choices {
+        display.push(radio(c, label, dp.is_some() && dp == c.display_pref(), live && d.is_some() && !own_size));
     }
     let send = vec![
         cmd(Cmd::SendSpotlight, "&Spotlight\tCmd+Space", false, live),
@@ -518,9 +565,12 @@ pub fn build(s: &MenuState) -> Vec<Item> {
         display_picker(s),
         Item::Sub { label: "&Picture".into(), enabled: true, items: picture },
     ];
-    if HostType::is_mac(s.host_type) {
+    if mac {
         v.push(Item::Sub { label: "Mac displa&y mode".into(), enabled: true, items: display });
         v.push(Item::Sub { label: "Send to &Mac".into(), enabled: live, items: send });
+    } else if d.is_some() {
+        // Only from a host that can.
+        v.push(Item::Sub { label: "Displa&y mode".into(), enabled: true, items: display });
     }
     if s.files_on {
         let mut files: Vec<Item> = file_send_items(s.host_type, live, s.file_transfer).into();
@@ -832,6 +882,14 @@ mod tests {
         let m = build(&MenuState { displays: Some(st), ..base.clone() });
         assert_eq!(state(&m, Cmd::ShowDisplay(1)), (true, true));
         assert_eq!(state(&m, Cmd::ShowDefaultDisplay), (false, true));
+        // every display at once: only offered where it can be done
+        assert!(find(&build(&base), Cmd::ShowAllDisplays).is_none());
+        let m = build(&MenuState { all_displays: Some(false), ..base.clone() });
+        assert_eq!((state(&m, Cmd::ShowAllDisplays), state(&m, Cmd::ShowDefaultDisplay)), ((false, true), (true, true)));
+        let m = build(&MenuState { all_displays: Some(true), open_displays: vec![9], ..base.clone() });
+        assert_eq!((state(&m, Cmd::ShowAllDisplays), state(&m, Cmd::ShowDisplay(0)), state(&m, Cmd::ShowDisplay(1))), ((true, true), (false, true), (true, true)));
+        assert!(find(&m, Cmd::ShowDefaultDisplay).is_none());
+        assert!(to_text(&m).contains("— Showing all displays"));
         // old host / disconnected: an explanation instead of items
         let m = build(&MenuState { displays: None, ..base.clone() });
         assert!(find(&m, Cmd::ShowDefaultDisplay).is_none());
@@ -915,7 +973,28 @@ mod tests {
             assert!(!menu.contains("Mac") && !menu.contains("Command") && !system.contains("Mac"), "{menu}{system}");
             assert!(menu.contains(&format!("Send files to {the}…")) && menu.contains(&format!("Receive files copied on {the} ")), "{menu}");
             assert!(menu.contains("Natural scrolling") && menu.contains("Automatic (main display)"), "{menu}");
+            assert!(!menu.contains("Display mode"), "it can't: {menu}");
         }
+    }
+
+    #[test]
+    fn a_pc_that_can_fit_its_screen_offers_the_choices_a_mac_has() {
+        let d = DisplayInfo { preference: DISPLAY_PREF_SMOOTH, mode_w: 1920, mode_h: 1080, hidpi: false };
+        let s = MenuState { connected: true, host_type: Some(HostType::Windows), display: Some(d), ..Default::default() };
+        let m = build(&s);
+        let text = to_text(&m);
+        assert!(text.contains("\nDisplay mode ▸") && text.contains("Now: 1920×1080") && !text.contains("Mac"), "{text}");
+        for c in [Cmd::DisplayAutomatic, Cmd::DisplayCrisp, Cmd::DisplaySmooth, Cmd::DisplayRetina, Cmd::DisplayManual] {
+            assert_eq!(state(&m, c), (c == Cmd::DisplaySmooth, true), "{c:?}");
+        }
+        // Not while every display is shown; a Mac takes the choice for the one the main window shows.
+        for (host_type, all_displays, can) in [(HostType::Windows, true, false), (HostType::Windows, false, true), (HostType::Mac, true, true)] {
+            let m = build(&MenuState { host_type: Some(host_type), all_displays: Some(all_displays), ..s.clone() });
+            assert_eq!((state(&m, Cmd::DisplayCrisp).1, to_text(&m).contains("each keeps its own")), (can, !can), "{host_type:?}");
+        }
+        assert_eq!(state(&build(&MenuState { connected: false, ..s }), Cmd::DisplayCrisp), (false, false));
+        assert_eq!(display_pref_note(Some(HostType::Windows), 0), "Screen of the other PC: fits this one");
+        assert_eq!(display_pref_note(None, 1), "Mac display: crisp");
     }
 
     #[test]

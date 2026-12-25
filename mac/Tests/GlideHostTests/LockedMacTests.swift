@@ -47,6 +47,18 @@ import Testing
         #expect(try await ViewerClipboardTests.wait { sent.all.contains { if case .offer = $0 { true } else { false } } })
     }
 
+    /// Files that somebody copied are what is on the clipboard.
+    @Test func copiedFilesStayWhileClipboardSyncIsOff() async throws {
+        let sent = Sent()
+        let files = SessionFiles(sessionId: 0, viewerName: "test", config: HostFileConfig(), clipboardOn: false, send: { m, _ in sent.add(m) }, backlog: { 0 })
+        defer { files.stop() }
+        files.isLocked = { Issue.record("nothing else is looked at"); return true }
+        files.handle(.pull)
+        #expect(try await ViewerClipboardTests.wait { !sent.all.isEmpty })
+        guard sent.all.count == 1, case let .pullResult(status, detail) = sent.all[0] else { Issue.record("\(sent.all)"); return }
+        #expect(status == FileStatus.declined && detail == SessionFiles.clipboardOff)
+    }
+
     /// A session whose viewer pastes: two files were copied, the first larger than what is sent
     /// without an acknowledgement.
     private final class Paste {
@@ -170,7 +182,7 @@ import Testing
     @Test @MainActor func lockedInTheMiddleOfAPull() async throws {
         let p = try Pull()
         p.files.handle(.pull)
-        #expect(try await ViewerClipboardTests.wait { p.offers.count == 1 })
+        try #require(try await ViewerClipboardTests.wait { p.offers.count == 1 })
         let id = p.offers[0]
         p.files.handle(.answer(id: id, status: FileStatus.ok, detail: ""))
         p.settle()
@@ -186,7 +198,7 @@ import Testing
 
         p.mac.locked = false
         p.files.handle(.pull)
-        #expect(try await ViewerClipboardTests.wait { p.offers.count == 2 }, "asked for again, once it is unlocked")
+        try #require(try await ViewerClipboardTests.wait { p.offers.count == 2 }, "asked for again, once it is unlocked")
         #expect(p.take(p.offers[1]) == [0, 1])
     }
 
@@ -194,14 +206,14 @@ import Testing
     @Test @MainActor func lockedWhileAPullWaits() async throws {
         let p = try Pull()
         p.files.send(p.urls)
-        p.settle()
+        try #require(try await ViewerClipboardTests.wait { p.offers.count == 1 })
         p.files.handle(.pull)
         #expect(try await ViewerClipboardTests.wait { p.results == ["\(FileStatus.ok) "] })
         p.settle()
         p.mac.locked = true
         #expect(p.offers.count == 1)
         #expect(p.take(p.offers[0]) == [0, 1], "what somebody here sent arrives, locked or not")
-        p.settle()
+        #expect(try await ViewerClipboardTests.wait { p.results.count == 2 })
         #expect(p.results == ["\(FileStatus.ok) ", Self.refused] && p.offers.count == 1, "nothing of the pull, not even the names")
         #expect(p.files.progress.isEmpty)
     }

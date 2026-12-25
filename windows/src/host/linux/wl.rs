@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
 use wayland_client::protocol::{wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool};
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols_plasma::output_order::v1::client::kde_output_order_v1::{self, KdeOutputOrderV1};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1::ZxdgOutputManagerV1, zxdg_output_v1};
 
 /// Now on the clock Wayland's time stamps use (CLOCK_MONOTONIC), in µs.
@@ -79,32 +80,81 @@ fn pollfd(fd: BorrowedFd) -> libc::pollfd {
     libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }
 }
 
+/// Waits up to `timeout` until `fd` has something to read or `wake` was signalled.
+pub fn wait_fd(fd: BorrowedFd, timeout: Duration, wake: &Wake) -> Result<(), String> {
+    let mut fds = [pollfd(fd), pollfd(wake.0.as_fd())];
+    poll(&mut fds, timeout)?;
+    if fds[1].revents != 0 {
+        wake.clear();
+    }
+    Ok(())
+}
+
 /// Sends what is queued, waits up to `timeout` for events and dispatches them. Returns after the
 /// first batch, when `wake` was signalled, or at the timeout. Err = the desktop is gone.
 pub fn wait<S>(q: &mut EventQueue<S>, state: &mut S, timeout: Duration, wake: Option<&Wake>) -> Result<(), String> {
-    let gone = |e: &dyn std::fmt::Display| format!("the Wayland connection ended: {e}");
-    if q.dispatch_pending(state).map_err(|e| gone(&e))? > 0 {
-        return q.flush().map_err(|e| gone(&e));
+    wait_all(&mut [(q, state)], timeout, wake)
+}
+
+/// The same for several connections: returns when one of them has something.
+pub fn wait_all<S>(all: &mut [(&mut EventQueue<S>, &mut S)], timeout: Duration, wake: Option<&Wake>) -> Result<(), String> {
+    let mut some = false;
+    for (q, state) in all.iter_mut() {
+        some |= settled(q, state)?;
     }
-    q.flush().map_err(|e| gone(&e))?;
-    let Some(guard) = q.prepare_read() else {
-        return q.dispatch_pending(state).map(|_| ()).map_err(|e| gone(&e));
-    };
-    let mut fds = vec![pollfd(guard.connection_fd())];
+    if some {
+        return Ok(());
+    }
+    read_all(&mut all.iter().map(|(q, _)| &**q), timeout, wake)?;
+    all.iter_mut().try_for_each(|(q, state)| q.dispatch_pending(state).map(|_| ()).map_err(gone))
+}
+
+/// `wait_all` where all of them change the same state.
+pub fn wait_shared<S>(all: &mut [&mut EventQueue<S>], state: &mut S, timeout: Duration, wake: Option<&Wake>) -> Result<(), String> {
+    let mut some = false;
+    for q in all.iter_mut() {
+        some |= settled(q, state)?;
+    }
+    if some {
+        return Ok(());
+    }
+    read_all(&mut all.iter().map(|q| &**q), timeout, wake)?;
+    all.iter_mut().try_for_each(|q| q.dispatch_pending(state).map(|_| ()).map_err(gone))
+}
+
+fn gone(e: impl std::fmt::Display) -> String {
+    format!("the Wayland connection ended: {e}")
+}
+
+/// Dispatches what has come already and sends what is queued. True = there was something.
+fn settled<S>(q: &mut EventQueue<S>, state: &mut S) -> Result<bool, String> {
+    let some = q.dispatch_pending(state).map_err(gone)? > 0;
+    q.flush().map_err(gone)?;
+    Ok(some)
+}
+
+/// Waits until one of them can be read, and reads what there is.
+fn read_all<'a, S: 'a>(all: &mut dyn Iterator<Item = &'a EventQueue<S>>, timeout: Duration, wake: Option<&Wake>) -> Result<(), String> {
+    let guards: Option<Vec<_>> = all.map(|q| q.prepare_read()).collect();
+    let Some(guards) = guards else { return Ok(()) };
+    let mut fds: Vec<_> = guards.iter().map(|g| pollfd(g.connection_fd())).collect();
     fds.extend(wake.map(|w| pollfd(w.0.as_fd())));
     poll(&mut fds, timeout)?;
-    if fds[0].revents != 0 {
+    for (guard, fd) in guards.into_iter().zip(&fds) {
+        if fd.revents == 0 {
+            continue;
+        }
         match guard.read() {
             Ok(_) => {}
             // Another reader took the events.
             Err(wayland_client::backend::WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(gone(&e)),
+            Err(e) => return Err(gone(e)),
         }
     }
-    if let Some(w) = wake.filter(|_| fds[1].revents != 0) {
+    if let Some(w) = wake.filter(|_| fds.last().is_some_and(|f| f.revents != 0)) {
         w.clear();
     }
-    q.dispatch_pending(state).map(|_| ()).map_err(|e| gone(&e))
+    Ok(())
 }
 
 /// Dispatches what the desktop has sent so far, without waiting for more.
@@ -168,11 +218,26 @@ impl Output {
         }
     }
 
+    /// Its size as the desktop's arrangement of displays counts.
+    pub fn logical_size(&self) -> (i32, i32) {
+        match self.logical_size {
+            (w, h) if w > 0 && h > 0 => (w, h),
+            _ => self.pixels(),
+        }
+    }
+
     pub fn scale(&self) -> f32 {
         match (self.pixels().0, self.logical_size.0) {
             (px, l) if px > 0 && l > 0 => px as f32 / l as f32,
             _ => self.int_scale.max(1) as f32,
         }
+    }
+
+    /// Where it is on the desktop, in logical units.
+    pub fn place(&self) -> crate::streams::Rect {
+        let scale = self.scale();
+        let (w, h) = self.pixels();
+        crate::streams::Rect { x: self.logical_pos.0, y: self.logical_pos.1, w: (w as f32 / scale).round() as i32, h: (h as f32 / scale).round() as i32 }
     }
 
     pub fn info(&self) -> OutputInfo {
@@ -183,9 +248,12 @@ impl Output {
     }
 }
 
-/// The display to stream without a choice: the one at the desktop's top left. Wayland desktops have no
-/// main display that programs could ask for.
-pub fn main_output(outputs: &[Output]) -> Option<&Output> {
+/// The display to stream without a choice: the one the desktop calls its main one (GNOME, KDE), or the
+/// one at its top left. Wayland itself has no main display.
+pub fn main_output<'a>(outputs: &'a [Output], main: Option<&str>) -> Option<&'a Output> {
+    if let Some(o) = outputs.iter().find(|o| o.is_on() && main == Some(&o.name)) {
+        return Some(o);
+    }
     outputs.iter().filter(|o| o.is_on()).min_by_key(|o| ((o.logical_pos.0 as i64).pow(2) + (o.logical_pos.1 as i64).pow(2), &o.name))
 }
 
@@ -195,12 +263,22 @@ pub struct Desktop {
     pub outputs: Vec<Output>,
     /// Something about the displays changed since `open`.
     pub changed: bool,
+    /// The names of KDE's displays, the main one first.
+    order: Vec<String>,
+    /// The name of the main display, if the desktop has one.
+    main: Option<String>,
 }
 
 impl Desktop {
     pub fn open() -> Result<(Connection, GlobalList, EventQueue<Desktop>, Desktop), String> {
         let conn = connect()?;
         let (globals, mut q) = registry_queue_init::<Desktop>(&conn).map_err(|e| format!("no Wayland desktop: {e}"))?;
+        let d = Desktop::read(&globals, &mut q)?;
+        Ok((conn, globals, q, d))
+    }
+
+    /// The displays there are now, with new objects for them.
+    pub fn read(globals: &GlobalList, q: &mut EventQueue<Desktop>) -> Result<Desktop, String> {
         let qh = q.handle();
         let xdg: Option<ZxdgOutputManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
         let mut d = Desktop::default();
@@ -211,9 +289,28 @@ impl Desktop {
             }
             d.outputs.push(Output::new(o));
         }
+        let _order: Option<KdeOutputOrderV1> = globals.bind(&qh, 1..=1, ()).ok();
         q.roundtrip(&mut d).map_err(|e| format!("the Wayland connection ended: {e}"))?;
+        d.main = match d.order.first() {
+            None if d.outputs.len() > 1 => super::gnome::main_display(),
+            first => first.cloned(),
+        };
         d.changed = false;
-        Ok((conn, globals, q, d))
+        Ok(d)
+    }
+
+    /// The display to stream without a choice.
+    pub fn main(&self) -> Option<&Output> {
+        main_output(&self.outputs, self.main.as_deref())
+    }
+}
+
+impl Dispatch<KdeOutputOrderV1, ()> for Desktop {
+    fn event(s: &mut Self, _: &KdeOutputOrderV1, ev: kde_output_order_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        s.changed = true;
+        if let kde_output_order_v1::Event::Output { output_name } = ev {
+            s.order.push(output_name);
+        }
     }
 }
 
@@ -263,15 +360,17 @@ pub struct Setup {
     pub conn: Connection,
     pub globals: GlobalList,
     pub output: Output,
+    /// Hears of the displays that come and go (`Desktop::read`).
+    pub q: EventQueue<Desktop>,
 }
 
 impl Setup {
     /// For the display of that name, or the main one if that is None or gone.
     pub fn new(display: Option<&str>) -> Result<Setup, String> {
-        let (conn, globals, _, d) = Desktop::open()?;
+        let (conn, globals, q, d) = Desktop::open()?;
         let named = d.outputs.iter().find(|o| o.is_on() && display == Some(&o.name));
-        let output = named.or_else(|| main_output(&d.outputs)).ok_or("the desktop has no display")?.clone();
-        Ok(Setup { conn, globals, output })
+        let output = named.or_else(|| d.main()).ok_or("the desktop has no display")?.clone();
+        Ok(Setup { conn, globals, output, q })
     }
 
     /// What the desktop has: a computer without a keyboard or mouse has no such object to ask for, and

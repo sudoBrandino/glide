@@ -166,6 +166,57 @@ import Testing
         #expect(key)  // the first frame is forced to a keyframe
     }
 
+    /// Every Mac can be controlled: without graphics hardware for it, the processor encodes H.264.
+    @Test(arguments: [false, true]) func everyMacEncodesH264(onProcessor: Bool) async throws {
+        let enc = try VideoEncoder(.init(width: 1280, height: 720, codec: .h264, chroma: .yuv420, fps: 30, bitrate: 4_000_000, onProcessor: onProcessor))
+        defer { enc.invalidate() }
+        print("H.264, asked for \(onProcessor ? "the processor" : "the graphics hardware"): \(enc.hardware ? "graphics hardware" : "processor")")
+        #expect(!(onProcessor && enc.hardware))
+        #if arch(arm64)
+        // Hardware for HEVC is hardware for H.264 too, and must be recognized: it takes two pictures at once.
+        let hevc = try? VideoEncoder(.init(width: 1280, height: 720, codec: .hevc, chroma: .yuv420, fps: 30, bitrate: 4_000_000))
+        if !onProcessor, hevc != nil { #expect(enc.hardware) }
+        #endif
+        let calls = Calls()
+        for i in 1...10 {
+            // For each picture: one limit for all is used up when the machine stands still once, and then nothing waits any more.
+            let end = ContinuousClock.now + .seconds(30)
+            enc.encode(Self.pixelBuffer(1280, 720), pts: CMTime(value: CMTimeValue(i), timescale: 30)) { r, _, _ in calls.add(r) }
+            // No picture waits for the next one. The first one that does ends the test.
+            while calls.snapshot.count < i, ContinuousClock.now < end { try await Task.sleep(nanoseconds: 10_000_000) }
+            try #require(calls.snapshot.count == i)
+        }
+        guard case .frame(_, true)? = calls.snapshot.first else { Issue.record("expected a keyframe, got \(calls.snapshot)"); return }
+    }
+
+    /// Ending a session doesn't wait for the encoder, and the picture in it still counts once.
+    @Test func endingWhileTheProcessorEncodes() async throws {
+        let enc = try VideoEncoder(.init(width: 1280, height: 720, codec: .h264, chroma: .yuv420, fps: 30, bitrate: 4_000_000, onProcessor: true))
+        let calls = Calls()
+        enc.encode(Self.pixelBuffer(1280, 720), pts: CMTime(value: 1, timescale: 30)) { r, _, _ in calls.add(r) }
+        enc.invalidate()
+        enc.encode(Self.pixelBuffer(1280, 720), pts: CMTime(value: 2, timescale: 30)) { r, _, _ in calls.add(r) }
+        let end = ContinuousClock.now + .seconds(15)
+        while calls.snapshot.count < 2, ContinuousClock.now < end { try await Task.sleep(nanoseconds: 10_000_000) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        #expect(calls.snapshot.count == 2)
+    }
+
+    @Test func hostSendsWhatTheMacEncodes() {
+        let all: CodecCaps = [.hevc420, .hevc444, .h264], intel = MacVideo.Encodes(hevc: true, hevc444: false), none = MacVideo.Encodes(hevc: false, hevc444: false)
+        #expect(MacVideo.choose(caps: all, encodes: .init()) == MacVideo.Choice(codec: .hevc, sharp: true))
+        #expect(MacVideo.choose(caps: all, encodes: intel) == MacVideo.Choice(codec: .hevc, sharp: false), "Fast mode")
+        #expect(MacVideo.choose(caps: all, encodes: none) == MacVideo.Choice(codec: .h264, sharp: false))
+        #expect(MacVideo.choose(caps: [.hevc420, .h264], encodes: .init()) == MacVideo.Choice(codec: .hevc, sharp: false))
+        #expect(MacVideo.choose(caps: [.h264], encodes: .init()) == MacVideo.Choice(codec: .h264, sharp: false))
+        #expect(MacVideo.choose(caps: [.clipboard], encodes: .init()) == MacVideo.Choice(codec: .hevc, sharp: false), "a viewer that names no codec")
+        // What it finds out agrees with what the encoders do.
+        #expect(MacVideo.encodes.hevc || !MacVideo.encodes.hevc444)
+        #if !arch(arm64)
+        #expect(MacVideo.encodes.hevc == MacVideo.tries(.yuv420))
+        #endif
+    }
+
     @Test func onceFlag() {
         let f = OnceFlag()
         #expect(f.claim())

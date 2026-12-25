@@ -212,6 +212,11 @@ impl Keyboard {
         self.router.down.iter().any(|&usage| (HID_LCTRL..=0xE7).contains(&usage))
     }
 
+    /// A key is held, on the other computer or here.
+    pub fn holds(&self) -> bool {
+        !self.router.down.is_empty() || self.repeating.is_some()
+    }
+
     /// Hands the keyboard back to this computer, or takes it again.
     pub fn toggle_capture(&mut self) -> Option<ClientMsg> {
         self.captured = !self.captured;
@@ -341,10 +346,12 @@ mod tests {
     fn losing_the_keyboard_lets_go_of_everything() {
         let (mut k, t) = (Keyboard::new(true), Instant::now());
         assert_eq!(k.on_focus(true), None);
+        assert!(!k.holds());
         k.on_key(key(30), true, t);
+        assert!(k.holds());
         assert_eq!(k.on_focus(false), Some(ClientMsg::ReleaseAll));
         assert_eq!(k.repeat_in(t), None);
-        assert!(k.router.down.is_empty());
+        assert!(!k.holds());
     }
 
     #[test]

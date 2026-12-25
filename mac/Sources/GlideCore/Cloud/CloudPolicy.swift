@@ -153,6 +153,23 @@ public enum ManagedPermissions {
         case let .clip(_, items): return copied(fromViewer) || items == 0
         case let .clipListing(_, status, _, _, _): return copied(fromViewer) || status != 0
         case .clipList, .clipFetch: return copied(!fromViewer)  // asks for the other side's files
+        // Only the viewer asks, only the host answers (§6.9). The host can always say no.
+        case let .resume(id, _, _, _): return fromViewer && byTransfer(id)
+        case let .resumeAt(id, status, _, _, _): return !fromViewer && (status != 0 || byTransfer(id))
+        }
+    }
+
+    /// May the viewer look through the host's files (§15)? It needs control, and files in at least one direction.
+    public static func folders(_ p: CloudPermissions) -> Bool { p.control && p.files != .off }
+
+    /// A message for that, either way (same rule as Windows `Permissions::allows`). The host can always say no.
+    public static func folderAllowed(_ m: FolderMessage, _ p: CloudPermissions, fromViewer: Bool) -> Bool {
+        switch m {
+        case .open: return fromViewer && folders(p)
+        case .get: return fromViewer && p.control && p.files.toViewerAllowed
+        case .put, .new: return fromViewer && p.control && p.files.toHostAllowed
+        case .listing: return !fromViewer && folders(p)
+        case let .result(_, status, _, _): return !fromViewer && (status != 0 || folders(p))
         }
     }
 
@@ -184,8 +201,10 @@ public enum ManagedPermissions {
     /// mode, so it needs control.
     public static func hostAccepts(_ m: ClientMessage, _ p: CloudPermissions) -> Bool {
         switch m {
-        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .setDisplayPreference:
+        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .setDisplayPreference:
             return hostAcceptsInput(p)
+        case let .pad(m):
+            return padAllowed(m, p)
         case .releaseAll:
             return true
         case .clipboard:
@@ -200,10 +219,28 @@ public enum ManagedPermissions {
             return securityKeyAllowed(k, p, fromViewer: true)
         case let .usb(u):
             return usbAllowed(u)
+        case .awayServer:
+            return false  // a managed computer is reached through its organization only
+        case let .folder(f):
+            return folderAllowed(f, p, fromViewer: true)
+        case .filesHello:
+            return folders(p)
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
-        case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
+        case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
+        // §13: what is inside counts.
+        case let .stream(s):
+            return streamAllowed(s) { hostAccepts($0, p) }
         }
+    }
+
+    /// A §13 message from the viewer: what is wrapped follows the same rules as a plain message.
+    private static func streamAllowed(_ m: StreamMessage, _ plain: (ClientMessage) -> Bool) -> Bool {
+        guard case let .data(_, inner) = m else { return true }
+        guard let message = try? ClientMessage.decode(inner) else { return false }
+        // Never one in another, so this goes no deeper.
+        if case .stream = message { return false }
+        return plain(message)
     }
 
     /// A §7 message, either way (same rule as Windows `Permissions::allows`, PROTOCOL.md §7.7):
@@ -221,6 +258,12 @@ public enum ManagedPermissions {
         case .data, .ack: return granted != 0
         case .close: return true
         }
+    }
+
+    /// A §11 message, either way: controllers follow `control`. PadDetach only ends something, and always passes.
+    public static func padAllowed(_ m: PadMessage, _ p: CloudPermissions) -> Bool {
+        if case .detach = m { return true }
+        return p.control
     }
 
     /// A §8 message, either way (PROTOCOL.md §8.6). This build parses no grant `usb` object yet
@@ -245,11 +288,13 @@ public enum ManagedPermissions {
     }
 
     /// FileCaps flags the host advertises for these permissions (and its own settings).
-    /// `copiedFiles`: the viewer can paste them and this Mac syncs its clipboard.
-    public static func hostFileCapsFlags(_ p: CloudPermissions?, receiveSetting: Bool, copiedFiles: Bool = false) -> UInt32 {
+    /// `copiedFiles`: the viewer can paste them and this Mac syncs its clipboard. `showFolders`: the switch for the
+    /// file window (§15).
+    public static func hostFileCapsFlags(_ p: CloudPermissions?, receiveSetting: Bool, copiedFiles: Bool = false, showFolders: Bool = false) -> UInt32 {
         let p = p ?? .full
         return (receiveSetting && hostAcceptsFiles(p) ? FileMessage.capsReceive : 0) | (hostSendsFiles(p) ? FileMessage.capsSend : 0)
             | (copiedFiles && hostSendsCopiedFiles(p) ? FileMessage.capsClip : 0)
+            | (showFolders && folders(p) ? FileMessage.capsFolders : 0)
     }
 
     // MARK: Viewer side
@@ -257,8 +302,9 @@ public enum ManagedPermissions {
     /// Whether the viewer may send `m` to the host.
     public static func viewerMaySend(_ m: ClientMessage, _ p: CloudPermissions) -> Bool {
         switch m {
-        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .setDisplayPreference:
+        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .setDisplayPreference:
             return p.control
+        case let .pad(m): return padAllowed(m, p)
         case .releaseAll: return true
         case .clipboard: return p.control && p.clipboard.toHostAllowed
         case .clipboardSwitch: return effective(p).clipboard != .off
@@ -267,9 +313,15 @@ public enum ManagedPermissions {
         case let .audioEnable(on): return p.audio || !on
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: true)
         case let .usb(u): return usbAllowed(u)
+        case .awayServer: return false
+        case let .folder(f): return folderAllowed(f, p, fromViewer: true)
+        case .filesHello: return folders(p)
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
-        case .hello, .viewSize, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
+        case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
+        // §13: what is inside counts.
+        case let .stream(s):
+            return streamAllowed(s) { viewerMaySend($0, p) }
         }
     }
 
@@ -281,9 +333,12 @@ public enum ManagedPermissions {
         case .audioConfig, .audioFrame: return p.audio
         case let .file(f): return fileAllowed(f, p, fromViewer: false)
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: false)
+        case let .pad(m): return padAllowed(m, p)
         case let .usb(u): return usbAllowed(u)
+        case .awayServer: return false
+        case let .folder(f): return folderAllowed(f, p, fromViewer: false)
         case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
-             .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .hostState, .hostType, .udp:
+             .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .hostState, .hostType, .udp, .stream:
             return true
         }
     }
@@ -297,6 +352,7 @@ public enum ManagedPermissions {
         if !hostSendsCopiedFiles(p) { c.remove(.fileClip) }
         if !viewerSendsCopiedFiles(p) { c.remove(.viewerFileClip) }
         if !p.audio { c.remove(.audioPCM); c.remove(.audioOpus) }
+        if !p.control { c.subtract([.gamepads, .pointerInput]) }
         // Bit 17 only for a granted kind this build implements (PROTOCOL.md §7.2 step 1).
         if effective(p).securityKeys.kinds & SecurityKeyPolicy.implementedKinds == 0 { c.remove(.securityKeys) }
         c.remove(.usb)  // no grant allows USB yet (PROTOCOL.md §8.6, `usbAllowed`)

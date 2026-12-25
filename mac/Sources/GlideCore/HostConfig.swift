@@ -41,16 +41,21 @@ public struct FileSettings: Codable, Equatable, Sendable {
     public var enabled: Bool?
     /// Accept files dropped on the viewer window.
     public var receive: Bool?
+    /// Paired computers may look through the folders here (PROTOCOL.md §15).
+    public var folders: Bool?
     public var downloadDir: String?
     public var maxTotalBytes: UInt64?
     public var maxFiles: Int?
 
-    public init(enabled: Bool? = nil, receive: Bool? = nil, downloadDir: String? = nil, maxTotalBytes: UInt64? = nil, maxFiles: Int? = nil) {
-        self.enabled = enabled; self.receive = receive; self.downloadDir = downloadDir
+    public init(enabled: Bool? = nil, receive: Bool? = nil, folders: Bool? = nil, downloadDir: String? = nil, maxTotalBytes: UInt64? = nil, maxFiles: Int? = nil) {
+        self.enabled = enabled; self.receive = receive; self.folders = folders; self.downloadDir = downloadDir
         self.maxTotalBytes = maxTotalBytes; self.maxFiles = maxFiles
     }
 
     public static let defaultDownloadDir = "~/Downloads/Glide"
+
+    /// On unless it was turned off, or file transfer was. The one place that says so.
+    public static func showsFolders(_ s: FileSettings?) -> Bool { (s?.enabled ?? true) && (s?.folders ?? true) }
 }
 
 /// host.json (`~/Library/Application Support/Glide`, or $GLIDE_HOST_CONFIG_DIR). Every key is

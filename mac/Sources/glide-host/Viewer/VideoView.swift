@@ -8,9 +8,19 @@ import GlideCore
 protocol VideoViewInput: AnyObject {
     /// Pointer moved: normalized over the drawn video (PROTOCOL.md §3).
     func pointerMoved(x: Float, y: Float)
+    /// A button is held and the pointer is at `p` (view points, y down), maybe outside the picture. True:
+    /// it was over another display's picture, and is dealt with (§13).
+    func pointerDragged(to p: NSPoint) -> Bool
+    /// The session has several windows and the keyboard is with one of them: the pointer goes from one
+    /// to the next without a click, and a click in another one counts at once.
+    var sharesPointer: Bool { get }
     /// Relative motion while `pointerLocked`, in counts of the mouse (y down).
     func pointerMovedBy(dx: Double, dy: Double)
     func mouseButton(_ button: UInt8, down: Bool)
+    /// The pen of a graphics tablet over the video, positioned as in `pointerMoved`. False: it counts as a mouse.
+    func pen(_ p: PenState, onControls: Bool) -> Bool
+    /// It left the tablet or the view.
+    func penLeft()
     func scrolled(dx: Double, dy: Double, precise: Bool)
     /// A click while the keyboard is released (⌃⌥⇧K): true if it took the keyboard back, and
     /// the click is not sent to the PC.
@@ -24,6 +34,8 @@ protocol VideoViewInput: AnyObject {
     /// Files are dragged over the video: whether they can be dropped.
     func filesDragged(count: Int) -> Bool
     func filesDropped(_ urls: [URL])
+    /// The same for files that the program they come from writes once it is asked.
+    func promisesDropped(_ from: [NSFilePromiseReceiver])
 }
 
 /// One cursor image from the host (CursorShape, PROTOCOL.md §3), kept so it can be rebuilt at
@@ -33,12 +45,12 @@ struct HostCursorShape {
     let bgra: Data
 }
 
-/// Shows decoded frames (AVSampleBufferDisplayLayer, letterboxed, aspect kept) and turns mouse
-/// events into normalized host coordinates. y grows downward (flipped).
+/// Shows decoded frames (AVSampleBufferDisplayLayer, on whole pixels: `PointerMath.videoRect`) and
+/// turns mouse events into normalized host coordinates. y grows downward (flipped).
 final class VideoView: NSView {
     weak var input: VideoViewInput?
     /// Encoded video size (pixels); zero until the first VideoConfig.
-    var videoSize = CGSize.zero { didSet { updateCursorImage() } }
+    var videoSize = CGSize.zero { didSet { placeVideo() } }
     /// Forward mouse events (connected and streaming).
     var active = false { didSet { updateCursorImage() } }
 
@@ -54,20 +66,12 @@ final class VideoView: NSView {
         return NSCursor(image: img, hotSpot: .zero)
     }()
 
-    private struct FormatKey: Equatable {
-        let width: Int
-        let height: Int
-        let pixelFormat: OSType
-    }
-
     private let sampleLayer: AVSampleBufferDisplayLayer = {
         let l = AVSampleBufferDisplayLayer()
         l.videoGravity = .resizeAspect
-        l.backgroundColor = NSColor.black.cgColor
         return l
     }()
     private let formatLock = NSLock()
-    private var cachedFormatKey: FormatKey?
     private var cachedFormat: CMVideoFormatDescription?
     private var streamHasFrame = false
     private var lastFrame: CVPixelBuffer?
@@ -79,48 +83,58 @@ final class VideoView: NSView {
     private var dimmed = false
     /// Frames don't lift the scrim (`setDimmed(_:hold:)`).
     private var holdDim = false
-    /// Darkens a kept frame behind the session's status card (a sublayer: drawn over the video).
+    /// Darkens a kept frame behind the session's status card (above the video).
     private let scrim: CALayer = {
         let l = CALayer()
         l.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
         l.opacity = 0
-        l.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         return l
     }()
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { input?.sharesPointer ?? false }
 
     var displayLayer: AVSampleBufferDisplayLayer { sampleLayer }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        registerForDraggedTypes([.fileURL])
+        registerForDraggedTypes([.fileURL] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
         wantsLayer = true
         layerContentsRedrawPolicy = .never
-        scrim.frame = sampleLayer.bounds
-        sampleLayer.addSublayer(scrim)
+        layer?.addSublayer(sampleLayer)
+        layer?.addSublayer(scrim)
+        placeVideo()
         NotificationCenter.default.addObserver(self, selector: #selector(layerFailed), name: .AVSampleBufferDisplayLayerFailedToDecode, object: sampleLayer)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    override func makeBackingLayer() -> CALayer { sampleLayer }
+    override func makeBackingLayer() -> CALayer {
+        let l = CALayer()
+        l.backgroundColor = NSColor.black.cgColor
+        return l
+    }
+
+    /// The video on its pixels in the view as it is now, and the pointer drawn to match.
+    private func placeVideo() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        sampleLayer.frame = videoRect
+        scrim.frame = bounds
+        CATransaction.commit()
+        updateCursorImage()
+    }
 
     // MARK: Video
 
-    /// The cached format description for `pb` (call with `formatLock` held).
+    /// The format description for `pb`, kept while it fits (call with `formatLock` held). Its size
+    /// and kind aren't enough: a sample with a description that differs in any tag isn't made at all.
     private func formatDescription(for pb: CVPixelBuffer) -> CMVideoFormatDescription? {
-        let key = FormatKey(width: CVPixelBufferGetWidth(pb),
-                            height: CVPixelBufferGetHeight(pb),
-                            pixelFormat: CVPixelBufferGetPixelFormatType(pb))
-        if cachedFormatKey == key, let fd = cachedFormat { return fd }
+        if let fd = cachedFormat, CMVideoFormatDescriptionMatchesImageBuffer(fd, imageBuffer: pb) { return fd }
         var fd: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fd) == noErr,
-              let fd else { return nil }
-        cachedFormatKey = key
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &fd) == noErr else { return nil }
         cachedFormat = fd
         return fd
     }
@@ -128,7 +142,6 @@ final class VideoView: NSView {
     /// Resets per-stream format cache / first-frame state before a new connection starts.
     func beginStream() {
         formatLock.lock()
-        cachedFormatKey = nil
         cachedFormat = nil
         streamHasFrame = false
         formatLock.unlock()
@@ -237,14 +250,14 @@ final class VideoView: NSView {
     }
 
     /// The rectangle the video occupies (view points).
-    var videoRect: CGRect { PointerMath.fitRect(content: videoSize, in: bounds) }
+    var videoRect: CGRect { PointerMath.videoRect(content: videoSize, in: bounds, scale: window?.backingScaleFactor ?? 2).rect }
 
     // MARK: Mouse
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for t in trackingAreas { removeTrackingArea(t) }
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect, .cursorUpdate, .mouseEnteredAndExited],
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .activeInActiveApp, .inVisibleRect, .cursorUpdate, .mouseEnteredAndExited],
                                        owner: self, userInfo: nil))
     }
 
@@ -269,7 +282,74 @@ final class VideoView: NSView {
         }
     }
 
-    private func pointer(_ e: NSEvent) {
+    // MARK: Pen (§3.10)
+
+    /// The pen that is near has its other end down.
+    private var penIsEraser = false
+    private var proximity: Any?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            if let proximity { NSEvent.removeMonitor(proximity) }
+            proximity = nil
+        } else if proximity == nil {
+            proximity = NSEvent.addLocalMonitorForEvents(matching: .tabletProximity) { [weak self] e in
+                guard let self else { return e }
+                self.penIsEraser = e.isEnteringProximity && e.pointingDeviceType == .eraser
+                // Every point of a line that is drawn, not only the last ones.
+                NSEvent.isMouseCoalescingEnabled = !e.isEnteringProximity && !self.pointerLocked
+                if !e.isEnteringProximity { self.input?.penLeft() }
+                return e
+            }
+        }
+    }
+
+    static func penState(_ e: NSEvent, touches: Bool, eraser: Bool, x: Float, y: Float) -> PenState {
+        var s = PenState(flags: touches ? [.inRange, .touches] : .inRange, x: x, y: y)
+        if e.buttonMask.contains(.penLowerSide) { s.flags.insert(.barrel) }
+        if e.buttonMask.contains(.penUpperSide) { s.flags.insert(.barrel2) }
+        if eraser { s.flags.insert(.eraser) }
+        if touches {
+            // `pressure` has only 256 steps; the pen's own number has all of them.
+            let fine = Float(e.cgEvent?.getDoubleValueField(.tabletEventPointPressure) ?? 0)
+            s.pressure = max(PadState.part(fine > 0 ? fine : e.pressure), 1)
+        }
+        // Up is positive here.
+        s.tiltX = PenState.degrees(e.tilt.x)
+        s.tiltY = PenState.degrees(-e.tilt.y)
+        // 0 is also what a pen without it says.
+        if e.rotation != 0 { s.rotation = UInt16((e.rotation.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360)) }
+        return s
+    }
+
+    /// The driver of a tablet sends mouse events that also say what the pen does. False: this one is a mouse's.
+    private func pen(_ e: NSEvent, touches: Bool) -> Bool {
+        guard active, !pointerLocked, videoSize.width > 0, e.subtype == .tabletPoint else { return false }
+        let p = convert(e.locationInWindow, from: nil), dragging = NSEvent.pressedMouseButtons != 0
+        // Lifted beside the window it still ends here.
+        guard dragging || touches || e.type == .leftMouseUp || isUnderPointer else {
+            input?.penLeft()
+            return false
+        }
+        let onControls = input?.pointerSeen(at: p, dragging: dragging) ?? false
+        let n = PointerMath.normalize(p, in: videoRect, scale: window?.backingScaleFactor ?? 2)
+        let s = Self.penState(e, touches: touches, eraser: penIsEraser, x: n.x, y: n.y)
+        defer { if !touches, !bounds.contains(p) { input?.penLeft() } }
+        return input?.pen(s, onControls: onControls && !dragging) ?? false
+    }
+
+    /// This window shows the other computer's pointer and moves it.
+    private var takesPointer: Bool { window?.isKeyWindow == true || input?.sharesPointer == true }
+
+    /// A key window hears of the pointer wherever it is; with several, it belongs to the one under it.
+    private var isUnderPointer: Bool {
+        guard input?.sharesPointer == true, let window else { return true }
+        return NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) == window.windowNumber
+    }
+
+    /// `releasing`: a button goes up, which ends a drag where the pointer is.
+    private func pointer(_ e: NSEvent, releasing: Bool = false) {
         if pointerLocked {
             guard active else { return }
             // Without this Mac's acceleration: the PC applies its own. Events without that
@@ -282,10 +362,21 @@ final class VideoView: NSView {
         let p = convert(e.locationInWindow, from: nil)
         // A drag that began on the picture goes on over the controls.
         let dragging = NSEvent.pressedMouseButtons != 0
+        guard dragging || releasing || takesPointer && isUnderPointer else { return }
         let onControls = input?.pointerSeen(at: p, dragging: dragging) ?? false
         guard active, videoSize.width > 0, dragging || !onControls else { return }
+        if dragging || releasing, input?.pointerDragged(to: p) == true { return }
         let n = PointerMath.normalize(p, in: videoRect, scale: window?.backingScaleFactor ?? 2)
         input?.pointerMoved(x: n.x, y: n.y)
+    }
+
+    /// Pressed here and not released yet.
+    private var heldButtons: Set<UInt8> = []
+
+    /// The picture goes away: whether a button was held on it. Its release won't come through here.
+    func forgetHeldButtons() -> Bool {
+        defer { heldButtons = [] }
+        return !heldButtons.isEmpty
     }
 
     private func button(_ e: NSEvent, _ b: UInt8, _ down: Bool) {
@@ -298,7 +389,11 @@ final class VideoView: NSView {
             captureClickButton = nil
             return
         }
-        pointer(e)
+        if b == 0, pen(e, touches: down) { return }
+        // The driver made a click of a barrel button. While the pen counts as near, it would pull the pointer back.
+        if b != 0, e.subtype == .tabletPoint { input?.penLeft() }
+        pointer(e, releasing: !down)
+        if down { heldButtons.insert(b) } else { heldButtons.remove(b) }
         input?.mouseButton(b, down: down)
     }
 
@@ -308,22 +403,37 @@ final class VideoView: NSView {
         (s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
     }
 
+    /// Files that aren't on the disk: a mail, its attachments, pictures in Photos or on a web page.
+    private static func promises(_ s: NSDraggingInfo) -> [NSFilePromiseReceiver] {
+        (s.draggingPasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self]) as? [NSFilePromiseReceiver]) ?? []
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let n = Self.files(sender).count
+        let there = Self.files(sender).count
+        let n = there > 0 ? there : Self.promises(sender).count
         dropAllowed = n > 0 && sender.draggingSourceOperationMask.contains(.copy) && input?.filesDragged(count: n) == true
         return dropAllowed ? .copy : []
     }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dropAllowed ? .copy : [] }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard dropAllowed else { return false }
         let urls = Self.files(sender)
-        guard dropAllowed, !urls.isEmpty else { return false }
-        input?.filesDropped(urls)
-        return true
+        if !urls.isEmpty {
+            input?.filesDropped(urls)
+            return true
+        }
+        let promises = Self.promises(sender)
+        input?.promisesDropped(promises)
+        return !promises.isEmpty
     }
 
-    override func mouseMoved(with e: NSEvent) { pointer(e) }
-    override func mouseExited(with e: NSEvent) { _ = input?.pointerSeen(at: nil, dragging: NSEvent.pressedMouseButtons != 0) }
-    override func mouseDragged(with e: NSEvent) { pointer(e) }
+    override func mouseMoved(with e: NSEvent) { if !pen(e, touches: false) { pointer(e) } }
+    override func mouseExited(with e: NSEvent) {
+        let dragging = NSEvent.pressedMouseButtons != 0
+        _ = input?.pointerSeen(at: nil, dragging: dragging)
+        if !dragging { input?.penLeft() }
+    }
+    override func mouseDragged(with e: NSEvent) { if !pen(e, touches: true) { pointer(e) } }
     override func rightMouseDragged(with e: NSEvent) { pointer(e) }
     override func otherMouseDragged(with e: NSEvent) { pointer(e) }
     override func mouseDown(with e: NSEvent) { if active { button(e, 0, true) } else { super.mouseDown(with: e) } }
@@ -370,16 +480,12 @@ final class VideoView: NSView {
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        updateCursorImage()
+        placeVideo()
     }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        scrim.frame = sampleLayer.bounds
-        CATransaction.commit()
-        updateCursorImage()
+        placeVideo()
     }
 
     /// Points per host pixel: the video is drawn at `videoRect` (points) for `videoSize` pixels.
@@ -399,9 +505,9 @@ final class VideoView: NSView {
         }
         cursor = c
         window?.invalidateCursorRects(for: self)
-        if let w = window, w.isKeyWindow {
+        if let w = window, takesPointer {
             let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
-            if bounds.contains(p), input?.isOverControls(p) != true { c.set() }
+            if bounds.contains(p), isUnderPointer, input?.isOverControls(p) != true { c.set() }
         }
     }
 
@@ -410,6 +516,7 @@ final class VideoView: NSView {
     }
 
     override func cursorUpdate(with event: NSEvent) {
+        guard takesPointer else { return super.cursorUpdate(with: event) }
         if input?.isOverControls(convert(event.locationInWindow, from: nil)) == true { NSCursor.arrow.set() } else { cursor.set() }
     }
 

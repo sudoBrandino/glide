@@ -6,7 +6,7 @@ import GlideCore
 import VideoToolbox
 
 /// `glide-host --encode-bench [SECONDS] --matrix [--sizes 3840x2160,2560x1440,1920x1080]
-/// [--fps 60,120] [--inflight 1,2] [--ll off,on] [--sparse-hz N] [--json PATH]`
+/// [--fps 60,120] [--inflight 1,2] [--ll off,on] [--sparse-hz N] [--json PATH] [--h264 [--processor] [--profile high,main,baseline]]`
 ///
 /// Offline capture -> encode latency for docs/LATENCY.md, per capture size. A timer stands in for
 /// ScreenCaptureKit: it delivers a new frame every 1/fps (full-screen text scrolling, the worst
@@ -36,6 +36,8 @@ func runLatencyMatrix(seconds: Double, args: [String]) -> Never {
     let jsonPath = list("--json", []).first
     // `--chroma 444`: the sharp-mode base layer (BGRA from SCK, 4:4:4 HEVC, LL RC never applies).
     let chroma: Chroma = list("--chroma", ["420"]).first == "444" ? .yuv444 : .yuv420
+    let codec: Codec = args.contains("--h264") ? .h264 : .hevc, onProcessor = args.contains("--processor")
+    let profiles: [String?] = list("--profile", []).map { "H264_\($0.capitalized)_AutoLevel" }
 
     // One tall 4K "desktop" page of text (BGRA), scrolled through.
     let srcW = 3840, srcH = 2160, pageH = srcH * 2
@@ -84,9 +86,9 @@ func runLatencyMatrix(seconds: Double, args: [String]) -> Never {
     }
     /// Captures arrive every 1/`captureHz` s (on a timer, like SCK's minimumFrameInterval); the
     /// encoder runs at the nominal `fps` (ExpectedFrameRate, PTS spacing, auto bitrate).
-    func run(frames: [CVPixelBuffer], w: Int, h: Int, fps: Int, captureHz: Int, inflight: Int, ll: Bool) -> Run {
+    func run(frames: [CVPixelBuffer], w: Int, h: Int, fps: Int, captureHz: Int, inflight: Int, ll: Bool, profile: String? = nil) -> Run {
         let bps = min(Int(Double(w * h * fps) * (chroma == .yuv444 ? 0.25 : 0.2)), 250_000_000)
-        let enc = try! VideoEncoder(.init(width: w, height: h, codec: .hevc, chroma: chroma, fps: fps, bitrate: bps, lowLatencyRC: ll))
+        let enc = try! VideoEncoder(.init(width: w, height: h, codec: codec, chroma: chroma, fps: fps, bitrate: bps, lowLatencyRC: ll, onProcessor: onProcessor, profile: profile))
         let q = DispatchQueue(label: "bench.pipe", qos: .userInteractive)
         var r = Run()
         var latest: (pb: CVPixelBuffer, us: UInt64)?
@@ -154,27 +156,30 @@ func runLatencyMatrix(seconds: Double, args: [String]) -> Never {
     func pct(_ a: [Double], _ p: Double) -> Double { let s = a.sorted(); return s.isEmpty ? .nan : s[min(s.count - 1, Int(Double(s.count) * p))] }
 
     var rows: [[String: Any]] = []
-    print("latency matrix: HEVC \(chroma == .yuv444 ? "4:4:4 (sharp mode)" : "4:2:0 (fast mode)"), auto bitrate (\(chroma == .yuv444 ? "0.25" : "0.2") bit/px), full-screen text scroll, \(seconds)s per run after 0.5s warm-up")
+    print("latency matrix: \(codec)\(onProcessor ? " on the processor" : "") \(chroma == .yuv444 ? "4:4:4 (sharp mode)" : "4:2:0 (fast mode)"), auto bitrate (\(chroma == .yuv444 ? "0.25" : "0.2") bit/px), full-screen text scroll, \(seconds)s per run after 0.5s warm-up")
     print("| Capture | fps | in-flight | LL RC | encode p50 / p95 ms | capture→encoded p50 / p95 ms | achieved fps | skipped | KB/frame | order |")
     print("|---|---|---|---|---|---|---|---|---|---|")
     for (w, h) in sizes {
         let frames = ring(w: w, h: h, count: 24, step: 9)
+        for profile in profiles.isEmpty ? [nil] : profiles {
+        if let profile { print("\(profile):") }
         for fps in fpsList {
             for inflight in inflights {
                 for ll in lls {
-                    let r = run(frames: frames, w: w, h: h, fps: fps, captureHz: fps, inflight: inflight, ll: ll)
+                    let r = run(frames: frames, w: w, h: h, fps: fps, captureHz: fps, inflight: inflight, ll: ll, profile: profile)
                     let fpsOut = Double(r.encoded) / r.seconds
                     print(String(format: "| %dx%d | %d | %d | %@ | %.1f / %.1f | %.1f / %.1f | %.1f | %d of %d | %.0f | %@ |",
                                  w, h, fps, inflight, ll ? "on" : "off", pct(r.encodeMs, 0.5), pct(r.encodeMs, 0.95),
                                  pct(r.latencyMs, 0.5), pct(r.latencyMs, 0.95), fpsOut, r.skipped, r.captured,
                                  Double(r.bytes) / Double(max(1, r.encoded)) / 1024, r.outOfOrder == 0 ? "ok" : "\(r.outOfOrder) late" as NSString))
-                    rows.append(["scenario": "scroll", "chroma": chroma == .yuv444 ? "444" : "420", "w": w, "h": h, "fps": fps, "inflight": inflight, "ll": ll,
+                    rows.append(["scenario": "scroll", "profile": profile ?? "", "chroma": chroma == .yuv444 ? "444" : "420", "w": w, "h": h, "fps": fps, "inflight": inflight, "ll": ll,
                                  "encode_p50": pct(r.encodeMs, 0.5), "encode_p95": pct(r.encodeMs, 0.95),
                                  "latency_p50": pct(r.latencyMs, 0.5), "latency_p95": pct(r.latencyMs, 0.95),
                                  "fps_out": fpsOut, "skipped": r.skipped, "captured": r.captured, "out_of_order": r.outOfOrder,
                                  "kb_per_frame": Double(r.bytes) / Double(max(1, r.encoded)) / 1024, "failed": r.failed])
                 }
             }
+        }
         }
     }
     // Interactive use: isolated changes (typing) at `sparseHz`, encoder nominally at 60 fps.

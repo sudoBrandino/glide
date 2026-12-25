@@ -77,7 +77,8 @@ struct Program {
 
 pub struct Front {
     broker: Broker<List>,
-    list: List,
+    /// None: it can't be read. Then nobody is allowed, and nobody may take that for an empty list.
+    list: Option<List>,
     programs: BTreeMap<Pipe, Program>,
     /// The number of the latest `Viewer` message for each session. The service's answers carry it.
     watches: BTreeMap<Session, u32>,
@@ -97,9 +98,9 @@ pub struct Front {
 }
 
 impl Front {
-    pub fn new(identity: StaticSecret, list: List, places: usize) -> Front {
-        let places = (0..places).map(|_| Place::Free).collect();
-        Front { broker: Broker::new(identity, list.clone()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), at_the_screen: None, places, numbers: 0, next_picture: BTreeMap::new(), whole: BTreeMap::new(), encoding: BTreeSet::new(), window: None }
+    pub fn new(identity: StaticSecret, list: impl Into<Option<List>>, places: usize) -> Front {
+        let (list, places) = (list.into(), (0..places).map(|_| Place::Free).collect());
+        Front { broker: Broker::new(identity, list.clone().unwrap_or_default()), list, programs: BTreeMap::new(), watches: BTreeMap::new(), signed_in: BTreeMap::new(), at_the_screen: None, places, numbers: 0, next_picture: BTreeMap::new(), whole: BTreeMap::new(), encoding: BTreeSet::new(), window: None }
     }
 
     /// A program connected at this place. Session and account come from its token. False: it doesn't belong
@@ -142,12 +143,13 @@ impl Front {
             (Use::Carry, Ask::Data(d)) => self.broker.data(Conn(pipe), &d, now),
             (Use::New, Ask::Carry) => {
                 p.used_for = Use::Carry;
+                acts.push(Act::Write(pipe, Answer::Carrying.encode()));
                 self.broker.open(Conn(pipe), p.session, &p.account, now);
             }
             (Use::New, Ask::Status) => {
-                let viewers = self.list.of(&p.account).cloned().collect();
                 let window = self.window == Some(p.session);
-                self.end(pipe, Answer::List { window, viewers }, acts);
+                let answer = self.list.as_ref().map_or(Answer::Refused, |l| Answer::List { window, viewers: l.of(&p.account).cloned().collect() });
+                self.end(pipe, answer, acts);
             }
             (Use::New, ask @ (Ask::Remove(_) | Ask::RemoveAll)) => {
                 // An all-zero key means "all" on pipe B; nobody has it.
@@ -326,10 +328,10 @@ impl Front {
     }
 
     /// The list was read again. One that can't be read is an empty one.
-    pub fn list(&mut self, list: List, now: Instant) -> Vec<Act> {
+    pub fn list(&mut self, list: impl Into<Option<List>>, now: Instant) -> Vec<Act> {
         let mut acts = vec![];
-        self.list = list.clone();
-        *self.broker.allowed_mut() = list;
+        self.list = list.into();
+        *self.broker.allowed_mut() = self.list.clone().unwrap_or_default();
         self.broker.recheck(now);
         self.pass_on(&mut acts);
         acts

@@ -146,6 +146,8 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
     public var name: String
     /// When it was paired (ISO 8601 UTC).
     public var paired: String
+    /// The link of the server through which it can be reached from anywhere, as it said itself.
+    public var away: String?
     /// Its names on the local network, for when its address changes (`FindAgain`).
     public var networkNames: [String]?
     /// Where it was found the last time when the saved address wasn't its own: tried first.
@@ -153,7 +155,7 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
 
     public init(key: String, name: String, paired: String) { self.key = key; self.name = CloudText.deviceName(name); self.paired = paired }
 
-    enum CodingKeys: String, CodingKey { case key, name, paired, networkNames, foundAt }
+    enum CodingKeys: String, CodingKey { case key, name, paired, networkNames, foundAt, away }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -161,6 +163,7 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
         // Versions up to 0.9.5 saved it as it came.
         name = CloudText.deviceName(try c.decodeIfPresent(String.self, forKey: .name) ?? "")
         paired = try c.decodeIfPresent(String.self, forKey: .paired) ?? ""
+        away = try c.decodeIfPresent(String.self, forKey: .away)
         networkNames = try c.decodeIfPresent([String].self, forKey: .networkNames)
         foundAt = try c.decodeIfPresent(String.self, forKey: .foundAt)
     }
@@ -200,22 +203,27 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     /// Take the video over UDP where a direct path works (PROTOCOL.md §9; default on). For
     /// troubleshooting, like `GLIDE_UDP=0`: the video falls back to TCP on its own.
     public var udpVideo: Bool
+    /// This Mac's game controllers work on the computers it controls (PROTOCOL.md §11; default on).
+    public var controllers: Bool
     /// The display last chosen on a computer with several. Keyed by `ViewerTarget.pinKey`.
     public var lastDisplays: [String: DisplayIdentity]
+    /// Computers shown with every display at once (PROTOCOL.md §13). The same keys; absent = one display.
+    public var allDisplays: [String: Bool]
 
     public init(connections: [SavedConnection] = [], pinnedHosts: [String: PinnedHostEntry] = [:], remapModifiers: Bool = true,
                 startFullScreen: Bool = false, preferTailscale: Bool = true, streamResolution: StreamResolution = .display,
                 maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false, muteSound: Bool = false,
                 clipboard: Bool = true, clipboardSecrets: Bool = false, files: Bool = true, udpVideo: Bool = true,
-                lastDisplays: [String: DisplayIdentity] = [:]) {
+                controllers: Bool = true,
+                lastDisplays: [String: DisplayIdentity] = [:], allDisplays: [String: Bool] = [:]) {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
         self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
         self.streamResolution = streamResolution; self.maxFrameRate = maxFrameRate; self.pinConnectionBar = pinConnectionBar
-        self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.files = files; self.udpVideo = udpVideo; self.lastDisplays = lastDisplays
+        self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.files = files; self.udpVideo = udpVideo; self.controllers = controllers; self.lastDisplays = lastDisplays; self.allDisplays = allDisplays
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, lastDisplays
+        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, controllers, lastDisplays, allDisplays
     }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
@@ -236,11 +244,13 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         clipboardSecrets = try c.decodeIfPresent(Bool.self, forKey: .clipboardSecrets) ?? false
         files = try c.decodeIfPresent(Bool.self, forKey: .files) ?? true
         udpVideo = try c.decodeIfPresent(Bool.self, forKey: .udpVideo) ?? true
+        controllers = try c.decodeIfPresent(Bool.self, forKey: .controllers) ?? true
         lastDisplays = (try c.decodeIfPresent([String: DisplayIdentity].self, forKey: .lastDisplays) ?? [:]).mapValues {
             var d = $0
             d.name = CloudText.deviceName(d.name)
             return d
         }
+        allDisplays = try c.decodeIfPresent([String: Bool].self, forKey: .allDisplays) ?? [:]
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -258,7 +268,9 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         try c.encode(clipboardSecrets, forKey: .clipboardSecrets)
         try c.encode(files, forKey: .files)
         try c.encode(udpVideo, forKey: .udpVideo)
+        try c.encode(controllers, forKey: .controllers)
         try c.encode(lastDisplays, forKey: .lastDisplays)
+        try c.encode(allDisplays, forKey: .allDisplays)
     }
 
     public static func timestamp(_ d: Date) -> String { ISO8601DateFormatter().string(from: d) }
@@ -278,6 +290,15 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         pinnedHosts[t.pinKey] = p
     }
 
+    /// Where the computer `t` with this key can be reached from anywhere (nil = nowhere). True if that is new.
+    @discardableResult
+    public mutating func setAway(_ t: ViewerTarget, key: Data, _ link: String?) -> Bool {
+        guard var p = pinnedHosts[t.pinKey], p.keyData == key, p.away != link else { return false }
+        p.away = link
+        pinnedHosts[t.pinKey] = p
+        return true
+    }
+
     /// Keeps where the computer pinned for `t` can be found (`FindAgain`). Only for `key`. `dns`: what the
     /// network calls it; nil: not known (yet), what was known stays.
     public mutating func rememberPlace(_ t: ViewerTarget, key: Data, hostName: String, dns: String?, peer: String?) {
@@ -293,6 +314,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     @discardableResult
     public mutating func forget(_ t: ViewerTarget) -> Bool {
         lastDisplays[t.pinKey] = nil
+        allDisplays[t.pinKey] = nil
         return pinnedHosts.removeValue(forKey: t.pinKey) != nil
     }
 
@@ -301,9 +323,10 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     @discardableResult
     public mutating func forgetRemovedDisplays() -> Bool {
         let known = Set(pinnedHosts.keys).union(connections.compactMap { $0.target?.pinKey })
-        let kept = lastDisplays.filter { known.contains($0.key) }
-        defer { lastDisplays = kept }
-        return kept.count != lastDisplays.count
+        let before = lastDisplays.count + allDisplays.count
+        lastDisplays = lastDisplays.filter { known.contains($0.key) }
+        allDisplays = allDisplays.filter { known.contains($0.key) }
+        return lastDisplays.count + allDisplays.count != before
     }
 
     /// The saved connection with this name (case-insensitive).

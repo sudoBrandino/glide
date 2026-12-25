@@ -12,6 +12,10 @@ import Testing
         private let lock = NSLock()
         private var messages: [FileMessage] = []
         func add(_ m: FileMessage) { lock.withLock { messages.append(m) } }
+        /// The number of the offer that was sent. (All sessions of this process count together.)
+        var offered: UInt32? {
+            lock.withLock { messages.compactMap { if case let .offer(id, _, _) = $0 { return id }; return nil }.last }
+        }
         func wait(_ what: String, _ f: ([FileMessage]) -> Bool) {
             for _ in 0..<2000 { if f(lock.withLock { messages }) { return }; usleep(5_000) }
             Issue.record("never sent: \(what)")
@@ -65,14 +69,14 @@ import Testing
             sent.wait("declined") { $0.contains { if case let .answer(3, status, _) = $0 { return status != 0 }; return false } }
 
             // To the viewer: saved there, with a link left out; then one that isn't there.
-            let id = FileMessage.hostIdBit | 1
             files.send([file, link])
-            sent.wait("offer") { $0.contains { if case .offer(id, _, _) = $0 { return true }; return false } }
+            sent.wait("offer") { $0.contains { if case .offer = $0 { return true }; return false } }
+            let id = try #require(sent.offered)
             files.handle(.answer(id: id, status: FileStatus.ok, detail: ""))
             sent.wait("contents") { $0.contains { if case .end(id, _, _) = $0 { return true }; return false } }
             files.handle(.done(id: id, files: 1))
             files.send([dir.appendingPathComponent("\(word)-gone")])
-            files.engine.queue.sync {}
+            while files.engine.busy { usleep(1_000) }
 
             // Copied, pasted there, and then changed.
             let copied = try #require(files.copied)

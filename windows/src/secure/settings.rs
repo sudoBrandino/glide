@@ -1,0 +1,120 @@
+//! What Settings → This computer says about administrator prompts and the lock screen. `win::settings` asks, `ui::settings`
+//! draws, and `win::secure_screens` of the app is between them.
+
+use super::broker::{Key, Permissions};
+use super::store::{hex, unhex, Entry};
+use crate::ui::settings::{Allowed, Secure};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    /// Glide wasn't installed for all users, so there are no services.
+    NotInstalled,
+    /// Whoever manages the PC doesn't allow it.
+    Policy,
+    /// The services are off. Nobody can use anything then, but the list can have old entries, which only administrators can
+    /// read.
+    Off,
+    /// Who is allowed for this account, and whether a set-up window is open now.
+    On { set_up: bool, viewers: Vec<Entry> },
+}
+
+/// How the set-up window ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Allowed,
+    NotAllowed,
+    /// There is another one, of this account or of another.
+    Busy,
+    /// Windows didn't start it, because the person said no.
+    Refused,
+    /// Nobody was allowed, and this service doesn't stop.
+    Runs(&'static str),
+    Failed,
+}
+
+/// None: there is nothing to show. `open`: Windows' question or the set-up window that these settings opened.
+pub fn shown(state: &Result<State, String>, open: bool) -> Option<Secure> {
+    let (viewers, set_up, head, note, can) = match state {
+        Ok(State::NotInstalled) => return None,
+        Ok(State::Policy) => (&[][..], false, "Turned off", "Your organization has turned this off.", false),
+        Ok(State::Off) => (&[][..], false, "Turned off", ABOUT, true),
+        Ok(State::On { set_up, viewers }) => (&viewers[..], *set_up, if viewers.is_empty() { "No computer is allowed yet" } else { "Allow another computer" }, ABOUT, true),
+        // Set-up starts services that have stopped, and then it can be right again.
+        Err(_) => (&[][..], false, "Not available right now", "Glide can\u{2019}t see at the moment who is allowed. Restart this PC if that doesn\u{2019}t change.", true),
+    };
+    let open = open || set_up;
+    Some(Secure {
+        allowed: viewers.iter().map(|e| Allowed { key: hex(&e.viewer), name: e.name.clone(), may: may(e.may).into() }).collect(),
+        head: head.into(),
+        note: if open { "The set-up window is open." } else { note }.into(),
+        can_set_up: can && !open,
+    })
+}
+
+const ABOUT: &str = "It can then use this PC\u{2019}s lock screen or answer its administrator prompts. You allow it here at the PC, and Windows asks for an administrator.";
+
+fn may(p: Permissions) -> &'static str {
+    match (p.lock, p.prompts) {
+        (true, true) => "Lock screen and administrator prompts",
+        (true, false) => "Lock screen",
+        (false, true) => "Administrator prompts",
+        (false, false) => "Nothing",
+    }
+}
+
+/// What to say when it is over, and whether that is a problem. None: the person knows.
+pub fn said(end: End) -> Option<(String, bool)> {
+    let text = match end {
+        End::Allowed | End::NotAllowed | End::Refused => return None,
+        End::Busy => "Set-up is open already, maybe for another account on this PC.".into(),
+        End::Runs(service) => format!("No computer was allowed, but the Windows service {service} is still running. Restart this PC to stop it."),
+        End::Failed => "Set-up couldn\u{2019}t be opened. Try again, or restart this PC.".into(),
+    };
+    Some((text, true))
+}
+
+/// The key of a row, as `shown` gave it.
+pub fn key(row: &str) -> Option<Key> {
+    unhex(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::store::tests::{entry, KIM};
+    use super::*;
+
+    #[test]
+    fn what_the_page_shows() {
+        assert_eq!(shown(&Ok(State::NotInstalled), false), None);
+        let p = shown(&Ok(State::Policy), false).unwrap();
+        assert!(!p.can_set_up && p.note.contains("organization"));
+        // Nobody may think that the list is empty when nobody can read it.
+        let p = shown(&Ok(State::Off), false).unwrap();
+        assert_eq!((p.can_set_up, p.head.as_str()), (true, "Turned off"));
+        assert_eq!(shown(&Ok(State::On { set_up: false, viewers: vec![] }), false).unwrap().head, "No computer is allowed yet");
+        let p = shown(&Err("no".into()), false).unwrap();
+        assert!(p.head == "Not available right now" && p.can_set_up && p.allowed.is_empty());
+        let on = |set_up| Ok(State::On { set_up, viewers: vec![Entry { name: "Studio Mac".into(), ..entry(3, KIM) }] });
+        let p = shown(&on(false), false).unwrap();
+        assert_eq!((p.allowed[0].name.as_str(), key(&p.allowed[0].key)), ("Studio Mac", Some(entry(3, KIM).viewer)));
+        assert!(p.can_set_up);
+        // One at a time, whoever opened it.
+        for p in [shown(&on(true), false), shown(&on(false), true), shown(&Ok(State::Off), true)] {
+            assert!(!p.unwrap().can_set_up);
+        }
+        assert_eq!(key("somebody"), None);
+    }
+
+    #[test]
+    fn a_service_that_still_runs_is_named() {
+        let (text, problem) = said(End::Runs("GlideSecure")).unwrap();
+        assert!(problem && text.contains("GlideSecure ") && text.contains("Restart this PC"));
+        assert_eq!([End::Allowed, End::NotAllowed, End::Refused].map(said), [None, None, None]);
+    }
+
+    #[test]
+    fn every_permission_has_its_words() {
+        let all = [(true, true), (true, false), (false, true), (false, false)].map(|(lock, prompts)| may(Permissions { prompts, lock }));
+        assert!(all.iter().enumerate().all(|(n, a)| !all[..n].contains(a)));
+    }
+}

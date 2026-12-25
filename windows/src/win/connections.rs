@@ -104,12 +104,17 @@ static SHARING: Mutex<(&str, Tone)> = Mutex::new(("", Tone::Idle));
 
 /// The agent's state changed: only that line does.
 pub(super) fn update_sharing(v: &super::glide_app::View) {
+    let news = super::this_computer::anywhere(v).filter(|a| a.unseen);
     let now = match (&v.status, v.allow) {
+        // Until somebody has read it there.
+        _ if news.as_ref().is_some_and(|a| a.server.is_none()) => ("No longer reachable from anywhere: read more", Tone::Attention),
+        _ if news.is_some() => ("Reachable from anywhere: read more", Tone::Attention),
         _ if v.firewall.is_some() => ("Windows Firewall needs attention", Tone::Attention),
         (_, false) => ("This PC can’t be controlled", Tone::Idle),
         (None, true) if v.agent_note.as_deref() == Some("Starting…") => ("Getting this PC ready…", Tone::Idle),
         (None, true) => ("Controlling this PC doesn’t work", Tone::Attention),
         (Some(s), true) if s.cloud_session.is_some() => ("This PC is being controlled", Tone::Good),
+        (Some(s), true) if !s.files_open.is_empty() => ("This PC’s files are open on another computer", Tone::Good),
         (Some(s), true) if s.pairing_left.is_some() => ("A new device can pair now", Tone::Good),
         (Some(s), true) if !s.lan_allowed => ("Managed by your organization", Tone::Idle),
         (Some(s), true) if s.listening.is_empty() => ("This PC can’t be reached yet", Tone::Attention),
@@ -146,7 +151,7 @@ pub fn switch_to(hwnd: HWND, id: &str) {
     match res {
         Ok(true) => restart(hwnd),
         // Already running this target: connect if it is waiting (opened without connecting).
-        Ok(false) => super::app::connect_now(hwnd),
+        Ok(false) => super::app::connect_now(),
         Err(e) => error_box(Some(hwnd), &e),
     }
 }
@@ -165,9 +170,7 @@ pub(super) fn restart(hwnd: HWND) {
         None => Vec::new(),
     };
     match super::setup::spawn_args(&super::setup::current_exe(), &args) {
-        Ok(()) => unsafe {
-            let _ = DestroyWindow(hwnd);
-        },
+        Ok(()) => super::app::end_session(),
         Err(e) => error_box(Some(hwnd), &e),
     }
 }

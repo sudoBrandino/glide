@@ -18,7 +18,7 @@ use super::inject::Injector;
 use crate::host::auth::Authed;
 use crate::host::input::PxRect;
 use crate::host::screen::Screen;
-use crate::host::session::{EncodeParams, EncodedFrame, Fault, OutputInfo, Pipeline, Platform, SessionOpts};
+use crate::host::session::{Capture, EncodeParams, EncodedFrame, Fault, More, OutputInfo, Pipeline, Platform, SessionOpts};
 use crate::host::video::EncoderFailures;
 use crate::net::Sender;
 use crate::protocol::{Codec, HostType, MacDisplay};
@@ -60,6 +60,15 @@ pub fn run(a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
     crate::host::session::run(&Windows::new(), a, opts, stop);
 }
 
+/// A connection that is only for files.
+pub fn run_files(a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
+    // SAFETY: no arguments that could be wrong. An error means that it is done already.
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    crate::host::session::run_files(&Windows::new(), a, opts, stop);
+}
+
 /// One session on this PC.
 struct Windows {
     pointer: Arc<CursorShared>,
@@ -90,6 +99,10 @@ impl Platform for Windows {
         Some(self.displays.borrow_mut().list())
     }
 
+    fn device(&self, display: Option<u32>) -> Option<String> {
+        self.displays.borrow().device(display?)
+    }
+
     fn output(&self) -> Result<OutputInfo, String> {
         find_output(None).map(|o| info(&o)).map_err(|e| hr(&e))
     }
@@ -105,6 +118,29 @@ impl Platform for Windows {
         // Capture often starts again because a display's mode changed: look closely next time.
         d.forget();
         r.map_err(|e| format!("{e} (the secure desktop — UAC prompt, lock or sign-in screen — can't be captured)"))
+    }
+
+    fn more(&self) -> Option<More> {
+        Some(More { streams: 7, pixels_per_second: || if encoder::in_graphics_card() { More::GRAPHICS_CARD } else { More::on_the_processor() } })
+    }
+
+    fn another(&self, display: u32) -> Option<Capture<Pipe>> {
+        // The pointer thread asks Windows itself while there are several displays.
+        let pointer = Arc::new(CursorShared::new(PxRect { left: 0, top: 0, right: 1, bottom: 1 }));
+        Some(Box::new(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            // Windows gives its displays new names when one comes or goes; the id stays.
+            let mut d = Displays::default();
+            d.list();
+            let device = d.device(display).ok_or("the display is gone")?;
+            let p = Pipe::new(pointer.clone(), Some(&device), &d)?;
+            if p.display != Some(display) {
+                return Err("the display is gone".into());
+            }
+            Ok(p)
+        }))
     }
 
     fn input(&self, out: &OutputInfo) -> Injector {
@@ -126,6 +162,15 @@ impl Platform for Windows {
 
     fn files(&self) -> Option<Arc<dyn crate::host::files::FileDesk>> {
         Some(Arc::new(super::files::Desk))
+    }
+
+    fn pads(&self) -> Option<Arc<dyn crate::host::pads::PadDesk>> {
+        Some(Arc::new(super::pads::Bus))
+    }
+
+    #[cfg(any(test, feature = "secure-screens"))]
+    fn broker(&self) -> Option<Arc<dyn crate::secure::agent::Broker>> {
+        Some(Arc::new(crate::secure::win::agent::Here))
     }
 
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<super::sound::Sound>, String> {

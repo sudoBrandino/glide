@@ -23,8 +23,8 @@ From each [release](https://github.com/sudoBrandino/glide/releases):
 
 | File | Installs | Signed |
 |---|---|---|
-| `Glide-<version>-macos-arm64.pkg` | `/Applications/Glide.app` (controls other computers, and lets the Mac be controlled; also carries the `glide-host` and `glide-viewer` commands) and the LaunchAgent `/Library/LaunchAgents/dev.brandino.glide.host.plist`, which starts it in every user's session. With that agent, *Allow this computer to be controlled* is on and locked. It replaces `Glide Host.app` and `Glide Viewer.app` of releases up to 0.7 | Developer ID Installer; the app with Developer ID Application, hardened runtime; notarized and stapled |
-| `Glide-<version>-macos-arm64.zip` | `Glide.app` alone, without the LaunchAgent: for Macs that only control other computers (deploy the app, e.g. as a Jamf/Intune app from the zip or DMG; the switch starts off) | as above |
+| `Glide-<version>-macos-universal.pkg` | `/Applications/Glide.app` (controls other computers, and lets the Mac be controlled; also carries the `glide-host` and `glide-viewer` commands) and the LaunchAgent `/Library/LaunchAgents/dev.brandino.glide.host.plist`, which starts it in every user's session. With that agent, *Allow this computer to be controlled* is on and locked. It replaces `Glide Host.app` and `Glide Viewer.app` of releases up to 0.7 | Developer ID Installer; the app with Developer ID Application, hardened runtime; notarized and stapled |
+| `Glide-<version>-macos-universal.zip` | `Glide.app` alone, without the LaunchAgent: for Macs that only control other computers (deploy the app, e.g. as a Jamf/Intune app from the zip or DMG; the switch starts off) | as above |
 | `Glide-<version>-windows-x64.msi` | `C:\Program Files\Glide\Glide.exe` (controls a Mac, and lets the PC be controlled), one Start menu entry, optional firewall rules and sign-in start | Authenticode (Azure Artifact Signing), timestamped |
 | `SHA256SUMS` | checksums of every file | build provenance attestation: `gh attestation verify <file> --repo sudoBrandino/glide` |
 
@@ -54,11 +54,12 @@ Glide Cloud. Each app installation is its own device (a Mac with both apps is tw
   4. **An enrollment token** (Enrollment tokens → New), ideally with an expiry or a maximum
      number of uses and default tags. It goes into the MDM configuration; treat it as a secret.
 - **The Cloud URL** of your tenant, e.g. `https://glide.example.com`.
-- **Macs:** macOS 14 or later, Apple silicon; enrolled in an MDM (user-approved or Automated
+- **Macs:** macOS 14 or later, Apple silicon or (from 0.9.9) Intel; enrolled in an MDM (user-approved or Automated
   Device Enrollment, which PPPC profiles require).
-- **PCs:** Windows 10 or 11, x64. Viewers need a GPU with HEVC hardware decoding and the "HEVC
-  Video Extensions" from the Microsoft Store (deploy them through the Microsoft Store app in
-  Intune, or your usual Store channel).
+- **PCs:** Windows 10 or 11, x64. For the sharpest picture, viewers need a GPU with HEVC hardware
+  decoding and the "HEVC Video Extensions" from the Microsoft Store (deploy them through the
+  Microsoft Store app in Intune, or your usual Store channel). Without them they use H.264; up to
+  version 0.9.8 they are required.
 - **Network:** outbound HTTPS to the Cloud URL's host name ([§5](#5-network)).
 
 ## 3. Macs
@@ -69,7 +70,7 @@ Overview (the MDM-specific steps are in [packaging/mdm/README.md](../packaging/m
 
    ```sh
    tools/fill-mdm-profiles.sh --cloud-url https://glide.example.com --token "<enrollment token>" \
-     --org "Example Corp" Glide-<version>-macos-arm64.pkg out/
+     --org "Example Corp" Glide-<version>-macos-universal.pkg out/
    ```
 
    This writes `glide-pppc.mobileconfig` with the host's real code requirement (bundle id
@@ -163,7 +164,7 @@ set in both scopes, a device must be in both; a malformed entry allows nothing)
    `en-US/Glide.adml` under Devices → Configuration → Import ADMX. Then configure *Glide* → Glide
    Cloud URL, Enrollment token, Device name, Device tags, Turn off LAN mode, Allow this computer
    to be controlled, under Computer Configuration.
-3. HEVC Video Extensions for viewers: Apps → Microsoft Store app (new).
+3. HEVC Video Extensions for viewers (recommended): Apps → Microsoft Store app (new).
 
 ### 4.3 Group Policy
 

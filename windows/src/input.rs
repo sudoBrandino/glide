@@ -7,6 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::hid::{self, HID_NUMLOCK};
 use crate::hotkeys::{self, Action, Mods};
+use crate::pads::PadMsg;
+use crate::pointer::{Contact, Phase};
 use crate::protocol::{ClientMsg, SCROLL_PRECISE};
 
 pub const HID_CAPSLOCK: u16 = 0x39;
@@ -239,7 +241,7 @@ pub fn mouse_deltas(mut dx: i64, mut dy: i64) -> Vec<ClientMsg> {
 /// (positions are absolute), and a run of consecutive `MouseDelta`s becomes their exact sum (split
 /// again as `mouse_deltas` does; a zero sum sends nothing). Every other message is kept as is, and
 /// nothing is reordered: a run ends at any other message, so motion stays on the same side of each
-/// button, key, wheel and lock-state message.
+/// button, key, wheel and lock-state message. Fingers and controllers: `replace_last`.
 pub fn coalesce(msgs: impl IntoIterator<Item = ClientMsg>) -> Vec<ClientMsg> {
     enum Run {
         None,
@@ -257,8 +259,9 @@ pub fn coalesce(msgs: impl IntoIterator<Item = ClientMsg>) -> Vec<ClientMsg> {
     let mut run = Run::None;
     for m in msgs {
         match (m, &mut run) {
-            (m @ ClientMsg::MouseMove { .. }, Run::Move(last)) => *last = m,
-            (m @ ClientMsg::MouseMove { .. }, _) => {
+            // On another display, too: there is one pointer.
+            (m, Run::Move(last)) if m.is_mouse_move() => *last = m,
+            (m, _) if m.is_mouse_move() => {
                 flush(&mut run, &mut out);
                 run = Run::Move(m);
             }
@@ -272,12 +275,47 @@ pub fn coalesce(msgs: impl IntoIterator<Item = ClientMsg>) -> Vec<ClientMsg> {
             }
             (m, _) => {
                 flush(&mut run, &mut out);
-                out.push(m);
+                if !replace_last(&mut out, &m) {
+                    out.push(m);
+                }
             }
         }
     }
     flush(&mut run, &mut out);
     out
+}
+
+/// Takes the place of a message that says nothing `m` doesn't: the same fingers that moved on, or an older
+/// state of the same controller with the same buttons. A pen's way is a drawn line, all of it counts.
+fn replace_last(out: &mut [ClientMsg], m: &ClientMsg) -> bool {
+    let moved = |cs: &[Contact]| cs.iter().all(|c| c.phase == Phase::Moved);
+    match m {
+        ClientMsg::Touch(new) => match out.last_mut() {
+            Some(ClientMsg::Touch(old)) if moved(old) && moved(new) && old.iter().map(|c| c.id).eq(new.iter().map(|c| c.id)) => {
+                old.clone_from(new);
+                true
+            }
+            _ => false,
+        },
+        ClientMsg::Pad(PadMsg::State { pad, state }) => {
+            // Other controllers' states in between don't matter.
+            for o in out.iter_mut().rev() {
+                match o {
+                    ClientMsg::Pad(PadMsg::State { pad: p, state: old }) if p == pad => {
+                        let same = old.buttons == state.buttons;
+                        if same {
+                            *old = *state;
+                        }
+                        return same;
+                    }
+                    ClientMsg::Pad(PadMsg::State { .. }) => {}
+                    _ => return false,
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 /// LockState bits from the three toggle states.
@@ -348,6 +386,18 @@ mod tests {
         assert_eq!(coalesce(input), want);
         assert_eq!(coalesce(Vec::new()), Vec::<ClientMsg>::new());
         assert_eq!(coalesce(vec![ClientMsg::ReleaseAll]), vec![ClientMsg::ReleaseAll]);
+    }
+
+    #[test]
+    fn coalesce_keeps_every_press_of_fingers_and_controllers() {
+        use crate::pads::{button::SOUTH, PadState};
+        let t = |x, phase| ClientMsg::Touch(vec![Contact { id: 1, phase, x, y: 0.0, pressure: 0 }]);
+        let (down, up) = (t(0.1, Phase::Down), t(0.5, Phase::Up));
+        let touch = vec![down.clone(), t(0.2, Phase::Moved), t(0.3, Phase::Moved), t(0.4, Phase::Moved), up.clone()];
+        assert_eq!(coalesce(touch), vec![down, t(0.4, Phase::Moved), up]);
+        let p = |pad, buttons, left_x| ClientMsg::Pad(PadMsg::State { pad, state: PadState { buttons, left_x, ..Default::default() } });
+        let pads = vec![p(0, 0, 1), p(1, 0, 1), p(0, 0, 2), p(0, SOUTH, 2), p(1, 0, 2), p(0, SOUTH, 3), p(0, 0, 3), ClientMsg::ReleaseAll, p(0, 0, 4)];
+        assert_eq!(coalesce(pads), vec![p(0, 0, 2), p(1, 0, 2), p(0, SOUTH, 3), p(0, 0, 3), ClientMsg::ReleaseAll, p(0, 0, 4)]);
     }
 
     #[test]

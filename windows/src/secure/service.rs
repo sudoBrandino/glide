@@ -247,6 +247,8 @@ pub struct Service {
     /// Here something that a viewer typed can still be in a field, and no helper runs that knows about it. The next one
     /// clears it before anybody sees it.
     left_over: BTreeSet<Session>,
+    /// Until when a helper has watched there for somebody at the PC.
+    seen: BTreeMap<Session, Tick>,
     /// The helper that was told to end, by its session and the number of the question. It has the last word about the field.
     ending: Option<(Session, u32)>,
     /// The number of the last question to any helper.
@@ -262,7 +264,7 @@ impl Service {
     pub fn new(list: List, kept: &BTreeMap<Session, u32>, now: Tick) -> Self {
         let again = Again::new(kept, now);
         let left_over = kept.iter().filter(|(_, n)| *n & LEFT_OVER != 0).map(|(s, _)| *s).collect();
-        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new(), at_the_screen: None, helper: None, to_helper: vec![], pressed: BTreeMap::new(), left_over, ending: None, asked: 0, again, guesses: Guesses::default(), setup: Setup::default(), log: vec![] }
+        Service { list, unsaved: false, removals: Removals::default(), writing: None, watched: HashMap::new(), signed_in: BTreeMap::new(), unanswered: BTreeMap::new(), at_the_screen: None, helper: None, to_helper: vec![], pressed: BTreeMap::new(), left_over, seen: BTreeMap::new(), ending: None, asked: 0, again, guesses: Guesses::default(), setup: Setup::default(), log: vec![] }
     }
 
     /// The sessions to look at now and every `LOOK_EVERY`: those with a viewer. Without one, nothing
@@ -344,14 +346,17 @@ impl Service {
             _ if !policy.allows() => self.setup.refuse(Closed::Policy),
             None => self.setup.refuse(Closed::NotAtThePc),
             _ if !broker => self.setup.refuse(Closed::NoBroker),
-            Some(account) => self.setup.open(session, account, label, by, now),
+            Some(account) => self.setup.open(session, account, label, by, &self.list, now),
         }
         self.setup_says()
     }
 
     pub fn from_window(&mut self, m: FromWindow, now: Tick) -> Vec<FromService> {
-        if let FromWindow::Typed { n, code, may } = m {
-            self.setup.typed(n, code, may, &mut self.list, now);
+        match m {
+            FromWindow::Typed { n, code, may } => self.setup.typed(n, code, may, &mut self.list, now),
+            FromWindow::Screen { mine } => self.setup.on_screen(mine, &mut self.list, now),
+            FromWindow::Cancel => self.setup.cancel(&mut self.list),
+            FromWindow::Hello { .. } => {}
         }
         self.setup_says()
     }
@@ -400,6 +405,7 @@ impl Service {
         if let Some(now) = &now {
             self.pressed.retain(|s, _| now.contains_key(s));
             self.left_over.retain(|s| now.contains_key(s));
+            self.seen.retain(|s, _| now.contains_key(s));
             self.again.signed_in(|s| now.contains_key(&s));
             self.guesses.signed_in(|s| now.contains_key(&s));
         }
@@ -644,7 +650,8 @@ impl Service {
             match &self.helper {
                 Some(h) if h.session == session => {
                     if h.showing == Some(0) && h.field.dirty() {
-                        self.ask(Before::Nothing);
+                        // Somebody at the PC can have begun a new password since this look.
+                        self.ask(Before::Unwatched(at));
                     }
                 }
                 _ => drop(self.left_over.remove(&session)),
@@ -720,9 +727,9 @@ impl Service {
     }
 
     /// The session that needs the helper now, if one does. Any other that runs has to stop. For set-up it shows a code on the
-    /// Ctrl+Alt+Del screen.
+    /// Ctrl+Alt+Del screen, and looks whether that is what is on the screen.
     pub fn needs_helper(&self) -> Option<Session> {
-        self.setup.shows().map(|(s, ..)| s).or_else(|| self.watched.iter().find(|(_, w)| w.needs_helper).map(|(s, _)| *s))
+        self.setup.shows().map(|(s, ..)| s).or_else(|| self.setup.looks()).or_else(|| self.watched.iter().find(|(_, w)| w.needs_helper).map(|(s, _)| *s))
     }
 
     /// The one before must have ended, with its last word.
@@ -732,14 +739,14 @@ impl Service {
         self.helper = Some(Running { session, heard: now, saw: None, showing: None, code: None, open: false, reading: 0, field });
         self.ending = None;
         self.to_helper.clear();
-        self.ask(if before { Before::LeftOver } else { Before::Nothing });
+        self.ask(if before { Before::LeftOver } else { Before::Unwatched(self.seen.get(&session).copied().unwrap_or(0)) });
     }
 
     /// Asks the helper for a clean field. `before`: what is in it now.
     fn ask(&mut self, before: Before) {
         let Some(h) = &mut self.helper else { return };
         self.asked = self.asked.wrapping_add(1);
-        h.field = Field { asked: self.asked, clean: None, before: before != Before::Nothing && h.field.dirty(), typed: false };
+        h.field = Field { asked: self.asked, clean: None, before: !matches!(before, Before::Unwatched(_)) && h.field.dirty(), typed: false };
         self.to_helper.push(ToHelper::Clear { n: self.asked, before });
     }
 
@@ -768,9 +775,10 @@ impl Service {
     }
 
     /// The helper that was told to end has said whether the field is clean.
-    pub fn last_word(&mut self, n: u32, clean: bool) {
+    pub fn last_word(&mut self, n: u32, clean: bool, seen: Tick) {
         match self.ending {
             Some((session, asked)) if asked == n => {
+                self.seen.insert(session, seen);
                 if clean {
                     self.left_over.remove(&session);
                 } else {
@@ -809,11 +817,13 @@ impl Service {
         match m {
             FromHelper::Saw { at, view } => {
                 h.saw = Some((at, view));
+                self.setup.saw(h.session, view, at);
                 vec![]
             }
             // The caller writes them to the event log.
             FromHelper::Stopped(_) | FromHelper::Left(_) | FromHelper::Slow(_) => vec![],
-            FromHelper::Clean { n, clean } => {
+            FromHelper::Clean { n, clean, seen } => {
+                self.seen.insert(h.session, seen);
                 // The answer to an earlier question says nothing about the viewer that has come since.
                 if n == h.field.asked {
                     h.field.clean = Some(clean);
@@ -1350,7 +1360,7 @@ pub(crate) mod tests {
     /// The helper answers the question that waits, and gets everything else that does.
     fn says_clean(s: &mut Service, clean: bool, t: Tick) -> Before {
         let (n, before) = asked(&s.take_to_helper());
-        assert_eq!(s.from_helper(FromHelper::Clean { n, clean }, t), []);
+        assert_eq!(s.from_helper(FromHelper::Clean { n, clean, seen: t }, t), []);
         before
     }
 
@@ -1365,7 +1375,7 @@ pub(crate) mod tests {
         look(&mut s, &field(), t);
         s.helper_started(1, t);
         saw(&mut s, LOCK, t);
-        assert_eq!(says_clean(&mut s, true, t), Before::Nothing);
+        assert_eq!(says_clean(&mut s, true, t), Before::Unwatched(0));
         let picture = |prompt| FromHelper::Picture { prompt, width: 1366, height: 768 };
         assert_eq!((s.from_helper(picture(9), t), s.take_to_helper()), (vec![], vec![ToHelper::Taken]), "nobody asked for it");
         look(&mut s, &field(), t);
@@ -1430,7 +1440,7 @@ pub(crate) mod tests {
         helper_at_the_field(&mut s, 6, t);
         assert!(!s.helper.as_ref().unwrap().field.dirty());
         assert!(!s.from_helper(PICTURE, t).iter().any(|m| matches!(m, FromService::Picture { .. })), "no answer yet");
-        assert_eq!(says_clean(&mut s, true, t), Before::Nothing);
+        assert_eq!(says_clean(&mut s, true, t), Before::Unwatched(0));
         assert!(leaves(&mut s, 6, t));
         assert_eq!(press(&mut s, 6, t), []);
         assert!(leaves(&mut s, 6, t), "whoever types sees it");
@@ -1442,12 +1452,12 @@ pub(crate) mod tests {
             assert_eq!(before, Before::Known);
             assert!(!leaves(&mut s, watch, t), "on its way before the question");
             // The answers to the questions before are for viewers that have gone.
-            s.from_helper(FromHelper::Clean { n: n - 1, clean: true }, t);
+            s.from_helper(FromHelper::Clean { n: n - 1, clean: true, seen: t }, t);
             assert!(!leaves(&mut s, watch, t), "an earlier answer");
-            s.from_helper(FromHelper::Clean { n, clean: false }, t);
+            s.from_helper(FromHelper::Clean { n, clean: false, seen: t }, t);
             assert!(!leaves(&mut s, watch, t), "somebody at the PC is typing");
             if watch == 9 {
-                s.from_helper(FromHelper::Clean { n, clean: true }, t);
+                s.from_helper(FromHelper::Clean { n, clean: true, seen: t }, t);
                 assert!(leaves(&mut s, watch, t), "a minute later");
             }
         }
@@ -1477,9 +1487,9 @@ pub(crate) mod tests {
                 let (last, _) = s.helper_ends();
                 let ToHelper::End(n) = last else { panic!("{last:?}") };
                 // An answer to something else, on its way for longer.
-                s.last_word(n - 1, true);
+                s.last_word(n - 1, true, t);
                 if let Some(clean) = word {
-                    s.last_word(n, clean);
+                    s.last_word(n, clean, t);
                 }
             } else {
                 s.helper_gone();
@@ -1490,13 +1500,38 @@ pub(crate) mod tests {
             assert!(s.left_over().is_empty(), "a viewer is there: `look` cares for it");
             assert!(!s.from_helper(PICTURE, t).iter().any(|m| matches!(m, FromService::Picture { .. })), "{what}");
             let before = says_clean(&mut s, !left, t);
-            assert_eq!(before, if left { Before::LeftOver } else { Before::Nothing }, "{what}");
+            assert_eq!(before, if left { Before::LeftOver } else { Before::Unwatched(t) }, "{what}");
             assert_eq!(leaves(&mut s, 7, t), !left, "{what}");
             // This one goes too soon as well, without another letter: still there.
             s.from_broker(ToService::Viewer { session: 1, watch: 7, viewer: None }, t);
             s.helper_gone();
             assert_eq!(s.left_over(), if left { vec![1] } else { vec![] }, "{what}");
         }
+    }
+
+    /// What was pressed while no helper watched can be somebody's at the PC: the next one has to know since when.
+    #[test]
+    fn a_new_helper_hears_until_when_the_one_before_watched() {
+        let (mut s, t) = with(1);
+        let start = |s: &mut Service, watch, t| {
+            helper_at_the_field(s, watch, t);
+            asked(&s.take_to_helper())
+        };
+        let (n, before) = start(&mut s, 6, t);
+        assert_eq!(before, Before::Unwatched(0), "nobody ever has");
+        s.from_helper(FromHelper::Clean { n, clean: true, seen: t + 1 }, t);
+        let (ToHelper::End(n), _) = s.helper_ends() else { panic!() };
+        s.last_word(n - 1, true, t + 9);
+        s.last_word(n, true, t + 5);
+        assert_eq!(start(&mut s, 7, t).1, Before::Unwatched(t + 5));
+        // This one crashes.
+        s.helper_gone();
+        assert_eq!(start(&mut s, 8, t).1, Before::Unwatched(t + 5));
+        s.helper_gone();
+        // Somebody else has this number now.
+        s.signed_in(Some(BTreeMap::new()), Some(1), t);
+        s.signed_in(Some([(1, Some(KIM.to_string()))].into()), Some(1), t);
+        assert_eq!(start(&mut s, 9, t).1, Before::Unwatched(0));
     }
 
     #[test]
@@ -1536,7 +1571,7 @@ pub(crate) mod tests {
             look(&mut s, &f, t);
             assert_eq!(s.take_to_helper(), [ToHelper::Show(0)], "a key can still be on its way");
             look(&mut s, &f, t);
-            assert_eq!(says_clean(&mut s, true, t), Before::Nothing);
+            assert_eq!(says_clean(&mut s, true, t), Before::Unwatched(t), "what comes after this look is news");
             look(&mut s, &f, t);
             assert_eq!(s.take_to_helper(), [], "once");
             s.helper_gone();
@@ -1697,7 +1732,7 @@ pub(crate) mod tests {
         helper_at_the_field(&mut s, 7, t);
         assert_eq!(says_clean(&mut s, false, t), Before::LeftOver);
         let (ToHelper::End(n), _) = s.helper_ends() else { panic!() };
-        s.last_word(n, true);
+        s.last_word(n, true, t);
         assert_eq!(s.notes().get(&1).map_or(0, |b| b & LEFT_OVER), 0);
     }
 
@@ -1831,7 +1866,7 @@ pub(crate) mod tests {
                         saw(&mut s, LOCK, t);
                         for m in s.take_to_helper() {
                             if let ToHelper::Clear { n, .. } = m {
-                                s.from_helper(FromHelper::Clean { n, clean: true }, t);
+                                s.from_helper(FromHelper::Clean { n, clean: true, seen: t }, t);
                             }
                         }
                         look(&mut s, &f, t);

@@ -77,6 +77,9 @@ pub fn mode_help(m: Option<Mode>, has444: bool) -> String {
     s
 }
 
+/// Where Windows has no HEVC decoder but the graphics card is made for it.
+pub const ADDON_HELP: &str = "With Microsoft’s HEVC Video Extensions from the Microsoft Store, the picture is sharper at the same speed. Restart Glide after installing them.";
+
 /// One line about a Stream resolution choice, for under the list.
 pub fn stream_resolution_help(r: StreamResolution) -> &'static str {
     match r {
@@ -111,6 +114,7 @@ pub struct Settings {
     pub stream_resolution: StreamResolution,
     pub ctrl_as_cmd: bool,
     pub natural_scrolling: bool,
+    pub controllers: bool,
     pub audio: bool,
     pub audio_muted: bool,
     pub clipboard: bool,
@@ -144,6 +148,7 @@ impl Settings {
             stream_resolution: c.stream_resolution(),
             ctrl_as_cmd: c.ctrl_as_cmd,
             natural_scrolling: c.natural_scrolling,
+            controllers: c.controllers,
             audio: c.audio,
             audio_muted: c.audio_muted,
             clipboard: c.clipboard,
@@ -333,6 +338,7 @@ pub enum Live {
     StreamResolution(StreamResolution),
     CtrlAsCmd(bool),
     NaturalScrolling(bool),
+    Controllers(bool),
     AudioMuted(bool),
     Clipboard(bool),
     ClipboardSecrets(bool),
@@ -374,6 +380,7 @@ pub fn diff(before: &Settings, after: &Settings, run: &Running) -> Changes {
     live(before.stream_resolution != after.stream_resolution, Live::StreamResolution(after.stream_resolution));
     live(before.ctrl_as_cmd != after.ctrl_as_cmd, Live::CtrlAsCmd(after.ctrl_as_cmd));
     live(before.natural_scrolling != after.natural_scrolling, Live::NaturalScrolling(after.natural_scrolling));
+    live(before.controllers != after.controllers, Live::Controllers(after.controllers));
     // Muting needs running playback; otherwise it is saved for the next start.
     live(before.audio_muted != after.audio_muted && run.audio && after.audio, Live::AudioMuted(after.audio_muted));
     live(before.clipboard != after.clipboard, Live::Clipboard(after.clipboard));
@@ -431,6 +438,7 @@ pub fn apply(c: &mut Config, before: &Settings, after: &Settings) {
         hud,
         ctrl_as_cmd,
         natural_scrolling,
+        controllers,
         audio,
         audio_muted,
         clipboard,
@@ -475,8 +483,11 @@ pub fn apply(c: &mut Config, before: &Settings, after: &Settings) {
         }
         if !c.last_display.contains_key(&new) {
             if let Some(d) = c.last_display.remove(&old) {
-                c.last_display.insert(new, d);
+                c.last_display.insert(new.clone(), d);
             }
+        }
+        if let Some(on) = c.all_displays.remove(&old) {
+            c.all_displays.entry(new).or_insert(on);
         }
         c.listen_port = after.listen_port;
     }
@@ -499,7 +510,7 @@ pub fn to_text(d: &Draft, has444: bool) -> String {
     line(format!("stream resolution: {} ({})", v.stream_resolution.label(), stream_resolution_help(v.stream_resolution)));
     line(format!("remembered Mac displays: {}", v.remembered_displays));
     line(format!("[{}]", Page::Input.title()));
-    line(format!("ctrl as command: {}; natural scrolling: {}", b(v.ctrl_as_cmd), b(v.natural_scrolling)));
+    line(format!("ctrl as command: {}; natural scrolling: {}; game controllers: {}", b(v.ctrl_as_cmd), b(v.natural_scrolling), b(v.controllers)));
     line(format!("[{}]", Page::Audio.title()));
     line(format!("audio: {}; muted: {}", b(v.audio), b(v.audio_muted)));
     line(format!("[{}]", Page::Clipboard.title()));
@@ -683,6 +694,7 @@ mod tests {
             mode: Some(Mode::Fast),
             ctrl_as_cmd: false,
             natural_scrolling: true,
+            controllers: false,
             audio_muted: true,
             clipboard: false,
             clipboard_sync_secrets: true,
@@ -710,6 +722,7 @@ mod tests {
                 Live::Mode(Some(Mode::Fast)),
                 Live::CtrlAsCmd(false),
                 Live::NaturalScrolling(true),
+                Live::Controllers(false),
                 Live::AudioMuted(true),
                 Live::Clipboard(false),
                 Live::ClipboardSecrets(true),

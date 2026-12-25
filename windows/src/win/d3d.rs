@@ -18,7 +18,14 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD
 /// d3d11.dll's own request for dxgi.dll, which looks in the exe's folder first, can come before
 /// the exe's, which doesn't: about 1 start in 200 took a dxgi.dll planted there (#129,
 /// tests/planted-dlls.ps1). Loaded this way, it takes what it needs from System32 too.
-pub fn create_device(adapter: Option<&IDXGIAdapter>, levels: &[D3D_FEATURE_LEVEL]) -> Result<(ID3D11Device, ID3D11DeviceContext, D3D_FEATURE_LEVEL)> {
+pub fn create_device(adapter: Option<&IDXGIAdapter>, levels: &[D3D_FEATURE_LEVEL]) -> Result<Device> {
+    create(adapter, D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels)
+}
+
+type Device = (ID3D11Device, ID3D11DeviceContext, D3D_FEATURE_LEVEL);
+
+/// `create_device` of another `kind`, or without video support.
+fn create(adapter: Option<&IDXGIAdapter>, kind: D3D_DRIVER_TYPE, video: D3D11_CREATE_DEVICE_FLAG, levels: &[D3D_FEATURE_LEVEL]) -> Result<Device> {
     type CreateDevice = unsafe extern "system" fn(
         *mut c_void,
         D3D_DRIVER_TYPE,
@@ -40,9 +47,9 @@ pub fn create_device(adapter: Option<&IDXGIAdapter>, levels: &[D3D_FEATURE_LEVEL
         let create: CreateDevice = std::mem::transmute(create);
         create(
             adapter.map_or(std::ptr::null_mut(), Interface::as_raw),
-            if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE },
+            if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { kind },
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            video | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             levels.as_ptr(),
             levels.len() as u32,
             D3D11_SDK_VERSION,
@@ -91,10 +98,14 @@ pub fn compile_hlsl(src: &str, name: &str, entry: &str, target: &str) -> Result<
     }
 }
 
+/// The vendor of the adapters that Windows itself draws with, in software.
+pub const MICROSOFT: u32 = 0x1414;
+
 pub struct Gpu {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
-    pub manager: IMFDXGIDeviceManager,
+    /// None: this driver has no video support, so the processor decodes.
+    pub manager: Option<IMFDXGIDeviceManager>,
     pub adapter_name: String,
     pub vendor_id: u32,
     pub device_id: u32,
@@ -127,16 +138,24 @@ impl Gpu {
     pub fn new() -> Result<Gpu> {
         mf_startup()?;
         unsafe {
-            let (device, context, fl) = create_device(None, &[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0])?;
+            // A driver without video support still draws, and where there is none (a server, a
+            // basic virtual machine) Windows draws in software.
+            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+            let made = create_device(None, &levels).map(|d| (d, true));
+            let plain = |kind| create(None, kind, D3D11_CREATE_DEVICE_FLAG(0), &levels).map(|d| (d, false));
+            let ((device, context, fl), has_video) = made.or_else(|e| plain(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| plain(D3D_DRIVER_TYPE_WARP)).map_err(|_| e))?;
             // Decoder (MF) and our renderer share the immediate context.
             let mt: ID3D11Multithread = context.cast()?;
             let _ = mt.SetMultithreadProtected(true);
 
-            let mut token = 0u32;
             let mut manager = None;
-            MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-            let manager: IMFDXGIDeviceManager = manager.unwrap();
-            manager.ResetDevice(&device, token)?;
+            if has_video {
+                let mut token = 0u32;
+                MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+                if let Some(m) = &manager {
+                    m.ResetDevice(&device, token)?;
+                }
+            }
 
             let dxgi: IDXGIDevice = device.cast()?;
             let adapter = dxgi.GetAdapter()?;
@@ -152,6 +171,11 @@ impl Gpu {
                 feature_level: fl.0 as u32,
             })
         }
+    }
+
+    /// Windows draws in software: there is no graphics card, or its driver is just being replaced.
+    pub fn is_software(&self) -> bool {
+        self.vendor_id == MICROSOFT
     }
 
     pub fn factory(&self) -> Result<IDXGIFactory2> {

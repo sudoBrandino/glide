@@ -13,8 +13,9 @@
 
 use super::glide_app as app;
 use crate::firewall::{AppCheck, Repaired};
+use crate::ipc::HostSession;
 use crate::ui::computers::Tone;
-use crate::ui::settings::{Firewall, Host, Paired};
+use crate::ui::settings::{Anywhere, Firewall, Host, Paired};
 use crate::win::firewall as fw;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -32,6 +33,8 @@ pub struct ThisComputer {
     pending: RefCell<Option<mpsc::Receiver<Checked>>>,
     repairable: Cell<bool>,
     firewall: RefCell<(String, Tone)>,
+    #[cfg(feature = "secure-screens")]
+    pub secure: super::secure_screens::SecureScreens,
 }
 
 fn trust() -> Option<crate::host::trust::TrustStore> {
@@ -53,7 +56,7 @@ fn status(v: &app::View) -> ((String, Tone), String) {
         );
         ("This PC can’t be controlled", Tone::Idle)
     } else if let Some(s) = &v.status {
-        let session = s.cloud_session.is_some() || s.host_session != crate::ipc::HostSession::None;
+        let session = s.cloud_session.is_some() || matches!(s.host_session, HostSession::Direct | HostSession::Cloud);
         let head = if !s.lan_allowed {
             lines.push("Your organization has turned off direct connections.".into());
             if s.cloud_session.is_some() || s.cloud_status.is_some() { ("Ready through your organization", Tone::Good) } else { ("This PC can’t be reached", Tone::Attention) }
@@ -144,9 +147,26 @@ fn copy_key(v: &app::View) -> Option<String> {
     v.status.as_ref().filter(|_| v.allow).map(|s| s.key.trim().to_string()).filter(|k| !k.is_empty())
 }
 
+/// None: an organization manages this computer, and it uses no server of the user's.
+pub(super) fn anywhere(v: &app::View) -> Option<Anywhere> {
+    let s = v.status.as_ref();
+    if s.is_some_and(|s| s.cloud_status.is_some()) {
+        return None;
+    }
+    let a = crate::away::settings::current(&crate::away::settings::path()?);
+    Some(Anywhere::of(&a, v.allow, s.and_then(|s| s.away.as_ref())))
+}
+
 impl ThisComputer {
     pub fn new() -> Option<ThisComputer> {
-        Some(ThisComputer { exe: std::env::current_exe().ok()?, pending: RefCell::default(), repairable: Cell::new(false), firewall: RefCell::default() })
+        Some(ThisComputer {
+            exe: std::env::current_exe().ok()?,
+            pending: RefCell::default(),
+            repairable: Cell::new(false),
+            firewall: RefCell::default(),
+            #[cfg(feature = "secure-screens")]
+            secure: Default::default(),
+        })
     }
 
     pub fn facts(&self) -> Host {
@@ -173,7 +193,14 @@ impl ThisComputer {
                     Paired { key: p.key.clone(), name, day, fingerprint }
                 })
                 .collect(),
+            anywhere: anywhere(&v),
+            #[cfg(feature = "secure-screens")]
+            secure: self.secure.facts(),
+            #[cfg(not(feature = "secure-screens"))]
+            secure: None,
             // While nothing listens there is nothing to let in.
+            files: trust().is_none_or(|t| crate::host::files::folders_on(&t.current())),
+            files_open: v.status.as_ref().map(|s| s.files_open.iter().map(|f| (f.id, f.name.clone())).collect()).unwrap_or_default(),
             firewall: (v.allow || app::firewall_ports().1.is_some()).then(|| Firewall { text, tone, busy, can_repair: self.repairable.get() }),
         }
     }
@@ -182,12 +209,27 @@ impl ThisComputer {
         app::set_allow(on)
     }
 
+    /// Changes `away.json`. The host agent sees it within a few seconds.
+    pub fn anywhere(&self, f: impl FnOnce(&std::path::Path) -> Result<(), String>) -> Result<(), String> {
+        f(&crate::away::settings::path().ok_or("Glide has no folder for its settings.")?)
+    }
+
+    /// Whether paired computers may look through the folders here. The agent asks each time.
+    pub fn show_files(&self, on: bool) -> Result<(), String> {
+        let Some(dir) = crate::host::trust::config_dir() else { return Err("Glide’s settings folder can’t be found.".into()) };
+        crate::host::trust::set_files_shown(&dir.join(crate::host::trust::CONFIG_FILE), on)
+    }
+
     /// End the access of the paired computer with this key.
     pub fn remove(&self, key: &str) -> Result<(), String> {
         let Some(t) = trust() else { return Ok(()) };
         let Some(p) = t.list().into_iter().find(|p| p.key == key) else { return Ok(()) };
         t.remove(key).map_err(|e| format!("{} couldn’t be removed, and can still control this PC. {e}", p.name))?;
         crate::viewer_log!("removed the paired device {} ({})", p.name, p.fingerprint());
+        // Its server goes with it; the page says so.
+        if let Some(Err(e)) = crate::away::settings::path().map(|f| crate::away::settings::check_giver(&f, |k| t.is_paired(k))) {
+            crate::viewer_log!("away: {e}");
+        }
         Ok(())
     }
 

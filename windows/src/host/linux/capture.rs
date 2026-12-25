@@ -5,8 +5,9 @@
 //! always pending while the last finished picture is being encoded, and an idle desktop costs
 //! nothing. Shared memory only, for now; dmabuf comes with the GPU encoders.
 
-use super::{Activity, CursorMode};
+use super::{Activity, CursorMode, Source};
 use super::wl::{monotonic_us, wait, wait_until, Output, Setup, ShmBuffer};
+use crate::host::session::OutputInfo;
 use crate::util::now_us;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -158,7 +159,7 @@ pub struct Capture {
     q: EventQueue<State>,
     state: State,
     session: ExtImageCopyCaptureSessionV1,
-    pub output: Output,
+    output: Output,
     /// What the buffers were made for.
     made_for: Constraints,
     /// One holds the last finished picture (`front`), the desktop writes the next one to the other.
@@ -178,7 +179,7 @@ pub struct Capture {
 
 impl Capture {
     pub fn new(display: Option<&str>, cursor: Arc<CursorMode>, active: Arc<Activity>) -> Result<Capture, String> {
-        let Setup { conn, globals, output } = Setup::new(display)?;
+        let Setup { conn, globals, output, .. } = Setup::new(display)?;
         let mut q = conn.new_event_queue::<State>();
         let qh = q.handle();
         let need = |e: wayland_client::globals::BindError| format!("this desktop has no screen capture for programs ({e})");
@@ -196,19 +197,6 @@ impl Capture {
         let buf = || ShmBuffer::new(&shm, &qh, c.size.0, c.size.1, format);
         let bufs = [buf()?, buf()?];
         Ok(Capture { q, state, session, output, made_for: c, bufs, front: None, pending: None, conn, manager, source, cursor, paints, power, active })
-    }
-
-    pub fn format(&self) -> wl_shm::Format {
-        self.bufs[0].format
-    }
-
-    pub fn size(&self) -> (u32, u32) {
-        self.made_for.size
-    }
-
-    /// The last finished picture.
-    pub fn front(&self) -> Option<&ShmBuffer> {
-        self.front.map(|i| &self.bufs[i])
     }
 
     /// The size, format or existence of the display changed: this capture is over.
@@ -261,9 +249,30 @@ impl Capture {
             }
         }
     }
+}
 
-    /// Waits up to `timeout` for a new picture and returns its capture time (`now_us` clock).
-    pub fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, String> {
+impl Source for Capture {
+    fn name(&self) -> &str {
+        &self.output.name
+    }
+
+    fn info(&self) -> OutputInfo {
+        self.output.info()
+    }
+
+    fn format(&self) -> wl_shm::Format {
+        self.bufs[0].format
+    }
+
+    fn size(&self) -> (u32, u32) {
+        self.made_for.size
+    }
+
+    fn front(&self) -> Option<(&[u8], usize)> {
+        self.front.map(|i| (self.bufs[i].pixels(), self.bufs[i].stride()))
+    }
+
+    fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, String> {
         let end = Instant::now() + timeout;
         self.follow_cursor_mode()?;
         self.wake_display();

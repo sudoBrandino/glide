@@ -19,30 +19,46 @@
 //!   PROTOCOL.md §3.5). The list is read again every `DISPLAYS_EVERY`.
 //! - Where the viewer can take it, the frames go over UDP (`udp`, PROTOCOL.md §9): everything else,
 //!   the configurations included, stays on TCP. The path has its own pacing and picks the bitrate.
+//! - Where the platform can, the display gets the mode that suits the viewer's screen (`fit`, §3.3),
+//!   before its capture starts.
 //! - What the screen shows (a prompt or lock screen the viewer can't use) is checked every
 //!   `SCREEN_EVERY` and told to the viewer (PROTOCOL.md §3.7).
+//! - A viewer that shows every display at once (PROTOCOL.md §13) gets each other one from a video loop
+//!   of its own (`streams`).
+
+mod streams;
 
 use super::audio::{AudioOut, AudioSwitch};
 use super::auth::Authed;
 use super::clipboard::{ClipOptions, ClipSwitch, ClipSync};
 use super::displays::SessionDisplays;
+use crate::files::kept::Who;
 use super::files::{Ending, FileDesk, FileOptions, SessionFiles, SessionInfo};
+use super::fit::keeper::{note_remote_input, Keeper};
+use super::fit::task::{FitTask, Step};
+use super::fit::ViewerScreen;
+use super::gate::{Allows, Gate};
 use super::input::PxRect;
 use super::log;
+use super::pads::{PadDesk, SessionPads};
+use super::person::{Person, Visitor};
 use super::screen::{Screen, ScreenState};
-use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
+use super::share::{Limit, Share};
+use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader, SessionSlot, StreamAction};
 use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use super::video_log::{why, VideoLog};
 use crate::cloud::audit::AuditQueue;
 use crate::net::{Closed, Sender};
-use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::protocol::{ClipboardData, ClipboardPrivacy, Codec, FolderMsg, HostMsg, HostType, MacDisplay, VideoConfig, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_CLIPBOARD_PRIVACY, CAP_CLIPBOARD_SWITCH, CAP_DISPLAYS, CAP_POINTER_INPUT, FRAME_FLAG_KEYFRAME, PROTOCOL_VERSION};
+use crate::streams::CAP_STREAMS;
 use crate::util::now_us;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use streams::{Link, Streams, Threads};
 
 pub struct SessionOpts {
     pub host_name: String,
@@ -53,6 +69,14 @@ pub struct SessionOpts {
     pub audio: bool,
     pub files: FileOptions,
     pub udp: UdpOptions,
+    /// Hands the meeting point over between paired computers (§3.9). None = says nothing about it.
+    pub handover: Option<crate::away::settings::Handover>,
+    /// Present the viewer's game controllers.
+    pub pads: bool,
+    pub slot: Arc<SessionSlot>,
+    /// Fits the display to the viewer; None = this computer can't.
+    pub fit: Option<Arc<Keeper>>,
+    pub person: Arc<dyn Person>,
 }
 
 /// The display being streamed.
@@ -133,14 +157,27 @@ pub trait InputSink: Send {
     fn caps(&self) -> u32 {
         0
     }
+    /// Whether it applies touch and pen (`INPUT_CAPS_TOUCH`, `INPUT_CAPS_PEN`, §3.10). Asked once, if the viewer
+    /// knows them.
+    fn pointer_caps(&self) -> u32 {
+        0
+    }
     /// Capture runs (again), on this display: input works again if it was refused.
     fn set_output(&mut self, out: &OutputInfo);
+    /// The pointer goes to a place (0..=1) on this display, which is sent next to the main one.
+    /// `fresh`: it was captured (again) since the last time.
+    fn move_on(&mut self, _out: &OutputInfo, _fresh: bool, _x: f32, _y: f32) {}
+    /// Touch or pen (§3.10) on this display, which is sent next to the main one as `stream` (§13). There is one
+    /// set of finger numbers and one pen for all of them.
+    fn point_on(&mut self, _stream: u8, _out: &OutputInfo, _ev: &InputEvent) {}
+    /// That display isn't sent any more, or has another place now: cancels what touches there, and nothing else.
+    fn leave(&mut self, _stream: u8) {}
     /// The desktop is back after a screen that refuses input.
     fn recover(&mut self) {}
     /// Asked every `SCREEN_EVERY`: repeats releases that didn't get through, if there are any.
     fn retry_due(&mut self) {}
     /// Nothing has come from the viewer for `VIEWER_SILENT`; asked again and again while that lasts.
-    /// For a computer that repeats held keys by itself: they would go on typing.
+    /// Releases the keys that would go on typing or acting (`Held::typing`).
     fn viewer_silent(&mut self) {}
     /// The session is over: releases everything the viewer held.
     fn finish(&mut self);
@@ -152,6 +189,10 @@ pub trait CursorTask {
     fn set_output(&self, out: &OutputInfo);
     /// Encoded / native pixels, at most 1.
     fn set_scale(&self, scale: f32);
+    /// The displays sent next to the main one now: stream number, display, and scale as above. Where
+    /// the pointer isn't in their pictures, its position on them goes to their streams (§13). `main`:
+    /// the main one is sent too.
+    fn set_others(&self, _main: bool, _others: Vec<(u8, OutputInfo, f32)>) {}
 }
 
 /// The running clipboard sync: it sends what is copied here by itself (`ClipSync`). Dropping it ends
@@ -172,8 +213,34 @@ impl ClipboardTask for std::convert::Infallible {
     }
 }
 
+/// What this computer can do for a viewer that shows every display at once (§13).
+#[derive(Clone, Copy, Debug)]
+pub struct More {
+    /// Displays next to the main one.
+    pub streams: u8,
+    /// Encoded, for all of them together. Asked when the viewer opens one.
+    pub pixels_per_second: fn() -> u64,
+}
+
+impl More {
+    /// Four 4K displays at 60 fps.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub const GRAPHICS_CARD: u64 = 2_000_000_000;
+
+    /// One processor thread. Measured with `the_speed_of_one_core` (`linux/encode.rs`, x264 as Glide uses it):
+    /// 35 to 51 million on a server processor of 2014 with all its threads busy. Newer ones do more.
+    pub const PER_CORE: u64 = 40_000_000;
+
+    pub fn on_the_processor() -> u64 {
+        Self::PER_CORE * crate::util::cores() as u64
+    }
+}
+
+/// Starts the capture of one display, on the thread that calls it and as often as needed.
+pub type Capture<T> = Box<dyn Fn() -> Result<T, String> + Send>;
+
 pub trait Platform {
-    type Pipeline: Pipeline;
+    type Pipeline: Pipeline + 'static;
     type Input: InputSink + 'static;
     type Cursor: CursorTask;
     type Clipboard: ClipboardTask + 'static;
@@ -186,11 +253,21 @@ pub trait Platform {
     fn displays(&self) -> Option<Vec<MacDisplay>> {
         None
     }
+    /// What `SessionOpts::fit` calls `display` (an id from `displays`); None = there is no display.
+    fn device(&self, _display: Option<u32>) -> Option<String> {
+        None
+    }
     /// The display that would be streamed now without a choice. Quick: it runs before ServerHello.
     fn output(&self) -> Result<OutputInfo, String>;
     const TYPE: HostType;
     /// The stream shows the lock screen, and input reaches it: the viewer can unlock.
-    const LOCK_USABLE: bool = false;
+    fn lock_usable(&self) -> bool {
+        false
+    }
+    /// Whether somebody at this computer has to allow the session, and has. `pipeline` asks them.
+    fn gate(&self) -> Gate {
+        Gate::default()
+    }
     /// What the screen shows now. Asked every `SCREEN_EVERY`.
     fn screen(&self) -> Screen {
         Screen::Desktop
@@ -199,6 +276,15 @@ pub trait Platform {
     fn lock(&self) -> crate::lock::Ask;
     /// Captures `display` (an id from `displays`), or the main one if that is None or gone.
     fn pipeline(&self, display: Option<u32>) -> Result<Self::Pipeline, String>;
+    /// None = only one display at a time.
+    fn more(&self) -> Option<More> {
+        None
+    }
+    /// Captures `display` next to the one from `pipeline`. Unlike that, it fails rather than show
+    /// another one.
+    fn another(&self, _display: u32) -> Option<Capture<Self::Pipeline>> {
+        None
+    }
     fn input(&self, out: &OutputInfo) -> Self::Input;
     fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<Self::Cursor, String>;
     /// Starts clipboard sync (`ClipSync::start`), or says why this desktop has none. None = this
@@ -206,6 +292,15 @@ pub trait Platform {
     fn clipboard(&self, sync: ClipSync) -> Result<Option<Self::Clipboard>, String>;
     /// File transfer; None = this platform's host has none yet.
     fn files(&self) -> Option<Arc<dyn FileDesk>> {
+        None
+    }
+    /// Game controllers; None = this kind of computer offers no way to present them.
+    fn pads(&self) -> Option<Arc<dyn PadDesk>> {
+        None
+    }
+    /// What shows administrator prompts and the lock screen (PROTOCOL.md §10). In no release yet.
+    #[cfg(any(test, feature = "secure-screens"))]
+    fn broker(&self) -> Option<Arc<dyn crate::secure::agent::Broker>> {
         None
     }
     /// As `clipboard`, for sound.
@@ -220,6 +315,9 @@ const VIEW_DEBOUNCE: Duration = Duration::from_millis(350);
 /// The viewer's connection may be gone when nothing has come for this long: viewers send a Ping at
 /// least once a second.
 pub const VIEWER_SILENT: Duration = Duration::from_secs(2);
+/// After this long the connection is over, as on a Mac: a viewer whose network is gone would
+/// otherwise keep its session, and what it holds, for as long as the system takes to notice.
+pub const VIEWER_LOST: Duration = crate::net::STREAM_READ_TIMEOUT;
 /// How often the loop checks what the screen shows.
 const SCREEN_EVERY: Duration = Duration::from_millis(250);
 /// How often the loop looks for displays that were plugged in, unplugged or rearranged.
@@ -231,6 +329,8 @@ const CAPTURE_RETRY: Duration = Duration::from_millis(500);
 /// A bitrate for the UDP path that needs a new encoder waits until the last one is this old, and
 /// has to differ by a quarter.
 const BITRATE_REBUILD: Duration = Duration::from_secs(3);
+/// An encoder that fails again this soon is broken.
+const ENCODER_FAILS_AGAIN: Duration = Duration::from_secs(10);
 /// Encoder setup that failed is tried again after this long.
 const SETUP_RETRY: Duration = Duration::from_millis(1000);
 
@@ -249,11 +349,18 @@ struct Control {
     fps: AtomicU32,
     /// SelectDisplay messages to answer.
     select: Mutex<Vec<u32>>,
+    /// The viewer's choice for the display, and the screen it has (§3.3): the last of each, until
+    /// the video loop took it.
+    display_pref: Mutex<Option<u8>>,
+    viewer_screen: Mutex<Option<ViewerScreen>>,
     /// About the UDP path.
     udp: Mutex<Vec<FromViewer>>,
-    /// The viewer can't use the screen this computer shows: nothing it presses or types is passed on.
+    /// The viewer can't use the screen this computer shows, or isn't allowed to: nothing it presses or types
+    /// is passed on.
     /// Most such screens refuse input themselves, but at the clock of the lock screen Windows takes it.
     no_input: AtomicBool,
+    /// Capture the display again: it moved.
+    restart: AtomicBool,
     /// Why reading from the viewer ended.
     end: Mutex<Option<Closed>>,
 }
@@ -262,6 +369,50 @@ struct Control {
 const MAX_WAITING: usize = 16;
 
 impl Control {
+    fn new(view_w: Option<u32>, bitrate: u32, fps: u32) -> Control {
+        Control {
+            view_w: Mutex::new(view_w),
+            view_due: Mutex::new(None),
+            view_seen: AtomicBool::new(false),
+            keyframe_req: AtomicU64::new(1),
+            reconfig: AtomicBool::new(false),
+            bitrate: AtomicU32::new(bitrate),
+            fps: AtomicU32::new(fps),
+            select: Mutex::default(),
+            display_pref: Mutex::default(),
+            viewer_screen: Mutex::default(),
+            udp: Mutex::default(),
+            no_input: AtomicBool::new(false),
+            restart: AtomicBool::new(false),
+            end: Mutex::default(),
+        }
+    }
+
+    fn view_size(&self, w: u32) {
+        *self.view_w.lock().unwrap() = Some(w);
+        if self.view_seen.swap(true, Ordering::SeqCst) {
+            // Resizing: rebuild once the size settles.
+            *self.view_due.lock().unwrap() = Some(Instant::now() + VIEW_DEBOUNCE);
+        } else {
+            self.reconfig.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn mode(&self, bitrate_kbps: u32, max_fps: u8) {
+        self.bitrate.store(if bitrate_kbps == 0 { 0 } else { bitrate_kbps.clamp(1_000, 200_000) }, Ordering::SeqCst);
+        if max_fps > 0 {
+            self.fps.store(clamp_fps(max_fps), Ordering::SeqCst);
+        }
+        self.reconfig.store(true, Ordering::SeqCst);
+    }
+
+    fn about_udp(&self, m: FromViewer) {
+        let mut q = self.udp.lock().unwrap();
+        if q.len() < MAX_WAITING {
+            q.push(m);
+        }
+    }
+
     fn request_keyframe(&self) {
         self.keyframe_req.fetch_add(1, Ordering::SeqCst);
     }
@@ -269,13 +420,15 @@ impl Control {
 
 /// The sender thread for video messages: writes them in order, off the video loop.
 struct VideoOut {
+    /// Whose messages these are; not 0 = they go in a `StreamData` (§13).
+    stream: u8,
     q: Option<mpsc::Sender<Vec<u8>>>,
     queued: Arc<AtomicUsize>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl VideoOut {
-    fn start(tx: Sender) -> VideoOut {
+    fn start(tx: Sender, stream: u8) -> VideoOut {
         let (q, rx) = mpsc::channel::<Vec<u8>>();
         let queued = Arc::new(AtomicUsize::new(0));
         let n = queued.clone();
@@ -283,16 +436,21 @@ impl VideoOut {
             for pt in rx {
                 let r = tx.send_plaintext(&pt);
                 n.fetch_sub(1, Ordering::SeqCst);
-                if r.is_err() {
+                if r.is_err() && tx.is_closed() {
                     break; // the write failed: the connection is shut down, the loop sees it
                 }
             }
         });
-        VideoOut { q: Some(q), queued, thread: Some(thread) }
+        VideoOut { stream, q: Some(q), queued, thread: Some(thread) }
     }
 
     /// Queues an encoded message. False = the sender thread is gone (connection closed).
     fn send(&self, pt: Vec<u8>) -> bool {
+        self.send_plain(if self.stream == 0 { pt } else { crate::streams::wrap(self.stream, &pt) })
+    }
+
+    /// The same for a message that never goes in a `StreamData`.
+    fn send_plain(&self, pt: Vec<u8>) -> bool {
         let Some(q) = &self.q else { return false };
         self.queued.fetch_add(1, Ordering::SeqCst);
         if q.send(pt).is_err() {
@@ -346,7 +504,11 @@ fn clamp_fps(fps: u8) -> u32 {
 /// Runs the session until the viewer leaves or `stop` is set (also by whoever finds the viewer no
 /// longer authorized).
 pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
-    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, grant, audit, .. } = a;
+    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, viewer_key, grant, audit, away, .. } = a;
+    if hello.files_only {
+        return log(&format!("session {id}: it is only for files and gets no screen")); // `run_files` is for these
+    }
+    let who = Who { key: viewer_key, user: grant.as_ref().map(|g| g.user.id.clone()) };
     let perms = grant.as_ref().map(|g| g.permissions);
     // Managed session: records what was transferred.
     let audit = audit.zip(grant.map(|g| g.session_id));
@@ -358,6 +520,8 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         // Managed session: never send what it doesn't allow.
         tx.set_filter(crate::cloud::perms::filter(p, crate::cloud::perms::Flow::FromHost));
     }
+    let gate = platform.gate();
+    tx.set_gate(gate.clone());
     let view_w = super::video::clamp_view(hello.view_w, hello.view_h).map(|v| v.0);
     let hevc = hello.codec_caps & crate::protocol::CAP_HEVC_420 != 0 && platform.hevc_available();
     let codec = choose_codec(hello.codec_caps, hevc);
@@ -368,103 +532,246 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         OutputInfo { name: String::new(), rect: PxRect { left: 0, top: 0, right: 1920, bottom: 1080 }, scale: 1.0 }
     });
     let (nw, nh) = (out.rect.width() as u32, out.rect.height() as u32);
-    let (ew, eh) = encode_size(nw, nh, view_w);
+    let (ew, eh) = encode_size(nw, nh, view_w, codec);
     let cfg = video_config(ew, eh, codec, out.scale);
     let hello_msg = HostMsg::ServerHello { version: PROTOCOL_VERSION, host_name: opts.host_name.clone(), config: cfg };
     if let Err(e) = tx.send_plaintext(&hello_msg.encode()) {
         return log(&format!("session {id}: ServerHello failed: {e}"));
     }
     let _ = tx.send_plaintext(&HostMsg::HostType(P::TYPE).encode());
+    // Not in managed sessions: their viewers aren't paired.
+    let handover = opts.handover.clone().filter(|_| perms.is_none());
+    let mut tell_server = handover.clone();
+    if gate.allows() == Allows::Everything {
+        if let Some(h) = tell_server.take() {
+            let _ = tx.send_plaintext(&HostMsg::AwayServer(h.says()).encode());
+        }
+    }
+    let handover = handover.map(|h| (h, viewer_name.clone(), viewer_key));
     log(&format!(
         "session {id}: streaming to “{viewer_name}”: {} {ew}x{eh} (display {nw}x{nh}, scale {}), up to {fps} fps",
         codec.name(),
         out.scale
     ));
-    let info = SessionInfo { id, viewer: viewer_name, caps: hello.codec_caps, perms, audit: audit.clone() };
-    let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info));
-    let _files = Ending(files.clone());
+    let info = SessionInfo { id, viewer: viewer_name, caps: hello.codec_caps, perms, audit: audit.clone(), who, files_only: false };
+    let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info, opts.slot.kept.clone(), opts.person.clone()));
+    // Stopped here (Disconnect, the pairing is gone, quitting) ends transfers. A lost connection doesn't, nor the
+    // same viewer that is back before that was noticed.
+    let ended_here = Arc::new(AtomicBool::new(false));
+    let _files = Ending { files: files.clone(), lost: Box::new({ let e = ended_here.clone(); move || !e.load(Ordering::SeqCst) }) };
     let clipboard = opts.clipboard.enabled.then(|| start_clipboard(platform, id, &tx, hello.codec_caps, perms, audit, opts.clipboard, files.as_ref())).flatten();
     let (clipboard, clip_switch) = clipboard.unzip();
     if let Some(f) = &files {
         f.begin(false); // unless clipboard sync did
     }
     let sound_switch = Arc::new(AudioSwitch::default());
+    let secure = start_secure_screens(platform, &tx, hello.codec_caps, perms.is_some());
     let _sound = start_sound(platform, id, &tx, hello.codec_caps, perms, opts.audio, &sound_switch);
     let read_half = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => return log(&format!("session {id}: {e}")),
     };
-    let control = Arc::new(Control {
-        view_w: Mutex::new(view_w),
-        view_due: Mutex::new(None),
-        view_seen: AtomicBool::new(false),
-        keyframe_req: AtomicU64::new(1),
-        reconfig: AtomicBool::new(false),
-        bitrate: AtomicU32::new(opts.bitrate_kbps.unwrap_or(0)),
-        fps: AtomicU32::new(fps),
-        select: Mutex::default(),
-        udp: Mutex::default(),
-        // Before the first message is read, in case the PC is locked now.
-        no_input: AtomicBool::new(!ScreenState::new(P::LOCK_USABLE).usable(platform.screen())),
-        end: Mutex::default(),
-    });
+    let control = Arc::new(Control::new(view_w, opts.bitrate_kbps.unwrap_or(0), fps));
+    // Before the first message is read, in case the PC is locked now.
+    control.no_input.store(gate.allows() != Allows::Everything || !ScreenState::new(platform.lock_usable()).usable(platform.screen()), Ordering::SeqCst);
     let input = platform.input(&out);
-    if hello.codec_caps & crate::protocol::CAP_INPUT_EXT != 0 && input.caps() != 0 {
-        if let Err(e) = tx.send_plaintext(&HostMsg::InputCaps { flags: input.caps() }.encode()) {
+    let allowed = perms.map_or(hello.codec_caps, |p| p.filter_caps(hello.codec_caps));
+    let input_caps = input.caps() | if allowed & CAP_POINTER_INPUT != 0 { input.pointer_caps() } else { 0 };
+    if hello.codec_caps & crate::protocol::CAP_INPUT_EXT != 0 && input_caps != 0 {
+        if let Err(e) = tx.send_plaintext(&HostMsg::InputCaps { flags: input_caps }.encode()) {
             return log(&format!("session {id}: InputCaps failed: {e}"));
         }
     }
+    let displays = platform.displays();
+    let link = |tcp| Link { id, tx: tx.clone(), tcp, stop: stop.clone(), udp_can: hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0 && away.is_none(), direct: perms.is_none(), udp: opts.udp, gate: gate.clone() };
+    let several = displays.is_some() && hello.codec_caps & CAP_STREAMS != 0 && hello.codec_caps & CAP_DISPLAYS != 0;
+    let more = if several { platform.more() } else { None };
+    let streams = more.zip(stream.try_clone().ok()).map(|(more, tcp)| Arc::new(Streams::new(link(tcp), more)));
+    if let Some(s) = &streams {
+        if let Err(e) = tx.send_plaintext(&s.caps()) {
+            return log(&format!("session {id}: StreamCaps failed: {e}"));
+        }
+    }
     let input = Arc::new(Mutex::new(input));
+    let pads = {
+        let control = control.clone();
+        SessionPads::start(id, platform.pads(), opts.pads, allowed, &tx, move || control.no_input.load(Ordering::SeqCst)).map(Arc::new)
+    };
     let cursor = match platform.cursor(tx.clone(), &out, cursor_scale(ew, nw)) {
         Ok(c) => c,
         Err(e) => return log(&format!("session {id}: cursor: {e}")),
     };
 
-    let mut v = Video::<P> {
-        id,
-        out: VideoOut::start(tx.clone()),
-        control: control.clone(),
-        sent: cfg,
-        codec,
-        frame_id: 0,
-        pipe: None,
-        params: None,
-        has_frame: false,
-        dirty: false,
-        frame_us: 0,
-        next_due: Instant::now(),
-        last_error: None,
-        keyframe_acked: 0,
-        screen: ScreenState::new(P::LOCK_USABLE),
-        screen_checked: None,
-        tell_screen: hello.codec_caps & crate::protocol::CAP_HOST_STATE != 0,
-        capture_retry: None,
-        displays: platform.displays().map(|d| SessionDisplays::new(hello.codec_caps & crate::protocol::CAP_DISPLAYS != 0, d)),
-        displays_checked: None,
-        announce: None,
-        switch_failures: 0,
-        udp: SessionUdp::new(id, &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp),
-        await_keyframe: false,
-        full_kbps: 0,
-        path_kbps: None,
-        built: Instant::now(),
-        picks: 0,
-        stats: VideoLog::new(now_us()),
-    };
+    let udp = SessionUdp::new(id.to_string(), &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp, away);
+    let mut v = Video::<P>::new(id.to_string(), 0, VideoOut::start(tx.clone(), 0), control.clone(), cfg, codec, udp, gate.clone(), streams.clone());
+    v.files = files.clone();
+    v.tell_server = tell_server;
+    v.screen = ScreenState::new(platform.lock_usable());
+    v.tell_screen = hello.codec_caps & crate::protocol::CAP_HOST_STATE != 0;
+    v.displays = displays.map(|d| SessionDisplays::new(hello.codec_caps & CAP_DISPLAYS != 0, d));
+    v.pads = pads.clone();
+    // Whoever may only watch changes nothing here.
+    v.fit = opts.fit.as_ref().filter(|_| perms.is_none_or(|p| p.control)).map(|k| FitTask::start(k, id, super::video::clamp_view(hello.view_w, hello.view_h)));
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, input, clipboard, clip_switch.flatten(), sound_switch, files, perms))
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_switch.flatten(), sound_switch, files, pads, perms, handover, secure))
     };
-    // Last, so that it is dropped first: before the pipeline, the video sender and the cursor.
+    // Last, so that it is dropped first: before the pipelines, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
     while !stop.load(Ordering::SeqCst) && !tx.is_closed() {
         v.step(platform, &input, &cursor);
     }
+    let told = stop.load(Ordering::SeqCst) && !tx.is_closed() && v.control.end.lock().unwrap().is_none();
+    ended_here.store(told && !opts.slot.was_replaced(id), Ordering::SeqCst);
     drop(teardown);
     // Read by the receiver, or else what broke the sending; `Local` if neither.
     let end = v.control.end.lock().unwrap().take().unwrap_or_else(|| tx.closed());
     log(&format!("session {id}: {}", v.stats.total(now_us(), &v.sent_video())));
     log(&format!("session {id}: ended: {}", why(&end, perms.is_some())));
+}
+
+/// A connection that ends after this long without a message (§15.1). Nothing is sent to an idle one, so nothing else
+/// says that the viewer is gone.
+const FILES_SILENT: Duration = Duration::from_secs(60);
+
+/// How long such a connection has to say goodbye once it has to end.
+const FILES_GOODBYE: Duration = Duration::from_millis(1500);
+
+/// Shuts the connection `FILES_GOODBYE` after `stop`, whatever waits for it then: a viewer that reads slowly holds up
+/// neither "Disconnect", nor the switch, nor unpairing. Until this is dropped.
+struct Cut(Option<(std::sync::mpsc::Sender<()>, thread::JoinHandle<()>)>);
+
+impl Cut {
+    fn after(stop: Arc<AtomicBool>, tx: Sender) -> std::io::Result<Cut> {
+        let (over, ended) = std::sync::mpsc::channel::<()>();
+        let watch = move || {
+            let gone = |wait| !matches!(ended.recv_timeout(wait), Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            while !stop.load(Ordering::SeqCst) {
+                if gone(Duration::from_millis(200)) {
+                    return;
+                }
+            }
+            if !gone(FILES_GOODBYE) {
+                tx.shutdown();
+            }
+        };
+        Ok(Cut(Some((over, thread::Builder::new().name("glide-files-cut".into()).spawn(watch)?))))
+    }
+}
+
+impl Drop for Cut {
+    fn drop(&mut self) {
+        if let Some((over, t)) = self.0.take() {
+            drop(over);
+            let _ = t.join();
+        }
+    }
+}
+
+/// Runs a connection that is only for files (§15.1): no capture, sound, input or clipboard.
+pub fn run_files<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
+    let Authed { stream, sealer, mut opener, hello, conn_id: id, viewer_name, viewer_key, grant, audit, .. } = a;
+    let who = Who { key: viewer_key, user: grant.as_ref().map(|g| g.user.id.clone()) };
+    let perms = grant.as_ref().map(|g| g.permissions);
+    let audit = audit.zip(grant.map(|g| g.session_id));
+    let tx = match sender(&stream, sealer) {
+        Ok(t) => t,
+        Err(e) => return log(&format!("session {id}: {e}")),
+    };
+    if let Some(p) = perms {
+        tx.set_filter(crate::cloud::perms::filter(p, crate::cloud::perms::Flow::FromHost));
+    }
+    let gate = platform.gate();
+    tx.set_gate(gate.clone());
+    let _cut = match Cut::after(stop.clone(), tx.clone()) {
+        Ok(c) => c,
+        Err(e) => return log(&format!("session {id}: {e}")),
+    };
+    let config = VideoConfig { width: 0, height: 0, codec: Codec::H264, chroma: 0, color: 0, scale: 1.0 };
+    let hello_msg = HostMsg::ServerHello { version: PROTOCOL_VERSION, host_name: opts.host_name.clone(), config };
+    if let Err(e) = tx.send_plaintext(&hello_msg.encode()).and_then(|()| tx.send_plaintext(&HostMsg::HostType(P::TYPE).encode())) {
+        return log(&format!("session {id}: ServerHello failed: {e}"));
+    }
+    let decline = |why: &str| {
+        let no = FolderMsg::Result { request: 0, status: crate::files::status::DECLINED, detail: why.into(), id: 0 };
+        let _ = tx.send_plaintext(&HostMsg::Folder(no).encode());
+        super::auth::close_gracefully(&stream);
+    };
+    if gate.allows() != Allows::Everything {
+        // The question at this computer is about its screen.
+        log(&format!("session {id}: “{viewer_name}” wants to look through the files here: only while it has the screen"));
+        return decline("somebody there has to allow it first: open the screen of that computer, and look through the files from there");
+    }
+    let info = SessionInfo { id, viewer: viewer_name.clone(), caps: hello.codec_caps, perms, audit, who, files_only: true };
+    let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info, opts.slot.files_kept.clone(), opts.person.clone()));
+    let lost = Arc::new(AtomicBool::new(true));
+    let visitor = Visitor { id, key: viewer_key, name: viewer_name.clone() };
+    let _ending = Ending { files: files.clone(), lost: Box::new({ let l = lost.clone(); move || l.load(Ordering::SeqCst) }) };
+    let Some(files) = files.filter(|f| f.has_window()) else {
+        lost.store(false, Ordering::SeqCst);
+        log(&format!("session {id}: “{viewer_name}” wants to look through the files here: turned off or not allowed"));
+        return decline(super::file_window::OFF);
+    };
+    log(&format!("session {id}: “{viewer_name}” has the files of this computer open"));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let _open = opts.person.files_open(&visitor, interrupted.clone());
+    opts.slot.files_moving(id, Box::new({ let f = files.clone(); move || f.moves() }));
+    files.begin(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let (mut r, mut reader, mut heard) = (&stream, RecordReader::default(), Instant::now());
+    let mut dropped = 0u32;
+    let end = loop {
+        if stop.load(Ordering::SeqCst) {
+            // Turned off here, not a viewer that is back already.
+            let back = opts.slot.was_replaced(id);
+            lost.store(back, Ordering::SeqCst);
+            interrupted.store(back, Ordering::SeqCst);
+            if let Some(why) = opts.slot.was_ended(id) {
+                // Else the viewer thinks the connection was lost, and is back in a moment.
+                let bye = FolderMsg::Result { request: 0, status: crate::files::status::CANCELLED, detail: why.into(), id: 0 };
+                let _ = tx.send_plaintext(&HostMsg::Folder(bye).encode());
+            }
+            break "stopped here".to_string();
+        }
+        let pt = match reader.poll(&mut r, &mut opener) {
+            Ok(Some(pt)) => {
+                heard = Instant::now();
+                pt
+            }
+            Ok(None) if heard.elapsed() >= FILES_SILENT => {
+                interrupted.store(true, Ordering::SeqCst);
+                break "the viewer is silent".into();
+            }
+            Ok(None) => continue,
+            Err(e) => {
+                let c = Closed::from_read(&e, &tx);
+                interrupted.store(matches!(c, Closed::Lost(_)), Ordering::SeqCst);
+                break why(&c, perms.is_some());
+            }
+        };
+        let action = dispatch_permitted(&pt, perms.as_ref());
+        if action.as_ref().is_ok_and(|a| !gate.lets_in(&pt, a)) {
+            break "it isn't allowed at this computer any more".into();
+        }
+        match action {
+            Ok(Action::File(m)) => files.on_message(m),
+            Ok(Action::Folder(m)) => files.on_folder(m),
+            Ok(Action::Pong { client_time_us }) => drop(tx.send_plaintext(&HostMsg::Pong { client_time_us, host_time_us: now_us() }.encode())),
+            // Nothing else has a meaning here, so the other side isn't what it says it is.
+            Ok(_) => {
+                lost.store(false, Ordering::SeqCst);
+                break "it sent something that isn't about files".into();
+            }
+            Err(e) => {
+                dropped += 1;
+                if dropped <= 20 || dropped.is_power_of_two() {
+                    log(&format!("session {id}: dropped a message ({e}; {dropped} so far)"));
+                }
+            }
+        }
+    };
+    tx.shutdown();
+    log(&format!("session {id}: files closed: {end}"));
 }
 
 /// None = the viewer or the managed session has no clipboard sync, or the desktop can't.
@@ -507,6 +814,33 @@ fn start_sound<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, perms
         .flatten()
 }
 
+/// Takes a message if it is of the types that it carries.
+type Carries = Box<dyn Fn(&[u8]) -> bool + Send>;
+
+/// Carries the viewer's connection to the broker. Not in a managed session: there only the organization says what a
+/// viewer may do, and the broker doesn't know it.
+#[cfg(any(test, feature = "secure-screens"))]
+fn start_secure_screens<P: Platform>(platform: &P, tx: &Sender, caps: u32, managed: bool) -> Option<Carries> {
+    use crate::secure::{agent, outer};
+    if caps & agent::CAP_SECURE_SCREENS == 0 || managed {
+        return None;
+    }
+    let tx = tx.clone();
+    let c = agent::Carrier::start(platform.broker()?, move |m| tx.send_plaintext(&m.encode()).is_ok());
+    Some(Box::new(move |m| {
+        let its = m.first().is_some_and(|k| outer::is_outer(*k));
+        if its {
+            c.from_viewer(m);
+        }
+        its
+    }))
+}
+
+#[cfg(not(any(test, feature = "secure-screens")))]
+fn start_secure_screens<P: Platform>(_: &P, _: &Sender, _: u32, _: bool) -> Option<Carries> {
+    None
+}
+
 fn cursor_scale(encoded_w: u32, native_w: u32) -> f32 {
     (encoded_w as f32 / native_w.max(1) as f32).min(1.0)
 }
@@ -518,12 +852,17 @@ fn receive<I: InputSink, C: ClipboardTask>(
     tx: Sender,
     stop: Arc<AtomicBool>,
     control: Arc<Control>,
+    gate: Gate,
+    streams: Option<Arc<Streams>>,
     input: Arc<Mutex<I>>,
     clipboard: Option<C>,
     clip_switch: Option<Arc<ClipSwitch>>,
     sound: Arc<AudioSwitch>,
     files: Option<Arc<SessionFiles>>,
+    pads: Option<Arc<SessionPads>>,
     perms: Option<crate::cloud::Permissions>,
+    mut handover: Option<(crate::away::settings::Handover, String, [u8; 32])>,
+    secure: Option<Carries>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut r = &stream;
@@ -538,10 +877,15 @@ fn receive<I: InputSink, C: ClipboardTask>(
             Ok(Some(pt)) => pt,
             // Read timeout: check the stop flag; framing progress is kept.
             Ok(None) => {
-                if reader.silent_for() >= VIEWER_SILENT {
+                let silent = reader.silent_for();
+                if silent >= VIEWER_SILENT {
                     input.lock().unwrap_or_else(|e| e.into_inner()).viewer_silent();
                 }
-                continue;
+                if silent < VIEWER_LOST {
+                    continue;
+                }
+                *control.end.lock().unwrap() = Some(Closed::Lost(format!("nothing from the viewer for {} s", VIEWER_LOST.as_secs())));
+                break;
             }
             Err(e) => {
                 if !stop.load(Ordering::SeqCst) {
@@ -550,28 +894,44 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 break;
             }
         };
-        match dispatch_permitted(&pt, perms.as_ref()) {
+        if gate.lets_in_secure(&pt) && secure.as_ref().is_some_and(|carries| carries(&pt)) {
+            continue;
+        }
+        let action = dispatch_permitted(&pt, perms.as_ref());
+        if action.as_ref().is_ok_and(|a| !gate.lets_in(&pt, a)) {
+            match (&action, &files) {
+                (Ok(Action::File(m)), Some(f)) => f.refuse(m),
+                (Ok(Action::Folder(m)), Some(f)) => f.refuse_folder(m),
+                _ => {}
+            }
+            if ignored.insert("gate") {
+                log(&format!("session {id}: what the viewer sends has no effect until somebody at this computer allows it"));
+            }
+            continue;
+        }
+        match action {
             Ok(Action::Input(ev)) => {
+                if let (InputEvent::ReleaseAll, Some(p)) = (&ev, &pads) {
+                    p.release_all();
+                }
                 let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
                 // Read with `input` locked: `check_screen` sets it that way, before it releases what is held.
                 if ev.only_releases() || !control.no_input.load(Ordering::SeqCst) {
+                    note_remote_input();
                     input.handle(&ev);
                 }
             }
             Ok(Action::Pong { client_time_us }) => {
                 let _ = tx.send_plaintext(&HostMsg::Pong { client_time_us, host_time_us: now_us() }.encode());
             }
-            Ok(Action::ViewSize { w, h }) => {
+            Ok(Action::ViewSize { w, h, screen }) => {
                 if last_view.replace((w, h)) != Some((w, h)) {
                     log(&format!("session {id}: viewer view size {w}x{h}"));
                 }
-                *control.view_w.lock().unwrap() = Some(w);
-                if control.view_seen.swap(true, Ordering::SeqCst) {
-                    // Resizing: rebuild once the size settles.
-                    *control.view_due.lock().unwrap() = Some(Instant::now() + VIEW_DEBOUNCE);
-                } else {
-                    control.reconfig.store(true, Ordering::SeqCst);
+                if screen.is_some() {
+                    *control.viewer_screen.lock().unwrap() = screen;
                 }
+                control.view_size(w);
             }
             Ok(Action::Clipboard(d, privacy)) => match &clipboard {
                 Some(c) => c.apply(d, privacy),
@@ -600,9 +960,31 @@ fn receive<I: InputSink, C: ClipboardTask>(
                     }
                 }
             },
+            Ok(Action::Pad(m)) => match &pads {
+                Some(p) => p.on_message(m),
+                None => {
+                    if ignored.insert("pads") {
+                        log(&format!("session {id}: ignoring a game controller (not negotiated)"));
+                    }
+                }
+            },
+            Ok(Action::Folder(m)) => match &files {
+                Some(f) => f.on_folder(m),
+                None => {
+                    if ignored.insert("folders") {
+                        log(&format!("session {id}: ignoring the file window (not negotiated)"));
+                    }
+                }
+            },
             Ok(Action::AudioEnable(on)) => {
                 log(&format!("session {id}: viewer {} sound", if on { "turned on" } else { "muted" }));
                 sound.set(on);
+            }
+            // The first one counts.
+            Ok(Action::AwayServer(m)) => {
+                if let Some((h, viewer, key)) = handover.take() {
+                    h.heard(&m, &viewer, &key);
+                }
             }
             Ok(Action::RequestKeyframe) => control.request_keyframe(),
             Ok(Action::SelectDisplay(display)) => {
@@ -611,21 +993,50 @@ fn receive<I: InputSink, C: ClipboardTask>(
                     q.push(display);
                 }
             }
-            Ok(Action::Udp(m)) => {
-                let mut q = control.udp.lock().unwrap();
-                if q.len() < MAX_WAITING {
-                    q.push(m);
+            Ok(Action::DisplayPreference(p)) => *control.display_pref.lock().unwrap() = Some(p),
+            Ok(Action::Udp(m)) => control.about_udp(m),
+            Ok(Action::Stream(a)) => match &streams {
+                Some(s) => {
+                    let Some((stream, a)) = s.receive(a, &control) else { continue };
+                    match a {
+                        Action::Input(ev) => {
+                            let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
+                            // As for the main one above. The place is read with `input` locked as well:
+                            // `leave` for an earlier one is over then.
+                            let Some(out) = s.place(stream) else { continue };
+                            if ev.only_releases() || !control.no_input.load(Ordering::SeqCst) {
+                                note_remote_input();
+                                match ev {
+                                    InputEvent::MouseMove { x, y } => input.move_on(&out, s.fresh(stream), x, y),
+                                    ev => input.point_on(stream, &out, &ev),
+                                }
+                            }
+                        }
+                        a => {
+                            let Some(c) = s.control(stream) else { continue }; // closed: this crossed it
+                            match a {
+                                Action::ViewSize { w, .. } => c.view_size(w),
+                                Action::RequestKeyframe => c.request_keyframe(),
+                                Action::Udp(m) => c.about_udp(m),
+                                _ => {} // not in a StreamData
+                            }
+                        }
+                    }
                 }
-            }
+                None => {
+                    if ignored.insert("streams") {
+                        log(&format!("session {id}: ignoring other displays (not negotiated)"));
+                    }
+                }
+            },
             Ok(Action::SetMode { mode, bitrate_kbps, max_fps }) => {
                 if last_mode.replace((mode, bitrate_kbps, max_fps)) != Some((mode, bitrate_kbps, max_fps)) {
                     log(&format!("session {id}: SetMode mode {mode} (fast only), bitrate {bitrate_kbps} kbps, fps {max_fps}"));
                 }
-                control.bitrate.store(if bitrate_kbps == 0 { 0 } else { bitrate_kbps.clamp(1_000, 200_000) }, Ordering::SeqCst);
-                if max_fps > 0 {
-                    control.fps.store(clamp_fps(max_fps), Ordering::SeqCst);
+                control.mode(bitrate_kbps, max_fps);
+                for c in streams.iter().flat_map(|s| s.controls()) {
+                    c.mode(bitrate_kbps, max_fps);
                 }
-                control.reconfig.store(true, Ordering::SeqCst);
             }
             Ok(Action::Ignore(what)) => {
                 if ignored.insert(what) {
@@ -644,7 +1055,26 @@ fn receive<I: InputSink, C: ClipboardTask>(
 }
 
 struct Video<P: Platform> {
-    id: u64,
+    /// The session's number, and which of its displays: for the log.
+    who: String,
+    /// 0 = the main one (§13).
+    stream: u8,
+    /// None = the viewer or this computer has only one at a time.
+    streams: Option<Arc<Streams>>,
+    /// The loops of the others.
+    threads: Threads,
+    /// The viewer closed this window, and has others.
+    paused: bool,
+    /// Tell the viewer the next configuration even if it is the old one.
+    tell_config: bool,
+    /// Since when capture or the encoder doesn't start.
+    failing: Option<Instant>,
+    /// What the other streams leave of the bitrate: halved this many times.
+    step: u32,
+    /// The UDP path had to lower its bitrate, to this many bits/s.
+    cut_to: Option<u64>,
+    /// A picture has been waiting for the network or the encoder since then.
+    waiting: Option<Instant>,
     out: VideoOut,
     control: Arc<Control>,
     /// The configuration the viewer was last told (ServerHello / VideoConfig).
@@ -665,6 +1095,12 @@ struct Video<P: Platform> {
     keyframe_acked: u64,
     /// What the screen shows (PROTOCOL.md §3.7).
     screen: ScreenState,
+    gate: Gate,
+    /// What it said last.
+    allows: Allows,
+    /// The viewer wasn't told of the meeting point yet: only once `allows` is `Everything`.
+    tell_server: Option<crate::away::settings::Handover>,
+    files: Option<Arc<SessionFiles>>,
     screen_checked: Option<Instant>,
     /// The viewer understands `HostState`.
     tell_screen: bool,
@@ -677,6 +1113,11 @@ struct Video<P: Platform> {
     announce: Option<u32>,
     /// Failed starts since the viewer picked a display.
     switch_failures: u32,
+    pads: Option<Arc<SessionPads>>,
+    /// None = the display stays as it is in this session.
+    fit: Option<FitTask>,
+    /// The last DisplayInfo sent.
+    info_sent: Option<HostMsg>,
     udp: SessionUdp,
     /// The video moved between TCP and UDP, or the UDP path lost a frame: nothing before the next
     /// keyframe can be decoded.
@@ -687,16 +1128,70 @@ struct Video<P: Platform> {
     path_kbps: Option<u32>,
     /// When the encoder was built.
     built: Instant,
+    /// When the encoder last failed at a picture.
+    encoder_failed: Option<Instant>,
     /// How often the viewer picked a display.
     picks: u32,
     stats: VideoLog,
 }
 
 impl<P: Platform> Video<P> {
+    fn new(who: String, stream: u8, out: VideoOut, control: Arc<Control>, sent: VideoConfig, codec: Codec, udp: SessionUdp, gate: Gate, streams: Option<Arc<Streams>>) -> Video<P> {
+        Video {
+            who,
+            stream,
+            streams,
+            threads: Threads::default(),
+            paused: false,
+            tell_config: false,
+            failing: None,
+            step: 0,
+            cut_to: None,
+            waiting: None,
+            out,
+            control,
+            sent,
+            codec,
+            frame_id: 0,
+            pipe: None,
+            params: None,
+            has_frame: false,
+            dirty: false,
+            frame_us: 0,
+            next_due: Instant::now(),
+            last_error: None,
+            keyframe_acked: 0,
+            // Only the main stream looks at the screen; `run` knows what this computer's allows.
+            screen: ScreenState::new(true),
+            screen_checked: None,
+            allows: gate.allows(),
+            gate,
+            tell_server: None,
+            files: None,
+            tell_screen: false,
+            capture_retry: None,
+            displays: None,
+            displays_checked: None,
+            announce: None,
+            switch_failures: 0,
+            pads: None,
+            fit: None,
+            info_sent: None,
+            udp,
+            await_keyframe: false,
+            full_kbps: 0,
+            path_kbps: None,
+            built: Instant::now(),
+            encoder_failed: None,
+            picks: 0,
+            stats: VideoLog::new(now_us()),
+        }
+    }
+
     /// Logs `e` once until a different error (or success) happens.
     fn error(&mut self, e: String) {
         if self.last_error.as_deref() != Some(&e) {
-            log(&format!("session {}: {e}", self.id));
+            log(&format!("session {}: {e}", self.who));
             self.last_error = Some(e);
         }
     }
@@ -732,6 +1227,13 @@ impl<P: Platform> Video<P> {
             }
             Fault::Encoder(e) => {
                 self.error(e);
+                // One failure can be the driver starting again. Another one so soon is the encoder's
+                // own, and every PC has one for H.264.
+                let again = self.encoder_failed.replace(Instant::now()).is_some_and(|t| t.elapsed() < ENCODER_FAILS_AGAIN);
+                if again && self.codec == Codec::Hevc {
+                    log(&format!("session {}: the HEVC encoder keeps failing; using H.264", self.who));
+                    self.codec = Codec::H264;
+                }
                 self.configure_again();
                 self.control.request_keyframe();
             }
@@ -748,27 +1250,52 @@ impl<P: Platform> Video<P> {
     /// going away: tells the viewer, releases what it held, and lets input and capture recover at
     /// once when the desktop is back.
     fn check_screen(&mut self, platform: &P, input: &Mutex<P::Input>) {
+        if self.stream != 0 {
+            return; // the main one looks
+        }
         let now = Instant::now();
-        if self.screen_checked.is_some_and(|t| now.duration_since(t) < SCREEN_EVERY) {
+        let (allowed, allows) = (self.allows, self.gate.allows());
+        if allows == allowed && self.screen_checked.is_some_and(|t| now.duration_since(t) < SCREEN_EVERY) {
             return;
         }
         self.screen_checked = Some(now);
+        self.allows = allows;
+        if allows != allowed {
+            log(&format!("session {}: allowed at this computer: {}", self.who, allows.describe()));
+        }
+        if let Some(h) = self.tell_server.take_if(|_| allows == Allows::Everything) {
+            self.out.send(HostMsg::AwayServer(h.says()).encode());
+        }
+        if let (true, Some(f)) = (allows != Allows::Everything && allowed == Allows::Everything, &self.files) {
+            f.cancel();
+        }
+        // The viewer's input goes to that screen.
+        let takes = |s, a| a == Allows::Everything && self.screen.usable(s);
         let (before, shows) = (self.screen.seen(), platform.screen());
+        let (took, takes) = (takes(before, allowed), takes(shows, allows));
         let msg = self.screen.observe(shows, now);
+        if let Some(s) = &self.streams {
+            s.set_usable(self.screen.usable(shows) && allows != Allows::Nothing);
+        }
         if shows != before {
-            log(&format!("session {}: this PC shows {}", self.id, shows.describe()));
+            log(&format!("session {}: this PC shows {}", self.who, shows.describe()));
+        }
+        if shows != before || allows != allowed {
             {
                 let _input = input.lock().unwrap_or_else(|e| e.into_inner());
-                self.control.no_input.store(!self.screen.usable(shows), Ordering::SeqCst);
+                self.control.no_input.store(!takes, Ordering::SeqCst);
             }
-            if shows == Screen::Desktop {
+            if shows == Screen::Desktop && allows == Allows::Everything {
                 self.capture_retry = None;
                 // Also when capture never stopped: what was held then is released now.
                 input.lock().unwrap_or_else(|e| e.into_inner()).recover();
-            } else if self.screen.usable(before) && !self.screen.usable(shows) {
+            } else if took && !takes {
                 // Without waiting for the viewer's own ReleaseAll, which may never come. What the
                 // screen refuses stays pending until the desktop is back.
                 input.lock().unwrap_or_else(|e| e.into_inner()).handle(&InputEvent::ReleaseAll);
+                if let Some(p) = &self.pads {
+                    p.release_all();
+                }
             }
         }
         // What was in the way (an elevated window) may be gone without any input from the viewer.
@@ -791,19 +1318,22 @@ impl<P: Platform> Video<P> {
         let picked = std::mem::take(&mut *self.control.select.lock().unwrap());
         let now = Instant::now();
         // A new capture starts from the current list.
-        let fresh = self.pipe.is_some() && self.displays_checked.is_some_and(|t| now.duration_since(t) < DISPLAYS_EVERY);
+        let fresh = (self.pipe.is_some() || self.paused) && self.displays_checked.is_some_and(|t| now.duration_since(t) < DISPLAYS_EVERY);
         if fresh && picked.is_empty() {
             return;
         }
         let mut msgs = vec![];
         if let Some(list) = platform.displays() {
             msgs = d.refresh(list);
+            if let Some(s) = &self.streams {
+                s.displays(d.all());
+            }
         }
         self.displays_checked = Some(now);
         for id in picked {
             self.picks += 1;
             if self.picks <= 20 || self.picks.is_power_of_two() {
-                log(&format!("session {}: the viewer picked display {id}", self.id));
+                log(&format!("session {}: the viewer picked display {id}", self.who));
             }
             msgs.extend(d.select(id));
             self.switch_failures = 0;
@@ -825,8 +1355,55 @@ impl<P: Platform> Video<P> {
         }
         self.switch_failures += 1;
         if self.switch_failures >= SWITCH_TRIES {
-            log(&format!("session {}: the picked display can't be captured; going back", self.id));
+            log(&format!("session {}: the picked display can't be captured; going back", self.who));
             d.give_up();
+        }
+    }
+
+    /// Fits the display to the viewer if something new asks for it, with the capture ended. Never
+    /// waits for the desktop. False = no capture now.
+    fn check_fit(&mut self, platform: &P) -> bool {
+        let Some(fit) = &mut self.fit else { return true };
+        if let Some(p) = self.control.display_pref.lock().unwrap().take() {
+            log(&format!("session {}: the viewer chose display mode {p}", self.who));
+            fit.wish(p);
+            // Always answered: the viewer's menu then shows what holds.
+            self.info_sent = None;
+        }
+        if let Some(s) = self.control.viewer_screen.lock().unwrap().take() {
+            fit.viewer_screen(s);
+        }
+        let desktop = self.screen.seen() == Screen::Desktop;
+        let display = self.displays.as_ref().and_then(|d| d.target());
+        let fps = self.control.fps.load(Ordering::SeqCst);
+        let step = fit.step(display, fps, desktop, || platform.device(display));
+        let wait = desktop && self.pipe.is_none() && fit.should_wait();
+        match step {
+            Step::EndCapture => {
+                self.drop_pipe();
+                self.capture_retry = None;
+                if let Some(f) = &mut self.fit {
+                    f.go();
+                }
+                return false;
+            }
+            Step::Wait => return false,
+            Step::Changed => self.check_displays(platform),
+            Step::Nothing => {}
+        }
+        self.tell_display();
+        !wait
+    }
+
+    /// DisplayInfo, when it's another one than the viewer has.
+    fn tell_display(&mut self) {
+        let (Some(preference), Some(pipe)) = (self.fit.as_ref().and_then(|f| f.pref()), &self.pipe) else { return };
+        let r = pipe.output().rect;
+        let px = |v: i32| v.clamp(0, u16::MAX as i32) as u16;
+        let m = HostMsg::DisplayInfo { preference, mode_w: px(r.width()), mode_h: px(r.height()), hidpi: false };
+        if self.info_sent.as_ref() != Some(&m) {
+            self.out.send(m.encode());
+            self.info_sent = Some(m);
         }
     }
 
@@ -840,8 +1417,45 @@ impl<P: Platform> Video<P> {
         self.control.request_keyframe();
     }
 
+    /// The bitrate without the UDP path's limit.
+    fn kbps(&self) -> u32 {
+        Limit { fps: 0, step: self.step }.kbps(self.full_kbps)
+    }
+
     fn full_bps(&self) -> u64 {
-        u64::from(self.full_kbps) * 1000
+        u64::from(self.kbps()) * 1000
+    }
+
+    /// Goes by what the other streams leave for this one.
+    fn follow_share(&mut self, fps: u32) -> u32 {
+        let Some(s) = &self.streams else { return fps };
+        let l = s.share.limit(self.stream, fps);
+        if l.step != self.step {
+            self.step = l.step;
+            let kbps = self.udp.set_ceiling(self.full_bps()).map_or(self.kbps(), |bps| (bps / 1000) as u32);
+            self.set_bitrate(kbps);
+        }
+        l.fps
+    }
+
+    /// Tells the others how this stream gets on: `sent` = a picture was encoded in this time, None =
+    /// there is none to encode.
+    fn note(&mut self, sent: Option<Duration>, period: Duration) {
+        let Some(s) = &self.streams else { return };
+        let now = Instant::now();
+        let waited = self.waiting.take().map(|t| now.duration_since(t));
+        let cut = self.udp.on() && self.cut_to.is_some_and(|b| b * 10 < self.full_bps() * 6);
+        s.share.note(self.stream, sent.map(|t| cut || t > period || waited.is_some_and(|w| w > period / 2)), now);
+    }
+
+    /// A picture is due and can't be sent.
+    fn wait_for_room(&mut self) {
+        let Some(s) = &self.streams else { return };
+        let now = Instant::now();
+        if now.duration_since(*self.waiting.get_or_insert(now)) >= Duration::from_millis(100) {
+            s.share.note(self.stream, Some(true), now);
+            self.waiting = Some(now);
+        }
     }
 
     fn check_udp(&mut self) {
@@ -855,9 +1469,14 @@ impl<P: Platform> Video<P> {
                     self.out.send(m);
                     self.out.send(HostMsg::VideoConfig(self.sent).encode());
                     self.need_keyframe();
-                    self.set_bitrate(self.full_kbps);
+                    self.set_bitrate(self.kbps());
+                    self.cut_to = None;
                 }
-                Todo::Bitrate(bps) => self.set_bitrate((bps / 1000) as u32),
+                Todo::Bitrate(bps) => {
+                    let before = self.cut_to.unwrap_or(self.full_bps());
+                    self.cut_to = Some(bps).filter(|b| *b < before);
+                    self.set_bitrate((bps / 1000) as u32);
+                }
                 // Unless one was made in the meantime.
                 Todo::Keyframe if self.udp.keyframe_unsent() => {}
                 Todo::Keyframe => self.need_keyframe(),
@@ -891,23 +1510,44 @@ impl<P: Platform> Video<P> {
         let now = now_us();
         if self.stats.due(now) {
             let video = self.sent_video();
-            log(&format!("session {}: {}", self.id, self.stats.period(now, &video)));
+            log(&format!("session {}: {}", self.who, self.stats.period(now, &video)));
         }
         self.check_screen(platform, input);
         self.check_displays(platform);
+        self.check_streams(platform, input, cursor);
         self.check_udp();
+        if self.control.restart.swap(false, Ordering::SeqCst) {
+            self.drop_pipe();
+        }
+        if self.paused || self.held_back() {
+            self.drop_pipe();
+            self.failing = None;
+            thread::sleep(Duration::from_millis(20));
+            return;
+        }
+        if !self.check_fit(platform) {
+            thread::sleep(Duration::from_millis(5));
+            return;
+        }
         if self.pipe.is_none() {
             if self.capture_retry.is_some_and(|t| Instant::now() < t) {
                 thread::sleep(Duration::from_millis(50));
                 return;
             }
-            match platform.pipeline(self.displays.as_ref().and_then(|d| d.target())) {
+            let target = self.displays.as_ref().and_then(|d| d.target());
+            if let (Some(s), Some(t)) = (self.streams.as_ref().filter(|_| self.stream == 0), target) {
+                if !s.make_room(t) || self.threads.has(t) {
+                    thread::sleep(Duration::from_millis(5));
+                    return;
+                }
+            }
+            match platform.pipeline(target) {
                 Ok(p) => {
                     self.announce = p.display();
                     let o = p.output();
                     log(&format!(
                         "session {}: capturing {} ({}x{} at {},{}, scale {})",
-                        self.id,
+                        self.who,
                         o.name,
                         o.rect.width(),
                         o.rect.height(),
@@ -928,6 +1568,7 @@ impl<P: Platform> Video<P> {
                     self.error(format!("capture unavailable: {e}; retrying"));
                     self.switch_failed();
                     self.capture_retry = Some(Instant::now() + CAPTURE_RETRY);
+                    self.failing.get_or_insert_with(Instant::now);
                     return;
                 }
             }
@@ -944,15 +1585,17 @@ impl<P: Platform> Video<P> {
                 self.error(format!("encoder setup failed: {e}; retrying"));
                 self.switch_failed();
                 self.drop_pipe();
+                self.failing.get_or_insert_with(Instant::now);
                 thread::sleep(SETUP_RETRY);
                 return;
             }
+            self.failing = None;
         }
         if !self.await_keyframe && self.udp.keyframe_unsent() {
             // It answers every request made so far.
             self.keyframe_acked = self.control.keyframe_req.load(Ordering::SeqCst);
         }
-        let fps = self.control.fps.load(Ordering::SeqCst).max(1);
+        let fps = self.follow_share(self.control.fps.load(Ordering::SeqCst).max(1));
         let period = Duration::from_micros(1_000_000 / fps as u64);
         let want = self.has_frame && (self.dirty || self.control.keyframe_req.load(Ordering::SeqCst) > self.keyframe_acked);
         let timeout = match (want, self.busy()) {
@@ -967,6 +1610,9 @@ impl<P: Platform> Video<P> {
                 let merged = p.merged();
                 self.stats.captured(merged, self.dirty, self.busy());
                 self.new_picture(us);
+                if let Some(f) = &mut self.fit {
+                    f.picture();
+                }
             }
             Ok(None) => {}
             Err(f) => return self.fault(f),
@@ -980,6 +1626,11 @@ impl<P: Platform> Video<P> {
             // Nothing to encode now: still collect a frame the encoder finished late, or the viewer
             // would keep the previous picture until the screen changes again.
             let r = p.idle(&mut frames);
+            if !(self.has_frame && (self.dirty || keyframe)) {
+                self.note(None, period);
+            } else if busy && Instant::now() >= self.next_due {
+                self.wait_for_room();
+            }
             self.send_frames(frames);
             if let Err(f) = r {
                 self.fault(f);
@@ -990,6 +1641,9 @@ impl<P: Platform> Video<P> {
         if let Ok(Some(start)) = r {
             self.dirty = false;
             self.next_due = next_frame_due(self.next_due, start, period);
+            self.note(Some(start.elapsed()), period);
+        } else if r.is_ok() {
+            self.wait_for_room();
         }
         // Not started: busy with an earlier picture, this one is encoded on a later step.
         self.send_frames(frames);
@@ -1000,6 +1654,10 @@ impl<P: Platform> Video<P> {
 
     /// Queues encoded access units as VideoFrames, each with the capture time of its picture.
     fn send_frames(&mut self, frames: Vec<EncodedFrame>) {
+        // Beside `Sender`: these may go over UDP.
+        if self.gate.allows() == Allows::Nothing {
+            return self.need_keyframe();
+        }
         let now = now_us();
         for f in frames {
             self.stats.encoded(f.capture_us, now);
@@ -1035,18 +1693,18 @@ impl<P: Platform> Video<P> {
         let Some(p) = self.pipe.as_mut() else { return Ok(()) };
         let o = p.output();
         let nw = o.rect.width() as u32;
-        let (width, height) = encode_size(nw, o.rect.height() as u32, view_w);
         let bitrate = self.control.bitrate.load(Ordering::SeqCst);
-        let full = |codec| if bitrate == 0 { default_bitrate_kbps(width, height, fps, codec) } else { bitrate };
-        let limit = self.path_kbps.filter(|_| self.udp.on()).unwrap_or(u32::MAX);
-        let params = |codec| EncodeParams { width, height, codec, kbps: full(codec).min(limit), fps };
+        let size = |codec| encode_size(nw, o.rect.height() as u32, view_w, codec);
+        let full = |codec| if bitrate == 0 { default_bitrate_kbps(size(codec).0, size(codec).1, fps, codec) } else { bitrate };
+        let limit = self.path_kbps.filter(|_| self.udp.on() || self.step > 0).unwrap_or(u32::MAX);
+        let params = |codec| EncodeParams { width: size(codec).0, height: size(codec).1, codec, kbps: full(codec).min(limit), fps };
         if self.params == Some(params(self.codec)) {
             return Ok(());
         }
         self.params = None;
         let used = match p.configure(&params(self.codec)) {
             Err(Fault::Encoder(e)) if self.codec == Codec::Hevc => {
-                log(&format!("session {}: no working HEVC encoder ({e}); using H.264", self.id));
+                log(&format!("session {}: no working HEVC encoder ({e}); using H.264", self.who));
                 self.codec = Codec::H264;
                 p.configure(&params(Codec::H264))
             }
@@ -1058,10 +1716,16 @@ impl<P: Platform> Video<P> {
             f => format!("{f:?}"),
         })?;
         self.params = Some(params(used));
+        let (width, height) = size(used);
         self.built = Instant::now();
         self.full_kbps = full(used);
         if let Some(bps) = self.udp.set_ceiling(self.full_bps()) {
             self.set_bitrate((bps / 1000) as u32);
+        } else if self.step > 0 {
+            self.set_bitrate(self.kbps());
+        }
+        if let Some(s) = &self.streams {
+            s.share.set(self.stream, width, height, fps);
         }
         cursor.set_scale(cursor_scale(width, nw));
         let cfg = video_config(width, height, used, o.scale);
@@ -1070,9 +1734,9 @@ impl<P: Platform> Video<P> {
         self.control.request_keyframe();
         let announce = self.announce.take();
         let other_display = self.displays.as_ref().is_some_and(|d| announce.is_some() && d.streamed().is_some() && d.streamed() != announce);
-        let new = cfg != self.sent || other_display;
+        let new = std::mem::take(&mut self.tell_config) || cfg != self.sent || other_display;
         if new {
-            log(&format!("session {}: new video configuration {} {width}x{height}", self.id, used.name()));
+            log(&format!("session {}: new video configuration {} {width}x{height}", self.who, used.name()));
             // Through the sender thread: it must reach the viewer before the frames that use it.
             if self.out.send(HostMsg::VideoConfig(cfg).encode()) {
                 self.sent = cfg;
@@ -1096,8 +1760,9 @@ impl<P: Platform> Video<P> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::host::person::Nobody;
     use crate::crypto::{Opener, Sealer};
     use crate::host::auth::Hello;
     use crate::lock::Lock;
@@ -1106,15 +1771,21 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     use std::sync::MutexGuard;
 
+    mod streams;
+
     /// A desktop that exists only here: what the session asked of it, and the pictures it shows.
     #[derive(Default)]
     struct Desk {
         hevc: bool,
+        /// Its encoder can be created.
+        hevc_starts: bool,
         /// Pictures the pipeline hasn't returned yet (capture times).
         pictures: Vec<u64>,
         /// Returned once by the next `acquire`.
         fault: Option<Fault>,
         screen: Option<Screen>,
+        /// What somebody here has allowed; None = nobody is asked.
+        allows: Option<Allows>,
         /// The lock screen comes when files were asked about this often.
         locks_after: Option<u32>,
         recovered: u32,
@@ -1126,11 +1797,17 @@ mod tests {
         displays: Vec<MacDisplay>,
         /// Capture of this display never starts.
         dead: Option<u32>,
+        /// Fits the displays, whose monitors are these.
+        fit: Option<Arc<Keeper>>,
+        monitors: Option<crate::host::fit::switch::tests::Fake>,
         pipelines: u32,
         configured: Vec<EncodeParams>,
         input: Vec<InputEvent>,
         finished: bool,
         input_caps: u32,
+        pointer_caps: u32,
+        /// None = a platform without game controllers.
+        pads: Option<Arc<crate::host::pads::fake::Desk>>,
         /// The encoder can change its bitrate, and what it was told.
         live_bitrate: bool,
         bitrates: Vec<u32>,
@@ -1143,6 +1820,8 @@ mod tests {
         secret_here: bool,
         /// This desk can promise files, and what it was given.
         promises: bool,
+        /// What a viewer may look through (§15).
+        places: Option<crate::host::folders::Places>,
         promised: Option<crate::paste::Paste>,
         /// How often the promise changed, and whether it was taken off at the end.
         promise_changes: u32,
@@ -1155,6 +1834,28 @@ mod tests {
         downloads: Option<std::path::PathBuf>,
         cursor_scale: f32,
         cursor_stopped: bool,
+        /// What shows administrator prompts and the lock screen.
+        broker: Option<Arc<crate::secure::agent::tests::Fake>>,
+        /// What it can do for several displays at once.
+        more: Option<More>,
+        /// The displays next to the main one: pictures that weren't returned yet, how many captures
+        /// run, and whether the next `acquire` panics.
+        others: std::collections::BTreeMap<u32, Other>,
+        /// Pointer moves on them.
+        moved_on: Vec<(String, bool, f32, f32)>,
+        /// Touch and pen on them, and the streams that nothing touches any more.
+        pointed_on: Vec<(u8, String, InputEvent)>,
+        left: Vec<u8>,
+        /// What the pointer thread was told last: the main one is sent, and streams with scales.
+        pointer: (bool, Vec<(u8, String, f32)>),
+    }
+
+    #[derive(Default)]
+    struct Other {
+        pictures: Vec<u64>,
+        running: u32,
+        started: u32,
+        broken: bool,
     }
 
     #[derive(Clone, Default)]
@@ -1178,6 +1879,7 @@ mod tests {
     impl Fake {
         /// Something is copied on this computer during the session.
         fn copy(&self, f: impl FnOnce(&mut ClipSync, u64)) {
+            self.wait("the clipboard", |d| d.clip.is_some());
             let (sync, marker) = {
                 let mut d = self.desk();
                 d.marker += 1;
@@ -1221,6 +1923,10 @@ mod tests {
         fn output(&self) -> Result<OutputInfo, String> {
             Ok(screen())
         }
+        fn gate(&self) -> Gate {
+            let f = self.clone();
+            if self.desk().allows.is_some() { Gate::new(move || f.desk().allows.unwrap()) } else { Gate::default() }
+        }
         fn screen(&self) -> Screen {
             self.desk().screen.unwrap_or(Screen::Desktop)
         }
@@ -1239,7 +1945,30 @@ mod tests {
             d.pipelines += 1;
             let us = 1000 * d.pipelines as u64;
             d.pictures.push(us);
-            Ok(FakePipe(self.clone(), display))
+            let mut out = screen();
+            if let Some(m) = &d.monitors {
+                let mode = m.pc().monitors[0].mode;
+                (out.rect.right, out.rect.bottom) = (mode.w as i32, mode.h as i32);
+            }
+            Ok(FakePipe(self.clone(), display, false, out))
+        }
+        fn device(&self, display: Option<u32>) -> Option<String> {
+            Some(format!("DISPLAY{}", display?))
+        }
+        fn more(&self) -> Option<More> {
+            self.desk().more
+        }
+        fn another(&self, display: u32) -> Option<Capture<FakePipe>> {
+            let desk = self.clone();
+            Some(Box::new(move || {
+                let mut d = desk.desk();
+                let Some(at) = d.displays.iter().find(|x| x.id == display && d.dead != Some(display)).cloned() else { return Err("no picture".into()) };
+                let rect = PxRect { left: at.x, top: at.y, right: at.x + i32::from(at.width), bottom: at.y + i32::from(at.height) };
+                let o = d.others.entry(display).or_default();
+                (o.running, o.started) = (o.running + 1, o.started + 1);
+                o.pictures = vec![1000 * u64::from(display) + u64::from(o.started)];
+                Ok(FakePipe(desk.clone(), Some(display), true, OutputInfo { name: format!("TEST-{display}"), rect, scale: 1.5 }))
+            }))
         }
         fn input(&self, _: &OutputInfo) -> Fake {
             self.clone()
@@ -1265,6 +1994,12 @@ mod tests {
             (d.clip, d.marker) = (Some(sync.clone()), 3);
             Ok(Some(FakeClipboard(self.clone(), sync)))
         }
+        fn pads(&self) -> Option<Arc<dyn PadDesk>> {
+            self.desk().pads.clone().map(|p| Arc::new(p) as _)
+        }
+        fn broker(&self) -> Option<Arc<dyn crate::secure::agent::Broker>> {
+            self.desk().broker.clone().map(|b| b as _)
+        }
         fn files(&self) -> Option<Arc<dyn FileDesk>> {
             self.desk().downloads.is_some().then(|| Arc::new(self.clone()) as _)
         }
@@ -1277,6 +2012,9 @@ mod tests {
     impl FileDesk for Fake {
         fn download_dir(&self, _: Option<&str>) -> std::path::PathBuf {
             self.desk().downloads.clone().unwrap()
+        }
+        fn places(&self) -> Option<crate::host::folders::Places> {
+            self.desk().places.clone()
         }
         fn copied(&self) -> Result<crate::host::files::OnClipboard, String> {
             let d = self.desk();
@@ -1311,12 +2049,20 @@ mod tests {
         }
     }
 
-    /// Capture of the desk, and the display asked for.
-    struct FakePipe(Fake, Option<u32>);
+    /// Capture of the desk, the display asked for, and whether that is one next to the main one, and where it is.
+    struct FakePipe(Fake, Option<u32>, bool, OutputInfo);
+
+    impl Drop for FakePipe {
+        fn drop(&mut self) {
+            if let (true, Some(id)) = (self.2, self.1) {
+                self.0.desk().others.get_mut(&id).unwrap().running -= 1;
+            }
+        }
+    }
 
     impl Pipeline for FakePipe {
         fn output(&self) -> OutputInfo {
-            screen()
+            self.3.clone()
         }
         fn display(&self) -> Option<u32> {
             self.1
@@ -1324,7 +2070,7 @@ mod tests {
         fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault> {
             self.0.desk().configured.push(*p);
             // HEVC may be announced, but no encoder starts.
-            if p.codec == Codec::H264 { Ok(()) } else { Err(Fault::Encoder("none".into())) }
+            if p.codec == Codec::H264 || self.0.desk().hevc_starts { Ok(()) } else { Err(Fault::Encoder("none".into())) }
         }
         fn set_bitrate(&mut self, kbps: u32) -> bool {
             let mut d = self.0.desk();
@@ -1334,6 +2080,20 @@ mod tests {
             d.live_bitrate
         }
         fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault> {
+            if let (true, Some(id)) = (self.2, self.1) {
+                let mut d = self.0.desk();
+                let o = d.others.get_mut(&id).unwrap();
+                if std::mem::take(&mut o.broken) {
+                    drop(d);
+                    panic!("bug in the video code (expected by a test)");
+                }
+                if !o.pictures.is_empty() {
+                    return Ok(Some(o.pictures.remove(0)));
+                }
+                drop(d);
+                thread::sleep(timeout.min(Duration::from_millis(2)));
+                return Ok(None);
+            }
             if self.0.desk().broken {
                 panic!("bug in the video code (expected by a test)");
             }
@@ -1350,7 +2110,7 @@ mod tests {
             Ok(None)
         }
         fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {
-            out.push(EncodedFrame { data: vec![7; 9], keyframe, capture_us, request_gen });
+            out.push(EncodedFrame { data: capture_us.to_be_bytes().to_vec(), keyframe, capture_us, request_gen });
             Ok(Some(Instant::now()))
         }
         fn idle(&mut self, _: &mut Vec<EncodedFrame>) -> Result<(), Fault> {
@@ -1365,7 +2125,19 @@ mod tests {
         fn caps(&self) -> u32 {
             self.desk().input_caps
         }
+        fn pointer_caps(&self) -> u32 {
+            self.desk().pointer_caps
+        }
         fn set_output(&mut self, _: &OutputInfo) {}
+        fn move_on(&mut self, out: &OutputInfo, fresh: bool, x: f32, y: f32) {
+            self.desk().moved_on.push((out.name.clone(), fresh, x, y));
+        }
+        fn point_on(&mut self, stream: u8, out: &OutputInfo, ev: &InputEvent) {
+            self.desk().pointed_on.push((stream, out.name.clone(), ev.clone()));
+        }
+        fn leave(&mut self, stream: u8) {
+            self.desk().left.push(stream);
+        }
         fn recover(&mut self) {
             self.desk().recovered += 1;
         }
@@ -1427,6 +2199,9 @@ mod tests {
         fn set_scale(&self, scale: f32) {
             self.0.desk().cursor_scale = scale;
         }
+        fn set_others(&self, main: bool, others: Vec<(u8, OutputInfo, f32)>) {
+            self.0.desk().pointer = (main, others.into_iter().map(|(s, o, scale)| (s, o.name, scale)).collect());
+        }
     }
 
     impl Drop for FakeCursor {
@@ -1449,13 +2224,26 @@ mod tests {
         }
 
         fn with(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>) -> Viewer {
+            Viewer::start(desk, caps, grant, audit, FileOptions::default(), false, Arc::new(Nobody), None)
+        }
+
+        fn handing(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, handover: crate::away::settings::Handover) -> Viewer {
+            Viewer::start(desk, caps, grant, None, FileOptions::default(), false, Arc::new(Nobody), Some(handover))
+        }
+
+        /// A connection that is only for files.
+        fn files(desk: &Fake, files: FileOptions, person: Arc<dyn Person>) -> Viewer {
+            Viewer::start(desk, crate::protocol::CAP_FILES, None, None, files, true, person, None)
+        }
+
+        fn start(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>, files: FileOptions, files_only: bool, person: Arc<dyn Person>, handover: Option<crate::away::settings::Handover>) -> Viewer {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let (stream, peer) = l.accept().unwrap();
             let random = || crate::identity::Identity::generate().public();
             let (to_viewer, to_host) = (random(), random());
-            let hello = Hello { version: PROTOCOL_VERSION, codec_caps: caps, view_w: 1920, view_h: 1080, mode: 0, max_fps: 60, client_name: "test".into() };
+            let hello = Hello { version: PROTOCOL_VERSION, codec_caps: caps, view_w: 1920, view_h: 1080, mode: 0, max_fps: 60, client_name: "test".into(), files_only };
             let authed = Authed {
                 stream,
                 sealer: Sealer::new(&to_viewer),
@@ -1468,10 +2256,14 @@ mod tests {
                 conn_id: 1,
                 grant,
                 audit,
+                away: None,
             };
             let stop = Arc::new(AtomicBool::new(false));
-            let (desk, stop2) = (desk.clone(), stop.clone());
-            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() } }, stop2));
+            let (desk, stop2, fit) = (desk.clone(), stop.clone(), desk.desk().fit.clone());
+            let host = thread::spawn(move || {
+                let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files, udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, fit, slot: Default::default(), person, handover };
+                if files_only { run_files(&desk, authed, &opts, stop2) } else { run(&desk, authed, &opts, stop2) }
+            });
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
         }
 
@@ -1508,6 +2300,24 @@ mod tests {
         }
     }
 
+    /// A session with two displays; on the main one something moves all the time.
+    #[cfg(unix)]
+    pub(crate) fn run_busy(a: Authed, handover: Option<crate::away::settings::Handover>, stop: Arc<AtomicBool>) {
+        let desk = two_displays();
+        desk.desk().more = Some(More { streams: 7, pixels_per_second: || More::GRAPHICS_CARD });
+        let (d, s) = (desk.clone(), stop.clone());
+        let moving = thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                d.desk().pictures = vec![now_us()];
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: false, files: FileOptions::default(), udp: UdpOptions::default(), pads: false, fit: None, slot: Default::default(), person: Arc::new(Nobody), handover };
+        run(&desk, a, &opts, stop.clone());
+        stop.store(true, Ordering::SeqCst);
+        moving.join().unwrap();
+    }
+
     #[test]
     fn streams_only_changes_and_answers_requests() {
         let desk = Fake::default();
@@ -1540,6 +2350,22 @@ mod tests {
         desk.desk().hevc = true;
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_HEVC_420);
         assert_eq!(v.config().2, Codec::Hevc);
+        assert_eq!(v.config().2, Codec::H264);
+        assert!(v.frame().2);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn an_hevc_encoder_that_keeps_failing_gives_way_to_h264() {
+        let desk = Fake::default();
+        (desk.desk().hevc, desk.desk().hevc_starts) = (true, true);
+        let mut v = Viewer::new(&desk, CAP_HEVC_420 | CAP_H264_420);
+        assert_eq!(v.config().2, Codec::Hevc);
+        assert!(v.frame().2);
+        desk.desk().fault = Some(Fault::Encoder("driver reset".into()));
+        assert!(v.frame().2, "HEVC again, with a keyframe");
+        desk.desk().fault = Some(Fault::Encoder("driver reset".into()));
         assert_eq!(v.config().2, Codec::H264);
         assert!(v.frame().2);
         v.stop.store(true, Ordering::SeqCst);
@@ -1661,6 +2487,153 @@ mod tests {
         assert_eq!(v.frame(), (2, 9000, false), "still the same capture");
         v.stop.store(true, Ordering::SeqCst);
         v.join();
+    }
+
+    /// A 4K monitor at 150 % (display 1) next to a small one, and what fits it.
+    fn fitted_desk() -> (Fake, crate::host::fit::switch::tests::Fake) {
+        use crate::host::fit::{keeper::Keeper, switch};
+        let desk = two_displays();
+        let monitors = switch::tests::Fake::new();
+        desk.desk().fit = Some(Keeper::start(Box::new(switch::Switch(monitors.clone())), None, 0));
+        desk.desk().monitors = Some(monitors.clone());
+        (desk, monitors)
+    }
+
+    impl Viewer {
+        /// Every message until one that `f` takes.
+        fn next<T>(&mut self, mut f: impl FnMut(HostMsg) -> Option<T>) -> T {
+            loop {
+                if let Some(t) = f(self.recv()) {
+                    return t;
+                }
+            }
+        }
+
+        /// The next DisplayInfo: preference, width.
+        fn info(&mut self) -> (u8, u16) {
+            self.next(|m| match m {
+                HostMsg::DisplayInfo { preference, mode_w, .. } => Some((preference, mode_w)),
+                _ => None,
+            })
+        }
+
+        fn laptop(&mut self) {
+            self.send(ClientMsg::ViewSizeOnScreen { view_w: 1600, view_h: 900, screen: crate::protocol::ViewerScreen { w: 1920, h: 1080, scale: 100 } });
+        }
+
+        fn leave(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.join();
+        }
+    }
+
+    #[test]
+    fn the_display_fits_the_viewer_before_the_first_picture() {
+        let (desk, monitors) = fitted_desk();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.laptop();
+        assert_eq!(v.info(), (0, 1920));
+        assert_eq!((desk.desk().pipelines, monitors.pc().flashes), (1, 1));
+        // A window that gets smaller is no reason to switch.
+        v.send(ClientMsg::ViewSize { view_w: 800, view_h: 450 });
+        v.next(|m| matches!(m, HostMsg::VideoConfig(c) if c.width == 800).then_some(()));
+        assert_eq!(monitors.pc().flashes, 1);
+        // The menu is.
+        v.send(ClientMsg::SetDisplayPreference { mode: 4 });
+        assert_eq!(v.info(), (4, 3840));
+        v.send(ClientMsg::SetDisplayPreference { mode: 1 });
+        assert_eq!(v.info(), (1, 1920));
+        // What can't be done is answered with what stays.
+        monitors.pc().game = true;
+        v.send(ClientMsg::SetDisplayPreference { mode: 4 });
+        assert_eq!(v.info(), (1, 1920));
+        v.leave();
+    }
+
+    /// A desktop that doesn't answer while the lock is held.
+    struct Silent(Arc<Mutex<()>>);
+
+    impl crate::host::fit::keeper::Fitter for Silent {
+        fn flashes(&self) -> bool {
+            drop(self.0.lock());
+            false
+        }
+        fn look(&mut self, _: Option<&str>) -> Option<crate::host::fit::Look> {
+            None
+        }
+        fn save(&mut self, _: Option<&str>, _: &crate::host::fit::Look) -> Result<serde_json::Value, String> {
+            unreachable!()
+        }
+        fn switch(&mut self, _: &mut serde_json::Value, _: &crate::host::fit::Setting) -> Result<(), String> {
+            unreachable!()
+        }
+        fn ours(&mut self, _: &serde_json::Value) -> bool {
+            unreachable!()
+        }
+        fn undo(&mut self, _: &mut serde_json::Value) -> crate::host::fit::keeper::Undo {
+            unreachable!()
+        }
+        fn full_screen(&mut self) -> bool {
+            false
+        }
+        fn somebody_here(&mut self, _: Option<Duration>) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_desktop_that_doesnt_answer_holds_up_nothing() {
+        let desk = two_displays();
+        let gate = Arc::new(Mutex::new(()));
+        desk.desk().fit = Some(crate::host::fit::keeper::Keeper::start(Box::new(Silent(gate.clone())), None, 0));
+        let silent = gate.lock().unwrap();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.laptop();
+        v.send(ClientMsg::SetDisplayPreference { mode: 1 });
+        for _ in 0..2 {
+            v.next(|m| matches!(m, HostMsg::VideoFrame { .. }).then_some(()));
+            v.send(ClientMsg::RequestKeyframe);
+        }
+        v.send(ClientMsg::Key { hid_usage: 4, down: true });
+        desk.wait("the key", |d| d.input.last() == Some(&InputEvent::Key { usage: 4, down: true }));
+        let at = Instant::now();
+        v.leave();
+        assert!(at.elapsed() < Duration::from_secs(2), "leaving took {:?}", at.elapsed());
+        drop(silent);
+    }
+
+    #[test]
+    fn a_viewer_that_may_only_watch_switches_nothing() {
+        let (desk, monitors) = fitted_desk();
+        let watch = crate::cloud::Permissions { control: false, audio: true, ..Default::default() };
+        let mut v = Viewer::with(&desk, CAP_H264_420, Some(grant(watch)), None);
+        v.laptop();
+        v.send(ClientMsg::SetDisplayPreference { mode: 1 });
+        // Nor is it told that it could.
+        v.next(|m| {
+            assert!(!matches!(m, HostMsg::DisplayInfo { .. }));
+            matches!(m, HostMsg::VideoFrame { .. }).then_some(())
+        });
+        v.send(ClientMsg::Ping { client_time_us: 1 });
+        v.next(|m| {
+            assert!(!matches!(m, HostMsg::DisplayInfo { .. }));
+            matches!(m, HostMsg::Pong { .. }).then_some(())
+        });
+        assert_eq!(monitors.pc().flashes, 0);
+        v.leave();
+    }
+
+    #[test]
+    fn on_the_lock_screen_the_display_waits() {
+        let (desk, monitors) = fitted_desk();
+        desk.desk().screen = Some(Screen::Lock);
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.laptop();
+        assert_eq!(v.info(), (0, 3840));
+        assert_eq!(monitors.pc().flashes, 0);
+        desk.desk().screen = None;
+        assert_eq!(v.info(), (0, 1920));
+        v.leave();
     }
 
     #[test]
@@ -2082,15 +3055,268 @@ mod tests {
         }
     }
 
+    fn looks(name: &str) -> (std::path::PathBuf, Fake) {
+        let dir = std::env::temp_dir().join(format!("glide-looks-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("home/In")).unwrap();
+        std::fs::write(dir.join("home/a.txt"), "from the host").unwrap();
+        let desk = Fake::default();
+        desk.desk().downloads = Some(dir.join("downloads"));
+        desk.desk().places = Some(crate::host::folders::Places { starts: vec![("Home".into(), dir.join("home"))], own: vec![] });
+        (dir, desk)
+    }
+
+    impl Viewer {
+        fn folder(&mut self, m: FolderMsg) -> FolderMsg {
+            self.send(ClientMsg::Folder(m));
+            match self.recv() {
+                HostMsg::Folder(m) => m,
+                m => panic!("expected an answer about folders, got {m:?}"),
+            }
+        }
+        fn look(&mut self, folder: u32) -> (u8, Vec<(String, u32)>) {
+            match self.folder(FolderMsg::Open { request: 9, folder, flags: 0 }) {
+                FolderMsg::Listing { request: 9, status, more: false, entries, .. } => (status, entries.into_iter().map(|e| (e.name, e.id)).collect()),
+                m => panic!("{m:?}"),
+            }
+        }
+    }
+
+    /// The file window on a connection of its own (§15.1): folders, a file each way, and nothing else.
+    #[test]
+    fn a_connection_only_for_files() {
+        use crate::files::status;
+        use crate::protocol::{FileMsg, FILE_CAPS_FOLDERS, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME};
+        use sha2::{Digest, Sha256};
+        let (dir, desk) = looks("only");
+        let person = Arc::new(Here { shows: AtomicBool::new(true), said: Default::default() });
+        let mut v = Viewer::files(&desk, FileOptions::default(), person.clone());
+        assert!(matches!(v.recv(), HostMsg::ServerHello { config: VideoConfig { width: 0, height: 0, .. }, .. }));
+        assert_eq!(v.recv(), HostMsg::HostType(HostType::Linux));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Caps { flags, .. }) if flags == FILE_CAPS_FOLDERS | FILE_CAPS_RECEIVE | FILE_CAPS_RESUME));
+        v.send(ClientMsg::Ping { client_time_us: 4 });
+        assert!(matches!(v.recv(), HostMsg::Pong { client_time_us: 4, .. }));
+
+        let (s, starts) = v.look(0);
+        assert_eq!((s, starts[0].0.as_str()), (0, "Home"));
+        let (_, mut l) = v.look(starts[0].1);
+        l.sort();
+        assert_eq!(l.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["In", "a.txt"]);
+        let (inside, a) = (l[0].1, l[1].1);
+
+        // Get: the answer with the number of the transfer, then its offer.
+        let FolderMsg::Result { request: 1, status: 0, id, .. } = v.folder(FolderMsg::Get { request: 1, ids: vec![a] }) else { panic!() };
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Offer { id: i, files, .. }) if i == id && files[0].path == "a.txt"));
+        v.send(ClientMsg::File(FileMsg::Answer { id, status: 0, detail: String::new() }));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Chunk { data, .. }) if data == b"from the host"));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::End { .. })));
+        v.send(ClientMsg::File(FileMsg::Ack { id, bytes: 13 }));
+        v.send(ClientMsg::File(FileMsg::Done { id, files: 1 }));
+
+        // Put, into a folder made for it.
+        let FolderMsg::Result { request: 2, status: 0, id: new, .. } = v.folder(FolderMsg::New { request: 2, folder: inside, name: "new".into() }) else { panic!() };
+        v.send(ClientMsg::Folder(FolderMsg::Put { request: 3, folder: new, transfer: 5 }));
+        v.send(ClientMsg::File(FileMsg::Offer { id: 5, total_bytes: 2, files: vec![crate::protocol::FileEntry { path: "b.txt".into(), size: 2, mtime_ms: 1 }] }));
+        assert!(matches!(v.recv(), HostMsg::Folder(FolderMsg::Result { request: 3, status: 0, .. })));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Answer { id: 5, status: 0, .. })));
+        v.send(ClientMsg::File(FileMsg::Chunk { id: 5, index: 0, offset: 0, data: b"hi".to_vec() }));
+        v.send(ClientMsg::File(FileMsg::End { id: 5, index: 0, sha256: Sha256::digest(b"hi").into() }));
+        while !matches!(v.recv(), HostMsg::File(FileMsg::Done { id: 5, .. })) {}
+        assert_eq!(std::fs::read(dir.join("home/In/new/b.txt")).unwrap(), b"hi");
+        assert!(!dir.join("downloads").exists());
+
+        // Locked: nothing at all, and all of it again afterwards.
+        desk.desk().screen = Some(Screen::Lock);
+        assert_eq!(v.look(0), (status::LATER, vec![]));
+        for m in [FolderMsg::Get { request: 4, ids: vec![a] }, FolderMsg::New { request: 4, folder: inside, name: "x".into() }] {
+            assert!(matches!(v.folder(m), FolderMsg::Result { request: 4, status: status::LATER, .. }));
+        }
+        v.send(ClientMsg::Folder(FolderMsg::Put { request: 4, folder: inside, transfer: 6 }));
+        v.send(ClientMsg::File(FileMsg::Offer { id: 6, total_bytes: 0, files: vec![crate::protocol::FileEntry { path: "c".into(), size: 0, mtime_ms: 1 }] }));
+        assert!(matches!(v.recv(), HostMsg::Folder(FolderMsg::Result { request: 4, status: status::LATER, .. })));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Answer { id: 6, status: status::LATER, .. })));
+        desk.desk().screen = None;
+        assert_eq!(v.look(inside).1[0].0, "new");
+
+        // The switch counts at once. Of what is on its way, only the file that has begun gets through, either way.
+        std::fs::create_dir(dir.join("home/In/two")).unwrap();
+        for (n, size) in [("1", 3 << 20), ("2", 1)] {
+            std::fs::write(dir.join("home/In/two").join(n), vec![7u8; size]).unwrap();
+        }
+        let two = v.look(inside).1.iter().find(|e| e.0 == "two").unwrap().1;
+        assert!(matches!(v.folder(FolderMsg::Get { request: 7, ids: vec![two] }), FolderMsg::Result { request: 7, status: 0, .. }));
+        let HostMsg::File(FileMsg::Offer { id, .. }) = v.recv() else { panic!() };
+        v.send(ClientMsg::File(FileMsg::Answer { id, status: 0, detail: String::new() }));
+        let HostMsg::File(FileMsg::Chunk { index: 0, .. }) = v.recv() else { panic!() };
+        person.shows.store(false, Ordering::SeqCst);
+        v.send(ClientMsg::File(FileMsg::Ack { id, bytes: 4 << 20 }));
+        let mut ended = 0;
+        loop {
+            match v.recv() {
+                HostMsg::File(FileMsg::Chunk { index: 0, .. }) => v.send(ClientMsg::File(FileMsg::Ack { id, bytes: 4 << 20 })),
+                HostMsg::File(FileMsg::End { index: 0, .. }) => ended += 1,
+                HostMsg::File(FileMsg::Cancel { reason: status::DECLINED, .. }) => break,
+                m => panic!("{m:?}"),
+            }
+        }
+        assert_eq!(ended, 1);
+        person.shows.store(true, Ordering::SeqCst);
+        v.send(ClientMsg::Folder(FolderMsg::Put { request: 8, folder: inside, transfer: 8 }));
+        let files = ["p", "q"].map(|p| crate::protocol::FileEntry { path: p.into(), size: 1, mtime_ms: 1 }).to_vec();
+        v.send(ClientMsg::File(FileMsg::Offer { id: 8, total_bytes: 2, files }));
+        assert!(matches!(v.recv(), HostMsg::Folder(FolderMsg::Result { request: 8, status: 0, .. })));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Answer { id: 8, status: 0, .. })));
+        v.send(ClientMsg::File(FileMsg::Chunk { id: 8, index: 0, offset: 0, data: b"p".to_vec() }));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Ack { .. })));
+        person.shows.store(false, Ordering::SeqCst);
+        v.send(ClientMsg::File(FileMsg::End { id: 8, index: 0, sha256: Sha256::digest(b"p").into() }));
+        v.send(ClientMsg::File(FileMsg::Chunk { id: 8, index: 1, offset: 0, data: b"q".to_vec() }));
+        while !matches!(v.recv(), HostMsg::File(FileMsg::Cancel { id: 8, reason: status::DECLINED, .. })) {}
+        assert!(dir.join("home/In/p").exists() && !dir.join("home/In/q").exists());
+        assert_eq!(v.look(inside), (status::DECLINED, vec![]));
+        v.send(ClientMsg::Folder(FolderMsg::Put { request: 9, folder: inside, transfer: 7 }));
+        v.send(ClientMsg::File(FileMsg::Offer { id: 7, total_bytes: 0, files: vec![crate::protocol::FileEntry { path: "c".into(), size: 0, mtime_ms: 1 }] }));
+        assert!(matches!(v.recv(), HostMsg::Folder(FolderMsg::Result { request: 9, status: status::DECLINED, .. })));
+        assert!(matches!(v.recv(), HostMsg::File(FileMsg::Answer { id: 7, status: status::DECLINED, .. })));
+
+        // Something that isn't about files ends it. Nothing here was captured, played or typed.
+        v.send(ClientMsg::MouseMove { x: 0.5, y: 0.5 });
+        v.join();
+        let d = desk.desk();
+        assert!(d.pipelines == 0 && d.input.is_empty() && d.clip.is_none());
+        drop(d);
+        // The first of two files stayed there, though the second one was refused.
+        assert_eq!(*person.said.lock().unwrap(), ["open 1 test", "test put 1 into new", "test put 1 into In", "closed"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// It has to end while the viewer reads nothing: soon, though every single write could take much longer.
+    #[test]
+    fn a_viewer_that_doesnt_read_cant_stay() {
+        let (dir, desk) = looks("stuck");
+        let person = Arc::new(Here { shows: AtomicBool::new(true), said: Default::default() });
+        std::fs::write(dir.join("home/big"), vec![1u8; 48 << 20]).unwrap();
+        let mut v = Viewer::files(&desk, FileOptions::default(), person.clone());
+        for _ in 0..3 {
+            v.recv();
+        }
+        let start = v.look(0).1[0].1;
+        let big = v.look(start).1.iter().find(|e| e.0 == "big").unwrap().1;
+        assert!(matches!(v.folder(FolderMsg::Get { request: 1, ids: vec![big] }), FolderMsg::Result { status: 0, .. }));
+        let HostMsg::File(crate::protocol::FileMsg::Offer { id, .. }) = v.recv() else { panic!() };
+        v.send(ClientMsg::File(crate::protocol::FileMsg::Answer { id, status: 0, detail: String::new() }));
+        // Nothing is read from here on, until this computer can't write its answers any more and so reads nothing either.
+        v.s.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut full = false;
+        for _ in 0..4000 {
+            let many: Vec<u8> = (0..1000).flat_map(|n| v.sealer.seal(&ClientMsg::Ping { client_time_us: n }.encode())).collect();
+            full = v.s.write_all(&many).is_err();
+            if full {
+                break;
+            }
+        }
+        assert!(full);
+        let asked = Instant::now();
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        // (On its own it gives up 5 s after it got stuck.)
+        assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
+        assert_eq!(person.said.lock().unwrap().last().unwrap(), "closed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The person at the computer whose files are shown.
+    struct Here {
+        shows: AtomicBool,
+        said: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Person for Here {
+        fn allows_files(&self) -> bool {
+            self.shows.load(Ordering::SeqCst)
+        }
+        fn looked(&self, who: &Visitor) {
+            self.said.lock().unwrap().push(format!("looked {}", who.name));
+        }
+        fn files_open(&self, who: &Visitor, lost: Arc<AtomicBool>) -> Box<dyn Send> {
+            struct Over(Arc<Mutex<Vec<String>>>, Arc<AtomicBool>);
+            impl Drop for Over {
+                fn drop(&mut self) {
+                    self.0.lock().unwrap().push(if self.1.load(Ordering::SeqCst) { "lost" } else { "closed" }.into());
+                }
+            }
+            self.said.lock().unwrap().push(format!("open {} {}", who.id, who.name));
+            Box::new(Over(self.said.clone(), lost))
+        }
+        fn got_files(&self, who: &Visitor, files: u32, dir: &std::path::Path) {
+            self.said.lock().unwrap().push(format!("{} put {files} into {}", who.name, dir.file_name().unwrap().to_string_lossy()));
+        }
+    }
+
+    #[test]
+    fn a_host_that_shows_no_files_says_so() {
+        for (name, change) in [("off", (|_, _, p| p.shows = false.into()) as fn(&Fake, &mut FileOptions, &mut Here)), ("no-files", |_, o, _| o.enabled = false), ("old", |f, _, _| f.desk().places = None), ("asks", |f, _, _| f.desk().allows = Some(Allows::Nothing)), ("watches", |f, _, _| f.desk().allows = Some(Allows::ToWatch))] {
+            let (dir, desk) = looks(name);
+            let mut o = FileOptions::default();
+            let mut p = Here { shows: AtomicBool::new(true), said: Default::default() };
+            change(&desk, &mut o, &mut p);
+            let said = p.said.clone();
+            let mut v = Viewer::files(&desk, o, Arc::new(p));
+            assert!(matches!((v.recv(), v.recv()), (HostMsg::ServerHello { .. }, HostMsg::HostType(_))));
+            assert!(matches!(v.recv(), HostMsg::Folder(FolderMsg::Result { request: 0, status: crate::files::status::DECLINED, .. })), "{name}");
+            v.join();
+            assert!(said.lock().unwrap().is_empty(), "{name}: nothing was shown");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// In a session with a screen the file window is there with the permission to control and to move files.
+    #[test]
+    fn the_file_window_follows_the_permissions() {
+        use crate::cloud::{Direction, Permissions};
+        use crate::protocol::{CAP_FILES, FILE_CAPS_FOLDERS};
+        let p = |control, files| Some(Permissions { control, files, ..Default::default() });
+        for (i, (perms, there)) in [(None, true), (p(true, Direction::Both), true), (p(false, Direction::Both), false), (p(true, Direction::Off), false)].into_iter().enumerate() {
+            let (dir, desk) = looks(&format!("perms-{i}"));
+            let mut v = Viewer::with(&desk, CAP_H264_420 | CAP_FILES, perms.map(grant), None);
+            let mut flags = 0;
+            loop {
+                match v.recv() {
+                    HostMsg::File(crate::protocol::FileMsg::Caps { flags: f, .. }) => flags = f,
+                    HostMsg::VideoFrame { .. } => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(flags & FILE_CAPS_FOLDERS != 0, there, "{i}");
+            // Asked all the same.
+            v.send(ClientMsg::Folder(FolderMsg::Open { request: 1, folder: 0, flags: 0 }));
+            v.send(ClientMsg::Ping { client_time_us: 7 });
+            let mut listed = false;
+            for _ in 0..if there { 2 } else { 1 } {
+                loop {
+                    match v.recv() {
+                        HostMsg::Folder(_) => break listed = true,
+                        HostMsg::Pong { .. } => break,
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(listed, there, "{i}");
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn files_go_both_ways_and_are_recorded() {
         use crate::files::Notice;
-        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
+        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND};
         let queue = Arc::new(AuditQueue::default());
         let all = crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, ..Default::default() };
         let mut f = Files::new("both", CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP, Some(all), Some(queue.clone()));
         f.begin();
-        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_CLIP));
+        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_CLIP | FILE_CAPS_RESUME));
 
         // Dropped on the viewer's window.
         f.service.send_paths(vec![f.dir.join("here/folder")]);
@@ -2129,14 +3355,14 @@ mod tests {
     fn files_copied_on_the_viewer_are_pasted_here() {
         use crate::copied::Copied;
         use crate::paste::{End, PasteError, ThreadWaiter};
-        use crate::protocol::{FileMsg, CAP_FILES, CAP_VIEWER_FILE_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_SEND, FILE_HOST_FETCH_ID_BIT};
+        use crate::protocol::{FileMsg, CAP_FILES, CAP_VIEWER_FILE_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND, FILE_HOST_FETCH_ID_BIT};
         let queue = Arc::new(AuditQueue::default());
         let all = crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, ..Default::default() };
         let mut f = Files::with("paste-here", CAP_CLIPBOARD | CAP_FILES | CAP_VIEWER_FILE_CLIP, Some(all), Some(queue.clone()), true);
         let copied = Copied::start(End::Host, crate::files::Limits::default(), f.send.clone(), || false, |_| {}).unwrap();
         let _ = f.copied.set(copied.clone());
         f.begin();
-        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_PASTE));
+        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_PASTE | FILE_CAPS_RESUME));
         let paste = f.desk.desk().promised.clone().unwrap();
 
         // Copying moves nothing, and nobody asks for the names.
@@ -2257,7 +3483,7 @@ mod tests {
     fn files_follow_what_both_sides_and_the_session_allow() {
         use crate::cloud::{Direction, Permissions};
         use crate::files::Notice;
-        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
+        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND};
         let all = CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP;
         let p = |control, clipboard, files| Some(Permissions { control, clipboard, files, ..Default::default() });
         use Direction::*;
@@ -2274,7 +3500,7 @@ mod tests {
         ] {
             let mut f = Files::new(&name.replace(' ', "-"), caps, perms, None);
             f.begin();
-            assert_eq!(f.flags, want, "{name}");
+            assert_eq!(f.flags, want.map(|w| w | FILE_CAPS_RESUME), "{name}");
             // A viewer that sends anyway, whatever it was told.
             if want.is_some_and(|w| w & FILE_CAPS_RECEIVE == 0) {
                 f.service.set_peer_caps(FILE_CAPS_RECEIVE, crate::files::Limits::default());
@@ -2435,6 +3661,55 @@ mod tests {
         assert_eq!(types[0][0], types[1][0], "both start with the same ServerHello");
     }
 
+    /// With a broker on this computer (only in a build with `secure-screens`), and next to the ordinary session.
+    #[test]
+    fn a_viewer_reaches_the_broker() {
+        use crate::secure::{agent, broker::Conn, outer::Outer};
+        let desk = Fake::default();
+        let broker = Arc::new(agent::tests::Fake::default());
+        *broker.window.lock().unwrap() = Some(true);
+        desk.desk().broker = Some(broker.clone());
+        // The next message of theirs, or None if a Pong comes first.
+        fn next(v: &mut Viewer) -> Option<Outer> {
+            loop {
+                let m = v.opener.read_record(&mut v.s, &mut Vec::new()).unwrap();
+                if m[0] >> 4 == 0xC {
+                    return Some(Outer::decode(&m).unwrap());
+                }
+                if matches!(HostMsg::decode(m), Ok(HostMsg::Pong { .. })) {
+                    return None;
+                }
+            }
+        }
+        let say = |v: &mut Viewer, m: Outer| {
+            let r = v.sealer.seal(&m.encode());
+            v.s.write_all(&r).unwrap();
+        };
+        let mut v = Viewer::new(&desk, CAP_H264_420 | agent::CAP_SECURE_SCREENS);
+        assert_eq!(next(&mut v), Some(Outer::Caps { version: 1, window: true }));
+        say(&mut v, Outer::Open(Conn(1)));
+        say(&mut v, Outer::Data(Conn(1), vec![1, 2, 3]));
+        assert_eq!(next(&mut v), Some(Outer::Data(Conn(1), vec![1, 2, 3])));
+        v.send(ClientMsg::Ping { client_time_us: 1 });
+        assert_eq!(next(&mut v), None, "the ordinary session goes on");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        assert!(broker.links.lock().unwrap()[0].closed(), "it ends with the session");
+
+        // Not for a viewer that doesn't know it, and not in a managed session.
+        for (caps, grant) in [(CAP_H264_420, None), (CAP_H264_420 | agent::CAP_SECURE_SCREENS, Some(grant(crate::cloud::Permissions::default())))] {
+            let mut v = Viewer::with(&desk, caps, grant, None);
+            say(&mut v, Outer::Open(Conn(1)));
+            say(&mut v, Outer::Data(Conn(1), vec![1]));
+            thread::sleep(Duration::from_millis(200));
+            v.send(ClientMsg::Ping { client_time_us: 1 });
+            assert_eq!(next(&mut v), None);
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+        }
+        assert_eq!(broker.links.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn clipboard_only_with_viewers_that_have_it() {
         let copy = |s: &str| ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some(s.into()), png: None });
@@ -2503,6 +3778,338 @@ mod tests {
         }
     }
 
+    /// Bits 5 and 6 are only for viewers that say they know them (§3.10).
+    #[test]
+    fn touch_and_pen_are_offered_to_viewers_that_know_them() {
+        use crate::pointer::{Contact, PenState, Phase, PEN_IN_RANGE, PEN_TOUCHES};
+        use crate::protocol::{CAP_INPUT_EXT, INPUT_CAPS_PEN, INPUT_CAPS_SCROLL, INPUT_CAPS_TOUCH};
+        let new_desk = || {
+            let desk = Fake::default();
+            desk.desk().input_caps = INPUT_CAPS_SCROLL;
+            desk.desk().pointer_caps = INPUT_CAPS_TOUCH | INPUT_CAPS_PEN;
+            desk
+        };
+        let caps = INPUT_CAPS_SCROLL | INPUT_CAPS_TOUCH | INPUT_CAPS_PEN;
+        for (viewer, offered) in [(CAP_INPUT_EXT, INPUT_CAPS_SCROLL), (CAP_INPUT_EXT | CAP_POINTER_INPUT, caps)] {
+            let desk = new_desk();
+            let mut v = Viewer::new(&desk, CAP_H264_420 | viewer);
+            v.config();
+            assert_eq!(v.recv(), HostMsg::InputCaps { flags: offered });
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+        }
+        let desk = new_desk();
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_INPUT_EXT | CAP_POINTER_INPUT);
+        v.config();
+        let touch = |phase| vec![Contact { id: 4, phase, x: 0.5, y: 0.25, pressure: 9 }];
+        let pen = |flags| PenState { flags, x: 0.5, ..PenState::GONE };
+        v.send(ClientMsg::Touch(touch(Phase::Down)));
+        v.send(ClientMsg::Pen(pen(PEN_IN_RANGE | PEN_TOUCHES)));
+        let mut want = vec![InputEvent::Touch(touch(Phase::Down)), InputEvent::Pen(pen(PEN_IN_RANGE | PEN_TOUCHES))];
+        desk.wait("a finger and the pen", |d| d.input == want);
+        // A screen that takes no input: what is down goes, and nothing new comes.
+        desk.desk().screen = Some(Screen::Protected);
+        want.push(InputEvent::ReleaseAll);
+        desk.wait("letting go", |d| d.input == want);
+        v.send(ClientMsg::Touch(touch(Phase::Moved)));
+        v.send(ClientMsg::Pen(pen(PEN_IN_RANGE)));
+        v.send(ClientMsg::Touch(touch(Phase::Up)));
+        want.push(InputEvent::Touch(touch(Phase::Up)));
+        desk.wait("only the end of the touch", |d| d.input == want);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    /// The next message about controllers, if there is one before the host answers a ping.
+    fn pad_message(v: &mut Viewer) -> Option<crate::pads::PadMsg> {
+        v.send(ClientMsg::Ping { client_time_us: 9 });
+        let mut got = None;
+        loop {
+            match v.recv() {
+                HostMsg::Pad(m) => assert_eq!(got.replace(m), None),
+                HostMsg::Pong { .. } => return got,
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn the_viewers_controllers_play_here() {
+        use crate::pads::{button::*, PadKind, PadMsg, PadState, PAD_CONNECTED};
+        use crate::protocol::CAP_GAMEPADS;
+        let desk = Fake::default();
+        let pads = Arc::new(crate::host::pads::fake::Desk::default());
+        desk.desk().pads = Some(pads.clone());
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_GAMEPADS);
+        assert_eq!(pad_message(&mut v), Some(PadMsg::Caps { status: 0, max_pads: 2, features: 1 }));
+        let state = |buttons| ClientMsg::Pad(PadMsg::State { pad: 5, state: PadState { buttons, ..Default::default() } });
+        let is = |what: &str, want: &[Option<u32>]| desk.wait(what, |_| pads.states.lock().unwrap().iter().map(|s| s.map(|s| s.buttons)).eq(want.iter().copied()));
+        v.send(ClientMsg::Pad(PadMsg::Attach { pad: 5, kind: PadKind::Nintendo, features: 1 }));
+        v.send(state(SOUTH));
+        is("a press", &[Some(SOUTH)]);
+        assert_eq!(pad_message(&mut v), Some(PadMsg::Result { pad: 5, result: PAD_CONNECTED }));
+        // The game shakes it.
+        (pads.rumbles.lock().unwrap()[0])(500, 6);
+        loop {
+            if let HostMsg::Pad(m) = v.recv() {
+                break assert_eq!(m, PadMsg::Rumble { pad: 5, strong: 500, weak: 6 });
+            }
+        }
+        // The viewer's window lost the keyboard.
+        v.send(ClientMsg::ReleaseAll);
+        is("at rest", &[Some(0)]);
+        v.send(state(EAST));
+        is("the next press", &[Some(EAST)]);
+        desk.desk().screen = Some(Screen::Protected);
+        is("a screen without input", &[Some(0)]);
+        v.send(state(EAST | UP));
+        pad_message(&mut v);
+        is("still at rest", &[Some(0)]);
+        desk.desk().screen = None;
+        desk.wait("the desktop", |d| d.recovered == 1);
+        v.send(state(UP));
+        is("the desktop is back", &[Some(UP)]);
+        // The connection is lost with a button down.
+        v.s.shutdown(std::net::Shutdown::Both).unwrap();
+        v.join();
+        assert_eq!(*pads.states.lock().unwrap(), [None], "unplugged");
+    }
+
+    /// What came until the host has read everything sent so far, and a little longer.
+    fn all_messages(v: &mut Viewer) -> Vec<HostMsg> {
+        let mut got = vec![];
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(50));
+            v.send(ClientMsg::Ping { client_time_us: 9 });
+            loop {
+                match v.recv() {
+                    HostMsg::Pong { .. } => break,
+                    m => got.push(m),
+                }
+            }
+        }
+        got
+    }
+
+    /// The desk's lock knows nothing of the question here: the gate alone has to hold everything back.
+    #[test]
+    fn nothing_goes_in_or_out_before_somebody_here_allows_it() {
+        use crate::pads::{button::*, PadKind, PadMsg, PadState};
+        use crate::pointer::{Contact, PenState, Phase, PEN_IN_RANGE, PEN_TOUCHES};
+        use crate::protocol::{FileEntry, FileMsg, CAP_FILES, CAP_FILE_CLIP, CAP_GAMEPADS, CAP_INPUT_EXT};
+        let dir = std::env::temp_dir().join(format!("glide-session-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "from the host").unwrap();
+        let desk = Fake::default();
+        let pads = Arc::new(crate::host::pads::fake::Desk::default());
+        {
+            let mut d = desk.desk();
+            (d.allows, d.pads, d.downloads) = (Some(Allows::Nothing), Some(pads.clone()), Some(dir.join("in")));
+            d.files_here = vec![dir.join("note.txt")];
+            (d.input_caps, d.pointer_caps) = (crate::protocol::INPUT_CAPS_RELATIVE, crate::protocol::INPUT_CAPS_TOUCH | crate::protocol::INPUT_CAPS_PEN);
+        }
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_AUDIO_PCM | CAP_CLIPBOARD | CAP_CLIPBOARD_PRIVACY | CAP_FILES | CAP_FILE_CLIP | CAP_GAMEPADS | CAP_INPUT_EXT | CAP_POINTER_INPUT);
+        let key = |down| ClientMsg::Key { hid_usage: 4, down };
+        let text = |s: &str| ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some(s.into()), png: None });
+        let state = |buttons| ClientMsg::Pad(PadMsg::State { pad: 0, state: PadState { buttons, ..Default::default() } });
+        let offer = |id| ClientMsg::File(FileMsg::Offer { id, total_bytes: 1, files: vec![FileEntry { path: "a".into(), size: 1, mtime_ms: 0 }] });
+        let finger = |phase| ClientMsg::Touch(vec![Contact { id: 0, phase, x: 0.5, y: 0.5, pressure: 0 }]);
+        let pushes = |v: &mut Viewer, id| {
+            for m in [
+                key(true),
+                ClientMsg::MouseMove { x: 0.5, y: 0.5 },
+                ClientMsg::MouseButton { button: 0, down: true },
+                ClientMsg::MouseWheel { dx: 0.0, dy: 1.0 },
+                ClientMsg::MouseDelta { dx: 1, dy: 1 },
+                finger(Phase::Down),
+                ClientMsg::Pen(PenState { flags: PEN_IN_RANGE | PEN_TOUCHES, x: 0.5, ..PenState::GONE }),
+                ClientMsg::Pad(PadMsg::Attach { pad: 0, kind: PadKind::Xbox, features: 0 }),
+                state(SOUTH),
+                text("from the viewer"),
+                offer(id),
+                ClientMsg::File(FileMsg::Pull),
+                ClientMsg::File(FileMsg::ClipList { clip: 1 }),
+                ClientMsg::File(FileMsg::ClipFetch { id: crate::protocol::FILE_FETCH_ID_BITS | id, clip: 1, first: 0 }),
+                ClientMsg::File(FileMsg::Resume { id, offer: [1; 32], index: 0, offset: 0 }),
+            ] {
+                v.send(m);
+            }
+        };
+        // It tells this computer nothing, and the viewer only that nobody has allowed it.
+        let kept = |got: &[HostMsg]| {
+            for m in got {
+                let ok = match m {
+                    HostMsg::VideoFrame { .. } | HostMsg::AudioFrame { .. } | HostMsg::Clipboard(_) | HostMsg::ClipboardWithPrivacy(..) | HostMsg::CursorShape { .. } | HostMsg::CursorPos { .. } => false,
+                    HostMsg::File(FileMsg::Clip { items, .. }) => *items == 0,
+                    HostMsg::File(FileMsg::Offer { .. } | FileMsg::Chunk { .. }) => false,
+                    HostMsg::File(FileMsg::ClipListing { status, files, .. }) => *status != 0 && files.is_empty(),
+                    _ => true,
+                };
+                assert!(ok, "{m:?}");
+            }
+            let n = |f: fn(&FileMsg) -> bool| got.iter().filter(|m| matches!(m, HostMsg::File(m) if f(m))).count();
+            let answers = [
+                n(|m| matches!(m, FileMsg::Answer { status: 1, .. })),
+                n(|m| matches!(m, FileMsg::PullResult { status: 1, .. })),
+                n(|m| matches!(m, FileMsg::ClipListing { status: 1, .. })),
+                n(|m| matches!(m, FileMsg::Cancel { reason: 1, .. })),
+                n(|m| matches!(m, FileMsg::ResumeAt { status: 12, .. })),
+            ];
+            assert_eq!(answers, [1; 5], "an answer to everything that waits for one: {got:?}");
+        };
+        pushes(&mut v, 1);
+        desk.copy_text("copied before the answer");
+        desk.copy_files(vec![dir.join("note.txt")]);
+        kept(&all_messages(&mut v));
+        assert_eq!(desk.desk().input, []);
+        assert!(desk.desk().copied.is_empty() && pads.states.lock().unwrap().is_empty() && !dir.join("in").exists());
+
+        // Somebody allows it.
+        desk.desk().allows = Some(Allows::Everything);
+        desk.wait("the desktop", |d| d.recovered == 1);
+        desk.copy_text("copied after it");
+        v.send(ClientMsg::Pad(PadMsg::Attach { pad: 0, kind: PadKind::Xbox, features: 0 }));
+        v.send(state(SOUTH));
+        v.send(key(true));
+        v.send(finger(Phase::Down));
+        v.send(text("again"));
+        let got = all_messages(&mut v);
+        let first = got.iter().find_map(|m| if let HostMsg::VideoFrame { flags, .. } = m { Some(flags & FRAME_FLAG_KEYFRAME != 0) } else { None });
+        assert_eq!(first, Some(true), "the picture starts with a keyframe");
+        let texts: Vec<_> = got.iter().filter_map(|m| if let HostMsg::Clipboard(c) = m { c.text.clone() } else { None }).collect();
+        assert_eq!(texts, ["copied after it"]);
+        assert_eq!(desk.desk().copied, ["again"]);
+        assert_eq!(desk.desk().input.len(), 2);
+        let is = |what: &str, buttons| desk.wait(what, |_| pads.states.lock().unwrap().iter().map(|s| s.map(|s| s.buttons)).eq([Some(buttons)]));
+        is("the controller", SOUTH);
+
+        let count = || {
+            let d = desk.desk();
+            (d.input.len(), d.copied.len())
+        };
+
+        // And takes it back: what is held is let go, and nothing more goes in or out.
+        desk.desk().allows = Some(Allows::Nothing);
+        desk.wait("letting go", |d| d.input.last() == Some(&InputEvent::ReleaseAll));
+        is("the controller at rest", 0);
+        all_messages(&mut v);
+        desk.copy_text("copied when it was over");
+        pushes(&mut v, 2);
+        kept(&all_messages(&mut v));
+        assert_eq!(count(), (3, 1));
+        is("still at rest", 0);
+
+        // Only to watch: as in a view-only session.
+        desk.desk().allows = Some(Allows::ToWatch);
+        for m in [key(true), finger(Phase::Down), state(SOUTH), text("no"), offer(3)] {
+            v.send(m);
+        }
+        desk.desk().pictures.push(7000);
+        let got = all_messages(&mut v);
+        assert!(got.iter().any(|m| matches!(m, HostMsg::VideoFrame { .. })) && got.iter().any(|m| matches!(m, HostMsg::File(FileMsg::Answer { id: 3, status: 1, .. }))), "{got:?}");
+        assert_eq!(count(), (3, 1));
+        is("a controller is control", 0);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_folders_and_copied_files_wait_for_it_too() {
+        use crate::files::status::LATER;
+        use crate::protocol::{FileMsg, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP};
+        let (dir, desk) = looks("gate");
+        (desk.desk().allows, desk.desk().promises) = (Some(Allows::Nothing), true);
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP | CAP_VIEWER_FILE_CLIP);
+        let answers = |v: &mut Viewer, asks: Vec<FolderMsg>| {
+            asks.into_iter().for_each(|m| v.send(ClientMsg::Folder(m)));
+            let answer = |m| match m {
+                HostMsg::Folder(FolderMsg::Listing { request, status, entries, .. }) => Some((request, status, entries.first().map_or(0, |e| e.id))),
+                HostMsg::Folder(FolderMsg::Result { request, status, id, .. }) => Some((request, status, id)),
+                HostMsg::File(m @ (FileMsg::Offer { .. } | FileMsg::Chunk { .. })) => panic!("{m:?}"),
+                _ => None,
+            };
+            let mut a: Vec<_> = all_messages(v).into_iter().filter_map(answer).collect();
+            a.sort();
+            a
+        };
+        let open = |request, folder| FolderMsg::Open { request, folder, flags: 0 };
+        let new = |request, folder| FolderMsg::New { request, folder, name: "New".into() };
+        let promised = || desk.desk().promised.as_ref().and_then(|p| p.current());
+        let kept = |v: &mut Viewer, home| {
+            v.send(ClientMsg::File(FileMsg::Clip { clip: 7, items: 1 }));
+            let asks = vec![open(1, 0), FolderMsg::Get { request: 2, ids: vec![home] }, FolderMsg::Put { request: 3, folder: home, transfer: 5 }, new(4, home)];
+            assert_eq!(answers(v, asks), [1, 2, 3, 4].map(|r| (r, LATER, 0)));
+            assert!(promised().is_none() && !dir.join("home/New").exists());
+        };
+        kept(&mut v, 1);
+
+        desk.desk().allows = Some(Allows::Everything);
+        desk.wait("the desktop", |d| d.recovered == 1);
+        v.send(ClientMsg::File(FileMsg::Clip { clip: 8, items: 1 }));
+        let a = answers(&mut v, vec![open(1, 0)]);
+        assert!(matches!(a[..], [(1, 0, id)] if id != 0) && promised().is_some(), "{a:?}");
+        let home = a[0].2;
+
+        // What was announced goes with it.
+        for now in [Allows::ToWatch, Allows::Nothing] {
+            desk.desk().allows = Some(now);
+            all_messages(&mut v);
+            kept(&mut v, home);
+        }
+        desk.desk().allows = Some(Allows::Everything);
+        assert!(matches!(answers(&mut v, vec![new(9, home)])[..], [(9, 0, _)]) && dir.join("home/New").exists());
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_sound_and_no_transfer_goes_on_when_it_is_taken_back() {
+        use crate::protocol::{FileMsg, CAP_FILES};
+        let desk = Fake::default();
+        let dir = std::env::temp_dir().join(format!("glide-session-back-{}", std::process::id()));
+        (desk.desk().allows, desk.desk().downloads) = (Some(Allows::Everything), Some(dir.join("in")));
+        let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_AUDIO_PCM | CAP_FILES);
+        assert!(all_messages(&mut v).iter().any(|m| matches!(m, HostMsg::AudioFrame { .. })));
+        v.send(ClientMsg::File(FileMsg::Offer { id: 1, total_bytes: 9, files: vec![crate::protocol::FileEntry { path: "a".into(), size: 9, mtime_ms: 0 }] }));
+        assert!(all_messages(&mut v).iter().any(|m| matches!(m, HostMsg::File(FileMsg::Answer { id: 1, status: 0, .. }))));
+        v.send(ClientMsg::File(FileMsg::Chunk { id: 1, index: 0, offset: 0, data: vec![1; 4] }));
+        desk.desk().allows = Some(Allows::Nothing);
+        let got = all_messages(&mut v);
+        assert!(got.iter().any(|m| matches!(m, HostMsg::File(FileMsg::Cancel { id: 1, .. }))), "{got:?}");
+        v.send(ClientMsg::File(FileMsg::Chunk { id: 1, index: 0, offset: 4, data: vec![1; 5] }));
+        all_messages(&mut v);
+        assert!(!dir.join("in/a").exists());
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn controllers_only_where_they_were_negotiated_and_allowed() {
+        use crate::cloud::Permissions;
+        use crate::pads::{PadKind, PadMsg, PADS_IMPOSSIBLE};
+        use crate::protocol::CAP_GAMEPADS;
+        let view_only = || Some(grant(Permissions { control: false, ..Permissions::default() }));
+        for (caps, there, grant, want) in [
+            (0, true, None, None),
+            (CAP_GAMEPADS, false, None, Some(PADS_IMPOSSIBLE)),
+            (CAP_GAMEPADS, true, view_only(), None),
+        ] {
+            let desk = Fake::default();
+            let pads = Arc::new(crate::host::pads::fake::Desk::default());
+            desk.desk().pads = there.then(|| pads.clone());
+            let mut v = Viewer::with(&desk, CAP_H264_420 | caps, grant, None);
+            v.config();
+            v.send(ClientMsg::Pad(PadMsg::Attach { pad: 0, kind: PadKind::Xbox, features: 0 }));
+            assert_eq!(pad_message(&mut v), want.map(|status| PadMsg::Caps { status, max_pads: 0, features: 0 }));
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+            assert!(pads.states.lock().unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn leaving_releases_the_input() {
         let desk = Fake::default();
@@ -2538,6 +4145,43 @@ mod tests {
         v.join();
     }
 
+    /// As a computer that is gone, against one that only pings and one whose large file arrives
+    /// slowly and holds its pings off.
+    #[test]
+    fn only_a_viewer_that_is_gone_loses_its_session() {
+        let desks: Vec<Fake> = (0..3).map(|_| Fake::default()).collect();
+        let mut v: Vec<Viewer> = desks.iter().map(|d| Viewer::new(d, CAP_H264_420)).collect();
+        for v in &mut v {
+            v.config();
+        }
+        let start = Instant::now();
+        let large = ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("x".repeat(100_000)), png: None });
+        let large = v[2].sealer.seal(&large.encode());
+        let mut parts = large.chunks(100);
+        while start.elapsed() < VIEWER_LOST + Duration::from_secs(2) {
+            v[1].send(ClientMsg::Ping { client_time_us: 1 });
+            v[2].s.write_all(parts.next().unwrap()).unwrap();
+            thread::sleep(Duration::from_millis(500));
+            assert!(start.elapsed() >= VIEWER_LOST || !desks[0].desk().finished, "ended after {:?}", start.elapsed());
+        }
+        assert!(desks[0].desk().finished, "the session of a viewer that is gone goes on");
+        for i in [1, 2] {
+            assert!(!desks[i].desk().finished, "viewer {i} was there");
+            v[i].stop.store(true, Ordering::SeqCst);
+        }
+        v.into_iter().for_each(|mut v| v.join());
+    }
+
+    #[test]
+    fn a_viewer_that_never_said_anything_is_silent_too() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        desk.wait("silence", |d| d.silent > 0);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
     #[test]
     fn a_panic_in_the_video_loop_takes_control_away() {
         let desk = Fake::default();
@@ -2560,6 +4204,78 @@ mod tests {
         Udp(bool),
         Config(u16),
         Frame { keyframe: bool, us: u64 },
+    }
+
+    #[test]
+    fn the_meeting_point_is_handed_over_only_between_paired_computers() {
+        use crate::away::{link::Link, settings};
+        use crate::protocol::AwayServer;
+        let dir = crate::cloud::store::temp_dir("session-handover");
+        let path = dir.join(settings::FILE);
+        let at = |h: &str| AwayServer::At(Link::parse(&format!("https://{h}/#{}", "A".repeat(26))).unwrap().to_string());
+        let handover = settings::Handover { path: path.clone(), closed: false, paired: Arc::new(|k| *k == [3; 32]), tell: |_| {} };
+        let desk = Fake::default();
+        let mut v = Viewer::handing(&desk, CAP_H264_420, None, handover.clone());
+        v.config();
+        assert_eq!(v.recv(), HostMsg::AwayServer(AwayServer::None));
+        v.send(ClientMsg::AwayServer(at("a.example")));
+        let end = Instant::now() + Duration::from_secs(5);
+        while settings::load(&path).unwrap().link().is_none() {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let now = settings::load(&path).unwrap();
+        assert_eq!((now.link().map(|l| AwayServer::At(l.to_string())), now.from.as_deref(), now.unseen), (Some(at("a.example")), Some("test"), true));
+        drop(v.s);
+        v.host.take().unwrap().join().unwrap();
+        // A managed session: nothing is said, nothing is taken.
+        std::fs::remove_file(&path).unwrap();
+        let grant = grant(crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, audio: false, security_keys: Default::default() });
+        let mut v = Viewer::handing(&desk, CAP_H264_420, Some(grant), handover);
+        v.config();
+        assert!(matches!(v.recv(), HostMsg::VideoFrame { .. }));
+        v.send(ClientMsg::AwayServer(at("a.example")));
+        v.send(ClientMsg::Ping { client_time_us: 5 });
+        while !matches!(v.recv(), HostMsg::Pong { client_time_us: 5, .. }) {}
+        assert!(!path.exists());
+        drop(v.s);
+        v.host.take().unwrap().join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_meeting_point_waits_until_somebody_here_allows_everything() {
+        use crate::away::{link::Link, settings};
+        use crate::protocol::AwayServer;
+        let dir = crate::cloud::store::temp_dir("session-handover-gate");
+        let path = dir.join(settings::FILE);
+        let offer = || ClientMsg::AwayServer(AwayServer::At(Link::parse(&format!("https://a.example/#{}", "A".repeat(26))).unwrap().to_string()));
+        let handover = settings::Handover { path: path.clone(), closed: false, paired: Arc::new(|k| *k == [3; 32]), tell: |_| {} };
+        let desk = Fake::default();
+        desk.desk().allows = Some(Allows::Nothing);
+        let mut v = Viewer::handing(&desk, CAP_H264_420, None, handover);
+        let told = |v: &mut Viewer| all_messages(v).into_iter().filter(|m| matches!(m, HostMsg::AwayServer(_))).collect::<Vec<_>>();
+        for now in [Allows::Nothing, Allows::ToWatch] {
+            desk.desk().allows = Some(now);
+            v.send(offer());
+            assert_eq!(told(&mut v), [], "{now:?}");
+            assert!(!path.exists(), "{now:?}");
+        }
+        // Said then, and only once.
+        desk.desk().allows = Some(Allows::Everything);
+        desk.wait("the desktop", |d| d.recovered == 1);
+        assert_eq!(told(&mut v), [HostMsg::AwayServer(AwayServer::None)]);
+        // What came too early didn't count as the first offer.
+        v.send(offer());
+        for now in [Allows::Nothing, Allows::Everything] {
+            assert_eq!(told(&mut v), []);
+            desk.desk().allows = Some(now);
+        }
+        assert_eq!(told(&mut v), []);
+        assert!(settings::load(&path).unwrap().link().is_some());
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

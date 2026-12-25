@@ -64,7 +64,7 @@ picture again with the full color of every pixel.
 - **Things move between them.** Copy text or images on one and paste on the other. Drag files onto
   the window to send them to the Mac; copy files in Finder and paste them in Windows Explorer. The
   Mac's sound plays on your PC.
-- **Every display.** Switch between the Mac's monitors from the Glide menu. A Mac with no monitor,
+- **Every display.** Switch between the Mac's monitors, or see them all at once, each in its own window. A Mac with no monitor,
   or a laptop with its lid closed, gets a virtual one that matches yours.
 - **Private by design.** You pair the two computers once by comparing a six-digit code. After that
   each only accepts the other's key. Glide has [no telemetry](docs/PRIVACY.md), no account and no
@@ -131,14 +131,17 @@ PC with an NVIDIA GPU. It works well there and has had little testing elsewhere.
 
 | | Status | Needs |
 |---|---|---|
-| **Control a Mac from Windows** | Works | Mac: Apple silicon, macOS 14 or later<br>PC: Windows 10 or 11 (x64) and a GPU that decodes HEVC, with Microsoft's HEVC Video Extensions |
-| **Full-color sharp text** | Works | A recent NVIDIA or Intel GPU in the PC. On other GPUs Glide sends the fast video only |
+| **Control a Mac from Windows** | Works | Mac: macOS 14 or later, Apple silicon or (from 0.9.9) Intel<br>PC: Windows 10 or 11 (x64). A GPU that decodes HEVC and Microsoft's HEVC Video Extensions make the picture sharper; up to version 0.9.8 Glide needs both |
+| **Full-color sharp text** | Works | A Mac with Apple silicon, a recent NVIDIA or Intel GPU in the PC, and Microsoft's HEVC Video Extensions. Otherwise Glide sends the fast video only |
 | **Mac without a monitor** | Works, new | Passes its self-test on real hardware; still being checked in everyday sessions |
 | **Control a PC from a Mac** | Preview | Picture, sound, keyboard, mouse, clipboard and files. No full-color sharp text yet. Tested on one Mac and one PC. [Details](docs/WINDOWS_HOST.md) |
-| **Control a Linux PC** | Early preview | [Omarchy](https://omarchy.org) only, and you build the package yourself. So far tried only in a virtual machine. [Details](docs/LINUX_HOST.md) |
-| **Away from home** | With [Tailscale](docs/TAILSCALE.md) | Glide finds your Tailscale devices by itself. It has no relay of its own for personal use |
+| **Control a Linux PC** | Early preview | [Omarchy](https://omarchy.org), or GNOME and KDE Plasma, and you build Glide yourself. So far tried only in a virtual machine. [Details](docs/LINUX_HOST.md) |
+| **Away from home** | With [Tailscale](docs/TAILSCALE.md), or new: [your own small server](meet/README.md) | Glide finds your Tailscale devices by itself. The server only introduces your computers, and carries encrypted data where they can't connect directly. There is no public one. Not yet tried between real home networks |
 
-Not supported: Intel Macs, Linux as the computer you sit at, phones and tablets, and more than one viewer at a time.
+Intel Macs are new in 0.9.9. No real one with a graphics encoder has been tried yet, only GitHub's virtual ones.
+[What they can do](docs/INSTALL.md#before-you-start).
+
+Not supported: Linux as the computer you sit at, phones and tablets, and more than one viewer at a time.
 
 The [roadmap](docs/ROADMAP.md) lists every feature and what's next, and the
 [changelog](CHANGELOG.md) says what changed in each release.
@@ -153,7 +156,7 @@ Glide does one job. If you need more than that, one of these may suit you better
 | Price | Free | Free on Windows; the Mac app is a one-time purchase[^jump-price] | Free for personal use; paid plans add features[^parsec-price] | Free; paid self-hosted plans[^rd-price] |
 | Account | None | Required[^jump-start] | Required[^parsec-account] | Needed to connect through its public server[^rd-login] |
 | Full color (4:4:4) from a Mac | Yes, once the picture settles | Yes[^jump-codec] | No, Windows hosts only[^parsec-444] | Has a 4:4:4 setting, off by default[^rd-444] |
-| Over the internet without a VPN | No | Yes[^jump-net] | Yes[^parsec-net] | Yes[^rd-net] |
+| Over the internet without a VPN | With your own server | Yes[^jump-net] | Yes[^parsec-net] | Yes[^rd-net] |
 | Phones and tablets | No | Yes[^jump-price] | Android[^parsec-444] | Yes[^rd-net] |
 
 <sub>From each project's own pages, read on 22 December 2026. Something out of date? <a href="https://github.com/sudoBrandino/glide/issues/new/choose">Tell us</a>.</sub>
@@ -182,7 +185,7 @@ Glide does one job. If you need more than that, one of these may suit you better
 Control is off until you turn it on. Then only computers you've paired can connect: pairing needs
 someone at both screens to confirm the same six digits, and each side remembers the other's key.
 There is no password to guess. Everything is encrypted between the two computers. Keep Glide on a
-network you trust or on Tailscale, and don't forward its port to the internet. The
+network you trust, on Tailscale or behind your own [meeting point](meet/README.md), and don't forward its port to the internet. The
 [threat model](docs/THREAT_MODEL.md) says what Glide protects against and what it doesn't.
 
 </details>
@@ -204,7 +207,8 @@ build attestation you can check. See the [code signing policy](docs/CODE_SIGNING
 
 Usually the Mac's resolution doesn't match your monitor's, so the picture is scaled. Pick **Crisp** or
 **Retina** under the Mac's display mode in the Glide menu. If text is sharp in black and white but
-smeared in color, your PC's GPU doesn't decode full-color HEVC.
+smeared in color, your PC doesn't decode full-color HEVC: its GPU can't, or Microsoft's HEVC Video
+Extensions are missing (**Settings → Picture and sound** says so).
 [Troubleshooting](docs/USER_GUIDE.md#troubleshooting) has the steps for 1440p and 4K monitors.
 
 </details>

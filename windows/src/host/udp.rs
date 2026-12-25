@@ -3,9 +3,11 @@
 //! thread only; `udp::HostPath` does the sending.
 
 use super::log;
+use crate::away::Carrier;
 use crate::udp::wire::{self, Control, VideoPath};
 use crate::udp::{Event, HostPath, Retry};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long an offer waits for its answer before the session stays on TCP.
@@ -69,9 +71,13 @@ pub enum Todo {
 }
 
 pub struct SessionUdp {
-    id: u64,
+    /// Whose, for the log.
+    who: String,
     /// This computer's and the viewer's address of the TCP connection. None = no UDP here.
     route: Option<(SocketAddr, SocketAddr)>,
+    /// The session came through a meeting point. The path then goes through its tunnel's local socket,
+    /// and is offered while the two computers reach each other directly.
+    away: Option<Arc<Carrier>>,
     path: Option<HostPath>,
     offered: Instant,
     /// The viewer accepted the offer.
@@ -105,22 +111,23 @@ fn tcp(epoch: u16) -> Vec<u8> {
 
 impl SessionUdp {
     /// `viewer_can`: capability bit 19. `direct`: not a session through Glide Cloud's relay.
-    pub fn new(id: u64, stream: &std::net::TcpStream, viewer_can: bool, direct: bool, o: UdpOptions) -> SessionUdp {
+    pub fn new(who: impl Into<String>, stream: &std::net::TcpStream, viewer_can: bool, direct: bool, o: UdpOptions, away: Option<Arc<Carrier>>) -> SessionUdp {
+        let who = who.into();
         let route = stream.local_addr().and_then(|l| Ok((plain(l), plain(stream.peer_addr()?))));
         let no = match &route {
             _ if !viewer_can => None,
             _ if !o.enabled => Some("turned off on this computer".to_string()),
             _ if !direct => Some("the session is relayed".into()),
             Err(e) => Some(format!("the connection's address is unknown: {e}")),
-            Ok((_, peer)) if peer.ip().is_loopback() && !o.loopback => Some("the viewer is on this computer".into()),
+            Ok((_, peer)) if peer.ip().is_loopback() && !o.loopback && away.is_none() => Some("the viewer is on this computer".into()),
             Ok(_) => None,
         };
         if let Some(why) = &no {
-            log(&format!("session {id}: video stays on TCP: {why}"));
+            log(&format!("session {who}: video stays on TCP: {why}"));
         }
         let now = Instant::now();
         let route = route.ok().filter(|_| viewer_can && no.is_none());
-        SessionUdp { id, offer_at: route.map(|_| now), route, path: None, offered: now, accepted: false, late: false, retry: Retry::default(), epoch: 0, up: false, on: false, broken: None }
+        SessionUdp { who, offer_at: route.map(|_| now), route, away, path: None, offered: now, accepted: false, late: false, retry: Retry::default(), epoch: 0, up: false, on: false, broken: None }
     }
 
     /// The path carries the video.
@@ -169,34 +176,44 @@ impl SessionUdp {
             }
         }
         if self.path.is_some() && !self.accepted && self.offered.elapsed() >= ANSWER_TIMEOUT {
-            log(&format!("session {}: udp: no answer to the offer; video stays on TCP", self.id));
+            log(&format!("session {}: udp: no answer to the offer; video stays on TCP", self.who));
             self.path = None;
             self.late = true;
         }
         if self.offer_at.is_some_and(|t| Instant::now() >= t) {
-            self.offer_at = None;
-            self.offer(&mut todo);
+            if self.away.as_ref().is_some_and(|a| a.direct().is_none()) {
+                self.offer_at = Some(Instant::now() + Duration::from_millis(500));
+            } else {
+                self.offer_at = None;
+                self.offer(&mut todo);
+            }
         }
         todo
     }
 
     fn offer(&mut self, todo: &mut Vec<Todo>) {
-        let Some((local, _)) = self.route else { return };
+        let Some((mut local, _)) = self.route else { return };
+        if self.away.is_some() {
+            local.set_port(0);
+        }
         match HostPath::open(local) {
             Ok(p) => {
-                log(&format!("session {}: udp: offered a path on {} port {}", self.id, local.ip(), p.offer().port));
+                if let Some(a) = &self.away {
+                    a.set_video_port(p.offer().port);
+                }
+                log(&format!("session {}: udp: offered a path on {} port {}", self.who, local.ip(), p.offer().port));
                 todo.push(Todo::Tell(p.offer().encode()));
                 self.path = Some(p);
                 self.offered = Instant::now();
                 self.accepted = false;
             }
-            Err(e) => log(&format!("session {}: udp: no socket on {}: {e}; video stays on TCP", self.id, local.ip())),
+            Err(e) => log(&format!("session {}: udp: no socket on {}: {e}; video stays on TCP", self.who, local.ip())),
         }
     }
 
     fn answer(&mut self, port: u16, todo: &mut Vec<Todo>) {
         if std::mem::take(&mut self.late) {
-            log(&format!("session {}: udp: a late answer; video stays on TCP", self.id));
+            log(&format!("session {}: udp: a late answer; video stays on TCP", self.who));
             if port != 0 {
                 todo.push(Todo::Tell(tcp(0))); // the viewer made a path: it can forget it
             }
@@ -204,13 +221,17 @@ impl SessionUdp {
         }
         let (Some(path), Some((_, mut to)), false) = (&mut self.path, self.route, self.accepted) else { return };
         if port == 0 {
-            log(&format!("session {}: udp: the viewer declined; video stays on TCP", self.id));
+            log(&format!("session {}: udp: the viewer declined; video stays on TCP", self.who));
             self.path = None;
             return;
         }
-        to.set_port(port);
+        match self.away.as_ref().map(|a| a.video_address()) {
+            None => to.set_port(port),
+            Some(Ok(a)) => to = a,
+            Some(Err(e)) => return self.end(&e.to_string(), todo),
+        }
         self.accepted = true;
-        log(&format!("session {}: udp: trying the path to {to}", self.id));
+        log(&format!("session {}: udp: trying the path to {to}", self.who));
         if let Err(e) = path.answered(to, 20_000_000) {
             self.end(&e.to_string(), todo);
         }
@@ -220,7 +241,7 @@ impl SessionUdp {
     fn end(&mut self, why: &str, todo: &mut Vec<Todo>) {
         let Some(path) = self.path.take() else { return };
         if let Some(s) = path.summary() {
-            log(&format!("session {}: udp: last of the path: {s}", self.id));
+            log(&format!("session {}: udp: last of the path: {s}", self.who));
         }
         drop(path);
         self.up = false;
@@ -233,7 +254,7 @@ impl SessionUdp {
         let next = if self.epoch == u16::MAX { None } else { self.retry.next_in() };
         self.offer_at = next.map(|d| Instant::now() + d);
         let next = next.map_or("video stays on TCP".into(), |d| format!("another try in {} s", d.as_secs()));
-        log(&format!("session {}: udp: the path ended: {why}; {next}", self.id));
+        log(&format!("session {}: udp: the path ended: {why}; {next}", self.who));
     }
 
     /// Starts an epoch on the path: the frames after this go to `send`, a keyframe first. Returns
@@ -252,7 +273,7 @@ impl SessionUdp {
         };
         self.epoch = epoch;
         if !std::mem::replace(&mut self.on, true) {
-            log(&format!("session {}: udp: video moved to UDP", self.id));
+            log(&format!("session {}: udp: video moved to UDP", self.who));
         }
         Some(Control::Path(VideoPath { udp: true, epoch, first_seq: 0 }).encode())
     }
@@ -287,7 +308,7 @@ impl SessionUdp {
 impl Drop for SessionUdp {
     fn drop(&mut self) {
         if let Some(s) = self.path.as_ref().filter(|_| self.on).and_then(HostPath::summary) {
-            log(&format!("session {}: udp: {s}", self.id));
+            log(&format!("session {}: udp: {s}", self.who));
         }
     }
 }
@@ -311,7 +332,7 @@ mod tests {
     }
 
     fn session(viewer_can: bool, direct: bool, o: UdpOptions) -> SessionUdp {
-        SessionUdp::new(1, &pair().0, viewer_can, direct, o)
+        SessionUdp::new("1", &pair().0, viewer_can, direct, o, None)
     }
 
     const TEST: UdpOptions = UdpOptions { enabled: true, loopback: true };

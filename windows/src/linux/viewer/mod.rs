@@ -3,13 +3,16 @@
 
 mod ask;
 mod bar;
+mod contacts;
 mod files;
+mod focus;
+mod focused_clipboard;
 mod keys;
 mod menu;
-mod pace;
 mod pane;
 mod picture;
 mod sound;
+mod win;
 mod window;
 
 use super::decode::{self, Choice, Kind};
@@ -18,33 +21,42 @@ use crate::displays::{self, DisplayState};
 use crate::hotkeys::Action;
 use crate::files::Notice;
 use crate::hud;
+use crate::host::linux::wl::Desktop;
 use crate::host::clipboard::ClipSync;
-use crate::host::linux::{clipboard::Clipboard, wl::Wake};
+use crate::host::linux::clipboard::{self, Board, Clipboard};
+use crate::host::linux::{seat, wl::Wake};
 use crate::host::session::ClipboardTask;
 use crate::input::WheelState;
 use crate::menu_model::{self, Cmd, MenuState};
 use crate::net::{Connection, PairPrompt, PairingUi, Sender};
+use crate::pointer::Phase;
 use crate::protocol::{
-    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
+    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_POINTER_INPUT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
 };
 use crate::render_queue::RenderQueue;
 use crate::session_log::LocalClose;
 use crate::util::now_us;
 use crate::ui::menu::Choice as Chosen;
 use crate::ui::session::Part;
-use crate::view_size::{self, Debounce, Poll, StreamResolution};
-use crate::viewer::session::{self, Extras, Platform, RenderCmd, Session, Shared, SkSetup, Start};
+use crate::streams::{self, CAP_STREAMS};
+use crate::view_size::{Poll, StreamResolution};
+use crate::viewer::panes::Pane;
+use crate::viewer::pointer::Do;
+use crate::viewer::{joysticks, pads};
+use crate::viewer::session::{self, Extras, Platform, RenderCmd, Session, Shared, SkSetup, Source, Start};
 use ask::{Question, Request};
-use bar::TopBar;
 use files::Files;
+use focus::Focus;
+use focused_clipboard::{Focused, Windows};
 use menu::OpenMenu;
 use keys::{Key, Keyboard, Outcome};
-use pace::{Level, Pace, Totals};
-use picture::Screen;
+pub use picture::{steps, SCALE_ONE};
 use sound::Sound;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+use win::Win;
 use window::{Event, Pointer, Window};
 
 pub use session::{Connector, Target};
@@ -85,12 +97,15 @@ pub struct ClipboardSharing {
 /// From other threads to the window's.
 enum News {
     Session(session::Event),
-    Decoder(Choice),
-    /// The thread that shows the picture ended.
-    PictureEnded(Result<(), String>),
+    /// In a window (`Win::id`).
+    Decoder(u32, Choice),
+    /// The thread that shows a window's picture ended.
+    PictureEnded(u32, Result<(), String>),
     /// Whether the pairing codes match.
     Pair(Request),
     File(Notice),
+    /// To say in the window in use.
+    Note(String),
 }
 
 /// Sends news and wakes the window's thread for them.
@@ -116,8 +131,9 @@ fn resolution(asked: StreamResolution, kind: Kind) -> StreamResolution {
 }
 
 /// The clipboard's bit stands for what Glide can do; the session drops it while sync is off.
-fn codec_caps(c: Choice, udp: bool, audio: bool, files: bool) -> u32 {
-    CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | if files { CAP_FILES } else { 0 }
+/// `files`: `Files::caps`.
+fn codec_caps(c: Choice, udp: bool, audio: bool, files: u32, pads: bool) -> u32 {
+    CAP_H264_420 | CAP_INPUT_EXT | CAP_POINTER_INPUT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_STREAMS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | files | if pads { CAP_GAMEPADS } else { 0 }
 }
 
 /// The clipboards of the sessions so far. On Wayland, content copied on the other computer is on the
@@ -161,7 +177,10 @@ struct Desk {
     pairing: Arc<Asking>,
     sound: Option<Arc<Sound>>,
     clipboards: Arc<Mutex<Clipboards>>,
+    /// The windows' connections to the desktop.
+    windows: Windows,
     files: Option<Arc<Files>>,
+    pads: Option<Arc<pads::Running>>,
     /// The way to decode takes HEVC in time.
     hevc: AtomicBool,
     lan_allowed: bool,
@@ -187,14 +206,22 @@ impl Platform for Desk {
     fn clipboard_on(&self) -> bool {
         self.clipboards.lock().unwrap().sharing.on
     }
+    fn left(&self) {
+        if let Some(f) = &self.files {
+            f.left();
+        }
+    }
     fn sound(&self) -> Option<Arc<dyn session::Sound>> {
         self.sound.clone().map(|s| s as _)
     }
     fn connected(&self, conn: &Connection, _: SkSetup) -> Arc<dyn Extras> {
         if let Some(f) = &self.files {
-            f.connected(conn.sender.clone());
+            f.connected(conn.sender.clone(), conn.host_key);
         }
-        Arc::new(Beside { sender: conn.sender.clone(), clipboards: self.clipboards.clone(), files: self.files.clone() })
+        if let Some(p) = &self.pads {
+            p.connected();
+        }
+        Arc::new(Beside { pads: self.pads.clone(), sender: conn.sender.clone(), clipboards: self.clipboards.clone(), windows: self.windows.clone(), files: self.files.clone() })
     }
     fn lan_allowed(&self) -> bool {
         self.lan_allowed
@@ -240,7 +267,19 @@ impl PairingUi for Asking {
 struct Beside {
     sender: Sender,
     clipboards: Arc<Mutex<Clipboards>>,
+    windows: Windows,
     files: Option<Arc<Files>>,
+    pads: Option<Arc<pads::Running>>,
+}
+
+/// This computer's clipboard. Where only the window with the keyboard may see it, through the windows. Not on
+/// Hyprland and KDE, which show it to every program: there a window wouldn't notice what was copied while
+/// the computer was locked.
+fn open_clipboard(windows: &Windows) -> Result<Box<dyn Board>, String> {
+    clipboard::open().or_else(|e| match crate::host::linux::shows_clipboard() {
+        true => Err(e),
+        false => Ok(Box::new(Focused::new(windows)?) as _),
+    })
 }
 
 impl Extras for Beside {
@@ -252,6 +291,7 @@ impl Extras for Beside {
                 }
                 return;
             }
+            HostMsg::Pad(m) => return self.pads.iter().for_each(|p| p.host(m)),
             _ => self.clipboards.lock().unwrap(),
         };
         match m {
@@ -259,19 +299,27 @@ impl Extras for Beside {
             HostMsg::ClipboardCaps { formats, max_bytes } if all.current.is_none() => {
                 let mut sync = ClipSync::of_viewer(self.sender.clone(), Box::new(crate::host::linux::lock), formats, max_bytes, all.sharing.secrets);
                 sync.set_sharing(all.sharing.on, all.sharing.secrets);
-                all.current = Clipboard::start(sync).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();
+                if let Some(f) = &self.files {
+                    sync.with_files(f.copied.clone());
+                }
+                let windows = self.windows.clone();
+                all.current = Clipboard::start_on(sync, Box::new(move || open_clipboard(&windows)), false).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();
             }
             HostMsg::Clipboard(d) => all.current.iter().for_each(|c| c.apply(d.clone(), ClipboardPrivacy::Ordinary)),
             HostMsg::ClipboardWithPrivacy(d, p) => all.current.iter().for_each(|c| c.apply(d.clone(), p)),
             _ => {}
         }
     }
-    fn ready(&self) {}
+    fn ready(&self) {
+        self.pads.iter().for_each(|p| p.ready());
+    }
     fn ended(&self, _: bool) {
-        if let Some(f) = &self.files {
-            f.disconnected();
-        }
+        self.pads.iter().for_each(|p| p.disconnected());
+        // The clipboard first: a list of copied files may wait for it.
         self.clipboards.lock().unwrap().end();
+        if let Some(f) = &self.files {
+            f.lost();
+        }
     }
 }
 
@@ -280,7 +328,7 @@ impl Extras for Beside {
 pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), String> {
     decode::read_test_hook();
     let choosing = std::thread::spawn(|| decode::choose_here(&Kind::ALL));
-    let mut window = Window::open(&format!("{} — Glide", o.label))?;
+    let window = Window::open(&format!("{} — Glide", o.label))?;
     let choice = choosing.join().map_err(|_| "looking for a decoder failed")?;
 
     let (tx, news) = mpsc::channel();
@@ -289,15 +337,27 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let sound = o.audio.then(|| Sound::start(o.store.config.audio_muted).inspect_err(|e| crate::viewer_log!("no sound: {e}")).ok()).flatten().map(Arc::new);
 
     let heard = post.clone();
-    let files = Files::start(&o.store.config, move |n| heard.send(News::File(n)));
+    let mut switch = ClipboardSwitch { setting: o.clipboard, used: false, off: false };
+    let clipboards = Arc::new(Mutex::new(Clipboards { sharing: switch.now(), ..Clipboards::default() }));
+    let desks = clipboards.clone();
+    let settled = move || {
+        let look = desks.lock().unwrap().current.as_ref().map(|c| c.look());
+        look.is_some_and(|l| l.done())
+    };
+    let sync = clipboards.lock().unwrap().sharing.on;
+    let files = Files::start(&o.store.config, sync, settled, move |n| heard.send(News::File(n)));
 
-    let top = window.refresh().unwrap_or(60).clamp(30, 240) as u8;
-    let pace = pace(top, choice.kind);
-    if let ClientMsg::ClientHello { codec_caps: caps, mode, max_fps, view_w, view_h, .. } = &mut connector.hello {
-        (*caps, *mode, *max_fps) = (codec_caps(choice, o.udp_video, sound.is_some(), files.is_some()), Mode::Fast as u8, pace.level().fps);
-        (*view_w, *view_h) = asked_size(&window, o.store.config.stream_resolution(), choice.kind, &pace).unwrap_or((1920, 1080));
+    if !seat::can_tell() {
+        crate::viewer_log!("no game controllers: systemd-logind can’t be asked who is at the screen");
     }
-    let start = Start { host_label: o.label.clone(), connect_label: o.label.clone(), mode: Mode::Fast, has444: false, paused: false, view_override: None };
+    let sticks = joysticks::source(seat::is_ours).inspect_err(|e| crate::viewer_log!("no game controllers: {e}")).ok();
+    let play = o.store.config.controllers;
+    let (view, fps) = win::first_view(&window, o.store.config.stream_resolution(), choice.kind);
+    if let ClientMsg::ClientHello { codec_caps: caps, mode, max_fps, view_w, view_h, .. } = &mut connector.hello {
+        (*caps, *mode, *max_fps) = (codec_caps(choice, o.udp_video, sound.is_some(), files.as_ref().map_or(0, |f| f.caps()), sticks.is_some()), Mode::Fast as u8, fps);
+        (*view_w, *view_h) = view;
+    }
+    let start = Start { host_label: o.label.clone(), connect_label: o.label.clone(), mode: Mode::Fast, paused: false, view_override: None };
     let shared = Arc::new(Shared::new(&connector, start));
     let measuring = std::env::var_os("GLIDE_LATENCY").is_some();
     shared.hud_on.store(measuring || o.store.config.hud, Ordering::Relaxed);
@@ -306,78 +366,74 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     }
     session::start_input_thread(shared.clone(), || {});
 
-    let mut switch = ClipboardSwitch { setting: o.clipboard, used: false, off: false };
-    let clipboards = Arc::new(Mutex::new(Clipboards { sharing: switch.now(), ..Clipboards::default() }));
     let config = &o.store.config;
     let (resolution, natural_scrolling, pinned, stats) = (config.stream_resolution(), config.natural_scrolling, config.bar_pinned, config.hud);
+    let (tx, rx) = RenderQueue::channel();
+    let pads = sticks.map(|(wake, source)| {
+        let (to, note) = (shared.clone(), post.clone());
+        Arc::new(pads::start(play, wake, source, move |m| to.send(m), move |t| note.send(News::Note(t.into()))))
+    });
     let desk = Arc::new(Desk {
+        pads: pads.clone(),
         post: post.clone(),
         store: Mutex::new(o.store),
         pairing: Arc::new(Asking { post: post.clone(), shared: shared.clone(), cancel: Mutex::default() }),
         sound: sound.clone(),
         clipboards: clipboards.clone(),
+        windows: Windows::new(0, window.stage().lock().unwrap().conn.clone()),
         files: files.clone(),
         hevc: AtomicBool::new(choice.hevc),
         lan_allowed: o.lan_allowed,
         pairing_allowed: o.pairing_allowed,
     });
 
-    let (tx, rx) = RenderQueue::channel();
-    let busy = Arc::new(AtomicU64::new(0));
-    let screen = Screen { stage: window.stage(), shm: window.shm.clone(), presentation: window.presentation.clone(), shared: shared.clone(), busy: busy.clone() };
-    let posted = post.clone();
-    let paint = move || {
-        let changed = post.clone();
-        let r = picture::run(rx, choice.kind, screen, move |c| changed.send(News::Decoder(c)));
-        post.send(News::PictureEnded(r));
-    };
-    let painting = std::thread::Builder::new().name("glide-picture".into()).spawn(paint).map_err(|e| e.to_string())?;
+    let source = Source { shared: shared.clone(), pane: Pane::Main };
+    let first = Win::new(0, window, source, (tx.clone(), rx), choice.kind, pinned, post.clone())?;
     let s = Session { connector, shared: shared.clone(), tx: tx.clone(), platform: desk.clone() };
     std::thread::Builder::new().name("glide-session".into()).spawn(move || session::session_thread(s)).map_err(|e| e.to_string())?;
 
     let mut v = View {
-        kind: choice.kind,
         shared: shared.clone(),
-        tx: tx.clone(),
+        tx,
         desk,
-        post: posted,
+        post,
         kept_note: Instant::now(),
         sound,
         switch,
         asked_sharing: Instant::now(),
-        busy,
         resolution,
         natural_scrolling,
         keyboard: Keyboard::new(o.ctrl_as_cmd),
+        pads: pads.clone(),
+        playing: None,
+
         wheel: WheelState::default(),
-        pointer: None,
-        pointed: None,
-        look: true,
-        focused: false,
-        question: None,
-        menu: None,
-        bar: TopBar::new(pinned),
-        on_bar: false,
+        focus: Focus::default(),
+        released: Cell::new(false),
         ours: 0,
         held: 0,
-        closing: false,
+        pinned,
         stats,
         measuring,
-        counted: None,
         looked: None,
         reported: None,
-        size: Debounce::default(),
-        top,
-        asked_fps: pace.level().fps,
-        pace,
+        asked_fps: fps,
+        next_id: 1,
+        changed: false,
+        named: false,
+        full: None,
+        front: None,
     };
-    let r = v.run(&mut window, &news, &wake);
+    let mut wins = vec![first];
+    let r = v.run(&mut wins, &news, &wake);
 
     shared.quit();
-    tx.send(RenderCmd::Quit);
-    let _ = painting.join();
-    // The user is done with it, whatever is left to do.
-    drop(window);
+    if let Some(p) = pads {
+        p.stop();
+    }
+    // The user is done with them, whatever is left to do.
+    wins.iter_mut().for_each(Win::leave);
+    drop(wins);
     shared.finish_work(session::FINISH_LIMIT);
     if let Some(f) = files {
         f.finish();
@@ -389,12 +445,6 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     all.end();
     held.0 = std::mem::take(&mut all.ended);
     r
-}
-
-/// The picture to ask for, in the window as it is.
-fn asked_size(window: &Window, asked: StreamResolution, kind: Kind, pace: &Pace) -> Option<(u16, u16)> {
-    let (w, h) = window.pixels();
-    view_size::request(w, h, resolution(asked, kind)).map(|s| pace::at_most(s, pace.level().width))
 }
 
 /// Clipboard sync as the setting says, and the switch in the menu.
@@ -425,10 +475,10 @@ impl ClipboardSwitch {
     }
 }
 
-/// What the window's thread keeps.
+/// What the thread of the windows keeps for all of them.
 struct View {
-    kind: Kind,
     shared: Arc<Shared>,
+    /// Of the window in use: notes go there.
     tx: Arc<RenderQueue<RenderCmd>>,
     desk: Arc<Desk>,
     post: Post,
@@ -437,43 +487,38 @@ struct View {
     sound: Option<Arc<Sound>>,
     switch: ClipboardSwitch,
     asked_sharing: Instant,
-    /// The picture thread's time spent so far, µs.
-    busy: Arc<AtomicU64>,
     resolution: StreamResolution,
     natural_scrolling: bool,
     keyboard: Keyboard,
+    pads: Option<Arc<pads::Running>>,
+    /// What the controllers' thread was last told about the keyboard, and when.
+    playing: Option<(bool, Instant)>,
+
     wheel: WheelState,
-    /// Where the pointer is in the window, while it is over it, and the position last sent.
-    pointer: Option<(f64, f64)>,
-    pointed: Option<(f32, f32)>,
-    /// The pointer has to be given its look.
-    look: bool,
-    focused: bool,
-    /// Keys and clicks go to it while it is open.
-    question: Option<Question>,
-    /// The same for the menu.
-    menu: Option<OpenMenu>,
-    bar: TopBar,
-    /// The pointer is on it.
-    on_bar: bool,
+    focus: Focus,
+    /// The host was told to let go of everything.
+    released: Cell<bool>,
     /// Mouse buttons that went down on something of Glide's own, and those held on the other computer
     /// (bits by the protocol's numbers).
     ours: u8,
     held: u8,
-    /// The bar's button was pressed.
-    closing: bool,
+    pinned: bool,
     /// The numbers are shown; the delays are measured for them, or for a report at the end.
     stats: bool,
     measuring: bool,
-    counted: Option<hud::Counters>,
-    /// When that was, and when the other computer was last told.
+    /// When they were last, and when the other computer was last told.
     looked: Option<Instant>,
     reported: Option<Instant>,
-    size: Debounce,
-    /// The most pictures a second this monitor shows, and what is asked for.
-    top: u8,
-    pace: Pace,
+    /// Pictures a second, as the host was told.
     asked_fps: u8,
+    next_id: u32,
+    /// There may have to be other windows now, or other names on them.
+    changed: bool,
+    named: bool,
+    /// Full screen, or not any more: asked for in that window.
+    full: Option<(bool, u32)>,
+    /// To bring to the front.
+    front: Option<Pane>,
 }
 
 impl View {
@@ -483,140 +528,332 @@ impl View {
     }
 
     fn send(&self, m: impl IntoIterator<Item = ClientMsg>) {
-        m.into_iter().for_each(|m| self.shared.send(m));
+        for m in m {
+            self.released.set(self.released.get() || matches!(m, ClientMsg::ReleaseAll));
+            self.shared.send(m);
+        }
     }
 
     fn note(&self, text: &str) {
         self.tx.send(RenderCmd::Toast(text.into()));
     }
 
-    fn run(&mut self, window: &mut Window, news: &mpsc::Receiver<News>, wake: &Wake) -> Result<(), String> {
-        if !window.keep_shortcuts(true) {
+    /// `wins`: the main window comes first, and is always there.
+    fn run(&mut self, wins: &mut Vec<Win>, news: &mpsc::Receiver<News>, wake: &Wake) -> Result<(), String> {
+        if !wins[0].window.keep_shortcuts(true) {
             crate::viewer_log!("this desktop doesn't hand over its shortcuts; keys it uses itself stay here");
         }
-        self.observe_size(window);
-        let mut events = Vec::new();
         loop {
             let now = Instant::now();
-            let until = [self.keyboard.repeat_in(now), self.check_size(now), self.question.as_ref().and_then(|q| q.due_in(now)), self.menu.as_ref().and_then(|m| m.due_in(now))].into_iter().flatten().min().map_or(TICK, |d| d.min(TICK));
-            window.wait(until, wake, &mut events)?;
-            for e in events.drain(..) {
-                if e == Event::Close {
-                    return Ok(());
+            let mut until = [self.keyboard.repeat_in(now), self.focus.due_in(now)].into_iter().flatten().fold(TICK, Duration::min);
+            for w in &mut *wins {
+                let due = [self.check_size(w, now), w.question.as_ref().and_then(|q| q.due_in(now)), w.menu.as_ref().and_then(|m| m.due_in(now)), w.touch.due_in(now)];
+                until = due.into_iter().flatten().fold(until, Duration::min);
+            }
+            Window::wait(wins.iter_mut().map(|w| &mut w.window), until, wake)?;
+            for i in 0..wins.len() {
+                for e in wins[i].window.take_events() {
+                    self.on_event(&mut wins[i], e)?;
+                    self.let_all_go(wins)?;
                 }
-                self.on_event(window, e)?;
+            }
+            if self.focus.is_over(Instant::now()) {
+                (self.ours, self.held) = (0, 0);
+                let release = self.keyboard.on_focus(false);
+                self.send(release);
             }
             while let Ok(n) = news.try_recv() {
-                self.on_news(window, n)?;
+                self.on_news(wins, n)?;
             }
-            self.look_at_question(window)?;
-            self.look_at_menu(window)?;
-            if self.closing {
-                return Ok(());
+            for w in &mut *wins {
+                self.look_at_question(w)?;
+                self.look_at_menu(w)?;
+                self.look_at_touch(w)?;
             }
-            self.look_at_bar(window);
-            self.point(window);
+            self.let_all_go(wins)?;
+            self.look_at_pads(wins);
+            for w in &mut *wins {
+                if !std::mem::take(&mut w.closing) {
+                    continue;
+                }
+                // While its stream is still there to say so.
+                self.let_go(w)?;
+                if !self.shared.panes(|p| p.close(&w.source.pane)) {
+                    return Ok(());
+                }
+                self.changed = true;
+            }
+            if std::mem::take(&mut self.changed) {
+                self.arrange(wins)?;
+            }
+            if std::mem::take(&mut self.named) {
+                self.label(wins);
+            }
+            if let Some((on, of)) = self.full.take() {
+                self.full_screen(wins, on, of);
+            }
+            self.come_to_front(wins);
             let repeat = self.keyboard.repeat(Instant::now());
-            self.key(window, repeat);
-            self.look_at_stats();
-            self.check_pace(window);
+            if let Some(w) = wins.iter_mut().find(|w| Some(w.id) == self.focus.window) {
+                self.key(w, repeat);
+            }
+            let on_processor = wins.iter().filter(|w| !w.hidden && !w.kind.is_card()).count();
+            for w in wins.iter_mut().filter(|w| !w.hidden) {
+                self.look_after(w, on_processor)?;
+            }
+            self.look_at_stats(wins);
+            self.check_rate(wins);
             self.check_sharing(false);
-            self.look_at_files(window);
-            self.look |= window.take_look_lost();
-            if std::mem::take(&mut self.look) {
-                self.show_pointer(window)?;
+            self.look_at_files(wins);
+        }
+    }
+
+    /// Controllers play on the other computer while a window has the keyboard. Their thread wants to hear
+    /// that the windows are alive, too.
+    fn look_at_pads(&mut self, wins: &[Win]) {
+        let Some(p) = &self.pads else { return };
+        let was = self.playing.is_some_and(|(on, _)| on);
+        let on = self.keyboard.captured && self.focus.plays(was, |id| wins.iter().any(|w| w.id == id && !w.taken()));
+        if self.playing.is_none_or(|(was, told)| was != on || told.elapsed() >= pads::FOCUS_EVERY) {
+            self.playing = Some((on, Instant::now()));
+            p.focus(on);
+        }
+    }
+
+    /// What is due for fingers and the pen.
+    fn look_at_touch(&mut self, w: &mut Win) -> Result<(), String> {
+        let mut todo = vec![];
+        w.touch.tick(Instant::now(), &mut todo);
+        self.act_touched(w, todo)
+    }
+
+    /// Whether something of Glide's own is there.
+    fn is_ours(&mut self, w: &mut Win, at: (f64, f64)) -> bool {
+        // As if the pointer were there: the bar comes when its place is touched.
+        let pointer = w.pointer.replace(at);
+        w.look_at_bar(self.held != 0);
+        w.pointer = pointer;
+        w.on_bar || w.taken() || !self.live() || w.window.stage().lock().unwrap().video_size.0 == 0
+    }
+
+    fn touched(&mut self, w: &mut Win, e: Event) -> Result<(), String> {
+        let at = match e {
+            Event::Pen(_, at) => Some(at),
+            _ => w.moment.iter().find(|f| f.phase == Phase::Down).map(|f| f.at),
+        };
+        let ours = at.is_some_and(|at| self.is_ours(w, at));
+        let (place, video) = {
+            let stage = w.window.stage();
+            let s = stage.lock().unwrap();
+            (s.place, s.video_size)
+        };
+        let on_video = |(x, y)| {
+            let at = place.position(video, x, y);
+            (at.0 as f32, at.1 as f32)
+        };
+        let (now, mut todo) = (Instant::now(), vec![]);
+        match e {
+            Event::Pen(p, at) => w.touch.pen(p, at, ours, on_video, now, &mut todo),
+            _ => w.touch.touch(&std::mem::take(&mut w.moment), ours, on_video, now, &mut todo),
+        }
+        self.act_touched(w, todo)
+    }
+
+    fn act_touched(&mut self, w: &mut Win, todo: Vec<Do>) -> Result<(), String> {
+        for d in todo {
+            match d {
+                Do::Send(m) => self.send(w.source.about(m)),
+                Do::Point(at) => self.on_event(w, Event::Pointer(at))?,
+                Do::Button(b, down) => self.on_event(w, Event::Button(b, down))?,
+                // The page goes with the fingers, whatever the setting for wheels says.
+                Do::Drag(x, y) => self.scroll(-x, y),
             }
         }
+        Ok(())
     }
 
-    /// Something of Glide's own has the keyboard and the pointer.
-    fn taken(&self) -> bool {
-        self.question.is_some() || self.menu.is_some()
+    /// The host may just have been told to let go of everything: that counts for all windows.
+    fn let_all_go(&mut self, wins: &mut [Win]) -> Result<(), String> {
+        if self.released.take() { wins.iter_mut().try_for_each(|w| self.let_go(w)) } else { Ok(()) }
     }
 
-    /// Where the pointer is matters to the bar, and it goes by itself.
-    fn look_at_bar(&mut self, window: &Window) {
-        let now = Instant::now();
-        let (width, tab) = {
-            let stage = window.stage();
-            let s = stage.lock().unwrap();
-            (s.size.0, s.tab())
-        };
-        // Not in the middle of dragging something there.
-        let on = self.held == 0 && self.bar.point(self.pointer.filter(|_| !self.taken()), width, tab, now);
-        self.look |= std::mem::replace(&mut self.on_bar, on) != on;
-        self.bar.look.fullscreen = window.full_screen();
-        if let Some(b) = self.bar.change(now) {
-            self.tx.send(RenderCmd::Bar(b));
+    /// What still touches means nothing until it was lifted.
+    fn let_go(&mut self, w: &mut Win) -> Result<(), String> {
+        let mut todo = vec![];
+        w.touch.release(&mut todo);
+        self.act_touched(w, todo)
+    }
+
+    /// Smooth scrolling, in logical units; right and up are positive.
+    fn scroll(&self, x: f64, y: f64) {
+        let (dx, dy) = ((x / SWIPE_NOTCH) as f32, (y / SWIPE_NOTCH) as f32);
+        let precise = self.keyboard.host_caps & INPUT_CAPS_SCROLL != 0;
+        self.send([if precise { ClientMsg::Scroll { flags: SCROLL_PRECISE, dx, dy } } else { ClientMsg::MouseWheel { dx, dy } }]);
+    }
+
+    /// What a window needs again and again.
+    fn look_after(&mut self, w: &mut Win, on_processor: usize) -> Result<(), String> {
+        if w.bar.pinned() != self.pinned {
+            w.bar.pin(self.pinned, Instant::now());
+        }
+        w.window.keep_shortcuts(self.keyboard.captured && w.question.is_none());
+        w.look_at_bar(self.held != 0);
+        self.point(w);
+        if self.live() {
+            w.check_pace(self.resolution, on_processor);
+        }
+        self.observe_size(w);
+        w.look |= w.window.take_look_lost();
+        if std::mem::take(&mut w.look) { self.show_pointer(w) } else { Ok(()) }
+    }
+
+    /// Opens and closes windows so that there are those there should be (`Panes`).
+    fn arrange(&mut self, wins: &mut Vec<Win>) -> Result<(), String> {
+        let (main, sides) = self.shared.panes(|p| (p.main_open(), p.sides()));
+        let full = wins.iter().find(|w| !w.hidden && w.window.full_screen()).map(|w| w.id);
+        let before = wins.len();
+        for s in &sides {
+            let pane = Pane::Side(s.clone());
+            if wins.iter().any(|w| w.source.pane == pane) {
+                continue;
+            }
+            let id = self.next_id;
+            self.next_id += 1;
+            match Win::open(id, s, &self.shared, "Glide", wins[0].kind, self.pinned, self.post.clone()) {
+                Ok(mut w) => {
+                    w.touch = wins[0].touch.beside();
+                    wins.push(w);
+                }
+                Err(e) => {
+                    crate::viewer_log!("no window for another display: {e}");
+                    self.note("A display’s window couldn’t be opened");
+                    self.shared.panes(|p| p.close(&pane));
+                }
+            }
+        }
+        let other = wins.len() != before || wins[0].hidden == main;
+        if let Err(e) = wins[0].hide(!main) {
+            // As for any other window: the rest goes on, and the menu can open it again.
+            crate::viewer_log!("the main window doesn't come back: {e}");
+            wins[0].hide(true)?;
+            if !self.shared.panes(|p| p.close(&Pane::Main)) {
+                return Err(e);
+            }
+            self.note("A display’s window couldn’t be opened");
+        }
+        wins.retain(|w| match &w.source.pane {
+            Pane::Side(s) => sides.iter().any(|x| Arc::ptr_eq(x, s)),
+            Pane::Main => true,
+        });
+        if self.desk.windows.set(wins.iter().map(|w| (w.id, w.window.stage().lock().unwrap().conn.clone())).collect()) {
+            self.desk.clipboards.lock().unwrap().current.iter().for_each(Clipboard::look_again);
+        }
+        // The one in use is gone: what was held there is let go of.
+        if self.focus.window.is_some_and(|id| !wins.iter().any(|w| w.id == id && !w.hidden)) {
+            self.focus.lost();
+            (self.ours, self.held) = (0, 0);
+            let release = self.keyboard.on_focus(false);
+            self.send(release);
+        }
+        if !wins.iter().any(|w| !w.hidden && Arc::ptr_eq(&w.tx, &self.tx)) {
+            self.tx = wins.iter().find(|w| !w.hidden).unwrap_or(&wins[0]).tx.clone();
+        }
+        self.named = true;
+        if let Some(of) = full.filter(|_| other) {
+            self.full = Some((true, of));
+        }
+        Ok(())
+    }
+
+    /// Full screen is for all windows together: each display goes to a monitor so that neighbours stay
+    /// neighbours. Those for which there is no monitor stay windows.
+    fn full_screen(&self, wins: &[Win], on: bool, of: u32) {
+        let shown: Vec<&Win> = wins.iter().filter(|w| !w.hidden).collect();
+        if !on || shown.len() < 2 {
+            return shown.iter().for_each(|w| w.window.set_full_screen(on, None));
+        }
+        let here = wins.iter().find(|w| w.id == of).and_then(|w| w.window.monitor());
+        let mut monitors: Vec<(String, streams::Rect)> = Desktop::open().map(|(.., d)| d.outputs.iter().filter(|o| o.is_on()).map(|o| (o.name.clone(), o.place())).collect()).unwrap_or_default();
+        monitors.sort_by_key(|m| (Some(m.0.as_str()) != here, m.1.x, m.1.y));
+        let places = self.shared.panes(|p| p.places());
+        let (panes, rects): (Vec<Pane>, Vec<streams::Rect>) = places.into_iter().filter_map(|(p, r)| Some((p, r?))).unzip();
+        let on: Vec<Option<usize>> = streams::arrange(&rects, &monitors.iter().map(|m| m.1).collect::<Vec<_>>());
+        for w in shown {
+            let to = panes.iter().position(|p| *p == w.source.pane).and_then(|i| on[i]);
+            w.window.set_full_screen(to.is_some(), to.map(|i| monitors[i].0.as_str()));
         }
     }
 
-    fn open_menu(&mut self, keyboard: bool) {
-        if self.taken() {
+    fn come_to_front(&mut self, wins: &mut [Win]) {
+        let Some(pane) = self.front.take() else { return };
+        let token = wins.iter_mut().find(|w| Some(w.id) == self.focus.window && w.source.pane != pane).and_then(|w| w.window.token());
+        if let (Some(t), Some(w)) = (token, wins.iter().find(|w| w.source.pane == pane)) {
+            w.window.activate(t);
+        }
+    }
+
+    fn open_menu(&mut self, w: &mut Win, keyboard: bool) {
+        if w.taken() {
             return;
         }
         let release = self.keyboard.on_focus(false);
         self.send(release);
-        let items = menu::items(&self.menu_state(), self.kind.is_card());
-        self.menu = Some(OpenMenu::new(items, keyboard, Instant::now()));
-        self.bar.hold(true, Instant::now());
-        self.look = true;
+        let items = menu::items(&self.menu_state(w), w.kind.is_card());
+        w.menu = Some(OpenMenu::new(items, keyboard, Instant::now()));
+        w.bar.hold(true, Instant::now());
+        w.look = true;
     }
 
-    fn close_menu(&mut self, window: &mut Window) -> Result<(), String> {
-        if self.menu.take().is_none() {
+    fn close_menu(&mut self, w: &mut Win) -> Result<(), String> {
+        if w.menu.take().is_none() {
             return Ok(());
         }
-        self.bar.hold(false, Instant::now());
-        self.look = true;
-        if self.question.is_none() {
-            let locks = self.keyboard.on_focus(self.focused);
+        w.bar.hold(false, Instant::now());
+        w.look = true;
+        if w.question.is_none() && self.focus.window == Some(w.id) {
+            let locks = self.keyboard.on_focus(true);
             self.send(locks);
         }
-        window.show_menu(None)
+        w.window.show_menu(None)
     }
 
-    fn look_at_menu(&mut self, window: &mut Window) -> Result<(), String> {
-        if self.menu.is_none() {
+    fn look_at_menu(&mut self, w: &mut Win) -> Result<(), String> {
+        if w.menu.is_none() {
             return Ok(());
         }
-        let items = menu::items(&self.menu_state(), self.kind.is_card());
-        let Some(m) = &mut self.menu else { return Ok(()) };
+        let items = menu::items(&self.menu_state(w), w.kind.is_card());
+        let (size, scale) = w.room();
+        let Some(m) = &mut w.menu else { return Ok(()) };
         m.renew(items, Instant::now());
-        let (size, scale) = {
-            let stage = window.stage();
-            let s = stage.lock().unwrap();
-            (s.size, s.scale)
-        };
         let (p, choice) = m.look((size.0, size.1 - picture::MENU_TOP - 8), scale, Instant::now());
         let Some(choice) = choice else {
-            return if p.is_some() { window.show_menu(p) } else { Ok(()) };
+            return if p.is_some() { w.window.show_menu(p) } else { Ok(()) };
         };
-        self.close_menu(window)?;
+        self.close_menu(w)?;
         if let Chosen::Command(c) = choice {
-            self.run_command(window, c);
+            self.run_command(w, c);
         }
         Ok(())
     }
 
     /// Whether the event was the open menu's.
-    fn for_menu(&mut self, window: &mut Window, e: Event) -> Result<bool, String> {
-        let Some(m) = &mut self.menu else { return Ok(false) };
+    fn for_menu(&mut self, w: &mut Win, e: Event) -> Result<bool, String> {
+        let Some(m) = &mut w.menu else { return Ok(false) };
         let (corner, size) = {
-            let stage = window.stage();
+            let stage = w.window.stage();
             let s = stage.lock().unwrap();
             (s.corner(picture::MENU), s.layers[picture::MENU].size)
         };
-        let inside = self.pointer.is_some_and(|(x, y)| (0.0..size.0 as f64).contains(&(x - corner.0 as f64)) && (0.0..size.1 as f64).contains(&(y - corner.1 as f64)));
+        let inside = w.pointer.is_some_and(|(x, y)| (0.0..size.0 as f64).contains(&(x - corner.0 as f64)) && (0.0..size.1 as f64).contains(&(y - corner.1 as f64)));
         match e {
             Event::Focus(_) => {
-                self.close_menu(window)?;
+                self.close_menu(w)?;
                 return Ok(false);
             }
             // Beside it: that only closes it, as with any other menu.
             Event::Button(b, true) if !inside => {
                 self.ours |= bit(b);
-                self.close_menu(window)?;
+                self.close_menu(w)?;
                 return Ok(true);
             }
             Event::Button(b, true) => self.ours |= bit(b),
@@ -624,11 +861,12 @@ impl View {
             _ => {}
         }
         m.on_event(e, corner, Instant::now());
-        Ok(!matches!(e, Event::Dropped | Event::Resized | Event::Locks { .. } | Event::Repeat { .. }))
+        Ok(!matches!(e, Event::Dropped | Event::Resized | Event::Locks { .. } | Event::Repeat { .. } | Event::Close))
     }
 
-    fn menu_state(&self) -> MenuState {
+    fn menu_state(&self, w: &Win) -> MenuState {
         let sh = &self.shared;
+        let (all_displays, open_displays) = sh.all_displays();
         let s = MenuState {
             host_name: sh.host_name.lock().unwrap().clone(),
             host_type: *sh.host_type.lock().unwrap(),
@@ -639,11 +877,13 @@ impl View {
             display: *sh.display_info.lock().unwrap(),
             audio_muted: self.sound.as_ref().map(|s| session::Sound::muted(&**s)),
             clipboard_on: self.desk.clipboards.lock().unwrap().sharing.on,
-            fullscreen: self.bar.look.fullscreen,
+            fullscreen: w.bar.look.fullscreen,
             keyboard_released: !self.keyboard.captured,
-            bar_pinned: self.bar.pinned(),
+            bar_pinned: self.pinned,
             hud: self.stats,
             displays: sh.displays.lock().unwrap().clone(),
+            all_displays,
+            open_displays,
             ctrl_as_cmd: self.keyboard.ctrl_as_cmd(),
             natural_scrolling: self.natural_scrolling,
             ..MenuState::default()
@@ -659,10 +899,11 @@ impl View {
     }
 
     /// Says that the connection doesn't answer, or how far the transfers are; and whether files can be dropped now.
-    fn look_at_files(&mut self, window: &mut Window) {
+    fn look_at_files(&mut self, wins: &mut [Win]) {
         let files = self.desk.files.as_ref();
         if let Some(f) = files {
-            window.take_files(!self.taken() && f.host_takes_files());
+            let on = f.host_takes_files();
+            wins.iter_mut().for_each(|w| w.window.take_files(on && !w.taken()));
         }
         if self.kept_note.elapsed() < NOTE_EVERY {
             return;
@@ -684,21 +925,19 @@ impl View {
         });
     }
 
-    fn show_stats(&mut self, on: bool) {
+    fn show_stats(&mut self, w: &Win, on: bool) {
         self.stats = on;
         self.desk.store.lock().unwrap().update(|c| c.hud = on);
         self.shared.hud_on.store(on || self.measuring, Ordering::Relaxed);
         self.shared.sync_latency_enable();
-        (self.counted, self.looked) = (None, None);
-        if !on {
-            self.tx.send(RenderCmd::Hud(None));
-        }
-        self.note(if on { "Stats overlay on" } else { "Stats overlay off" });
+        self.looked = None;
+        w.note(if on { "Stats overlay on" } else { "Stats overlay off" });
     }
 
-    fn look_at_stats(&mut self) {
+    fn look_at_stats(&mut self, wins: &mut [Win]) {
         let now = Instant::now();
         let due = |last: Option<Instant>, every: Duration| last.is_none_or(|t| now.duration_since(t) >= every);
+        wins.iter_mut().for_each(|w| w.show_stats(self.stats));
         if !self.shared.latency_active() || !due(self.looked, STATS_EVERY) {
             return;
         }
@@ -709,59 +948,84 @@ impl View {
             self.send([ClientMsg::LatencyReport(*report)]);
         }
         if self.stats {
-            let counted = self.shared.counters();
-            let rates = self.counted.replace(counted).map(|before| hud::rates(&before, &counted)).unwrap_or_default();
-            let info = self.shared.hud_info(rates, self.sound.as_ref().map(|s| s.hud()), latency.map(|l| l.0), self.keyboard.captured);
-            self.tx.send(RenderCmd::Hud(Some(hud::lines(&info))));
+            let mut latency = latency.map(|l| l.0);
+            for w in wins.iter_mut().filter(|w| !w.hidden) {
+                let rates = w.rates();
+                // It is measured for the main window's stream.
+                let latency = latency.take_if(|_| w.is_main());
+                let info = w.source.hud_info(rates, self.sound.as_ref().map(|s| s.hud()), latency, self.keyboard.captured);
+                w.tx.send(RenderCmd::Hud(Some(hud::lines(&info))));
+            }
         }
     }
 
-    /// The bar says which computer it is for, and which of its displays is shown.
-    fn label_bar(&mut self) {
+    /// The bars and titles say which computer it is, and which of its displays.
+    fn label(&self, wins: &mut [Win]) {
         let host = self.shared.host_name.lock().unwrap().clone();
-        self.bar.look.connected = self.live();
-        self.bar.look.label = if self.live() { displays::bar_label(&host, self.shared.displays.lock().unwrap().as_ref()) } else { format!("{host} — disconnected") };
+        let waiting = self.shared.status.lock().unwrap().as_deref().map(|s| crate::ui::session::status(s).head);
+        let list = self.shared.displays.lock().unwrap().clone();
+        let single = self.shared.panes(|p| p.single());
+        for w in wins {
+            let of = |host: &str| if single {
+                displays::bar_label(host, list.as_ref())
+            } else {
+                let shown = self.shared.panes(|p| p.display_of(&w.source.pane));
+                displays::bar_label(host, list.clone().map(|l| DisplayState { streamed: shown, ..l }).as_ref())
+            };
+            w.bar.look.connected = self.live();
+            w.bar.look.label = if self.live() { of(&host) } else { format!("{host} — disconnected") };
+            let name = self.shared.name_of(&w.source.pane).filter(|_| !single);
+            let title = match (&waiting, name) {
+                (Some(line), _) => line.clone(),
+                (None, Some(name)) => format!("{name} — {host}"),
+                (None, None) => host.clone(),
+            };
+            w.window.set_title(&format!("{title} — Glide"));
+        }
     }
 
-    fn run_command(&mut self, window: &mut Window, c: Cmd) {
+    fn run_command(&mut self, w: &mut Win, c: Cmd) {
         crate::viewer_log!("menu: {}", c.name());
         if let Some(r) = c.stream_resolution() {
             self.resolution = r;
             self.desk.store.lock().unwrap().update(|c| c.set_stream_resolution(r));
-            self.observe_size(window);
             return self.note(&format!("Stream resolution: {}{}", r.label(), if self.live() { "" } else { " — applies when connected" }));
         }
         if let Some(mode) = c.display_pref() {
             self.send([ClientMsg::SetDisplayPreference { mode }]);
-            return self.note(&format!("Mac display: {}", menu_model::display_pref_name(mode)));
+            let host = *self.shared.host_type.lock().unwrap();
+            return self.note(&menu_model::display_pref_note(host, mode));
         }
         if let Some(keys) = menu_model::mac_shortcut(c) {
             self.send([ClientMsg::ReleaseAll]);
             return self.send(keys.into_iter().map(|(hid_usage, down)| ClientMsg::Key { hid_usage, down }));
         }
         match c {
-            Cmd::ToggleMute => self.act(window, Action::ToggleMute),
-            Cmd::ToggleFullscreen => self.act(window, Action::ToggleFullscreen),
-            Cmd::ToggleHud => self.act(window, Action::ToggleHud),
-            Cmd::ToggleKeyboard => self.act(window, Action::ToggleKeyboardCapture),
-            Cmd::RefreshPicture => self.act(window, Action::RequestKeyframe),
-            Cmd::Reconnect => self.act(window, Action::Reconnect),
-            Cmd::NextDisplay => self.act(window, Action::NextDisplay),
-            Cmd::PrevDisplay => self.act(window, Action::PrevDisplay),
+            Cmd::ToggleMute => self.act(w, Action::ToggleMute),
+            Cmd::ToggleFullscreen => self.act(w, Action::ToggleFullscreen),
+            Cmd::ToggleHud => self.act(w, Action::ToggleHud),
+            Cmd::ToggleKeyboard => self.act(w, Action::ToggleKeyboardCapture),
+            Cmd::RefreshPicture => self.act(w, Action::RequestKeyframe),
+            Cmd::Reconnect => self.act(w, Action::Reconnect),
+            Cmd::NextDisplay => self.act(w, Action::NextDisplay),
+            Cmd::PrevDisplay => self.act(w, Action::PrevDisplay),
             Cmd::Disconnect => self.pause(true),
             Cmd::Connect => self.pause(false),
-            Cmd::ToggleClipboard => self.switch_clipboard(window),
-            Cmd::SendFiles => self.send_files(Files::send_copied),
-            Cmd::ReceiveFiles => self.act(window, Action::PullFiles),
-            Cmd::CancelFiles => self.act(window, Action::CancelFiles),
+            Cmd::ToggleClipboard => self.switch_clipboard(w),
+            Cmd::SendFiles => {
+                let windows = self.desk.windows.clone();
+                self.send_files(move |f| f.send_copied(&windows));
+            }
+            Cmd::ReceiveFiles => self.act(w, Action::PullFiles),
+            Cmd::CancelFiles => self.act(w, Action::CancelFiles),
             Cmd::OpenReceived => {
                 if let Some(Err(e)) = self.desk.files.as_ref().map(|f| f.open_folder()) {
                     self.note(&e);
                 }
             }
             Cmd::PinBar => {
-                let on = !self.bar.pinned();
-                self.bar.pin(on, Instant::now());
+                let on = !self.pinned;
+                self.pinned = on;
                 self.desk.store.lock().unwrap().update(|c| c.bar_pinned = on);
                 self.note(if on { "Connection bar pinned" } else { "Connection bar unpinned" });
             }
@@ -778,6 +1042,14 @@ impl View {
                 self.desk.store.lock().unwrap().update(|c| c.natural_scrolling = on);
                 self.note(if on { "Natural scrolling on (reversed)" } else { "Natural scrolling off" });
             }
+            Cmd::ShowAllDisplays => {
+                let on = !self.shared.panes(|p| p.on());
+                self.shared.show_all_displays(on, &self.desk.store);
+                self.changed = true;
+                // The window in use stays, if it can.
+                self.front = on.then(|| w.source.pane.clone());
+                self.note(if on { "Every display has its own window" } else { "One display at a time" });
+            }
             Cmd::ShowDefaultDisplay | Cmd::ShowDisplay(_) => {
                 let Some(st) = self.shared.displays.lock().unwrap().clone().filter(|_| self.live()) else { return };
                 match c {
@@ -793,17 +1065,29 @@ impl View {
         }
     }
 
-    fn show_display(&self, id: u32, st: &DisplayState) {
+    fn show_display(&mut self, id: u32, st: &DisplayState) {
+        if id != 0 && self.shared.all_displays().0 == Some(true) {
+            // It has a window, or gets one.
+            self.front = self.shared.panes(|p| p.show(id));
+            self.changed = true;
+            if self.front.is_none() {
+                self.note("No more displays can be shown at the same time");
+            }
+            return;
+        }
         self.send([ClientMsg::SelectDisplay { display_id: id }]);
         self.note(&if id == 0 { "Switching to the main display…".to_string() } else { format!("Switching to “{}”…", st.name(id)) });
     }
 
-    /// The display to the right of the current one, or to the left.
-    fn next_display(&self, step: i32) {
+    /// The display to the right of the window's, or to the left.
+    fn next_display(&mut self, w: &Win, step: i32) {
         if !self.live() {
             return self.note("Not connected");
         }
-        let st = self.shared.displays.lock().unwrap().clone();
+        let mut st = self.shared.displays.lock().unwrap().clone();
+        if let Some(st) = st.as_mut().filter(|_| !w.is_main()) {
+            st.streamed = self.shared.panes(|p| p.display_of(&w.source.pane));
+        }
         match st.as_ref().map(|st| (st, st.cycle(step))) {
             None => self.note("The other computer doesn’t let you choose a display"),
             Some((st, Some(id))) => self.show_display(id, st),
@@ -829,7 +1113,7 @@ impl View {
     }
 
     /// Clipboard sync, for this session and the next ones.
-    fn switch_clipboard(&mut self, window: &mut Window) {
+    fn switch_clipboard(&mut self, w: &mut Win) {
         let on = !self.desk.clipboards.lock().unwrap().sharing.on;
         self.switch.turn(on);
         if !on {
@@ -852,57 +1136,51 @@ impl View {
             return self.note(if is_on { "The setting couldn’t be saved" } else { "Clipboard sync off — but the setting couldn’t be saved" });
         }
         if on && self.live() && !negotiated {
-            self.act(window, Action::Reconnect);
+            self.act(w, Action::Reconnect);
             return self.note("Clipboard sync on — reconnecting to enable it");
         }
         self.note(if on { "Clipboard sync on" } else { "Clipboard sync off" });
     }
 
     /// Asks in the window. This computer's keys and shortcuts are its own again meanwhile.
-    fn ask_pairing(&mut self, window: &mut Window, r: Request) {
+    fn ask_pairing(&mut self, w: &mut Win, r: Request) {
         let release = self.keyboard.on_focus(false);
         self.send(release);
-        window.keep_shortcuts(false);
-        self.question = Some(Question::new(r, self.focused, Instant::now()));
-        if self.close_menu(window).is_err() {
+        w.question = Some(Question::new(r, self.focus.window == Some(w.id), Instant::now()));
+        if self.close_menu(w).is_err() {
             crate::viewer_log!("the menu couldn't be closed");
         }
-        self.look = true;
+        w.look = true;
     }
 
-    fn look_at_question(&mut self, window: &mut Window) -> Result<(), String> {
-        let Some(q) = &mut self.question else { return Ok(()) };
-        let (size, scale) = {
-            let stage = window.stage();
-            let s = stage.lock().unwrap();
-            (s.size, s.scale)
-        };
+    fn look_at_question(&mut self, w: &mut Win) -> Result<(), String> {
+        let (size, scale) = w.room();
+        let Some(q) = &mut w.question else { return Ok(()) };
         // The other computer may have ended it: that isn't the user's no.
         let look = if q.over() { None } else { Some(q.look(size, scale, Instant::now())) };
         if let Some(ask::Look { picture, answer: None }) = look {
-            return if picture.is_some() { window.show_question(picture) } else { Ok(()) };
+            return if picture.is_some() { w.window.show_question(picture) } else { Ok(()) };
         }
-        self.question = None;
-        window.show_question(None)?;
+        w.question = None;
+        w.window.show_question(None)?;
         // Asking again every few seconds would be no answer to a no.
         if look.and_then(|l| l.answer) == Some(false) {
             return Err("Not paired.".into());
         }
-        window.keep_shortcuts(self.keyboard.captured);
-        let locks = self.keyboard.on_focus(self.focused);
+        let locks = self.keyboard.on_focus(self.focus.window.is_some());
         self.send(locks);
-        self.look = true;
+        w.look = true;
         Ok(())
     }
 
-    fn show_pointer(&self, window: &mut Window) -> Result<(), String> {
+    fn show_pointer(&self, w: &mut Win) -> Result<(), String> {
         let cursor = self.shared.cursor.lock().unwrap();
         let look = match cursor.current.and_then(|id| cursor.shapes.get(&id)) {
             // While there is no connection, or nothing to point at, it is this computer's own.
-            _ if !self.live() || self.taken() || self.on_bar || !self.shared.host_screen.lock().unwrap().input => Pointer::Arrow,
+            _ if !self.live() || w.taken() || w.on_bar || !self.shared.host_screen.lock().unwrap().input => Pointer::Arrow,
             _ if !cursor.visible => Pointer::Hidden,
             Some(c) => {
-                let stage = window.stage();
+                let stage = w.window.stage();
                 let s = stage.lock().unwrap();
                 // As big as in the video.
                 let zoom = s.place.w as f64 * s.scale as f64 / picture::SCALE_ONE as f64 / s.place.src.0.max(1.0);
@@ -910,53 +1188,39 @@ impl View {
             }
             None => Pointer::Arrow,
         };
-        window.set_pointer(look)
+        w.window.set_pointer(look)
     }
 
     /// Puts the other computer's pointer where this one is on the picture. Not only when it moves:
     /// connecting and another window size put another part of the picture under it.
-    fn point(&mut self, window: &Window) {
-        let Some((x, y)) = self.pointer.filter(|_| self.live() && !self.taken() && !self.on_bar) else { return };
-        let stage = window.stage();
-        let s = stage.lock().unwrap();
-        if s.video_size.0 == 0 {
-            return;
-        }
-        let (x, y) = s.place.position(s.video_size, x, y);
-        if self.pointed.replace((x, y)) != Some((x, y)) {
-            self.send([ClientMsg::MouseMove { x, y }]);
+    fn point(&self, w: &mut Win) {
+        let Some(at) = w.at(self.held != 0).filter(|at| self.live() && w.pointed != Some(*at)) else { return };
+        // Without a picture yet there is nothing to point at.
+        if let Some(m) = w.source.pointer(at.0, at.1) {
+            w.pointed = Some(at);
+            self.send([m]);
         }
     }
 
-    /// The size to ask for changes with the window, the decoder and how well it keeps up. The next
-    /// connection starts with it.
-    fn observe_size(&mut self, window: &Window) {
-        let size = asked_size(window, self.resolution, self.kind, &self.pace);
-        if let Some((w, h)) = size {
-            *self.shared.view.lock().unwrap() = (w, h, self.pace.level().fps);
+    fn observe_size(&self, w: &mut Win) {
+        if w.is_main() {
+            *self.shared.screen.lock().unwrap() = w.screen(self.resolution);
+            self.shared.tell_screen();
         }
-        self.size.observe(size, Instant::now());
-    }
-
-    /// Asks for less when this computer can't keep up, and for more when it can.
-    fn check_pace(&mut self, window: &Window) {
-        if !self.live() {
-            return;
-        }
-        let (n, st) = (|c: &AtomicU64| c.load(Ordering::Relaxed), &self.shared.stats);
-        let totals = Totals { pictures: n(&st.decoded), busy: Duration::from_micros(n(&self.busy)), skips: n(&st.session.overflows) };
-        let (w, _) = window.pixels();
-        let width = resolution(self.resolution, self.kind).max_width().map_or(w, |max| w.min(max));
-        if let Some(l) = self.pace.look(Instant::now(), totals, width) {
-            self.ask(window, l);
+        if w.observe_size(self.resolution) && !w.is_main() {
+            // Now its stream can start.
+            self.shared.panes(|_| ());
         }
     }
 
-    fn ask(&mut self, window: &Window, l: Level) {
-        crate::viewer_log!("asking for {} pictures a second{}", l.fps, l.width.map(|w| format!(", at most {w} wide")).unwrap_or_default());
-        self.observe_size(window);
-        if std::mem::replace(&mut self.asked_fps, l.fps) != l.fps {
-            self.send([ClientMsg::SetMode { mode: Mode::Fast as u8, bitrate_kbps: 0, max_fps: l.fps }]);
+    /// How many pictures a second the host sends holds for all displays: as many as the monitors show,
+    /// unless this computer can't keep up with that.
+    fn check_rate(&mut self, wins: &[Win]) {
+        let all = wins.iter().filter(|w| !w.hidden).map(Win::fps);
+        let fps = all.clone().filter(|w| w.1).map(|w| w.0).min().or(all.map(|w| w.0).max()).unwrap_or(self.asked_fps);
+        self.shared.view.lock().unwrap().2 = fps;
+        if self.live() && std::mem::replace(&mut self.asked_fps, fps) != fps {
+            self.send([ClientMsg::SetMode { mode: Mode::Fast as u8, bitrate_kbps: 0, max_fps: fps }]);
         }
     }
 
@@ -972,65 +1236,109 @@ impl View {
             if let Some(c) = &all.current {
                 c.set_sharing(now.on, now.secrets);
             }
+            if let Some(f) = &self.desk.files {
+                f.switch(now.on);
+            }
         }
     }
 
-    /// Tells the host the window's size once it has settled; else how long that takes.
-    fn check_size(&mut self, now: Instant) -> Option<Duration> {
+    /// Tells the host a window's size once it has settled; else how long that takes.
+    fn check_size(&self, w: &Win, now: Instant) -> Option<Duration> {
         if !self.live() {
             return None;
         }
-        let sent = *self.shared.sent_view.lock().unwrap();
-        match self.size.poll(Some(sent), now) {
+        match w.new_size(now) {
             Poll::Idle => None,
             Poll::Wait(d) => Some(d),
+            Poll::Send(size) if w.is_main() => {
+                crate::viewer_log!("view size: {}x{}", size.0, size.1);
+                self.shared.send_view(size);
+                None
+            }
             Poll::Send((view_w, view_h)) => {
-                crate::viewer_log!("view size: {view_w}x{view_h}");
-                *self.shared.sent_view.lock().unwrap() = (view_w, view_h);
-                self.send([ClientMsg::ViewSize { view_w, view_h }]);
+                // A stream that doesn't run hears it when it starts.
+                if let Some(m) = w.source.about(ClientMsg::ViewSize { view_w, view_h }) {
+                    crate::viewer_log!("view size: {view_w}x{view_h}");
+                    *w.source.feed().sent_view.lock().unwrap() = (view_w, view_h);
+                    self.send([m]);
+                }
                 None
             }
         }
     }
 
-    fn on_event(&mut self, window: &mut Window, e: Event) -> Result<(), String> {
-        match e {
-            Event::Focus(on) => (self.focused, self.ours, self.held) = (on, 0, 0),
-            Event::Pointer(at) => {
-                self.pointer = at;
-                self.look_at_bar(window);
+    /// The keyboard came to a window, or left it. From one of Glide's windows to the next a finger stays
+    /// down and controllers play on; held keys and buttons are let go of.
+    fn on_focus(&mut self, w: &mut Win, on: bool) {
+        let held = self.held != 0 || self.keyboard.holds();
+        let ends = if on { self.focus.came(w.id, held) } else { self.focus.went(w.id, held, Instant::now()) };
+        if ends {
+            (self.ours, self.held) = (0, 0);
+            let release = self.keyboard.on_focus(false);
+            self.send(release);
+        }
+        if let Some(f) = &self.desk.files {
+            f.copied.set_keyboard(on);
+            // Files copied meanwhile are announced now, if they are still on the clipboard.
+            if let Some(c) = self.desk.clipboards.lock().unwrap().current.as_ref().filter(|_| on) {
+                c.look();
             }
+        }
+        if on {
+            self.tx = w.tx.clone();
+            self.shared.panes(|p| p.focus(w.source.pane.clone()));
+            // While something of Glide's own is open in it, that has the keys.
+            let m = self.keyboard.on_focus(!w.taken());
+            self.send(m);
+        }
+    }
+
+    fn on_event(&mut self, w: &mut Win, e: Event) -> Result<(), String> {
+        match e {
+            Event::Finger(f) => {
+                w.moment.push(f);
+                return Ok(());
+            }
+            Event::Touched | Event::Pen(..) => return self.touched(w, e),
             _ => {}
         }
-        if let Some(q) = &mut self.question {
-            let corner = window.stage().lock().unwrap().corner(picture::QUESTION);
+        if let Event::Pointer(at) = e {
+            w.pointer = at;
+            if at.is_none() {
+                // The next window may have moved it since.
+                w.pointed = None;
+            }
+            w.look_at_bar(self.held != 0);
+        }
+        if let Some(q) = &mut w.question {
+            let corner = w.window.stage().lock().unwrap().corner(picture::QUESTION);
             q.on_event(e, corner, Instant::now());
-            if !matches!(e, Event::Pointer(_) | Event::Dropped | Event::Resized | Event::Locks { .. } | Event::Repeat { .. }) {
+            if !matches!(e, Event::Focus(_) | Event::Pointer(_) | Event::Dropped | Event::Resized | Event::Locks { .. } | Event::Repeat { .. } | Event::Close) {
                 return Ok(());
             }
         }
-        if self.for_menu(window, e)? {
+        if self.for_menu(w, e)? {
             return Ok(());
         }
         match e {
-            Event::Close => {}
+            Event::Finger(_) | Event::Touched | Event::Pen(..) => {}
+            Event::Close => w.closing = true,
             Event::Dropped => {
-                if let Some(d) = window.take_drop() {
+                if let Some(d) = w.window.take_drop() {
                     self.send_files(|f| f.send_dropped(d.read()?));
                 }
             }
             Event::Resized => {
-                self.observe_size(window);
-                self.look = true;
+                self.observe_size(w);
+                w.look = true;
             }
-            Event::Focus(on) => {
-                let m = self.keyboard.on_focus(on);
-                self.send(m);
-            }
+            Event::Focus(on) => self.on_focus(w, on),
+            // It went to another window of Glide's meanwhile.
+            Event::Key(..) if self.focus.window != Some(w.id) => {}
             Event::Key(Key { sym: 0xFF0D | 0xFF8D, .. }, true) if self.idle() && !self.keyboard.modifier_held() => self.pause(false),
             Event::Key(key, down) => {
                 let out = self.keyboard.on_key(key, down, Instant::now());
-                self.key(window, out);
+                self.key(w, out);
                 self.send(self.keyboard.after_key(key, down));
             }
             Event::Locks { caps, num, scroll } => {
@@ -1040,18 +1348,19 @@ impl View {
             Event::Repeat { rate, delay } => {
                 (self.keyboard.rate, self.keyboard.delay) = (rate.max(0) as u32, Duration::from_millis(delay.max(0) as u64));
             }
-            Event::Pointer(_) => self.point(window),
-            Event::Button(button, true) if self.held == 0 && self.on_bar => {
+            Event::Pointer(_) => self.point(w),
+            Event::Button(button, true) if self.held == 0 && w.on_bar => {
                 self.ours |= bit(button);
-                if button == 0 && self.bar.press() == Some(Part::Menu) {
-                    self.open_menu(false);
+                if button == 0 && w.bar.press() == Some(Part::Menu) {
+                    self.open_menu(w, false);
                 }
             }
             Event::Button(button, false) if self.ours & bit(button) != 0 => {
                 self.ours &= !bit(button);
-                match self.bar.lift().filter(|_| button == 0) {
-                    Some(Part::Fullscreen) => self.act(window, Action::ToggleFullscreen),
-                    Some(Part::Close) => self.closing = true,
+                match w.bar.lift().filter(|_| button == 0) {
+                    Some(Part::Fullscreen) => self.act(w, Action::ToggleFullscreen),
+                    Some(Part::Minimize) => w.window.minimize(),
+                    Some(Part::Close) => w.closing = true,
                     _ => {}
                 }
             }
@@ -1060,11 +1369,17 @@ impl View {
                 self.pause(false);
             }
             Event::Button(button, down) => {
-                self.held = if down { self.held | bit(button) } else { self.held & !bit(button) };
-                self.point(window);
+                if down {
+                    self.held |= bit(button);
+                }
+                // Let go of where it was dragged to, which may be another display.
+                self.point(w);
+                if !down {
+                    self.held &= !bit(button);
+                }
                 self.send([ClientMsg::MouseButton { button, down }]);
             }
-            Event::Wheel(..) | Event::Swipe(..) if self.on_bar => {}
+            Event::Wheel(..) | Event::Swipe(..) if w.on_bar => {}
             Event::Wheel(x, y) => {
                 let precise = self.keyboard.host_caps & INPUT_CAPS_SCROLL != 0;
                 for (v, across) in [(x, true), (y, false)] {
@@ -1078,30 +1393,27 @@ impl View {
             Event::Swipe(x, y) => {
                 // The desktop has applied its own natural scrolling already.
                 let sign = if self.natural_scrolling { -1.0 } else { 1.0 };
-                let (dx, dy) = ((x * sign / SWIPE_NOTCH) as f32, (y * sign / SWIPE_NOTCH) as f32);
-                let precise = self.keyboard.host_caps & INPUT_CAPS_SCROLL != 0;
-                self.send([if precise { ClientMsg::Scroll { flags: SCROLL_PRECISE, dx, dy } } else { ClientMsg::MouseWheel { dx, dy } }]);
+                self.scroll(x * sign, y * sign);
             }
         }
         Ok(())
     }
 
-    fn key(&mut self, window: &mut Window, o: Outcome) {
+    fn key(&mut self, w: &mut Win, o: Outcome) {
         match o {
             Outcome::Nothing => {}
             Outcome::Send(m) => self.send([m]),
-            Outcome::Do(a) => self.act(window, a),
+            Outcome::Do(a) => self.act(w, a),
             Outcome::Volume(v) => sound::change_volume(v),
         }
     }
 
-    fn act(&mut self, window: &mut Window, a: Action) {
+    fn act(&mut self, w: &mut Win, a: Action) {
         match a {
-            Action::ToggleFullscreen => window.toggle_full_screen(),
+            Action::ToggleFullscreen => self.full = Some((!w.window.full_screen(), w.id)),
             Action::ToggleKeyboardCapture => {
                 let m = self.keyboard.toggle_capture();
                 self.send(m);
-                window.keep_shortcuts(self.keyboard.captured);
                 self.note(if self.keyboard.captured { "Shortcuts go to the other computer" } else { "The keyboard stays on this computer" });
             }
             Action::ToggleMute => {
@@ -1112,11 +1424,11 @@ impl View {
                 self.desk.store.lock().unwrap().update(|c| c.audio_muted = muted);
                 self.note(if muted { "Sound muted" } else { "Sound on" });
             }
-            Action::ToggleHud => self.show_stats(!self.stats),
-            Action::RequestKeyframe => self.send([ClientMsg::RequestKeyframe]),
-            Action::OpenMenu => self.open_menu(true),
-            Action::NextDisplay => self.next_display(1),
-            Action::PrevDisplay => self.next_display(-1),
+            Action::ToggleHud => self.show_stats(w, !self.stats),
+            Action::RequestKeyframe => self.send(w.source.about(ClientMsg::RequestKeyframe)),
+            Action::OpenMenu => self.open_menu(w, true),
+            Action::NextDisplay => self.next_display(w, 1),
+            Action::PrevDisplay => self.next_display(w, -1),
             Action::Reconnect if self.idle() => self.pause(false),
             Action::Reconnect => {
                 let current = self.shared.sender.lock().unwrap().clone();
@@ -1133,18 +1445,35 @@ impl View {
         }
     }
 
-    fn on_news(&mut self, window: &mut Window, n: News) -> Result<(), String> {
+    fn on_news(&mut self, wins: &mut [Win], n: News) -> Result<(), String> {
         match n {
-            News::Session(e) => self.on_session(window, e),
-            News::Decoder(c) => {
-                self.kind = c.kind;
-                self.desk.hevc.store(c.hevc, Ordering::Relaxed);
-                // The stream goes on in its codec; fewer and smaller pictures are what helps the processor.
-                self.pace = pace(self.top, c.kind);
-                self.ask(window, self.pace.level());
+            News::Session(e) => {
+                if matches!(e, session::Event::Connected | session::Event::Disconnected) {
+                    wins.iter_mut().try_for_each(|w| self.let_go(w))?;
+                }
+                self.on_session(wins, e);
             }
-            News::PictureEnded(r) => return r.and(Err("the picture ended".into())),
-            News::Pair(r) => self.ask_pairing(window, r),
+            News::Decoder(id, c) => {
+                self.desk.hevc.fetch_and(c.hevc, Ordering::Relaxed);
+                if let Some(w) = wins.iter_mut().find(|w| w.id == id) {
+                    w.decodes_with(c);
+                }
+            }
+            News::PictureEnded(id, r) => match wins.iter_mut().find(|w| w.id == id) {
+                Some(w) if w.is_main() => return r.and(Err("the picture ended".into())),
+                Some(w) => {
+                    crate::viewer_log!("a display's picture ended: {}", r.err().unwrap_or_default());
+                    self.note("A display’s window had to be closed");
+                    w.closing = true;
+                }
+                // It was closed.
+                None => {}
+            },
+            News::Pair(r) => {
+                let i = wins.iter().position(|w| !w.hidden).unwrap_or(0);
+                self.ask_pairing(&mut wins[i], r);
+            }
+            News::Note(text) => self.note(&text),
             News::File(n) => {
                 if let Some((text, log)) = files::told(n, self.host_type()) {
                     crate::viewer_log!("files: {log}");
@@ -1155,33 +1484,33 @@ impl View {
         Ok(())
     }
 
-    fn on_session(&mut self, window: &mut Window, e: session::Event) {
+    fn on_session(&mut self, wins: &mut [Win], e: session::Event) {
         use session::Event as E;
+        let mut look = || wins.iter_mut().for_each(|w| w.look = true);
         match e {
-            E::Title => {}
+            E::Title | E::Displays => {}
+            E::Panes => self.changed = true,
             E::Connected => {
-                self.label_bar();
-                self.pointed = None;
-                self.meet_host();
+                look();
+                wins.iter_mut().for_each(|w| w.pointed = None);
+                self.meet_host(wins);
                 // What it was told in its ClientHello.
                 self.asked_fps = self.shared.view.lock().unwrap().2;
-                self.look = true;
                 let host = self.shared.host_name.lock().unwrap().clone();
                 self.note(&if self.shared.just_paired.lock().unwrap().take().is_some() { format!("Paired with {host}") } else { format!("Connected to {host}") });
             }
             E::Disconnected => {
-                self.label_bar();
-                self.look = true;
+                look();
+                self.changed = true;
             }
-            E::Cursor => self.look = true,
+            E::Cursor => return look(),
             // Both may come before the connection counts as made.
-            E::InputCaps | E::HostType => self.meet_host(),
-            E::Displays => self.label_bar(),
+            E::InputCaps | E::HostType => self.meet_host(wins),
             // The session shows the card and holds the input back.
             E::HostScreen => {
-                self.look = true;
+                look();
                 // Where it has been meanwhile wasn't sent.
-                self.pointed = None;
+                wins.iter_mut().for_each(|w| w.pointed = None);
                 let screen = *self.shared.host_screen.lock().unwrap();
                 if let Some(note) = screen.note(*self.shared.host_type.lock().unwrap(), true) {
                     self.note(&note);
@@ -1192,17 +1521,17 @@ impl View {
                 self.note("The pairing couldn’t be saved");
             }
         }
-        let host = self.shared.host_name.lock().unwrap().clone();
-        let waiting = self.shared.status.lock().unwrap().as_deref().map(|s| crate::ui::session::status(s).head);
-        window.set_title(&format!("{} — Glide", waiting.unwrap_or(host)));
+        self.named = true;
     }
 
     /// The keyboard follows what the host has said about itself so far. One that doesn't is a Mac.
-    fn meet_host(&mut self) {
+    fn meet_host(&mut self, wins: &mut [Win]) {
         let host = *self.shared.host_type.lock().unwrap();
         let release = self.keyboard.on_host(host.unwrap_or(HostType::Mac));
         self.send(release);
         self.keyboard.host_caps = self.shared.input_caps.load(Ordering::Relaxed);
+        wins.iter_mut().for_each(|w| w.touch.set_host(self.keyboard.host_caps));
+        self.pads.iter().for_each(|p| p.host_type(host));
         self.send(self.keyboard.lock_state());
     }
 }
@@ -1211,13 +1540,10 @@ fn bit(button: u8) -> u8 {
     1 << (button & 7)
 }
 
-fn pace(top: u8, kind: Kind) -> Pace {
-    Pace::new(if kind.is_card() { top } else { top.min(60) }, Instant::now())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{CAP_FILES, CAP_VIEWER_FILE_CLIP};
 
     #[test]
     fn clipboard_sync_that_was_turned_off_is_off() {
@@ -1247,8 +1573,8 @@ mod tests {
     fn what_the_processor_asks_for() {
         let card = Choice { kind: Kind::Vulkan, hevc: true };
         let none = Choice { kind: Kind::Processor, hevc: false };
-        assert_eq!(codec_caps(card, true, true, true), CAP_FILES | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
-        assert_eq!(codec_caps(none, false, false, false), CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS);
+        assert_eq!(codec_caps(card, true, true, CAP_FILES | CAP_VIEWER_FILE_CLIP, true), CAP_GAMEPADS | CAP_POINTER_INPUT | CAP_FILES | CAP_VIEWER_FILE_CLIP | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_STREAMS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
+        assert_eq!(codec_caps(none, false, false, 0, false), CAP_POINTER_INPUT | CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_STREAMS);
         assert_eq!(resolution(StreamResolution::Window, card.kind), StreamResolution::Window);
         for r in StreamResolution::ALL {
             assert_eq!(resolution(r, none.kind), StreamResolution::Max1920);

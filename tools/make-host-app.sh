@@ -10,7 +10,8 @@
 # Optional (used by tools/release.sh and the release workflow):
 #   GLIDE_APP_OUT=PATH            where to write the app (default: dist/Glide.app)
 #   GLIDE_HOST_ARCHS="arm64 x86_64"  build each architecture and lipo them into a universal binary
-#                                 (default: the build machine's architecture only)
+#                                 (default: the build machine's architecture only; releases
+#                                 build both)
 #   GLIDE_HARDENED_RUNTIME=1      sign with the hardened runtime and a secure timestamp, as
 #                                 notarization requires (needs a Developer ID GLIDE_SIGN_ID)
 #   GLIDE_SIGN_KEYCHAIN           keychain holding the identity (see tools/mac-sign.sh)
@@ -74,6 +75,10 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>Glide connects to the computers you control, and accepts connections from your paired devices while this Mac may be controlled.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
 </dict>
 </plist>
 PLIST

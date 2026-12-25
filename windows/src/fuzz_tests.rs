@@ -249,8 +249,9 @@ fn tiny_png() -> Vec<u8> {
 /// One of every message either side sends, plus the reference encodings of PROTOCOL.md.
 fn message_corpus() -> Vec<Vec<u8>> {
     let mut v = transcripts().records;
-    for doc in [include_str!("../../docs/file-transfer-vectors.json"), include_str!("../../docs/display-vectors.json"), include_str!("../../docs/sk-vectors.json"), include_str!("../../docs/usb-vectors.json")] {
-        for m in json(doc)["messages"].as_array().unwrap() {
+    for doc in [include_str!("../../docs/file-transfer-vectors.json"), include_str!("../../docs/display-vectors.json"), include_str!("../../docs/sk-vectors.json"), include_str!("../../docs/usb-vectors.json"), include_str!("../../docs/pad-vectors.json"), include_str!("../../docs/stream-vectors.json")] {
+        let doc = json(doc);
+        for m in doc["messages"].as_array().into_iter().chain(doc["view_sizes"].as_array()).flatten() {
             v.push(unhex(m["hex"].as_str().unwrap()));
         }
     }
@@ -354,6 +355,19 @@ fn fuzz_host_messages() {
             if let Ok(k) = crate::seckey::SkMsg::decode(&m) {
                 decoded += 1;
                 assert!(crate::seckey::SkMsg::decode(&k.encode()).is_ok(), "re-encoded {k:?} doesn't decode");
+            }
+        });
+        guard("streams::Msg::decode", &m, || {
+            use crate::streams::{From, Msg};
+            for side in [From::Host, From::Viewer] {
+                if let Some(s) = Msg::decode(&m, side) {
+                    decoded += 1;
+                    assert_eq!(s.encode(), m);
+                    if let Msg::Data { inner, .. } = s {
+                        assert!(!crate::streams::is_ours(inner), "an envelope in an envelope");
+                        let _ = crate::host::stream::dispatch(&m);
+                    }
+                }
             }
         });
         guard("UsbMsg::decode", &m, || {
@@ -793,7 +807,7 @@ fn fuzz_secure_pipes() {
     let (sid, key): (&str, Key) = ("S-1-5-21-1-2-3-1001", [1; 32]);
     let list = List::with(vec![entry(1, sid), entry(2, sid)]);
     let asks: Vec<Vec<u8>> = [Ask::Carry, Ask::Data(vec![7; 40]), Ask::Status, Ask::Remove(key), Ask::RemoveAll].iter().map(Ask::encode).collect();
-    let answers = [Answer::Data(vec![7; 40]), Answer::Closed(End::Busy), Answer::List { window: true, viewers: list.of(sid).cloned().collect() }, Answer::Removed(true), Answer::Refused];
+    let answers = [Answer::Data(vec![7; 40]), Answer::Closed(End::Busy), Answer::List { window: true, viewers: list.of(sid).cloned().collect() }, Answer::Removed(true), Answer::Refused, Answer::Carrying];
     let answers: Vec<Vec<u8>> = answers.iter().map(Answer::encode).collect();
     let to = [
         ToService::Hello { version: 1 },

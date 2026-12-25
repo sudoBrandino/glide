@@ -64,7 +64,7 @@ impl CursorOut {
             }
         };
         self.last_shape = Some(k);
-        self.tx.send_plaintext(&msg.encode()).map_err(|_| Gone)
+        self.send(&msg)
     }
 
     /// Sends the position (desktop pixels) if it changed.
@@ -76,6 +76,19 @@ impl CursorOut {
         }
         self.last_pos = Some(pos);
         self.last_pos_at = Some(Instant::now());
-        self.tx.send_plaintext(&HostMsg::CursorPos { x: pos.0, y: pos.1, visible: pos.2 }.encode()).map_err(|_| Gone)
+        self.send(&HostMsg::CursorPos { x: pos.0, y: pos.1, visible: pos.2 })
+    }
+
+    fn send(&mut self, m: &HostMsg) -> Result<(), Gone> {
+        match self.tx.send_plaintext(&m.encode()) {
+            Err(_) if self.tx.is_closed() => Err(Gone),
+            Err(_) => {
+                // It isn't allowed now (`gate`): the viewer knows none of it.
+                self.cache.clear();
+                (self.last_shape, self.last_pos) = (None, None);
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
     }
 }

@@ -86,6 +86,8 @@ final class HostStatus: @unchecked Sendable {
         var hostFingerprint: String?
         /// Newest first, at most 8.
         var transfers: [Transfer] = []
+        /// Computers that have the files of this Mac open without its screen (PROTOCOL.md §15.1).
+        var filesOpen: [FilesVisitor] = []
         var managed: Managed?
         /// A managed session waiting for the approval prompt's answer (the user's label).
         var pendingApproval: String?
@@ -93,6 +95,10 @@ final class HostStatus: @unchecked Sendable {
         var tailscale: TailscaleStatus?
         /// Host listener is bound to Tailscale only (`--tailscale-only` / `tailscale.bindOnly`).
         var tailscaleOnly = false
+        /// Whether paired computers can reach this one from anywhere (HostAway.swift).
+        var away = AwayReach.off
+        /// Another computer gave this Mac a server for that, and nobody has seen it yet.
+        var awayNotice: HostAway.Notice?
 
         var phase: Phase {
             if paused { return .paused }
@@ -114,23 +120,23 @@ final class HostStatus: @unchecked Sendable {
     private var notifyScheduled = false
     /// Called on the main queue (coalesced) after any change.
     var onChange: (() -> Void)?
-    /// Live file-transfer progress of the active session and the session it belongs to (set by
+    /// Live file-transfer progress of each session: the active one, and those that are only for files (set by
     /// Session; under `lock`: written on session queues, read on the main queue).
-    private var fileProgressSource: (sessionId: Int, progress: () -> [FileTransferEngine.Progress])?
+    private var fileProgressSources: [Int: () -> [FileTransferEngine.Progress]] = [:]
 
-    /// The active session's file-transfer progress (empty when none).
+    /// Every running file transfer (empty when none).
     var fileProgress: [FileTransferEngine.Progress] {
-        lock.lock(); let src = fileProgressSource; lock.unlock()
-        return src?.progress() ?? []
+        lock.lock(); let all = fileProgressSources; lock.unlock()
+        return all.sorted { $0.key < $1.key }.flatMap { $0.value() }
     }
 
     func setFileProgress(sessionId: Int, _ progress: @escaping () -> [FileTransferEngine.Progress]) {
-        lock.lock(); fileProgressSource = (sessionId, progress); lock.unlock()
+        lock.lock(); fileProgressSources[sessionId] = progress; lock.unlock()
     }
 
-    /// Session `sessionId` ended: forget its progress source, unless a newer session's replaced it.
+    /// Session `sessionId` ended.
     func clearFileProgress(sessionId: Int) {
-        lock.lock(); if fileProgressSource?.sessionId == sessionId { fileProgressSource = nil }; lock.unlock()
+        lock.lock(); fileProgressSources[sessionId] = nil; lock.unlock()
     }
 
     var snapshot: Snapshot { lock.lock(); defer { lock.unlock() }; return s }
@@ -175,6 +181,8 @@ final class HostStatus: @unchecked Sendable {
     func managedSession(id: Int, grant g: SessionGrant) {
         updateViewer(id) { $0.cloudUser = g.user; $0.cloudSessionId = g.sessionId; $0.permissions = g.permissions; $0.address = "Glide Cloud" }
     }
+
+    func awaySession(id: Int) { updateViewer(id) { $0.address = "from anywhere" } }
 
     func sessionEnded(id: Int) { update { s in if s.viewer?.sessionId == id { s.viewer = nil } } }
     func viewSize(id: Int, w: Int, h: Int) { updateViewer(id) { $0.viewW = w; $0.viewH = h } }

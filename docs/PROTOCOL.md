@@ -373,16 +373,18 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x11` | MouseButton | `u8 button` (0 L, 1 R, 2 M, 3 back, 4 fwd), `u8 down` (1/0) |
 | `0x12` | MouseWheel | `f32 dx`, `f32 dy` — in wheel notches (1.0 = one notch, fractional OK). `dy > 0` = wheel pushed away from user (scroll up). `dx > 0` = scroll right |
 | `0x13` | Key | `u16 hid_usage` (USB HID Keyboard page 0x07), `u8 down` (1/0). A down for an already-held key is an autorepeat |
-| `0x14` | ReleaseAll | (none) — host releases every held key/button |
-| `0x15` | ViewSize | `u16 view_w`, `u16 view_h` — physical pixels of the monitor/area the viewer will present on (the window's current monitor in fullscreen). Sent whenever it changes (window moved to another monitor, display mode change). The host re-captures so the encoded width ≤ `view_w` and follows with `VideoConfig` + keyframe |
-| `0x16` | SetDisplayPreference | `u8 mode` — Mac display-mode preference for this session, see §3.3 |
+| `0x14` | ReleaseAll | (none) — host releases every held key/button. Viewers send a `Ping` at least once a second. After 2 seconds without a byte a Windows or Linux host lets go of held keys, except Shift, Ctrl, Alt and Super and except mouse buttons; after 15 seconds every host ends the session, which releases the rest |
+| `0x15` | ViewSize | `u16 view_w`, `u16 view_h` — physical pixels of the monitor/area the viewer will present on (the window's current monitor in fullscreen). Sent whenever it changes (window moved to another monitor, display mode change). The host re-captures so the encoded width ≤ `view_w` and follows with `VideoConfig` + keyframe. Optionally followed by `u16 screen_w`, `u16 screen_h`, `u16 scale`, see §3.3 |
+| `0x16` | SetDisplayPreference | `u8 mode` — display-mode preference for this session, see §3.3 |
 | `0x17` | Scroll | `u8 flags`, `f32 dx`, `f32 dy` — wheel/touchpad scroll with its source, see §3.6 (only after `InputCaps` bit0) |
 | `0x18` | MouseDelta | `i16 dx`, `i16 dy` — relative pointer motion, see §3.6 (only after `InputCaps` bit1) |
 | `0x19` | KeyExtra | `u8 kind`, then a kind-specific body: lock-key state or a consumer (media) key, see §3.6 (only after `InputCaps` bit2/bit3) |
 | `0x1A` | SelectDisplay | `u32 display_id` — which Mac display to stream (0 = the host's default), see §3.5 |
+| `0x1B`, `0x1C` | Touch, Pen | fingers and pen, see §3.10 (only after `InputCaps` bit5/bit6) |
 | `0x20` | RequestKeyframe | (none) |
 | `0x21` | SetMode | `u8 mode` (0 fast, 1 sharp), `u32 bitrate_kbps` (0 = auto), `u8 max_fps` (0 = keep) |
 | `0x30` | Ping | `u64 client_time_us` |
+| `0x48` | AwayServer | a server for a host that has none — see §3.9 (only after the host sent one with state 0) |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only after the host sent `ClipboardCaps`) |
 | `0x52` | ClipboardSwitch | `u8 on` — clipboard sync on or off for this session, see §5 (only after a `ClipboardCaps` with bit 3) |
 | `0x62` | AudioEnable | `u8 enabled` — see §3.2 |
@@ -393,6 +395,10 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0xA1`–`0xA4` | USB redirection | `UsbAttach`, device data/acks/detaches, see §8 (only after the host sent `UsbCaps`; specified, not implemented) |
 | `0xB1`, `0xB3` | UDP video | `UdpAnswer`, `UdpClose`, see §9 (only after the host sent `UdpOffer`) |
 | `0xC1`–`0xC3` | Secure screens | `SecureOpen`, inner data/closes, see §10 (only after the host sent `SecureCaps`; specified, not implemented) |
+| `0xD9`–`0xDB` | Game controllers | `PadAttach`, `PadState`, `PadDetach`, see §11 (only after a `PadCaps` with `status` 0) |
+| `0xE9`, `0xEA`, `0xEC`, `0xED` | Every display at once | `StreamOpen`, `StreamClose`, `StreamData`, `StreamFocus`, see §13 (only after the host sent `StreamCaps`) |
+| `0xF0`, `0xF2`, `0xF4`, `0xF5` | The host's files | see §15 (only after the host set `FileCaps` bit 5) |
+| `0xF6` | FilesHello | `u16 version` (= 2), `u32 flags` (0), `str client_name` — in the place of ClientHello: only files, no screen, see §15 |
 
 `codec_caps` bits (despite the name, a general capability mask): bits 0–7 are video codecs —
 `0` HEVC 4:2:0, `1` HEVC 4:4:4, `2` H.264 4:2:0; bits 8+ are non-video features — `8` clipboard
@@ -401,7 +407,7 @@ extensions (§3.6), `13` display selection (§3.5), `14–15` viewer keyboard ge
 field, §3.6), `16` clipboard privacy (§5), `17` security keys (§7), `18` USB redirection (§8, specified, not
 implemented), `19` UDP video transport (§9), `20` pasting the host's copied files (§6.7), `21` host screen state
 (§3.7), `22` pasting the viewer's copied files on the host (§6.8), `23` secure screens (§10, specified, not implemented),
-`24` clipboard switch (§5). Hosts ignore bits
+`24` clipboard switch (§5), `26` game controllers (§11), `28` touch and pen (§3.10), `29` every display at once (§13). Hosts ignore bits
 they don't know;
 codec selection looks at bits 0–7 only.
 `mode`: `0` fast (4:2:0 only), `1` sharp (4:4:4 every frame), `2` **hybrid** (4:2:0 while the screen
@@ -450,6 +456,7 @@ dimensions separately.
 | `0x45` | — | reserved for §3.6 |
 | `0x46` | HostState | `u8 screen`, `u8 access` — the host shows a screen the viewer can't see or use, see §3.7 (only to clients with caps bit 21) |
 | `0x47` | HostType | `u8 type` — what kind of computer the host is, see §3.8 |
+| `0x48` | AwayServer | where the host can be reached from anywhere — see §3.9 |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only to clients with caps bit 8) |
 | `0x51` | ClipboardCaps | `u32 formats`, `u32 max_bytes` — see §5 (only to clients with caps bit 8) |
 | `0x60` | AudioConfig | see §3.2 (only to clients with caps bit 9) |
@@ -460,12 +467,18 @@ dimensions separately.
 | `0xA0`, `0xA2`–`0xA4` | USB redirection | `UsbCaps`, device data/acks/detaches, see §8 (only to clients with caps bit 18; specified, not implemented) |
 | `0xB0`, `0xB2` | UDP video | `UdpOffer`, `VideoPath`, see §9 (only to clients with caps bit 19) |
 | `0xC0`, `0xC2`–`0xC3` | Secure screens | `SecureCaps`, inner data/closes, see §10 (only to clients with caps bit 23; specified, not implemented) |
+| `0xD8`, `0xDC`, `0xDD` | Game controllers | `PadCaps`, `PadRumble`, `PadResult`, see §11 (only to clients with caps bit 26) |
+| `0xE8`, `0xEB`, `0xEC` | Every display at once | `StreamCaps`, `StreamState`, `StreamData`, see §13 (only to clients with caps bits 13 and 29) |
+| `0xF1`, `0xF3` | The host's files | answers to `0xF0` and `0xF2`–`0xF6`, see §15 |
 
 Rules:
 - Host sends `ServerHello` after it accepted the viewer (§2.3) and received `ClientHello`.
 - A `VideoConfig` (or `ServerHello`) always precedes the first `VideoFrame` of a new
   configuration, and the next `VideoFrame` is a keyframe. Client must reset its decoder.
 - Keyframes carry VPS/SPS/PPS (HEVC) or SPS/PPS (H.264) in-band, Annex-B with 4-byte start codes.
+- An H.264 picture has at most 36864 blocks of 16x16 pixels (4096 x 2304 has exactly that many; level 5.2):
+  many decoders take no larger ones. The host scales a larger display down, in its shape. Hosts up to
+  Glide 0.9.8 may send larger ones.
 - No B-frames; decode order == display order. Client should display every frame immediately.
 - The host only sends frames when the screen changes; long gaps are normal.
 - `CursorShape` sizes are in **host pixels**; client may scale by its own view scale. `w` and `h`
@@ -494,6 +507,16 @@ is the request time. Base frames captured after the request may arrive before th
 the host then sends a base-layer patch (rects, or a full update) re-applying everything that
 changed since the request. Applying frames in arrival order is therefore always correct: the
 canvas ends up matching the host once the patch arrives.
+
+A viewer whose decoders run side by side doesn't have to make the base layer wait for a sharp frame
+before it. It may show a later base frame first, as long as the sharp frame, once decoded, doesn't
+cover it: the later rects go back on top (from the newest base picture, which has them all), and a
+sharp frame older than a whole base picture on screen is dropped. While the canvas holds no sharp
+pixels, a base frame with rects may also be shown whole. Both end in the same picture as arrival order.
+
+Both layers MUST be converted to RGB in exactly the same way, whatever color description (VUI) their
+streams carry: BT.709 matrix, limited range, 4:2:0 chroma sited on the even columns, between two rows.
+A viewer whose sharp-layer decoder keeps failing sends `SetMode` with mode 0 and goes on without it.
 
 Rects are clamped to the frame, already padded by the host for codec bleed; the viewer applies
 them as-is. Hosts MUST align rect edges to multiples of 16 encoded pixels (so 4:2:0 chroma never
@@ -564,10 +587,10 @@ AudioFrame  {seq 7, t 1000000 µs, L/R 1,-1, 32767,-32768} 61 07000000 40420f000
 AudioEnable {0}                                         62 00
 ```
 
-## 3.3 Mac display preference (v1.3)
+## 3.3 Display preference (v1.3)
 
-The host may switch the Mac's display mode to suit the viewer (`automatic` policy, configurable on
-the Mac). The viewer can choose the preference **for the current session**:
+The host may switch its display mode to suit the viewer (`automatic` policy, configurable on
+the host). The viewer can choose the preference **for the current session**:
 
 | dir | type | name | payload |
 |----|----|----|----|
@@ -580,7 +603,7 @@ the Mac). The viewer can choose the preference **for the current session**:
 
 - `SetDisplayPreference` applies immediately (the host may switch modes, then re-captures:
   `VideoConfig` + keyframe as usual). It lasts until the session ends; it is not persisted, and a
-  change of the policy on the Mac itself overrides it. Unknown values are ignored.
+  change of the policy on the host itself overrides it. Unknown values are ignored.
 - `DisplayInfo` reports the preference in force for this session and the current mode: `mode_w` ×
   `mode_h` is the "looks like" size in points, `hidpi` = 1 if the mode has Retina backing (pixels =
   2× points). `0×0` = unknown. The host sends it right after `ServerHello` (and the clipboard/audio
@@ -588,13 +611,46 @@ the Mac). The viewer can choose the preference **for the current session**:
 - Older peers ignore these: viewers ignore unknown host message types; a host that doesn't know
   `0x16` logs and drops it. A viewer that never got `DisplayInfo` should treat the feature as unavailable.
 
+**PC and Linux hosts (v1.17)** use the same messages (docs/design/FITTED_SCREEN.md):
+
+- `mode_w` × `mode_h` in `DisplayInfo` is the display's mode in pixels and `hidpi` is 0; the scale is
+  the one in `VideoConfig`. `crisp`, `smooth` and `retina` stand for a scale of 100, 150 and 200 %, on
+  the mode that suits the viewer best. `automatic` changes the mode and the scale only if that is
+  clearly better.
+- The host answers every `SetDisplayPreference` with a value it knows with a `DisplayInfo`, even if nothing
+  changed. It may refuse one (a full-screen game runs): it then goes on with the one before, and the
+  `DisplayInfo` says so.
+- Nothing of this happens in a view-only session (§3): the host sends no `DisplayInfo` there.
+
+**The viewer's screen.** `view_w` × `view_h` in `ViewSize` can be a window, and a monitor that follows
+every change of a window's size would flicker. So a viewer adds three fields to `ViewSize`:
+
+| field | |
+|----|----|
+| `u16 screen_w`, `u16 screen_h` | the whole screen its window is on, in physical pixels, as it is turned now, within the viewer's own limit for the picture's size if it has one |
+| `u16 scale` | how much that screen enlarges its content, in percent: 100, 150, 200 on a Retina display |
+
+- The payload has 4 bytes, or 10 with these fields. A receiver takes one or the other, ignores what
+  follows the 10 bytes, and treats a payload of 5 to 9 bytes as malformed.
+- A screen that isn't between 320×200 and 16384×16384 is unknown, and so is a scale that isn't
+  between 50 and 500. `0` says it on purpose.
+- A viewer sends such a `ViewSize` once, right after the `HostType` (§3.8) of a PC or Linux computer,
+  and again when one of the values changed. A screen that is being turned is sent when it is at rest.
+- A host whose `automatic` needs the screen leaves its display alone until it knows it. It doesn't
+  switch a real monitor again because the viewer's screen changed.
+- Older hosts read the first 4 bytes and ignore the rest.
+
 Reference encodings (both implementations test these):
 
 ```
 SetDisplayPreference {3 retina}                     16 03
 DisplayInfo {automatic, 1920x1080, hidpi}           05 00 8007 3804 01
 DisplayInfo {manual, 2560x1600, not hidpi}          05 04 000a 4006 00
+ViewSize {1600x900}                                 15 4006 8403
+ViewSize {1600x900, screen 3024x1964, 200 %}        15 4006 8403 d00b ac07 c800
 ```
+
+More of `ViewSize` is in `docs/display-vectors.json` (`view_sizes`).
 
 ## 3.4 Latency instrumentation (v1.4)
 
@@ -647,8 +703,8 @@ read back by the viewer) is not part of the wire protocol; its layout is in `doc
 ## 3.5 Multiple displays (v1.6)
 
 A Mac can have several displays (built-in panel, external monitors, virtual displays). The host
-streams exactly one of them; the viewer can see the list and pick which one. Message types
-`0x06–0x07` (H→C) and `0x1A–0x1C` (C→H) are reserved for this; `0x1B–0x1C` are unused.
+streams exactly one of them; the viewer can see the list and pick which one (§13 adds the others). Message types
+`0x06–0x07` (H→C) and `0x1A` (C→H) are reserved for this.
 
 **Hosts other than a Mac** use the same messages. There, `id` is any nonzero number that names one
 connected display for the connection; `x`, `y`, `width` and `height` are physical desktop pixels
@@ -780,6 +836,8 @@ negotiated, so old peers on either side lose nothing:
 | 1 | relative pointer motion | `0x18` MouseDelta |
 | 2 | lock-key state | `0x19` kind 0 |
 | 3 | consumer (media) keys | `0x19` kind 1 |
+| 5 | touch (only to viewers with caps bit 28) | `0x1B`, §3.10 |
+| 6 | pen (only to viewers with caps bit 28) | `0x1C`, §3.10 |
 
 ### `0x17` Scroll (C→H)
 
@@ -965,6 +1023,120 @@ HostType {Windows}  47 02
 HostType {Linux}    47 03
 ```
 
+## 3.9 Meeting point (v1.22)
+
+Two paired computers can reach each other from anywhere through a meeting point, a small server that somebody
+runs ([AWAY_PROTOCOL.md](AWAY_PROTOCOL.md)). They tell each other about it in a normal session.
+
+| type | name | payload |
+|----|----|----|
+| `0x48` (both ways) | AwayServer | `u8 state`: `0` none, `1` set, `2` off. With state 1, `str link` follows: `https://HOST[:PORT]/#KEY`, at most 512 bytes |
+
+Rules:
+- A host that knows this message sends it once, right after `HostType`, also when it has no server. It has no caps
+  bit: older viewers ignore it. Where the host's desktop asks somebody there first ([LINUX_HOST.md](LINUX_HOST.md#what-each-desktop-allows)),
+  it is sent only once they have allowed the control, and an offer that comes before that is ignored. `2` means that a person turned this off there, or that the host listens only on some networks on purpose.
+- A viewer sends one only after it got one with state 0, at most once in a session, and only with state 1. An older host would drop it, but viewers don't
+  rely on that (§3.6). It offers only a link that a person set on the viewer, never one that it got from another computer. A view-only viewer offers
+  nothing.
+- **What a host does with an offer:** if it still has no server and nobody turned this off, it uses this one, and says so on its
+  own screen until somebody there has seen it. The first offer in a session counts. It remembers the viewer's key with the link: when that viewer
+  is removed, the host stops using the server at once and says so on its screen.
+- **Only `https`.** A link in this message with `http` is ignored on both sides, also one to a loopback address (AWAY_PROTOCOL.md §1).
+- **What a viewer does with the host's link:** it keeps it for this host only, next to the host's pinned key, and uses it for no other. State 0 and 2 remove it (with
+  0, the link it offers takes its place).
+- Neither side sends this in a managed session, on a managed device or when LAN mode is off. Both ignore one that arrives there.
+- Neither side sends it on a connection for files only (§15.1). Such a connection can itself come through a meeting point.
+- The link holds the server's access key: it is never logged. It gives nobody access to a computer.
+- A state that isn't listed, a missing or longer link and one that doesn't parse are ignored. So are bytes after the fields.
+
+Reference encodings: `handover` in `docs/away-vectors.json`.
+
+## 3.10 Touch and pen (v1.18)
+
+A touchscreen or pen in front of the user arrives on the host as touch and as a pen, with pressure and
+tilt, not as a mouse. An iPad sends the same messages.
+
+**Capability.** ClientHello `codec_caps` bit **28** = `POINTER_INPUT`, set together with bit 12
+(§3.6). The host answers in `InputCaps` (§3.6), and only to viewers with bit 28:
+
+| `InputCaps` bit | feature | message |
+|----|----|----|
+| 5 | touch | `0x1B` Touch |
+| 6 | pen | `0x1C` Pen |
+
+`0x1D` is reserved for this section. Hosts set only the bits they can inject as what they are: a Mac
+has no touch input, so a Mac host sets bit 6 only. Where a bit is missing the **viewer** turns that device
+into mouse messages, so it works with every host. Which gesture means what is the viewer's choice.
+
+### `0x1B` Touch (C→H)
+
+`u8 count` (1..=10), then `count` × 12 bytes: `u8 id`, `u8 phase`, `f32 x`, `f32 y`, `u16 pressure`.
+
+| `phase` | meaning |
+|----|----|
+| 0 | down: a finger touches the screen |
+| 1 | moved, or still there |
+| 2 | up |
+| 3 | cancelled: the contact ends without being a tap (a palm, the system took it over) |
+
+- `x`, `y` as in `MouseMove` (§3): 0..=1 across the **streamed** display (§3.5), clamped to it by the host. `pressure` 0..=65535; 0 = the
+  screen doesn't report any.
+- `id` tells the fingers that are down apart. It is free again after `up` or `cancelled`. At most
+  10 are down at once; the host drops a further `down` and everything about that finger.
+- One message is one moment: it has each `id` once, and only the fingers that changed. What isn't in it
+  stays where it was.
+- `moved` for an id that isn't down is dropped: it was released on the host meanwhile. `down` for one that
+  is down counts as `moved`.
+- The numbers, the limit of 10 and the one pen count for the whole session. With several displays shown a
+  contact stays with the display on which it began, up to its end.
+
+### `0x1C` Pen (C→H)
+
+`u8 flags`, `f32 x`, `f32 y`, `u16 pressure`, `i8 tilt_x`, `i8 tilt_y`, `u16 rotation` (16 bytes with the
+type).
+
+| `flags` bit | meaning |
+|----|----|
+| 0 | in range: the pen is over or on the screen |
+| 1 | it touches the screen |
+| 2 | first barrel button |
+| 3 | second barrel button |
+| 4 | the eraser end |
+
+- Every message is the pen's whole state. There is one pen. Bit 1 without bit 0 counts as both; without
+  either, the pen is gone and the rest of the message means nothing.
+- `pressure` 0..=65535, only while it touches. A pen without pressure sends 65535.
+- `tilt_x`, `tilt_y`: degrees from upright, −90..=90, positive to the right and towards the user.
+  `rotation`: degrees clockwise around its own axis, 0..=359; 65535 = not reported. The host clamps
+  what is outside.
+- Turning the pen around (bit 4 changes) takes it out of range on the host first.
+
+### Rules for both
+
+- A message with a non-finite coordinate or one outside ±1000, a `count` of 0 or over 10, an unknown
+  `phase`, the same `id` twice, or a length that doesn't fit is malformed: the host drops all of it and
+  keeps the session open.
+- **Held contacts need to be confirmed.** While a finger is down or a pen in range, the viewer sends its
+  last state again (`moved` for fingers) when it has sent nothing about it for **500 ms**. The host ends
+  a contact it has heard nothing about for **2 s**: fingers are cancelled, the pen is lifted. So
+  nothing stays pressed when the viewer hangs or the network is gone.
+- `ReleaseAll`, a change of the streamed display (§3.5), a screen that takes no input (§3.7) and the end of
+  the session cancel every finger and
+  take the pen away. (With several displays shown, a change of one ends only what is on that one, §13.) A viewer sends nothing more about a contact from before, until a new `down` or
+  until the pen was lifted.
+- While fingers or the pen are down, the viewer sends no mouse messages for them.
+- Where input isn't allowed (view-only sessions, [ENTERPRISE.md](ENTERPRISE.md) §6.3) the viewer drops bit 28,
+  and the host drops the messages.
+
+Reference encodings (`docs/pad-vectors.json`, with §11's):
+
+```
+InputCaps {touch, pen}                          44 60000000
+Touch {id 1 down 0.5, 0.25}                     1b 01 01 00 0000003f 0000803e 0000
+Pen {touching, 0.5, 0.5, half, tilt 30, -10}    1c 03 0000003f 0000003f 0080 1e f6 ffff
+```
+
 ## 4. Test vectors
 
 - `docs/noise-vectors.json`: the official Noise_XX_25519_ChaChaPoly_SHA256 vectors (cacophony,
@@ -978,6 +1150,9 @@ HostType {Linux}    47 03
   implementation (`GLIDE_REGEN_VECTORS=1 cargo test rust_transcript`).
 - `docs/display-vectors.json`: §3.5 and §3.7 message encodings and identity-matching cases, generated by
   `tools/mock_host.py --display-vectors`; CI regenerates and compares it.
+- `docs/stream-vectors.json` (§13): message encodings, messages that are refused, and cases of the
+  crossing and the arranging rule, generated by `tools/glide_streams.py --vectors`; CI regenerates and
+  compares it, and `glide-selftest` and `cargo test` check it.
 - `docs/file-transfer-vectors.json` (§6) and `docs/input-vectors.json` (§3.6): message encodings
   (and, for files, name-sanitizer cases) generated by `tools/mock_host.py --file-vectors` /
   `--input-vectors`; CI regenerates and compares both and runs `mock_host.py --selftest`.
@@ -991,6 +1166,8 @@ HostType {Linux}    47 03
 - `docs/udp-vectors.json` (§9): UDP path messages, sealed datagrams, fragmentation, replay-window
   and NACK cases, generated by `tools/glide_udp.py --vectors`; CI regenerates and compares it,
   and `glide-selftest` and `cargo test` check it.
+- `docs/pad-vectors.json` (§3.10, §11): touch, pen and game controller encodings, and messages that must be
+  refused, generated by `tools/glide_pads.py --vectors`; CI regenerates and compares it.
 - `docs/clipboard-privacy-vectors.json` (§5 step 4): a ClientHello with the clipboard-privacy
   bits, `ClipboardCaps` with the privacy bit, a concealed text item and a clear; fixed bytes,
   checked by `glide-selftest` and `cargo test`.
@@ -1219,7 +1396,9 @@ over the existing encrypted record layer, only inside an authenticated session.
    `FileCaps` right after `ServerHello` (after `ClipboardCaps`, if any). The host never sends
    `0x70–0x7F` to a viewer without bit 11.
 3. The viewer sends file messages only after it received `FileCaps`, offers files only if `flags`
-   bit 0 is set, and sends `FilePull` only if bit 1 is set.
+   bit 0 is set, and sends `FilePull` only if bit 1 is set. Copied files are what is on the host's
+   clipboard: with clipboard sync turned off on the host, it leaves out bit 1 or answers `FilePull` with
+   status 1 and says so in `detail`.
 
 ### 6.2 Messages
 
@@ -1227,7 +1406,7 @@ over the existing encrypted record layer, only inside an authenticated session.
 
 | type | name | dir | payload |
 |----|----|----|----|
-| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files, bit2 it announces copied files, §6.7, bit3 it can paste the viewer's copied files, §6.8), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
+| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files, bit2 it announces copied files, §6.7, bit3 it can paste the viewer's copied files, §6.8, bit4 it goes on with a transfer after a lost connection, §6.9, bit5 the viewer may look through its files, §15), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
 | `0x71` | FileOffer | S→R | `u32 transfer_id`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) |
 | `0x72` | FileAnswer | R→S | `u32 transfer_id`, `u8 status` (0 = accept, else a decline reason, §6.5), `str detail` |
 | `0x73` | FileChunk | S→R | `u32 transfer_id`, `u32 file_index`, `u64 offset`, then 1..262144 bytes of file data (the rest of the message) |
@@ -1241,6 +1420,8 @@ over the existing encrypted record layer, only inside an authenticated session.
 | `0x7B` | FileClipList | either | `u32 clip_id` — "which files are those?", §6.7, §6.8 |
 | `0x7C` | FileClipListing | either | `u32 clip_id`, `u8 status` (0 = ok, else a reason, §6.5), `str detail`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) as in `FileOffer`. `count` = 0 unless `status` = 0 |
 | `0x7D` | FileClipFetch | either | `u32 fetch_id`, `u32 clip_id`, `u32 first_index` — "send the listed files from this one on", §6.7, §6.8 |
+| `0x7E` | FileResume | C→H | `u32 transfer_id`, 32 bytes SHA-256 of the transfer's `FileOffer` message (type byte included), `u32 file_index`, `u64 offset` — "go on with this transfer", §6.9 |
+| `0x7F` | FileResumeAt | H→C | `u32 transfer_id`, `u8 status` (0 = it goes on, else a reason, §6.5), `str detail`, `u32 file_index`, `u64 offset` — where it goes on, §6.9 |
 
 - `0x7A`–`0x7D`: the side with the copied files sends `FileClip` and `FileClipListing`, the other side
   `FileClipList` and `FileClipFetch`. §6.7 is the host's files, §6.8 the viewer's.
@@ -1297,9 +1478,10 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
 2. After an accept, S sends the files in offer order. For each file: `FileChunk`s with
    contiguous offsets starting at 0 (each 1..262144 bytes, summing to the file's size), then
    `FileEnd` with the SHA-256 — also for empty files (no chunks).
-3. R writes each file to a temp file (`.glide-<id>-<index>-<random>.part`) in its own hidden
-   staging folder, `.glide-staging` in the download folder (removed again once empty; leftovers
-   of a crash are swept only from there, never from the download folder itself). On `FileEnd`
+3. R writes each file to a temp file (`.glide-<id>-<index>-<random>.tmp`) in its own hidden
+   staging folder, `.glide-staging` in the download folder (removed again when the transfer ends;
+   leftovers of a crash are swept only from there, never from the download folder itself). The name
+   ends in `.tmp` because OneDrive and iCloud Drive don't upload such files. On `FileEnd`
    it checks the size and SHA-256; only then it applies `mtime`, marks the file as downloaded
    (§6.6) and renames it into its final folder (§6.3). A chunk for the wrong file, a gap, an
    overlap, data beyond the declared size, or a mismatch at `FileEnd` → R sends `FileCancel`
@@ -1311,7 +1493,8 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
 6. Either side may send `FileCancel` at any time (user cancel, read/write error, the source file
    changed while it was being read — reason 10). Both then drop the transfer; R deletes the
    partial file. Messages for an unknown or finished transfer id are ignored (not an error).
-7. A disconnect ends all transfers; receivers delete partial files.
+7. A disconnect ends all transfers; receivers delete partial files. Unless they go on once the viewer
+   is connected again (§6.9).
 
 **Priority (normative intent: files never delay video or input).** Chunks are low-priority traffic:
 
@@ -1337,7 +1520,9 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
 | 8 | verification failed (size or SHA-256 mismatch) |
 | 9 | protocol error (bad id, order, offsets, flow control) |
 | 10 | a source file changed while it was being sent |
-| 11 | nothing to send (FilePull with no files on the pasteboard) |
+| 11 | nothing to send (FilePull with no files on the pasteboard; FileResume for a transfer that isn't kept) |
+| 12 | not now: ask again in a few seconds (FileResumeAt, and §15 while the host is locked) |
+| 13 | no access: the host's operating system refuses it (§15) |
 
 ### 6.6 Receiver safety
 
@@ -1437,7 +1622,8 @@ pasting program reads a file's data, never when something lists the clipboard's 
 the names. The viewer asks clipboard history and clipboard managers to skip the promise, and marks
 every file as coming from the internet, unless the drive can't store that. (On Windows the promise
 lists `<file>:Zone.Identifier` with `[ZoneTransfer]\r\nZoneId=3\r\n` after each file: the shell applies
-the `ZoneIdentifier` clipboard format to the first entry only.) Folders without files are not
+the `ZoneIdentifier` clipboard format to the first entry only. Linux has no such mark. There the promise is a
+list of paths in a file system that fetches on read, and asking for that list is what asks for the names.) Folders without files are not
 transferred, as in §6.4.
 
 ### 6.8 Pasting the viewer's files on the host (v1.15)
@@ -1496,7 +1682,8 @@ reads. Here the controlled computer asks, so the viewer gives away less by itsel
 A host that can't put a promise on its clipboard doesn't set bit 3. The viewer then sends copied files as
 an ordinary transfer into the host's download folder when the user asks for it.
 
-**Status:** the Windows host and the Mac viewer since 0.9.8.
+**Status:** the Windows host and the Mac viewer since 0.9.8, the Linux host and the Windows and Linux viewers
+since 0.9.9.
 
 ### Reference bytes
 
@@ -1512,6 +1699,51 @@ FilePull                                      78
 FileClip   {clip 7, 2 items}                  7a 07000000 02000000
 FileClipFetch {0xC0000001, clip 7, first 1}   7d 010000c0 07000000 01000000
 ```
+
+### 6.9 Going on after a lost connection
+
+A transfer that a lost connection cut short goes on where it was, if the host set `FileCaps` bit 4 on
+both connections. Only the viewer asks. Without the bit it never sends `0x7E`, and §6.4 step 7 applies.
+
+1. **What is kept.** The receiver keeps the partial file and its position: the index of the next file to
+   complete and the bytes of it that were written. The sender keeps the list of the offer, not the open
+   file. Both keep it in memory only (quitting ends it), for at most **30 minutes**, and only for the same
+   identity key of the other side; in a managed session also only for the same user.
+2. **What ends it.** Cancelling, disconnecting on purpose (either side), a pairing or permission that is
+   gone, and the 30 minutes. A pairing that is removed ends it at once, also while nobody is connected.
+   For the host also a new `FileOffer` from that viewer: the viewer sends `FileResume` before any new
+   offer. The receiver then deletes the partial file. A connection that a newer one of the same viewer
+   replaces was lost, not ended on purpose. A side that can't tell whether the other one left on purpose
+   takes it for lost.
+3. **Asking.** Once it has the new connection's `FileCaps`, the viewer sends `FileResume` for each
+   transfer it kept (at most one in each direction). For one it receives, `file_index` and `offset` are its
+   position; for one it sends they are 0. An `offset` equal to the file's size is fine: only its `FileEnd`
+   is missing then. `file_index` = the number of files means that everything arrived.
+4. **The answer.** The host looks for a kept transfer of this viewer with that id and that hash:
+   - Status 0: it goes on, with the same id, at the position in the answer. For a transfer that the host
+     sends that is the viewer's own position. For one it receives it is the host's, and if everything had
+     arrived (only `FileDone` was lost, which a receiver remembers as long as it would keep the file),
+     `FileDone` follows.
+   - Status 12: not now. Both keep everything, and the viewer asks again after a few seconds. A
+     host that is locked answers this for files that were copied on it: going on is a new request, and
+     a locked host sends none of them (§6.7). A host may also answer it while it still sends something
+     else, while it is putting the last connection away, or until somebody there has allowed the connection.
+   - Status 1: files aren't allowed in that direction any more, or clipboard sync is off on the host now and
+     these were copied there. Going on is a new request, so the host goes by the settings and permissions
+     of now.
+   - Any other status (11 if it isn't kept, for example after a restart): the transfer is over on both sides.
+   - A position that doesn't fit the offer, or that is beyond what was sent, ends the transfer: the host
+     answers with status 9, the viewer sends `FileCancel` (reason 9).
+5. **Going on.** The sender opens the file again and checks that its size and modification time are those
+   of the offer (else reason 10). It reads the part that isn't sent again too, because `FileEnd` still carries
+   the SHA-256 of the whole file; the receiver's own hash simply goes on. A file that changed meanwhile
+   therefore never passes for a complete one. `FileAck` counts all bytes since the offer, and the send window
+   starts at the position.
+6. Ids stay unique for as long as something may be kept: a host doesn't start again with the same ids on
+   each connection. A viewer that was started again may: a new `FileOffer` with the id of a finished
+   transfer makes the host forget that one.
+7. The clean-up of leftovers in the staging folder (§6.4 step 3) leaves files alone for longer than
+   the 30 minutes.
 
 ## 7. Security keys (v1.8)
 
@@ -2146,7 +2378,8 @@ host and the Mac viewer since 0.9.8. The reference codec is `tools/glide_udp.py`
 ### 9.1 Negotiation and path setup (TCP)
 
 A **path** is one `UdpOffer` with its `conn_id` and keys. A session has at most one path at a
-time; a retry (§9.7) is a new path with a new offer.
+time; a retry (§9.7) is a new path with a new offer. With several displays at once (§13) that holds for
+each stream: this section describes one of them, and its messages are about that stream.
 
 1. The viewer sets `ClientHello.codec_caps` bit **19** (`UDP_VIDEO`) if it implements this
    section and its switch is on (§9.9).
@@ -2480,7 +2713,8 @@ delay, drop or end them, but not read, change or forge them. Every rule below as
 ### 10.1 Outer messages
 
 ClientHello `codec_caps` bit **23** = `SECURE_SCREENS`. A host with a broker answers such a viewer with
-`SecureCaps` after `ServerHello`. Managed sessions (Glide Cloud) and view-only ones don't use this section.
+`SecureCaps` after `ServerHello`, or later if the PC is set up while the session runs, and again when the flags
+change. Managed sessions (Glide Cloud) and view-only ones don't use this section.
 Whether a session is one of those is decided by what the viewer itself knows, never by what the host says.
 
 | dir | type | name | payload |
@@ -2838,3 +3072,428 @@ just before that `Screen`; the viewer does the same then.
 for byte, each message, messages that must be refused, and which phase accepts which message. Rust and Swift
 both check all of it. The rules with times and with more than one connection are tests of the side that
 has them: `windows/src/secure/broker_tests.rs` and `glide-selftest/SecureScreenTests.swift`.
+
+## 11. Game controllers (v1.19)
+
+Message types `0xD8`–`0xDF` are reserved for game controllers. A controller connected to the viewer's
+computer works in games on the host, which presents a controller of its own to them and sends
+rumble back.
+
+The host never gets the device itself, its serial number, its name or its raw reports, only what is
+pressed: §8 is for whole devices.
+
+### 11.1 Negotiation
+
+1. The viewer sets ClientHello `codec_caps` bit **26** = `GAMEPADS`.
+2. The host answers such a viewer once with **`PadCaps`**, after `ServerHello`, also when it can't
+   present controllers: the viewer then says why instead of letting a controller do nothing.
+3. The viewer sends `PadAttach` for each controller it lends, but only after a `PadCaps` with `status` 0.
+
+A host that never sends `PadCaps` is older and can't do it.
+
+### 11.2 Messages
+
+| dir | type | name | payload |
+|----|----|----|----|
+| H→C | `0xD8` | PadCaps | `u8 status`, `u8 max_pads`, `u32 features` |
+| C→H | `0xD9` | PadAttach | `u8 pad`, `u8 kind`, `u32 features` |
+| C→H | `0xDA` | PadState | `u8 pad`, `u32 buttons`, `u16 left_trigger`, `u16 right_trigger`, `i16 left_x`, `i16 left_y`, `i16 right_x`, `i16 right_y` |
+| C→H | `0xDB` | PadDetach | `u8 pad` |
+| H→C | `0xDC` | PadRumble | `u8 pad`, `u16 strong`, `u16 weak` |
+| H→C | `0xDD` | PadResult | `u8 pad`, `u8 result` |
+
+`0xDE` and `0xDF` are reserved. Receivers ignore bytes after these fields.
+
+`PadCaps.status`:
+
+| value | the host |
+|----|----|
+| 0 | presents controllers, up to `max_pads` at once (1..=16) |
+| 1 | can't: this kind of computer offers no way to |
+| 2 | could, but something is missing on it: on Windows the ViGEmBus driver, on Linux access to `/dev/uinput` |
+| 3 | is set not to |
+
+Viewers treat an unknown status as 1. The host may send `PadCaps` again when that changes. A status
+other than 0 ends every attached controller.
+
+`features` bit 0: rumble. A host sends `PadRumble` only for a controller that was attached with it.
+
+`PadAttach.kind` is what the controller looks like, so that the host can choose the closest one it has: `0`
+unknown, `1` Xbox, `2` PlayStation, `3` Nintendo. It changes no meaning below.
+
+`PadResult.result` answers each `PadAttach`: `0` connected, `1` too many controllers, `2` it couldn't be
+created. After `1` or `2` the pad isn't attached.
+
+### 11.3 State
+
+`PadState` is the controller's whole state, never a change. Buttons go by **place**, not by their
+label: Nintendo's A is on the right and is sent as `east`.
+
+| bit | button | bit | button |
+|----|----|----|----|
+| 0 | south (A, ✕) | 8 | guide (Xbox, PS, Home) |
+| 1 | east (B, ○) | 9 | left stick pressed |
+| 2 | west (X, □) | 10 | right stick pressed |
+| 3 | north (Y, △) | 11 | D-pad up |
+| 4 | left shoulder | 12 | D-pad down |
+| 5 | right shoulder | 13 | D-pad left |
+| 6 | back (View, Create, −) | 14 | D-pad right |
+| 7 | start (Menu, Options, +) | 15 | share or microphone |
+| | | 16–19 | back paddles |
+| | | 20 | touchpad pressed |
+
+The host ignores bits it has no button for. Triggers go from 0 to 65535, sticks from −32768 to 32767 with
+positive **right and down**, as for the mouse. Neither side applies a dead zone: games do.
+
+- `pad` is 0..=15 and chosen by the viewer. Attaching one that is attached replaces it.
+- The viewer sends `PadState` right after a `PadResult` of 0, and on every change, at most 250 times a
+  second. When the link is behind it may skip states, but never one in which a button changed.
+- **A controller that isn't at rest needs to be confirmed:** the viewer repeats its `PadState` after
+  **500 ms** without one. The host puts a controller it has heard nothing about for **2 s** at rest, so
+  that no car keeps driving when the network is gone.
+- `PadRumble` holds until the next one. The host repeats one that isn't zero every second, and sends
+  zero when it puts a silent controller at rest. The viewer stops the motors after **2 s** without one, when
+  it sends no states (below), and when the connection ends.
+
+### 11.4 When input doesn't go to the host
+
+- `ReleaseAll` puts every controller at rest; they stay attached. So does a screen that takes no input
+  (§3.7), and until that is gone the host keeps them at rest.
+- The viewer sends states only while its window has the keyboard, so that a game on its own computer
+  can be played beside a session. When that ends it sends `ReleaseAll`, as for keys.
+- Buttons that were down before input came back are not pressed again until they were released, as with
+  keys (§3.7). Sticks and triggers count at once.
+- When a session ends, for whatever reason, the host unplugs its controllers. Those the host's own
+  process leaves behind in a crash are removed by the system.
+- Permissions: controllers follow `control` ([ENTERPRISE.md](ENTERPRISE.md) §6.3). A view-only viewer drops
+  bit 26 and sends none of the messages, and the host drops them. `PadDetach` always passes: it only
+  ends something.
+
+### 11.5 What the hosts do
+
+| host | presents | needs |
+|----|----|----|
+| Linux | an Xbox 360 controller per pad, through `uinput`, with rumble | write access to `/dev/uinput` ([LINUX_HOST.md](LINUX_HOST.md)) |
+| Windows | an Xbox 360 controller per pad (at most 4), with rumble | the ViGEmBus driver, if the user has installed it; Glide neither brings nor installs it |
+| Mac | nothing: `status` 1 | an entitlement that Apple grants per app ([design/CONTROLLERS.md](design/CONTROLLERS.md)) |
+
+A `PadAttach` that the host can't check against a `PadCaps` it sent, a `pad` over 15, or a wrong length is
+malformed and dropped.
+
+### Reference bytes
+
+`docs/pad-vectors.json`, generated by `tools/glide_pads.py --vectors`; `glide-selftest`, `cargo
+test` and `mock_host.py --selftest` check them:
+
+```
+PadCaps {0, 4 pads, rumble}                           d8 00 04 01000000
+PadAttach {pad 0, Xbox, rumble}                       d9 00 01 01000000
+PadState {pad 0, south + D-pad up, right trigger full,
+          left stick (-32768, 32767)}                 da 00 01080000 0000 ffff 0080 ff7f 0000 0000
+PadDetach {pad 0}                                     db 00
+PadRumble {pad 0, strong full, weak half}             dc 00 ffff 0080
+PadResult {pad 0, connected}                          dd 00 00
+```
+
+## 13. Every display at once (v1.21)
+
+§3.5 streams one display and lets the viewer switch. With this section a viewer gets several at the same
+time, each in its own window, over the same connection. Sound, clipboard, files, keys and buttons stay what
+they are: one of each per session. Why it is built this way:
+[design/ALL_DISPLAYS.md](design/ALL_DISPLAYS.md).
+
+**Capability.** ClientHello `codec_caps` bit **29** = `STREAMS`, which needs bit 13 too. A host that can do
+it answers with `StreamCaps` after `ServerHello` and before the first `DisplayList`. A viewer sends the
+messages below only after that, and a host drops them from a viewer without the bit. Without the bit, or with
+a host that doesn't answer, nothing in a session changes. `0xE8`–`0xEF` are reserved for this section; `0xEE` and `0xEF` are unused.
+
+| dir | type | name | payload |
+|----|----|----|----|
+| H→C | `0xE8` | StreamCaps | `u8 version` (= 1), `u8 max_streams` — how many extra streams the host sends at the same time (1–15) |
+| C→H | `0xE9` | StreamOpen | `u8 stream`, `u32 display_id`, `u16 view_w`, `u16 view_h` |
+| C→H | `0xEA` | StreamClose | `u8 stream` |
+| H→C | `0xEB` | StreamState | `u8 stream`, `u8 state` (1 open, 0 closed), `u32 display_id`, `u8 reason` |
+| both | `0xEC` | StreamData | `u8 stream`, then one whole message (type and payload) about that stream |
+| C→H | `0xED` | StreamFocus | `u8 stream` — the display the user works on |
+
+**Streams.** Stream **0** is the *main stream*: the video of §3, §3.5 and §9, whose messages never travel in
+a `StreamData`. An *extra stream* has a number from 1 to 15 that the viewer picks. It shows one display from
+its beginning to its end, and has its own `VideoConfig`, frame ids, encoder, decoder, canvas and UDP path.
+
+- `StreamOpen` asks for an extra stream of `display_id` (an id from the latest `DisplayList`). `view_w` and
+  `view_h` mean what they mean in `ClientHello`. The host answers with `StreamState` open, then sends the
+  stream's `VideoConfig`, or with `StreamState` closed and a reason.
+- Every `StreamOpen` gets exactly one `StreamState` closed in the end: as its refusal, as the answer to
+  `StreamClose`, or because the host ended the stream. It is the last message about that stream. Until it
+  arrives, the viewer doesn't use the number again, and drops what still comes for a stream it closed. A
+  `StreamOpen` for a number in use is dropped. So is a `StreamClose` for one that isn't: it crossed the
+  host's own closed.
+- **A display is in at most one stream.** The main stream goes first: if it moves to a display that an extra
+  stream shows (`SelectDisplay`, or the fallback when a display is unplugged), the host first closes that
+  stream with reason 2.
+- `StreamClose(0)` pauses the main stream: its window was closed, and others are still open. The session
+  goes on, the host stops capturing for it and answers `StreamState(0, closed, 0, 0)`. `StreamOpen(0, 0,
+  view_w, view_h)` lets it go on, with `StreamState` open, a `VideoConfig` and a keyframe. `SelectDisplay`
+  before it picks the display. While it is paused, `streamed_id` in `DisplayList` is 0, it shows no display,
+  and a `SelectDisplay` is answered when it goes on.
+
+`StreamState.reason` (0 with state 1):
+
+| value | meaning |
+|----|----|
+| 0 | the viewer closed it |
+| 1 | the display isn't there, or not any more |
+| 2 | another stream shows the display |
+| 3 | the host's limits are reached (below) |
+| 4 | the display can't be captured or encoded now |
+
+A viewer treats any other reason as 4. After 1, the next `DisplayList` says what is there. After 4 it waits
+at least 10 seconds before it asks for that display again.
+
+**What travels in a StreamData.** Only what a display needs, and nothing that belongs to the session:
+
+| dir | inner types |
+|----|----|
+| H→C | `0x03` VideoConfig, `0x04` SharpLayerConfig, `0x40` VideoFrame, `0x41` CursorPos, `0xB0` UdpOffer, `0xB2` VideoPath |
+| C→H | `0x10` MouseMove, `0x15` ViewSize, `0x1B` Touch, `0x1C` Pen, `0x20` RequestKeyframe, `0xB1` UdpAnswer, `0xB3` UdpClose |
+
+- The receiver checks this list before anything else looks at the message. It drops everything else: keys,
+  buttons, clipboard, files, pairing, power, secure screens, types that don't exist yet, and another
+  `StreamData`. A `StreamData` for stream 0 or for a stream that isn't open is dropped too.
+- So a new message type can't get past a check by being wrapped. A type is added here only if its position
+  belongs to one display; it then means a place on that stream's display.
+- The messages mean for that stream what they mean for the main one, with the same limits and checks.
+  `MouseMove`, `Touch` and `Pen` are input: they need a session with control ([ENTERPRISE.md](ENTERPRISE.md)
+  §6.3), and are blocked with all other input (§3.7, §10.5).
+
+**Input is one.** Held keys and buttons are one state for the session, whichever window they were pressed
+in, and so are game controllers (§11), whose messages never travel in a `StreamData`. `ReleaseAll`, a viewer
+that fell silent, and the end of the connection release all of it. While the host
+shows a screen the viewer can't use (§3.7), the block holds for every display, and **no stream sends
+pictures**: the extra streams stay open and go on with a keyframe. With §10, all of them are "normal video".
+
+**UDP.** Each stream has a path of its own (§9): an own offer, keys, `conn_id`, epochs and rate. A lost
+datagram or a path that failed on one stream doesn't touch the others. On that path the `VideoFrame`s are
+what §9.3 says, without `StreamData` around them; `conn_id` tells the streams apart. A session through a
+meeting point (§3.9) carries the path of the main stream only: a host offers no other there, a viewer
+declines one, and the extra streams stay on TCP, inside the tunnel.
+
+**Session-wide.** `SetMode` holds for every stream, a bitrate in it for each of them. `HostState`,
+`CursorShape` and `CursorShapeRef` count for all. `FrameTiming` and `LatencyReport` are about the main
+stream.
+
+**A display that fits the viewer, or every display** (PC and Linux hosts, §3.3): one or the other, because the
+arrangement of a desk with one monitor in another size isn't the user's any more. From the first `StreamOpen`
+until no extra stream is open and the main one isn't paused, the display preference in force is `manual`. The host
+gives the display its own mode back *before* it opens the first extra stream, and says so with `DisplayInfo` if the
+session gets any. It answers a `SetDisplayPreference` that comes meanwhile the same way, and forgets it. Afterwards
+the preference from before is in force again. A host that can't give the mode back now (a full-screen program runs),
+or whose desktop doesn't answer within a second, opens the streams anyway. A viewer that is going to show every
+display from the start sends its `ViewSize` without the screen's fields until it shows one display only, so that the
+host doesn't fit one first. A Mac changes no other display for the viewer: there the preference goes on applying
+to the main stream's display.
+
+**Pointer.** A plain `MouseMove` is over the main stream's display, one in a `StreamData` over that
+stream's. Buttons, wheel, relative motion and keys go wherever the pointer and the focus are, as always.
+`MouseDelta` keeps the pointer in the display it is on. The host sends `CursorPos` for the stream whose
+display the pointer is on, and a hidden one for the main stream if it is on none. The newest `CursorPos`
+replaces every earlier one, whichever stream it was for. `CursorShape` is in encoded pixels of the stream it
+is on.
+
+**Touch and pen** (§3.10) work like `MouseMove`: plain for the main stream's display, in a `StreamData` for
+another one. The ids of fingers, the limit of ten and the one pen count for the whole session.
+
+- A finger stays with the stream in which it went down, also while it moves outside that display. What another
+  stream says about that id is ignored.
+- A pen that is in range in one stream has left all others. "Out of range" from a stream that it isn't in any
+  more is ignored: it was overtaken.
+- When a stream is closed or paused, or its display gets another place, size or mode, the host cancels the
+  contacts of this stream and ends its pen. All others stay. `ReleaseAll`, and everything else that releases all
+  input, ends them on every display.
+
+While a button is held, a window system reports the pointer outside the window where the drag began. The
+viewer sends the position in the window that is under it. Where it can't know that, it uses the *crossing
+rule*, so that a drag goes on as on the real desk. Given the display `from`, a position normalized over it
+(which may be outside 0..1), and the displays that have a stream:
+
+1. inside `from` (0 ≤ x, y ≤ 1): it stays there; else
+2. the position in desktop coordinates, `(X + x · width, Y + y · height)` with `from`'s entry in
+   `DisplayList`: the first display in list order that has a stream and contains it (left and top edge
+   included, right and bottom not), normalized over that one; else
+3. `from`, with both coordinates clamped to 0..1.
+
+**Full screen.** When every display is shown in full screen, the viewer puts them on its own monitors so
+that neighbours stay neighbours (*arranging rule*). It numbers its monitors beginning with the one where the
+user asked for full screen. As many displays as possible get a monitor of their own, in the way with the
+smallest total cost:
+
+1. Take the box around the displays that get a monitor, and the one around their monitors. `X`, `Y`, `W`,
+   `H` = a box's place and size, `S` = its longer side. A rectangle's place in its box is `px = (2·(x − X) +
+   w + S − W) · 500 / S` and `py = (2·(y − Y) + h + S − H) · 500 / S` (integer division).
+2. A display on a monitor costs `|px − px'| + |py − py'|`, plus 300 if one is taller than wide and the other
+   isn't.
+3. Among equals, the way whose first display has the monitor with the lowest number wins, then the second,
+   and so on; no monitor counts as the highest number.
+
+Only the first 8 displays and monitors count. Displays without a monitor keep a normal window.
+
+**Limits** (the host enforces them; a viewer only sees the results).
+
+- At most `max_streams` extra streams. One more is refused with reason 3.
+- A budget of pixels per second for all streams together, encoded width × height × frame rate. Glide's hosts
+  take 2 000 000 000 with an encoder in the graphics card (four 4K displays at 60 fps), and 40 000 000 for
+  each processor thread without one. The stream in use has no limit, and neither has a single one. The others
+  share evenly, by pixels, what that leaves, as a lower frame rate, but get at least 15 fps each. A further
+  stream is refused with reason 3 only if 15 fps for each of them, also for the one in use, are more than the
+  budget.
+- For each stream, `view_w` and `view_h` have the limits of `ViewSize`, and at most two encoded frames wait
+  to be sent. On UDP, §9.8 limits what waits.
+
+**When it gets tight** (host policy). The stream in the latest `StreamFocus` is the one in use; before one,
+it is stream 0. If its frames wait for the network or the encoder, or its UDP bitrate was cut to under 60%
+of its ceiling, the host halves the frame rate and the bitrate of the others, again every half second while
+that lasts, down to an eighth, but at least 5 fps and 2 Mbps. After five calm seconds it goes back one step;
+if that brings the shortage back at once, it waits twice as long before the next try, at most a minute.
+Every stream only ever sends its latest picture.
+
+Reference encodings and the two rules as vectors: `docs/stream-vectors.json`, written by
+`tools/glide_streams.py --vectors`; checked by `glide_streams.py --selftest`, `glide-selftest` and `cargo
+test`.
+
+```
+StreamCaps {max 7}                       e8 01 07
+StreamOpen {1, display 5, 2560x1440}     e9 01 05000000 000a a005
+StreamClose {1}                          ea 01
+StreamState {1, open, display 5}         eb 01 01 05000000 00
+StreamData {1, MouseMove 0.5, 0.25}      ec 01 10 0000003f 0000803e
+StreamFocus {1}                          ed 01
+```
+
+## 15. Looking through the host's files (v1.20)
+
+A window on the viewer that shows the host's folders. Files go from there to the viewer and from the viewer into the
+folder that is open. It works inside a session with the screen, or on a connection of its own without the screen.
+
+**Offered** with `FileCaps` bit 5, on both kinds of connection. The host sets it only if the person there has left the
+switch in Sharing on, the session may control the host (not view-only) and, with Glide Cloud, files may go in at
+least one direction. Without the bit the viewer sends none of `0xF0`–`0xF5`, and the host answers none.
+
+| type | name | dir | payload |
+|----|----|----|----|
+| `0xF0` | FolderOpen | C→H | `u32 request`, `u32 folder` (0 = the starting points), `u8 flags` (bit0 hidden files too) |
+| `0xF1` | FolderListing | H→C | `u32 request`, `u8 status` (§6.5), `str detail`, `u8 more` (1 = another part follows), `u16 count`, then `count` × (`u32 id`, `u8 kind`, `u64 size`, `i64 mtime_ms`, `str name`) |
+| `0xF2` | FilesGet | C→H | `u32 request`, `u16 count`, then `count` × `u32 id` |
+| `0xF3` | FilesResult | H→C | `u32 request`, `u8 status`, `str detail`, `u32 id` (FilesGet: the transfer that follows; FolderNew: the new folder; else 0) |
+| `0xF4` | FilesPut | C→H | `u32 request`, `u32 folder`, `u32 transfer_id` (the `FileOffer` with this id, which follows, goes into this folder) |
+| `0xF5` | FolderNew | C→H | `u32 request`, `u32 folder`, `str name` |
+| `0xF6` | FilesHello | C→H | `u16 version` (= 2), `u32 flags` (0), `str client_name` |
+
+`request` is a number that the viewer picks; the answers repeat it. Invalid UTF-8 in a `str` is replaced, except in
+`FilesHello`, which is read like `ClientHello`.
+
+### 15.1 A connection for files only
+
+1. The viewer sends `FilesHello` in the place of `ClientHello` (§2.4). It goes through **every** check that
+   `ClientHello` goes through: pairing, view-only, PIN or lock, paused sharing, the organization's rules and the
+   limits on attempts. An implementation uses one function for both, so that a later check can't be forgotten here.
+2. The host answers with `ServerHello` with no display (width and height 0), then `FileCaps`. If it refuses, or
+   `FileCaps` bit 5 wouldn't be set, it sends `FilesResult` with request 0, a status and a detail, and closes.
+3. It starts no capture, sound, input or clipboard. A message other than Ping, `0x70`–`0x7F` and `0xF0`–`0xF5` ends
+   the connection.
+4. It is a session of its own: it doesn't end or replace the one that has the screen, and isn't ended by a new one. A
+   host allows one for each viewer (a new one replaces the old one, once that has left, and only the newest waits for
+   that) and four in all. A fifth gets
+   AuthResult 5 (busy) in the place of `ServerHello`, and so does one while a managed session has the host. A managed
+   session ends the connections that only are open, when it is accepted: they get `FilesResult` with request 0 and
+   status 7. While one of them has a transfer, the managed session is refused as busy (ENTERPRISE.md §6.7). Transfers
+   that wait for it to come back (§6.9) are apart from those of a session with a screen.
+5. An older host accepts only `ClientHello` here and closes. It never starts its screen for such a connection. The
+   viewer then says that Glide on the host needs an update, and doesn't try again by itself.
+6. The viewer sends a Ping at least every 10 seconds. A host that hears nothing for 60 seconds ends the connection.
+7. When the connection is ended on purpose (its person's Disconnect, or a managed session), the host sends
+   `FilesResult` with request 0 and status 7 first. The viewer then doesn't connect again by itself, as it does after a
+   lost connection. Whatever ends it on the host, the socket is shut within 2 seconds: a viewer that reads slowly, or
+   nothing, can't stay longer.
+8. Glide Cloud grants sessions with a screen only, so far: over the relay, a host refuses `FilesHello`. In a managed
+   session the file window uses the session's own connection, within its permissions.
+
+### 15.2 What the viewer can name
+
+1. **Ids, never paths.** The host numbers what it lists, for this connection only. So the viewer can't name anything
+   that the host didn't list. The host keeps at most 200,000 ids. When there are more, the oldest listings go, and
+   an id from them gets status 11.
+2. **Starting points:** home, Desktop, Documents, Downloads, and the drives (Windows) or volumes (Mac, Linux). None is
+   on the network, or a link to something there.
+3. **Checked again at every use:** the host opens what the id stands for without following a last link. It must be of the
+   kind that was listed, still inside a starting point after all links are resolved, and not on a network file system.
+   Glide's own folders with settings and keys are never listed and never sent, whatever leads to them: on Linux and the
+   Mac a second path to the same folder (another mount) is recognized by the file system's number for it, and Windows
+   says one path for all. A folder named `glide` that has files named like Glide's keys in it counts as one too: it can
+   be in a snapshot, on a backup disk or in another system's home folder.
+4. **Kinds:** 0 folder, 1 file, 2 link to a folder, 3 link to a file, 4 something else (shown, but nothing can be done
+   with it; the same for a value that the viewer doesn't know), 5 starting point. A link can be opened if rule 3
+   allows its target.
+
+### 15.3 Listing
+
+1. A listing never opens a file. What exists only in the cloud (OneDrive, iCloud) is shown and not downloaded; it is
+   fetched only when somebody asks for that file.
+2. Parts are at most 256 KB. The viewer sorts. A new `FolderOpen` ends the one that still runs.
+3. After 100,000 entries the host stops with status 2. What it sent up to there counts. A viewer keeps no more than that
+   of any host.
+4. The viewer cleans each name (§6.3) when the listing arrives, and uses the cleaned one everywhere, so that its person
+   sees the name that a download would have. (A starting point is never saved: only its control and format characters are
+   replaced.)
+
+### 15.4 Getting and putting files
+
+1. **Getting:** the host answers with `FilesResult` 0 and the id of the transfer, and sends the normal `FileOffer`. From
+   there §6 applies unchanged. The viewer accepts this offer without asking and saves the files into the folder that its
+   person chose. Each thing has the name that the listing gave it (a link its own, not its target's), and the viewer
+   refuses the whole offer if anything else is in it, a picked file more than once, or a folder where a file was picked:
+   the chosen folder can be one where a file with the right name would be run. The offer can follow its answer at once,
+   so a viewer handles both in the order in which they arrive. On a connection for files only it refuses every offer
+   that it didn't ask for; in a session with a screen that goes where received files always go. The answer can take a
+   while: it comes when the transfers before it are over. If something was left out (links, special files, folders that
+   are never shown), `detail` says how much.
+2. **Putting:** `FilesPut` first, then a `FileOffer` with that id. Names are cleaned (§6.3) and nothing is
+   overwritten ("name (2)").
+3. The host holds the target folder open from the check to the end, and works with that handle, not with the path
+   again. Partial files are in the hidden `.glide-staging` folder inside the target, as for received files (§6.4), and
+   get their real name only when they are complete and verified. So nothing is copied between drives, and the free space
+   that counts is the target's. The staging folder must be the user's own, because others may write to the target.
+   While a transfer runs, a list in Glide's own folder says which folders have one. After a crash, the next start goes
+   through it and deletes the partial files of the process that crashed, and only those. The viewer does the same for
+   the folders that its person chose.
+4. The host checks the folder when the offer arrives. If it refuses, `FilesResult` has the status, and the answer to the
+   offer has the same one. The files go nowhere else then.
+
+### 15.5 Who may, and who sees it
+
+1. While the host is locked, shows its sign-in screen or has another user at the screen, `0xF0`, `0xF2`, `0xF4` and `0xF5`
+   get status 12. A host that can't tell counts as locked. Transfers that run are treated as §6 says.
+2. Files turned off, or not allowed in that direction: status 1. The operating system says no: status 13.
+3. The host shows its session sign for the whole time ("NAME is looking at files on this computer", with
+   Disconnect). NAME is the one saved when the viewer was paired, not what it calls itself now. Every transfer is in the
+   log, in Recent Transfers where the host has them, and in the audit of a managed session. A new folder is in the log.
+4. The host tells its person about each new window with a notification that has Disconnect too, and says where the switch
+   is. It doesn't when the same viewer is back within 5 minutes after its connection got lost (not closed in order).
+   Files that arrive are told as well ("NAME put 3 files into Documents", with a way to see them), those that follow each
+   other within a few seconds together, also when the rest of their transfer didn't come. When the window is closed, its
+   notification stays as "NAME looked at files on this computer", without Disconnect. Each viewer is told about at most
+   three times in 5 minutes, visits and files each, and then once for all others. Where the system shows no
+   notifications, the sign has to be enough.
+   The switch (host.json `files.folders`, on unless it was turned off) counts at once, also for a window that is open:
+   its questions get status 1, and a connection for files only ends together with its transfers.
+   (Windows: while a transfer waits for its viewer (§6.9), the target folder stays open for up to 30 minutes, so it can't be
+   renamed or deleted. Found again by its name it could be another folder, which would then get the rest.)
+5. A computer that is paired with control can put a file where the host's system starts programs from. It can do the
+   same with the screen, but there it is easier to see. There is no list of forbidden folders, because it would only
+   look safe: the sign and the log are what shows it.
+6. A Mac asks its person before Glide may see some folders, and the look at the folder waits until they answer. Nothing
+   else on the host waits for that. For each viewer one listing, one read of what it wants to get and one opening of a
+   target folder run at a time, whatever happens to its connections: a further `FileOffer` gets status 4 meanwhile.
+   `~/Library/Containers` and `~/Library/Group Containers` are listed with kind "other" and never opened, because macOS
+   may ask about them each time. A folder that they are in is sent without them.
+
+Vectors: `docs/file-transfer-vectors.json`, from FolderOpenStart to FilesHello.

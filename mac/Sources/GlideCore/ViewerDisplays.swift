@@ -81,10 +81,10 @@ public struct ViewerDisplays: Equatable, Sendable {
         }
     }
 
-    /// The display to the right (`step` 1) or left (-1) of the streamed one, going round.
-    public func next(_ step: Int) -> UInt32? {
+    /// The display to the right (`step` 1) or left (-1) of `from`, or of the streamed one, going round.
+    public func next(_ step: Int, from: UInt32? = nil) -> UInt32? {
         guard offersChoice else { return nil }
-        guard let i = list.firstIndex(where: { $0.id == streamed }) else { return step > 0 ? list.first?.id : list.last?.id }
+        guard let i = list.firstIndex(where: { $0.id == from ?? streamed }) else { return step > 0 ? list.first?.id : list.last?.id }
         return list[(i + step + list.count) % list.count].id
     }
 
@@ -105,10 +105,13 @@ public struct ViewerDisplays: Equatable, Sendable {
         return named.summary + (d.isMain ? " · main" : d.isBuiltIn ? " · built-in" : "")
     }
 
-    /// "DELL U2723QE (2/3)" for the connection bar, or nil with nothing to choose from.
-    public var barLabel: String? {
-        guard offersChoice, let i = position(streamed) else { return nil }
-        let n = name(streamed)
+    /// "DELL U2723QE (2/3)" for the connection bar, or nil with nothing to choose from. 0 = the streamed
+    /// display.
+    public var barLabel: String? { barLabel(of: 0) }
+    public func barLabel(of display: UInt32) -> String? {
+        let id = display != 0 ? display : streamed
+        guard offersChoice, let i = position(id) else { return nil }
+        let n = name(id)
         return "\(n.count > 28 ? n.prefix(27).trimmingCharacters(in: .whitespaces) + "…" : n) (\(i)/\(list.count))"
     }
 }

@@ -127,6 +127,9 @@ the display and doesn't restore over it, now or at disconnect. Picking Automatic
 afterwards keeps that mode, and so does changing the 4K-viewer option; only a new explicit Crisp,
 Retina or Smooth choice switches again (`DisplayModePolicy.manualOverride`, unit-tested).
 
+A controlled Windows PC or Linux computer fits its screen by itself, by other rules:
+[design/FITTED_SCREEN.md](design/FITTED_SCREEN.md).
+
 ### Lid close and lid open
 
 The virtual display lifecycle (`VirtualDisplayLifecycle`, GlideCore, unit-tested) follows the

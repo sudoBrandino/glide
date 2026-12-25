@@ -6,7 +6,7 @@ use super::computers::Tone;
 use super::icons::{self, Icon};
 use super::theme::{Palette, Type, H_CONTROL, R_CARD};
 use super::widgets::{self as w, Ask, Button, Field as TextField, Kind};
-use crate::settings::{mode_help, mode_label, stream_resolution_help, Draft, Field, PairedRow, MODES};
+use crate::settings::{mode_help, ADDON_HELP, mode_label, stream_resolution_help, Draft, Field, PairedRow, MODES};
 use crate::view_size::StreamResolution;
 use egui::accesskit::Role;
 use egui::{pos2, vec2, Align2, Color32, Context, Id, Key, Modifiers, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo};
@@ -62,18 +62,33 @@ pub enum Action {
     /// Forget a Mac's key (after asking).
     Unpair(String),
     Reset,
+    /// Show Microsoft's add-on for HEVC in the Store.
+    GetAddon,
     /// Whether this computer can be controlled.
     Allow(bool),
+    /// Whether paired computers may look through this one's files.
+    ShowFiles(bool),
+    /// Disconnect one that does, by its connection's number.
+    EndFiles(u64),
     /// Let a new computer pair for two minutes, or stop.
     Pairing(bool),
     /// End a paired computer's access (after asking): its key.
     Remove(String),
     CopyAddress,
     CopyKey,
+    /// Use this link to a meeting point; answer a mistake with [`Settings::refused_link`].
+    Anywhere(String),
+    AnywhereOff,
+    /// The notice about it was read.
+    AnywhereSeen,
     CheckFirewall,
     /// Say what it will do ([`Settings::ask`]), then `RepairNow`.
     RepairFirewall,
     RepairNow,
+    /// Open the set-up window for administrator prompts and the lock screen. Windows asks for an administrator.
+    AllowSecure,
+    /// End that for a computer (after asking): its key.
+    RemoveSecure(String),
     Close,
 }
 
@@ -104,6 +119,73 @@ pub struct Firewall {
     pub can_repair: bool,
 }
 
+pub const NO_LINK: &str = "This isn’t the link of a Glide server. It looks like https://meet.example.org/#KEY.";
+
+/// How paired computers reach each other from anywhere (`crate::away::settings`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Anywhere {
+    /// The meeting point's name. None: there is none.
+    pub server: Option<String>,
+    /// The computer that it came from, when nobody typed it here.
+    pub from: Option<String>,
+    /// The computer whose server was given up because it was removed.
+    pub gone: Option<String>,
+    /// Nobody here has seen that yet, whichever it is.
+    pub unseen: bool,
+    pub status: (String, Tone),
+}
+
+impl Anywhere {
+    /// `allow`: this computer can be controlled; `agent`: what its host says.
+    pub fn of(a: &crate::away::settings::Away, allow: bool, agent: Option<&crate::ipc::AwayStatus>) -> Anywhere {
+        let server = a.link().map(|l| l.name());
+        let status = match agent {
+            _ if server.is_none() => Default::default(),
+            _ if !allow => ("Used to reach your other computers. This one can’t be controlled.".into(), Tone::Idle),
+            None => ("Connecting to the server…".into(), Tone::Idle),
+            Some(s) => (s.text.clone(), if s.ready { Tone::Good } else { Tone::Attention }),
+        };
+        let gone = a.gone.clone().filter(|_| server.is_none());
+        Anywhere { from: a.from.clone().filter(|_| server.is_some()), unseen: a.unseen && server.is_some() || gone.is_some(), gone, server, status }
+    }
+
+    /// What nobody here has seen yet: a title, and more.
+    pub fn news(&self) -> Option<(&'static str, String)> {
+        match (&self.server, &self.from, &self.gone) {
+            _ if !self.unseen => None,
+            (Some(server), Some(from), _) => Some((
+                "This computer can now be reached from anywhere",
+                format!("“{from}” gave this computer its server, {server}. Your paired computers can now reach this one over the internet, and nobody else can."),
+            )),
+            (None, _, Some(from)) => Some((
+                "This computer can no longer be reached from anywhere",
+                format!("It used the server of “{from}”, which you removed. To be reachable again, paste the link of a server of your own below, under From anywhere."),
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// A computer that may use the secure screens.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Allowed {
+    pub key: String,
+    pub name: String,
+    /// What it may do.
+    pub may: String,
+}
+
+/// Administrator prompts and the lock screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Secure {
+    pub allowed: Vec<Allowed>,
+    /// How it stands, above the note.
+    pub head: String,
+    /// What it is, or what is wrong.
+    pub note: String,
+    pub can_set_up: bool,
+}
+
 /// This computer, as one that can be controlled.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Host {
@@ -121,6 +203,14 @@ pub struct Host {
     pub can_pair: bool,
     /// Why not, or what to do.
     pub pairing_note: String,
+    /// None: not shown (an organization manages this computer).
+    pub anywhere: Option<Anywhere>,
+    /// None: not shown (no release has it yet, or it isn't installed).
+    pub secure: Option<Secure>,
+    /// Paired computers may look through the files here.
+    pub files: bool,
+    /// Those that have them open now, without the screen: the connection's number and the name.
+    pub files_open: Vec<(u64, String)>,
     /// None: not shown (nothing listens).
     pub firewall: Option<Firewall>,
 }
@@ -132,6 +222,8 @@ pub struct Facts {
     pub signin: Managed,
     /// This PC decodes HEVC 4:4:4.
     pub has444: bool,
+    /// Its graphics card decodes HEVC, but Windows lacks the add-on for it.
+    pub addon_missing: bool,
     /// The connection in use has an address (else this PC only waits).
     pub has_host: bool,
     /// USB sharing is turned off by an organization.
@@ -162,6 +254,8 @@ pub struct Settings {
     typed: Draft,
     /// What `Action::Save` was said for, until the answer.
     sent: Option<Draft>,
+    /// The meeting point's link while it is typed, what is wrong with it, and what was last sent on.
+    link: (String, Option<String>, String),
 }
 
 const SIDE: f32 = 224.0;
@@ -172,7 +266,7 @@ fn id(s: &'static str) -> Id {
 
 impl Settings {
     pub fn new(facts: Facts, draft: Draft, place: Place) -> Settings {
-        Settings { facts, typed: draft.clone(), draft, place, error: None, toast: None, fresh_toast: false, ask: None, copied: None, sent: None }
+        Settings { facts, typed: draft.clone(), draft, place, error: None, toast: None, fresh_toast: false, ask: None, copied: None, sent: None, link: Default::default() }
     }
 
     pub fn places(&self) -> Vec<Place> {
@@ -200,6 +294,16 @@ impl Settings {
         self.sent = None;
         self.error = Some((field, why));
         self.place = Place::of(field);
+    }
+
+    /// The typed link is in use, or there is none any more.
+    pub fn link_taken(&mut self) {
+        self.link = Default::default();
+    }
+
+    /// It isn't a link to a meeting point.
+    pub fn refused_link(&mut self, why: String) {
+        self.link.1 = Some(why);
     }
 
     /// Nothing was saved: show what holds.
@@ -355,6 +459,29 @@ impl Settings {
     fn this_computer(&mut self, p: &mut Page, out: &mut Vec<Action>) {
         let Some(h) = self.facts.host.clone() else { return };
         let c = p.colors();
+        // Another computer turned something on here: said until somebody has read it.
+        if let Some((title, text)) = h.anywhere.as_ref().and_then(Anywhere::news) {
+            let can_turn_off = h.anywhere.as_ref().is_some_and(|a| a.server.is_some());
+            let mut card = Card::new(p);
+            card.row(80.0, |ui, r| {
+                icons::INFO.draw(ui.painter(), pos2(r.left() + 10.0, r.top() + 11.0), 19.0, tone(&c, Tone::Attention));
+                let (x, width) = (r.left() + 32.0, r.width() - 32.0);
+                w::text_in(ui.painter(), pos2(x, r.top() + 11.0), Align2::LEFT_CENTER, title, Type::Strong, c.text, width);
+                let y = r.top() + 24.0 + w::paragraph(ui, id("anywhere-new"), pos2(x, r.top() + 24.0), &text, Type::Body, c.muted, width) + 12.0;
+                let ok = Button::new("OK", Kind::Primary);
+                let ok_at = Rect::from_min_size(pos2(x, y), vec2(ok.width(ui.painter()).max(88.0), 34.0));
+                if ok.show(ui, id("anywhere-seen"), ok_at).clicked() {
+                    out.push(Action::AnywhereSeen);
+                }
+                let off = Button::new("Turn off", Kind::Secondary);
+                let off_at = Rect::from_min_size(pos2(ok_at.right() + 10.0, y), vec2(off.width(ui.painter()).max(88.0), 34.0));
+                if can_turn_off && off.show(ui, id("anywhere-no"), off_at).clicked() {
+                    out.push(Action::AnywhereOff);
+                }
+                y + 34.0 - r.top()
+            });
+            card.end();
+        }
         // Whether it can be controlled, and what others type to reach it.
         let mut card = Card::new(p);
         let mut on = h.allow;
@@ -386,6 +513,30 @@ impl Settings {
             }
         }
         card.end();
+
+        if h.allow {
+            p.title("Files");
+            let mut card = Card::new(p);
+            let mut on = h.files;
+            if card.switch("show-files", "Show files to paired computers", "They can look through the folders on this PC and copy files both ways, also without its screen.", &mut on, true) {
+                out.push(Action::ShowFiles(on));
+            }
+            for (n, name) in &h.files_open {
+                card.line();
+                card.row(H_CONTROL, |ui, r| {
+                    let b = Button::new("Disconnect", Kind::Secondary);
+                    let bw = b.width(ui.painter());
+                    if b.show(ui, id("end-files").with(n), Rect::from_min_size(pos2(r.right() - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
+                        out.push(Action::EndFiles(*n));
+                    }
+                    let text = format!("{name} is looking at files on this PC");
+                    let spoken = w::text_in(ui.painter(), pos2(r.left(), r.center().y), Align2::LEFT_CENTER, &text, Type::Strong, c.text, r.width() - bw - 20.0);
+                    ui.interact(spoken, id("files-open").with(n), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
+                    H_CONTROL
+                });
+            }
+            card.end();
+        }
 
         // Who may.
         p.title("Paired computers");
@@ -432,6 +583,42 @@ impl Settings {
         });
         card.end();
 
+        if let Some(a) = &h.anywhere {
+            self.anywhere(p, a, out);
+        }
+
+        if let Some(s) = &h.secure {
+            p.title("Administrator prompts and lock screen");
+            let mut card = Card::new(p);
+            for d in &s.allowed {
+                card.row(40.0, |ui, r| {
+                    let mid = r.top() + 20.0;
+                    icons::SHIELD.draw(ui.painter(), pos2(r.left() + 11.0, mid), 21.0, if c.contrast { c.text } else { c.muted });
+                    let b = Button::new("Remove", Kind::Secondary);
+                    let bw = b.width(ui.painter());
+                    let room = r.width() - bw - 48.0;
+                    ui.interact(Rect::from_min_size(r.min, vec2(room, 40.0)), id("allowed").with(&d.key), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::ListItem, true, format!("{}: {}", d.name, d.may)));
+                    w::text_in(ui.painter(), pos2(r.left() + 36.0, mid - 9.0), Align2::LEFT_CENTER, &d.name, Type::Strong, c.text, room);
+                    w::text_in(ui.painter(), pos2(r.left() + 36.0, mid + 10.0), Align2::LEFT_CENTER, &d.may, Type::Caption, c.muted, room);
+                    if b.show(ui, id("remove-allowed").with(&d.key), Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0))).clicked() {
+                        self.ask = Some(Ask {
+                            title: format!("Remove {} here?", d.name),
+                            text: "It can’t use this PC’s lock screen or answer its administrator prompts any more. If it is still paired, it can control the rest of this PC as before.".into(),
+                            button: "Remove".into(),
+                            danger: true,
+                            then: Some(Action::RemoveSecure(d.key.clone())),
+                        });
+                    }
+                    40.0
+                });
+                card.line();
+            }
+            if card.button("set-up-secure", &s.head, &s.note, "Set up…", s.can_set_up) {
+                out.push(Action::AllowSecure);
+            }
+            card.end();
+        }
+
         if let Some(f) = &h.firewall {
             p.title("Windows Firewall");
             let mut card = Card::new(p);
@@ -460,6 +647,26 @@ impl Settings {
             });
             card.end();
         }
+    }
+
+    fn anywhere(&mut self, p: &mut Page, a: &Anywhere, out: &mut Vec<Action>) {
+        p.title("From anywhere");
+        let mut card = Card::new(p);
+        if let Some(server) = &a.server {
+            let from = a.from.as_ref().map(|f| format!(" “{f}” gave it to this computer.")).unwrap_or_default();
+            if card.button("anywhere-off", &format!("Through {server}"), &format!("{}{from}", a.status.0), "Turn off", true) {
+                out.push(Action::AnywhereOff);
+            }
+        } else {
+            let about = "Paste the link of your Glide server. Your paired computers then reach each other away from home too.";
+            let (text, error, sent) = &mut self.link;
+            if card.field("anywhere", "Server link", about, text, sent, 600, 300.0, error.as_deref()) {
+                *error = None;
+                sent.clone_from(text);
+                out.push(Action::Anywhere(text.trim().to_string()));
+            }
+        }
+        card.end();
     }
 
     fn general(&mut self, p: &mut Page, out: &mut Vec<Action>) {
@@ -497,6 +704,12 @@ impl Settings {
         if let Some(i) = card.choose("size", "Picture size", &all.map(|r| r.label()), at, stream_resolution_help(v.stream_resolution)) {
             v.stream_resolution = all[i];
         }
+        if self.facts.addon_missing {
+            card.line();
+            if card.button("addon", "This PC can show a sharper picture", ADDON_HELP, "Get it", true) {
+                out.push(Action::GetAddon);
+            }
+        }
         card.end();
         p.title("Sound");
         let mut card = Card::new(p);
@@ -516,6 +729,8 @@ impl Settings {
         card.switch("ctrl", "Ctrl works as Command on a Mac", "Ctrl+C, Ctrl+V and the other shortcuts you know from Windows then work there too. The Windows key is Control, and Alt is Option.", &mut v.ctrl_as_cmd, true);
         card.line();
         card.switch("natural", "Natural scrolling", "What is on the screen moves with your fingers.", &mut v.natural_scrolling, true);
+        card.line();
+        card.switch("controllers", "Use game controllers on the other computer", "While the window is in front, a controller connected here works in games there.", &mut v.controllers, true);
         card.end();
         if before != self.draft.values {
             out.push(Action::Save);
@@ -899,7 +1114,9 @@ mod tests {
                     Paired { key: "a".into(), name: "MacBook Pro".into(), day: "2026-12-14".into(), fingerprint: "9c1e 02ab 77f3 5d08".into() },
                     Paired { key: "b".into(), name: "Studio Mac".into(), day: "2026-11-02".into(), fingerprint: "41d7 e6b9 0a3c 88f2".into() },
                 ],
+                files: true,
                 can_pair: true,
+                anywhere: Some(Anywhere { server: Some("meet.example.org".into()), from: None, gone: None, unseen: false, status: ("Paired computers can reach this one from anywhere.".into(), Tone::Good) }),
                 pairing_note: "Opens pairing for two minutes. Both screens show the same code.".into(),
                 firewall: Some(Firewall { text: "Windows Firewall lets Glide in on private networks.".into(), tone: Tone::Good, ..Default::default() }),
                 ..Default::default()
@@ -959,6 +1176,9 @@ mod tests {
                     for (what, place) in [("this", Place::ThisComputer), ("general", Place::General), ("picture", Place::Picture), ("input", Place::Input), ("sharing", Place::Sharing)] {
                         show(what, size, view(place));
                     }
+                    let mut v = view(Place::Picture);
+                    (v.facts.has444, v.facts.addon_missing) = (false, true);
+                    show("addon", size, v);
                     show("advanced", (880.0, 1240.0), view(Place::Advanced));
                     let mut v = view(Place::Advanced);
                     v.draft.listen_port = "99999".into();
@@ -970,15 +1190,52 @@ mod tests {
                     show("off", size, v);
                     let mut v = view(Place::ThisComputer);
                     let h = v.facts.host.as_mut().unwrap();
+                    h.paired.truncate(1);
+                    let a = h.anywhere.as_mut().unwrap();
+                    (a.from, a.unseen) = (Some("MacBook Pro".into()), true);
+                    show("anywhere-new", (880.0, 900.0), v);
+                    let mut v = view(Place::ThisComputer);
+                    v.facts.host.as_mut().unwrap().anywhere = Some(Anywhere { gone: Some("MacBook Pro".into()), unseen: true, ..Default::default() });
+                    show("anywhere-gone", (880.0, 900.0), v);
+                    let mut v = view(Place::ThisComputer);
+                    v.facts.host.as_mut().unwrap().anywhere = Some(Anywhere::default());
+                    v.link.0 = "meet.example.org".into();
+                    v.refused_link(NO_LINK.into());
+                    show("anywhere-none", (880.0, 900.0), v);
+                    let mut v = view(Place::ThisComputer);
+                    let h = v.facts.host.as_mut().unwrap();
                     h.paired.clear();
                     h.pairing_left = Some(95);
                     h.pairing_note = "Open Glide on the other computer, choose this PC, then type the code it shows here.".into();
                     h.firewall = Some(Firewall { text: "Windows Firewall keeps other computers out. Repair allows Glide on private networks.".into(), tone: Tone::Attention, can_repair: true, ..Default::default() });
                     v.say("Saved. Computers you connect to from now on use it.".into(), false);
                     show("pairing", size, v);
+                    for (what, secure) in [
+                        ("secure", Secure { allowed: vec![Allowed { key: "a".into(), name: "MacBook Pro".into(), may: "Lock screen and administrator prompts".into() }], head: "Allow another computer".into(), note: "It can then use this PC’s lock screen or answer its administrator prompts. You allow it here at the PC, and Windows asks for an administrator.".into(), can_set_up: true }),
+                        ("secure-open", Secure { head: "No computer is allowed yet".into(), note: "The set-up window is open.".into(), ..Default::default() }),
+                    ] {
+                        let mut v = view(Place::ThisComputer);
+                        v.facts.host.as_mut().unwrap().secure = Some(secure);
+                        show(what, (880.0, 1000.0), v);
+                    }
                 });
             }
         });
+    }
+
+    /// Only where the add-on would help, and it is a way to it, not a change.
+    #[test]
+    fn the_way_to_a_sharper_picture() {
+        let presses = |missing| {
+            let mut w = Window::new(DARK, (880.0, 680.0), 1.0);
+            let mut v = view(Place::Picture);
+            v.facts.addon_missing = missing;
+            w.settle(|ui| drop(v.ui(ui)));
+            // Everywhere down the right edge, where its button is.
+            (90..460).step_by(16).flat_map(|y| click(&mut w, &mut v, pos2(800.0, y as f32))).filter(|a| *a == Action::GetAddon).count()
+        };
+        assert!(presses(true) > 0);
+        assert_eq!(presses(false), 0);
     }
 
     #[test]
@@ -1024,12 +1281,54 @@ mod tests {
     }
 
     #[test]
+    fn a_server_is_typed_turned_off_and_announced() {
+        let mut w = Window::new(DARK, (880.0, 900.0), 1.0);
+        let mut v = view(Place::ThisComputer);
+        w.settle(|ui| drop(v.ui(ui)));
+        let at = w.place(id("anywhere-off"));
+        assert_eq!(click(&mut w, &mut v, at.center()), vec![Action::AnywhereOff]);
+        let a = v.facts.host.as_mut().unwrap().anywhere.as_mut().unwrap();
+        (a.from, a.unseen) = (Some("MacBook Pro".into()), true);
+        w.settle(|ui| drop(v.ui(ui)));
+        let (seen, no) = (w.place(id("anywhere-seen")), w.place(id("anywhere-no")));
+        assert_eq!(click(&mut w, &mut v, seen.center()), vec![Action::AnywhereSeen]);
+        assert_eq!(click(&mut w, &mut v, no.center()), vec![Action::AnywhereOff]);
+        v.facts.host.as_mut().unwrap().anywhere = Some(Anywhere::default());
+        w.settle(|ui| drop(v.ui(ui)));
+        let at = w.place(id("anywhere"));
+        click(&mut w, &mut v, at.center());
+        w.frame(0.05, vec![Event::Text(" https://a.example/#K ".into())], |ui| assert_eq!(v.ui(ui), vec![]));
+        assert_eq!(press(&mut w, &mut v, Key::Enter, Modifiers::NONE), vec![Action::Anywhere("https://a.example/#K".into())]);
+        // What it shows comes from the file and from what the host says.
+        let link = crate::away::link::Link::parse(&format!("https://a.example/#{}", "A".repeat(26))).unwrap();
+        let mut a = crate::away::settings::Away { server: Some(link.to_string()), from: Some("Mac".into()), unseen: true, ..Default::default() };
+        let ready = crate::ipc::AwayStatus { ready: true, text: "Yes.".into() };
+        let shown = Anywhere::of(&a, true, Some(&ready));
+        assert_eq!((shown.server.as_deref(), shown.from.as_deref(), shown.unseen), (Some("a.example"), Some("Mac"), true));
+        assert_eq!(shown.status, ("Yes.".into(), Tone::Good));
+        assert_eq!(Anywhere::of(&a, false, None).status.1, Tone::Idle);
+        assert!(shown.news().unwrap().1.contains("a.example"));
+        a.off = true;
+        assert_eq!(Anywhere::of(&a, true, Some(&ready)), Anywhere::default());
+        // Its giver was removed.
+        a = crate::away::settings::Away { gone: Some("Mac".into()), ..Default::default() };
+        let shown = Anywhere::of(&a, true, None);
+        assert!(shown.server.is_none() && shown.news().unwrap().1.contains("“Mac”"));
+    }
+
+    #[test]
     fn what_an_organization_sets_stays() {
         let mut w = Window::new(DARK, (880.0, 680.0), 1.0);
         let mut v = view(Place::ThisComputer);
         assert_eq!(click(&mut w, &mut v, pos2(500.0, 118.0)), vec![Action::Allow(false)]);
         v.facts.host.as_mut().unwrap().forced = true;
         assert_eq!(click(&mut w, &mut v, pos2(500.0, 118.0)), vec![]);
+        // Files, and who looks at them.
+        v.facts.host.as_mut().unwrap().files_open = vec![(7, "MacBook Pro".into())];
+        w.settle(|ui| drop(v.ui(ui)));
+        let (switch, end) = (w.place(id("show-files")), w.place(id("end-files").with(7u64)));
+        assert_eq!(click(&mut w, &mut v, switch.center()), vec![Action::ShowFiles(false)]);
+        assert_eq!(click(&mut w, &mut v, end.center()), vec![Action::EndFiles(7)]);
         // Removing one asks first, and Enter says no.
         let at = w.place(id("remove").with("a"));
         assert_eq!(click(&mut w, &mut v, at.center()), vec![]);

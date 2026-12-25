@@ -63,6 +63,7 @@ else uses TCP. See [Transport and security](#transport-and-security).
 | Host | `glide-host/Trust.swift`, `TrustCLI.swift` | Host key file, paired-viewer list, pairing window + code confirmation (menu-bar alert, `glide-host --pair` over the control socket). |
 | Host | `glide-host/main.swift` | CLI and `host.json` config, permission checks, the listener or dialer, power assertions. |
 | Host | `glide-host/Session.swift` | One viewer connection: authentication, message dispatch, starting capture with retries, re-capture on display-mode changes and `ViewSize`, stats. |
+| Host | `glide-host/VideoLink.swift`, `SessionStreams.swift` | What sends one display's video (TCP or UDP, backpressure, limits), and the extra displays of a session with their share of the encoder and the network (PROTOCOL.md §13, [design/ALL_DISPLAYS.md](design/ALL_DISPLAYS.md)). |
 | Host | `glide-host/VideoPipeline.swift` | ScreenCaptureKit streams, frame scheduling, change tracking, the hybrid sharp layer. |
 | Host | `glide-host/TileDiff.swift` | Pixel diff between consecutive NV12 captures, which produces the dirty rects. |
 | Host | `glide-host/Encoder.swift` | VideoToolbox compression sessions (HEVC 4:2:0 or 4:4:4, H.264). |
@@ -70,23 +71,29 @@ else uses TCP. See [Transport and security](#transport-and-security).
 | Host | `glide-host/Power.swift` | Sleep and display-sleep assertions, display wake on input. |
 | Host | `glide-host/ActiveDisplay.swift`, `GlideCore/Displays.swift` | Which display is served (PROTOCOL.md §3.5): the session's selection by identity, else Glide's virtual display while it is online ("Automatic"), else the `--display` pin, else the main display; the display list (a monitor that mirrors the virtual display is not listed). A `--display` pin turns the virtual display's default off. Capture, input, display-mode policy and the menu resolve it on use. |
 | Host | `GlideCore/VirtualDisplayPolicy.swift`, `glide-host/VirtualDisplay.swift`, `CGlideVirtualDisplay` | The virtual display Glide streams on a headless Mac (or beside the monitors, opt-in), sized to the viewer's pixels and refresh rate; physical displays are never mirrored ([DISPLAY_MANAGEMENT.md](DISPLAY_MANAGEMENT.md)). The pure, unit-tested parts are the mode plan, the 6K creation limits, the lifecycle (create, resume, standby, destroy; removed when a physical display comes back), the arrangement (extend or alone) and the read-back parser. The rest is the CGVirtualDisplay lifecycle: removal deferred while every display sleeps, mode read-back through `CGDisplayBounds` plus a child process, and ending any leftover mirror while restoring the monitor's mode. A runtime-lookup Objective-C shim wraps the private classes ([VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md)). |
-| Host | `GlideCore/FileNames.swift`, `FileTransfer.swift` | File transfer (PROTOCOL.md §6): name sanitizer, receiver, sender, `FileTransferEngine`. |
+| Viewer | `GlideCore/DropFolder.swift`, `Viewer/PromisedDrop.swift` | Dropped files that aren't on the Mac's disk (Mail, Photos, a web page): the program they come from writes them to a temporary folder, from which they are sent. |
+| Host | `GlideCore/FileNames.swift`, `FileTransfer.swift`, `FileKept.swift` | File transfer (PROTOCOL.md §6): name sanitizer, receiver, sender, `FileTransferEngine`; transfers that wait for a lost connection to come back (§6.9). |
 | Both | `GlideCore/FileClipHost.swift`, `CopiedFilesGate.swift` | Files copied in Finder, for pasting on the other computer, whichever controls which (PROTOCOL.md §6.7, §6.8): announcement, listing on request, fetches; and when a viewer may announce them. |
+| Both | `windows/src/copied.rs`, `windows/src/viewer/copied.rs` | The same on Windows and Linux: for the host and the viewer; and the viewer's side of a session, with when it may announce them. |
 | Both | `windows/src/paste.rs`, `windows/src/win/paste.rs`, `windows/src/win/paste_target.rs` | The other end, in the viewer and in the Windows host: the listing made safe and streams that fetch on read, unit-tested; the OLE data object that offers them to Explorer, on a thread of its own; and whether the drive pasted to can store Mark of the Web. |
+| Both | `windows/src/linux/promised.rs`, `windows/src/host/linux/clipboard.rs` | That end on Linux: a small read-only file system (FUSE, without a library) that fetches on read, and the clipboard's list of paths in it. |
 | Host | `glide-host/HostFiles.swift` | Per-session file transfer wiring (chunk pacing on `bytesInFlight`, Finder pasteboard pull), notifications. |
 | Both | `GlideCore/Cloud/` | Managed mode ([ENTERPRISE.md](ENTERPRISE.md)), UI-free and checked by `glide-selftest`: `ManagedConfig` (preference domain `dev.brandino.glide`), `CloudTypes` (API bodies, hub and relay frames, settings, permissions), `CloudClient` (URLSession API, device authorization polling), `CloudWebSocket` + `HubClient` (hub with jittered 1–60 s backoff, `revoked`/401), `EnrollmentStore` (`cloud-host.json` / `cloud-viewer.json`, 0600), `RelayBridge` (relay socket + loopback pair with the peer-port check), `SessionGrants` (in-memory single-use grants, the host's auth decision, the viewer's `relay:` pin), `CloudPolicy` (org settings, LAN gate, permission enforcement, offer decisions), `AuditReporter`, and `CloudDevice` (enrollment → hub → cached settings → revocation). |
 | Host | `glide-host/CloudHost.swift` | Managed host: offers and the approval prompt, grants, relay bridges adopted as dialed connections, `session_state`, org policy applied to the listener, dialer and pairing window. Permissions are enforced in `Session.swift`, `ClipboardSync.swift` and `HostFiles.swift`. |
 | Viewer (Mac) | `glide-host/Viewer/CloudViewer.swift` | Managed viewer: sign-in window (device authorization grant), the organization's hosts in the Connections window, `CloudConnector` (session request, relay, in-memory host-key pin) used by `ViewerSession.swift`. |
 | Both | `GlideCore/Tailscale.swift`, `windows/src/tailscale.rs` | Tailscale detection (`tailscale status --json` from a trusted path), peer lists, Tailscale-first dial candidates, `--tailscale-only` binding ([TAILSCALE.md](TAILSCALE.md)). |
-| Viewer (Mac) | `glide-host/Viewer/` | The Mac viewer for a Windows host ([WINDOWS_HOST.md](WINDOWS_HOST.md)), in the same app and process as the host: the computer list, in-process session windows (several at once), VideoToolbox decode, key capture and session shortcuts; `ViewerCLI.swift` keeps the `glide-viewer` command. |
+| Viewer (Mac) | `glide-host/Viewer/` | The Mac viewer for a Windows host ([WINDOWS_HOST.md](WINDOWS_HOST.md)), in the same app and process as the host: the computer list, in-process session windows (several at once), VideoToolbox decode with the sharp layer, key capture and session shortcuts; `ViewerCLI.swift` keeps the `glide-viewer` command. |
 | Both (Mac) | `GlideCore/OneApp.swift`, `glide-host/GlideApp.swift`, `Hosting.swift` | One app, one process ([design/ONE_APP.md](design/ONE_APP.md)): the *Allow this computer to be controlled* switch and its upgrade migration (`AllowControl`), launch mode, Dock/menu-bar presence (`AppPresence`), the session list, and the app delegate. `Hosting` starts and stops the server, the menu-bar item and the login item with the switch. |
 | Viewer | `windows/src/{protocol,crypto,net}.rs` | Codec, crypto and TCP transport. These are platform independent and unit-tested on Linux, macOS and Windows. |
 | Viewer | `windows/src/{hid,annexb,bench}.rs` | Scancode → HID table, Annex-B splitter, the headless benchmark. |
 | Viewer | `windows/src/input.rs` | Key routing (hotkeys, forwarding, keys left to Windows), keypad navigation, media keys, scroll source and direction, relative-motion messages. |
-| Viewer | `windows/src/files.rs`, `win/files.rs` | File transfer: platform-independent service + Win32 drag & drop / notifications. |
+| Viewer | `windows/src/files.rs`, `files/kept.rs`, `drops.rs`, `win/files.rs`, `win/drop.rs` | File transfer: platform-independent service, transfers that wait for a lost connection to come back (§6.9), Win32 drag & drop (also of files that another program first has to write to a temporary folder) / notifications. |
 | Viewer | `windows/src/displays.rs` | Mac display picker logic (§3.5): identity matching, cycling, remembered display, toasts. |
+| Both | `windows/src/streams.rs`, `host/session/streams.rs`, `host/share.rs`, `viewer/panes.rs`; `GlideCore/Streams.swift`, `ViewerPanes.swift` | Every display at once (§13): the messages, how the displays share what there is, and which windows a viewer has. |
 | Viewer | `windows/src/win/*` | Windows only: D3D11 device, Media Foundation decoders, renderer, window and input, cursor, `--probe`. |
 | Both (Windows) | `windows/src/cloud/` | Managed mode for the Windows viewer and host: managed config from the registry, WinHTTP API and WebSocket transport, enrollment (DPAPI), hub, relay bridge, grants, permissions, audit, sign-in. |
+| Both (Windows, Linux) | `windows/src/away/` | From anywhere, through a meeting point ([AWAY_PROTOCOL.md](AWAY_PROTOCOL.md), [design](design/AWAY.md)): link and pair keys, calls to the server, and the tunnel (`tunnel.rs`, `flow.rs`, without sockets or a clock, tested in a simulated network; `carrier.rs` has the sockets). A session runs over it unchanged. |
+| Server | `meet/` | `glide-meet`, the meeting point: its own crate and lock file, one binary ([README](../meet/README.md)). |
 | Host (Windows) | `windows/src/host/`, `src/bin/glide-host.rs` | `glide-host.exe` ([WINDOWS_HOST.md](WINDOWS_HOST.md)): trust store and pairing window, host side of the handshake with pre-auth limits, DXGI capture, Media Foundation encode, SendInput. |
 
 ## Host video pipeline
@@ -293,8 +300,18 @@ nothing of Windows in it) runs these threads:
 `win/decoder.rs` drives the Media Foundation decoder MFTs:
 
 - HEVC comes from the HEVC Video Extension. H.264 is built in.
+- `win/decoders.rs` tries both with the embedded clips and remembers the result in `decoders.json` until
+  Windows, a driver, the extension or Glide changes. The viewer claims only what worked, so the host
+  picks a codec this PC decodes. If a clip fails twice although the driver says that the card can do it,
+  the result counts only for this start: Glide tries again while nobody is connected, or at its next start.
+- `decoding.rs` decides what comes next when a decoder fails during a session: once more, then the
+  processor (H.264), `fast` mode (the sharp layer), or a new connection that asks for H.264. Failures on
+  a lost graphics device, or in the first ten seconds after it came back or the PC woke up, don't count.
+  The next session the person starts tries the better codec again; after two failures in a row it rests for a day.
+  So does a codec that was being decoded when the graphics device was lost three times within two minutes.
 - Decoding runs in hardware through D3D11 (`MFT_MESSAGE_SET_D3D_MANAGER`) in low-latency mode,
-  with a software fallback that copies through a staging texture.
+  or on the processor, whose pictures are uploaded into textures. Then the viewer asks for at most
+  1920 pixels in width and 60 fps, and `pace.rs` lowers that if the processor falls behind.
 - Output formats are NV12 or P010 for 4:2:0, and AYUV, Y410 or Y416 for 4:4:4.
 
 Decoded frames are copied into the viewer's own shader-readable texture.
@@ -322,6 +339,34 @@ Because the canvas persists, resizing or exposing the window re-presents it with
 new frame. The canvas is drawn aspect-fit into a waitable flip-model swap chain (maximum frame
 latency 1). If the video matches the window, or fits within about 6% of it, it is drawn 1:1 and
 centered rather than resampled.
+
+### The Mac viewer's picture
+
+`Viewer/PictureDecoder.swift` does the same with VideoToolbox and Metal, and adds nothing to the way
+of the fast layer:
+
+- **Two decoders** run side by side. `CanvasOrder` (`GlideCore/Canvas.swift`, plain logic with tests)
+  decides what is shown when their pictures come out in another order than the frames went in. A change
+  never waits for the sharp picture before it; when that one comes, the change goes on top again.
+- **Whole pictures of either layer go to the screen as decoded**, 4:2:0 or 4:4:4, without a copy. As long
+  as no sharp pixels are shown, that includes base frames with patch rects.
+- **Only a patch on a sharp picture is put together** (`SharpCanvas`), into a new 4:4:4 picture. It stays
+  in the video's Y'CbCr: brightness is copied, color is spread from 4:2:0 in whole numbers. There
+  is no conversion to RGB that could differ between the layers; macOS converts every picture the same
+  way, by the same color tags (`PictureColor`).
+- **A small patch costs next to nothing** (a few letters being typed): while sharp pixels are on screen a second
+  copy of the picture is kept ready, and the processor writes just the changed part into it (`SoftPatch`).
+  Larger patches, and ones that come before the copy is ready, are made by the graphics card.
+- **Hybrid mode is asked for only if this Mac can show it:** its hardware decoder has to turn a small 4:4:4
+  clip into the right pixels first (`SharpSupport`). A sharp picture that fails to decode costs a
+  keyframe; after three in a row the viewer asks for fast mode, and the session goes on.
+- **A decoder that falls behind ends nothing** (`GlideCore/VideoBacklog.swift`, one for each layer). The queue that
+  hands it pictures also reads the network. While the decoder is only slow, that queue waits as soon as 8 pictures do,
+  which slows the host down. If the decoder has finished nothing for 0.25 s, the queue goes on: 30 pictures wait at
+  most, further ones are left out, and a keyframe is asked for once the decoder has caught up. Time in which the
+  viewer itself stood still doesn't count as the host's silence either (`SilenceClock`).
+- **On whole pixels:** `PointerMath.videoRect` places the video 1:1, or at a whole multiple (which
+  macOS smooths), wherever it fills the window to within about 6%, and resizes it only otherwise.
 
 ### View size
 

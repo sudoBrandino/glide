@@ -1,15 +1,16 @@
 import Foundation
 import GlideCore
 
-/// One UDP video path of a session (PROTOCOL.md §9) around GlideCore's `UdpVideoSender`: the
+/// One UDP video path of a stream (PROTOCOL.md §9) around GlideCore's `UdpVideoSender`: the
 /// offer with its own conn_id and keys, the answer, the pacer's timer and the socket I/O. A retry
-/// is a new `SessionUdp` (a new offer). Session decides what the stream carries and moves it
+/// is a new `SessionUdp` (a new offer). VideoLink decides what the stream carries and moves it
 /// between TCP and UDP (`onPathUp`, `onFailed`).
 ///
 /// Thread-safe: every sender call runs under `lock`, and datagrams go to the socket under it, so
 /// they leave in the order the sender produced them. Callbacks run without the lock held.
 final class SessionUdp: @unchecked Sendable {
-    let sessionId: Int
+    /// The stream's, for the log.
+    let name: String
     let socket: UdpSocket
     let connId: UInt32
     private let keyH2C = UdpVideoSender.randomKey()
@@ -39,12 +40,12 @@ final class SessionUdp: @unchecked Sendable {
     /// Gives the socket lease back (Server), once, when the path stops.
     var releaseSocket: ((UdpSocket) -> Void)?
 
-    init(sessionId: Int, socket: UdpSocket, peerIP: String) {
-        self.sessionId = sessionId
+    init(name: String, socket: UdpSocket, peerIP: String) {
+        self.name = name
         self.socket = socket
         self.peerIP = peerIP
         connId = socket.newConnId()
-        queue = DispatchQueue(label: "glide.udp.session.\(sessionId)", qos: .userInteractive)
+        queue = DispatchQueue(label: "glide.udp.\(name.replacingOccurrences(of: " ", with: "."))", qos: .userInteractive)
         timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
         timer.setEventHandler { [weak self] in self?.pump() }
         timer.schedule(deadline: .distantFuture)
@@ -66,6 +67,7 @@ final class SessionUdp: @unchecked Sendable {
     /// The viewer's UdpAnswer. Returns a line for the log and whether probing started (false:
     /// declined or unusable; the caller drops the path).
     func answer(status: UInt8, port: UInt16) -> (String, Bool) {
+        let ceiling = ceilingBps()  // before the lock: it takes others
         lock.lock()
         defer { lock.unlock() }
         guard !stopped, !answered else { return ("ignored a second UdpAnswer for one offer", true) }
@@ -75,7 +77,7 @@ final class SessionUdp: @unchecked Sendable {
             return ("can't reach \(peerIP) port \(port) from the UDP socket; video stays on TCP", false)
         }
         acceptedValue = true
-        sender = UdpVideoSender(connId: connId, keyH2C: keyH2C, keyC2H: keyC2H, destination: dest, ceilingBps: ceilingBps(), nowUs: hostTimeMicros())
+        sender = UdpVideoSender(connId: connId, keyH2C: keyH2C, keyC2H: keyC2H, destination: dest, ceilingBps: ceiling, nowUs: hostTimeMicros())
         queue.async { [weak self] in self?.pump() }
         return ("the viewer accepted UDP video at \(dest); probing from \(socket.address) port \(socket.port)", true)
     }
@@ -95,7 +97,7 @@ final class SessionUdp: @unchecked Sendable {
         releaseSocket?(socket)
     }
 
-    // MARK: The frame stream (Session, under its video lock)
+    // MARK: The frame stream (VideoLink, under its video lock)
 
     /// VideoPath(1, epoch, 0) goes out now: false if the path isn't up.
     func beginEpoch(_ epoch: UInt16) -> Bool {
@@ -158,7 +160,7 @@ final class SessionUdp: @unchecked Sendable {
         for e in out.events {
             switch e {
             case .pathUp:
-                log("session \(sessionId): udp: path up (rtt \(srtt.map { String(format: "%.1f ms", $0 / 1000) } ?? "-"))")
+                log("\(name): udp: path up (rtt \(srtt.map { String(format: "%.1f ms", $0 / 1000) } ?? "-"))")
                 onPathUp?()
             case let .setupFailed(why): onFailed?(why, true)
             case let .failed(why): onFailed?(why, false)

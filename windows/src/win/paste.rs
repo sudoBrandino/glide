@@ -182,6 +182,13 @@ struct Files {
     pastes: Arc<Mutex<Pastes>>,
 }
 
+/// Files of `paste` as another program gets them.
+#[cfg(test)]
+pub(super) fn object(paste: &Paste) -> IDataObject {
+    let (gen, clip) = paste.current().unwrap();
+    Files::new(paste, gen, clip).into()
+}
+
 impl Files {
     fn new(paste: &Paste, gen: u64, clip: u32) -> Files {
         Files { paste: paste.clone(), gen, clip, listing: OnceLock::new(), pastes: Arc::default() }

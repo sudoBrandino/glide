@@ -323,7 +323,7 @@ final class Hosting {
         if !testMode { managed.prepare(identity: id) }
         managed.applyInitialPolicy(to: server)
         pairing.onOpen = { [weak server] in server?.kickDialer() }
-        pairing.onRemove = { [weak server] gone in server?.endSessions(of: gone.compactMap(\.keyData)) }
+        pairing.onRemove = { [weak server] gone in server?.endSessions(of: gone.compactMap(\.keyData)); HostAway.shared.changed() }
         statusMenu?.downloadDir = settings.files.downloadDir
         log("files: transfer \(settings.files.enabled ? "on" : "off"), receiving \(settings.files.receive ? "on" : "off") into \(settings.files.downloadDir.path)")
         log("pairing: \(TrustStore.shared.list.count) paired viewer(s)\(TrustStore.shared.list.isEmpty ? " — Glide → Settings → This Computer → Pair New Viewer… (or glide-host --pair) adds one" : "")")
@@ -366,6 +366,7 @@ final class Hosting {
         if !testMode {
             if managedStarted { ManagedHost.shared.device?.start() } else { ManagedHost.shared.start(server: server); managedStarted = true }
         }
+        if !testMode, let identity { HostAway.shared.start(identity: identity, server: server) }
         HostStatus.shared.update { $0.hostingOn = true }
     }
 
@@ -379,6 +380,7 @@ final class Hosting {
         log("hosting: off (\(reason))")
         let pairing = PairingController.shared
         if pairing.window.isOpen() || pairing.pendingCode != nil { pairing.cancelWindow(source: "hosting turned off") }
+        HostAway.shared.stop()
         server.setEnabled(false)
         tailscaleTimer?.cancel(); tailscaleTimer = nil
         Power.release(sleepAssertion); sleepAssertion = nil
@@ -405,7 +407,8 @@ final class Hosting {
             cancelPairing: { pairing.cancelWindow(source: "menu") },
             removeViewer: { [weak self] v in self?.removeViewer(v, via: "menu") },
             sendFiles: { [weak self] in self?.server?.current?.sendFiles($0) ?? false },
-            cancelFiles: { [weak self] in self?.server?.current?.cancelFiles() },
+            cancelFiles: { [weak self] in self?.server?.cancelFiles() },
+            endFiles: { [weak self] in self?.server?.endFiles(id: $0) },
             selectDisplay: { [weak self] in self?.server?.current?.selectDisplay($0, by: .host) },
             showSetup: { [weak self] in self?.actions.showSetup() },
             showSettings: { [weak self] in self?.actions.showSettings(nil) },
@@ -416,12 +419,14 @@ final class Hosting {
             quit: { [weak self] in self?.actions.quit() }),
             showStatusItem: false)
         HostNotifier.shared.setUp()
+        HostNotifier.shared.onDisconnect = { [weak self] in self?.server?.endFiles(id: $0) }
         return menu
     }
 
     // MARK: Actions shared by the menu and Settings
 
     func removeViewer(_ v: PairedViewer, via: String) {
+        defer { HostAway.shared.changed() }  // its server goes with it
         let gone: [PairedViewer]
         do { gone = try TrustStore.shared.remove(matching: v.key) } catch {
             // Fails closed: removed from memory and disconnected anyway; only the file is stale.

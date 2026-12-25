@@ -3,7 +3,7 @@
 use super::receiver::{Event, Receiver};
 #[cfg(unix)]
 use super::unix_wait::{Wait, Wake};
-use super::wire::{Control, Offer, VideoPath};
+use super::wire::{on_stream, Control, Offer, VideoPath};
 use crate::cloud::perms::PlainFilter;
 use crate::net::{NetEvent, Sender};
 use crate::util::now_us;
@@ -152,16 +152,18 @@ pub(crate) struct Path {
 }
 
 impl Path {
+    /// Receives from `peer`, the host's socket. `bound` gets the port of this side's before the host does.
     pub fn start(
-        mut peer: SocketAddr,
+        peer: SocketAddr,
+        bound: impl FnOnce(u16),
         offer: Offer,
         last_epoch: u16,
+        stream: u8,
         sender: Sender,
         filter: Option<PlainFilter>,
         handle: impl Fn(NetEvent) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let handle: Arc<dyn Fn(NetEvent) + Send + Sync> = Arc::new(handle);
-        peer.set_port(offer.port);
         let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, None)?;
         if let Err(e) = socket.set_recv_buffer_size(8 << 20) {
             crate::viewer_log!("UDP receive buffer: {e}, keeping the system default");
@@ -179,6 +181,7 @@ impl Path {
         }
         let (wait, wake) = Wait::new(&socket)?;
         let port = socket.local_addr()?.port();
+        bound(port);
         let (changes, rx) = mpsc::channel::<(Change, mpsc::Sender<(u16, bool)>)>();
         let active = Arc::new(AtomicBool::new(false));
         let orphaned = Arc::new(AtomicBool::new(false));
@@ -192,7 +195,7 @@ impl Path {
         let writer = sender.clone();
         let control = thread::Builder::new().name("glide-udp-control".into()).spawn(move || {
             if let Ok(close) = close_rx.recv() {
-                let _ = writer.send_plaintext(&close.encode());
+                let _ = writer.send_plaintext(&on_stream(stream, close.encode()));
             }
         })?;
         let (start, answer) = mpsc::channel();
@@ -283,7 +286,7 @@ impl Path {
             crate::viewer_log!("UDP video stopped, {} datagrams dropped", receiver.drops);
         })?;
         let path = Self { changes, active, orphaned, handle, stop, wake, worker: Some(worker), control: Some(control) };
-        if sender.send_plaintext(&Control::Answer(port).encode()).is_ok() {
+        if sender.send_plaintext(&on_stream(stream, Control::Answer(port).encode())).is_ok() {
             let _ = start.send(());
         }
         Ok(path)

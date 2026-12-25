@@ -72,7 +72,10 @@ impl Pc {
     }
     fn program(&mut self, pipe: Pipe, first: Ask) {
         assert!(self.f.connected(pipe, 0, 1, KIM, self.now));
+        let carry = first == Ask::Carry;
         self.say(pipe, first);
+        // At once, so that the program knows it has found its own pipe.
+        assert!(!carry || self.heard(pipe) == [Answer::Carrying]);
     }
     fn say(&mut self, pipe: Pipe, ask: Ask) {
         self.did(|f, now| f.bytes(pipe, &ask.encode(), now));
@@ -298,6 +301,17 @@ fn a_program_sees_and_removes_its_own_accounts_viewers_only() {
     }
     assert_eq!((pc.heard(2), pc.heard(3)), (vec![Answer::Removed(true)], vec![Answer::Refused]));
     assert_eq!(pc.closed, [1, 4, 3, 2]);
+}
+
+/// The settings must not say that nobody is allowed.
+#[test]
+fn a_list_that_cannot_be_read_is_not_an_empty_one() {
+    let mut pc = Pc::new();
+    pc.did(|f, now| f.list(None, now));
+    pc.program(1, Ask::Status);
+    pc.did(|f, now| f.list(List::default(), now));
+    pc.program(2, Ask::Status);
+    assert_eq!((pc.heard(1), pc.heard(2)), (vec![Answer::Refused], vec![Answer::List { window: false, viewers: vec![] }]));
 }
 
 #[test]

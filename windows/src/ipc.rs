@@ -14,7 +14,7 @@
 //! | any client → app | `hello` (first, once: its role, pid, version) |
 //! | second launch → app | `activate` (bring a window forward, see `app_args::activation`) |
 //! | agent → app | `agent_status` (every 2 s and on changes), `pair_prompt`, `cloud_prompt`, `prompt_done` |
-//! | app → agent | `pair_answer`, `cloud_answer`, `open_pairing`, `close_pairing`, `end_cloud_session`, `quit` |
+//! | app → agent | `pair_answer`, `cloud_answer`, `open_pairing`, `close_pairing`, `end_cloud_session`, `end_files`, `quit` |
 //! | session → app | `open_app` (the session window's Computers… / Open Glide) |
 //! | app → session | `focus` (Connect on a computer whose session is already open) |
 
@@ -88,6 +88,8 @@ pub enum HostSession {
     None,
     Direct,
     Cloud,
+    /// Nobody has the screen, but somebody has the files here open (`AgentStatus::files_open`).
+    Files,
 }
 
 impl HostSession {
@@ -96,6 +98,7 @@ impl HostSession {
             HostSession::None => "none",
             HostSession::Direct => "direct",
             HostSession::Cloud => "cloud",
+            HostSession::Files => "files",
         }
     }
 }
@@ -128,6 +131,35 @@ pub fn parse_sessions_reply(line: &str) -> Option<(HostSession, u32)> {
     Some((host?, viewers?))
 }
 
+/// The button of a notification (`Msg::Notice`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeButton {
+    /// End this connection that is only for files, like `Msg::EndFiles`.
+    /// `after`: what the notification says once the connection is over.
+    Disconnect { id: u64, after: String },
+    /// Show this folder in the file manager.
+    Show { dir: std::path::PathBuf },
+}
+
+impl NoticeButton {
+    pub fn label(&self) -> &'static str {
+        match self {
+            NoticeButton::Disconnect { .. } => "Disconnect",
+            NoticeButton::Show { .. } => "Show",
+        }
+    }
+}
+
+/// Somebody who has the files of this computer open, without its screen (docs/PROTOCOL.md §15.1).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FilesOpen {
+    /// The agent's number of the connection, for `Msg::EndFiles`.
+    pub id: u64,
+    pub name: String,
+}
+
 /// What the agent reports for Settings → This computer and the tray menu.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -154,10 +186,24 @@ pub struct AgentStatus {
     /// Live host session kind (direct, Glide Cloud relayed/reserved, or none).
     #[serde(default)]
     pub host_session: HostSession,
+    /// Whether paired computers can reach this one from anywhere (`away::host::Reach`); None = no server
+    /// is set. Left out then: an app of another version may not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away: Option<AwayStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_open: Vec<FilesOpen>,
     /// This PC's name as the other computer sees it.
     pub name: String,
     /// This PC's key fingerprint.
     pub key: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AwayStatus {
+    pub ready: bool,
+    /// A sentence.
+    pub text: String,
 }
 
 /// What a session window is doing.
@@ -239,6 +285,17 @@ pub enum Msg {
     ClosePairing {},
     /// End the managed session.
     EndCloudSession {},
+    /// End a connection that is only for files (`FilesOpen::id`).
+    EndFiles {
+        id: u64,
+    },
+    /// Agent → app: show the person here a notification.
+    Notice {
+        title: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        button: Option<NoticeButton>,
+    },
     /// Stop (the switch was turned off, Glide quits, or a session was cancelled in the app).
     Quit {},
     /// Session → app: open the main window (the session's Computers… / Open Glide).
@@ -324,7 +381,13 @@ impl Msg {
                 line_ok(&s.local_address, MAX_NAME)?;
                 line_ok(&s.name, MAX_NAME)?;
                 line_ok(&s.key, 128)?;
-                for t in [&s.tailscale, &s.cloud_status, &s.cloud_session].into_iter().flatten() {
+                if s.files_open.len() > MAX_LIST {
+                    return Err("too many connections".into());
+                }
+                for f in &s.files_open {
+                    line_ok(&f.name, MAX_NAME)?;
+                }
+                for t in [&s.tailscale, &s.cloud_status, &s.cloud_session, &s.away.as_ref().map(|a| a.text.clone())].into_iter().flatten() {
                     line_ok(t, MAX_NAME * 2)?;
                 }
                 Ok(())
@@ -350,6 +413,15 @@ impl Msg {
                 }
                 text_ok(text, MAX_TEXT)?;
                 text_ok(detail, MAX_TEXT)
+            }
+            Msg::Notice { title, text, button } => {
+                line_ok(title, MAX_NAME)?;
+                if let Some(NoticeButton::Show { dir }) = button {
+                    if !dir.is_absolute() || dir.as_os_str().len() > MAX_LINE / 4 {
+                        return Err("not a folder".into());
+                    }
+                }
+                text_ok(text, MAX_TEXT)
             }
             Msg::Sessions { cloud_session, .. } => {
                 if let Some(t) = cloud_session {
@@ -522,7 +594,9 @@ mod tests {
                     pairing_left: Some(119),
                     cloud_status: None,
                     cloud_session: None,
-                    host_session: HostSession::Direct,
+                    host_session: HostSession::Files,
+                    files_open: vec![FilesOpen { id: 4, name: "dino-mbp".into() }],
+                    away: Some(AwayStatus { ready: true, text: "Ready.".into() }),
                     name: "Gaming PC".into(),
                     key: "ab12-cd34".into(),
                 },
@@ -535,6 +609,10 @@ mod tests {
             Msg::OpenPairing {},
             Msg::ClosePairing {},
             Msg::EndCloudSession {},
+            Msg::EndFiles { id: 4 },
+            Msg::Notice { title: "dino-mbp is looking at files on this computer".into(), text: "You can turn this off.".into(), button: Some(NoticeButton::Disconnect { id: 4, after: "dino-mbp looked at files on this computer".into() }) },
+            Msg::Notice { title: "Glide".into(), text: "Mac put 1 file into Documents".into(), button: Some(NoticeButton::Show { dir: std::env::temp_dir() }) },
+            Msg::Notice { title: "Glide".into(), text: "t".into(), button: None },
             Msg::Quit {},
             Msg::OpenApp { this_computer: false },
             Msg::Focus {},

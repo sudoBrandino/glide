@@ -9,8 +9,10 @@ direction, a Mac controlling a PC, is a preview with its own page:
 [Session controls](WINDOWS_HOST.md#session-controls) there.
 
 - [Pairing and security](#security)
+- [Every display at once](#every-display-at-once)
 - [The Mac's menu bar, settings and display mode](#host-menu-bar-and-display-mode)
 - [The Windows viewer](#the-windows-viewer)
+- [Game controllers, touch and pen](#game-controllers-touch-and-pen)
 - [File transfer](#file-transfer)
 - [Which side connects](#network-model)
 - [Mac permissions, configuration file and flags](#mac-reference)
@@ -95,6 +97,61 @@ Glide.exe --viewer --connection "Studio Mac"  :: use a saved connection (and mak
 See [`windows/README.md`](../windows/README.md) for every flag, `--probe`, `--bench` and the test
 hooks.
 
+## Every display at once
+
+If the other computer has several displays, you can see them all. Open Glide's menu in the session window,
+then *Display*, then *Show all displays*. It works in every direction between Mac, Windows and Linux, and needs
+Glide 0.9.9 or later on both computers. With only one display there, or an older Glide, the menu doesn't have it. Nor does it for a Linux desktop where
+somebody has to choose at the computer what is shown, since that is one display.
+
+- **Each display gets its own window.** You can move and resize them as you like. The pointer goes from one
+  to the next, and you can drag things from one display to another. Sound, clipboard and files work as before.
+- **Full screen** is for all windows together. Each display goes to a monitor of yours, and neighbours stay
+  neighbours. If you have fewer monitors than the other computer, the rest stay windows.
+- **Close a window** and only that display stops. To get it back, choose the display in the same menu. Closing
+  the last window ends the session.
+- **If the network or the other computer gets busy,** the display you're working on stays smooth, and the others
+  get fewer pictures per second.
+- **A display that is plugged in** gets a window, and one that is unplugged loses it.
+- **Touch, pen and controllers** work in every window. A finger or a pen stroke stays on the display where it began.
+- **Display mode:** A Windows or Linux computer can fit its screen to yours, but not while all its displays are
+  shown. Each display then keeps its own size, and the choice under *Display mode* counts again afterwards.
+- Glide remembers your choice for each computer. Turn *Show all displays* off to go back to one window.
+
+A display that can't be shown says so in its own window, and the others go on. Usually the graphics card has
+no room for another picture then. In a session through Glide Cloud, the choice isn't remembered.
+
+## Game controllers, touch and pen
+
+After 0.9.8, on both computers. What you connect to the computer in front of you works on the one you control:
+
+| You control | Game controller | Touchscreen | Pen |
+|---|---|---|---|
+| a Windows PC | yes, if ViGEmBus is installed there | yes | yes |
+| a Linux computer | yes, [once allowed](LINUX_HOST.md#game-controllers-touch-and-pen) | on GNOME and KDE yes, on Hyprland once allowed | yes, once allowed |
+| a Mac | not yet | as a mouse | yes |
+
+**Game controllers**
+
+- Connect one before or during a session. Xbox, PlayStation and most others work, up to four at once, with rumble.
+  Games on the other computer see Xbox controllers.
+- They work there while the session's window has the keyboard. In another window, with the keyboard handed back, or
+  while your computer is locked, the controller stays with your computer.
+- If a controller can't work there, Glide says why when you press a button.
+- To keep controllers on your own computer, turn off **Use game controllers on the other computer** in
+  Glide's settings. On Linux that's `"controllers": false` in `~/.config/glide/config.json`.
+- **Controlling a Windows PC:** Windows takes controllers from another computer only through a driver. Glide uses
+  ViGEmBus if another program has already installed it. It is no longer maintained, so Glide doesn't install it.
+
+**Touch and pen**
+
+- Fingers and pens arrive as what they are, with pressure and tilt if yours has them. Up to ten fingers at once.
+- Where touch isn't possible, fingers work as a mouse: tap to click, hold still for a right click, move to
+  drag, two fingers to scroll.
+- A Mac takes the pen of a graphics tablet connected to it or to the computer you sit at.
+
+If you may only watch a computer, none of this is sent.
+
 ## File transfer
 
 Files and folders go both ways over the session's encrypted connection ([PROTOCOL.md §6](PROTOCOL.md)):
@@ -103,31 +160,72 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   *Files ▸ Send files to the Mac…* / *Send folder to the Mac…* (multi-select pickers). They land in
   `~/Downloads/Glide/` on the Mac, which posts a notification ("Received 3 files", click to show
   in Finder; the first time macOS asks to allow Glide's notifications) and lists them under
-  the menu bar's *Recent Transfers*.
+  the menu bar's *Recent Transfers*. Mails and attachments from Outlook, and files inside an open zip,
+  can be dragged in the same way. Some programs can only hand such files over while Glide waits: the session window
+  stands still until they are done. If a program never finishes, close that program.
 - **Mac → PC:** menu bar → *Send Files to Viewer…* (files and folders, multi-select), or copy
   files in Finder (Cmd+C) and press **Ctrl+Alt+Shift+V** in the viewer (Glide menu: *Files ▸
   Receive files copied on the Mac*). They land in
   `%USERPROFILE%\Downloads\Glide\`; a Windows notification opens the folder when clicked. While the
-  Mac is locked, Ctrl+Alt+Shift+V gets nothing: unlock it first.
+  Mac is locked, or clipboard sync is off in its **Settings → Sharing**, Ctrl+Alt+Shift+V gets nothing and says why.
 - **Mac → PC, into any folder:** copy files or folders in Finder (Cmd+C), then press **Ctrl+V** in
   Windows Explorer. Their contents are sent only when you paste. Needs clipboard sync on, and
   Glide 0.9.4 or later on both computers.
+- **Into any folder of a Windows or Linux PC that you control:** copy files or folders on your own computer, in
+  Explorer, Finder or a Linux file manager, then paste them there. That PC gets their names and contents only
+  when something there pastes them. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-mac-files-on-the-pc).
+- **From the computer you control into any folder of a Linux PC:** the same way round.
 - **While a computer is locked,** nothing that a program copies on it reaches the other one, neither files nor
   text or pictures, also not after unlocking. What you copy on the other computer still arrives.
 - **A Mac that controls a PC** sends and gets files too, by drag, from the Controls menu or with ⌃⌥⇧V: see
   [WINDOWS_HOST.md](WINDOWS_HOST.md#file-transfer).
+- **A window with the files of another computer** (Mac, Windows or Linux), on a Mac: right-click a paired computer in the list and
+  choose *Show Files*, or *Files ▸ Show Files on the PC* (or *Mac*) in a session's Controls menu. Its screen isn't needed.
+  Double-click folders to open them; drag files out to get them and in to put them there, or use the buttons.
+  Nothing is overwritten. It needs this version on both computers. More:
+  [The files of this computer in a window](#files-window).
 - Progress shows as a line at the bottom of the viewer; **Ctrl+Alt+Shift+X** (or the tray menu, or
   the Mac menu's *Cancel File Transfer*) cancels.
+- **If the connection is lost,** a transfer waits up to 30 minutes and goes on where it was once Glide is
+  connected again. Disconnecting, quitting Glide, cancelling, or changing the file that is being sent ends it.
+  Files that were copied on the other computer go on once that computer is unlocked. Needs this on both
+  computers; with an older version there, send the files again.
 - Safety: received names are sanitized (no `..`, absolute paths, drive letters, device names,
   `:` streams, trailing dots, control or bidi characters), nothing is ever overwritten
   (`a (2).txt`, `Photos (2)`), each file is written to a temp file and renamed only after its
-  SHA-256 verifies, files are marked as downloaded (macOS quarantine, Windows Mark-of-the-Web),
+  SHA-256 verifies (in a synced folder, a program such as Dropbox may upload that temp file while it is
+  still arriving; OneDrive doesn't), files are marked as downloaded (macOS quarantine, Windows Mark-of-the-Web),
   and nothing received is ever opened automatically. Symlinks and special files are never sent.
 - Chunks only use spare capacity: the host pauses them while video is backed up, and on the viewer
   an input event never waits behind more than one 256 KiB chunk.
-- Settings: host.json `"files": {"enabled": true, "receive": true, "downloadDir": "~/Downloads/Glide",
+- Settings: host.json `"files": {"enabled": true, "receive": true, "folders": true, "downloadDir": "~/Downloads/Glide",
   "maxTotalBytes": 8589934592, "maxFiles": 10000}`; viewer config.json `file_transfer`,
   `file_receive`, `download_dir`, `file_max_total_bytes`, `file_max_files`.
+
+### The files of this computer in a window
+<a id="files-window"></a>
+
+Your computer shows its files to every computer that is paired with it, unless you turn that off. They see
+your home folder and the drives, with everything your own account can open there. They can get files and put files in any
+of these folders.
+
+- **You see it:** while a computer has them open, Glide's icon in the notification area, its tray menu and Settings →
+  This computer say who it is, with *Disconnect*. On Linux a notification does, and `glide host`. Windows shows a
+  notification with *Disconnect* each time a computer opens such a window (not when it is back within 5 minutes after a
+  lost connection). Afterwards it stays as a note
+  that this computer looked at files. After three in 5 minutes the others are told together. Another one says when files were put on this computer and how many, with *Show*. If notifications are
+  turned off, or no program on your Linux desktop shows them (`notify-send`), only the icon, Settings and `glide host` say it.
+  A Mac does the same as Windows, with its menu-bar icon and menu.
+- **Turn it off:** Settings → This computer → *Show files to paired computers*; on a Mac Settings → Sharing; on Linux `glide host files off`. It counts
+  at once, also for a window that is open. Sending files in a session keeps working.
+- **While this computer is locked,** or its sign-in screen shows, nothing is listed, sent or saved.
+- **Left out:** Glide's own settings and keys, links to other places, and drives on the network. Files that are only in
+  the cloud (OneDrive, iCloud Drive) are listed, and are fetched only when somebody gets them.
+- **On a Mac,** macOS asks you once whether Glide may see the Desktop, Documents, Downloads or a disk. Until you allow it,
+  the other computer is told that it has no access. What other apps keep for themselves (`Containers` and
+  `Group Containers` in the Library folder) can't be opened.
+- **Good to know:** a computer that you paired can also put a file where the system starts programs from. It could do
+  the same with the screen, but there you would see it. Pair only computers you trust as much as this one.
 
 **Display mode** (`"display"` in `~/Library/Application Support/Glide/host.json`, or the menu):
 
@@ -195,6 +293,23 @@ The firewall lets the Mac reach the PC (192.168.1.60) but blocks the other direc
 - A Windows Firewall rule on the PC admits only 192.168.1.50 to `Glide.exe` at a fixed path.
 
 Nothing listens on the Mac, and the PC accepts the connection only from the Mac.
+
+### From anywhere, with your own server
+
+Besides [Tailscale](TAILSCALE.md), there is a second way to reach your computers when you aren't at home: a **meeting point**, a small server on the internet that you or
+somebody you know runs. [How to set one up](../meet/README.md). No port needs to be opened at home.
+
+1. Paste the server's link into Glide on one of your computers: **This computer → From anywhere** in the settings, or `glide host anywhere LINK` on
+   Linux.
+2. Connect your computers once at home. Those you've paired get the link by themselves, and say so.
+
+From then on you connect as always. At home Glide takes the way through your own network, elsewhere the one over the internet, directly between the two
+computers where the routers allow it and otherwise through the server. The server can't see or change a session
+([what it does learn](PRIVACY.md#meeting-point-only-if-you-set-one)). The window with the other
+computer's files works from anywhere too. Pairing only works at home.
+
+To turn it off, press **Turn off** in the same place (`glide host anywhere off`). No other computer can turn it on again. A host that listens only on
+Tailscale or on one address takes no server from others. Computers that an organization manages don't use one.
 
 ## Mac reference
 
@@ -307,5 +422,12 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
   otherwise treat it as an impersonation attempt.
 - **Viewer says the host "is probably still running Glide v1"** (or a v1 viewer says
   "unsupported protocol version 2"): update the other side.
-- **No hybrid or sharp mode.** The viewer advertises HEVC 4:4:4 only if its embedded 4:4:4 test
-  clip decodes on the GPU at startup. Run `Glide.exe --viewer --probe` to see why it doesn't.
+- **No hybrid or sharp mode.** The viewer asks for full color only if its embedded 4:4:4 test clip
+  decodes on the GPU. If Microsoft's HEVC Video Extensions are missing, **Settings → Picture and sound** has a
+  button to get them; Glide notices them the next time it starts. Run `Glide.exe --viewer --probe` to
+  see what the PC decodes. Glide tries again after an update of Windows, the graphics driver, the
+  extensions or Glide itself, and at its next start if something failed that this PC should be able to do.
+  To make it try everything now, delete `decoders.json` in `%APPDATA%\Glide`.
+- **The picture is soft or slow on a PC without a graphics card**, such as a virtual machine. There the
+  processor decodes the video, so Glide asks for at most 1920 pixels in width and 60 pictures a second,
+  and for less if the processor can't keep up.

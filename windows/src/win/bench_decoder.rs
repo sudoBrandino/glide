@@ -27,7 +27,7 @@ impl MfBenchDecoder {
 impl BenchDecoder for MfBenchDecoder {
     fn configure(&mut self, cfg: &VideoConfig) -> Result<(), String> {
         self.dec = None; // drop the old MFT first
-        self.dec = Some(Decoder::new(&self.gpu, cfg).map_err(|e| e.to_string())?);
+        self.dec = Some(Decoder::new(&self.gpu, cfg, true).map_err(|e| e.to_string())?);
         Ok(())
     }
 

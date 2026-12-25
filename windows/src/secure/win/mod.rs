@@ -2,6 +2,7 @@
 //! runs. The rules are in the modules above this one; here are the pipes, files and questions to
 //! Windows. `GlideSecure` runs as SYSTEM, `GlideSecureBroker` as its own account without privileges.
 
+pub mod agent;
 pub mod broker;
 mod encode;
 mod files;
@@ -16,8 +17,10 @@ pub mod line;
 mod program;
 mod scm;
 pub mod service;
+pub mod settings;
 /// Public for the test program, which takes the place of the one that presses the key.
 pub mod start;
+mod window;
 mod wts;
 
 use windows::core::{Error, PCWSTR};
@@ -31,8 +34,8 @@ pub const SYSTEM_SID: &str = "S-1-5-18";
 pub const BROKER_SID: &str = "S-1-5-80-3393030058-3183954665-2114228310-3795664430-1133536673";
 /// Beside SYSTEM, only this service's own token has it. The helper's doesn't.
 pub const SERVICE_SID: &str = "S-1-5-80-3726564568-583041103-302910595-1673256545-865338083";
-/// For the user's programs: with a number from 1 to `pipe_a::PLACES` behind it, one for each session. `io::find`
-/// knows which. And for the broker.
+/// For the user's programs: with a number from 1 to `pipe_a::PLACES` behind it, one for each session. `agent::ask`
+/// finds its own.
 pub const PIPE_A: &str = r"\\.\pipe\GlideSecureBroker";
 pub const PIPE_B: &str = r"\\.\pipe\GlideSecureService";
 /// For the set-up window.
@@ -112,7 +115,8 @@ pub fn no_reports() {
     }
 }
 
-/// `glide-secure.exe`: Windows starts it, once for each service, and the service starts it in the user's session.
+/// `glide-secure.exe`: Windows starts it, once for each service, and the service starts it in the user's session. The
+/// settings start it for the set-up window.
 pub fn main() -> std::process::ExitCode {
     use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
     // SAFETY: no pointers. Before anything else can load a library.
@@ -132,7 +136,25 @@ pub fn main() -> std::process::ExitCode {
         },
         ["--key"] => key::run(),
         ["--lock"] => key::lock(),
+        ["--setup"] => match window::run() {
+            Ok(code) => return code.into(),
+            Err(e) => Err(e),
+        },
+        ["--setup-window"] => match window::show() {
+            Ok(allowed) => return if allowed { window::ALLOWED } else { window::NOT_ALLOWED }.into(),
+            Err(e) => Err(e),
+        },
         _ => return 2.into(),
     };
-    if started.is_ok() { 0 } else { 1 }.into()
+    match started {
+        Ok(()) => 0.into(),
+        Err(e) => {
+            // The services have told theirs themselves. An administrator may not write to the service's own log, so set-up
+            // uses the common one.
+            if args[0].starts_with("--setup") {
+                log(BROKER, &format!("Set-up: {e}"));
+            }
+            1.into()
+        }
+    }
 }

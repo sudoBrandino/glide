@@ -54,15 +54,20 @@ case "\$1" in print|bootout) exec /bin/launchctl "\$@" ;; esac
 [[ "\$1" == bootstrap && "\${GLIDE_TEST_BOOTSTRAP:-}" == 1 ]] && exit 0
 exit 1   # bootstrap and the rest: never with --no-start; refuse anything unexpected
 SHIM
-# install.sh asks before installing on an Intel Mac, and with --yes declines. CI also runs this on
-# Intel Macs, so the processor it sees is the one named here: 1 is Apple silicon, 0 is Intel.
+# Older releases don't run on Intel Macs. The processor install.sh sees is the one named here (1 is
+# Apple silicon, 0 is Intel), and the app is for the processors in "archs".
 echo 1 > "$T/arm64"
+echo "arm64 x86_64" > "$T/archs"
 cat > "$T/bin/sysctl" <<SHIM
 #!/bin/bash
 [[ "\$*" == "-n hw.optional.arm64" ]] && exec cat "$T/arm64"
 exec /usr/sbin/sysctl "\$@"
 SHIM
-chmod +x "$T/bin/tccutil" "$T/bin/launchctl" "$T/bin/sysctl"
+cat > "$T/bin/file" <<SHIM
+#!/bin/bash
+cat "$T/archs"
+SHIM
+chmod +x "$T/bin/tccutil" "$T/bin/launchctl" "$T/bin/sysctl" "$T/bin/file"
 export PATH="$T/bin:$PATH"
 fails=0
 pass() { echo "ok   $*"; }
@@ -106,11 +111,13 @@ check "conflicting options are refused" bash -c '! "$0/install.sh" --connect a -
 check "--no-listen without --connect is refused" bash -c '! "$0/install.sh" --no-listen >/dev/null 2>&1' "$ROOT"
 
 echo 0 > "$T/arm64"
-check "--yes doesn't install on an Intel Mac" bash -c '! "$0/install.sh" --yes --no-start --app "$1" >"$2" 2>&1' "$ROOT" "$SRC" "$T/out"
+echo arm64 > "$T/archs"
+check "an app for Apple silicon only isn't installed on an Intel Mac" bash -c '! "$0/install.sh" --yes --no-start --app "$1" >"$2" 2>&1' "$ROOT" "$SRC" "$T/out"
 check "  says why" grep -q "Intel processor" "$T/out"
 check "  nothing installed" test ! -e "$APP"
-echo 1 > "$T/arm64"
+echo "arm64 x86_64" > "$T/archs"
 
+# From here on an Intel Mac with an app for both.
 check "install from an app folder" run --yes --no-start --app "$SRC" --connect 127.0.0.1:9
 check "  app copied to ~/Applications" test -x "$APP/Contents/MacOS/Glide"
 check "  command links kept" test "$(readlink "$APP/Contents/MacOS/glide-viewer")" == Glide
