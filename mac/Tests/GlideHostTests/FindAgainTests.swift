@@ -37,6 +37,10 @@ import Testing
         let (all, saved) = FindAgain.candidates([ts, target], target: target, pin: pin, skipBefore: false)
         #expect(all.map(\.host) == ["100.100.1.2", "192.168.1.35", "192.168.1.20", "studio.lan", "studio.local"] && saved == 2)
         #expect(all.allSatisfy { $0.port == 7421 })
+        // Also paired under other addresses: after its names, each once.
+        let vpn = ViewerTarget(host: "10.8.0.2", port: 7421), named = ViewerTarget(host: "studio.lan", port: 7421)
+        let more = FindAgain.candidates([ts, target], target: target, pin: pin, others: [vpn, named], skipBefore: false)
+        #expect(more.all == all + [vpn] && more.saved == 2)
         // An earlier one led to another computer: not again.
         let again = FindAgain.candidates([ts, target], target: target, pin: pin, skipBefore: true)
         #expect(again.all.map(\.host) == ["192.168.1.20", "studio.lan", "studio.local"] && again.saved == 0)
@@ -99,6 +103,10 @@ import Testing
         c.rememberPlace(target, key: key, hostName: "Den", dns: nil, peer: "192.168.1.20")
         p = try #require(c.pinnedHosts[target.pinKey])
         #expect(p.networkNames == ["studio.lan", "den.local"] && p.foundAt == nil)
+        // Found at another address that it is paired under: that one is known anyway.
+        c.pin(ViewerTarget(host: "192.168.1.50", port: 7421), key: key, name: "Studio", at: Date(timeIntervalSince1970: 0))
+        c.rememberPlace(target, key: key, hostName: "Den", dns: nil, peer: "192.168.1.50")
+        #expect(c.pinnedHosts[target.pinKey] == p)
         // Another key than the pinned one: nothing.
         c.rememberPlace(target, key: Data(repeating: 1, count: 32), hostName: "X", dns: nil, peer: "192.168.1.99")
         #expect(c.pinnedHosts[target.pinKey] == p)

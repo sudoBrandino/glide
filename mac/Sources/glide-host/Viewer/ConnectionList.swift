@@ -648,6 +648,10 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         switch items[i] {
         case let .row(r):
             var look = ComputerRowLook.saved(r, kind: saved(r)?.kind ?? .unknown, lanBlocked: lanBlocked)
+            if let twin = sameComputer(r), lanBlocked == nil {
+                look.subtitle += " · Same computer as “\(twin.name)”"
+                look.toolTip = look.subtitle
+            }
             if let online = presence[r.id], lanBlocked == nil {
                 look.subtitle += online ? " · Online on Tailscale" : " · Offline on Tailscale"
                 look.toolTip = look.subtitle
@@ -780,6 +784,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         menu.addItem(.separator())
         add("Edit…", #selector(editClicked(_:)), symbol: "pencil")
         add("Duplicate", #selector(duplicateClicked(_:)), symbol: "plus.square.on.square")
+        if let twin = sameComputer(r) { add("Combine with “\(twin.name)”…", #selector(combineClicked(_:)), symbol: "arrow.triangle.merge") }
         add(r.favorite ? "Remove from Favorites" : "Add to Favorites", #selector(toggleFavorite(_:)), symbol: r.favorite ? "star.slash" : "star")
         add("Copy Address", #selector(copyAddress(_:)), symbol: "doc.on.doc")
         add("Test Connection", #selector(testClicked(_:)), enabled: canTest, symbol: "stethoscope")
@@ -968,13 +973,33 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         }
     }
 
+    /// Another entry in the list for the same computer (`Pins`).
+    private func sameComputer(_ r: ConnectionRow) -> SavedConnection? { saved(r).flatMap { config.twin(of: $0) } }
+
+    /// One entry is enough: the other one's address stays known as a way to the computer.
+    @objc private func combineClicked(_ sender: Any?) {
+        guard let r = selectedRow, let twin = sameComputer(r), window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "Combine “\(r.name)” with “\(twin.name)”?"
+        alert.informativeText = "They are the same computer. “\(twin.name)” stays in the list, and Glide still finds the computer at \(r.address) too."
+        alert.addButton(withTitle: "Combine")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] resp in
+            guard let self, resp == .alertFirstButtonReturn else { return }
+            if let err = ViewerStore.update({ $0.combine(id: r.id) }) {
+                self.showError("Can't save viewer.json", "\(err)")
+            }
+            self.reload()
+        }
+    }
+
     @objc func removeClicked(_ sender: Any?) {
         guard let r = selectedRow, window.attachedSheet == nil else { return }
-        let shared = config.connections.contains { $0.id != r.id && $0.target?.pinKey == saved(r)?.target?.pinKey }
+        let shared = sameComputer(r) != nil
         let alert = NSAlert()
         alert.messageText = "Remove “\(r.name)”?"
         alert.informativeText = r.paired && !shared
-            ? "The connection and its pairing are deleted from this Mac. Connecting to \(r.address) again means pairing again with a 6-digit code."
+            ? "The connection and its pairing are deleted from this Mac. Connecting to this computer again means pairing again with a 6-digit code."
             : "The saved connection is deleted from this Mac."
         alert.addButton(withTitle: "Remove")
         alert.addButton(withTitle: "Cancel")

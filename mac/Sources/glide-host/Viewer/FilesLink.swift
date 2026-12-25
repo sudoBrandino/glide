@@ -77,6 +77,10 @@ final class FilesLink {
     private var backoff = ReconnectBackoff()
     private var timer: DispatchWorkItem?
     private var ping: Timer?
+    // The direct way (`DirectWay`), as in `ViewerSession`.
+    private var race: WayRace?
+    private var noWay: Set<String> = [], usualOnly = false, direct = false
+    private var usualFailure: (() -> Void)?
     private var greeted = false, helloSent = false
     private let lastPong = Stamp()
     private var policy: NSObjectProtocol?
@@ -134,6 +138,7 @@ final class FilesLink {
     /// On purpose: nothing goes on later, and no half file stays.
     func end() {
         cancelAway()
+        endRace()
         drop(lost: false)
         kept.forget()
         state = .stopped("")
@@ -165,19 +170,76 @@ final class FilesLink {
     private func connect() {
         cancelAway()
         fromAway = false
+        endRace()
         drop(lost: true)
         if let why = turnedOff {
             stop(why)
             kept.forget()
             return
         }
-        let pin = (try? ViewerStore.load())?.pinnedHosts[target.pinKey]
-        guard let pin, let key = pin.keyData else { return stop("This Mac isn't paired with \(label) yet. Connect to it once first.") }
-        (dial, saved) = FindAgain.candidates(candidates(), target: target, pin: pin, skipBefore: false)
+        let config = try? ViewerStore.load()
+        guard let config, let pin = config.pinnedHosts[target.pinKey], let key = pin.keyData else {
+            return stop("This Mac isn't paired with \(label) yet. Connect to it once first.")
+        }
+        (dial, saved) = FindAgain.candidates(candidates(), target: target, pin: pin, others: config.otherAddresses(of: target), skipBefore: false)
         savedFailure = nil
         state = .connecting
         prepareAway(key, learned: pin.away)
-        dial(0)
+        guard startRace(config, key) else { return dial(0) }
+        after(DirectWay.headStart, attempt) { $0.dial(0) }
+    }
+
+    /// False if no direct way is known from here.
+    private func startRace(_ config: ViewerConfig, _ key: Data) -> Bool {
+        let ways = usualOnly ? [] : DirectWay.ways(to: target, first: dial.first, in: config, networks: Wake.networks()).filter { !noWay.contains($0.target.pinKey) }
+        guard !ways.isEmpty else { return false }
+        let r = WayRace(ways.map { WayRace.Lane($0) }, queue: net, identity: identity, name: Host.current().localizedName ?? "Mac", pin: key, log: { viewerLog("files: \($0)") })
+        race = r
+        r.onFailed = { [weak self] w in DispatchQueue.main.async { _ = self?.noWay.insert(w.target.pinKey) } }
+        net.async { [weak self] in
+            r.start(won: { w in
+                DispatchQueue.main.async {
+                    guard let self, self.race === r else { return w.channel.close() }
+                    self.take(w)
+                }
+            }, lost: {
+                DispatchQueue.main.async {
+                    guard let self, self.race === r else { return }
+                    self.race = nil
+                    guard let report = self.usualFailure else { return }
+                    self.usualFailure = nil
+                    self.noWay = []
+                    report()
+                }
+            })
+        }
+        return true
+    }
+
+    private func endRace() {
+        if let race { net.async { race.cancel() } }
+        race = nil
+        usualFailure = nil
+    }
+
+    /// Goes on over a way that has proved the pinned key.
+    private func take(_ w: WayRace.Winner) {
+        endRace()
+        cancelAway()
+        drop(lost: true)
+        (dial, at, saved, savedFailure, direct) = ([], 0, 0, nil, true)
+        let now = attempt, name = label
+        attach(w.channel, now)
+        after(5, now) { $0.failed(now, "\(name) doesn't answer", other: false) }
+        net.async { w.finish { [weak self] r in DispatchQueue.main.async { self?.shaken(now, r) } } }
+    }
+
+    /// The usual way didn't work. True while a direct one still may; `report` says why if that fails, too.
+    private func waitsForDirect(orElse report: @escaping () -> Void) -> Bool {
+        guard race != nil, state == .connecting else { return false }
+        drop(lost: true)
+        usualFailure = report
+        return true
     }
 
     private func prepareAway(_ host: Data, learned: String?) {
@@ -216,6 +278,7 @@ final class FilesLink {
         case let .success(c):
             // The address hasn't proven to be this computer by now.
             away = nil
+            endRace()
             drop(lost: true)
             (dial, at, saved, savedFailure, fromAway) = ([], 0, 0, nil, true)
             let now = attempt, name = label
@@ -280,9 +343,13 @@ final class FilesLink {
     }
 
     private func attach(_ conn: NWConnection, _ now: Int) {
-        greeted = false; helloSent = false
         let ch = SecureChannel(connection: conn, queue: net)
         ch.maxRecordBytes = SecureChannel.preAuthMaxRecord
+        attach(ch, now)
+    }
+
+    private func attach(_ ch: SecureChannel, _ now: Int) {
+        greeted = false; helloSent = false
         channel = ch
         let door = Door()
         self.door = door
@@ -319,6 +386,7 @@ final class FilesLink {
         switch r {
         case let .success(c):
             cancelAway()  // this is the computer
+            endRace()
             // A computer that wants to pair doesn't know this Mac. That needs the person, in a normal session.
             guard !c.pairing else { return stop(ViewerStatusText.authResult(.unknownViewer, host: label, type: .unknown)) }
             let hello = ClientMessage.filesHello(version: 2, flags: 0, name: Host.current().localizedName ?? "Mac").encoded, door = door
@@ -331,8 +399,12 @@ final class FilesLink {
                 // Often another computer that got the address.
                 let text = ViewerStatusText.hostKeyChanged(host: target.display, presented: presented, type: .unknown)
                 let report = { [weak self] in
-                    guard let self, !self.waitsForAway(text, answered: true, orElse: { [weak self] in self?.stop(text) }) else { return }
-                    self.stop(text)
+                    guard let self else { return }
+                    let last = { [weak self] in
+                        guard let self, !self.waitsForAway(text, answered: true, orElse: { [weak self] in self?.stop(text) }) else { return }
+                        self.stop(text)
+                    }
+                    if !self.waitsForDirect(orElse: last) { last() }
                 }
                 if !tryNext(orElse: report) { report() }
             case let GlideHandshake.HandshakeError.status(version, st):
@@ -423,6 +495,7 @@ final class FilesLink {
     private func failed(_ now: Int, _ why: String, other: Bool, answered: Bool = false) {
         guard now == attempt else { return }
         if fromAway, !greeted, state == .connecting { awayRests.failed(.failed(why), now: Self.uptime) }
+        if direct, !greeted { usualOnly = true }
         let giveUp = { [weak self] in
             guard let self else { return }
             self.drop(lost: true)
@@ -432,8 +505,12 @@ final class FilesLink {
             self.after(s, self.attempt) { $0.connect() }
         }
         let report = { [weak self] in
-            guard let self, !self.waitsForAway(why, answered: answered, orElse: giveUp) else { return }
-            giveUp()
+            guard let self else { return }
+            let last = { [weak self] in
+                guard let self, !self.waitsForAway(why, answered: answered, orElse: giveUp) else { return }
+                giveUp()
+            }
+            if !self.waitsForDirect(orElse: last) { last() }
         }
         if !(other && state == .connecting && tryNext(orElse: report)) { report() }
     }
@@ -453,6 +530,7 @@ final class FilesLink {
 
     private func stop(_ why: String) {
         cancelAway()
+        endRace()
         drop(lost: false)
         viewerLog("files: \(why)")
         state = .stopped(why)
@@ -467,5 +545,6 @@ final class FilesLink {
         channel?.onClose = nil
         channel?.close()
         channel = nil
+        direct = false
     }
 }

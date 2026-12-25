@@ -354,7 +354,9 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         let known = dns ?? p.networkNames?.first { !$0.hasSuffix(".local") }
         let names = FindAgain.names(hostName: hostName, dns: known)
         if !names.isEmpty { p.networkNames = names }
-        p.foundAt = FindAgain.foundAt(target: t.dialed(p.port), peer: peer, before: p.foundAt)
+        // At another address that it is paired under, `t` itself may lead somewhere else than usual.
+        let other = peer.map { ip in otherAddresses(of: t).contains { FindAgain.unmapped($0.host) == FindAgain.unmapped(ip) } } ?? false
+        if !other { p.foundAt = FindAgain.foundAt(target: t.dialed(p.port), peer: peer, before: p.foundAt) }
         if p != pinnedHosts[t.pinKey] { pinnedHosts[t.pinKey] = p }
     }
 
