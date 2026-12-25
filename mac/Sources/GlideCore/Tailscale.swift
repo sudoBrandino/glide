@@ -683,6 +683,9 @@ public enum Tailscale {
     /// Runs a CLI binary with a hard timeout (SIGTERM, then SIGKILL after 0.5 s), returning
     /// `(exitCode, stdout, stderr)` or nil on timeout/launch error.
     private static func runCLI(_ executable: String, args: [String], timeout: TimeInterval) -> (Int32, Data, Data)? {
+        #if os(iOS)
+        return nil  // no other programs there
+        #else
         let p = Process()
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = args
@@ -719,6 +722,7 @@ public enum Tailscale {
             return nil
         }
         return (p.terminationStatus, outData, errData)
+        #endif
     }
 
     // MARK: Tailscale-first address resolution & display merging

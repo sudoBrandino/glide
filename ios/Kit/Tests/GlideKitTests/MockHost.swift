@@ -1,0 +1,152 @@
+import CryptoKit
+import Foundation
+import GlideCore
+@testable import GlideKit
+
+let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    .deletingLastPathComponent().deletingLastPathComponent()
+
+/// `tools/mock_host.py` on a free port, with its own key and list of paired viewers.
+final class MockHost: @unchecked Sendable {
+    let port: UInt16
+    let folder: URL
+    private var process: Process?
+    private let lock = NSLock()
+    private var output = ""
+    private let options: [String]
+
+    init(_ options: [String] = []) throws {
+        self.options = options
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("glide-kit-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        port = UInt16.random(in: 20_000..<30_000)
+        try run()
+    }
+
+    var log: String { lock.withLock { output } }
+    func clearLog() { lock.withLock { output = "" } }
+
+    func run(_ more: [String] = []) throws {
+        let p = Process(), pipe = Pipe(), assets = repository.appendingPathComponent("windows/assets").path
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        p.arguments = ["python3", "-u", repository.appendingPathComponent("tools/mock_host.py").path, "--bind", "127.0.0.1", "--port", "\(port)", "--name", "Test host",
+                       "--key-file", folder.appendingPathComponent("key").path, "--paired-file", folder.appendingPathComponent("paired.json").path,
+                       "--hevc", assets + "/hevc_main_420_8.h265", "--hevc444", assets + "/hevc_rext_444_8.h265", "--h264", assets + "/h264_high_420_8.h264"] + options + more
+        p.standardOutput = pipe
+        p.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let d = h.availableData
+            guard !d.isEmpty else { h.readabilityHandler = nil; return }
+            self?.lock.withLock { self?.output += String(decoding: d, as: UTF8.self) }
+        }
+        try p.run()
+        process = p
+        guard until(10, { self.log.contains("listening") }) else { throw Failure.didNotStart(log) }
+    }
+
+    func stop() {
+        process?.terminate()
+        process?.waitUntilExit()
+        process = nil
+        clearLog()
+    }
+
+    enum Failure: Error { case didNotStart(String) }
+
+    deinit {
+        process?.terminate()
+        try? FileManager.default.removeItem(at: folder)
+    }
+}
+
+/// Waits until `ok`, at most `seconds`.
+@discardableResult
+func until(_ seconds: TimeInterval, _ ok: () -> Bool) -> Bool {
+    let end = Date().addingTimeInterval(seconds)
+    while Date() < end {
+        if ok() { return true }
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    return ok()
+}
+
+/// A session link with a decoder that only counts.
+final class Client: @unchecked Sendable {
+    /// Queues like the app's `VideoDecoder`.
+    final class Video: LinkVideo {
+        let frames: () -> Void, failed: (String) -> Void
+        private let queue = DispatchQueue(label: "decoder"), backlog = VideoBacklog()
+        init(_ frames: @escaping () -> Void, failed: @escaping (String) -> Void) { (self.frames, self.failed) = (frames, failed) }
+        var needsKeyframe: Bool { backlog.needsKeyframe }
+        func reset(codec: Codec) { backlog.reset() }
+        func decode(_ annexB: Data, keyframe: Bool, _ arrival: FrameArrival) {
+            guard backlog.take(keyframe: keyframe) else { return }
+            queue.async { [self] in
+                frames()
+                if backlog.done() { failed("too slow, pictures left out") }
+            }
+        }
+        func invalidate() { backlog.close() }
+    }
+    final class Sound: LinkSound {
+        var offered = false
+        func config(_ c: AudioConfig) { offered = true }
+        func frame(seq: UInt32, captureUs: UInt64, pcm: Data) {}
+        func setMuted(_ on: Bool) {}
+        func update() {}
+        func end() {}
+    }
+
+    let link: SessionLink
+    let store: ComputerStore
+    let target: ViewerTarget
+    private let lock = NSLock()
+    private var last = LinkState(), all: [LinkState.Phase] = [], count = 0, said: [String] = [], arrow: [SessionLink.Cursor] = [], pause = 0.0
+
+    var state: LinkState { lock.withLock { last } }
+    var phases: [LinkState.Phase] { lock.withLock { all } }
+    var frames: Int { lock.withLock { count } }
+    var notices: [String] { lock.withLock { said } }
+    var cursors: [SessionLink.Cursor] { lock.withLock { arrow } }
+
+    init(_ host: MockHost, identity: Curve25519.KeyAgreement.PrivateKey = .init(), screen: CGSize = CGSize(width: 1179, height: 2556), store: ComputerStore? = nil,
+         onPhase: @escaping (SessionLink, LinkState.Phase) -> Void = { _, _ in }) {
+        self.store = store ?? ComputerStore(directory: host.folder.appendingPathComponent("viewer-\(UUID().uuidString)"))
+        target = ViewerTarget(host: "127.0.0.1", port: host.port)
+        link = SessionLink(.init(target: target, label: "Desk", identity: identity, deviceName: "Test phone", words: DeviceWords(device: "iPhone")),
+                           store: self.store, screen: screen)
+        link.onState = { [weak self] s in
+            guard let self else { return }
+            let isNew = self.lock.withLock { () -> Bool in
+                self.last = s
+                guard self.all.last != s.phase else { return false }
+                self.all.append(s.phase)
+                return true
+            }
+            if isNew { onPhase(self.link, s.phase) }
+        }
+        link.makeVideo = { [weak self] failed in
+            Video({
+                guard let self else { return }
+                let s = self.lock.withLock { self.count += 1; defer { self.pause = 0 }; return self.pause }
+                if s > 0 { Thread.sleep(forTimeInterval: s) }
+            }, failed: failed)
+        }
+        link.makeSound = { _ in Sound() }
+        link.onNotice = { [weak self] n in self?.lock.withLock { self?.said.append(n) } }
+        link.onCursor = { [weak self] c in self?.lock.withLock { self?.arrow.append(c) } }
+        link.start()
+    }
+
+    /// The next picture takes this long.
+    func stall(_ seconds: Double) { lock.withLock { pause = seconds } }
+
+    /// Confirms the code as soon as it is there.
+    func pair() -> Bool {
+        guard until(10, { self.state.pairing != nil }) else { return false }
+        link.confirmPairing(true)
+        return until(10) { self.state.phase == .streaming }
+    }
+
+    deinit { link.close() }
+}

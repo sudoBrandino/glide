@@ -1,0 +1,930 @@
+import CoreGraphics
+import CryptoKit
+import Foundation
+import GlideCore
+import Network
+
+/// The video decoder of one connection. The app's is the Mac app's `VideoDecoder`.
+public protocol LinkVideo: AnyObject {
+    func reset(codec: Codec)
+    /// May make the caller wait a moment while it is busy, but never for long (`VideoBacklog`).
+    func decode(_ annexB: Data, keyframe: Bool, _ arrival: FrameArrival)
+    /// It left pictures out, has caught up, and the whole picture it asked for hasn't come.
+    var needsKeyframe: Bool { get }
+    func invalidate()
+}
+
+/// The sound player of one connection. The app's is the Mac app's `SoundPlayer`.
+public protocol LinkSound: AnyObject {
+    var offered: Bool { get }
+    func config(_ c: AudioConfig)
+    func frame(seq: UInt32, captureUs: UInt64, pcm: Data)
+    func setMuted(_ on: Bool)
+    func update()
+    func end()
+}
+
+/// Both screens show the code; the user compares them.
+public struct PairingPrompt: Equatable, Sendable {
+    public var code: String
+    public var theirs: String
+    public var ours: String
+    /// Confirmed here; the other computer hasn't answered yet.
+    public var waiting = false
+}
+
+/// All that the screen shows about a session.
+public struct LinkState: Equatable, Sendable {
+    public enum Phase: Equatable, Sendable { case idle, connecting, handshaking, pairing, authenticating, streaming, paused, stopped }
+    public var phase = Phase.idle
+    public var overlay = ViewerSessionOverlay()
+    /// The name the user gave it, and what it calls itself.
+    public var label = ""
+    public var hostName = ""
+    public var host = HostType.unknown
+    public var video: VideoConfig?
+    public var displays: ViewerDisplays?
+    public var pairing: PairingPrompt?
+    /// The host's key isn't the one it was paired with.
+    public var keyChanged = false
+    /// iOS keeps the app from the local network: only the user can change that, in Settings.
+    public var localNetworkOff = false
+    public var inputReaches = true
+    /// The other computer is locked and takes the password from here.
+    public var unlocksHere = false
+    public var caps: InputCaps = []
+    /// Paste and Copy: the host takes the clipboard only when asked (`ClipboardSwitch`).
+    public var clipboard = false
+    public var soundOffered = false
+    public var muted = false
+    /// "Connection unsteady…" while the host doesn't answer.
+    public var silence: String?
+    /// "The Mac is showing its lock screen. Unlock it here…"
+    public var screenWords: String?
+    /// "Studio PC hasn't sent a picture yet…", from a few seconds after the start until one comes.
+    public var noPicture: String?
+    public var hasStreamed = false
+    /// A lock screen or an administrator's question is there: what is typed now is probably a password.
+    public var asksForPassword: Bool { unlocksHere || screenWords != nil }
+
+    public init() {}
+
+    public var name: String { hostName.isEmpty ? label : hostName }
+}
+
+/// One session with one computer: connecting, pairing, the stream, reconnecting (PROTOCOL.md §1–3). It has no
+/// interface and no thread of its own: everything runs on `queue`, and the callbacks come there. Every
+/// public method may be called from any thread.
+public final class SessionLink: @unchecked Sendable {
+    public struct Setup {
+        public var target: ViewerTarget
+        public var connectionID: String?
+        public var label: String
+        public var identity: Curve25519.KeyAgreement.PrivateKey
+        /// The name the other computer lists this device by.
+        public var deviceName: String
+        public var words: DeviceWords
+        /// What is known about the other computer.
+        public var host: HostType
+        public var maxFps: Int
+        public var muted: Bool
+        public var udp: Bool
+
+        public init(target: ViewerTarget, connectionID: String? = nil, label: String, identity: Curve25519.KeyAgreement.PrivateKey, deviceName: String,
+                    words: DeviceWords, host: HostType = .unknown, maxFps: Int = 60, muted: Bool = false, udp: Bool = true) {
+            self.target = target
+            self.connectionID = connectionID
+            self.label = label
+            self.identity = identity
+            self.deviceName = deviceName
+            self.words = words
+            self.host = host
+            self.maxFps = maxFps
+            self.muted = muted
+            self.udp = udp
+        }
+    }
+
+    public enum Cursor: Equatable, Sendable {
+        /// 32-bit BGRA, premultiplied.
+        case shape(w: Int, h: Int, hotX: Int, hotY: Int, bgra: Data)
+        /// The usual arrow.
+        case standard
+        case visible(Bool)
+    }
+
+    public let queue = DispatchQueue(label: "glide.link", qos: .userInteractive)
+    private let setup: Setup
+    private let store: ComputerStore
+
+    // Set these before `start`. They are called on `queue`.
+    public var onState: @Sendable (LinkState) -> Void = { _ in }
+    /// A short message over the picture.
+    public var onNotice: @Sendable (String) -> Void = { _ in }
+    public var onCursor: @Sendable (Cursor) -> Void = { _ in }
+    /// Where the other computer says its pointer is, 0...1 of the picture.
+    public var onHostPointer: @Sendable (CGPoint) -> Void = { _ in }
+    public var onStats: @Sendable (SessionStats) -> Void = { _ in }
+    public var log: @Sendable (String) -> Void = { _ in }
+    /// A decoder for a new connection. It calls `failed` when it needs a whole new picture.
+    public var makeVideo: @Sendable (_ failed: @escaping @Sendable (String) -> Void) -> LinkVideo? = { _ in nil }
+    public var makeSound: @Sendable (_ muted: Bool) -> LinkSound? = { _ in nil }
+
+    // On `queue`:
+    private var state = LinkState()
+    private var generation = 0
+    private var channel: SecureChannel?
+    private var video: LinkVideo?
+    private var sound: LinkSound?
+    private var udp: UdpViewer?
+    private var videoOnUdp = false
+    private var pending: SecureChannel.ViewerConnected?
+    private var pairAgain = false
+    /// ClientHello was sent: only now may the host send anything but the answer to the pairing.
+    private var helloSent = false
+    private var backoff = ReconnectBackoff()
+    private var retry: DispatchWorkItem?
+    private var deadline: DispatchWorkItem?
+    private var ticker: DispatchSourceTimer?
+    private var pinger: DispatchSourceTimer?
+    private var pingCount = 0
+    private var silence = SilenceClock()
+    private var streamStart = 0.0
+    private var gotPicture = false
+    private var rttMs: Double?
+    private var visible = true
+    private var online = true
+    private var leaving: DispatchWorkItem?
+    private var over = false
+    private var gate = HostInputGate()
+    private var input = ViewerInput()
+    private var scroll = ScrollAccumulator()
+    private var size: PictureSize
+    private var sentSize: (w: Int, h: Int)?
+    private var cursors: [UInt32: Cursor] = [:]
+    private var cursorBytes = 0
+    private var lastKeyframeRequest = -Double.infinity
+    private var clipOffer: ViewerClipboard.Offer?
+    private var clipOn = false
+    private var clipSeq: UInt32 = 0
+    private var clipOff: DispatchWorkItem?
+    private var copying: ((ClipboardData?) -> Void)?
+    private var meter = SessionMeter()
+    private var sessionLog = SessionLog()
+    private var lastSample = SessionCounters()
+
+    /// How long a session stays connected without being on the screen.
+    public static let keptInBackground = 20.0
+
+    public init(_ setup: Setup, store: ComputerStore, screen: CGSize) {
+        self.setup = setup
+        self.store = store
+        size = PictureSize(pixels: screen)
+        state.label = setup.label
+        state.host = setup.host
+        state.muted = setup.muted
+    }
+
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private func publish() { onState(state) }
+    private func after(_ s: TimeInterval, _ body: @escaping () -> Void) -> DispatchWorkItem {
+        let w = DispatchWorkItem(block: body)
+        queue.asyncAfter(deadline: .now() + s, execute: w)
+        return w
+    }
+
+    // MARK: From the app
+
+    public func start() { queue.async { self.state.overlay.freshStart(); self.connect() } }
+
+    /// The user closed the session.
+    public func close() {
+        queue.async {
+            self.over = true
+            self.drop("closed here")
+            self.state.phase = .stopped
+        }
+    }
+
+    /// "Reconnect".
+    public func reconnect() {
+        queue.async {
+            guard !self.over else { return }
+            self.drop("reconnecting")
+            self.backoff.reset()
+            self.connect()
+        }
+    }
+
+    /// This device lost its network, or has one again: then nobody waits for the countdown.
+    public func networkChanged(online: Bool) {
+        queue.async {
+            self.online = online
+            guard online, !self.over, self.state.phase == .idle, self.retry != nil else { return }
+            self.backoff.reset()
+            self.connect()
+        }
+    }
+
+    /// The answer to the pairing prompt.
+    public func confirmPairing(_ ok: Bool) {
+        queue.async {
+            guard self.state.phase == .pairing, let p = self.state.pairing, !p.waiting else { return }
+            guard ok else { self.stop("Pairing cancelled on this \(self.setup.words.device).", last: .pairConfirm(false)); return }
+            self.channel?.send(ClientMessage.pairConfirm(true).encoded)
+            self.state.pairing?.waiting = true
+            self.publish()
+        }
+    }
+
+    /// Forgets the pinned key and pairs again. Only the user may ask for that.
+    public func pairAnew() {
+        queue.async {
+            guard !self.over else { return }
+            self.store.update { _ = $0.forget(self.setup.target) }
+            self.drop("pairing again")
+            self.state.keyChanged = false
+            self.connect()
+        }
+    }
+
+    public func send(_ i: LinkInput) { queue.async { self.apply(i) } }
+
+    public func setMuted(_ on: Bool) {
+        queue.async {
+            guard self.state.muted != on else { return }
+            self.state.muted = on
+            self.sound?.setMuted(on)
+            self.write(.audioEnable(!on))
+            self.publish()
+        }
+    }
+
+    public func selectDisplay(_ id: UInt32) { queue.async { if self.state.displays != nil { self.write(.selectDisplay(id: id)) } } }
+
+    public func refreshPicture() { queue.async { if self.state.phase == .streaming { self.requestKeyframe() } } }
+
+    /// The zoom, or the screen the picture is on, changed.
+    public func setZoom(_ z: CGFloat) { queue.async { self.size.setZoom(z, now: self.now); self.tellSize() } }
+    public func setScreen(_ pixels: CGSize) { queue.async { self.size.setScreen(pixels); self.tellSize() } }
+
+    /// The app left the screen: the connection stays for a while, without a picture.
+    public func enterBackground() {
+        queue.async { [self] in
+            guard !self.over, self.visible else { return }
+            self.visible = false
+            self.apply(.releaseAll)
+            if self.state.phase == .streaming, let v = self.state.video { self.video?.reset(codec: v.codec) }
+            self.leaving = self.after(Self.keptInBackground) { [weak self] in self?.leave() }
+        }
+    }
+
+    /// iOS is about to stop the app. `done` is called when the other side knows.
+    public func leaveNow(_ done: @escaping @Sendable () -> Void) { queue.async { self.leave(); _ = self.after(0.4, done) } }
+
+    private func leave() {
+        leaving?.cancel()
+        leaving = nil
+        guard !visible, !over, state.phase != .stopped, state.phase != .paused else { return }
+        drop("in the background")
+        state.phase = .paused
+        state.overlay.busy(title: SessionCardText.connecting(state.label))
+        publish()
+    }
+
+    public func enterForeground() {
+        queue.async {
+            guard !self.over, !self.visible else { return }
+            self.visible = true
+            self.leaving?.cancel()
+            self.leaving = nil
+            switch self.state.phase {
+            case .streaming: self.requestKeyframe()
+            case .paused, .idle:
+                self.backoff.reset()
+                self.connect()
+            default: break
+            }
+        }
+    }
+
+    // MARK: Clipboard (PROTOCOL.md §5): only when the user asks
+
+    /// Puts text on the other computer's clipboard and presses its paste keys.
+    public func paste(_ text: String, done: @escaping @Sendable (Bool) -> Void = { _ in }) {
+        queue.async {
+            let wire = ClipboardText.toWire(text)
+            guard self.state.phase == .streaming, self.gate.isOpen, let offer = self.clipOffer, !wire.isEmpty else { done(false); return }
+            guard wire.utf8.count <= offer.maxBytes else {
+                self.onNotice("That is too much text to paste.")
+                done(false)
+                return
+            }
+            let gen = self.generation
+            self.clipboard(on: true)
+            self.clipSeq += 1
+            self.write(.clipboard(ClipboardData(seq: self.clipSeq, text: wire)))
+            // The other computer first has to put it on its clipboard, and the app there to read it.
+            _ = self.after(0.25) {
+                guard gen == self.generation else { done(false); return }
+                self.chord(Key.v)
+                self.clipboardOff(after: 1.5)
+                done(true)
+            }
+        }
+    }
+
+    /// Presses the other computer's copy keys and waits for the text. nil = nothing came.
+    public func copy(done: @escaping @Sendable (_ text: String?, _ isPrivate: Bool) -> Void) {
+        queue.async {
+            guard self.state.phase == .streaming, self.gate.isOpen, self.clipOffer != nil, self.copying == nil else { done(nil, false); return }
+            let gen = self.generation
+            self.clipboard(on: true)
+            var timeout: DispatchWorkItem?
+            self.copying = { c in
+                timeout?.cancel()
+                self.copying = nil
+                self.clipboardOff(after: 0)
+                done(c?.text, c?.privacy == .concealed)
+            }
+            // What was copied before the switch isn't sent: let it arrive before the keys.
+            _ = self.after(0.1) { if gen == self.generation, self.copying != nil { self.chord(Key.c) } }
+            timeout = self.after(2.1) { self.copying?(nil) }
+        }
+    }
+
+    private func chord(_ key: UInt16) {
+        let m: ModifierLatch.Modifier = state.host == .mac ? .command : .control
+        for s in KeyStroke.chord([m.rawValue], key) { apply(.key(s.usage, down: s.down)) }
+    }
+
+    private func clipboard(on: Bool) {
+        clipOff?.cancel()
+        clipOff = nil
+        guard clipOn != on else { return }
+        clipOn = on
+        write(.clipboardSwitch(on: on ? 1 : 0))
+    }
+
+    private func clipboardOff(after s: TimeInterval) {
+        clipOff?.cancel()
+        clipOff = after(s) { [weak self] in if self?.copying == nil { self?.clipboard(on: false) } }
+    }
+
+    // MARK: Input
+
+    private func apply(_ i: LinkInput) {
+        guard state.phase == .streaming else { return }
+        switch i {
+        case let .move(x, y): if gate.isOpen { write(.mouseMove(x: x, y: y)) }
+        case let .delta(dx, dy):
+            guard gate.isOpen else { return }
+            for m in input.motion(dx: dx, dy: dy) { write(m) }
+        case let .button(b, down): if gate.button(b, down: down) { write(.mouseButton(button: b, down: down)) }
+        case let .scroll(dx, dy, precise):
+            guard gate.isOpen, let n = scroll.add(dx: dx, dy: dy, precise: precise) else { return }
+            write(input.scroll(dx: n.dx, dy: n.dy, precise: precise))
+        case let .key(usage, down): if gate.key(usage, down: down) { write(.key(usage: usage, down: down)) }
+        case let .text(s):
+            guard gate.isOpen, state.caps.contains(.text) else { return }
+            for t in InputText.pieces(s) { write(.keyExtra(.text(t))) }
+        case let .capsLock(on):
+            guard gate.isOpen else { return }
+            if let m = input.locks(capsLock: on) { write(m) } else {
+                apply(.key(Key.capsLock, down: true))
+                apply(.key(Key.capsLock, down: false))
+            }
+        case .releaseAll:
+            write(.releaseAll)
+            scroll.reset()
+            gate.forgetHeld()
+        }
+    }
+
+    private func write(_ m: ClientMessage) { if state.phase == .streaming { channel?.send(m.encoded) } }
+
+    // MARK: Connecting
+
+    private func connect() {
+        guard !over else { return }
+        retry?.cancel()
+        retry = nil
+        ticker?.cancel()
+        ticker = nil
+        generation += 1
+        let gen = generation, target = setup.target
+        state.phase = .connecting
+        state.pairing = nil
+        state.overlay.busy(title: SessionCardText.connecting(state.label))
+        publish()
+        guard let port = NWEndpoint.Port(rawValue: target.port) else { stop("\(target.port) isn't a port."); return }
+        let conn = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: SecureChannel.tcpParameters())
+        attach(conn, gen)
+        conn.stateUpdateHandler = { [weak self] st in
+            guard let self, gen == self.generation, self.state.phase == .connecting else { return }
+            switch st {
+            case .ready:
+                self.state.localNetworkOff = false
+                self.handshake(gen)
+            case let .failed(e), let .waiting(e):
+                self.log("can't connect: \(e)")
+                self.state.localNetworkOff = Self.isKeptOut(conn)
+                guard !self.state.localNetworkOff else { self.failed(self.setup.words.localNetworkOff, retryAfter: 3); return }
+                self.failed("Nothing answers at \(target.display). " + self.setup.words.unreachable(target, type: self.state.host))
+            default: break
+            }
+        }
+        arm(10) { "Nothing answers at \(target.display). " + $0.setup.words.unreachable(target, type: $0.state.host) }
+        conn.start(queue: queue)
+    }
+
+    private static func isKeptOut(_ c: NWConnection) -> Bool {
+        #if os(iOS)
+        return c.currentPath?.unsatisfiedReason == .localNetworkDenied
+        #else
+        return false
+        #endif
+    }
+
+    /// Ends the attempt unless it gets further within `seconds`.
+    private func arm(_ seconds: TimeInterval, _ why: @escaping (SessionLink) -> String) {
+        deadline?.cancel()
+        let gen = generation
+        deadline = after(seconds) { [weak self] in
+            guard let self, gen == self.generation, self.state.phase != .streaming else { return }
+            self.failed(why(self))
+        }
+    }
+
+    private func attach(_ conn: NWConnection, _ gen: Int) {
+        let ch = SecureChannel(connection: conn, queue: queue)
+        ch.maxRecordBytes = SecureChannel.preAuthMaxRecord
+        channel = ch
+        helloSent = false
+        meter = SessionMeter()
+        sessionLog = SessionLog()
+        lastSample = SessionCounters()
+        video = makeVideo { [weak self] why in
+            guard let self else { return }
+            self.queue.async { if gen == self.generation { self.decoderFailed(why) } }
+        }
+        sound = makeSound(state.muted)
+        videoOnUdp = false
+        if setup.udp {
+            let u = UdpViewer(queue: queue) { [weak ch] m in ch?.send(ClientMessage.udp(m).encoded) }
+            u.log = { [weak self] in self?.log($0) }
+            u.onReceived = { [meter] in meter.received(bytes: $0) }
+            u.onFrame = { [weak self] d in if gen == self?.generation { self?.received(d) } }
+            u.onLoss = { [sessionLog] in sessionLog.udpLost(frames: $0, resyncs: $1) }
+            u.onPath = { [weak self] on in
+                guard let self, gen == self.generation else { return }
+                self.videoOnUdp = on
+                self.sessionLog.videoPath(udp: on, atUs: hostTimeMicros())
+            }
+            udp = u
+        }
+        ch.onMessage = { [weak self] d in
+            guard let self, gen == self.generation else { return }
+            self.meter.received(bytes: d.count)
+            // A frame that was still on its way when the video moved to UDP.
+            if d.first == 0x40, self.udp?.active == true { return }
+            self.received(d)
+        }
+        ch.onClose = { [weak self] e in
+            guard let self, gen == self.generation else { return }
+            self.closed(e)
+        }
+    }
+
+    private func handshake(_ gen: Int) {
+        guard let ch = channel else { return }
+        state.phase = .handshaking
+        publish()
+        arm(5) { "\($0.state.label) didn't answer in time." }
+        let pin = pinnedKey()
+        guard case let .success(pinned) = pin else {
+            // Without the pins there is no telling whether this is the paired computer.
+            stop("The saved computers can't be read, so the connection can't be checked.")
+            return
+        }
+        ch.performHandshake(identity: setup.identity, name: setup.deviceName, pinned: pinned, requestPairing: pairAgain, requireOpenPairingWindow: true) { [weak self] r in
+            guard let self, gen == self.generation, self.state.phase == .handshaking else { return }
+            self.shaken(r, ch)
+        }
+    }
+
+    private func pinnedKey() -> Result<Data?, Error> { Result { try store.load().pinnedKey(for: setup.target) } }
+
+    private func shaken(_ r: Result<SecureChannel.ViewerConnected, Error>, _ ch: SecureChannel) {
+        switch r {
+        case let .failure(e):
+            log("handshake: \(e)")
+            switch e {
+            case let SecureChannel.ViewerFailure.hostKeyChanged(_, presented):
+                state.keyChanged = true
+                stop(setup.words.hostKeyChanged(state.label, presented: presented, type: state.host))
+            case SecureChannel.ViewerFailure.hostPairingClosed:
+                failed(ViewerStatusText.pairingClosed(host: state.label, type: state.host), retryAfter: 3)
+            case SecureChannel.ViewerFailure.hostIsV1:
+                failed("\(state.label) closed the connection without an answer. Is Glide running there?")
+            case let GlideHandshake.HandshakeError.status(version, status):
+                let text = ViewerStatusText.refused(status: status, version: version, host: state.label)
+                if status == GlideHandshake.statusUnsupportedVersion { stop(text) } else { failed(text, retryAfter: status == GlideHandshake.statusRateLimited ? 5 : nil) }
+            default: failed("\(state.label) and this \(setup.words.device) couldn't agree on a secure connection.")
+            }
+        case let .success(c):
+            if c.pairing {
+                state.phase = .pairing
+                pending = c
+                state.overlay.busy(title: "Pairing with \(state.label)…")
+            } else {
+                state.phase = .authenticating
+                hello(ch)
+            }
+            publish()
+            ch.startReceiving()
+        }
+    }
+
+    private func hello(_ ch: SecureChannel) {
+        size.reset()
+        let s = size.request
+        sentSize = s
+        helloSent = true
+        // The Mac viewer's, without what this app has nothing for: a host then sends nothing about it.
+        let caps = ViewerHello.caps(clipboard: false, files: false, udp: udp != nil).subtracting([.streams, .power, .gamepads, .pointerInput])
+        ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: s.w), viewH: UInt16(clamping: s.h),
+                                    mode: .fast, maxFps: UInt8(clamping: setup.maxFps), name: setup.deviceName).encoded)
+    }
+
+    // MARK: Messages
+
+    private func received(_ d: Data) {
+        let m: HostMessage
+        do { m = try HostMessage.decode(d) } catch WireError.unknownMessage { return } catch {
+            if d.first == 0x02, state.phase == .authenticating { stop("\(state.label) sent a picture format that this app doesn't know.") }
+            if let t = d.first, t == UdpPathMessage.offerType || t == UdpPathMessage.videoPathType, state.phase == .streaming { udp?.malformed(type: t) }
+            return
+        }
+        switch m {
+        case let .pairReveal(nonce): return revealed(nonce)
+        case let .authResult(code): return authenticated(code)
+        case let .serverHello(_, name, cfg):
+            // Before ClientHello (while pairing) nobody may start a stream.
+            guard helloSent else { channel?.close(); return }
+            guard state.phase == .authenticating else { return }
+            return started(name, cfg)
+        default: break
+        }
+        guard state.phase == .streaming else { return }
+        switch m {
+        case let .videoFrame(_, captureUs, keyframe, refresh, sharp, _, data):
+            guard visible, !sharp else { return }
+            gotPicture = true
+            if state.noPicture != nil { state.noPicture = nil; publish() }
+            video?.decode(data, keyframe: keyframe, sessionLog.received(captureUs: captureUs, refresh: refresh, nowUs: hostTimeMicros()))
+        case let .audioFrame(seq, captureUs, pcm): sound?.frame(seq: seq, captureUs: captureUs, pcm: pcm)
+        case let .audioConfig(c):
+            sound?.config(c)
+            state.soundOffered = sound?.offered ?? false
+            publish()
+        case let .udp(p): udp?.handle(p, hostIP: channel?.connection.currentPath?.remoteEndpoint.flatMap(Self.address))
+        case let .videoConfig(cfg):
+            udp?.config()  // hands over the last frames before this one
+            video?.reset(codec: cfg.codec)
+            state.video = cfg
+            publish()
+        case let .pong(client, host):
+            let t = hostTimeMicros()
+            silence.heard(now)
+            sessionLog.pong(clientUs: client, hostUs: host, nowUs: t)
+            if t >= client { rttMs = Double(t - client) / 1000 }
+            if now - streamStart >= 10 { backoff.reset() }
+            if state.silence != nil { state.silence = nil; publish() }
+        case let .cursorShape(id, w, h, hx, hy, bgra):
+            guard w > 0, h > 0, w <= 256, h <= 256, bgra.count == Int(w) * Int(h) * 4 else { return }
+            if cursors.count >= 1024 || cursorBytes + bgra.count > 64 << 20 { cursors = [:]; cursorBytes = 0 }
+            let c = Cursor.shape(w: Int(w), h: Int(h), hotX: Int(hx), hotY: Int(hy), bgra: bgra)
+            cursors[id] = c
+            cursorBytes += bgra.count
+            onCursor(c)
+        case let .cursorShapeRef(id): onCursor(cursors[id] ?? .standard)
+        case let .cursorPos(x, y, visible):
+            onCursor(.visible(visible))
+            if x.isFinite, y.isFinite { onHostPointer(CGPoint(x: CGFloat(x), y: CGFloat(y))) }
+        case let .hostType(t):
+            state.host = t
+            if let e = store.update({ $0.markSystem(t, id: self.setup.connectionID, target: self.setup.target) }) { log("\(e)") }
+            publish()
+        case let .hostState(s): screenChanged(s.effective)
+        case let .inputCaps(c):
+            input.caps = c
+            state.caps = c
+            publish()
+        case let .clipboardCaps(formats, maxBytes):
+            var clip = ViewerClipboard(on: false)
+            clip.hello(ViewerHello.caps(clipboard: false, files: false, udp: false))
+            _ = clip.offered(formats: formats, maxBytes: maxBytes)
+            clipOffer = clip.offer.flatMap { $0.switches && formats & ClipboardData.capsText != 0 ? $0 : nil }
+            state.clipboard = clipOffer != nil
+            publish()
+        case let .clipboard(c): if clipOn, c.text != nil { copying?(c) }
+        case let .displayList(streamed, selected, list): displaysChanged(streamed, selected, list)
+        case let .displayChanged(id, reason, requested):
+            guard let r = state.displays?.changed(to: id, reason: DisplayChangeReason(rawValue: reason), requested: requested) else { return }
+            onNotice(r.toast)
+            remember(r.memory)
+            followDisplay()
+            publish()
+        default: break
+        }
+    }
+
+    private static func address(_ e: NWEndpoint) -> String? {
+        guard case let .hostPort(host, _) = e else { return nil }
+        switch host {
+        case let .ipv4(a): return "\(a)"
+        case let .ipv6(a): return "\(a)"
+        default: return nil
+        }
+    }
+
+    private func revealed(_ nonce: Data) {
+        guard state.phase == .pairing, let c = pending, state.pairing == nil else { return }
+        guard GlideHandshake.commitment(nonce) == c.hostInfo.commitment else {
+            stop("Pairing failed: the other computer broke the rules of the exchange. Someone may be in between.")
+            return
+        }
+        // From here on it waits for a person.
+        arm(120) { _ in "Nobody confirmed the code in time." }
+        let code = GlideHandshake.sasText(GlideHandshake.sasCode(handshakeHash: c.handshakeHash, viewerNonce: c.viewerNonce, hostNonce: nonce))
+        state.pairing = PairingPrompt(code: code, theirs: GlideHandshake.fingerprint(c.hostKey),
+                                      ours: GlideHandshake.fingerprint(setup.identity.publicKey.rawRepresentation))
+        publish()
+    }
+
+    private func authenticated(_ code: AuthCode) {
+        guard state.phase == .authenticating || state.phase == .pairing else { return }
+        if code == .ok {
+            // Only what the user confirmed here is pinned.
+            guard state.phase == .pairing, state.pairing?.waiting == true, let c = pending, let ch = channel else { return }
+            if let e = store.update({ $0.pin(self.setup.target, key: c.hostKey, name: "", at: Date()) }) {
+                log("\(e)")
+                stop("The pairing couldn't be saved on this \(setup.words.device).")
+                return
+            }
+            log("paired with \(GlideHandshake.fingerprint(c.hostKey))")
+            pairAgain = false
+            pending = nil
+            state.pairing = nil
+            state.phase = .authenticating
+            state.overlay.busy(title: "Paired. Starting…")
+            publish()
+            arm(5) { "\($0.state.label) didn't answer in time." }
+            hello(ch)
+            return
+        }
+        let text = ViewerStatusText.authResult(code, host: state.label, type: state.host)
+        switch code {
+        case .unknownViewer:
+            pairAgain = true  // the pinned key is still required
+            failed(text, retryAfter: 2)
+        case .pairingClosed: failed(text, retryAfter: 3)
+        case .busy: failed(text, retryAfter: 5)
+        case .declined, .timeout, .ok: stop(text)
+        }
+    }
+
+    private func started(_ name: String, _ cfg: VideoConfig) {
+        deadline?.cancel()
+        deadline = nil
+        channel?.maxRecordBytes = RecordCipher.maxRecord
+        video?.reset(codec: cfg.codec)
+        sessionLog.start(atUs: hostTimeMicros())
+        state.phase = .streaming
+        state.hostName = CloudText.deviceName(name)
+        state.video = cfg
+        state.hasStreamed = true
+        state.inputReaches = true
+        state.overlay.streamStarted()
+        gate = HostInputGate()
+        input = ViewerInput()
+        scroll.reset()
+        cursors = [:]
+        cursorBytes = 0
+        clipSeq = 0
+        clipOn = false
+        streamStart = now
+        gotPicture = false
+        silence.start(now)
+        let target = setup.target, id = setup.connectionID, hostName = state.hostName
+        if let e = store.update({ c in
+            c.markConnected(id: id, target: target, at: Date())
+            if let key = c.pinnedKey(for: target) { c.renamePin(target, key: key, name: hostName) }
+        }) { log("\(e)") }
+        log("streaming \(cfg.width)x\(cfg.height) \(cfg.codec)")
+        onCursor(.standard)
+        if state.muted { write(.audioEnable(false)) }
+        tellSize()  // it may have changed since ClientHello
+        publish()
+        ping()
+    }
+
+    private func screenChanged(_ s: HostScreenState) {
+        let open = s.access.contains(.input)
+        if gate.setOpen(open) {
+            write(.releaseAll)
+            scroll.reset()
+        }
+        state.inputReaches = open
+        state.overlay.hostScreenChanged(s, on: state.host)
+        state.screenWords = HostScreenText.shown(s, on: state.host, control: true)
+        state.unlocksHere = s.screen == .lock && open && (state.host == .mac || state.host == .linux)
+        publish()
+    }
+
+    private func displaysChanged(_ streamed: UInt32, _ selected: UInt32, _ list: [DisplayDescriptor]) {
+        if state.displays != nil {
+            state.displays?.update(streamed: streamed, selected: selected, list: list)
+        } else {
+            state.displays = ViewerDisplays(streamed: streamed, selected: selected, list: list)
+            let last = (try? store.load())?.lastDisplays[setup.target.pinKey]
+            if let id = state.displays?.restore(last) { write(.selectDisplay(id: id)) }
+        }
+        followDisplay()
+        publish()
+    }
+
+    private func followDisplay() {
+        guard let d = state.displays, let shown = d.list.first(where: { $0.id == d.streamed }) else { return }
+        size.setDisplay(pixelWidth: Int(shown.pixelWidth), now: now)
+        tellSize()
+    }
+
+    private func remember(_ m: ViewerDisplays.Memory) {
+        guard m != .keep else { return }
+        let key = setup.target.pinKey
+        if let e = store.update({ if case let .remember(d) = m { $0.lastDisplays[key] = d } else { $0.lastDisplays[key] = nil } }) { log("\(e)") }
+    }
+
+    private func tellSize() {
+        guard state.phase == .streaming else { return }
+        let s = size.request
+        if let old = sentSize, old == s { return }
+        sentSize = s
+        log("view size \(s.w)x\(s.h)")
+        write(.viewSize(w: UInt16(clamping: s.w), h: UInt16(clamping: s.h)))
+    }
+
+    private func decoderFailed(_ why: String) {
+        guard state.phase == .streaming, visible, now - lastKeyframeRequest > 0.5 else { return }
+        sessionLog.decodeFailed()
+        log("decoder: \(why); asking for a whole picture")
+        requestKeyframe()
+    }
+
+    private func requestKeyframe() {
+        lastKeyframeRequest = now
+        sessionLog.keyframeRequested()
+        write(.requestKeyframe)
+    }
+
+    /// A frame reached the screen. Any thread.
+    public func shown(decodeUs: UInt64, _ arrival: FrameArrival) {
+        queue.async {
+            self.meter.shown(decodeUs: decodeUs)
+            self.sessionLog.shown(arrival, decodeUs: decodeUs, atUs: hostTimeMicros())
+        }
+    }
+
+    // MARK: Is the host still there?
+
+    private func ping() {
+        pinger?.cancel()
+        pingCount = 0
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now(), repeating: SilenceClock.every)
+        t.setEventHandler { [weak self] in self?.pingTick() }
+        pinger = t
+        t.activate()
+    }
+
+    private func pingTick() {
+        guard state.phase == .streaming else { return }
+        let quiet = silence.tick(now)
+        if quiet > ConnectionSilence.dead {
+            failed("\(state.name) stopped answering.")
+            return
+        }
+        let words = ConnectionSilence.text(after: quiet, on: state.host)
+        if words != state.silence { state.silence = words; publish() }
+        let none = visible && !gotPicture && now - streamStart > 3 && state.screenWords == nil ? setup.words.noPicture(state.name, type: state.host) : nil
+        if none != state.noPicture { state.noPicture = none; publish() }
+        defer { pingCount += 1 }
+        guard pingCount % 2 == 0 else { return }
+        write(.ping(clientTimeUs: hostTimeMicros()))
+        size.tick(now)
+        tellSize()
+        sound?.update()
+        if video?.needsKeyframe == true { decoderFailed("it was too slow") }
+        let sample = meter.sample(at: hostTimeMicros())
+        var s = SessionStats(computer: state.name)
+        s.video = state.video
+        s.rates = lastSample.timeUs == 0 ? SessionRates() : SessionRates.between(lastSample, sample)
+        s.rttMs = rttMs
+        s.udp = videoOnUdp
+        s.view = sentSize ?? (0, 0)
+        s.maxFps = setup.maxFps
+        lastSample = sample
+        onStats(s)
+        if let line = sessionLog.periodIfDue(atUs: sample.timeUs, .init(bytes: sample.bytes, video: state.video, rttMs: rttMs, sound: nil)) { log(line) }
+    }
+
+    // MARK: The end
+
+    private func closed(_ e: Error?) {
+        log("closed (\(e.map { "\($0)" } ?? "by the other side")) while \(state.phase)")
+        switch state.phase {
+        case .stopped, .paused, .idle: break
+        case .streaming: failed("The connection was lost.")
+        case .pairing: failed("Pairing failed: \(state.label) closed the connection.")
+        default: failed("\(state.label) closed the connection.")
+        }
+    }
+
+    /// This attempt or session is over; the next one follows by itself.
+    private func failed(_ why: String, retryAfter: TimeInterval? = nil) {
+        guard !over, state.phase != .stopped else { return }
+        drop(why)
+        guard visible else {
+            // In the background nothing is tried again; coming back does.
+            state.phase = .paused
+            state.overlay.busy(title: SessionCardText.connecting(state.label))
+            publish()
+            return
+        }
+        let delay = retryAfter ?? backoff.next(), t = now
+        state.phase = .idle
+        state.overlay.retrying(title: SessionCardText.retrying(state.label, wasStreaming: state.hasStreamed), detail: online ? setup.words.fit(why) : setup.words.offline, until: t + delay, now: t)
+        publish()
+        retry = after(delay) { [weak self] in self?.connect() }
+        let c = DispatchSource.makeTimerSource(queue: queue)
+        c.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        c.setEventHandler { [weak self] in if let self, self.state.overlay.tick(now: self.now) { self.publish() } }
+        ticker = c
+        c.activate()
+    }
+
+    /// Over until the user does something.
+    private func stop(_ why: String, last: ClientMessage? = nil) {
+        drop(why, last: last)
+        state.phase = .stopped
+        state.overlay.stopped(title: SessionCardText.stopped(state.label, wasStreaming: state.hasStreamed), detail: setup.words.fit(why))
+        publish()
+    }
+
+    /// `last`: what the other side should still hear.
+    private func drop(_ why: String, last: ClientMessage? = nil) {
+        log("over: \(why)")
+        generation += 1
+        for w in [retry, deadline, clipOff] { w?.cancel() }
+        retry = nil
+        deadline = nil
+        clipOff = nil
+        ticker?.cancel()
+        ticker = nil
+        pinger?.cancel()
+        pinger = nil
+        let last = last ?? (state.phase == .streaming ? .releaseAll : nil)
+        let wasStreaming = state.phase == .streaming
+        state.phase = .idle
+        copying?(nil)
+        video?.invalidate()
+        video = nil
+        sound?.end()
+        sound = nil
+        udp?.stop()
+        udp = nil
+        videoOnUdp = false
+        if let ch = channel {
+            // Closing right behind a message can lose it. The closure keeps the channel until it is out.
+            if let last { ch.sendFinal(last.encoded, drainTimeout: 0.3, sendTimeout: 1) { _ = ch } } else { ch.close() }
+        }
+        channel = nil
+        helloSent = false
+        pending = nil
+        clipOffer = nil
+        clipOn = false
+        rttMs = nil
+        state.pairing = nil
+        state.displays = nil
+        state.caps = []
+        state.clipboard = false
+        state.soundOffered = false
+        state.silence = nil
+        state.noPicture = nil
+        state.screenWords = nil
+        state.unlocksHere = false
+        state.overlay.streamEnded(frameOnScreen: wasStreaming || state.overlay.lastFrameKept)
+    }
+}

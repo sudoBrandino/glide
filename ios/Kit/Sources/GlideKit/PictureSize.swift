@@ -1,0 +1,67 @@
+import CoreGraphics
+import Foundation
+import GlideCore
+
+/// The picture size to ask for (docs/design/IOS.md "Picture"). Always landscape: a Mac without a monitor makes
+/// its display that size.
+public struct PictureSize: Equatable, Sendable {
+    /// The device's screen, or the monitor connected to it, in pixels.
+    public private(set) var screen: (w: Int, h: Int)
+    /// What the display that is shown has. 0 = not known.
+    private var display = 0
+    private var zoom: CGFloat = 1
+    /// How much of `screen` is asked for: 0 = the start size, else a step of `steps`.
+    private var step = 0
+    private var lowerSince: TimeInterval?
+
+    static let steps: [CGFloat] = [1, 1.5, 2, 3, 4]
+    static let maxWidth = 3840
+    static let lowerAfter = 10.0
+
+    public init(pixels: CGSize) { screen = Self.landscape(pixels) }
+
+    private static func landscape(_ s: CGSize) -> (w: Int, h: Int) {
+        let w = Int(max(s.width, s.height).rounded()), h = Int(min(s.width, s.height).rounded())
+        return w > 0 && h > 0 ? (w, h) : (1920, 1080)
+    }
+
+    public mutating func setScreen(_ pixels: CGSize) { screen = Self.landscape(pixels) }
+
+    /// The size for the next connection: readable text on a display made for this device.
+    public static func start(_ screen: (w: Int, h: Int)) -> (w: Int, h: Int) { StreamResolution.display.request(w: screen.w * 2 / 3, h: screen.h * 2 / 3) }
+
+    public var request: (w: Int, h: Int) {
+        let start = Self.start(screen)
+        guard step > 0 else { return start }
+        let k = Self.steps[step - 1]
+        let most = max(min(Self.maxWidth, display), start.w)
+        let w = min(Double(screen.w) * k, Double(most))
+        return StreamResolution.display.request(w: Int(w), h: Int(w * Double(screen.h) / Double(screen.w)))
+    }
+
+    public mutating func reset() { display = 0; step = 0; lowerSince = nil }
+
+    /// `pixelWidth` of the display that is shown (`DisplayList`).
+    public mutating func setDisplay(pixelWidth: Int, now: TimeInterval) { display = pixelWidth; follow(now) }
+    public mutating func setZoom(_ z: CGFloat, now: TimeInterval) { zoom = z; follow(now) }
+
+    /// When the size goes down again by itself.
+    public var deadline: TimeInterval? { lowerSince.map { $0 + Self.lowerAfter } }
+    public mutating func tick(_ now: TimeInterval) { follow(now) }
+
+    private mutating func follow(_ now: TimeInterval) {
+        // A display that isn't larger than the start size is one the host made for this viewer.
+        guard display > Self.start(screen).w else { step = 0; lowerSince = nil; return }
+        let wanted = (Self.steps.firstIndex { $0 >= zoom - 0.05 } ?? Self.steps.count - 1) + 1
+        if wanted >= step {
+            step = wanted
+            lowerSince = nil
+        } else if let since = lowerSince {
+            if now - since >= Self.lowerAfter { step = wanted; lowerSince = nil }
+        } else { lowerSince = now }
+    }
+
+    public static func == (a: PictureSize, b: PictureSize) -> Bool {
+        a.screen == b.screen && a.display == b.display && a.zoom == b.zoom && a.step == b.step && a.lowerSince == b.lowerSince
+    }
+}

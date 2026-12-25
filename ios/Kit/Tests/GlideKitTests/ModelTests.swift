@@ -1,0 +1,675 @@
+import CoreGraphics
+import CryptoKit
+import GlideCore
+import XCTest
+@testable import GlideKit
+
+final class TouchTests: XCTestCase {
+    private func t(_ id: Int, _ x: CGFloat, _ y: CGFloat, _ k: TouchEngine.Kind = .finger) -> TouchEngine.Touch { .init(id: id, point: CGPoint(x: x, y: y), kind: k) }
+    private let click: [TouchAction] = [.button(0, down: true), .button(0, down: false)]
+    private let rightClick: [TouchAction] = [.button(1, down: true), .button(1, down: false)]
+
+    func testDirectTap() {
+        var e = TouchEngine(mode: .direct)
+        XCTAssertEqual(e.began([t(1, 10, 20)], 0), [.stopFling])
+        XCTAssertEqual(e.moved([t(1, 13, 22)], 0.05), [], "a finger slips a little")
+        XCTAssertEqual(e.ended([1], 0.1), [.pointTo(CGPoint(x: 10, y: 20))] + click)
+        XCTAssertNil(e.deadline)
+    }
+
+    func testDirectHoldIsRightClick() {
+        var e = TouchEngine(mode: .direct)
+        _ = e.began([t(1, 10, 20)], 0)
+        XCTAssertEqual(e.deadline, TouchEngine.holdTime)
+        XCTAssertEqual(e.tick(0.44), [])
+        XCTAssertEqual(e.tick(0.45), [.holdRecognized])
+        XCTAssertEqual(e.ended([1], 0.8), [.pointTo(CGPoint(x: 10, y: 20))] + rightClick)
+    }
+
+    func testHoldThenMoveDrags() {
+        var e = TouchEngine(mode: .direct)
+        _ = e.began([t(1, 10, 20)], 0)
+        _ = e.tick(0.5)
+        XCTAssertEqual(e.moved([t(1, 40, 20)], 0.6), [.pointTo(CGPoint(x: 10, y: 20)), .button(0, down: true), .pointTo(CGPoint(x: 40, y: 20))])
+        XCTAssertTrue(e.isPressing)
+        XCTAssertEqual(e.moved([t(1, 50, 20)], 0.7), [.pointTo(CGPoint(x: 50, y: 20))])
+        XCTAssertEqual(e.ended([1], 0.8), [.button(0, down: false)])
+    }
+
+    func testDirectSwipeScrollsAndRollsOn() {
+        var e = TouchEngine(mode: .direct)
+        _ = e.began([t(1, 100, 300)], 0)
+        XCTAssertEqual(e.moved([t(1, 100, 280)], 0.016), [.pointTo(CGPoint(x: 100, y: 300)), .scroll(dx: 0, dy: -20)])
+        XCTAssertEqual(e.moved([t(1, 100, 260)], 0.032), [.scroll(dx: 0, dy: -20)])
+        XCTAssertEqual(e.moved([t(1, 100, 240)], 0.048), [.scroll(dx: 0, dy: -20)])
+        guard case let .flingScroll(vx, vy)? = e.ended([1], 0.05).first else { return XCTFail("no fling") }
+        XCTAssertEqual(vx, 0)
+        XCTAssertEqual(vy, -1250, accuracy: 60)
+        XCTAssertEqual(e.began([t(2, 0, 0)], 0.3), [.stopFling])
+    }
+
+    func testStandingStillBeforeLiftingDoesntRoll() {
+        var e = TouchEngine(mode: .direct)
+        _ = e.began([t(1, 100, 300)], 0)
+        _ = e.moved([t(1, 100, 260)], 0.03)
+        _ = e.moved([t(1, 100, 240)], 0.05)
+        XCTAssertEqual(e.ended([1], 0.4), [])
+    }
+
+    func testZoomedDirectSwipeMovesThePicture() {
+        var e = TouchEngine(mode: .direct)
+        e.zoomed = true
+        _ = e.began([t(1, 100, 300)], 0)
+        XCTAssertEqual(e.moved([t(1, 100, 280)], 0.1), [.pan(dx: 0, dy: -20)])
+    }
+
+    func testTrackpadMovesAndTaps() {
+        var e = TouchEngine(mode: .trackpad)
+        _ = e.began([t(1, 0, 0)], 0)
+        guard case let .moveBy(dx, dy, _)? = e.moved([t(1, 20, 5)], 0.05).first else { return XCTFail() }
+        XCTAssertEqual(dx, 20); XCTAssertEqual(dy, 5)
+        XCTAssertEqual(e.ended([1], 0.1), [])
+        _ = e.began([t(2, 0, 0)], 1)
+        XCTAssertEqual(e.ended([2], 1.1), [.button(0, down: true)])
+        XCTAssertEqual(try XCTUnwrap(e.deadline), 1.1 + TouchEngine.tapDragTime, accuracy: 0.001)
+        XCTAssertEqual(e.tick(1.3), [.button(0, down: false)])
+    }
+
+    func testTrackpadDoubleTap() {
+        var e = TouchEngine(mode: .trackpad)
+        _ = e.began([t(1, 0, 0)], 0)
+        var all = e.ended([1], 0.05)
+        all += e.began([t(2, 0, 0)], 0.15)
+        all += e.ended([2], 0.2)
+        all += e.tick(0.5)
+        XCTAssertEqual(all, [.button(0, down: true), .stopFling, .button(0, down: false), .button(0, down: true), .button(0, down: false)])
+    }
+
+    func testTrackpadTapAndDrag() {
+        var e = TouchEngine(mode: .trackpad)
+        _ = e.began([t(1, 0, 0)], 0)
+        XCTAssertEqual(e.ended([1], 0.05), [.button(0, down: true)])
+        XCTAssertEqual(e.began([t(2, 0, 0)], 0.12), [.stopFling])
+        XCTAssertNil(e.deadline, "a held second touch keeps the button down")
+        let moved = e.moved([t(2, 30, 0)], 0.4)
+        XCTAssertEqual(moved.count, 1)
+        guard case .moveBy? = moved.first else { return XCTFail() }
+        XCTAssertEqual(e.ended([2], 0.9), [.button(0, down: false)])
+    }
+
+    func testTwoFingers() {
+        var e = TouchEngine(mode: .direct)
+        _ = e.began([t(1, 100, 100)], 0)
+        _ = e.began([t(2, 160, 100)], 0.03)
+        XCTAssertEqual(e.ended([1], 0.15), [.pointTo(CGPoint(x: 100, y: 100))] + rightClick)
+        XCTAssertEqual(e.ended([2], 0.16), [])
+
+        _ = e.began([t(1, 100, 100), t(2, 160, 100)], 1)
+        XCTAssertEqual(e.moved([t(1, 100, 120), t(2, 160, 120)], 1.1), [.pointTo(CGPoint(x: 130, y: 100)), .scroll(dx: 0, dy: 20)])
+        XCTAssertEqual(e.moved([t(1, 60, 120), t(2, 200, 120)], 1.2), [], "a scroll doesn't turn into a pinch")
+        XCTAssertEqual(e.ended([1, 2], 2), [])
+
+        _ = e.began([t(1, 100, 100), t(2, 200, 100)], 3)
+        XCTAssertEqual(e.moved([t(1, 90, 100), t(2, 210, 100)], 3.1), [.zoom(factor: 1.2, at: CGPoint(x: 150, y: 100))])
+        XCTAssertEqual(e.moved([t(1, 100, 100), t(2, 220, 100)], 3.2), [.pan(dx: 10, dy: 0)])
+        XCTAssertEqual(e.ended([2], 3.3), [])
+        XCTAssertEqual(e.moved([t(1, 0, 0)], 3.4), [], "the finger that stays does nothing")
+        XCTAssertEqual(e.ended([1], 3.5), [])
+        XCTAssertEqual(e.began([t(9, 5, 5)], 4), [.stopFling])
+        XCTAssertEqual(e.ended([9], 4.1).count, 3)
+    }
+
+    func testThreeFingersShowTheKeyboard() {
+        var e = TouchEngine(mode: .trackpad)
+        _ = e.began([t(1, 0, 0), t(2, 50, 0), t(3, 100, 0)], 0)
+        XCTAssertEqual(e.ended([2], 0.1), [.toggleKeyboard])
+        XCTAssertEqual(e.ended([1, 3], 0.12), [])
+    }
+
+    func testPencilIsAButton() {
+        var e = TouchEngine(mode: .trackpad)
+        _ = e.began([t(1, 0, 0)], 0)  // the hand
+        XCTAssertEqual(e.began([t(2, 50, 50, .pencil)], 0.01), [.pointTo(CGPoint(x: 50, y: 50)), .button(0, down: true)])
+        XCTAssertEqual(e.moved([t(1, 40, 0), t(2, 51, 50, .pencil)], 0.02), [.pointTo(CGPoint(x: 51, y: 50))])
+        XCTAssertEqual(e.ended([1], 0.03), [])
+        XCTAssertEqual(e.ended([2], 0.04), [.button(0, down: false)])
+    }
+
+    func testCancelLetsGo() {
+        var e = TouchEngine(mode: .direct)
+        _ = e.began([t(1, 0, 0)], 0)
+        _ = e.tick(1)
+        _ = e.moved([t(1, 40, 0)], 1.1)
+        XCTAssertEqual(e.cancel(), [.button(0, down: false)])
+        XCTAssertEqual(e.ended([1], 1.2), [])
+        _ = e.began([t(1, 0, 0)], 2)
+        XCTAssertEqual(e.cancel(), [], "a tap that was taken away doesn't click")
+    }
+
+    /// Whatever the fingers do: every button that goes down goes up, and nothing is left behind.
+    func testRandomTouchesNeverLeaveAButtonDown() {
+        var rng = SystemRandomNumberGenerator()
+        for round in 0..<3000 {
+            var e = TouchEngine(mode: round % 2 == 0 ? .direct : .trackpad)
+            var down = Set<UInt8>(), fingers: [Int: CGPoint] = [:], now = 0.0
+            func see(_ a: [TouchAction]) {
+                for case let .button(b, d) in a {
+                    if d { XCTAssertTrue(down.insert(b).inserted, "pressed twice") } else { XCTAssertNotNil(down.remove(b), "released twice") }
+                }
+            }
+            for step in 0..<40 {
+                now += Double.random(in: 0.001...0.3, using: &rng)
+                switch Int.random(in: 0..<5, using: &rng) {
+                case 0 where fingers.count < 5:
+                    let p = CGPoint(x: .random(in: 0...400, using: &rng), y: .random(in: 0...800, using: &rng))
+                    fingers[step] = p
+                    see(e.began([.init(id: step, point: p, kind: Int.random(in: 0..<12, using: &rng) == 0 ? .pencil : .finger)], now))
+                case 1, 2:
+                    guard let (id, p) = fingers.randomElement(using: &rng) else { break }
+                    let q = CGPoint(x: p.x + .random(in: -30...30, using: &rng), y: p.y + .random(in: -30...30, using: &rng))
+                    fingers[id] = q
+                    see(e.moved([.init(id: id, point: q)], now))
+                case 3:
+                    guard let id = fingers.keys.randomElement(using: &rng) else { break }
+                    fingers[id] = nil
+                    see(e.ended([id], now))
+                default: see(e.tick(now))
+                }
+                XCTAssertEqual(down.contains(0), e.isPressing)
+            }
+            see(e.ended(Array(fingers.keys), now))
+            see(e.tick(now + 1))
+            XCTAssertTrue(down.isEmpty)
+        }
+    }
+
+    func testFling() {
+        var f = Fling(vx: 0, vy: -1000), way: CGFloat = 0, steps = 0
+        while let d = f.step(1.0 / 60) { way += d.dy; steps += 1; if steps > 1000 { break } }
+        XCTAssertEqual(way, -500, accuracy: 15)
+        XCTAssertLessThan(steps, 60 * 3)
+    }
+}
+
+final class ViewportTests: XCTestCase {
+    private func phone() -> Viewport {
+        var v = Viewport()
+        v.setContent(CGSize(width: 1920, height: 1080))
+        v.setBounds(CGRect(x: 0, y: 0, width: 390, height: 800))
+        v.setZoom(1, at: .zero)
+        return v
+    }
+
+    /// Text on an upright iPhone can be read without a gesture.
+    func testStartsReadable() {
+        var v = Viewport()
+        v.setContent(CGSize(width: 2560, height: 1600))
+        let upright = CGRect(x: 0, y: 62, width: 402, height: 778), turned = CGRect(x: 62, y: 0, width: 750, height: 381)
+        v.setBounds(upright)
+        XCTAssertEqual(v.rect.height, 778, accuracy: 0.5, "it fills the height")
+        XCTAssertGreaterThan(v.rect.width / 2560, 0.45, "text of a normal display is about as large as there")
+        v.setBounds(turned)
+        XCTAssertFalse(v.isZoomed, "turned: everything")
+        XCTAssertFalse(v.overflows)
+        v.setBounds(upright)
+        XCTAssertTrue(v.isZoomed)
+        v.toggleZoom(at: .zero)
+        XCTAssertFalse(v.isZoomed, "one tap to the whole picture")
+        v.setBounds(upright.insetBy(dx: 0, dy: 1))
+        XCTAssertFalse(v.isZoomed, "and it stays")
+        v.toggleZoom(at: .zero)
+        XCTAssertEqual(v.zoom, v.startZoom, accuracy: 0.001)
+        // Very wide: not only a sliver of it.
+        v.setBounds(turned); v.setBounds(upright)
+        v.setContent(CGSize(width: 5120, height: 1440))
+        XCTAssertEqual(402 / v.rect.width, 0.3, accuracy: 0.001)
+        // An upright display, an iPad: whole.
+        v.setContent(CGSize(width: 1080, height: 1920))
+        XCTAssertFalse(v.isZoomed)
+        var pad = Viewport()
+        pad.setContent(CGSize(width: 2560, height: 1600))
+        pad.setBounds(CGRect(x: 0, y: 24, width: 1032, height: 1332))
+        XCTAssertFalse(pad.isZoomed)
+    }
+
+    func testTheKeyboardMovesThePicture() {
+        let whole = CGRect(x: 62, y: 0, width: 750, height: 381), free = CGRect(x: 62, y: 0, width: 750, height: 130)
+        for mode in TouchMode.allCases {
+            let c = SessionControls(mode: mode)
+            c.setContent(CGSize(width: 2560, height: 1600))
+            c.setBounds(whole)
+            let before = c.viewport.rect
+            c.hostPointer(CGPoint(x: 0.5, y: 0.9))
+            c.setBounds(free, whole: whole)
+            XCTAssertEqual(c.viewport.rect.width, before.width, accuracy: 0.01, "it doesn't get smaller")
+            XCTAssertTrue(free.contains(c.viewport.point(CGPoint(x: 0.5, y: 0.9))), "what is typed into is in sight")
+            XCTAssertFalse(c.viewport.isZoomed)
+            c.setBounds(whole)
+            XCTAssertEqual(c.viewport.rect, before)
+        }
+    }
+
+    func testStartsAtTheOtherPointer() {
+        let c = SessionControls(mode: .trackpad), screen = CGRect(x: 0, y: 62, width: 402, height: 778)
+        c.setContent(CGSize(width: 2560, height: 1600))
+        c.setBounds(screen)
+        XCTAssertTrue(c.offersZoom)
+        c.hostPointer(CGPoint(x: 0.7, y: 0.4))
+        XCTAssertEqual(c.pointer.position, CGPoint(x: 0.7, y: 0.4))
+        XCTAssertEqual(c.viewport.point(c.pointer.position).x, screen.midX, accuracy: 0.01)
+        // It follows the pointer.
+        c.began([.init(id: 1, point: CGPoint(x: 300, y: 400))], 1)
+        for i in 1...40 { c.moved([.init(id: 1, point: CGPoint(x: 300 - Double(i) * 6, y: 400))], 1 + Double(i) / 60) }
+        c.ended([1], 2)
+        XCTAssertLessThan(c.pointer.position.x, 0.5)
+        XCTAssertTrue(screen.contains(c.viewport.point(c.pointer.position)))
+        let mine = c.pointer.position
+        c.hostPointer(CGPoint(x: 0.1, y: 0.1))
+        XCTAssertEqual(c.pointer.position, mine, "from now on this device moves it")
+    }
+
+    func testFits() {
+        let v = phone()
+        XCTAssertEqual(v.rect.width, 390, accuracy: 0.01)
+        XCTAssertEqual(v.rect.midY, 400, accuracy: 0.01)
+        XCTAssertEqual(v.normalized(CGPoint(x: 195, y: 400)).x, 0.5, accuracy: 1e-6)
+        XCTAssertEqual(v.normalized(CGPoint(x: 0, y: 0)).y, 0, "beside the picture: its edge")
+    }
+
+    func testZoomKeepsThePointUnderTheFingers() {
+        var v = phone()
+        v.toggleZoom(at: CGPoint(x: 195, y: 400))
+        XCTAssertEqual(v.zoom, v.startZoom, accuracy: 0.001)
+        let at = CGPoint(x: 150, y: 380), n = v.normalized(at)
+        v.zoom(by: 1.3, at: at)
+        XCTAssertEqual(v.point(n).x, at.x, accuracy: 0.01)
+        XCTAssertEqual(v.point(n).y, at.y, accuracy: 0.01)
+        v.zoom(by: 100, at: at)
+        XCTAssertEqual(v.zoom, v.maxZoom)
+        v.zoom(by: 0.0001, at: at)
+        XCTAssertFalse(v.isZoomed)
+        XCTAssertEqual(v.rect.midX, 195, accuracy: 0.01)
+    }
+
+    func testNoGapAtTheEdge() {
+        var v = phone()
+        v.setZoom(4, at: CGPoint(x: 195, y: 400))
+        XCTAssertTrue(v.pan(dx: 10_000, dy: 0))
+        XCTAssertEqual(v.rect.minX, 0, accuracy: 0.01)
+        XCTAssertFalse(v.pan(dx: 10, dy: 0))
+        v.pan(dx: -10_000, dy: 0)
+        XCTAssertEqual(v.rect.maxX, 390, accuracy: 0.01)
+    }
+
+    func testFollowsThePointer() {
+        var v = phone()
+        v.setZoom(4, at: CGPoint(x: 195, y: 400))
+        v.reveal(CGPoint(x: 0.95, y: 0.5))
+        XCTAssertTrue(v.bounds.contains(v.point(CGPoint(x: 0.95, y: 0.5))))
+    }
+
+    func testPointer() {
+        var p = RemotePointer()
+        let r = CGRect(x: 0, y: 0, width: 400, height: 200)
+        p.move(dx: 4, dy: 0, seconds: 0.1, in: r)
+        XCTAssertEqual(p.position.x, 0.51, accuracy: 1e-6, "a slow finger moves it as far as itself")
+        p.move(dx: 40, dy: 0, seconds: 0.02, in: r)
+        XCTAssertEqual(p.position.x, 0.81, accuracy: 1e-6, "a fast one three times as far")
+        p.move(dx: 4000, dy: -4000, seconds: 0.02, in: r)
+        XCTAssertEqual(p.position, CGPoint(x: 1, y: 0))
+    }
+}
+
+final class KeyTests: XCTestCase {
+    func testLatch() {
+        var l = ModifierLatch()
+        XCTAssertEqual(l.tap(.control), [KeyStroke(0xE0, true)])
+        XCTAssertEqual(l.used(), [KeyStroke(0xE0, false)])
+        _ = l.tap(.shift)
+        XCTAssertEqual(l.tap(.shift), [])
+        XCTAssertEqual(l[.shift], .locked)
+        XCTAssertEqual(l.used(), [])
+        XCTAssertEqual(l.tap(.shift), [KeyStroke(0xE1, false)])
+        _ = l.tap(.option); _ = l.tap(.command)
+        XCTAssertEqual(l.releaseAll(), [KeyStroke(0xE2, false), KeyStroke(0xE3, false)])
+        XCTAssertFalse(l.isActive)
+    }
+
+    func testTypedText() {
+        XCTAssertEqual(TypedText.strokes(for: "a"), [KeyStroke(0x04, true), KeyStroke(0x04, false)])
+        XCTAssertEqual(TypedText.strokes(for: "?"), [KeyStroke(0xE1, true), KeyStroke(0x38, true), KeyStroke(0x38, false), KeyStroke(0xE1, false)])
+        XCTAssertEqual(TypedText.strokes(for: "0")?.first?.usage, 0x27)
+        XCTAssertEqual(TypedText.strokes(for: "\u{2019}")?.first?.usage, 0x34)
+        XCTAssertNil(TypedText.strokes(for: "ß"))
+        XCTAssertEqual(SessionControls(mode: .direct).type("aé字b"), ["é", "字"])
+        // Every printable ASCII character has a key.
+        for b in UInt8(0x20)...0x7E { XCTAssertNotNil(TypedText.strokes(for: Character(UnicodeScalar(b))), "\(b)") }
+    }
+
+    func testTextForAHostThatTakesIt() {
+        let c = SessionControls(mode: .direct)
+        var sent: [LinkInput] = []
+        c.send = { sent.append($0) }
+        c.takesText = true
+        XCTAssertEqual(c.type("Grüße 字\n👩‍💻"), [])
+        XCTAssertEqual(sent, [.text("Grüße 字"), .key(0x28, down: true), .key(0x28, down: false), .text("👩‍💻")])
+        // Ctrl+C is keys, and Ctrl+ß is nothing.
+        sent = []
+        c.tapModifier(.control)
+        XCTAssertEqual(c.type("ß"), ["ß"])
+        XCTAssertEqual(c.type("c"), [])
+        XCTAssertEqual(sent, [.key(0xE0, down: true), .key(0x06, down: true), .key(0x06, down: false), .key(0xE0, down: false)])
+        // Shift goes with the next letter, then it is up again.
+        sent = []
+        c.tapModifier(.shift)
+        XCTAssertEqual(c.type("ab"), [])
+        XCTAssertEqual(sent, [.key(0xE1, down: true), .key(0x04, down: true), .key(0x04, down: false), .key(0xE1, down: false), .text("b")])
+    }
+
+    func testInputTextIsOnlyText() {
+        let long = String(repeating: "👩‍👩‍👧‍👦字", count: 40)
+        let pieces = InputText.pieces("a\n" + long + "\u{F700}")
+        XCTAssertEqual(pieces.map(\.string).joined(), "a" + long)
+        XCTAssertTrue(pieces.allSatisfy { $0.string.utf8.count <= 256 && !$0.string.hasPrefix("\u{200D}") })
+        for bad in ["", "a\n", "\t", "\u{1B}", "\u{85}", "\u{2028}", "\u{F700}", String(repeating: "a", count: 257)] { XCTAssertNil(InputText(bad)) }
+        for raw in [[0xC3], [0xFF], [0xED, 0xA0, 0x80], [0xC0, 0x80]] as [[UInt8]] {
+            XCTAssertThrowsError(try ClientMessage.decode(Data([0x19, 2, UInt8(raw.count), 0] + raw)))
+        }
+        let m = ClientMessage.keyExtra(.text(InputText("ßé字👩‍💻")!))
+        XCTAssertEqual(m.encoded, Data(hex: "19021200c39fc3a9e5ad97f09f91a9e2808df09f92bb"))
+        XCTAssertEqual(try ClientMessage.decode(m.encoded).encoded, m.encoded)
+        var said = "\(ClientMessage.keyExtra(.text(InputText("secret")!)))"
+        dump(ClientMessage.keyExtra(.text(InputText("secret")!)), to: &said)
+        XCTAssertFalse(said.contains("secret"), said)
+        XCTAssertEqual(TextInput.events("ab👩‍👩‍👧‍👦👩‍👩‍👧‍👦字").map { String(decoding: $0, as: UTF16.self) }, ["ab👩‍👩‍👧‍👦", "👩‍👩‍👧‍👦字"])
+        let huge = "e" + String(repeating: "\u{301}", count: 50)
+        XCTAssertTrue(TextInput.events(huge).allSatisfy { $0.count <= 20 } && TextInput.events(huge).flatMap { $0 } == Array(huge.utf16))
+    }
+
+    func testHardwareKeyKeepsItsMapping() {
+        let c = SessionControls(mode: .direct)
+        var sent: [LinkInput] = []
+        c.send = { sent.append($0) }
+        c.host = .windows
+        c.hardwareKey(0xE3, down: true)
+        c.host = .mac
+        c.hardwareKey(0xE3, down: false)
+        XCTAssertEqual(sent, [.key(0xE0, down: true), .key(0xE0, down: false)])
+    }
+
+    func testHeldHardwareKeyRepeats() {
+        let c = SessionControls(mode: .direct)
+        var sent: [LinkInput] = []
+        c.send = { sent.append($0) }
+        c.hardwareKey(0x04, down: true, 1)
+        XCTAssertTrue(c.needsFrames)
+        c.frame(1.3)
+        XCTAssertEqual(sent.count, 1)
+        c.frame(1.41)
+        c.frame(1.42)
+        c.frame(1.46)
+        XCTAssertEqual(sent, Array(repeating: .key(0x04, down: true), count: 3))
+        c.hardwareKey(0x04, down: false, 1.47)
+        XCTAssertFalse(c.needsFrames)
+        c.hardwareKey(0xE1, down: true, 2)
+        XCTAssertFalse(c.needsFrames, "Shift doesn't repeat")
+        c.hardwareKey(0x05, down: true, 2)
+        c.releaseAll()
+        XCTAssertFalse(c.needsFrames)
+    }
+
+    func testLatchedKeyAppliesToAClick() {
+        let c = SessionControls(mode: .direct)
+        c.setBounds(CGRect(x: 0, y: 0, width: 100, height: 100))
+        var sent: [LinkInput] = []
+        c.send = { sent.append($0) }
+        c.tapModifier(.shift)
+        c.began([.init(id: 1, point: CGPoint(x: 50, y: 50))], 0)
+        c.ended([1], 0.1)
+        XCTAssertEqual(sent, [.key(0xE1, down: true), .move(x: 0.5, y: 0.5), .button(0, down: true), .button(0, down: false), .key(0xE1, down: false)])
+    }
+
+    func testMouseButtons() {
+        let c = MouseButtons.changes(from: 0b1, to: 0b10)
+        XCTAssertEqual(c.map(\.button), [0, 1])
+        XCTAssertEqual(c.map(\.down), [false, true])
+    }
+
+    func testShortcutsReleaseAll() {
+        for h in HostType.allCases {
+            for s in KeyNames.shortcuts(h) {
+                var down = Set<UInt16>()
+                for k in s.strokes { if k.down { down.insert(k.usage) } else { XCTAssertNotNil(down.remove(k.usage)) } }
+                XCTAssertTrue(down.isEmpty, s.title)
+            }
+            XCTAssertEqual(Set(KeyNames.shortcuts(h).map(\.id)).count, KeyNames.shortcuts(h).count)
+        }
+    }
+}
+
+final class PictureSizeTests: XCTestCase {
+    func testStartsWithTwoThirds() {
+        let p = PictureSize(pixels: CGSize(width: 1179, height: 2556))
+        XCTAssertTrue(p.request == (1704, 786))
+    }
+
+    func testDisplayMadeForThisDevice() {
+        var p = PictureSize(pixels: CGSize(width: 1179, height: 2556))
+        p.setDisplay(pixelWidth: 1704, now: 0)
+        p.setZoom(4, now: 1)
+        XCTAssertTrue(p.request == (1704, 786), "it must not grow by itself")
+    }
+
+    func testMorePixelsWithTheZoomAndBack() {
+        var p = PictureSize(pixels: CGSize(width: 1179, height: 2556))
+        p.setDisplay(pixelWidth: 3840, now: 0)
+        XCTAssertTrue(p.request == (2556, 1178), "\(p.request)")
+        p.setZoom(2, now: 1)
+        XCTAssertEqual(p.request.w, 3840)
+        p.setZoom(1, now: 2)
+        XCTAssertEqual(p.request.w, 3840)
+        p.tick(11)
+        XCTAssertEqual(p.request.w, 3840)
+        p.tick(12.1)
+        XCTAssertEqual(p.request.w, 2556)
+        p.setDisplay(pixelWidth: 1920, now: 13)
+        XCTAssertEqual(p.request.w, 1920, "never more than the display has")
+    }
+}
+
+final class ComputerTests: XCTestCase {
+    private func store() -> ComputerStore {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("glide-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return ComputerStore(directory: folder)
+    }
+
+    func testDraft() throws {
+        XCTAssertEqual(ComputerDraft(address: "studio.local", system: .mac).target?.display, "studio.local:7420")
+        XCTAssertEqual(ComputerDraft(address: "10.0.0.5", system: .linux).target?.port, 7422)
+        XCTAssertEqual(ComputerDraft(address: "10.0.0.5:9", system: .linux).target?.port, 9)
+        for bad in ["", "  ", "a b", "http://x", "x:0", "x:99999"] { XCTAssertNil(ComputerDraft(address: bad).target, bad) }
+        let c = try XCTUnwrap(ComputerDraft(name: " ", address: "box", system: .linux).saved())
+        XCTAssertEqual(c.name, "box")
+        XCTAssertEqual(c.target?.port, 7422)
+        XCTAssertEqual(ComputerDraft(c).system, .linux)
+    }
+
+    func testRemovingForgetsTheKeyUnlessAnotherEntryHasIt() throws {
+        let s = store()
+        let a = try XCTUnwrap(ComputerDraft(name: "A", address: "box").saved()), b = try XCTUnwrap(ComputerDraft(name: "B", address: "box").saved())
+        XCTAssertNil(s.save(a)); XCTAssertNil(s.save(b))
+        let t = try XCTUnwrap(a.target)
+        XCTAssertNil(s.update { $0.pin(t, key: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation, name: "Box", at: Date()) })
+        XCTAssertNil(s.remove(id: a.id))
+        XCTAssertNotNil(try s.load().pinnedKey(for: t))
+        XCTAssertNil(s.remove(id: b.id))
+        XCTAssertNil(try s.load().pinnedKey(for: t))
+        XCTAssertTrue(try s.load().connections.isEmpty)
+    }
+
+    func testAddingTwiceKeepsOneEntryAndItsKey() throws {
+        let s = store()
+        let first = try s.add(XCTUnwrap(ComputerDraft(name: "Studio", address: "box", system: .mac).saved())).get(), t = try XCTUnwrap(first.target)
+        XCTAssertNil(s.update { $0.pin(t, key: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation, name: "Box", at: Date()) })
+        let again = try s.add(XCTUnwrap(ComputerDraft(address: "BOX", system: .mac).saved())).get()
+        XCTAssertEqual(again.id, first.id)
+        XCTAssertEqual(again.name, "Studio", "no name was typed, so the old one stays")
+        XCTAssertEqual(try s.add(XCTUnwrap(ComputerDraft(name: "Desk", address: "box:7420", system: .mac).saved())).get().name, "Desk")
+        XCTAssertEqual(try s.load().connections.count, 1)
+        XCTAssertNotNil(try s.load().pinnedKey(for: t))
+        _ = try s.add(XCTUnwrap(ComputerDraft(address: "box:7421", system: .windows).saved())).get()
+        XCTAssertEqual(try s.load().connections.count, 2, "another port is another computer")
+    }
+
+    func testAnAnnouncementNeverChangesASavedComputer() throws {
+        let s = store()
+        let mine = try s.add(XCTUnwrap(ComputerDraft(name: "Studio", address: "box.local", system: .mac).saved())).get(), before = try s.load().connections
+        var n = NearbyList()
+        n.add(name: "Bank PC", host: "BOX.local.", port: 7420)
+        var d = n.found[0].draft(.windows)
+        d.system = .linux
+        XCTAssertEqual(try s.add(XCTUnwrap(d.saved()), announced: true).get(), mine, "it connects with the saved entry")
+        XCTAssertEqual(try s.load().connections, before)
+        n.add(name: "New", host: "new.local.", port: 7420)
+        XCTAssertEqual(try s.add(XCTUnwrap(n.found[1].draft(.mac).saved()), announced: true).get().name, "New")
+        XCTAssertEqual(try s.load().connections.count, 2)
+    }
+
+    func testNearby() throws {
+        var n = NearbyList()
+        n.add(name: "Studio Mac", host: "studio.local.", port: 7420)
+        n.add(name: "Box", host: "box.local.", port: 7422)
+        n.add(name: "Odd", host: "odd.local.", port: 9000)
+        XCTAssertEqual(n.found.map(\.system), [.mac, .linux, nil])
+        let d = n.found[0].draft(.windows)
+        XCTAssertEqual(d, ComputerDraft(name: "Studio Mac", address: "studio.local:7420", system: .mac))
+        XCTAssertEqual(d.target?.display, "studio.local:7420")
+        XCTAssertEqual(n.found[2].draft(.linux).system, .linux)
+        n.add(name: "Box", host: "box-2.local.", port: 7422)
+        XCTAssertEqual(n.found.count, 3, "announced again, not twice")
+        XCTAssertEqual(n.found[1].host, "box-2.local")
+        n.remove(name: "Box")
+        XCTAssertEqual(n.found.map(\.id), ["Studio Mac", "Odd"])
+        // Anybody in the network can announce anything.
+        n = NearbyList()
+        for (h, p) in [(nil, 7420), ("", 7420), (".", 7420), ("a b", 7420), ("http://x", 7420), ("x", 0), ("x", -1), ("x", 70000)] { n.add(name: "x", host: h, port: p) }
+        XCTAssertTrue(n.found.isEmpty, "\(n.found)")
+        n.add(name: "\u{1b}[2J\n\u{202e}", host: "x.local", port: 7420)
+        XCTAssertEqual(n.found.first?.name.contains(where: \.isNewline), false)
+        XCTAssertEqual(n.found.first?.name.unicodeScalars.contains { $0.value < 32 || $0.value == 0x202E }, false)
+        XCTAssertFalse(n.found[0].name.isEmpty)
+        for i in 0..<100 { n.add(name: String(repeating: "n", count: 200) + "\(i)", host: "x\(i).local", port: 7420) }
+        XCTAssertEqual(n.found.count, NearbyList.most)
+        XCTAssertTrue(n.found.allSatisfy { $0.name.count <= 64 })
+    }
+
+    func testNetworkWatch() {
+        var w = NetworkWatch()
+        XCTAssertEqual(w.step(online: true, ways: ["wifi"]), .none, "the first report")
+        XCTAssertEqual(w.step(online: true, ways: ["wifi"]), .none)
+        XCTAssertEqual(w.step(online: true, ways: ["cellular"]), .usable)
+        XCTAssertEqual(w.step(online: false, ways: []), .lost)
+        XCTAssertEqual(w.step(online: false, ways: []), .none)
+        XCTAssertEqual(w.step(online: true, ways: ["wifi"]), .usable)
+        w = NetworkWatch()
+        XCTAssertEqual(w.step(online: false, ways: []), .lost)
+    }
+
+    func testDisplayMap() throws {
+        func d(_ id: UInt32, _ x: Int32, _ y: Int32, _ w: UInt16, _ h: UInt16) -> DisplayDescriptor { DisplayDescriptor(id: id, x: x, y: y, width: w, height: h, pixelWidth: w, pixelHeight: h, name: "") }
+        let size = CGSize(width: 320, height: 120)
+        let two = try XCTUnwrap(DisplayMap.places([d(1, -1920, 0, 1920, 1080), d(2, 0, 0, 1920, 1080)], in: size))
+        XCTAssertEqual(two[0].maxX, two[1].minX, accuracy: 0.01)
+        XCTAssertEqual(two[0].minX, 320 - two[1].maxX, accuracy: 0.01, "in the middle")
+        XCTAssertEqual(two[0].width / two[0].height, 16 / 9, accuracy: 0.01)
+        let above = try XCTUnwrap(DisplayMap.places([d(1, 0, 0, 1920, 1080), d(2, 0, -1080, 1920, 1080)], in: size))
+        XCTAssertLessThan(above[1].minY, above[0].minY)
+        for r in two + above { XCTAssertTrue(CGRect(origin: .zero, size: size).insetBy(dx: -0.01, dy: -0.01).contains(r)) }
+        XCTAssertNil(DisplayMap.places([d(1, 0, 0, 1920, 1080)], in: size), "one")
+        XCTAssertNil(DisplayMap.places([d(1, 0, 0, 1920, 1080), d(2, 0, 0, 1920, 1080)], in: size), "the same picture twice")
+        XCTAssertNil(DisplayMap.places([d(1, 0, 0, 1920, 1080), d(2, 1920, 0, 0, 0)], in: size), "no size")
+        XCTAssertNil(DisplayMap.places((0..<9).map { d($0, Int32($0) * 1920, 0, 1920, 1080) }, in: size), "too small to touch")
+        XCTAssertNil(DisplayMap.places([d(1, .min, .min, .max, .max), d(2, .max, .max, .max, .max)], in: size), "far apart")
+        XCTAssertNil(DisplayMap.places([], in: size))
+    }
+
+    func testWords() {
+        let w = DeviceWords(device: "iPad")
+        for code in [AuthCode.unknownViewer, .pairingClosed, .declined, .timeout, .busy] {
+            XCTAssertFalse(w.fit(ViewerStatusText.authResult(code, host: "Box", type: .windows)).lowercased().contains("this mac"))
+        }
+        XCTAssertFalse(w.fit(ViewerStatusText.refused(status: GlideHandshake.statusRateLimited, version: 2, host: "Box")).contains("Mac"))
+        // A Linux computer shows no digits to compare.
+        XCTAssertFalse(w.pairing("Box", type: .linux).title.contains("same code"))
+        XCTAssertFalse(w.firstTime(.linux).contains("both"))
+        for t in [HostType.mac, .windows, .unknown] { XCTAssertEqual(w.pairing("Box", type: t).confirm, "Codes Match") }
+    }
+}
+
+final class GestureHelpTests: XCTestCase {
+    /// The help says what the fingers really do.
+    func testEveryLineIsTrue() {
+        func did(_ g: TouchGesture, _ mode: TouchMode) -> [TouchAction] {
+            var e = TouchEngine(mode: mode), out: [TouchAction] = []
+            func t(_ id: Int, _ x: CGFloat, _ y: CGFloat = 100) -> TouchEngine.Touch { .init(id: id, point: CGPoint(x: x, y: y)) }
+            let fingers: Int
+            switch g { case .twoTap, .twoMove, .pinch: fingers = 2; case .threeTap: fingers = 3; default: fingers = 1 }
+            out += e.began((1...fingers).map { t($0, CGFloat($0) * 100) }, 0)
+            var end = 0.1
+            if g == .hold || g == .holdAndMove { end = 0.6; out += e.tick(0.5) }
+            if g == .move || g == .twoMove || g == .holdAndMove { out += e.moved((1...fingers).map { t($0, CGFloat($0) * 100, 160) }, end) }
+            if g == .pinch { out += e.moved([t(1, 60), t(2, 240)], end) }
+            out += e.ended(Array(1...fingers), end + 0.1)
+            return out + e.tick(end + 2)
+        }
+        for mode in TouchMode.allCases {
+            for g in TouchGesture.allCases {
+                var left = false, right = false, moves = false, scrolls = false, zooms = false, keyboard = false
+                for a in did(g, mode) {
+                    switch a {
+                    case .button(0, down: true): left = true
+                    case .button(1, down: true): right = true
+                    case .moveBy: moves = true
+                    case .pointTo: if left { moves = true }  // direct touch: only counts with the button down
+                    case .scroll: scrolls = true
+                    case .zoom: zooms = true
+                    case .toggleKeyboard: keyboard = true
+                    default: break
+                    }
+                }
+                let all: [(Bool, TouchGesture.Meaning)] = [(left && !moves, .click), (left && moves, .drag), (right, .rightClick), (!left && moves, .movePointer),
+                                                      (scrolls, .scroll), (zooms, .zoom), (keyboard, .keyboard)]
+                let got = all.filter { $0.0 }.map { $0.1 }
+                XCTAssertEqual(got, [g.meaning(mode)], "\(g) \(mode)")
+            }
+        }
+    }
+}
+
+final class SilenceTests: XCTestCase {
+    func testOnlyTheOthersSilenceCounts() {
+        var c = SilenceClock()
+        c.start(100)
+        var t = 100.0
+        while t < 104 { t += 0.5; XCTAssertEqual(c.tick(t), t - 100, accuracy: 1e-9) }
+        // This app stood still for 20 s; then the answers are read.
+        t += 20
+        XCTAssertLessThan(c.tick(t), 5)
+        c.heard(t)
+        XCTAssertEqual(c.tick(t + 0.5), 0.5, accuracy: 1e-9)
+        // Nobody answers: noticed in time.
+        var quiet = 0.0
+        for i in 2...20 { quiet = c.tick(t + Double(i) * 0.5) }
+        XCTAssertEqual(quiet, 10, accuracy: 1e-9)
+    }
+}
+
+final class DisplayNameTests: XCTestCase {
+    func testTheSameNameTwice() {
+        func d(_ id: UInt32, _ name: String) -> DisplayDescriptor { .init(id: id, width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, name: name) }
+        let v = ViewerDisplays(streamed: 1, selected: 0, list: [d(1, "Built-in"), d(5, "DELL"), d(6, "DELL")])
+        XCTAssertEqual([1, 5, 6].map { v.shortName($0) }, ["Built-in", "DELL 1", "DELL 2"])
+        XCTAssertTrue(v.fullName(v.list[2]).hasPrefix("DELL 2 — 1920×1080"))
+    }
+}

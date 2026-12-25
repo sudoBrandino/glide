@@ -1,0 +1,151 @@
+name: iPhone and iPad
+
+# The app in ios/ (ios/README.md). Runs only when something it is made of changes, or by hand.
+# First the logic on Linux; only if that passes, one Mac: it builds the app and goes through it once on
+# an iPhone and an iPad simulator, and through the first steps on a small iPhone with the largest text,
+# against tools/mock_host.py. The pictures are in the artifact.
+# On a pull request only the logic runs: GitHub has few Macs. Start the rest by hand when it is ready.
+# Nothing is signed or uploaded to Apple.
+on:
+  push:
+    branches: [wip/ios]
+    paths:
+      - "ios/**"
+      - "!ios/**.md"
+      - "mac/Sources/GlideCore/**"
+      - "mac/Sources/glide-host/Viewer/Decoder.swift"
+      - "mac/Sources/glide-host/Viewer/SoundPlayer.swift"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    paths:
+      - "ios/**"
+      - "!ios/**.md"
+      - "mac/Sources/GlideCore/**"
+      - "tools/mock_host.py"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  logic:
+    name: Logic (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: swift --version
+      - run: swift test --parallel
+        working-directory: ios/Kit
+
+  app:
+    name: App (simulators)
+    needs: logic
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      OUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Choose the simulators
+        run: |
+          mkdir -p "$OUT/shots"
+          xcodebuild -version
+          # The newest iOS that is installed; a normal iPhone and the large iPad.
+          xcrun simctl list devices available --json | python3 -c '
+          import json, re, sys
+          d = json.load(sys.stdin)["devices"]
+          os = [(tuple(map(int, re.findall(r"\d+", k.split("iOS-")[1]))), v) for k, v in d.items() if "iOS-" in k and v]
+          version, devices = max(os, key=lambda x: x[0])
+          def pick(*names):
+              for n in names:
+                  for x in devices:
+                      if re.fullmatch(n, x["name"]): return x
+          for key, x in (("IPHONE", pick(r"iPhone \d+ Pro", r"iPhone.*")), ("IPAD", pick(r"iPad Pro 13.*", r"iPad.*"))):
+              print(key + "=" + x["udid"]); print(version, x["name"], file=sys.stderr)
+          runtime = next(k for k, v in d.items() if v is devices)
+          print("RUNTIME=" + runtime)
+          ' >> "$GITHUB_ENV"
+          # The keyboard on the screen, also when a hardware one is there.
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+      - name: Start the iPhone
+        run: xcrun simctl boot "$IPHONE"
+      - name: Build
+        id: build
+        run: |
+          set -o pipefail
+          xcodebuild build-for-testing -project ios/Glide.xcodeproj -scheme Glide -derivedDataPath "$OUT/dd" \
+            -destination "id=$IPHONE" -IDEBuildingContinueBuildingAfterErrors=YES > "$OUT/build.log" 2>&1 || {
+              grep -E "error:" "$OUT/build.log" | sort -u | head -150; tail -5 "$OUT/build.log"; exit 1; }
+          grep -E "warning:" "$OUT/build.log" | sort -u | head -40 || true
+      - name: Mock hosts
+        run: |
+          python3 -m venv "$OUT/venv"
+          "$OUT/venv/bin/pip" -q install --only-binary=:all: --require-hashes -r tools/requirements.txt
+          # 7420 is a Mac's own port: a computer that is found there connects with one tap.
+          for p in 7520 7420 7522; do
+            "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port $p --name "Studio Mac" --host-type mac \
+              --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 3 --lock-on-key \
+              --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
+          done
+          # A Linux desktop that asks somebody there first, and takes no typed text.
+          for p in 7530 7531; do
+            "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port $p --name "Linux PC" --host-type linux \
+              --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 1 --no-text \
+              --first-picture-after 15 --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
+          done
+          # Announced like a computer that waits to be paired.
+          dns-sd -P "Studio Mac" _glide._tcp local 7420 studio-mac.local 127.0.0.1 > "$OUT/announce.log" 2>&1 &
+          sleep 3; tail -n 3 "$OUT"/host-*.log
+      - name: iPhone
+        env:
+          TEST_RUNNER_HOST: 127.0.0.1:7520
+          TEST_RUNNER_ASKS: 127.0.0.1:7530
+          TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
+        run: ios/walk.sh "$IPHONE" iphone
+      - name: iPad
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && env.IPAD != '' }}
+        env:
+          TEST_RUNNER_HOST: 127.0.0.1:7420
+          TEST_RUNNER_ASKS: 127.0.0.1:7531
+          TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
+        run: |
+          xcrun simctl shutdown "$IPHONE" || true
+          ios/walk.sh "$IPAD" ipad
+      - name: Small iPhone, largest text
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          TEST_RUNNER_HOST: 127.0.0.1:7522
+          TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
+        run: |
+          if [ -n "$IPAD" ]; then xcrun simctl shutdown "$IPAD" || true; fi
+          small=$(xcrun simctl create Small "iPhone SE (3rd generation)" "$RUNTIME")
+          xcrun simctl boot "$small"
+          ios/walk.sh "$small" small testLargestText
+      - name: What arrived at the other computer
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          for f in "$OUT"/host-*.log; do echo "== $f"; grep -vE "MouseMove|Ping" "$f" | tail -n 60; done
+          # The taps and keys of the walk really arrived.
+          for f in "$OUT"/host-7[45]20.log; do for m in "MouseButton L down" "MouseButton R down" "Key usage=0x29 down" "Text 'g'"; do grep -qF "$m" "$f" || { echo "missing in $f: $m"; bad=1; }; done; done
+          # ⌘N, ⌘W and ⌘, of the iPad's keyboard: each arrived once, and not in this app.
+          for k in 0x11 0x1A 0x36; do n=$(grep -cF "Key usage=$k down" "$OUT/host-7420.log" || true); echo "key $k: $n"; [ "$n" = 1 ] || bad=1; done
+          [ -z "${bad:-}" ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: ios-walk
+          retention-days: 14
+          path: |
+            out/shots
+            out/*.log

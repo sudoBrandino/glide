@@ -1,0 +1,269 @@
+import CryptoKit
+import GlideCore
+import XCTest
+@testable import GlideKit
+
+final class PairingTests: XCTestCase {
+    func testPairsAndShowsAPicture() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        let c = Client(host)
+        XCTAssertTrue(until(10) { c.state.pairing != nil }, host.log)
+        let code = try XCTUnwrap(c.state.pairing?.code)
+        XCTAssertTrue(host.log.contains("code \(code)"), "both sides show the same code")
+        XCTAssertEqual(c.frames, 0, "nothing is decoded before the pairing")
+        XCTAssertNil(try c.store.load().pinnedKey(for: c.target), "nothing is pinned before the user agreed")
+        c.link.confirmPairing(true)
+        XCTAssertTrue(until(10) { c.state.phase == .streaming && c.frames > 5 }, host.log)
+        XCTAssertEqual(c.state.hostName, "Test host")
+        XCTAssertTrue(until(5) { c.state.host == .mac && c.state.displays != nil && c.state.soundOffered })
+        XCTAssertFalse(c.state.overlay.card.isVisible)
+        XCTAssertNotNil(try c.store.load().pinnedKey(for: c.target))
+        XCTAssertTrue(until(2) { c.cursors.contains { if case .shape = $0 { return true }; return false } })
+        // 1179x2556 upright: landscape, two thirds; a 5120 pixel wide display then gets all pixels.
+        XCTAssertTrue(host.log.contains("view=1704x786"), host.log)
+    }
+
+    func testDeclinedHere() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        let c = Client(host)
+        XCTAssertTrue(until(10) { c.state.pairing != nil })
+        c.link.confirmPairing(false)
+        XCTAssertTrue(until(5) { c.state.phase == .stopped })
+        XCTAssertEqual(c.state.overlay.card.detail, "Pairing cancelled on this iPhone.")
+        XCTAssertNil(try c.store.load().pinnedKey(for: c.target))
+        XCTAssertTrue(until(5) { host.log.contains("the viewer declined the code") })
+        XCTAssertEqual(c.frames, 0)
+    }
+
+    func testDeclinedThere() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "no"])
+        let c = Client(host)
+        XCTAssertTrue(until(10) { c.state.pairing != nil })
+        c.link.confirmPairing(true)
+        XCTAssertTrue(until(5) { c.state.phase == .stopped }, "\(c.state)")
+        XCTAssertNil(try c.store.load().pinnedKey(for: c.target))
+    }
+
+    func testPairingClosed() throws {
+        let host = try MockHost()
+        let c = Client(host)
+        XCTAssertTrue(until(10) { if case .retrying = c.state.overlay.card { return true }; return false })
+        XCTAssertTrue(c.state.overlay.card.detail.contains("isn't accepting pairing"), c.state.overlay.card.detail)
+        XCTAssertNil(c.state.pairing)
+    }
+
+    func testChangedKeyStops() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        let me = Curve25519.KeyAgreement.PrivateKey()
+        let first = Client(host, identity: me)
+        XCTAssertTrue(first.pair())
+        first.link.close()
+        host.stop()
+        try FileManager.default.removeItem(at: host.folder.appendingPathComponent("key"))
+        try host.run()
+        let c = Client(host, identity: me, store: first.store)
+        XCTAssertTrue(until(10) { c.state.phase == .stopped }, host.log)
+        XCTAssertTrue(c.state.keyChanged)
+        XCTAssertNil(c.state.pairing, "it never offers to pair with the other key by itself")
+        XCTAssertNotNil(try c.store.load().pinnedKey(for: c.target), "the old key stays until the user says so")
+        c.link.pairAnew()
+        XCTAssertTrue(c.pair(), host.log)
+        XCTAssertFalse(c.state.keyChanged)
+    }
+
+    func testForgottenThereStillNeedsTheSameKey() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        let me = Curve25519.KeyAgreement.PrivateKey()
+        let first = Client(host, identity: me)
+        XCTAssertTrue(first.pair())
+        first.link.close()
+        host.stop()
+        try FileManager.default.removeItem(at: host.folder.appendingPathComponent("paired.json"))
+        try host.run()
+        let c = Client(host, identity: me, store: first.store)
+        XCTAssertTrue(c.pair(), host.log)
+    }
+}
+
+final class SessionTests: XCTestCase {
+    private func session(_ options: [String] = []) throws -> (MockHost, Client) {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"] + options)
+        let c = Client(host)
+        XCTAssertTrue(c.pair(), host.log)
+        XCTAssertTrue(until(5) { c.state.caps.contains(.scroll) && c.state.displays != nil && c.state.clipboard }, "\(c.state)")
+        return (host, c)
+    }
+
+    func testInputArrives() throws {
+        let (host, c) = try session()
+        let ui = SessionControls(mode: .direct)
+        ui.host = .mac
+        ui.send = { c.link.send($0) }
+        ui.setContent(CGSize(width: 1920, height: 1080))
+        ui.setBounds(CGRect(x: 0, y: 0, width: 960, height: 540))
+        ui.began([.init(id: 1, point: CGPoint(x: 480, y: 135))], 10)
+        ui.ended([1], 10.05)
+        XCTAssertEqual(ui.type("A"), [])
+        ui.wheel(dx: 0, dy: 48, precise: true)
+        XCTAssertTrue(until(5) { host.log.contains("Scroll precise") }, host.log)
+        for want in ["MouseMove x=0.5000 y=0.2500", "MouseButton L down", "MouseButton L up", "Key usage=0xE1 down", "Key usage=0x04 down",
+                     "Key usage=0x04 up", "Key usage=0xE1 up", "Scroll precise dx=+0.000 dy=+1.000"] {
+            XCTAssertTrue(host.log.contains(want), want)
+        }
+        XCTAssertTrue(c.state.caps.contains(.text))
+        ui.takesText = true
+        XCTAssertEqual(ui.type("ßé字👩‍💻"), [])
+        XCTAssertTrue(until(5) { host.log.contains("Text 'ßé字👩\\u200d💻'") }, host.log)
+    }
+
+    func testPasteAndCopy() throws {
+        let (host, c) = try session(["--clip-on-copy", "from there"])
+        XCTAssertFalse(host.log.contains("ClipboardSwitch"))
+        c.link.paste("one\r\ntwo ß 字")
+        XCTAssertTrue(until(5) { host.log.contains("ClipboardSwitch off") }, host.log)
+        let log = host.log
+        let on = try XCTUnwrap(log.range(of: "ClipboardSwitch on")), text = try XCTUnwrap(log.range(of: #"'one\ntwo ß 字'"#)),
+            v = try XCTUnwrap(log.range(of: "Key usage=0x19 down")), off = try XCTUnwrap(log.range(of: "ClipboardSwitch off"))
+        XCTAssertTrue(on.lowerBound < text.lowerBound && text.lowerBound < v.lowerBound && v.lowerBound < off.lowerBound, log)
+        XCTAssertTrue(log.contains("Key usage=0xE3 down"), "Command for a Mac")
+        XCTAssertFalse(log.contains("WARNING"))
+
+        let got = expectation(description: "copied")
+        c.link.copy { text, isPrivate in
+            XCTAssertEqual(text, "from there")
+            XCTAssertFalse(isPrivate)
+            got.fulfill()
+        }
+        wait(for: [got], timeout: 5)
+    }
+
+    func testCopyGivesUp() throws {
+        let (_, c) = try session()
+        let got = expectation(description: "gave up")
+        c.link.copy { text, _ in XCTAssertNil(text); got.fulfill() }
+        wait(for: [got], timeout: 5)
+    }
+
+    /// A decoder that starts slowly doesn't hold up the connection: keys go on, and it isn't given up.
+    func testSlowDecoder() throws {
+        let (host, c) = try session()
+        defer { withExtendedLifetime(host) {} }
+        let before = c.phases.count, frames = c.frames
+        c.stall(7)
+        XCTAssertTrue(until(2) { c.frames > frames })
+        c.link.send(.key(0x04, down: true))
+        XCTAssertTrue(until(1) { host.log.contains("Key usage=0x04 down") }, "a key arrives meanwhile")
+        XCTAssertFalse(until(8) { c.state.phase != .streaming }, "\(c.state.overlay.card)")
+        XCTAssertEqual(c.phases.count, before)
+        let then = c.frames
+        XCTAssertTrue(until(3) { c.frames > then + 5 }, "the picture goes on")
+    }
+
+    /// A Linux desktop that asks somebody there first. Several displays: the chosen one, as before §13.
+    func testWaitsUntilSomebodyThereAllowsIt() throws {
+        let (host, c) = try session(["--host-type", "linux", "--first-picture-after", "6"])
+        defer { withExtendedLifetime(host) {} }
+        XCTAssertTrue(until(5) { c.state.noPicture?.contains("allow this") == true }, "\(c.state)")
+        XCTAssertEqual(c.state.phase, .streaming)
+        XCTAssertEqual(c.frames, 0)
+        XCTAssertTrue(until(6) { c.frames > 5 && c.state.noPicture == nil })
+        XCTAssertFalse(c.phases.contains(.idle), "one connection all the time")
+        XCTAssertFalse(host.log.contains("every display at once"), "this app shows one display at a time")
+    }
+
+    /// The app itself stood still: the answers are there, only not read yet.
+    func testAPauseHereIsNotSilenceThere() throws {
+        let (host, c) = try session()
+        defer { withExtendedLifetime(host) {} }
+        let before = c.phases.count
+        c.link.queue.async { Thread.sleep(forTimeInterval: 7) }
+        XCTAssertFalse(until(9) { c.state.phase != .streaming }, "\(c.state.overlay.card)")
+        XCTAssertEqual(c.phases.count, before)
+        XCTAssertNil(c.state.silence)
+    }
+
+    func testReconnectsAfterTheHostWasGone() throws {
+        let (host, c) = try session()
+        host.stop()
+        XCTAssertTrue(until(5) { if case .retrying = c.state.overlay.card { return true }; return false })
+        XCTAssertTrue(c.state.overlay.dimsLastFrame)
+        XCTAssertEqual(c.state.overlay.card.title, "Reconnecting to Desk")
+        try host.run()
+        let before = c.frames
+        XCTAssertTrue(until(10) { c.state.phase == .streaming && c.frames > before }, host.log)
+    }
+
+    func testNetworkComesBack() throws {
+        let (host, c) = try session()
+        c.link.networkChanged(online: false)
+        host.stop()
+        XCTAssertTrue(until(20) { if case let .retrying(_, _, s) = c.state.overlay.card { return s >= 3 }; return false }, "waits longer and longer")
+        XCTAssertTrue(c.state.overlay.card.detail.contains("no connection"), c.state.overlay.card.detail)
+        try host.run()
+        c.link.networkChanged(online: true)
+        XCTAssertTrue(until(2) { c.state.phase == .streaming }, "at once, not after the countdown: \(host.log)")
+    }
+
+    func testLockedComputer() throws {
+        let (host, c) = try session(["--lock-on-key"])
+        XCTAssertFalse(c.state.unlocksHere || c.state.asksForPassword)
+        c.link.send(.key(0x14, down: true)); c.link.send(.key(0x14, down: false))
+        XCTAssertTrue(until(5) { c.state.unlocksHere }, host.log)
+        XCTAssertTrue(c.state.screenWords?.contains("Unlock it here") == true, "\(c.state.screenWords ?? "")")
+        XCTAssertTrue(c.state.asksForPassword)
+        XCTAssertFalse(c.state.overlay.card.isVisible, "the picture stays usable")
+        c.link.send(.key(0x28, down: true)); c.link.send(.key(0x28, down: false))
+        XCTAssertTrue(until(5) { !c.state.unlocksHere && c.state.screenWords == nil })
+        XCTAssertFalse(c.state.asksForPassword)
+    }
+
+    func testBackground() throws {
+        let (host, c) = try session()
+        c.link.enterBackground()
+        XCTAssertTrue(until(5) { host.log.contains("ReleaseAll") })
+        Thread.sleep(forTimeInterval: 0.1)
+        let still = c.frames
+        Thread.sleep(forTimeInterval: 0.4)
+        XCTAssertEqual(c.frames, still, "nothing is decoded in the background")
+        XCTAssertEqual(c.state.phase, .streaming, "but the connection stays for a while")
+        c.link.enterForeground()
+        XCTAssertTrue(until(5) { c.frames > still })
+        XCTAssertTrue(host.log.contains("RequestKeyframe"))
+
+        c.link.enterBackground()
+        let left = expectation(description: "left")
+        c.link.leaveNow { left.fulfill() }
+        wait(for: [left], timeout: 5)
+        XCTAssertEqual(c.state.phase, .paused)
+        XCTAssertTrue(until(5) { host.log.contains("session ended") })
+        c.link.enterForeground()
+        XCTAssertTrue(until(10) { c.state.phase == .streaming })
+    }
+
+    func testDisplays() throws {
+        let (host, c) = try session(["--displays", "3"])
+        let other = try XCTUnwrap(c.state.displays?.list.first { $0.id != c.state.displays?.streamed })
+        c.link.selectDisplay(other.id)
+        XCTAssertTrue(until(5) { c.state.displays?.streamed == other.id }, host.log)
+        XCTAssertTrue(until(2) { !c.notices.isEmpty })
+        // The next session goes back to it.
+        c.link.reconnect()
+        XCTAssertTrue(until(10) { c.state.phase == .streaming && c.state.displays?.streamed == other.id }, host.log)
+    }
+
+    func testAskForMorePixels() throws {
+        let (host, c) = try session()
+        c.link.setZoom(1.5)
+        XCTAssertTrue(until(3) { host.log.contains("ViewSize 3024x1394") }, host.log)  // all that its display has
+    }
+
+    /// The device was turned, or a monitor connected, between ClientHello and the answer: nothing may be sent then.
+    func testTheScreenChangesBeforeTheAnswer() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        let monitor = (w: 1920, h: 1080), asked = PictureSize.start(monitor)
+        let c = Client(host, onPhase: { link, phase in if phase == .authenticating { link.setScreen(CGSize(width: monitor.w, height: monitor.h)) } })
+        XCTAssertTrue(c.pair(), host.log)
+        XCTAssertTrue(until(3) { host.log.contains("ViewSize \(asked.w)x\(asked.h)") }, host.log)
+        XCTAssertTrue(host.log.contains("view=1704x786"), "ClientHello still had the old one")
+    }
+}

@@ -84,11 +84,11 @@ jobs:
               echo "::warning::no pull request base commit; running every job"
             else
               # Markdown other than CHANGELOG.md (which the version check
-              # reads), brand/, site/ and the issue and discussion forms are
-              # outside both areas. (Icons built from brand/ are committed
+              # reads), brand/, site/, the issue and discussion forms and ios/
+              # (ios.yml checks it) are outside both areas. (Icons built from brand/ are committed
               # under mac/, windows/ and packaging/, which are inside.)
               neither=(':!*.md' ':!brand/' ':!site/' ':!.github/ISSUE_TEMPLATE/' \
-                ':!.github/DISCUSSION_TEMPLATE/')
+                ':!.github/DISCUSSION_TEMPLATE/' ':!ios/' ':!.github/workflows/ios.yml')
               all="$(diff_rc)"
               changelog="$(diff_rc CHANGELOG.md)"
               not_windows="$(diff_rc . "${neither[@]}" ':!windows/' \

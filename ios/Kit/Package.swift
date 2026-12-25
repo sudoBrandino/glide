@@ -1,0 +1,40 @@
+// swift-tools-version:6.0
+import PackageDescription
+
+// The iPhone and iPad app's logic (docs/design/IOS.md) and the part of the Mac app's GlideCore that a viewer
+// needs: the same files, through the symbolic link Core/GlideCore. On Linux, for `swift test` only,
+// stand-ins replace the Apple modules that part imports (Linux/).
+let coreFiles = [
+    "AnnexB", "Bytes", "Channel", "Cloud/CloudText", "Cloud/CloudTypes", "Cloud/JSONValue", "ClipboardLogic", "ConfigFile", "Crypto", "DialPolicy", "DisplayModePolicy", "Displays", "FileNames",
+    "FindAgain", "HIDKeymap", "HostInputGate", "InputLogic", "LogText", "MediaRecovery", "Messages", "Noise", "Pads", "Pairing", "Power", "SecurityKeys", "SessionLog",
+    "SessionStats", "StreamLimits", "Streams", "Tailscale", "TouchPen", "UdpVideo", "UdpVideoReceiver", "UdpViewer", "USBDriverIndex", "USBIP", "USBRedirect", "Version", "VideoBacklog", "ViewSize",
+    "ViewerConfig", "ViewerDisplays", "ViewerInput", "ViewerLogic", "ViewerSessionOverlay", "ViewerShortcuts",
+].map { "GlideCore/\($0).swift" } + ["NoCloud.swift"]
+
+#if os(Linux)
+let dependencies: [Package.Dependency] = [.package(url: "https://github.com/apple/swift-crypto.git", exact: "4.5.2")]
+let standIns = ["CryptoKit", "Network", "DarwinStandIn", "CoreGraphics"]
+let core: [Target] = [
+    .target(name: "CryptoKit", dependencies: [.product(name: "Crypto", package: "swift-crypto")], path: "Linux/CryptoKit"),
+    .target(name: "Network", path: "Linux/Network"),
+    .target(name: "DarwinStandIn", path: "Linux/DarwinStandIn"),
+    .target(name: "CoreGraphics", path: "Linux/CoreGraphics"),
+    .target(name: "GlideCore", dependencies: standIns.map { .init(stringLiteral: $0) }, path: "Core", sources: coreFiles + ["Linux"],
+            swiftSettings: [.unsafeFlags(["-module-alias", "Darwin=DarwinStandIn", "-Xfrontend", "-import-module", "-Xfrontend", "Darwin"])]),
+]
+#else
+let dependencies: [Package.Dependency] = []
+let core: [Target] = [.target(name: "GlideCore", path: "Core", sources: coreFiles + ["Audio", "UdpSocket", "ViewerSound"].map { "GlideCore/\($0).swift" })]
+#endif
+
+let package = Package(
+    name: "GlideKit",
+    platforms: [.iOS(.v17), .macOS(.v14)],
+    products: [.library(name: "GlideKit", targets: ["GlideKit", "GlideCore"])],
+    dependencies: dependencies,
+    targets: core + [
+        .target(name: "GlideKit", dependencies: ["GlideCore"]),
+        .testTarget(name: "GlideKitTests", dependencies: ["GlideKit"]),
+    ],
+    swiftLanguageModes: [.v5]
+)

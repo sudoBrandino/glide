@@ -236,6 +236,7 @@ class Stream:
 
 CAP_CLIPBOARD = 1 << 8
 CAP_CLIPBOARD_PRIVACY = 1 << 16
+CAP_CLIPBOARD_SWITCH = 1 << 24
 CLIP_TEXT, CLIP_PNG, CLIP_PRIVACY = 1, 2, 3
 PRIVACY_CONCEALED, PRIVACY_CLEAR = 1, 2
 CLIPBOARD_MAX = 16 << 20
@@ -3674,6 +3675,7 @@ class Session:
         self.clip_seq = 0
         self.clip_privacy = False
         self.clipboard = False
+        self.clip_on = False  # §5 ClipboardSwitch
         self.audio_enabled = True
         self.audio_need_config = True
         self.files = False
@@ -3805,20 +3807,14 @@ class Session:
         return struct.pack("<HHBBBf", st.w, st.h, st.codec, st.chroma, 0, 2.0)
 
     def send_cursor(self):
-        # 24x24 synthetic arrow-ish cursor: white with black border, hotspot top-left.
+        # A white arrow with a black border in 24x24, hotspot at its tip.
         w = h = 24
-        px = bytearray()
-        for y in range(h):
-            for x in range(w):
-                inside = x <= y and x + y // 2 < 18 and y < 22
-                edge = inside and (x == 0 or x == y or x + y // 2 >= 17 or y == 21)
-                if edge:
-                    px += bytes([0, 0, 0, 255])
-                elif inside:
-                    px += bytes([255, 255, 255, 255])
-                else:
-                    px += bytes([0, 0, 0, 0])
-        self.send_msg(bytes([0x42]) + struct.pack("<IHHHH", 1, w, h, 0, 0) + bytes(px))
+        rows = ("X", "XX", "X.X", "X..X", "X...X", "X....X", "X.....X", "X......X", "X.......X", "X........X",
+                "X.........X", "X......XXXXX", "X...X..X", "X..XX..X", "X.X  X..X", "XX   X..X", "X     X..X",
+                "      X..X", "       XX")
+        colors = {"X": bytes([0, 0, 0, 255]), ".": bytes([255, 255, 255, 255]), " ": bytes(4)}
+        px = b"".join(colors[c] for y in range(h) for c in (rows[y] if y < len(rows) else "").ljust(w))
+        self.send_msg(bytes([0x42]) + struct.pack("<IHHHH", 1, w, h, 0, 0) + px)
         self.send_msg(bytes([0x41]) + struct.pack("<ffB", 0.5, 0.5, 1))
 
     def run(self):
@@ -3855,10 +3851,11 @@ class Session:
                 self.send_msg(bytes([0x04]) + self.config_body(sharp))  # SharpLayerConfig
                 log(f"{self.addr}: hybrid mode: base {os.path.basename(st.path)} + sharp IDRs from "
                     f"{os.path.basename(sharp.path)} ({len(self.sharp_idrs)} IDRs), period {self.args.hybrid_period} frames")
-            if caps & CAP_CLIPBOARD:
+            if caps & (CAP_CLIPBOARD | CAP_CLIPBOARD_SWITCH):
                 self.clipboard = True
+                self.clip_on = bool(caps & CAP_CLIPBOARD)
                 self.clip_privacy = bool(caps & CAP_CLIPBOARD_PRIVACY)
-                self.send_msg(clip_caps(7 if self.clip_privacy else 3))
+                self.send_msg(clip_caps((7 if self.clip_privacy else 3) | (8 if caps & CAP_CLIPBOARD_SWITCH else 0)))
                 log(f"{self.addr}: clipboard sync negotiated (sent ClipboardCaps{', privacy' if self.clip_privacy else ''})")
                 if self.args.clip_text is not None or self.args.clip_png or self.args.clip_clear:
                     threading.Thread(target=self.clip_push_loop, daemon=True).start()
@@ -4010,10 +4007,11 @@ class Session:
         period = 1.0 / self.args.fps
         idx, frame_id = 0, 0
         nxt = time.monotonic()
+        self.first_picture_at = nxt + getattr(self.args, "first_picture_after", 0)
         last_switch = time.monotonic()
         try:
             while self.alive:
-                if self.paused:  # §13 StreamClose(0)
+                if self.paused or time.monotonic() < self.first_picture_at:  # §13 StreamClose(0)
                     nxt = time.monotonic() + .02
                     self.wait_frame(nxt)
                     continue
@@ -4113,6 +4111,8 @@ class Session:
             enc.close()
 
     def send_clip(self, text=None, png=None, privacy=None):
+        if not self.clip_on:
+            return
         if privacy is not None and not self.clip_privacy:
             # §5: a private item is skipped for a peer without the privacy bit; no clear either.
             log(f"{self.addr}: not sending a {'clear' if privacy == PRIVACY_CLEAR else 'concealed item'}: the client didn't negotiate clipboard privacy (bit 16)")
@@ -4152,6 +4152,9 @@ class Session:
             return
         if not self.clipboard:
             log(f"{self.addr}: WARNING client sent Clipboard without negotiating caps bit 8")
+        elif not self.clip_on:
+            log(f"{self.addr}: WARNING Clipboard ignored: the client switched it off")
+            return
         parts = []
         if text is not None:
             parts.append(f"text {len(text.encode())} bytes {text[:60]!r}" + (" (CR present!)" if "\r" in text else ""))
@@ -4749,6 +4752,10 @@ class Session:
             elif t == 0x13:
                 (u,) = struct.unpack("<H", m[1:3])
                 log(f"{self.addr}: Key usage=0x{u:02X} {'down' if m[3] else 'up'}")
+                if u == 0x06 and m[3] and self.args.clip_on_copy:  # C, as in Cmd+C or Ctrl+C
+                    self.send_clip(text=self.args.clip_on_copy)
+                if self.args.lock_on_key and m[3] and u in (0x14, 0x28):  # Q locks, Enter unlocks
+                    self.send_msg(host_state(SCREEN_LOCK if u == 0x14 else SCREEN_DESKTOP, ACCESS_SHOWN | ACCESS_INPUT))
             elif t in (0x17, 0x18, 0x19):
                 try:
                     kind, f = input_decode(m)
@@ -4807,6 +4814,9 @@ class Session:
                 self.restart.set()
             elif t == 0x50:
                 self.on_clipboard(m)
+            elif t == 0x52 and m[1] <= 1:
+                self.clip_on = bool(m[1])
+                log(f"{self.addr}: ClipboardSwitch {'on' if self.clip_on else 'off'}")
             elif 0x70 <= t <= 0x7F:
                 self.on_file(m)
             elif t == 0x80:
@@ -4973,6 +4983,8 @@ def main():
     ap.add_argument("--switch-every", type=float, default=0, help="send a VideoConfig switching streams every N s")
     ap.add_argument("--hybrid-period", type=int, default=60,
                     help="hybrid mode (ClientHello mode 2): frames per cycle; a sharp 4:4:4 IDR at 2/3, rect-only base frames after")
+    ap.add_argument("--first-picture-after", type=float, default=0, metavar="SECS",
+                    help="no picture that long, like a desktop that asks somebody there first")
     ap.add_argument("--quiet-input", action="store_true")
     ap.add_argument("--no-audio", action="store_true", help="don't stream audio even if the client supports it")
     ap.add_argument("--audio-freq", type=float, default=440.0, help="test tone frequency (Hz), left channel")
@@ -4999,6 +5011,8 @@ def main():
     ap.add_argument("--clip-bounce", action="store_true", help="send every received clipboard back once (echo test)")
     ap.add_argument("--clip-concealed", action="store_true", help="mark pushed clipboard content concealed (needs client caps bit 16)")
     ap.add_argument("--clip-clear", action="store_true", help="push a clipboard clear instead of content (needs client caps bit 16)")
+    ap.add_argument("--clip-on-copy", metavar="TEXT", help="send this text when the C key is pressed while clipboard sync is on")
+    ap.add_argument("--lock-on-key", action="store_true", help="show a usable lock screen (§3.7) after the Q key, the desktop again after Enter")
     ap.add_argument("--clip-save", metavar="DIR", help="save received clipboard PNGs here")
     ap.add_argument("--selftest", action="store_true",
                     help="check codecs and vectors, run the impaired UDP loopback and exit")

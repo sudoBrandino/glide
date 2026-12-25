@@ -2,6 +2,7 @@
 .build/
 .swiftpm/
 *.xcodeproj
+!ios/Glide.xcodeproj
 xcuserdata/
 DerivedData/
 windows/target/
