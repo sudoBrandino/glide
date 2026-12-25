@@ -7,11 +7,12 @@ import Network
 extension ViewerFiles {
     /// The transfers of the connection `ch`. What is urgent goes first: a chunk is only sent while next to
     /// nothing else waits for the network.
-    static func over(_ ch: SecureChannel, peer: String, permissions: CloudPermissions? = nil, kept: KeptTransfers, onlyWanted: Bool = false) -> ViewerFiles {
+    static func over(_ ch: SecureChannel, peer: String, permissions: CloudPermissions? = nil, kept: KeptTransfers, onlyWanted: Bool = false, paste: FilePaste? = nil) -> ViewerFiles {
         let settings = HostFileConfig(HostConfig.load().files)  // this Mac's download folder and limits
         var backlog = LinkBacklog(targetUs: 50_000)
         var o = ViewerFiles.Options(downloadDir: settings.downloadDir, limits: settings.limits, peer: peer, permissions: permissions, kept: kept)
         o.onlyWanted = onlyWanted
+        o.paste = paste
         return ViewerFiles(o,
                            send: { [weak ch] m, onSent in
                                guard let ch else { onSent?(); return }

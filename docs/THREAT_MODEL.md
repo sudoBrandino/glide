@@ -95,6 +95,14 @@ security step.** Decline any pairing prompt you didn't start.
   Glide's under `$XDG_RUNTIME_DIR/glide`. The kernel lets only programs of the same user in, not even root. Any
   program of that user can read them while they are offered, as it could read the clipboard, and a clipboard
   manager that ignores the mark for secrets learns their names.
+- **Files offered on a Mac.** There, copied files of the other computer are paths in a read-only file system that Glide
+  serves over NFS on a Unix socket in a folder of the user's. It never listens on the network. Another account of the
+  Mac gets nothing from it. Root may look up names that it knows already, because macOS mounts it as root, but gets no
+  lists and no contents from Glide. What the user has just listed or read, macOS can show root from its own memory. If
+  Glide crashes, the file system goes within about a minute, and nobody answers for it any more. Any program of the user can read the files while they are offered, as it could read the
+  clipboard, and a clipboard manager that ignores the mark for promised files makes Glide fetch their names. If the
+  connection is lost, the names and sizes of what somebody pasted stay in memory for up to 2 minutes
+  (PROTOCOL.md §6.9), on both sides.
 - **What a clipboard history puts back.** What is copied on a locked computer isn't sent, also not after
   unlocking (PROTOCOL.md §5). If a clipboard manager there puts such an item on the clipboard again once
   the computer is unlocked, that is a new copy, and clipboard sync sends it.

@@ -99,6 +99,11 @@ public enum FileNames {
         return comps.map { sanitizeComponent(String(decoding: $0, as: UTF8.self)) }
     }
 
+    /// The parts of a safe path. By bytes: a Swift `Character` can be a `/` with an accent on it.
+    static func parts(_ path: String) -> [String] {
+        path.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
+    }
+
     /// Collision rename: ("a.txt", 2) -> "a (2).txt"; folders and dotfiles get the suffix at the end.
     public static func withSuffix(_ name: String, _ n: Int, isDir: Bool) -> String {
         if n <= 1 { return name }

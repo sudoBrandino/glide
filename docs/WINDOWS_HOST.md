@@ -71,7 +71,7 @@ lock screen.
 | Microphone of the viewer (§14) | no: needs a [driver](design/MICROPHONE.md) | yes, with a Linux computer |
 | Clipboard (§5): text and images, both ways | yes | yes |
 | File transfer (§6), both ways | yes | yes |
-| Files copied on the PC, pasted on the viewer (§6.7) | yes | not yet: they're fetched into the download folder |
+| Files copied on the PC, pasted on the viewer (§6.7) | yes | yes |
 | Files copied on the viewer, pasted on the PC (§6.8) | yes | yes |
 | Hybrid and sharp mode ([§3.1](PROTOCOL.md)): full-color sharp text | on NVIDIA cards that encode HEVC 4:4:4, with driver 531 or newer; otherwise fast mode | hybrid mode, where the Mac decodes HEVC 4:4:4 in hardware |
 | Power commands, waking the PC and hiding its screen (§12) | yes | yes |
@@ -436,7 +436,9 @@ Files and folders go both ways over the session's encrypted connection.
   Photos or a web page, can be dragged in the same way.
 - **Mac → PC, into any folder:** copy them in Finder (⌘C), click the session, and paste in the folder on the
   PC (⌘V or Ctrl+V in Explorer). See [Pasting Mac files on the PC](#pasting-mac-files-on-the-pc).
-- **PC → Mac:** copy them on the PC (Ctrl+C in Explorer), then press ⌃⌥⇧V in the session, or choose
+- **PC → Mac, into any folder:** copy them on the PC (Ctrl+C in Explorer), then paste them in Finder (⌘V), or in a
+  program that takes files. See [Pasting the PC's files on the Mac](#pasting-pc-files-on-the-mac).
+- **PC → Mac, into the download folder:** copy them on the PC, then press ⌃⌥⇧V in the session, or choose
   **Files → Get Files Copied on the PC**. They land in the folder chosen in Settings → Sharing,
   `~/Downloads/Glide` unless you change it. A notification shows them in Finder.
 - **The PC's files in a window,** also without its screen: right-click the PC in the list and choose **Show Files**, or
@@ -483,6 +485,26 @@ This needs Glide 0.9.7 or later on both computers. Pasting Mac files on the PC n
 
 A Windows PC or a Linux computer that controls this PC can paste its files here in the same way, by the same
 rules, with Glide 0.9.9 or later on it. There, Ctrl+Alt+Shift+X cancels.
+
+<a id="pasting-pc-files-on-the-mac"></a>
+#### Pasting the PC's files on the Mac
+
+- When you copy files on the PC, the Mac only learns how many there are. It gets the names when you paste, and the
+  contents while Finder copies. Finder shows how far it is; ⌃⌥⇧X in the session cancels it.
+- There is nothing to set up or allow. While files can be pasted, macOS has a folder of Glide's mounted that only your
+  account can look into. Finder doesn't show it, and it goes when it isn't needed any more or Glide ends.
+- If the PC takes longer than 5 seconds to list what you copied, Glide says so. Paste again in a moment.
+- If the connection is lost, a paste waits for up to a minute and goes on where it was. If Glide isn't connected again
+  by then, Finder says that it couldn't copy the file.
+- A pasted file is checked against what the PC read, and marked as downloaded from the internet. The limits of the Mac
+  (8 GiB and 10,000 files for one copy) hold here too.
+- It needs clipboard sync and file exchange on both computers. While the PC is locked, nothing copied there can be
+  pasted. In a session managed by Glide Cloud, the clipboard and files must be allowed toward the viewer.
+
+It works the same for a Linux computer, and the other way round when that computer controls the Mac. It needs Glide 1.0
+or later and macOS 15 or later on the Mac. With macOS 14 the files go to its download folder:
+press ⌃⌥⇧V in the session, or on a computer that controls the Mac choose **Files → Send files copied here**.
+A paste goes on after a lost connection only with 1.0 or later on both.
 
 ### Relative mouse
 

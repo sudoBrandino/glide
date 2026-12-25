@@ -53,7 +53,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         ManagedViewer.shared.prepare(identity: identity)
         // What versions up to 0.9.7 left of removed computers.
         if var c = try? ViewerStore.load(), c.forgetRemovedDisplays() { ViewerStore.update { _ in } }
-        DispatchQueue.global(qos: .utility).async { DropFolder.clean() }
+        DispatchQueue.global(qos: .utility).async { DropFolder.clean(); PasteMount.tidy() }
         Unfinished.shared.start(own: ViewerPaths.directory)
         let hosting = Hosting.shared
         hosting.actions = .init(
