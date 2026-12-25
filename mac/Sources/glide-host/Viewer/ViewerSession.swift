@@ -2715,16 +2715,15 @@ final class ViewerSession: NSObject, KeySink {
 
     private func showPairing(_ gen: Int, code: String, hostKey: Data, channel ch: SecureChannel) {
         let alert = NSAlert()
-        alert.messageText = "Pairing code: \(code)"
         let who = [target.display, target.host].contains(label) ? target.display : "\(label) (\(target.display))"
+        alert.messageText = "Pair this Mac with \(who)?"
         alert.informativeText = """
-        Pair this Mac with \(who)?
-
         Check that \(adviceType.theOther) shows the same code, then confirm on both. If the codes differ, cancel: someone may be intercepting the connection.
 
         Its key:    \(GlideHandshake.fingerprint(hostKey))
         This Mac:  \(GlideHandshake.fingerprint(identity.publicKey.rawRepresentation))
         """
+        alert.accessoryView = PairingController.codeLabel(code)
         alert.alertStyle = .warning
         let cancel = alert.addButton(withTitle: "Cancel")
         cancel.keyEquivalent = "\r"
