@@ -121,6 +121,8 @@ mod probe {
                 std::thread::sleep(Duration::from_millis(500));
                 keys(w);
             }),
+            // No window there is in front any more.
+            ["set-up-behind"] => on_set_up(behind),
             // The name of the desktop on the screen.
             ["on-screen"] => say(input_desktop()),
             // Puts another desktop on the screen, which administrators can open, or can't ("closed"). "keep": and again and again.
@@ -1007,7 +1009,7 @@ mod probe {
         }
     }
 
-    /// Which control has the keys.
+    /// Which control has the keys, and whether typed ones go to that window at all.
     fn keys(window: windows::Win32::Foundation::HWND) {
         use windows::Win32::UI::WindowsAndMessaging::*;
         let mut i = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
@@ -1019,6 +1021,30 @@ mod probe {
             let n = GetWindowTextW(i.hwndFocus, &mut text) as usize;
             let what = if i.hwndFocus == window { "the window".into() } else if i.hwndFocus.is_invalid() { "nothing".into() } else { String::from_utf16_lossy(&text[..n]) };
             say(format!("the keys: {what}"));
+            say(format!("in front: {}", GetForegroundWindow() == window));
+        }
+    }
+
+    /// Leaves no window in front, as it can be when another desktop was on the screen, and says when this one is there again.
+    fn behind(window: windows::Win32::Foundation::HWND) {
+        use windows::core::w;
+        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let own = CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP | WS_VISIBLE, 0, 0, 1, 1, None, None, None, None).unwrap();
+            let took = SetForegroundWindow(own).as_bool();
+            // Windows gives the front to the next window when this one goes, but not to one that takes no input.
+            let _ = EnableWindow(window, false);
+            let _ = DestroyWindow(own);
+            let now = GetForegroundWindow();
+            let _ = EnableWindow(window, true);
+            say(format!("took the front: {took}, then in front: {}", if now.is_invalid() { "nobody" } else if now == window { "the window" } else { "another one" }));
+            let start = Instant::now();
+            while GetForegroundWindow() != window && start.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            say(format!("after {} ms", start.elapsed().as_millis()));
+            keys(window);
         }
     }
 

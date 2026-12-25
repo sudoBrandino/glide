@@ -29,7 +29,7 @@ use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetExitCodeProcess, GetPriorityClass, SetPriorityClass, SetThreadPriority, WaitForSingleObject, INFINITE, REALTIME_PRIORITY_CLASS, THREAD_PRIORITY, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_TIME_CRITICAL};
 use windows::Win32::UI::Accessibility::FILTERKEYS;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, EM_LIMITTEXT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_SPACE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, VK_ESCAPE, VK_RETURN, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 library!(User32, "user32.dll", {
@@ -46,7 +46,9 @@ library!(User32, "user32.dll", {
     CreateWindowExW: fn(WINDOW_EX_STYLE, PCWSTR, PCWSTR, WINDOW_STYLE, i32, i32, i32, i32, HWND, HMENU, HINSTANCE, *const c_void) -> HWND,
     DestroyWindow: fn(HWND) -> BOOL,
     SetWindowPos: fn(HWND, HWND, i32, i32, i32, i32, SET_WINDOW_POS_FLAGS) -> BOOL,
+    GetForegroundWindow: fn() -> HWND,
     SetForegroundWindow: fn(HWND) -> BOOL,
+    SendInput: fn(u32, *const INPUT, i32) -> u32,
     SetFocus: fn(HWND) -> HWND,
     GetFocus: fn() -> HWND,
     GetWindowLongPtrW: fn(HWND, WINDOW_LONG_PTR_INDEX) -> isize,
@@ -649,11 +651,26 @@ impl Ui {
         Ok(())
     }
 
-    /// When this window comes back to the screen, Windows can give the keys to the window itself instead of the control that
-    /// had them. Enter would do nothing then, and what is typed wouldn't arrive.
-    fn keep_keys(&mut self) {
-        // SAFETY: no pointers, and this thread made the control.
+    /// When this window comes back to the screen, Windows can give the keys to no window at all, or to the window itself instead
+    /// of the control that had them. Enter would do nothing then, and what is typed wouldn't arrive.
+    fn keep_keys(&mut self, take_front: bool) {
+        // SAFETY: no pointers but to a valid structure, and this thread made window and control.
         unsafe {
+            let front = || (self.user.GetForegroundWindow)() == self.window;
+            if take_front && !front() {
+                let _ = (self.user.SetForegroundWindow)(self.window);
+                if !front() {
+                    // Windows can refuse it, also when no window has the front, but not to the program that the last input came
+                    // from. A pointer that moves by nothing is enough.
+                    let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } } };
+                    (self.user.SendInput)(1, &input, size_of::<INPUT>() as i32);
+                    let _ = (self.user.SetForegroundWindow)(self.window);
+                }
+                // Only then: otherwise no key would ever count.
+                if front() {
+                    self.held.away(Instant::now());
+                }
+            }
             let now = (self.user.GetFocus)();
             if self.controls.iter().any(|(_, h)| *h == now) {
                 self.keys = Some(now);
@@ -918,7 +935,8 @@ fn messages(ui: &mut Ui, pages: &mut Pages, (own, own_name, watch): (HDESK, &str
         }
         // SAFETY: a valid structure, and this thread's own window.
         unsafe {
-            ui.keep_keys();
+            // To the front only with the timer: what that takes brings a message too, and would come again at once.
+            ui.keep_keys(mine && m.message == WM_TIMER);
             // Esc is the way back from the Ctrl+Alt+Del screen. Pressed twice, it mustn't end set-up.
             let esc = matches!(m.message, WM_KEYDOWN | WM_KEYUP) && m.wParam.0 == VK_ESCAPE.0 as usize;
             if ui.ignores(&m, mine) || esc {
