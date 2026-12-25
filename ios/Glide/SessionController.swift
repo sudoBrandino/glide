@@ -61,6 +61,7 @@ final class SessionController: UIViewController {
         model.$showsKeyboard.removeDuplicates().sink { [weak self] on in self?.surface.showKeyboard(on) }.store(in: &changes)
         model.$state.map(\.asksForPassword).removeDuplicates().sink { [weak self] on in self?.surface.typesSecret = on }.store(in: &changes)
         model.$isCaptured.removeDuplicates().sink { [weak self] _ in DispatchQueue.main.async { self?.setNeedsUpdateOfPrefersPointerLocked() } }.store(in: &changes)
+        model.$showsBar.removeDuplicates().sink { [weak self] _ in DispatchQueue.main.async { self?.barChanged() } }.store(in: &changes)
         model.$showsHelp.removeDuplicates().sink { [weak self] on in
             // The sheet gets the keys, then the picture again.
             DispatchQueue.main.async { if on { self?.view.endEditing(true) } else { self?.surface.takeKeys() } }
@@ -102,12 +103,31 @@ final class SessionController: UIViewController {
 
     // MARK: The keyboard on the screen
 
+    /// A menu of the bar brought up iOS's keyboard when the picture had the keys (seen on iOS 27.2). With a real
+    /// keyboard none comes up, and its keys go on reaching the other computer.
+    private func barChanged() {
+        if !model.showsBar { if !model.showsHelp { surface.takeKeys() } } else if !hasRealKeyboard, surface.isFirstResponder { surface.resignFirstResponder() }
+    }
+
+    private var hasRealKeyboard: Bool {
+        #if targetEnvironment(simulator)
+        false  // it reports the Mac's
+        #else
+        GCKeyboard.coalesced != nil
+        #endif
+    }
+
     @objc private func keyboardMoves(_ n: Notification) {
         guard let end = n.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect, let w = view.window else { return }
         let f = view.convert(w.convert(end, from: w.screen.coordinateSpace), from: w)
         // A floating keyboard covers what it covers; one at the bottom takes the space.
         let atBottom = f.maxY >= view.bounds.maxY - 1 && f.width >= view.bounds.width - 1
         surface.covered = atBottom ? max(view.bounds.maxY - f.minY, 0) : 0
+        if !model.showsKeyboard, f.minY < view.bounds.maxY - 1 {
+            FirstResponder.found = nil
+            UIApplication.shared.sendAction(#selector(UIResponder.glideIsFirst), to: nil, from: nil, for: nil)
+            viewerLog("TEST keyboard without being asked for: \(FirstResponder.found.map { String(describing: type(of: $0)) } ?? "nobody") bar=\(model.showsBar) picture=\(surface.isFirstResponder) typing=\(surface.keyboardIsShown)")
+        }
         // Dismissed with the system's own key.
         DispatchQueue.main.async { if self.model.showsKeyboard, !self.surface.keyboardIsShown { self.model.showsKeyboard = false } }
     }
@@ -226,4 +246,11 @@ private struct Cover: View {
             Ribbons().aspectRatio(ScreenRows.unseen, contentMode: .fit)
         }
     }
+}
+
+@MainActor
+private enum FirstResponder { static weak var found: UIResponder? }
+
+private extension UIResponder {
+    @objc func glideIsFirst() { FirstResponder.found = self }
 }

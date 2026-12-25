@@ -85,12 +85,12 @@ struct SessionBar: View {
     // MARK: The bar
 
     /// With little height, above a keyboard for example, it lies down.
-    private var lies: Bool { size.height < length }
+    private var lies: Bool { size.height < length + 2 * Self.margin }
     private var length: CGFloat { CGFloat(count) * Self.button + 8 + Self.button }
     private var count: Int { 2 + (model.offersPaste ? 1 : 0) + (model.offersDisplays ? 1 : 0) }
 
     private var whole: CGSize { lies ? CGSize(width: length, height: Self.button) : CGSize(width: Self.button, height: length) }
-    private var middle: CGPoint { place.center(CGSize(width: whole.width + 2 * Self.margin, height: whole.height), in: size) }
+    private var middle: CGPoint { place.center(CGSize(width: whole.width + 2 * Self.margin, height: whole.height + 2 * Self.margin), in: size) }
 
     private var bar: some View {
         (lies ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))) {
@@ -100,7 +100,7 @@ struct SessionBar: View {
                     model.showsKeyboard = true
                 }
                 if model.offersPaste { paste }
-                if model.offersDisplays, let d = model.state.displays { DisplayMenu(displays: d, side: Self.button) { model.link.selectDisplay($0) } }
+                if model.offersDisplays, let d = model.state.displays { DisplayMenu(displays: d, side: Self.button) { model.link.selectDisplay($0); model.showsBar = false } }
                 MoreMenu(model: model, side: Self.button)
             }
             .background(BarBack(shape: Capsule()))
@@ -194,36 +194,42 @@ private struct MoreMenu: View {
     var side: CGFloat
     private var state: LinkState { model.state }
 
+    /// What was chosen is done, and the bar isn't needed any more.
+    private func done(_ act: () -> Void) {
+        model.showsBar = false
+        act()
+    }
+
     var body: some View {
         Menu {
             Section {
-                if state.clipboard, state.inputReaches { Button { model.copy() } label: { Label("Copy from \(state.name)", systemImage: "doc.on.doc") } }
+                if state.clipboard, state.inputReaches { Button { done { model.copy() } } label: { Label("Copy from \(state.name)", systemImage: "doc.on.doc") } }
                 if state.typesClipboard { Button { model.typeClipboard() } label: { Label("Type the clipboard", systemImage: "character.cursor.ibeam") } }
                 if state.inputReaches {
                     Menu {
-                        ForEach(KeyNames.shortcuts(state.host)) { k in Button(k.title == k.spoken ? k.title : "\(k.spoken)  \(k.title)") { model.controls.press(k.strokes) } }
+                        ForEach(KeyNames.shortcuts(state.host)) { k in Button(k.title == k.spoken ? k.title : "\(k.spoken)  \(k.title)") { done { model.controls.press(k.strokes) } } }
                     } label: { Label("Send keys", systemImage: "command") }
                 }
             }
             Section {
                 if state.soundOffered || state.muted {
-                    Button { model.toggleMute() } label: { Label(state.muted ? "Sound on" : "Mute", systemImage: state.muted ? "speaker.wave.2" : "speaker.slash") }
+                    Button { done { model.toggleMute() } } label: { Label(state.muted ? "Sound on" : "Mute", systemImage: state.muted ? "speaker.wave.2" : "speaker.slash") }
                 }
                 if !model.isOnMonitor {
-                    Button { model.controls.toggleZoom() } label: {
+                    Button { done { model.controls.toggleZoom() } } label: {
                         Label(model.isZoomed ? "Whole picture" : "Zoom in", systemImage: model.isZoomed ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass")
                     }
-                    Toggle(isOn: Binding(get: { model.mode == .trackpad }, set: { model.setMode($0 ? .trackpad : Preferences.ownMode) })) { Label("Use as a trackpad", systemImage: "rectangle.and.hand.point.up.left") }
+                    Toggle(isOn: Binding(get: { model.mode == .trackpad }, set: { on in done { model.setMode(on ? .trackpad : Preferences.ownMode) } })) { Label("Use as a trackpad", systemImage: "rectangle.and.hand.point.up.left") }
                 }
                 if UIDevice.current.userInterfaceIdiom == .pad, state.caps.contains(.relative) {
-                    Button { model.showsBar = false; model.isCaptured = true } label: { Label("Capture the pointer", systemImage: "cursorarrow.motionlines") }
+                    Button { done { model.isCaptured = true } } label: { Label("Capture the pointer", systemImage: "cursorarrow.motionlines") }
                 }
             }
             Section {
-                Button { model.showsBar = false; model.showsHelp = true } label: { Label("Gestures", systemImage: "hand.tap") }
+                Button { done { model.showsHelp = true } } label: { Label("Gestures", systemImage: "hand.tap") }
                 Menu {
                     Toggle("Show the numbers", isOn: $model.showsStats)
-                    Button("Refresh the picture") { model.link.refreshPicture() }
+                    Button("Refresh the picture") { done { model.link.refreshPicture() } }
                 } label: { Label("Connection", systemImage: "gauge.with.dots.needle.33percent") }
             }
         } label: { BarSymbol(name: "ellipsis", side: side) }

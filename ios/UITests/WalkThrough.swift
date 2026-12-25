@@ -66,7 +66,11 @@ final class WalkThrough: XCTestCase {
     private func more(_ item: String? = nil) throws {
         try bar()
         try tap(app.buttons["More"], "More")
-        guard app.buttons["Gestures"].waitForExistence(timeout: 5) else { throw Missing(what: "the menu") }
+        let gestures = app.buttons["Gestures"]
+        // With the largest text it is several screens long, and has only the entries that can be seen.
+        if !gestures.waitForExistence(timeout: 3) { for _ in 0..<8 where !gestures.exists { app.swipeUp(velocity: .slow) } }
+        guard gestures.exists else { throw Missing(what: "the menu") }
+        XCTAssertFalse(app.keyboards.firstMatch.exists, "no keyboard with the menu")
         pause(0.5)
         if let item { try tap(app.buttons[item], item) }
     }
@@ -446,6 +450,7 @@ final class WalkThrough: XCTestCase {
         guard app.descendants(matching: .any)["session-controls"].firstMatch.waitForExistence(timeout: 45) else { return XCTFail("no picture") }
         try more()
         shot("large-more")
+        reach(app.buttons["Gestures"])
         try tap(app.buttons["Gestures"], "Gestures")
         pause(1)
         shot("large-gestures")
