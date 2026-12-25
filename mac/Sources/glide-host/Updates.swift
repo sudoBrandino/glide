@@ -419,14 +419,18 @@ struct UpdateShownView: View {
     }
 }
 
-/// Over the computer list. Takes no room while there is nothing to say.
+/// Over the computer list. Takes no room while there is nothing to say, but is as wide as the window even then: an empty
+/// view is at most 0 points wide, and its hosting view holds the whole window to that.
 struct UpdateBanner: View {
     @ObservedObject var model: UpdatesModel
 
     var body: some View {
-        if let b = model.banner {
-            UpdateShownView(shown: b).padding(.horizontal, 20).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5))
+        VStack(spacing: 0) {
+            if let b = model.banner {
+                UpdateShownView(shown: b).padding(.horizontal, 20).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5))
+            }
         }
+        .frame(maxWidth: .infinity)
     }
 }
 

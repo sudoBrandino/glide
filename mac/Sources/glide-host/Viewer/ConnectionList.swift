@@ -88,6 +88,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private let orgButton = NSButton(title: "Sign In…", target: nil, action: nil)
     private var hostRefresh: Timer?
     private var items: [Item] = []
+    private let load: () throws -> ViewerConfig
     private var config = ViewerConfig()
     private var editor: ConnectionEditor?
     /// While `editor` adds a computer.
@@ -115,7 +116,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
 
     private static let column = NSUserInterfaceItemIdentifier("computer")
 
-    override init() {
+    init(updates: UpdatesModel = UpdatesModel(), load: @escaping () throws -> ViewerConfig = ViewerStore.load) {
+        self.load = load
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 480), styleMask: [.titled, .closable, .miniaturizable, .resizable],
                          backing: .buffered, defer: false)
         w.title = "Glide"
@@ -262,7 +264,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             self.window.makeFirstResponder(self.search)
         }
         // Takes no room while there is nothing to say about updates.
-        let banner = NSHostingView(rootView: UpdateBanner(model: UpdatesModel()))
+        let banner = NSHostingView(rootView: UpdateBanner(model: updates))
         banner.translatesAutoresizingMaskIntoConstraints = false
         banner.setContentHuggingPriority(.required, for: .vertical)
         banner.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -362,7 +364,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         // A file that can't be read is reported in the list itself, not with an alert: this runs
         // whenever the window becomes key, which closing an alert would trigger again.
         do {
-            config = try ViewerStore.load()
+            config = try load()
         } catch {
             // An error should never leave a hidden, actionable discovery result under the warning.
             config = ViewerConfig()
