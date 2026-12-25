@@ -2,8 +2,7 @@ import Foundation
 import GlideCore
 
 extension NearbyList.Found {
-    /// `chosen`: what the form says now, for a computer on an unusual port.
-    public func draft(_ chosen: HostType) -> ComputerDraft { ComputerDraft(name: name, address: "\(host):\(port)", system: system ?? chosen) }
+    public var draft: ComputerDraft { ComputerDraft(name: name, address: "\(host):\(port)") }
 }
 
 /// Whether the network changed in a way that makes trying again worthwhile.

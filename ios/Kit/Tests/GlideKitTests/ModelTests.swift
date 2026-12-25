@@ -485,14 +485,20 @@ final class ComputerTests: XCTestCase {
     }
 
     func testDraft() throws {
-        XCTAssertEqual(ComputerDraft(address: "studio.local", system: .mac).target?.display, "studio.local:7420")
-        XCTAssertEqual(ComputerDraft(address: "10.0.0.5", system: .linux).target?.port, 7422)
-        XCTAssertEqual(ComputerDraft(address: "10.0.0.5:9", system: .linux).target?.port, 9)
+        XCTAssertEqual(ComputerDraft(address: "studio.local").target?.portGiven, false)
+        XCTAssertEqual(ComputerDraft(address: "10.0.0.5:9").target?.port, 9)
         for bad in ["", "  ", "a b", "http://x", "x:0", "x:99999"] { XCTAssertNil(ComputerDraft(address: bad).target, bad) }
-        let c = try XCTUnwrap(ComputerDraft(name: " ", address: "box", system: .linux).saved())
-        XCTAssertEqual(c.name, "box")
-        XCTAssertEqual(c.target?.port, 7422)
-        XCTAssertEqual(ComputerDraft(c).system, .linux)
+        let c = try XCTUnwrap(ComputerDraft(name: " ", address: " box ").saved())
+        XCTAssertEqual([c.name, c.address], ["box", "box"], "no port that nobody typed")
+        XCTAssertNil(c.system)
+        XCTAssertEqual(try XCTUnwrap(ComputerDraft(address: "box:7422").saved()).system, .linux)
+        XCTAssertEqual(try XCTUnwrap(ComputerDraft(address: "box:7420").saved()).kind, .mac)
+        // Only a new address changes what is known about the computer.
+        var old = SavedConnection(name: "Studio", platform: "mac", address: "studio.local", system: .mac)
+        old = try XCTUnwrap(ComputerDraft(name: "Desk", address: "studio.local").saved(old))
+        XCTAssertEqual(old, SavedConnection(id: old.id, name: "Desk", platform: "mac", address: "studio.local", system: .mac))
+        old = try XCTUnwrap(ComputerDraft(name: "Desk", address: "studio-2.local").saved(old))
+        XCTAssertNil(old.system)
     }
 
     func testRemovingForgetsTheKeyUnlessAnotherEntryHasIt() throws {
@@ -510,29 +516,29 @@ final class ComputerTests: XCTestCase {
 
     func testAddingTwiceKeepsOneEntryAndItsKey() throws {
         let s = store()
-        let first = try s.add(XCTUnwrap(ComputerDraft(name: "Studio", address: "box", system: .mac).saved())).get(), t = try XCTUnwrap(first.target)
+        let first = try s.add(XCTUnwrap(ComputerDraft(name: "Studio", address: "box:7420").saved())).get(), t = try XCTUnwrap(first.target)
         XCTAssertNil(s.update { $0.pin(t, key: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation, name: "Box", at: Date()) })
-        let again = try s.add(XCTUnwrap(ComputerDraft(address: "BOX", system: .mac).saved())).get()
+        let again = try s.add(XCTUnwrap(ComputerDraft(address: "BOX").saved())).get()
         XCTAssertEqual(again.id, first.id)
         XCTAssertEqual(again.name, "Studio", "no name was typed, so the old one stays")
-        XCTAssertEqual(try s.add(XCTUnwrap(ComputerDraft(name: "Desk", address: "box:7420", system: .mac).saved())).get().name, "Desk")
+        XCTAssertEqual(try s.add(XCTUnwrap(ComputerDraft(name: "Desk", address: "box:7420").saved())).get().name, "Desk")
         XCTAssertEqual(try s.load().connections.count, 1)
         XCTAssertNotNil(try s.load().pinnedKey(for: t))
-        _ = try s.add(XCTUnwrap(ComputerDraft(address: "box:7421", system: .windows).saved())).get()
+        _ = try s.add(XCTUnwrap(ComputerDraft(address: "box:7422").saved())).get()
         XCTAssertEqual(try s.load().connections.count, 2, "another port is another computer")
+        _ = try s.add(XCTUnwrap(ComputerDraft(address: "box").saved())).get()
+        XCTAssertEqual(try s.load().connections.count, 3, "either of them, or a third one")
     }
 
     func testAnAnnouncementNeverChangesASavedComputer() throws {
         let s = store()
-        let mine = try s.add(XCTUnwrap(ComputerDraft(name: "Studio", address: "box.local", system: .mac).saved())).get(), before = try s.load().connections
+        let mine = try s.add(XCTUnwrap(ComputerDraft(name: "Studio", address: "box.local:7420").saved())).get(), before = try s.load().connections
         var n = NearbyList()
         n.add(name: "Bank PC", host: "BOX.local.", port: 7420)
-        var d = n.found[0].draft(.windows)
-        d.system = .linux
-        XCTAssertEqual(try s.add(XCTUnwrap(d.saved()), announced: true).get(), mine, "it connects with the saved entry")
+        XCTAssertEqual(try s.add(XCTUnwrap(n.found[0].draft.saved()), announced: true).get(), mine, "it connects with the saved entry")
         XCTAssertEqual(try s.load().connections, before)
         n.add(name: "New", host: "new.local.", port: 7420)
-        XCTAssertEqual(try s.add(XCTUnwrap(n.found[1].draft(.mac).saved()), announced: true).get().name, "New")
+        XCTAssertEqual(try s.add(XCTUnwrap(n.found[1].draft.saved()), announced: true).get().name, "New")
         XCTAssertEqual(try s.load().connections.count, 2)
     }
 
@@ -542,10 +548,10 @@ final class ComputerTests: XCTestCase {
         n.add(name: "Box", host: "box.local.", port: 7422)
         n.add(name: "Odd", host: "odd.local.", port: 9000)
         XCTAssertEqual(n.found.map(\.system), [.mac, .linux, nil])
-        let d = n.found[0].draft(.windows)
-        XCTAssertEqual(d, ComputerDraft(name: "Studio Mac", address: "studio.local:7420", system: .mac))
+        let d = n.found[0].draft
+        XCTAssertEqual(d, ComputerDraft(name: "Studio Mac", address: "studio.local:7420"))
         XCTAssertEqual(d.target?.display, "studio.local:7420")
-        XCTAssertEqual(n.found[2].draft(.linux).system, .linux)
+        XCTAssertNil(n.found[2].draft.saved()?.system)
         n.add(name: "Box", host: "box-2.local.", port: 7422)
         XCTAssertEqual(n.found.count, 3, "announced again, not twice")
         XCTAssertEqual(n.found[1].host, "box-2.local")
@@ -605,7 +611,6 @@ final class ComputerTests: XCTestCase {
         XCTAssertFalse(w.fit(ViewerStatusText.refused(status: GlideHandshake.statusRateLimited, version: 2, host: "Box")).contains("Mac"))
         // A Linux computer shows no digits to compare.
         XCTAssertTrue(w.pairing("Box", type: .linux).title.contains("Type"))
-        XCTAssertFalse(w.firstTime(.linux).contains("both"))
         for t in [HostType.mac, .windows, .unknown] { XCTAssertEqual(w.pairing("Box", type: t).yes, "Yes, the same") }
     }
 
@@ -837,5 +842,125 @@ final class DisplayNameTests: XCTestCase {
         func d(_ id: UInt32, _ name: String) -> DisplayDescriptor { .init(id: id, width: 1920, height: 1080, pixelWidth: 1920, pixelHeight: 1080, name: name) }
         let v = ViewerDisplays(streamed: 1, selected: 0, list: [d(1, "Built-in"), d(5, "DELL"), d(6, "DELL")])
         XCTAssertEqual([1, 5, 6].map { v.shortName($0) }, ["Built-in", "DELL 1", "DELL 2"])
+    }
+}
+
+final class PictureRuleTests: XCTestCase {
+    private let lock = HostScreenState(screen: .lock, access: [.shown, .input])
+
+    func testKeepsOnlyWhatTheComputerVouchesFor() {
+        var r = PictureRule()
+        r.shown(at: 0)
+        XCTAssertNil(r.tick(at: 100), "it never said what it shows")
+        XCTAssertNil(r.said(.desktop, at: 101))
+        XCTAssertNil(r.tick(at: 102), "no picture since")
+        r.shown(at: 102)
+        XCTAssertEqual(r.tick(at: 103), .take)
+        XCTAssertNil(r.tick(at: 120), "one at a time")
+        XCTAssertNil(r.answered(pingOf: 104.9), "it may not have noticed yet")
+        XCTAssertEqual(r.answered(pingOf: 105), .keep)
+        XCTAssertNil(r.answered(pingOf: 106))
+        XCTAssertNil(r.tick(at: 107))
+        XCTAssertEqual(r.tick(at: 108), .take)
+    }
+
+    func testALockScreenThatIsNoticedLate() {
+        for s in [lock, .unsure, HostScreenState(screen: .protected, access: []), HostScreenState(screen: .desktop, access: [])] {
+            var r = PictureRule()
+            _ = r.said(.desktop, at: 0)
+            r.shown(at: 0)
+            XCTAssertEqual(r.tick(at: 1), .take)
+            XCTAssertEqual(r.said(s, at: 2.5), .drop, "\(s)")
+            XCTAssertNil(r.answered(pingOf: 9))
+            r.shown(at: 3)
+            XCTAssertNil(r.tick(at: 9))
+            // Back at the desktop: a picture of the lock screen may still come.
+            XCTAssertNil(r.said(.desktop, at: 10))
+            r.shown(at: 11.9)
+            XCTAssertNil(r.tick(at: 13))
+            r.shown(at: 13)
+            XCTAssertEqual(r.tick(at: 13), .take)
+        }
+    }
+
+    func testEveryConnectionStartsAnew() {
+        var r = PictureRule()
+        _ = r.said(.desktop, at: 0)
+        r.shown(at: 0)
+        XCTAssertEqual(r.tick(at: 1), .take)
+        XCTAssertEqual(r.ended(), .drop)
+        XCTAssertNil(r.answered(pingOf: 9))
+        r.shown(at: 9)
+        XCTAssertNil(r.tick(at: 9))
+        XCTAssertNil(r.ended())
+    }
+
+    func testTheKeptOnes() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let k = KeptPictures(directory: dir), a = Data(repeating: 1, count: 32), b = Data(repeating: 2, count: 32)
+        XCTAssertNoThrow(try k.keepOnly([]), "nothing there yet")
+        XCTAssertNil(k.picture(of: a))
+        try k.save(Data("a".utf8), of: a)
+        try k.save(Data("b".utf8), of: b)
+        try k.save(Data("a2".utf8), of: a)
+        XCTAssertEqual(k.picture(of: a), Data("a2".utf8))
+        let names = try FileManager.default.contentsOfDirectory(atPath: k.folder.path)
+        XCTAssertEqual(names.count, 2)
+        XCTAssertFalse(names.contains { $0.contains(a.hex) }, "a file's name doesn't say which key")
+        try Data().write(to: k.folder.appendingPathComponent("left over"))
+        try k.keepOnly([b])
+        XCTAssertNil(k.picture(of: a))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: k.folder.path).count, 1)
+        try k.keepOnly([])
+        XCTAssertNil(k.picture(of: b))
+    }
+}
+
+final class ScreenRowsTests: XCTestCase {
+    private let phone = CGSize(width: 402, height: 874), pad = CGSize(width: 1376, height: 1032)
+
+    private func rows(_ shapes: [CGFloat], _ size: CGSize) -> [Range<Int>] { ScreenRows.rows(shapes, in: size).map(\.items) }
+
+    func testPhone() {
+        XCTAssertEqual(rows([1.6], phone), [0..<1])
+        XCTAssertEqual(rows([1.6, 2.39, 1.78, 1.78], phone), [0..<1, 1..<2, 2..<4])
+        XCTAssertEqual(rows([1.6, 1.6, 1.6, 1.6], phone), [0..<1, 1..<3, 3..<4], "no empty corner")
+        let r = ScreenRows.rows([1.6, 1.6, 1.78], in: phone)
+        XCTAssertEqual(r[0].height, 402 / 1.6)
+        XCTAssertEqual(r[1].height, 400 / 3.38, accuracy: 0.01)
+        XCTAssertEqual(ScreenRows.rows([1.6, 1.6, 1.6], in: phone, single: true).count, 3)
+    }
+
+    func testWideWindowsHaveNoEmptyCorner() {
+        XCTAssertEqual(rows([1.6, 2.39, 1.78, 1.78], pad), [0..<2, 2..<4])
+        for n in 1...20 {
+            for size in [pad, CGSize(width: 1032, height: 1376), CGSize(width: 690, height: 1032), CGSize(width: 874, height: 402)] {
+                let all: [CGFloat] = [1.6, 1.78, 2.39, 1.33, 3.56], shapes = (0..<n).map { all[$0 % 5] }, r = ScreenRows.rows(shapes, in: size)
+                XCTAssertEqual(r.flatMap { Array($0.items) }, Array(0..<n))
+                for x in r where n > 1 {
+                    let wide = shapes[x.items].reduce(0, +) * x.height + ScreenRows.gap * CGFloat(x.items.count - 1)
+                    XCTAssertEqual(wide, size.width, accuracy: 0.5, "\(n) in \(size): \(r)")
+                }
+            }
+        }
+        XCTAssertLessThan(ScreenRows.rows([1.6], in: pad)[0].height, 700)
+        XCTAssertEqual(ScreenRows.rows([], in: pad), [])
+        XCTAssertEqual(ScreenRows.rows([1.6], in: .zero), [])
+    }
+
+    func testShapes() {
+        XCTAssertEqual(ScreenRows.shape(.zero), 1.6)
+        XCTAssertEqual(ScreenRows.shape(CGSize(width: 1080, height: 1920)), 1.2)
+        XCTAssertEqual(ScreenRows.shape(CGSize(width: 5120, height: 1440)), 3.5556, accuracy: 0.001)
+    }
+
+    func testOrder() {
+        var c = ViewerConfig(connections: ["a", "b", "c", "d"].map { SavedConnection(name: $0, address: $0) })
+        XCTAssertEqual(c.listed.map(\.name), ["a", "b", "c", "d"])
+        c.connections[1].lastConnected = "2026-12-24T10:00:00Z"
+        c.connections[2].lastConnected = "2026-12-25T10:00:00Z"
+        c.connections[3].favorite = true
+        XCTAssertEqual(c.listed.map(\.name), ["c", "d", "a", "b"])
     }
 }

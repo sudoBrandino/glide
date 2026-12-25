@@ -13,10 +13,11 @@ final class MockHost: @unchecked Sendable {
     private var process: Process?
     private let lock = NSLock()
     private var output = ""
-    private let options: [String]
+    private let options: [String], bind: String
 
-    init(_ options: [String] = [], port: UInt16? = nil) throws {
+    init(_ options: [String] = [], port: UInt16? = nil, bind: String = "127.0.0.1") throws {
         self.options = options
+        self.bind = bind
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("glide-kit-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         self.port = port ?? UInt16.random(in: 20_000..<30_000)
@@ -38,7 +39,7 @@ final class MockHost: @unchecked Sendable {
     func run(_ more: [String] = []) throws {
         let p = Process(), pipe = Pipe(), assets = repository.appendingPathComponent("windows/assets").path
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        p.arguments = ["python3", "-u", repository.appendingPathComponent("tools/mock_host.py").path, "--bind", "127.0.0.1", "--port", "\(port)", "--name", "Test host",
+        p.arguments = ["python3", "-u", repository.appendingPathComponent("tools/mock_host.py").path, "--bind", bind, "--port", "\(port)", "--name", "Test host",
                        "--key-file", folder.appendingPathComponent("key").path, "--paired-file", folder.appendingPathComponent("paired.json").path,
                        "--hevc", assets + "/hevc_main_420_8.h265", "--hevc444", assets + "/hevc_rext_444_8.h265", "--h264", assets + "/h264_high_420_8.h264"] + options + more
         p.standardOutput = pipe
@@ -119,22 +120,25 @@ final class Client: @unchecked Sendable {
     let store: ComputerStore
     let target: ViewerTarget
     private let lock = NSLock()
-    private var last = LinkState(), all: [LinkState.Phase] = [], count = 0, said: [String] = [], arrow: [SessionLink.Cursor] = [], pause = 0.0, sounds: Set<String> = []
+    private var last = LinkState(), all: [LinkState.Phase] = [], count = 0, said: [String] = [], arrow: [SessionLink.Cursor] = [], pause = 0.0, sounds: Set<String> = [], steps: [PictureRule.Step] = [], keys: Set<Data> = []
 
     var state: LinkState { lock.withLock { last } }
     var phases: [LinkState.Phase] { lock.withLock { all } }
     var frames: Int { lock.withLock { count } }
     /// Codec and size of the sound's packets so far.
     var heard: Set<String> { lock.withLock { sounds } }
+    /// What was done with pictures, and for which keys.
+    var pictures: [PictureRule.Step] { lock.withLock { steps } }
+    var pictureKeys: Set<Data> { lock.withLock { keys } }
     var notices: [String] { lock.withLock { said } }
     var cursors: [SessionLink.Cursor] { lock.withLock { arrow } }
 
     init(_ host: MockHost, identity: Curve25519.KeyAgreement.PrivateKey = .init(), screen: CGSize = CGSize(width: 1179, height: 2556), store: ComputerStore? = nil, opus: Bool = true,
-         at address: String = "127.0.0.1", networks: @escaping @Sendable () -> [WakeNetwork] = { [] },
+         at address: String = "127.0.0.1", target: ViewerTarget? = nil, networks: @escaping @Sendable () -> [WakeNetwork] = { [] },
          onPhase: @escaping (SessionLink, LinkState.Phase) -> Void = { _, _ in }) {
         self.store = store ?? ComputerStore(directory: host.folder.appendingPathComponent("viewer-\(UUID().uuidString)"))
-        target = ViewerTarget(host: address, port: host.port)
-        var setup = SessionLink.Setup(target: target, label: "Desk", identity: identity, deviceName: "Test phone", words: DeviceWords(device: "iPhone"))
+        self.target = target ?? ViewerTarget(host: address, port: host.port)
+        var setup = SessionLink.Setup(target: self.target, label: "Desk", identity: identity, deviceName: "Test phone", words: DeviceWords(device: "iPhone"))
         setup.networks = networks
         link = SessionLink(setup, store: self.store, screen: screen)
         link.onState = { [weak self] s in
@@ -152,10 +156,12 @@ final class Client: @unchecked Sendable {
                 guard let self else { return }
                 let s = self.lock.withLock { self.count += 1; defer { self.pause = 0 }; return self.pause }
                 if s > 0 { Thread.sleep(forTimeInterval: s) }
+                self.link.shown(decodeUs: 1000, FrameArrival(capturedUs: nil, receivedUs: 0))
             }, failed: failed)
         }
         link.makeSound = { [weak self] _ in Sound(opus: opus) { s in self?.lock.withLock { _ = self?.sounds.insert(s) } } }
         link.onNotice = { [weak self] n in self?.lock.withLock { self?.said.append(n) } }
+        link.onPicture = { [weak self] s, k in self?.lock.withLock { self?.steps.append(s); self?.keys.insert(k) } }
         link.onCursor = { [weak self] c in self?.lock.withLock { self?.arrow.append(c) } }
         link.start()
     }

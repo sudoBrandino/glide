@@ -50,7 +50,7 @@ extension DeviceWords {
         return [
             ("On \(s.host.theOther)", there),
             ("On this \(device)", "Use the same network as \(s.host.theOther), or turn on your VPN."),
-            ("Its address", "Glide tries \(target.display). If the computer has another one now, change it in the list."),
+            ("Its address", "Glide tries \(target.typed). If the computer has another one now, change it in the list."),
         ]
     }
 }

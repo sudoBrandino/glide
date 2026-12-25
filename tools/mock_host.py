@@ -3854,6 +3854,8 @@ class Session:
             self.send_msg(bytes([0x02]) + struct.pack("<H", 2) + struct.pack("<H", len(host)) + host + self.config_body(st))
             if self.args.host_type != "none":  # none = a host before 0.9.6
                 self.send_msg(host_type(HOST_TYPES[self.args.host_type]))
+            if self.args.lock_on_key:
+                self.send_msg(host_state(SCREEN_DESKTOP, ACCESS_SHOWN | ACCESS_INPUT))
             if self.args.glide_version:
                 self.send_msg(glide_update.host_app(glide_update.HOW[self.args.updated_by], self.args.glide_version))
             if self.hybrid:
@@ -5077,7 +5079,7 @@ def main():
     ap.add_argument("--clip-concealed", action="store_true", help="mark pushed clipboard content concealed (needs client caps bit 16)")
     ap.add_argument("--clip-clear", action="store_true", help="push a clipboard clear instead of content (needs client caps bit 16)")
     ap.add_argument("--clip-on-copy", metavar="TEXT", help="send this text when the C key is pressed while clipboard sync is on")
-    ap.add_argument("--lock-on-key", action="store_true", help="show a usable lock screen (§3.7) after the Q key, the desktop again after Enter")
+    ap.add_argument("--lock-on-key", action="store_true", help="say what the screen shows (§3.7): the desktop at the start, a usable lock screen after the Q key, the desktop again after Enter")
     ap.add_argument("--clip-save", metavar="DIR", help="save received clipboard PNGs here")
     ap.add_argument("--selftest", action="store_true",
                     help="check codecs and vectors, run the impaired UDP loopback and exit")

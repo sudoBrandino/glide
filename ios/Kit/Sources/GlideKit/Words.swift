@@ -26,7 +26,9 @@ public struct DeviceWords: Equatable, Sendable {
 
     /// Nothing answers.
     public func unreachable(_ target: ViewerTarget, type: HostType) -> String {
-        ViewerStatusText.portHint(target.port, type: type) + " " + Self.network
+        let there = target.portGiven || type != .unknown ? ViewerStatusText.portHint(target.port, type: type)
+            : "On the other computer “Allow this computer to be controlled” must be on (Linux: “glide host on”), and the firewall must let Glide through."
+        return there + " " + Self.network
     }
 
     /// Connected, but nothing to see. Some Linux desktops ask somebody there before they show anything.
@@ -41,25 +43,35 @@ public struct DeviceWords: Equatable, Sendable {
 
     /// The pairing prompt. A Linux computer asks for the digits; the others show them, too.
     public func pairing(_ label: String, type: HostType) -> (title: String, yes: String, no: String) {
-        type == .linux
-            ? ("Type these digits on \(label). Were they accepted?", "Yes, accepted", "No")
-            : ("Does \(label) show these digits?", "Yes, the same", "No")
+        switch type {
+        case .linux: return ("Type these digits on \(label). Were they accepted?", "Yes, accepted", "No")
+        case .mac, .windows: return ("Does \(label) show these digits?", "Yes, the same", "No")
+        case .unknown: return ("Does \(label) show these digits? If it asks for them, type them there.", "Yes, the same", "No")
+        }
     }
 
-    /// How a computer is paired, above the field for its address.
-    public func firstTime(_ type: HostType) -> String {
-        let there = ViewerStatusText.startPairing(type)
-        return there + (there.hasSuffix("…") ? " " : ". ")
-            + (type == .linux ? "Then connect here: this \(device) shows six digits, which you type there." : "Then connect here: both screens show six digits to compare.")
+    /// What to do on a computer before it shows up here.
+    public func start(on type: HostType) -> [(title: String, text: String)] {
+        let install = ("Install Glide there", "It is free: getglide.dev")
+        let then = ("Come back here", "The computer shows up by itself if it is in the same network. Then you compare six digits, once.")
+        switch type {
+        case .mac:
+            return [install, ("Allow it to be controlled", "Glide → Settings → This Computer: turn on “Allow this computer to be controlled”."), ("Start pairing", "Glide → Pair New Viewer…"), then]
+        case .linux:
+            return [install, ("Allow it to be controlled", "In a terminal: glide host on"), ("Start pairing", "In a terminal: glide host pair"), then]
+        case .windows, .unknown:
+            return [install, ("Allow it to be controlled", "Open Glide → This computer and turn on “Allow this computer to be controlled”."), ("Start pairing", "Choose Pair a computer on the same page."), then]
+        }
     }
-
-    /// Under the computers that announce themselves.
-    public static let nearby = "A computer shows up here when you choose Pair a computer (Windows) or Pair New Viewer… (Mac) on it, or run “glide host pair” (Linux). If yours doesn't, type its address below."
 
     // How a computer is reached, all of it here and in ios/AppStore.md: this changes when Glide connects from
     // anywhere by itself.
-    public static let network = "Both devices must be in the same network, or connected with a VPN such as Tailscale."
-    public static let address = "Glide shows the address in its settings on that computer. Away from home, use a VPN such as Tailscale and its address there."
+    public static let network = "Both devices must be in the same network, or connected with a VPN."
+    public static let address = "Glide shows it in its settings on that computer."
+    public static let away = "Away from home, turn on your VPN and use the computer’s address there."
+
+    /// Under the switch for the kept pictures.
+    public var keepsPicture: String { "The list shows it. Only on this \(device), and never of a lock or sign-in screen. Other windows can be in it, also one that asks for a password." }
 
     public var offline: String { "This \(device) has no connection. Glide goes on as soon as it is back." }
 }

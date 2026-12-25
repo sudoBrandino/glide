@@ -158,6 +158,9 @@ public final class SessionLink: @unchecked Sendable {
     /// Where the other computer says its pointer is, 0...1 of the picture.
     public var onHostPointer: @Sendable (CGPoint) -> Void = { _ in }
     public var onStats: @Sendable (SessionStats) -> Void = { _ in }
+    /// What to do with the picture that is shown now, or was taken before (`PictureRule`), and the key of the computer
+    /// that it is from.
+    public var onPicture: @Sendable (PictureRule.Step, _ hostKey: Data) -> Void = { _, _ in }
     public var log: @Sendable (String) -> Void = { _ in }
     /// A decoder for a new connection. It calls `failed` when it needs a whole new picture.
     public var makeVideo: @Sendable (_ failed: @escaping @Sendable (String) -> Void) -> LinkVideo? = { _ in nil }
@@ -172,6 +175,13 @@ public final class SessionLink: @unchecked Sendable {
     private var udp: UdpViewer?
     private var videoOnUdp = false
     private var pending: SecureChannel.ViewerConnected?
+    /// The key that the other side proved in this connection.
+    private var hostKey: Data?
+    private var pictureRule = PictureRule()
+    /// Looks for the port of an address without one.
+    private var portFinder: PortFinder?
+    /// The port of this connection.
+    private var dialedPort: UInt16?
     private var pairAgain = false
     /// Other ways to the computer, tried beside its address (`DirectWay`).
     private var race: WayRace?
@@ -507,7 +517,10 @@ public final class SessionLink: @unchecked Sendable {
         state.pairing = nil
         state.overlay.busy(title: SessionCardText.connecting(state.label))
         publish()
-        let known = pairAgain || addressOnly ? nil : try? store.load()
+        let saved = try? store.load()
+        let known = pairAgain || addressOnly ? nil : saved
+        // Paired before, an address without a port has the one it was found on.
+        let place = saved?.pinnedHosts[target.pinKey].map { target.dialed($0.port) } ?? target
         let direct = known.map { directWays($0) } ?? []
         let others = (known?.otherAddresses(of: target) ?? []) + (known.map(names) ?? [])
         way = nil
@@ -515,17 +528,39 @@ public final class SessionLink: @unchecked Sendable {
         let lanes = direct.map { WayRace.Lane($0) } + others.filter { o in !direct.contains { $0.target == o } }.map { WayRace.Lane(.init($0), after: DirectWay.othersAfter) }
         if !lanes.isEmpty, let pin = known?.pinnedKey(for: target) { startRace(lanes, pin) }
         guard direct.isEmpty else {
-            _ = after(DirectWay.headStart) { [weak self] in if let self, gen == self.generation { self.dial(gen) } }
+            _ = after(DirectWay.headStart) { [weak self] in if let self, gen == self.generation { self.dial(place, gen) } }
             return
         }
-        dial(gen)
+        dial(place, gen)
     }
 
     /// The address itself.
-    private func dial(_ gen: Int) {
-        let target = setup.target
-        guard state.phase == .connecting, channel == nil else { return }
+    private func dial(_ target: ViewerTarget, _ gen: Int) {
+        guard state.phase == .connecting, channel == nil, portFinder == nil else { return }
+        let nothing: (SessionLink) -> String = { "Nothing answers at \(target.typed). " + $0.setup.words.unreachable(target, type: $0.state.host) }
+        arm(10, .silent, nothing)
+        guard target.portGiven else {
+            portFinder = PortFinder(host: target.host, queue: queue) { [weak self] found in
+                guard let self, gen == self.generation, self.state.phase == .connecting else { return }
+                self.portFinder = nil
+                switch found {
+                case let .nobody(refused, keptOut):
+                    self.state.localNetworkOff = keptOut
+                    if keptOut { self.failed(self.setup.words.localNetworkOff, retryAfter: 3, .keptOut) } else { self.failed(nothing(self), refused ? .refused : .silent) }
+                case let .found(conn, port):
+                    self.log("\(target.typed) answers on port \(port)")
+                    self.state.localNetworkOff = false
+                    self.dialedPort = port
+                    // Every system has its own port, and the words for the pairing depend on it.
+                    if self.state.host == .unknown { self.state.host = HostType.ofPort(port) ?? .unknown }
+                    self.attach(SecureChannel(connection: conn, queue: self.queue), gen)
+                    self.handshake(gen)
+                }
+            }
+            return
+        }
         guard let port = NWEndpoint.Port(rawValue: target.port) else { stop("\(target.port) isn't a port."); return }
+        dialedPort = target.port
         let conn = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: SecureChannel.tcpParameters())
         attach(SecureChannel(connection: conn, queue: queue), gen)
         conn.stateUpdateHandler = { [weak self] st in
@@ -538,16 +573,15 @@ public final class SessionLink: @unchecked Sendable {
                 self.log("can't connect: \(e)")
                 self.state.localNetworkOff = Self.isKeptOut(conn)
                 guard !self.state.localNetworkOff else { self.failed(self.setup.words.localNetworkOff, retryAfter: 3, .keptOut); return }
-                self.failed("Nothing answers at \(target.display). " + self.setup.words.unreachable(target, type: self.state.host), Self.isRefusal(e) ? .refused : .silent)
+                self.failed(nothing(self), Self.isRefusal(e) ? .refused : .silent)
             default: break
             }
         }
-        arm(10, .silent) { "Nothing answers at \(target.display). " + $0.setup.words.unreachable(target, type: $0.state.host) }
         conn.start(queue: queue)
     }
 
     /// The computer answered, only not Glide.
-    private static func isRefusal(_ e: NWError) -> Bool {
+    static func isRefusal(_ e: NWError) -> Bool {
         guard case let .posix(code) = e else { return false }
         #if canImport(Darwin)
         return code == .ECONNREFUSED
@@ -556,7 +590,7 @@ public final class SessionLink: @unchecked Sendable {
         #endif
     }
 
-    private static func isKeptOut(_ c: NWConnection) -> Bool {
+    static func isKeptOut(_ c: NWConnection) -> Bool {
         #if os(iOS)
         return c.currentPath?.unsatisfiedReason == .localNetworkDenied
         #else
@@ -629,6 +663,7 @@ public final class SessionLink: @unchecked Sendable {
         before = old
         let gen = generation, ch = w.channel
         way = w.way
+        dialedPort = w.way.target.port
         attach(ch, gen)
         state.phase = .handshaking
         publish()
@@ -730,9 +765,10 @@ public final class SessionLink: @unchecked Sendable {
         case let .success(c):
             race?.cancel()
             race = nil
+            hostKey = c.hostKey
             if c.known {
                 let target = setup.target
-                if let e = store.update({ self.knownAs = $0.recognize(target, key: c.hostKey) }) { log("\(e)") }
+                if let e = store.update({ self.knownAs = $0.recognize(target, key: c.hostKey, port: self.dialedPort) }) { log("\(e)") }
                 log("\(target.display) is a computer that is paired already")
             }
             if c.pairing {
@@ -804,6 +840,8 @@ public final class SessionLink: @unchecked Sendable {
             silence.heard(now)
             sessionLog.pong(clientUs: client, hostUs: host, nowUs: t)
             if t >= client {
+                // The ping says when it left here.
+                picture(pictureRule.answered(pingOf: now - Double(t - client) / 1_000_000))
                 let ms = Double(t - client) / 1000
                 rttMs = ms
                 if let codec = sound?.codec(rttMs: ms) { write(.sound(.codec(codec.rawValue))) }
@@ -825,7 +863,9 @@ public final class SessionLink: @unchecked Sendable {
             state.host = t
             if let e = store.update({ $0.markSystem(t, id: self.setup.connectionID, target: self.setup.target) }) { log("\(e)") }
             publish()
-        case let .hostState(s): screenChanged(s.effective)
+        case let .hostState(s):
+            picture(pictureRule.said(s, at: now))
+            screenChanged(s.effective)
         case let .powerCaps(p):
             let target = setup.target
             guard let c = try? store.load(), c.wakeCards(for: target) != p.cards else { return }
@@ -881,7 +921,7 @@ public final class SessionLink: @unchecked Sendable {
         if code == .ok {
             // Only what the user confirmed here is pinned.
             guard state.phase == .pairing, state.pairing?.waiting == true, let c = pending, let ch = channel else { return }
-            if let e = store.update({ $0.pin(self.setup.target, key: c.hostKey, name: "", at: Date()) }) {
+            if let e = store.update({ $0.pin(self.setup.target, key: c.hostKey, name: "", at: Date(), port: self.dialedPort) }) {
                 log("\(e)")
                 stop("The pairing couldn't be saved on this \(setup.words.device).")
                 return
@@ -937,6 +977,7 @@ public final class SessionLink: @unchecked Sendable {
         let peer = way == nil ? channel?.connection.currentPath?.remoteEndpoint.flatMap(Self.address) : nil
         if let e = store.update({ c in
             c.markConnected(id: id, target: target, at: Date())
+            c.nameByHost(hostName, id: id, target: target)
             if let key = c.pinnedKey(for: target) {
                 c.renamePin(target, key: key, name: hostName)
                 c.rememberPlace(target, key: key, hostName: hostName, dns: nil, peer: peer)
@@ -956,6 +997,8 @@ public final class SessionLink: @unchecked Sendable {
         ping()
         lookForDirectWay(after: 1.5)
     }
+
+    private func picture(_ step: PictureRule.Step?) { if let step, let hostKey { onPicture(step, hostKey) } }
 
     private func screenChanged(_ s: HostScreenState) {
         let open = s.access.contains(.input)
@@ -1021,6 +1064,7 @@ public final class SessionLink: @unchecked Sendable {
     public func shown(decodeUs: UInt64, _ arrival: FrameArrival) {
         queue.async {
             self.meter.shown(decodeUs: decodeUs)
+            if self.state.phase == .streaming { self.pictureRule.shown(at: self.now) }
             self.sessionLog.shown(arrival, decodeUs: decodeUs, atUs: hostTimeMicros())
         }
     }
@@ -1054,6 +1098,7 @@ public final class SessionLink: @unchecked Sendable {
         write(.ping(clientTimeUs: hostTimeMicros()))
         size.tick(now)
         tellSize()
+        if visible { picture(pictureRule.tick(at: now)) }
         sound?.update()
         if video?.needsKeyframe == true { decoderFailed("it was too slow") }
         let sample = meter.sample(at: hostTimeMicros())
@@ -1128,6 +1173,11 @@ public final class SessionLink: @unchecked Sendable {
             addressFailure = nil
         }
         way = nil
+        portFinder?.cancel()
+        portFinder = nil
+        dialedPort = nil
+        picture(pictureRule.ended())
+        hostKey = nil
         before?.close()
         before = nil
         for w in [retry, deadline, clipOff] { w?.cancel() }
