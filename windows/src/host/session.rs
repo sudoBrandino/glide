@@ -298,6 +298,11 @@ pub trait Platform {
     fn pads(&self) -> Option<Arc<dyn PadDesk>> {
         None
     }
+    /// What shows administrator prompts and the lock screen (PROTOCOL.md §10). In no release yet.
+    #[cfg(any(test, feature = "secure-screens"))]
+    fn broker(&self) -> Option<Arc<dyn crate::secure::agent::Broker>> {
+        None
+    }
     /// As `clipboard`, for sound.
     fn sound(&self, out: AudioOut) -> Result<Option<Self::Sound>, String>;
 }
@@ -560,6 +565,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         f.begin(false); // unless clipboard sync did
     }
     let sound_switch = Arc::new(AudioSwitch::default());
+    let secure = start_secure_screens(platform, &tx, hello.codec_caps, perms.is_some());
     let _sound = start_sound(platform, id, &tx, hello.codec_caps, perms, opts.audio, &sound_switch);
     let read_half = match stream.try_clone() {
         Ok(s) => s,
@@ -608,7 +614,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     v.fit = opts.fit.as_ref().filter(|_| perms.is_none_or(|p| p.control)).map(|k| FitTask::start(k, id, super::video::clamp_view(hello.view_w, hello.view_h)));
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_switch.flatten(), sound_switch, files, pads, perms, handover))
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, streams, input, clipboard, clip_switch.flatten(), sound_switch, files, pads, perms, handover, secure))
     };
     // Last, so that it is dropped first: before the pipelines, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
@@ -808,6 +814,33 @@ fn start_sound<P: Platform>(platform: &P, id: u64, tx: &Sender, caps: u32, perms
         .flatten()
 }
 
+/// Takes a message if it is of the types that it carries.
+type Carries = Box<dyn Fn(&[u8]) -> bool + Send>;
+
+/// Carries the viewer's connection to the broker. Not in a managed session: there only the organization says what a
+/// viewer may do, and the broker doesn't know it.
+#[cfg(any(test, feature = "secure-screens"))]
+fn start_secure_screens<P: Platform>(platform: &P, tx: &Sender, caps: u32, managed: bool) -> Option<Carries> {
+    use crate::secure::{agent, outer};
+    if caps & agent::CAP_SECURE_SCREENS == 0 || managed {
+        return None;
+    }
+    let tx = tx.clone();
+    let c = agent::Carrier::start(platform.broker()?, move |m| tx.send_plaintext(&m.encode()).is_ok());
+    Some(Box::new(move |m| {
+        let its = m.first().is_some_and(|k| outer::is_outer(*k));
+        if its {
+            c.from_viewer(m);
+        }
+        its
+    }))
+}
+
+#[cfg(not(any(test, feature = "secure-screens")))]
+fn start_secure_screens<P: Platform>(_: &P, _: &Sender, _: u32, _: bool) -> Option<Carries> {
+    None
+}
+
 fn cursor_scale(encoded_w: u32, native_w: u32) -> f32 {
     (encoded_w as f32 / native_w.max(1) as f32).min(1.0)
 }
@@ -829,6 +862,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     pads: Option<Arc<SessionPads>>,
     perms: Option<crate::cloud::Permissions>,
     mut handover: Option<(crate::away::settings::Handover, String, [u8; 32])>,
+    secure: Option<Carries>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut r = &stream;
@@ -860,6 +894,9 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 break;
             }
         };
+        if gate.lets_in_secure(&pt) && secure.as_ref().is_some_and(|carries| carries(&pt)) {
+            continue;
+        }
         let action = dispatch_permitted(&pt, perms.as_ref());
         if action.as_ref().is_ok_and(|a| !gate.lets_in(&pt, a)) {
             match (&action, &files) {
@@ -1797,6 +1834,8 @@ pub(crate) mod tests {
         downloads: Option<std::path::PathBuf>,
         cursor_scale: f32,
         cursor_stopped: bool,
+        /// What shows administrator prompts and the lock screen.
+        broker: Option<Arc<crate::secure::agent::tests::Fake>>,
         /// What it can do for several displays at once.
         more: Option<More>,
         /// The displays next to the main one: pictures that weren't returned yet, how many captures
@@ -1957,6 +1996,9 @@ pub(crate) mod tests {
         }
         fn pads(&self) -> Option<Arc<dyn PadDesk>> {
             self.desk().pads.clone().map(|p| Arc::new(p) as _)
+        }
+        fn broker(&self) -> Option<Arc<dyn crate::secure::agent::Broker>> {
+            self.desk().broker.clone().map(|b| b as _)
         }
         fn files(&self) -> Option<Arc<dyn FileDesk>> {
             self.desk().downloads.is_some().then(|| Arc::new(self.clone()) as _)
@@ -3617,6 +3659,55 @@ pub(crate) mod tests {
             v.join();
         }
         assert_eq!(types[0][0], types[1][0], "both start with the same ServerHello");
+    }
+
+    /// With a broker on this computer (only in a build with `secure-screens`), and next to the ordinary session.
+    #[test]
+    fn a_viewer_reaches_the_broker() {
+        use crate::secure::{agent, broker::Conn, outer::Outer};
+        let desk = Fake::default();
+        let broker = Arc::new(agent::tests::Fake::default());
+        *broker.window.lock().unwrap() = Some(true);
+        desk.desk().broker = Some(broker.clone());
+        // The next message of theirs, or None if a Pong comes first.
+        fn next(v: &mut Viewer) -> Option<Outer> {
+            loop {
+                let m = v.opener.read_record(&mut v.s, &mut Vec::new()).unwrap();
+                if m[0] >> 4 == 0xC {
+                    return Some(Outer::decode(&m).unwrap());
+                }
+                if matches!(HostMsg::decode(m), Ok(HostMsg::Pong { .. })) {
+                    return None;
+                }
+            }
+        }
+        let say = |v: &mut Viewer, m: Outer| {
+            let r = v.sealer.seal(&m.encode());
+            v.s.write_all(&r).unwrap();
+        };
+        let mut v = Viewer::new(&desk, CAP_H264_420 | agent::CAP_SECURE_SCREENS);
+        assert_eq!(next(&mut v), Some(Outer::Caps { version: 1, window: true }));
+        say(&mut v, Outer::Open(Conn(1)));
+        say(&mut v, Outer::Data(Conn(1), vec![1, 2, 3]));
+        assert_eq!(next(&mut v), Some(Outer::Data(Conn(1), vec![1, 2, 3])));
+        v.send(ClientMsg::Ping { client_time_us: 1 });
+        assert_eq!(next(&mut v), None, "the ordinary session goes on");
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        assert!(broker.links.lock().unwrap()[0].closed(), "it ends with the session");
+
+        // Not for a viewer that doesn't know it, and not in a managed session.
+        for (caps, grant) in [(CAP_H264_420, None), (CAP_H264_420 | agent::CAP_SECURE_SCREENS, Some(grant(crate::cloud::Permissions::default())))] {
+            let mut v = Viewer::with(&desk, caps, grant, None);
+            say(&mut v, Outer::Open(Conn(1)));
+            say(&mut v, Outer::Data(Conn(1), vec![1]));
+            thread::sleep(Duration::from_millis(200));
+            v.send(ClientMsg::Ping { client_time_us: 1 });
+            assert_eq!(next(&mut v), None);
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+        }
+        assert_eq!(broker.links.lock().unwrap().len(), 1);
     }
 
     #[test]

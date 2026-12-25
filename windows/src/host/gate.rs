@@ -14,6 +14,10 @@ use std::sync::Arc;
 /// Files are more than what is seen.
 const WATCH: Permissions = Permissions { control: false, clipboard: Direction::Both, files: Direction::Off, audio: true, security_keys: SecurityKeyGrant { webauthn: false, ctap: false, agents: false, smartcard: false } };
 
+/// The messages of secure screens (§10), with those that are reserved. They are about the whole computer:
+/// never in an envelope (§13).
+const SECURE_SCREENS: std::ops::RangeInclusive<u8> = 0xC0..=0xCF;
+
 /// What somebody at this computer has allowed so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Allows {
@@ -53,6 +57,12 @@ impl Gate {
         self.0.is_none() || only_the_session(a) || itself(pt, streams::From::Viewer).is_some_and(|pt| self.permits(Flow::FromViewer, pt))
     }
 
+    /// A message from the viewer for the broker of secure screens (§10). Those can control: only with
+    /// everything allowed. Also false for every other message.
+    pub fn lets_in_secure(&self, pt: &[u8]) -> bool {
+        is_secure(pt) && self.allows() == Allows::Everything
+    }
+
     /// A message to the viewer.
     pub fn lets_out(&self, pt: &[u8]) -> bool {
         self.0.is_none() || itself(pt, streams::From::Host).is_some_and(|pt| says_nothing(pt) || self.permits(Flow::FromHost, pt))
@@ -61,10 +71,14 @@ impl Gate {
     fn permits(&self, flow: Flow, pt: &[u8]) -> bool {
         match self.allows() {
             Allows::Nothing => false,
-            Allows::ToWatch => WATCH.allows(flow, pt) && (flow == Flow::FromViewer || seen_or_heard(pt)),
+            Allows::ToWatch => !is_secure(pt) && WATCH.allows(flow, pt) && (flow == Flow::FromViewer || seen_or_heard(pt)),
             Allows::Everything => true,
         }
     }
+}
+
+fn is_secure(pt: &[u8]) -> bool {
+    pt.first().is_some_and(|ty| SECURE_SCREENS.contains(ty))
 }
 
 /// The message that counts: for one about a further display (§13) what is in the envelope. None = that
@@ -181,6 +195,32 @@ mod tests {
         for m in [[0xEC].as_slice(), &[0xEC, 1], &[0xEC, 16, 0x03]] {
             assert!(!Gate::new(|| Allows::Everything).lets_out(m), "{m:?}");
         }
+    }
+
+    /// As the test above: secure screens (§10) need everything allowed, and never come in an envelope.
+    #[test]
+    fn secure_screens_need_everything_and_no_envelope() {
+        for ty in 0..=255u8 {
+            let m = [ty, 1, 0, 0, 0, 1];
+            let secure = (0xC0..=0xCF).contains(&ty);
+            assert_eq!(Gate::default().lets_in_secure(&m), secure, "{ty:#x}");
+            for allows in [Allows::Nothing, Allows::ToWatch, Allows::Everything] {
+                let gate = Gate::new(move || allows);
+                assert_eq!(gate.lets_in_secure(&m), secure && allows == Allows::Everything, "{allows:?} {ty:#x}");
+                assert!(!secure || gate.lets_out(&m) == (allows == Allows::Everything), "{allows:?} {ty:#x}");
+                for stream in 0..=streams::MAX_STREAM {
+                    let w = streams::wrap(stream, &m);
+                    assert!(!gate.lets_in_secure(&w), "{allows:?} {ty:#x} {stream}");
+                    assert!(!secure || !gate.lets_out(&w), "{allows:?} {ty:#x} {stream}");
+                }
+            }
+            for from in [streams::From::Host, streams::From::Viewer] {
+                assert!(!secure || streams::Msg::decode(&streams::wrap(1, &m), from).is_none(), "{ty:#x} {from:?}");
+            }
+        }
+        assert!(!Gate::default().lets_in_secure(&[]));
+        // What goes to the broker by its type.
+        assert!(!crate::secure::outer::is_outer(streams::DATA));
     }
 
     #[test]

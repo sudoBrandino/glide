@@ -2,15 +2,11 @@
 //! broker answers for the account that asks, and *Remove* is all that this account can change.
 
 use super::window::{ALLOWED, BROKER_RUNS, BUSY, NOT_ALLOWED, SERVICE_RUNS};
-use super::{files, io, scm, wts, Result, BROKER, SERVICE};
+use super::{agent, files, scm, wts, Result, BROKER, SERVICE};
 use crate::secure::broker::Key;
-use crate::secure::pipe_a::{Answer, Ask, Reader};
+use crate::secure::pipe_a::{Answer, Ask};
 use crate::secure::settings::{End, State};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
-
-/// The broker answers at once. For *Remove* it waits for the service, which writes a file.
-const ANSWER: Duration = Duration::from_secs(5);
 
 /// Takes a moment: not for a thread that draws.
 pub fn state() -> Result<State> {
@@ -44,17 +40,7 @@ pub fn program() -> Result<PathBuf> {
 }
 
 fn ask(a: &Ask) -> Result<Answer> {
-    let c = io::find()?;
-    let (start, mut r, mut buf) = (Instant::now(), Reader::default(), vec![0; 65536]);
-    c.write(&a.encode(), ANSWER).map_err(|e| format!("the broker: {e:?}"))?;
-    loop {
-        // Whose list it is, the broker knows better.
-        if let Some(a) = r.answer("").map_err(|e| format!("the broker: {e:?}"))? {
-            return Ok(a);
-        }
-        let n = c.read(&mut buf, Some(ANSWER.saturating_sub(start.elapsed()))).map_err(|e| format!("the broker: {e:?}"))?;
-        r.push(&buf[..n]);
-    }
+    agent::ask(a).map(|(_, a)| a)
 }
 
 /// What the program with `--setup` ended with.

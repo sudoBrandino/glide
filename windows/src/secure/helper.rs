@@ -75,6 +75,13 @@ pub enum View {
 /// What the numbers are for: a new one each time any of it changes.
 type Shown = (Window, Display, Program);
 
+impl Look {
+    /// For what somebody at the PC presses: if Windows doesn't say which desktop it is, it can be this one.
+    pub fn may_be_here(&self) -> bool {
+        self.winlogon != Some(false)
+    }
+}
+
 /// `Look::winlogon`, by the name of the desktop with the input.
 pub fn is_winlogon(desktop: &str) -> Option<bool> {
     match desktop {
@@ -258,6 +265,7 @@ pub(crate) mod tests {
             assert_eq!(helper().look(&Look { winlogon: is_winlogon(name), ..Look::default() }, 1), view, "{name}");
         }
         assert_eq!(is_winlogon("WinLogon"), Some(true));
+        assert_eq!(["Winlogon", "Default", "Screen-saver"].map(|d| Look { winlogon: is_winlogon(d), ..Look::default() }.may_be_here()), [true, false, true]);
     }
 
     #[test]
