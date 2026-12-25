@@ -975,6 +975,7 @@ final class Session: @unchecked Sendable {
             DisplayModeController.shared.setSessionPreference(id: id, p) { [weak self] _ in self?.sendDisplayInfo() }
         case let .selectDisplay(d): selectDisplay(d, by: .selected)
         case let .folder(m): files?.handle(m)  // nothing unless FileCaps had the bit for it (§15)
+        case .updateHost: if relaySessionId == nil { AppUpdates.shared.asked(by: self, viewer: clientName, key: viewerKey) }
         case .hello, .filesHello, .pairConfirm: break
         }
     }
@@ -1130,6 +1131,8 @@ final class Session: @unchecked Sendable {
                 self.send(.serverHello(version: GlideHandshake.version, hostName: Host.current().localizedName ?? "Mac", config: cfg))
                 self.send(.hostType(.mac))
                 if self.relaySessionId == nil, let h = self.handover { self.send(.awayServer(h.says)) }
+                // Only to a computer that connects directly: an organization updates its computers.
+                if self.relaySessionId == nil { AppUpdates.shared.joined(self, key: self.viewerKey) }
                 if let sharpCfg { self.send(.sharpLayerConfig(sharpCfg)) }
                 if let clip = self.clipboard {
                     // Only to viewers with caps bit 8 or 24 (PROTOCOL.md §5), and only after ServerHello.

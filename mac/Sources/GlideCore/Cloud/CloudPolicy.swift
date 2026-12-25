@@ -228,6 +228,7 @@ public enum ManagedPermissions {
             return folderAllowed(f, p, fromViewer: true)
         case .filesHello:
             return folders(p)
+        case .updateHost: return false  // §3.11: the organization updates its computers
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
         case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
@@ -322,6 +323,7 @@ public enum ManagedPermissions {
         case .awayServer: return false
         case let .folder(f): return folderAllowed(f, p, fromViewer: true)
         case .filesHello: return folders(p)
+        case .updateHost: return false  // §3.11: the organization updates its computers
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
         case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
@@ -345,6 +347,7 @@ public enum ManagedPermissions {
         case .awayServer: return false
         case let .folder(f): return folderAllowed(f, p, fromViewer: false)
         case .powerCaps, .powerResult, .privacyState: return p.control  // PROTOCOL.md §12.5
+        case .hostApp, .updateState: return false  // §3.11: the organization updates its computers
         case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
              .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .hostState, .hostType, .udp, .stream:
             return true

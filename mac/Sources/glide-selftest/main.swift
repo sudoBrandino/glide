@@ -670,6 +670,10 @@ do {
     let vpath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json"
     try powerTests(vectorsDir: URL(fileURLWithPath: vpath).deletingLastPathComponent())
 } catch { failures += 1; print("  FAIL power threw \(error)") }
+do {
+    let vpath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json"
+    try updateTests(vectorsDir: URL(fileURLWithPath: vpath).deletingLastPathComponent())
+} catch { failures += 1; print("  FAIL updates threw \(error)") }
 secureScreenTests(vectors: URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json")
     .deletingLastPathComponent().appendingPathComponent("secure-vectors.json").path)
 inputValidationTests()

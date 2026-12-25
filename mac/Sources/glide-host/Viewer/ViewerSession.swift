@@ -270,6 +270,8 @@ final class ViewerSession: NSObject, KeySink {
     private var controlsMenu: NSMenu?
     private var hintShown = false
     private var toast: ToastView { front.toast }
+    /// The Glide that runs there, and an update of it (§3.11).
+    private var hostGlide = HostGlide()
     /// What the toast said last about the host's screen (§3.7).
     private var screenWords: String?
     /// Commands the app carries out: windows of its own, and the settings every session shares.
@@ -475,6 +477,7 @@ final class ViewerSession: NSObject, KeySink {
         s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
         s.resolution = resolution
         s.frameRate = frameRate
+        s.hostGlide = cloud == nil ? hostGlide.item : nil
         return s
     }
 
@@ -507,11 +510,19 @@ final class ViewerSession: NSObject, KeySink {
         case .togglePrivacyScreen: ask(power.choseHiding(on: computerName))
         case .secureScreens: secure?.setUp(in: window)
         case .reconnect: reconnect(nil)
+        case .updateHost: updateHost()
         // Not from inside the button or menu that asked for it: closing the window removes them.
         case .disconnect: DispatchQueue.main.async { [weak self] in self?.close() }
         case let .sendShortcut(s): for e in s.events { sendKey(usage: e.usage, down: e.down, capsLetter: false, happened: nil) }  // held back like typed keys
         case .resolution, .frameRate, .toggleClipboard, .toggleModifierMapping, .togglePinBar, .showComputers, .showSettings: onAppCommand?(c)
         }
+    }
+
+    private var shownName: String { hostName.isEmpty ? label : hostName }
+
+    /// The user wants a newer Glide on the other computer (§3.11).
+    private func updateHost() {
+        if phase == .streaming, cloud == nil, hostGlide.ask() { send(.updateHost) }
     }
 
     /// The shared settings changed (this menu, another session's, or Settings).
@@ -1573,6 +1584,7 @@ final class ViewerSession: NSObject, KeySink {
             sentScreen = nil
             backBy = nil
             power.connected()
+            hostGlide.connected()
             overlay.streamStarted()
             applyOverlay()
             main.apply(cfg)
@@ -1646,6 +1658,17 @@ final class ViewerSession: NSObject, KeySink {
             hostDisplay = HostDisplay(preference: preference, width: w, height: h, hidpi: hidpi)
             viewerLog("the host's display: \(w)x\(h), mode \(preference)")
             renderControls()
+        // Not from an organization's session: nothing there can be updated through one.
+        case let .hostApp(by, sent):
+            guard phase == .streaming, cloud == nil else { return }
+            let version = CloudText.deviceName(sent)
+            viewerLog("the host has Glide \(version), updated by \(by)")
+            if let said = hostGlide.isAt(version, by: by, newest: AppUpdates.shared.newest, host: shownName) { toast.show(said, seconds: 5) }
+        case let .updateState(step, percent, sent):
+            guard phase == .streaming, cloud == nil else { return }
+            let version = CloudText.deviceName(sent)
+            viewerLog("the host's update: \(step) \(percent) % \(version)")
+            if let said = hostGlide.state(step, percent: percent, version: version, host: shownName) { toast.show(said, seconds: 5) }
         case let .displayList(streamed, selected, list):
             guard phase == .streaming else { return }
             if displays != nil {
@@ -2202,6 +2225,7 @@ final class ViewerSession: NSObject, KeySink {
             self.pingTicks += 1
             guard self.pingTicks % 2 == 0 else { return }  // once a second
             self.sampleStats()
+            if let said = self.hostGlide.due(host: self.shownName) { self.toast.show(said, seconds: 6) }
             self.channel?.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
         }
         RunLoop.main.add(t, forMode: .common)
@@ -2247,7 +2271,8 @@ final class ViewerSession: NSObject, KeySink {
         } else {
             delay = retryAfter ?? backoff.next()
             viewerLog("\(message); retrying in \(delay) s")
-            let detail = waker?.phase == .gaveUp ? "\(message)\nIt couldn’t be woken. \(Wake.advice(wakeCards))" : message
+            let said = hostGlide.isRestarting() ? "Glide is being updated there." : message
+            let detail = waker?.phase == .gaveUp ? "\(said)\nIt couldn’t be woken. \(Wake.advice(wakeCards))" : said
             overlay.retrying(title: SessionCardText.retrying(label, wasStreaming: hasStreamed), detail: detail, until: now + delay, now: now)
             applyOverlay()
             startCountdown()

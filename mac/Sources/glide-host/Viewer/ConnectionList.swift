@@ -1,6 +1,7 @@
 import AppKit
 import GlideCore
 import Network
+import SwiftUI
 
 /// A discovered PC may already have a saved name and pairing. Combine only identical
 /// pin keys, keeping the saved row's actions and any matching discovery search terms.
@@ -257,7 +258,14 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             guard let self else { return }
             self.window.makeFirstResponder(self.search)
         }
-        for v in [header, topRule, scroll, emptyView, actionRule, actions, footerRule, footer] as [NSView] { content.addSubview(v) }
+        // Takes no room while there is nothing to say about updates.
+        let banner = NSHostingView(rootView: UpdateBanner(model: UpdatesModel()))
+        banner.translatesAutoresizingMaskIntoConstraints = false
+        banner.setContentHuggingPriority(.required, for: .vertical)
+        banner.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let noBanner = banner.heightAnchor.constraint(equalToConstant: 0)
+        noBanner.priority = .fittingSizeCompression
+        for v in [header, topRule, banner, scroll, emptyView, actionRule, actions, footerRule, footer] as [NSView] { content.addSubview(v) }
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
             header.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
@@ -265,7 +273,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             topRule.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
             topRule.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             topRule.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: topRule.bottomAnchor),
+            noBanner,
+            banner.topAnchor.constraint(equalTo: topRule.bottomAnchor),
+            banner.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            banner.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: banner.bottomAnchor),
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             emptyView.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),

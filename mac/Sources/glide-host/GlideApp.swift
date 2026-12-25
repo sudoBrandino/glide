@@ -22,7 +22,9 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     private var viewerIdentity: Curve25519.KeyAgreement.PrivateKey?
     private var list: ConnectionListController?
     /// Every change is reported at once: installers ask (`sessions`) before they stop Glide.
-    private var filesWindows: [String: FilesWindow] = [:]
+    private var filesWindows: [String: FilesWindow] = [:] {
+        didSet { Instance.filesWindowsOpen.set(!filesWindows.isEmpty) }
+    }
     private var sessions = SessionList<ViewerSession>() {
         didSet { Instance.viewerSessionsOpen.set(!sessions.isEmpty) }
     }
@@ -110,7 +112,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         // A start that failed counts as hosting (the switch is on): quitting would only make launchd
         // start Glide again every few seconds. The menu-bar icon shows the error instead.
         let decision = AppPresence.decide(hostingOn: Hosting.shared.keepsAppRunning, openWindows: openWindowCount,
-                                          busy: Instance.installing.isSet || PairingController.shared.pendingCode != nil)
+                                          busy: Instance.installing.isSet || AppUpdates.shared.isBusy || PairingController.shared.pendingCode != nil)
         switch decision {
         case .regular:
             if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
@@ -476,6 +478,12 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
 
     /// Viewer sessions run here: a launchd copy must not take over (that would end them).
     var hasViewerSessions: Bool { !sessions.isEmpty }
+
+    /// Every window to another computer ("Close them now", for an update).
+    func closeSessions() {
+        sessions.sessions.forEach { $0.close() }
+        for w in Array(filesWindows.values) { w.window.close() }
+    }
 
     /// Some Glide window is on screen (a launchd copy that takes over shows the main window).
     var hasOpenWindows: Bool { openWindowCount > 0 }

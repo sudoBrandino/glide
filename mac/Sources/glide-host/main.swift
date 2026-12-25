@@ -374,6 +374,8 @@ if let v = takeValue("--allow-control") {  // Settings → This Computer, for sc
     }
 }
 
+if args.first == UpdateHelper.flag { exit(UpdateHelper.main(Array(args.dropFirst()))) }  // started by Glide itself (UpdateMac.swift)
+
 Instance.redirectLogIfNeeded()
 // Anything still printed (rather than logged) reaches the log a line at a time: stdout to a file
 // (redirected above, or launchd's StandardOutPath) is otherwise block-buffered until exit.
@@ -471,6 +473,11 @@ if viewerOnly {
     HostShutdown.steps = .init(armBackstop: HostShutdown.real.armBackstop, unlinkSocket: {}, restoreDisplays: { _ in }, endManaged: {})
 }
 
+if !viewerOnly, AppUpdates.mustWait {
+    log("instance: an update is about to replace this copy of Glide; the new one starts by itself")
+    exit(0)
+}
+
 // One Glide per user (Instance.swift). Only for the app bundle: a bare binary from `swift build`
 // keeps the old behaviour.
 let role: Instance.Role = Instance.isAppBundle && !viewerOnly ? Instance.resolveRole() : .primary
@@ -532,6 +539,7 @@ if hosting.state.on { hosting.start(reason: launchMode == .background ? "started
 // An SSH agent socket a crashed (or killed) Glide left behind goes, unless something still serves
 // it; a viewer-only process leaves it to the Glide that hosts.
 if !viewerOnly { SSHAgentForwarding.shared.removeStale() }
+if !viewerOnly { AppUpdates.shared.begin() }
 // Graceful signals: the usual exit steps (Shutdown.swift: control socket, displays back, managed
 // sessions ended and audit sent). A mirror set whose master vanishes is dissolved by macOS, which
 // can leave the monitor in another mode, so the displays are restored first. Deferred while this

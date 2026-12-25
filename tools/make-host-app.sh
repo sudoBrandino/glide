@@ -94,6 +94,8 @@ install -m 0755 "$ROOT/packaging/macos/uninstall.sh" "$OUT/Contents/Resources/gl
 install -m 0644 "$ROOT/mac/Resources/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
 # Glide's license and those of what its packages contain (About Glide links to it).
 install -m 0644 "$ROOT/THIRD_PARTY_NOTICES.txt" "$OUT/Contents/Resources/THIRD_PARTY_NOTICES.txt"
+# Whose updates this app takes (docs/design/UPDATES.md). Sealed by the signature like everything here.
+install -m 0644 "$ROOT/packaging/update-keys.txt" "$OUT/Contents/Resources/update-keys.txt"
 # The login item (registered with SMAppService while "Allow this computer to be controlled" is on).
 # Same label as the install script's LaunchAgent, so launchd never runs both. KeepAlive: restart
 # after a crash, and after "Restart Glide" / a Screen Recording grant (the app just exits).
