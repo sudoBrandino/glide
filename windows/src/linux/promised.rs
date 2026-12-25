@@ -15,15 +15,16 @@
 use crate::paste::{Listing, Paste, PasteError, Reader, Waiter, Waker};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// Clips whose files stay: a paste of an older one may still run (as `paste` keeps them).
@@ -355,11 +356,28 @@ fn read_file(kernel: &Kernel, mut open: Open, jobs: mpsc::Receiver<Job>) {
 
 // ------------------------------------------------------------------ serving
 
+/// An open file, as the kernel's requests name it.
+struct Opened {
+    jobs: mpsc::Sender<Job>,
+    /// Its reads that aren't over yet, also those that were answered because a signal came.
+    reads: Vec<Weak<Waiting>>,
+}
+
+impl Drop for Opened {
+    /// Closed: nobody wants the rest. Else a killed program would keep a place among the fetches until the
+    /// other computer is given up.
+    fn drop(&mut self) {
+        for w in self.reads.iter().filter_map(Weak::upgrade) {
+            w.give_up();
+        }
+    }
+}
+
 struct Server {
     paste: Paste,
     tree: Arc<Mutex<Tree>>,
     kernel: Arc<Kernel>,
-    open: HashMap<u64, mpsc::Sender<Job>>,
+    open: HashMap<u64, Opened>,
     last_open: u64,
     /// Reads that a signal should end, and since when.
     interrupted: Vec<(u64, Instant)>,
@@ -436,7 +454,7 @@ impl Server {
             op::OPEN => self.open(r),
             op::READ => return self.read(r).err().map(Err),
             op::RELEASE => {
-                // Its thread ends, and gives up what it reads.
+                // Its reads are given up, and then its thread ends.
                 self.open.remove(&u64_at(r.body, 0)?);
                 Ok(Answer::default())
             }
@@ -498,7 +516,7 @@ impl Server {
         let (kernel, open) = (self.kernel.clone(), Open { reader, last: (0, Vec::new()) });
         std::thread::Builder::new().name("glide-paste-read".into()).spawn(move || read_file(&kernel, open, jobs)).map_err(|_| libc::EAGAIN)?;
         self.last_open += 1;
-        self.open.insert(self.last_open, tx);
+        self.open.insert(self.last_open, Opened { jobs: tx, reads: Vec::new() });
         Ok(Answer::default().u64(self.last_open).u32(DIRECT_IO).u32(0))
     }
 
@@ -506,10 +524,12 @@ impl Server {
     fn read(&mut self, r: &Request) -> Result<(), i32> {
         let v = |at| u64_at(r.body, at).ok_or(libc::EINVAL);
         let (file, offset, size) = (v(0)?, v(8)?, u32_at(r.body, 16).ok_or(libc::EINVAL)?.min(READ_MAX) as usize);
-        let jobs = self.open.get(&file).ok_or(libc::EBADF)?;
+        let open = self.open.get_mut(&file).ok_or(libc::EBADF)?;
         let waiting = Arc::<Waiting>::default();
+        open.reads.retain(|w| w.strong_count() > 0);
+        open.reads.push(Arc::downgrade(&waiting));
         self.kernel.waiting.lock().unwrap().insert(r.unique, waiting.clone());
-        if jobs.send(Job { unique: r.unique, offset, size, waiting }).is_err() {
+        if open.jobs.send(Job { unique: r.unique, offset, size, waiting }).is_err() {
             self.kernel.waiting.lock().unwrap().remove(&r.unique);
             return Err(libc::EIO);
         }
@@ -522,6 +542,8 @@ impl Server {
 /// The mounted file system. Dropped, it is gone, and a program that still reads from it gets an error.
 pub struct Promised {
     dir: PathBuf,
+    /// Locked for as long as `dir` is in use, by a lock that ends with this process.
+    lock: Option<File>,
     tree: Arc<Mutex<Tree>>,
     /// Closed, it ends the serving thread.
     stop: Option<UnixStream>,
@@ -534,15 +556,16 @@ impl Promised {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         remove_left(base);
         let dir = base.join(format!("{DIR}{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::SeqCst)));
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let served = mount(&dir).and_then(|dev| serve(dev, paste));
-        match served {
-            Ok((tree, stop, thread)) => Ok(Promised { dir, tree, stop: Some(stop), thread: Some(thread) }),
-            Err(e) => {
-                unmount(&dir);
-                Err(e)
-            }
-        }
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        // The lock comes first, so that `remove_left` never sees a folder in use without it.
+        let lock = b.create(base).and_then(|()| File::create(lock_of(&dir))).and_then(|l| Ok(l.try_lock().map(|()| l)?));
+        let lock = lock.and_then(|l| b.create(&dir).map(|()| l)).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut p = Promised { dir, lock: Some(lock), tree: Arc::new(Mutex::new(Tree::new())), stop: None, thread: None };
+        // (An error ends `p`, which takes the folder away again.)
+        let (tree, stop, thread) = mount(&p.dir).and_then(|dev| serve(dev, paste))?;
+        (p.tree, p.stop, p.thread) = (tree, Some(stop), Some(thread));
+        Ok(p)
     }
 
     /// Where the files of this clip are now: what was copied, without what is in the folders.
@@ -563,6 +586,8 @@ impl Drop for Promised {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        self.lock = None;
+        let _ = std::fs::remove_file(lock_of(&self.dir));
     }
 }
 
@@ -579,16 +604,29 @@ fn serve(dev: OwnedFd, paste: Paste) -> Result<Served, String> {
 
 /// Before the process number in the folder's name.
 const DIR: &str = "files-";
+const LOCK: &str = ".lock";
 
-/// Removes what a Glide that is gone left mounted.
+fn lock_of(dir: &Path) -> PathBuf {
+    let mut l = dir.as_os_str().to_owned();
+    l.push(LOCK);
+    l.into()
+}
+
+/// Removes what a Glide that is gone left mounted. It goes by the lock files: the process number may be
+/// somebody else's by now, or this one's.
 fn remove_left(base: &Path) {
     let Ok(all) = std::fs::read_dir(base) else { return };
-    for e in all.flatten() {
+    for e in all.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
         let name = e.file_name();
-        let pid = name.to_str().and_then(|n| n.strip_prefix(DIR)?.split('-').next()?.parse::<u32>().ok());
-        if pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists()) {
-            unmount(&e.path());
+        let Some(dir) = name.to_str().filter(|n| n.starts_with(DIR)).and_then(|n| n.strip_suffix(LOCK)) else { continue };
+        let Ok(lock) = File::open(e.path()) else { continue };
+        if lock.try_lock().is_err() {
+            continue;
         }
+        if !unmount(&base.join(dir)) {
+            return; // the helper hangs, and would for the next one too
+        }
+        let _ = std::fs::remove_file(e.path());
     }
 }
 
@@ -606,11 +644,28 @@ fn helper() -> Command {
     c
 }
 
-fn unmount(dir: &Path) {
+/// Waits until the helper has ended. False: it didn't within `limit`, and was killed.
+fn ended(child: &mut Child, limit: Duration) -> bool {
+    let since = Instant::now();
+    while matches!(child.try_wait(), Ok(None)) {
+        if since.elapsed() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// False: the helper didn't answer.
+fn unmount(dir: &Path) -> bool {
     // Lazily: a program may still have a file of it open.
-    let _ = helper().args(["-u", "-z", "-q", "--"]).arg(dir).stdin(Stdio::null()).stderr(Stdio::null()).status();
+    let child = helper().args(["-u", "-z", "-q", "--"]).arg(dir).stdin(Stdio::null()).stderr(Stdio::null()).spawn();
+    let answered = child.map_or(true, |mut c| ended(&mut c, MOUNT_LIMIT));
     // Only removes an empty folder.
     let _ = std::fs::remove_dir(dir);
+    answered
 }
 
 /// Mounts and returns the kernel's end, which the helper hands over on its standard input, a socket.
@@ -623,12 +678,12 @@ fn mount(dir: &Path) -> Result<OwnedFd, String> {
     drop(c); // its end of the socket too, so that the wait ends with the helper
     let _ = ours.set_read_timeout(Some(MOUNT_LIMIT));
     let dev = receive_fd(&ours);
-    if dev.is_none() {
-        let _ = child.kill();
-    }
     let mut said = String::new();
-    let _ = child.stderr.take().map(|e| e.take(500).read_to_string(&mut said));
-    let _ = child.wait();
+    // Without the descriptor it has ended, or was waited for already. What it says is read only then: if it
+    // was killed, something it started may still hold the other end.
+    if ended(&mut child, if dev.is_some() { MOUNT_LIMIT } else { Duration::from_secs(2) }) {
+        let _ = child.stderr.take().map(|e| e.take(500).read_to_string(&mut said));
+    }
     let dev = dev.ok_or_else(|| format!("fusermount3 didn't mount it ({})", said.trim()))?;
     // SAFETY: changes only the flags of a valid descriptor.
     unsafe {
@@ -886,6 +941,15 @@ mod tests {
         assert_eq!(k.hear(), (waits, Err(libc::EINTR)));
         assert!(started.elapsed() >= LET_GO / 2);
 
+        // It has ended. Then nothing is read for it any more, though the other computer is still there.
+        assert!(r.paste.busy(), "it may come back for more");
+        assert_eq!(k.ask(op::RELEASE, 0, &wanted(f, 0, 0)), Ok(vec![]));
+        let since = Instant::now();
+        while r.paste.busy() {
+            assert!(since.elapsed() < Duration::from_secs(5), "it still has its place among the fetches");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
         // The connection ends.
         let f = k.open("1/folder/ü.bin");
         let waits = k.say(op::READ, 0, &wanted(f, 200_000, 100_000));
@@ -893,6 +957,15 @@ mod tests {
         assert_eq!(k.hear(), (waits, Err(libc::ENOTCONN)));
         let other = k.open("1/a b.txt");
         assert_eq!(k.read(other, 0, 100), Err(libc::ENOTCONN));
+    }
+
+    #[test]
+    fn a_helper_that_hangs_is_not_waited_for() {
+        let mut c = Command::new("sleep").arg("60").spawn().unwrap();
+        let since = Instant::now();
+        assert!(!ended(&mut c, Duration::from_millis(50)));
+        assert!(since.elapsed() < Duration::from_secs(10));
+        assert!(ended(&mut Command::new("true").spawn().unwrap(), Duration::from_secs(10)));
     }
 
     #[test]
@@ -929,15 +1002,18 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("glide-promised-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let base = tmp.join("run");
-        // What a Glide that ended badly left: its number belongs to nobody now.
-        let left = base.join(format!("{DIR}4194305-0"));
+        // What a Glide that ended badly left. Its number belongs to another process now.
+        let left = base.join(format!("{DIR}1-0"));
         std::fs::create_dir_all(&left).unwrap();
+        File::create(lock_of(&left)).unwrap();
         drop(mount(&left).unwrap());
         assert_eq!(std::fs::read_dir(&left).unwrap_err().raw_os_error(), Some(libc::ENOTCONN), "it fails at once");
 
         let r = rig(&FILES, Fault::None);
         let at = Promised::mount(&base, r.paste.clone()).unwrap();
-        assert!(!left.exists());
+        assert!(!left.exists() && !lock_of(&left).exists());
+        remove_left(&base);
+        assert!(at.dir.exists(), "it is in use");
         let paths = at.place(&listing(&r));
         assert_eq!(paths.len(), 3);
         let to = tmp.join("copy");
@@ -957,7 +1033,7 @@ mod tests {
         let open = std::fs::File::open(&paths[0]).unwrap();
         let dir = at.dir.clone();
         drop(at);
-        assert!(!dir.exists(), "unmounted, though a file is open");
+        assert!(!dir.exists() && !lock_of(&dir).exists(), "unmounted, though a file is open");
         assert!((&open).read(&mut [0; 10]).is_err());
 
         let bad = rig(&FILES, Fault::Corrupt(3));
