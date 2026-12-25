@@ -159,6 +159,8 @@ pub struct Hands {
     theirs: Option<Option<Process>>,
     /// The last input from before this helper looked. The first program in front tells whether that can be in a field.
     before: Option<Tick>,
+    /// The normal desktop had the input then, and since that nobody has typed: Windows makes the field anew.
+    gone: Option<Tick>,
     /// The last input: on the helper's clock, and as Windows writes the time a process began.
     last: Option<(Tick, u64)>,
 }
@@ -239,7 +241,7 @@ impl Hands {
             Input::Wheel { x, y, dy } => events.extend([Event::Move(x, y), Event::Wheel(dy)]),
             Input::SecureAttention => {}
         }
-        self.last = Some((now.at, clock));
+        (self.last, self.gone) = (Some((now.at, clock)), None);
         Do::Send(events)
     }
 
@@ -248,8 +250,30 @@ impl Hands {
     pub fn pressed_here(&mut self, at: Tick, program: Option<Process>) {
         (self.here, self.theirs) = (self.here.max(Some(at)), Some(program));
         self.moved |= self.typed.is_some();
-        self.emptied = false;
+        (self.emptied, self.gone) = (false, None);
         self.tabs = 0;
+    }
+
+    /// The normal desktop has the input, by a look that began at `at`: the PC was unlocked, a prompt has ended, or the clock
+    /// is back. Whatever was in the field has gone with it.
+    pub fn elsewhere(&mut self, at: Tick) {
+        self.gone = Some(at);
+        // Pressed while no program was in front, such as the Enter that unlocks the PC. Otherwise it would count for the
+        // next lock screen. If the one from before comes back, its beginning tells.
+        if self.theirs == Some(None) {
+            self.theirs = None;
+            self.before = self.before.max(self.here.take()).or(Some(0));
+        }
+    }
+
+    /// The helper ends. Whether something is still in the field, and until when it has watched for somebody at the PC.
+    /// `watched`: that time by its last look.
+    pub fn last_word(&self, watched: Tick) -> (bool, Tick) {
+        match self.gone {
+            // The PC can be locked again already. The next helper asks for what was pressed since then.
+            Some(at) if self.more_to_clear() => (false, at),
+            _ => (self.more_to_clear(), watched),
+        }
     }
 
     fn somebody(&self, at: Tick) -> bool {
@@ -295,6 +319,10 @@ impl Hands {
                 self.empty();
             }
             self.theirs = theirs;
+            if self.typed.is_some() || theirs.is_some() {
+                // It is the same field after all.
+                self.gone = None;
+            }
             if (self.typed.is_some() || theirs.is_some()) && !self.emptied && !self.somebody(now.at) {
                 self.tries = self.tries.saturating_add(1);
                 // It goes on, but not at every look.
@@ -349,7 +377,7 @@ impl Hands {
     /// picture.
     pub fn left_over(&mut self, last: Tick) {
         self.empty();
-        (self.left_over, self.here) = (true, Some(last));
+        (self.left_over, self.here, self.gone) = (true, Some(last), None);
         // The one before has written it to the event log.
         self.left = Some(Left::SomebodyIsThere);
     }
@@ -359,7 +387,7 @@ impl Hands {
     /// there.
     pub fn nobody_watched(&mut self, last: Tick) {
         self.empty();
-        self.before = Some(last);
+        (self.before, self.gone) = (Some(last), None);
     }
 
     /// After `clear`: why something is still in the field, if that is worth a line in the event log. Each reason once.
@@ -947,6 +975,55 @@ mod tests {
         // Nobody knows when it came up.
         let mut h = start(T);
         assert_eq!((h.clear(&now(T + 1), |_| false), h.more_to_clear()), (vec![], true));
+    }
+
+    /// Seen on Server 2025: somebody at the PC unlocks it and locks it again at once. The next viewer waited for a minute.
+    #[test]
+    fn whoever_unlocked_the_pc_keeps_nobody_waiting_at_the_next_lock_screen() {
+        const OLD: Option<Process> = Some((70, 1));
+        // It came up at T + 600.
+        let new = |at| Now { program: Some((71, 2)), began: T + 600, ..now(at) };
+        // Their Enter counts for the lock screen, or for none: that can have gone already when the helper looks.
+        for program in [OLD, None] {
+            let unlocked = || {
+                let mut h = hands();
+                h.pressed_here(T, program);
+                assert_eq!(h.last_word(T + 9), (true, T + 9), "still locked");
+                h.elsewhere(T + 100);
+                h
+            };
+            // The helper ends: on the normal desktop, or when the new lock screen has no window yet.
+            let mut h = unlocked();
+            assert_eq!(h.last_word(T + 101), (false, T + 100));
+            assert_eq!(h.clear(&Now { program: None, ..new(T + 700) }, |_| false), []);
+            h.cleared(true, false);
+            assert_eq!(h.last_word(T + 700), (false, T + 100), "the next one asks for what came after that");
+            // It goes on with another viewer.
+            assert_eq!(h.clear(&new(T + 900), |_| false).is_empty(), program.is_some(), "at most the keys, and no wait");
+            h.cleared(true, true);
+            assert_eq!(h.last_word(T + 900), (false, T + 900));
+            // They type there as well.
+            for here in [new(0).program, None] {
+                let mut h = unlocked();
+                h.pressed_here(T + 5000, here);
+                assert_eq!((h.clear(&new(T + 5100), |_| false), h.last_word(T + 5100)), (vec![], (true, T + 5100)), "{here:?}");
+            }
+            // It was only the clock, and the same lock screen comes back: as if it had never been away.
+            let mut h = unlocked();
+            assert_eq!((h.clear(&now(T + 5000), |_| false), h.last_word(T + 5000)), (vec![], (true, T + 5000)));
+            assert_ne!(h.clear(&now(T + THEIRS), |_| false), []);
+        }
+        // What a viewer typed after that, and what an earlier helper left, are not from before.
+        let mut h = hands();
+        h.elsewhere(T);
+        send(&mut h, A, now(T + 1));
+        assert_eq!(h.last_word(T + 2), (true, T + 2));
+        for order in [Hands::left_over, Hands::nobody_watched] {
+            let mut h = hands();
+            h.elsewhere(T);
+            order(&mut h, T + 1);
+            assert_eq!(h.last_word(T + 2), (true, T + 2));
+        }
     }
 
     #[test]

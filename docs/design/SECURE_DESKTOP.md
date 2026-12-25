@@ -780,6 +780,14 @@ Glide.
   screen saver's, says nothing about the field. Without a viewer the service looks every five seconds for that, as long
   as it remembers something.
 
+  The helper goes by the same when it ends. As soon as it sees the normal desktop with the input, nothing is in the field
+  any more, and it says so at once. It doesn't take that back if the PC is locked again in the same moment and the new
+  lock screen has no window yet. Otherwise the next viewer would wait a minute for somebody who has unlocked the PC and
+  locked it again *(seen on Server 2025)*. It then says that it has watched only until it saw that desktop, so what
+  somebody pressed after that counts for the next helper. The Enter that unlocks the PC can also come when no window is
+  in front any more. It counts for the lock screen before, not for the next one. If the same lock screen comes back
+  after its clock, everything counts as before.
+
   If a helper that was told to end is still running after ten seconds, the event log says so: no other one starts
   until it has ended, and nobody gets a secure screen of this PC until then.
 

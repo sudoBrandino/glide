@@ -325,6 +325,9 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
             }
             _ => hands.release(),
         }
+        if look.winlogon == Some(false) {
+            rules.elsewhere(at);
+        }
         rules.menu(&look, at).into_iter().for_each(|w| hands.close(w));
         if hands.at_the_pc(look.may_be_here()) {
             rules.pressed_here(at, helper.process());
@@ -454,12 +457,12 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 }
                 // Without waiting until the field was drawn again: the next helper does that before its first picture.
                 ToHelper::End(n) => {
-                    let stays = clear(&mut eyes, &mut helper, &mut hands, &mut rules);
+                    let (stays, seen) = clear(&mut eyes, &mut helper, &mut hands, &mut rules);
                     hands.release();
                     if let Some(why) = rules.left(tick(), true).filter(|_| stays) {
                         say(FromHelper::Left(why))?;
                     }
-                    return say(FromHelper::Clean { n, clean: !stays, seen: hands.watched() });
+                    return say(FromHelper::Clean { n, clean: !stays, seen });
                 }
                 ToHelper::Input { prompt, at, input } => {
                     // The viewer can have changed since the line was drawn, and another window can have come above it.
@@ -503,13 +506,17 @@ fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut 
 }
 
 /// Takes back what a viewer typed and didn't send, if its window is still in front on this desktop. Something can be open
-/// above it for a moment, so this tries for a while. True: it is still there, and perhaps the desktop too.
-fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules) -> bool {
+/// above it for a moment, so this tries for a while. Gives `Hands::last_word`.
+fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules) -> (bool, Tick) {
     let began = Instant::now();
     loop {
+        let at = tick();
         let look = eyes.look();
         let view = helper.look(&look, tick());
         let here = look.winlogon == Some(true);
+        if look.winlogon == Some(false) {
+            rules.elsewhere(at);
+        }
         if hands.at_the_pc(look.may_be_here()) {
             rules.pressed_here(tick(), helper.process());
         }
@@ -517,8 +524,8 @@ fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut
         if here {
             clear_once(helper, view, hands, rules);
         }
-        if !rules.more_to_clear() || began.elapsed() > CLEARING {
-            return look.winlogon != Some(false) && rules.more_to_clear();
+        if !rules.more_to_clear() || look.winlogon == Some(false) || began.elapsed() > CLEARING {
+            return rules.last_word(hands.watched());
         }
         std::thread::sleep(ESCAPED);
     }
