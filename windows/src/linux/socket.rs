@@ -119,12 +119,14 @@ fn connect_in(dir: &Path) -> Result<Arc<Conn>, String> {
 /// The app's end. Dropping it removes the socket; connections that are open stay so.
 pub struct Server {
     path: PathBuf,
-    _lock: std::fs::File,
+    lock: std::fs::File,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        // Closing alone isn't enough: the lock stays while a program that is being started has a copy.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -166,7 +168,7 @@ fn serve_in(dir: &Path, on_client: impl Fn(Arc<Conn>) + Send + Sync + 'static) -
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(Server { path, _lock: lock })
+    Ok(Server { path, lock })
 }
 
 /// Holds `path` for this process until the file is dropped. None = another process has it.
@@ -229,8 +231,11 @@ mod tests {
         let first = serve_in(&d, |_| {}).unwrap();
         assert!(serve_in(&d, |_| {}).is_err());
         connect_in(&d).unwrap();
+        // A program that is being started has a copy of every open file for a moment.
+        let copy = first.lock.try_clone().unwrap();
         drop(first);
         drop(serve_in(&d, |_| {}).unwrap());
+        drop(copy);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

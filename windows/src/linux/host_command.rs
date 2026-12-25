@@ -534,7 +534,8 @@ mod tests {
         assert!(!d.join("host-agent.lock").exists(), "asking creates nothing");
         let held = socket::only_one(&d.join("host-agent.lock")).unwrap();
         assert!(held.is_some() && runs_by_hand(Some(&d)) == Ok(true));
-        drop(held);
+        // Not just closed: a program that another test starts has a copy of it for a moment.
+        held.unwrap().unlock().unwrap();
         assert_eq!(runs_by_hand(Some(&d)), Ok(false), "the file stays, the host is gone");
         std::fs::remove_file(d.join("host-agent.lock")).unwrap();
         std::fs::create_dir(d.join("host-agent.lock")).unwrap();
