@@ -1,5 +1,5 @@
 //! `glide host …`: turns the host on and off (a systemd user service, off by default) and pairs
-//! computers. The app window will offer the same; both use the link in `linux::socket`.
+//! computers. The window (`linux::app`) offers the same; both use the link in `linux::socket`.
 
 use super::socket::{self, Conn};
 use super::stopped;
@@ -570,6 +570,11 @@ fn pair() -> Result<(), String> {
     // The code is the proof that a person is at both computers. Nothing else can answer here.
     if !std::io::stdin().is_terminal() {
         return Err("Pairing needs someone at this computer: run this in a terminal.".into());
+    }
+    // Its window is open: pairing goes on there.
+    if socket::hand_over(crate::app_args::AppLaunch { this_computer: true, pair: true, ..Default::default() }, None) {
+        say!("Glide is open. Pair the other computer in its window.");
+        return Ok(());
     }
     let mut agent = Agent::wait(Duration::from_secs(4)).map_err(|e| if is_running() { e } else { "This computer can't be controlled yet. Turn it on first: glide host on".into() })?;
     let s = agent.status(Duration::from_secs(5))?;

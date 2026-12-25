@@ -461,11 +461,11 @@ ch.onMessage = { d in
                     case .pairReveal(let nH)?:
                         guard GlideHandshake.commitment(nH) == vc.hostInfo.commitment else { print("pairing: commitment mismatch"); exit(1) }
                         let code = GlideHandshake.sasCode(handshakeHash: vc.handshakeHash, viewerNonce: vc.viewerNonce, hostNonce: nH)
-                        print("PAIRING CODE \(GlideHandshake.sasText(code)) — confirm on the Mac too")
+                        print("PAIRING CODE \(GlideHandshake.sasText(code)) — confirm on the other computer too")
                         DispatchQueue.global().async {
                             var ok: Bool
                             if let v = ProcessInfo.processInfo.environment["GLIDE_PAIR_CONFIRM"] { ok = ["1", "y", "yes"].contains(v.lowercased()) }
-                            else { print("Does the Mac show the same code? [y/N] ", terminator: ""); fflush(stdout); ok = ["y", "yes"].contains((readLine() ?? "").lowercased()) }
+                            else { print("Type it there, or check that it shows the same one. Go on? [y/N] ", terminator: ""); fflush(stdout); ok = ["y", "yes"].contains((readLine() ?? "").lowercased()) }
                             ch.send(ClientMessage.pairConfirm(ok).encoded)
                             if !ok { print("pairing declined"); exit(1) }
                         }

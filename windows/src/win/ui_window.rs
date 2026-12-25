@@ -276,9 +276,10 @@ impl Host<'_> {
         unsafe {
             match msg {
                 WM_PAINT => {
-                    self.frame(h);
                     let mut ps = PAINTSTRUCT::default();
+                    // First: it drops a wish for another frame, and the frame may have one.
                     let dc = BeginPaint(h, &mut ps);
+                    self.frame(h);
                     // Only what Windows lost; what changed is there already.
                     self.show(dc, &[area(&ps.rcPaint)]);
                     let _ = EndPaint(h, &ps);
@@ -799,6 +800,9 @@ impl Host<'_> {
     unsafe fn place(&self, h: HWND, size: (f32, f32), owner: Option<HWND>) {
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
+        // The notification area's window is never seen, and is nowhere: what it asks belongs on the
+        // monitor where its menu was.
+        let owner = owner.filter(|o| IsWindowVisible(*o).as_bool());
         let monitor = match owner {
             Some(o) => MonitorFromWindow(o, MONITOR_DEFAULTTONEAREST),
             None => MonitorFromPoint(at, MONITOR_DEFAULTTOPRIMARY),
@@ -816,8 +820,8 @@ impl Host<'_> {
         if let Some(o) = owner.filter(|o| !IsIconic(*o).as_bool()) {
             let _ = GetWindowRect(o, &mut around);
         }
-        let left = ((around.left + around.right - w) / 2).clamp(work.left, (work.right - w).max(work.left));
-        let top = ((around.top + around.bottom - hh) / 2).clamp(work.top, (work.bottom - hh).max(work.top));
+        let rect = |r: RECT| crate::config::Rect { l: r.left, t: r.top, r: r.right, b: r.bottom };
+        let (left, top) = crate::config::center((w, hh), rect(around), rect(work));
         let _ = SetWindowPos(h, None, left, top, w, hh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 }
@@ -1181,6 +1185,18 @@ mod tests {
             self.post(WM_KEYDOWN, k.0 as usize, 0);
             self.post(WM_KEYUP, k.0 as usize, 0);
         }
+        /// How bright the window's bottom left corner is, as it is on the screen.
+        fn corner(self) -> u32 {
+            unsafe {
+                let h = HWND(self.0 as *mut _);
+                let mut r = RECT::default();
+                let _ = GetClientRect(h, &mut r);
+                let dc = GetDC(Some(h));
+                let c = GetPixel(dc, 3, r.bottom - 4).0;
+                ReleaseDC(Some(h), dc);
+                c.to_le_bytes()[..3].iter().map(|v| *v as u32).sum()
+            }
+        }
         fn at(x: i32, y: i32) -> isize {
             ((y as isize) << 16) | x as isize
         }
@@ -1256,6 +1272,43 @@ mod tests {
         assert_eq!(chosen.first(), Some(&Action::Connect { id: "c1".into(), view_only: false }));
         // Its place depends on the screen's scale: only that a double-click connects something.
         assert!(chosen.len() > 1 && chosen[1..].iter().all(|a| matches!(a, Action::Connect { .. })), "{chosen:?}");
+    }
+
+    /// A screen reader's press, with no key or mouse after it: the window itself shows the form it opens, also
+    /// while another program is in front and nothing has been drawn for a while.
+    #[test]
+    fn a_screen_reader_presses_a_button() {
+        static SHOWN: AtomicUsize = AtomicUsize::new(0);
+        let _screen = screen();
+        SHOWN.store(0, Ordering::SeqCst);
+        for behind in [false, true] {
+            let t = open(None, 5, move |d| {
+                d.rest(1000);
+                let other = behind.then(|| unsafe {
+                    let other = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("In front"), WS_POPUP | WS_VISIBLE, 0, 0, 200, 200, None, None, None, None);
+                    other.inspect(|o| _ = SetForegroundWindow(*o))
+                });
+                d.rest(if behind { 3000 } else { 0 });
+                let in_front = unsafe { GetForegroundWindow() } == HWND(d.0 as *mut _);
+                let before = d.corner();
+                let add = egui::Id::NULL.with(("computers", "add"));
+                crate::win::uimsg::post(d.0, WM_ACCESS, ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: add.accesskit_id(), data: None });
+                // What is behind the form gets darker with it.
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_secs(20) {
+                    if d.corner() * 10 < before * 8 && !(behind && in_front) {
+                        SHOWN.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
+                    d.rest(20);
+                }
+                if let Some(Ok(o)) = other {
+                    let _ = unsafe { DestroyWindow(o) };
+                }
+            });
+            assert!(t.view.borrow().adding(), "it was pressed (behind another: {behind})");
+            assert_eq!(SHOWN.load(Ordering::SeqCst), behind as usize + 1, "the form is on the screen (behind another: {behind})");
+        }
     }
 
     /// Nothing is drawn while nothing happens.

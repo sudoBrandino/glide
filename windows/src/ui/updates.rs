@@ -11,7 +11,7 @@ use egui::{pos2, vec2, Align2, Id, Pos2, Rect, Stroke, StrokeKind, Ui, WidgetInf
 pub fn show(ui: &mut Ui, key: Id, at: Pos2, width: f32, s: &Shown) -> (f32, Option<Do>) {
     let c = Palette::of(ui.ctx());
     let mut chosen = None;
-    let shown: Vec<(Do, Button)> = s.buttons.iter().enumerate().map(|(i, (what, label))| (*what, Button::new(label, if i == 0 && !matches!(what, Do::Cancel | Do::Look) { Kind::Primary } else { Kind::Secondary }))).collect();
+    let shown: Vec<(Do, Button)> = s.buttons.iter().enumerate().map(|(i, (what, label))| (*what, Button::new(label, if i == 0 && !matches!(what, Do::Cancel | Do::Look | Do::Site) { Kind::Primary } else { Kind::Secondary }))).collect();
     let widths: Vec<f32> = shown.iter().map(|(_, b)| b.width(ui.painter())).collect();
     let all: f32 = widths.iter().sum::<f32>() + 8.0 * widths.len().saturating_sub(1) as f32;
     let cross = if s.close.is_some() { 36.0 } else { 0.0 };
@@ -80,6 +80,7 @@ fn what_name(d: Do) -> &'static str {
         Do::Dismiss => "dismiss",
         Do::Later => "later",
         Do::Whatsnew => "new",
+        Do::Site => "site",
     }
 }
 

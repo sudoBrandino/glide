@@ -41,7 +41,7 @@ public enum UpdateWords {
         case .store: return "The Microsoft Store updates Glide."
         case .organization: return "Your organization updates Glide."
         case .packages: return "Your package manager updates Glide."
-        case .byHand: return "Get new versions at getglide.dev."
+        case .byHand: return "New versions are at getglide.dev."
         }
     }
 
@@ -91,6 +91,8 @@ public enum UpdateChoice: Hashable, Sendable {
     case later
     /// Settings has the whole list.
     case whatsNew
+    /// Open Glide’s page.
+    case site
 }
 
 /// What a window shows about updates.
@@ -98,6 +100,7 @@ public struct UpdateShown: Equatable, Sendable {
     public struct Button: Equatable, Hashable, Sendable {
         public let choice: UpdateChoice, label: String
         public init(_ choice: UpdateChoice, _ label: String) { self.choice = choice; self.label = label }
+        static let site = Button(.site, "Open Website")
     }
     public enum Busy: Equatable, Sendable { case unknown, share(Double) }
     public var title: String, text = ""
@@ -168,7 +171,7 @@ public struct UpdateKnown {
 
     public var card: UpdateCard {
         let title = "Glide \(running)"
-        guard by.isGlide else { return UpdateCard(state: UpdateShown(title: title, text: UpdateWords.owner(by) ?? "")) }
+        guard by.isGlide else { return UpdateCard(state: UpdateShown(title: title, text: UpdateWords.owner(by) ?? "", buttons: by == .byHand ? [.site] : [])) }
         let look = [UpdateShown.Button(.look, "Look now")]
         var state: UpdateShown
         if let w = working {
@@ -194,7 +197,8 @@ public struct UpdateKnown {
         if let w = working, doing.step != .looking { return w }
         if let n = memory.news {
             let (title, text) = UpdateWords.news(n, clock: clock(n.at))
-            return UpdateShown(title: title, text: text, problem: n.why != nil, close: .dismiss)
+            return UpdateShown(title: title, text: text, problem: n.why != nil,
+                               buttons: n.why != nil && n.old == .gone ? [.site] : [], close: .dismiss)
         }
         guard by.isGlide else { return nil }
         if let f = failure { return f }

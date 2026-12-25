@@ -14,6 +14,12 @@ pub fn has_rtl(s: &str) -> bool {
     !s.is_ascii() && s.chars().any(is_rtl)
 }
 
+/// A digit or number sign of the Arabic script: read from left to right, but the shaper, which goes
+/// by the script, turns it around like a word.
+pub fn is_turned_digit(c: char) -> bool {
+    bidi_class(c) == BidiClass::AN || matches!(c, '\u{66a}' | '\u{6f0}'..='\u{6f9}')
+}
+
 /// Marks and joiners belong to the letter before them.
 fn joins(c: char) -> bool {
     matches!(bidi_class(c), BidiClass::NSM | BidiClass::BN)
@@ -66,14 +72,14 @@ pub fn order(text: &str) -> Vec<(usize, bool)> {
     out
 }
 
-/// `visual` text in parts that each run in one direction.
+/// `visual` text in parts that each run in one direction, Arabic digits on their own.
 pub fn parts(visual: &str) -> impl Iterator<Item = &str> {
     let mut rest = visual;
-    let plain = !has_rtl(visual);
+    let plain = visual.is_ascii();
+    let kind = |c| (is_rtl(c), is_turned_digit(c));
     std::iter::from_fn(move || {
-        let first = rest.chars().next()?;
-        let rtl = !plain && is_rtl(first);
-        let end = if plain { rest.len() } else { rest.char_indices().find(|&(i, c)| i > 0 && !joins(c) && is_rtl(c) != rtl).map_or(rest.len(), |(i, _)| i) };
+        let first = kind(rest.chars().next()?);
+        let end = if plain { rest.len() } else { rest.char_indices().find(|&(i, c)| i > 0 && !joins(c) && kind(c) != first).map_or(rest.len(), |(i, _)| i) };
         let (part, after) = rest.split_at(end);
         rest = after;
         Some(part)
@@ -152,6 +158,7 @@ mod tests {
             assert!(p.chars().all(super::is_rtl) || !p.chars().any(super::is_rtl), "{p}");
         }
         assert_eq!(super::parts("").count(), 0);
+        assert_eq!(super::parts("Mac é ١٢:٣٠").collect::<Vec<_>>(), ["Mac é ", "١٢", ":", "٣٠"]);
     }
 
     #[test]

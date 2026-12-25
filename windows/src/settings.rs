@@ -280,6 +280,20 @@ pub fn looks_like_folder(s: &str) -> bool {
     (drive || unc || var) && !bad
 }
 
+#[cfg(not(target_os = "linux"))]
+const FOLDER_HELP: &str = "Choose a full folder path, such as D:\\Downloads\\Glide (Browse…), or leave it empty for the default.";
+#[cfg(target_os = "linux")]
+const FOLDER_HELP: &str = "Enter a full path, such as ~/Downloads/Glide, or leave it empty for the default.";
+
+/// A folder as this system writes it. The other computers' rules would refuse a good one here.
+fn is_folder(s: &str) -> bool {
+    if cfg!(target_os = "linux") {
+        (s.starts_with('/') || s == "~" || s.starts_with("~/")) && !s.chars().any(char::is_control)
+    } else {
+        looks_like_folder(s)
+    }
+}
+
 /// Check the typed fields and return the settings they describe, or the first bad field.
 pub fn validate(d: &Draft) -> Result<Settings, (Field, String)> {
     let mut s = d.values.clone();
@@ -287,10 +301,10 @@ pub fn validate(d: &Draft) -> Result<Settings, (Field, String)> {
     let dir = d.download_dir.trim();
     s.download_dir = if dir.is_empty() {
         None
-    } else if looks_like_folder(dir) {
+    } else if is_folder(dir) {
         Some(dir.to_string())
     } else {
-        return Err((Field::DownloadDir, "Choose a full folder path, such as D:\\Downloads\\Glide (Browse…), or leave it empty for the default.".into()));
+        return Err((Field::DownloadDir, FOLDER_HELP.into()));
     };
 
     // Untouched (still the text the saved value formats to): keep the exact saved bytes, so a
@@ -329,7 +343,8 @@ pub fn validate(d: &Draft) -> Result<Settings, (Field, String)> {
 }
 
 /// A change the running viewer applies at once.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Live {
     Hud(bool),
     BarPinned(bool),
@@ -640,13 +655,14 @@ mod tests {
         d.max_size_gb = " 0,5 GB ".into();
         d.max_files = " 250 ".into();
         d.listen_port = "7421".into();
-        d.download_dir = "  %USERPROFILE%\\Glide  ".into();
+        let folder = if cfg!(target_os = "linux") { "~/Glide" } else { "%USERPROFILE%\\Glide" };
+        d.download_dir = format!("  {folder}  ");
         d.allowed_peers = "\r\n 192.168.1.50 \r\n192.168.1.0/24\r\n192.168.1.50\r\n".into();
         let v = validate(&d).unwrap();
         assert_eq!(v.file_max_total_bytes, 1 << 29);
         assert_eq!(v.file_max_files, 250);
         assert_eq!(v.listen_port, 7421);
-        assert_eq!(v.download_dir.as_deref(), Some("%USERPROFILE%\\Glide"));
+        assert_eq!(v.download_dir.as_deref(), Some(folder));
         assert_eq!(v.allowed_peers, vec!["192.168.1.50", "192.168.1.0/24"]);
         d.download_dir = "   ".into();
         assert_eq!(validate(&d).unwrap().download_dir, None);

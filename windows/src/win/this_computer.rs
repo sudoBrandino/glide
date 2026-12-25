@@ -115,37 +115,9 @@ fn paired_cells(p: &crate::host::trust::PairedViewer) -> [String; 3] {
     [p.name.clone(), day.to_string(), p.fingerprint()]
 }
 
-/// What a Mac can type to reach this PC ("pc.tailnet.ts.net:7421", "192.168.1.50:7421"), when
-/// the agent listens and knows it. Tailscale first: it works away from home too.
+/// What a Mac can type to reach this PC (`AgentStatus::address`), while it may be controlled.
 fn copy_address(v: &app::View) -> Option<String> {
-    let s = v.status.as_ref().filter(|s| v.allow && s.lan_allowed && !s.listening.is_empty())?;
-    if let Some(ts) = &s.tailscale {
-        // "pc.tailnet.ts.net:7421 (100.64.0.1)"
-        let name = ts.split(" (").next().unwrap_or(ts).trim();
-        if !name.is_empty() {
-            return Some(name.to_string());
-        }
-    }
-    // An IP address ("192.168.1.50"), or with an explicit bind the listening sockets
-    // ("192.168.1.50:7421, [fe80::1%12]:7421"): the first one a Mac could reach, preferring a
-    // routable address over a link-local one, whose Windows interface number means nothing there.
-    use std::net::{IpAddr, SocketAddr};
-    let link_local = |ip: IpAddr| match ip {
-        IpAddr::V4(v4) => v4.is_link_local(),
-        IpAddr::V6(v6) => v6.segments()[0] & 0xffc0 == 0xfe80,
-    };
-    let usable: Vec<SocketAddr> = s
-        .local_address
-        .split(',')
-        .map(str::trim)
-        .filter_map(|a| a.parse::<SocketAddr>().ok().or_else(|| a.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, s.port))))
-        .filter(|a| !a.ip().is_unspecified() && !a.ip().is_loopback())
-        .collect();
-    let mut a = usable.iter().find(|a| !link_local(a.ip())).or(usable.first()).copied()?;
-    if let SocketAddr::V6(v6) = &mut a {
-        v6.set_scope_id(0);
-    }
-    Some(a.to_string())
+    v.status.as_ref().filter(|_| v.allow)?.address()
 }
 
 /// This PC's key fingerprint, as the Mac shows it when they pair.
@@ -192,10 +164,11 @@ impl ThisComputer {
             key: copy_key(&v),
             pairing_left: open,
             power: may.commands,
-            privacy: may.privacy,
+            privacy: Some(may.privacy),
             can_pair: v.allow && v.status.as_ref().is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty()),
             pairing_note: pairing_text(&v, list.len()),
             updates: super::update::from_viewers(),
+            unreadable: None,
             paired: list
                 .iter()
                 .map(|p| {
@@ -211,7 +184,7 @@ impl ThisComputer {
             // While nothing listens there is nothing to let in.
             files: trust().is_none_or(|t| crate::host::files::folders_on(&t.current())),
             files_open: v.status.as_ref().map(|s| s.files_open.iter().map(|f| (f.id, f.name.clone())).collect()).unwrap_or_default(),
-            firewall: (v.allow || app::firewall_ports().1.is_some()).then(|| Firewall { text, tone, busy, can_repair: self.repairable.get() }),
+            firewall: (v.allow || app::firewall_ports().1.is_some()).then(|| Firewall { text, tone, busy, can_repair: self.repairable.get(), can_check: true, command: None }),
         }
     }
 
@@ -242,7 +215,7 @@ impl ThisComputer {
     pub fn remove(&self, key: &str) -> Result<(), String> {
         let Some(t) = trust() else { return Ok(()) };
         let Some(p) = t.list().into_iter().find(|p| p.key == key) else { return Ok(()) };
-        t.remove(key).map_err(|e| format!("{} couldn’t be removed, and can still control this PC. {e}", p.name))?;
+        t.remove(key).map_err(|e| format!("{} couldn’t be unpaired, and can still control this PC. {e}", p.name))?;
         crate::viewer_log!("removed the paired device {} ({})", p.name, p.fingerprint());
         // Its server goes with it; the page says so.
         if let Some(Err(e)) = crate::away::settings::path().map(|f| crate::away::settings::check_giver(&f, |k| t.is_paired(k))) {

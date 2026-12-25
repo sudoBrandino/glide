@@ -2,6 +2,8 @@
 //! Glide's processes, and the viewer's window.
 
 #[cfg(feature = "linux-desktop")]
+pub mod app;
+#[cfg(feature = "linux-desktop")]
 pub mod decode;
 #[cfg(feature = "linux-desktop")]
 pub mod frame;
@@ -16,6 +18,8 @@ pub(crate) mod pipe;
 #[cfg(feature = "linux-desktop")]
 pub(crate) mod sign;
 pub mod restart;
+#[cfg(feature = "linux-desktop")]
+pub mod session_link;
 pub mod socket;
 pub mod stopped;
 #[cfg(feature = "linux-desktop")]
@@ -23,9 +27,30 @@ pub(crate) mod sources;
 #[cfg(feature = "linux-desktop")]
 pub mod viewer;
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::os::fd::IntoRawFd;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
+
+/// Opens a folder, a file or a web page in the program the user has for it.
+pub fn open(what: impl AsRef<OsStr>) -> Result<(), String> {
+    let mut open = Command::new("xdg-open");
+    let child = open.arg(what).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let mut child = child.map_err(|e| format!("xdg-open: {e}"))?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Glide's own program, also after an update has replaced the file this process was started from.
+pub fn program() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) if !exe.exists() => s.into(),
+        _ => exe,
+    })
+}
 
 /// Calls `f` when the process is asked to end (`systemctl stop`, Ctrl+C, the terminal closed),
 /// instead of ending at once.

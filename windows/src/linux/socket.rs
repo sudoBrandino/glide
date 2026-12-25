@@ -1,23 +1,26 @@
 //! The link between Glide's processes on Linux (`crate::ipc` has the messages): a Unix socket only
 //! this user can reach. As on Windows (`win::pipe`), the app is the server and the host agent a
-//! client that keeps reconnecting. Until there is an app window, `glide host pair` and
-//! `glide host status` are the server for as long as they run.
+//! client that keeps reconnecting. While no window is open, `glide host pair` and `glide host status`
+//! are the server for as long as they run.
 //!
 //! The socket is in the user's runtime folder (0700), and each side checks that the other runs as
 //! the same user.
 
-use crate::ipc::{self, LineReader, Msg};
+use crate::app_args::AppLaunch;
+use crate::ipc::{self, LineReader, Msg, Role};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 /// A write the peer doesn't take within this long drops the peer.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the app may take to say that it got a second launch.
+const ANSWER_LIMIT: Duration = Duration::from_secs(2);
 
 /// `$XDG_RUNTIME_DIR/glide`; with GLIDE_CONFIG_DIR that folder, so that a second configuration
 /// stays apart.
@@ -114,6 +117,34 @@ fn connect_in(dir: &Path) -> Result<Arc<Conn>, String> {
     let path = dir.join("app.sock");
     let s = UnixStream::connect(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     Conn::new(s).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Has the app that runs already do what this launch asks for. `token`: from the desktop, so that its
+/// window comes to the front. False: there is none, or it isn't the app that listens.
+pub fn hand_over(l: AppLaunch, token: Option<String>) -> bool {
+    folder().is_ok_and(|d| hand_over_in(&d, l, token))
+}
+
+fn hand_over_in(dir: &Path, l: AppLaunch, token: Option<String>) -> bool {
+    let Ok(c) = connect_in(dir) else { return false };
+    let hello = Msg::Hello { v: ipc::VERSION, role: Role::Launch, pid: std::process::id(), id: None, version: env!("CARGO_PKG_VERSION").into() };
+    let activate = Msg::Activate { background: l.background, this_computer: l.this_computer, pair: l.pair, settings: l.settings, token };
+    if activate.validate().is_err() || [hello, activate, Msg::QuerySessions {}].iter().any(|m| c.send(m).is_err()) {
+        return false;
+    }
+    // It reads in order: an answer to the last one means that it got them all.
+    let (tx, rx) = mpsc::channel();
+    let reading = c.clone();
+    std::thread::spawn(move || {
+        let _ = reading.read_loop(|m| {
+            if let Msg::Sessions { .. } = m {
+                let _ = tx.send(());
+            }
+        });
+    });
+    let answered = rx.recv_timeout(ANSWER_LIMIT).is_ok();
+    c.close();
+    answered
 }
 
 /// The app's end. Dropping it removes the socket; connections that are open stay so.
@@ -241,6 +272,34 @@ mod tests {
         drop(first);
         drop(serve_in(&d, |_| {}).unwrap());
         drop(copy);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_second_launch_is_handed_over() {
+        let d = dir("second");
+        let l = AppLaunch { settings: true, ..Default::default() };
+        assert!(!hand_over_in(&d, l, None), "nothing runs");
+        let (tx, rx) = mpsc::channel();
+        let server = serve_in(&d, move |c| {
+            let _ = c.read_loop(|m| {
+                if let Msg::QuerySessions {} = m {
+                    let _ = c.send(&Msg::Sessions { host: ipc::HostSession::None, cloud_session: None, viewers: 0 });
+                }
+                let _ = tx.send(m);
+            });
+        })
+        .unwrap();
+        assert!(hand_over_in(&d, l, Some("t1".into())));
+        let got: Vec<Msg> = rx.iter().take(3).collect();
+        assert_eq!(got[1], Msg::Activate { background: false, this_computer: false, pair: false, settings: true, token: Some("t1".into()) });
+        drop(server);
+        // A command that waits for the host takes nothing else.
+        let _command = serve_in(&d, |c| {
+            let _ = c.read_loop(|_| c.close());
+        })
+        .unwrap();
+        assert!(!hand_over_in(&d, l, None));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

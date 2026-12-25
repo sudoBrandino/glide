@@ -126,6 +126,7 @@ impl Palette {
             v.override_text_color = Some(self.text);
             v.weak_text_color = Some(self.faint);
             v.selection.bg_fill = if self.contrast { self.accent } else { self.accent.gamma_multiply(0.40) };
+            v.selection.stroke.color = if self.contrast { self.on_accent } else { self.text };
             v.text_cursor.stroke = egui::Stroke::new(1.5, self.accent);
             s.interaction.selectable_labels = false;
             s.spacing.item_spacing = egui::Vec2::ZERO;

@@ -161,7 +161,7 @@ fn layer_at(spot: Spot, window: (i32, i32), size: (i32, i32), scale: u32) -> (i3
 /// The window's surfaces as far as the video needs them. Both threads change them, one at a time.
 pub struct Stage {
     pub conn: Connection,
-    /// The window itself: black, below the video.
+    /// The window itself, below the video (`Window::blacken`).
     pub window: wl_surface::WlSurface,
     pub window_view: wp_viewport::WpViewport,
     pub video: wl_surface::WlSurface,
@@ -219,6 +219,8 @@ impl Stage {
         let (x, y) = at(i);
         match self.layers[i].spot {
             Spot::OnCard(..) => (x + at(CARD).0, y + at(CARD).1),
+            // In a narrow window the bar would cover the numbers.
+            Spot::Corner if self.layers[BAR].size.0 > 0 && self.tab().x < x + self.layers[i].size.0 => (x, at(MENU).1),
             _ => (x, y),
         }
     }
@@ -226,9 +228,14 @@ impl Stage {
     /// Shows a picture (with its size in logical units) in a layer, or nothing.
     fn lay(&mut self, i: usize, picture: Option<(&wl_buffer::WlBuffer, (i32, i32))>) {
         let (buffer, size) = picture.unzip();
-        self.layers[i].size = size.unwrap_or((0, 0));
+        let before = std::mem::replace(&mut self.layers[i].size, size.unwrap_or((0, 0)));
         if buffer.is_some() {
             self.arrange(i);
+        }
+        if i == BAR && before.0 != self.layers[i].size.0 && self.layers[STATS].size.0 > 0 {
+            // They make room for it.
+            let (x, y) = self.corner(STATS);
+            self.layers[STATS].place.set_position(x, y);
         }
         let s = &self.layers[i].surface;
         s.attach(buffer, 0, 0);
@@ -399,8 +406,10 @@ impl Painter {
             self.lay(CARD, None)?;
             return self.lay(VEIL, None);
         };
-        let veil = Picture { pixels: vec![(((1.0 - NOT_LIVE) * 255.0) as u32) << 24; 9], w: 3, h: 3, inner: [0, 0, 3, 3] };
-        self.lay(VEIL, Some(veil))?;
+        // Before the first picture there is nothing to dim but Glide's own background.
+        let picture = self.screen.stage.lock().unwrap().video_size.0 != 0;
+        let veil = picture.then(|| Picture { pixels: vec![(((1.0 - NOT_LIVE) * 255.0) as u32) << 24; 9], w: 3, h: 3, inner: [0, 0, 3, 3] });
+        self.lay(VEIL, veil)?;
         let most = self.messages.drawn_for.1;
         let (card, busy) = self.messages.panels.status(&text, scale, most);
         self.lay(CARD, Some(card))?;

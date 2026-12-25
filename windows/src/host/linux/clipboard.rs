@@ -841,7 +841,7 @@ pub fn paste(data: Content, fd: OwnedFd, running: &Arc<AtomicUsize>, done: impl 
     }
 }
 
-fn write(mut data: &[u8], fd: OwnedFd) -> bool {
+pub fn write(mut data: &[u8], fd: OwnedFd) -> bool {
     if !super::wl::set_nonblocking(fd.as_fd()) {
         return false;
     }

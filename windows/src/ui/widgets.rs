@@ -6,7 +6,8 @@ use super::icons::{self, Icon};
 use super::surface::{keyboard_used, motion};
 use super::theme::{Palette, Type, DISPLAY, FAST, H_CONTROL, R_CONTROL, R_SHEET};
 use egui::accesskit::Role;
-use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat, TextWrapping};
+use egui::scroll_area::ScrollBarVisibility;
 use egui::{pos2, vec2, Align2, Area, Color32, Context, CursorIcon, FontFamily, Frame, Galley, Id, Key, Modifiers, Order, Painter, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, WidgetInfo};
 use std::sync::Arc;
 
@@ -22,16 +23,30 @@ fn job(text: &str, t: Type, color: Color32) -> LayoutJob {
     let size = font.size;
     let format = TextFormat { extra_letter_spacing: if display { -0.02 * size } else { 0.0 }, font_id: font, color, ..Default::default() };
     let text = bidi::visual(text);
-    // Right-to-left words are parts of their own: egui shapes each part in one direction.
+    // Right-to-left words are sections of their own: egui shapes each piece of a section that has
+    // one font in one direction. `LayoutJob::append` would join them again.
     let mut job = LayoutJob::default();
+    let mut add = |part: &str, space: f32| {
+        let start = job.text.len();
+        job.text.push_str(part);
+        let range = ByteIndex(start)..ByteIndex(job.text.len());
+        job.sections.push(LayoutSection { leading_space: space, ..LayoutSection::new(range, format.clone()) });
+    };
+    let mut spaced = false;
     for part in bidi::parts(&text) {
+        if part.starts_with(bidi::is_turned_digit) {
+            add(&part.chars().rev().collect::<String>(), if spaced { 0.07 * size } else { 0.0 });
+            spaced = false;
+            continue;
+        }
         if !display {
-            job.append(part, 0.0, format.clone());
+            add(part, 0.0);
             continue;
         }
         // The display font's space is narrow for letters set this tight: as much more as on the site.
         for word in part.split_inclusive(' ') {
-            job.append(word, if job.text.ends_with(' ') { 0.07 * size } else { 0.0 }, format.clone());
+            add(word, if spaced { 0.07 * size } else { 0.0 });
+            spaced = word.ends_with(' ');
         }
     }
     if job.sections.is_empty() {
@@ -267,7 +282,7 @@ impl Field<'_> {
             let mut j = job(s.as_str(), Type::Body, c.text);
             j.wrap.max_width = f32::INFINITY;
             let g = ui.painter().layout_job(j);
-            if bidi::has_rtl(s.as_str()) { one_glyph_each(ui.painter(), g, s.as_str()) } else { g }
+            if s.as_str().contains(|c| bidi::is_rtl(c) || bidi::is_turned_digit(c)) { one_glyph_each(ui.painter(), g, s.as_str()) } else { g }
         };
         let mut edit = ui.new_child(UiBuilder::new().id_salt(id).max_rect(inner));
         if rtl {
@@ -454,8 +469,9 @@ pub fn sheet(ctx: &Context, id: Id, width: f32, name: &str, add: impl FnOnce(&mu
     // Its height is known once it has been drawn: the first frame only measures.
     let known: Option<f32> = ctx.data(|d| d.get_temp(id));
     let width = width.min(win.width() - 32.0);
-    let h = known.unwrap_or(200.0).min(win.height() - 24.0);
-    let top = ((win.height() - h) * 0.42).max(12.0).round();
+    let most = win.height() - 16.0;
+    let h = known.unwrap_or(200.0).min(most);
+    let top = ((win.height() - h) * 0.42).max(8.0).round();
     let rect = Rect::from_min_size(pos2(((win.width() - width) / 2.0).round(), top + (1.0 - opened) * 8.0), vec2(width, h));
     let area = Area::new(id).order(Order::Foreground).fixed_pos(win.min).constrain(false).movable(false);
     let layer = area.layer();
@@ -467,26 +483,30 @@ pub fn sheet(ctx: &Context, id: Id, width: f32, name: &str, add: impl FnOnce(&mu
         ui.interact(win, id.with("shade"), Sense::CLICK | Sense::DRAG);
         ui.painter().rect_filled(win, 0.0, Color32::from_black_alpha(if c.dark { 150 } else { 82 }));
         float(ui.painter(), rect, R_SHEET, &c, 1.0);
-        // One that is higher than the window scrolls.
+        // One that is higher than the window scrolls. One that fits never does, also not while its
+        // height changes; the bar ends where the corners begin.
+        let scrolls = known.is_some_and(|k| k > most);
         let mut child = ui.new_child(UiBuilder::new().id_salt("sheet").max_rect(rect));
         child.shrink_clip_rect(rect.expand(1.0));
-        let used = ScrollArea::vertical()
-            .id_salt("sheet")
-            .auto_shrink(false)
+        let mut scroll = ScrollArea::vertical().id_salt("sheet").auto_shrink(false).scroll_bar_rect(rect.shrink2(vec2(2.0, R_SHEET)));
+        if !scrolls {
+            scroll = scroll.vertical_scroll_offset(0.0).scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
+        }
+        let used = scroll
             .show(&mut child, |ui| {
                 let inner = Rect::from_min_size(ui.cursor().min + Vec2::splat(PAD), vec2(width - 2.0 * PAD, win.height()));
                 let used = add(ui, inner) + 2.0 * PAD;
                 ui.allocate_rect(Rect::from_min_size(inner.min - Vec2::splat(PAD), vec2(width, used)), Sense::hover());
                 // What the keyboard moves to comes into view.
                 let now = ctx.memory(|m| m.focused());
-                if now.is_some() && now != ctx.data(|d| d.get_temp::<Option<Id>>(id.with("at"))).flatten() {
+                if scrolls && now.is_some() && now != ctx.data(|d| d.get_temp::<Option<Id>>(id.with("at"))).flatten() {
                     if let Some(r) = now.and_then(|f| ctx.read_response(f)) {
-                        if used > h {
-                            ui.scroll_to_rect(r.rect.expand(20.0), None);
-                        }
+                        ui.scroll_to_rect(r.rect.expand(20.0), None);
                     }
                 }
-                ctx.data_mut(|d| d.insert_temp(id.with("at"), now));
+                if known.is_some() {
+                    ctx.data_mut(|d| d.insert_temp(id.with("at"), now));
+                }
                 used
             })
             .inner;
@@ -584,7 +604,10 @@ pub fn nav(ui: &Ui, me: Id, at: Rect, name: &str, icon: Icon, here: bool) -> Res
     p.rect(at, R_CONTROL, rest, Stroke::new(if c.contrast && (here || hover > 0.0) { 1.0 } else { 0.0 }, c.accent), StrokeKind::Inside);
     let ink = if here { c.text } else { c.muted.lerp_to_gamma(c.text, hover) };
     icon.draw(p, pos2(at.left() + 20.0, at.center().y), 19.0, if here && !c.contrast { if c.dark { c.accent_hover } else { c.accent } } else { ink });
-    text_in(p, pos2(at.left() + 40.0, at.center().y), Align2::LEFT_CENTER, name, Type::Label, ink, at.width() - 48.0);
+    // Only the icon where the bar is narrow.
+    if at.width() > 80.0 {
+        text_in(p, pos2(at.left() + 40.0, at.center().y), Align2::LEFT_CENTER, name, Type::Label, ink, at.width() - 48.0);
+    }
     focus_ring(ui, &r, at, R_CONTROL);
     r
 }
@@ -597,6 +620,8 @@ pub struct MenuItem<A> {
     pub danger: bool,
     /// Starts a new part of the menu.
     pub apart: bool,
+    /// What it does, below its name.
+    pub about: &'static str,
     pub action: A,
 }
 
@@ -609,13 +634,13 @@ pub enum MenuResult<A> {
 /// A menu at `at` (its upper left corner, or its right one if it wouldn't fit). Arrow keys, Enter,
 /// Escape and the items' first letters work. Call it every frame until it isn't `Open`.
 pub fn menu<A: Clone>(ctx: &Context, id: Id, at: Rect, items: &[MenuItem<A>]) -> MenuResult<A> {
-    const ROW: f32 = 34.0;
+    let row = |i: &MenuItem<A>| if i.about.is_empty() { 34.0 } else { 50.0 };
     let c = Palette::of(ctx);
     let win = ctx.content_rect().shrink(8.0);
     let probe = ctx.layer_painter(egui::LayerId::new(Order::Foreground, id));
     let text_w = |s: &str, t| line(&probe, s, t, c.text, f32::INFINITY).size().x;
-    let w = items.iter().map(|i| 62.0 + text_w(i.label, Type::Body) + if i.keys.is_empty() { 0.0 } else { 28.0 + text_w(i.keys, Type::Caption) }).fold(172.0, f32::max).ceil();
-    let h = 12.0 + items.iter().map(|i| ROW + if i.apart { 9.0 } else { 0.0 }).sum::<f32>();
+    let w = items.iter().map(|i| (62.0 + text_w(i.label, Type::Body) + if i.keys.is_empty() { 0.0 } else { 28.0 + text_w(i.keys, Type::Caption) }).max(62.0 + text_w(i.about, Type::Caption))).fold(172.0, f32::max).ceil();
+    let h = 12.0 + items.iter().map(|i| row(i) + if i.apart { 9.0 } else { 0.0 }).sum::<f32>();
     let mut p = pos2(at.right() - w, at.bottom() + 4.0);
     if at.width() < 4.0 {
         p.x = at.left();
@@ -679,10 +704,13 @@ pub fn menu<A: Clone>(ctx: &Context, id: Id, at: Rect, items: &[MenuItem<A>]) ->
                 ui.painter().hline(rect.left() + 1.0..=rect.right() - 1.0, y + 4.0, Stroke::new(1.0, c.border));
                 y += 9.0;
             }
-            let r = Rect::from_min_size(pos2(rect.left() + 6.0, y), vec2(w - 12.0, ROW));
-            y += ROW;
+            let r = Rect::from_min_size(pos2(rect.left() + 6.0, y), vec2(w - 12.0, row(item)));
+            y += r.height();
             let resp = ui.interact(r, id.with(i), Sense::click());
             resp.widget_info(|| WidgetInfo::labeled(Role::MenuItem, true, item.label));
+            if !item.about.is_empty() {
+                ctx.accesskit_node_builder(id.with(i), |n| n.set_description(item.about));
+            }
             if resp.hovered() && ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
                 at_item = i as i32;
             }
@@ -695,9 +723,11 @@ pub fn menu<A: Clone>(ctx: &Context, id: Id, at: Rect, items: &[MenuItem<A>]) ->
             if here {
                 ui.painter().rect_filled(r, 6.0, if c.contrast { c.accent } else if danger { c.danger.gamma_multiply(0.14) } else { c.elevated });
             }
-            item.icon.draw(ui.painter(), pos2(r.left() + 18.0, r.center().y), 16.0, if here || danger { ink } else { c.muted });
-            text(ui.painter(), pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, item.label, Type::Body, ink);
-            text(ui.painter(), pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, item.keys, Type::Caption, if here && c.contrast { c.on_accent } else { c.faint });
+            let mid = r.top() + 17.0;
+            item.icon.draw(ui.painter(), pos2(r.left() + 18.0, mid), 16.0, if here || danger { ink } else { c.muted });
+            text(ui.painter(), pos2(r.left() + 36.0, mid), Align2::LEFT_CENTER, item.label, Type::Body, ink);
+            text(ui.painter(), pos2(r.left() + 36.0, mid + 17.0), Align2::LEFT_CENTER, item.about, Type::Caption, if here && c.contrast { c.on_accent } else { c.muted });
+            text(ui.painter(), pos2(r.right() - 10.0, mid), Align2::RIGHT_CENTER, item.keys, Type::Caption, if here && c.contrast { c.on_accent } else { c.faint });
             if resp.clicked() {
                 result = MenuResult::Chosen(item.action.clone());
             }
@@ -743,7 +773,7 @@ fn field_menu(ui: &mut Ui, e: &Response, value: &str, range: Option<egui::text::
         return;
     }
     let range = ctx.data(|d| d.get_temp::<Option<egui::text::CCursorRange>>(me.with("range"))).flatten();
-    let item = |icon, label, keys, action| MenuItem { icon, label, keys, danger: false, apart: false, action };
+    let item = |icon, label, keys, action| MenuItem { icon, label, keys, danger: false, apart: false, about: "", action };
     let mut items = Vec::new();
     if range.is_some_and(|r| !r.is_empty()) {
         items.push(item(icons::CUT, "Cut", "Ctrl+X", Edit::Cut));
@@ -793,7 +823,7 @@ fn arrows_follow_the_eye(ctx: &Context, id: Id, value: &str) {
 }
 
 /// `g`, the layout of `value`, with exactly one glyph entry for each character: egui counts them to
-/// move the cursor, but gives a right-to-left word some too many. The picture stays as it is.
+/// move the cursor, but gives a right-to-left word or an Arabic number some too many. The picture stays as it is.
 fn one_glyph_each(p: &Painter, g: Arc<Galley>, value: &str) -> Arc<Galley> {
     let mut g = (*g).clone();
     let Some(placed) = g.rows.first_mut() else { return Arc::new(g) };
@@ -803,6 +833,11 @@ fn one_glyph_each(p: &Painter, g: Arc<Galley>, value: &str) -> Arc<Galley> {
     for part in bidi::parts(&text) {
         let count = p.layout_job(job(part, Type::Body, Color32::WHITE)).rows.first().map_or(0, |r| r.glyphs.len());
         let mut glyphs: Vec<_> = old.by_ref().take(count).collect();
+        if part.starts_with(bidi::is_turned_digit) && !glyphs.is_empty() {
+            let any = glyphs[0];
+            glyphs.retain(|g| g.advance_width > 0.0);
+            glyphs.resize(part.chars().count(), any);
+        }
         if !bidi::has_rtl(part) || glyphs.is_empty() {
             row.glyphs.extend(glyphs);
             continue;
@@ -958,5 +993,44 @@ mod tests {
             step(vec![Event::Text("لا".into())], &mut value);
         }
         assert_eq!(value.chars().count(), 7 + 24);
+        for c in " ١٢".chars() {
+            step(vec![Event::Text(c.into())], &mut value);
+        }
+        assert!(value.contains(" ١٢"), "{value}");
+        for name in ["Mac ١٢", "مكتب ١٢", "۱۲:۳۰ Mac"] {
+            w.frame(0.1, vec![], |ui| {
+                let g = ui.painter().layout_job(job(name, Type::Body, Color32::WHITE));
+                let g = one_glyph_each(ui.painter(), g, name);
+                assert_eq!(g.rows[0].glyphs.len(), name.chars().count(), "{name}");
+            });
+        }
+    }
+
+    /// The characters of `text` as they are drawn, from left to right.
+    fn drawn(fonts: &mut egui::epaint::text::Fonts, text: &str, t: Type) -> String {
+        let g = fonts.with_pixels_per_point(1.0).layout_job(job(text, t, Color32::WHITE));
+        let mut glyphs: Vec<_> = g.rows[0].glyphs.iter().filter(|g| g.advance_width > 0.0).map(|g| (g.pos.x, g.chr)).collect();
+        glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        glyphs.into_iter().map(|g| g.1).collect()
+    }
+
+    /// The words of a name are where a reader looks for them, and Latin words and numbers run from
+    /// left to right, whatever fonts the system has.
+    #[test]
+    fn names_are_drawn_in_reading_order() {
+        // No font here has the right-to-left letters, as on a computer without one.
+        let mut fonts = egui::epaint::text::Fonts::new(Default::default(), super::super::fonts::definitions());
+        for t in [Type::Strong, Type::Body, Type::Title] {
+            for (name, seen) in [
+                ("Studio Mac 12", "Studio Mac 12"),
+                ("مكتب Mac (משרד 12)", "بتكم Mac (12 דרשמ)"),
+                ("Mac של דנה (בית)", "Mac (תיב) הנד לש"),
+                ("مكتب ١٢", "١٢ بتكم"),
+                ("مكتب۱۲", "۱۲بتكم"),
+                ("Mac ١٢:٣٠", "Mac ١٢:٣٠"),
+            ] {
+                assert_eq!(drawn(&mut fonts, name, t), seen, "{name}");
+            }
+        }
     }
 }

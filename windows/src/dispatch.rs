@@ -58,7 +58,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         Ok(Role::FinishUpdate) => crate::win::update::finish(),
         #[cfg(windows)]
         Ok(Role::App(l)) => crate::win::glide_app::main(l),
+        #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+        Ok(Role::App(l)) => crate::linux::app::main(l),
         #[cfg(not(windows))]
+        #[allow(unreachable_patterns)] // the app, where it has a window
         Ok(Role::App(_) | Role::Sessions | Role::UsbSetup(_)) => {
             eprintln!("Glide has no window with your computers on this system yet.\n\n{}", app_args::USAGE);
             ExitCode::from(1)

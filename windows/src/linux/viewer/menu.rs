@@ -20,7 +20,8 @@ fn offered(c: Cmd, card: bool) -> bool {
         C::ToggleMute | C::ToggleMicrophone | C::ToggleClipboard | C::TypeClipboard | C::ToggleFullscreen | C::ToggleKeyboard | C::ToggleCtrlAsCmd | C::ToggleNaturalScroll => true,
         C::PinBar | C::ToggleHud | C::RefreshPicture | C::UpdateHost | C::Reconnect | C::Disconnect | C::Connect => true,
         C::ModeFast | C::ModeHybrid | C::ModeSharp | C::LatencyTest | C::ToggleRelativeMouse => false,
-        C::Settings | C::SetUp | C::Connections | C::OpenMenu => false,
+        C::Settings | C::Connections => true,
+        C::SetUp | C::OpenMenu => false,
         C::SendFiles | C::ReceiveFiles | C::CancelFiles | C::OpenReceived => true,
         // Files and folders are copied the same way.
         C::SendFolder => false,
@@ -152,10 +153,10 @@ mod tests {
     #[test]
     fn what_it_offers() {
         let all = to_text(&items(&state(), true));
-        for has in ["Connected to Studio Mac", "Picture", "Stream resolution", "Match window", "Refresh picture", "Mac display mode", "Spotlight", "Ctrl as Command", "Clipboard sync", "Pin connection bar", "Stats overlay", "Disconnect"] {
+        for has in ["Connected to Studio Mac", "Picture", "Stream resolution", "Match window", "Refresh picture", "Mac display mode", "Spotlight", "Ctrl as Command", "Clipboard sync", "Pin connection bar", "Stats overlay", "Disconnect", "Settings…", "Computers…"] {
             assert!(all.contains(has), "{has} is missing:\n{all}");
         }
-        for not in ["Stream mode", "4:4:4", "Settings", "Computers", "Files", "USB", "Relative"] {
+        for not in ["Stream mode", "4:4:4", "Files", "USB", "Relative"] {
             assert!(!all.contains(not), "{not}:\n{all}");
         }
         let files = to_text(&items(&MenuState { files_on: true, file_transfer: true, file_pull: true, ..state() }, true));

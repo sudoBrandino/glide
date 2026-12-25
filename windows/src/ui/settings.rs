@@ -6,6 +6,7 @@ use super::computers::Tone;
 use super::icons::{self, Icon};
 use super::theme::{Palette, Type, H_CONTROL, R_CARD};
 use super::widgets::{self as w, Ask, Button, Field as TextField, Kind};
+use super::System;
 use crate::settings::{mode_help, ADDON_HELP, mode_label, stream_resolution_help, Draft, Field, PairedRow, MODES};
 use crate::update::shown::{Card as UpdateCard, Do, DAILY, FROM_VIEWERS};
 use crate::view_size::StreamResolution;
@@ -90,6 +91,7 @@ pub enum Action {
     CheckFirewall,
     /// Say what it will do ([`Settings::ask`]), then `RepairNow`.
     RepairFirewall,
+    CopyFirewall,
     RepairNow,
     /// Open the set-up window for administrator prompts and the lock screen. Windows asks for an administrator.
     AllowSecure,
@@ -125,6 +127,10 @@ pub struct Firewall {
     pub tone: Tone,
     pub busy: bool,
     pub can_repair: bool,
+    /// Glide can look again by itself.
+    pub can_check: bool,
+    /// What to run in a terminal instead, where Glide can’t change it.
+    pub command: Option<String>,
 }
 
 pub const NO_LINK: &str = "This isn’t the link of a Glide server. It looks like https://meet.example.org/#KEY.";
@@ -208,7 +214,10 @@ pub struct Host {
     pub paired: Vec<Paired>,
     /// What a computer that controls this one may do besides.
     pub power: bool,
-    pub privacy: bool,
+    /// None: not shown (this desktop can't hide its screen).
+    pub privacy: Option<bool>,
+    /// Why `paired` can't be read: then it is empty, and that means nothing.
+    pub unreadable: Option<String>,
     /// Seconds a new computer can still pair.
     pub pairing_left: Option<u64>,
     pub can_pair: bool,
@@ -230,6 +239,11 @@ pub struct Host {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
+    pub system: System,
+    /// In the window of the computers instead of one of its own: a way back to them.
+    pub back: bool,
+    /// This computer decodes only pictures of one size in time, so there is none to choose.
+    pub one_size: bool,
     /// In the Glide app: this computer's part is here too.
     pub host: Option<Host>,
     pub signin: Managed,
@@ -291,6 +305,11 @@ impl Settings {
 
     pub fn go(&mut self, place: Place) {
         self.place = place;
+    }
+
+    /// Something else saved these: the menu of a session, or another program.
+    pub fn renew(&mut self, draft: Draft) {
+        (self.typed, self.draft, self.sent) = (draft.clone(), draft, None);
     }
 
     /// `draft` is saved. `note`: when that isn't all there is to say.
@@ -364,7 +383,7 @@ impl Settings {
             self.keys(&ctx, &mut out);
         }
         let side = if win.width() >= 660.0 { SIDE } else { 64.0 };
-        self.sidebar(ui, Rect::from_min_size(win.min, vec2(side, win.height())));
+        self.sidebar(ui, Rect::from_min_size(win.min, vec2(side, win.height())), &mut out);
         if before != self.place && self.typing() {
             out.push(Action::Save);
         }
@@ -413,13 +432,24 @@ impl Settings {
         t(&self.draft) != t(&self.typed)
     }
 
-    fn sidebar(&mut self, ui: &mut Ui, r: Rect) {
+    fn sidebar(&mut self, ui: &mut Ui, r: Rect, out: &mut Vec<Action>) {
         w::sidebar(ui, r);
         let wide = r.width() > 100.0;
         let mut y = r.top() + 60.0;
         if wide {
             w::text(ui.painter(), pos2(r.left() + 22.0, r.top() + 42.0), Align2::LEFT_CENTER, "Settings", Type::Wordmark, Palette::of(ui.ctx()).text);
             y = r.top() + 84.0;
+        }
+        if self.facts.back {
+            let at = Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 24.0, 38.0));
+            let resp = w::nav(ui, id("back"), at, "Computers", icons::CHEVRON_LEFT, false);
+            if !wide {
+                w::tooltip(ui, &resp, "Computers");
+            }
+            if resp.clicked() {
+                out.push(Action::Close);
+            }
+            y += 50.0;
         }
         for p in self.places() {
             let at = Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 24.0, 38.0));
@@ -474,6 +504,7 @@ impl Settings {
     fn this_computer(&mut self, p: &mut Page, out: &mut Vec<Action>) {
         let Some(h) = self.facts.host.clone() else { return };
         let c = p.colors();
+        let pc = self.facts.system.computer();
         // Another computer turned something on here: said until somebody has read it.
         if let Some((title, text)) = h.anywhere.as_ref().and_then(Anywhere::news) {
             let can_turn_off = h.anywhere.as_ref().is_some_and(|a| a.server.is_some());
@@ -518,12 +549,13 @@ impl Settings {
             card.line();
         }
         if let Some(a) = &h.address {
-            if card.copy("address", "Address", a, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyAddress)) {
+            if card.copy("address", "Address", "", a, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyAddress)) {
                 out.push(Action::CopyAddress);
             }
         }
         if let Some(k) = &h.key {
-            if card.copy("key", "Key", k, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyKey)) {
+            let about = format!("Other computers see this key when they connect to this {pc}.");
+            if card.copy("key", "Key", &about, k, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyKey)) {
                 out.push(Action::CopyKey);
             }
         }
@@ -533,7 +565,7 @@ impl Settings {
             p.title("Files");
             let mut card = Card::new(p);
             let mut on = h.files;
-            if card.switch("show-files", "Show files to paired computers", "They can look through the folders on this PC and copy files both ways, also without its screen.", &mut on, true) {
+            if card.switch("show-files", "Show files to paired computers", "They can look through the folders on this computer and copy files both ways, even when they aren’t showing its screen.", &mut on, true) {
                 out.push(Action::ShowFiles(on));
             }
             for (n, name) in &h.files_open {
@@ -541,10 +573,12 @@ impl Settings {
                 card.row(H_CONTROL, |ui, r| {
                     let b = Button::new("Disconnect", Kind::Secondary);
                     let bw = b.width(ui.painter());
-                    if b.show(ui, id("end-files").with(n), Rect::from_min_size(pos2(r.right() - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
+                    let press = b.show(ui, id("end-files").with(n), Rect::from_min_size(pos2(r.right() - bw, r.top()), vec2(bw, H_CONTROL)));
+                    ui.ctx().accesskit_node_builder(press.id, |b| b.set_label(format!("Disconnect {name}")));
+                    if press.clicked() {
                         out.push(Action::EndFiles(*n));
                     }
-                    let text = format!("{name} is looking at files on this PC");
+                    let text = format!("{name} is looking at files on this computer");
                     let spoken = w::text_in(ui.painter(), pos2(r.left(), r.center().y), Align2::LEFT_CENTER, &text, Type::Strong, c.text, r.width() - bw - 20.0);
                     ui.interact(spoken, id("files-open").with(n), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
                     H_CONTROL
@@ -560,18 +594,24 @@ impl Settings {
             card.row(40.0, |ui, r| {
                 let mid = r.top() + 20.0;
                 icons::LAPTOP.draw(ui.painter(), pos2(r.left() + 11.0, mid), 21.0, if c.contrast { c.text } else { c.muted });
-                let b = Button::new("Remove", Kind::Secondary);
+                let b = Button::new("Unpair", Kind::Secondary);
                 let bw = b.width(ui.painter());
                 let room = r.width() - bw - 48.0;
-                let spoken = format!("{}, paired {}, key {}", d.name, d.day, d.fingerprint);
+                let day = crate::dates::day(&d.day);
+                let spoken = format!("{}, paired {day}, key {}", d.name, d.fingerprint);
                 ui.interact(Rect::from_min_size(r.min, vec2(room, 40.0)), id("paired").with(&d.key), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &spoken));
                 w::text_in(ui.painter(), pos2(r.left() + 36.0, mid - 9.0), Align2::LEFT_CENTER, &d.name, Type::Strong, c.text, room);
-                w::text_in(ui.painter(), pos2(r.left() + 36.0, mid + 10.0), Align2::LEFT_CENTER, &format!("Paired {} · Key {}", d.day, d.fingerprint), Type::Caption, c.muted, room);
-                if b.show(ui, id("remove").with(&d.key), Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0))).clicked() {
+                w::text_in(ui.painter(), pos2(r.left() + 36.0, mid + 10.0), Align2::LEFT_CENTER, &format!("Paired {day} · Key {}", d.fingerprint), Type::Caption, c.muted, room);
+                let me = id("remove").with(&d.key);
+                let press = b.show(ui, me, Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0)));
+                // Read on its own when the keyboard moves there. Two can have the same name.
+                let twice = h.paired.iter().filter(|o| o.name == d.name).count() > 1;
+                ui.ctx().accesskit_node_builder(me, |n| n.set_label(if twice { format!("Unpair {spoken}") } else { format!("Unpair {}", d.name) }));
+                if press.clicked() {
                     self.ask = Some(Ask {
-                        title: format!("Remove {}?", d.name),
-                        text: "It can’t control this PC any more until it pairs again. If it is connected now, that ends.".into(),
-                        button: "Remove".into(),
+                        title: format!("Unpair {}?", d.name),
+                        text: format!("Paired {day}, key {}.\n\nIt can’t control this {pc} any more until it pairs again. If it is connected now, that ends.", d.fingerprint),
+                        button: "Unpair".into(),
                         danger: true,
                         then: Some(Action::Remove(d.key.clone())),
                     });
@@ -590,11 +630,12 @@ impl Settings {
             let room = r.width() - bw - 20.0;
             let head = match h.pairing_left {
                 Some(s) => format!("Ready to pair for {}:{:02}", s / 60, s % 60),
+                None if h.unreadable.is_some() => "The paired computers can’t be shown".into(),
                 None if h.paired.is_empty() => "No computer is paired yet".into(),
                 None => "Pair another computer".into(),
             };
             w::text_in(ui.painter(), pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, &head, if open { Type::Strong } else { Type::Body }, if open { tone(&c, Tone::Good) } else { c.text }, room);
-            22.0 + w::paragraph(ui, id("pairing-note"), pos2(r.left(), r.top() + 21.0), &h.pairing_note, Type::Caption, c.muted, room)
+            22.0 + w::paragraph(ui, id("pairing-note"), pos2(r.left(), r.top() + 21.0), h.unreadable.as_ref().unwrap_or(&h.pairing_note), Type::Caption, c.muted, room)
         });
         card.end();
 
@@ -636,13 +677,15 @@ impl Settings {
 
         p.title("What they may do");
         let mut card = Card::new(p);
-        let (mut power, mut privacy) = (h.power, h.privacy);
+        let mut power = h.power;
         if card.switch("power", "Lock, sleep, restart and shut down", "From the menu of the computer that controls this one. It can also wake this one, if this computer’s settings allow it.", &mut power, true) {
             out.push(Action::AllowPower(power));
         }
-        card.line();
-        if card.switch("privacy", "Hide the screen", "This computer’s own screens go black while it is controlled. Esc takes it back at any time, and locks it.", &mut privacy, true) {
-            out.push(Action::AllowPrivacy(privacy));
+        if let Some(mut privacy) = h.privacy {
+            card.line();
+            if card.switch("privacy", "Hide the screen", "This computer’s own screens go black while it is controlled. Esc takes it back at any time, and locks it.", &mut privacy, true) {
+                out.push(Action::AllowPrivacy(privacy));
+            }
         }
         card.end();
 
@@ -656,7 +699,8 @@ impl Settings {
         }
 
         if let Some(f) = &h.firewall {
-            p.title("Windows Firewall");
+            let linux = self.facts.system == System::Linux;
+            p.title(if linux { "Firewall" } else { "Windows Firewall" });
             let mut card = Card::new(p);
             card.row(H_CONTROL, |ui, r| {
                 let ink = if f.busy { c.faint } else { tone(&c, f.tone) };
@@ -668,18 +712,34 @@ impl Settings {
                 }
                 let mut x = r.right();
                 if f.can_repair {
-                    let b = Button::new("Repair", Kind::Primary).icon(icons::SHIELD).enabled(!f.busy);
+                    let b = Button::new(if linux { "Allow Glide…" } else { "Repair" }, if linux { Kind::Secondary } else { Kind::Primary }).icon(icons::SHIELD).enabled(!f.busy);
                     let bw = b.width(ui.painter());
                     if b.show(ui, id("repair"), Rect::from_min_size(pos2(x - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
                         out.push(Action::RepairFirewall);
                     }
                     x -= bw + 4.0;
                 }
-                if w::icon_button(ui, id("check-firewall"), Rect::from_min_size(pos2(x - H_CONTROL, r.top()), vec2(H_CONTROL, H_CONTROL)), Some(icons::REFRESH), "Check again", !f.busy, false).clicked() {
-                    out.push(Action::CheckFirewall);
+                if f.can_check {
+                    if w::icon_button(ui, id("check-firewall"), Rect::from_min_size(pos2(x - H_CONTROL, r.top()), vec2(H_CONTROL, H_CONTROL)), Some(icons::REFRESH), "Check again", !f.busy, false).clicked() {
+                        out.push(Action::CheckFirewall);
+                    }
+                    x -= H_CONTROL;
                 }
-                let used = w::paragraph(ui, id("firewall"), pos2(r.left() + 32.0, r.top() + 8.0), &f.text, Type::Body, c.text, x - H_CONTROL - 12.0 - r.left() - 32.0);
-                used + 14.0
+                if f.command.is_some() {
+                    let copied = self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyFirewall);
+                    let b = Button::new(if copied { "Copied" } else { "Copy command" }, Kind::Secondary).icon(if copied { icons::CHECK } else { icons::COPY });
+                    let bw = b.width(ui.painter());
+                    if b.show(ui, id("copy-firewall"), Rect::from_min_size(pos2(x - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
+                        out.push(Action::CopyFirewall);
+                    }
+                    x -= bw + 4.0;
+                }
+                let mut used = 8.0 + w::paragraph(ui, id("firewall"), pos2(r.left() + 32.0, r.top() + 8.0), &f.text, Type::Body, c.text, x - 12.0 - r.left() - 32.0);
+                if let Some(command) = &f.command {
+                    used = used.max(H_CONTROL) + 8.0;
+                    used += w::paragraph(ui, id("firewall-command"), pos2(r.left() + 32.0, r.top() + used), command, Type::Mono, c.muted, r.width() - 32.0);
+                }
+                used + 6.0
             });
             card.end();
         }
@@ -723,7 +783,7 @@ impl Settings {
         card.end();
         p.title("About Glide");
         let mut card = Card::new(p);
-        if card.button("licenses", &format!("Glide {}", crate::version::VERSION), "Open source, with the work of others.", "Licenses…", true) {
+        if card.button("licenses", &format!("Glide {}", crate::version::about()), "Free and open source, built with other open-source projects.", "Licenses…", true) {
             out.push(Action::Licenses);
         }
         card.end();
@@ -755,24 +815,32 @@ impl Settings {
     fn picture(&mut self, p: &mut Page, out: &mut Vec<Action>) {
         let before = self.draft.values.clone();
         let v = &mut self.draft.values;
-        let mut card = Card::new(p);
-        let at = MODES.iter().position(|m| *m == v.mode).unwrap_or(0);
-        if let Some(i) = card.choose("mode", "Picture quality", &MODES.map(mode_label), at, &mode_help(v.mode, self.facts.has444)) {
-            v.mode = MODES[i];
-        }
-        card.line();
-        let all = StreamResolution::ALL;
-        let at = all.iter().position(|r| *r == v.stream_resolution).unwrap_or(0);
-        if let Some(i) = card.choose("size", "Picture size", &all.map(|r| r.label()), at, stream_resolution_help(v.stream_resolution)) {
-            v.stream_resolution = all[i];
-        }
-        if self.facts.addon_missing {
-            card.line();
-            if card.button("addon", "This PC can show a sharper picture", ADDON_HELP, "Get it", true) {
-                out.push(Action::GetAddon);
+        // Linux: sharp text comes later.
+        let modes = self.facts.system == System::Windows;
+        if !modes && self.facts.one_size {
+            p.lead("Without a graphics card that decodes video, Glide keeps the picture as large as this computer can show in time.");
+        } else {
+            let mut card = Card::new(p);
+            if modes {
+                let at = MODES.iter().position(|m| *m == v.mode).unwrap_or(0);
+                if let Some(i) = card.choose("mode", "Picture quality", &MODES.map(mode_label), at, &mode_help(v.mode, self.facts.has444)) {
+                    v.mode = MODES[i];
+                }
+                card.line();
             }
+            let all = StreamResolution::ALL;
+            let at = all.iter().position(|r| *r == v.stream_resolution).unwrap_or(0);
+            if let Some(i) = card.choose("size", "Picture size", &all.map(|r| r.label()), at, stream_resolution_help(v.stream_resolution)) {
+                v.stream_resolution = all[i];
+            }
+            if self.facts.addon_missing {
+                card.line();
+                if card.button("addon", "This PC can show a sharper picture", ADDON_HELP, "Get it", true) {
+                    out.push(Action::GetAddon);
+                }
+            }
+            card.end();
         }
-        card.end();
         p.title("Sound");
         let mut card = Card::new(p);
         card.switch("audio", "Play the other computer’s sound here", &self.facts.audio_note, &mut v.audio, true);
@@ -788,7 +856,11 @@ impl Settings {
         let v = &mut self.draft.values;
         let before = v.clone();
         let mut card = Card::new(p);
-        card.switch("ctrl", "Ctrl works as Command on a Mac", "Ctrl+C, Ctrl+V and the other shortcuts you know from Windows then work there too. The Windows key is Control, and Alt is Option.", &mut v.ctrl_as_cmd, true);
+        let about = match self.facts.system {
+            System::Windows => "Ctrl+C, Ctrl+V and the other shortcuts you know from Windows then work there too. The Windows key is Control, and Alt is Option.",
+            System::Linux => "Ctrl+C, Ctrl+V and the other shortcuts you know from here then work there too. The Super key is Control, and Alt is Option.",
+        };
+        card.switch("ctrl", "Ctrl works as Command on a Mac", about, &mut v.ctrl_as_cmd, true);
         card.line();
         card.switch("natural", "Natural scrolling", "What is on the screen moves with your fingers.", &mut v.natural_scrolling, true);
         card.line();
@@ -818,18 +890,23 @@ impl Settings {
         let on = v.file_transfer && v.file_receive;
         let wrong = self.error.clone().filter(|e| e.0 == Field::DownloadDir).map(|e| e.1);
         let hint = self.facts.default_dir.clone();
+        let browse = self.facts.system == System::Windows;
         let mut save = false;
         card.row(88.0, |ui, r| {
             ui.add_enabled_ui(on, |ui| {
                 w::text(ui.painter(), pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, "Save received files in", Type::Body, if on { c.text } else { c.faint });
-                let b = Button::new("Browse…", Kind::Secondary).enabled(on);
-                let bw = b.width(ui.painter());
                 let y = r.top() + 26.0;
-                if b.show(ui, id("browse"), Rect::from_min_size(pos2(r.right() - bw, y), vec2(bw, H_CONTROL))).clicked() {
-                    out.push(Action::Browse);
+                let mut right = r.right();
+                if browse {
+                    let b = Button::new("Browse…", Kind::Secondary).enabled(on);
+                    let bw = b.width(ui.painter());
+                    if b.show(ui, id("browse"), Rect::from_min_size(pos2(right - bw, y), vec2(bw, H_CONTROL))).clicked() {
+                        out.push(Action::Browse);
+                    }
+                    right -= bw + 8.0;
                 }
                 let clear = !self.draft.download_dir.is_empty();
-                let field = Rect::from_min_max(pos2(r.left(), y), pos2(r.right() - bw - 8.0, y + H_CONTROL));
+                let field = Rect::from_min_max(pos2(r.left(), y), pos2(right, y + H_CONTROL));
                 let e = TextField { value: &mut self.draft.download_dir, hint: &hint, name: "Folder for received files", limit: 1024, icon: None, error: wrong.is_some(), trailing: if clear { 22.0 } else { 0.0 } }.show(ui, id("folder"), field);
                 save = finished(ui, &e, self.draft.download_dir != self.typed.download_dir);
                 if clear && w::icon_button(ui, id("default-folder"), Rect::from_center_size(pos2(field.right() - 18.0, field.center().y), vec2(26.0, 26.0)), Some(icons::CLOSE), "Use the default folder", true, false).clicked() {
@@ -844,6 +921,15 @@ impl Settings {
         });
         card.end();
 
+        if self.facts.system == System::Windows {
+            self.usb(p);
+        }
+        if save || before != self.draft.values {
+            out.push(Action::Save);
+        }
+    }
+
+    fn usb(&mut self, p: &mut Page) {
         p.title("USB devices");
         let mut card = Card::new(p);
         let about = if self.facts.usb_disabled { "Your organization has turned this off." } else { "You choose each device from the Glide menu, once for every session. Needs usbipd-win, which Glide helps you set up." };
@@ -852,25 +938,22 @@ impl Settings {
             self.draft.values.usb_redirection = usb;
         }
         card.end();
-        if save || before != self.draft.values {
-            out.push(Action::Save);
-        }
     }
 
-    fn advanced(&mut self, p: &mut Page, out: &mut Vec<Action>) {
+    /// Reverse connect. Whether something typed has to be saved.
+    fn incoming(&mut self, p: &mut Page) -> bool {
         let c = p.colors();
-        let before = self.draft.values.clone();
         let mut save = false;
         let error = self.error.clone();
         let wrong = |f: Field| error.as_ref().filter(|e| e.0 == f).map(|e| e.1.as_str());
-        p.lead("Glide works without changing anything here.");
-
         p.title("Connections to this PC");
         let mut card = Card::new(p);
         let waits = !self.facts.has_host;
         let mut accept = self.draft.values.accept_incoming || waits;
-        let about = if waits { "On until you enter a computer’s address." } else { "For networks that only let the other computer call out. For the computer you used last; others have it under Edit." };
-        if card.switch("accept", "Let the other computer connect to this PC", about, &mut accept, !waits) {
+        let about = if waits { "On until you enter a computer’s address." } else { self.facts.system.reverse_help() };
+        // Every computer has its own, in its form.
+        let name = if waits { "Let the other computer connect to this PC" } else { "Let the computer you used last connect to this PC" };
+        if card.switch("accept", name, about, &mut accept, !waits) {
             self.draft.values.accept_incoming = accept;
         }
         card.line();
@@ -890,6 +973,21 @@ impl Settings {
             end - r.top()
         });
         card.end();
+        save
+    }
+
+    fn advanced(&mut self, p: &mut Page, out: &mut Vec<Action>) {
+        let c = p.colors();
+        let before = self.draft.values.clone();
+        let pc = self.facts.system.computer();
+        let mut save = false;
+        let error = self.error.clone();
+        let wrong = |f: Field| error.as_ref().filter(|e| e.0 == f).map(|e| e.1.as_str());
+        p.lead("Glide works without changing anything here.");
+
+        if self.facts.system == System::Windows {
+            save |= self.incoming(p);
+        }
 
         p.title("File transfer limits");
         let mut card = Card::new(p);
@@ -898,24 +996,26 @@ impl Settings {
         save |= card.field("files-limit", "Most files in one transfer", "", &mut self.draft.max_files, &self.typed.max_files, 7, 84.0, wrong(Field::MaxFiles));
         card.end();
 
-        p.title("Keys");
+        p.title("Computers you control");
         let mut card = Card::new(p);
         for r in self.facts.paired_macs.clone() {
             card.row(48.0, |ui, at| {
                 let b = Button::new("Unpair", Kind::Secondary);
                 let bw = b.width(ui.painter());
                 let room = at.width() - bw - 16.0;
-                let day = if r.paired.is_empty() { String::new() } else { format!(" · Paired {}", r.paired) };
+                let day = if r.paired.is_empty() { String::new() } else { format!(" · Paired {}", crate::dates::day(&r.paired)) };
                 let about = format!("{}{day}", r.target);
                 ui.interact(Rect::from_min_size(at.min, vec2(room, 40.0)), id("mac").with(&r.key), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::ListItem, true, format!("{}, {about}", r.name)));
                 w::text_in(ui.painter(), pos2(at.left(), at.top() + 11.0), Align2::LEFT_CENTER, &r.name, Type::Body, c.text, room);
                 w::text_in(ui.painter(), pos2(at.left(), at.top() + 30.0), Align2::LEFT_CENTER, &about, Type::Caption, c.muted, room);
-                if b.show(ui, id("unpair").with(&r.key), Rect::from_min_size(pos2(at.right() - bw, at.top() + 4.0), vec2(bw, 32.0))).clicked() {
+                let press = b.show(ui, id("unpair").with(&r.key), Rect::from_min_size(pos2(at.right() - bw, at.top() + 4.0), vec2(bw, 32.0)));
+                let twice = self.facts.paired_macs.iter().filter(|o| o.name == r.name).count() > 1;
+                ui.ctx().accesskit_node_builder(press.id, |n| n.set_label(if twice { format!("Unpair {}, {about}", r.name) } else { format!("Unpair {}", r.name) }));
+                if press.clicked() {
                     self.ask = Some(Ask {
                         title: format!("Unpair {}?", r.name),
                         text: format!(
-                            "This PC stops trusting its key ({}). To connect again, both screens show a code to confirm.{}",
-                            r.target,
+                            "This {pc} forgets its key ({about}). To connect again, you pair the two again with a code.{}",
                             if self.facts.in_use.contains(&r.key) { "\n\nGlide is connected to it now, and offers to restart when you close Settings." } else { "" }
                         ),
                         button: "Unpair".into(),
@@ -927,7 +1027,7 @@ impl Settings {
             });
             card.line();
         }
-        if card.copy("viewer-key", "This PC’s key", if self.facts.fingerprint.is_empty() { "Unknown" } else { &self.facts.fingerprint }, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyViewerKey)) {
+        if card.copy("viewer-key", "Key for connecting", &format!("The computers you control see this key when this {pc} connects to them. It isn’t the key under This computer."), if self.facts.fingerprint.is_empty() { "Unknown" } else { &self.facts.fingerprint }, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyViewerKey)) {
             out.push(Action::CopyViewerKey);
         }
         card.end();
@@ -1069,7 +1169,7 @@ impl<'a, 'b> Card<'a, 'b> {
     fn line(&mut self) {
         let c = self.p.colors();
         self.p.y += 14.0;
-        self.p.ui.painter().hline(self.p.x + IN..=self.p.x + self.p.width, self.p.y, Stroke::new(1.0, c.border.gamma_multiply(if c.contrast { 1.0 } else { 0.7 })));
+        self.p.ui.painter().hline(self.p.x + IN..=self.p.x + self.p.width - IN, self.p.y, Stroke::new(1.0, c.border.gamma_multiply(if c.contrast { 1.0 } else { 0.7 })));
         self.p.y += 14.0;
     }
 
@@ -1137,19 +1237,25 @@ impl<'a, 'b> Card<'a, 'b> {
         clicked
     }
 
-    /// Something to copy.
-    fn copy(&mut self, key: &'static str, name: &str, value: &str, copied: bool) -> bool {
+    /// Something to copy, and below it what it is for.
+    fn copy(&mut self, key: &'static str, name: &str, about: &str, value: &str, copied: bool) -> bool {
         let c = self.p.colors();
         let mut clicked = false;
         self.row(30.0, |ui, r| {
             let mid = r.top() + 15.0;
-            w::text(ui.painter(), pos2(r.left(), mid), Align2::LEFT_CENTER, name, Type::Body, c.muted);
+            let named = w::text(ui.painter(), pos2(r.left(), mid), Align2::LEFT_CENTER, name, Type::Body, c.muted);
+            // Values stand below each other, unless a name is longer.
+            let x = (named.right() - r.left() + 16.0).max(104.0);
             let label = if copied { "Copied".to_string() } else { format!("Copy {}", name[..1].to_lowercase() + &name[1..]) };
             let at = Rect::from_min_size(pos2(r.right() - 32.0, r.top() - 1.0), vec2(32.0, 32.0));
             clicked = w::icon_button(ui, id(key), at, Some(if copied { icons::CHECK } else { icons::COPY }), &label, true, false).clicked();
-            let t = w::text_in(ui.painter(), pos2(r.left() + 104.0, mid), Align2::LEFT_CENTER, value, Type::Mono, c.text, r.width() - 104.0 - 44.0);
+            let t = w::text_in(ui.painter(), pos2(r.left() + x, mid), Align2::LEFT_CENTER, value, Type::Mono, c.text, r.width() - x - 44.0);
             ui.interact(t, id(key).with("value"), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{name}: {value}")));
-            30.0
+            if about.is_empty() {
+                30.0
+            } else {
+                30.0 + w::paragraph(ui, id(key).with("about"), pos2(r.left(), r.top() + 28.0), about, Type::Caption, c.muted, r.width() - 44.0)
+            }
         });
         clicked
     }
@@ -1180,9 +1286,9 @@ mod tests {
                 can_pair: true,
                 anywhere: Some(Anywhere { server: Some("meet.example.org".into()), from: None, gone: None, unseen: false, status: ("Paired computers can reach this one from anywhere.".into(), Tone::Good) }),
                 power: true,
-                privacy: true,
-                pairing_note: "Opens pairing for two minutes. Both screens show the same code.".into(),
-                firewall: Some(Firewall { text: "Windows Firewall lets Glide in on private networks.".into(), tone: Tone::Good, ..Default::default() }),
+                privacy: Some(true),
+                pairing_note: "Pairing stays open for two minutes. The other computer shows a code to type here.".into(),
+                firewall: Some(Firewall { text: "Windows Firewall lets Glide in on private networks.".into(), tone: Tone::Good, can_check: true, ..Default::default() }),
                 ..Default::default()
             }),
             signin: Managed { on: true, enabled: true, note: String::new() },
@@ -1210,6 +1316,57 @@ mod tests {
         }
         w.settle(|ui| out.extend(v.ui(ui)));
         out
+    }
+
+    /// A screen reader reads a button alone: it says which computer it is for, also when two have the
+    /// same name.
+    #[test]
+    fn every_unpair_button_has_its_own_name() {
+        let mut f = facts();
+        let h = f.host.as_mut().unwrap();
+        h.paired.push(Paired { key: "c".into(), fingerprint: "77aa 0000 1111 2222".into(), ..h.paired[1].clone() });
+        h.files_open = vec![(1, "Studio Mac".into())];
+        f.paired_macs.push(PairedRow { key: "other".into(), target: "other".into(), ..f.paired_macs[0].clone() });
+        for (place, wanted) in [(Place::ThisComputer, 3), (Place::Advanced, 2)] {
+            let mut w = Window::new(DARK, (880.0, 2400.0), 1.0);
+            let mut v = Settings::new(f.clone(), Draft::from_settings(&Values::from_config(&crate::config::Config::default(), true)), place);
+            w.surface.enable_accessibility();
+            w.settle(|ui| _ = v.ui(ui));
+            let tree = w.frame(0.1, Vec::new(), |ui| _ = v.ui(ui)).tree.expect("it is described");
+            let names: Vec<&str> = tree.nodes.iter().filter(|(_, n)| n.role() == Role::Button).filter_map(|(_, n)| n.label()).filter(|n| n.starts_with("Unpair") || n.starts_with("Disconnect")).collect();
+            let once: std::collections::HashSet<_> = names.iter().collect();
+            assert_eq!(names.iter().filter(|n| n.starts_with("Unpair ")).count(), wanted, "{names:?}");
+            assert_eq!(once.len(), names.len(), "{names:?}");
+        }
+    }
+
+    /// What a screen reader's press does, with only the frames that are asked for.
+    fn invoke(w: &mut Window, v: &mut Settings, what: Id) -> Vec<Action> {
+        let ask = egui::accesskit::ActionRequest { action: egui::accesskit::Action::Click, target_tree: egui::accesskit::TreeId::ROOT, target_node: what.accesskit_id(), data: None };
+        let mut out = Vec::new();
+        let mut events = vec![Event::AccessKitActionRequest(ask)];
+        for _ in 0..200 {
+            let again = w.frame(0.02, std::mem::take(&mut events), |ui| out.extend(v.ui(ui))).repaint;
+            if again.is_none() {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_screen_reader_can_unpair() {
+        for height in [2400.0, 420.0] {
+            let (mut w, mut v) = (Window::new(DARK, (880.0, height), 1.0), view(Place::ThisComputer));
+            w.surface.enable_accessibility();
+            w.settle(|ui| _ = v.ui(ui));
+            invoke(&mut w, &mut v, id("remove").with("b"));
+            let asked = &v.ask.as_ref().expect("it asks").text;
+            assert!(asked.contains("key 41d7 e6b9 0a3c 88f2") && asked.contains(&crate::dates::day("2026-11-02")), "{asked}");
+            let tree = w.frame(0.1, Vec::new(), |ui| _ = v.ui(ui)).tree.unwrap();
+            assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Dialog), "the question is there");
+            assert_eq!(invoke(&mut w, &mut v, id("ask").with("yes")), vec![Action::Remove("b".into())]);
+        }
     }
 
     fn press(w: &mut Window, v: &mut Settings, key: Key, modifiers: Modifiers) -> Vec<Action> {
@@ -1307,7 +1464,7 @@ mod tests {
                     h.paired.clear();
                     h.pairing_left = Some(95);
                     h.pairing_note = "Open Glide on the other computer, choose this PC, then type the code it shows here.".into();
-                    h.firewall = Some(Firewall { text: "Windows Firewall keeps other computers out. Repair allows Glide on private networks.".into(), tone: Tone::Attention, can_repair: true, ..Default::default() });
+                    h.firewall = Some(Firewall { text: "Windows Firewall keeps other computers out. Repair allows Glide on private networks.".into(), tone: Tone::Attention, can_repair: true, can_check: true, ..Default::default() });
                     h.updates = Some(true);
                     v.say("Saved. Computers you connect to from now on use it.".into(), false);
                     show("pairing", size, v);
@@ -1319,6 +1476,12 @@ mod tests {
                         v.facts.host.as_mut().unwrap().secure = Some(secure);
                         show(what, (880.0, 1000.0), v);
                     }
+                    let mut v = view(Place::ThisComputer);
+                    v.facts.system = System::Linux;
+                    let h = v.facts.host.as_mut().unwrap();
+                    h.status = ("Other computers may not get through yet".into(), Tone::Attention);
+                    h.firewall = Some(Firewall { text: "Let other computers reach Glide from private networks and Tailscale. This is needed once. Copy this command and run it in a terminal:".into(), tone: Tone::Attention, command: Some("for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fe80::/10 fc00::/7; do\n    sudo ufw allow proto tcp from $net to any port 7422 comment Glide; done".into()), ..Default::default() });
+                    show("command", (640.0, 860.0), v);
                 });
             }
         });

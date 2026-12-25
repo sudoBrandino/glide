@@ -46,12 +46,10 @@ install -Dm644 @ROOT@/LICENSE @ROOT@/THIRD_PARTY_NOTICES.txt -t %{buildroot}/usr
 %post
 if [ "$1" = 1 ]; then
   cat <<'END'
-To control another computer:
+Open Glide from the launcher to control your other computers.
 
-  glide connect ADDRESS
-
-Nobody can connect to this one. To let your other computers control it, run this as yourself, not as
-root:
+Nobody can connect to this one. To let your other computers control it, choose "This computer" there, or
+run this as yourself, not as root:
 
   glide host on
 END

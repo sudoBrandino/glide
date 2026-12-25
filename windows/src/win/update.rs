@@ -418,6 +418,7 @@ pub fn choose(what: Do) {
         Do::Later => LATER.store(true, Ordering::SeqCst),
         Do::Cancel => u.cancel(),
         Do::Now => u.now(),
+        Do::Site => super::tray::open_page(shown::SITE),
         // The first look comes with the yes.
         Do::Daily(true) => run("glide-update", || updater().look(here(), true)),
         Do::Look => run("glide-update", || updater().look(here(), false)),
@@ -473,11 +474,11 @@ pub fn from_viewers() -> Option<bool> {
     }
 }
 
-/// "14:05" today, else "15 January, 14:05".
+/// "14:05" today, else with the day, as Windows writes them for this user.
 fn clock(at: u64) -> String {
     use windows::Win32::System::SystemInformation::GetLocalTime;
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
     let ticks = (at + 11_644_473_600).saturating_mul(10_000_000);
     let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     let (mut utc, mut t) = (SYSTEMTIME::default(), SYSTEMTIME::default());
@@ -487,11 +488,17 @@ fn clock(at: u64) -> String {
         }
         GetLocalTime()
     };
-    let time = format!("{}:{:02}", t.wHour, t.wMinute);
+    let mut text = [0u16; 40];
+    // SAFETY: the time lives for the call, and the text's room is the slice's own. A null name is the user's locale.
+    let n = unsafe { GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS, Some(&t), PCWSTR::null(), Some(&mut text)) };
+    let time = match usize::try_from(n) {
+        Ok(n @ 2..) => String::from_utf16_lossy(&text[..n - 1]),
+        _ => format!("{}:{:02}", t.wHour, t.wMinute),
+    };
     if (t.wYear, t.wMonth, t.wDay) == (today.wYear, today.wMonth, today.wDay) {
         return time;
     }
-    format!("{} {}, {time}", t.wDay, MONTHS[usize::from(t.wMonth.clamp(1, 12)) - 1])
+    format!("{}, {time}", crate::dates::day(&format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)))
 }
 
 /// The daily look, if the user said yes.

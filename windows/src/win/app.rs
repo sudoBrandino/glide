@@ -3361,7 +3361,7 @@ fn show_pairing(req: PairRequest) {
         mark: Mark::Pair,
         middle: Middle::Code(p.code.clone()),
         facts: vec![("Its key".into(), p.host_fingerprint.clone()), ("This PC’s key".into(), p.viewer_fingerprint.clone())],
-        note: "Confirm there as well. If the codes differ, choose Cancel: something is intercepting the connection.".into(),
+        note: crate::net::PAIR_NOTE.into(),
         answers: vec![("The codes match".into(), Kind::Primary)],
         no: "Cancel".into(),
         ..Default::default()
@@ -3389,7 +3389,7 @@ fn forget_host(hwnd: HWND) {
         toast("Not paired");
         return;
     };
-    let about = format!("{target}\n\nThis PC stops trusting its key, at every address that computer was reached at. To connect again you pair again: allow pairing on that computer (on a Mac: Glide → Pair New Viewer…), then compare the code on both screens.\n\nAlso remove this PC there (on a Mac: Glide → Paired Viewers) if you are retiring it.");
+    let about = format!("{target}\n\nThis PC stops trusting its key, at every address that computer was reached at. To connect again you pair again: allow pairing on that computer (on a Mac: Glide → Pair New Viewer…), then type the code there or compare it.\n\nAlso remove this PC there (on a Mac: Glide → Paired Viewers) if you are retiring it.");
     if !prompt::confirm(Some(hwnd), Mark::Attention, &format!("Forget “{name}”?"), &about, ("Forget", Kind::Danger), "Cancel") {
         return;
     }

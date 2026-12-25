@@ -462,7 +462,7 @@ pub enum Closed {
 impl std::fmt::Display for Closed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Closed::Local => write!(f, "closed by this PC"),
+            Closed::Local => write!(f, "closed by {HERE}"),
             Closed::ByHost => write!(f, "closed by the host"),
             Closed::Lost(why) => write!(f, "connection lost ({why})"),
             Closed::Error(why) => write!(f, "error ({why})"),
@@ -523,12 +523,17 @@ pub fn peer_label(target: &str, inbound: Option<std::net::IpAddr>) -> String {
     }
 }
 
+/// What to do with the code. A Mac shows one to compare, the others ask for it to be typed; which it
+/// is isn't known before they have paired.
+pub const PAIR_CODE: &str = "Type this code on the other computer, or check that it shows the same one.";
+pub const PAIR_NOTE: &str = "If the codes differ, or the other computer refuses the code, choose Cancel: something may be intercepting the connection.";
+
 /// The pairing prompt's headline.
 pub fn pair_headline(p: &PairPrompt) -> String {
     if p.inbound {
-        format!("The computer at {} connected to this PC and asks to pair.\nContinue only if you started pairing there and the codes match.", p.peer)
+        format!("The computer at {} connected to {HERE} and asks to pair.\nContinue only if you started pairing there. {PAIR_CODE}", p.peer)
     } else {
-        format!("Pair this PC with the computer at {}?\nContinue only if it shows the same code.", p.peer)
+        format!("Pair {HERE} with the computer at {}?\n{PAIR_CODE}", p.peer)
     }
 }
 
@@ -678,6 +683,9 @@ pub enum ConnectError {
     Away { why: crate::away::viewer::NoCall, silent: bool },
 }
 
+/// The computer Glide runs on, as its messages call it.
+pub const HERE: &str = if cfg!(target_os = "linux") { "this computer" } else { "this PC" };
+
 /// How to let the other computer accept a new one. It hasn't said what it is before the two are paired.
 const ALLOW_PAIRING: &str = "There, choose Glide → Pair New Viewer… (Mac) or This computer → Pair a computer (Windows), or run “glide host pair” (Linux)";
 
@@ -723,7 +731,7 @@ impl ConnectError {
                 format!("{host} speaks Glide protocol v{version}; this viewer speaks v{} — update the older side", crate::handshake::VERSION)
             }
             ConnectError::Refused { status: 2, .. } => format!("{host} is paused (not accepting viewers)"),
-            ConnectError::Refused { status: 3, .. } => format!("{host} is rate-limiting this PC after failed attempts; retrying"),
+            ConnectError::Refused { status: 3, .. } => format!("{host} is rate-limiting {HERE} after failed attempts; retrying"),
             ConnectError::Refused { status, .. } => format!("{host} refused the connection (status {status})"),
             ConnectError::HostKeyChanged { presented, .. } => format!(
                 "HOST KEY CHANGED for {host} (now {}). This could be an impersonation attempt. If you reset or reinstalled Glide, {}",
@@ -731,7 +739,7 @@ impl ConnectError {
                 FORGET
             ),
             ConnectError::Rejected(AUTH_UNKNOWN_VIEWER) => {
-                format!("{host} doesn't recognize this PC. {ALLOW_PAIRING}; a code will appear here")
+                format!("{host} doesn't recognize {HERE}. {ALLOW_PAIRING}; a code will appear here")
             }
             ConnectError::Rejected(AUTH_PAIRING_CLOSED) | ConnectError::HostPairingClosed => {
                 format!("Not paired with {host} yet, and it isn't accepting pairing. {ALLOW_PAIRING}; a code will appear here")
@@ -746,7 +754,7 @@ impl ConnectError {
                 "{host} is busy: another device asked to pair at the same time (so {host} stopped pairing), or another session is running. If you were pairing, start pairing there again; if that wasn't you, someone else may be trying to pair"
             ),
             ConnectError::Rejected(c) => format!("{host} rejected this viewer (code {c})"),
-            ConnectError::PairingCancelled => "Pairing cancelled on this PC".into(),
+            ConnectError::PairingCancelled => format!("Pairing cancelled on {HERE}"),
             ConnectError::PairingFailed(s) => format!("Pairing failed: {s}"),
             ConnectError::Away { why: e, .. } => format!("Can't reach {host} at its address or through the server: {e}"),
             other => other.to_string(),
@@ -1903,10 +1911,10 @@ pub(crate) mod tests {
         };
         let h = pair_headline(&p);
         assert!(h.contains("192.168.50.66") && !h.contains("192.168.50.4"), "{h}");
-        assert!(h.contains("connected to this PC"));
+        assert!(h.contains(&format!("connected to {HERE}")) && h.contains("only if you started pairing there") && h.ends_with(PAIR_CODE), "{h}");
         p.inbound = false;
         p.peer = "192.168.50.4:7420".into();
-        assert!(pair_headline(&p).starts_with("Pair this PC with the computer at 192.168.50.4:7420?"));
+        assert!(pair_headline(&p).starts_with(&format!("Pair {HERE} with the computer at 192.168.50.4:7420?")));
     }
 
     #[test]

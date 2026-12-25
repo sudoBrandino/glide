@@ -510,7 +510,8 @@ pub const MOUSE_MIDDLE: u8 = 2;
 pub const MOUSE_BACK: u8 = 3;
 pub const MOUSE_FORWARD: u8 = 4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     Fast = 0,
     Sharp = 1,

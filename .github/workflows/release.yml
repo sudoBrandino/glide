@@ -98,6 +98,8 @@ env:
   GLIDE_FUZZ_SEED: ${{ inputs.fuzz_seed }}
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Only a version's tag builds the release itself; anything else shows its commit in Glide's window.
+  GLIDE_BUILD_RELEASE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
 
 jobs:
   check:

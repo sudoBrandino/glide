@@ -165,6 +165,10 @@ import Testing
         #expect(m.barTitle == "Gaming PC")
         m.files = .init(sends: false, gets: false, shows: true)
         #expect(SessionMenu.submenu(.files, m)?.prefix(2) == [.command(.showFiles, "Show Files on the PC"), .separator])
+        // Clipboard sharing is off there, but files can still be picked in its folders.
+        #expect(SessionMenu.submenu(.files, m)?.last == .command(.cancelFiles, "Cancel File Transfer", enabled: false))
+        m.files?.downloads = true
+        #expect(SessionMenu.submenu(.files, m)?.last == .command(.showReceivedFiles, "Show Received Files"))
         m.files = .init(sends: true, gets: false, busy: true, progress: "Sending 3 files, 45%")
         #expect(m.barTitle == "Gaming PC · Sending 3 files, 45%")
         #expect(SessionMenu.submenu(.files, m) == [

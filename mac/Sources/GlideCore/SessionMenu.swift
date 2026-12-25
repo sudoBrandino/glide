@@ -301,7 +301,7 @@ public enum SessionMenu {
             if f.sends { out.append(.command(.sendFiles, "Send Files to \(pc)…", enabled: s.streaming)) }
             if f.gets { out.append(.command(.getFiles, "Get Files Copied on \(pc)", enabled: s.streaming)) }
             out.append(.command(.cancelFiles, "Cancel File Transfer", enabled: f.busy))
-            if f.gets { out += [.separator, .command(.showReceivedFiles, "Show Received Files")] }
+            if f.gets || f.downloads { out += [.separator, .command(.showReceivedFiles, "Show Received Files")] }
             return out
         case .power:
             guard s.control, let a = s.power?.actions, !a.isEmpty else { return nil }

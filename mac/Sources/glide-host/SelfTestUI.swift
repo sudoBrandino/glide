@@ -99,7 +99,7 @@ func runSelfTestUI(outDir: String?) -> Never {
             check(titles.contains("Paired Viewers (1)"), "rejected: paired count")
             let sub = menu.menu.items.first { $0.title == "Paired Viewers (1)" }?.submenu
             check(sub?.items.first?.title == "DESKTOP-TEST — paired 2026-11-06", "rejected: viewer row")
-            check(sub?.items.first?.submenu?.items.contains { $0.title == "Remove…" } == true, "rejected: remove item")
+            check(sub?.items.first?.submenu?.items.contains { $0.title == "Unpair…" } == true, "rejected: unpair item")
             check(sub?.items.last?.title == "This Mac's key: eed3 85a2 4ef7 976a", "rejected: host key row")
         }
         if name == "connected" {

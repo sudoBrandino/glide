@@ -116,6 +116,7 @@ pub fn show_at(owner: Option<HWND>, place: Place) {
         paired_macs: logic::paired_rows(&store.config, &initial.paired),
         in_use: running.pins.clone(),
         audio_note: if super::app::is_viewer() && initial.audio && !running.audio { "Glide was started without sound (--no-audio). It plays when Glide starts normally.".into() } else { String::new() },
+        ..Default::default()
     };
     let o = Rc::new(Window {
         view: RefCell::new(View::new(facts, Draft::from_settings(&initial), place)),
@@ -334,6 +335,8 @@ impl Window {
                 x.check_firewall(h, false);
                 Ok(())
             }),
+            // Windows Firewall has Repair instead.
+            Action::CopyFirewall => {}
             Action::RepairFirewall => {
                 if let Some(text) = self.host.as_ref().and_then(|x| x.repair_question()) {
                     self.view.borrow_mut().ask("Repair Windows Firewall?".into(), text, "Continue", Action::RepairNow);

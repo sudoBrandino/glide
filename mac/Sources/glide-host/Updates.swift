@@ -213,6 +213,7 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
         case .daily(true): Self.background("glide.update") { [self] in updater.look(self, quiet: true) }
         case .look: Self.background("glide.update") { [self] in updater.look(self, quiet: false) }
         case .install: Self.background("glide.update") { [self] in updater.install(self, .here) }
+        case .site: NSWorkspace.shared.open(URL(string: "https://getglide.dev")!)
         case .whatsNew: DispatchQueue.main.async { GlideAppDelegate.shared?.showSettings(tab: .general) }
         default: break
         }
@@ -445,7 +446,7 @@ struct UpdateSection: View {
 
     var body: some View {
         Section("Updates") {
-            UpdateShownView(shown: model.card.state)
+            UpdateShownView(shown: model.card.state, prominent: model.card.state.buttons.first?.choice != .site)
             if let title = model.card.newIn {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).fontWeight(.medium)

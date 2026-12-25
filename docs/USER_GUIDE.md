@@ -45,7 +45,7 @@ Security v2 ([`PROTOCOL.md`](PROTOCOL.md) §1–2):
 
 Without a screen on the Mac: `glide-host --pair` (non-interactive) then, once the PC shows the
 code, `glide-host --pair-code NNNNNN` — the host checks the typed code itself.
-To unpair: **Unpair…** in Glide's computer list on the PC; Mac menu → *Paired Viewers ▸ name ▸ Remove…*
+To unpair: **Unpair…** in Glide's computer list on the PC; Mac menu → *Paired Viewers ▸ name ▸ Unpair…*
 (or `glide-host --unpair NAME`).
 
 Keep Glide on a trusted LAN and prefer the host-dials setup with a firewall rule that admits only
@@ -56,7 +56,7 @@ the Mac.
 `Glide.app` (built by `tools/make-host-app.sh`, installed as a LaunchAgent by
 `tools/install-host.sh`) shows a menu-bar item while *Allow this computer to be controlled* is on: state icon (waiting / dialing / connected / paused /
 problem), viewer name + IP, stream mode, resolution, fps / Mbps / encode ms, and actions (Disconnect,
-Pause, Connect to *address* / Stop Connecting to *address*, Send Files to Viewer…, Recent Transfers, Pair New Viewer…, Paired Viewers ▸ name ▸ Remove…,
+Pause, Connect to *address* / Stop Connecting to *address*, Send Files to Viewer…, Recent Transfers, Pair New Viewer…, Paired Viewers ▸ name ▸ Unpair…,
 Display Mode, Virtual Display, Open Glide, Settings… (⌘,), Open Log, Allow This Computer to Be Controlled (unchecking it
 turns hosting off), Restart, Quit Glide, which asks first and stops the agent until the next login).
 With the switch on and no window open, Glide runs in the menu bar only; opening a window brings back
@@ -266,6 +266,7 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   Explorer, Finder or a Linux file manager, then paste them there. That PC gets their names and contents only
   when something there pastes them. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-mac-files-on-the-pc).
 - **From the computer you control into any folder of a Linux PC:** the same way round.
+  A Linux PC with GNOME can't do either, because GNOME doesn't let Glide put files on its clipboard: send them instead.
 - **Into any folder of a Mac:** copy files or folders on a Windows or Linux PC, then paste them in Finder (⌘V),
   whichever of the two controls the other. The first time, macOS asks whether Glide may access files on a network
   volume; allow it. The Mac needs macOS 15 or later. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-pc-files-on-the-mac).

@@ -637,7 +637,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
         let mut slot = PairingSlotGuard { window: &ctx.window, id, paired: false };
         let code = sas_text(sas_code(&est.handshake_hash, &info.nonce, &n_h));
         // Not the code: the console asks the user to type it, so it must not be shown just above.
-        super::log(&format!("conn {id}: pairing with “{name}” ({fp}) at {peer}; compare the code on both screens"));
+        super::log(&format!("conn {id}: pairing with “{name}” ({fp}) at {peer}; type the code it shows"));
         let req = PairRequest {
             code,
             viewer_name: name.clone(),

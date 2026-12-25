@@ -121,7 +121,8 @@ const USAGE: &str = "usage: Glide.exe --viewer [host[:port] [--no-listen] | --li
   --clipboard-selftest  exercise the Win32 clipboard path headlessly (no connection; run over SSH)
 
 Config: %APPDATA%\\Glide\\config.json (GLIDE_CONFIG_DIR overrides the folder). Pairing: the
-first connection to a host shows a 6-digit code on both screens; confirm on both if they match.
+first connection to a host shows a 6-digit code: type it there, or check that the host shows the same
+one, and confirm here.
 The viewer's key is identity.dpapi next to the config (only this Windows account can use it).
 Builds with the `test-hooks` feature only: GLIDE_PAIR_CONFIRM=yes|no answers the pairing prompt
 non-interactively (tests, --bench); release builds ignore it (pipe `y` into --bench instead).
@@ -269,7 +270,7 @@ impl PairingUi for ConsolePairing {
             return yes;
         }
         use std::io::Write;
-        eprint!("Does the other computer show the same code? Confirm it there too. [y/N] ");
+        eprint!("{} Was it accepted, or the same? [y/N] ", crate::net::PAIR_CODE);
         let _ = std::io::stderr().flush();
         let mut s = String::new();
         let _ = std::io::stdin().read_line(&mut s);
@@ -321,7 +322,7 @@ fn start_managed_mode(cfg_dir: Option<&std::path::Path>, identity: &crate::ident
 
 /// `--bench`: the same organization limits as the window, from the managed configuration and the
 /// cached org settings (no cloud connection here). (LAN allowed, pairing a new host allowed).
-fn bench_policy(cfg_dir: Option<&std::path::Path>) -> (bool, bool) {
+pub(crate) fn bench_policy(cfg_dir: Option<&std::path::Path>) -> (bool, bool) {
     bench_policy_with(crate::cloud::managed::load().as_ref(), cfg_dir, crate::cloud::store::platform_seal())
 }
 
@@ -393,6 +394,7 @@ fn linux_window(
     store: Store,
     identity: crate::identity::Identity,
     (target, pin_target, pin_fallback): (TargetSpec, String, Option<String>),
+    (label, id): (String, Option<String>),
     prefer_tailscale: bool,
     ctrl_as_cmd: bool,
     hello: ClientMsg,
@@ -406,7 +408,8 @@ fn linux_window(
     let (lan_allowed, pairing_allowed) = bench_policy(store.dir.as_deref());
     let caps = if let ClientMsg::ClientHello { codec_caps, .. } = &hello { *codec_caps } else { 0 };
     let o = viewer::Options {
-        label: host.clone(),
+        label,
+        id,
         ctrl_as_cmd,
         udp_video: caps & protocol::CAP_UDP_VIDEO != 0,
         clipboard: Box::new(clipboard_sharing(store.path(), &store.config, clipboard_arg, secrets_arg)),
@@ -808,7 +811,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             };
         }
         #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
-        return linux_window(store, identity, (target, pin_target, pin_fallback), prefer_tailscale, ctrl_as_cmd, hello, (args.clipboard, args.clipboard_sync_secrets));
+        return linux_window(store, identity, (target, pin_target, pin_fallback), (connect_label, args.session), prefer_tailscale, ctrl_as_cmd, hello, (args.clipboard, args.clipboard_sync_secrets));
         #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
         {
             eprintln!("this build has no viewer window (use --bench here)");

@@ -1033,6 +1033,13 @@ pub fn fit_rect(r: Rect, work: Rect) -> Rect {
     Rect { l, t, r: l + w, b: t + h }
 }
 
+/// The left and top of a dialog of this size: in the middle of `around`, but on the monitor.
+pub fn center(size: (i32, i32), around: Rect, work: Rect) -> (i32, i32) {
+    let l = (around.l + around.r - size.0) / 2;
+    let t = (around.t + around.b - size.1) / 2;
+    (l.clamp(work.l, (work.r - size.0).max(work.l)), t.clamp(work.t, (work.b - size.1).max(work.t)))
+}
+
 /// Where a window for another `display` opens on a monitor with `n` of them already: as large as fits
 /// comfortably, in the display's shape. `frame` = what the window's frame adds.
 pub fn place_beside(work: Rect, n: usize, display: (i32, i32), frame: (i32, i32)) -> Rect {
@@ -1066,6 +1073,19 @@ pub fn record_placement(c: &mut Config, m: &MonitorDesc, normal: Rect, maximized
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dialogs_are_in_the_middle_and_on_the_monitor() {
+        let work = Rect { l: -2560, t: 100, r: 0, b: 1500 };
+        for k in [1, 2, 3] {
+            let (w, h) = (440 * k, 200 * k);
+            assert_eq!(center((w, h), work, work), (-1280 - w / 2, 800 - h / 2));
+        }
+        // Around a window at the edge.
+        assert_eq!(center((400, 200), Rect { l: -100, t: 1400, r: 0, b: 1500 }, work), (-400, 1300));
+        // Larger than the monitor: its title bar can be reached.
+        assert_eq!(center((3000, 2000), work, work), (-2560, 100));
+    }
 
     #[test]
     fn defaults_and_roundtrip() {

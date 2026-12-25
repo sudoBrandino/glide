@@ -44,7 +44,7 @@ pub fn start(id: String, hwnd: isize, focus_msg: u32, end_msg: u32) {
             if c.send(&hello).is_ok() {
                 *CONN.lock().unwrap_or_else(|e| e.into_inner()) = Some(c.clone());
                 let r = c.read_loop(|m| match m {
-                    Msg::Focus {} => unsafe {
+                    Msg::Focus { .. } => unsafe {
                         let _ = PostMessageW(Some(HWND(hwnd as *mut _)), focus_msg, WPARAM(0), LPARAM(0));
                     },
                     Msg::Follow {} => {

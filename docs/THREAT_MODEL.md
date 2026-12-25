@@ -132,7 +132,7 @@ security step.** Decline any pairing prompt you didn't start.
   rest until the person stops it. Glide stops by itself when that computer shows a lock screen or an administrator prompt,
   as soon as its message says so: up to 20 characters or so may already be on their way.
 - **A stolen key.** Copying `host-key` or the viewer's `identity.dpapi` (with the user's DPAPI
-  secrets) allows impersonation. Unpair (Mac: *Paired Viewers ▸ Remove…*; viewer: *Forget host*)
+  secrets) allows impersonation. Unpair (Mac: *Paired Viewers ▸ Unpair…*; viewer: *Forget host*)
   and re-pair to rotate.
 - **Key material in memory.** The Rust clients wipe private keys, DH results, chaining keys and
   session keys when they are dropped (`zeroize`). The Mac's Swift code keeps keys in `Data`

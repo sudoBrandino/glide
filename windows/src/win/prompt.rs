@@ -361,6 +361,61 @@ mod tests {
         t.join().unwrap();
     }
 
+    /// A question that belongs to a window nobody sees (the notification area's) is in the middle of
+    /// the monitor with the pointer, not where that window is.
+    #[test]
+    fn it_is_in_the_middle_of_the_monitor() {
+        let _screen = super::super::ui_window::screen();
+        // SAFETY: a plain window of this thread, never shown.
+        let hidden = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_OVERLAPPED, 0, 0, 0, 0, None, None, None, None) }.unwrap();
+        let t = with("middle", |h| unsafe {
+            let (mut r, mut at) = (RECT::default(), POINT::default());
+            GetWindowRect(h, &mut r).unwrap();
+            let _ = GetCursorPos(&mut at);
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTOPRIMARY), &mut info);
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            let work = info.rcWork;
+            assert!((r.left + r.right - work.left - work.right).abs() <= 2 && (r.top + r.bottom - work.top - work.bottom).abs() <= 2, "{r:?} on {work:?}");
+        });
+        assert_eq!(show(Some(hidden), "middle", question(), Ask::default()), Ok(Outcome::Answered(Answer::No)));
+        t.join().unwrap();
+        let _ = unsafe { DestroyWindow(hidden) };
+    }
+
+    /// Quitting ends a window and the question over it, whatever is in them.
+    #[test]
+    fn quitting_closes_every_window() {
+        struct Outer(RefCell<Option<Outcome>>);
+        impl Page for Outer {
+            fn draw(&self, _: &mut egui::Ui) -> bool {
+                false
+            }
+            fn act(&self, _: HWND) {}
+            fn opened(&self, h: HWND) {
+                // SAFETY: a message to the test's own window.
+                let _ = unsafe { PostMessageW(Some(h), WM_PAGE, WPARAM(0), LPARAM(0)) };
+            }
+            fn message(&self, h: HWND, _: u32) {
+                *self.0.borrow_mut() = show(Some(h), "over it", question(), Ask::default()).ok();
+            }
+        }
+        let _screen = super::super::ui_window::screen();
+        // SAFETY: plain query.
+        let me = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+        let t = with("over it", move |_| unsafe { PostThreadMessageW(me, WM_QUIT, WPARAM(0), LPARAM(0)).unwrap() });
+        let page = Outer(RefCell::new(None));
+        ui_window::run(&Spec { title: "under it", size: (600.0, 400.0), min: (0.0, 0.0), owner: None, main: true, prompt: None, menu: None }, &page).unwrap();
+        t.join().unwrap();
+        assert_eq!(page.0.take(), Some(Outcome::Answered(Answer::No)));
+        // SAFETY: the queue of this thread: whoever runs the outermost loop sees it too.
+        unsafe {
+            assert!(FindWindowW(w!("GlideWindow"), w!("under it")).is_err());
+            let mut m = MSG::default();
+            while GetMessageW(&mut m, None, 0, 0).0 != 0 {}
+        }
+    }
+
     /// It can be answered only after the delay; it is as high as its content and can't be resized.
     #[test]
     fn it_can_be_answered_after_the_delay() {

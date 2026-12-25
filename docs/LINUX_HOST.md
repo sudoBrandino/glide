@@ -50,7 +50,8 @@ player). Both have a program named `glide`, so pacman offers to remove that one 
 ### Fedora and H.264
 
 Glide sends and shows H.264 video. Fedora's own FFmpeg does that with a small extra package, `openh264`, which
-comes from Cisco and is installed along with Glide. If it is missing, Glide says so when you connect. Then run this, and sign out and in again:
+comes from Cisco and is installed along with Glide. If it is missing, Glide says so when you connect, and on the
+page **This computer**. Then run this, and sign out and in again:
 
 ```sh
 sudo dnf install openh264
@@ -60,8 +61,26 @@ The FFmpeg of [RPM Fusion](https://rpmfusion.org) works too, and encodes with le
 
 ## Let other computers in
 
-Letting others in is off after installing: nothing listens. Run these in a terminal on the PC, as yourself and
-not with `sudo`.
+Letting others in is off after installing: nothing listens.
+
+Open **Glide** from the launcher (from Glide 1.0 on) and choose **This computer**:
+
+1. Turn on **Allow this computer to be controlled**. This also starts it each time you log in.
+2. If the page says that other computers may not get through yet, choose **Allow Glide…**. Glide shows what it
+   will allow (only private networks and Tailscale), and your computer asks for your password. You need it once.
+   Glide can't see the firewall's rules, so the page also says it when you allowed Glide in a terminal, until the
+   first computer has connected. If a computer still doesn't get in after you changed the firewall yourself,
+   run the command that `glide host on` prints.
+3. Choose **Pair a computer**. In Glide on the other computer, add the address the page shows and connect within
+   2 minutes. That computer shows six digits. Type them here, and confirm on the other computer.
+
+This computer doesn't show the digits itself, so pairing over the network needs somebody who sees both
+screens. After that, the paired computer connects whenever you are logged in. Closing the window changes nothing
+of this.
+
+### In a terminal
+
+The same without the window. Run these on the PC, as yourself and not with `sudo`.
 
 1. **Turn it on.** This also starts Glide each time you log in.
 
@@ -73,6 +92,10 @@ not with `sudo`.
 2. **Open the firewall.** Omarchy blocks incoming connections, and so do some others. When the firewall (ufw or
    firewalld) is on and may block Glide, `glide host on` prints the command that lets Glide through, only from
    private networks and Tailscale. It asks for your password. You need it once.
+
+   The button in the window does the same with a small script of the package,
+   `/usr/lib/glide/allow-firewall`. Only that script runs as administrator, never Glide itself. It takes
+   nothing but the port, and asks for the password every time.
 3. **Pair the other computer.**
 
    ```sh
@@ -81,12 +104,9 @@ not with `sudo`.
 
    Then add the PC's address in Glide on the other computer and connect within 2
    minutes. That computer shows six digits. Type them on the PC, and confirm on the other computer.
-   The PC doesn't show the digits itself, so pairing over the network needs somebody who sees both screens.
    For those 2 minutes the PC announces its name in the local network, so that a device can offer it. That
    needs Avahi, which comes with the packages for Ubuntu, Debian and Fedora. On Arch, install `avahi` and turn it on:
    `sudo systemctl enable --now avahi-daemon`. Without it, only typing the address works.
-
-After that, the paired computer connects whenever you are logged in.
 
 | Command | What it does |
 |---|---|
@@ -178,8 +198,8 @@ Glide starts with your desktop. So after a restart nobody can connect until
 1. the disk is unlocked, if it is encrypted, and
 2. somebody is signed in.
 
-Both happen at the PC itself: Glide doesn't run yet and can't show either screen. `glide host`
-says which of the two your PC asks for, as far as Glide can tell without administrator rights.
+Both happen at the PC itself: Glide doesn't run yet and can't show either screen. `glide host` and the page **This
+computer** say which of the two your PC asks for, as far as Glide can tell without administrator rights.
 
 **What we recommend:** don't shut the PC down when you leave, let it sleep. After sleep everything is as it was,
 nobody has to type a disk password, and the lock screen can be unlocked from the other computer. Glide can
@@ -222,7 +242,14 @@ for every computer. On Linux:
 ## Control another computer
 
 Allow it on the other computer first: in Glide's settings on a Mac or a Windows PC, or
-[as above](#let-other-computers-in) on Linux. Then, in a terminal here:
+[as above](#let-other-computers-in) on Linux. Then open **Glide** from the launcher here (from Glide 1.0 on)
+and choose **Add computer**. A computer in the same network that waits to be paired shows up there; for any other,
+enter its address. If both are on the same Tailscale network, it is already in the list. Enter or a double-click
+connects; each computer gets a window of its own. If two entries are the same computer, their menu (right-click)
+offers to combine them. **Settings** is on the same window and in the menu of each connection, and changes hold
+at once where they can.
+
+The same works from a terminal:
 
 ```sh
 glide connect ADDRESS
@@ -453,8 +480,8 @@ rm -r ~/.config/glide     # optional: also forget the settings, this PC's key an
 ```
 
 The firewall rules stay, also after the package is gone: one for each private network, six in all.
-`sudo ufw status` lists them with the comment *Glide*. This takes them out again (with another
-number, if you changed the port):
+`sudo ufw status` lists them with the comment *Glide*. This takes them out again, whether the button in the
+window or the command added them (with another number, if you changed the port):
 
 ```sh
 for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fe80::/10 fc00::/7; do
@@ -471,6 +498,8 @@ for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fe80::/10 fc00:
         --remove-rich-rule="rule family=$f source address=$net port port=7422 protocol=tcp accept"; done; done
 sudo firewall-cmd --reload
 ```
+
+If you keep Glide, delete `~/.config/glide/firewall-allowed` too. Then the window offers to allow it again.
 
 ## What works, and what doesn't yet
 
@@ -503,7 +532,7 @@ When it controls another computer:
   answered from here.
 - **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
   Without that, the processor does it, and Glide asks for at most 1920 pixels across and 60 frames a second.
-- **Not yet:** a list of your computers and a settings window, sharp text mode, the relative
+- **Not yet:** typing Chinese, Japanese or Korean in Glide's own fields, screen readers, sharp text mode, the relative
   mouse for games, security keys and USB devices.
 - **After you close the window,** Glide keeps running as long as what you copied on the other computer is on
   the clipboard: on Wayland it would be gone otherwise. Ctrl+C in the terminal ends it.

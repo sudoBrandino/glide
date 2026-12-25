@@ -110,7 +110,7 @@ the per-user pipe `\\.\pipe\glide-<SID>`, which only this user's processes can o
 from another computer).
 
 - **The Glide window** lists your computers: the saved ones and those Tailscale sees, with
-  Connect, Add, Edit, Duplicate, Remove and Unpair, and at the bottom left **Settings** and
+  Connect, Add, Edit, Duplicate, Remove and Unpair, and at the bottom left **This computer**, **Settings** and
   whether this PC can be controlled (which opens **This computer**). Connect (or a
   double-click) opens that computer in its own session window (`Glide.exe --session ID`); a
   computer whose session is already open is marked "(open)", and Connect brings its window
@@ -118,11 +118,11 @@ from another computer).
 - **The tray icon** (one, the app's): Open Glide, up to 10 saved computers (favorites first, then
   the most recently used; a check marks the open ones), your organization's computers (managed),
   **Allow this computer to be controlled**, Pair a new device…, the running managed session with
-  **End the managed session**, This computer…, the version, Quit Glide (it asks first while this
-  computer can be controlled).
+  **End the managed session**, This computer…, the version, Quit Glide (closes everything;
+  it asks once, and only while something is connected).
 - **This computer** (`--this-computer`, a place in Settings): the switch **Allow this computer to be controlled** (off
   on a new install; the `AllowControl` policy can force it and grey it out), the host agent's
-  status and where it listens, the paired computers with **Remove**, **Pair a computer** with a
+  status and where it listens, the paired computers with **Unpair**, **Pair a computer** with a
   countdown, the Windows Firewall check with **Check again** and **Repair** (one
   administrator prompt, for Windows' own firewall object, so no Glide code runs elevated: it adds
   the **Glide** rule for TCP 7421, and **Glide (reverse connect)** for TCP 7420 while a saved computer uses reverse

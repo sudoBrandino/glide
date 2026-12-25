@@ -360,6 +360,17 @@ public enum ViewerStatusText {
         }
     }
 
+    /// The pairing question. Windows and Linux ask for the code and never show it; a Mac shows it, too.
+    public static func pairing(_ type: HostType) -> (text: String, confirm: String) {
+        let the = type.theOther
+        let stop = "If the codes differ, or it refuses the code, cancel: someone may be intercepting the connection."
+        switch type {
+        case .windows, .linux: return ("Type this code on \(the). Confirm here once it was accepted there. " + stop, "Code Accepted — Pair")
+        case .mac: return ("Check that \(the) shows the same code, then confirm on both. " + stop, "Codes Match — Pair")
+        case .unknown: return ("Type this code on \(the), or check that it shows the same one, then confirm on both. " + stop, "Codes Match — Pair")
+        }
+    }
+
     /// A tailnet presence report is independent of the host's listener and firewall.
     public static func setupHint(target: ViewerTarget, status: TailscaleStatus?, paired: Bool, mayPair: Bool, type: HostType) -> String {
         let peer = status?.findPeer(matching: target.host)
@@ -370,7 +381,18 @@ public enum ViewerStatusText {
         let route = peer == nil ? "" : "Online on Tailscale. "
         if paired { return route + "Paired. Ready to connect." }
         if !mayPair { return route + "Your organization has turned off local pairing." }
-        return route + startPairing(type) + ". Then connect and compare the codes."
+        let then: String
+        switch type {
+        case .windows, .linux: then = "type the code there"
+        case .mac: then = "compare the codes"
+        case .unknown: then = "type or compare the code"
+        }
+        return route + startPairing(type) + ". Then connect and \(then)."
+    }
+
+    /// Instead of `portHint`: nothing was asked yet, so its settings and firewall have no part in it.
+    public static func nameUnknown(_ name: String) -> String {
+        "“\(name)” wasn't found. Check the spelling, or use the computer's IP address."
     }
 
     /// What to check on the other computer when nothing answers on `port`.
@@ -394,7 +416,7 @@ public enum ViewerStatusText {
 
     /// Before Unpair, for the connection's or Tailscale computer's address.
     public static func unpairing(_ address: String, type: HostType) -> String {
-        "This Mac forgets the key of \(address), for every address that computer was reached at. The next connection pairs again and compares the 6-digit code. \(startPairing(type))."
+        "This Mac forgets the key of \(address), for every address that computer was reached at. The next connection pairs again with a 6-digit code. \(startPairing(type))."
     }
 
     /// A new address turned out to be a computer that is paired already.
