@@ -120,6 +120,14 @@ import Testing
         #expect(NWError.posix(.ECONNREFUSED).words == "Connection refused")
     }
 
+    @Test func aNameThatIsNotFoundIsNotTheFirewall() {
+        #expect(NWError.dns(-65554).nameUnknown && NWError.dns(-65538).nameUnknown)
+        // DNS didn't answer, or the computer didn't: the name may be right.
+        #expect(!NWError.dns(-65568).nameUnknown && !NWError.posix(.ETIMEDOUT).nameUnknown)
+        let text = ViewerStatusText.nameUnknown("nobody.invalid")
+        #expect(text.contains("“nobody.invalid” wasn't found") && !text.contains("irewall"))
+    }
+
     @Test func theCardsButtonsAreInItsMiddle() throws {
         let card = SessionCardView()
         card.widthAnchor.constraint(equalToConstant: 420).isActive = true
