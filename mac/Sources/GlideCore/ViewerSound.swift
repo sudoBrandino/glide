@@ -33,6 +33,9 @@ public final class ViewerSound {
         choice = CodecChoice(only: only)
     }
 
+    /// Whether this device has a decoder for it. Every Mac that runs Glide does.
+    public static var playsOpus: Bool { OpusDecoder(channels: 2) != nil }
+
     public func caps(_ c: SoundCaps) { hasOpus = c.contains(.opus) }
 
     public func config(_ said: AudioConfig, now: UInt64 = hostTimeMicros()) {

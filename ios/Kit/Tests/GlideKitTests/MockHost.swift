@@ -88,10 +88,19 @@ final class Client: @unchecked Sendable {
         }
         func invalidate() { backlog.close() }
     }
+    /// Asks for Opus as soon as the host has it, if it plays that.
     final class Sound: LinkSound {
+        let playsOpus: Bool, heard: (String) -> Void
+        init(opus: Bool, _ heard: @escaping (String) -> Void) { (playsOpus, self.heard) = (opus, heard) }
         var offered = false
-        func config(_ c: AudioConfig) { offered = true }
-        func frame(seq: UInt32, captureUs: UInt64, pcm: Data) {}
+        private var asks = false, codec = AudioCodec.off
+        func caps(_ c: SoundCaps) { asks = c.contains(.opus) }
+        func codec(rttMs: Double) -> AudioCodec? {
+            defer { asks = false }
+            return asks ? .opus : nil
+        }
+        func config(_ c: AudioConfig) { (offered, codec) = (true, c.codec) }
+        func frame(seq: UInt32, captureUs: UInt64, data: Data) { heard("\(codec) \(data.count)") }
         func setMuted(_ on: Bool) {}
         func update() {}
         func end() {}
@@ -101,15 +110,17 @@ final class Client: @unchecked Sendable {
     let store: ComputerStore
     let target: ViewerTarget
     private let lock = NSLock()
-    private var last = LinkState(), all: [LinkState.Phase] = [], count = 0, said: [String] = [], arrow: [SessionLink.Cursor] = [], pause = 0.0
+    private var last = LinkState(), all: [LinkState.Phase] = [], count = 0, said: [String] = [], arrow: [SessionLink.Cursor] = [], pause = 0.0, sounds: Set<String> = []
 
     var state: LinkState { lock.withLock { last } }
     var phases: [LinkState.Phase] { lock.withLock { all } }
     var frames: Int { lock.withLock { count } }
+    /// Codec and size of the sound's packets so far.
+    var heard: Set<String> { lock.withLock { sounds } }
     var notices: [String] { lock.withLock { said } }
     var cursors: [SessionLink.Cursor] { lock.withLock { arrow } }
 
-    init(_ host: MockHost, identity: Curve25519.KeyAgreement.PrivateKey = .init(), screen: CGSize = CGSize(width: 1179, height: 2556), store: ComputerStore? = nil,
+    init(_ host: MockHost, identity: Curve25519.KeyAgreement.PrivateKey = .init(), screen: CGSize = CGSize(width: 1179, height: 2556), store: ComputerStore? = nil, opus: Bool = true,
          onPhase: @escaping (SessionLink, LinkState.Phase) -> Void = { _, _ in }) {
         self.store = store ?? ComputerStore(directory: host.folder.appendingPathComponent("viewer-\(UUID().uuidString)"))
         target = ViewerTarget(host: "127.0.0.1", port: host.port)
@@ -132,7 +143,7 @@ final class Client: @unchecked Sendable {
                 if s > 0 { Thread.sleep(forTimeInterval: s) }
             }, failed: failed)
         }
-        link.makeSound = { _ in Sound() }
+        link.makeSound = { [weak self] _ in Sound(opus: opus) { s in self?.lock.withLock { _ = self?.sounds.insert(s) } } }
         link.onNotice = { [weak self] n in self?.lock.withLock { self?.said.append(n) } }
         link.onCursor = { [weak self] c in self?.lock.withLock { self?.arrow.append(c) } }
         link.start()

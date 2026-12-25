@@ -104,6 +104,22 @@ final class SessionTests: XCTestCase {
         return (host, c)
     }
 
+    func testSoundAsOpus() throws {
+        let (host, c) = try session(["--opus"])
+        XCTAssertTrue(until(5) { c.heard.contains("opus 320") }, "\(c.heard) \(host.log)")
+        XCTAssertTrue(host.log.contains("AudioCodec 2"), host.log)
+        XCTAssertFalse(host.log.contains("microphone"), "this app has none to offer")
+    }
+
+    /// The host mustn't send what couldn't be played.
+    func testNoOpusWithoutADecoder() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes", "--opus"])
+        let c = Client(host, opus: false)
+        XCTAssertTrue(c.pair(), host.log)
+        XCTAssertTrue(until(5) { c.heard.contains("pcmS16 1920") }, host.log)
+        XCTAssertFalse(host.log.contains("Opus"), host.log)
+    }
+
     func testInputArrives() throws {
         let (host, c) = try session()
         let ui = SessionControls(mode: .direct)

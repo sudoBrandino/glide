@@ -45,6 +45,9 @@ final class SoundPlayer: @unchecked Sendable {
         return body()
     }
 
+    /// For the iPhone app (`LinkSound`).
+    var playsOpus: Bool { ViewerSound.playsOpus }
+
     /// The other computer sends sound.
     var offered: Bool { state.withLock { sound.offered } }
 

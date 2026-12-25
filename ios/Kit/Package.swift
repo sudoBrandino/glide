@@ -6,8 +6,8 @@ import PackageDescription
 // stand-ins replace the Apple modules that part imports (Linux/).
 let coreFiles = [
     "AnnexB", "Bytes", "Channel", "Cloud/CloudText", "Cloud/CloudTypes", "Cloud/JSONValue", "ClipboardLogic", "ConfigFile", "Crypto", "DialPolicy", "DisplayModePolicy", "Displays", "FileNames",
-    "FindAgain", "HIDKeymap", "HostInputGate", "InputLogic", "LogText", "MediaRecovery", "Messages", "Noise", "Pads", "Pairing", "Power",
-    "SecureInputGate", "SecureLink", "SecureOuter", "SecureScreens", "SecureScreensText", "SecureWire", "SecurityKeys", "SessionLog",
+    "FindAgain", "HIDKeymap", "HostInputGate", "InputLogic", "JitterBuffer", "LogText", "MediaRecovery", "Messages", "Noise", "Pads", "Pairing", "Power",
+    "SecureInputGate", "SecureLink", "SecureOuter", "SecureScreens", "SecureScreensText", "SecureWire", "SecurityKeys", "SessionLog", "SoundMessages",
     "SessionStats", "StreamLimits", "Streams", "Tailscale", "TouchPen", "UdpVideo", "UdpVideoReceiver", "UdpViewer", "USBDriverIndex", "USBIP", "USBRedirect", "Version", "VideoBacklog", "ViewSize",
     "ViewerConfig", "ViewerDisplays", "ViewerInput", "ViewerLogic", "ViewerSessionOverlay", "ViewerShortcuts",
 ].map { "GlideCore/\($0).swift" } + ["NoCloud.swift"]
@@ -25,7 +25,7 @@ let core: [Target] = [
 ]
 #else
 let dependencies: [Package.Dependency] = []
-let core: [Target] = [.target(name: "GlideCore", path: "Core", sources: coreFiles + ["Audio", "UdpSocket", "ViewerSound"].map { "GlideCore/\($0).swift" })]
+let core: [Target] = [.target(name: "GlideCore", path: "Core", sources: coreFiles + ["Audio", "OpusCodec", "SoundCodec", "UdpSocket", "ViewerSound"].map { "GlideCore/\($0).swift" })]
 #endif
 
 let package = Package(

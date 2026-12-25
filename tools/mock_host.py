@@ -80,7 +80,7 @@ Usage:
       [--h264 streams/h264_1440p.h264] [--switch-every SECONDS] [--quiet-input]
       [--clip-text TEXT | --clip-png FILE | --clip-clear] [--clip-concealed] [--clip-every SECONDS] [--clip-bounce] [--clip-save DIR]
       [--no-audio] [--audio-freq HZ] [--audio-right-freq HZ] [--audio-db DBFS] [--audio-burst FRAMES]
-      [--audio-drift-ppm PPM] [--audio-jitter-ms MS] [--audio-pattern ON_MS:OFF_MS]
+      [--audio-drift-ppm PPM] [--audio-jitter-ms MS] [--audio-pattern ON_MS:OFF_MS] [--opus [only]]
       [--latency-pattern [--pattern-size 1280x720] [--pattern-cell 8]]
       [--udp [--udp-loss PCT] [--udp-reorder PCT] [--udp-dup PCT] [--udp-block] [--udp-abandon] [--udp-ignore-resync] [--udp-die-after SECS] [--seed INT]]
   python3 tools/mock_host.py --selftest
@@ -3678,6 +3678,7 @@ class Session:
         self.clip_on = False  # §5 ClipboardSwitch
         self.audio_enabled = True
         self.audio_need_config = True
+        self.audio_opus = False
         self.files = False
         self.fcond = threading.Condition()
         self.fout = None  # outgoing transfer state (dict)
@@ -3901,6 +3902,12 @@ class Session:
             else:
                 t = threading.Thread(target=self.video_loop, args=(st,), daemon=True)
             t.start()
+            if caps & (1 << 27):
+                log(f"{self.addr}: the viewer has a microphone (caps bit 27); this host takes none")
+            if self.args.opus and caps & (1 << 10):
+                self.send_msg(bytes([0xE0]) + struct.pack("<I", 1))  # SoundCaps: Opus, no microphone
+                self.audio_opus = self.args.opus == "only"
+                log(f"{self.addr}: sound as Opus negotiated (sent SoundCaps)")
             if caps & (1 << 9) and not self.args.no_audio:
                 threading.Thread(target=self.audio_loop, daemon=True).start()
             self.input_loop()
@@ -4554,7 +4561,8 @@ class Session:
         log(f"{self.addr}: files: EVIL sequence finished")
 
     def audio_loop(self):
-        """48 kHz stereo s16le sine, sent as ≤10 ms AudioFrames (docs/PROTOCOL.md §3.2)."""
+        """48 kHz stereo s16le sine, sent as ≤10 ms AudioFrames (docs/PROTOCOL.md §3.2). As Opus: the half second of
+        a tone in docs/opus-vectors.json over and over, with a click where it starts again."""
         a = self.args
         rate, ch, max_frames = 48000, 2, 480
         amp = 32767 * 10 ** (a.audio_db / 20)
@@ -4564,16 +4572,22 @@ class Session:
 
         left = table(a.audio_freq)
         right = left if a.audio_right_freq in (None, a.audio_freq) else table(a.audio_right_freq)
-        block = a.audio_burst or max_frames  # frames produced per "capture callback"
+        pcm_block = block = a.audio_burst or max_frames  # frames produced per "capture callback"
+        packets = []
+        if a.opus:
+            with open(os.path.join(HERE, "..", "docs", "opus-vectors.json")) as f:
+                packets = [bytes.fromhex(p) for p in next(s for s in json.load(f)["streams"] if s["channels"] == 2)["packets"]]
         host_rate = rate * (1 + a.audio_drift_ppm / 1e6)  # frames per real second (host clock skew)
         log(f"{self.addr}: audio: {a.audio_freq:g} Hz sine at {a.audio_db:g} dBFS, {block}-frame blocks"
             f"{f', drift {a.audio_drift_ppm:+g} ppm' if a.audio_drift_ppm else ''}"
             f"{f', send jitter 0..{a.audio_jitter_ms:g} ms' if a.audio_jitter_ms else ''}")
         on_ms, off_ms = (float(x) for x in a.audio_pattern.split(":")) if a.audio_pattern else (1, 0)
-        n, seq = 0, 0
+        n, seq, was = 0, 0, None
         t0 = time.monotonic()
         try:
             while self.alive:
+                opus = self.audio_opus
+                block = 960 if opus else pcm_block
                 # Wait until this block has been "captured" (its last sample is in the past).
                 d = t0 + (n + block) / host_rate - time.monotonic()
                 if d > 0:
@@ -4583,9 +4597,15 @@ class Session:
                 first_us = mono_us() - int((time.monotonic() - (t0 + n / host_rate)) * 1e6)
                 quiet = off_ms > 0 and (n * 1000 / rate) % (on_ms + off_ms) >= on_ms
                 if self.audio_enabled and not quiet:
-                    if self.audio_need_config:
-                        self.audio_need_config = False
-                        self.send_msg(bytes([0x60]) + struct.pack("<BIBH", 1, rate, ch, max_frames))
+                    if self.audio_need_config or opus != was:
+                        self.audio_need_config, was = False, opus
+                        self.send_msg(bytes([0x60]) + struct.pack("<BIBH", 2 if opus else 1, rate, ch, 960 if opus else max_frames))
+                    if opus:
+                        self.send_msg(bytes([0x61]) + struct.pack("<IQ", seq, first_us) + packets[seq % len(packets)])
+                        self.stats["audio_frames"] += 1
+                        seq = (seq + 1) & 0xFFFFFFFF
+                        n += block
+                        continue
                     k = (block + max_frames - 1) // max_frames  # near-equal split, like the Mac host
                     off = 0
                     for i in range(k):
@@ -4830,6 +4850,10 @@ class Session:
                 if on and not self.audio_enabled:
                     self.audio_need_config = True
                 self.audio_enabled = on
+            elif t == 0xE1:
+                log(f"{self.addr}: AudioCodec {m[1]}")
+                if self.args.opus and m[1] in (1, 2) and self.audio_opus != (m[1] == 2):
+                    self.audio_opus = m[1] == 2
             elif t == 0x21:
                 mode, kbps, fps = struct.unpack("<BIB", m[1:7])
                 log(f"{self.addr}: SetMode mode={mode} bitrate={kbps} max_fps={fps}")
@@ -4987,6 +5011,8 @@ def main():
                     help="no picture that long, like a desktop that asks somebody there first")
     ap.add_argument("--quiet-input", action="store_true")
     ap.add_argument("--no-audio", action="store_true", help="don't stream audio even if the client supports it")
+    ap.add_argument("--opus", nargs="?", const="asked", choices=("asked", "only"),
+                    help="offer sound as Opus (caps bit 10): when the viewer asks for it, or with 'only' from the start")
     ap.add_argument("--audio-freq", type=float, default=440.0, help="test tone frequency (Hz), left channel")
     ap.add_argument("--audio-right-freq", type=float, default=None, help="right channel frequency (default: same as left)")
     ap.add_argument("--audio-db", type=float, default=-12.0, help="tone level in dBFS (default -12)")
