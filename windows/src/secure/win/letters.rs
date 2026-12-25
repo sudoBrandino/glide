@@ -16,7 +16,6 @@ library!(Gdi32, "gdi32.dll", {
     SelectObject: fn(HDC, HGDIOBJ) -> HGDIOBJ,
     DeleteObject: fn(HGDIOBJ) -> BOOL,
     GetTextFaceW: fn(HDC, i32, *mut u16) -> i32,
-    GetGlyphIndicesW: fn(HDC, *const u16, i32, *mut u16, u32) -> u32,
 });
 
 /// Which of the two.
@@ -74,20 +73,6 @@ impl Letters {
         self.with(&font, |gdi, dc| unsafe { (gdi.GetTextFaceW)(dc, face.len() as i32, face.as_mut_ptr()) });
         let len = face.iter().position(|c| *c == 0).unwrap_or(face.len());
         if String::from_utf16_lossy(&face[..len]) == *name { Ok(font) } else { Err("Windows doesn't use Glide's own letters".into()) }
-    }
-
-    /// For a name that ours don't have all letters for. Nobody may rely on what this one shows.
-    pub fn any(&self, height: i32, weight: Weight) -> Font {
-        self.create("Segoe UI", height, weight)
-    }
-
-    /// Whether this font has all letters of the text.
-    pub fn has(&self, font: &Font, text: &str) -> bool {
-        let text: Vec<u16> = text.encode_utf16().collect();
-        let mut found = vec![0u16; text.len()];
-        // SAFETY: both have the length that is passed. GGI_MARK_NONEXISTING_GLYPHS
-        let n = self.with(font, |gdi, dc| unsafe { (gdi.GetGlyphIndicesW)(dc, text.as_ptr(), text.len() as i32, found.as_mut_ptr(), 1) });
-        text.is_empty() || (n as usize == text.len() && !found.contains(&0xFFFF))
     }
 
     fn create(&self, name: &str, height: i32, weight: Weight) -> Font {

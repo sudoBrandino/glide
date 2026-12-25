@@ -18,6 +18,7 @@ mod scm;
 pub mod service;
 /// Public for the test program, which takes the place of the one that presses the key.
 pub mod start;
+mod window;
 mod wts;
 
 use windows::core::{Error, PCWSTR};
@@ -112,7 +113,8 @@ pub fn no_reports() {
     }
 }
 
-/// `glide-secure.exe`: Windows starts it, once for each service, and the service starts it in the user's session.
+/// `glide-secure.exe`: Windows starts it, once for each service, and the service starts it in the user's session. The
+/// settings start it for the set-up window.
 pub fn main() -> std::process::ExitCode {
     use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
     // SAFETY: no pointers. Before anything else can load a library.
@@ -132,7 +134,25 @@ pub fn main() -> std::process::ExitCode {
         },
         ["--key"] => key::run(),
         ["--lock"] => key::lock(),
+        ["--setup"] => match window::run() {
+            Ok(code) => return code.into(),
+            Err(e) => Err(e),
+        },
+        ["--setup-window"] => match window::show() {
+            Ok(allowed) => return if allowed { window::ALLOWED } else { window::NOT_ALLOWED }.into(),
+            Err(e) => Err(e),
+        },
         _ => return 2.into(),
     };
-    if started.is_ok() { 0 } else { 1 }.into()
+    match started {
+        Ok(()) => 0.into(),
+        Err(e) => {
+            // The services have told theirs themselves. An administrator may not write to the service's own log, so set-up
+            // uses the common one.
+            if args[0].starts_with("--setup") {
+                log(BROKER, &format!("Set-up: {e}"));
+            }
+            1.into()
+        }
+    }
 }

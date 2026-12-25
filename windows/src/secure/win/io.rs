@@ -10,7 +10,7 @@ use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT, SE_OBJECT_TYPE,
 };
 use windows::Win32::Security::{
-    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, RevertToSelf, TokenSessionId, TokenUser, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    AclSizeInformation, GetAclInformation, ACL_SIZE_INFORMATION, GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation, RevertToSelf, TokenSessionId, TokenUser, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -111,6 +111,42 @@ pub fn owner(h: &Handle, kind: SE_OBJECT_TYPE) -> Result<String> {
         let text = if owner.is_invalid() { Err("no owner".into()) } else { sid_text(owner) };
         LocalFree(Some(HLOCAL(sd.0)));
         text
+    }
+}
+
+/// Who owns the object, and who gets in: the accounts that its list names, as SIDs. An error if it has no list, or one that
+/// does anything else than allow.
+pub fn security(h: HANDLE, kind: SE_OBJECT_TYPE) -> Result<(String, Vec<String>)> {
+    let (mut owner, mut acl, mut sd) = (PSID::default(), std::ptr::null_mut::<ACL>(), PSECURITY_DESCRIPTOR::default());
+    let about = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    // SAFETY: valid out pointers; owner and list point into the descriptor, which is freed after their use. An entry that
+    // allows has its SID behind the header and the rights.
+    unsafe {
+        super::ok(GetSecurityInfo(h, kind, about, Some(&mut owner), None, Some(&mut acl), None, Some(&mut sd))).map_err(|e| format!("access list: {e}"))?;
+        let read = || {
+            if owner.is_invalid() || acl.is_null() {
+                return Err("no owner or no access list".to_string());
+            }
+            let mut size = ACL_SIZE_INFORMATION::default();
+            GetAclInformation(acl, (&raw mut size).cast(), size_of_val(&size) as u32, AclSizeInformation).map_err(|e| format!("access list: {e}"))?;
+            let allowed = (0..size.AceCount).map(|i| {
+                let mut ace = std::ptr::null_mut();
+                GetAce(acl, i, &mut ace).map_err(|e| format!("access list: {e}"))?;
+                let ace = ace.cast::<ACCESS_ALLOWED_ACE>();
+                if ace.is_null() {
+                    return Err("an entry that isn't there".to_string());
+                }
+                // ACCESS_ALLOWED_ACE_TYPE
+                if (*ace).Header.AceType != 0 {
+                    return Err(format!("an entry of the kind {}", (*ace).Header.AceType));
+                }
+                sid_text(PSID((&raw mut (*ace).SidStart).cast()))
+            });
+            Ok((sid_text(owner)?, allowed.collect::<Result<_>>()?))
+        };
+        let found = read();
+        LocalFree(Some(HLOCAL(sd.0)));
+        found
     }
 }
 
@@ -242,17 +278,23 @@ impl Conn {
     /// Connects to a pipe that this account must own: anyone can create one with the name while the real
     /// one isn't there.
     pub fn open(name: &str, by: &str) -> Result<Conn> {
+        Conn::open_if_free(name, by)?.ok_or_else(|| format!("{name}: {}", Error::from(ERROR_PIPE_BUSY)))
+    }
+
+    /// The same. None: it is there, but serves others.
+    pub fn open_if_free(name: &str, by: &str) -> Result<Option<Conn>> {
         let start = Instant::now();
         let h = loop {
             match connect(name) {
                 Ok(h) => break h,
                 // Somebody else has just connected, and the next instance isn't there yet.
                 Err(e) if is(&e, ERROR_PIPE_BUSY) && start.elapsed() < BUSY => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) if is(&e, ERROR_PIPE_BUSY) => return Ok(None),
                 Err(e) => return Err(format!("{name}: {e}")),
             }
         };
         match owner(&h, SE_KERNEL_OBJECT)? {
-            o if o == by => Conn::new(h),
+            o if o == by => Conn::new(h).map(Some),
             o => Err(format!("{name} belongs to {o}")),
         }
     }

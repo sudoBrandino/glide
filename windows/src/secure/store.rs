@@ -114,6 +114,11 @@ impl List {
         self.0.iter().filter(move |e| e.account == account)
     }
 
+    /// For all accounts together.
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
     /// Takes a viewer, or every one, off the list of this account. It returns those that were on it.
     pub fn remove(&mut self, account: &str, viewer: Option<&Key>) -> Vec<Key> {
         let mut gone = vec![];

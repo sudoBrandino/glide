@@ -23,6 +23,13 @@ function Check([string]$What, $Good, $Detail = '') {
     "$(if ($Good) { 'ok  ' } else { 'FAIL' }) $What$(if ($Detail) { ": $(@($Detail) -join ' | ')" })"
     if (-not $Good) { $problems.Add($What) }
 }
+# It has to be one that Glide made, and at most as large as Windows' own. GitHub's machines with Server 2025 have none at
+# all, which proves nothing. Server 2022 has one, so CI runs there too.
+$skipped = [Collections.Generic.List[string]]::new()
+function Check-Pointer([string]$What, $Lines) {
+    if ($Lines -match '^the pointer: 0 wide' -and [Environment]::OSVersion.Version.Build -gt 20348) { "SKIP ${What}: this machine has no pointer"; $skipped.Add($What) }
+    else { Check $What ($Lines -match '^the pointer: [1-9]\d? wide, another one') $Lines }
+}
 function Wait-For([scriptblock]$What, [int]$Seconds = 15) {
     $end = (Get-Date).AddSeconds($Seconds)
     while (-not (& $What)) { if ((Get-Date) -gt $end) { return $false }; Start-Sleep -Milliseconds 200 }
@@ -83,28 +90,40 @@ function Start-Session {
 }
 function Get-UserSession { $m = [regex]::Match((query.exe session) -join "`n", 'glidetest\s+(\d+)\s+Active'); if ($m.Success) { [int]$m.Groups[1].Value } }
 
-# Starts the probe; Read-Probe waits for it. Its lines are always an array, also a single one (`,`).
-#   admin   the account at the screen, in its session
-#   there   the test user, in its own session
-#   user    the test user's account, but in the session at the screen
-function Start-Probe([string]$As, [string[]]$Do) {
-    $out = "$work\$([guid]::NewGuid().ToString('N')).txt"
-    if ($As -eq 'there') {
-        $task = Split-Path $out -LeafBase
+# In the test user's session. Right after a sign-in Windows sometimes drops the request to start a task (2 of 80 times): its
+# result stays 0x41303, "has not run". That says nothing about Glide, so it mustn't look like an answer of the probe.
+function Start-There([string[]]$Do) {
+    foreach ($try in 1..4) {
+        $task = [guid]::NewGuid().ToString('N')
+        $out = "$work\$task.txt"
         $a = New-ScheduledTaskAction -Execute "$work\secure-probe.exe" -Argument ((@($out) + @($Do | ForEach-Object { "`"$_`"" })) -join ' ') -WorkingDirectory $work
         Register-ScheduledTask $task -Action $a -Principal (New-ScheduledTaskPrincipal -UserId glidetest -LogonType Interactive) | Out-Null
         Start-ScheduledTask $task
         # Its process, or None if it is over already.
         $found = @{ P = $null }
-        $null = Wait-For {
+        $started = Wait-For {
             $found.P = Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object { Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)" | Where-Object CommandLine -match $task } | Select-Object -First 1
             $found.P -or ((Test-Path $out) -and (Get-Item $out).Length)
-        }
+        } 8
+        $result = '0x{0:x}' -f (Get-ScheduledTaskInfo $task).LastTaskResult
+        # One that is still to come doesn't start any more then.
         Unregister-ScheduledTask $task -Confirm:$false
-        $p = $found.P
-        if (-not $p) { $p = [pscustomobject]@{ HasExited = $true }; $p | Add-Member ScriptMethod WaitForExit { $true }; $p | Add-Member ScriptMethod Kill { } }
-        return [pscustomobject]@{ Process = $p; Out = $out }
+        if ($started) {
+            $p = $found.P
+            if (-not $p) { $p = [pscustomobject]@{ HasExited = $true }; $p | Add-Member ScriptMethod WaitForExit { $true }; $p | Add-Member ScriptMethod Kill { } }
+            return [pscustomobject]@{ Process = $p; Out = $out }
+        }
+        Write-Host "Windows didn't start '$Do' in the test user's session: $result"
     }
+    throw "Windows doesn't start programs in the test user's session: $result"
+}
+# Starts the probe; Read-Probe waits for it. Its lines are always an array, also a single one (`,`).
+#   admin   the account at the screen, in its session
+#   there   the test user, in its own session
+#   user    the test user's account, but in the session at the screen
+function Start-Probe([string]$As, [string[]]$Do) {
+    if ($As -eq 'there') { return Start-There $Do }
+    $out = "$work\$([guid]::NewGuid().ToString('N')).txt"
     $a = @{ FilePath = "$work\secure-probe.exe"; ArgumentList = @($out) + @($Do | ForEach-Object { "`"$_`"" }); WorkingDirectory = $work; PassThru = $true }
     if ($As -eq 'user') { $a.Credential = $user }
     [pscustomobject]@{ Process = Start-Process @a; Out = $out }
@@ -183,15 +202,22 @@ try {
     New-ItemProperty "$wer\LocalDumps\secure-probe.exe" DumpFolder -PropertyType ExpandString -Value $dumps -Force | Out-Null
     New-ItemProperty "$wer\LocalDumps\secure-probe.exe" DumpType -PropertyType DWord -Value 2 -Force | Out-Null
     # Ours first. Windows can take long to write a file: once it has written the later ones, ours would be there too.
-    $crashes = foreach ($whose in 'ours', 'any') {
-        foreach ($how in 'read', 'abort') {
-            $p = Start-Process "$work\secure-probe.exe" -ArgumentList "$work\crash.txt", 'crash', $how, $whose -PassThru
-            $null = $p.WaitForExit(20000)
-            @{ How = $how; Whose = $whose; Id = $p.Id }
-        }
-    }
+    # Now and then it writes none at all, which says nothing about ours: then all of them crash once more.
     $left = { param($Id) @(Get-ChildItem $dumps -Filter "*.$Id.dmp" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name): $($_.Length) bytes" }) }
-    $null = Wait-For { -not ($crashes | Where-Object { $_.Whose -eq 'any' -and -not @(& $left $_.Id).Count }) } 60
+    $all = @()
+    foreach ($round in 1..3) {
+        $crashes = foreach ($whose in 'ours', 'any') {
+            foreach ($how in 'read', 'abort') {
+                $p = Start-Process "$work\secure-probe.exe" -ArgumentList "$work\crash.txt", 'crash', $how, $whose -PassThru
+                $null = $p.WaitForExit(20000)
+                @{ How = $how; Whose = $whose; Id = $p.Id }
+            }
+        }
+        $all += $crashes | Where-Object Whose -eq 'ours'
+        if (Wait-For { -not ($crashes | Where-Object { $_.Whose -eq 'any' -and -not @(& $left $_.Id).Count }) } 60) { break }
+        "note: Windows wrote no file for a crash (round $round)"
+    }
+    $crashes = $all + @($crashes | Where-Object Whose -eq 'any')
     foreach ($c in $crashes) {
         $files = @(& $left $c.Id)
         Check "a crash ($($c.How)) of $(if ($c.Whose -eq 'any') { 'any program leaves its memory in a file' } else { 'one like the services leaves nothing' })" (($files.Count -gt 0) -eq ($c.Whose -eq 'any')) $files
@@ -260,7 +286,10 @@ try {
     Start-Session
     $there = Get-UserSession
     "the user's session: $there"
-    Check 'signing in opens a pipe' (Wait-For { (Get-Places there).Count -eq 1 })
+    # First without a program in that session: the pipe is for the account, wherever it asks.
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    $good = Wait-For { (Get-Places user).Count -eq 1 }
+    Check 'signing in opens a pipe' $good "$($t.ElapsedMilliseconds) ms"
     $mine, $its = (Get-Places admin), (Get-Places there)
     Check 'each account has one, and not the same' ($mine.Count -eq 1 -and $its.Count -eq 1 -and $mine[0] -ne $its[0]) "$mine", "$its"
     $r = Probe user 'status'
@@ -526,19 +555,24 @@ try {
     # These machines draw the clock on the sign-in screen, where nobody has to press anything. So the probe calls
     # what the service calls, as SYSTEM and from its folder, and is started in the place of that program.
     Copy-Item "$work\secure-probe.exe" $program
-    Remove-Item "$work\key.txt" -ErrorAction SilentlyContinue
-    $out = "$work\press.txt"
-    $a = New-ScheduledTaskAction -Execute "$program\secure-probe.exe" -Argument "$out press $((Get-Process -Id $PID).SessionId)"
-    Register-ScheduledTask glidepress -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
-    Start-ScheduledTask glidepress
-    $null = Wait-For { (Test-Path $out) -and (Get-Content $out) -contains 'done' }
-    # The probe itself is one of them, and ends a moment after its last line.
-    $still = { @(Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object Path -like "$program\*") }
-    $null = Wait-For { -not @(& $still).Count } 3
-    $left = @(& $still)
-    Unregister-ScheduledTask glidepress -Confirm:$false
-    $r = @(Get-Content $out)
-    $k = @(Get-Content "$work\key.txt" -ErrorAction SilentlyContinue)
+    # What the program for the key can do, in its place: $r is what its starter says, $k what it says itself.
+    function Press-Key {
+        Remove-Item "$work\key.txt" -ErrorAction SilentlyContinue
+        $out = "$work\press.txt"
+        $a = New-ScheduledTaskAction -Execute "$program\secure-probe.exe" -Argument "$out press $((Get-Process -Id $PID).SessionId)"
+        Register-ScheduledTask glidepress -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
+        Start-ScheduledTask glidepress
+        $null = Wait-For { (Test-Path $out) -and (Get-Content $out) -contains 'done' }
+        # The probe itself is one of them, and ends a moment after its last line.
+        $still = { @(Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object Path -like "$program\*") }
+        $null = Wait-For { -not @(& $still).Count } 3
+        $left = @(& $still)
+        Unregister-ScheduledTask glidepress -Confirm:$false
+        $r = @(Get-Content $out)
+        $k = @(Get-Content "$work\key.txt" -ErrorAction SilentlyContinue)
+        $r, $k, $left
+    }
+    $r, $k, $left = Press-Key
     Check 'the program for the key starts by its full path' ($r -contains 'press: allowed' -and $k -contains "path $program\secure-probe.exe") ($r + $k)
     Check 'as the user at the screen, without the rights of an administrator' ($k -contains "account $admin" -and $k -contains 'elevated 0, administrator 0, level 0x2000')
     Check "an administrator's ordinary programs can't begin a set-up" ($k -contains 'the set-up pipe: refused 0x80070005') $k
@@ -604,7 +638,7 @@ try {
     Check 'the Ctrl+Alt+Del screen shows a code' ($good -and $r -match "^Glide's window: \d{3}") ($r + (Peek-Probe $w))
     Check 'nobody is allowed yet' (-not (Get-Allowed).Count)
     # What any program can change for the whole session doesn't get to that screen.
-    Check 'nobody sees a pointer there' ($r -match "^the pointer: \d+ wide, another one") $r
+    Check-Pointer 'nobody sees a pointer there' $r
     Type-AtThePc '~'
     $null = Wait-For { (& $look 'after') -contains "no window of Glide's" }
     $c = Start-Probe admin 'change', '700', $answers
@@ -613,7 +647,7 @@ try {
     $null = Wait-For { (& $look 'compare-changed') -match "^Glide's window: \d{3}" }
     Start-Sleep 1
     $r = & $look 'compare-changed'
-    Check 'the pointer is still ours' ($r -match "^the pointer: \d{1,2} wide, another one") $r
+    Check-Pointer 'the pointer is still ours' $r
     Check 'and the picture is the same, dot for dot' ((Get-FileHash "$answers\compare.bmp").Hash -eq (Get-FileHash "$answers\compare-changed.bmp").Hash)
     [IO.File]::WriteAllText("$answers\end", '')
     $null = $c.Process.WaitForExit(5000)
@@ -648,6 +682,327 @@ try {
     $w.Process.Kill()
     Check 'without its window set-up ends' (Wait-For { (Probe admin 'status')[0] -like 'list: *' }) (Probe admin 'status')
     if (-not $p.Process.HasExited) { $p.Process.Kill() }
+
+    # ---- the set-up window itself, as the settings start it ----
+
+    # What the installer leaves: both services off, and nobody on the list. The file has to stay SYSTEM's own.
+    function Set-Off { Stop-Both; [IO.File]::WriteAllText("$data\viewers.json", '{"version":1,"viewers":[]}'); foreach ($s in 'GlideSecureBroker', 'GlideSecure') { sc.exe config $s start= disabled | Out-Null } }
+    function Get-Services { (Get-Service GlideSecure, GlideSecureBroker | ForEach-Object { "$($_.Status) $($_.StartType)" }) -join ', ' }
+    function Start-SetUp { Start-Process "$program\glide-secure.exe" '--setup' -PassThru }
+    # What is in the window, once this is there and the window is on the screen, and a picture of it. Not `$What`: that is
+    # Wait-For's own.
+    function Wait-Page([string]$Text, [string]$Name) {
+        $found = @{ Page = @() }
+        $null = Wait-For { $found.Page = Probe admin 'set-up', "$answers\window-$Name.bmp"; $found.Page -match $Text -and $found.Page -contains 'on the screen: true' }
+        , $found.Page
+    }
+    # Right after the window has come, Space and Enter don't count.
+    function Press([string]$Keys) { Start-Sleep -Milliseconds 1300; $null = Probe admin 'set-up-keys', $Keys }
+    function Get-Screen { (Probe admin 'on-screen')[0] }
+    # A program with the user's ordinary rights shows a desktop of its own for less than a second. Then Windows goes back.
+    # `-Busy`: meanwhile it keeps every processor busy, with the highest priority that it may take. Then nobody else can look.
+    function Show-ShortCover([switch]$Busy) {
+        $out = "$work\short-cover.txt"
+        if ($Busy) { New-Item "$work\busy.txt" | Out-Null }
+        Remove-Item $out, "$work\cover.txt" -ErrorAction SilentlyContinue
+        Copy-Item "$work\secure-probe.exe" $program
+        $a = New-ScheduledTaskAction -Execute "$program\secure-probe.exe" -Argument "$work\cover.txt short-cover $((Get-Process -Id $PID).SessionId)"
+        Register-ScheduledTask glidecover -Action $a -Principal (New-ScheduledTaskPrincipal -UserId SYSTEM -LogonType ServiceAccount -RunLevel Highest) | Out-Null
+        Start-ScheduledTask glidecover
+        $null = Wait-For { (Test-Path "$work\cover.txt") -and (Get-Content "$work\cover.txt") -match 'done|panicked' }
+        Unregister-ScheduledTask glidecover -Confirm:$false
+        $null = Wait-For { Remove-Item "$program\secure-probe.exe" -ErrorAction SilentlyContinue; -not (Test-Path "$program\secure-probe.exe") }
+        Remove-Item "$work\busy.txt" -ErrorAction SilentlyContinue
+        , @(Get-Content $out, "$work\cover.txt" -ErrorAction SilentlyContinue)
+    }
+    function Stop-Window { Get-CimInstance Win32_Process -Filter "Name='glide-secure.exe'" | Where-Object CommandLine -like '*--setup-window' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force } }
+
+    Set-Off
+    $w = Start-SetUp
+    $r = Wait-Page 'Waiting for the other computer' 'waiting'
+    Check 'the set-up window is on a desktop of its own' ($r -contains 'on the screen: true' -and $r -match 'Allow another computer') $r
+    Check 'and names the account' ($r -contains 'Static: Account on this PC:' -and $r -contains "Static: $(whoami)") $r
+    Check 'it has started the services, but not for the next start of Windows' ((Get-Services) -eq 'Running Manual, Running Manual') (Get-Services)
+    $r = (Get-Acl "$program\set-up.lock").Access.IdentityReference.Value
+    Check 'nobody but administrators and SYSTEM can keep the next window away' (-not ($r | Where-Object { $_ -notin 'NT AUTHORITY\SYSTEM', 'BUILTIN\Administrators' }) -and $r) $r
+    Start-Sleep 1
+    $r = Wait-Page 'Waiting' 'first'
+    [IO.File]::WriteAllText("$work\desktop.txt", ($r -match '^desktop ' -replace '^desktop ')[0])
+    Copy-Item "$work\secure-probe.exe" $program
+    $null, $k, $null = Press-Key
+    Remove-Item "$work\desktop.txt"
+    # Windows can keep a program's file a little longer than its process.
+    Check 'the test program is gone from the folder' (Wait-For { Remove-Item "$program\secure-probe.exe" -ErrorAction SilentlyContinue; -not (Test-Path "$program\secure-probe.exe") })
+    Check "an administrator's ordinary programs can't open that desktop" ($k -contains "the set-up window's desktop: refused 0x80070005") $k
+    $second = Start-SetUp
+    Check 'a second window ends at once' ($second.WaitForExit(15000) -and $second.ExitCode -eq 6) $second.ExitCode
+    Check 'and leaves the first one alone' ((Wait-Page 'Waiting' 'waiting') -contains 'on the screen: true' -and (Get-Services) -eq 'Running Manual, Running Manual') (Get-Services)
+
+    $p = Start-Pairing
+    $code = Get-Code $p
+    $r = Wait-Page 'What may this computer do' 'asks'
+    Check 'it names the computer that asks, and nothing is chosen' ($r -contains 'Static: Mac 6' -and -not ($r -match 'ticked') -and $r -contains 'Button off: Continue') $r
+    # Space on the first box, past the second one to the field, and Enter.
+    Press "_||$(($code + 1) % 1000000 | ForEach-Object ToString '000000')"
+    $r = Wait-Page '^Button: Continue' 'typed'
+    Check 'with a box and a code it can go on' ($r -contains 'Button ticked: Use the lock screen' -and $r -contains 'Button: Answer administrator prompts' -and $r -contains 'Button: Continue') $r
+    Press '$'
+    $r = Wait-Page "wasn't the right code" 'wrong'
+    Check 'a wrong code' ($r -match "wasn't the right code" -and $r -match 'Waiting') $r
+    New-Item "$answers\no" | Out-Null
+    $null = Wait-For { (Peek-Probe $p) -match 'AuthResult\([1-9]' }
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+    Remove-Item "$answers\no" -ErrorAction SilentlyContinue
+
+    # The field for the code has the keys, and somebody asks for its menu. While that was open, the window saw nothing.
+    $p = Start-Pairing
+    $null = Wait-Page 'What may this computer do' 'asks'
+    Press '||^'
+    $p.Process.Kill()
+    $r = Wait-Page 'stopped asking' 'menu'
+    Check 'the field has no menu that would stop the window' ($r -match 'stopped asking') $r
+
+    $p = Start-Pairing
+    $r = Wait-Page 'What may this computer do' 'asks'
+    Check 'nothing is left of the last attempt' (-not ($r -match 'ticked') -and $r -contains 'Edit: ' -and $r -contains 'Button off: Continue') $r
+    Press "_||$((Get-Code $p).ToString('000000'))`$"
+    $r = Wait-Page 'Press Ctrl\+Alt\+Del' 'compare'
+    Check 'the right one: now to the Ctrl+Alt+Del screen' ($r -match 'Press Ctrl\+Alt\+Del') $r
+    $null = Probe-System 'attention'
+    $good = Wait-For { (& $look 'compare-window') -match "^Glide's window: \d{3}" }
+    # Longer than anything else may be on the screen.
+    Start-Sleep 3
+    $r = & $look 'compare-window'
+    Check 'the code is there' ($good -and $r -match "^Glide's window: \d{3}") $r
+    Type-AtThePc '~'
+    $r = Wait-Page 'Press Ctrl\+Alt\+Del' 'compare'
+    Check 'Esc leads back to the window' ((Wait-For { (Wait-Page 'Press Ctrl' 'compare') -contains 'on the screen: true' })) $r
+    Press '~$_'
+    Start-Sleep 1
+    Check 'Esc, Enter and Space do nothing there' ((Wait-Page 'Press Ctrl' 'compare') -match 'Press Ctrl')
+    # The person confirms at the viewer while the PC still shows the Ctrl+Alt+Del screen, and takes their time.
+    $null = Probe-System 'attention'
+    $null = Wait-For { (& $look 'compare-window') -match "^Glide's window: \d{3}" }
+    New-Item "$answers\yes" | Out-Null
+    Check 'confirmed while the code is on the screen' (Wait-For { (Get-Allowed).Count -eq 1 }) (Get-Allowed | ConvertTo-Json -Compress)
+    Start-Sleep 5
+    Type-AtThePc '~'
+    $r = Wait-Page 'This computer is allowed' 'done'
+    Check 'the window is still there to say so' ((Wait-For { (Wait-Page 'is allowed' 'done') -contains 'on the screen: true' })) $r
+    Check 'it says who is allowed what' ($r -contains 'Static: Mac 6' -and $r -contains 'Static: It can use the lock screen of this PC.') $r
+    Check 'and that is what the file says' ((Get-Allowed).Count -eq 1 -and (Get-Allowed)[0].lock -and -not (Get-Allowed)[0].prompts) (Get-Allowed | ConvertTo-Json -Compress)
+    Press '$'
+    Check 'then the window goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 0) $w.ExitCode
+    Check "and the user's desktop is back" ((Get-Screen) -eq 'Default') (Get-Screen)
+    Check 'nothing keeps the next window away' (-not (Test-Path "$program\set-up.lock"))
+    Check 'the services stay on, also after a restart' ((Get-Services) -eq 'Running Automatic, Running Automatic') (Get-Services)
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+
+    # Somebody is allowed, but the services have stopped.
+    Stop-Both
+    $w = Start-SetUp
+    $r = Wait-Page 'Waiting' 'again'
+    Check 'the next set-up starts them, and says who is allowed already' ($r -contains 'Static: Already allowed for this account:' -and $r -contains 'Static: Mac 6' -and (Get-Services) -eq 'Running Automatic, Running Automatic') ($r + (Get-Services))
+    Press '|$'
+    Check 'after Cancel all is as before' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5 -and (Get-Services) -eq 'Running Automatic, Running Automatic' -and (Get-Allowed).Count -eq 1) "$($w.ExitCode) $(Get-Services) $((Get-Allowed).Count)"
+
+    # The same when set-up ends by itself, and Windows doesn't say whether they are on.
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $rights = ((sc.exe sdshow GlideSecureBroker) -join '').Trim()
+    sc.exe sdset GlideSecureBroker ($rights -replace '^D:', 'D:(D;;CC;;;BA)') | Out-Null
+    $null = Show-ShortCover
+    $r = Wait-Page 'Something else was on the screen' 'unsure'
+    $good = Wait-For { (Get-Log) -match 'Set-up: GlideSecureBroker: ' }
+    Start-Sleep 2
+    sc.exe sdset GlideSecureBroker $rights | Out-Null
+    Check 'who was allowed before keeps that, also when Windows gives no answer about the services' ($good -and $r -match 'Something else' -and (Get-Services) -eq 'Running Automatic, Running Automatic') ($r + (Get-Services) + ((Get-Log) -match 'Set-up'))
+    Press '$'
+    Check 'then it goes, and they still run' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5 -and (Get-Services) -eq 'Running Automatic, Running Automatic') "$($w.ExitCode) $(Get-Services)"
+
+    # The service hangs, so nobody can look what is on the screen.
+    $h = Suspend-It (Get-ServicePid GlideSecure)
+    $w = Start-SetUp
+    $null = Wait-Page 'One moment' 'moment'
+    $c = Show-ShortCover
+    $r = Wait-Page 'Something else was on the screen' 'covered-early'
+    Check 'another desktop ends set-up before the service answers, however short' ($r -match 'Something else was on the screen' -and $c -contains 'covered: true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
+    Resume-It $h
+    Press '$'
+    Check 'then the window goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 5) $w.ExitCode
+    Check 'the services are up again' (Wait-For { Test-Up }) (Get-Services)
+
+    # Something else comes to the screen.
+    foreach ($how in 'open', 'closed') {
+        $w = Start-SetUp
+        $null = Wait-Page 'Waiting' 'waiting'
+        # Space is down since then, and Windows repeats it.
+        $c = Start-Probe admin 'cover', $how, '20', 'held'
+        $r = Wait-Page 'Something else was on the screen' "covered-$how"
+        Check "another desktop on the screen ends set-up ($how to administrators)" ($r -match 'Something else was on the screen' -and (Peek-Probe $c) -contains 'covered: true') ($r + (Peek-Probe $c))
+        Check 'and the window is back on the screen to say so' ($r -contains 'on the screen: true') $r
+        $null = Wait-For { (Peek-Probe $c) -match '^after that' }
+        Check 'a key that was held when it came back does nothing' ((Peek-Probe $c) -contains 'repeated: 20, still there: true' -and (Peek-Probe $c) -contains 'after that still there: true') (Peek-Probe $c)
+        # Windows can give the keys to the window itself then.
+        $r = Probe admin 'set-up-active'
+        Check 'but the next one closes it, also when Windows has made it the active one again' ($r -contains 'the keys: Close') $r
+        Press $(if ($how -eq 'open') { '_' } else { '$' })
+        Check 'then it goes' ($w.WaitForExit(10000) -and $w.ExitCode -eq 5) $w.ExitCode
+        if (-not $c.Process.HasExited) { $c.Process.Kill() }
+        Check "the user's desktop is back" ((Get-Screen) -eq 'Default') (Get-Screen)
+    }
+
+    # The part with the window crashes.
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    Stop-Window
+    Check "without its window the user's desktop is back too" ($w.WaitForExit(10000) -and $w.ExitCode -eq 1 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
+    Check 'and the event log says why' ((Get-Log) -match 'Set-up: the window ended with') ((Get-Log) -match 'Set-up')
+
+    # The trick: a program with the user's ordinary rights asks, and for a moment shows a copy of the window with its own code.
+    Set-Off
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $p = Start-Pairing
+    $null = Wait-Page 'What may this computer do' 'asks'
+    $c = Show-ShortCover
+    $r = Wait-Page 'Something else was on the screen' 'covered-short'
+    Check 'a program without rights that shows something for a moment ends set-up' ($r -match 'Something else was on the screen' -and $r -contains 'on the screen: true' -and $c -contains 'covered: true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
+    Check 'the field for the code is gone, and nobody is allowed' (-not ($r -match '^Edit') -and -not (Get-Allowed).Count) $r
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+    Press '$'
+    Check 'then it goes' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5) $w.ExitCode
+
+    # The same, and it keeps the window from looking meanwhile. A PC that is only busy ends nothing.
+    Set-Off
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $p = Start-Pairing
+    $null = Wait-Page 'What may this computer do' 'asks'
+    $c = Start-Probe admin 'busy', '5'
+    $null = $c.Process.WaitForExit(20000)
+    $r = Wait-Page 'What may this computer do' 'asks'
+    Check 'a PC that is busy for a while ends no set-up' ($r -match 'What may this computer do' -and (Peek-Probe $c) -contains 'done') ($r + (Peek-Probe $c))
+    $c = Show-ShortCover -Busy
+    $r = Wait-Page 'Something else was on the screen|so busy for a moment' 'covered-busy'
+    Check 'nor can it hide behind a busy PC' ($r -match 'Something else was on the screen|so busy for a moment' -and $c -contains 'covered: true' -and $c -contains 'priority: true true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
+    Write-Host "    it says: $($r -match 'Something else was on the screen|so busy for a moment')"
+    Check 'nobody is allowed then' (-not ($r -match '^Edit') -and -not (Get-Allowed).Count) $r
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+    Press '$'
+    Check 'then it goes' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5) $w.ExitCode
+
+    # The window crashes while it says that the computer is allowed.
+    Set-Off
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $p = Start-Pairing
+    $null = Wait-Page 'What may this computer do' 'asks'
+    Press "_||$((Get-Code $p).ToString('000000'))`$"
+    $null = Wait-Page 'Press Ctrl\+Alt\+Del' 'compare'
+    Remove-Item "$answers\yes" -ErrorAction SilentlyContinue
+    New-Item "$answers\yes" | Out-Null
+    $r = Wait-Page 'This computer is allowed' 'done-again'
+    $null = Wait-For { (Get-Services) -eq 'Running Automatic, Running Automatic' }
+    Stop-Window
+    Check 'the services stay on for somebody who is allowed, also when the window crashes then' ($w.WaitForExit(15000) -and $w.ExitCode -eq 1 -and (Get-Allowed).Count -eq 1 -and (Get-Services) -eq 'Running Automatic, Running Automatic') "$($w.ExitCode) $((Get-Allowed).Count) $(Get-Services) $r"
+    if (-not $p.Process.HasExited) { $p.Process.Kill() }
+
+    # The window crashes, a program keeps the screen, and a service hangs.
+    Set-Off
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $h = Suspend-It (Get-ServicePid GlideSecureBroker)
+    $c = Start-Probe admin 'cover', 'keep', '60'
+    $null = Wait-For { (Peek-Probe $c) -contains 'covered: true' }
+    Stop-Window
+    $good = Wait-For { -not (Test-Path "$program\set-up.lock") } 30
+    Check 'the next set-up could begin while a program keeps the screen' ($good -and -not $c.Process.HasExited) (Get-Services)
+    # The next one starts the service again as soon as that has stopped.
+    sc.exe config GlideSecureBroker start= demand | Out-Null
+    $next = Get-Service GlideSecureBroker
+    Resume-It $h
+    $good = $false
+    $t = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $good -and $t.ElapsedMilliseconds -lt 15000) { try { $next.Start(); $good = $true } catch { } }
+    Start-Sleep 2
+    Check 'and the old one stops nothing any more' ($good -and (Get-Services) -eq 'Running Disabled, Running Manual') "started: $good, $(Get-Services)"
+    if (-not $c.Process.HasExited) { $c.Process.Kill() }
+    Check 'and names the service that hung, also after a crash' ($w.WaitForExit(10000) -and $w.ExitCode -eq 8 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
+
+    # A program keeps its own desktop on the screen, for as long as it likes. Nothing of Glide waits for that.
+    Set-Off
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $c = Start-Probe admin 'cover', 'keep', '60'
+    $good = Wait-For { (Get-Services) -eq 'Stopped Disabled, Stopped Disabled' } 30
+    Check 'the services are off while a program keeps the screen' ($good -and (Get-Screen) -like 'closed*' -and -not $c.Process.HasExited) "$(Get-Services), $(Get-Screen)"
+    if (-not $c.Process.HasExited) { $c.Process.Kill() }
+    # Windows chooses what comes then: the window, or the user's desktop, and then the window goes by itself.
+    if (-not $w.WaitForExit(6000)) { Press '$' }
+    Check "after that the user's desktop is back" ($w.WaitForExit(10000) -and $w.ExitCode -eq 5 -and (Wait-For { (Get-Screen) -eq 'Default' })) "$($w.ExitCode) $(Get-Screen)"
+
+    # Nobody was allowed: the services go off again, also if a set-up before was interrupted. Meanwhile a program has changed letters and pointer for everybody.
+    Set-Off
+    Remove-Item "$answers\end"
+    foreach ($s in 'GlideSecure', 'GlideSecureBroker') { sc.exe config $s start= demand | Out-Null }
+    Start-Both
+    $c = Start-Probe admin 'change', '700', $answers
+    $null = Wait-For { (Peek-Probe $c) -contains 'changed' }
+    $w = Start-SetUp
+    $r = Wait-Page 'Waiting' 'changed'
+    # It can still have been drawing.
+    Start-Sleep 1
+    $r = Wait-Page 'Waiting' 'changed'
+    Check 'the window has its own letters all the same' ((Get-FileHash "$answers\window-first.bmp").Hash -eq (Get-FileHash "$answers\window-changed.bmp").Hash)
+    Check-Pointer 'and its own pointer' $r
+    [IO.File]::WriteAllText("$answers\end", '')
+    $null = $c.Process.WaitForExit(5000)
+    # Enter does nothing until *Cancel* has the keys.
+    Press '$'
+    Start-Sleep 1
+    Check 'Enter alone ends nothing' ((Wait-Page 'Waiting' 'waiting') -contains 'on the screen: true')
+    Press '|$'
+    Check 'Cancel ends it' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5 -and (Get-Screen) -eq 'Default') "$($w.ExitCode) $(Get-Screen)"
+    Check 'and the services are off again' (Wait-For { (Get-Services) -eq 'Stopped Disabled, Stopped Disabled' }) (Get-Services)
+    # A service that hangs keeps nobody waiting: set-up says which one it is.
+    foreach ($hangs in @(@('GlideSecureBroker', 8), @('GlideSecure', 7))) {
+        Set-Off
+        $w = Start-SetUp
+        $null = Wait-Page 'Waiting' 'waiting'
+        $h = Suspend-It (Get-ServicePid $hangs[0])
+        Press '|$'
+        $t = [Diagnostics.Stopwatch]::StartNew()
+        $gone = $w.WaitForExit(25000)
+        Check "set-up gives up when $($hangs[0]) hangs, and says so" ($gone -and $w.ExitCode -eq $hangs[1] -and (Get-Screen) -eq 'Default') "$($w.ExitCode) after $($t.ElapsedMilliseconds) ms, $(Get-Screen)"
+        $off = @('GlideSecure', 'GlideSecureBroker' | Where-Object { (Get-ItemPropertyValue "HKLM:\SYSTEM\CurrentControlSet\Services\$_" Start) -eq 4 })
+        Check 'and neither of them starts with Windows' ($off.Count -eq 2) $off
+        Resume-It $h
+        # It gets the request to stop only now. Until it has, Windows refuses another one.
+        Check 'once it goes on, it stops by itself' (Wait-For { (Get-Service $hangs[0]).Status -eq 'Stopped' }) (Get-Services)
+    }
+    Set-Off
+    # One of them can't be changed: the other one goes off all the same.
+    $w = Start-SetUp
+    $null = Wait-Page 'Waiting' 'waiting'
+    $rights = ((sc.exe sdshow GlideSecure) -join '').Trim()
+    sc.exe sdset GlideSecure ($rights -replace '^D:', 'D:(D;;DC;;;BA)') | Out-Null
+    Press '|$'
+    Check 'set-up turns off what it can, and names the other service' ($w.WaitForExit(25000) -and $w.ExitCode -eq 7 -and (Get-Services) -eq 'Running Manual, Stopped Disabled') "$($w.ExitCode) $(Get-Services)"
+    Check 'and the event log says why' ((Get-Log) -match 'Set-up: GlideSecure: ') ((Get-Log) -match 'Set-up')
+    sc.exe sdset GlideSecure $rights | Out-Null
+    Set-Off
+    $policy = 'HKLM:\SOFTWARE\Policies\Glide'
+    New-Item $policy -Force | Out-Null
+    Set-ItemProperty $policy SecureScreens 0
+    $w = Start-SetUp
+    $r = Wait-Page 'manages this PC' 'policy'
+    Check 'a policy keeps them off' ($r -match "doesn't allow it" -and (Get-Services) -eq 'Stopped Disabled, Stopped Disabled') ($r + (Get-Services))
+    Remove-Item $policy
+    Press '$'
+    $null = $w.WaitForExit(10000)
+    foreach ($s in 'GlideSecure', 'GlideSecureBroker') { sc.exe config $s start= demand | Out-Null }
+    Start-Both
     Remove-ItemProperty $uac SoftwareSASGeneration
 
     # ---- the lock screen, last: the tests before it need the desktop ----
@@ -811,7 +1166,8 @@ try {
         New-Item "$work\pics\next\wait" | Out-Null
         $p = Start-Probe admin 'viewer', '1', '60', "$work\pics\next"
         Start-Sleep 1
-        [IO.File]::WriteAllText("$work\pics\type", $Text)
+        # An empty file would be one that is still being written.
+        [IO.File]::WriteAllText("$work\pics\type", $(if ($Text) { $Text } else { "`0" }))
         $null = Wait-For { (& $shown) -and (Peek-Probe $p) -match 'frame' }
         # Until the screen has come to rest, after a wrong password too.
         Start-Sleep 5
@@ -934,6 +1290,7 @@ try {
     [IO.File]::WriteAllText("$work\pics\type", "`n")
     Check 'after three wrong passwords nothing more is taken for some seconds' (Wait-For { (Peek-Probe $v) -match 'dropped Wait\([1-5]\)' } 4) (Peek-Probe $v)
     Check 'the event log says so' (((Get-Log) -join ' ') -match 'has sent 3 passwords to session \d+ through Glide without unlocking it') (Get-Log)
+    $waits = [Diagnostics.Stopwatch]::StartNew()
     # Another connection, another helper and another broker don't get around it: the next one is the fourth.
     $v.Process.Kill()
     $null = Wait-For { -not (Get-Helper).Count } 5
@@ -942,7 +1299,8 @@ try {
     $null = Wait-For { (Get-ServicePid GlideSecureBroker) -notin 0, $before -and (Test-Up) } 20
     $v = Start-Probe admin 'viewer', '1', '150', "$work\pics"
     $null = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' }
-    Start-Sleep 1
+    # The new ones can be there before the five seconds are over, and until then nothing counts.
+    while ($waits.Elapsed.TotalSeconds -lt 6) { Start-Sleep -Milliseconds 200 }
     # Windows' message about the third one can have gone when another viewer comes. So this Enter counts as a try.
     [IO.File]::WriteAllText("$work\pics\type", "`n")
     $null = Wait-For { (Peek-Probe $v) -match 'typed 1 keys' }
@@ -970,4 +1328,4 @@ try {
 catch { $problems.Add("$_"); "$_"; $_.ScriptStackTrace }
 Show-Log
 if ($problems) { throw "$($problems.Count) problems: $($problems -join '; ')" }
-'everything held'
+"everything held$(if ($skipped) { ", not checked: $($skipped -join '; ')" })"

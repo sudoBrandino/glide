@@ -17,6 +17,9 @@ pub mod helper;
 pub mod letters;
 pub mod line;
 pub mod outer;
+pub mod pages;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub mod pointer;
 pub mod pipe_a;
 pub mod pipe_b;
 pub mod pipe_c;
