@@ -727,6 +727,10 @@ jobs:
           python -m pip install --only-binary=:all: --require-hashes -r ../tools/requirements.txt
           cargo build --locked --features test-hooks --bin Glide
           python tests/any_pc.py target/debug/Glide.exe
+      # Opens a window and types into it. The host and the viewer are both the one built above.
+      - name: One Windows Glide controls another
+        timeout-minutes: 4
+        run: python tests/pc_to_pc.py target/debug/Glide.exe
       # Changes the monitor's mode for a moment, so it is ignored elsewhere.
       - name: The monitor gets another mode, and everything comes back
         timeout-minutes: 6
