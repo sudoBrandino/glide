@@ -16,6 +16,15 @@ import Testing
         #expect((ScreenLock.answer ?? true) == ScreenLock.isLocked, "without an answer it counts as locked")
     }
 
+    @Test func whatTheViewerHears() {
+        let atScreen = kCGSessionOnConsoleKey as String
+        #expect(ScreenLock.shows([atScreen: true]) == .desktop)
+        #expect(ScreenLock.shows([atScreen: true, "CGSSessionScreenIsLocked": true]) == HostScreenState(screen: .lock, access: [.shown, .input]))
+        for unclear: [String: Any]? in [nil, [:], [atScreen: false], ["CGSSessionScreenIsLocked": true], [atScreen: false, "CGSSessionScreenIsLocked": true]] {
+            #expect(ScreenLock.shows(unclear) == nil)
+        }
+    }
+
     @Test @MainActor func copiedFilesStayUntilItIsUnlocked() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-locked-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

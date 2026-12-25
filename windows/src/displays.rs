@@ -356,6 +356,7 @@ mod tests {
                 "HostStateAdminPrompt" => HostMsg::HostState { screen: HOST_SCREEN_ADMIN_PROMPT, access: 0 },
                 "HostStateLockUsable" => HostMsg::HostState { screen: HOST_SCREEN_LOCK, access: HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT },
                 "HostStateDesktop" => HostMsg::HostState { screen: HOST_SCREEN_DESKTOP, access: HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT },
+                "HostStateUnsure" => HostMsg::HostState { screen: HOST_SCREEN_DESKTOP, access: HOST_ACCESS_SHOWN | HOST_ACCESS_INPUT | HOST_ACCESS_UNSURE },
                 "HostTypeMac" => HostMsg::HostType(HostType::Mac),
                 "HostTypeWindows" => HostMsg::HostType(HostType::Windows),
                 "HostTypeLinux" => HostMsg::HostType(HostType::Linux),

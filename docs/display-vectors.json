@@ -12,6 +12,7 @@
   {"name": "HostStateAdminPrompt", "hex": "460100"},
   {"name": "HostStateLockUsable", "hex": "460203"},
   {"name": "HostStateDesktop", "hex": "460003"},
+  {"name": "HostStateUnsure", "hex": "460007"},
   {"name": "HostTypeMac", "hex": "4701"},
   {"name": "HostTypeWindows", "hex": "4702"},
   {"name": "HostTypeLinux", "hex": "4703"}

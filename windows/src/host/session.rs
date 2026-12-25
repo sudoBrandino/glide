@@ -329,6 +329,10 @@ pub trait Platform {
     fn screen(&self) -> Screen {
         Screen::Desktop
     }
+    /// Whether what `screen` just said is certain, so that the viewer may rely on it (PROTOCOL.md §3.7).
+    fn knows_screen(&self, _said: Screen) -> bool {
+        false
+    }
     /// Whether this computer is locked, for its clipboard.
     fn lock(&self) -> crate::lock::Ask;
     /// Captures `display` (an id from `displays`), or the main one if that is None or gone.
@@ -1515,7 +1519,8 @@ impl<P: Platform> Video<P> {
         let takes = |s, a| a == Allows::Everything && self.screen.usable(s);
         let (before, shows) = (self.screen.seen(), platform.screen());
         let (took, takes) = (takes(before, allowed), takes(shows, allows));
-        let msg = self.screen.observe(shows, now);
+        let certain = platform.knows_screen(shows) && allows != Allows::Nothing;
+        let msg = self.screen.observe(shows, certain, now);
         if let Some(s) = &self.streams {
             s.set_usable(self.screen.usable(shows) && allows != Allows::Nothing);
         }
@@ -2117,6 +2122,8 @@ pub(crate) mod tests {
         /// Returned once by the next `acquire`.
         fault: Option<Fault>,
         screen: Option<Screen>,
+        /// Nobody can tell what it shows.
+        unclear: bool,
         /// What somebody here has allowed; None = nobody is asked.
         allows: Option<Allows>,
         /// The lock screen comes when files were asked about this often.
@@ -2281,6 +2288,9 @@ pub(crate) mod tests {
         }
         fn screen(&self) -> Screen {
             self.desk().screen.unwrap_or(Screen::Desktop)
+        }
+        fn knows_screen(&self, _: Screen) -> bool {
+            !self.desk().unclear
         }
         fn lock(&self) -> crate::lock::Ask {
             let f = self.clone();
@@ -2672,6 +2682,15 @@ pub(crate) mod tests {
 
         fn recv(&mut self) -> HostMsg {
             HostMsg::decode(self.opener.read_record(&mut self.s, &mut Vec::new()).unwrap()).unwrap()
+        }
+
+        /// The next `HostState`, whatever comes before it.
+        fn until_state(&mut self) -> (u8, u8) {
+            loop {
+                if let HostMsg::HostState { screen, access } = self.recv() {
+                    return (screen, access);
+                }
+            }
         }
 
         fn frame(&mut self) -> (u32, u64, bool) {
@@ -3354,16 +3373,47 @@ pub(crate) mod tests {
         use crate::protocol::{CAP_HOST_STATE, HOST_SCREEN_DESKTOP, HOST_SCREEN_LOCK};
         let desk = Fake::default();
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_HOST_STATE);
-        v.config();
-        v.frame();
+        assert_eq!(v.until_state(), (HOST_SCREEN_DESKTOP, 3), "also at the start");
+        assert_eq!(desk.desk().recovered, 0, "nothing was in the way");
         desk.desk().screen = Some(Screen::Lock);
-        assert!(matches!(v.recv(), HostMsg::HostState { screen: HOST_SCREEN_LOCK, .. }));
+        assert_eq!(v.until_state(), (HOST_SCREEN_LOCK, 0));
         assert_eq!(desk.desk().recovered, 0);
         desk.desk().screen = None;
-        assert!(matches!(v.recv(), HostMsg::HostState { screen: HOST_SCREEN_DESKTOP, .. }));
+        assert_eq!(v.until_state(), (HOST_SCREEN_DESKTOP, 3));
         assert_eq!(desk.desk().recovered, 1, "input is retried once the desktop is back");
+        desk.desk().unclear = true;
+        assert_eq!(v.until_state(), (HOST_SCREEN_DESKTOP, 7), "nobody can tell any more");
+        assert_eq!(desk.desk().recovered, 1);
         v.stop.store(true, Ordering::SeqCst);
         v.join();
+    }
+
+    /// Nor does one where nobody has allowed the session yet.
+    #[test]
+    fn a_host_that_cannot_tell_says_nothing_about_its_screen() {
+        use crate::protocol::{CAP_HOST_STATE, HOST_SCREEN_DESKTOP};
+        let desk = Fake::default();
+        let quiet = |v: &mut Viewer| {
+            let n = desk.desk().retries;
+            desk.wait("two more looks at the screen", |d| d.retries >= n + 2);
+            v.send(ClientMsg::Ping { client_time_us: 1 });
+            loop {
+                match v.recv() {
+                    HostMsg::HostState { screen, access } => panic!("said {screen} {access}"),
+                    HostMsg::Pong { .. } => break,
+                    _ => {}
+                }
+            }
+        };
+        for (unclear, before, then) in [(true, Allows::Everything, Allows::Everything), (false, Allows::Nothing, Allows::ToWatch)] {
+            (desk.desk().unclear, desk.desk().allows) = (unclear, Some(before));
+            let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_HOST_STATE);
+            quiet(&mut v);
+            (desk.desk().unclear, desk.desk().allows) = (false, Some(then));
+            assert_eq!(v.until_state(), (HOST_SCREEN_DESKTOP, 3), "now it can");
+            v.stop.store(true, Ordering::SeqCst);
+            v.join();
+        }
     }
 
     /// Windows would take input at the clock, so the host itself has to refuse it: this viewer doesn't

@@ -68,6 +68,15 @@ import Testing
         #expect(HostScreenState(screen: .lock, access: HostScreenAccess(rawValue: 0xFF)).effective.access == [.shown, .input])
     }
 
+    @Test func theViewerHearsAtTheStartAndOfEveryChange() {
+        let lock = HostScreenState(screen: .lock, access: [.shown, .input])
+        var t = HostScreenTold()
+        let says = [nil, .desktop, .desktop, nil, nil, lock, lock, nil, .desktop].map { t.next($0) }
+        #expect(says == [nil, .desktop, nil, .unsure, nil, lock, nil, .unsure, .desktop])
+        // A viewer goes on as at the desktop.
+        #expect(HostScreenState.unsure.effective == .desktop)
+    }
+
     @Test func closedGateSendsNothingAndReleasesOnce() {
         var g = HostInputGate()
         let ctrl = g.key(0xE0, down: true)

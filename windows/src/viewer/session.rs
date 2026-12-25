@@ -2926,6 +2926,37 @@ mod tests {
         r.quit();
     }
 
+    /// §3.7 (v1.29): a host says it also when it shows its desktop, and when it can't tell any more. A Mac's lock
+    /// screen can be seen and used.
+    #[test]
+    fn a_screen_that_takes_input_changes_nothing() {
+        let mut r = Rig::new(true, false);
+        r.start();
+        let (s, _) = r.host.accept().unwrap();
+        serve_with(s, &r.cfg(true), |mut s, mut seal, mut open| {
+            let mut buf = Vec::new();
+            send(&mut s, &mut seal, &[HostMsg::HostType(protocol::HostType::Mac)]);
+            for (n, (screen, access, says)) in [(0, 3, None), (2, 3, Some("The Mac is showing its lock or sign-in screen. Unlock it here as you would there.")), (0, 7, None), (0, 3, None)].into_iter().enumerate() {
+                send(&mut s, &mut seal, &[HostMsg::HostState { screen, access }]);
+                r.until("it hears of the screen", |r| r.seen().iter().any(|s| s == "connected") && r.seen().iter().filter(|s| *s == "host screen").count() > n);
+                assert_eq!((r.card(), r.status()), (None, None));
+                let note = r.shared.host_screen.lock().unwrap().note(Some(protocol::HostType::Mac), true);
+                assert_eq!(note.as_deref(), says);
+                let key = ClientMsg::Key { hid_usage: 4 + n as u16, down: true };
+                r.shared.send(key.clone());
+                // Nothing else is sent because of it.
+                loop {
+                    match ClientMsg::decode(&open.read_record(&mut s, &mut buf).unwrap()).unwrap() {
+                        // Pictures don't come here, so the viewer asks for one.
+                        ClientMsg::Ping { .. } | ClientMsg::RequestKeyframe => {}
+                        m => break assert_eq!(m, key),
+                    }
+                }
+            }
+        });
+        r.quit();
+    }
+
     /// It says so right after ServerHello, before the window knows that it is connected.
     #[test]
     fn a_session_that_starts_at_the_lock_screen_says_so() {
