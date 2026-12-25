@@ -1051,7 +1051,8 @@ struct SettingsView: View {
                     else { Button("Pair New Viewer…") { m.pair() }.disabled(!m.allowControl || s.pairingWith != nil || s.managed?.pairingAllowed == false) }
                 }
                 LabeledContent("This Mac's key") {
-                    Text(s.hostFingerprint ?? "?").font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                    if let key = s.hostFingerprint { Text(key).font(.system(.body, design: .monospaced)).textSelection(.enabled) }
+                    else { Text("Shown when sharing is on").foregroundStyle(.secondary) }
                 }
             } header: {
                 Text("Paired devices")
