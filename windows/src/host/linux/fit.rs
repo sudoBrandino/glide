@@ -240,8 +240,10 @@ impl<H: Hypr> Hyprland<H> {
         self.tell(&format!("dispatch hl.dsp.focus({{ monitor = {} }})", lua(name)))
     }
 
-    fn show(&mut self, workspace: &str) -> Result<(), String> {
-        self.tell(&format!("dispatch hl.dsp.focus({{ workspace = {} }})", lua(workspace)))
+    /// `monitor` shows `workspace`, which is made there if there is none. In one request: the mouse gives the focus
+    /// back to the monitor it's on as soon as it moves, and the workspace would come up there.
+    fn show(&mut self, monitor: &str, workspace: &str) -> Result<(), String> {
+        self.tell(&format!("eval hl.dispatch(hl.dsp.focus({{ monitor = {} }})) hl.dispatch(hl.dsp.focus({{ workspace = {} }}))", lua(monitor), lua(workspace)))
     }
 
     /// The first workspaces of two monitors on Omarchy.
@@ -272,14 +274,14 @@ impl<H: Hypr> Hyprland<H> {
             let n = w.parse::<i64>().ok()?.checked_sub(from).filter(|n| (0..BLOCK).contains(n))?;
             Some((to, to + n))
         };
-        let mut shown = from.active.clone().filter(|w| !ours.contains(w));
+        // Nobody stays with an empty one of ours when there is something to see.
+        let mut shown = from.active.clone().filter(|w| !ours.contains(w)).or_else(|| list.first().cloned());
         // The active one last: until then the others don't come up one after the other.
         let (active, others): (Vec<_>, Vec<_>) = list.into_iter().partition(|w| from.active.as_ref() == Some(w));
         if from.name == OUTPUT {
             // Else an empty one that is shown stays there, and Hyprland fills the place of one that leaves
             // with the lowest free number, which one of them needs. The monitor shows `EMPTY` by now.
-            self.focus_monitor(OUTPUT)?;
-            self.show(&ours[1])?;
+            self.show(OUTPUT, &ours[1])?;
         }
         for w in others.iter().chain(&active) {
             if let Err(e) = self.tell(&format!("dispatch hl.dsp.workspace.move({{ workspace = {}, monitor = {} }})", lua(w), lua(to))) {
@@ -299,11 +301,10 @@ impl<H: Hypr> Hyprland<H> {
                 Err(e) => log(&format!("workspace {w} keeps its number: {e}")),
             }
         }
-        self.focus_monitor(to)?;
-        let Some(w) = shown else { return Ok(()) };
+        let Some(w) = shown else { return self.focus_monitor(to) };
         // An empty one doesn't move: this makes it again.
         let w = if active.is_empty() { number(&w).map_or(w, |n| n.1.to_string()) } else { w };
-        self.show(&w)
+        self.show(to, &w)
     }
 
     /// Every workspace with its monitor.
@@ -324,8 +325,7 @@ impl<H: Hypr> Hyprland<H> {
         let now = self.monitors().ok_or("Hyprland doesn't answer")?;
         for m in shown {
             if let (Some(w), true) = (&m.active, now.iter().any(|n| n.name == m.name && n.active != m.active)) {
-                self.focus_monitor(&m.name)?;
-                self.show(w)?;
+                self.show(&m.name, w)?;
             }
         }
         Ok(())
@@ -334,8 +334,7 @@ impl<H: Hypr> Hyprland<H> {
     /// The monitor shows an empty workspace, and what was on it is on the output.
     fn take(&mut self, monitor: &str) -> Result<(), String> {
         let from = self.monitor(monitor).ok_or("the monitor is gone")?;
-        self.focus_monitor(monitor)?;
-        self.show(&format!("name:{EMPTY}"))?;
+        self.show(monitor, &format!("name:{EMPTY}"))?;
         self.move_all(&from, OUTPUT)
     }
 
@@ -376,8 +375,7 @@ impl<H: Hypr> Hyprland<H> {
         match &k.monitor {
             Some(m) => {
                 // Omarchy gives it one with a number, which is needed for those that come.
-                self.focus_monitor(OUTPUT)?;
-                self.show(&format!("name:{NEW}"))?;
+                self.show(OUTPUT, &format!("name:{NEW}"))?;
                 self.take(m)
             }
             None => self.focus_monitor(OUTPUT),
@@ -628,6 +626,8 @@ mod tests {
         locked: bool,
         /// What was on the output when it went away.
         remembered: Vec<String>,
+        /// The monitor with the mouse, which moves all the time.
+        mouse: Option<String>,
     }
 
     #[derive(Clone)]
@@ -649,6 +649,7 @@ mod tests {
                 blocks: None,
                 locked: false,
                 remembered: vec![],
+                mouse: None,
             })))
         }
 
@@ -800,11 +801,13 @@ mod tests {
                     ok()
                 }
                 "dispatch hl.dsp.focus" => {
-                    if request.contains("monitor =") {
-                        self.focused = args[0].into();
-                    } else {
-                        self.show(args[0]);
-                    }
+                    assert!(request.contains("monitor ="), "{request}");
+                    self.focused = args[0].into();
+                    ok()
+                }
+                "eval hl.dispatch" => {
+                    self.focused = args[0].into();
+                    self.show(args[1]);
                     ok()
                 }
                 "dispatch hl.dsp.workspace.move" => Some(if self.go(args[0], args[1]) { "ok" } else { "error: no such workspace" }.into()),
@@ -824,7 +827,11 @@ mod tests {
 
     impl Hypr for Fake {
         fn ask(&mut self, request: &str) -> Option<String> {
-            self.s().answer(request)
+            let mut s = self.s();
+            if let Some(m) = s.mouse.clone() {
+                s.focused = m;
+            }
+            s.answer(request)
         }
         fn blocks(&mut self) -> Option<String> {
             self.s().blocks.clone()
@@ -923,6 +930,34 @@ mod tests {
         assert_eq!((f.undo(&mut kept), hypr.seen()), (Undo::Done, before));
         // Not its list, or a broken one: the numbers stay.
         assert_eq!([block_of("x\n0\n\n-1\tDP-1\ta\n", "DP-1"), block_of("99999999\tDP-1\ta", "DP-1"), block_of("2\tDP-1", "DP-1")], [None, None, Some((21, 30))]);
+    }
+
+    /// Hyprland gives the focus to the monitor with the mouse, whenever that moves.
+    #[test]
+    fn a_moving_mouse_changes_nothing() {
+        let _g = alone();
+        for on in ["DP-1", "DP-2"] {
+            let hypr = Fake::new();
+            let mut f = hypr.fitter();
+            let shown = || hypr.seen().iter().map(|o| o.trim_start_matches('>').to_string()).collect::<Vec<_>>();
+            let before = shown();
+            hypr.s().mouse = Some(on.into());
+            let mut kept = fit(&mut f, Some("DP-1"));
+            assert_eq!(shown(), ["DP-1 3840x2160: *name:Glide, special:pad", "DP-2 3840x2160: *5", "GLIDE 2560x1600: *2, 1, name:my \"mail\""], "{on}");
+            assert_eq!((f.undo(&mut kept), shown()), (Undo::Done, before), "{on}");
+        }
+    }
+
+    #[test]
+    fn nobody_is_left_with_an_empty_workspace_of_ours() {
+        let _g = alone();
+        let hypr = Fake::new();
+        let mut f = hypr.fitter();
+        let mut kept = fit(&mut f, Some("DP-1"));
+        hypr.s().focused = OUTPUT.into();
+        hypr.s().show(&format!("name:{NEW}"));
+        assert_eq!(f.undo(&mut kept), Undo::Done);
+        assert_eq!(hypr.seen()[0], ">DP-1 3840x2160: *1, 2, name:my \"mail\", special:pad");
     }
 
     #[test]
