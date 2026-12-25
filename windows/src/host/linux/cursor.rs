@@ -9,6 +9,7 @@
 
 use super::capture::{FrameState, Outcome, SessionState};
 use super::theme::{straight, Area, Made, Shot, Themes};
+use super::uses::{Use, USES};
 use super::{hyprland, CursorMode};
 use super::wl::{wait, Setup, ShmBuffer, Wake};
 use crate::host::cursor::{image_key, CursorOut, Gone};
@@ -440,8 +441,16 @@ enum End {
 }
 
 /// Runs until the session stops, or the desktop's side fails (Err).
-fn run(shared: &Shared, out: &mut CursorOut, known: &mut Known, themes: &mut Themes) -> Result<End, String> {
+fn run(shared: &Arc<Shared>, out: &mut CursorOut, known: &mut Known, themes: &mut Themes) -> Result<End, String> {
     let display = shared.output.lock().unwrap().name.clone();
+    // Goes last, after the connection.
+    let uses = {
+        let shared = shared.clone();
+        match USES.begin(Some(&display), move || shared.wake.wake()) {
+            Ok(u) => u,
+            Err(_) => return Ok(End::Again),
+        }
+    };
     let s = Setup::new(Some(&display))?;
     // Cursor positions in pixels of the display: Hyprland gives logical ones.
     let on_hyprland = s.is_hyprland();
@@ -493,7 +502,7 @@ fn run(shared: &Shared, out: &mut CursorOut, known: &mut Known, themes: &mut The
         if shared.stop.load(Ordering::SeqCst) {
             return Ok(End::Stop);
         }
-        if shared.output.lock().unwrap().name != display {
+        if shared.output.lock().unwrap().name != display || uses.as_ref().is_some_and(Use::over) {
             // Its cursor can have another size.
             *known = Known::default();
             shared.mode.viewer_can.store(false, Ordering::SeqCst);

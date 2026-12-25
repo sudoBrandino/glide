@@ -5,6 +5,8 @@
 //! always pending while the last finished picture is being encoded, and an idle desktop costs
 //! nothing. Shared memory only, for now; dmabuf comes with the GPU encoders.
 
+use super::fit::OUTPUT;
+use super::uses::{Use, USES};
 use super::{Activity, CursorMode, Source};
 use super::wl::{monotonic_us, wait, wait_until, Output, Setup, ShmBuffer};
 use crate::host::session::OutputInfo;
@@ -175,11 +177,15 @@ pub struct Capture {
     /// None = this desktop doesn't let programs wake the display.
     power: Option<ZwlrOutputPowerV1>,
     active: Arc<Activity>,
+    /// The last one here: everything above goes first.
+    uses: Option<Use>,
 }
 
 impl Capture {
     pub fn new(display: Option<&str>, cursor: Arc<CursorMode>, active: Arc<Activity>) -> Result<Capture, String> {
+        let uses = USES.begin(display, || ())?; // `acquire` looks often enough
         let Setup { conn, globals, output, .. } = Setup::new(display)?;
+        let uses = uses.filter(|_| output.name == OUTPUT);
         let mut q = conn.new_event_queue::<State>();
         let qh = q.handle();
         let need = |e: wayland_client::globals::BindError| format!("this desktop has no screen capture for programs ({e})");
@@ -196,7 +202,7 @@ impl Capture {
         let format = c.format().ok_or_else(|| format!("no usable picture format (offered: {:?})", c.formats))?;
         let buf = || ShmBuffer::new(&shm, &qh, c.size.0, c.size.1, format);
         let bufs = [buf()?, buf()?];
-        Ok(Capture { q, state, session, output, made_for: c, bufs, front: None, pending: None, conn, manager, source, cursor, paints, power, active })
+        Ok(Capture { q, state, session, output, made_for: c, bufs, front: None, pending: None, conn, manager, source, cursor, paints, power, active, uses })
     }
 
     /// The size, format or existence of the display changed: this capture is over.
@@ -273,6 +279,9 @@ impl Source for Capture {
     }
 
     fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, String> {
+        if self.uses.as_ref().is_some_and(Use::over) {
+            return Err("the computer's own screen comes back".into());
+        }
         let end = Instant::now() + timeout;
         self.follow_cursor_mode()?;
         self.wake_display();
