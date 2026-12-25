@@ -31,11 +31,16 @@ import Testing
     private var left: [String] { ((try? FileManager.default.contentsOfDirectory(atPath: lists.path)) ?? []).filter { $0 != "lock" }.sorted() }
     private func there(_ u: URL) -> Bool { FileManager.default.fileExists(atPath: u.path) }
 
-    @Test func whatACrashLeftGoesAtTheNextStart() throws {
+    @Test func whatACrashLeftGoesAtTheNextStart() async throws {
         // This process runs, and one that crashed used the same folder and another one.
         let mine = try half("a", tag: 7), theirs = try half("a", tag: 8), other = try half("b", tag: 8)
         let u = Unfinished(tag: 7)
+        // `start` clears in the background, whenever that gets its turn. Only once that is over are there lists that this
+        // test clears: the other run would hold some of them, as a process that runs does.
+        try crashed("0-before.json", tag: 9, [])
         u.start(own: dir)
+        for _ in 0..<24_000 where !left.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+        try #require(left.isEmpty, "the start clears too")
         u.begin(dir.appendingPathComponent("a").path)
         #expect(left.count == 1)
         try crashed("1-crashed.json", tag: 8, ["a", "b"])

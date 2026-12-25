@@ -7,7 +7,7 @@ One Windows app, `Glide.exe`, with three roles (`../docs/design/ONE_APP.md`):
 - **A session** (`--session ID`, started by the app on Connect): the Rust viewer for one saved
   computer, in a window of its own. It decodes HEVC/H.264 with Media Foundation on the GPU
   through D3D11, renders through a flip-model swap chain, and forwards keyboard and mouse input.
-- **The host agent** (`--host-agent`, headless): lets a Mac control this PC
+- **The host agent** (`--host-agent`, headless): lets another computer control this PC
   (`../docs/WINDOWS_HOST.md`). The app runs it while "Allow this computer to be controlled" is on.
 
 The wire protocol is defined in `../docs/PROTOCOL.md`. `glide-client.exe` and `glide-host.exe`,
@@ -69,7 +69,7 @@ Glide.exe --version | --help
 ```
 
 - No options: open Glide, its computer list. `--this-computer` opens Settings → This computer;
-  `--pair` opens it with the pairing window (Pair New Mac). `--background` is what the sign-in
+  `--pair` opens it with the pairing window. `--background` is what the sign-in
   entry passes: Glide starts in the notification area without a window, unless **Open Glide when
   I sign in** is on.
 - The viewer options (after `--viewer`, or after `--session ID`):
@@ -79,7 +79,7 @@ Glide.exe --viewer <host[:port]> [--no-listen] [--mode fast|sharp|hybrid] [--no-
 Glide.exe --viewer --listen [PORT] [same options]
 Glide.exe --viewer --connection NAME [same options]                  (use a saved connection; it becomes the default)
 Glide.exe --viewer --list-connections                                (print the saved connections)
-Glide.exe --viewer --tailscale [host[:port]]                         (list discovered Tailscale Mac peers, or force Tailscale-first for host)
+Glide.exe --viewer --tailscale [host[:port]]                         (list the computers found on Tailscale, or force Tailscale-first for host)
 Glide.exe --viewer --no-tailscale <host[:port]>                      (disable Tailscale-first resolution for this run)
 Glide.exe --viewer --forget-host [host[:port] | --listen [PORT]]     (unpair, then exit)
 Glide.exe --viewer --identity                                        (print this viewer's key fingerprint)
@@ -90,7 +90,7 @@ Glide.exe --viewer --firewall-status                                 (what Windo
   ARGS` runs `Glide.exe --host-agent ARGS`: both wait for it and pass its output and exit code on.
   A plain launch opens the app instead: `glide-client.exe` (or with `--startup`, 0.7's sign-in
   entry: `--background`), `glide-host.exe` with no options (0.7's Startup shortcut: the app in the
-  background), `glide-host.exe --setup` (This computer) and `glide-host.exe --pair` (Pair New Mac).
+  background), `glide-host.exe --setup` (This computer) and `glide-host.exe --pair` (its pairing window).
   They will be removed in a later release.
 
 `Glide.exe` is a Windows GUI program: started from Explorer, the Start menu, a shortcut or at sign-in, no
@@ -109,7 +109,7 @@ second launch only brings the open window forward (it hands its options to the r
 the per-user pipe `\\.\pipe\glide-<SID>`, which only this user's processes can open, and never
 from another computer).
 
-- **The Glide window** lists your computers: the saved ones and the Macs Tailscale sees, with
+- **The Glide window** lists your computers: the saved ones and those Tailscale sees, with
   Connect, Add, Edit, Duplicate, Remove and Unpair, and at the bottom left **Settings** and
   whether this PC can be controlled (which opens **This computer**). Connect (or a
   double-click) opens that computer in its own session window (`Glide.exe --session ID`); a
@@ -272,6 +272,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   "security_keys": false,   // experimental: let sessions use this PC's SSH agent (PROTOCOL.md §7, SECURITY_KEYS.md)
   "allowed_peers": [],      // listen mode: IPs/CIDRs allowed to connect; [] = pin the first host's IP
   "pinned_hosts": {         // host keys pinned by pairing, per target ("host:port" or "listen:PORT")
+                            // "port", "system": where an address without a port was found, and what runs there
     "listen:7420": { "key": "5714…0c36", "name": "Mac mini", "paired": "2026-11-06T13:05:09Z" }
   },
   "file_transfer": true,    // drag & drop to the Mac, Ctrl+Alt+Shift+V, pasting in Explorer, receiving (caps bits 11, 20)
@@ -337,7 +338,7 @@ is created on first run and rewritten when settings change. Most of it is in the
     one connection at a time. Each round it first takes a Mac connection that arrived while it was
     busy (it waits in the kernel backlog), else dials the Mac with a 1.5 s connect timeout, else waits
     up to 2 s for the Mac to dial in. Whichever direction the network allows connects; the status
-    line says "Connecting to … (the Mac can also connect to this PC)". If port 7420 is taken it
+    line says "Connecting to … (it can also connect to this PC)". If port 7420 is taken it
     dials only and says so. The pin is stored under the address (`host:port`) for both directions;
     a pin under `listen:PORT` (a viewer that used to listen) is used and copied to the address.
   - While disconnected, the last picture stays on screen, dimmed, under a status line such as "Connection lost — …" or "Not paired with … yet — …".
@@ -657,13 +658,13 @@ Glide.exe --host-agent --paired | --unpair NAME|KEY | --identity | --tailscale-s
 | `--bind ADDR` | listen address (default `0.0.0.0` and `[::]`; host.json `"bind"`) |
 | `--tailscale-only` | listen only on this PC's Tailscale IPv4 (else IPv6); nothing listens while Tailscale isn't running (host.json `"tailscaleOnly"`; not with `--bind`; `../docs/TAILSCALE.md`) |
 | `--no-tailscale` | don't show the Tailscale address first for this run (host.json `"preferTailscale": false` turns it off for good) |
-| `--tailscale-status` | print this PC's Tailscale status and the Mac peers it sees, then exit |
+| `--tailscale-status` | print this PC's Tailscale status and the computers it sees, then exit |
 | `--firewall-status` | print what This computer's firewall check finds for `Glide.exe` and the port (`allow=N block=N public=0\|1 custom=0\|1` and a summary), then exit; changes nothing |
 | `--pair` | open the pairing window for 2 minutes at start |
 | `--name NAME` | name shown on the Mac (default the computer name; host.json `"name"`) |
 | `--bitrate KBPS` | fixed bitrate (default automatic: about 0.13 bit/pixel/frame, ≈ 29 Mbps H.264 at 1440p60, 6–80 Mbps) |
 | `--test-mode` | handshake + ServerHello + Pong only: no capture, no input (diagnostics; also runs on Linux/macOS) |
-| `--paired` / `--unpair NAME\|KEY` | list / remove paired Macs and exit (a running host ends that Mac's session within about a second) |
+| `--paired` / `--unpair NAME\|KEY` | list / remove paired computers and exit (a running host ends that computer's session within about a second) |
 | `--identity` | print this PC's key fingerprint and exit |
 | `--allow-elevated` | start even when run as administrator (refused otherwise: paired Macs could control elevated windows) |
 

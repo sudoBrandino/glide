@@ -249,7 +249,7 @@ mod tests {
         pin(&mut c, &waits);
         let ids: Vec<String> = callers(&c).into_iter().map(|x| x.id).collect();
         assert_eq!(ids, vec![studio.clone(), waits.clone()], "dial-only computers aren't callers; one with no address is");
-        c.connections.iter_mut().find(|s| s.id == studio).unwrap().platform = "linux".into();
+        c.connections.iter_mut().find(|s| s.id == studio).unwrap().platform = "other".into();
         assert_eq!(callers(&c).len(), 1, "unsupported platforms are ignored");
     }
 

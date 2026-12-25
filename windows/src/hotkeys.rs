@@ -87,11 +87,11 @@ pub const TABLE: &[(u16, Action, &str)] = &[
     (KEY_D, Action::Reconnect, "Ctrl+Alt+Shift+D  disconnect and reconnect"),
     (KEY_A, Action::ToggleMute, "Ctrl+Alt+Shift+A  mute / unmute audio"),
     (KEY_SPACE, Action::OpenMenu, "Ctrl+Alt+Shift+Space  open the Glide menu at the mouse pointer"),
-    (KEY_V, Action::PullFiles, "Ctrl+Alt+Shift+V  paste files copied in Finder (saved to Downloads\\Glide)"),
+    (KEY_V, Action::PullFiles, "Ctrl+Alt+Shift+V  paste files copied on the other computer (saved to Downloads\\Glide)"),
     (KEY_X, Action::CancelFiles, "Ctrl+Alt+Shift+X  cancel the file transfer"),
     (KEY_L, Action::LatencyTest, "Ctrl+Alt+Shift+L  latency test: read the host's test pattern (glide-probe --pattern-only)"),
-    (KEY_RIGHT, Action::NextDisplay, "Ctrl+Alt+Shift+→  show the next Mac display (to the right)"),
-    (KEY_LEFT, Action::PrevDisplay, "Ctrl+Alt+Shift+←  show the previous Mac display (to the left)"),
+    (KEY_RIGHT, Action::NextDisplay, "Ctrl+Alt+Shift+→  show the next display (to the right)"),
+    (KEY_LEFT, Action::PrevDisplay, "Ctrl+Alt+Shift+←  show the previous display (to the left)"),
     (KEY_G, Action::ToggleRelativeMouse, "Ctrl+Alt+Shift+G  relative mouse for games / 3D apps (hides and locks the pointer)"),
 ];
 

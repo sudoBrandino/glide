@@ -46,6 +46,13 @@ pub struct PinnedHost {
     /// Where it was found the last time when the saved address wasn't its own: `IP:PORT`, tried first.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub found_at: Option<String>,
+    /// The port it answered on, for an address saved without one (`net::HOST_PORTS`). None (paired
+    /// before 1.0): 7420, the only port that was tried.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// What it runs, once it has said so (`HostType::id`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
 }
 
 fn de_shown_name<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -277,6 +284,11 @@ impl Config {
     /// The host key pinned for `target` (`pin_target`), if any and valid.
     pub fn pinned_key(&self, target: &str) -> Option<[u8; 32]> {
         self.pinned_hosts.get(target).and_then(PinnedHost::key_bytes)
+    }
+    /// The port of the computer paired as `target`, if its address has none. An unpaired one is looked
+    /// for on every system's port (`net::HOST_PORTS`).
+    pub fn dial_port(&self, target: &str) -> u16 {
+        self.pinned_hosts.get(target).and_then(|p| p.port).unwrap_or(DEFAULT_PORT)
     }
     /// The pin for `target`, else the one for `fallback` (`pin_fallback`: a viewer that used to
     /// listen keeps its pairing after the Mac's address is entered).
@@ -765,6 +777,20 @@ impl Store {
         self.update(|c| {
             if let Some(p) = c.pinned_hosts.get_mut(target) {
                 (p.network_names, p.found_at) = (names, found_at);
+            }
+        });
+    }
+
+    /// Keeps what a session with the computer pinned for `target` showed about it: the port it answers
+    /// on, what it runs. Only for `key`.
+    pub fn remember_host(&mut self, target: &str, key: &[u8; 32], port: Option<u16>, system: Option<&str>) {
+        if self.read_only || self.config.pinned_key(target) != Some(*key) {
+            return;
+        }
+        self.update(|c| {
+            if let Some(p) = c.pinned_hosts.get_mut(target) {
+                p.port = port.or(p.port);
+                p.system = system.map(str::to_string).or(p.system.take());
             }
         });
     }
@@ -1397,7 +1423,24 @@ mod tests {
         let before = st.config.clone();
         st.remember_place("192.168.1.20:7420", &[1; 32], vec!["x.local".into()], None);
         st.remember_place("192.168.1.21:7420", &[0xab; 32], vec!["x.local".into()], None);
+        st.remember_host("192.168.1.20:7420", &[1; 32], Some(7421), Some("windows"));
+        st.remember_host("192.168.1.21:7420", &[0xab; 32], Some(7421), Some("windows"));
         assert_eq!(st.config, before);
+    }
+
+    #[test]
+    fn a_computers_port_and_system_are_kept_with_its_pin() {
+        let mut st = Store::default();
+        let (at, key) = ("192.168.1.20:7420", [0xab; 32]);
+        st.config.pinned_hosts.insert(at.into(), PinnedHost { key: "ab".repeat(32), ..Default::default() });
+        assert_eq!(st.config.dial_port(at), 7420, "paired before the port was kept: the only one it can be");
+        st.remember_host(at, &key, Some(7421), None);
+        st.remember_host(at, &key, None, Some("windows"));
+        // A host that doesn't say what it is changes nothing.
+        st.remember_host(at, &key, None, None);
+        let pin = &parse(&to_json(&st.config)).config.pinned_hosts[at];
+        assert_eq!((pin.port, pin.system.as_deref()), (Some(7421), Some("windows")));
+        assert_eq!(st.config.dial_port(at), 7421);
     }
 
     #[test]

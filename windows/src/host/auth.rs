@@ -617,7 +617,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
                 let holder = holder.filter(|h| !h.is_empty()).unwrap_or_else(|| "another device".into());
                 super::log(&format!(
                     "conn {id}: viewer {who} asked to pair while {holder} was pairing; \
-                     pairing stopped for both (possible attack: if you started pairing on only one Mac, \
+                     pairing stopped for both (possible attack: if you started pairing on only one computer, \
                      someone else tried too; if both are yours, pair them one at a time). \
                      Open pairing again to retry."
                 ));
@@ -707,7 +707,7 @@ struct PairingSlotGuard<'a> {
 impl Drop for PairingSlotGuard<'_> {
     fn drop(&mut self) {
         if self.window.release(self.id, self.paired) {
-            super::log(&format!("pairing: {} failed or declined pairings; pairing closed until Pair New Mac… opens it again", super::trust::MAX_FAILED_PAIRINGS));
+            super::log(&format!("pairing: {} failed or declined pairings; pairing closed until you allow pairing again", super::trust::MAX_FAILED_PAIRINGS));
         }
     }
 }

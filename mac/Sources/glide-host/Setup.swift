@@ -84,8 +84,9 @@ final class SetupModel: ObservableObject {
         let ts = status.managed?.lanAllowed == false ? nil : status.tailscale
         let a = Tailscale.orderedLocalAddresses(tailscale: ts, lan: Instance.localAddresses(), preferTailscale: HostConfig.load().prefersTailscale)
         if a.map(\.address) != addresses.map(\.address) || a.map(\.interface) != addresses.map(\.interface) { addresses = a }
-        let winPeers = ts?.rankedPeers(os: .windows, includeOffline: false) ?? []
-        if winPeers != tailscalePeers { tailscalePeers = winPeers }
+        // Those that can wait for a Mac to connect to them; PCs before Linux, which may be servers.
+        let peers: [TailscaleNode] = [TailscaleOS.windows, .linux].flatMap { ts?.rankedPeers(os: $0, includeOffline: false) ?? [] }
+        if peers != tailscalePeers { tailscalePeers = peers }
         guard !checking else { return }
         if screenAtLaunch { screen = .ok; screenNeedsRestart = false; return }
         // A fresh process sees a new Screen Recording grant; this one only after a relaunch. The
@@ -158,7 +159,7 @@ final class SetupModel: ObservableObject {
             // address, unless Glide is already dialing (Connect Now): then it dials the new one.
             if c.connect == nil || c.dialsAtLaunch || actions.isDialing() { actions.setDialTarget(c.connect) }
         } catch {
-            self.error = HostConfig.notSavedText(error, what: "the PC's address")
+            self.error = HostConfig.notSavedText(error, what: "the address")
         }
         refresh()
     }
@@ -240,7 +241,7 @@ struct SetupView: View {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 44, height: 44)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Set Up Glide").font(.title2.weight(.semibold))
-                Text("Lets your Windows PC see and control this Mac. Version \(GlideVersion.display).")
+                Text("Lets your other computers see and control this Mac. Version \(GlideVersion.display).")
                     .foregroundStyle(.secondary)
             }
         }
@@ -311,8 +312,8 @@ struct SetupView: View {
         Row(state: m.screen == .ok && !m.screenNeedsRestart ? .done : (m.screen == .unknown ? .waiting : .todo),
             title: "Screen Recording",
             detail: m.screenNeedsRestart ? "Allowed. Glide restarts to use it."
-                : m.screen == .ok ? "Allowed: the PC can see this Mac's screen."
-                : "Needed to show this Mac's screen on the PC. Switch on Glide in the list that opens, or drag it in if it isn't listed.") {
+                : m.screen == .ok ? "Allowed: the other computer can see this Mac's screen."
+                : "Needed to show this Mac's screen on the other computer. Switch on Glide in the list that opens, or drag it in if it isn't listed.") {
             if m.screenNeedsRestart { Button("Restart Glide") { m.restartForScreen() }.keyboardShortcut(.defaultAction) }
             else if m.screen == .missing { Button("Allow…") { m.requestScreen() } }
         }
@@ -320,8 +321,8 @@ struct SetupView: View {
 
     private var accessibilityRow: some View {
         Row(state: m.accessibility == .ok ? .done : .todo, title: "Accessibility",
-            detail: m.accessibility == .ok ? "Allowed: the PC's mouse and keyboard control this Mac."
-                : "Needed for the PC's mouse and keyboard. Switch on Glide in the list that opens, or drag it in if it isn't listed.") {
+            detail: m.accessibility == .ok ? "Allowed: the other computer's mouse and keyboard control this Mac."
+                : "Needed for the other computer's mouse and keyboard. Switch on Glide in the list that opens, or drag it in if it isn't listed.") {
             if m.accessibility != .ok { Button("Allow…") { m.requestAccessibility() } }
         }
     }
@@ -332,14 +333,14 @@ struct SetupView: View {
         var lines: [String] = []
         if let v = s.viewer { lines.append("Connected: \(v.name) (\(v.address)).") }
         else {
-            if let p = s.listenPort { lines.append("Waiting for the PC to connect on port \(p).") }
+            if let p = s.listenPort { lines.append("Waiting for the other computer on port \(p).") }
             if let e = s.serverError { lines.append(e) }
-            if let t = s.dialTarget { lines.append("Also connecting to the PC at \(t)" + (s.dialDetail.map { ": \($0)." } ?? ".")) }
+            if let t = s.dialTarget { lines.append("Also connecting to \(t)" + (s.dialDetail.map { ": \($0)." } ?? ".")) }
         }
-        return Row(state: connected ? .done : .waiting, title: "Connect the PC", detail: nil) {
+        return Row(state: connected ? .done : .waiting, title: "Connect the other computer", detail: nil) {
             VStack(alignment: .leading, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("On the PC, enter this Mac's address in Glide:").foregroundStyle(.secondary)
+                    Text("On the other computer, enter this Mac's address in Glide:").foregroundStyle(.secondary)
                     if m.addresses.isEmpty { Text("No network connection").foregroundStyle(.red) }
                     ForEach(m.addresses, id: \.address) { a in
                         HStack(spacing: 8) {
@@ -352,9 +353,9 @@ struct SetupView: View {
                     }
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("If the network only lets this Mac reach the PC, enter the PC's address too:").foregroundStyle(.secondary)
+                    Text("If only this Mac can reach the other computer, not the other way round, enter its address too:").foregroundStyle(.secondary)
                     HStack {
-                        TextField("PC address, e.g. gaming-pc.ts.net or 192.168.1.20", text: $m.pcAddress)
+                        TextField("Its address, e.g. gaming-pc.ts.net or 192.168.1.20", text: $m.pcAddress)
                             .textFieldStyle(.roundedBorder).frame(maxWidth: 260)
                             .onSubmit { m.savePC() }
                         Button(m.pcAddress.trimmingCharacters(in: .whitespaces).isEmpty && m.savedPC != nil ? "Remove" : "Save") { m.savePC() }
@@ -362,7 +363,7 @@ struct SetupView: View {
                     }
                     if !m.tailscalePeers.isEmpty {
                         HStack(spacing: 6) {
-                            Text("Tailscale PCs:").font(.caption).foregroundStyle(.secondary)
+                            Text("On Tailscale:").font(.caption).foregroundStyle(.secondary)
                             ForEach(m.tailscalePeers.prefix(3), id: \.id) { peer in
                                 let addr = peer.preferredAddress(magicDNSEnabled: m.status.tailscale?.magicDNSEnabled ?? true) ?? peer.displayName
                                 Button(peer.displayName) { m.pcAddress = addr }
@@ -388,10 +389,10 @@ struct SetupView: View {
                 EmptyView()
             })
         }
-        if open { detail = "Pairing is open for 2 minutes. Open Glide on the PC: both screens show the same code; confirm on both." + PairingAnnouncement.why(s) }
-        else if m.paired.isEmpty { detail = "The PC proves who it is once, with a code shown on both screens. After that it connects on its own." }
+        if open { detail = "Pairing is open for 2 minutes. Open Glide on the other computer: both screens show the same code; confirm on both." + PairingAnnouncement.why(s) }
+        else if m.paired.isEmpty { detail = "The other computer proves who it is once, with a code shown on both screens. After that it connects on its own." }
         else { detail = "Paired: " + m.paired.map(\.name).joined(separator: ", ") + "." }
-        return AnyView(Row(state: m.paired.isEmpty ? (open ? .waiting : .todo) : .done, title: "Pair the PC", detail: detail) {
+        return AnyView(Row(state: m.paired.isEmpty ? (open ? .waiting : .todo) : .done, title: "Pair the other computer", detail: detail) {
             if open { Button("Stop Pairing") { m.cancelPairing() } }
             else { Button(m.paired.isEmpty ? "Pair a Viewer…" : "Pair Another Viewer…") { m.pair() } }
         })

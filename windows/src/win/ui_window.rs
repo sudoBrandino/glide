@@ -1201,6 +1201,7 @@ mod tests {
                 supported: true,
                 online: Some(true),
                 wakes: false,
+                system: None,
             })
             .collect()
     }

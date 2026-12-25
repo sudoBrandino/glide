@@ -79,7 +79,7 @@ pub const USAGE: &str = "usage: glide connect ADDRESS [options]
        glide --version | --licenses
 
   connect ADDRESS   see and control another computer, in a window. Its address is a name or an IP
-                    address, with :PORT unless that is 7420 (a Mac's)
+                    address; add :PORT only if Glide there uses a port of its own
     --no-clipboard  don't share the clipboard with it
     --no-audio      don't play its sound
     --no-tailscale  use the address as it is, not the computer's Tailscale address

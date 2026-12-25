@@ -327,7 +327,7 @@ final class SettingsModel: ObservableObject {
     func saveConnect() {
         guard connectProblem == nil else { return }
         let t = connectDraft.trimmingCharacters(in: .whitespaces)
-        guard let c = save("the PC's address", { $0.connect = t.isEmpty ? nil : t }) else { return }
+        guard let c = save("the address", { $0.connect = t.isEmpty ? nil : t }) else { return }
         shownConnect = .some(c.connect)
         connectDraft = c.connect ?? ""
         if let target = c.connect {
@@ -336,11 +336,11 @@ final class SettingsModel: ObservableObject {
                 actions.setDialTarget(target)
                 notice = "Saved. Glide is connecting to \(target)."
             } else {
-                notice = "Saved. Glide connects to \(target) when you click Connect Now (or menu bar → Connect to PC)."
+                notice = "Saved. Glide connects to \(target) when you click Connect Now (or choose Connect in the menu bar)."
             }
         } else {
             actions.setDialTarget(nil)
-            notice = "PC address removed. Glide only waits for the PC to connect."
+            notice = "Address removed. Glide only waits for the other computer to connect."
         }
     }
 
@@ -351,8 +351,8 @@ final class SettingsModel: ObservableObject {
 
     func setConnectAtLaunch(_ on: Bool) {
         guard save("the connect-at-launch setting", { $0.connectAtLaunch = on ? nil : false }) != nil else { return }
-        notice = on ? "Glide connects to the PC whenever it starts."
-            : "Glide won't connect to the PC on its own when it starts. Use Connect Now, or menu bar → Connect to PC."
+        notice = on ? "Glide connects to the other computer whenever it starts."
+            : "Glide won't connect on its own when it starts. Use Connect Now, or choose Connect in the menu bar."
     }
 
     func connectNow() {
@@ -363,7 +363,7 @@ final class SettingsModel: ObservableObject {
 
     func stopConnecting() {
         actions.setDialTarget(nil)
-        notice = "Stopped connecting to the PC. Glide still waits for the PC to connect" + (config.dialsAtLaunch ? ", and connects out again when it restarts." : ".")
+        notice = "Stopped connecting. Glide still waits for the other computer to connect" + (config.dialsAtLaunch ? ", and connects out again when it restarts." : ".")
     }
 
     func setListen(_ on: Bool) {
@@ -559,7 +559,7 @@ final class SettingsModel: ObservableObject {
         let a = NSAlert()
         a.alertStyle = .warning
         a.messageText = "Reset Glide's settings?"
-        a.informativeText = "Every setting goes back to its default: the PC's address is removed and connecting out stops, the display mode is Automatic, the virtual display is on, clipboard, audio and file transfer are on, and security-key forwarding is off.\n\nYour paired viewers, this Mac's key and the login item are kept."
+        a.informativeText = "Every setting goes back to its default: the address to connect to is removed and connecting out stops, the display mode is Automatic, the virtual display is on, clipboard, audio and file transfer are on, and security-key forwarding is off.\n\nYour paired viewers, this Mac's key and the login item are kept."
         a.addButton(withTitle: "Reset")
         a.addButton(withTitle: "Cancel")
         guard a.runModal() == .alertFirstButtonReturn else { return }
@@ -570,7 +570,7 @@ final class SettingsModel: ObservableObject {
         actions.setDialTarget(nil)
         actions.sharingChanged(c)
         if !wasListening { needsRestart = true }
-        notice = "Settings reset." + (wasListening ? "" : " Listening for the PC starts when Glide restarts.")
+        notice = "Settings reset." + (wasListening ? "" : " Listening starts when Glide restarts.")
         shownConnect = nil
         shownDownloadDir = nil
         refresh()
@@ -687,7 +687,7 @@ struct SettingsView: View {
                 }
                 toggle("Map Mac modifier keys to PC keys", v?.remapModifiers ?? true) { on in m.setViewer("the modifier mapping") { $0.remapModifiers = on } }
                     .disabled(v == nil)
-                note("Command → Control, Control → Windows, Option → Alt, so ⌘C, ⌘V and ⌘Z do what they do on the Mac. Off: keys are sent as they are (Command → Windows)."
+                note("For Windows and Linux computers: Command → Control, Control → Windows, Option → Alt, so ⌘C, ⌘V and ⌘Z do what they do on the Mac. Off: keys are sent as they are (Command → Windows)."
                      + (m.noRemapFlag ? " This run was started with --no-remap, which turns mapping off until Glide restarts." : ""))
                 toggle("Open sessions in full screen", v?.startFullScreen ?? false) { on in m.setViewer("the full screen setting") { $0.startFullScreen = on } }
                     .disabled(v == nil)
@@ -759,7 +759,7 @@ struct SettingsView: View {
         if let v = s.viewer { return "Connected: \(v.name) (\(v.address))." }
         var parts: [String] = []
         if s.paused { parts.append("Paused from the menu bar: not accepting or dialing connections.") }
-        if let p = s.listenPort { parts.append("Waiting for the PC on port \(p).") }
+        if let p = s.listenPort { parts.append("Waiting for the other computer on port \(p).") }
         else if m.config.connect != nil && m.config.listen == false { parts.append("Not listening (only this Mac connects).") }
         if let e = s.serverError { parts.append(e) }
         if let t = s.dialTarget { parts.append("Connecting to \(t)" + (s.dialDetail.map { ": \($0)." } ?? ".")) }
@@ -777,14 +777,14 @@ struct SettingsView: View {
             }
             Section {
                 HStack {
-                    TextField("PC address", text: $m.connectDraft, prompt: Text("e.g. 192.168.1.20 or 192.168.1.20:7420"))
+                    TextField("Address", text: $m.connectDraft, prompt: Text("e.g. 192.168.1.20 or 192.168.1.20:7420"))
                         .onSubmit { m.saveConnect() }
                     Button("Save") { m.saveConnect() }
                         .disabled(!m.connectDraftChanged || m.connectProblem != nil)
                     if m.config.connect != nil { Button("Clear") { m.clearConnect() } }
                 }
                 if let p = m.connectProblem { Text(p).font(.callout).foregroundStyle(.red) }
-                toggle("Connect out to the PC automatically when Glide starts", m.config.dialsAtLaunch) { m.setConnectAtLaunch($0) }
+                toggle("Connect out automatically when Glide starts", m.config.dialsAtLaunch) { m.setConnectAtLaunch($0) }
                     .disabled(m.config.connect == nil)
                 HStack {
                     if m.status.dialTarget != nil {
@@ -795,18 +795,18 @@ struct SettingsView: View {
                     Spacer()
                 }
             } header: {
-                Text("Reverse connect: connect out to the PC")
+                Text("Reverse connect: this Mac connects out")
             } footer: {
-                note("Only needed when the network lets this Mac reach the PC but not the other way round. Glide retries every few seconds until the PC answers. Turn the automatic connection off if you'd rather connect only when you ask.")
+                note("Only needed when the network lets this Mac reach the other computer but not the other way round. Glide retries every few seconds until it answers. Turn the automatic connection off if you'd rather connect only when you ask.")
             }
             Section {
-                toggle("Accept connections from the PC", m.config.listen != false || m.config.connect == nil) { m.setListen($0) }
+                toggle("Accept connections", m.config.listen != false || m.config.connect == nil) { m.setListen($0) }
                     .disabled(m.config.connect == nil)
                 LabeledContent("Port", value: "\(m.status.listenPort.map(String.init) ?? "7420")")
             } header: {
                 Text("Listen")
             } footer: {
-                note("Turning this off needs a PC address above: then nothing on this Mac accepts connections, and only this Mac connects. Takes effect when Glide restarts. The port is set with glide-host --port; the viewer must use the same one.")
+                note("Turning this off needs an address above: then nothing on this Mac accepts connections, and only this Mac connects. Takes effect when Glide restarts. The port is set with glide-host --port; the viewer must use the same one.")
             }
             if m.status.managed?.lanAllowed != false { tailscaleSection }
     }

@@ -936,14 +936,73 @@ fn read_host_record(opener: &mut Opener, mut reader: impl Read, buf: &mut Vec<u8
     HostMsg::decode_slice(buf).map_err(|e| ConnectError::Protocol(format!("bad host message: {e}")))
 }
 
-/// Resolve `addr` (default port 7420) and open a TCP connection within `timeout`, before any
-/// handshake. Both mode uses a short timeout so it can turn to its listener quickly when the
+/// The port each system's host listens on, in the order in which an answer counts when an address
+/// has none (`tcp_connect`): Windows, Linux, Mac. 7420 comes last because a Windows or Linux
+/// computer's viewer can listen there too, for a Mac that connects to it.
+pub const HOST_PORTS: [u16; 3] = [7421, 7422, crate::protocol::DEFAULT_PORT];
+/// How long an answer waits for one that comes before it in `HOST_PORTS`.
+const PORT_GRACE: Duration = Duration::from_millis(300);
+
+/// Is there a port in `addr`? (`parse_addr` adds one otherwise.)
+pub fn has_port(addr: &str) -> bool {
+    parse_addr(addr) == addr
+}
+
+/// Resolve `addr` and open a TCP connection within `timeout`, before any
+/// handshake. Without a port, the ports of all three systems are tried at once (`HOST_PORTS`). Both mode uses a short timeout so it can turn to its listener quickly when the
 /// network blocks PC → Mac, and tells "can't reach the Mac" (Resolve / Io here) apart from
 /// handshake errors.
 pub fn tcp_connect(addr: &str, timeout: Duration) -> Result<TcpStream, ConnectError> {
-    let addr = parse_addr(addr);
     let start = Instant::now();
-    let addresses = resolve_within(&addr, timeout)?;
+    let addresses = resolve_within(&parse_addr(addr), timeout).map_err(|e| match e {
+        ConnectError::Resolve(_) => ConnectError::Resolve(addr.to_string()),
+        e => e,
+    })?;
+    let left = timeout.saturating_sub(start.elapsed());
+    if has_port(addr) {
+        connect_any(addresses, left)
+    } else {
+        connect_ports(&addresses, &HOST_PORTS, left)
+    }
+}
+
+/// Connects to every one of `ports` at once. The first in their order that answers counts, if it does
+/// so within `PORT_GRACE` of the first answer; the others are closed before anything is sent.
+fn connect_ports(addresses: &[std::net::SocketAddr], ports: &[u16], timeout: Duration) -> Result<TcpStream, ConnectError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (i, port) in ports.iter().enumerate() {
+        let (tx, port) = (tx.clone(), *port);
+        let to: Vec<_> = addresses.iter().map(|a| std::net::SocketAddr::new(a.ip(), port)).collect();
+        thread::Builder::new().name("glide-port".into()).spawn(move || {
+            let _ = tx.send((i, connect_any(to, timeout)));
+        }).map_err(ConnectError::Io)?;
+    }
+    drop(tx);
+    let mut waiting: Vec<usize> = (0..ports.len()).collect();
+    let mut best: Option<(usize, TcpStream)> = None;
+    let mut error: Option<std::io::Error> = None;
+    let mut until = Instant::now() + timeout + PORT_GRACE;
+    while let Ok((i, r)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        waiting.retain(|w| *w != i);
+        match r {
+            Ok(s) if best.as_ref().is_none_or(|(b, _)| i < *b) => {
+                until = until.min(Instant::now() + PORT_GRACE);
+                best = Some((i, s));
+            }
+            Ok(_) => {}
+            // "Refused" says more than silence: the computer is there.
+            Err(ConnectError::Io(e)) if error.is_none() || e.kind() == std::io::ErrorKind::ConnectionRefused => error = Some(e),
+            Err(_) => {}
+        }
+        if best.as_ref().is_some_and(|(b, _)| waiting.iter().all(|w| w > b)) {
+            break;
+        }
+    }
+    best.map(|(_, s)| s).ok_or_else(|| ConnectError::Io(error.unwrap_or_else(|| std::io::ErrorKind::TimedOut.into())))
+}
+
+fn connect_any(addresses: Vec<std::net::SocketAddr>, timeout: Duration) -> Result<TcpStream, ConnectError> {
+    let start = Instant::now();
     let prefer_v6 = addresses[0].is_ipv6();
     let (primary, secondary): (Vec<_>, Vec<_>) = addresses.into_iter().partition(|a| a.is_ipv6() == prefer_v6);
     let mut primary = primary.into_iter();
@@ -1998,6 +2057,35 @@ pub(crate) mod tests {
         assert_eq!(parse_addr("mac.local"), "mac.local:7420");
         assert_eq!(parse_addr("[::1]:9"), "[::1]:9");
         assert_eq!(parse_addr("::1"), "[::1]:7420");
+        for (addr, typed) in [("mac.local", false), ("::1", false), ("[::1]", false), ("10.0.0.5:7420", true), ("[::1]:9", true)] {
+            assert_eq!(has_port(addr), typed, "{addr}");
+        }
+    }
+
+    /// An address without a port: all systems' ports at once, and the first in their order counts.
+    #[test]
+    fn an_address_without_a_port_is_looked_for_on_every_systems_port() {
+        let here = |p| std::net::SocketAddr::from(([127, 0, 0, 1], p));
+        let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+        let closed = || port(&listen());
+        // Windows tries a refused port for two seconds before it says so.
+        let find = |ports: &[u16]| connect_ports(&[here(0)], ports, Duration::from_secs(10)).map(|s| s.peer_addr().unwrap().port());
+        let (a, b) = (listen(), listen());
+        for i in 0..3 {
+            let mut ports = [closed(), closed(), closed()];
+            ports[i] = port(&a);
+            assert_eq!(find(&ports).unwrap(), port(&a), "the only one that answers, {i}");
+        }
+        for _ in 0..if cfg!(windows) { 5 } else { 20 } {
+            assert_eq!(find(&[closed(), port(&a), port(&b)]).unwrap(), port(&a));
+            assert_eq!(find(&[port(&b), closed(), port(&a)]).unwrap(), port(&b));
+        }
+        let refused = find(&[closed(), closed(), closed()]);
+        assert!(matches!(&refused, Err(ConnectError::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused), "{refused:?}");
+        assert_eq!(HOST_PORTS.len(), 3);
+        assert_eq!(HOST_PORTS[2], crate::protocol::DEFAULT_PORT, "a viewer can listen there too: it comes last");
+        assert!(HOST_PORTS.contains(&crate::host::DEFAULT_PORT));
     }
 
     /// In-memory "link": records which kind of record was written and how many bulk bytes had

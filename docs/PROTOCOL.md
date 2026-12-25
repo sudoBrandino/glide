@@ -17,6 +17,9 @@ of §2 as "legacy, removed".
   collide with a Windows viewer on the same PC; [WINDOWS_HOST.md](WINDOWS_HOST.md); the Linux host
   listens on **7422**, so the two systems of a dual-boot PC keep separate pins, §2.3;
   [design/LINUX.md](design/LINUX.md)). Both sides set `TCP_NODELAY`.
+  A viewer given an address without a port, of a computer it has no pin for, tries the three at the same
+  time and takes the first that answers in the order 7421, 7422, 7420. The computer it then pairs with is
+  dialed on that port only (§2.3).
 - `‖` = concatenation. `SHA-256` as in FIPS 180-4.
 
 ## 0. Connection direction

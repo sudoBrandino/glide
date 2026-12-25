@@ -68,11 +68,11 @@ pub(super) fn write_shortcut_with_args(lnk: PathBuf, target: PathBuf, args: Stri
             let _ = link.SetWorkingDirectory(PCWSTR(wide(&dir.to_string_lossy()).as_ptr()));
         }
         let description = if target.ends_with("glide-host.exe") {
-            w!("Glide Host: control this PC from a Mac")
+            w!("Glide Host: control this PC from another computer")
         } else if target.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Glide.exe")) {
-            w!("Glide: control your Mac, and let your Mac control this PC")
+            w!("Glide: use any of your computers from here, and this PC from them")
         } else {
-            w!("Glide viewer: control your Mac")
+            w!("Glide viewer: control another computer")
         };
         let _ = link.SetDescription(description);
         if let Some(dir) = lnk.parent() {

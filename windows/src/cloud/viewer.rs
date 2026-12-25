@@ -642,7 +642,11 @@ pub fn host_rows(hosts: &[HostEntry], org: &str, filter: &str, now: SystemTime) 
             crate::connections::Row {
                 id: format!("{ROW_PREFIX}{}", h.id),
                 name: h.name.clone(),
-                address: if h.platform == "macos" { "Mac · Glide Cloud".into() } else { "PC · Glide Cloud".into() },
+                address: match h.platform.as_str() {
+                    "macos" => "Mac · Glide Cloud".into(),
+                    "linux" => "Linux · Glide Cloud".into(),
+                    _ => "PC · Glide Cloud".into(),
+                },
                 group: format!("Organization: {org}"),
                 status,
                 paired: false,
@@ -652,6 +656,7 @@ pub fn host_rows(hosts: &[HostEntry], org: &str, filter: &str, now: SystemTime) 
                 supported: h.online,
                 online: Some(h.online),
                 wakes: false,
+                system: None,
             }
         })
         .collect()

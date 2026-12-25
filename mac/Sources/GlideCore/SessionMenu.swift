@@ -311,7 +311,11 @@ public enum SessionMenu {
             let relative = s.relativeMouse.map {
                 SessionMenuItem.command(.toggleRelativeMouse, "Relative Mouse (Games, 3D)", checked: $0, enabled: s.streaming && s.inputReachesScreen)
             }
-            return [relative, .command(.toggleModifierMapping, "Map Mac Modifier Keys to PC Keys", checked: s.mapsModifiers)].compactMap { $0 }
+            // Another Mac's modifier keys are the same.
+            let mapping = s.hostType == .mac ? nil
+                : SessionMenuItem.command(.toggleModifierMapping, "Map Mac Modifier Keys to PC Keys", checked: s.mapsModifiers)
+            let items = [relative, mapping].compactMap { $0 }
+            return items.isEmpty ? nil : items
         }
     }
 }

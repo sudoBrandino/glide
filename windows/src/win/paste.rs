@@ -517,7 +517,7 @@ impl Placer {
 
 fn run(paste: &Paste, event: &Event, quit: &AtomicBool) {
     if let Err(e) = unsafe { OleInitialize(None) } {
-        paste.end().log(format_args!("OleInitialize failed: {e}; files copied on the Mac can't be pasted in Explorer"));
+        paste.end().log(format_args!("OleInitialize failed: {e}; files copied on the other computer can't be pasted in Explorer"));
         return;
     }
     // Opens the clipboard to take our files off it: then the owner is a window of this thread.

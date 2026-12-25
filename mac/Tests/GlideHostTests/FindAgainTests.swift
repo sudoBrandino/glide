@@ -48,6 +48,41 @@ import Testing
         #expect(FindAgain.candidates([ts, name], target: name, pin: pin, skipBefore: false).all == [ts, name])
     }
 
+    @Test func aPairedComputersPortIsKnown() throws {
+        let open = try #require(ViewerTarget.parse("192.168.1.20")), ts = ViewerTarget(host: "100.100.1.2", assumedPort: 7421)
+        var c = ViewerConfig()
+        c.pin(open, key: key, name: "Desk", at: Date(timeIntervalSince1970: 0), port: 7422)
+        c.rememberPlace(open, key: key, hostName: "Desk", dns: nil, peer: "192.168.1.35")
+        let pin = try #require(try JSONDecoder().decode(ViewerConfig.self, from: JSONEncoder().encode(c)).pinnedHosts["192.168.1.20:7421"])
+        #expect(pin.port == 7422 && pin.foundAt == "192.168.1.35:7422")
+        let all = FindAgain.candidates([ts, open], target: open, pin: pin, skipBefore: false).all
+        #expect(all.map(\.display) == ["100.100.1.2:7422", "192.168.1.35:7422", "192.168.1.20:7422", "desk.local:7422"] && all.allSatisfy(\.portGiven))
+        // A typed port stays; without a pin the port stays open; a pin without one means what it always did.
+        #expect(FindAgain.candidates([], target: target, pin: pin, skipBefore: true).all.first?.port == 7421)
+        #expect(FindAgain.candidates([ts, open], target: open, pin: nil, skipBefore: false).all.map(\.portGiven) == [false, false])
+        let old = PinnedHostEntry(key: key.hex, name: "Desk", paired: "")
+        #expect(FindAgain.candidates([], target: open, pin: old, skipBefore: false).all.map(\.display) == ["192.168.1.20:7421"])
+        let name = try #require(ViewerTarget.parse("desk.lan"))
+        #expect(FindAgain.candidates([name], target: name, pin: pin, skipBefore: false).all.map(\.display) == ["desk.lan:7422"])
+    }
+
+    @Test func theFirstPortInOrderCounts() {
+        #expect(PortRace.ports == [7421, 7422, 7420])
+        func race(_ heard: [(UInt16, Bool)]) -> [PortRace.Result] {
+            var r = PortRace()
+            return heard.map { r.heard($0.0, answers: $0.1) }
+        }
+        #expect(race([(7421, true)]) == [.found(7421)])
+        #expect(race([(7420, true), (7422, false), (7421, false)]) == [.wait, .wait, .found(7420)])
+        #expect(race([(7420, true), (7422, true), (7421, false)]) == [.wait, .wait, .found(7422)])
+        #expect(race([(7420, true), (7421, true)]) == [.wait, .found(7421)])
+        #expect(race([(7422, false), (7421, false), (7420, false)]) == [.wait, .wait, .nobody])
+        var r = PortRace()
+        #expect(r.settled == .nobody)
+        _ = r.heard(7420, answers: true)
+        #expect(r.settled == .found(7420), "the others stay silent: a firewall")
+    }
+
     @Test func whereItIsFoundIsKeptWithItsPin() throws {
         var c = ViewerConfig()
         c.pin(target, key: key, name: "Studio", at: Date(timeIntervalSince1970: 0))

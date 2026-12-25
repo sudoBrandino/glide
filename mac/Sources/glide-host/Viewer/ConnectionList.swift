@@ -3,7 +3,7 @@ import GlideCore
 import Network
 import SwiftUI
 
-/// A discovered PC may already have a saved name and pairing. Combine only identical
+/// A discovered computer may already have a saved name and pairing. Combine only identical
 /// pin keys, keeping the saved row's actions and any matching discovery search terms.
 struct PickerContents {
     let saved: [ConnectionRow]
@@ -25,7 +25,7 @@ struct PickerContents {
         var ids = Set(matches.map(\.id))
         var online: [String: Bool] = [:]
         var peers: [TailscaleNode] = []
-        for peer in status.rankedPeers(os: .windows) {
+        for peer in status.computers() {
             let key = peer.hostTarget(magicDNSEnabled: status.magicDNSEnabled)?.pinKey
             if let key, let savedIDs = idsByKey[key] {
                 for id in savedIDs { online[id] = (online[id] == true) || peer.online }
@@ -56,7 +56,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private enum Item {
         case header(String)
         case row(ConnectionRow)
-        /// Tailscale peer discovered on the local tailnet (Windows hosts).
+        /// Tailscale peer discovered on the local tailnet (it may not run Glide).
         case tailscale(TailscaleNode)
         /// Glide Cloud (ENTERPRISE.md): a host the signed-in user may reach.
         case cloud(CloudHost)
@@ -77,6 +77,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     /// What the selected computer needs (or the Test Connection result), beside Connect.
     private let setupHint = NSTextField(wrappingLabelWithString: "")
     private var testConnection: NWConnection?
+    private var testFinder: PortFinder?
     var preferTailscale: (ViewerConfig) -> Bool = { $0.preferTailscale }
     private let connectButton = NSButton(title: "Connect", target: nil, action: nil)
     private let addButton = NSButton(title: "Add Computer…", target: nil, action: nil)
@@ -426,7 +427,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         let noComputers = filter.isEmpty && config.connections.isEmpty && !ManagedViewer.shared.isManaged && tsCount == 0
         if noComputers {
             showEmpty("display.2", "No computers yet",
-                      "Add a computer running Glide by its name or address. With Tailscale on, your tailnet's PCs appear here too.", add: true)
+                      "Add a computer running Glide by its name or address. With Tailscale on, the computers of your tailnet appear here too.", add: true)
         } else if !filter.isEmpty, items.isEmpty {
             showEmpty("magnifyingglass", "No matches", "No computer matches “\(search.stringValue)”.", add: false)
         } else {
@@ -545,6 +546,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private func cancelTest() {
         testConnection?.cancel()
         testConnection = nil
+        testFinder?.cancel()
+        testFinder = nil
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -553,16 +556,18 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     @objc private func testClicked(_ sender: Any?) {
-        guard let target = testTarget, testConnection == nil else { return }
+        guard let target = testTarget, testConnection == nil, testFinder == nil else { return }
         let candidates = Tailscale.resolveDial(target: target, status: tailscaleStatus,
             preferTailscale: selectedTailscale != nil || preferTailscale(config)).candidates
-        test(candidates[...])
+        let pin = config.pinnedHosts[target.pinKey]
+        test(candidates.map { pin == nil ? $0 : $0.dialed(pin?.port) }[...])
     }
 
     /// Only contact the selected computer on request. No handshake, pin changes or input.
     private func test(_ candidates: ArraySlice<ViewerTarget>) {
         guard let target = candidates.first, let port = NWEndpoint.Port(rawValue: target.port),
               testTarget != nil, window.isVisible else { return }
+        guard target.portGiven else { return findPort(target, then: candidates.dropFirst()) }
         let connection = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: .tcp)
         testConnection = connection
         setupHint.stringValue = "Testing \(target.display)…"
@@ -588,6 +593,28 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         }
         connection.start(queue: .main)
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { finish(false) }
+    }
+
+    /// The same for an address without a port.
+    private func findPort(_ target: ViewerTarget, then rest: ArraySlice<ViewerTarget>) {
+        setupHint.stringValue = "Testing \(target.typed)…"
+        let give = DispatchWorkItem { [weak self] in self?.portTested(target, nil, then: rest) }
+        testFinder = PortFinder(host: target.host, queue: .main) { [weak self] found in
+            give.cancel()
+            found?.0.cancel()
+            self?.portTested(target, found?.1, then: rest)
+        }
+        let finder = testFinder
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in if finder === self?.testFinder { give.perform() } }
+    }
+
+    private func portTested(_ target: ViewerTarget, _ port: UInt16?, then rest: ArraySlice<ViewerTarget>) {
+        cancelTest()
+        guard testTarget != nil, window.isVisible else { return }
+        if port == nil, !rest.isEmpty { return test(rest) }
+        setupHint.stringValue = port.map { "TCP port \($0) answered on \(target.host). Choose Connect to verify that it is the right computer." }
+            ?? "No response. " + ViewerStatusText.portHint(ViewerTarget.standardPort(selectedKind), type: selectedKind)
+        setupHint.toolTip = setupHint.stringValue
     }
 
     // MARK: Table
@@ -708,7 +735,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             if let symbol { item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
         }
         let lanBlocked = ManagedViewer.shared.lanBlockedReason != nil
-        let canTest = testTarget != nil && testConnection == nil
+        let canTest = testTarget != nil && testConnection == nil && testFinder == nil
         // Only where there is something to forget. It must work without a connection: after the PC's side is gone.
         func addForget() {
             guard let t = selectedTarget, SecureStore.isSetUp(pcKey: config.pinnedKey(for: t), address: t.pinKey) else { return }
@@ -869,8 +896,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private func openEditor(title: String, saveTitle: String, draft: ConnectionDraft, editing: SavedConnection?) {
         guard editor == nil, window.attachedSheet == nil else { return }
         if !window.isVisible { show() }
-        let e = ConnectionEditor(title: title, saveTitle: saveTitle, draft: draft, groups: config.connectionGroups,
-                                 defaultPort: ViewerTarget.standardPort(platform: editing?.platform))
+        let e = ConnectionEditor(title: title, saveTitle: saveTitle, draft: draft, groups: config.connectionGroups)
         e.onSave = { [weak self] d in
             guard let self else { return nil }
             var failure: ConnectionDraftError?
@@ -1061,7 +1087,7 @@ final class ConnectionEditor: NSObject {
     var onSave: ((ConnectionDraft) -> ConnectionDraftError?)?
     var onClose: (() -> Void)?
 
-    init(title: String, saveTitle: String, draft: ConnectionDraft, groups: [String], defaultPort: UInt16) {
+    init(title: String, saveTitle: String, draft: ConnectionDraft, groups: [String]) {
         panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 250), styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = title
         super.init()
@@ -1071,7 +1097,7 @@ final class ConnectionEditor: NSObject {
         address.stringValue = draft.address
         address.placeholderString = "e.g. 192.168.1.20 or gaming-pc.local"
         port.stringValue = draft.port
-        port.placeholderString = "\(defaultPort)"
+        port.placeholderString = "Auto"
         group.stringValue = draft.group
         group.placeholderString = "e.g. Home (optional)"
         group.addItems(withObjectValues: groups)
@@ -1088,7 +1114,7 @@ final class ConnectionEditor: NSObject {
             l.alignment = .right
             return l
         }
-        let portHint = NSTextField(labelWithString: "Blank = \(defaultPort)")
+        let portHint = NSTextField(labelWithString: "Blank = found when connecting")
         portHint.textColor = .secondaryLabelColor
         portHint.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
         let portRow = NSStackView(views: [port, portHint])
@@ -1251,7 +1277,8 @@ struct ComputerRowLook: Equatable {
         var subtitle = addr.isEmpty ? "No address" : addr
         if let ip = p.ipv4, !addr.isEmpty, ip != addr { subtitle += " (\(ip))" }
         subtitle += " · Tailscale"
-        var look = ComputerRowLook(symbol: "pc", kind: "Windows PC on Tailscale", title: p.displayName, subtitle: subtitle,
+        let (symbol, kind) = Self.icon(p.os.hostType)
+        var look = ComputerRowLook(symbol: symbol, kind: "\(kind) on Tailscale", title: p.displayName, subtitle: subtitle,
                                    badge: "Not paired yet", badgeSymbol: "lock.open", badgeTone: .muted,
                                    detail: "Offline", detailTone: .muted, dimmed: !p.online)
         if let why = lanBlocked {

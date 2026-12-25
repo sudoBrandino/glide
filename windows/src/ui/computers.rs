@@ -724,7 +724,8 @@ impl Computers {
         if r.favorite {
             icons::star(p, pos2(name.right() + 12.0, center - 10.5), 14.0, star(&c));
         }
-        w::text_in(p, pos2(left, center + 11.0), Align2::LEFT_CENTER, &r.address, Type::Body, c.muted, name_right - left);
+        let line = r.system.map(|s| format!("{} · {s}", r.address)).unwrap_or_else(|| r.address.clone());
+        w::text_in(p, pos2(left, center + 11.0), Align2::LEFT_CENTER, &line, Type::Body, c.muted, name_right - left);
         if ring {
             ui.painter().rect_stroke(at.shrink(3.0), 9.0, Stroke::new(2.0, if c.contrast { c.text } else { c.accent_hover }), StrokeKind::Inside);
         }
@@ -744,7 +745,7 @@ impl Computers {
         }
         if !r.paired {
             return Some(if self.facts.pairing_allowed {
-                ("On the other computer, start pairing in Glide (Pair New Viewer on a Mac). Then choose Pair here and compare the codes.".into(), false)
+                ("On the other computer, allow pairing in Glide. Then choose Pair here and compare the codes.".into(), false)
             } else {
                 ("Your organization has turned off local pairing.".into(), true)
             });
@@ -906,7 +907,7 @@ impl Computers {
             label(ui, y, "Name");
             y += 24.0;
             let bad = wrong(f, Field::Name);
-            let hint = if f.draft.address.trim().is_empty() { "Studio Mac" } else { f.draft.address.trim() }.to_string();
+            let hint = if f.draft.address.trim().is_empty() { "Studio computer" } else { f.draft.address.trim() }.to_string();
             let at = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), H_CONTROL));
             let name = TextField { value: &mut f.draft.name, hint: &hint, name: "Name", limit: MAX_NAME, icon: None, error: bad.is_some(), trailing: 0.0 }.show(ui, me.with("name"), at);
             y += H_CONTROL;
@@ -1139,7 +1140,7 @@ mod tests {
     use crate::ui::theme::{Contrast, DARK, LIGHT};
 
     fn row(id: &str, name: &str, address: &str) -> Row {
-        Row { id: id.into(), name: name.into(), address: address.into(), group: String::new(), status: "Paired".into(), paired: true, last_used: "2 hours ago".into(), active: false, favorite: false, supported: true, online: None, wakes: false }
+        Row { id: id.into(), name: name.into(), address: address.into(), group: String::new(), status: "Paired".into(), paired: true, last_used: "2 hours ago".into(), active: false, favorite: false, supported: true, online: None, wakes: false, system: None }
     }
 
     fn rows() -> Vec<Row> {
@@ -1160,12 +1161,12 @@ mod tests {
     fn everyday() -> Vec<Row> {
         let ts = crate::tailscale::TS_ROW_PREFIX;
         vec![
-            Row { favorite: true, active: true, online: Some(true), last_used: "Just now".into(), ..row("a", "Studio Mac", "studio.example.ts.net") },
-            Row { online: Some(true), last_used: "Yesterday".into(), ..row("b", "MacBook Pro", "192.168.1.20") },
-            Row { online: Some(false), last_used: "3 days ago".into(), ..row("c", "Render Mac mini", "render-01.example.ts.net") },
-            Row { group: "Office".into(), online: Some(true), last_used: "2 hours ago".into(), ..row("d", "Front desk", "10.0.4.18") },
+            Row { favorite: true, active: true, online: Some(true), last_used: "Just now".into(), system: Some("Mac"), ..row("a", "Studio", "studio.example.ts.net") },
+            Row { online: Some(true), last_used: "Yesterday".into(), system: Some("Windows"), ..row("b", "Workstation", "192.168.1.31") },
+            Row { online: Some(false), last_used: "3 days ago".into(), system: Some("Mac"), ..row("c", "MacBook Pro", "192.168.1.45") },
+            Row { group: "Office".into(), online: Some(true), last_used: "2 hours ago".into(), system: Some("Linux"), ..row("d", "Front desk", "10.0.4.18") },
             Row { group: "Office".into(), paired: false, status: "Not paired".into(), last_used: "Never".into(), ..row("e", "Meeting room", "10.0.4.21") },
-            Row { group: "Tailscale".into(), online: Some(true), paired: false, status: "Online on Tailscale".into(), ..row(&format!("{ts}g"), "Edit bay", "edit-bay.example.ts.net") },
+            Row { group: "Tailscale".into(), online: Some(true), paired: false, status: "Online on Tailscale".into(), system: Some("Windows"), ..row(&format!("{ts}g"), "Edit bay", "edit-bay.example.ts.net") },
         ]
     }
 

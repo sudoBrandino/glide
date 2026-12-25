@@ -103,6 +103,10 @@ final class ViewerSession: NSObject, KeySink {
     private var savedFailure: (() -> Void)?
     /// Which of them this attempt is on.
     private var candidateIndex = 0
+    /// Looks for the port of an address without one.
+    private var portFinder: PortFinder?
+    /// The port of the computer that this attempt is connected to. nil: not at an address.
+    private var dialedPort: UInt16?
     /// An address tried before `target` failed before authenticating: not tried again in this session.
     private var skipSubstitutes = false
     let connectionID: String?
@@ -112,6 +116,8 @@ final class ViewerSession: NSObject, KeySink {
     private var forcePair: Bool
     /// The host answered AuthResult 1 (it forgot us): pair again, still requiring the pinned key.
     private var repair = false
+    /// The setting. Whether it applies depends on the other computer (`MacKeymap.remaps`).
+    private var wantsRemap: Bool
     private let wantFullscreen: Bool
     /// Called once the last window is closed.
     var onEnd: (() -> Void)?
@@ -322,7 +328,8 @@ final class ViewerSession: NSObject, KeySink {
         pads = SessionPads(on: settings.controllers)
         knownType = kind
         guessedType = SessionMenuState.guessedType(platform: platform, port: target.port, known: kind)
-        keys = KeyCapture(remap: remap)
+        wantsRemap = remap
+        keys = KeyCapture(remap: MacKeymap.remaps(wanted: remap, host: guessedType))
 
         panes = ViewerPanes(on: cloud == nil && settings.allDisplays[target.pinKey] == true)
         main = SessionWindow(pane: .main, title: label, barPinned: settings.pinConnectionBar)
@@ -485,7 +492,7 @@ final class ViewerSession: NSObject, KeySink {
         if onShowFiles == nil { s.files?.shows = false }
         s.power = phase == .streaming ? power.menu : nil
         s.barPinned = w.bar.pinned
-        s.mapsModifiers = keys.remap
+        s.mapsModifiers = wantsRemap
         s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
         s.resolution = resolution
         s.frameRate = frameRate
@@ -1108,7 +1115,7 @@ final class ViewerSession: NSObject, KeySink {
             awayTry = nil
             drop("trying the way through \(t.link.name)")
             phase = .connecting
-            (dialCandidates, candidateIndex, savedIndex, savedFailure) = ([], 0, 0, nil)
+            (dialCandidates, candidateIndex, savedIndex, savedFailure, dialedPort) = ([], 0, 0, nil, nil)
             showBusy(SessionCardText.connecting(label), detail: "from anywhere")
             let gen = generation
             carrier = c
@@ -1218,14 +1225,22 @@ final class ViewerSession: NSObject, KeySink {
     private func connectCandidate(index: Int, gen: Int) {
         guard gen == generation, phase == .connecting, index < dialCandidates.count else { return }
         candidateIndex = index
+        portFinder?.cancel()
+        portFinder = nil
+        dialedPort = nil
         let cand = dialCandidates[index]
         let viaTS = Tailscale.isTailscaleAddress(cand.host) && cand.host.lowercased() != target.host.lowercased()
         if let w = waitingText { showBusy(w.title, detail: w.detail) } else {
             showBusy(SessionCardText.connecting(label), detail: index > savedIndex ? "Looking for it as \(cand.host)" : viaTS ? "via Tailscale (\(cand.host))" : "")
         }
         guard let port = NWEndpoint.Port(rawValue: cand.port) else { stop(message: "Bad port \(cand.port)"); return }
-        let conn = NWConnection(host: NWEndpoint.Host(cand.host), port: port, using: SecureChannel.tcpParameters())
-        attach(conn, gen: gen)
+        let conn = cand.portGiven ? NWConnection(host: NWEndpoint.Host(cand.host), port: port, using: SecureChannel.tcpParameters()) : nil
+        if let conn {
+            dialedPort = cand.port
+            attach(conn, gen: gen)
+        } else {
+            channel = nil
+        }
         let ch = channel
         let label = self.label
         let hasFallback = index < savedIndex
@@ -1246,12 +1261,12 @@ final class ViewerSession: NSObject, KeySink {
             } else {
                 let report = { [weak self] in
                     guard let self else { return }
-                    self.failed(self.generation, msg + "\n" + ViewerStatusText.portHint(cand.port, type: self.adviceType), retryAfter: nil)
+                    self.failed(self.generation, msg + "\n" + ViewerStatusText.portHint(self.portForAdvice(cand), type: self.adviceType), retryAfter: nil)
                 }
                 if !self.lookElsewhere(gen, msg, orElse: report) { report() }
             }
         }
-        conn.stateUpdateHandler = { [weak self] st in
+        conn?.stateUpdateHandler = { [weak self] st in
             switch st {
             case .ready:
                 DispatchQueue.main.async { if isCurrent() { self?.connected(gen) } }
@@ -1271,8 +1286,22 @@ final class ViewerSession: NSObject, KeySink {
         } else {
             arm(gen, seconds: 10, what: "connecting")
         }
-        conn.start(queue: net)
+        if let conn { return conn.start(queue: net) }
+        portFinder = PortFinder(host: cand.host, queue: net) { [weak self] found in
+            guard let self, isCurrent() else { found?.0.cancel(); return }
+            self.portFinder = nil
+            guard let (conn, port) = found else { return fallbackOrFail("Can't reach \(label)", false) }
+            viewerLog("\(cand.typed) answers on port \(port)")
+            self.dialedPort = port
+            self.attach(conn, gen: gen)
+            conn.stateUpdateHandler = { [weak self] st in
+                if case .failed = st { DispatchQueue.main.async { self?.closed(gen, nil) } }
+            }
+            self.connected(gen)
+        }
     }
+
+    private func portForAdvice(_ t: ViewerTarget) -> UInt16 { t.portGiven ? t.port : ViewerTarget.standardPort(adviceType) }
 
     /// A managed session: ask Glide Cloud (waiting for the host's approval), then the relay; the
     /// loopback connection it hands over is used like a dialed one (§6.6).
@@ -1352,7 +1381,7 @@ final class ViewerSession: NSObject, KeySink {
             switch self.phase {
             case .connecting, .handshaking, .pairing, .authenticating:
                 if self.fallBackFromSubstitute(gen, "Timed out \(what)") { return }
-                let hint = self.phase == .connecting && self.cloud == nil && self.carrier == nil ? "\n" + ViewerStatusText.portHint(self.target.port, type: self.adviceType) : ""
+                let hint = self.phase == .connecting && self.cloud == nil && self.carrier == nil ? "\n" + ViewerStatusText.portHint(self.portForAdvice(self.target), type: self.adviceType) : ""
                 self.failed(gen, "Timed out \(what) (\(self.label))" + hint, retryAfter: nil)
             default: break
             }
@@ -1600,8 +1629,8 @@ final class ViewerSession: NSObject, KeySink {
             guard phase == .authenticating || phase == .pairing else { return }
             dismissPairingAlert()
             if code == .ok, phase == .pairing, pairConfirmed, let vc = pendingPair {
-                let t = target, key = vc.hostKey
-                if let error = ViewerStore.update({ $0.pin(t, key: key, name: "", at: Date()) }) {
+                let t = target, key = vc.hostKey, port = dialedPort
+                if let error = ViewerStore.update({ $0.pin(t, key: key, name: "", at: Date(), port: port) }) {
                     stop(message: "The host accepted pairing, but Glide could not save its key: \(error.localizedDescription)")
                     return
                 }
@@ -1730,6 +1759,7 @@ final class ViewerSession: NSObject, KeySink {
         case let .hostType(t):
             guard phase == .streaming else { return }
             hostSaysType = t
+            setRemap(wantsRemap)
             if cloud == nil {
                 let to = target, id = connectionID
                 ViewerStore.update { $0.markSystem(t, id: id, target: to) }
@@ -2416,6 +2446,8 @@ final class ViewerSession: NSObject, KeySink {
         retryWork = nil
         deadlineWork?.cancel()
         deadlineWork = nil
+        portFinder?.cancel()
+        portFinder = nil
         pingTimer?.invalidate()
         pingTimer = nil
         show(silence: nil)
@@ -2495,9 +2527,11 @@ final class ViewerSession: NSObject, KeySink {
     /// Settings changed the modifier remap: applies from the next key. Held keys are released
     /// first, so a modifier pressed under the old mapping doesn't stay down on the PC.
     func setRemap(_ on: Bool) {
-        guard keys.remap != on else { return }
+        wantsRemap = on
+        let now = MacKeymap.remaps(wanted: on, host: hostType)
+        guard keys.remap != now else { return }
         releaseAll()
-        keys.remap = on
+        keys.remap = now
     }
 
     /// ⌃⌥⇧K / Connection → Release Keyboard: stop (or resume) sending keys to the PC. Held

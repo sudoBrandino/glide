@@ -9,6 +9,12 @@ public struct ViewerTarget: Equatable, Hashable, Sendable {
     /// Host name or address, without brackets.
     public var host: String
     public var port: UInt16
+    /// Was there a port in the address? One without is looked for on every system's port (`PortRace`), and
+    /// its `port` is only part of the pin's key. Two targets are equal without this.
+    public var portGiven = true
+
+    public static func == (a: ViewerTarget, b: ViewerTarget) -> Bool { a.host == b.host && a.port == b.port }
+    public func hash(into h: inout Hasher) { h.combine(host); h.combine(port) }
 
     /// The Windows host's default port (docs/WINDOWS_HOST.md "Ports").
     public static let defaultPort: UInt16 = 7421
@@ -24,6 +30,24 @@ public struct ViewerTarget: Equatable, Hashable, Sendable {
         platform?.lowercased() == "mac" ? macDefaultPort : defaultPort
     }
 
+    /// The port that a computer of this kind listens on.
+    public static func standardPort(_ type: HostType) -> UInt16 {
+        switch type {
+        case .mac: return macDefaultPort
+        case .linux: return linuxDefaultPort
+        case .windows, .unknown: return defaultPort
+        }
+    }
+
+    /// A target whose address has no port.
+    public init(host: String, assumedPort: UInt16) { self.host = host; port = assumedPort; portGiven = false }
+
+    /// Where to dial a paired computer: an address without a port gets the one it was found on.
+    public func dialed(_ found: UInt16?) -> ViewerTarget { portGiven ? self : ViewerTarget(host: host, port: found ?? port) }
+
+    /// The address as it was typed: without a port that wasn't.
+    public var typed: String { portGiven ? display : host.contains(":") ? "[\(host)]" : host }
+
     /// Parses `HOST`, `HOST:PORT`, `[V6]`, `[V6]:PORT` or a bare IPv6 address (several colons,
     /// no port; same rule as the Windows viewer's `net::parse_addr`). nil for an empty host or a
     /// bad port.
@@ -35,13 +59,13 @@ public struct ViewerTarget: Equatable, Hashable, Sendable {
             let host = String(s[s.index(after: s.startIndex) ..< close])
             guard !host.isEmpty else { return nil }
             let rest = s[s.index(after: close)...]
-            if rest.isEmpty { return ViewerTarget(host: host, port: defaultPort) }
+            if rest.isEmpty { return ViewerTarget(host: host, assumedPort: defaultPort) }
             guard rest.hasPrefix(":"), let p = UInt16(String(rest.dropFirst())), p != 0 else { return nil }
             return ViewerTarget(host: host, port: p)
         }
         let colons = s.filter { $0 == ":" }.count
-        if colons == 0 { return ViewerTarget(host: s, port: defaultPort) }
-        if colons > 1 { return ViewerTarget(host: s, port: defaultPort) }  // bare IPv6
+        if colons == 0 { return ViewerTarget(host: s, assumedPort: defaultPort) }
+        if colons > 1 { return ViewerTarget(host: s, assumedPort: defaultPort) }  // bare IPv6
         guard let i = s.firstIndex(of: ":") else { return nil }
         let host = String(s[..<i]), portText = String(s[s.index(after: i)...])
         guard !host.isEmpty, let p = UInt16(portText), p != 0 else { return nil }
@@ -60,7 +84,7 @@ public struct ViewerTarget: Equatable, Hashable, Sendable {
 public struct SavedConnection: Codable, Equatable, Sendable {
     public var id: String
     public var name: String
-    /// "windows" or "mac": decides the port of an address without one, and so the pin's key. "windows" is
+    /// "windows" or "mac": decides the pin's key of an address without a port. "windows" is
     /// also what a computer gets that was only typed in: `kind` says what it is.
     public var platform: String
     /// What the computer said it is, in its last session (PROTOCOL.md §3.8). nil: it never did.
@@ -152,10 +176,13 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
     public var networkNames: [String]?
     /// Where it was found the last time when the saved address wasn't its own: tried first.
     public var foundAt: String?
+    /// The port it answered on, for an address without one (`PortRace`). nil (paired before 1.0): the one in
+    /// the pin's key.
+    public var port: UInt16?
 
     public init(key: String, name: String, paired: String) { self.key = key; self.name = CloudText.deviceName(name); self.paired = paired }
 
-    enum CodingKeys: String, CodingKey { case key, name, paired, networkNames, foundAt, away }
+    enum CodingKeys: String, CodingKey { case key, name, paired, networkNames, foundAt, away, port }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -166,6 +193,7 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
         away = try c.decodeIfPresent(String.self, forKey: .away)
         networkNames = try c.decodeIfPresent([String].self, forKey: .networkNames)
         foundAt = try c.decodeIfPresent(String.self, forKey: .foundAt)
+        port = try c.decodeIfPresent(UInt16.self, forKey: .port)
     }
 
     public var keyData: Data? {
@@ -283,8 +311,11 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     /// The valid key pinned for `t`, if any.
     public func pinnedKey(for t: ViewerTarget) -> Data? { pinnedHosts[t.pinKey]?.keyData }
 
-    public mutating func pin(_ t: ViewerTarget, key: Data, name: String, at date: Date) {
-        pinnedHosts[t.pinKey] = PinnedHostEntry(key: key.hex, name: name, paired: ViewerConfig.timestamp(date))
+    /// `port`: the one that the computer answered on.
+    public mutating func pin(_ t: ViewerTarget, key: Data, name: String, at date: Date, port: UInt16? = nil) {
+        var p = PinnedHostEntry(key: key.hex, name: name, paired: ViewerConfig.timestamp(date))
+        p.port = port
+        pinnedHosts[t.pinKey] = p
     }
 
     /// Keeps what a host says about its network cards; none = forgets them. Only with its pin.
@@ -318,7 +349,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         let known = dns ?? p.networkNames?.first { !$0.hasSuffix(".local") }
         let names = FindAgain.names(hostName: hostName, dns: known)
         if !names.isEmpty { p.networkNames = names }
-        p.foundAt = FindAgain.foundAt(target: t, peer: peer, before: p.foundAt)
+        p.foundAt = FindAgain.foundAt(target: t.dialed(p.port), peer: peer, before: p.foundAt)
         if p != pinnedHosts[t.pinKey] { pinnedHosts[t.pinKey] = p }
     }
 

@@ -482,7 +482,7 @@ pub fn accept_admitted_within(
         let roaming = match admit(&allowed, ip, auth.pinned.is_some(), backoff, Instant::now()) {
             Admission::Admit => false,
             Admission::Roaming => {
-                eprintln!("{peer} is not in allowed_peers {allowed:?}, but a host key is pinned: admitting it to prove it is the paired Mac (new address?)");
+                eprintln!("{peer} is not in allowed_peers {allowed:?}, but a host key is pinned: admitting it to prove it is the paired computer (new address?)");
                 true
             }
             Admission::Refuse(r) => {
@@ -530,7 +530,7 @@ pub fn accept_admitted_within(
                     // Not the address pinned for the Mac and not its key: just some other host,
                     // not a reason for a "HOST KEY CHANGED" alarm.
                     ConnectError::HostKeyChanged { presented, .. } if roaming => ConnectError::Protocol(format!(
-                        "{ip} is not in allowed_peers and is not the paired Mac (key {})",
+                        "{ip} is not in allowed_peers and is not the paired computer (key {})",
                         crate::handshake::fingerprint(&presented)
                     )),
                     e => e,
@@ -1118,7 +1118,7 @@ mod accept_tests {
         // a different host from the new address: refused before msg3, no key-change alarm, 4 s
         let h = dial(addr, HostCfg::new(Identity::generate()));
         let r = accept_admitted(&l, &a, &hello(), &abort, &old, &mut b, Duration::from_secs(5));
-        assert!(matches!(r, Err(ConnectError::Protocol(ref s)) if s.contains("not the paired Mac")), "{:?}", r.as_ref().err());
+        assert!(matches!(r, Err(ConnectError::Protocol(ref s)) if s.contains("not the paired computer")), "{:?}", r.as_ref().err());
         assert!(matches!(h.join().unwrap(), Outcome::Closed(ref s) if s.contains("before msg3")));
         let left = b.blocked(lo, Instant::now()).unwrap();
         assert!(left > Duration::from_secs(3), "roaming failures back off harder ({left:?})");

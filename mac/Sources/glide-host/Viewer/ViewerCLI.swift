@@ -124,7 +124,7 @@ enum ViewerCLI {
                 print("LAN connections are \(why), and Tailscale connections with them.")
             } else {
                 let probe = Tailscale.probe(allowUserPaths: true)
-                print(Tailscale.formatStatusReport(probe: probe, preferOS: .windows, defaultPort: ViewerTarget.defaultPort) { loaded.pinnedKey(for: $0) != nil }, terminator: "")
+                print(Tailscale.formatStatusReport(probe: probe) { loaded.pinnedKey(for: $0) != nil }, terminator: "")
             }
             exit(0)
         }

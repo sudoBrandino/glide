@@ -104,15 +104,6 @@ public enum TailscaleOS: Equatable, Sendable {
         }
     }
 
-    /// Default Glide host TCP port for this OS (7420 for Mac host, 7421 for Windows host).
-    public var defaultHostPort: UInt16? {
-        switch self {
-        case .macOS: return ViewerTarget.macDefaultPort
-        case .windows: return ViewerTarget.defaultPort
-        default: return nil
-        }
-    }
-
     public var displayName: String {
         switch self {
         case .macOS: return "macOS"
@@ -222,11 +213,10 @@ public struct TailscaleNode: Equatable, Sendable {
         return ipv4 ?? ipv6 ?? dnsName
     }
 
-    /// Default Glide target (`host:port`) for connecting to this node as a host.
-    public func hostTarget(magicDNSEnabled: Bool, port: UInt16? = nil) -> ViewerTarget? {
+    /// The target for connecting to this node, the same as for its address saved without a port.
+    public func hostTarget(magicDNSEnabled: Bool) -> ViewerTarget? {
         guard let host = preferredAddress(magicDNSEnabled: magicDNSEnabled), !host.isEmpty else { return nil }
-        let p = port ?? os.defaultHostPort ?? ViewerTarget.defaultPort
-        return ViewerTarget(host: host, port: p)
+        return ViewerTarget(host: host, assumedPort: ViewerTarget.defaultPort)
     }
 
     /// Whether `rawHost` names this node by tailnet data the user can rely on: one of its
@@ -320,6 +310,11 @@ public struct TailscaleStatus: Equatable, Sendable {
             if na != nb { return na < nb }
             return a.id < b.id
         }
+    }
+
+    /// The peers that Glide can control, ranked. Whether Glide runs there isn't known.
+    public func computers(includeOffline: Bool = true, filter: String = "") -> [TailscaleNode] {
+        rankedPeers(includeOffline: includeOffline, filter: filter).filter { $0.os.hostType != .unknown }
     }
 
     private static func pathRank(_ n: TailscaleNode) -> Int {
@@ -774,15 +769,15 @@ public enum Tailscale {
               let v4 = peer.ipv4, bareIP(v4) != bareIP(target.host) else {
             return unchanged
         }
-        return TailscaleResolution(canonicalTarget: target, candidates: [ViewerTarget(host: v4, port: target.port), target],
+        var first = target
+        first.host = v4
+        return TailscaleResolution(canonicalTarget: target, candidates: [first, target],
                                    peer: peer, usesTailscaleFirst: true)
     }
 
     /// Formats a concise multi-line status report for `--tailscale-status` / `--tailscale`.
     public static func formatStatusReport(
         probe: TailscaleProbe,
-        preferOS: TailscaleOS? = nil,
-        defaultPort: UInt16? = nil,
         pinnedCheck: ((ViewerTarget) -> Bool)? = nil
     ) -> String {
         switch probe {
@@ -800,8 +795,7 @@ public enum Tailscale {
                 if let tn = st.tailnetName { meLine += " · tailnet \(tn)" }
                 lines.append(meLine)
             }
-            let peers = st.rankedPeers(os: preferOS, includeOffline: true)
-            let heading = preferOS.map { "\($0.displayName) peers" } ?? "Peers"
+            let peers = st.computers(), heading = "Computers"
             if peers.isEmpty {
                 lines.append("\(heading): none found on this tailnet.")
             } else {
@@ -811,9 +805,7 @@ public enum Tailscale {
                     let path = p.online ? p.connectionKind.shortLabel : ""
                     let addr = p.preferredAddress(magicDNSEnabled: st.magicDNSEnabled) ?? "?"
                     let ipNote = (p.ipv4 != nil && p.ipv4 != addr) ? " (\(p.ipv4!))" : ""
-                    let port = defaultPort ?? p.os.defaultHostPort ?? ViewerTarget.defaultPort
-                    let target = ViewerTarget(host: addr, port: port)
-                    let pairedNote = pinnedCheck?(target) == true ? ", paired" : ""
+                    let pairedNote = p.hostTarget(magicDNSEnabled: st.magicDNSEnabled).map { pinnedCheck?($0) == true } == true ? ", paired" : ""
                     var meta = [p.os.displayName, state]
                     if !path.isEmpty { meta.append(path) }
                     lines.append("  \(p.displayName)  —  \(addr)\(ipNote)  [\(meta.joined(separator: ", "))\(pairedNote)]")

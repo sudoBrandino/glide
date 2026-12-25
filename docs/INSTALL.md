@@ -4,21 +4,17 @@ This guide is for testers who install a prebuilt release from the
 [Releases page](https://github.com/sudoBrandino/glide/releases). To build from source, see
 [BUILDING.md](BUILDING.md) and [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-Glide has two parts:
+Install Glide on every computer you want to use or to sit at. The same app does both:
 
-| Part | Runs on | Release file |
+| Computer | Needs | Release file |
 |---|---|---|
-| **Host** (`Glide.app`) | The Mac you want to control: macOS 14 or later, Apple silicon or Intel (up to 0.9.8: Apple silicon only) | `Glide-<version>-macos-universal.dmg` (or `.zip`) |
-| **Glide for Windows** (`Glide.exe`) | The Windows PC you control it from: Windows 10/11 x64 | `Glide-<version>-windows-x64.zip` (or the `.msi`) |
+| **Mac** (`Glide.app`) | macOS 14 or later, Apple silicon or Intel (up to 0.9.8: Apple silicon only) | `Glide-<version>-macos-universal.dmg` (or `.zip`) |
+| **Windows PC** (`Glide.exe`) | Windows 10/11 x64 | the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), `Glide-<version>-windows-x64.zip` or the `.msi` |
+| **Linux PC** (preview) | Omarchy or Hyprland on Arch, GNOME or KDE Plasma | built from source: [LINUX_HOST.md](LINUX_HOST.md) |
 
-To control a Windows PC from a Mac instead (preview), the same two downloads carry the other
-side: `Glide.exe` on the PC does both (**This computer → Allow this computer to be controlled**),
-and on the Mac the same **Glide.app** opens to your list of computers (in Terminal:
-`glide-viewer`, which Homebrew links). See [WINDOWS_HOST.md](WINDOWS_HOST.md).
-
-To use Glide on a Linux PC that runs Omarchy or Hyprland on Arch, in either direction (preview, built
-from source), see
-[LINUX_HOST.md](LINUX_HOST.md).
+A computer can be used from others only after you turn on **Allow this computer to be controlled** there. The steps
+below take a Mac that is used from a Windows PC as the example; for a Windows PC as the one being used, see
+[WINDOWS_HOST.md](WINDOWS_HOST.md).
 
 **Since 0.8 the Mac has one app, Glide.app**, for both directions. Letting other computers
 control the Mac is the switch **Settings → This Computer → Allow this computer to be
@@ -107,7 +103,8 @@ download while Glide runs offers to replace it, keeping the settings and pairing
 **Signing.** Releases are signed either with Glide's Apple Developer ID (notarized) or, before
 that is in place, with the project's own certificate, "Glide Release Signing". Both keep the
 signature's identity the same from release to release, so macOS keeps the Screen Recording and
-Accessibility grants across updates. (Builds signed ad hoc, as pull-request builds are, need both
+Accessibility grants across updates. The first notarized release after one without asks for both once more, because
+its signature is a new one. (Builds signed ad hoc, as pull-request builds are, need both
 again after every update.) Only the Developer ID avoids Gatekeeper's question on the first launch.
 The first release with the bundle id `dev.brandino.glide.host` (earlier:
 `io.github.sudobrandino.glide.host`) asks for both permissions once more. After an update, open
@@ -402,13 +399,13 @@ network allows is enough. Below,
   When the Mac calls, the PC asks with a notification before it opens anything, unless **Open
   automatically when this computer calls** is on for that computer.
 - The PC's address is saved in `~/Library/Application Support/Glide/host.json` (`"connect"`). The
-  host redials every 2 seconds while disconnected. Menu bar → **Stop Connecting to PC** stops it
+  host redials every 2 seconds while disconnected. Menu bar → **Stop Connecting to** *address* stops it
   until the next start; to stop for good, clear the address in **Settings → Advanced**.
-- To keep the address but only connect when you ask, turn off **Connect out to the PC
+- To keep the address but only connect when you ask, turn off **Connect out
   automatically when Glide starts** in **Settings → Advanced** (`"connectAtLaunch": false`).
-  Glide then still listens, and menu bar → **Connect to PC** (or **Connect Now** in Settings)
+  Glide then still listens, and menu bar → **Connect to** *address* (or **Connect Now** in Settings)
   dials it.
-- With **Accept connections from the PC** off (`"listen": false`, needs the PC's address), nothing
+- With **Accept connections** off (`"listen": false`, needs the PC's address), nothing
   listens on the Mac: only the Mac connects. That one applies after a restart.
 - A viewer that listens accepts only the first Mac that pairs with it (it pins that address), or
   the addresses in `"allowed_peers"` in `config.json`.

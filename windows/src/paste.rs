@@ -90,10 +90,7 @@ impl End {
 
     /// The computer the files were copied on.
     fn source(self) -> &'static str {
-        match self {
-            End::Viewer => "the Mac",
-            End::Host => "the other computer",
-        }
+        "the other computer"
     }
 
     /// To this end's log. Never names a file.
@@ -1627,7 +1624,7 @@ pub(crate) mod tests {
             let changed = PasteError::Failed(status::SOURCE_CHANGED, "x.txt".into());
             for f in [Fault::ChangedBefore(1), Fault::ChangedAfter(1)] {
                 let r = fails_short(f, size, changed.clone());
-                assert_eq!(r.failures(), ["Paste stopped: “x.txt” changed on the Mac since it was copied. Copy it again."]);
+                assert_eq!(r.failures(), ["Paste stopped: “x.txt” changed on the other computer since it was copied. Copy it again."]);
                 assert_eq!(r.sent(|m| matches!(m, FileMsg::Cancel { .. })), 0, "the Mac knows already");
                 // Explorer's Skip: the other files still arrive.
                 let l = r.list().unwrap();
@@ -1679,7 +1676,7 @@ pub(crate) mod tests {
         t.join().unwrap();
         // The next file fails at once, with no second notification.
         assert_eq!(read_all(&mut r.reader(&l, "b"), 10).1, Err(PasteError::Lost));
-        assert_eq!(r.failures(), ["Paste stopped: the connection to the Mac ended"]);
+        assert_eq!(r.failures(), ["Paste stopped: the connection to the other computer ended"]);
         assert_eq!(r.paste.current(), None);
         assert!(!r.paste.busy());
         // A clip of the old connection stays dead on the next one.
@@ -1831,7 +1828,7 @@ pub(crate) mod tests {
         }
         assert_eq!(asked.load(Ordering::Relaxed), 1);
         let failed: Vec<Event> = events.lock().unwrap().iter().filter(|e| matches!(e, Event::Failed(_))).cloned().collect();
-        assert_eq!(failed, [Event::Failed("Can't paste from the Mac: The copied filesare gone".into())]);
+        assert_eq!(failed, [Event::Failed("Can't paste from the other computer: The copied filesare gone".into())]);
         assert!(p.listing(gen, 8, &ThreadWaiter::new()).is_err(), "never announced");
         slot.lock().unwrap().take();
     }

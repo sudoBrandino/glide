@@ -237,10 +237,10 @@ extension DialPolicy {
         }
         let parts = s.split(separator: ":", omittingEmptySubsequences: false)
         let host = parts[0]
-        guard !host.isEmpty else { return "Enter the PC's name or IP address before the port." }
+        guard !host.isEmpty else { return "Enter the computer's name or IP address before the port." }
         let nameChars = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_"))
         guard host.unicodeScalars.allSatisfy(nameChars.contains), !host.hasPrefix("."), !host.hasPrefix("-") else {
-            return "Use the PC's name or IP address, like 192.168.1.20 or gaming-pc.local."
+            return "Use the computer's name or IP address, like 192.168.1.20 or gaming-pc.local."
         }
         return parts.count == 2 ? portProblem(parts[1]) : nil
     }

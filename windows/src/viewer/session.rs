@@ -1166,7 +1166,7 @@ pub(crate) fn session_thread(mut s: Session) {
                 let label = if ever_connected { host.clone() } else { addr.clone() };
                 match &listen_problem {
                     Some(p) => format!("Connecting to {label}… ({p})"),
-                    None => format!("Connecting to {label}… (the Mac can also connect to this PC)"),
+                    None => format!("Connecting to {label}… (it can also connect to this PC)"),
                 }
             }
         };
@@ -1247,7 +1247,7 @@ pub(crate) fn session_thread(mut s: Session) {
                 if listener.is_none() {
                     match crate::net::bind_listener(*port) {
                         Ok(l) => {
-                            crate::viewer_log!("listening on port {port} (the Mac may connect too)");
+                            crate::viewer_log!("listening on port {port} (the other computer may connect too)");
                             listener = Some(l);
                             listen_problem = None;
                         }
@@ -1255,7 +1255,7 @@ pub(crate) fn session_thread(mut s: Session) {
                             if listen_problem.is_none() {
                                 crate::viewer_log!("cannot listen on port {port}: {e}; dialing only");
                             }
-                            listen_problem = Some(format!("port {port} is in use, so the Mac can't connect to this PC"));
+                            listen_problem = Some(format!("port {port} is in use, so the other computer can't connect to this PC"));
                         }
                     }
                 }
@@ -1335,7 +1335,7 @@ pub(crate) fn session_thread(mut s: Session) {
             }
         };
         if inbound {
-            crate::viewer_log!("the Mac connected to this PC");
+            crate::viewer_log!("the other computer connected to this PC");
         }
         {
             // A pin found under the listen-mode fallback key moves to the address key, so the
@@ -1387,6 +1387,9 @@ pub(crate) fn session_thread(mut s: Session) {
         *last_refused.borrow_mut() = None;
         let sk = SkSetup { usable: sk_usable(s, &connector.hello, None), usb: usb_usable(s, &hello, None), host_label: sk_host_label(s) };
         let place = if inbound { None } else { PlaceLookup::start(s, &conn) };
+        if let Some(peer) = conn.peer().filter(|_| !inbound && conn.away().is_none()) {
+            s.platform.store().lock().unwrap().remember_host(&shared.pin_target, &conn.host_key, Some(peer.port()), None);
+        }
         let reason = run_connection(s, conn, sk);
         if let Some(p) = place {
             p.keep(s);
@@ -1492,7 +1495,8 @@ fn dial(
 ) -> Result<Connection, ConnectError> {
     let shared = &s.shared;
     let place = Place::of(s);
-    let candidates = place.candidates(crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, s.connector.prefer_tailscale).candidates, auth);
+    let port = auth.pinned.map(|_| place.port.unwrap_or(protocol::DEFAULT_PORT));
+    let candidates = place.candidates(crate::tailscale::resolve_dial(addr, port, ts, s.connector.prefer_tailscale).candidates, auth);
     let home = {
         let (auth, hello, skip_substitute, answered) = (auth.clone(), hello.clone(), skip_substitute.clone(), answered.clone());
         let addr = addr.to_string();
@@ -1528,13 +1532,14 @@ fn dial(
 struct Place {
     names: Vec<String>,
     found_at: Option<String>,
+    port: Option<u16>,
 }
 
 impl Place {
     fn of(s: &Session) -> Place {
         let st = s.platform.store().lock().unwrap();
         let pin = st.config.pinned_hosts.get(&s.shared.pin_target);
-        pin.map(|p| Place { names: p.network_names.clone(), found_at: p.found_at.clone() }).unwrap_or_default()
+        pin.map(|p| Place { names: p.network_names.clone(), found_at: p.found_at.clone(), port: p.port }).unwrap_or_default()
     }
 
     /// `candidates` with the last known place just before the saved address (the last one).
@@ -1625,8 +1630,8 @@ fn inbound_connected(s: &Session, conn: Connection, ip: std::net::IpAddr) -> Att
             Some(format!("pinned host {ip}"))
         }
         peers::PinChange::Moved { from } => {
-            crate::viewer_log!("the paired Mac now connects from {ip} (was {from}); allowed_peers updated");
-            Some(format!("the Mac's address changed to {ip}"))
+            crate::viewer_log!("the paired computer now connects from {ip} (was {from}); allowed_peers updated");
+            Some(format!("the other computer's address changed to {ip}"))
         }
     };
     if note.is_some() {
@@ -1771,7 +1776,7 @@ fn sk_host_label(s: &Session) -> String {
         .pin_entry(&shared.pin_target, shared.pin_fallback.as_deref())
         .map(|(_, p)| p.name.clone())
         .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| "the connected Mac".into())
+        .unwrap_or_else(|| "the connected computer".into())
 }
 
 /// Run one authenticated connection until it closes. Returns the close reason, or None on quit.
@@ -1782,7 +1787,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     // The host can send its sound as Opus (§3.2).
     let opus = Arc::new(AtomicBool::new(false));
     shared.stats.udp_video.store(false, Ordering::Relaxed);
-    let cfg = conn.config;
+    let (cfg, host_key) = (conn.config, conn.host_key);
     crate::viewer_log!(
         "connected to {} ({}x{} {} {}, scale {})",
         conn.host_name,
@@ -1971,6 +1976,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
             NetEvent::Msg(HostMsg::HostType(t)) => {
                 crate::viewer_log!("host type: {t:?}");
                 *shared.host_type.lock().unwrap() = Some(t);
+                platform.store().lock().unwrap().remember_host(&shared.pin_target, &host_key, None, t.id());
                 shared.tell_screen(); // at once: the host waits a moment for it
                 platform.post(Event::HostType);
             }
@@ -2072,7 +2078,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                             let _ = sender.send(&ClientMsg::SelectDisplay { display_id: id });
                         }
                         None if remembered.is_some() && st.selected == 0 => {
-                            crate::viewer_log!("display: remembered “{}” isn't connected to the Mac; showing the default", displays::display_name(&remembered.unwrap().name, None))
+                            crate::viewer_log!("display: remembered “{}” isn't connected there now; showing the default", displays::display_name(&remembered.unwrap().name, None))
                         }
                         None => {}
                     }

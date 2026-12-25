@@ -61,6 +61,14 @@ import Testing
         #expect(item(.toggleModifierMapping, items)?.checked == false)
     }
 
+    @Test func anotherMacsModifierKeysAreTheSame() {
+        for type in HostType.allCases {
+            #expect(commands(SessionMenu.build(state { $0.hostType = type })).contains(.toggleModifierMapping) == (type != .mac))
+        }
+        #expect(SessionMenu.submenu(.input, state { $0.hostType = .mac; $0.relativeMouse = nil }) == nil, "no empty submenu")
+        #expect(commands(SessionMenu.build(state { $0.hostType = .mac; $0.relativeMouse = false })).contains(.toggleRelativeMouse))
+    }
+
     @Test func viewOnlySessionsOfferNoInput() {
         let all = commands(SessionMenu.build(state { $0.control = false }))
         #expect(!all.contains(.toggleKeyboard) && !all.contains(.toggleModifierMapping))

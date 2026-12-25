@@ -414,7 +414,7 @@ mod tests {
             save(&format!("session-bar-close-{scale}"), &p.bar(&Bar { hover: Some(Part::Close), ..bar() }, scale, 3840));
             for (n, s) in [
                 ("connecting", "Connecting to studio.example.ts.net:7420…"),
-                ("again", "The Mac closed the connection — Reconnecting to Studio Mac… (the Mac can also connect to this PC)"),
+                ("again", "The other computer closed the connection — Reconnecting to Studio Mac… (it can also connect to this PC)"),
                 ("idle", "Not connected — press Enter or click here to connect to Studio Mac\nOther computers: Computers… in the Glide menu (Ctrl+Alt+Shift+Space) or the tray icon"),
             ] {
                 save(&format!("session-{n}-{scale}"), &p.status(s, scale, 1920).0);
@@ -433,10 +433,10 @@ mod tests {
         };
         assert_eq!(of("Connecting to studio…"), (true, "Connecting to studio…".into(), vec![]));
         assert_eq!(
-            of("Wrong key — Connecting to studio… (the Mac can also connect to this PC)"),
-            (true, "Connecting to studio…".into(), vec!["Wrong key".into(), "The Mac can also connect to this PC".into()])
+            of("Wrong key — Connecting to studio… (it can also connect to this PC)"),
+            (true, "Connecting to studio…".into(), vec!["Wrong key".into(), "It can also connect to this PC".into()])
         );
-        assert_eq!(of("Not connected — press Enter\nOther Macs: here"), (false, "Not connected".into(), vec!["Press Enter".into(), "Other Macs: here".into()]));
+        assert_eq!(of("Not connected — press Enter\nOther computers: here"), (false, "Not connected".into(), vec!["Press Enter".into(), "Other computers: here".into()]));
         assert_eq!(of("LAN connections are turned off by your organization's policy."), (false, "LAN connections are turned off by your organization's policy.".into(), vec![]));
         assert_eq!(of(""), (false, String::new(), vec![]));
     }

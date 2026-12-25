@@ -74,6 +74,13 @@ private func viewerTargetTests() {
     check(ViewerTarget.standardPort(platform: "mac") == 7420 && ViewerTarget.standardPort(platform: "windows") == 7421
           && ViewerTarget.standardPort(platform: nil) == 7421, "target: default port per platform")
     check(ViewerTarget.parse("pc")?.display == "pc:7421" && ViewerTarget(host: "::1", port: 9).display == "[::1]:9", "target: display form")
+    let open = ViewerTarget.parse("pc")!, given = ViewerTarget.parse("pc:7421")!
+    check(!open.portGiven && given.portGiven && open == given && open.pinKey == given.pinKey && !ViewerTarget.parse("[::1]")!.portGiven
+          && !ViewerTarget.parse("::1")!.portGiven, "target: an address without a port is the same computer, but its port is open")
+    check(open.typed == "pc" && given.typed == "pc:7421" && ViewerTarget.parse("::1")!.typed == "[::1]", "target: as typed")
+    check(open.dialed(7422).port == 7422 && open.dialed(7422).portGiven && open.dialed(nil).port == 7421 && given.dialed(7422).port == 7421,
+          "target: the port that was found, unless one was typed")
+    check(HostType.allCases.map(ViewerTarget.standardPort) == HostType.allCases.map { $0 == .mac ? 7420 : $0 == .linux ? 7422 : 7421 }, "target: port of each system")
 }
 
 private func viewerConfigTests() throws {
@@ -179,6 +186,8 @@ private func macKeymapTests() {
     check(u(0x37, remap: true) == 0xE0 && u(0x36, remap: true) == 0xE4, "keymap remap: Command -> Control")
     check(u(0x3B, remap: true) == 0xE3 && u(0x3E, remap: true) == 0xE7, "keymap remap: Control -> Windows")
     check(u(0x3A, remap: true) == 0xE2 && u(0x3D, remap: true) == 0xE6 && u(0x38, remap: true) == 0xE1, "keymap remap: Option -> Alt, Shift unchanged")
+    check(HostType.allCases.allSatisfy { MacKeymap.remaps(wanted: true, host: $0) == ($0 != .mac) && !MacKeymap.remaps(wanted: false, host: $0) },
+          "keymap remap: never for another Mac, whose ⌘ is ⌘")
     check(u(0x08, remap: true) == 0x06, "keymap remap: letters unchanged (⌘C sends Ctrl + C)")
     check(u(0x0A) == 0x64 && u(0x32) == 0x35 && u(0x0A, iso: true) == 0x35 && u(0x32, iso: true) == 0x64, "keymap: ISO section/grave swap")
     check(u(0x3F) == nil && u(0xFF) == nil, "keymap: Fn and unknown codes not sent")
@@ -447,8 +456,8 @@ private func viewerConnectionTests() throws {
           "connections: pairing status texts")
     check(byID["6"]?.supported == false && byID["6"]?.paired == false && byID["6"]?.status == "Not supported by this viewer", "connections: unknown platform shown, not usable")
     check(byID["8"]?.supported == false && byID["8"]?.status == "Invalid address" && byID["8"]?.address == "bad:port", "connections: invalid address shown as is")
-    check(byID["7"]?.supported == true && byID["7"]?.status == "Paired with Studio Mac" && byID["7"]?.address == "studio.local:7420",
-          "connections: Mac connection uses port 7420")
+    check(byID["7"]?.supported == true && byID["7"]?.status == "Paired with Studio Mac" && byID["7"]?.address == "studio.local",
+          "connections: a Mac connection's pin, and the address as it was typed")
     check(byID["2"]?.lastUsed == "Just now" && byID["4"]?.lastUsed == "Yesterday" && byID["1"]?.lastUsed == "Never",
           "connections: last used texts")
     check(r.connectionRows(filter: " OFFICE ", now: now).map(\.id) == ["2", "1"] && r.connectionRows(filter: "10.0.0.5", now: now).map(\.id) == ["5"]
