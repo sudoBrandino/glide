@@ -2596,12 +2596,13 @@ final class ViewerSession: NSObject, KeySink {
     private func showPairing(_ gen: Int, code: String, hostKey: Data, channel ch: SecureChannel) {
         let alert = NSAlert()
         alert.messageText = "Pairing code: \(code)"
+        let who = [target.display, target.host].contains(label) ? target.display : "\(label) (\(target.display))"
         alert.informativeText = """
-        Pair this Mac with \(target.display)?
+        Pair this Mac with \(who)?
 
-        Check that the PC shows the same code, then confirm on both. If the codes differ, cancel: someone may be intercepting the connection.
+        Check that \(adviceType.theOther) shows the same code, then confirm on both. If the codes differ, cancel: someone may be intercepting the connection.
 
-        PC key:     \(GlideHandshake.fingerprint(hostKey))
+        Its key:    \(GlideHandshake.fingerprint(hostKey))
         This Mac:  \(GlideHandshake.fingerprint(identity.publicKey.rawRepresentation))
         """
         alert.alertStyle = .warning
