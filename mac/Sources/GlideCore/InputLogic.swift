@@ -165,3 +165,23 @@ public struct DeltaAccumulator {
     }
     public mutating func reset() { rest = (0, 0) }
 }
+
+/// Typed text (§3.6) as what one key event each carries.
+public enum TextInput {
+    /// macOS cuts the text of an event after 20 UTF-16 units.
+    public static let maxUnits = 20
+
+    /// UTF-16 per event. A character made of several code points stays in one event if it fits, and a surrogate
+    /// pair always.
+    public static func events(_ s: String) -> [[UInt16]] {
+        var out: [[UInt16]] = []
+        func add(_ units: [UInt16]) {
+            if let last = out.last, last.count + units.count <= maxUnits { out[out.count - 1] += units } else { out.append(units) }
+        }
+        for c in s {
+            let units = Array(String(c).utf16)
+            if units.count <= maxUnits { add(units) } else { for u in c.unicodeScalars { add(Array(String(Character(u)).utf16)) } }
+        }
+        return out
+    }
+}

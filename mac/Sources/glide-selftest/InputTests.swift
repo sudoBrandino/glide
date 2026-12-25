@@ -82,6 +82,7 @@ private func inputWireTests(vectorsDir: URL) throws {
         "MouseDelta": .mouseDelta(dx: 5, dy: -3),
         "LockState": .keyExtra(.lockState(KeyExtra.capsLock)),
         "ConsumerKey": .keyExtra(.consumerKey(usage: 0xCD, down: true)),
+        "Text": .keyExtra(.text(InputText("ßé字👩‍💻")!)),
     ]
     check(client.count + 1 == v.messages.count, "input vectors: one case per reference message")
     for m in v.messages {
@@ -102,6 +103,22 @@ private func inputWireTests(vectorsDir: URL) throws {
     var truncOK = true
     for m in v.messages { if let d = Data(hex: m.hex), d.count > 1 { for n in 1..<d.count where (try? ClientMessage.decode(d.prefix(n))) != nil && d[0] != 0x44 { truncOK = false } } }
     check(truncOK, "input messages: truncation rejected")
+    let text = { (b: [UInt8]) in try? ClientMessage.decode(Data([0x19, 2, UInt8(b.count & 0xFF), UInt8(b.count >> 8)] + b)) }
+    check(text(Array(repeating: 0x61, count: 256)) != nil, "typed text: 256 bytes")
+    let bad: [[UInt8]] = [[], Array(repeating: 0x61, count: 257), [0x61, 0x0A], [0x09], [0x1B], [0x7F], [0xC2, 0x85], [0xE2, 0x80, 0xA8], [0xEF, 0x9C, 0x80],
+                          [0xC3], [0xFF], [0xED, 0xA0, 0x80], [0xC0, 0x80]]
+    check(bad.allSatisfy { text($0) == nil }, "typed text: empty, long, control characters, bad UTF-8 rejected")
+    var said = ""
+    do { _ = try ClientMessage.decode(Data([0x19, 2, 7, 0] + Array("secret\n".utf8))) } catch { said = "\(error)" }
+    dump(ClientMessage.keyExtra(.text(InputText("secret")!)), to: &said)
+    check(!said.isEmpty && !said.contains("secret"), "typed text: never in an error or a log line")
+    let long = String(repeating: "👩‍👩‍👧‍👦字", count: 40), pieces = InputText.pieces("a\n" + long + "\u{F700}")
+    check(pieces.map(\.string).joined() == "a" + long && pieces.allSatisfy { $0.string.utf8.count <= 256 && !$0.string.hasPrefix("\u{200D}") },
+          "typed text: long text in pieces, no character torn")
+    let events = TextInput.events("ab👩‍👩‍👧‍👦👩‍👩‍👧‍👦字")
+    check(events.map { String(decoding: $0, as: UTF16.self) } == ["ab👩‍👩‍👧‍👦", "👩‍👩‍👧‍👦字"] && events.allSatisfy { $0.count <= 20 }, "typed text: whole characters per key event")
+    let huge = "e" + String(repeating: "\u{301}", count: 50)
+    check(TextInput.events(huge).allSatisfy { $0.count <= 20 } && TextInput.events(huge).flatMap { $0 } == Array(huge.utf16), "typed text: an endless character in parts")
     check(CodecCaps.inputExt.rawValue == 1 << 12, "caps bit 12 = input extensions")
 }
 

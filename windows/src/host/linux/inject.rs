@@ -15,8 +15,8 @@ use crate::host::session::{Hold, InputSink, OutputInfo, VIEWER_SILENT};
 use crate::host::stream::InputEvent;
 use crate::host::uinput::{self, TouchPen};
 use crate::pointer::{Contact, PenState, Phase, TOUCH_MAX};
-use crate::protocol::{INPUT_CAPS_PEN, INPUT_CAPS_TOUCH};
-use std::collections::BTreeMap;
+use crate::protocol::{INPUT_CAPS_PEN, INPUT_CAPS_TEXT, INPUT_CAPS_TOUCH};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,8 @@ pub const NOTCH: f64 = 15.0;
 /// momentum from what came in the last 200 ms before the end (Chrome; GTK 150). The viewer's has
 /// been in what it sent, so the end has to come later than that.
 const SCROLL_OVER: Duration = Duration::from_millis(250);
+/// The keys that make a shortcut: Ctrl, Alt and Super, left and right (HID usages), but not Shift.
+const SHORTCUT: [u16; 6] = [0xE0, 0xE2, 0xE3, 0xE4, 0xE6, 0xE7];
 /// A lost connection is tried again at most this often.
 const RETRY: Duration = Duration::from_secs(1);
 /// A new touchscreen or pen is in use by then.
@@ -172,6 +174,11 @@ pub type OnDisplay = (String, Contact);
 /// What takes the input on this desktop. Mistakes come out in `flush`.
 pub trait Devices: Send {
     fn key(&mut self, usage: u16, down: bool);
+    /// Whether `text` works. Without it the viewer presses keys, as on a US keyboard.
+    fn types_text(&self) -> bool {
+        false
+    }
+    fn text(&mut self, _text: &str) {}
     /// A place on the streamed display, 0 to 1.
     fn motion(&mut self, x: f32, y: f32);
     /// The same on another display. `fresh`: it may have been unplugged since the last time.
@@ -398,10 +405,20 @@ impl InputSink for Injector {
                     }
                 }
             }
+            // With one of these held it would be a shortcut.
+            InputEvent::Text(ref t) => {
+                if !self.held.all().iter().any(|r| matches!(r, Release::Key(usage) if SHORTCUT.contains(usage))) {
+                    self.with(|d| d.text(t.as_str()));
+                }
+            }
             InputEvent::ReleaseAll => self.release_all(),
             // Not offered (`caps`).
             InputEvent::MouseDelta { .. } | InputEvent::Locks(_) | InputEvent::Consumer { .. } => {}
         }
+    }
+
+    fn caps(&self) -> u32 {
+        if self.devices.as_ref().is_some_and(|d| d.types_text()) { INPUT_CAPS_TEXT } else { 0 }
     }
 
     fn pointer_caps(&self) -> u32 {
@@ -545,6 +562,7 @@ pub struct Virtual {
     globals: GlobalList,
     desktop: EventQueue<Desktop>,
     xkb: Xkb,
+    chars: Chars,
     /// Modifier state the desktop was last told.
     mods: (u32, u32, u32, u32),
     scroll: Scroll,
@@ -582,7 +600,7 @@ impl Virtual {
             .flatten()
             .ok_or("the desktop's keyboard layout can't be read")?;
         let pointer = pointers.create_virtual_pointer_with_output(Some(&seat), Some(&s.output.proxy), &qh, ());
-        let mut d = Virtual { conn: s.conn, q, state, keyboard, pointer, others: vec![], pointers, seat, globals: s.globals, desktop: s.q, xkb: Xkb(xkb::State::new(&keymap)), mods: (0, 0, 0, 0), scroll: Scroll::default() };
+        let mut d = Virtual { conn: s.conn, q, state, keyboard, pointer, others: vec![], pointers, seat, globals: s.globals, desktop: s.q, xkb: Xkb(xkb::State::new(&keymap)), chars: chars(&keymap), mods: (0, 0, 0, 0), scroll: Scroll::default() };
         d.flush()?;
         Ok(d)
     }
@@ -607,6 +625,24 @@ impl Devices for Virtual {
             self.mods = mods;
             self.keyboard.modifiers(mods.0, mods.1, mods.2, mods.3);
         }
+    }
+
+    fn types_text(&self) -> bool {
+        true
+    }
+
+    /// Types what the keyboard layout in use has a key for, and leaves out the rest: a layout made for the
+    /// occasion would reach X11 programs too late, and they would type something else.
+    fn text(&mut self, text: &str) {
+        let layout = self.xkb.0.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
+        for c in text.chars() {
+            let Some(&(code, mods)) = self.chars.get(&(layout, c)) else { continue };
+            // Neither a held Shift nor Caps Lock changes the text.
+            self.keyboard.modifiers(mods, 0, 0, layout);
+            self.keyboard.key(Self::time(), code - 8, 1);
+            self.keyboard.key(Self::time(), code - 8, 0);
+        }
+        self.keyboard.modifiers(self.mods.0, self.mods.1, self.mods.2, self.mods.3);
     }
 
     fn motion(&mut self, x: f32, y: f32) {
@@ -695,6 +731,47 @@ fn moved(pointer: &ZwlrVirtualPointerV1, x: f32, y: f32) {
     pointer.frame();
 }
 
+/// What each layout of a keymap can type with one key: the xkb keycode, and the modifiers it needs.
+type Chars = HashMap<(xkb::LayoutIndex, char), (u32, xkb::ModMask)>;
+
+fn chars(keymap: &xkb::Keymap) -> Chars {
+    // With these a program would see a shortcut, whatever the layout says.
+    let never: xkb::ModMask = [xkb::MOD_NAME_CTRL, xkb::MOD_NAME_ALT, xkb::MOD_NAME_LOGO]
+        .iter()
+        .map(|m| keymap.mod_get_index(m))
+        .filter(|&i| i != xkb::MOD_INVALID)
+        .fold(0, |all, i| all | 1 << i);
+    let mut out = Chars::new();
+    for code in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
+        let key = xkb::Keycode::new(code);
+        // Keys the virtual keyboard can press; the ones on the keypad depend on Num Lock.
+        if code < 8 || is_keypad(code - 8) {
+            continue;
+        }
+        for layout in 0..keymap.num_layouts_for_key(key) {
+            for level in 0..keymap.num_levels_for_key(key, layout) {
+                let [sym] = keymap.key_get_syms_by_level(key, layout, level) else { continue };
+                let Some(c) = char::from_u32(xkb::keysym_to_utf32(*sym)).filter(|c| !c.is_control()) else { continue };
+                let mut masks = [0; 16];
+                let n = keymap.key_get_mods_for_level(key, layout, level, &mut masks);
+                if let Some(&mods) = masks[..n].iter().filter(|&&m| m & never == 0).min_by_key(|m| m.count_ones()) {
+                    // Of several keys the one that needs less.
+                    let best = out.entry((layout, c)).or_insert((code, mods));
+                    if mods.count_ones() < best.1.count_ones() {
+                        *best = (code, mods);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// evdev codes of the keypad's keys.
+fn is_keypad(code: u32) -> bool {
+    matches!(code, 55 | 69 | 71..=83 | 95 | 96 | 98 | 117 | 118 | 121 | 179 | 180)
+}
+
 /// The system's default layout (xkbcommon's, or what XKB_DEFAULT_LAYOUT says), as the desktop would send
 /// it: a file with a terminated text.
 fn usual_keymap() -> Result<(OwnedFd, u32), String> {
@@ -739,6 +816,55 @@ mod tests {
     use crate::protocol::{ClipboardData, ClipboardPrivacy, ClientMsg, CLIPBOARD_MAX_BYTES};
 
     const COPIED: &str = "divorce-papers";
+
+    /// US, German (ß without a modifier, @ with AltGr) and Greek beside US: every character comes from a key
+    /// that types it, and what a layout doesn't have isn't there.
+    #[test]
+    fn text_is_typed_with_the_layouts_own_keys() {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let map = |layout| xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", layout, "", None, xkb::KEYMAP_COMPILE_NO_FLAGS).unwrap();
+        for (layout, has, lacks) in [("us", "aA1!\"~ zZ@", "ßé字👩"), ("de", "aAßzZ@€{äÄ ", "字👩"), ("us,gr", "aAz", "ßα"), ("fr", "aéèç@1", "字👩")] {
+            let m = map(layout);
+            let all = chars(&m);
+            for c in has.chars() {
+                let &(code, mods) = all.get(&(0, c)).unwrap_or_else(|| panic!("{layout}: no {c}"));
+                // As a program works it out.
+                let mut s = xkb::State::new(&m);
+                s.update_mask(mods, 0, 0, 0, 0, 0);
+                assert_eq!(s.key_get_utf8(xkb::Keycode::new(code)), c.to_string(), "{layout}");
+            }
+            assert!(lacks.chars().all(|c| !all.contains_key(&(0, c))), "{layout}");
+        }
+        let two = chars(&map("us,gr"));
+        assert!(two.contains_key(&(1, 'α')) && !two.contains_key(&(1, 'a')));
+    }
+
+    /// Types into the program that has the keyboard on the desktop `WAYLAND_DISPLAY`: what the layout has arrives
+    /// as it is, also with Shift held; nothing arrives while Ctrl is.
+    #[test]
+    #[ignore = "needs a desktop: sway --config with `exec foot sh -c 'cat > FILE'`"]
+    fn types_on_a_desktop() {
+        let text = |t: &str| InputEvent::Text(crate::protocol::InputText::new(t.into()).unwrap());
+        let key = |usage, down| InputEvent::Key { usage, down };
+        let mut i = without_desktop();
+        i.display = std::env::var("GLIDE_TEST_DISPLAY").unwrap();
+        i.last_try = None;
+        i.connect();
+        assert!(i.devices.is_some(), "{:?}", i.last_error);
+        // On a desktop without a keyboard, programs first have to hear that there is one now.
+        std::thread::sleep(Duration::from_millis(500));
+        i.handle(&text("aA1!@~ ll字x"));
+        i.handle(&key(0xE1, true));
+        i.handle(&text("small"));
+        i.handle(&key(0xE1, false));
+        i.handle(&key(0xE0, true));
+        i.handle(&text("c"));
+        i.handle(&key(0xE0, false));
+        i.handle(&text(&std::env::var("GLIDE_TEST_TEXT").unwrap_or_default()));
+        i.handle(&key(0x28, true));
+        i.handle(&key(0x28, false));
+        i.finish();
+    }
 
     /// The end comes after the time in which programs would make momentum of their own from it.
     #[test]
@@ -813,6 +939,7 @@ mod tests {
         i.pointers = Contacts::new(Pointing::gnome());
         assert!(i.pointer_caps() & INPUT_CAPS_TOUCH != 0, "needs no permission");
         i.devices = Some(Box::new(Fake(tx.clone(), false)));
+        assert_eq!(i.caps(), 0, "typed text only where the desktop's way of taking it is known");
         let c = |phase| InputEvent::Touch(vec![Contact { id: 3, phase, x: 0.5, y: 0.5, pressure: 0 }]);
         i.handle(&c(Phase::Down));
         i.release_all();

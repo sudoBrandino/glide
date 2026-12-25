@@ -143,7 +143,9 @@ security step.** Decline any pairing prompt you didn't start.
   encrypted session and not in managed ones. The viewer keeps them until the pairing is removed.
 - Record sizes and timing aren't hidden. An observer can tell when the screen changes, roughly
   how much, and **when keys are pressed** (each key event is its own small record). It can't
-  tell which keys were pressed.
+  tell which keys were pressed. Text typed on a phone's on-screen keyboard is sent as characters: there
+  an observer can also tell how many bytes each piece has, so the length of a word that was swiped or
+  suggested, and whether a single letter is a plain or an accented one.
 
 ## Trust in the network
 

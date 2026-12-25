@@ -505,7 +505,8 @@ def _raises(f):
 # ---------------------------------------------------------------- input extensions (§3.6)
 
 CAP_INPUT_EXT = 1 << 12
-INPUT_CAPS_SCROLL, INPUT_CAPS_RELATIVE, INPUT_CAPS_LOCKS, INPUT_CAPS_CONSUMER = 1, 2, 4, 8
+INPUT_CAPS_SCROLL, INPUT_CAPS_RELATIVE, INPUT_CAPS_LOCKS, INPUT_CAPS_CONSUMER, INPUT_CAPS_TEXT = 1, 2, 4, 8, 16
+TEXT_MAX = 256
 SCROLL_PRECISE = 1
 LOCK_CAPS, LOCK_NUM, LOCK_SCROLL = 1, 2, 4
 
@@ -530,6 +531,17 @@ def consumer_key(usage, down):
     return bytes([0x19, 1]) + struct.pack("<HB", usage, 1 if down else 0)
 
 
+def typed_text(s):
+    b = s.encode()
+    return bytes([0x19, 2]) + struct.pack("<H", len(b)) + b
+
+
+def is_text(s):
+    """Only what may be typed (§3.6): 1-256 bytes, no control characters or macOS function-key codes."""
+    return 0 < len(s.encode()) <= TEXT_MAX and not any(
+        c < 0x20 or 0x7F <= c < 0xA0 or c in (0x2028, 0x2029) or 0xF700 <= c <= 0xF8FF for c in map(ord, s))
+
+
 def input_decode(m):
     """-> (kind, fields) for one §3.6 message; raises ValueError/struct.error if malformed."""
     t = m[0]
@@ -547,7 +559,12 @@ def input_decode(m):
         if m[1] == 1 and len(m) == 5:
             u, d = struct.unpack("<HB", m[2:5])
             return "consumer", {"usage": u, "down": d != 0}
-        if m[1] > 1:
+        if m[1] == 2 and len(m) >= 4 and len(m) == 4 + struct.unpack("<H", m[2:4])[0]:
+            s = m[4:].decode()  # UnicodeDecodeError is a ValueError
+            if is_text(s):
+                return "text", {"text": s}
+            raise ValueError("not text")
+        if m[1] > 2:
             return "key_extra_unknown", {"kind": m[1]}
     raise ValueError(f"not a valid input-extension message: {m.hex()}")
 
@@ -555,12 +572,13 @@ def input_decode(m):
 def input_vectors():
     """The shared reference encodings (docs/input-vectors.json, PROTOCOL.md §3.6)."""
     return [
-        ("InputCaps", input_caps(INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER)),
+        ("InputCaps", input_caps(INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER | INPUT_CAPS_TEXT)),
         ("ScrollPrecise", scroll(SCROLL_PRECISE, 0.0, 0.25)),
         ("ScrollDiscrete", scroll(0, -1.0, 0.0)),
         ("MouseDelta", mouse_delta(5, -3)),
         ("LockState", lock_state(LOCK_CAPS)),
         ("ConsumerKey", consumer_key(0xCD, True)),
+        ("Text", typed_text("\u00df\u00e9\u5b57\U0001f469\u200d\U0001f4bb")),
     ]
 
 
@@ -587,11 +605,16 @@ def input_selftest(check):
             "delta": lambda: mouse_delta(f["dx"], f["dy"]),
             "locks": lambda: lock_state(f["locks"]),
             "consumer": lambda: consumer_key(f["usage"], f["down"]),
+            "text": lambda: typed_text(f["text"]),
         }[kind]()
         check(re == b, f"{name} decode/encode roundtrip")
     check(input_decode(bytes([0x19, 7, 1, 2]))[0] == "key_extra_unknown", "KeyExtra unknown kind is skippable")
     check(all(_raises(lambda b=b, n=n: input_decode(b[:n])) for _, b in input_vectors() for n in range(1, len(b))),
           "input extension truncation rejected")
+    check(input_decode(typed_text("a" * 256))[0] == "text"
+          and all(_raises(lambda b=b: input_decode(b)) for b in [typed_text(""), typed_text("a" * 257), typed_text("a\n"), typed_text("\x1b"), typed_text("\x85"),
+                                                                 typed_text("\u2028"), typed_text("\uf700"), bytes([0x19, 2, 1, 0, 0xFF])]),
+          "typed text: empty, long, control characters and bad UTF-8 rejected")
 
 
 # ---------------------------------------------------------------- file transfer (§6)
@@ -3854,7 +3877,7 @@ class Session:
                     threading.Thread(target=self.file_evil, daemon=True).start()
             if caps & CAP_INPUT_EXT:
                 pointers = gpads.INPUT_CAPS_TOUCH | gpads.INPUT_CAPS_PEN if caps & gpads.CAP_POINTER_INPUT else 0
-                self.send_msg(input_caps(INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER | pointers))
+                self.send_msg(input_caps(INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER | (0 if self.args.no_text else INPUT_CAPS_TEXT) | pointers))
                 log(f"{self.addr}: input extensions negotiated (sent InputCaps)")
             if caps & gpads.CAP_GAMEPADS:
                 self.send_msg(gpads.pad_caps(gpads.PADS_OK, 4, gpads.PAD_RUMBLE))
@@ -4745,6 +4768,8 @@ class Session:
                     log(f"{self.addr}: LockState {'+'.join(locks) or 'none'}")
                 elif kind == "consumer":
                     log(f"{self.addr}: ConsumerKey usage=0x{f['usage']:02X} {'down' if f['down'] else 'up'}")
+                elif kind == "text":
+                    log(f"{self.addr}: Text {f['text']!r}")
                 else:
                     log(f"{self.addr}: KeyExtra kind {f['kind']} (unknown, ignored)")
             elif t in (gpads.TOUCH, gpads.PEN) or 0xD8 <= t <= 0xDF:
@@ -4966,6 +4991,7 @@ def main():
     ap.add_argument("--pair", type=float, default=0, metavar="SECONDS", help="open the pairing window for N seconds at start")
     ap.add_argument("--pair-confirm", choices=["yes", "no", "ask"], default="ask",
                     help="the (mock) Mac user's answer to a pairing code; ask = type the code on this terminal (yes if not a tty)")
+    ap.add_argument("--no-text", action="store_true", help="don't offer typed text (InputCaps bit 4), like a host before 0.10")
     ap.add_argument("--v1-host", action="store_true", help="behave like an old v1 host (read 54 bytes, close)")
     ap.add_argument("--clip-text", help="clipboard text to push to the client ~2 s after connect")
     ap.add_argument("--clip-png", help="PNG file to push to the client ~2 s after connect")

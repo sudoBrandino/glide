@@ -57,7 +57,7 @@ func padTests(vectorsDir: URL) throws {
         check(Data(hex: m.hex).map { (try? ClientMessage.decode($0)) == nil } == true, "pads: \(m.name) is refused")
     }
     check(CodecCaps.gamepads.rawValue == 0x0400_0000 && CodecCaps.pointerInput.rawValue == 0x1000_0000, "pads: caps bits 26 and 28")
-    check(InputCaps.macHost([.inputExt]) == .all && InputCaps.macHost([.inputExt, .pointerInput]) == [.scroll, .relative, .locks, .consumer, .pen],
+    check(InputCaps.macHost([.inputExt]) == .all && InputCaps.macHost([.inputExt, .pointerInput]) == [.scroll, .relative, .locks, .consumer, .text, .pen],
           "a Mac host takes a pen, and no touch")
     check(PadState.axis(-1) == -32768 && PadState.axis(1) == 32767 && PadState.axis(0) == 0 && PadState.axis(7) == 32767 && PadState.axis(.nan) == 0
           && PadState.part(1) == 65535 && PadState.part(-1) == 0 && PadState.part(.infinity) == 0, "pads: sticks and triggers from Apple's numbers")
