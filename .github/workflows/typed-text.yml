@@ -1,0 +1,47 @@
+name: Typed text
+
+# Types into Windows 11's own Notepad (PROTOCOL.md §3.6), which gets characters wrong that come too fast. Of GitHub's
+# machines only this one has it. On its own and only when the typing changes: what covers the desktop of a new machine
+# is Microsoft's choice, and nothing else should have to wait for that.
+on:
+  pull_request:
+    paths:
+      - "windows/src/host/typist.rs"
+      - "windows/src/host/win/inject.rs"
+      - "windows/tests/notepad-ready.ps1"
+      - ".github/workflows/typed-text.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: typed-text-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  notepad:
+    name: Windows 11's Notepad
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the test
+        run: cargo test --locked --lib --no-run
+      - name: Clear the desktop
+        run: tests/notepad-ready.ps1
+      - name: Typed text reaches it complete and in order
+        timeout-minutes: 5
+        env:
+          GLIDE_TEST_NOTEPAD: store
+        run: cargo test --locked --lib typed_text_reaches_notepad -- --ignored --nocapture

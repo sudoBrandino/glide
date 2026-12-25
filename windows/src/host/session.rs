@@ -194,6 +194,8 @@ pub struct Hold {
     pub on: bool,
     /// Another number: what waited before was meant for a desktop that is locked now, and only releases count.
     pub turn: u32,
+    /// Only because text is being typed (`typist`): the pointer moves on, and `ReleaseAll` stops it.
+    pub types: bool,
 }
 
 /// The viewer's input, applied to this computer. Nothing here may wait: the picture would, too.

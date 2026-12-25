@@ -3,7 +3,7 @@ import XCTest
 @testable import GlideKit
 
 final class TypingTests: XCTestCase {
-    private let here = ClipboardTyping.Now(window: 7, takes: true, connection: 3)
+    private let here = ClipboardTyping.Now(window: 7, takes: true, connection: 3, host: .mac)
 
     private func steps(_ s: String) throws -> [String] {
         try ClipboardTyping.Text(s).steps.map {
@@ -67,6 +67,17 @@ final class TypingTests: XCTestCase {
         XCTAssertEqual(t.press(1, down: true, at: 15.2), .passes)
     }
 
+    func testAPCGetsAsMuchTimeAsItNeeds() throws {
+        for host in [HostType.windows, .unknown] {
+            var t = ClipboardTyping(), now = here
+            now.host = host
+            t.start(try .init(String(repeating: "x", count: 25)), window: 7, connection: 3, at: 10)
+            XCTAssertNotNil(sent(t.step(now, at: 10)))
+            XCTAssertNil(sent(t.step(now, at: 10.42)))
+            XCTAssertEqual(sent(t.step(now, at: 10.44)), ["xxxxx"])
+        }
+    }
+
     func testAKeyStopsItAndDoesNothingElse() throws {
         var t = ClipboardTyping()
         let text = try ClipboardTyping.Text(String(repeating: "x", count: 100))
@@ -84,7 +95,7 @@ final class TypingTests: XCTestCase {
 
     func testEndsWithTheWindowTheDesktopAndTheConnection() throws {
         let text = try ClipboardTyping.Text(String(repeating: "x", count: 100))
-        for gone in [ClipboardTyping.Now(window: nil, takes: true, connection: 3), .init(window: 8, takes: true, connection: 3), .init(window: 7, takes: false, connection: 3)] {
+        for gone in [ClipboardTyping.Now(window: nil, takes: true, connection: 3, host: .mac), .init(window: 8, takes: true, connection: 3, host: .mac), .init(window: 7, takes: false, connection: 3, host: .mac)] {
             var t = ClipboardTyping()
             t.start(text, window: 7, connection: 3, at: 10)
             guard case .wait = t.step(gone, at: 10) else { return XCTFail("the menu may still be closing") }
@@ -96,7 +107,7 @@ final class TypingTests: XCTestCase {
         }
         var t = ClipboardTyping()
         t.start(text, window: 7, connection: 3, at: 10)
-        guard case .wait = t.step(.init(window: 7, takes: true, connection: 4), at: 10) else { return XCTFail("another connection") }
+        guard case .wait = t.step(.init(window: 7, takes: true, connection: 4, host: .mac), at: 10) else { return XCTFail("another connection") }
         XCTAssertFalse(t.isOn)
     }
 }

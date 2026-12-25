@@ -1857,7 +1857,7 @@ fn on_pointer(hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
         touch::Input::Pen(p) => p.iter().any(|(p, _)| p.touches()),
     };
     if touches && STATE.with(|s| s.borrow_mut().typing.stop()) {
-        toast(typing::STOPPED);
+        typing_stopped();
     }
     let first = match &input {
         touch::Input::Fingers(f) => f.iter().find(|f| f.phase == Phase::Down).map(|f| f.at),
@@ -3170,12 +3170,12 @@ fn type_on(hwnd: HWND) {
     // SAFETY: no arguments.
     let in_front = unsafe { GetForegroundWindow() };
     let window = STATE.with(|s| s.borrow().focused).filter(|w| *w == in_front && !MENU_OPEN.load(Ordering::Relaxed)).map(|w| w.0 as isize);
-    let here = typing::Now { window, takes: may_type() == Some(true), connection: ui().shared.connection() };
+    let here = typing::Now { window, takes: may_type() == Some(true), connection: ui().shared.connection(), host: *ui().shared.host_type.lock().unwrap() };
     let next = STATE.with(|s| s.borrow_mut().typing.step(here, Instant::now()));
     match next {
         typing::Next::Wait => {}
         typing::Next::Send(m) => m.into_iter().for_each(send),
-        typing::Next::Stopped => toast(typing::STOPPED),
+        typing::Next::Stopped => typing_stopped(),
     }
     let due = STATE.with(|s| s.borrow().typing.due_in(Instant::now()));
     // SAFETY: a timer of this window, on its thread.
@@ -3187,11 +3187,16 @@ fn type_on(hwnd: HWND) {
     }
 }
 
+fn typing_stopped() {
+    send(ClientMsg::ReleaseAll);
+    toast(typing::STOPPED);
+}
+
 /// Whether a key or a button only stopped the typing.
 fn stops_typing(what: u32, down: bool) -> bool {
     let p = STATE.with(|s| s.borrow_mut().typing.press(what, down, Instant::now()));
     if p == typing::Press::Stops {
-        toast(typing::STOPPED);
+        typing_stopped();
     }
     p != typing::Press::Passes
 }

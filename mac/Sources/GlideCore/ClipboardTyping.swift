@@ -10,6 +10,8 @@ public struct ClipboardTyping {
     /// is still on its way when somebody stops it is little.
     static let piece = 20
     public static let pace: TimeInterval = 0.05
+    /// A PC types one UTF-16 unit after another (windows/src/host/typist.rs) and needs a little less than this for each.
+    static let pcUnit: TimeInterval = 0.022
     /// After the menu or the question the session's window has the keyboard again within this time, or nothing is typed.
     static let start: TimeInterval = 1
     /// After so long without an event, what is held was let go of somewhere else.
@@ -18,7 +20,16 @@ public struct ClipboardTyping {
     public static let started = "Typing the clipboard. Any key or click stops it."
     public static let stopped = "Stopped typing. The rest of the clipboard wasn’t typed."
 
-    enum Step: Equatable { case text(InputText), key(UInt16) }
+    enum Step: Equatable {
+        case text(InputText), key(UInt16)
+
+        /// How long the other computer has for it.
+        func time(_ host: HostType) -> TimeInterval {
+            if host == .mac || host == .linux { return pace }
+            if case let .text(t) = self { return max(pace, pcUnit * Double(t.string.utf16.count)) }
+            return pace
+        }
+    }
 
     /// Before keys are pressed that do more than type.
     public struct Question: Equatable, Sendable {
@@ -97,14 +108,18 @@ public struct ClipboardTyping {
         public var takes: Bool
         /// Which connection there is.
         public var connection: Int?
-        public init(window: Int?, takes: Bool, connection: Int?) { self.window = window; self.takes = takes; self.connection = connection }
+        public var host: HostType
+        public init(window: Int?, takes: Bool, connection: Int?, host: HostType) {
+            self.window = window; self.takes = takes; self.connection = connection; self.host = host
+        }
     }
 
     public enum Next {
         /// Nothing is due.
         case wait
         case send([ClientMessage])
-        /// It ended before the end of the text. The person is told.
+        /// It ended before the end of the text. The person is told, and the other computer gets `releaseAll`: it stops
+        /// what it has of it.
         case stopped
     }
 
@@ -114,7 +129,7 @@ public struct ClipboardTyping {
         case passes
         /// Nothing: it only stopped the typing, or is held since then.
         case swallowed
-        /// The same, and the person is told.
+        /// The same, and it is as with `Next.stopped`.
         case stops
     }
 
@@ -161,13 +176,14 @@ public struct ClipboardTyping {
         // Nothing may be held there: with Ctrl, text would be a shortcut.
         var out: [ClientMessage] = r.starts == nil ? [] : [.releaseAll]
         r.starts = nil
-        switch r.steps.popFirst() {
+        let next = r.steps.popFirst()
+        // From now on, not from when it was due: a pause isn't caught up on.
+        r.due = now + (next?.time(here.host) ?? 0) - Self.pace * 0.1  // a timer that comes a little early isn't skipped
+        switch next {
         case let .text(t)?: out.append(.keyExtra(.text(t)))
         case let .key(u)?: out += [.key(usage: u, down: true), .key(usage: u, down: false)]
         case nil: break
         }
-        // From now on, not from when it was due: a pause isn't caught up on.
-        r.due = now + Self.pace * 0.9  // a timer that comes a little early isn't skipped
         run = r.steps.isEmpty ? nil : r
         return .send(out)
     }

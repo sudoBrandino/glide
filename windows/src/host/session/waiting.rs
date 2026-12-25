@@ -36,6 +36,11 @@ fn moves_on(before: &Action, a: &Action) -> bool {
     }
 }
 
+/// The pointer or the wheel: typed text goes to the same place whatever they do.
+fn points(ev: &InputEvent) -> bool {
+    matches!(ev, InputEvent::MouseMove { .. } | InputEvent::MouseDelta { .. } | InputEvent::Wheel { .. })
+}
+
 /// Whether the viewer's input has to wait now. If that has just begun, the computer is told.
 pub fn hold<I: InputSink>(sink: &Mutex<I>, control: &Control) -> Hold {
     let mut sink = sink.lock().unwrap_or_else(|e| e.into_inner());
@@ -69,6 +74,17 @@ impl Waiting {
         let hold = hold();
         if self.is_empty() && !hold.on {
             return Some(a);
+        }
+        if hold.types {
+            // This stops the text, and what was pressed after it goes with it.
+            if a == Action::Input(InputEvent::ReleaseAll) {
+                self.all.retain(|(_, a)| input(a).is_none_or(|ev| ev.only_releases()));
+                return Some(a);
+            }
+            // Nothing waits: more text goes on without a pause (`Typist::add`).
+            if hold.on && self.is_empty() && input(&a).is_some_and(|ev| points(ev) || matches!(ev, InputEvent::Text(_))) {
+                return Some(a);
+            }
         }
         if self.all.len() >= MANY && self.all.back().is_some_and(|(_, last)| moves_on(last, &a)) {
             self.all.pop_back();
@@ -110,8 +126,9 @@ impl Waiting {
 mod tests {
     use super::*;
 
-    const ON: Hold = Hold { on: true, turn: 0 };
-    const OFF: Hold = Hold { on: false, turn: 0 };
+    const ON: Hold = Hold { on: true, turn: 0, types: false };
+    const OFF: Hold = Hold { on: false, turn: 0, types: false };
+    const TYPES: Hold = Hold { on: true, turn: 0, types: true };
 
     fn key(usage: u16, down: bool) -> Action {
         Action::Input(InputEvent::Key { usage, down })
@@ -180,7 +197,7 @@ mod tests {
         for a in [key(5, true), moved(0.5), Action::Power(1), key(5, false)] {
             assert_eq!(w.takes(a, || ON), None);
         }
-        assert_eq!(rest(&mut w, Hold { on: false, turn: 1 }), [Action::Power(1), key(5, false)]);
+        assert_eq!(rest(&mut w, Hold { on: false, turn: 1, types: false }), [Action::Power(1), key(5, false)]);
     }
 
     #[test]
@@ -204,6 +221,37 @@ mod tests {
         for n in 0..=MOST {
             w.takes(key(4 + n as u16 % 9, true), || ON);
         }
-        assert_eq!(rest(&mut w, Hold { on: false, turn: 1 }), [Action::Input(InputEvent::ReleaseAll)]);
+        assert_eq!(rest(&mut w, Hold { on: false, turn: 1, types: false }), [Action::Input(InputEvent::ReleaseAll)]);
+    }
+
+    fn text(s: &str) -> Action {
+        Action::Input(InputEvent::Text(crate::protocol::InputText::new(s.into()).unwrap()))
+    }
+
+    #[test]
+    fn keys_and_clicks_come_after_the_text_and_the_pointer_moves_on() {
+        let mut w = Waiting::default();
+        let click = Action::Input(InputEvent::MouseButton { button: 0, down: true });
+        let wheel = Action::Input(InputEvent::Wheel { dx: 0.0, dy: 1.0, precise: false });
+        for a in [text("more"), moved(0.1), on(2, moved(0.2)), wheel.clone()] {
+            assert_eq!(w.takes(a.clone(), || TYPES), Some(a));
+        }
+        let all = [key(0x28, true), key(0x28, false), text("and more"), moved(0.3), click, wheel];
+        for a in &all {
+            assert_eq!(w.takes(a.clone(), || TYPES), None, "a click belongs to where the pointer was then");
+        }
+        assert_eq!(w.next(|| TYPES), None);
+        assert_eq!(rest(&mut w, OFF), all);
+    }
+
+    #[test]
+    fn letting_go_of_everything_stops_the_text() {
+        let mut w = Waiting::default();
+        for a in [key(4, true), text("more"), key(5, false), Action::SelectDisplay(2)] {
+            assert_eq!(w.takes(a, || TYPES), None);
+        }
+        let all = Action::Input(InputEvent::ReleaseAll);
+        assert_eq!(w.takes(all.clone(), || TYPES), Some(all));
+        assert_eq!(rest(&mut w, OFF), [key(5, false), Action::SelectDisplay(2)]);
     }
 }

@@ -751,6 +751,10 @@ jobs:
       - name: A key let go while an elevated window is in front doesn't stay held
         timeout-minutes: 6
         run: cargo test --locked --lib a_release_that_an_elevated_window_swallows_is_repeated -- --ignored --nocapture
+      # Opens Notepad and types into it. This Windows has the old one, not Windows 11's.
+      - name: Typed text reaches Notepad complete and in order (PROTOCOL.md §3.6)
+        timeout-minutes: 6
+        run: cargo test --locked --lib typed_text_reaches_notepad -- --ignored --nocapture
       # Leaves the machine locked: nothing that needs its screen can come after this.
       - name: A screen saver with a password locks the PC
         timeout-minutes: 6

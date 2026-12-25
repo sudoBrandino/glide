@@ -728,17 +728,22 @@ final class ViewerSession: NSObject, KeySink {
     /// What is due of it.
     private func typeOn() {
         let window = capturingKeys ? windows.first { $0.window.isKeyWindow }?.window.windowNumber : nil
-        switch typing.step(.init(window: window, takes: typesClipboard == true, connection: phase == .streaming ? generation : nil), at: ProcessInfo.processInfo.systemUptime) {
+        switch typing.step(.init(window: window, takes: typesClipboard == true, connection: phase == .streaming ? generation : nil, host: hostType), at: ProcessInfo.processInfo.systemUptime) {
         case .wait: break
         case let .send(m): m.forEach(send)
-        case .stopped: toast.show(ClipboardTyping.stopped, seconds: 4)
+        case .stopped: typingStopped()
         }
         if !typing.isOn { typingTimer?.invalidate(); typingTimer = nil }
     }
 
+    private func typingStopped() {
+        send(.releaseAll)
+        toast.show(ClipboardTyping.stopped, seconds: 4)
+    }
+
     private func stopsTyping(_ what: Int, down: Bool) -> Bool {
         let p = typing.press(what, down: down, at: ProcessInfo.processInfo.systemUptime)
-        if p == .stops { toast.show(ClipboardTyping.stopped, seconds: 4) }
+        if p == .stops { typingStopped() }
         return p != .passes
     }
 
@@ -2793,7 +2798,7 @@ final class ViewerSession: NSObject, KeySink {
 
     func pen(_ p: PenState, onControls: Bool, in w: SessionWindow) -> Bool {
         guard phase == .streaming, panes.stream(of: w.pane) != nil else { return false }
-        if p.touches, typing.stop() { toast.show(ClipboardTyping.stopped, seconds: 4) }
+        if p.touches, typing.stop() { typingStopped() }
         let takes = pcInput.caps.contains(.pen) && inputReachesScreen && !onControls && !menuOpen && secure?.movedBy() != false
         let r = viewerPen.pen(p, in: w.pane, takes: takes, at: ProcessInfo.processInfo.systemUptime)
         sendPen(r.send)
