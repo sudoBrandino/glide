@@ -172,6 +172,19 @@ import Testing
         ])
     }
 
+    /// The files window has a connection of its own, on which no host says that it sends copied files (§15.1).
+    @Test func aConnectionForFilesOnlyDownloads() throws {
+        let p = try Pair()
+        p.caps(FileMessage.capsFolders | FileMessage.capsReceive | FileMessage.capsResume)
+        #expect(p.viewer.state == .init(sends: true, gets: false, shows: true, downloads: true))
+        p.caps(FileMessage.capsReceive | FileMessage.capsSend)
+        #expect(p.viewer.state == .init(sends: true, gets: true))
+        // The organization lets files go in only.
+        let inOnly = try Pair(permissions: CloudPermissions(control: true, clipboard: .both, files: .toHost, audio: true))
+        inOnly.caps(FileMessage.capsFolders | FileMessage.capsReceive)
+        #expect(inOnly.viewer.state?.shows == true && inOnly.viewer.state?.downloads == false)
+    }
+
     @Test func theLogNamesNoFiles() {
         let dir = URL(fileURLWithPath: "/tmp/Glide")
         let all: [ViewerFiles.Notice] = [
