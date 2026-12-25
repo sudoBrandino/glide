@@ -95,7 +95,7 @@
   <section class="private wrap" aria-labelledby="private-title">
     <div>
       <h2 id="private-title">Only your own computers</h2>
-      <p>You pair two computers once. If both screens show the same six digits, confirm on both. From then on each accepts only the other’s key, and there is no password to guess.</p>
+      <p>You pair two computers once, with six digits that have to be the same on both. From then on each accepts only the other’s key, and there is no password to guess.</p>
       <p>Everything between them is encrypted and goes directly over your network. When you’re away, it goes over <a href="https://github.com/sudoBrandino/glide/blob/main/docs/TAILSCALE.md">Tailscale</a> or <a href="https://github.com/sudoBrandino/glide/blob/main/meet/README.md">a small server of your own</a>, which can’t read it. Glide doesn’t run one for you. There is no account and no telemetry, and Glide looks for new versions only if you say so.</p>
       <p class="note">Keep Glide on a network you trust, and don’t forward its port to the internet. The <a href="https://github.com/sudoBrandino/glide/blob/main/docs/THREAT_MODEL.md">threat model</a> says what it protects against and what it doesn’t.</p>
     </div>
@@ -126,7 +126,7 @@
       </li>
       <li>
         <h3>Where you sit</h3>
-        <p>Add a computer. In the same network the other one is already in the list, and one click fills in the form. Otherwise type its name or address, or pick it from your Tailscale devices. Then connect. If the six digits match, confirm on both screens. A Linux PC doesn’t show them: type them there.</p>
+        <p>Add a computer. In the same network the other one is already in the list, and one click fills in the form. Otherwise type its name or address, or pick it from your Tailscale devices. Then connect. You see six digits. A Windows or Linux PC asks for them: type them there. A Mac shows them, too: compare. Then confirm on both, or cancel if they differ or are refused.</p>
       </li>
     </ol>
     <div class="more">

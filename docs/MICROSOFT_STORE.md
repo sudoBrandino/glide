@@ -275,7 +275,7 @@ It runs on both computers: this app on your Windows PCs, and the free Glide app 
 - As if you were there. Wake the other computer in your network, lock it, restart it, or hide its screen while you work. Touch and pen work too.
 - Quick to set up. Start pairing on one computer, and it shows up on the other in the same network.
 - Yours alone. The two computers talk to each other directly and encrypted. No account, no ads, no tracking.
-- Paired once. Compare six digits on both screens, and from then on they know each other.
+- Paired once, with six digits. From then on they know each other.
 
 Nobody can control this PC until you allow it: that switch is off when you install Glide.
 

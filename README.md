@@ -71,7 +71,7 @@ picture again with the full color of every pixel, if [both computers can](#what-
   laptop with its lid closed, gets a virtual one that matches yours.
 - **As if you were there.** Wake it in your own network, lock it, restart it, and hide its screen while you work.
   Touchscreens, pens and game controllers go along, [as far as the other system takes them](#what-works-today).
-- **Private by design.** You pair two computers once by comparing a six-digit code. After that
+- **Private by design.** You pair two computers once with a six-digit code. After that
   each only accepts the other's key. Glide has [no telemetry](docs/PRIVACY.md) and no account, and it
   looks for new versions only if you say so.
 
@@ -93,8 +93,9 @@ You need Glide on both computers. It takes a few minutes.
    This Computer). A Mac then asks for two permissions: Screen Recording and Accessibility.
 3. **Start pairing there:** **Pair New Viewer…** on a Mac, **Pair a computer** on Windows and Linux.
 4. **On the computer you sit at,** add a computer. In the same network, the other one is already in the list and one click
-   fills in the form. Otherwise type its name or address, or pick it from your Tailscale devices. Then connect. If the six
-   digits match, confirm on both. A Linux PC doesn't show them: type them there.
+   fills in the form. Otherwise type its name or address, or pick it from your Tailscale devices. Then connect. You see six
+   digits. A Windows or Linux PC asks for them: type them there. A Mac shows them, too: compare. Then confirm on both, or
+   cancel if they differ or are refused.
 
 > [!IMPORTANT]
 > **Windows warns you about the `.zip`,** because it isn't signed yet: SmartScreen shows an unknown publisher. Click
@@ -205,7 +206,7 @@ Glide does one job. If you need more than that, one of these may suit you better
 <br>
 
 Control is off until you turn it on. Then only computers you've paired can connect: pairing needs
-someone at both screens to confirm the same six digits, and each side remembers the other's key.
+someone who sees both screens and confirms the same six digits, and each side remembers the other's key.
 There is no password to guess. Everything is encrypted between the two computers. Keep Glide on a
 network you trust, on Tailscale or behind your own [meeting point](meet/README.md), and don't forward its port to the internet. The
 [threat model](docs/THREAT_MODEL.md) says what Glide protects against and what it doesn't.

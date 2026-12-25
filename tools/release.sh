@@ -406,7 +406,8 @@ firewall rules): https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/INSTA
 
 Or run Glide.exe from a folder you keep. Its window lists your computers: add one by its
 name or address (or pick it from Tailscale) and click Connect. The first connection pairs the two:
-both screens show the same 6-digit code; confirm on both only if they match. Settings: %APPDATA%\\Glide\\config.json.
+this PC shows a 6-digit code. A Mac shows it, too: compare. Windows and Linux ask for it: type it
+there. Then confirm on both. Settings: %APPDATA%\\Glide\\config.json.
 A GPU that decodes HEVC and the "HEVC Video Extensions" from the Microsoft Store make the picture
 better; Glide works without them.
 
@@ -459,7 +460,7 @@ cmd_notes() {
   esac
   local blob="https://github.com/sudoBrandino/glide/blob/v$VERSION"
   # Relative links (docs/INSTALL.md) don't resolve on the release page: point them at the tag.
-  body="$(changelog_section "$VERSION" | sed -E "s#\]\((docs/|[A-Z]+\.md)#]($blob/\1#g")"
+  body="$(changelog_section "$VERSION" | sed -E "s#\]\((docs/|meet/|ios/|[A-Z]+\.md)#]($blob/\1#g")"
   [[ -n "${body//[[:space:]]/}" ]] || die "CHANGELOG.md has no '## [$VERSION]' section"
   {
     # A tag release gets here only under the GLIDE_ALLOW_UNSIGNED override (docs/RELEASING.md).
@@ -483,9 +484,9 @@ cmd_notes() {
       echo
     fi
     # What Glide is, for anyone who lands on the release page first.
-    echo "Glide is an open source remote desktop for controlling a Mac from a Windows PC (and, in"
-    echo "preview, a Windows PC from a Mac). It connects your own computers directly, over the LAN or"
-    echo "Tailscale, end-to-end encrypted: see the [README](https://github.com/sudoBrandino/glide#readme)."
+    echo "Glide is an open source remote desktop for your own computers: Mac, Windows and, as a preview,"
+    echo "Linux. It connects them directly, over your network or Tailscale, end-to-end encrypted: see the"
+    echo "[README](https://github.com/sudoBrandino/glide#readme)."
     echo
     echo "$body"
     echo
