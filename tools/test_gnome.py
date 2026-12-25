@@ -690,7 +690,7 @@ class Tests:
         before = len(self.d.log("mock"))
         log = lambda: self.d.log("mock")[before:]
         mock = self.d.start("mock", sys.executable, "-u", f"{HERE}/mock_host.py", "--bind", "127.0.0.1", "--port", str(self.mock_port), "--no-audio", "--pair", "60", "--pair-confirm", "yes",
-                            "--latency-pattern", "--key-file", f"{self.d.dir}/mock.key", "--paired-file", f"{self.d.dir}/mock.paired", *more)
+                            "--key-file", f"{self.d.dir}/mock.key", "--paired-file", f"{self.d.dir}/mock.paired", *([] if "--h264" in more else ["--latency-pattern"]), *more)
         wait("the mock host", lambda: "listening" in log())
         return mock, self.d.start("viewer", self.glide, "connect", f"127.0.0.1:{self.mock_port}", env={"GLIDE_PAIR_CONFIRM": "yes", "GLIDE_CONFIG_DIR": f"{self.d.dir}/viewer"}), log
 
@@ -709,6 +709,40 @@ class Tests:
             self.end(mock)
             self.end(v)
             self.overview(False)
+
+    def test_the_clipboard_with_a_window_for_every_display(self):
+        """The viewer: GNOME tells only the window in front, and each has a connection of its own."""
+        os.makedirs(f"{self.d.dir}/viewer", exist_ok=True)
+        path = f"{self.d.dir}/viewer/config.json"
+        old = open(path).read() if os.path.exists(path) else None
+        with open(path, "w") as f:
+            json.dump(json.loads(old or "{}") | {"all_displays": {f"127.0.0.1:{self.mock_port}": True}}, f)
+        mock, v, log = self.viewer("--displays", "2", "--h264", f"{HERE}/../windows/assets/h264_high_420_8.h264")
+        try:
+            windows = "global.get_window_actors().map(a => a.meta_window).filter(w => w.title?.endsWith('Glide')).sort((a, b) => a.get_stable_sequence() - b.get_stable_sequence())"
+            count = lambda: int(self.d.eval(f"{windows}.length"))
+            got = lambda: re.findall(r"Clipboard <- client .* bytes '(.*?)'", log())
+            wait("both windows", lambda: self.d.allow() or count() == 2, 20)
+            time.sleep(1)
+            for i in (0, 1, 0):
+                self.d.eval(f"{windows}[{i}].activate(global.get_current_time())")
+                time.sleep(0.5)
+                self.d.allow()
+                self.d.copy(f"in front {i} {len(got())}")
+                wait("the viewer's text", lambda: len(got()) and got()[-1] == self.d.copied())
+            assert got() == ["in front 0 0", "in front 1 1", "in front 0 2"], "each text once"
+            self.d.eval(f"{windows}[1].delete(global.get_current_time())")
+            wait("one window", lambda: count() == 1)
+            self.d.copy("one is closed")
+            wait("the viewer's text", lambda: got()[-1] == "one is closed")
+            assert v.poll() is None, "the viewer ended by itself"
+        finally:
+            self.end(mock)
+            self.end(v)
+            with open(path) as f:
+                now = json.load(f)
+            with open(path, "w") as f:
+                json.dump(now | {"all_displays": {}}, f)
 
     def test_a_locked_computer_sends_nothing(self):
         p, out = self.connected()

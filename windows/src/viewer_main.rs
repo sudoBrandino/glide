@@ -673,9 +673,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 caps |= protocol::CAP_FILE_CLIP;
             }
         }
-        // Mac display picker (§3.5): GUI viewer only (menu, hotkeys, toasts).
+        // The display picker (§3.5) and every display at once (§13): GUI viewer only (menu, hotkeys, windows).
         if args.bench.is_none() {
-            caps |= protocol::CAP_DISPLAYS;
+            caps |= protocol::CAP_DISPLAYS | crate::streams::CAP_STREAMS;
         }
         // Input extensions (§3.6): the GUI viewer.
         if args.bench.is_none() {

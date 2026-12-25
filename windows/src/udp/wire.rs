@@ -230,3 +230,8 @@ impl<'a> Payload<'a> {
         }
     }
 }
+
+/// A `Control` message for the path of this stream (§13); 0 = the main one's.
+pub fn on_stream(stream: u8, m: Vec<u8>) -> Vec<u8> {
+    if stream == 0 { m } else { crate::streams::wrap(stream, &m) }
+}

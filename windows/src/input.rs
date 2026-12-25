@@ -259,8 +259,9 @@ pub fn coalesce(msgs: impl IntoIterator<Item = ClientMsg>) -> Vec<ClientMsg> {
     let mut run = Run::None;
     for m in msgs {
         match (m, &mut run) {
-            (m @ ClientMsg::MouseMove { .. }, Run::Move(last)) => *last = m,
-            (m @ ClientMsg::MouseMove { .. }, _) => {
+            // On another display, too: there is one pointer.
+            (m, Run::Move(last)) if m.is_mouse_move() => *last = m,
+            (m, _) if m.is_mouse_move() => {
                 flush(&mut run, &mut out);
                 run = Run::Move(m);
             }

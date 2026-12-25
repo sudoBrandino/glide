@@ -232,7 +232,7 @@ impl More {
     pub const PER_CORE: u64 = 40_000_000;
 
     pub fn on_the_processor() -> u64 {
-        Self::PER_CORE * thread::available_parallelism().map_or(4, |n| n.get()) as u64
+        Self::PER_CORE * crate::util::cores() as u64
     }
 }
 
@@ -2068,7 +2068,7 @@ pub(crate) mod tests {
             Ok(None)
         }
         fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {
-            out.push(EncodedFrame { data: vec![7; 9], keyframe, capture_us, request_gen });
+            out.push(EncodedFrame { data: capture_us.to_be_bytes().to_vec(), keyframe, capture_us, request_gen });
             Ok(Some(Instant::now()))
         }
         fn idle(&mut self, _: &mut Vec<EncodedFrame>) -> Result<(), Fault> {
@@ -2258,10 +2258,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// A session with a desktop where something moves all the time.
+    /// A session with two displays; on the main one something moves all the time.
     #[cfg(unix)]
     pub(crate) fn run_busy(a: Authed, handover: Option<crate::away::settings::Handover>, stop: Arc<AtomicBool>) {
-        let desk = Fake::default();
+        let desk = two_displays();
+        desk.desk().more = Some(More { streams: 7, pixels_per_second: || More::GRAPHICS_CARD });
         let (d, s) = (desk.clone(), stop.clone());
         let moving = thread::spawn(move || {
             while !s.load(Ordering::SeqCst) {

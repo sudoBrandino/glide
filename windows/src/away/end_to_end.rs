@@ -162,6 +162,41 @@ pub(crate) fn has_a_network() -> bool {
     s.connect("192.0.2.1:9").is_ok()
 }
 
+/// The tunnel hands UDP datagrams to one socket at each end: the main display's (PROTOCOL.md §13).
+#[test]
+fn only_the_main_display_gets_a_udp_path() {
+    use crate::crypto::{Opener, Sealer};
+    use crate::handshake::random32;
+    use crate::streams::{wrap, Msg};
+    use crate::udp::wire::{Control, Offer};
+    let server = Server::start(|t| t);
+    let viewer = Identity::generate();
+    let h = host(&server.link, &[&viewer]);
+    let (app, tunnel) = call(&server.link, &viewer, &h.id.public(), &go()).unwrap();
+    let (mut host_app, _host_tunnel, _) = h.sessions.recv_timeout(SOON).unwrap();
+    host_app.set_read_timeout(Some(SOON)).unwrap();
+    let [to_host, to_viewer, h2c, c2h] = std::array::from_fn(|_| random32());
+    let mut c = crate::net::Connection::after_handshake(app, Sealer::new(&to_host), Opener::new(&to_viewer));
+    c.came_through(tunnel);
+    let receiver = c.spawn_receiver(|_| {});
+    let offer = Offer { version: 1, port: 7420, conn_id: 42, max_datagram: 1200, h2c, c2h }.encode();
+    let (mut seal, mut open) = (Sealer::new(&to_viewer), Opener::new(&to_host));
+    for m in [offer.clone(), Msg::State { stream: 1, open: true, display: 2, reason: 0 }.encode(), wrap(1, &offer)] {
+        host_app.write_all(&seal.seal(&m)).unwrap();
+    }
+    let mut answers = vec![];
+    while answers.len() < 2 {
+        let m = open.read_record(&mut host_app, &mut Vec::new()).unwrap();
+        let (stream, m) = crate::streams::inner(&m).unwrap_or((0, &m));
+        if let Some(Control::Answer(port)) = Control::decode(m) {
+            answers.push((stream, port != 0));
+        }
+    }
+    assert_eq!(answers, [(0, true), (1, false)]);
+    c.stop();
+    receiver.join().unwrap();
+}
+
 #[test]
 fn a_session_from_away() {
     let mut server = Server::start(|t| t);

@@ -144,9 +144,7 @@ pub fn show_at(owner: Option<HWND>, place: Place) {
             // over the saved connection), so the restart reopens the same target.
             let args: Vec<String> = std::env::args().skip(1).collect();
             match super::setup::spawn_args(&super::setup::current_exe(), &logic::restart_args(&args)) {
-                Ok(()) => unsafe {
-                    let _ = DestroyWindow(o.owner);
-                },
+                Ok(()) => super::app::end_session(),
                 Err(e) => {
                     crate::viewer_log!("settings: restart: {e}");
                     prompt::say(Some(o.owner), Mark::Attention, "Glide couldn’t restart", &e);

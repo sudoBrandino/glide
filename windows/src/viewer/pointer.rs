@@ -5,6 +5,8 @@
 
 use crate::pointer::{Contact, PenState, Phase, CONFIRM_AFTER, PEN_BARREL, PEN_BARREL_2, TOUCH_MAX};
 use crate::protocol::{ClientMsg, INPUT_CAPS_PEN, INPUT_CAPS_TOUCH};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Holding a finger still for this long is a right click.
@@ -73,8 +75,25 @@ impl Down {
     }
 }
 
+/// The numbers of the fingers that are down, one bit each. All windows of a session share them (§13).
+#[derive(Debug, Clone, Default)]
+struct Numbers(Arc<AtomicU16>);
+
+impl Numbers {
+    /// None = that many are down already.
+    fn take(&self) -> Option<u8> {
+        (0..TOUCH_MAX as u8).find(|id| self.0.fetch_or(1 << id, Ordering::Relaxed) & 1 << id == 0)
+    }
+
+    fn give_back(&self, id: u8) {
+        self.0.fetch_and(!(1 << id), Ordering::Relaxed);
+    }
+}
+
+/// The fingers and the pen in one window.
 #[derive(Debug, Default)]
 pub struct Pointers {
+    numbers: Numbers,
     /// The host's §3.10 abilities (`INPUT_CAPS_*`).
     host_caps: u32,
     fingers: Vec<Down>,
@@ -91,7 +110,20 @@ pub struct Pointers {
     pen_touches: bool,
 }
 
+impl Drop for Pointers {
+    fn drop(&mut self) {
+        self.fingers.iter().for_each(|f| self.numbers.give_back(f.id));
+    }
+}
+
 impl Pointers {
+    /// Those of another window of the same session.
+    pub fn beside(&self) -> Pointers {
+        let mut p = Pointers::default();
+        (p.numbers, p.host_caps) = (self.numbers.clone(), self.host_caps);
+        p
+    }
+
     pub fn set_host(&mut self, caps: u32) {
         self.host_caps = caps;
     }
@@ -109,7 +141,7 @@ impl Pointers {
             Some(_) => out.push(Do::Point(None)),
             None => {}
         }
-        self.fingers.clear();
+        self.fingers.drain(..).for_each(|f| self.numbers.give_back(f.id));
         self.lift_pen(out);
         self.pen_stale = self.pen_touches;
     }
@@ -145,7 +177,7 @@ impl Pointers {
             let i = match known {
                 Some(i) => i,
                 None => {
-                    let Some(id) = (0..TOUCH_MAX as u8).find(|id| self.fingers.iter().all(|d| d.id != *id)) else { continue };
+                    let Some(id) = self.numbers.take() else { continue };
                     if self.to.is_none() {
                         let to = if here { To::Here } else if self.host_caps & INPUT_CAPS_TOUCH != 0 { To::Host } else { To::Mouse };
                         self.to = Some((to, Gesture::Tap(now, f.at)));
@@ -168,6 +200,7 @@ impl Pointers {
             }
             if phase.ends() {
                 self.fingers.remove(i);
+                self.numbers.give_back(d.id);
             }
             if to == To::Host {
                 // Each finger is in a message once.
@@ -389,6 +422,28 @@ mod tests {
         let [Do::Send(ClientMsg::Touch(c))] = &r.touch(&all)[..] else { panic!() };
         assert_eq!(c.len(), TOUCH_MAX);
         assert_eq!(r.touch(&[(11, Moved, (1.0, 1.0)), (11, Up, (1.0, 1.0))]), []);
+    }
+
+    #[test]
+    fn two_windows_share_the_numbers() {
+        let (mut a, mut b) = (rig(INPUT_CAPS_TOUCH), rig(0));
+        b.p = a.p.beside();
+        let id = |out: Vec<Do>| match &out[..] {
+            [Do::Send(ClientMsg::Touch(c))] => c[0].id,
+            _ => panic!("{out:?}"),
+        };
+        // Each system numbers the fingers of a window in its own way.
+        assert_eq!([id(a.touch(&[(1, Down, (50.0, 50.0))])), id(b.touch(&[(1, Down, (50.0, 50.0))]))], [0, 1]);
+        assert_eq!(id(a.touch(&[(1, Up, (0.0, 0.0))])), 0);
+        assert_eq!(id(b.touch(&[(2, Down, (50.0, 50.0))])), 0);
+        // Ten for both of them.
+        let all: Vec<_> = (10..30).map(|k| (k, Down, (50.0, 50.0))).collect();
+        let [Do::Send(ClientMsg::Touch(c))] = &a.touch(&all)[..] else { panic!() };
+        assert_eq!(c.len(), TOUCH_MAX - 2);
+        // Let go in one, closed the other: all are free again.
+        a.release();
+        drop(b);
+        assert_eq!(id(a.touch(&[(1, Down, (50.0, 50.0))])), 0);
     }
 
     #[test]

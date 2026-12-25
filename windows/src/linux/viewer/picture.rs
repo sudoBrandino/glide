@@ -11,7 +11,8 @@ use crate::render_queue::RenderReceiver;
 use crate::session_log::Decoded;
 use crate::ui::session::{turn, Bar, Panels, Picture, SPINS, SPIN_STEP};
 use crate::util::now_us;
-use crate::viewer::session::{RenderCmd, Shared};
+use crate::viewer::panes::Pane;
+use crate::viewer::session::{RenderCmd, Source};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -78,10 +79,17 @@ impl Place {
     }
 
     /// A pointer position in the window as the protocol's 0..1 over the video. Outside it: its edge.
-    pub fn position(&self, video: (u32, u32), x: f64, y: f64) -> (f32, f32) {
+    pub fn position(&self, video: (u32, u32), x: f64, y: f64) -> (f64, f64) {
+        let (x, y) = self.beyond(video, x, y);
+        (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
+    }
+
+    /// The same without its edges: how far outside it is.
+    pub fn beyond(&self, video: (u32, u32), x: f64, y: f64) -> (f64, f64) {
         let part = |v: f64, start: i32, len: i32, src: f64, all: u32| {
-            let in_place = ((v - start as f64) / len.max(1) as f64).clamp(0.0, 1.0);
-            (in_place * src / all.max(1) as f64).clamp(0.0, 1.0) as f32
+            let in_place = (v - start as f64) / len.max(1) as f64;
+            // Inside, a sliver of the video may not be shown; outside, whole displays count.
+            if (0.0..=1.0).contains(&in_place) { in_place * src / all.max(1) as f64 } else { in_place }
         };
         (part(x, self.x, self.w, self.src.0, video.0), part(y, self.y, self.h, self.src.1, video.1))
     }
@@ -271,7 +279,7 @@ pub struct Screen {
     pub stage: Arc<Mutex<Stage>>,
     pub shm: wl_shm::WlShm,
     pub presentation: Option<wp_presentation::WpPresentation>,
-    pub shared: Arc<Shared>,
+    pub source: Source,
     /// Time spent on pictures so far, µs.
     pub busy: Arc<AtomicU64>,
 }
@@ -328,9 +336,12 @@ impl Painter {
     /// Handles what the desktop said about buffers and shown pictures.
     fn listen(&mut self) -> Result<(), String> {
         self.q.dispatch_pending(&mut self.buffers).map_err(|e| format!("the Wayland connection ended: {e}"))?;
+        if self.screen.source.pane != Pane::Main {
+            self.buffers.appeared.clear();
+        }
         if !self.buffers.appeared.is_empty() {
             let ahead = wl::monotonic_us() as i64 - now_us() as i64;
-            let mut latency = self.screen.shared.latency.lock().unwrap();
+            let mut latency = self.screen.source.shared.latency.lock().unwrap();
             for (n, t) in self.buffers.appeared.drain(..) {
                 latency.on_scanout(n, (t as i64 - ahead).max(0) as u64);
             }
@@ -368,12 +379,13 @@ impl Painter {
         }
         stage.show(&buffer.buffer, size);
         drop(stage);
-        let (shared, now) = (&self.screen.shared, now_us());
-        if shared.latency_active() {
-            shared.latency.lock().unwrap().on_present(ids, now, self.screen.presentation.is_some().then_some(self.number));
+        let (source, now) = (&self.screen.source, now_us());
+        if source.latency_active() {
+            source.shared.latency.lock().unwrap().on_present(ids, now, self.screen.presentation.is_some().then_some(self.number));
         }
-        shared.stats.presented.fetch_add(1, Ordering::Relaxed);
-        shared.stats.session.presented(frames, now);
+        let stats = &source.feed().stats;
+        stats.presented.fetch_add(1, Ordering::Relaxed);
+        stats.session.presented(frames, now);
         Ok(())
     }
 
@@ -539,7 +551,7 @@ struct Stream {
     fallback: Fallback,
     /// Told when another way to decode takes over.
     on_change: Box<dyn Fn(Choice) + Send>,
-    shared: Arc<Shared>,
+    source: Source,
 }
 
 impl Stream {
@@ -553,7 +565,7 @@ impl Stream {
             // the first suspect.
             match Decoder::new(self.kind).and_then(|mut d| d.open(codec).map(|()| d)) {
                 Ok(d) => {
-                    *self.shared.decoder_desc.lock().unwrap() = self.kind.name().into();
+                    *self.source.feed().decoder_desc.lock().unwrap() = self.kind.name().into();
                     return self.decoder = Some(d);
                 }
                 Err(e) => {
@@ -576,7 +588,7 @@ impl Stream {
 
     /// Decodes one frame. Some(true) = there is a new picture; None = the stream needs a keyframe
     /// that wasn't asked for yet.
-    fn decode(&mut self, keyframe: bool, data: &[u8], shared: &Shared) -> Option<bool> {
+    fn decode(&mut self, keyframe: bool, data: &[u8]) -> Option<bool> {
         if self.need_keyframe && !keyframe {
             return Some(false);
         }
@@ -584,12 +596,12 @@ impl Stream {
         match d.decode_unit(data) {
             Ok(n) => {
                 self.need_keyframe = false;
-                shared.stats.decoded.fetch_add(n as u64, Ordering::Relaxed);
+                self.source.feed().stats.decoded.fetch_add(n as u64, Ordering::Relaxed);
                 Some(n > 0)
             }
             Err(e) => {
                 crate::viewer_log!("decoder: {e} ({})", self.kind.name());
-                shared.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                self.source.feed().stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                 if self.fallback.failed(self.kind, true, Instant::now()) {
                     self.step_down();
                 }
@@ -602,11 +614,10 @@ impl Stream {
 
 /// Runs until `Quit`. `on_change` is told when the decoder had to be changed.
 pub fn run(rx: RenderReceiver<RenderCmd>, kind: Kind, screen: Screen, on_change: impl Fn(Choice) + Send + 'static) -> Result<(), String> {
-    let (shared, busy) = (screen.shared.clone(), screen.busy.clone());
+    let (source, busy) = (screen.source.clone(), screen.busy.clone());
     let mut painter = Painter::new(screen)?;
-    let first = shared.status.lock().unwrap().clone();
-    painter.status(first)?;
-    let mut stream = Stream { kind, decoder: None, codec: None, need_keyframe: true, fallback: Fallback::default(), on_change: Box::new(on_change), shared: shared.clone() };
+    painter.status(source.card())?;
+    let mut stream = Stream { kind, decoder: None, codec: None, need_keyframe: true, fallback: Fallback::default(), on_change: Box::new(on_change), source: source.clone() };
     let (mut batch, mut ids, mut frames) = (Vec::new(), Vec::new(), Vec::new());
     loop {
         // The queue lost frames: only a keyframe helps, which it asked for itself.
@@ -629,14 +640,14 @@ pub fn run(rx: RenderReceiver<RenderCmd>, kind: Kind, screen: Screen, on_change:
                 RenderCmd::Frame { sharp: true, .. } => {}
                 RenderCmd::Frame { frame_id, arrival, data, keyframe, .. } => {
                     let start = now_us();
-                    let decoded = stream.decode(keyframe, &data, &shared);
+                    let decoded = stream.decode(keyframe, &data);
                     let done = now_us();
                     match decoded {
                         Some(true) => {
-                            if shared.latency_active() {
-                                shared.latency.lock().unwrap().on_decode(frame_id, start, done);
+                            if source.latency_active() {
+                                source.shared.latency.lock().unwrap().on_decode(frame_id, start, done);
                             }
-                            shared.stats.decode_us_total.fetch_add(done - start, Ordering::Relaxed);
+                            source.feed().stats.decode_us_total.fetch_add(done - start, Ordering::Relaxed);
                             ids.push(frame_id);
                             frames.push(Decoded { arrival, start, done });
                             new_picture = true;

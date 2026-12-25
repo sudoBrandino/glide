@@ -3,7 +3,7 @@
 use super::receiver::{Event, Receiver};
 #[cfg(unix)]
 use super::unix_wait::{Wait, Wake};
-use super::wire::{Control, Offer, VideoPath};
+use super::wire::{on_stream, Control, Offer, VideoPath};
 use crate::cloud::perms::PlainFilter;
 use crate::net::{NetEvent, Sender};
 use crate::util::now_us;
@@ -158,6 +158,7 @@ impl Path {
         bound: impl FnOnce(u16),
         offer: Offer,
         last_epoch: u16,
+        stream: u8,
         sender: Sender,
         filter: Option<PlainFilter>,
         handle: impl Fn(NetEvent) + Send + Sync + 'static,
@@ -194,7 +195,7 @@ impl Path {
         let writer = sender.clone();
         let control = thread::Builder::new().name("glide-udp-control".into()).spawn(move || {
             if let Ok(close) = close_rx.recv() {
-                let _ = writer.send_plaintext(&close.encode());
+                let _ = writer.send_plaintext(&on_stream(stream, close.encode()));
             }
         })?;
         let (start, answer) = mpsc::channel();
@@ -285,7 +286,7 @@ impl Path {
             crate::viewer_log!("UDP video stopped, {} datagrams dropped", receiver.drops);
         })?;
         let path = Self { changes, active, orphaned, handle, stop, wake, worker: Some(worker), control: Some(control) };
-        if sender.send_plaintext(&Control::Answer(port).encode()).is_ok() {
+        if sender.send_plaintext(&on_stream(stream, Control::Answer(port).encode())).is_ok() {
             let _ = start.send(());
         }
         Ok(path)

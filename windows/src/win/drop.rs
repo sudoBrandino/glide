@@ -18,7 +18,7 @@ use windows::Win32::System::Com::StructuredStorage::{CoGetInterfaceAndReleaseStr
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::{IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE};
+use windows::Win32::System::Ole::{IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE};
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::{IDataObjectAsyncCapability, CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, HDROP};
 
@@ -259,6 +259,12 @@ pub fn register(hwnd: HWND) -> bool {
     let target: IDropTarget = Target { over: Mutex::new(None) }.into();
     // SAFETY: the window is this thread's. OLE keeps the target until the window is gone.
     unsafe { RegisterDragDrop(hwnd, &target) }.inspect_err(|e| crate::viewer_log!("files: no drop target: {e}")).is_ok()
+}
+
+/// Before a window goes while Glide goes on.
+pub fn unregister(hwnd: HWND) {
+    // SAFETY: the window is this thread's. It is an error if it was never registered.
+    let _ = unsafe { RevokeDragDrop(hwnd) };
 }
 
 #[cfg(test)]

@@ -1,10 +1,12 @@
 //! Connection bar glue (UI thread): pointer tracking, hit testing, the hide timer, and telling the
-//! renderer what to draw. The state machine is `crate::connbar`; drawing is `Renderer::set_bar`.
+//! renderer what to draw. Every window of the session has one (`init`, `gone`). The state machine is
+//! `crate::connbar`; drawing is `Renderer::set_bar`.
 
 use crate::connbar::{tab_rect, ConnBar, Rect};
 use crate::ui::session::{Bar, Part};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
@@ -14,8 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Timer id used by the viewer window for the bar (100 ms while it may hide).
 pub const BAR_TIMER: usize = 6;
 
-/// Visible tab size (w << 32 | h) as last rasterized by the render thread; 0 = not yet known.
-static SIZE: AtomicU64 = AtomicU64::new(0);
+/// Each window's visible tab size as last rasterized by its render thread. None = not yet known.
+static SIZES: Mutex<BTreeMap<isize, (i32, i32)>> = Mutex::new(BTreeMap::new());
 
 struct UiBar {
     bar: ConnBar,
@@ -29,18 +31,25 @@ struct UiBar {
 }
 
 thread_local! {
-    static BAR: RefCell<Option<UiBar>> = const { RefCell::new(None) };
+    static BARS: RefCell<BTreeMap<isize, UiBar>> = const { RefCell::new(BTreeMap::new()) };
 }
 
-/// UI thread, once. `show(Some(bar))` / `show(None)` asks the renderer to draw / hide the tab.
+/// UI thread, once for a window. `show(Some(bar))` / `show(None)` asks the renderer to draw / hide the tab.
 pub fn init(hwnd: HWND, pinned: bool, label: &str, show: Box<dyn Fn(Option<Bar>)>) {
-    BAR.with(|b| *b.borrow_mut() = Some(UiBar { bar: ConnBar::new(pinned), look: Bar { label: label.into(), ..Default::default() }, menu: false, drawn: None, timer: false, show }));
+    let bar = UiBar { bar: ConnBar::new(pinned), look: Bar { label: label.into(), ..Default::default() }, menu: false, drawn: None, timer: false, show };
+    BARS.with(|b| b.borrow_mut().insert(hwnd.0 as isize, bar));
     sync(hwnd);
 }
 
-/// Render thread: the tab's visible size after rasterizing it.
-pub fn set_size(w: u32, h: u32) {
-    SIZE.store((w as u64) << 32 | h as u64, Ordering::Relaxed);
+/// The window is closed, and nothing draws in it any more.
+pub fn gone(hwnd: HWND) {
+    BARS.with(|b| b.borrow_mut().remove(&(hwnd.0 as isize)));
+    SIZES.lock().unwrap().remove(&(hwnd.0 as isize));
+}
+
+/// The window's render thread: the tab's visible size after rasterizing it.
+pub fn set_size(hwnd: HWND, w: u32, h: u32) {
+    SIZES.lock().unwrap().insert(hwnd.0 as isize, (w as i32, h as i32));
 }
 
 fn scale(hwnd: HWND) -> f32 {
@@ -57,19 +66,21 @@ fn client_w(hwnd: HWND) -> i32 {
 
 /// The tab rect in client coordinates (estimated until the renderer reports its size).
 pub fn tab(hwnd: HWND) -> Rect {
-    let s = SIZE.load(Ordering::Relaxed);
-    let sc = scale(hwnd);
-    let (w, h) = if s == 0 { ((260.0 * sc) as i32, (38.0 * sc) as i32) } else { ((s >> 32) as i32, (s & 0xFFFF_FFFF) as i32) };
+    let known = SIZES.lock().unwrap().get(&(hwnd.0 as isize)).copied();
+    let (w, h) = known.unwrap_or_else(|| {
+        let sc = scale(hwnd);
+        ((260.0 * sc) as i32, (38.0 * sc) as i32)
+    });
     tab_rect(client_w(hwnd), w, h)
 }
 
-fn with<R>(f: impl FnOnce(&mut UiBar) -> R) -> Option<R> {
-    BAR.with(|b| b.borrow_mut().as_mut().map(f))
+fn with<R>(hwnd: HWND, f: impl FnOnce(&mut UiBar) -> R) -> Option<R> {
+    BARS.with(|b| b.borrow_mut().get_mut(&(hwnd.0 as isize)).map(f))
 }
 
 /// Push the desired state to the renderer if it changed, and run the timer while needed.
 fn sync(hwnd: HWND) {
-    with(|u| {
+    with(hwnd, |u| {
         if !u.bar.visible() {
             u.look.hover = None;
         }
@@ -94,8 +105,8 @@ fn sync(hwnd: HWND) {
 }
 
 pub fn dpi_changed(hwnd: HWND) {
-    SIZE.store(0, Ordering::Relaxed);
-    with(|u| u.drawn = None);
+    SIZES.lock().unwrap().remove(&(hwnd.0 as isize));
+    with(hwnd, |u| u.drawn = None);
     sync(hwnd);
 }
 
@@ -107,7 +118,7 @@ pub fn on_mouse_move(hwnd: HWND, x: i32, y: i32, buttons_down: bool) -> bool {
     }
     let t = tab(hwnd);
     let (cw, sc) = (client_w(hwnd), scale(hwnd));
-    let hit = with(|u| {
+    let hit = with(hwnd, |u| {
         u.bar.pointer(Some((x, y)), cw, t, sc, Instant::now());
         let hit = u.bar.hit((x, y), t);
         u.look.hover = hit.then(|| u.look.part_at(t.w, x - t.x, sc));
@@ -121,7 +132,7 @@ pub fn on_mouse_move(hwnd: HWND, x: i32, y: i32, buttons_down: bool) -> bool {
 /// Is client point (x, y) on the visible tab?
 pub fn hit(hwnd: HWND, x: i32, y: i32) -> bool {
     let t = tab(hwnd);
-    with(|u| u.bar.hit((x, y), t)).unwrap_or(false)
+    with(hwnd, |u| u.bar.hit((x, y), t)).unwrap_or(false)
 }
 
 /// Is the mouse pointer (screen position) on the visible tab?
@@ -149,7 +160,7 @@ pub fn on_timer(hwnd: HWND) {
     };
     let t = tab(hwnd);
     let (cw, sc) = (client_w(hwnd), scale(hwnd));
-    with(|u| {
+    with(hwnd, |u| {
         let now = Instant::now();
         u.bar.pointer(p, cw, t, sc, now);
         u.bar.tick(now);
@@ -162,14 +173,14 @@ pub fn on_timer(hwnd: HWND) {
 
 /// Keep the bar up while the menu is open / let it hide afterwards.
 pub fn hold(hwnd: HWND) {
-    with(|u| {
+    with(hwnd, |u| {
         u.bar.hold();
         u.menu = true;
     });
     sync(hwnd);
 }
 pub fn release(hwnd: HWND) {
-    with(|u| {
+    with(hwnd, |u| {
         u.bar.release(Instant::now());
         (u.menu, u.look.down) = (false, None);
     });
@@ -178,16 +189,16 @@ pub fn release(hwnd: HWND) {
 
 /// Show it briefly (test hook / keyboard-opened menu).
 pub fn reveal(hwnd: HWND) {
-    with(|u| u.bar.reveal(Instant::now()));
+    with(hwnd, |u| u.bar.reveal(Instant::now()));
     sync(hwnd);
 }
 
-pub fn pinned() -> bool {
-    with(|u| u.bar.pinned).unwrap_or(false)
+pub fn pinned(hwnd: HWND) -> bool {
+    with(hwnd, |u| u.bar.pinned).unwrap_or(false)
 }
 
 pub fn set_pinned(hwnd: HWND, pinned: bool) {
-    with(|u| {
+    with(hwnd, |u| {
         u.bar.pinned = pinned;
         if !pinned {
             u.bar.reveal(Instant::now()); // fade away normally instead of vanishing under the pointer
@@ -198,7 +209,7 @@ pub fn set_pinned(hwnd: HWND, pinned: bool) {
 
 /// Which computer it is for, and whether Glide is connected to it.
 pub fn set_label(hwnd: HWND, label: &str, connected: bool) {
-    with(|u| {
+    with(hwnd, |u| {
         u.look = Bar { label: label.into(), connected, keys: false, usb: 0, ..std::mem::take(&mut u.look) };
     });
     sync(hwnd);
@@ -206,19 +217,19 @@ pub fn set_label(hwnd: HWND, label: &str, connected: bool) {
 
 /// This PC's security keys work on the other computer, and how many of its USB devices are there.
 pub fn set_marks(hwnd: HWND, keys: bool, usb: usize) {
-    with(|u| (u.look.keys, u.look.usb) = (keys, usb));
+    with(hwnd, |u| (u.look.keys, u.look.usb) = (keys, usb));
     sync(hwnd);
 }
 
 pub fn set_fullscreen(hwnd: HWND, on: bool) {
-    with(|u| u.look.fullscreen = on);
+    with(hwnd, |u| u.look.fullscreen = on);
     sync(hwnd);
 }
 
 /// The left button went down on the bar: what is there.
 pub fn press(hwnd: HWND, x: i32) -> Part {
     let (t, sc) = (tab(hwnd), scale(hwnd));
-    let part = with(|u| {
+    let part = with(hwnd, |u| {
         let part = u.look.part_at(t.w, x - t.x, sc);
         (u.look.hover, u.look.down) = (Some(part), Some(part));
         part
@@ -230,7 +241,7 @@ pub fn press(hwnd: HWND, x: i32) -> Part {
 /// It came up again: the button it went down on, if it is still there.
 pub fn lift(hwnd: HWND, x: i32, y: i32) -> Option<Part> {
     let (t, sc) = (tab(hwnd), scale(hwnd));
-    let part = with(|u| {
+    let part = with(hwnd, |u| {
         let down = u.look.down.take()?;
         (u.bar.hit((x, y), t) && u.look.part_at(t.w, x - t.x, sc) == down).then_some(down)
     });

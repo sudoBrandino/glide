@@ -49,7 +49,14 @@ frames, on the viewer too. A slow window never holds up another one.
 the same display; on others, it counts as encoder time like everything else.
 
 **On the viewer** each window has its own decoder and draws only when its display changed. A still display
-costs nothing. If a decoder can't start, that window falls back like the main one does today.
+costs nothing. On Linux a decoder that fails makes way for the next kind in its own window. On Windows, what
+fails on the graphics card is given up for the session, as with one display, but not while it works in another
+window: then the card has no room for one more, and only the new window says so.
+
+Where the processor decodes, each picture is at most 1920 pixels wide and each window has a pace of its own
+(`pace.rs`): one that can't keep up asks for smaller pictures for itself. The rate holds for the whole session,
+so the slowest window decides it. When a window opens and there are too few cores for all of them, they start
+with 45 or 30 pictures a second instead of falling behind first.
 
 **The pointer** goes to the window under it, so that moving between windows just works. During a drag, the
 window where it began keeps getting the pointer. Windows and macOS say which window is under it. Wayland
@@ -82,6 +89,9 @@ the end of the session, and across a reconnect; choosing the display in the menu
 
 **Choosing a display** while all are shown (menu, shortcuts) brings its window to the front. It doesn't
 switch anything.
+
+**The clipboard on a viewer with GNOME** belongs to the window that has the keyboard, and each window has its own
+connection to the desktop. So Glide listens on all of them, and what is copied goes over once.
 
 ## Security
 

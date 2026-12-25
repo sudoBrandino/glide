@@ -34,6 +34,10 @@ const RELAPSE: Duration = Duration::from_secs(60);
 /// Pictures the host sent before it heard of a change don't count.
 const SETTLE: Duration = Duration::from_secs(2);
 const EVERY: Duration = Duration::from_secs(1);
+/// What one processor core decodes in a second, in pixels, with some room left; and a window's picture,
+/// which is no larger on a computer without a graphics card for it.
+const CORE: u64 = 100_000_000;
+const PICTURE: u64 = 1920 * 1080;
 
 /// Since the connection began.
 #[derive(Clone, Copy, Debug, Default)]
@@ -58,6 +62,8 @@ pub struct Pace {
     calm: Duration,
     calm_for: Duration,
     went_up: Option<Instant>,
+    /// As many windows show video, each with a decoder and a pace of its own.
+    windows: usize,
 }
 
 impl Pace {
@@ -65,11 +71,24 @@ impl Pace {
         let mut levels = vec![Level { fps, width: None }];
         levels.extend(RATES.iter().filter(|&&r| r < fps).map(|&fps| Level { fps, width: None }));
         levels.extend(WIDTHS.map(|w| Level { fps: fps.min(SLOWEST), width: Some(w) }));
-        Pace { levels, at: 0, since: now, settled: now, last: Totals::default(), behind: 0, calm: Duration::ZERO, calm_for: CALM_FOR, went_up: None }
+        Pace { levels, at: 0, since: now, settled: now, last: Totals::default(), behind: 0, calm: Duration::ZERO, calm_for: CALM_FOR, went_up: None, windows: 1 }
     }
 
     pub fn level(&self) -> Level {
         self.levels[self.at]
+    }
+
+    /// So many windows are decoded by the processor now, on `cores`. When there are more than before and
+    /// that is too much for them, it starts with fewer pictures instead of waiting until all are behind.
+    /// Says what to ask for when that changes.
+    pub fn share(&mut self, windows: usize, cores: usize, now: Instant) -> Option<Level> {
+        if std::mem::replace(&mut self.windows, windows) >= windows {
+            return None;
+        }
+        let fits = |l: &Level| windows as u64 * PICTURE * l.fps as u64 <= cores as u64 * CORE;
+        let full = self.levels.iter().take_while(|l| l.width.is_none()).count();
+        let to = self.levels[..full].iter().position(fits).unwrap_or(full - 1);
+        if to > self.at { self.go(to, now) } else { None }
     }
 
     /// Looks how it goes, once a second. `width` is the window's. Says what to ask for when that changes.
@@ -235,6 +254,32 @@ mod tests {
             s.run(10, 60, |_| 20.0);
         }
         assert!(s.changes.len() < 20, "{} changes in half an hour", s.changes.len());
+    }
+
+    #[test]
+    fn several_windows_start_with_what_the_processor_can_do() {
+        let now = Instant::now();
+        let start = |windows, cores| {
+            let mut p = Pace::new(60, now);
+            p.share(windows, cores, now);
+            p.level()
+        };
+        assert_eq!(start(1, 1), at(60, None), "one window finds out by itself, as always");
+        assert_eq!((start(2, 4), start(2, 2), start(3, 2)), (at(60, None), at(45, None), at(30, None)));
+        assert_eq!(start(8, 2), at(30, None), "smaller pictures only when that turns out to be too much");
+        // Another window: fewer pictures. One less: it finds out itself that there is room again.
+        let mut p = Pace::new(60, now);
+        assert_eq!(p.share(3, 2, now), Some(at(30, None)));
+        assert_eq!((p.share(3, 2, now), p.share(4, 2, now), p.share(1, 2, now)), (None, None, None));
+        let mut s = Sim::new(60, 1920);
+        s.pace.share(3, 2, s.now);
+        s.run(60, 60, |_| 5.0);
+        assert_eq!(s.pace.level(), at(60, None));
+        // It never asks for more than before.
+        let mut s = Sim::new(60, 1920);
+        s.run(10, 60, |_| 80.0);
+        let l = s.pace.level();
+        assert_eq!((s.pace.share(2, 2, s.now), s.pace.level()), (None, l));
     }
 
     #[test]

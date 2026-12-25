@@ -173,8 +173,7 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
             Err(e) => crate::viewer_log!("paste: no clipboard thread: {e}"),
         }
     }
-    unsafe { DragAcceptFiles(hwnd, true) };
-    super::drop::register(hwnd);
+    accept(hwnd);
     std::thread::spawn(Folder::clean);
     // The UIPI message filter is deliberately left strict: relaxing it for an elevated viewer
     // would let any lower-integrity process post WM_DROPFILES and make us send arbitrary files to
@@ -184,6 +183,12 @@ pub fn init(hwnd: HWND, c: &Config) -> Option<String> {
         return Some("Drag & drop is disabled while Glide runs as administrator — use the Glide menu → Files → Send files…".into());
     }
     None
+}
+
+/// UI thread: files can be dropped onto this window.
+pub(super) fn accept(hwnd: HWND) {
+    unsafe { DragAcceptFiles(hwnd, true) };
+    super::drop::register(hwnd);
 }
 
 impl Ctx {

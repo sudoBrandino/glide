@@ -3,6 +3,7 @@
 use super::*;
 use crate::protocol::{CAP_DISPLAYS, CAP_HOST_STATE, DISPLAY_FLAG_MAIN};
 use crate::streams::{wrap, From, Msg, CAP_STREAMS, REASON_ASKED, REASON_FAILED, REASON_FULL, REASON_NO_DISPLAY, REASON_TAKEN};
+use crate::viewer::session as viewer;
 use std::collections::VecDeque;
 
 /// What the viewer got about a stream, short.
@@ -553,4 +554,145 @@ fn a_viewer_that_leaves_ends_all_of_them() {
     v.v.join();
     assert_eq!(v.running(), [0u32; 0]);
     assert!(desk.desk().finished);
+}
+
+/// A window's own part, as each platform's viewer has it.
+struct Window;
+
+impl crate::net::PairingUi for Window {
+    fn confirm(&self, _: &crate::net::PairPrompt) -> bool {
+        false
+    }
+    fn dismiss(&self) {}
+}
+
+struct Desktop(Mutex<crate::config::Store>);
+
+impl viewer::Platform for Desktop {
+    fn post(&self, _: viewer::Event) {}
+    fn store(&self) -> &Mutex<crate::config::Store> {
+        &self.0
+    }
+    fn pairing(&self) -> Arc<dyn crate::net::PairingUi> {
+        Arc::new(Window)
+    }
+    fn keyboard_caps(&self) -> u32 {
+        0
+    }
+    fn clipboard_on(&self) -> bool {
+        false
+    }
+    fn sound(&self) -> Option<Arc<dyn viewer::Sound>> {
+        None
+    }
+    fn connected(&self, _: &crate::net::Connection, _: viewer::SkSetup) -> Arc<dyn viewer::Extras> {
+        Arc::new(Window)
+    }
+}
+
+impl viewer::Extras for Window {
+    fn incoming(&self, _: HostMsg) {}
+    fn ready(&self) {}
+    fn ended(&self, _: bool) {}
+}
+
+/// The real viewer's session, up to what its windows are told to draw.
+#[test]
+fn a_real_viewer_shows_them_all() {
+    use crate::render_queue::{RenderQueue, RenderReceiver};
+    use crate::viewer::panes::Pane;
+    use viewer::{Connector, RenderCmd, Session, Shared, Source, Start, Target};
+    let desk = desk();
+    let mut v = Viewer::new(&desk, ALL | crate::protocol::CAP_UDP_VIDEO);
+    let random = || crate::identity::Identity::generate().public();
+    let (sealer, opener) = (std::mem::replace(&mut v.sealer, Sealer::new(&random())), std::mem::replace(&mut v.opener, Opener::new(&random())));
+    let conn = crate::net::Connection::after_handshake(v.s.try_clone().unwrap(), sealer, opener);
+
+    let connector = Connector {
+        target: Target::Connect("host".into()),
+        identity: crate::identity::Identity::generate(),
+        pin_target: "host".into(),
+        pin_fallback: None,
+        hello: ClientMsg::ClientHello { version: 2, codec_caps: 0, view_w: 1920, view_h: 1080, mode: 0, max_fps: 60, client_name: "me".into() },
+        prefer_tailscale: false,
+        incoming: None,
+    };
+    let start = Start { host_label: "Host".into(), connect_label: "Host".into(), mode: crate::protocol::Mode::Fast, paused: false, view_override: None };
+    let shared = Arc::new(Shared::new(&connector, start));
+    viewer::start_input_thread(shared.clone(), || {});
+    shared.panes(|p| p.turn(true));
+    let (tx, main_rx) = RenderQueue::channel();
+    let dir = crate::cloud::store::temp_dir("all-displays");
+    let platform = Arc::new(Desktop(Mutex::new(crate::config::Store::open(Some(dir.clone())).0)));
+    let s = Session { connector, shared: shared.clone(), tx, platform };
+    let session = thread::spawn(move || viewer::run_connection(&s, conn, viewer::SkSetup { usable: 0, usb: false, host_label: "Host".into() }));
+
+    let wait = |what: &str, ok: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(Instant::now() < end, "{what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // The windows open, and only then the host is asked.
+    wait("windows for two displays", &|| shared.panes(|p| p.sides().len()) == 2);
+    assert!(desk.desk().others.values().all(|o| o.running == 0));
+    let sides = shared.panes(|p| p.sides());
+    let rx: Vec<RenderReceiver<RenderCmd>> = sides.iter().map(|s| s.receiver().unwrap()).collect();
+    for s in &sides {
+        *s.feed.view.lock().unwrap() = (1280, 720, 60);
+    }
+    shared.panes(|_| ());
+    wait("a path for each", &|| sides.iter().all(|s| s.feed.stats.udp_video.load(Ordering::SeqCst)) && shared.stats.udp_video.load(Ordering::SeqCst));
+
+    // Each picture comes to its window: the fake encoder writes when it was taken.
+    let shown = |rx: &RenderReceiver<RenderCmd>, n: usize| {
+        let (mut out, mut config, end) = (Vec::new(), 0, Instant::now() + Duration::from_secs(5));
+        while out.len() < n {
+            assert!(Instant::now() < end, "{} pictures of {n}", out.len());
+            let mut batch = Vec::new();
+            rx.recv_batch(&mut batch, Some(Duration::from_millis(20)));
+            for c in batch {
+                match c {
+                    RenderCmd::Config { cfg, .. } => config = cfg.width,
+                    RenderCmd::Frame { keyframe, data, .. } => out.push((keyframe, data)),
+                    _ => {}
+                }
+            }
+        }
+        (config, out)
+    };
+    for r in &rx {
+        let (width, pictures) = shown(r, 1);
+        assert_eq!(width, 1280);
+        assert!(pictures[0].0, "it starts with a keyframe");
+    }
+    // One more keyframe can come late: the first one over UDP.
+    desk.desk().others.get_mut(&3).unwrap().pictures.push(9001);
+    let new = 9001u64.to_be_bytes();
+    while shown(&rx[1], 1).1.iter().all(|p| p.1 != new) {}
+    for r in [&rx[0], &main_rx] {
+        let mut batch = Vec::new();
+        r.recv_batch(&mut batch, Some(Duration::from_millis(50)));
+        assert!(!batch.iter().any(|c| matches!(c, RenderCmd::Frame { data, .. } if *data == new)), "only to its own window");
+    }
+
+    // The pointer goes from one to the next, also during a drag.
+    let at = |i: usize| Source { shared: shared.clone(), pane: Pane::Side(sides[i].clone()) };
+    shared.send(at(0).pointer(0.5, 0.5).unwrap());
+    desk.wait("the pointer", |d| d.moved_on.last().is_some_and(|m| m.0 == "TEST-2" && m.2 == 0.5));
+    shared.send(at(0).pointer(1.25, 0.5).unwrap());
+    desk.wait("the drag", |d| d.moved_on.last().is_some_and(|m| m.0 == "TEST-3" && m.2 == 0.25));
+
+    // Its window is closed: only that display stops.
+    assert!(shared.panes(|p| p.close(&Pane::Side(sides[0].clone()))));
+    desk.wait("one less", |d| d.others[&2].running == 0 && d.others[&3].running == 1);
+    assert_eq!(at(0).pointer(0.5, 0.5), None);
+    assert!(shared.panes(|p| p.close(&Pane::Main)));
+    desk.wait("the main one, too", |d| !d.pointer.0);
+    shared.quit();
+    session.join().unwrap();
+    v.join();
+    desk.wait("the end", |d| d.others.values().all(|o| o.running == 0));
+    let _ = std::fs::remove_dir_all(dir);
 }

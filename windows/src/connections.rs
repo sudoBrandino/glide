@@ -282,6 +282,7 @@ pub fn remove(c: &mut Config, id: &str) -> Option<Removed> {
     if !shared {
         out.unpaired = c.pinned_hosts.remove(&key).is_some();
         c.last_display.remove(&key);
+        c.all_displays.remove(&key);
     }
     if c.active_connection.as_deref() == Some(id) {
         out.was_active = true;
@@ -399,6 +400,7 @@ fn adopt_listen_pin(c: &mut Config) {
     if !c.connections.iter().any(|s| s.is_supported() && s.pin_key(lp) == listen) {
         c.pinned_hosts.remove(&listen);
         c.last_display.remove(&listen);
+        c.all_displays.remove(&listen);
     }
 }
 

@@ -257,7 +257,7 @@ pub fn run(mut conn: Connection, seconds: f64, dec: &mut dyn BenchDecoder, sharp
                 udp_abandoned += abandoned;
                 udp_resyncs += resyncs;
             }
-            NetEvent::Msg(_) => {}
+            NetEvent::Msg(_) | NetEvent::StreamCaps(_) | NetEvent::StreamState { .. } | NetEvent::Stream(..) => {}
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
