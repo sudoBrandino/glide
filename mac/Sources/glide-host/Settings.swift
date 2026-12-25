@@ -860,9 +860,10 @@ struct SettingsView: View {
                     Text("Not available on this Mac: \(why)").font(.callout).foregroundStyle(.red)
                 }
                 Picker("With a physical display attached", selection: Binding(get: { m.virtual.monitorMode }, set: { m.setMonitorMode($0) })) {
-                    ForEach(VirtualDisplayMonitorMode.allCases, id: \.self) { mode in Text(StatusMenu.monitorModeTitle(mode)).tag(mode) }
+                    ForEach(VirtualDisplayMonitorMode.allCases, id: \.self) { mode in Text(StatusMenu.monitorModeShort(mode).title).tag(mode) }
                 }
                 .disabled(!m.virtual.isEnabled)
+                note(StatusMenu.monitorModeShort(m.virtual.monitorMode).note)
                 if m.virtual.isEnabled && m.virtualModePending { note(StatusMenu.appliesNextConnection) }
                 if m.virtual.monitorMode == .extend {
                     toggle("Make it the main display", m.virtual.wantsMain) { m.setMakeMain($0) }

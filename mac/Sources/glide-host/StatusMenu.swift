@@ -710,6 +710,14 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         }
     }
 
+    /// The same for Settings, where the choice has less room, and what the line under it says.
+    static func monitorModeShort(_ m: VirtualDisplayMonitorMode) -> (title: String, note: String) {
+        switch m {
+        case .stream: return ("Use Physical Displays", "A virtual display is made only while no physical one is on.")
+        case .extend: return ("Add a Virtual Display", "An extra display, sized to the viewer, beside the physical ones.")
+        }
+    }
+
     /// Shown with a virtual-display choice that differs from the connected viewer's session: the
     /// session keeps the one it began with.
     static let appliesNextConnection = "Applies from the next connection"
