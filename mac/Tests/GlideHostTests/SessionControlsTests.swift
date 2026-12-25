@@ -403,6 +403,10 @@ private final class TestBar {
                             "asked for 2560×1440, up to 120 fps", "keyboard released (⌃⌥⇧K)"])
         s.udp = true
         #expect(s.lines[2] == "24.3 Mbps UDP   2560×1440 HEVC 4:2:0")
+        s.sharp = false
+        #expect(s.lines[2] == "24.3 Mbps UDP   2560×1440 HEVC 4:2:0")
+        s.sharp = true
+        #expect(s.lines[2] == "24.3 Mbps UDP   2560×1440 HEVC 4:2:0 + 4:4:4")
     }
 }
 

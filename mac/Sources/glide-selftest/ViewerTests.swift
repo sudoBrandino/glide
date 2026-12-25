@@ -18,6 +18,7 @@ func viewerTests() throws {
     viewerShortcutTests()
     try viewerMessageTests()
     viewerPointerTests()
+    videoRectTests()
     viewerScrollTests()
     viewerAnnexBTests()
     // Modifiers already down when the window becomes key (⌘ after ⌘Tab, right Shift): taken
@@ -219,6 +220,9 @@ private func viewerMessageTests() throws {
         check(v == 2 && caps == [.hevc420, .h264, .clipboard, .audioPCM, .files, .inputExt, .displays, .clipboardPrivacy, .udpVideo, .hostState, .viewerFileClip, .clipboardSwitch, .gamepads, .pointerInput] && w == 1920 && h == 1080 && mode == .fast && fps == 60 && name == "mac",
               "viewer ClientHello decodes; only the feature bits this viewer implements")
     } else { check(false, "viewer ClientHello decodes") }
+    if case let .hello(_, caps, _, _, mode, _, _) = ViewerHello.message(viewW: 1, viewH: 1, maxFps: 60, name: "x", clipboard: false, files: false, udp: false, sharp: true) {
+        check(caps.contains(.hevc444) && mode == .hybrid, "viewer ClientHello: hybrid mode only with a 4:4:4 decoder")
+    }
     if case let .hello(_, _, w, h, _, fps, _) = ViewerHello.message(viewW: 99_999, viewH: -1, maxFps: 500, name: "x", clipboard: false, files: false, udp: true) {
         check(w == UInt16.max && h == 0 && fps == 255, "viewer ClientHello clamps")
     }
@@ -291,6 +295,24 @@ private func viewerPointerTests() {
     let pb = PointerMath.fitRect(content: CGSize(width: 2000, height: 1000), in: CGRect(x: 0, y: 0, width: 3000, height: 500))
     check(pb == CGRect(x: 1000, y: 0, width: 1000, height: 500), "pointer: pillarbox rect")
     check(PointerMath.fitRect(content: .zero, in: CGRect(x: 0, y: 0, width: 5, height: 5)).width == 5, "pointer: no video yet -> bounds")
+}
+
+/// Where the video goes, in screen pixels.
+func videoRectTests() {
+    func px(_ vw: Int, _ vh: Int, _ bw: Double, _ bh: Double, _ scale: Double) -> (Int, Int, Int, Int, Int) {
+        let (r, times) = PointerMath.videoRect(content: CGSize(width: vw, height: vh), in: CGRect(x: 0, y: 0, width: bw, height: bh), scale: scale)
+        let p = [r.minX, r.minY, r.width, r.height].map { $0 * scale }
+        check(p.allSatisfy { abs($0 - $0.rounded()) < 1e-6 }, "video \(vw)x\(vh) in \(bw)x\(bh)@\(scale): on whole pixels")
+        return (Int(p[0].rounded()), Int(p[1].rounded()), Int(p[2].rounded()), Int(p[3].rounded()), times)
+    }
+    check(px(2560, 1440, 1280, 720, 2) == (0, 0, 2560, 1440, 1), "video rect: a Retina window of its size")
+    check(px(2560, 1440, 2560, 1440, 1) == (0, 0, 2560, 1440, 1), "video rect: a normal screen of its size")
+    check(px(2500, 1400, 1280, 720, 2) == (30, 20, 2500, 1400, 1), "video rect: nearly full, so 1:1 with a border")
+    check(px(1919, 1081, 960.5, 541, 2) == (1, 0, 1919, 1081, 1), "video rect: odd sizes")
+    check(px(2000, 1000, 1280, 720, 2) == (0, 80, 2560, 1280, 0), "video rect: much smaller, so resized to fit")
+    check(px(3840, 2160, 1512, 945, 2) == (0, 94, 3024, 1701, 0), "video rect: larger than the screen")
+    check(px(1512, 945, 1512, 945, 2) == (0, 0, 3024, 1890, 2), "video rect: twice as large, pixel for pixel")
+    check(PointerMath.videoRect(content: .zero, in: CGRect(x: 0, y: 0, width: 5, height: 5), scale: 2).rect.width == 5, "video rect: no video yet")
 }
 
 private func viewerScrollTests() {
