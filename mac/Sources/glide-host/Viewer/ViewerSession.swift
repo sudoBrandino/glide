@@ -1357,9 +1357,9 @@ final class ViewerSession: NSObject, KeySink {
             case .ready:
                 DispatchQueue.main.async { if isCurrent() { self?.connected(gen) } }
             case .failed(let e):
-                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e))", refused(e)) }
+                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e.words))", refused(e)) }
             case .waiting(let e):
-                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e))", refused(e)) }
+                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e.words))", refused(e)) }
             default:
                 break
             }

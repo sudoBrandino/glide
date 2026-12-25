@@ -68,3 +68,11 @@ final class PortFinder {
         connections = [:]
     }
 }
+
+extension NWError {
+    /// For people: "Connection refused", not "POSIXErrorCode(rawValue: 61): Connection refused".
+    var words: String {
+        if case let .posix(code) = self { return String(cString: strerror(code.rawValue)) }
+        return "\(self)"
+    }
+}
