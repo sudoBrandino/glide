@@ -2,7 +2,7 @@
 //! the lock screen, and ended by it. It looks which window is there, copies the picture of the display that has it,
 //! and types and clicks there. It takes no messages but the service's.
 
-use super::hands::{clock, Hands};
+use super::hands::{began, clock, Hands};
 use super::io::{Conn, Handle};
 use super::lib::library;
 use super::line::{Line, Says};
@@ -327,7 +327,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
         }
         rules.menu(&look, at).into_iter().for_each(|w| hands.close(w));
         if hands.at_the_pc(look.winlogon == Some(true)) {
-            rules.pressed_here(at);
+            rules.pressed_here(at, helper.process());
         }
         if clearing && !rules.more_to_clear() && helper.prompt().is_some() {
             if let Some(s) = waits.goes_on(at) {
@@ -355,13 +355,13 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                         let look = eyes.look();
                         helper.look(&look, tick());
                         if hands.at_the_pc(look.winlogon == Some(true)) {
-                            rules.pressed_here(tick());
+                            rules.pressed_here(tick(), helper.process());
                         }
                         if redraw.answered(yes, helper.prompt().map(|p| p.0), tick()) && !rules.more_to_clear() {
                             clearing = false;
                             rules.empty();
                             // Before the first picture.
-                            say(FromHelper::Clean { n: asked, clean: true })?;
+                            say(FromHelper::Clean { n: asked, clean: true, seen: hands.watched() })?;
                             if let Some(s) = waits.over(tick()) {
                                 say(FromHelper::Slow(s))?;
                             }
@@ -382,7 +382,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
             }
         }
         if look.winlogon == Some(true) {
-            let now = Now { at, prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
+            let now = Now { at, prompt: helper.prompt().map(|p| p.0), program: helper.process(), began: began(helper.process()), lock: is_lock(view), hits: true, line: true, caps: hands.caps() };
             hands.send(&rules.rest(&now), &Display::default());
         }
         // How long it has been elsewhere changes all the time, and isn't news.
@@ -438,12 +438,15 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 ToHelper::Code(c) => code = c,
                 ToHelper::Taken => reading = false,
                 ToHelper::DropSeen => rules.seen(),
-                ToHelper::Pressing => hands.coming(),
                 ToHelper::Clear { n, before } => {
                     match before {
                         Before::Nothing => rules.empty(),
                         Before::Known => {}
                         Before::LeftOver => rules.left_over(hands.last_input()),
+                        Before::Unwatched(since) => match hands.last_input() {
+                            last if last > since => rules.nobody_watched(last),
+                            _ => rules.empty(),
+                        },
                     }
                     // Also with nothing to clear: an Enter takes the letters from the field, but not at once from the screen.
                     (clearing, asked, again) = (true, n, 0);
@@ -457,7 +460,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                     if let Some(why) = rules.left(tick(), true).filter(|_| stays) {
                         say(FromHelper::Left(why))?;
                     }
-                    return say(FromHelper::Clean { n, clean: !stays });
+                    return say(FromHelper::Clean { n, clean: !stays, seen: hands.watched() });
                 }
                 ToHelper::Input { prompt, at, input } => {
                     // The viewer can have changed since the line was drawn, and another window can have come above it.
@@ -478,14 +481,14 @@ fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut 
     let look = eyes.look();
     let view = helper.look(&look, tick());
     if hands.at_the_pc(look.winlogon == Some(true)) {
-        rules.pressed_here(tick());
+        rules.pressed_here(tick(), helper.process());
     }
     let (pid, front) = match view {
         View::Open { pid, prompt, .. } => (pid, Some(prompt)),
         _ => (0, None),
     };
     let display = helper.prompt().map(|p| p.1).unwrap_or_default();
-    let now = Now { at: tick(), prompt: front, program: helper.process(), hits: front.is_some() && hands.hits(&input, &display, pid), line, caps: hands.caps() };
+    let now = Now { at: tick(), prompt: front, program: helper.process(), began: began(helper.process()), lock: is_lock(view), hits: front.is_some() && hands.hits(&input, &display, pid), line, caps: hands.caps() };
     match rules.input(prompt, at, input, &now, clock(), |k| hands.down(k)) {
         Do::Nothing => true,
         Do::Drop => false,
@@ -509,7 +512,7 @@ fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut
         let view = helper.look(&look, tick());
         let here = look.winlogon == Some(true);
         if hands.at_the_pc(here) {
-            rules.pressed_here(tick());
+            rules.pressed_here(tick(), helper.process());
         }
         // Otherwise input would go nowhere: Windows gives none to a desktop from a program on another.
         if here {
@@ -522,12 +525,16 @@ fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut
     }
 }
 
+fn is_lock(view: View) -> bool {
+    matches!(view, View::Open { program: Program::Lock, .. })
+}
+
 /// Right after a look, and the question whether somebody at the PC pressed something.
 fn clear_once<R: FnMut() -> u64>(helper: &Helper<R>, view: View, hands: &mut Hands, rules: &mut Rules) {
-    let now = Now { at: tick(), prompt: helper.prompt().map(|p| p.0), program: helper.process(), hits: true, line: true, caps: hands.caps() };
+    let now = Now { at: tick(), prompt: helper.prompt().map(|p| p.0), program: helper.process(), began: began(helper.process()), lock: is_lock(view), hits: true, line: true, caps: hands.caps() };
     let events = rules.clear(&now, |k| hands.down(k));
     let taken = hands.send(&events, &Display::default());
-    rules.cleared(taken, matches!(view, View::Open { program: Program::Lock, .. }));
+    rules.cleared(taken, is_lock(view));
 }
 
 fn random() -> u64 {

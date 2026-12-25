@@ -14,7 +14,6 @@ use crate::secure::pipe_h::{FromHelper, ToHelper};
 use crate::secure::service::{Kept, Restart, Service, LOOK_EVERY};
 use crate::secure::wire::Input;
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
-use crate::secure::watch::PastClock;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
@@ -233,7 +232,7 @@ pub fn run() -> Result<()> {
                 for e in inbox.take() {
                     match e {
                         Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
-                        Event::Helper(m, Some(FromHelper::Clean { n, clean })) if ending.as_ref().is_some_and(|e| e.n == m) => service.last_word(n, clean),
+                        Event::Helper(m, Some(FromHelper::Clean { n, clean, seen })) if ending.as_ref().is_some_and(|e| e.n == m) => service.last_word(n, clean, seen),
                         Event::Helper(n, None) if ending.as_ref().is_some_and(|e| e.n == n) => ending = None,
                         _ => {}
                     }
@@ -279,7 +278,7 @@ pub fn run() -> Result<()> {
                 Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
                 Event::Helper(_, Some(FromHelper::Slow(s))) => slow(s),
                 Event::Helper(n, m) if ending.as_ref().is_some_and(|e| e.n == n) => match m {
-                    Some(FromHelper::Clean { n, clean }) => service.last_word(n, clean),
+                    Some(FromHelper::Clean { n, clean, seen }) => service.last_word(n, clean, seen),
                     Some(_) => {}
                     None => ending = None,
                 },
@@ -345,12 +344,6 @@ pub fn run() -> Result<()> {
                 let (facts, policy) = (wts::facts(session, named), wts::policy());
                 let mut says = service.look(session, &facts, policy, (began, tick()), seconds);
                 if let Some(how) = service.past_the_clock(session, &facts, &mut says, tick()) {
-                    // First, so that it isn't taken for somebody at the PC. If this fails, the next message does too.
-                    // Windows doesn't count Ctrl+Alt+Del from a service as input: the helper would wait for it, and take
-                    // the next key of somebody at the PC for it.
-                    if let Some(h) = helper.as_ref().filter(|_| how == PastClock::AnyKey) {
-                        h.tell(ToHelper::Pressing);
-                    }
                     // Aside: it waits for the program that it starts.
                     let press = move || {
                         if let Err(e) = past_the_clock(session, how) {

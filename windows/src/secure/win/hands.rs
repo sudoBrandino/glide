@@ -5,10 +5,11 @@ use super::lib::library;
 use super::{tick, Result};
 use crate::hid::EXT;
 use crate::host::input::{hid_to_key, to_absolute, to_pixel, KeyCode, PxRect};
-use crate::secure::hands::{last_input, undo, AtThePc, Event};
-use crate::secure::helper::Display;
+use crate::secure::hands::{is_new, last_input, undo, AtThePc, Event};
+use crate::secure::helper::{Display, Process};
 use crate::secure::pipe_b::Tick;
 use crate::secure::wire::{Button, Input};
+use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
@@ -28,6 +29,9 @@ library!(User32, "user32.dll", {
     GetCursorPos: fn(*mut POINT) -> BOOL,
 });
 
+/// So long after a call, Windows can still show the time of older input.
+const SHOWN: Duration = Duration::from_millis(100);
+
 pub struct Hands {
     user: User32,
     /// Keys that were still down after they had been pressed and released here.
@@ -35,22 +39,29 @@ pub struct Hands {
     pc: AtThePc,
     /// The last look saw this desktop.
     here: bool,
+    watched: Tick,
 }
 
 impl Hands {
     pub fn new() -> Result<Hands> {
-        Ok(Hands { user: User32::load()?, held: vec![], pc: AtThePc::new(0, (0, 0)), here: false })
+        Ok(Hands { user: User32::load()?, held: vec![], pc: AtThePc::new(0, (0, 0)), here: false, watched: 0 })
     }
 
     /// Whether somebody at the PC has pressed something on this desktop since the last question. `here`: it gets the
     /// input now. What was pressed before it came doesn't count.
     pub fn at_the_pc(&mut self, here: bool) -> bool {
         let (mut last, mut p) = (LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 }, POINT::default());
+        self.watched = tick();
         // SAFETY: valid out pointers, and the size of the first.
         let known = unsafe { (self.user.GetCursorPos)(&mut p).as_bool() & (self.user.GetLastInputInfo)(&mut last).as_bool() };
         let pressed = self.pc.pressed(last.dwTime, (p.x, p.y));
         // If Windows doesn't say, it can be somebody.
         std::mem::replace(&mut self.here, here) && here && (pressed || !known)
+    }
+
+    /// Until when all input is known: whose it was, or that it was somebody's at the PC.
+    pub fn watched(&self) -> Tick {
+        self.watched
     }
 
     /// When there was input last in this session, from anybody. If Windows doesn't say: now.
@@ -59,11 +70,6 @@ impl Hands {
         // SAFETY: a valid out pointer with its size.
         let known = unsafe { (self.user.GetLastInputInfo)(&mut last) }.as_bool();
         if known { last_input(tick(), last.dwTime) } else { tick() }
-    }
-
-    /// The service is about to press a key.
-    pub fn coming(&mut self) {
-        self.pc.coming(tick() as u32);
     }
 
     /// Whether the window under this point belongs to the program. True for input that has no point.
@@ -114,11 +120,23 @@ impl Hands {
         // SAFETY: a list of complete events, its length, and the size of one.
         let taken = unsafe { (self.user.SendInput)(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) as usize };
         if taken > 0 {
-            let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-            let at = tick() as u32;
-            // SAFETY: a valid out pointer with its size.
-            let known = unsafe { (self.user.GetLastInputInfo)(&mut last) }.as_bool();
-            self.pc.sent(began, at, if known { last.dwTime } else { at });
+            let (at, asked) = (tick() as u32, Instant::now());
+            // Whatever comes after its time is somebody's at the PC. So it is worth waiting for.
+            let shown = loop {
+                let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+                // SAFETY: a valid out pointer with its size.
+                let known = unsafe { (self.user.GetLastInputInfo)(&mut last) }.as_bool();
+                if !known {
+                    break at;
+                }
+                if is_new(began, last.dwTime) || asked.elapsed() >= SHOWN {
+                    break last.dwTime;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            self.pc.sent(began, at, shown);
+            // Its own input is nobody else's.
+            self.watched = self.watched.max(last_input(tick(), at));
         }
         taken
     }
@@ -153,6 +171,12 @@ impl Hands {
         // SAFETY: any window handle may be passed, and the message has no pointers.
         let _ = unsafe { (self.user.PostMessageW)(HWND(window as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
+}
+
+/// When a process began, on the helper's clock. 0: nobody knows.
+pub fn began(process: Option<Process>) -> Tick {
+    // Windows writes that in steps of 0.1 microseconds.
+    process.map_or(0, |(_, at)| tick().saturating_sub(clock().saturating_sub(at) / 10_000))
 }
 
 /// Now, as Windows writes the time that a process began.

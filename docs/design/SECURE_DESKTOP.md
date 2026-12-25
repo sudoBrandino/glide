@@ -787,19 +787,26 @@ Glide.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
   viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every look and right
   before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count.
-  A busy PC can set that time late. If it isn't there right after Glide's own keys, the first new one within a second
-  counts as Glide's. A key
-  from the PC is missed that way only if both fall between two looks, and the next one counts.
+  A busy PC can set that time late. The helper waits up to 0.1 seconds for the time of its own keys. What comes more
+  than 0.04 seconds after the call that sent them counts as somebody's at the PC, although it can still be Glide's:
+  then the next viewer waits for nothing, but no key of theirs is taken for one of Glide's.
   The next viewer waits that long, because it could look at their password with the eye. It gets nothing for as long
-  as somebody goes on typing. If no other viewer comes, there is no helper that could clear the field later, and the
+  as somebody goes on typing. That doesn't depend on whether a viewer had typed anything itself.
+
+  A new helper hasn't seen what was pressed before it started. The one before says until when it has watched, and the
+  service passes that on. If Windows' last input is later than that, or if there was no helper, it can be somebody
+  who is typing: the minute counts from it, and then the field is cleared as well. A prompt doesn't get Escape for
+  that. Input from before the lock screen or the prompt came up can't be in its field. The first three seconds don't
+  count either: the keys of Windows+L come up again, and the viewer's mouse still moves on the desktop. Otherwise
+  nearly everyone who locks the PC and goes to the Mac would wait for a minute. If no other viewer comes, there is no helper that could clear the field later, and the
   letters stay with the person who is there. When they stay for this reason, or because Windows didn't take the keys,
   the event log says so.
 
   The service keeps what it remembers with its notes for locking again, so a restart doesn't lose it.
 
   *Known limit:* while the viewer keeps moving the pointer, Windows' time of the last input is nearly always the
-  viewer's own, so single keys that somebody presses at the PC can be missed. So can those from right before the
-  helper started, unless the one before had left something in the field.
+  viewer's own, so single keys that somebody presses at the PC can be missed. So can those from the first three seconds
+  of a lock screen or a prompt that had no helper yet. In both cases the next key counts.
 - **What is typed doesn't stay in memory.** The three programs wipe every block of memory that they free, and the
   buffers of their pipes after each message. When one of them crashes, it ends itself before Windows can write a
   report with its memory. The installer also puts `glide-secure.exe` on Windows' list of programs that are left out of
