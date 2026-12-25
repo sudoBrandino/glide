@@ -3,11 +3,12 @@
 //! it is told about copied files only while the session's window has the keyboard. `CopiedFilesGate.swift`
 //! and a part of `ViewerFiles.swift` on the Mac.
 
-use crate::copied::{Copied, Event};
+use crate::copied::{Copied, Event, Rest};
 use crate::host::clipboard::CopiedFiles;
+use crate::files::kept::{Kept, Who};
 use crate::files::{Limits, Notice, Progress, SendFn};
 use crate::paste::End;
-use crate::protocol::{FileMsg, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE};
+use crate::protocol::{FileMsg, FILE_CAPS_PASTE, FILE_CAPS_PASTE_RESUME, FILE_CAPS_RECEIVE};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,7 @@ struct Link {
     session: Option<String>,
     /// The session allows it.
     may: bool,
+    who: Who,
 }
 
 /// What was copied last.
@@ -50,6 +52,8 @@ pub struct CopiedHere {
     link: Mutex<Option<Link>>,
     /// None while the other computer can't paste them.
     copied: Mutex<Option<Copied>>,
+    /// The lists that programs there may go on with once the connection is back (§6.9).
+    kept: Kept,
     gate: Mutex<Gate>,
     /// The session's window has the keyboard.
     keyboard: AtomicBool,
@@ -59,26 +63,35 @@ pub struct CopiedHere {
 
 impl CopiedHere {
     pub fn new(hooks: Hooks, on: bool) -> CopiedHere {
-        CopiedHere { hooks: Arc::new(hooks), link: Mutex::default(), copied: Mutex::default(), gate: Mutex::default(), keyboard: AtomicBool::new(false), on: AtomicBool::new(on) }
+        CopiedHere { hooks: Arc::new(hooks), link: Mutex::default(), copied: Mutex::default(), kept: Kept::default(), gate: Mutex::default(), keyboard: AtomicBool::new(false), on: AtomicBool::new(on) }
     }
 
     fn here(&self) -> Option<Copied> {
         self.copied.lock().unwrap().clone()
     }
 
-    /// A connection is up. `session`, `may`: of a managed session, and whether that allows it.
-    pub fn connected(&self, send: SendFn, session: Option<String>, may: bool) {
-        self.disconnected();
-        *self.link.lock().unwrap() = Some(Link { send, session, may });
+    /// A connection to `who` is up. `session`, `may`: of a managed session, and whether that allows it.
+    pub fn connected(&self, send: SendFn, session: Option<String>, may: bool, who: Who) {
+        self.lost();
+        *self.link.lock().unwrap() = Some(Link { send, session, may, who });
     }
 
-    pub fn disconnected(&self) {
-        *self.link.lock().unwrap() = None;
+    /// The connection is gone. Pastes there may go on when it is back.
+    pub fn lost(&self) {
+        let since = self.kept.forgotten();
+        let link = self.link.lock().unwrap().take();
         let gone = self.copied.lock().unwrap().take();
         *self.gate.lock().unwrap() = Gate::default();
-        if let Some(c) = gone {
-            c.stop(SETTLE);
+        let rest = gone.and_then(|c| c.lost(SETTLE, self.kept.pastes_for()));
+        if let Some((l, rest)) = link.zip(rest) {
+            self.kept.put_pastes(l.who, rest, since);
         }
+    }
+
+    /// The user disconnected or quits: nothing goes on.
+    pub fn disconnected(&self) {
+        self.lost();
+        self.kept.forget(None);
     }
 
     /// The host's FileCaps.
@@ -88,6 +101,7 @@ impl CopiedHere {
         const NEEDS: u32 = FILE_CAPS_PASTE | FILE_CAPS_RECEIVE;
         let link = link.as_ref().filter(|l| l.may && flags & NEEDS == NEEDS);
         let Some(link) = link else {
+            self.kept.forget(None);
             if let Some(c) = copied.take() {
                 c.switch(false);
             }
@@ -107,9 +121,13 @@ impl CopiedHere {
             // Nobody here did anything.
             Event::Info(m) => crate::viewer_log!("files: {m}"),
         };
-        match Copied::start_with(End::Host, limits, link.send.clone(), move || (locked.locked)(), move || (settled.settled)(), notify) {
+        let on = self.on.load(Ordering::SeqCst);
+        // A host that can't go on doesn't get the question.
+        let rest = self.kept.take_pastes(&link.who);
+        let rest = if on && flags & FILE_CAPS_PASTE_RESUME != 0 { rest } else { Rest::default() };
+        match Copied::start_with(End::Host, limits, link.send.clone(), move || (locked.locked)(), move || (settled.settled)(), notify, rest) {
             Ok(c) => {
-                c.switch(self.on.load(Ordering::SeqCst));
+                c.switch(on);
                 *copied = Some(c);
             }
             Err(e) => crate::viewer_log!("files: no thread for copied files: {e}"),
@@ -136,6 +154,9 @@ impl CopiedHere {
     pub fn switch(&self, on: bool) {
         let copied = self.copied.lock().unwrap();
         self.on.store(on, Ordering::SeqCst);
+        if !on {
+            self.kept.forget(None);
+        }
         let Some(c) = &*copied else { return };
         if !on {
             let before = std::mem::take(&mut *self.gate.lock().unwrap());
@@ -149,6 +170,7 @@ impl CopiedHere {
 
     /// False = nothing was on its way.
     pub fn cancel_all(&self) -> bool {
+        self.kept.forget(None);
         self.here().is_some_and(|c| c.cancel_all())
     }
 
@@ -202,6 +224,7 @@ mod tests {
     use std::sync::mpsc;
 
     const THEIRS: Limits = Limits { max_total_bytes: 100, max_files: 5 };
+    const WHO: Who = Who { key: [7; 32], user: None };
     const CAN: u32 = FILE_CAPS_PASTE | FILE_CAPS_RECEIVE;
 
     struct T {
@@ -217,7 +240,7 @@ mod tests {
             let hooks = Hooks { limits: Limits::default(), locked: Box::new(|| false), settled: Box::new(|| true), notify: Box::new(move |n| drop(ntx.lock().unwrap().send(n))) };
             let here = CopiedHere::new(hooks, true);
             let tx = Mutex::new(tx);
-            here.connected(Arc::new(move |m: &FileMsg, _| { let _ = tx.lock().unwrap().send(m.clone()); Ok(()) }), Some("s".into()), may);
+            here.connected(Arc::new(move |m: &FileMsg, _| { let _ = tx.lock().unwrap().send(m.clone()); Ok(()) }), Some("s".into()), may, WHO);
             here.caps(flags, THEIRS);
             here.set_keyboard(true);
             T { here, sent, told }
@@ -321,7 +344,7 @@ mod tests {
         assert!(t.here.incoming(&FileMsg::ClipList { clip: 2 }));
         assert!(matches!(t.next(), FileMsg::ClipListing { status: status::OK, .. }));
         let id = crate::protocol::FILE_HOST_FETCH_ID_BIT | 7;
-        assert!(t.here.incoming(&FileMsg::ClipFetch { id, clip: 2, first: 0 }));
+        assert!(t.here.incoming(&FileMsg::ClipFetch { id, clip: 2, first: 0, offset: 0 }));
         assert!(matches!(t.next(), FileMsg::Chunk { .. }));
         assert!(matches!(t.next(), FileMsg::End { .. }));
         assert!(t.here.incoming(&FileMsg::Done { id, files: 1 }));
@@ -332,6 +355,56 @@ mod tests {
         assert_eq!(told[0], Notice::Started { incoming: false, files: 1, bytes: 5 });
         assert!(matches!(&told[1], Notice::Audit { session: Some(s), sent: true, what, .. } if s == "s" && what.names == ["a.txt"] && what.bytes == 5));
         assert_eq!(told[2], Notice::Sent { files: 1, bytes: 5 });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_paste_there_may_go_on_after_a_loss() {
+        let dir = std::env::temp_dir().join(format!("glide-copied-lost-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        const GOES_ON: u32 = CAN | FILE_CAPS_PASTE_RESUME;
+        let again = |t: &T, who: Who, may: bool, flags: u32| {
+            let (tx, sent) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            t.here.connected(Arc::new(move |m: &FileMsg, _| { let _ = tx.lock().unwrap().send(m.clone()); Ok(()) }), None, may, who);
+            t.here.caps(flags, THEIRS);
+            sent.recv_timeout(Duration::from_millis(200)).ok()
+        };
+        type Change = fn(&T);
+        let nothing: Change = |_| {};
+        let other = Who { key: [8; 32], user: None };
+        let managed = Who { user: Some("u".into()), ..WHO };
+        let off_and_on: Change = |t| {
+            t.here.switch(false);
+            t.here.switch(true);
+        };
+        let cases: [(&str, Change, Who, bool, u32, bool); 9] = [
+            ("the same computer", nothing, WHO, true, GOES_ON, true),
+            ("an older host", nothing, WHO, true, CAN, false),
+            ("not allowed any more", nothing, WHO, false, GOES_ON, false),
+            ("files are off there", nothing, WHO, true, FILE_CAPS_PASTE_RESUME, false),
+            ("another computer", nothing, other, true, GOES_ON, false),
+            ("another user", nothing, managed, true, GOES_ON, false),
+            ("cancelled meanwhile", |t| _ = t.here.cancel_all(), WHO, true, GOES_ON, false),
+            ("sync was off meanwhile", off_and_on, WHO, true, GOES_ON, false),
+            ("disconnected meanwhile", |t| t.here.disconnected(), WHO, true, GOES_ON, false),
+        ];
+        for (name, change, who, may, flags, goes_on) in cases {
+            let t = T::new(true, GOES_ON);
+            t.here.announce(vec![dir.join("a.txt")]);
+            t.next();
+            t.here.incoming(&FileMsg::ClipList { clip: 1 });
+            let list = t.next().fingerprint();
+            t.here.lost();
+            change(&t);
+            let want = FileMsg::Resume { id: crate::protocol::FILE_HOST_FETCH_ID_BIT | 1, offer: list, index: 0, offset: 0 };
+            assert_eq!(again(&t, who, may, flags), goes_on.then_some(want), "{name}");
+            if !goes_on && may {
+                t.here.lost();
+                assert_eq!(again(&t, WHO, true, GOES_ON).is_some(), name == "another computer" || name == "another user", "{name}: later");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

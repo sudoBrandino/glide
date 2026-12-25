@@ -269,10 +269,10 @@ pub fn connected(sender: Sender, host_key: [u8; 32]) {
     let session = super::managed::active().map(|a| a.session_id);
     c.paste.connected(send.clone(), session.clone());
     let allowed = super::managed::active().is_none_or(|a| a.permissions.allows_copied_files_to_host());
-    c.copied.connected(send.clone(), session.clone(), allowed);
     // A managed session goes on only with what the same signed-in user's session left, never with a direct
     // connection's. Without a user the session's own id: that matches nothing.
     let who = Who { key: host_key, user: session.as_ref().map(|s| super::managed::user_id().unwrap_or_else(|| s.clone())) };
+    c.copied.connected(send.clone(), session.clone(), allowed, who.clone());
     c.service.connected_to(send, session, Some(who));
 }
 
@@ -280,7 +280,7 @@ pub fn connected(sender: Sender, host_key: [u8; 32]) {
 pub fn lost() {
     if let Some(c) = ctx() {
         c.paste.disconnected();
-        c.copied.disconnected();
+        c.copied.lost();
         c.service.lost();
     }
 }
@@ -288,6 +288,7 @@ pub fn lost() {
 /// The user disconnected or quits: transfers end, also those that wait for the connection.
 pub fn left() {
     if let Some(c) = ctx() {
+        c.copied.disconnected();
         c.service.disconnected();
     }
 }

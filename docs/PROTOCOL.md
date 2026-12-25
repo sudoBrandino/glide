@@ -1671,7 +1671,7 @@ over the existing encrypted record layer, only inside an authenticated session.
 
 | type | name | dir | payload |
 |----|----|----|----|
-| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files, bit2 it announces copied files, §6.7, bit3 it can paste the viewer's copied files, §6.8, bit4 it goes on with a transfer after a lost connection, §6.9, bit5 the viewer may look through its files, §15), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
+| `0x70` | FileCaps | H→C | `u32 flags` (bit0 the host accepts files, bit1 the host can send files, bit2 it announces copied files, §6.7, bit3 it can paste the viewer's copied files, §6.8, bit4 it goes on with a transfer after a lost connection, §6.9, bit5 the viewer may look through its files, §15, bit6 it goes on with pastes of copied files, §6.9), `u64 max_total_bytes`, `u32 max_files` (the host's limits for what it accepts) |
 | `0x71` | FileOffer | S→R | `u32 transfer_id`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) |
 | `0x72` | FileAnswer | R→S | `u32 transfer_id`, `u8 status` (0 = accept, else a decline reason, §6.5), `str detail` |
 | `0x73` | FileChunk | S→R | `u32 transfer_id`, `u32 file_index`, `u64 offset`, then 1..262144 bytes of file data (the rest of the message) |
@@ -1684,8 +1684,8 @@ over the existing encrypted record layer, only inside an authenticated session.
 | `0x7A` | FileClip | either | `u32 clip_id`, `u32 items` — the sender's clipboard now holds `items` copied files and folders (0 = it no longer holds the announced ones), §6.7, §6.8 |
 | `0x7B` | FileClipList | either | `u32 clip_id` — "which files are those?", §6.7, §6.8 |
 | `0x7C` | FileClipListing | either | `u32 clip_id`, `u8 status` (0 = ok, else a reason, §6.5), `str detail`, `u64 total_bytes`, `u32 count`, then `count` × (`str path`, `u64 size`, `i64 mtime_ms`) as in `FileOffer`. `count` = 0 unless `status` = 0 |
-| `0x7D` | FileClipFetch | either | `u32 fetch_id`, `u32 clip_id`, `u32 first_index` — "send the listed files from this one on", §6.7, §6.8 |
-| `0x7E` | FileResume | C→H | `u32 transfer_id`, 32 bytes SHA-256 of the transfer's `FileOffer` message (type byte included), `u32 file_index`, `u64 offset` — "go on with this transfer", §6.9 |
+| `0x7D` | FileClipFetch | either | `u32 fetch_id`, `u32 clip_id`, `u32 first_index`, and only in a paste that goes on `u64 offset` — "send the listed files from this one on", §6.7, §6.8, "and this one from byte `offset` on", §6.9 |
+| `0x7E` | FileResume | C→H | `u32 transfer_id`, 32 bytes SHA-256 of the transfer's `FileOffer` message (type byte included), `u32 file_index`, `u64 offset` — "go on with this transfer", or with the pastes of a list of copied files, §6.9 |
 | `0x7F` | FileResumeAt | H→C | `u32 transfer_id`, `u8 status` (0 = it goes on, else a reason, §6.5), `str detail`, `u32 file_index`, `u64 offset` — where it goes on, §6.9 |
 
 - `0x7A`–`0x7D`: the side with the copied files sends `FileClip` and `FileClipListing`, the other side
@@ -1881,10 +1881,10 @@ another `FilePullResult`, with `status` 1. Files that the person at the host sen
 
 **Receiver rules.** The viewer must not let a file look complete before it is verified: it holds
 back the last chunk until `FileEnd` arrived and the SHA-256 matches, and fails the read otherwise,
-so the pasting program sees an error, not an end of file. When the connection ends, every read in
-progress fails and the promise comes off the clipboard. Contents are requested only when the
-pasting program reads a file's data, never when something lists the clipboard's formats or reads
-the names. The viewer asks clipboard history and clipboard managers to skip the promise, and marks
+so the pasting program sees an error, not an end of file. When the connection ends, the
+promise comes off the clipboard and every read in progress fails, unless pastes go on (§6.9): then
+only the promise goes. Contents are requested only when the pasting program reads a file's data,
+never when something lists the clipboard's formats or reads the names. The viewer asks clipboard history and clipboard managers to skip the promise, and marks
 every file as coming from the internet, unless the drive can't store that. (On Windows the promise
 lists `<file>:Zone.Identifier` with `[ZoneTransfer]\r\nZoneId=3\r\n` after each file: the shell applies
 the `ZoneIdentifier` clipboard format to the first entry only. Linux has no such mark. There the promise is a
@@ -1928,8 +1928,8 @@ reads. Here the controlled computer asks, so the viewer gives away less by itsel
    announcement: the host can list an announced clip, and fetch from it, while another window is in front.
 2. After the clipboard has changed, the viewer answers no first `FileClipList` for an older clip
    (`status` 11). Clips that were already listed stay readable, so a running paste can finish. That ends
-   with Cancel (point 3), when clipboard sync goes off, with the session, or when newer clips push the clip
-   out (§6.7).
+   with Cancel (point 3), when clipboard sync goes off, with the session (if the connection was only lost, up to
+   2 minutes later, §6.9), or when newer clips push the clip out (§6.7).
 3. The viewer shows every fetch as it shows its own transfers (what, how much, Cancel) and records it.
    Cancel ends that fetch, and the viewer refuses further lists and fetches for every clip that was listed
    until then (reason 7), until something is copied again. Turning clipboard sync off on the viewer ends
@@ -1963,6 +1963,7 @@ FileCancel {id 0x80000001, 7, "user"}         76 01000080 07 0400 75736572
 FilePull                                      78
 FileClip   {clip 7, 2 items}                  7a 07000000 02000000
 FileClipFetch {0xC0000001, clip 7, first 1}   7d 010000c0 07000000 01000000
+FileClipFetch {0xC0000002, 7, 1, offset 256K} 7d 020000c0 07000000 01000000 0000040000000000
 ```
 
 ### 6.9 Going on after a lost connection
@@ -2009,6 +2010,58 @@ both connections. Only the viewer asks. Without the bit it never sends `0x7E`, a
    transfer makes the host forget that one.
 7. The clean-up of leftovers in the staging folder (§6.4 step 3) leaves files alone for longer than
    the 30 minutes.
+
+#### Pastes of copied files (v1.28)
+
+A program that is reading a pasted file when the connection is lost can go on once it is back, if the host set
+`FileCaps` bit **6**. What goes on is not one fetch but the **list** (`FileClipListing`): after that the side that
+pastes fetches again, from the byte that it needs. This works for the host's files (§6.7) and the viewer's
+(§6.8), and only the viewer asks, for both. Without the bit the viewer never asks, no `FileClipFetch` has an
+`offset`, and every paste ends with the connection, at once and with an error. The bit says that the host knows
+all this; which pastes really go on, its answers say.
+
+1. **What is kept.** Each side keeps the lists with `status` 0 that crossed the connection: the side with the
+   files what it listed, the other one what it received. In memory only, for at most **2 minutes**, and only for
+   the same identity key of the other side; in a managed session also only for the same user. At most the 4 that
+   §6.7 remembers, for at most 4 other sides, and not more than 50,000 files in all lists for one of them. Clips
+   that nobody has read, and fetches, aren't kept.
+2. **What ends it.** Whatever would have ended these pastes without a loss, also when it happens while nobody is
+   connected: Cancel on the viewer (§6.8, privacy 3), clipboard sync turned off, files or the clipboard no longer
+   allowed in that direction, disconnecting on purpose (either side), a pairing that is removed. Also a new session
+   of the same viewer in which these files can't be pasted. A list that waits is dropped when the time is over, not when
+   somebody asks for it.
+3. **Clip numbers go on.** A side that keeps lists counts its `clip_id`s on from the last one, so that no number
+   means two things. A side that receives a `FileClip` with the number of a list that it kept drops that list.
+4. **Asking.** Once it has the new connection's `FileCaps`, the viewer sends `FileResume` for each list that it
+   kept. `transfer_id` is the clip's number with the upper bits of a fetch of it: `0xC0000000` + `clip_id` for the
+   host's files, `0x40000000` + `clip_id` for the viewer's. (A `clip_id` above `0x3FFFFFFF` isn't kept.) The hash is
+   the SHA-256 of the `FileClipListing` message (type byte included), as it was sent. `file_index` and `offset` are 0.
+   Such a number is only the name of a list: a fetch may have the same id.
+5. **The answer** is `FileResumeAt` with that id; its `file_index` and `offset` are 0.
+   - Status 0: both sides have the list again as if the connection had never been away. Everything that §6.7 and
+     §6.8 say about a listed clip holds, and every fetch is judged anew: a locked computer refuses it, and so does
+     one that doesn't allow it any more.
+   - Status 12: not now, for example until somebody there has allowed the connection. The viewer asks again after a
+     few seconds, until the 2 minutes are over.
+   - Any other status: the list is gone on both sides, and pastes that wait end with an error. A host answers 11 to
+     everything that it doesn't have: an unknown number, another hash, a list whose time is over, one that isn't
+     allowed any more, a direction that it can't go on with. So nobody learns which lists there are.
+   A side doesn't use a kept list before the answer, and refuses a fetch from it like one of an unknown clip.
+6. **Fetching the rest.** For such a list `FileClipFetch` may have a `u64 offset` after `first_index`; 0 is left
+   out. The first file then starts at that byte (`FileChunk.offset` too), the others at 0. An `offset` equal to the
+   file's listed size is fine: only `FileEnd` follows. A larger one is refused (reason 9). `FileAck` counts the chunk
+   bytes of this fetch, so the first `offset` bytes don't count.
+7. **Never a file made of two.** The sender opens the file again and compares it with what it knew when it made the
+   list: the size, the modification time, and with an `offset` also which file it is (volume and file number). If
+   anything differs, or an `offset` is asked for on a file system without such numbers, it refuses with reason 10. It reads the part that isn't sent again too, because
+   `FileEnd` still carries the SHA-256 of the whole file, and the side that pastes goes on with its own hash. As
+   always it holds the last chunk back until that matches (§6.7, receiver rules).
+8. **Programs aren't left hanging.** A read waits for at most **60 seconds** without a connection, then it fails. It
+   fails at once if the new connection's `FileCaps` lacks the bit, or the list isn't given back.
+
+**Status:** files copied on a Windows or Linux computer go on, on either end. The Mac doesn't keep the lists of what
+was copied on it, and Windows and Linux don't go on as the side that pastes: a viewer there doesn't ask about the
+host's files, and a host answers 11 for the viewer's.
 
 ## 7. Security keys (v1.8)
 

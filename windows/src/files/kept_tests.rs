@@ -600,3 +600,54 @@ fn what_was_fetched_goes_to_the_right_computer() {
     assert!(there(2) && !there(3));
     r.hang_up(s, false);
 }
+
+#[test]
+fn lists_of_copied_files_are_kept_for_a_few_and_not_for_long() {
+    let dir = std::env::temp_dir().join(format!("glide-kept-lists-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a"), "a").unwrap();
+    // A list that somebody has read, as the connection is lost.
+    let rest = |keep: Duration| {
+        let (tx, rx) = mpsc::channel();
+        let c = crate::copied::Copied::start(crate::paste::End::Viewer, Limits::default(), Arc::new(move |m: &FileMsg, _| { let _ = tx.send(m.clone()); Ok(()) }), || false, |_| {}).unwrap();
+        c.announce(vec![dir.join("a")]);
+        c.on_message(FileMsg::ClipList { clip: 1 });
+        while !matches!(rx.recv().unwrap(), FileMsg::ClipListing { status: 0, .. }) {}
+        c.lost(Duration::from_secs(10), keep).unwrap()
+    };
+    let who = |n| Who { key: [n; 32], user: None };
+    let long = Duration::from_secs(60);
+    let there = |k: &Kept, n| k.take_pastes(&who(n)).until().is_some();
+
+    let k = Kept::for_at_most(long);
+    assert_eq!((k.pastes_for(), Kept::default().pastes_for()), (long, kept::PASTES_FOR));
+    (0..5).for_each(|n| k.put_pastes(who(n), rest(long), k.forgotten()));
+    assert!(!k.any(), "nothing that a person waits for");
+    assert_eq!([0, 1, 4].map(|n| there(&k, n)), [false, true, true]);
+    assert!(!there(&k, 1), "once");
+    k.put_pastes(who(2), Default::default(), k.forgotten());
+    assert!(!there(&k, 2), "nothing was left the second time");
+    assert_eq!(k.forget(Some(&who(3))), Vec::<u32>::new());
+    assert!(!there(&k, 3));
+    // Cancelled while they were collected.
+    let since = k.forgotten();
+    k.forget(None);
+    k.put_pastes(who(3), rest(long), since);
+    assert!(!there(&k, 3));
+
+    let left = |k: &Kept| k.inner.0.lock().unwrap().pastes.len();
+    let k = Kept::for_at_most(long);
+    k.put_pastes(who(1), rest(Duration::from_millis(50)), k.forgotten());
+    eventually("its time runs out", || left(&k) == 0);
+    // The pairing is gone while nobody is connected.
+    let k = Kept::for_at_most(long);
+    let paired = Arc::new(AtomicBool::new(true));
+    let p = paired.clone();
+    k.only_for(move |_| p.load(Ordering::SeqCst));
+    k.put_pastes(who(1), rest(long), k.forgotten());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(left(&k), 1);
+    paired.store(false, Ordering::SeqCst);
+    eventually("nothing is kept for it", || left(&k) == 0);
+    let _ = fs::remove_dir_all(&dir);
+}

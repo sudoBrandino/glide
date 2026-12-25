@@ -59,6 +59,10 @@ func fileTests(vectorsDir: URL) throws {
                                         files: [FileEntry(path: "Photos/a.jpg", size: 5, mtimeMs: 1_700_000_000_123), FileEntry(path: "b.txt", size: 0, mtimeMs: -1)]),
         "FileClipListingFailed": .clipListing(clip: 7, status: 11, detail: "gone", totalBytes: 0, files: []),
         "FileClipFetch": .clipFetch(id: 0xC000_0001, clip: 7, first: 1),
+        "FileClipFetchFrom": .clipFetch(id: 0xC000_0002, clip: 7, first: 1, offset: 262_144),
+        "FileCapsPasteResume": .caps(flags: 0x5F, maxTotalBytes: 8 << 30, maxFiles: 10000),
+        "FileResumePaste": .resume(id: 0xC000_0007, offer: sha, index: 0, offset: 0),
+        "FileResumeAtPaste": .resumeAt(id: 0xC000_0007, status: 11, detail: "", index: 0, offset: 0),
         "FileResume": .resume(id: 0x8000_0001, offer: sha, index: 1, offset: 262_144),
         "FileResumeAt": .resumeAt(id: 0x8000_0001, status: 0, detail: "", index: 1, offset: 262_144),
         "FileResumeAtLater": .resumeAt(id: 1, status: 12, detail: "locked", index: 0, offset: 0),
@@ -105,8 +109,8 @@ func fileTests(vectorsDir: URL) throws {
         var ok = msg.encoded == want && ClientMessage.file(msg).encoded == want && HostMessage.file(msg).encoded == want
         if case let .file(d)? = try? ClientMessage.decode(want) { ok = ok && d == msg } else { ok = false }
         if case let .file(d)? = try? HostMessage.decode(want) { ok = ok && d == msg } else { ok = false }
-        // Truncations fail (a chunk's payload is open-ended).
-        for n in 1..<want.count where !(m.name == "FileChunk" && n >= 17) {
+        // Truncations fail (a chunk's payload is open-ended, and a fetch without its offset is one from the start).
+        for n in 1..<want.count where !(m.name == "FileChunk" && n >= 17) && !(m.name == "FileClipFetchFrom" && n == 13) {
             if (try? HostMessage.decode(want.prefix(n))) != nil { ok = false }
         }
         check(ok, "file message \(m.name) matches reference bytes")

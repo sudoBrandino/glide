@@ -55,8 +55,8 @@ import Testing
             dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-go-on-\(UUID().uuidString)")
             window = KeptTransfers(keepFor: keepFor); hosts = KeptTransfers(keepFor: keepFor)
             for d in ["viewer", "host", "from/folder"] { try FileManager.default.createDirectory(at: url(d), withIntermediateDirectories: true) }
-            try FilesGoOnTests.data(300_000, 1).write(to: url("from/first.bin"))
-            try FilesGoOnTests.data(FilesGoOnTests.big, 2).write(to: url("from/folder/big.bin"))
+            try FilesGoOnTests.first.write(to: url("from/first.bin"))
+            try FilesGoOnTests.large.write(to: url("from/folder/big.bin"))
             try Data().write(to: url("from/folder/empty"))
             window.onOver = { [said] _ in said.with { $0.append(.failed(KeptTransfers.lost)) } }
         }
@@ -137,14 +137,17 @@ import Testing
             return found.now
         }
 
+        /// Fails at once, and says why, if the transfer was given up.
         func done(_ toHost: Bool) async throws {
-            try await says("done") {
+            let end = try await says("done") {
                 switch $0 {
                 case .sent(3, _): return toHost
                 case .received(3, _, _): return !toHost
+                case .failed: return true
                 default: return false
                 }
             }
+            if case let .failed(why)? = end { Issue.record("it was given up: \(why)"); throw CancellationError() }
         }
 
         func over() async throws { try await says("it is over") { $0 == .failed(KeptTransfers.lost) } }
@@ -159,6 +162,7 @@ import Testing
         throw CancellationError()
     }
 
+    private static let first = data(300_000, 1), large = data(big, 2)  // once: slow without optimization
     static func data(_ n: Int, _ seed: UInt8) -> Data { Data((0..<n).map { UInt8(truncatingIfNeeded: $0 / 7) ^ UInt8(truncatingIfNeeded: $0 >> 11) ^ seed }) }
 
     @Test(arguments: [true, false], [100_000, 300_000, 2_000_000] as [UInt64])
@@ -381,6 +385,31 @@ import Testing
         try await r.lose(s)
         try await r.over()
         try await Self.eventually("nothing is kept") { r.window.isEmpty && r.hosts.isEmpty && r.halfFiles("viewer") + r.halfFiles("host") == 0 }
+    }
+
+    /// The old connection leaves its transfer behind and is gone while the new one asks for it: whatever the order, the
+    /// answer is the transfer or "later", never "there is none".
+    @Test func handedOverWhileSomebodyAsks() throws {
+        let kept = KeptTransfers(), who = Self.viewer
+        for id in 1...3000 as ClosedRange<UInt32> {
+            let o = FileOutgoing(id: id, FileCollection(files: [], skipped: [])), offer = o.offer.fingerprint
+            kept.entered(who); kept.entered(who)
+            let asks = Box(false), gone = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                while !asks.now {}
+                for _ in 0..<(id % 64) { _ = asks.now }  // at another moment each time
+                kept.put(.init(who: who, og: o, copied: false, until: kept.deadline), epoch: kept.epoch)
+                kept.left(who)
+                gone.signal()
+            }
+            var found = kept.find(out: who, id: id, offer: offer)
+            asks.with { $0 = true }
+            while case .later = found { found = kept.find(out: who, id: id, offer: offer) }
+            gone.wait()
+            kept.left(who)
+            guard case .it = found else { Issue.record("given up at \(id)"); return }
+        }
+        #expect(kept.isEmpty && !kept.others(who))
     }
 
     /// The new connection is there before the old one was put away.

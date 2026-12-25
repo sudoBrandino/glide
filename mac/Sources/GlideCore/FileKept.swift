@@ -145,6 +145,30 @@ public final class KeptTransfers: @unchecked Sendable {
         }
     }
 
+    /// What a viewer that is back asks for.
+    enum Found<K> {
+        case it(K)
+        /// Nothing yet: its last connection is still being put away, and can still leave it here.
+        case later
+        case nothing
+    }
+
+    // Both looks under one lock. Between two, the last connection could leave it here and be gone, and the transfer
+    // would be given up.
+    func find(out who: FilePeer, id: UInt32, offer: Data) -> Found<Out> {
+        lock.withLock { find(&out, who) { $0.until > $1 && $0.who == who && $0.og.id == id && $0.og.offer.fingerprint == offer } }
+    }
+
+    func find(in who: FilePeer, id: UInt32, offer: Data) -> Found<In> {
+        lock.withLock { find(&inc, who) { $0.until > $1 && $0.who == who && $0.inc.id == id && $0.inc.fingerprint == offer } }
+    }
+
+    private func find<K>(_ all: inout [K], _ who: FilePeer, _ pick: (K, TimeInterval) -> Bool) -> Found<K> {
+        let now = Self.now()
+        if let i = all.firstIndex(where: { pick($0, now) }) { return .it(all.remove(at: i)) }
+        return live[who, default: 0] > 1 ? .later : .nothing
+    }
+
     func takeWaiting(_ who: FilePeer) -> [FileItems] {
         lock.withLock {
             defer { waiting.removeAll { $0.who == who } }

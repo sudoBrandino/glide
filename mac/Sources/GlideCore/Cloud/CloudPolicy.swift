@@ -143,6 +143,9 @@ public enum ManagedPermissions {
         let p = effective(perms)
         func byTransfer(_ id: UInt32) -> Bool { FileOffers.isHostId(id) ? p.files.toViewerAllowed : p.files.toHostAllowed }
         func copied(_ onViewer: Bool) -> Bool { onViewer ? viewerSendsCopiedFiles(p) : hostSendsCopiedFiles(p) }
+        func goesOn(_ id: UInt32) -> Bool {
+            id & FileMessage.fetchIdBits == FileMessage.fetchIdBits ? copied(false) : id & FileMessage.fetchIdBits == FileMessage.hostFetchIdBit ? copied(true) : byTransfer(id)
+        }
         switch f {
         case .cancel: return true
         case let .answer(id, status, _): return status != 0 || byTransfer(id)
@@ -153,9 +156,10 @@ public enum ManagedPermissions {
         case let .clip(_, items): return copied(fromViewer) || items == 0
         case let .clipListing(_, status, _, _, _): return copied(fromViewer) || status != 0
         case .clipList, .clipFetch: return copied(!fromViewer)  // asks for the other side's files
-        // Only the viewer asks, only the host answers (§6.9). The host can always say no.
-        case let .resume(id, _, _, _): return fromViewer && byTransfer(id)
-        case let .resumeAt(id, status, _, _, _): return !fromViewer && (status != 0 || byTransfer(id))
+        // Only the viewer asks, only the host answers (§6.9). The host can always say no. With the number of a fetch it is
+        // about a list of copied files, and judged like asking for that.
+        case let .resume(id, _, _, _): return fromViewer && goesOn(id)
+        case let .resumeAt(id, status, _, _, _): return !fromViewer && (status != 0 || goesOn(id))
         }
     }
 

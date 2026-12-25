@@ -1433,7 +1433,7 @@ pub(crate) mod tests {
         let (mut c, mut p) = Peer::new(true, false, true);
         let _files = with_files(&mut c);
         c.start(1);
-        assert!(matches!(&p.got()[..], [HostMsg::ClipboardCaps { .. }, HostMsg::File(FileMsg::Caps { flags: 0b1_0111, .. })]));
+        assert!(matches!(&p.got()[..], [HostMsg::ClipboardCaps { .. }, HostMsg::File(FileMsg::Caps { flags: 0b101_0111, .. })]));
         assert!(!c.changed_to_files(1, false), "copied before the session");
         assert!(c.changed(2, false));
         c.local(text("hi"), false, 2);
