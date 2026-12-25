@@ -103,7 +103,8 @@ download while Glide runs offers to replace it, keeping the settings and pairing
 **Signing.** Releases are signed either with Glide's Apple Developer ID (notarized) or, before
 that is in place, with the project's own certificate, "Glide Release Signing". Both keep the
 signature's identity the same from release to release, so macOS keeps the Screen Recording and
-Accessibility grants across updates. (Builds signed ad hoc, as pull-request builds are, need both
+Accessibility grants across updates. The first notarized release after one without asks for both once more, because
+its signature is a new one. (Builds signed ad hoc, as pull-request builds are, need both
 again after every update.) Only the Developer ID avoids Gatekeeper's question on the first launch.
 The first release with the bundle id `dev.brandino.glide.host` (earlier:
 `io.github.sudobrandino.glide.host`) asks for both permissions once more. After an update, open

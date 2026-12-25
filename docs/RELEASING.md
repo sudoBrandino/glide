@@ -411,8 +411,9 @@ shows the person's name). Only the **Account Holder** can create Developer ID ce
    xcrun notarytool history --key AuthKey_XXXXXXXXXX.p8 --key-id XXXXXXXXXX --issuer <issuer-uuid>
    ```
 
-Developer ID certificates last five years; signed and timestamped releases stay valid after they
-expire. Keep the `.p12` files and the `.p8` offline (a password manager), and delete the copies
+The Developer ID certificates that Apple issues now end after about 13 months, not five years: ours on
+**2028-01-24**. Renew them a month before (steps 1 and 2 again) and replace the secrets, or tag releases fail from
+that day on. Signed and timestamped releases stay valid after it. Keep the `.p12` files and the `.p8` offline (a password manager), and delete the copies
 you base64-encoded. If a key leaks, revoke the certificate at developer.apple.com and the API key
 in App Store Connect, then replace the secrets.
 
