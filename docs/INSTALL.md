@@ -470,7 +470,24 @@ Details: [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md).
 
 ## 5. Update
 
-Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or
+**From Glide itself** (Mac and Windows). Glide asks once whether it may look for new versions, and then says
+when there is one and what is new. **Update** installs it: Glide closes and opens again. Settings has the same
+under **Updates**, with **Look now**. It waits until nobody uses Glide on this computer, and if the new version
+doesn't run well, the old one comes back by itself. That version is offered again after three days, and
+Settings lets you try it before. Pairings, settings, "open at login" and the Mac's permissions stay.
+
+**The other computer, from here.** If the computer you control has an older Glide, the session's menu has
+**Update Glide There**. It gets the new version itself, restarts Glide, and you are connected again. It doesn't
+work while somebody there uses Glide to control another computer, while files are on their way, or in a session
+through Glide Cloud. The computer shows afterwards who updated it. To forbid it there: Settings → This Computer →
+**Let paired computers update Glide here**.
+
+Glide leaves updating to whatever installed it, and says so: the Microsoft Store, Homebrew, the `.msi`, the
+`.pkg`, your organization, or on Linux [the package manager](LINUX_HOST.md#update). A copy in a folder you can't
+change, or one that runs as administrator, has to be updated by hand too. The first version that can update itself
+has to be installed the old way once.
+
+**With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or
 `brew upgrade glide-host && glide-setup`. An update restarts Glide, which ends any session it
 runs: a computer controlling this one, or this one controlling another. If a session is live,
 the installer says who is connected and asks before it goes on. Unattended (`install.sh --yes`,

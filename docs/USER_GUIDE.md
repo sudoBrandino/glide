@@ -19,6 +19,8 @@ direction, a Mac controlling a PC, is a preview with its own page:
 - [Mac permissions, configuration file and flags](#mac-reference)
 - [Troubleshooting](#troubleshooting)
 
+New versions of Glide, on this computer and on the one you control: [Update](INSTALL.md#5-update).
+
 ## Security
 
 Security v2 ([`PROTOCOL.md`](PROTOCOL.md) §1–2):

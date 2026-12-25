@@ -11,8 +11,8 @@ talks only to the computers you pair it with. There are two exceptions, both off
 a [meeting point](#meeting-point-only-if-you-set-one), a server you choose to reach your computers from anywhere, and
 [managed mode](#managed-mode-glide-cloud), which only an organization's administrator can turn on.
 
-Glide has no telemetry, analytics, crash reporting, advertising or automatic update checks. There is no
-Glide account.
+Glide has no telemetry, analytics, crash reporting or advertising. There is no
+Glide account. It looks for new versions of itself [only if you say so](#installing-and-updating).
 
 A computer announces itself in the local network (Bonjour/mDNS, `_glide._tcp`) only while its pairing window
 is open (**Pair New Viewer…**, two minutes at most), so that the device you pair can find it. That stops when
@@ -101,9 +101,25 @@ saved computers.
 The install scripts (`install.sh`, `install.ps1`) and the Homebrew cask download the release from
 GitHub when you run them. GitHub sees your IP address and the request, as with any download;
 [GitHub's privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement)
-applies, and Homebrew has [its own analytics policy](https://docs.brew.sh/Analytics). Glide itself
-never checks for or downloads updates. To avoid the download, install from a file you already have
-(`install.sh --app PATH`, `install.ps1 -Zip PATH`) or build from source.
+applies, and Homebrew has [its own analytics policy](https://docs.brew.sh/Analytics). To avoid the
+download, install from a file you already have (`install.sh --app PATH`, `install.ps1 -Zip PATH`) or
+build from source.
+
+Glide asks about new versions, and gets them, only in these cases:
+
+| When | What it asks GitHub for |
+|---|---|
+| Once a day, if you answered **Yes** to *Let Glide look for new versions?* | the public list of the newest version |
+| You press **Look now** or **Update** | the list, and for an update the new version |
+| A computer you paired asks this one to update itself, and you allow that here | the same |
+
+Until you answer, nothing is sent. The request is a plain download of a public file: it has no version,
+no name, no number, no cookie and nothing else about you or the computer. GitHub sees your IP address,
+the time, and `Glide` as the name of the program. The list is the same for everybody.
+
+To stop it: Settings → **Look for new versions once a day**, and Settings → This Computer → **Let paired
+computers update Glide here**. Where something else updates Glide (the Microsoft Store, Homebrew, the
+`.msi` and `.pkg` packages, your organization, a Linux package manager), Glide never asks.
 
 ### Managed mode (Glide Cloud)
 

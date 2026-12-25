@@ -328,6 +328,9 @@ cd packaging/linux/arch
 makepkg -si
 ```
 
+Your package manager installs new versions, so Glide doesn't look for any itself. `glide update` says which
+version you have, and a computer that controls this one can't update it.
+
 A host that is running keeps the old version until you log in again or run
 `systemctl --user try-restart glide-host`, which ends the current connection.
 

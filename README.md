@@ -67,8 +67,8 @@ picture again with the full color of every pixel.
 - **Every display.** Switch between the Mac's monitors, or see them all at once, each in its own window. A Mac with no monitor,
   or a laptop with its lid closed, gets a virtual one that matches yours.
 - **Private by design.** You pair the two computers once by comparing a six-digit code. After that
-  each only accepts the other's key. Glide has [no telemetry](docs/PRIVACY.md), no account and no
-  automatic update checks.
+  each only accepts the other's key. Glide has [no telemetry](docs/PRIVACY.md) and no account, and it
+  looks for new versions only if you say so.
 
 Under the hood both apps are native: Swift, ScreenCaptureKit and VideoToolbox on the Mac; Rust,
 Media Foundation and Direct3D 11 on Windows. [Architecture](docs/ARCHITECTURE.md) explains the
