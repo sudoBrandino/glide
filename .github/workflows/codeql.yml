@@ -1,8 +1,9 @@
 name: CodeQL
 
 # Advanced setup replacing GitHub's default setup so superseded PR runs cancel and
-# non-Swift PRs skip the ~21 min macOS Swift analysis. Every push to main and the
-# weekly schedule still analyze all four languages (actions, python, rust, swift).
+# PRs skip the languages they don't change: Swift takes ~21 min of a Mac, Rust ~6 min.
+# Every push to main and the weekly schedule still analyze all four (actions, python,
+# rust, swift).
 # Third-party actions are pinned to commit SHAs; Dependabot keeps them current.
 on:
   push:
@@ -21,9 +22,8 @@ permissions:
   contents: read
 
 jobs:
-  # Decide whether Swift CodeQL needs to run on this PR. Fails open: every non-PR
-  # event, an unexpected checkout, any git error, or any change touching mac/ or this
-  # workflow runs Swift.
+  # Which languages this PR needs. Fails open: every non-PR event, an unexpected
+  # checkout, any git error, or any change to this workflow or CodeQL's configuration runs them all.
   changes:
     name: CodeQL scope
     runs-on: ubuntu-latest
@@ -32,45 +32,42 @@ jobs:
       contents: read
     outputs:
       swift: ${{ steps.scope.outputs.swift }}
+      others: ${{ steps.scope.outputs.others }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check Swift changes
+      - name: Check which languages changed
         id: scope
         env:
           EVENT: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # Pathspecs, not parsed file names: git's quoting of non-ASCII names
-          # can't hide a change. Exit 0 = nothing under them changed; 1 =
-          # changed; anything else (a missing base commit, a git error) runs
-          # Swift too.
-          swift=true
+          # can't hide a change. Exit 0 = nothing under them changed; anything
+          # else (1 = changed, or a git error) runs the language.
+          # HEAD is the merge into the base branch as it is now; the event's
+          # `base.sha` can be older (ci.yml, job `changes`).
+          base=
           if [ "$EVENT" = pull_request ]; then
-            # HEAD is the merge into the base branch as it is now; the event's
-            # `base.sha` can be older (ci.yml, job `changes`).
-            base=
             read -r _ first second more < <(git rev-list --parents -n 1 HEAD) || true
             if [ -n "$HEAD_SHA" ] && [ "${second:-}" = "$HEAD_SHA" ] && [ -z "${more:-}" ]; then base="$first"; fi
-            if [ -z "$base" ]; then
-              echo "::warning::HEAD isn't the merge of this pull request; running Swift CodeQL"
-            else
-              rc=0
-              git diff --quiet "$base" HEAD -- mac/ .github/workflows/codeql.yml || rc=$?
-              case "$rc" in
-                0) swift=false ;;
-                1) ;;
-                *) echo "::warning::git diff failed ($rc); running Swift CodeQL" ;;
-              esac
-            fi
+            [ -n "$base" ] || echo "::warning::HEAD isn't the merge of this pull request; running every language"
           fi
-          echo "swift=$swift"
-          echo "swift=$swift" >> "$GITHUB_OUTPUT"
+          unchanged() {
+            [ -n "$base" ] && git diff --quiet "$base" HEAD -- "$@" .github/workflows/codeql.yml .github/codeql/
+          }
+          swift=true others='"actions", "python"'
+          if unchanged mac/; then swift=false; fi
+          if ! unchanged '*.rs' '*Cargo.toml' '*Cargo.lock' '*rust-toolchain.toml' '*.cargo/*'; then others+=', "rust"'; fi
+          echo "swift=$swift others=[$others]"
+          { echo "swift=$swift"; echo "others=[$others]"; } >> "$GITHUB_OUTPUT"
 
   analyze:
     name: Analyze (${{ matrix.language }})
+    needs: changes
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -80,7 +77,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [actions, python, rust]
+        # Not known: `changes` failed, and then everything runs.
+        language: ${{ fromJSON(needs.changes.outputs.others || '["actions", "python", "rust"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
