@@ -161,6 +161,8 @@ import Testing
             .command(.cancelFiles, "Cancel File Transfer", enabled: false), .separator, .command(.showReceivedFiles, "Show Received Files"),
         ])
         #expect(m.barTitle == "Gaming PC")
+        m.files = .init(sends: false, gets: false, shows: true)
+        #expect(SessionMenu.submenu(.files, m)?.prefix(2) == [.command(.showFiles, "Show Files on the PC"), .separator])
         m.files = .init(sends: true, gets: false, busy: true, progress: "Sending 3 files, 45%")
         #expect(m.barTitle == "Gaming PC · Sending 3 files, 45%")
         #expect(SessionMenu.submenu(.files, m) == [

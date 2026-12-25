@@ -15,7 +15,8 @@
 //!   the viewer was told about the cursor (Linux);
 //! - `agent_link`: the prompts and status the app shows for the host;
 //! - `audio`: captured sound → frames (§3.2); `clipboard`: what clipboard sync sends and applies;
-//!   `files`: file transfer of one session (§6);
+//!   `files`: file transfer of one session (§6); `file_window` and `folders`: the folders here for the viewer (§15),
+//!   and `person`: what this computer's person is told about that;
 //! - `evdev`: HID usage → Linux key code;
 //! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
 //!   the viewer is told (§3.7);
@@ -38,9 +39,12 @@ pub mod clipboard;
 pub mod cursor;
 pub mod displays;
 pub mod evdev;
+pub mod file_window;
 pub mod files;
 pub mod fit;
 pub mod gate;
+pub mod folders;
+pub mod person;
 pub mod hdr;
 pub mod input;
 pub mod pads;

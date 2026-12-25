@@ -39,7 +39,7 @@ use crate::util::{letterbox, now_us, present_rect};
 use crate::view_size;
 use crate::viewer::session::{
     hello_for, hello_name, run_connection, session_thread, set_status, short_error, sk_usable, start_input_thread, usb_usable, Event, Extras,
-    ManagedRun, Platform, RenderCmd, Session, Shared, SkSetup, Sound, Start, FINISH_LIMIT,
+    ManagedRun, Platform, RenderCmd, Session, Shared, SkSetup, Sound, Start, DRAWING_LIMIT, FINISH_LIMIT,
 };
 pub use crate::viewer::session::{Connector, Target};
 use crate::viewer::pads;
@@ -951,6 +951,13 @@ fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, shared: Arc<Sha
     // GLIDE_LOSE_DEVICE=N (test hook): acts N times as if the graphics device were lost, every 60 pictures.
     let mut lose: u32 = crate::util::test_hook("GLIDE_LOSE_DEVICE").and_then(|n| n.parse().ok()).unwrap_or(0);
     let mut seen = 0u32;
+    // GLIDE_STUCK_DRAWING=1 (test hook): from here on a graphics driver that never answers.
+    if crate::util::test_hook("GLIDE_STUCK_DRAWING").is_some() {
+        crate::viewer_log!("test hook: drawing stands still for good");
+        loop {
+            std::thread::park();
+        }
+    }
     let finish = |renderer: &Renderer| {
         if let Some(p) = &dump {
             match renderer.dump_bmp(p) {
@@ -2068,6 +2075,7 @@ fn set_focus_state(hwnd: HWND, active: bool) {
     }
     STATE.with(|s| s.borrow_mut().focused = active);
     look_at_pads();
+    files::set_keyboard(active);
     if active {
         if !STATE.with(|s| s.borrow().kb_released) {
             install_hook();
@@ -3540,6 +3548,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             clipboard::on_app_clipboard(hwnd);
             LRESULT(0)
         }
+        clipboard::WM_APP_LOOK => {
+            clipboard::on_look();
+            LRESULT(0)
+        }
         WM_DROPFILES => {
             if let Some(t) = files::on_drop(windows::Win32::UI::Shell::HDROP(wparam.0 as *mut _)) {
                 toast(t);
@@ -3881,7 +3893,7 @@ impl Platform for Win {
         let usb = usb::connected(conn.sender.clone(), sk.usb, sk.host_label.clone(), conn.host_key.to_vec(), self.hwnd, ui().shared.at_work());
         let seckey = seckey::connected(conn.sender.clone(), sk.usable, sk.host_label, self.hwnd, ui().shared.at_work());
         ui().pads.iter().for_each(|p| p.connected());
-        Arc::new(WinExtras { sender: conn.sender.clone(), usb, seckey })
+        Arc::new(WinExtras { sender: conn.sender.clone(), host_key: conn.host_key, usb, seckey })
     }
 
     /// The DisableUSBRedirection policy turns it off whatever Settings say.
@@ -3913,11 +3925,15 @@ impl Platform for Win {
     fn managed_active(&self) -> bool {
         super::managed::active().is_some()
     }
+    fn left(&self) {
+        files::left();
+    }
 }
 
 /// Clipboard, files, security keys and USB devices of one connection.
 struct WinExtras {
     sender: Sender,
+    host_key: [u8; 32],
     usb: Option<Arc<usb::Link>>,
     seckey: Option<Arc<seckey::Link>>,
 }
@@ -3947,14 +3963,14 @@ impl Extras for WinExtras {
     }
 
     fn ready(&self) {
-        files::connected(self.sender.clone());
+        files::connected(self.sender.clone(), self.host_key);
         ui().pads.iter().for_each(|p| p.ready());
     }
 
     fn ended(&self, deliberate: bool) {
         ui().pads.iter().for_each(|p| p.disconnected());
         clipboard::disable();
-        files::disconnected();
+        files::lost();
         seckey::disconnected();
         usb::disconnected(deliberate);
     }
@@ -4307,7 +4323,9 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     if let Some(a) = &audio {
         a.shutdown();
     }
-    let _ = rt.join();
+    if !crate::util::join_within(rt, DRAWING_LIMIT) {
+        crate::viewer_log!("the graphics driver doesn't answer: closing without it");
+    }
     // The process ends right after this. Without waiting, the log lacked how the session ended.
     shared.finish_work(FINISH_LIMIT);
     if shared.latency_test.load(Ordering::Relaxed) {

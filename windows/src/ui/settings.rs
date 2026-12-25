@@ -66,6 +66,10 @@ pub enum Action {
     GetAddon,
     /// Whether this computer can be controlled.
     Allow(bool),
+    /// Whether paired computers may look through this one's files.
+    ShowFiles(bool),
+    /// Disconnect one that does, by its connection's number.
+    EndFiles(u64),
     /// Let a new computer pair for two minutes, or stop.
     Pairing(bool),
     /// End a paired computer's access (after asking): its key.
@@ -149,6 +153,10 @@ pub struct Host {
     pub pairing_note: String,
     /// None: not shown (no release has it yet, or it isn't installed).
     pub secure: Option<Secure>,
+    /// Paired computers may look through the files here.
+    pub files: bool,
+    /// Those that have them open now, without the screen: the connection's number and the name.
+    pub files_open: Vec<(u64, String)>,
     /// None: not shown (nothing listens).
     pub firewall: Option<Firewall>,
 }
@@ -416,6 +424,30 @@ impl Settings {
             }
         }
         card.end();
+
+        if h.allow {
+            p.title("Files");
+            let mut card = Card::new(p);
+            let mut on = h.files;
+            if card.switch("show-files", "Show files to paired computers", "They can look through the folders on this PC and copy files both ways, also without its screen.", &mut on, true) {
+                out.push(Action::ShowFiles(on));
+            }
+            for (n, name) in &h.files_open {
+                card.line();
+                card.row(H_CONTROL, |ui, r| {
+                    let b = Button::new("Disconnect", Kind::Secondary);
+                    let bw = b.width(ui.painter());
+                    if b.show(ui, id("end-files").with(n), Rect::from_min_size(pos2(r.right() - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
+                        out.push(Action::EndFiles(*n));
+                    }
+                    let text = format!("{name} is looking at files on this PC");
+                    let spoken = w::text_in(ui.painter(), pos2(r.left(), r.center().y), Align2::LEFT_CENTER, &text, Type::Strong, c.text, r.width() - bw - 20.0);
+                    ui.interact(spoken, id("files-open").with(n), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, &text));
+                    H_CONTROL
+                });
+            }
+            card.end();
+        }
 
         // Who may.
         p.title("Paired computers");
@@ -969,6 +1001,7 @@ mod tests {
                     Paired { key: "a".into(), name: "MacBook Pro".into(), day: "2026-12-14".into(), fingerprint: "9c1e 02ab 77f3 5d08".into() },
                     Paired { key: "b".into(), name: "Studio Mac".into(), day: "2026-11-02".into(), fingerprint: "41d7 e6b9 0a3c 88f2".into() },
                 ],
+                files: true,
                 can_pair: true,
                 pairing_note: "Opens pairing for two minutes. Both screens show the same code.".into(),
                 firewall: Some(Firewall { text: "Windows Firewall lets Glide in on private networks.".into(), tone: Tone::Good, ..Default::default() }),
@@ -1126,6 +1159,12 @@ mod tests {
         assert_eq!(click(&mut w, &mut v, pos2(500.0, 118.0)), vec![Action::Allow(false)]);
         v.facts.host.as_mut().unwrap().forced = true;
         assert_eq!(click(&mut w, &mut v, pos2(500.0, 118.0)), vec![]);
+        // Files, and who looks at them.
+        v.facts.host.as_mut().unwrap().files_open = vec![(7, "MacBook Pro".into())];
+        w.settle(|ui| drop(v.ui(ui)));
+        let (switch, end) = (w.place(id("show-files")), w.place(id("end-files").with(7u64)));
+        assert_eq!(click(&mut w, &mut v, switch.center()), vec![Action::ShowFiles(false)]);
+        assert_eq!(click(&mut w, &mut v, end.center()), vec![Action::EndFiles(7)]);
         // Removing one asks first, and Enter says no.
         let at = w.place(id("remove").with("a"));
         assert_eq!(click(&mut w, &mut v, at.center()), vec![]);

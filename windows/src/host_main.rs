@@ -16,6 +16,8 @@
 //! console commands still work there (`win::console`).
 
 use crate::host::auth::{serve_until, Authed, HostCtx, LocalConfirm, PairRequest};
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
+use crate::host::person::Person;
 use crate::host::stream::{run_test_session, SessionSlot};
 use crate::host::trust::{config_dir, load_or_create_identity, HostConfig, TrustStore, CONFIG_FILE, PAIRING_WINDOW};
 use crate::host::{log, DEFAULT_PORT};
@@ -695,11 +697,14 @@ impl Late {
             cloud_session: self.cloud.as_ref().and_then(|c| c.active()).map(|a| a.label()),
             host_session: if self.slot.managed_busy() || self.cloud.as_ref().is_some_and(|c| c.active().is_some()) {
                 crate::ipc::HostSession::Cloud
-            } else if self.slot.busy() {
+            } else if self.slot.screen_busy() {
                 crate::ipc::HostSession::Direct
+            } else if self.slot.busy() {
+                crate::ipc::HostSession::Files
             } else {
                 crate::ipc::HostSession::None
             },
+            files_open: self.slot.files_open().into_iter().map(|(id, name)| crate::ipc::FilesOpen { id, name }).collect(),
             name: host_name.to_string(),
             key: self.fingerprint.clone(),
         }
@@ -723,7 +728,7 @@ impl Late {
 #[cfg(any(windows, target_os = "linux"))]
 fn start_link(late: Arc<std::sync::OnceLock<Late>>, port: u16, host_name: String) -> Arc<crate::host::agent_link::AppLink> {
     use crate::host::agent_link::{AppLink, Handlers};
-    let (l1, l2, l3, l4, l5) = (late.clone(), late.clone(), late.clone(), late.clone(), late);
+    let (l1, l2, l3, l4, l5, l6) = (late.clone(), late.clone(), late.clone(), late.clone(), late.clone(), late);
     AppLink::start(Handlers {
         open_pairing: Box::new(move || {
             if let Some(l) = l1.get() {
@@ -740,6 +745,11 @@ fn start_link(late: Arc<std::sync::OnceLock<Late>>, port: u16, host_name: String
         end_cloud_session: Box::new(move || {
             if let Some(c) = l3.get().and_then(|l| l.cloud.as_ref()) {
                 c.end_session();
+            }
+        }),
+        end_files: Box::new(move |id| {
+            if let Some(l) = l6.get() {
+                l.slot.end_files(id);
             }
         }),
         quit: Box::new(move || match l4.get() {
@@ -1009,9 +1019,43 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         log("TEST MODE: no screen capture and no input injection");
     }
 
+    crate::files::staging::start(&dir);
     let slot: Arc<SessionSlot> = ctx.slot.clone();
+    {
+        // As for a running session, below. A managed one asks Glide Cloud when it comes back.
+        let ctx = ctx.clone();
+        let allowed = Arc::new(move |w: &crate::files::kept::Who| w.user.is_some() || (ctx.trust.is_paired(&w.key) && ctx.lan_allowed()));
+        for kept in [&slot.kept, &slot.files_kept] {
+            let allowed = allowed.clone();
+            kept.only_for(move |w| allowed(w));
+        }
+    }
+    #[cfg(windows)]
+    let person: Arc<dyn Person> = {
+        let (tell, sign) = (link.clone(), link.clone());
+        let tell = Arc::new(move |title: &str, text: &str, button| {
+            let _ = tell.notice(title, text, button);
+        });
+        // The app shows it in the notification area and in its windows.
+        let sign = Box::new(move |_: &crate::host::person::Visitor, _| {
+            sign.push_status(true);
+            Box::new(()) as Box<dyn Send>
+        });
+        Arc::new(crate::host::person::Here::new(ctx.clone(), slot.clone(), tell, sign))
+    };
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    let person: Arc<dyn Person> = {
+        let ends = slot.clone();
+        let tell = Arc::new(|title: &str, text: &str, button| crate::linux::notify::tell(title, text, button));
+        let sign = Box::new(move |who: &crate::host::person::Visitor, again| {
+            let (ends, id, name) = (ends.clone(), who.id, &who.name);
+            let after = crate::host::person::looked_at(name);
+            Box::new(crate::linux::notify::sign("Glide", &crate::host::person::looks(name), &after, again, move || ends.end_files(id))) as Box<dyn Send>
+        });
+        Arc::new(crate::host::person::Here::new(ctx.clone(), slot.clone(), tell, sign))
+    };
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
-    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, pads, fit });
+    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, pads, fit, slot: slot.clone(), person: person.clone() });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {
@@ -1021,14 +1065,20 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         Arc::new(move |mut a: Authed, authorized: Box<dyn Fn() -> bool + Send>| {
             let id = a.conn_id;
             // A managed session takes the slot its agent reserved; a LAN session replaces a LAN
-            // session but is refused while a managed one holds or reserved the slot.
-            let stop = if a.grant.is_some() { slot.enter_managed(id) } else { slot.enter(id, Duration::from_secs(10)) };
+            // session but is refused while a managed one holds or reserved the slot. A connection that is only for
+            // files leaves the screen to whoever has it. Glide Cloud grants a session with a screen, never one of these.
+            let stop = match (a.grant.is_some(), a.hello.files_only) {
+                (false, false) => slot.enter(id, Duration::from_secs(10)),
+                (false, true) => slot.enter_files(id, a.viewer_key, Duration::from_secs(5)),
+                (true, false) => slot.enter_managed(id),
+                (true, true) => None,
+            };
             // From the moment the slot is ours: leaves it even if the session panics (else busy() stays
             // true and managed offers are declined), and ends the watcher.
             let lease = stop.map(|stop| SlotLease { slot: slot.clone(), id, stop, done: Arc::new(AtomicBool::new(false)) });
             // It may have been stopped at this computer during the handshake.
             let Some(lease) = lease.filter(|_| !stopped()) else {
-                log(&format!("session {id}: refused ({})", if stopped() { "stopped at this computer" } else { "busy with a managed session" }));
+                log(&format!("session {id}: refused ({})", if stopped() { "stopped at this computer" } else { "busy with a managed session, or too many" }));
                 // Where ServerHello would come: AuthResult 5 (busy).
                 let rec = a.sealer.seal(&crate::protocol::HostMsg::AuthResult { code: crate::protocol::AUTH_BUSY }.encode());
                 let _ = std::io::Write::write_all(&mut &a.stream, &rec);
@@ -1039,6 +1089,13 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             watch_authorization(id, Box::new(move || !stopped() && authorized()), stop.clone(), lease.done.clone());
             if test_mode {
                 run_test_session(a, &host_name, stop);
+            } else if a.hello.files_only {
+                #[cfg(windows)]
+                crate::host::win::session::run_files(a, &opts, stop);
+                #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+                crate::host::session::run_files(&crate::host::linux::Linux::new(), a, &opts, stop);
+                #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
+                log("this build has no files to show");
             } else {
                 #[cfg(windows)]
                 crate::host::win::session::run(a, &opts, stop);
@@ -1064,8 +1121,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 crate::host::auth::close_gracefully(&a.stream);
                 return;
             }
-            let (ctx2, key) = (ctx.clone(), a.viewer_key);
-            run_session(a, Box::new(move || ctx2.trust.is_paired(&key) && ctx2.lan_allowed()));
+            let (ctx2, key, files) = (ctx.clone(), a.viewer_key, a.hello.files_only);
+            // Turned off, the file window closes, and what it moves ends.
+            run_session(a, Box::new(move || ctx2.trust.is_paired(&key) && ctx2.lan_allowed() && (!files || crate::host::files::folders_on(&ctx2.trust.current()))));
         })
     };
     let lan = Arc::new(Lan {

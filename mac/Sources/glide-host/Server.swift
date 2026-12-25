@@ -48,6 +48,7 @@ final class Server: @unchecked Sendable {
 
     init(settings: HostSettings) throws {
         settingsValue = settings
+        sessions.isMoving = { $0.movesFiles }
         ManagedUSBWatch.shared.onChange { [weak self] _ in
             guard let self else { return }
             for session in self.sessions.all { session.usbPolicyChanged() }
@@ -506,6 +507,7 @@ final class Server: @unchecked Sendable {
 
     /// Paired viewers were removed: end their sessions.
     func endSessions(of keys: [Data]) {
+        for k in keys { SessionFiles.forgetKept(FilePeer(key: k)) }
         for s in sessions.all where s.viewerKey.map(keys.contains) == true {
             log("server: ending session \(s.id) (viewer unpaired)")
             s.end()
@@ -549,6 +551,7 @@ final class Server: @unchecked Sendable {
         s.lanAllowed = { [weak self] in self?.isLANAllowed ?? false }
         s.udpSocket = { [weak self] ip in self?.leaseUdpSocket(localIP: ip) }
         s.releaseUdpSocket = { [weak self] u in if let self { self.releaseUdpSocket(u) } else { u.close() } }
+        s.foldersOn = { [weak self] in self?.settings.files.folders ?? false }
         s.managedBusy = { [weak self] in self?.sessions.managedBusy ?? false }
         // A paused host still answers the handshake preamble (status 2) so the viewer can say why.
         s.isPaused = { [weak self] in
@@ -587,6 +590,7 @@ final class Server: @unchecked Sendable {
             if !LANGate.admits(relaySessionId: s.relaySessionId, lanAllowed: self.isLANAllowed) {
                 log("server: LAN mode is off; closing LAN session \(s.id)"); s.end(); return
             }
+            if s.filesOnly { self.enterFiles(s, until: Date() + Self.filesWait); return }
             // Only now may the new viewer replace the active one, and never across managed and LAN
             // sessions (ENTERPRISE.md §6.7): a managed session is never replaced by a LAN viewer,
             // and never replaces a LAN session.
@@ -596,7 +600,7 @@ final class Server: @unchecked Sendable {
                 if s.relaySessionId == nil { s.refuseBusy() } else { s.end() }
                 return
             }
-            if let old = r.replaced { log("server: session \(s.id) replaces session \(old.id)"); old.end() }
+            if let old = r.replaced { log("server: session \(s.id) replaces session \(old.id)"); old.end(lost: true) }
             onAuth?(s)
         }
         s.onEnd = { [weak self] ended in
@@ -608,10 +612,48 @@ final class Server: @unchecked Sendable {
         s.start()
     }
 
+    /// How long a connection for files waits for an earlier one of the same viewer to put its transfers away.
+    static let filesWait: TimeInterval = 3
+
+    /// `s` is only for files (PROTOCOL.md §15.1): it gets a place beside the screen, once an earlier one of the same
+    /// viewer has left. Session queue.
+    private func enterFiles(_ s: Session, until: Date) {
+        guard let key = s.viewerKey else { return s.end() }
+        switch sessions.enterFiles(s, id: s.id, viewer: key) {
+        case .entered:
+            s.runFiles()
+        case let .after(old) where Date() < until:
+            old.end(lost: true)
+            s.soon(0.05) { [weak self] s in self?.enterFiles(s, until: until) }
+        case .after, .refused:
+            log("server: session \(s.id) refused: no place for another connection for files")
+            s.refuseBusy()
+        }
+    }
+
+    /// The person here ends the connection for files `id` (menu, notification).
+    func endFiles(id: Int) {
+        for s in sessions.filesOpen where s.id == id {
+            log("server: connection for files \(id) ended by the person at this Mac")
+            s.sayGoodbye(FileStatus.cancelled, "it was ended on that computer")
+        }
+    }
+
+    /// The menu's Cancel File Transfer: whoever has one.
+    func cancelFiles() {
+        for s in sessions.all { s.cancelFiles() }
+    }
+
     /// Settings window: clipboard, audio and file-transfer options for the next session.
     func updateSharing(_ c: HostConfig) {
         lock.lock(); settingsValue.applySharing(c); let s = settingsValue; lock.unlock()
         log("settings: next session: clipboard \(s.clipboardEnabled ? "on" : "off")\(s.clipboardSyncConcealed ? " (concealed too)" : ""), audio \(s.audioEnabled ? "on" : "off"), files \(s.files.enabled ? "on" : "off") (receiving \(s.files.receive ? "on" : "off") into \(s.files.downloadDir.path)), security keys \(s.securityKeysEnabled ? "offered" : "off"), USB devices \(s.usb?.isEnabled == true ? "on" : "off") (both apply now)")
+        if !s.files.enabled { SessionFiles.kept.forget() }
+        // The switch for this Mac's files counts at once. (A session with the screen asks for each question.)
+        if !s.files.folders {
+            SessionFiles.keptAlone.forget()
+            for f in sessions.filesOpen { f.sayGoodbye(FileStatus.declined, HostFileWindow.off) }
+        }
         // Security keys apply to running sessions too: offered or withdrawn with SkCaps (§7.2).
         for session in sessions.all { session.securityKeysSettingChanged(s.securityKeysEnabled) }
         // So does USB redirection: a new UsbCaps (§8.1 step 3).
@@ -641,6 +683,7 @@ final class Server: @unchecked Sendable {
         HostStatus.shared.update { $0.paused = p; if p { $0.dialDetail = nil } }
         log("server: \(p ? "paused" : "resumed")")
         if p {
+            SessionFiles.forgetKept()
             // A managed session still opening its relay (no Session yet) ends too, and frees the slot.
             if Thread.isMainThread { ManagedHost.shared.pausedByHostUser() } else { DispatchQueue.main.async { ManagedHost.shared.pausedByHostUser() } }
             // A managed session ended by pausing is ended by the person at this Mac: reported to
@@ -681,6 +724,7 @@ final class Server: @unchecked Sendable {
         lock.unlock()
         log("server: hosting \(on ? "on" : "off")")
         guard !on else { return }
+        SessionFiles.forgetKept()
         stopListening()
         closeUdpSockets()
         HostStatus.shared.update { $0.dialTarget = nil; $0.dialDetail = nil; $0.listenPort = nil; $0.serverError = nil }

@@ -222,7 +222,8 @@ impl Board for Focused {
     fn ask(&self, mime: &str) -> Result<PipeReader, String> {
         let Some((_, data)) = self.st.read.iter().find(|(t, _)| t == mime) else { return self.receive(mime) };
         let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-        paste(data.clone(), w.into(), &self.st.pastes, |_| ());
+        let data = data.clone();
+        paste(Box::new(move || data), w.into(), &self.st.pastes, |_| ());
         Ok(r)
     }
 

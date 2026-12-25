@@ -5,6 +5,8 @@
 //! On Wayland the app that content was copied in hands it out itself, on every paste. For what the
 //! viewer copied that is Glide, so the thread stays after the session for as long as the clipboard
 //! holds that content.
+//!
+//! Files copied on the other computer are offered by a connection of their own (`Placer`).
 
 use super::files::{listed, FILE_LISTS};
 use super::wl::{connect, take_arrived, wait, wait_until, Wake};
@@ -13,12 +15,14 @@ use crate::host::clipboard::{Apply, ClipSync};
 use crate::host::files::OnClipboard;
 use crate::host::log;
 use crate::host::session::ClipboardTask;
+use crate::linux::promised::{uri_list, Promised};
+use crate::paste::{Paste, ThreadWaiter};
 use crate::protocol::{ClipboardData, ClipboardPrivacy, CLIPBOARD_MAX_BYTES};
 use std::io::{PipeReader, Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{wl_registry, wl_seat};
@@ -38,6 +42,8 @@ pub const PNG: &str = "image/png";
 pub const SECRET: &str = "x-kde-passwordManagerHint";
 /// Marks what Glide itself put on the clipboard; the number names the content.
 const OWN: &str = "application/x-glide-copy-";
+/// Marks Glide's promise of files copied on the other computer (§6.7, §6.8). They are never sent back.
+const PROMISED: &str = "application/x-glide-files";
 
 /// A desktop's clipboard, however it is reached.
 pub trait Board: Send {
@@ -85,6 +91,8 @@ const RETRY: Duration = Duration::from_secs(1);
 const IDLE: Duration = Duration::from_secs(60);
 /// The app that content was copied in has to hand it over within this time.
 pub const READ_LIMIT: Duration = Duration::from_secs(5);
+/// How long `Look::done` waits: such an app may be read from.
+const LOOK_LIMIT: Duration = Duration::from_secs(6);
 /// The longest list of files, in bytes.
 const FILE_LIST_MAX: usize = CLIPBOARD_MAX_BYTES;
 /// An app that stops reading what it pastes is given up on after this long.
@@ -109,6 +117,10 @@ struct Shared {
     incoming: Mutex<Option<(ClipboardData, ClipboardPrivacy)>>,
     /// A changed setting, not applied yet: sync at all, and secrets too.
     sharing: Mutex<Option<(bool, bool)>>,
+    /// How often somebody asked for every change until then to be looked at, and up to which of these
+    /// questions that is done.
+    looks: Mutex<(u64, u64)>,
+    looked: Condvar,
     ended: AtomicBool,
 }
 
@@ -178,9 +190,20 @@ impl Clipboard {
         self.wake.wake();
     }
 
+    /// Asks for every change until now to be looked at.
+    pub fn look(&self) -> Look {
+        let mut l = self.shared.looks.lock().unwrap();
+        l.0 += 1;
+        self.wake.wake();
+        Look(self.shared.clone(), l.0)
+    }
+
     /// Ends the sync. The thread stays for as long as the clipboard holds what the other computer copied.
     pub fn end(&self) {
         self.shared.ended.store(true, Ordering::SeqCst);
+        // Under the lock, so that nobody misses it who is about to wait.
+        drop(self.shared.looks.lock().unwrap());
+        self.shared.looked.notify_all();
         self.wake.wake();
     }
 
@@ -203,6 +226,25 @@ impl Clipboard {
             holding();
         }
         let _ = t.join();
+    }
+}
+
+/// Somebody asked (`Clipboard::look`).
+pub struct Look(Arc<Shared>, u64);
+
+impl Look {
+    /// Waits until it was done; false = it takes too long, or the sync has ended.
+    pub fn done(self) -> bool {
+        let end = Instant::now() + LOOK_LIMIT;
+        let mut l = self.0.looks.lock().unwrap();
+        while l.1 < self.1 {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.0.ended.load(Ordering::SeqCst) {
+                return false;
+            }
+            l = self.0.looked.wait_timeout(l, left).unwrap().0;
+        }
+        true
     }
 }
 
@@ -232,17 +274,42 @@ impl Drop for Clipboard {
 pub struct Copied {
     text: Option<Arc<[u8]>>,
     png: Option<Arc<[u8]>>,
+    files: Option<Files>,
 }
 
+/// Files copied on the other computer: clip `clip` of connection `gen` (`Paste::current`).
+#[derive(Clone)]
+struct Files {
+    paste: Paste,
+    at: Arc<Promised>,
+    gen: u64,
+    clip: u32,
+}
+
+impl Files {
+    /// Asks the other computer for the names, the first time. None: `Paste` told why.
+    fn list(&self, gnome: bool) -> Option<Vec<u8>> {
+        let l = self.paste.listing(self.gen, self.clip, &ThreadWaiter::new()).ok()?;
+        Some(uri_list(&self.at.place(&l), gnome))
+    }
+}
+
+/// May take a while: called on the thread of that paste.
+type Content = Box<dyn FnOnce() -> Arc<[u8]> + Send>;
+
 impl Copied {
-    pub fn get(&self, mime: &str) -> Arc<[u8]> {
+    pub fn get(&self, mime: &str) -> Content {
         let c = match mime {
             PNG => self.png.clone(),
             SECRET => Some(Arc::from(&b"secret"[..])),
             m if TEXT.contains(&m) => self.text.clone(),
+            m if FILE_LISTS.contains(&m) => {
+                let (files, gnome) = (self.files.clone(), m != FILE_LISTS[0]);
+                return Box::new(move || files.and_then(|f| f.list(gnome)).unwrap_or_default().into());
+            }
             _ => None,
         };
-        c.unwrap_or_else(|| Arc::from(&[][..]))
+        Box::new(move || c.unwrap_or_else(|| Arc::from(&[][..])))
     }
 }
 
@@ -357,6 +424,26 @@ impl Link {
         wait_until(&mut q, &mut state, START, "clipboard", |s| s.changes > 0 || s.finished)?;
         Ok(Link { q, state, manager, device })
     }
+
+    /// Puts it on the clipboard, as those types.
+    fn offer(&mut self, copied: Copied, types: Vec<String>) {
+        let source = self.manager.create_data_source(&self.q.handle(), copied);
+        types.into_iter().for_each(|t| source.offer(t));
+        self.device.set_selection(Some(&source));
+        self.state.source = Some(source);
+    }
+
+    /// Promises files of the other computer, or takes that promise back.
+    fn promise(&mut self, files: Option<Files>) {
+        let Some(f) = files else {
+            // The desktop empties the clipboard with it, but only if nothing else was copied since.
+            self.state.source.take().iter().for_each(|s| s.destroy());
+            return;
+        };
+        // Clipboard histories skip secrets: they would keep paths that lead nowhere tomorrow.
+        let types = [PROMISED, SECRET].into_iter().chain(FILE_LISTS).map(String::from).collect();
+        self.offer(Copied { files: Some(f), ..Copied::default() }, types);
+    }
 }
 
 impl Board for Link {
@@ -383,10 +470,7 @@ impl Board for Link {
     }
 
     fn set(&mut self, types: Vec<String>, content: Copied, secret: bool) -> Result<(), String> {
-        let source = self.manager.create_data_source(&self.q.handle(), content);
-        types.into_iter().for_each(|t| source.offer(t));
-        self.device.set_selection(Some(&source));
-        self.state.source = Some(source);
+        self.offer(content, types);
         self.state.secret = secret;
         self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))
     }
@@ -412,6 +496,7 @@ impl Board for Link {
 /// goes with this connection to the desktop.
 fn run(board: &mut dyn Board, shared: &Shared, wake: &Wake, sync: &mut ClipSync) -> Result<(), String> {
     let mut seen = board.changes();
+    let mut answered = shared.looks.lock().unwrap().1;
     loop {
         let ended = shared.ended.load(Ordering::SeqCst);
         if ended && !board.stays() {
@@ -442,6 +527,22 @@ fn run(board: &mut dyn Board, shared: &Shared, wake: &Wake, sync: &mut ClipSync)
                 }
                 continue; // it may have changed again meanwhile
             }
+            let asked = shared.looks.lock().unwrap().0;
+            if asked != answered {
+                // What the desktop said before the question may not have been read yet.
+                board.arrived()?;
+                if board.unknown() {
+                    sync.unsent();
+                }
+                if seen != board.changes() {
+                    continue;
+                }
+                sync.up_to_date();
+                answered = asked;
+                shared.looks.lock().unwrap().1 = asked;
+                shared.looked.notify_all();
+                continue;
+            }
         }
         board.wait(wake)?;
     }
@@ -466,7 +567,7 @@ fn apply(board: &mut dyn Board, sync: &mut ClipSync, d: ClipboardData, privacy: 
             if concealed {
                 types.push(SECRET.into());
             }
-            let copied = Copied { text: text.map(|t| Arc::from(t.into_bytes())), png: png.map(Arc::from) };
+            let copied = Copied { text: text.map(|t| Arc::from(t.into_bytes())), png: png.map(Arc::from), files: None };
             board.set(types, copied, concealed)?;
             sync.applied(n | OWN_MARKER);
         }
@@ -484,6 +585,10 @@ fn changed(board: &dyn Board, shared: &Shared, sync: &mut ClipSync) -> Result<()
         sync.emptied(marker);
         return Ok(());
     };
+    if types.iter().any(|t| t == PROMISED) {
+        sync.promised(marker);
+        return Ok(());
+    }
     let concealed = is_secret(&types);
     let list = FILE_LISTS.iter().find(|t| types.iter().any(|m| m == *t));
     let announce = list.is_some() && sync.changed_to_files(marker, concealed);
@@ -548,6 +653,9 @@ pub fn copied_files() -> Result<OnClipboard, String> {
 
 pub fn copied_files_on(board: &dyn Board) -> Result<OnClipboard, String> {
     let Some(types) = board.types() else { return Ok(OnClipboard::default()) };
+    if types.iter().any(|t| t == PROMISED) {
+        return Ok(OnClipboard::default()); // they come from there
+    }
     let Some(list) = FILE_LISTS.iter().find(|t| types.iter().any(|m| m == *t)) else { return Ok(OnClipboard::default()) };
     let paths = read_files(board.ask(list)?, &AtomicBool::new(false))?;
     Ok(OnClipboard { paths, concealed: types.iter().any(|t| t == SECRET) })
@@ -579,16 +687,92 @@ pub fn read(mut r: PipeReader, max: usize, limit: Duration, ended: &AtomicBool) 
     Ok(out)
 }
 
+/// Keeps the clipboard in step with `Paste::current`: files copied on the other computer are on it as
+/// paths that lead into a file system of Glide's (`linux::promised`).
+pub struct Placer {
+    wake: Arc<Wake>,
+    quit: Arc<AtomicBool>,
+    done: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl Placer {
+    /// Err: this computer can't promise files that aren't here yet.
+    pub fn start(paste: Paste) -> Result<Placer, String> {
+        let at = Arc::new(Promised::mount(&crate::linux::socket::folder()?, paste.clone())?);
+        let link = Link::new()?;
+        let wake = Arc::new(Wake::new().map_err(|e| format!("eventfd: {e}"))?);
+        let quit = Arc::new(AtomicBool::new(false));
+        let (tx, done) = std::sync::mpsc::channel();
+        let (w, q) = (wake.clone(), quit.clone());
+        std::thread::Builder::new()
+            .name("glide-paste".into())
+            .spawn(move || {
+                keep_promise(link, &paste, &at, &w, &q);
+                // Unmounted before `stop` returns, if no paste holds on to it.
+                drop(at);
+                let _ = tx.send(());
+            })
+            .map_err(|e| format!("thread: {e}"))?;
+        Ok(Placer { wake, quit, done: Mutex::new(done) })
+    }
+
+    /// `Paste::current` changed.
+    pub fn changed(&self) {
+        self.wake.wake();
+    }
+
+    /// Takes the files off the clipboard and ends the thread; waits briefly for it. Call
+    /// `Paste::disconnected` first, so that no program waits for the other computer.
+    pub fn stop(&self) {
+        self.quit.store(true, Ordering::SeqCst);
+        self.wake.wake();
+        let _ = self.done.lock().unwrap().recv_timeout(Duration::from_secs(2));
+    }
+}
+
+fn keep_promise(mut link: Link, paste: &Paste, at: &Arc<Promised>, wake: &Wake, quit: &AtomicBool) {
+    let mut placed = None;
+    loop {
+        let quitting = quit.load(Ordering::SeqCst);
+        let want = if quitting { None } else { paste.current() };
+        if want != placed {
+            link.promise(want.map(|(gen, clip)| Files { paste: paste.clone(), at: at.clone(), gen, clip }));
+            placed = want;
+        }
+        let went = match quitting {
+            true => link.q.flush().map_err(|e| e.to_string()),
+            false if link.state.finished => Err("the desktop ended the clipboard connection".into()),
+            false => wait(&mut link.q, &mut link.state, IDLE, Some(wake)),
+        };
+        if quitting {
+            return;
+        }
+        if let Err(e) = went {
+            paste.end().log(format_args!("clipboard: {e}; retrying"));
+            link = loop {
+                std::thread::sleep(RETRY);
+                if quit.load(Ordering::SeqCst) {
+                    return;
+                }
+                if let Ok(l) = Link::new() {
+                    break l;
+                }
+            };
+            placed = None;
+        }
+    }
+}
+
 /// Hands content to an app that pastes, on a thread of its own: the app may read slowly. `done` hears
 /// at the end whether it took all of it.
-pub fn paste(data: Arc<[u8]>, fd: OwnedFd, running: &Arc<AtomicUsize>, done: impl FnOnce(bool) + Send + 'static) {
+pub fn paste(data: Content, fd: OwnedFd, running: &Arc<AtomicUsize>, done: impl FnOnce(bool) + Send + 'static) {
     if running.fetch_add(1, Ordering::SeqCst) >= MAX_PASTES {
         running.fetch_sub(1, Ordering::SeqCst);
         return done(false);
     }
     let r = running.clone();
     let spawned = std::thread::Builder::new().name("glide-paste".into()).spawn(move || {
-        done(write(&data, fd));
+        done(write(&data(), fd));
         r.fetch_sub(1, Ordering::SeqCst);
     });
     if spawned.is_err() {
@@ -734,7 +918,7 @@ mod tests {
             let mut list = b"file:///a/b\r\nfile:///folder/".to_vec();
             list.resize(len, b'x');
             let (r, w) = std::io::pipe().unwrap();
-            paste(list.into(), w.into(), &Arc::new(AtomicUsize::new(0)), |_| ());
+            paste(Box::new(move || list.into()), w.into(), &Arc::new(AtomicUsize::new(0)), |_| ());
             read_files(r, &AtomicBool::new(false))
         };
         let all = hand_over(FILE_LIST_MAX).unwrap();
@@ -748,7 +932,8 @@ mod tests {
         let data: Arc<[u8]> = (0..3_000_000u32).map(|i| i as u8).collect();
         let (r, w) = std::io::pipe().unwrap();
         let running = Arc::new(AtomicUsize::new(0));
-        paste(data.clone(), w.into(), &running, |_| ());
+        let content = data.clone();
+        paste(Box::new(move || content), w.into(), &running, |_| ());
         let go = AtomicBool::new(false);
         assert_eq!(read(r, usize::MAX, Duration::from_secs(5), &go).unwrap(), *data);
 
@@ -757,7 +942,7 @@ mod tests {
         assert!(read(r, 10, Duration::from_millis(30), &go).is_err());
         // No more than `max`.
         let (r, w) = std::io::pipe().unwrap();
-        paste(data, w.into(), &running, |_| ());
+        paste(Box::new(move || data), w.into(), &running, |_| ());
         assert_eq!(read(r, 10, Duration::from_secs(5), &go).unwrap().len(), 10);
     }
 }

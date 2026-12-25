@@ -38,7 +38,10 @@ matching role (see *Run*).
 | `src/firewall.rs` | Windows Firewall decisions, platform independent and unit-tested: which rules let the Mac in or block it, which 0.7 rules are left over, and exactly which rules a repair may change. `src/win/firewall.rs` reads and writes the rules through the `INetFwPolicy2` COM API (no PowerShell). |
 | `src/tailscale.rs` | Tailscale detection, peer discovery, Tailscale-first dial resolution, `--tailscale-only` binding, and Connections-window peer rows (zero hard dependency). Unit-tested. |
 | `src/paste.rs` | Files copied on the Mac, for Ctrl+V in Explorer (PROTOCOL.md §6.7) without Win32: listing, file group descriptor, `Reader` (fetches on read, holds the end back until the SHA-256 matches), cancel and progress. Unit-tested against a fake Mac; `src/paste_mock_tests.rs` runs it against `tools/mock_host.py` (`cargo test --lib paste_mock -- --ignored`). |
-| `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (drag & drop, notifications, open folder), `paste` (the OLE data object with files copied on the Mac), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (questions and messages: pairing codes, requests, errors), `settings` (Settings window), `setup` (shortcut and registry helpers), `placement` (monitors), `tray` (a `--viewer` window's tray icon), `glide_app` (the app: single instance, tray, migration, agent supervision, sessions), `reverse` (the app's reverse-connect listener and the socket hand-off to a session), `pipe` (`\\.\pipe\glide-<SID>`: current user only, no remote clients), `session_link` (a session's link to the app), `connections` (the computer list; the app's main window), `this_computer` (Settings → This computer). |
+| `src/linux/promised.rs` | The same files on Linux: a small read-only file system (FUSE), whose files fetch their contents when a program reads them. Unit-tested with a fake kernel; `cargo test --lib promised -- --ignored` mounts it and copies with `cp`. |
+| `src/drops.rs` | Dropped files that aren't on the disk, without Win32: a program's list of them, and the temporary folder they are sent from. Unit-tested. |
+| `src/copied.rs`, `src/viewer/copied.rs` | Files copied here that the controlled computer may paste (PROTOCOL.md §6.8) without Win32: what is announced and withdrawn, which paste may read what, and the viewer's switches (sharing, keyboard, lock). Unit-tested; the host uses the first one for §6.7. |
+| `src/win/` | Windows only: `d3d` (device + DXGI device manager), `decoder` (MF decoder MFT), `render` (shaders, swap chain, text panels), `app` (window, input, cursor, fullscreen, hotkeys, the session loop incl. both mode), `clipboard` (clipboard listener/apply), `files` (what is dropped, notifications, open folder), `drop` (the drop target, and files that another program hands over), `paste` (the OLE data object with files copied on the Mac), `audio` (WASAPI output), `cursor`, `probe`, `bench_decoder`, `dpapi` (identity key encryption), `prompt` (questions and messages: pairing codes, requests, errors), `settings` (Settings window), `setup` (shortcut and registry helpers), `placement` (monitors), `tray` (a `--viewer` window's tray icon), `glide_app` (the app: single instance, tray, migration, agent supervision, sessions), `reverse` (the app's reverse-connect listener and the socket hand-off to a session), `pipe` (`\\.\pipe\glide-<SID>`: current user only, no remote clients), `session_link` (a session's link to the app), `connections` (the computer list; the app's main window), `this_computer` (Settings → This computer). |
 | `src/host/`, `src/host_main.rs` | **The host agent** (`Glide.exe --host-agent`), the Windows host (a Mac controls this PC, see below). Platform independent and unit-tested: `trust` (host.json, pairing window, host key), `auth` (host side of the handshake, pairing, rate limiting; tested end to end against the viewer's `net::Connection`), `stream` (validated viewer messages), `input` (HID → scancode, wheel, absolute mouse), `video` (sizes, codec, bitrate, Annex-B, cursor bitmaps), `hdr` (HDR desktop → SDR: SDR white level, capture format, tone-mapping math). Windows only, `src/host/win/`: `capture` (DXGI Desktop Duplication), `tonemap` (GPU tone mapping of HDR desktops), `convert` (D3D11 video processor, BGRA → NV12), `encoder` (Media Foundation H.264/HEVC MFT), `inject` (SendInput), `cursor`, `agent_link` (status and pairing prompts to the app over the pipe), `session`. |
 | `res/`, `build.rs` | Icon, manifest (themed controls, PerMonitorV2) and version info, linked into the exe: MinGW `windres` for the GNU target, `rc.exe` (via `embed-resource`) for MSVC. Regenerate the icon with `../tools/make_icon.py`. |
 | `assets/` | Small clips embedded in the exe for `--probe`. Regenerate them with `../tools/make_streams.sh --clips-only`. |
@@ -467,11 +470,16 @@ is created on first run and rewritten when settings change. Most of it is in the
 
 - **File transfer** (PROTOCOL.md §6; off with config `"file_transfer": false`), while connected to
   a host that sent `FileCaps`:
-  - Drop files/folders from Explorer on the window (`DragAcceptFiles`/WM_DROPFILES), or Glide menu →
+  - Drop files/folders from Explorer on the window (`win::drop`, an OLE drop target), or Glide menu →
     *Send files to the Mac…* / *Send folder to the Mac…* (`IFileOpenDialog`, multi-select) → sent to
     the Mac's `~/Downloads/Glide`. Folders are sent recursively; symlinks/junctions are skipped (a
     toast says so). The UIPI message filter is never relaxed: if the viewer runs elevated, Windows
     blocks drops from a normal Explorer and a toast points to the menu's pickers instead.
+  - Files that aren't on the disk (a mail or attachment from Outlook, the inside of a zip: `CFSTR_FILEDESCRIPTORW`)
+    are first written to `%TEMP%\glide-drops\<pid>-<n>`, because an offer needs every size, and sent from
+    there. In the background if the program can do that, else the window waits. The folder is deleted once the
+    transfer is over, or at the next start if Glide ended before that. If another computer is connected by the
+    time they are fetched, nothing is sent.
   - The Glide menu also has *Receive files copied on the Mac* (= Ctrl+Alt+Shift+V), *Cancel file
     transfer* (only while one runs) and *Open received files folder*.
   - Ctrl+Alt+Shift+V pulls what was copied in Finder; the Mac's *Send Files to Viewer…* pushes.
@@ -511,6 +519,10 @@ is created on first run and rewritten when settings change. Most of it is in the
       a paste.
     - Explorer shows progress and its own cancel button; Ctrl+Alt+Shift+X cancels too. A cancel, a lost
       connection, a wrong SHA-256 or a file that changed on the Mac is a read error for Explorer.
+  - **Files copied on this PC, pasted on the controlled PC** (PROTOCOL.md §6.8, the way back): while
+    clipboard sync and `file_transfer` are on and that PC is new enough, it is told that files were copied,
+    and how many. It asks for names and contents when something there pastes them. It gets only what is on this
+    clipboard or what it had begun to list, nothing while this PC is locked, and nothing with a view-only session.
   - A toast line shows progress; Ctrl+Alt+Shift+X or the tray's *Cancel file transfer* cancels.
     When files arrive, a tray notification appears: clicking it selects them in Explorer (tray →
     *Open received files folder* does the same later).
@@ -604,7 +616,7 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
   12. With an older version on either side, only step 11 works, and nothing else changed.
 - Test hooks for the viewer. The ones that answer dialogs, dump captures or act for the user
   (`GLIDE_PAIR_CONFIRM`, `GLIDE_PROMPT_DUMP`, `GLIDE_CONNS_DUMP`, `GLIDE_DUMP_FRAME`,
-  `GLIDE_DUMP_MENU`, `GLIDE_TEST_ACTIONS`, `GLIDE_TEST_SEND_FILES`, `GLIDE_CLAIM_HEVC`, `GLIDE_LOSE_DEVICE`) only work in a build with the
+  `GLIDE_DUMP_MENU`, `GLIDE_TEST_ACTIONS`, `GLIDE_TEST_SEND_FILES`, `GLIDE_CLAIM_HEVC`, `GLIDE_LOSE_DEVICE`, `GLIDE_STUCK_DRAWING`) only work in a build with the
   `test-hooks` cargo feature (`cargo build --release --features test-hooks`); a normal build ignores them
   and says so once at startup, so a variable left set (for example with `setx`) can never confirm a
   pairing by itself.
@@ -621,6 +633,7 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
   - `GLIDE_PAIR_CONFIRM=yes|no` answers the pairing dialog once its confirm button is enabled (about 1.3 s; and the `--bench` console prompt); `GLIDE_PROMPT_DUMP=x.bmp` captures the dialog first.
   - `GLIDE_CLAIM_HEVC=1` makes the clips for HEVC 4:2:0 and 4:4:4 count as decoded where nothing is known yet, to test the way back to H.264 (`tests/any_pc.py`).
   - `GLIDE_LOSE_DEVICE=N` acts N times as if the graphics device were lost, every 60 pictures.
+  - `GLIDE_STUCK_DRAWING=1` acts as if the graphics driver never answered again.
   - `GLIDE_NO_TRAY=1` skips a `--viewer` window's tray icon.
 
 ## The host agent: control this PC from a Mac

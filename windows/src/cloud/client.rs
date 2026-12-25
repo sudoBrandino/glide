@@ -59,7 +59,7 @@ impl CloudError {
                 let known = match code.as_str() {
                     "host_offline" => Some("That computer isn't connected to Glide Cloud right now"),
                     "denied_by_host" => Some("The person at that computer declined the request"),
-                    "host_busy" => Some("That computer is already in a session"),
+                    "host_busy" => Some("That computer is in a session already, or somebody is copying files from or to it. Try again later"),
                     "host_no_answer" => Some("That computer didn't answer in time"),
                     "not_allowed" => Some("Your organization doesn't allow you to connect to that computer"),
                     "device_revoked" => Some("This device was removed from your organization"),

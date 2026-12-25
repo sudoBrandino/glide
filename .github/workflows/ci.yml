@@ -284,7 +284,7 @@ jobs:
     steps:
       - name: Install FFmpeg, PipeWire, xkbcommon, clang and Rust
         working-directory: /
-        run: pacman -Syu --noconfirm --needed ffmpeg libpipewire libxkbcommon dbus clang pkgconf rust git
+        run: pacman -Syu --noconfirm --needed ffmpeg fuse3 libpipewire libxkbcommon dbus clang pkgconf rust git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -296,7 +296,9 @@ jobs:
       - name: Build
         run: |
           cargo build --locked --features linux-desktop --bin Glide
-          ldd target/debug/Glide | tee /dev/stderr | grep -q libavcodec || { echo "::error::not linked to FFmpeg"; exit 1; }
+          # Not into `grep -q`: it stops reading at the first match, and what writes to it then fails.
+          ldd target/debug/Glide > /tmp/ldd; cat /tmp/ldd
+          grep -q libavcodec /tmp/ldd || { echo "::error::not linked to FFmpeg"; exit 1; }
       - name: On a real GNOME Shell, without a screen
         # The interfaces Glide uses there aren't promised to stay. Arch has the newest GNOME.
         run: |
@@ -382,6 +384,10 @@ jobs:
         run: |
           python3 -m pip install --only-binary=:all: --require-hashes -r ../tools/requirements.txt
           cargo test --locked --lib paste_mock -- --ignored
+      - name: Files of the other computer in a mounted folder (Linux)
+        run: |
+          command -v fusermount3 || sudo apt-get install -y -qq fuse3
+          cargo test --locked --lib promised -- --ignored
       - name: cargo clippy (Linux, and the Windows target for src/win)
         # Lint levels are in Cargo.toml [lints]. `cargo fmt --check` isn't enforced yet: the tree
         # predates rustfmt and CONTRIBUTING asks to format only touched code.

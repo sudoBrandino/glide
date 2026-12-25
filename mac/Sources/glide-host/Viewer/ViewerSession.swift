@@ -142,6 +142,16 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var clipSync: ClipboardSync?
     /// One for each connection that asked for file transfer.
     private var files: ViewerFiles?
+    /// Transfers that wait for the connection to come back (PROTOCOL.md §6.9).
+    private lazy var keptFiles: KeptTransfers = {
+        let k = KeptTransfers()
+        k.onOver = { [weak self] _ in
+            let n = ViewerFiles.Notice.failed("File transfer interrupted: connection lost")
+            HostStatus.shared.addTransfer(.init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: "File transfer interrupted: connection lost", date: Date()))
+            DispatchQueue.main.async { self?.filesNotice(n) }
+        }
+        return k
+    }()
     private var filesOn: Bool
     private var udpVideo: Bool
     /// The transfer shown in the title and the connection bar.
@@ -236,6 +246,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var screenWords: String?
     /// Commands the app carries out: windows of its own, and the settings every session shares.
     var onAppCommand: ((SessionCommand) -> Void)?
+    /// Opens the window with the other computer's files, which has a connection of its own (PROTOCOL.md §15.1).
+    /// nil: not for this session.
+    var onShowFiles: (() -> Void)?
     /// Managed session (ENTERPRISE.md §5.3): the cloud connector, else nil for a LAN connection.
     /// It never reconnects on its own: every attempt is a new session request (and approval).
     let cloud: CloudConnector?
@@ -367,7 +380,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         guard ViewerLANGate.mustEnd(managedSession: cloud != nil, pairing: phase == .pairing, policy: mv.policy) else { return }
         if let why = mv.lanBlockedReason {
             viewerLog("LAN mode turned off (\(why)): ending the session with \(label)")
-            stop(message: "LAN connections were \(why), so the session with \(label) ended.")
+            stop(message: "LAN connections were \(why), so the session with \(label) ended.", left: true)
         } else {
             viewerLog("pairing turned off by \(mv.orgName): ending the pairing with \(label)")
             stop(message: pairingOffText)
@@ -480,6 +493,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.muted = soundMuted
         s.clipboard = clip.checked(streaming: phase == .streaming, allowed: clipboardAllowed)
         s.files = phase == .streaming ? files?.state : nil
+        if PromisedDrop.isBusy(self) { s.files?.busy = true }
+        if onShowFiles == nil { s.files?.shows = false }
         s.barPinned = bar.pinned
         s.mapsModifiers = keys.remap
         s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
@@ -504,6 +519,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .displayMode(p): if phase == .streaming { send(.setDisplayPreference(mode: p.wireValue)) }
         case .nextDisplay: stepDisplay(1)
         case .previousDisplay: stepDisplay(-1)
+        case .showFiles: onShowFiles?()
         case .sendFiles: chooseFiles()
         case .getFiles: getFiles()
         case .cancelFiles: cancelFiles()
@@ -651,19 +667,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     /// The transfers of one connection. Video, sound and input go first: a chunk is only sent while
     /// next to nothing else waits for the network.
     private func makeFiles(_ ch: SecureChannel) -> ViewerFiles {
-        let settings = HostFileConfig(HostConfig.load().files)  // this Mac's download folder and limits
-        var backlog = LinkBacklog(targetUs: 50_000)
-        let f = ViewerFiles(.init(downloadDir: settings.downloadDir, limits: settings.limits, peer: label, permissions: cloud?.permissions),
-                            send: { [weak ch] m, onSent in
-                                guard let ch else { onSent?(); return }
-                                ch.send(ClientMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } })
-                            },
-                            canSendBulk: { [weak ch] in
-                                guard let ch else { return false }
-                                let unacked = ch.socketUnackedBytes, inFlight = ch.bytesInFlight
-                                backlog.sample(nowUs: hostTimeMicros(), processedTotal: ch.bytesProcessedTotal, unacked: unacked)
-                                return !backlog.backedUp(pending: unacked + inFlight)
-                            })
+        let f = ViewerFiles.over(ch, peer: label, permissions: cloud?.permissions, kept: keptFiles)
         if let sid = cloud?.sessionId {
             f.onAudit = { sent, t in
                 ManagedViewer.shared.audit?.files(sent: sent, sessionId: sid, count: t.files, bytes: t.bytes, names: t.names, partial: t.partial)
@@ -674,16 +678,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         f.isLocked = { ScreenLock.isLocked }
         let name = label
         f.onNotice = { [weak self] n in
-            switch n {
-            case let .received(files, bytes, items):
-                HostStatus.shared.addTransfer(.init(incoming: true, files: files, bytes: bytes, items: items, ok: true, text: nil, date: Date()))
-                HostNotifier.shared.received(files: files, bytes: bytes, items: items, from: name)
-            case let .sent(files, bytes):
-                HostStatus.shared.addTransfer(.init(incoming: false, files: files, bytes: bytes, items: [], ok: true, text: nil, date: Date()))
-            case let .failed(why):
-                HostStatus.shared.addTransfer(.init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
-            case .started, .info: break
-            }
+            ViewerFiles.record(n, from: name)
             DispatchQueue.main.async { self?.filesNotice(n) }
         }
         return f
@@ -693,7 +688,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         viewerLog("files: \(n.logText)")
         let text: String
         switch n {
-        case let .started(incoming, files, bytes):
+        case let .started(incoming, files, bytes), let .goesOn(incoming, files, bytes):
             text = incoming ? "Receiving \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes))) from \(label)…"
                 : "Sending \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes))) to \(label)…"
         case let .received(files, _, items):
@@ -703,6 +698,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .sent(files, _): text = "Sent \(FileOffers.fileText(files)) to \(label)"
         case let .failed(why): text = why
         case let .info(m): text = m
+        case .paused: text = "File transfer paused: connection lost. It goes on when the connection is back"
         }
         toast.show(text, seconds: 4)
         updateTransfer()
@@ -743,6 +739,22 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         files.send(urls)
     }
 
+    func promisesDropped(_ from: [NSFilePromiseReceiver]) {
+        guard phase == .streaming, let who = files?.who, !from.isEmpty else { return }
+        toast.show("Getting the files from that program…", seconds: 4)
+        PromisedDrop.receive(from, for: self) { [weak self] got in
+            guard let self else { return }
+            viewerLog("files: a drop of files that aren't on the disk: \((try? got.get())?.urls.count ?? 0) arrived")
+            switch got {
+            case let .failure(f): filesNotice(.failed("Files not sent: \(f.detail)"))
+            // That may have taken a while. The files are only for the computer and user they were dropped for.
+            case let .success(g):
+                guard phase == .streaming, let files, files.who == who else { return filesNotice(.failed("Not connected. Files not sent")) }
+                files.send(g.urls, held: g.folder)
+            }
+        }
+    }
+
     /// The files copied on the other computer (⌃⌥⇧V).
     private func getFiles() {
         guard phase == .streaming else { return }
@@ -754,7 +766,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         files.get()
     }
 
-    private func cancelFiles() { files?.cancelAll() }
+    private func cancelFiles() {
+        if PromisedDrop.cancel(self) { toast.show("File transfer cancelled", seconds: 3) }
+        files?.cancelAll()
+    }
 
     private func showReceivedFiles() {
         if receivedItems.contains(where: { FileManager.default.fileExists(atPath: $0.path) }) { return HostNotifier.reveal(receivedItems) }
@@ -1084,7 +1099,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         let sound = SoundPlayer(muted: muted)
         self.sound?.end()
         self.sound = sound
-        files?.stop()
+        files?.stop(lost: true)
         let files = filesOn ? makeFiles(ch) : nil
         self.files = files
         let videoView = self.video
@@ -1384,6 +1399,11 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             guard phase == .authenticating else { return }
             let name = CloudText.deviceName(sentName)
             phase = .streaming
+            if let key = currentPin() {
+                // A managed session goes on only with what the same signed-in user's left. Without a user a
+                // name of its own: that matches nothing.
+                files?.identify(FilePeer(key: key, user: cloud.map { _ in ManagedViewer.shared.user?.id ?? UUID().uuidString }))
+            }
             deadlineWork?.cancel()
             streamStart = ProcessInfo.processInfo.systemUptime
             hostName = name
@@ -1703,7 +1723,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     /// Closes the current connection without reporting it. `keepLastFrame`: the last frame
     /// stays on screen, dimmed, behind the status card (not when the window is closing). `why`: for the log.
-    private func drop(_ why: String, keepLastFrame: Bool = true) {
+    /// `left`: on purpose, so no file transfer goes on later (PROTOCOL.md §6.9).
+    private func drop(_ why: String, keepLastFrame: Bool = true, left: Bool = false) {
         if phase == .streaming, let l = sessionLog {
             let t = hostTimeMicros()
             viewerLog("session ended after \(l.lasted(atUs: t)): \(why)")
@@ -1733,8 +1754,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         decoder = nil
         sound?.end()
         sound = nil
-        files?.stop()
+        files?.stop(lost: !left)
         files = nil
+        if left { keptFiles.forget(); PromisedDrop.cancel(self) }
         udp?.stop()
         udp = nil
         videoOnUdp = false
@@ -1761,8 +1783,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     /// Gives up (no reconnect) and shows `message` on the card, with Reconnect and Back to
     /// Computers.
-    private func stop(message: String?) {
-        drop(message ?? "ended on this Mac")
+    private func stop(message: String?, left: Bool = false) {
+        drop(message ?? "ended on this Mac", left: left)
         phase = .stopped
         if let message { viewerLog(message) }
         overlay.stopped(title: SessionCardText.stopped(label, wasStreaming: hasStreamed), detail: message ?? "")
@@ -1817,10 +1839,17 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         runMenu(at: at, in: video)
     }
 
+    /// Glide quits: no half file stays.
+    func endFiles() {
+        PromisedDrop.cancel(self)
+        files?.stop()
+        keptFiles.forget()
+    }
+
     func close() {
         closing = true
         cloud?.close(byUser: phase == .streaming)
-        drop("disconnected on this Mac", keepLastFrame: false)
+        drop("disconnected on this Mac", keepLastFrame: false, left: true)
         phase = .stopped
         window.close()
     }
@@ -2074,7 +2103,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     fileprivate func windowClosing() {
         closing = true
         cloud?.close(byUser: phase == .streaming)
-        drop("window closed", keepLastFrame: false)
+        drop("window closed", keepLastFrame: false, left: true)
         phase = .stopped
         barTimer?.invalidate()
         barTimer = nil

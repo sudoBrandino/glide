@@ -388,12 +388,16 @@ This needs Glide 0.9.7 or later on both computers. For files, see the next secti
 Files and folders go both ways over the session's encrypted connection.
 
 - **Mac → PC:** drag them from Finder onto the session, or choose **Files → Send Files to the PC…** in the
-  Controls menu. They land in `Downloads\Glide` on the PC.
+  Controls menu. They land in `Downloads\Glide` on the PC. Mails and attachments from Mail, and pictures from
+  Photos or a web page, can be dragged in the same way.
 - **Mac → PC, into any folder:** copy them in Finder (⌘C), click the session, and paste in the folder on the
   PC (⌘V or Ctrl+V in Explorer). See [Pasting Mac files on the PC](#pasting-mac-files-on-the-pc).
 - **PC → Mac:** copy them on the PC (Ctrl+C in Explorer), then press ⌃⌥⇧V in the session, or choose
   **Files → Get Files Copied on the PC**. They land in the folder chosen in Settings → Sharing,
   `~/Downloads/Glide` unless you change it. A notification shows them in Finder.
+- **The PC's files in a window,** also without its screen: right-click the PC in the list and choose **Show Files**, or
+  **Files → Show Files on the PC** in a session. What the PC's person sees and how to turn it off is in the
+  [user guide](USER_GUIDE.md#files-window).
 - The title bar and the connection bar show how far a transfer is. ⌃⌥⇧X cancels it.
 - Nothing is overwritten: a second `a.txt` becomes `a (2).txt`. Every file is checked after it arrives, and
   marked as downloaded from the internet. Glide never opens received files.
@@ -432,6 +436,9 @@ a Mac.
   downloaded from the internet, and one that changed on the Mac since you copied it isn't pasted.
 
 This needs Glide 0.9.7 or later on both computers. Pasting Mac files on the PC needs 0.9.8 or later.
+
+A Windows PC or a Linux computer that controls this PC can paste its files here in the same way, by the same
+rules, with Glide 0.9.9 or later on it. There, Ctrl+Alt+Shift+X cancels.
 
 ### Relative mouse
 

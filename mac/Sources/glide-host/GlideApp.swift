@@ -22,6 +22,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     private var viewerIdentity: Curve25519.KeyAgreement.PrivateKey?
     private var list: ConnectionListController?
     /// Every change is reported at once: installers ask (`sessions`) before they stop Glide.
+    private var filesWindows: [String: FilesWindow] = [:]
     private var sessions = SessionList<ViewerSession>() {
         didSet { Instance.viewerSessionsOpen.set(!sessions.isEmpty) }
     }
@@ -50,6 +51,8 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         ManagedViewer.shared.prepare(identity: identity)
         // What versions up to 0.9.7 left of removed computers.
         if var c = try? ViewerStore.load(), c.forgetRemovedDisplays() { ViewerStore.update { _ in } }
+        DispatchQueue.global(qos: .utility).async { DropFolder.clean() }
+        Unfinished.shared.start(own: ViewerPaths.directory)
         let hosting = Hosting.shared
         hosting.actions = .init(
             openApp: { [weak self] in self?.showList() },
@@ -95,7 +98,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     /// Windows that keep Glide in the Dock: the computer list, sessions, Settings, setup, sign-in.
     private var openWindowCount: Int {
         let shown = { (w: NSWindow?) -> Bool in guard let w else { return false }; return w.isVisible || w.isMiniaturized }
-        var n = sessions.count
+        var n = sessions.count + filesWindows.count
         for w in [list?.window, SettingsWindowController.shared?.window, SetupWindowController.shared?.window, signIn?.window] where shown(w) { n += 1 }
         return n
     }
@@ -135,6 +138,10 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             guard let self, let t = c.target else { return }
             let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
             self.open(target: t, connectionID: c.id, label: c.name.isEmpty ? t.display : c.name, config: cfg)
+        }
+        l.onShowFiles = { [weak self] c in
+            guard let self, let t = c.target else { return }
+            self.showFiles(target: t, connectionID: c.id, label: c.name.isEmpty ? t.display : c.name, config: (try? ViewerStore.load()) ?? ViewerConfig())
         }
         l.onConnectTailscale = { [weak self] peer, status in
             guard let self, let t = peer.hostTarget(magicDNSEnabled: status.magicDNSEnabled) else { return }
@@ -217,18 +224,45 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         guard let identity = viewerIdentity else { return }
         // Recomputed for every attempt from the latest snapshot (TailscaleCache), which the
         // session refreshes in the background between attempts.
-        let preferTS = forceTailscale || usesTailscale(config)
-        let candidates: (() -> [ViewerTarget])? = preferTS ? {
-            TailscaleCache.shared.refresh()
-            return Tailscale.resolveDial(target: target, status: TailscaleCache.shared.current).candidates
-        } : nil
+        let candidates = self.candidates(target, preferTailscale: forceTailscale || usesTailscale(config))
         let saved = config.connections.first { $0.id == connectionID }
         let kind = ViewerStatusText.kind(of: saved, target: target, status: TailscaleCache.shared.current)
         let s = ViewerSession(target: target, dialCandidates: candidates, connectionID: connectionID, label: label, identity: identity,
                               remap: config.remapModifiers && !options.noRemap, forcePair: forcePair,
                               fullscreen: options.fullscreen || config.startFullScreen, settings: config,
                               platform: saved?.platform, kind: kind)
+        s.onShowFiles = { [weak self] in self?.showFiles(target: target, connectionID: connectionID, label: label, config: config, forceTailscale: forceTailscale) }
         start(s, key: key)
+    }
+
+    private func candidates(_ target: ViewerTarget, preferTailscale: Bool) -> (() -> [ViewerTarget])? {
+        guard preferTailscale else { return nil }
+        return {
+            TailscaleCache.shared.refresh()
+            return Tailscale.resolveDial(target: target, status: TailscaleCache.shared.current).candidates
+        }
+    }
+
+    /// The window with a paired computer's files: one for each computer, beside its session or without one.
+    private func showFiles(target: ViewerTarget, connectionID: String?, label: String, config: ViewerConfig, forceTailscale: Bool = false) {
+        let key = SessionList<ViewerSession>.key(connectionID: connectionID, pinKey: target.pinKey)
+        if let w = filesWindows[key] {
+            w.window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        guard let identity = viewerIdentity else { return }
+        let link = FilesLink(target: target, label: label, identity: identity, candidates: candidates(target, preferTailscale: forceTailscale || usesTailscale(config)))
+        let w = FilesWindow(link: link, label: label)
+        w.onEnd = { [weak self] in
+            guard let self else { return }
+            self.filesWindows[key] = nil
+            if self.sessions.isEmpty, self.filesWindows.isEmpty, self.list?.window.isVisible != true { self.showList() }
+            self.updatePresence()
+        }
+        filesWindows[key] = w
+        windowOpened()
+        w.show()
     }
 
     /// A managed session with one of the organization's hosts (ENTERPRISE.md §5.3).
@@ -253,7 +287,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             guard let self, let s, self.sessions.remove(s) else { return }
             // The last session window closed: back to the computer list, as before (and so the
             // app doesn't quit under the person who just disconnected).
-            if self.sessions.isEmpty, self.list?.window.isVisible != true { self.showList() }
+            if self.sessions.isEmpty, self.filesWindows.isEmpty, self.list?.window.isVisible != true { self.showList() }
             self.list?.reload()
             self.updatePresence()
         }
@@ -271,9 +305,10 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         sessions.active(isKey: { $0.window.isKeyWindow }, isMain: { $0.window.isMainWindow })
     }
 
-    /// The viewer settings changed: every running session follows.
+    /// The viewer settings changed: every running session and files window follows.
     func viewerSettingsChanged(_ cfg: ViewerConfig) {
         for s in sessions.sessions { s.apply(cfg, remap: cfg.remapModifiers && !options.noRemap) }
+        for w in filesWindows.values { w.recheck() }
     }
 
     /// A session's Controls menu asked for something that isn't that session's alone.
@@ -391,6 +426,8 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         // Not halfway through installing (Instance.installAndRelaunch): the old copy may be
         // stopped and the new one not yet in place.
         if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
+        for s in sessions.sessions { s.endFiles() }
+        for w in filesWindows.values { w.end() }
         ManagedViewer.shared.prepareToExit(active: sessions.sessions.compactMap(\.cloud))
         // Cmd-Q, logout, shutdown: the same steps as every exit (Shutdown.swift); AppKit exits.
         HostShutdown.prepare(reason: "application quit")

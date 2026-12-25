@@ -257,6 +257,25 @@ pub struct Hello {
     pub mode: u8,
     pub max_fps: u8,
     pub client_name: String,
+    /// It was a `FilesHello` (§15.1): only the file window, no screen, sound or input.
+    pub files_only: bool,
+}
+
+impl Hello {
+    /// What a viewer may say first once it is authenticated, for a screen or only for files. The one place for both, so
+    /// that every check before it counts for both.
+    fn decode(pt: &[u8]) -> Result<Hello, String> {
+        match ClientMsg::decode(pt) {
+            Ok(ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name }) => {
+                Ok(Hello { version, codec_caps, view_w, view_h, mode, max_fps, client_name, files_only: false })
+            }
+            Ok(ClientMsg::FilesHello { version, client_name, .. }) => {
+                Ok(Hello { version, codec_caps: crate::protocol::CAP_FILES, view_w: 0, view_h: 0, mode: 0, max_fps: 0, client_name, files_only: true })
+            }
+            Ok(m) => Err(format!("expected ClientHello, got {}", short(&m))),
+            Err(e) => Err(format!("bad message instead of ClientHello: {e}")),
+        }
+    }
 }
 
 /// An authenticated viewer that sent ClientHello; the caller answers with ServerHello.
@@ -517,7 +536,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
     let est = hs.finish();
     let mut sealer = Sealer::new(est.send_key());
     let mut opener = Opener::new(est.recv_key());
-    let name = display_name(&info.name);
+    let mut name = display_name(&info.name);
     let fp = fingerprint(&vkey);
     let reject = |sealer: &mut Sealer, code: u8| -> Failure {
         let _ = send(s, sealer, &HostMsg::AuthResult { code });
@@ -616,24 +635,22 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, relay: Opti
         super::log(&format!("conn {id}: “{name}” ({fp}) from {peer}: LAN connections were turned off during the handshake; refused"));
         let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_BUSY });
         return Err(Failure::Busy);
-    } else if !ctx.trust.is_paired(&vkey) {
+    } else if let Some(saved) = ctx.trust.name_of(&vkey) {
+        // What the person here confirmed, not what the viewer calls itself today.
+        name = saved;
+    } else {
         log_event(ctx, peer, &format!("conn {id}: rejected unknown viewer “{name}” ({fp}) from {peer}"));
         return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
-    } else if ctx.slot.managed_busy() {
+    }
+    if relay.is_none() && !paired_now && ctx.slot.managed_busy() {
         // A managed session was accepted here: it is never replaced by a LAN viewer.
         super::log(&format!("conn {id}: “{name}” ({fp}) from {peer} answered busy: a managed session is running"));
         let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_BUSY });
         return Err(Failure::Busy);
     }
     let pt = read_record(s, &mut opener, hello_until).map_err(|e| err(format!("waiting for ClientHello: {e}")))?;
-    match ClientMsg::decode(&pt) {
-        Ok(ClientMsg::ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name }) => {
-            let hello = Hello { version, codec_caps, view_w, view_h, mode, max_fps, client_name };
-            Ok((sealer, opener, vkey, name, hello, paired_now, grant))
-        }
-        Ok(m) => Err(err(format!("expected ClientHello, got {}", short(&m)))),
-        Err(e) => Err(err(format!("bad message instead of ClientHello: {e}"))),
-    }
+    let hello = Hello::decode(&pt).map_err(err)?;
+    Ok((sealer, opener, vkey, name, hello, paired_now, grant))
 }
 
 /// Releases connection `id`'s claim on the pairing window when dropped; `paired` closes the window.
@@ -1053,6 +1070,10 @@ mod tests {
     /// One connection of the real Rust viewer (`net::Connection`) against `accept`; the host
     /// answers ServerHello like the real host does and returns the outcome.
     fn run(ctx: &Arc<HostCtx>, a: &crate::net::Auth) -> (Result<Connection, ConnectError>, Result<(String, bool), Failure>) {
+        run_with(ctx, a, &hello())
+    }
+
+    fn run_with(ctx: &Arc<HostCtx>, a: &crate::net::Auth, hello: &ClientMsg) -> (Result<Connection, ConnectError>, Result<(String, bool), Failure>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let c2 = ctx.clone();
@@ -1068,11 +1089,51 @@ mod tests {
                 (au.viewer_name, au.paired_now)
             })
         });
-        let r = Connection::connect(&addr.to_string(), a, &hello());
+        let r = Connection::connect(&addr.to_string(), a, hello);
         if let Ok(c) = &r {
             c.stop();
         }
         (r, h.join().unwrap())
+    }
+
+    /// A connection for files goes through the same door as one for the screen (§15.1): whatever the host's state, both
+    /// get the same answer, and are charged the same.
+    #[test]
+    fn a_connection_for_files_gets_in_where_one_for_the_screen_does() {
+        type Setup = fn(&Arc<HostCtx>, &Identity);
+        let states: [(&str, Setup, Result<(), Failure>); 7] = [
+            ("paired", |c, v| c.trust.add("pc", &v.public()).unwrap(), Ok(())),
+            ("not paired", |_, _| {}, Err(Failure::Rejected(AUTH_UNKNOWN_VIEWER))),
+            ("LAN connections off", |c, v| (c.trust.add("pc", &v.public()).unwrap(), c.set_policy(false, false)).1, Err(Failure::Refused(ST_PAUSED))),
+            ("a managed session runs", |c, v| (c.trust.add("pc", &v.public()).unwrap(), assert!(c.slot.reserve_managed())).1, Err(Failure::Busy)),
+            // The host says so before the viewer's turn, and this one leaves then.
+            ("pairing isn't open", |_, _| {}, Err(Failure::Error("viewer left after msg2 (read: failed to fill whole buffer)".into()))),
+            ("the person here says no", |c, _| assert!(c.open_pairing(Duration::from_secs(60))), Err(Failure::Rejected(AUTH_DECLINED))),
+            ("pairing", |c, _| assert!(c.open_pairing(Duration::from_secs(60))), Ok(())),
+        ];
+        let files = ClientMsg::FilesHello { version: 2, flags: 0, client_name: "PC".into() };
+        for (state, setup, want) in states {
+            for hello in [hello(), files.clone()] {
+                let (ctx, _) = ctx(Some(state != "the person here says no"));
+                let viewer = Identity::generate();
+                setup(&ctx, &viewer);
+                let asks = matches!(state, "pairing isn't open" | "the person here says no" | "pairing");
+                let (r, out) = run_with(&ctx, &viewer_auth(&viewer, (!asks).then(|| ctx.identity.public()), TestUi::new(true)), &hello);
+                assert_eq!((r.is_ok(), out.map(|_| ())), (want.is_ok(), want.clone()), "{state}: {hello:?}");
+                let charged = ctx.backoff.lock().unwrap().blocked("127.0.0.1".parse().unwrap(), Instant::now()).is_some();
+                assert_eq!(charged, want.as_ref().is_err_and(|e| e.charged()), "{state}: {hello:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_hello_comes_first() {
+        let first = |m: &ClientMsg| Hello::decode(&m.encode());
+        assert!(!first(&hello()).unwrap().files_only);
+        let f = first(&ClientMsg::FilesHello { version: 2, flags: 7, client_name: "PC".into() }).unwrap();
+        assert!(f.files_only && (f.codec_caps, f.view_w, f.view_h) == (crate::protocol::CAP_FILES, 0, 0));
+        assert!(first(&ClientMsg::ReleaseAll).is_err() && first(&ClientMsg::Folder(crate::protocol::FolderMsg::Open { request: 1, folder: 0, flags: 0 })).is_err());
+        assert!(Hello::decode(&[]).is_err());
     }
 
     #[test]

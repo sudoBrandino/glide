@@ -94,6 +94,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
 
     /// The user picked a connection (only supported ones are passed).
     var onConnect: ((SavedConnection) -> Void)?
+    /// "Show Files": the computer's files, without its screen.
+    var onShowFiles: ((SavedConnection) -> Void)?
     /// The user picked a discovered Tailscale peer (one-click connect).
     var onConnectTailscale: ((TailscaleNode, TailscaleStatus) -> Void)?
     /// The user picked one of the organization's hosts (`viewOnly`: Connect View Only).
@@ -718,8 +720,9 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         }
         if includeConnect {
             add("Connect", #selector(connectClicked(_:)), enabled: r.supported && !lanBlocked)
-            menu.addItem(.separator())
         }
+        add("Show Files", #selector(showFilesClicked(_:)), enabled: r.supported && !lanBlocked && r.paired, symbol: "folder")
+        menu.addItem(.separator())
         add("Edit…", #selector(editClicked(_:)), symbol: "pencil")
         add("Duplicate", #selector(duplicateClicked(_:)), symbol: "plus.square.on.square")
         add(r.favorite ? "Remove from Favorites" : "Add to Favorites", #selector(toggleFavorite(_:)), symbol: r.favorite ? "star.slash" : "star")
@@ -793,6 +796,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         }
         onConnect?(c)
     }
+
+    @objc private func showFilesClicked(_ sender: Any?) { if let r = selectedRow, let c = saved(r) { onShowFiles?(c) } }
 
     @objc private func connectViewOnly(_ sender: Any?) {
         if let h = selectedCloud, h.online, !ManagedViewer.shared.policy.updateRequired { onConnectCloud?(h, true) }

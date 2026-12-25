@@ -69,17 +69,30 @@ security step.** Decline any pairing prompt you didn't start.
   everything a viewer would, and can send the viewer hostile video, cursor images, clipboard data
   and files. If the PC is compromised, the attacker holds a paired viewer key: full control of
   the Mac. Pairing authenticates *machines*, not the person at them.
-- **Files you copied and brought along into a session.** When a Mac controls a PC, files copied on the
-  Mac can be pasted on the PC (PROTOCOL.md §6.8). A compromised PC doesn't have to wait for a paste: it
+- **Files you copied and brought along into a session.** When you control a Windows or Linux PC, files copied on
+  your own computer can be pasted on it (PROTOCOL.md §6.8). A compromised PC doesn't have to wait for a paste: it
   can read every copy that was announced to it. A copy is announced only while the session window has the
   keyboard. Files copied while another window is in front wait until you return to the session, and are
   never announced if something else was copied by then. Once a copy is announced, the PC can ask for its
   list until the clipboard changes, also while another window is in front. A copy that it has listed
   stays readable after the clipboard has changed, so that a running paste can finish. That ends with
   Cancel, when clipboard sync goes off, with the session, or once four newer copies were announced. The PC
-  can't reach anything else on the Mac. Every read is shown in the session with its size and a Cancel
-  that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on the
-  Mac before controlling a PC you don't trust.
+  can't reach anything else on your computer. Every read is shown in the session with its size and a Cancel
+  that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on
+  your computer before controlling a PC you don't trust.
+- **The file window.** A computer paired with control can look through the folders of a computer that it may control, get files and
+  put files there, also without its screen ([PROTOCOL.md §15](PROTOCOL.md)). That is no more than it can do with the
+  keyboard, but it is less visible, and a file can be put where the system starts programs from. There is no list of
+  forbidden folders, because it would only look safe. Instead that computer shows who has its files open, with Disconnect, notes
+  every transfer in its log, shows a notification for each new window and for files that arrived (after three in 5 minutes, one for
+  the others together), and has a switch that counts at once. Notifications can be off, or missing on a Linux desktop: then only the sign says it. Locked, it shows
+  nothing.
+  Glide's own keys and settings are never listed, sent or replaced. The other way round, a compromised PC can only fill
+  the folder chosen on the viewer with what the viewer picked, under the names that were shown.
+- **Files offered on Linux.** There, copied files of the other computer are paths in a read-only file system of
+  Glide's under `$XDG_RUNTIME_DIR/glide`. The kernel lets only programs of the same user in, not even root. Any
+  program of that user can read them while they are offered, as it could read the clipboard, and a clipboard
+  manager that ignores the mark for secrets learns their names.
 - **What a clipboard history puts back.** What is copied on a locked computer isn't sent, also not after
   unlocking (PROTOCOL.md §5). If a clipboard manager there puts such an item on the clipboard again once
   the computer is unlocked, that is a new copy, and clipboard sync sends it.

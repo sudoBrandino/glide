@@ -115,7 +115,7 @@ impl Shell {
         for (mime, serial) in &wanted {
             // Err = the app has given up.
             let Ok((fd,)) = self.call::<(std::fs::File,)>("SelectionWrite", (*serial,)) else { continue };
-            let data = self.content.as_ref().map_or_else(|| Arc::from(&[][..]), |c| c.get(mime));
+            let data = self.content.as_ref().map_or_else(|| Box::new(|| Arc::from(&[][..])) as _, |c| c.get(mime));
             let (bus, path, serial) = (self.bus.clone(), self.path.clone(), *serial);
             paste(data, OwnedFd::from(fd), &self.pastes, move |whole| {
                 let _ = bus.tell(REMOTE, &path, REMOTE_SESSION, "SelectionWriteDone", (serial, whole));
@@ -212,7 +212,7 @@ pub fn forget(secret: Copied) {
             let types = s.types().unwrap_or_default();
             let Some(mime) = [TEXT[0], PNG].into_iter().find(|m| types.iter().any(|t| t == m)) else { return };
             match s.ask(mime).and_then(|r| read(r, CLIPBOARD_MAX_BYTES + 1, READ_LIMIT, &AtomicBool::new(false))) {
-                Ok(t) if !t.is_empty() && t == *secret.get(mime) => {
+                Ok(t) if !t.is_empty() && t == *secret.get(mime)() => {
                     if s.select(vec![NOTHING.into()]).is_ok() {
                         return;
                     }

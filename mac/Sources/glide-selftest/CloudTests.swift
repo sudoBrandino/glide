@@ -484,6 +484,19 @@ func permissionTests() {
         check(gives && asks && nothing && ManagedPermissions.viewerCaps([.viewerFileClip], p).contains(.viewerFileClip) == ok,
               "permissions: the viewer's copied files with control \(control), clipboard \(clipboard), files \(files)")
     }
+    // Looking through the host's files (§15): control, and files in the direction it is about.
+    for (control, files) in [(true, DataDirection.both), (true, .toHost), (true, .toViewer), (true, .off), (false, .both), (false, .toViewer)] {
+        let p = CloudPermissions(control: control, clipboard: .both, files: files, audio: false), any = control && files != .off
+        let asks = { (m: ClientMessage, ok: Bool) in ManagedPermissions.viewerMaySend(m, p) == ok && ManagedPermissions.hostAccepts(m, p) == ok }
+        let says = { (m: FolderMessage, ok: Bool) in ManagedPermissions.hostMaySend(.folder(m), p) == ok && ManagedPermissions.viewerAccepts(.folder(m), p) == ok }
+        let open = FolderMessage.open(request: 1, folder: 0, flags: 0), list = FolderMessage.listing(request: 1, status: 0, detail: "", more: false, entries: [])
+        let result = { (st: UInt8) in FolderMessage.result(request: 1, status: st, detail: "", id: 0) }
+        let viewer = asks(.folder(open), any) && asks(.filesHello(version: 2, flags: 0, name: "v"), any) && asks(.folder(.get(request: 1, ids: [1])), control && files.toViewerAllowed)
+            && asks(.folder(.put(request: 1, folder: 1, transfer: 1)), control && files.toHostAllowed) && asks(.folder(.new(request: 1, folder: 1, name: "n")), control && files.toHostAllowed)
+        let host = says(list, any) && says(result(0), any) && says(result(1), true)
+        let wrongWay = says(open, false) && asks(.folder(list), false) && asks(.folder(result(1)), false)
+        check(viewer && host && wrongWay, "permissions: looking through files with control \(control), files \(files)")
+    }
     check(ManagedPermissions.hostFileCapsFlags(nil, receiveSetting: true, copiedFiles: true) == 7 && ManagedPermissions.hostFileCapsFlags(nil, receiveSetting: true) == 3,
           "copied files are announced only to a viewer that can paste them")
     let privCaps: CodecCaps = [.hevc420, .clipboard, .clipboardPrivacy]

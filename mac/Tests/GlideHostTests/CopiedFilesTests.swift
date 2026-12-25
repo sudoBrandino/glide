@@ -101,6 +101,28 @@ import Testing
         #expect(r.audited == [.init(files: 2, bytes: 8, names: ["Album"])])
         #expect(r.files.state?.busy == false)
         #expect(!r.log.contains { $0.contains("Album") || $0.contains("private") || $0.contains(".txt") })
+        // Again and again, it is said once.
+        for n: UInt32 in 2...4 {
+            r.ask(.clipFetch(id: Self.fetch(n), clip: 1, first: 0))
+            #expect(try await r.wait { r.ends(Self.fetch(n)) == 2 })
+            r.ask(.cancel(id: Self.fetch(n), reason: FileStatus.cancelled, detail: ""))
+        }
+        #expect(try await r.wait { r.files.state?.busy == false })
+        #expect(r.told.count == 2)
+    }
+
+    @Test func thePersonHearsOfEverythingThatIsRead() async throws {
+        let r = try Rig()
+        r.files.announce([r.url("Album")])
+        #expect(try await r.list(1).status == 0)
+        // The last file first, then more of them.
+        for (n, first): (UInt32, UInt32) in [(1, 1), (2, 0), (3, 1), (4, 0)] {
+            r.ask(.clipFetch(id: Self.fetch(n), clip: 1, first: first))
+            #expect(try await r.wait { r.ends(Self.fetch(n)) == 2 - Int(first) })
+            r.ask(.cancel(id: Self.fetch(n), reason: FileStatus.cancelled, detail: ""))
+        }
+        #expect(try await r.wait { r.files.state?.busy == false })
+        #expect(r.told == [.started(incoming: false, files: 1, bytes: 5), .started(incoming: false, files: 2, bytes: 8)])
     }
 
     /// Privacy 2: a computer that asks without a paste gets nothing that is no longer on the clipboard.

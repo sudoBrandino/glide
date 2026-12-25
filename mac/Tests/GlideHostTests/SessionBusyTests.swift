@@ -36,13 +36,15 @@ import Testing
         /// right after the session's current message.
         let sessionQueue = DispatchQueue(label: "test.session-busy.session")
 
-        init(configure: @escaping (Session) -> Void) throws {
+        init(settings change: (inout HostSettings) -> Void = { _ in }, configure: @escaping (Session) -> Void) throws {
             let p = SecureChannel.tcpParameters()
             p.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
             listener = try NWListener(using: p)
             let ready = DispatchSemaphore(value: 0)
             listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
-            let settings = HostSettings(identity: key)
+            var changed = HostSettings(identity: key)
+            change(&changed)
+            let settings = changed
             let nextId = Locked(9000)
             listener.newConnectionHandler = { [sessions, ended, sessionQueue] conn in
                 let s = Session(id: nextId.with { $0 += 1; return $0 }, connection: conn, settings: settings, queue: sessionQueue)

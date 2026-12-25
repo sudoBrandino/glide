@@ -153,6 +153,23 @@ public enum ManagedPermissions {
         case let .clip(_, items): return copied(fromViewer) || items == 0
         case let .clipListing(_, status, _, _, _): return copied(fromViewer) || status != 0
         case .clipList, .clipFetch: return copied(!fromViewer)  // asks for the other side's files
+        // Only the viewer asks, only the host answers (§6.9). The host can always say no.
+        case let .resume(id, _, _, _): return fromViewer && byTransfer(id)
+        case let .resumeAt(id, status, _, _, _): return !fromViewer && (status != 0 || byTransfer(id))
+        }
+    }
+
+    /// May the viewer look through the host's files (§15)? It needs control, and files in at least one direction.
+    public static func folders(_ p: CloudPermissions) -> Bool { p.control && p.files != .off }
+
+    /// A message for that, either way (same rule as Windows `Permissions::allows`). The host can always say no.
+    public static func folderAllowed(_ m: FolderMessage, _ p: CloudPermissions, fromViewer: Bool) -> Bool {
+        switch m {
+        case .open: return fromViewer && folders(p)
+        case .get: return fromViewer && p.control && p.files.toViewerAllowed
+        case .put, .new: return fromViewer && p.control && p.files.toHostAllowed
+        case .listing: return !fromViewer && folders(p)
+        case let .result(_, status, _, _): return !fromViewer && (status != 0 || folders(p))
         }
     }
 
@@ -202,6 +219,10 @@ public enum ManagedPermissions {
             return securityKeyAllowed(k, p, fromViewer: true)
         case let .usb(u):
             return usbAllowed(u)
+        case let .folder(f):
+            return folderAllowed(f, p, fromViewer: true)
+        case .filesHello:
+            return folders(p)
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
         case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
@@ -253,11 +274,13 @@ public enum ManagedPermissions {
     }
 
     /// FileCaps flags the host advertises for these permissions (and its own settings).
-    /// `copiedFiles`: the viewer can paste them and this Mac syncs its clipboard.
-    public static func hostFileCapsFlags(_ p: CloudPermissions?, receiveSetting: Bool, copiedFiles: Bool = false) -> UInt32 {
+    /// `copiedFiles`: the viewer can paste them and this Mac syncs its clipboard. `showFolders`: the switch for the
+    /// file window (§15).
+    public static func hostFileCapsFlags(_ p: CloudPermissions?, receiveSetting: Bool, copiedFiles: Bool = false, showFolders: Bool = false) -> UInt32 {
         let p = p ?? .full
         return (receiveSetting && hostAcceptsFiles(p) ? FileMessage.capsReceive : 0) | (hostSendsFiles(p) ? FileMessage.capsSend : 0)
             | (copiedFiles && hostSendsCopiedFiles(p) ? FileMessage.capsClip : 0)
+            | (showFolders && folders(p) ? FileMessage.capsFolders : 0)
     }
 
     // MARK: Viewer side
@@ -276,6 +299,8 @@ public enum ManagedPermissions {
         case let .audioEnable(on): return p.audio || !on
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: true)
         case let .usb(u): return usbAllowed(u)
+        case let .folder(f): return folderAllowed(f, p, fromViewer: true)
+        case .filesHello: return folders(p)
         // §9 path messages carry no user data (a relayed session is never offered the path anyway).
         case .hello, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .pairConfirm, .latencyEnable, .latencyReport, .selectDisplay, .udp:
             return true
@@ -292,6 +317,7 @@ public enum ManagedPermissions {
         case let .securityKey(k): return securityKeyAllowed(k, p, fromViewer: false)
         case let .pad(m): return padAllowed(m, p)
         case let .usb(u): return usbAllowed(u)
+        case let .folder(f): return folderAllowed(f, p, fromViewer: false)
         case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
              .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .hostState, .hostType, .udp:
             return true

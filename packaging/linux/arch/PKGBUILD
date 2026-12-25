@@ -18,6 +18,7 @@ license=(MIT)
 # doesn't start with the next, and this way pacman says so instead of installing both.
 depends=(
   dbus
+  fuse3
   gcc-libs
   glibc
   libavcodec.so

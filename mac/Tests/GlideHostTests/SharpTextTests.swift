@@ -206,7 +206,12 @@ private let hasMetal = SharpCanvas() != nil
         // It has caught up and asks. Until the keyframe comes nothing else is decoded.
         #expect(await screen.wait { _ in d.needsKeyframe })
         #expect(await screen.wait { $0.errors.contains("base: too slow, pictures left out") }, "\(screen.errors)")
-        let shown = screen.count
+        // The last pictures it was given can still be on their way: it asks when it has handed them on.
+        var shown = 0
+        for _ in 0 ..< 50 where shown != screen.count {
+            shown = screen.count
+            try await Task.sleep(for: .milliseconds(200))
+        }
         #expect(shown > 2)
         for m in r.messages[8 ..< 11] { if case .videoFrame(_, _, _, _, false, _, _) = m { feed(m, d) } }
         try await Task.sleep(for: .milliseconds(300))
