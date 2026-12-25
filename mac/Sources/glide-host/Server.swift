@@ -656,7 +656,7 @@ final class Server: @unchecked Sendable {
     func updateSharing(_ c: HostConfig) {
         lock.lock(); settingsValue.applySharing(c); let s = settingsValue; lock.unlock()
         log("settings: next session: clipboard \(s.clipboardEnabled ? "on" : "off")\(s.clipboardSyncConcealed ? " (concealed too)" : ""), audio \(s.audioEnabled ? "on" : "off"), files \(s.files.enabled ? "on" : "off") (receiving \(s.files.receive ? "on" : "off") into \(s.files.downloadDir.path)), security keys \(s.securityKeysEnabled ? "offered" : "off"), USB devices \(s.usb?.isEnabled == true ? "on" : "off"), power commands \(s.powerEnabled ? "on" : "off"), privacy screen \(s.privacyScreenEnabled ? "on" : "off") (these four apply now)")
-        if !s.files.enabled { SessionFiles.kept.forget() }
+        if !s.files.enabled { SessionFiles.kept.forget(); SessionFiles.keptPastes.forget() }
         // The switch for this Mac's files counts at once. (A session with the screen asks for each question.)
         if !s.files.folders {
             SessionFiles.keptAlone.forget()

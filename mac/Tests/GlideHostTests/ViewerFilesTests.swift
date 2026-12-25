@@ -144,7 +144,9 @@ import Testing
     @Test func negotiationAndSetting() throws {
         #expect(ViewerHello.caps(clipboard: true, files: true, udp: true).contains(.files))
         #expect(!ViewerHello.caps(clipboard: true, files: false, udp: true).contains(.files))
-        #expect(!ViewerHello.caps(clipboard: true, files: true, udp: true).contains(.fileClip), "pasting the PC's files isn't there yet")
+        #expect(!ViewerHello.caps(clipboard: true, files: true, udp: true).contains(.fileClip), "not if macOS didn't mount their folder")
+        #expect(ViewerHello.caps(clipboard: false, files: true, udp: true, pastes: true).contains(.fileClip), "sync may go on later")
+        #expect(!ViewerHello.caps(clipboard: true, files: false, udp: true, pastes: true).contains(.fileClip))
         #expect(ViewerHello.caps(clipboard: true, files: true, udp: true).contains(.viewerFileClip))
         #expect(ViewerHello.caps(clipboard: false, files: true, udp: true).contains(.viewerFileClip), "sync may go on later")
         #expect(!ViewerHello.caps(clipboard: true, files: false, udp: true).contains(.viewerFileClip))

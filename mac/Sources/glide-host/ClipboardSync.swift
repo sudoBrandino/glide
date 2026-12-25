@@ -64,7 +64,10 @@ final class ClipboardSync: @unchecked Sendable {
     /// The change that the state below follows.
     private var follows: UInt32
     /// changeCount at which the pasteboard holds a secret of the peer's.
-    private var secret: Int? { didSet { Self.holders[ObjectIdentifier(self)] = secret == nil ? nil : self } }
+    private var secret: Int? { didSet { hold() } }
+    /// changeCount at which the pasteboard holds files copied on the peer, which are still there.
+    private var promised: (at: Int, files: PastePromise)? { didSet { hold() } }
+    private func hold() { Self.holders[ObjectIdentifier(self)] = secret == nil && promised == nil ? nil : self }
     private static var holders: [ObjectIdentifier: ClipboardSync] = [:]
     /// changeCount at which a secret was sent. nil once the peer got something else: it may hold the
     /// secret until then.
@@ -161,6 +164,7 @@ final class ClipboardSync: @unchecked Sendable {
         timer?.invalidate()
         timer = nil
         removeSecret()
+        takeBack()
     }
 
     // MARK: On and off (PROTOCOL.md §5, `ClipboardSwitch`)
@@ -188,7 +192,7 @@ final class ClipboardSync: @unchecked Sendable {
         echo.forget()
         emptyMarker = nil
         copiedFiles = CopiedFilesGate()
-        if wasOn { removeSecret() }
+        if wasOn { removeSecret(); takeBack() }
         // The viewer removed it, unless it was still on its way while sync was off for a moment.
         if Self.isOn(now), let at = sentSecret, pasteboard.changeCount != at { unsent() }
         log("sync turned \(Self.isOn(now) ? "on" : "off") in the viewer")
@@ -233,8 +237,8 @@ final class ClipboardSync: @unchecked Sendable {
         log("-> \(peerName): the secret sent before is no longer on this Mac's clipboard, cleared")
     }
 
-    /// Main thread, when Glide quits: the same for every session.
-    static func removeSecrets() { for s in Array(holders.values) { s.removeSecret() } }
+    /// Main thread, when Glide quits: the same for every session, and files that nobody could get any more.
+    static func removeSecrets() { for s in Array(holders.values) { s.removeSecret(); s.takeBack() } }
 
     // MARK: Local -> peer
 
@@ -352,6 +356,35 @@ final class ClipboardSync: @unchecked Sendable {
         seq &+= 1
         if seq == 0 { seq = 1 }
         return seq
+    }
+
+    // MARK: Files copied on the peer (§6.7, §6.8)
+
+    /// Puts them on this Mac's pasteboard, after everything received until now. `files` is asked then: nil = there are
+    /// none, and the last ones go. `again`: only in the place of the last ones, if they are still there. Any thread.
+    func promise(again: Bool = false, _ files: @escaping () -> PastePromise?) {
+        work.async { DispatchQueue.main.async { [self] in
+            guard !stopped, allowReceive else { return }
+            follow()
+            guard Self.isOn(follows), let files = files() else { return takeBack() }
+            if again, promised?.at != pasteboard.changeCount { return }
+            let marker = files.write(to: pasteboard)
+            echo.baseline(marker: marker)
+            echo.forget()
+            secret = nil
+            sentSecret = nil
+            promised = (marker, files)
+            step(copiedFiles.replaced())
+            if !again { log("<- \(peerName): files were copied there, and can be pasted here") }
+        } }
+    }
+
+    /// Main thread: they can't be pasted any more. What is being pasted goes on.
+    private func takeBack() {
+        guard let at = promised?.at else { return }
+        promised = nil
+        guard pasteboard.changeCount == at else { return }
+        echo.baseline(marker: pasteboard.clearContents())
     }
 
     // MARK: Peer -> local

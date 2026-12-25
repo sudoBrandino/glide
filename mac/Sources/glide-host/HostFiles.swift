@@ -31,6 +31,8 @@ final class SessionFiles: @unchecked Sendable {
     let engine: FileTransferEngine
     /// Files copied here, pasted on the viewer's PC (§6.7). nil unless negotiated.
     let copied: FileClipHost?
+    /// Files copied on the viewer's computer, pasted here (§6.8). nil unless negotiated.
+    private(set) var pasteHere: PasteHere?
     let sessionId: Int
     let viewerName: String
     let config: HostFileConfig
@@ -52,7 +54,9 @@ final class SessionFiles: @unchecked Sendable {
     /// Those of connections that are only for files (§15.1): the same viewer can have the screen as well.
     static let keptAlone = overTold(KeptTransfers(beside: kept))
     /// Nothing goes on any more: for `peer`, or for anybody.
-    static func forgetKept(_ peer: FilePeer? = nil) { kept.forget(peer); keptAlone.forget(peer) }
+    static func forgetKept(_ peer: FilePeer? = nil) { kept.forget(peer); keptAlone.forget(peer); keptPastes.forget(peer) }
+    /// Where files copied on viewers' computers are pasted here.
+    static let keptPastes = KeptPastes<PasteHere> { $0.end() }
     /// Who is told about viewers that look through this Mac's files.
     static let visits = HostVisits { HostNotifier.shared.tell($0) }
 
@@ -78,6 +82,17 @@ final class SessionFiles: @unchecked Sendable {
     private var window: HostFileWindow?
     /// Whom the person here is told about.
     private let visitor: FilesVisitor?
+    private let peer: FilePeer?
+    /// Which connection of `pasteHere` this is.
+    private var pasteConnection = 0
+    /// Everything of `pasteHere` that belongs to this session was told.
+    private let toldAll = Flag()
+    private final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var on = false
+        func set() { lock.withLock { on = true } }
+        var isSet: Bool { lock.withLock { on } }
+    }
     var pasteboard = NSPasteboard.general
 
     /// `send(message, onSent)`: `onSent` (chunks and clip listings) runs once the bytes left the send queue.
@@ -89,10 +104,11 @@ final class SessionFiles: @unchecked Sendable {
         self.viewerName = viewerName
         self.config = config
         let flags = capsFlags ?? ((config.receive ? FileMessage.capsReceive : 0) | FileMessage.capsSend)
-        self.capsFlags = flags | (peer != nil ? FileMessage.capsResume : 0)
-        let alone = folders?.alone == true
+        let alone = folders?.alone == true, pastes = flags & FileMessage.capsPaste != 0 && !alone
+        self.capsFlags = flags | (peer != nil ? FileMessage.capsResume | (pastes ? FileMessage.capsPasteResume : 0) : 0)
         self.allowSend = allowSend && !alone
         self.clipboardOn = clipboardOn && !alone
+        self.peer = peer
         visitor = peer.map { FilesVisitor(id: sessionId, key: $0.key, name: viewerName) }
         engine = FileTransferEngine(config: .init(downloadDir: config.downloadDir, limits: config.limits, receive: config.receive, hostRole: true, kept: alone ? Self.keptAlone : Self.kept))
         engine.config.send = allowSend
@@ -121,6 +137,22 @@ final class SessionFiles: @unchecked Sendable {
             c.isLocked = { [weak self] in self?.isLocked() ?? true }
             c.onEvent = { [weak self] e in self?.on(e) }
         }
+        if pastes {
+            let tell: (FilePaste.Event) -> Void = { [weak self, toldAll] e in if let self, !toldAll.isSet { self.on(e) } else { Self.unheard(e) } }
+            let new = { PasteHere(.host, limits: config.limits, tell: tell) }
+            let here = peer.map { Self.keptPastes.take($0, by: self, new) } ?? new()
+            // The last connection of this viewer may still be ending.
+            here.paste.lost()
+            here.tell(tell)
+            here.paste.set(config.limits)
+            pasteConnection = here.paste.connected { send($0, nil) }
+            if let peer { here.paste.identify(peer) }
+            here.paste.setCaps(self.capsFlags)
+            pasteHere = here
+        } else if let peer, !alone {
+            // What isn't allowed in this session doesn't wait for another one.
+            Self.keptPastes.forget(peer)
+        }
         if let folders, let visitor, flags & FileMessage.capsFolders != 0 {
             let host = HostFileWindow.Host(
                 allowed: folders.allowed, locked: { [weak self] in self?.isLocked() ?? true },
@@ -148,16 +180,22 @@ final class SessionFiles: @unchecked Sendable {
               maxTotalBytes: config.limits.maxTotalBytes, maxFiles: UInt32(clamping: config.limits.maxFiles))
     }
 
-    var progress: [FileTransferEngine.Progress] { engine.progress + (copied?.progress ?? []) }
+    var progress: [FileTransferEngine.Progress] { engine.progress + (copied?.progress ?? []) + (pasteHere?.paste.progress ?? []) }
 
     func cancelAll() {
         engine.cancelAll()
         copied?.cancelAll()
+        pasteHere?.paste.cancelAll()
     }
 
     func handle(_ m: FileMessage) {
         if FileClipHost.wants(m) { copied?.handle(m); return }
+        if let p = pasteHere?.paste, p.wants(m) { return p.handle(m) }
         switch m {
+        // About pastes (§6.9): files copied there can't be pasted in this session, and what was copied here doesn't go on
+        // yet. A list that isn't kept gets the same answer.
+        case let .resume(id, _, _, _) where FileMessage.isFetchId(id) || FileMessage.isHostFetchId(id):
+            engine.send(.resumeAt(id: id, status: FileStatus.nothing, detail: "", index: 0, offset: 0), false)
         case .pull: pull()
         case let .offer(id, total, files):
             log("<- offer \(String(format: "%08x", id)): \(FileOffers.fileText(files.count)), \(FileOffers.byteText(total))")
@@ -178,9 +216,28 @@ final class SessionFiles: @unchecked Sendable {
     func stop(lost: Bool = false, _ done: (() -> Void)? = nil) {
         window?.stop()
         let pastes = DispatchGroup()
+        if let here = pasteHere { stop(here, lost: lost, pastes) }
         pastes.enter()
         if let copied { copied.stop { pastes.leave() } } else { pastes.leave() }
         engine.stop(lost: lost) { pastes.notify(queue: self.engine.queue) { withExtendedLifetime(self) { done?() } } }
+    }
+
+    /// Ends what is pasted here, or keeps it for the next session of the same viewer. `told`: done once the audit has it.
+    private func stop(_ here: PasteHere, lost: Bool, _ told: DispatchGroup) {
+        // Another session of the viewer may have it already. That one goes on with it, unless it was ended here.
+        if !here.paste.ended(pasteConnection, lost: lost), !lost { here.paste.cancelAll() }
+        told.enter()
+        here.paste.flush { [self] in toldAll.set(); told.leave() }
+        guard peer != nil else { return here.end() }
+        Self.keptPastes.leave(here, by: self, keep: lost && here.paste.waits)
+    }
+
+    /// Nobody is connected: a paste that waited is over.
+    private static let unheard: (FilePaste.Event) -> Void = { e in
+        guard case let .failed(why) = e else { return }
+        glideFilesLog("files: \(failedText)")
+        HostStatus.shared.addTransfer(.init(incoming: true, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
+        HostStatus.shared.update { _ in }
     }
 
     private static let locked = "The other computer is locked"
@@ -205,7 +262,9 @@ final class SessionFiles: @unchecked Sendable {
                 engine.send(.pullResult(status: FileStatus.declined, detail: Self.locked), false)
                 return
             }
-            let urls = (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+            // What was copied on another computer isn't on this one.
+            let promised = pasteboard.types?.contains(ClipboardPasteboard.promisedType) == true
+            let urls = promised ? [] : (pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
             if urls.isEmpty {
                 log("pull: no files on the pasteboard")
                 engine.send(.pullResult(status: FileStatus.nothing, detail: "No files on the Mac clipboard — copy them in Finder first"), false)
@@ -222,6 +281,21 @@ final class SessionFiles: @unchecked Sendable {
         guard isLocked() else { return nil }
         log("pull: this Mac is locked, the rest of the copied files isn't sent now")
         return Self.locked
+    }
+
+    private func on(_ e: FilePaste.Event) {
+        switch e {
+        case .changed: return
+        case let .pasted(files, bytes, names):
+            log("pasted here: \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
+            onAudit?(false, files, bytes, names, false)
+            HostStatus.shared.addTransfer(.init(incoming: true, files: files, bytes: bytes, items: [], ok: true, text: nil, date: Date()))
+        case let .failed(why):
+            log(Self.failedText)
+            HostStatus.shared.addTransfer(.init(incoming: true, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
+        case .info: log("a note about a paste (not logged: it can name files)")
+        }
+        HostStatus.shared.update { _ in }  // refresh the menu
     }
 
     private func on(_ e: FileClipHost.Event) {

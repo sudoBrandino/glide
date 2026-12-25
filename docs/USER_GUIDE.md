@@ -266,6 +266,8 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   Explorer, Finder or a Linux file manager, then paste them there. That PC gets their names and contents only
   when something there pastes them. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-mac-files-on-the-pc).
 - **From the computer you control into any folder of a Linux PC:** the same way round.
+- **Into any folder of a Mac:** copy files or folders on a Windows or Linux PC, then paste them in Finder (⌘V),
+  whichever of the two controls the other. The Mac needs macOS 15 or later. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-pc-files-on-the-mac).
 - **While a computer is locked,** nothing that a program copies on it reaches the other one, neither files nor
   text or pictures, also not after unlocking. What you copy on the other computer still arrives.
 - **A Mac that controls a PC** sends and gets files too, by drag, from the Controls menu or with ⌃⌥⇧V: see
@@ -279,6 +281,7 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   the Mac menu's *Cancel File Transfer*) cancels.
 - **If the connection is lost,** a transfer waits up to 30 minutes and goes on where it was once Glide is
   connected again. Disconnecting, quitting Glide, cancelling, or changing the file that is being sent ends it.
+  A paste into a folder of a Mac goes on too, if the connection is back within a minute.
   Files that were copied on the other computer go on once that computer is unlocked. Needs this on both
   computers; with an older version there, send the files again.
 - Safety: received names are sanitized (no `..`, absolute paths, drive letters, device names,

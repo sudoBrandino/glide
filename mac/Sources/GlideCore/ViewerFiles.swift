@@ -1,7 +1,8 @@
 import Foundation
 
 /// File transfer with the computer this Mac controls (PROTOCOL.md §6), for one connection: files
-/// sent to it, files it sends, asked for or not, and files copied here that are pasted there (§6.8).
+/// sent to it, files it sends, asked for or not, files copied here that are pasted there (§6.8), and
+/// files copied there that are pasted here (§6.7).
 /// Every method can be called from any thread;
 /// `onNotice` and `onAudit` run on the transfer queue.
 public final class ViewerFiles: @unchecked Sendable {
@@ -59,6 +60,8 @@ public final class ViewerFiles: @unchecked Sendable {
         public var kept: KeptTransfers
         /// See `FileTransferEngine.Config.onlyWanted`.
         public var onlyWanted = false
+        /// Files copied there, for programs here. Outlives the connection, as `kept`.
+        public var paste: FilePaste?
         public init(downloadDir: URL, limits: FileLimits = FileLimits(), peer: String, permissions: CloudPermissions? = nil, kept: KeptTransfers = KeptTransfers()) {
             self.downloadDir = downloadDir; self.limits = limits; self.peer = peer; self.permissions = permissions; self.kept = kept
         }
@@ -80,6 +83,7 @@ public final class ViewerFiles: @unchecked Sendable {
     let engine: FileTransferEngine
     private let maySend: Bool, mayGet: Bool, mayAnnounce: Bool
     private let makeCopied: (FileLimits) -> FileClipHost
+    private let paste: FilePaste?
     private let lock = NSLock()
     /// The other computer's `FileCaps`.
     private var caps: UInt32?
@@ -97,6 +101,10 @@ public final class ViewerFiles: @unchecked Sendable {
             if let p = o.permissions, !ManagedPermissions.viewerMaySend(.file(m), p) { onSent?(); return }
             send(m, onSent)
         }
+        paste = o.permissions.map(ManagedPermissions.hostSendsCopiedFiles) ?? true ? o.paste : nil
+        // What this session doesn't allow doesn't wait for another one either.
+        if paste == nil { o.paste?.disconnected() }
+        paste?.connected { filtered($0, nil) }
         makeCopied = { theirs in
             let c = FileClipHost(limits: o.limits.min(theirs), peer: .host)
             c.canSendBulk = canSendBulk
@@ -123,7 +131,7 @@ public final class ViewerFiles: @unchecked Sendable {
         let (caps, copied) = lock.withLock { (self.caps, self.copied) }
         guard let c = caps else { return nil }
         let sends = maySend && c & FileMessage.capsReceive != 0, gets = mayGet && c & FileMessage.capsSend != 0
-        let p = engine.progress + (copied?.progress ?? [])
+        let p = engine.progress + (copied?.progress ?? []) + (paste?.progress ?? [])
         // What is on its way shows, with Cancel, whatever the other computer says about itself.
         let shows = c & FileMessage.capsFolders != 0
         guard sends || gets || shows || !p.isEmpty || engine.waits else { return nil }
@@ -131,7 +139,7 @@ public final class ViewerFiles: @unchecked Sendable {
     }
 
     /// Whom this connection turned out to be with: what an earlier one to it left goes on (§6.9).
-    public func identify(_ peer: FilePeer) { who = peer; engine.identify(peer) }
+    public func identify(_ peer: FilePeer) { who = peer; engine.identify(peer); paste?.identify(peer) }
     /// The computer at the other end, and in a managed session the user there. Main thread.
     public private(set) var who: FilePeer?
 
@@ -184,6 +192,7 @@ public final class ViewerFiles: @unchecked Sendable {
     public func cancelAll() {
         engine.cancelAll()
         pasting?.cancelAll()
+        paste?.cancelAll()
     }
 
     /// The connection is over. What was sent and received until now is still reported. `lost`: transfers go
@@ -191,9 +200,11 @@ public final class ViewerFiles: @unchecked Sendable {
     public func stop(lost: Bool = false) {
         engine.stop(lost: lost) { withExtendedLifetime(self) {} }
         pasting?.stop { withExtendedLifetime(self) {} }
+        if lost { paste?.lost() } else { paste?.disconnected() }
     }
 
     public func handle(_ m: FileMessage) {
+        if let paste, paste.wants(m) { return paste.handle(m) }
         if FileClipHost.wants(m, from: .host) {
             guard let c = pasting else { return }
             if case .clipList = m { return beforeListing { c.handle(m) } }
@@ -201,6 +212,7 @@ public final class ViewerFiles: @unchecked Sendable {
         }
         switch m {
         case let .caps(flags, maxTotalBytes, maxFiles):
+            paste?.setCaps(flags)
             let needs = FileMessage.capsPaste | FileMessage.capsReceive
             let gone: FileClipHost? = lock.withLock {
                 caps = flags

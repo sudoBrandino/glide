@@ -498,7 +498,8 @@ func permissionTests() {
         let asks = [FileMessage.clipList(clip: 1), .clipFetch(id: 0x4000_0001, clip: 1, first: 0)]
             .allSatisfy { ManagedPermissions.viewerAccepts(.file($0), p) == ok && ManagedPermissions.hostMaySend(.file($0), p) == ok }
         let nothing = [FileMessage.clip(clip: 1, items: 0), listing(11)].allSatisfy { ManagedPermissions.viewerMaySend(.file($0), p) }
-        check(gives && asks && nothing && ManagedPermissions.viewerCaps([.viewerFileClip], p).contains(.viewerFileClip) == ok,
+        let flag = { (receive: Bool) in ManagedPermissions.hostFileCapsFlags(p, receiveSetting: receive, pastes: true) & FileMessage.capsPaste != 0 }
+        check(gives && asks && nothing && flag(true) == ok && !flag(false) && ManagedPermissions.viewerCaps([.viewerFileClip], p).contains(.viewerFileClip) == ok,
               "permissions: the viewer's copied files with control \(control), clipboard \(clipboard), files \(files)")
     }
     // Looking through the host's files (§15): control, and files in the direction it is about.

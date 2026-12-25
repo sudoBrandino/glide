@@ -806,8 +806,9 @@ final class Session: @unchecked Sendable {
                 var fc = settings.files
                 fc.receive = fc.receive && filesRecv
                 let paste = caps.contains(.fileClip) && clipboard != nil  // §6.7
+                let here = caps.contains(.viewerFileClip) && clipboard != nil && PasteMount.works  // §6.8
                 let f = SessionFiles(sessionId: id, viewerName: name, config: fc, peer: viewerKey.map { FilePeer(key: $0, user: grant?.user.id) },
-                                     capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive, copiedFiles: paste, showFolders: foldersOn()), allowSend: filesSend, clipboardOn: settings.clipboardEnabled,
+                                     capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive, copiedFiles: paste, pastes: here, showFolders: foldersOn()), allowSend: filesSend, clipboardOn: settings.clipboardEnabled,
                                      folders: .init(alone: false, allowed: foldersOn, tell: tellFolders(perms)),
                                      send: { m, onSent in
                                          if let p = perms, !ManagedPermissions.hostMaySend(.file(m), p) { onSent?(); return }
@@ -819,6 +820,10 @@ final class Session: @unchecked Sendable {
                 }
                 files = f
                 if let copied = f.copied { clipboard?.onFiles = { urls in if let urls { copied.announce(urls) } else { copied.withdraw() } } }
+                if let p = f.pasteHere, let clip = clipboard {
+                    p.paste.turn(on: caps.contains(.clipboard))
+                    DispatchQueue.main.async { p.sync = clip }
+                }
                 HostStatus.shared.setFileProgress(sessionId: id) { f.progress }
                 HostStatus.shared.files(id: id, filesSend)
             } else if let k = viewerKey {
@@ -950,6 +955,7 @@ final class Session: @unchecked Sendable {
         case let .clipboardSwitch(on):
             guard on <= 1, let c = clipboard, c.switches, c.turn(on: on == 1) else { return }
             if on == 0 { files?.copied?.revoke() }
+            files?.pasteHere?.paste.turn(on: on == 1)
         case let .clipboardTakes(formats): clipboard?.viewerTakes(formats)
         case let .file(m): files?.handle(m)  // nil unless negotiated in this authenticated session
         case let .securityKey(m): securityKeys?.receive(m)  // nil unless the viewer set caps bit 17 (§7.7)

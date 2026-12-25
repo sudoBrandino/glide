@@ -106,7 +106,8 @@ connection as the picture:
 - **Into any folder of this PC:** copy files or folders on the Mac or PC you sit at, then paste them in the file
   manager here. Only a paste gets the contents. Needs clipboard sync, Glide 0.9.9 or later on both computers, and
   the package `fuse3`, which comes with Glide.
-- **From this PC:** copy them in the file manager here, then paste them on a Windows PC, or press ⌃⌥⇧V on a Mac.
+- **From this PC:** copy them in the file manager here, then paste them on a Mac (macOS 15 or later) or a Windows PC
+  in any folder.
 - **In a window on a Mac:** paired computers can open the folders of this PC without its screen, get files and put files
   there. A notification says who does, with a button to disconnect them (`notify-send` from `libnotify` shows it). Turn
   it off with `glide host files off`. [More](USER_GUIDE.md#files-window).
@@ -207,8 +208,8 @@ says so too; without a program that shows notifications with buttons (Omarchy ha
 and Macs can't take a microphone yet.
 
 **Files and folders:** drag them from a file manager onto the window, or copy them and choose **Files → Send
-files copied here** in the menu. The other computer saves them. On a Windows PC you can also paste files you
-copied here straight into any folder; clipboard sync has to be on. Hyprland and Sway don't pass on drags from
+files copied here** in the menu. The other computer saves them. On a Windows PC or a Mac (macOS 15 or later) you can also
+paste files you copied here straight into any folder; clipboard sync has to be on. Hyprland and Sway don't pass on drags from
 programs that run under Xwayland: copy there instead. To get files, copy them there and paste them here in any
 folder of the file manager, with clipboard sync on. Or press Ctrl+Alt+Shift+V: then they land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
 never opens them or makes them executable. Nothing is overwritten. In `~/.config/glide/config.json`, `"file_transfer": false` turns

@@ -179,6 +179,14 @@ final class ViewerSession: NSObject, KeySink {
         return k
     }()
     private var filesOn: Bool
+    /// Files copied on the other computer, for programs here to paste (§6.7). For all connections of this window.
+    private lazy var pasteHere: PasteHere = {
+        let p = PasteHere(.viewer, limits: HostFileConfig(HostConfig.load().files).limits) { [weak self] e in DispatchQueue.main.async { self?.pasted(e) } }
+        p.paste.turn(on: clip.on)
+        return p
+    }()
+    /// The managed session that `pasteHere` belongs to now.
+    private var pasteSession: String?
     private var udpVideo: Bool
     /// The transfer shown in the title and the connection bar.
     private var shownTransfer: String?
@@ -613,6 +621,7 @@ final class ViewerSession: NSObject, KeySink {
     private func applyClipboard(_ cfg: ViewerConfig) {
         let secrets = clipSecrets != cfg.clipboardSecrets
         clipSecrets = cfg.clipboardSecrets
+        pasteHere.paste.turn(on: cfg.clipboard)
         // A managed session isn't connected again: that would be a new request for its host to approve.
         defer { tellClipboard() }  // after an off is complete here
         switch clip.set(cfg.clipboard, streaming: phase == .streaming) {
@@ -654,6 +663,7 @@ final class ViewerSession: NSObject, KeySink {
         }
         clipSync = s
         s.start()
+        pasteHere.sync = s
     }
 
     private func stopClipboard() {
@@ -749,7 +759,8 @@ final class ViewerSession: NSObject, KeySink {
     /// The transfers of one connection. Video, sound and input go first: a chunk is only sent while
     /// next to nothing else waits for the network.
     private func makeFiles(_ ch: SecureChannel) -> ViewerFiles {
-        let f = ViewerFiles.over(ch, peer: label, permissions: cloud?.permissions, kept: keptFiles)
+        let f = ViewerFiles.over(ch, peer: label, permissions: cloud?.permissions, kept: keptFiles, paste: PasteMount.works ? pasteHere.paste : nil)
+        pasteSession = cloud?.sessionId
         if let sid = cloud?.sessionId {
             f.onAudit = { sent, t in
                 ManagedViewer.shared.audit?.files(sent: sent, sessionId: sid, count: t.files, bytes: t.bytes, names: t.names, partial: t.partial)
@@ -764,6 +775,19 @@ final class ViewerSession: NSObject, KeySink {
             DispatchQueue.main.async { self?.filesNotice(n) }
         }
         return f
+    }
+
+    /// A program here pasted files from the other computer, or couldn't.
+    private func pasted(_ e: FilePaste.Event) {
+        switch e {
+        case .changed: break
+        case let .failed(why): filesNotice(.failed(why))
+        case let .info(m): filesNotice(.info(m))
+        case let .pasted(files, bytes, names):
+            viewerLog("files: pasted here: \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
+            HostStatus.shared.addTransfer(.init(incoming: true, files: files, bytes: bytes, items: [], ok: true, text: nil, date: Date()))
+            if let sid = pasteSession { ManagedViewer.shared.audit?.files(sent: false, sessionId: sid, count: files, bytes: bytes, names: names, partial: false) }
+        }
     }
 
     private func filesNotice(_ n: ViewerFiles.Notice) {
@@ -851,6 +875,7 @@ final class ViewerSession: NSObject, KeySink {
     private func cancelFiles() {
         if PromisedDrop.cancel(self) { toast.show("File transfer cancelled", seconds: 3) }
         files?.cancelAll()
+        pasteHere.paste.cancelAll()  // also while the connection is away
     }
 
     private func showReceivedFiles() {
@@ -1300,6 +1325,7 @@ final class ViewerSession: NSObject, KeySink {
         microphone = cloud == nil && MicrophoneInput.usable ? makeMicrophone(ch) : nil
         files?.stop(lost: true)
         let files = filesOn ? makeFiles(ch) : nil
+        if files == nil { pasteHere.paste.disconnected() }  // nothing goes on in a session without files
         self.files = files
         let perms = cloud?.permissions
         let handle = { [weak self, weak ch, weak feed] (d: Data) in
@@ -1445,7 +1471,7 @@ final class ViewerSession: NSObject, KeySink {
         tellTurns()
         main.feed?.gate.openHello()
         var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: main.feed?.udp != nil, hevc: MacVideo.decodesHEVC, sharp: mode == .hybrid,
-                                          managed: cloud != nil, microphone: microphone != nil)
+                                          managed: cloud != nil, microphone: microphone != nil, pastes: PasteMount.works)
         if case .hello(let v, var caps, let w, let h, let mode, let f, let n) = hello {
             if let p = cloud?.permissions { caps = ManagedPermissions.viewerCaps(caps, p) }
             clip.hello(caps)
@@ -2423,7 +2449,7 @@ final class ViewerSession: NSObject, KeySink {
         microphone = nil
         files?.stop(lost: !left)
         files = nil
-        if left { keptFiles.forget(); PromisedDrop.cancel(self) }
+        if left { keptFiles.forget(); pasteHere.paste.disconnected(); PromisedDrop.cancel(self) }
         shownTransfer = nil
         stopClipboard()
         clip.ended()
@@ -2509,6 +2535,7 @@ final class ViewerSession: NSObject, KeySink {
         PromisedDrop.cancel(self)
         files?.stop()
         keptFiles.forget()
+        pasteHere.end()
     }
 
     /// Ends the session: every window closes.
@@ -2516,6 +2543,7 @@ final class ViewerSession: NSObject, KeySink {
         closing = true
         cloud?.close(byUser: phase == .streaming)
         drop("disconnected on this Mac", keepLastFrame: false, left: true)
+        pasteHere.end()
         phase = .stopped
         for w in windows { w.close() }
         sides = [:]

@@ -296,12 +296,14 @@ public enum ManagedPermissions {
     }
 
     /// FileCaps flags the host advertises for these permissions (and its own settings).
-    /// `copiedFiles`: the viewer can paste them and this Mac syncs its clipboard. `showFolders`: the switch for the
+    /// `copiedFiles`: the viewer can paste them and this Mac syncs its clipboard. `pastes`: the same the other way
+    /// round (§6.8). `showFolders`: the switch for the
     /// file window (§15).
-    public static func hostFileCapsFlags(_ p: CloudPermissions?, receiveSetting: Bool, copiedFiles: Bool = false, showFolders: Bool = false) -> UInt32 {
+    public static func hostFileCapsFlags(_ p: CloudPermissions?, receiveSetting: Bool, copiedFiles: Bool = false, pastes: Bool = false, showFolders: Bool = false) -> UInt32 {
         let p = p ?? .full
         return (receiveSetting && hostAcceptsFiles(p) ? FileMessage.capsReceive : 0) | (hostSendsFiles(p) ? FileMessage.capsSend : 0)
             | (copiedFiles && hostSendsCopiedFiles(p) ? FileMessage.capsClip : 0)
+            | (pastes && receiveSetting && viewerSendsCopiedFiles(p) ? FileMessage.capsPaste : 0)
             | (showFolders && folders(p) ? FileMessage.capsFolders : 0)
     }
 
