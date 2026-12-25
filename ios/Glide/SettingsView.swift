@@ -8,6 +8,8 @@ struct SettingsView: View {
     @State private var key = ""
     private var device: String { AppModel.shared.words.device }
 
+    private func info(_ key: String) -> String { Bundle.main.object(forInfoDictionaryKey: key) as? String ?? "–" }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -20,7 +22,7 @@ struct SettingsView: View {
                     } header: { Text("Hardware keyboard") } footer: { Text("⌘C then copies on a PC, too. A Mac always gets the keys as they are.") }
                     Section {
                         LabeledContent("Key") { Text(key).font(.caption.monospaced()).textSelection(.enabled) }
-                        LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
+                        LabeledContent("Version", value: "\(info("CFBundleShortVersionString")) (\(info("CFBundleVersion")))")
                         Link("getglide.dev", destination: URL(string: "https://getglide.dev")!)
                         Link("Privacy", destination: URL(string: "https://github.com/sudoBrandino/glide/blob/main/docs/PRIVACY.md")!)
                         Link("Source code", destination: URL(string: "https://github.com/sudoBrandino/glide")!)

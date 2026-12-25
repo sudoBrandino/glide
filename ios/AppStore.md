@@ -54,7 +54,5 @@ the review may have no second computer at hand.
 - **Encryption:** Glide encrypts with published standard algorithms (X25519, ChaCha20-Poly1305, SHA-256
   through CryptoKit). Whoever uploads has to answer Apple's export questions; `ITSAppUsesNonExemptEncryption` is
   therefore not set in Info.plist.
-- **Bundle identifier:** `dev.getglide.ios` is a placeholder until the account exists. Changing it later
-  means a new app.
-- **PRIVACY.md** must mention the app and the computers it can find while they wait to be paired.
+- **Bundle identifier:** `dev.getglide.ios`. After the first upload it can't be changed.
 - **Screenshots** in the sizes Apple asks for; the walk (`UITests`) takes them at full size.

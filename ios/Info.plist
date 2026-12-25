@@ -11,6 +11,7 @@
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<!-- The version comes from the VERSION file, in the build's last step. -->
 	<key>CFBundleShortVersionString</key><string>0.0.0</string>
+	<!-- Xcode Cloud puts its own number here, one higher with each build. 1 = built somewhere else. -->
 	<key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
 	<key>LSRequiresIPhoneOS</key><true/>

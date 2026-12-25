@@ -55,7 +55,14 @@ computers you add, and to nobody else. Its key is in the iPhone's or iPad's Keyc
 device. The saved computers (name, address, key fingerprint) stay in the app; like any app's data they are
 part of the device's own backup. What you copied on the device reaches the other computer only when you tap
 **Paste**, and the app takes what is copied there only when you tap **Copy**. iOS asks once whether Glide may
-find devices in the local network. It needs that to reach a computer there.
+find devices in the local network. It needs that to reach a computer there. While the form for a new computer is
+open, the app also asks that network (Bonjour) for computers that are waiting to be paired. It connects to none of
+them until you choose one.
+
+The app writes no log file and sends no reports. If you got it through Apple's TestFlight, Apple collects crash
+reports, how often you use the app, your device's model and system version, and the feedback you send, and shows them to
+Glide's maintainers, with your name and email address if you were invited by email. See
+[TestFlight & Privacy](https://www.apple.com/legal/privacy/data/en/test-flight/).
 
 ### Tailscale (only if you have it)
 
