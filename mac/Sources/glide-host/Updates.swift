@@ -423,6 +423,10 @@ struct UpdateShownView: View {
 /// view is at most 0 points wide, and its hosting view holds the whole window to that.
 struct UpdateBanner: View {
     @ObservedObject var model: UpdatesModel
+    @StateObject private var place = Place()
+
+    /// The window asks for its height without a width, which is that of one line, whatever has to wrap.
+    private final class Place: ObservableObject { @Published var width: CGFloat? }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -430,7 +434,8 @@ struct UpdateBanner: View {
                 UpdateShownView(shown: b).padding(.horizontal, 20).padding(.vertical, 10).frame(maxWidth: .infinity, alignment: .leading).background(.quaternary.opacity(0.5))
             }
         }
-        .frame(maxWidth: .infinity)
+        .frame(idealWidth: place.width, maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self, of: \.size.width) { [place] in place.width = $0 }
     }
 }
 
