@@ -225,7 +225,8 @@ import Testing
     }
 
     /// A host that lists without end fills no memory, and a large folder doesn't stop the window.
-    @Test func aFolderWithoutEnd() async throws {
+    /// On the main thread, as in the app: a sorted list comes in there, so never while a part of the listing is taken in.
+    @Test @MainActor func aFolderWithoutEnd() async throws {
         let (h, b) = Self.pair()
         h.held = true
         b.reload()
@@ -240,7 +241,9 @@ import Testing
         #expect(!b.entries.isEmpty && b.entries.count <= FileBrowser.sortedHere, "the first ones at once")
         // Sorted anew meanwhile, by what the person clicks.
         b.sort(by: .name, ascending: false)
-        try await FilesGoOnTests.eventually("all of them") { !b.loading }
+        let end = Date() + 60
+        while b.loading, Date() < end { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(!b.loading, "all of them")
         #expect(b.entries.count == FileBrowser.entriesMax && b.cutShort)
         #expect(b.entries.first?.name == "999997" || Int(b.entries[0].name)! > Int(b.entries[1].name)!)
         #expect(shown < 20)
