@@ -1111,7 +1111,7 @@ struct SettingsView: View {
             } header: {
                 Text("File transfer")
             } footer: {
-                note("With “Show files to paired computers”, a paired computer can look through the folders and disks that you can open here, get files and put some there, also without this Mac's screen. You see it in the menu bar each time. That switch counts at once; the others apply from the next connection.")
+                note("With “Show files to paired computers”, a paired computer can look through the folders and disks that you can open here, get files and put some there, even when it isn't showing this Mac's screen. You see it in the menu bar each time. That switch counts at once; the others apply from the next connection.")
             }
             Section {
                 toggle("Let a connected PC lend its security keys (SSH)", m.config.offersSecurityKeys) { m.setSecurityKeys($0) }

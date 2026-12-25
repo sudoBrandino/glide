@@ -69,7 +69,7 @@ pub fn owner(u: Updates) -> Option<&'static str> {
         Updates::Store => Some("The Microsoft Store updates Glide."),
         Updates::Organization => Some("Your organization updates Glide."),
         Updates::Packages => Some("Your package manager updates Glide."),
-        Updates::ByHand => Some("Get new versions at getglide.dev."),
+        Updates::ByHand => Some("New versions are at getglide.dev."),
     }
 }
 

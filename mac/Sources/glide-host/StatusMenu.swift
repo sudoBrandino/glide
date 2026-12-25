@@ -514,7 +514,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             let info = NSMenuItem(title: "Key \(v.fingerprint)", action: nil, keyEquivalent: "")
             info.isEnabled = false
             sub.addItem(info)
-            let rm = NSMenuItem(title: "Remove…", action: #selector(removeViewer(_:)), keyEquivalent: "")
+            let rm = NSMenuItem(title: "Unpair…", action: #selector(removeViewer(_:)), keyEquivalent: "")
             rm.target = self
             rm.representedObject = v.key
             sub.addItem(rm)
@@ -767,9 +767,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         guard let key = sender.representedObject as? String,
               let v = HostStatus.shared.snapshot.pairedViewers.first(where: { $0.key == key }) else { return }
         let a = NSAlert()
-        a.messageText = "Remove “\(v.name)”?"
-        a.informativeText = "This viewer will no longer be able to connect until it is paired again (Pair New Viewer…). If it is connected now, it is disconnected.\n\nKey \(v.fingerprint), paired \(v.paired)"
-        a.addButton(withTitle: "Remove")
+        a.messageText = "Unpair “\(v.name)”?"
+        a.informativeText = "This viewer will no longer be able to connect until it is paired again (Pair New Viewer…). If it is connected now, it is disconnected.\n\nKey \(v.fingerprint), paired \(SettingsModel.pairedDate(v.paired))"
+        a.addButton(withTitle: "Unpair")
         a.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
         guard a.runModal() == .alertFirstButtonReturn else { return }

@@ -9,9 +9,21 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// and by CI's Windows builds. A plain `cargo build` has none.
 pub const COMMIT: Option<&str> = option_env!("GLIDE_BUILD_COMMIT");
 
+/// Built for a release: `GLIDE_BUILD_RELEASE` at build time, set by release.yml for a version's tag.
+const RELEASE: bool = matches!(option_env!("GLIDE_BUILD_RELEASE"), Some(s) if !s.is_empty());
+
 /// "0.2.0" or "0.2.0 (abc1234)".
 pub fn display() -> String {
-    match COMMIT.filter(|c| !c.is_empty()) {
+    with(COMMIT)
+}
+
+/// For the window: a release is its version. Any other build says its commit too.
+pub fn about() -> String {
+    with(COMMIT.filter(|_| !RELEASE))
+}
+
+fn with(commit: Option<&str>) -> String {
+    match commit.filter(|c| !c.is_empty()) {
         Some(c) => format!("{VERSION} ({c})"),
         None => VERSION.to_string(),
     }
@@ -29,6 +41,13 @@ mod tests {
     fn matches_version_file() {
         let file = include_str!("../../VERSION").trim();
         assert_eq!(super::VERSION, file, "windows/Cargo.toml version != VERSION; run tools/version.sh set {file}");
+    }
+
+    #[test]
+    fn a_build_says_its_commit() {
+        assert_eq!(super::with(Some("abc1234")), format!("{} (abc1234)", super::VERSION));
+        assert_eq!(super::with(Some("")), super::VERSION);
+        assert_eq!(super::about(), if super::RELEASE { super::VERSION.into() } else { super::display() });
     }
 
     #[test]

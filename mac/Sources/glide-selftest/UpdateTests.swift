@@ -807,7 +807,7 @@ private func textTests() {
     check([true, false].allSatisfy { l in known(.itself) { $0.memory.look = l }.banner == nil }, "asks once")
     for by in [UpdatedBy.store, .organization, .homebrew, .packages, .byHand] {
         let k = known(by) { $0.newer = list }
-        check(k.banner == nil && k.card.state.buttons.isEmpty && k.card.daily == nil && !k.card.state.text.isEmpty, "stays out of it: \(by)")
+        check(k.banner == nil && k.card.state.buttons.map(\.choice) == (by == .byHand ? [.site] : []) && k.card.daily == nil && !k.card.state.text.isEmpty, "stays out of it: \(by)")
     }
     let new = known(.notFromViewers) { $0.memory.look = true; $0.newer = list }
     check(new.banner?.title == "Glide 1.0.1 is here" && new.banner?.buttons.first?.choice == .install && new.card.notes == ["Several screens."], "a new version")

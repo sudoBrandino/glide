@@ -304,6 +304,15 @@ fn show_menu(hwnd: HWND, st: &MenuState) {
     }
 }
 
+/// Open a web page in the user's browser.
+pub fn open_page(url: &str) {
+    let url = windows::core::HSTRING::from(url);
+    // SAFETY: the address lives for the call.
+    unsafe {
+        ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL);
+    }
+}
+
 /// Open the config file in Notepad (always present; .json may have no association).
 pub fn open_in_editor(path: &std::path::Path) {
     let p: Vec<u16> = format!("\"{}\"", path.display()).encode_utf16().chain(std::iter::once(0)).collect();

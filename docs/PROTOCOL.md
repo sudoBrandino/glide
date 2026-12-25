@@ -195,7 +195,7 @@ Reference bytes: `AuthResult{1}` = `08 01`, `PairConfirm{1}` = `0a 01`, `PairRev
   read the file — but it could also replace the app. An unreadable/corrupt key file is fatal
   (never silently regenerated: that would look like an impersonation to every viewer).
 - **Host pin list:** `host.json` `"pairedViewers": [{"name", "key" (hex), "paired" (ISO 8601)}]`.
-  Menu: *Paired Viewers ▸ name ▸ Remove…*; CLI `glide-host --paired`, `--unpair NAME|KEY`.
+  Menu: *Paired Viewers ▸ name ▸ Unpair…*; CLI `glide-host --paired`, `--unpair NAME|KEY`.
   Removing a viewer ends its session.
 - **Viewer identity:** `identity.dpapi` next to `config.json` (DPAPI `CryptProtectData`, current
   user, extra entropy). Created on first use; an undecryptable file is an error, not replaced.

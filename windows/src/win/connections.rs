@@ -619,7 +619,7 @@ impl Connections {
         if r.active && app_side().is_none() {
             text.push_str("\n\nIt is the current connection: Glide reconnects when you close this window.");
         }
-        self.view.borrow_mut().ask(format!("Forget the pairing with “{}”?", r.name), text, "Unpair", Action::Unpair(id));
+        self.view.borrow_mut().ask(format!("Unpair “{}”?", r.name), text, "Unpair", Action::Unpair(id));
     }
 
     fn unpair(&self, id: String) {

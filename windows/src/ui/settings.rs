@@ -549,12 +549,13 @@ impl Settings {
             card.line();
         }
         if let Some(a) = &h.address {
-            if card.copy("address", "Address", a, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyAddress)) {
+            if card.copy("address", "Address", "", a, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyAddress)) {
                 out.push(Action::CopyAddress);
             }
         }
         if let Some(k) = &h.key {
-            if card.copy("key", "Key", k, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyKey)) {
+            let about = format!("Other computers see this key when they connect to this {pc}.");
+            if card.copy("key", "Key", &about, k, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyKey)) {
                 out.push(Action::CopyKey);
             }
         }
@@ -564,7 +565,7 @@ impl Settings {
             p.title("Files");
             let mut card = Card::new(p);
             let mut on = h.files;
-            if card.switch("show-files", "Show files to paired computers", "They can look through the folders on this computer and copy files both ways, also without its screen.", &mut on, true) {
+            if card.switch("show-files", "Show files to paired computers", "They can look through the folders on this computer and copy files both ways, even when they aren’t showing its screen.", &mut on, true) {
                 out.push(Action::ShowFiles(on));
             }
             for (n, name) in &h.files_open {
@@ -591,18 +592,19 @@ impl Settings {
             card.row(40.0, |ui, r| {
                 let mid = r.top() + 20.0;
                 icons::LAPTOP.draw(ui.painter(), pos2(r.left() + 11.0, mid), 21.0, if c.contrast { c.text } else { c.muted });
-                let b = Button::new("Remove", Kind::Secondary);
+                let b = Button::new("Unpair", Kind::Secondary);
                 let bw = b.width(ui.painter());
                 let room = r.width() - bw - 48.0;
-                let spoken = format!("{}, paired {}, key {}", d.name, d.day, d.fingerprint);
+                let day = crate::dates::day(&d.day);
+                let spoken = format!("{}, paired {day}, key {}", d.name, d.fingerprint);
                 ui.interact(Rect::from_min_size(r.min, vec2(room, 40.0)), id("paired").with(&d.key), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &spoken));
                 w::text_in(ui.painter(), pos2(r.left() + 36.0, mid - 9.0), Align2::LEFT_CENTER, &d.name, Type::Strong, c.text, room);
-                w::text_in(ui.painter(), pos2(r.left() + 36.0, mid + 10.0), Align2::LEFT_CENTER, &format!("Paired {} · Key {}", d.day, d.fingerprint), Type::Caption, c.muted, room);
+                w::text_in(ui.painter(), pos2(r.left() + 36.0, mid + 10.0), Align2::LEFT_CENTER, &format!("Paired {day} · Key {}", d.fingerprint), Type::Caption, c.muted, room);
                 if b.show(ui, id("remove").with(&d.key), Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0))).clicked() {
                     self.ask = Some(Ask {
-                        title: format!("Remove {}?", d.name),
+                        title: format!("Unpair {}?", d.name),
                         text: format!("It can’t control this {pc} any more until it pairs again. If it is connected now, that ends."),
-                        button: "Remove".into(),
+                        button: "Unpair".into(),
                         danger: true,
                         then: Some(Action::Remove(d.key.clone())),
                     });
@@ -774,7 +776,7 @@ impl Settings {
         card.end();
         p.title("About Glide");
         let mut card = Card::new(p);
-        if card.button("licenses", &format!("Glide {}", crate::version::VERSION), "Open source, with the work of others.", "Licenses…", true) {
+        if card.button("licenses", &format!("Glide {}", crate::version::about()), "Free and open source, built with other open-source projects.", "Licenses…", true) {
             out.push(Action::Licenses);
         }
         card.end();
@@ -941,8 +943,10 @@ impl Settings {
         let mut card = Card::new(p);
         let waits = !self.facts.has_host;
         let mut accept = self.draft.values.accept_incoming || waits;
-        let about = if waits { "On until you enter a computer’s address." } else { "For networks that only let the other computer call out. For the computer you used last; others have it under Edit." };
-        if card.switch("accept", "Let the other computer connect to this PC", about, &mut accept, !waits) {
+        let about = if waits { "On until you enter a computer’s address." } else { self.facts.system.reverse_help() };
+        // Every computer has its own, in its form.
+        let name = if waits { "Let the other computer connect to this PC" } else { "Let the computer you used last connect to this PC" };
+        if card.switch("accept", name, about, &mut accept, !waits) {
             self.draft.values.accept_incoming = accept;
         }
         card.line();
@@ -985,14 +989,14 @@ impl Settings {
         save |= card.field("files-limit", "Most files in one transfer", "", &mut self.draft.max_files, &self.typed.max_files, 7, 84.0, wrong(Field::MaxFiles));
         card.end();
 
-        p.title("Keys");
+        p.title("Computers you control");
         let mut card = Card::new(p);
         for r in self.facts.paired_macs.clone() {
             card.row(48.0, |ui, at| {
                 let b = Button::new("Unpair", Kind::Secondary);
                 let bw = b.width(ui.painter());
                 let room = at.width() - bw - 16.0;
-                let day = if r.paired.is_empty() { String::new() } else { format!(" · Paired {}", r.paired) };
+                let day = if r.paired.is_empty() { String::new() } else { format!(" · Paired {}", crate::dates::day(&r.paired)) };
                 let about = format!("{}{day}", r.target);
                 ui.interact(Rect::from_min_size(at.min, vec2(room, 40.0)), id("mac").with(&r.key), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::ListItem, true, format!("{}, {about}", r.name)));
                 w::text_in(ui.painter(), pos2(at.left(), at.top() + 11.0), Align2::LEFT_CENTER, &r.name, Type::Body, c.text, room);
@@ -1001,7 +1005,7 @@ impl Settings {
                     self.ask = Some(Ask {
                         title: format!("Unpair {}?", r.name),
                         text: format!(
-                            "This {pc} stops trusting its key ({}). To connect again, you pair the two again with a code.{}",
+                            "This {pc} forgets its key ({}). To connect again, you pair the two again with a code.{}",
                             r.target,
                             if self.facts.in_use.contains(&r.key) { "\n\nGlide is connected to it now, and offers to restart when you close Settings." } else { "" }
                         ),
@@ -1014,7 +1018,7 @@ impl Settings {
             });
             card.line();
         }
-        if card.copy("viewer-key", &format!("This {pc}’s key"), if self.facts.fingerprint.is_empty() { "Unknown" } else { &self.facts.fingerprint }, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyViewerKey)) {
+        if card.copy("viewer-key", "Key for connecting", &format!("The computers you control see this key when this {pc} connects to them. It isn’t the key under This computer."), if self.facts.fingerprint.is_empty() { "Unknown" } else { &self.facts.fingerprint }, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyViewerKey)) {
             out.push(Action::CopyViewerKey);
         }
         card.end();
@@ -1156,7 +1160,7 @@ impl<'a, 'b> Card<'a, 'b> {
     fn line(&mut self) {
         let c = self.p.colors();
         self.p.y += 14.0;
-        self.p.ui.painter().hline(self.p.x + IN..=self.p.x + self.p.width, self.p.y, Stroke::new(1.0, c.border.gamma_multiply(if c.contrast { 1.0 } else { 0.7 })));
+        self.p.ui.painter().hline(self.p.x + IN..=self.p.x + self.p.width - IN, self.p.y, Stroke::new(1.0, c.border.gamma_multiply(if c.contrast { 1.0 } else { 0.7 })));
         self.p.y += 14.0;
     }
 
@@ -1224,8 +1228,8 @@ impl<'a, 'b> Card<'a, 'b> {
         clicked
     }
 
-    /// Something to copy.
-    fn copy(&mut self, key: &'static str, name: &str, value: &str, copied: bool) -> bool {
+    /// Something to copy, and below it what it is for.
+    fn copy(&mut self, key: &'static str, name: &str, about: &str, value: &str, copied: bool) -> bool {
         let c = self.p.colors();
         let mut clicked = false;
         self.row(30.0, |ui, r| {
@@ -1238,7 +1242,11 @@ impl<'a, 'b> Card<'a, 'b> {
             clicked = w::icon_button(ui, id(key), at, Some(if copied { icons::CHECK } else { icons::COPY }), &label, true, false).clicked();
             let t = w::text_in(ui.painter(), pos2(r.left() + x, mid), Align2::LEFT_CENTER, value, Type::Mono, c.text, r.width() - x - 44.0);
             ui.interact(t, id(key).with("value"), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{name}: {value}")));
-            30.0
+            if about.is_empty() {
+                30.0
+            } else {
+                30.0 + w::paragraph(ui, id(key).with("about"), pos2(r.left(), r.top() + 28.0), about, Type::Caption, c.muted, r.width() - 44.0)
+            }
         });
         clicked
     }

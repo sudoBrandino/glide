@@ -7,6 +7,7 @@ use super::surface::{keyboard_used, motion};
 use super::theme::{Palette, Type, DISPLAY, FAST, H_CONTROL, R_CONTROL, R_SHEET};
 use egui::accesskit::Role;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
+use egui::scroll_area::ScrollBarVisibility;
 use egui::{pos2, vec2, Align2, Area, Color32, Context, CursorIcon, FontFamily, Frame, Galley, Id, Key, Modifiers, Order, Painter, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, WidgetInfo};
 use std::sync::Arc;
 
@@ -454,8 +455,9 @@ pub fn sheet(ctx: &Context, id: Id, width: f32, name: &str, add: impl FnOnce(&mu
     // Its height is known once it has been drawn: the first frame only measures.
     let known: Option<f32> = ctx.data(|d| d.get_temp(id));
     let width = width.min(win.width() - 32.0);
-    let h = known.unwrap_or(200.0).min(win.height() - 24.0);
-    let top = ((win.height() - h) * 0.42).max(12.0).round();
+    let most = win.height() - 16.0;
+    let h = known.unwrap_or(200.0).min(most);
+    let top = ((win.height() - h) * 0.42).max(8.0).round();
     let rect = Rect::from_min_size(pos2(((win.width() - width) / 2.0).round(), top + (1.0 - opened) * 8.0), vec2(width, h));
     let area = Area::new(id).order(Order::Foreground).fixed_pos(win.min).constrain(false).movable(false);
     let layer = area.layer();
@@ -467,26 +469,30 @@ pub fn sheet(ctx: &Context, id: Id, width: f32, name: &str, add: impl FnOnce(&mu
         ui.interact(win, id.with("shade"), Sense::CLICK | Sense::DRAG);
         ui.painter().rect_filled(win, 0.0, Color32::from_black_alpha(if c.dark { 150 } else { 82 }));
         float(ui.painter(), rect, R_SHEET, &c, 1.0);
-        // One that is higher than the window scrolls.
+        // One that is higher than the window scrolls. One that fits never does, also not while its
+        // height changes; the bar ends where the corners begin.
+        let scrolls = known.is_some_and(|k| k > most);
         let mut child = ui.new_child(UiBuilder::new().id_salt("sheet").max_rect(rect));
         child.shrink_clip_rect(rect.expand(1.0));
-        let used = ScrollArea::vertical()
-            .id_salt("sheet")
-            .auto_shrink(false)
+        let mut scroll = ScrollArea::vertical().id_salt("sheet").auto_shrink(false).scroll_bar_rect(rect.shrink2(vec2(2.0, R_SHEET)));
+        if !scrolls {
+            scroll = scroll.vertical_scroll_offset(0.0).scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
+        }
+        let used = scroll
             .show(&mut child, |ui| {
                 let inner = Rect::from_min_size(ui.cursor().min + Vec2::splat(PAD), vec2(width - 2.0 * PAD, win.height()));
                 let used = add(ui, inner) + 2.0 * PAD;
                 ui.allocate_rect(Rect::from_min_size(inner.min - Vec2::splat(PAD), vec2(width, used)), Sense::hover());
                 // What the keyboard moves to comes into view.
                 let now = ctx.memory(|m| m.focused());
-                if now.is_some() && now != ctx.data(|d| d.get_temp::<Option<Id>>(id.with("at"))).flatten() {
+                if scrolls && now.is_some() && now != ctx.data(|d| d.get_temp::<Option<Id>>(id.with("at"))).flatten() {
                     if let Some(r) = now.and_then(|f| ctx.read_response(f)) {
-                        if used > h {
-                            ui.scroll_to_rect(r.rect.expand(20.0), None);
-                        }
+                        ui.scroll_to_rect(r.rect.expand(20.0), None);
                     }
                 }
-                ctx.data_mut(|d| d.insert_temp(id.with("at"), now));
+                if known.is_some() {
+                    ctx.data_mut(|d| d.insert_temp(id.with("at"), now));
+                }
                 used
             })
             .inner;
@@ -600,6 +606,8 @@ pub struct MenuItem<A> {
     pub danger: bool,
     /// Starts a new part of the menu.
     pub apart: bool,
+    /// What it does, below its name.
+    pub about: &'static str,
     pub action: A,
 }
 
@@ -612,13 +620,13 @@ pub enum MenuResult<A> {
 /// A menu at `at` (its upper left corner, or its right one if it wouldn't fit). Arrow keys, Enter,
 /// Escape and the items' first letters work. Call it every frame until it isn't `Open`.
 pub fn menu<A: Clone>(ctx: &Context, id: Id, at: Rect, items: &[MenuItem<A>]) -> MenuResult<A> {
-    const ROW: f32 = 34.0;
+    let row = |i: &MenuItem<A>| if i.about.is_empty() { 34.0 } else { 50.0 };
     let c = Palette::of(ctx);
     let win = ctx.content_rect().shrink(8.0);
     let probe = ctx.layer_painter(egui::LayerId::new(Order::Foreground, id));
     let text_w = |s: &str, t| line(&probe, s, t, c.text, f32::INFINITY).size().x;
-    let w = items.iter().map(|i| 62.0 + text_w(i.label, Type::Body) + if i.keys.is_empty() { 0.0 } else { 28.0 + text_w(i.keys, Type::Caption) }).fold(172.0, f32::max).ceil();
-    let h = 12.0 + items.iter().map(|i| ROW + if i.apart { 9.0 } else { 0.0 }).sum::<f32>();
+    let w = items.iter().map(|i| (62.0 + text_w(i.label, Type::Body) + if i.keys.is_empty() { 0.0 } else { 28.0 + text_w(i.keys, Type::Caption) }).max(62.0 + text_w(i.about, Type::Caption))).fold(172.0, f32::max).ceil();
+    let h = 12.0 + items.iter().map(|i| row(i) + if i.apart { 9.0 } else { 0.0 }).sum::<f32>();
     let mut p = pos2(at.right() - w, at.bottom() + 4.0);
     if at.width() < 4.0 {
         p.x = at.left();
@@ -682,10 +690,13 @@ pub fn menu<A: Clone>(ctx: &Context, id: Id, at: Rect, items: &[MenuItem<A>]) ->
                 ui.painter().hline(rect.left() + 1.0..=rect.right() - 1.0, y + 4.0, Stroke::new(1.0, c.border));
                 y += 9.0;
             }
-            let r = Rect::from_min_size(pos2(rect.left() + 6.0, y), vec2(w - 12.0, ROW));
-            y += ROW;
+            let r = Rect::from_min_size(pos2(rect.left() + 6.0, y), vec2(w - 12.0, row(item)));
+            y += r.height();
             let resp = ui.interact(r, id.with(i), Sense::click());
             resp.widget_info(|| WidgetInfo::labeled(Role::MenuItem, true, item.label));
+            if !item.about.is_empty() {
+                ctx.accesskit_node_builder(id.with(i), |n| n.set_description(item.about));
+            }
             if resp.hovered() && ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
                 at_item = i as i32;
             }
@@ -698,9 +709,11 @@ pub fn menu<A: Clone>(ctx: &Context, id: Id, at: Rect, items: &[MenuItem<A>]) ->
             if here {
                 ui.painter().rect_filled(r, 6.0, if c.contrast { c.accent } else if danger { c.danger.gamma_multiply(0.14) } else { c.elevated });
             }
-            item.icon.draw(ui.painter(), pos2(r.left() + 18.0, r.center().y), 16.0, if here || danger { ink } else { c.muted });
-            text(ui.painter(), pos2(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, item.label, Type::Body, ink);
-            text(ui.painter(), pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, item.keys, Type::Caption, if here && c.contrast { c.on_accent } else { c.faint });
+            let mid = r.top() + 17.0;
+            item.icon.draw(ui.painter(), pos2(r.left() + 18.0, mid), 16.0, if here || danger { ink } else { c.muted });
+            text(ui.painter(), pos2(r.left() + 36.0, mid), Align2::LEFT_CENTER, item.label, Type::Body, ink);
+            text(ui.painter(), pos2(r.left() + 36.0, mid + 17.0), Align2::LEFT_CENTER, item.about, Type::Caption, if here && c.contrast { c.on_accent } else { c.muted });
+            text(ui.painter(), pos2(r.right() - 10.0, mid), Align2::RIGHT_CENTER, item.keys, Type::Caption, if here && c.contrast { c.on_accent } else { c.faint });
             if resp.clicked() {
                 result = MenuResult::Chosen(item.action.clone());
             }
@@ -746,7 +759,7 @@ fn field_menu(ui: &mut Ui, e: &Response, value: &str, range: Option<egui::text::
         return;
     }
     let range = ctx.data(|d| d.get_temp::<Option<egui::text::CCursorRange>>(me.with("range"))).flatten();
-    let item = |icon, label, keys, action| MenuItem { icon, label, keys, danger: false, apart: false, action };
+    let item = |icon, label, keys, action| MenuItem { icon, label, keys, danger: false, apart: false, about: "", action };
     let mut items = Vec::new();
     if range.is_some_and(|r| !r.is_empty()) {
         items.push(item(icons::CUT, "Cut", "Ctrl+X", Edit::Cut));

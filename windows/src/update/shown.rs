@@ -4,6 +4,7 @@
 use super::flow::Doing;
 use super::list::List;
 use super::memory::Memory;
+use super::swap::OldOne;
 use super::words;
 use crate::protocol::{UpdateStep, Updates};
 
@@ -24,6 +25,8 @@ pub enum Do {
     Later,
     /// Settings has the whole list.
     Whatsnew,
+    /// Open Glide’s page.
+    Site,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -62,12 +65,19 @@ pub struct Known<'a> {
     /// Waiting only for windows to other computers.
     pub windows: bool,
     pub later: bool,
-    /// "14:05", or "15 January, 14:05".
+    /// "14:05", or "11/6/2026, 14:05".
     pub clock: &'a dyn Fn(u64) -> String,
 }
 
 pub const DAILY: &str = "Glide asks GitHub, which sees your IP address, as with any download. It sends nothing about you or this computer.";
 pub const FROM_VIEWERS: &str = "They only start it: this computer gets the new version itself and checks that it comes from the Glide project.";
+
+/// The way to Glide’s page.
+pub const SITE: &str = "https://getglide.dev";
+
+fn site() -> (Do, String) {
+    (Do::Site, "Open website".into())
+}
 
 fn ours(who: Updates) -> bool {
     matches!(who, Updates::Itself | Updates::NotFromViewers)
@@ -98,9 +108,9 @@ fn failure(k: &Known) -> Option<Shown> {
 }
 
 pub fn card(k: &Known) -> Card {
-    let title = format!("Glide {}", k.running);
     if !ours(k.who) {
-        return Card { state: Shown { title, text: words::owner(k.who).unwrap_or_default().into(), ..Default::default() }, ..Default::default() };
+        let buttons = if k.who == Updates::ByHand { vec![site()] } else { vec![] };
+        return Card { state: Shown { title: words::owner(k.who).unwrap_or_default().into(), buttons, ..Default::default() }, ..Default::default() };
     }
     let look = vec![(Do::Look, "Look now".to_string())];
     let state = working(k).or_else(|| failure(k).map(|f| Shown { close: None, buttons: if k.newer.is_some() { f.buttons } else { look.clone() }, ..f })).unwrap_or_else(|| match k.newer {
@@ -109,9 +119,9 @@ pub fn card(k: &Known) -> Card {
         }
         Some(l) => Shown { title: format!("Glide {} is here", l.version), text: format!("You have {}.", k.running), buttons: vec![(Do::Install, "Update".into())], ..Default::default() },
         None => {
-            let text = match k.memory.looked {
-                0 => String::new(),
-                at => format!("Up to date. Last looked: {}.", (k.clock)(at)),
+            let (title, text) = match k.memory.looked {
+                0 => ("Glide hasn’t looked for a new version yet".into(), String::new()),
+                at => ("Glide is up to date".into(), format!("Last looked: {}.", (k.clock)(at))),
             };
             Shown { title, text, buttons: look, ..Default::default() }
         }
@@ -123,7 +133,8 @@ pub fn card(k: &Known) -> Card {
 pub fn banner(k: &Known) -> Option<Shown> {
     let news = k.memory.news.as_ref().map(|n| {
         let (title, text) = words::news(n, &(k.clock)(n.at));
-        Shown { title, text, problem: n.why.is_some(), close: Some(Do::Dismiss), ..Default::default() }
+        let buttons = if n.why.is_some() && n.old == OldOne::Gone { vec![site()] } else { vec![] };
+        Shown { title, text, problem: n.why.is_some(), buttons, close: Some(Do::Dismiss), ..Default::default() }
     });
     // Looking is no news here, and nothing found neither: Settings says so.
     let working = working(k).filter(|_| k.doing.step != Some(UpdateStep::Looking));
@@ -184,6 +195,7 @@ pub mod tests {
         add("failed", Updates::Itself, failed, yes.clone(), Some(new));
         add("updated", Updates::Itself, Doing::default(), Memory { news: Some(news), ..yes }, None);
         add("store", Updates::Store, Doing::default(), Memory::default(), None);
+        add("by-hand", Updates::ByHand, Doing::default(), Memory::default(), None);
         all
     }
 
@@ -202,8 +214,29 @@ pub mod tests {
             with(who, Doing::default(), Memory::default(), Some(list()), |k| {
                 assert_eq!(banner(k), None);
                 let c = card(k);
-                assert!(c.state.buttons.is_empty() && c.daily.is_none() && !c.state.text.is_empty(), "{who:?}");
+                assert!(c.daily.is_none() && !c.state.title.is_empty(), "{who:?}");
+                assert_eq!(c.state.buttons.iter().map(|b| b.0).collect::<Vec<_>>(), if who == Updates::ByHand { vec![Do::Site] } else { vec![] });
             });
+        }
+    }
+
+    /// Its version is under About Glide, once.
+    #[test]
+    fn up_to_date() {
+        for (looked, says) in [(0, "hasn’t looked"), (5, "up to date")] {
+            with(Updates::Itself, Doing::default(), Memory { looked, ..Default::default() }, None, |k| {
+                let s = card(k).state;
+                assert!(s.title.contains(says) && !s.title.contains(k.running), "{}", s.title);
+                assert_eq!(s.text.contains("14:05"), looked > 0);
+            });
+        }
+    }
+
+    #[test]
+    fn the_old_version_is_gone() {
+        for (old, buttons) in [(OldOne::Gone, vec![site()]), (OldOne::Back, vec![])] {
+            let news = News { version: "1.0.1".into(), why: Some("it stopped".into()), old, at: 5, ..Default::default() };
+            with(Updates::Itself, Doing::default(), Memory { news: Some(news), ..Default::default() }, None, |k| assert_eq!(banner(k).unwrap().buttons, buttons));
         }
     }
 

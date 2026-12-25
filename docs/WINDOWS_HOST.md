@@ -26,7 +26,7 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 4. For a new pairing, click **Pair a computer** on the PC (This computer, or **Pair a new
    device…** in the tray menu), then **Connect** on the Mac within the countdown. Confirm only
    if both screens show the same six digits. Paired computers are listed on the same page, with
-   **Remove**.
+   **Unpair**.
 
 The firewall check looks at enabled inbound rules for `Glide.exe` and its port (TCP 7421, and
 7420 too when one of your saved computers uses reverse connect). Repair can disable a local TCP

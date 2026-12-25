@@ -28,6 +28,14 @@ pub enum System {
 }
 
 impl System {
+    /// Why a computer would connect to this one instead, wherever that is offered.
+    pub fn reverse_help(self) -> &'static str {
+        match self {
+            System::Windows => "Only needed when this PC can’t reach the other computer, but the other computer can reach this PC.",
+            System::Linux => "Only needed when this computer can’t reach the other one, but the other one can reach this computer.",
+        }
+    }
+
     /// "This …".
     pub fn computer(self) -> &'static str {
         match self {

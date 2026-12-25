@@ -150,7 +150,7 @@ pub fn anywhere(f: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), Strin
 /// Ok = the computer with this key is certainly not in the list any more.
 fn unpair(file: PathBuf, key: &str) -> Result<(), String> {
     let name = paired(&file).ok().and_then(|l| l.into_iter().find(|p| p.key == key)).map_or("The computer".into(), |p| p.name);
-    TrustStore::new(Some(file), Default::default()).remove(key).map(|_| ()).map_err(|e| format!("{name} couldn’t be removed, and can still control this computer. {e}"))
+    TrustStore::new(Some(file), Default::default()).remove(key).map(|_| ()).map_err(|e| format!("{name} couldn’t be unpaired, and can still control this computer. {e}"))
 }
 
 /// A few words, and more to read below them.

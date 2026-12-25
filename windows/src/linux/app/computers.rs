@@ -156,7 +156,7 @@ impl Page {
             }
             Action::AskUnpair(id) => {
                 if let Some(r) = self.view.row(&id).filter(|r| r.paired).cloned() {
-                    self.view.ask(format!("Forget the pairing with “{}”?", r.name), "Glide forgets its key, for every address it was reached at. The next time it connects to it, you pair the two again with a code.".into(), "Unpair", Action::Unpair(id));
+                    self.view.ask(format!("Unpair “{}”?", r.name), "Glide forgets its key, for every address it was reached at. The next time it connects to it, you pair the two again with a code.".into(), "Unpair", Action::Unpair(id));
                 }
             }
             Action::Unpair(id) => {
