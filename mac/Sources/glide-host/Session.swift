@@ -1047,13 +1047,13 @@ final class Session: @unchecked Sendable {
 
     /// `viewW`: clamped to `ViewSizeLimits`, 0 = unknown.
     private func startStreaming(caps: CodecCaps, mode: StreamMode, maxFps: UInt8, viewW: Int) {
-        let codec: Codec = caps.contains(.hevc420) || caps.intersection(.codecMask).isEmpty ? .hevc : .h264
-        supportsSharp = caps.contains(.hevc444)
+        let video = MacVideo.choose(caps: caps, encodes: MacVideo.encodes)
+        supportsSharp = video.sharp
         let m: StreamMode = supportsSharp ? mode : .fast
         let fps = maxFps > 0 ? min(Int(maxFps), settings.fps) : settings.fps
         // Never send more pixels than the viewer can show 1:1 (e.g. a 5K HiDPI desktop to a 4K monitor).
         let viewerW = lastViewSize?.0 ?? (viewW > 0 ? viewW : settings.maxWidth)
-        let p = VideoPipeline(options: .init(displayID: ActiveDisplay.current(), mode: m, codec: codec, fps: fps, bitrateKbps: settings.bitrateKbps, maxWidth: min(settings.maxWidth, viewerW)))
+        let p = VideoPipeline(options: .init(displayID: ActiveDisplay.current(), mode: m, codec: video.codec, fps: fps, bitrateKbps: settings.bitrateKbps, maxWidth: min(settings.maxWidth, viewerW)))
         pipeline = p
         let maxInFlight = settings.maxInFlightBytes
         videoLock.withLock { videoQueue = VideoSendQueue(maxChannelBytes: maxInFlight) }

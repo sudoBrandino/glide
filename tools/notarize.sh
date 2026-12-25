@@ -71,7 +71,8 @@ for f in "$@"; do
       xcrun stapler validate "${apps[0]}"
       spctl --assess --type execute -vv "${apps[0]}"
       rm -f "$f"
-      ditto -c -k --sequesterRsrc --keepParent "${apps[0]}" "$f"
+      # Packed as tools/release.sh does it; the ticket is a file in the app.
+      ditto -c -k --norsrc --noextattr --keepParent "${apps[0]}" "$f"
       echo "stapled $(basename "${apps[0]}") in $f"
       ;;
     *.dmg|*.pkg)

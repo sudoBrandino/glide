@@ -223,6 +223,9 @@ private func viewerMessageTests() throws {
     if case let .hello(_, caps, _, _, mode, _, _) = ViewerHello.message(viewW: 1, viewH: 1, maxFps: 60, name: "x", clipboard: false, files: false, udp: false, sharp: true) {
         check(caps.contains(.hevc444) && mode == .hybrid, "viewer ClientHello: hybrid mode only with a 4:4:4 decoder")
     }
+    if case let .hello(_, caps, _, _, mode, _, _) = ViewerHello.message(viewW: 1, viewH: 1, maxFps: 60, name: "x", clipboard: false, files: false, udp: false, hevc: false, sharp: true) {
+        check(caps.intersection(.codecMask) == .h264 && mode == .fast, "viewer ClientHello: a Mac without HEVC asks for H.264, and for no full color")
+    }
     if case let .hello(_, _, w, h, _, fps, _) = ViewerHello.message(viewW: 99_999, viewH: -1, maxFps: 500, name: "x", clipboard: false, files: false, udp: true) {
         check(w == UInt16.max && h == 0 && fps == 255, "viewer ClientHello clamps")
     }
@@ -510,6 +513,14 @@ private func viewerAnnexBTests() {
           && AnnexB.nalRanges(Data()).isEmpty, "annex-b: empty NALs skipped, short input")
     // A slice with a nonzero startIndex: ranges are relative to the slice.
     let padded = Data([9, 9, 9] + au)
+    // The first bytes of windows/assets/hevc_rext_444_8.h265 and hevc_main_420_8.h265.
+    let vps: [UInt8] = [0, 0, 0, 1, 0x40, 1, 0x0C, 1]
+    let full: [UInt8] = [0, 0, 0, 1, 0x42, 1, 1, 4, 8, 0, 0, 3]
+    let main: [UInt8] = [0, 0, 0, 1, 0x42, 1, 1, 1, 0x60, 0, 0, 3]
+    let before: [UInt8] = [9]
+    let sliced: Data = Data(before + vps + main).dropFirst()
+    let profiles: [UInt8?] = [AnnexB.hevcProfile(Data(vps + full)), AnnexB.hevcProfile(sliced), AnnexB.hevcProfile(Data(vps))]
+    check(profiles == [4, 1, nil], "annex-b: the profile tells HEVC 4:4:4 from 4:2:0")
     check(AnnexB.nalRanges(padded.dropFirst(3)) == AnnexB.nalRanges(Data(au)), "annex-b: Data slice scanned from its start")
     var rng = SystemRandomNumberGenerator()
     var same = true
