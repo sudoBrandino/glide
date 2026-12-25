@@ -87,7 +87,7 @@ public struct SecureScreensText: Equatable, Sendable {
         switch m {
         case .reconnecting: return "Glide is connecting again. Until then this Mac sends nothing that you type."
         case .notOffered: return "Glide on \(pc) doesn't offer it any more. If someone turned it off on purpose, \(howToForget)."
-        case .versions: return "Glide on this Mac and on \(pc) don't fit together. Update both."
+        case .versions: return versions(pc)
         case .otherKey: return "The protected part of Glide on \(pc) isn't the one that you set up. This happens after Glide was installed again there. If you don't know of that, be careful. To set it up again, \(howToForget)."
         case .unknownHere: return "\(pc) doesn't know this Mac any more. Set it up again."
         case .refused: return "\(pc) refused it."
@@ -134,11 +134,16 @@ public struct SecureScreensText: Equatable, Sendable {
         }
     }
 
+    /// Only the installer replaces the protected part. An update from within Glide doesn't.
+    private static func versions(_ pc: String) -> String {
+        "Glide on this Mac and on \(pc) don't fit together. Update this Mac, and install the newest .msi from getglide.dev on \(pc)."
+    }
+
     static func failed(_ end: SecureLink.End, _ pc: String) -> String {
         switch end {
         case .dropped: return "The connection was lost or it took too long. Start again."
         case .broken: return "\(pc) sent something that doesn't belong there. Start again."
-        case .versions: return "Glide on this Mac and on \(pc) don't fit together. Update both."
+        case .versions: return versions(pc)
         case .otherKey: return "The protected part of Glide on \(pc) isn't the one that you set up before. If you know why, \(howToForget). Then set it up again."
         case .windowClosed, .refused(2): return "On \(pc), open Glide's window for this first: This Computer, then the button for administrator prompts."
         case .refused(3): return "The code was wrong, or it was turned down at \(pc). Start again."

@@ -47,7 +47,7 @@ mod probe {
     use glide::secure::win::settings;
     use glide::secure::win::start::past_the_clock;
     use glide::secure::win::{no_reports, BROKER_SID, PIPE_A, PIPE_C, PIPE_CLIENT, SYSTEM_SID};
-    use glide::secure::wire::{Access as May, Input, ToBroker, ToViewer, MOD_SHIFT};
+    use glide::secure::wire::{Access as May, Button, Input, ToBroker, ToViewer, MOD_SHIFT};
     use glide::secure::SECURE;
     use std::io::Write;
     use std::sync::mpsc::{channel, Receiver};
@@ -98,7 +98,8 @@ mod probe {
             ["list", file] => say(format!("{:?}", List::decode(&std::fs::read(file).unwrap()))),
             ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap(), None, false),
             // Writes the pictures to FOLDER, asks for the sign-in field when a file `ask` is there, and types what is
-            // in a file `type`, where ^ is Ctrl+Alt+Del. `type-wrong`: for a window that isn't there. While there is a file
+            // in a file `type`, where ^ is Ctrl+Alt+Del, _ is Space, and <X,Y> a click there, in 65535ths of the screen.
+            // `type-wrong`: for a window that isn't there. While there is a file
             // `wait`, it doesn't connect. After typing, it removes the one in FOLDER\next: another viewer comes right then.
             ["viewer", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder), false),
             // A viewer that asks to be allowed. It says its code, and waits for a file `yes` or `no`: what the person says there.
@@ -413,9 +414,20 @@ mod probe {
                     continue; // still being written
                 }
                 // This one is no key.
-                for c in text.chars().filter(|c| *c != '\0') {
-                    let (usage, modifiers) = usage(c);
-                    let input = if c == '^' { Input::SecureAttention } else { Input::KeyPress { usage, modifiers } };
+                let mut chars = text.chars().filter(|c| *c != '\0');
+                while let Some(c) = chars.next() {
+                    let input = match c {
+                        '^' => Input::SecureAttention,
+                        '<' => {
+                            let place: String = chars.by_ref().take_while(|c| *c != '>').collect();
+                            let (x, y) = place.split_once(',').unwrap();
+                            Input::Click { x: x.parse().unwrap(), y: y.parse().unwrap(), button: Button::Left }
+                        }
+                        _ => {
+                            let (usage, modifiers) = usage(c);
+                            Input::KeyPress { usage, modifiers }
+                        }
+                    };
                     send(&sealer.seal(&ToBroker::Input { challenge, prompt: open ^ other, input }.encode()));
                     std::thread::sleep(Duration::from_millis(30));
                 }
@@ -637,7 +649,7 @@ mod probe {
             '0' => (0x62, 0),
             '\n' => (0x28, 0),
             '\t' => (0x2B, 0),
-            '^' => (0, 0), // not a key: see above
+            '_' => (0x2C, 0),
             _ => panic!("no key for {c:?}"),
         }
     }

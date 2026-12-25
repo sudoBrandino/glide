@@ -105,7 +105,8 @@ impl Broker for Here {
         match ask(&Ask::Carry) {
             Ok((t, Answer::Carrying)) => Ok(Arc::new(t)),
             Ok((_, Answer::Closed(why))) => Err(why),
-            Ok((_, Answer::Refused)) => Err(End::Versions),
+            Ok((_, Answer::OtherVersion(_))) => Err(End::Versions),
+            Ok((_, Answer::Refused)) => Err(End::Unavailable),
             Ok(_) => Err(End::Protocol),
             Err(_) => Err(End::Unavailable),
         }

@@ -4,7 +4,7 @@
 use super::window::{ALLOWED, BROKER_RUNS, BUSY, NOT_ALLOWED, SERVICE_RUNS};
 use super::{agent, files, scm, wts, Result, BROKER, SERVICE};
 use crate::secure::broker::Key;
-use crate::secure::pipe_a::{Answer, Ask};
+use crate::secure::pipe_a::{Answer, Ask, VERSION};
 use crate::secure::settings::{End, State};
 use std::path::PathBuf;
 
@@ -19,6 +19,7 @@ pub fn state() -> Result<State> {
     // First this: during the first set-up they run, but aren't on yet.
     match ask(&Ask::Status) {
         Ok(Answer::List { window, viewers }) => Ok(State::On { set_up: window, viewers }),
+        Ok(Answer::OtherVersion(v)) => Ok(State::OtherVersion { older: v < VERSION }),
         // It can't read the list.
         Ok(a) => Err(format!("the broker answers {a:?}")),
         Err(e) => if scm::are_off()? { Ok(State::Off) } else { Err(e) },

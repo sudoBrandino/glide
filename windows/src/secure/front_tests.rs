@@ -314,6 +314,20 @@ fn a_list_that_cannot_be_read_is_not_an_empty_one() {
     assert_eq!((pc.heard(1), pc.heard(2)), (vec![Answer::Refused], vec![Answer::List { window: false, viewers: vec![] }]));
 }
 
+/// An update from within Glide replaces only the ordinary Glide.
+#[test]
+fn a_glide_of_another_version_hears_which_one_the_broker_has() {
+    let mut pc = Pc::new();
+    pc.did(|f, now| f.list(List::default(), now));
+    for (pipe, mut first) in [(1, Ask::Status.encode()), (2, Ask::Carry.encode()), (3, Ask::RemoveAll.encode())] {
+        first[5..7].copy_from_slice(&(VERSION + 1).to_le_bytes());
+        assert!(pc.f.connected(pipe, 0, 1, KIM, pc.now));
+        pc.did(|f, now| f.bytes(pipe, &first, now));
+        assert_eq!(pc.heard(pipe), [Answer::OtherVersion(VERSION)]);
+    }
+    assert_eq!(pc.closed, [1, 2, 3]);
+}
+
 #[test]
 fn only_what_fits_the_connection_is_taken() {
     let bad = || vec![Answer::Closed(End::Protocol)];
