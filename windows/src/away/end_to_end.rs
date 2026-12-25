@@ -87,7 +87,34 @@ fn host(link: &Link, viewers: &[&Identity]) -> Host {
     };
     let agent = Agent::start(Arc::new(id.clone()), hooks).unwrap();
     until("the host waits", || agent.reach() == Reach::Ready);
+    known_at(link, viewers[0], &id.public());
     Host { id, agent, paired, sessions, link: at }
+}
+
+/// Returns when the server has heard that this host waits: a moment after the host has said so. Until then a
+/// call finds nobody. Rings without a call in it, which the host turns down.
+fn known_at(link: &Link, viewer: &Identity, host: &[u8; 32]) {
+    struct Ends(Mutex<mpsc::Sender<Option<End>>>);
+    impl OnCall for Ends {
+        fn answer(&self, _: &[u8]) {}
+        fn data(&self, _: &[u8]) {}
+        fn end(&self, why: Option<End>) {
+            let _ = self.0.lock().unwrap().send(why);
+        }
+    }
+    let line = Line::open(link, None).unwrap();
+    let at = Pair::viewer(viewer, host).unwrap().box_at(&link.origin());
+    // Few enough for the server's limit on rings.
+    for n in 0..9 {
+        let (tx, ends) = mpsc::channel();
+        line.ring(&at, &[0; 60], Arc::new(Ends(Mutex::new(tx))));
+        match ends.recv_timeout(SOON).unwrap() {
+            Some(End::Nobody) => thread::sleep(Duration::from_millis(20 << n)),
+            Some(End::Left) => return line.close(),
+            why => panic!("{why:?}"),
+        }
+    }
+    panic!("the server doesn't know the host");
 }
 
 impl Drop for Host {
@@ -274,5 +301,6 @@ fn the_server_comes_and_goes() {
     *h.link.lock().unwrap() = Some(again.link.clone());
     h.agent.look();
     until("the host waits at another", || h.agent.reach() == Reach::Ready);
+    known_at(&again.link, &viewer, &h.id.public());
     assert!(call(&again.link, &viewer, &h.id.public(), &go()).is_ok());
 }
