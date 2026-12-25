@@ -504,19 +504,23 @@ class Tests:
 
     def test_no_sound_while_locked(self):
         wav, tone = f"{self.d.dir}/sound.wav", self.tone()
-        p, out = self.connected("", 9, "--wav", wav)
+        p, out = self.connected("", 14, "--wav", wav)
+        begin = time.time()
         time.sleep(3)
         self.d.lock(True)
+        locked = time.time()
         time.sleep(3)
+        locked = time.time() - locked
         self.d.lock(False)
         p.wait(20)
+        most = 2 * (time.time() - begin - locked) + 2
         self.end(tone)
         with wave.open(wav, "rb") as w:
             per, pcm = w.getframerate() * w.getnchannels() * 2 // 2, w.readframes(w.getnframes())
         loud = [max(map(abs, struct.unpack(f"<{per // 2}h", pcm[i:i + per]))) > 1000 for i in range(0, len(pcm) - per, per)]
         assert len(loud) > 8 and loud[2] and loud[-1], f"no sound in the session: {loud}"
-        # Whether silence is sent or nothing: 3 s of 9 aren't there.
-        assert loud.count(True) <= 14, f"sound while locked: {loud}"
+        # Whether silence is sent or nothing: those 3 s aren't there.
+        assert loud.count(True) <= most, f"sound while locked: {loud}, not over {most}"
 
     def test_picture_and_input(self):
         p, out = self.connected("key:0xE3 wait:2 key:0xE3 wait:1", 4)
