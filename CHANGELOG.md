@@ -2,8 +2,9 @@
 
 All notable changes to Glide are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Glide uses
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version is 0.x, a minor
-release may change the wire protocol or the config files; such changes are called out here.
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, a minor release
+could change the wire protocol or the config files. From 1.0 on, only a new major version may do that in a way that older
+versions can't work with.
 
 Each release lists the wire protocol version it speaks (`docs/PROTOCOL.md`). The host and the
 viewer must speak the same protocol version.
@@ -16,443 +17,283 @@ Write for testers and users: say what changed for them, not how.
 
 ## [Unreleased]
 
-## [1.0.0-rc.4] - 2026-12-27
+## [1.0.0] - YYYY-MM-DD
 
-The fourth test version of 1.0.0, not for everyday use. It has everything listed under 1.0.0-rc.1 to rc.3, and this.
+Sit at one computer, use any other. Glide 1.0 connects Macs, Windows PCs and Linux PCs in every direction. Computers in
+the same network find each other when you pair them, a PC no longer needs a graphics card, and files, formatted text,
+sound and every display come along. From elsewhere it works with Tailscale, or with a small server of your own. Glide
+doesn't run a public one.
 
-### Fixed
+Much of this is new. [What works today](https://github.com/sudoBrandino/glide#what-works-today) says what hasn't been
+tried on real computers yet. Linux is still a preview. Administrator prompts and sign-in screens of a Windows PC still
+need somebody there.
 
-- Windows: after an installation or an update with `install.ps1`, Glide could run without a window that you could see, and opening it again didn't help. Now its window comes, whatever starts Glide.
-- Mac: when Glide quits while this Mac's screen is hidden, the other computer always hears that the hidden screen has ended.
-- Windows: `install.ps1` no longer asks whether to open Glide when its window is open already, and it says plainly when only old firewall rules are left to remove.
+**Before you update**
 
-## [1.0.0-rc.3] - 2026-12-27
+- **Mac: update from 0.9 when you're at that Mac.** 1.0 is signed with another certificate, now one from Apple, so macOS asks
+  for both permissions once more. Until somebody allows them there, nobody can see or control this Mac. `install.sh` says
+  so first, and asks when you run it over SSH or from another computer. If Glide is already in those two lists, remove it
+  there and allow it again.
+<!-- BEFORE THE TAG, only if it was seen: "Later updates keep both permissions." at the end of the entry above -->
+- **Mac, replacing the app by hand: open Glide once before you restart.** macOS doesn't start the new app at login until it
+  has run once. With the `.dmg`, macOS may say once, right after the new Glide opens, that Glide quit unexpectedly. That's
+  Glide renewing its login entry: click **Ignore**, Glide is running.
+- **Linux:** a Glide that is running goes on with the old version until you sign out and in again. After this update it
+  starts again by itself.
+- Most of what is new needs Glide 1.0 on both computers. Older versions still connect: protocol version 2 is unchanged.
+- 0.9.8 was not published. Its changes are part of this version.
 
-The third test version of 1.0.0, not for everyday use. It has everything listed under 1.0.0-rc.1 and rc.2, and this.
+### In short
 
-### Changed
-
-- Windows and Linux: a calmer window. Gray surfaces instead of blue ones, one blue button at a time in a blue that white words are easy to read on, a dot instead of a picture for each computer, and "Connect" as a plain word until the pointer or the selection is on it. What is chosen in Settings is raised instead of outlined, "Advanced" has sliders as its icon, and "This computer" and whether it can be controlled are one entry.
-- Mac: the `.dmg` opens as a small window that says what to do, with Glide on the left and Applications on the right.
-- Mac: Glide opened straight from the `.dmg` first offers to move itself to Applications, before its first window. It can
-  only be controlled from there, so macOS asks for the permissions once and for the right copy.
-- Mac: the steps that Glide shows beside System Settings have a button, **Open the Right Page**. If you took longer over
-  macOS's question whether to quit Glide, System Settings could stay on the page for the screen. Glide now also opens the
-  page for the mouse and keyboard by itself as soon as you have answered.
-
-### Fixed
-
-- Linux with Hyprland: when a hidden screen ended and the computer was locked, its desktop could be seen for a moment before the lock screen was there. Now the screens stay black until it is.
-- Windows and Linux: computers that you add, rename, star or delete while a window to another computer is open stay that way. That window could write its older list back, and a new computer was gone.
-- Windows and Linux: a computer that you unpair while a window to it is open stays unpaired. The window could pair it again when it noted something about it.
-- Windows and Linux: with two windows open, "last used" is right for both computers.
-- Windows and Linux: touch and pen on a second display follow the same rules as on the first. While the other computer shows a screen that takes no input, they are held back, and a finger or pen that is still down afterwards starts anew.
-- Windows: a full-screen window that comes to a monitor with another scale fills that monitor. It became too small or too large.
-- Linux: a picture that is larger than any display no longer ends the session.
-- Windows and Linux hosts: a pen is always lifted at the end, also when the system refuses to lift a finger.
-- Windows and Linux hosts: a window for files stays connected on a very slow line while something still arrives.
-- Windows and Linux hosts: links in the file window that lead to what it doesn't show all look the same.
-- `install.ps1` understands an IPv6 address without a port and checks whether the Mac answers there.
-- Windows and Linux: after a lost connection, a file transfer with a very long list no longer holds up the window or other transfers while it goes on. The list is hashed once instead of for every question about it.
-- Windows and Linux: what waits to be handled of file transfers, pastes and game controllers has a limit, so a slow disk or a slow line doesn't make Glide use more and more memory. Large transfers of many small files work as before.
-- Windows and Linux: if a list of copied files is replaced by another one with the same number, pasting starts anew. A program that still pastes from the old list never gets files of the new one under the old names.
-- Mac: files that are being copied without a session count as "Glide is in use". That goes for a window with another
-  computer's files as well as for a computer that copies files from or to this Mac. Installing or removing Glide asks
-  first instead of cutting them off (unattended it stops, or leaves the running Glide alone), the switch **Allow this
-  computer to be controlled** asks before it turns off, and the Glide that starts at login waits until they are copied.
-  A window that is only open is never in the way.
-- Linux: after Glide locked a desktop with hyprlock or swaylock, because the other computer asked for it or because a hidden screen ended, the right password was refused at that computer. Now it unlocks.
-- Linux: if PipeWire stopped during a session and didn't come back, nobody could connect any more after that session ended, until Glide was started again.
-- Linux: on desktops that ask before another computer may see the screen, the answer is heard also if the desktop's portal only started, or started again, after Glide began to listen.
-- Omarchy: Glide notices that Omarchy's own lock is already starting, and doesn't start it again.
-- Mac: "Allow…" for Screen Recording took Glide off the list that it opened, so there was nothing to switch on. Glide stays
-  in it now. If it is switched on there from an earlier version and doesn't count, the steps say how to add it again.
-- Mac: when a hidden screen ends, the black stays until the lock screen is really there.
-- Mac: a screen saver that ends without a password no longer ends a hidden screen.
-- Mac: replacing 0.9 with the new app no longer brings up "Glide quit unexpectedly". macOS ties a login item to the
-  program it was made for, so Glide now registers its own under a new name instead of taking over the old one.
-- Mac: right after an update, this Mac can be reached again within a second or two instead of about ten.
-- Mac: sending or receiving thousands of files at once takes less work, above all when a transfer goes on after a lost connection. File transfers also use less memory while the disk is slow.
-- Mac: if a list of copied files is replaced by another one while a program still pastes from it, that paste stops with a message. It never gets files of the new list under the old names.
-- Mac: after you allow Glide to read files on network volumes, a late answer about an earlier copy no longer repeats the warning or takes the newly copied files off the clipboard.
-- Mac: quitting Glide, in whatever way, ends file transfers properly. A folder that arrived only in part is now called
-  "(incomplete)" also when Glide is quit, restarted, updated or stopped at logout in the middle of a transfer, on the Mac
-  that is controlled as well as on the one that controls. Sessions through Glide Cloud end with it on all these ways, too.
-- Mac: quitting Glide or putting the Mac to sleep ends a hidden screen properly.
-- Windows, Linux and Mac: where a Mac has to be told to pair, Glide now says where that is: in Settings → This Computer, not
-  in the menu "Glide".
-- Text typed into Notepad on a Windows 11 PC, with "Type the clipboard" or a phone's keyboard, arrives complete. Notepad's autocorrection could swallow a character here and there while it corrected the word before.
-- If a program on the PC doesn't take all of a typed text, Glide now says that some of it may be missing, so that you can compare it with the original.
-- Windows: the buttons that copy this PC's address and key in Settings → This computer copy them. They ended Glide.
-- Windows: while another computer looks through this PC's folders, an empty card reader or disc drive no longer brings up "There is no disk in the drive" here.
-- Linux: Glide finds Tailscale where the distributions' packages install it (`/usr/bin`), so it lists the computers of your tailnet and reaches them through Tailscale.
-- Windows and Linux: the buttons of "Add a computer" and of every other dialog of its kind stay in sight in a small window; only the fields above them scroll.
-- Windows: screen readers can read the explanations of more buttons, choices and fields, and what an empty search suggests. Buttons such as "Forget", "Reset…" and "Open…" and the "…" menu of a computer say what they belong to.
-- Windows and Linux: in the list of computers Tab goes from left to right, first "Connect", then "…".
-- Windows and Linux: the search says what it really looks for (name, address or group), "Picture size" says which window it means, the menu of the notification area says "Pair a computer…" like the settings, and while pairing the time left is shown once.
-
-## [1.0.0-rc.2] - 2026-12-26
-
-The second test version of 1.0.0, not for everyday use. It has everything listed under 1.0.0-rc.1, and this.
-
-### Changed
-
-- Mac: Glide leads you through macOS 27's new way to allow the mouse and keyboard. The permission that was called
-  Accessibility is now "System & App Protection Override" (27.3) and takes several clicks; Glide shows them beside
-  System Settings, and its panel no longer covers a button there. If only some apps
-  were allowed ("Choose Apps"), Glide says so and starts again, instead of showing "Allowed" while clicks do nothing.
-- Mac: **update from 0.9 to 1.0 when you're at the Mac.** 1.0 is signed with another certificate, so macOS asks for both
-  permissions once more. `install.sh` says so before it changes anything, and asks first when you run it over SSH or
-  from another computer. It also leads you to the permission for the mouse and keyboard, which macOS 27.3 no longer
-  asks about by itself.
-
-### Fixed
-
-- Linux: after an update, the host starts again with the new version by itself, once nobody is connected. Before, it
-  went on with the old one until the next login, and on some versions of KDE the other computer got no picture until
-  then. An open Glide window says that it still runs the old version.
-- Mac: after an update from 0.9 to 1.0, macOS could refuse to start Glide at the next login. Glide, `install.sh`
-  and the `.pkg` now renew its entry in macOS's login items. If you replace the app by hand, **open Glide once after
-  updating, before you restart**: until it has run, it can't renew anything. When you update with the `.dmg`,
-  macOS may say once, right after the new Glide opens, that Glide quit unexpectedly. That's part of the renewal: click
-  Ignore, Glide is running.
-- Mac: uninstalling with `--purge` said that it removed the Screen Recording and Accessibility permissions, but macOS
-  kept them. They are removed now, or the uninstaller says how to do it.
-- Mac: opening a new Glide from the `.dmg` after quitting the old one ran it from there and installed nothing, so the old
-  one was back after a restart. Glide now offers to move itself to Applications.
-- Mac: when one Glide took over from another, at login or after an update, it could run without answering the installer,
-  updates and other copies of Glide until it was restarted.
-- Mac: pasting copied files keeps working after the other computer stopped answering in the middle of a paste. Finder
-  reports an error in time, and Glide says after a few seconds that it's waiting for the other computer. If a paste ends
-  early, Glide names the file that isn't complete, because Finder can leave it there at its full size.
-
-## [1.0.0-rc.1] - 2026-12-25
-
-A test version of 1.0.0, not for everyday use. 0.9.8 was never published; its changes are listed below.
+- Any computer to any other: a Mac, a Windows PC or, as a preview, a Linux PC, whichever you sit at.
+- Computers in the same network that wait to be paired show up by themselves.
+- Glide works on PCs without a graphics card or the HEVC extensions.
+- See every display of the other computer at once, each in its own window.
+- Copy files on one computer and paste them in any folder on the other.
+- Copied text keeps its fonts, colors and links.
+- Slow and far connections stay connected, and typing stays quick there.
+- Wake, lock or restart the other computer, or hide its screen while you work.
+- Game controllers, touchscreens and pens go along.
+- Reach your computers from anywhere with a small server of your own, or with Tailscale as before.
+- Glide can update itself on a Mac and on Windows, if you say yes when it asks.
+- Update a Mac when you're at it, because macOS asks for Glide's two permissions once more.
+- The Mac app is notarized by Apple, so macOS no longer blocks it.
 
 ### Added
 
-- When your router gives a paired computer a new address, Glide finds it again by the name it has on your
-  network, on Mac, Windows and Linux. The pairing decides that it is the right one. Nothing to set up:
-  connect once with this version. [How it works](docs/WINDOWS_HOST.md#when-a-computers-address-changes).
-- An address without a port just works: Glide looks for a Mac, a Windows PC and a Linux PC there at the same time,
-  remembers where it was found, and goes straight there from then on. Before, Windows and Linux took every such
-  address for a Mac's, and the Mac took it for a Windows PC's.
-- Computers found on Tailscale: every Mac, Windows PC and Linux PC is listed, on every system. Before, Windows
-  listed only Macs, and the Mac listed only Windows PCs.
-- Windows and Linux: the list of computers says which system a paired computer runs.
-- Reach your own computers from anywhere, without Tailscale and without opening a port on your router. You need a small
-  server of your own ([how to set it up](meet/README.md)); paste its link into **This computer → From anywhere** on one
-  computer, and the ones paired with it get it the next time they connect. At home nothing changes. Away, the computers
-  connect directly where the routers allow it, and through the server otherwise, which can't read or change anything.
-  Off until you set a link. A computer that gets one from another says so and can turn it off. Needs this version on
-  both computers. [What the server learns](docs/PRIVACY.md#meeting-point-only-if-you-set-one).
-- Game controllers: one connected to the computer in front of you works in games on the computer you control, with
-  rumble. That goes for a Linux computer [once you allow it](docs/LINUX_HOST.md#game-controllers-touch-and-pen) and
-  for a PC that already has the ViGEmBus driver. A Mac can't take controllers yet. Needs this version on both
-  computers. [How it works](docs/USER_GUIDE.md#game-controllers-touch-and-pen).
-- Touchscreens and pens: fingers and pens work on the computer you control as what they are, with pressure and
-  tilt. A Mac takes pens, and fingers there work as a mouse. Needs this version on both computers.
-- Two computers in the same network now talk to each other directly, even if a VPN is on or the saved address is the
-  VPN's. Glide tries the direct way first and takes the usual one if there is none. Nothing to set.
-  [How it works](docs/WINDOWS_HOST.md#the-direct-way-comes-first)
-- You pair two computers once. At a new address, or with another name, Glide knows a paired computer by its key,
-  connects without a new code and tells you which one it is. Two entries for the same computer can be combined.
-- Drag files that aren't on your disk onto a session: mails and attachments from Outlook or Mail, files inside an
-  open zip on Windows, and pictures from Photos or a web page on a Mac.
-- See every display of the other computer at once. *Show all displays* in the menu opens a window for each, and
-  in full screen each gets a monitor of its own. The pointer and what you drag move from one to the next.
-  Closing a window stops only that display, and the one you work on gets the most bandwidth. Mac, Windows and
-  Linux, in every direction; needs this version on both computers.
-  [How it works](docs/USER_GUIDE.md#every-display-at-once).
-- A window with the files of another computer (Mac, Windows or Linux), on a Mac: choose *Show Files* on a paired computer, with or
-  without its screen, then drag files out and in. The other computer says each time who has its files open and when files
-  were put there, can disconnect them, and can turn this off (Settings → This computer; on a Mac Settings → Sharing). Needs this version on both
-  computers.
-- File transfers go on where they were after a lost connection, in both directions, for up to 30 minutes.
-  Before, the file had to be sent again from the start. Needs this version on both computers.
-- A controlled PC gets a screen that fits yours: when you connect, its monitor takes the resolution and text size
-  that suit your screen best, and everything is as before when you leave. It doesn't happen while somebody uses
-  the PC or a full-screen game runs. The menu of the viewer has the choices, also for not changing anything.
-  Needs this version on both computers.
-  [More about it](docs/WINDOWS_HOST.md#a-screen-that-fits-yours).
-- Preview: a Linux computer being controlled gets an extra screen exactly as large as yours for as long as you
-  are connected, also when it has no monitor. Its own monitor isn't changed.
-  [More about it](docs/LINUX_HOST.md#a-screen-that-fits-yours).
-- Mac viewer: **Controls → Display Mode** sets how the other computer shows its display, for this session. With a
-  controlled Mac too, as in the Windows viewer.
-- Copied text keeps its look on the other computer: fonts, colors, tables and links, for example from a website, Word or
-  Excel. Between Mac, Windows and Linux, both ways, without a setting. Glide takes out what would load something or
-  tell where the text came from: pictures inside it, scripts, links to files, the address of the page. Both
-  computers need this version; otherwise, and on iPhone and iPad, plain text arrives as before.
-- Preview: Linux computers with GNOME or KDE Plasma, not only Hyprland. They can be controlled (picture, mouse,
-  keyboard, touch, clipboard, sound, choosing the display) and control others. Tried with Ubuntu 26.04 in a virtual
-  machine. GNOME ends the connection when it locks, and Glide says so on both sides. What is copied on a locked
-  one stays there, as with Hyprland.
-  [What each desktop allows](docs/LINUX_HOST.md#gnome-and-kde).
-- Glide runs on Intel Macs with macOS 14 or later, from the same download. They can control other computers and be
-  controlled, then in Fast mode only, as they have no encoder for full color. No real Intel Mac with a graphics
-  encoder has been tried yet. [What's different](docs/INSTALL.md#before-you-start).
-- In development: an app for iPhone and iPad that controls a Mac, a PC or a Linux computer. It isn't in the
-  App Store yet; [how to build it](ios/README.md).
-- Glide's packages list the open source software and fonts they contain, with the licenses. On Windows:
-  **Settings → General → Licenses…**; on a Mac: **Glide → About Glide → Licenses**; on Linux: `glide --licenses`.
-- Preview: a finished package for Omarchy and Arch Linux, so nobody has to build Glide there any more. `install.sh`
-  installs and updates it. [How](docs/LINUX_HOST.md#install).
-- Preview: packages for Ubuntu 24.04 and 26.04, Debian 13 (`.deb`) and Fedora 44 and 45 (`.rpm`). `install.sh`
-  installs and updates them too. [How](docs/LINUX_HOST.md#install).
-- Preview: Glide opens Fedora's firewall (firewalld) as it does ufw, only for private networks and Tailscale,
-  and says so on a computer whose FFmpeg has no H.264.
-- Linux: files copied on the other computer paste straight into any folder of the file manager, whichever of the two
-  controls the other. Until now they had to go through the Downloads folder.
-- Preview: `glide host` and **This computer** say what a Linux computer asks for after a restart before it can be
-  reached again. [What helps](docs/LINUX_HOST.md#after-a-restart).
-- Preview: Glide on Linux has a window, as on Windows: your computers, the settings, and this computer, where
-  you turn on that others may control it, open the firewall and pair them without a terminal. It is in the
-  launcher, and settings changed there hold at once in open connections.
-- Mac: files copied on a Windows or Linux PC paste straight into any Finder folder with ⌘V, whichever of the two controls
-  the other. Until now they had to go through the Downloads folder. If the connection is lost for a moment, the paste goes on
-  where it was (that needs this version on both computers). The first time, macOS asks whether Glide may access files on
-  a network volume: allow it. It needs macOS 15 or later; on macOS 14 they
-  still go through the Downloads folder.
-- Mac, controlling another computer: colored text gets as sharp as on a PC that controls a Mac. While the
-  picture moves it stays fast; once it settles, it comes in full color. It works by itself on Macs that decode
-  HEVC 4:4:4 in hardware, with a computer that sends it (a Mac does; a Windows PC with a version that can).
-- **Computers nearby.** Start pairing on the other computer, and it shows up in **Add a computer** on Windows
-  and on the Mac: one click fills in its name and address. On Linux, `glide connect` without an address lists the
-  computers nearby and asks which one. As before, the six digits decide. Glide opens no port for this and looks only
-  while you add a computer. In another network, or over Tailscale, type the address.
-- While its pairing window is open, and only then, a computer announces its name in the local network, so that
-  the device you pair can find it. The announcement stops when the window closes or a device is paired.
-  [What it contains](docs/PRIVACY.md).
-- Controlling a PC with an NVIDIA graphics card: full color, as when controlling a Mac. Colored text gets sharp once
-  the picture settles, and stays sharp while only small parts change. Every display you open gets it. There is
-  nothing to set: Glide uses it where the PC's card can encode HEVC 4:4:4 and the computer you control it from can
-  show it. **Sharp** mode, which sends full color all the time, works with such a PC too.
-- Windows: a PC without a graphics card, such as most virtual machines, can now be controlled. The processor makes
-  the picture there, so it's less smooth on a large display.
-- Wake a sleeping computer: connect to it, and Glide wakes it first if it doesn't answer. **Wake** in the computer
-  list does only that. It works in the same network and if the computer's settings allow it; Glide says why when it
-  can't. [How to set it up](docs/USER_GUIDE.md#wake-a-sleeping-computer).
-- **Power** in the session's menu: lock, sleep, sign out, restart and shut down the computer you control. After a
-  restart, Glide connects again by itself.
-- **Hide the screen** in the session's menu: the other computer's own screens go black while you work on it. Pressing
-  Esc there takes it back and locks it (on Linux, any key), and it locks when your connection ends.
+**Any computer to any other**
+
+- Every pair is possible now, also two Macs, two PCs, and Linux on either side. An address without a port is enough: Glide
+  looks for a Mac, a Windows PC and a Linux PC there and remembers what it found. Computers on Tailscale are all listed,
+  whatever they run, and the list says which system each one has.
+- **Computers nearby:** start pairing on the other computer, and it shows up in **Add a computer** on Windows, Mac and
+  Linux. One click fills in its name and address, and the six digits decide, as before. A computer announces its
+  name only while its pairing window is open. In another network, or over Tailscale, type the address.
+  [What it announces](docs/PRIVACY.md).
+- You pair two computers once. At a new address or under another name, Glide knows a paired computer by its key and
+  connects without a new code. Two entries for the same computer can be combined.
+- When your router gives a paired computer a new address, Glide finds it again by its name in your network.
+  [How it works](docs/WINDOWS_HOST.md#when-a-computers-address-changes).
+- Two computers in the same network talk to each other directly, even if a VPN is on or the saved address is the VPN's.
+  [How it works](docs/WINDOWS_HOST.md#the-direct-way-comes-first).
+- Reach your own computers from anywhere, without Tailscale and without opening a port on your router. You need
+  [a small server of your own](meet/README.md): paste its link into **This computer → From anywhere** on one computer,
+  and those paired with it get it the next time they connect. The computers connect directly where the routers
+  allow it, and through the server otherwise, which can't read or change anything. Off until you set a link.
+  [What the server learns](docs/PRIVACY.md#meeting-point-only-if-you-set-one).
+- A Windows PC without a graphics card, such as most virtual machines, can be controlled. The processor makes the
+  picture, so it's less smooth on a large display.
+- Intel Macs with macOS 14 or later, from the same download. They can't send full color. No real Intel Mac with a
+  graphics encoder has been tried yet. [What's different](docs/INSTALL.md#before-you-start).
+
+**Picture and displays**
+
+- See every display of the other computer at once. **Show all displays** in the menu opens a window for each, and in full
+  screen each gets a monitor of its own. The pointer and what you drag move from one to the next. Closing a window
+  stops only that display. [How it works](docs/USER_GUIDE.md#every-display-at-once).
+- Sharp text in full color in more directions: from a PC with an NVIDIA graphics card, and on Macs that decode HEVC
+  4:4:4 in hardware. While the picture moves it stays fast; once it settles, it comes in full color, by itself.
+- A PC you control gets a screen that fits yours: its monitor takes the resolution and text size that suit your screen
+  best, and everything is as before when you leave. Not while somebody uses the PC or a full-screen game runs. The
+  viewer's menu has the choices. [More about it](docs/WINDOWS_HOST.md#a-screen-that-fits-yours).
+- Mac: **Controls → Display Mode** sets how the other computer shows its display, for this session.
+
+**Files and clipboard**
+
+- Copy files on one computer and paste them in any folder on the other, in every direction between Mac, Windows and
+  Linux. Only a paste sends the contents. Pasting on a Mac needs macOS 15 or later, and the first time macOS asks whether
+  Glide may access files on a network volume: allow it. On macOS 14 and on GNOME, files go through the Downloads folder.
+  If the other computer stops answering, a Mac says that it is waiting. If a paste ends early there, Glide names the file that
+  isn't complete, because Finder can leave it there at its full size.
+- Files you drag or send go on where they were after a lost connection, for up to 30 minutes. A paste may have to be
+  started again.
+- Mac: **Show Files** on a paired computer opens a window with its files, with or without its screen. Drag files out and
+  in. The other computer says who has its files open and when files were put there, can disconnect them, and can turn this
+  off.
+- Drag files that aren't on your disk onto a session: mails and attachments from Outlook or Mail, files inside an open
+  zip on Windows, and pictures from Photos or a web page on a Mac.
+- Copied text keeps its look on the other computer: fonts, colors, tables and links. Glide takes out what would load
+  something or tell where the text came from: pictures inside it, scripts, links to files, the address of the page.
+- **Type the clipboard** in the session's menu types the text you copied, for fields that take no paste. Up to 5000
+  characters; any key or click stops it. Not on GNOME and KDE yet.
+
+**As if you were there**
+
+- **Wake** a sleeping computer: connect to it, and Glide wakes it first. It works in the same network, if the computer's
+  settings allow it, and Glide says why when it can't. [How to set it up](docs/USER_GUIDE.md#wake-a-sleeping-computer).
+- **Power** in the session's menu: lock, sleep, sign out, restart and shut down the computer you control. After a restart
+  Glide connects again by itself.
+- **Hide the screen** in the session's menu: the other computer's own screens go black while you work on it. Pressing Esc
+  there (on Linux, any key) takes it back and locks it, and it locks when your connection ends. Not on GNOME and KDE.
   [What it can't hide](docs/USER_GUIDE.md#hide-the-screen).
-- All three work between Mac, Windows and Linux, need this version on both computers, and can be turned off on
-  the computer being controlled. They aren't in view-only sessions. GNOME and KDE can't hide their screen.
-- Controlling a Linux computer: its programs can use the microphone of the computer you sit at, for calls and
-  dictation. **Use your microphone** in the menu turns it on; it is off in every new session. While it's on, a
-  microphone stays in the bar, red while a program over there listens, and the Linux computer shows a notification.
-  Either side can turn it off, and it goes off by itself when your computer is locked or sleeps. Needs this version
-  on both computers. Windows PCs and Macs [can't take a microphone yet](docs/design/MICROPHONE.md).
-- Sound over slow or distant connections is compressed (Opus) and takes about a tenth of the bandwidth. Glide
-  decides that by itself. On a fast local network it stays uncompressed. Needs this version on both computers.
-- **Type the clipboard** in the session's menu: Glide types the text you copied on the other computer, for fields
-  that take no paste. Up to 5000 characters. Any key or click stops it, and Glide asks first if the text has line
-  breaks or tabs. On iPhone and iPad it is a button next to Paste. The other computer needs this version. GNOME and
-  KDE don't take typed text yet.
-- A computer being controlled accepts typed characters as well as keys, for viewers with an on-screen
-  keyboard. Letters such as "ß" and "字" and emoji arrive as typed, whatever its keyboard layout. A Linux
-  computer types the characters its layout has, on Hyprland and similar desktops; GNOME and KDE don't take
-  typed characters yet. The app for iPhone and iPad uses this.
-- Mac and Windows: Glide can update itself. It asks once whether it may look for new versions, shows what is new,
-  and installs it with one click when nobody is using Glide. If the new version doesn't run well, the old one
-  comes back. Pairings, settings, "open at login" and the Mac's permissions stay. Glide still asks nobody about
-  new versions unless you say so. The Microsoft Store, Homebrew, the `.msi`, the `.pkg`, organizations and Linux
-  package managers update it as before. [More](docs/INSTALL.md#5-update).
-- Update Glide on the computer you control, from the session's menu, if it has an older one. It gets the new version
-  itself, and you are connected again afterwards. Needs this version on both computers. **Let paired computers update
-  Glide here** in its settings turns that off.
-- Linux: `glide update` says how Glide gets a new version.
-- A Windows PC or a Linux computer that controls a Windows PC: copy files on your computer and paste them in any
-  folder on that PC. It gets their names and contents only when something there pastes them. Until now this
-  worked from a Mac only.
+- Game controllers work in games on the computer you control, with rumble: on a Linux computer
+  [once you allow it](docs/LINUX_HOST.md#game-controllers-touch-and-pen), and on a PC that already has the ViGEmBus
+  driver. Not on a Mac yet. [How it works](docs/USER_GUIDE.md#game-controllers-touch-and-pen).
+- Fingers and pens work on the computer you control as what they are, with pressure and tilt. A Mac takes pens, and
+  fingers there work as a mouse.
+- Programs on a Linux computer can use the microphone of the computer you sit at. **Use your microphone** turns it on; it
+  is off in every new session, a sign shows while it's on, and either side can turn it off. Windows PCs and Macs
+  [can't take a microphone yet](docs/design/MICROPHONE.md).
+
+**Updates**
+
+- Mac and Windows: Glide can update itself. It asks once whether it may look for new versions, shows what is new, and
+  installs it with one click. If the new version doesn't run well, the old one comes back. Pairings and settings
+  stay. The Microsoft Store, Homebrew, the `.msi`, the `.pkg`, organizations and Linux package
+  managers update it as before. [More](docs/INSTALL.md#5-update).
+- Update an older Glide on the computer you control from the session's menu. **Let paired computers update Glide here**
+  in its settings turns that off.
+
+**Linux (preview)**
+
+- Packages for Omarchy, Arch, Ubuntu 24.04 and 26.04, Debian 13, and Fedora 44 and 45. `install.sh` installs and updates
+  them, and `glide update` says how Glide gets a new version. [How](docs/LINUX_HOST.md#install).
+- A window as on Windows: your computers, the settings, and this computer, where you turn on that others may control it,
+  open the firewall and pair them without a terminal.
+- Control your other computers from Linux: picture, keyboard, mouse, sound, clipboard, files and every display, from the
+  window or with `glide connect`. [How to use it, and what doesn't work yet](docs/LINUX_HOST.md#control-another-computer).
+- GNOME and KDE Plasma, not only Hyprland as in Omarchy, tried in virtual machines: Ubuntu 26.04 with both, Fedora 45 with KDE.
+  GNOME ends the connection when it locks. [What each desktop allows](docs/LINUX_HOST.md#gnome-and-kde).
+- A Linux computer you control takes and gives files, sends its picture over UDP where it can, and gets an extra screen
+  exactly as large as yours while you are connected, also without a monitor.
+  [More about the screen](docs/LINUX_HOST.md#a-screen-that-fits-yours).
+- Glide opens the firewall (ufw, or firewalld on Fedora) only for private networks and Tailscale, and says what a Linux
+  computer asks for after a restart before it can be reached. [What helps](docs/LINUX_HOST.md#after-a-restart).
+
+**Also**
+
+- Glide lists the open source software and fonts it contains, with the licenses: **Settings → General → Licenses…** on
+  Windows, **Glide → About Glide → Licenses** on a Mac, `glide --licenses` on Linux.
+- In development: an app for iPhone and iPad. It isn't in the App Store yet; [how to build it](ios/README.md).
 
 ### Changed
 
-- Windows: any PC can now show another computer's screen. Microsoft's HEVC Video Extensions and a graphics card
-  that decodes HEVC are no longer needed, only better. Glide tries what the PC can decode and asks for that;
-  without a graphics card the processor does it, with at most 1920 pixels in width and 60 pictures a second. If
-  the extensions would make the picture sharper, **Settings → Picture and sound** says so and opens them in the Store.
-- Texts no longer take the other computer for a Mac, or for a PC, where it can be either.
-- Unpairing a computer forgets it at every address it was reached at.
-- A partly received file is now named `.tmp` in its hidden folder, so OneDrive and iCloud Drive don't upload it before
-  it is complete. What a crash leaves there is deleted when Glide starts again, wherever the files were going.
-- Windows viewer: the question while pairing fits every computer now. It said to check that the other one shows
-  the same code, but only a Mac shows it; a PC or a Linux computer asks you to type it.
-- Mac: with clipboard sync turned off in Settings → Sharing, files copied on that Mac aren't sent to a computer that
-  controls it any more, also not with "paste files from the other computer". Glide on the other computer says why.
-  Windows and Linux already did this.
-- Mac: when you pair with another computer, Glide says what to do there: type the code on a Windows or Linux
-  computer, compare it on a Mac. It only said to compare, but Windows and Linux ask for the code.
-- Controlling a Mac that is locked: Glide now says that you see its lock screen and can unlock it from where you
-  are, as it already did for Linux computers.
-- Mac, controlling another computer: a picture that nearly fills the window is no longer resized a little to
-  fit. It keeps its exact pixels, with a thin black border.
-- Mac, controlling another computer: dark and middle tones are no longer shown lighter than they are there.
-- Mac: the `.zip` download has only the app's own files in it, whichever version of macOS it was packed on.
-- The Mac app is now signed with an Apple Developer ID and notarized by Apple, so macOS no longer blocks it the first
-  time and the way through **Open Anyway** is gone.
-  **Install this version by hand once.** macOS then asks for Screen Recording and Accessibility once more, because the
-  signature is a new one; if Glide is already listed there, remove it from both lists and allow it again. Later updates
-  keep both permissions.
-- Windows and Linux: adding a computer needs its address now. On Windows, a computer that can only connect to
-  yours has a choice of its own, *It connects to this PC instead*, where an empty address used to mean that.
-- The word is *Unpair* everywhere a pairing ends, and *Remove* where a computer leaves your list. The menu of a
-  computer says what each one does, and what *Combine* does.
-- Windows and Linux: clearer words in the settings, for example what each of this computer's two keys is for, and
-  when files can be opened. Dates are written as your system writes them, and the version stands in one place.
-- *This computer* stands with *Settings* at the bottom of the window, because it opens the settings.
-- Windows: *Quit Glide* in the notification area closes everything, also open windows and connections. It asks
-  once, and only while something is connected.
-- A Glide that is updated by hand has a button to its website.
+- The Mac app is signed with an Apple Developer ID and notarized by Apple, so macOS no longer blocks it the first time and
+  the way through **Open Anyway** is gone.
+- Mac: Glide leads you through the new way macOS 27 allows the mouse and keyboard. The permission that was called
+  Accessibility is **System & App Protection Override** from 27.3 on and takes several clicks, which Glide shows beside System
+  Settings. If only some apps were allowed (**Choose Apps**), Glide says so and starts again.
+- Windows: any PC can show another computer's screen. Microsoft's HEVC Video Extensions and a graphics card that decodes
+  HEVC are no longer needed, only better; **Settings → Picture and sound** says if they would help. Without a graphics card
+  you get at most 1920 pixels in width and 60 pictures a second.
+- Mac, controlling a PC: the picture travels over UDP, as it already did the other way round, so a lost packet no longer
+  freezes it for a moment. Its bitrate follows what the network can carry, and where UDP doesn't get through, it uses
+  TCP as before.
+- Mac, controlling another computer: a picture that nearly fills the window keeps its exact pixels, with a thin black
+  border, and dark and middle tones are no longer shown lighter than they are.
+- Sound over slow or distant connections is compressed and takes about a tenth of the bandwidth. Glide decides that by
+  itself.
+- The pairing question says what to do on the other computer: type the code on Windows and Linux, compare it on a Mac.
+  It only said to compare, but Windows and Linux ask for the code. On a Mac the code is as large as on the other side.
+- *Unpair* is the word wherever a pairing ends, and *Remove* where a computer leaves your list. Unpairing forgets the
+  computer at every address it was reached at, and the question before it says when it was paired and shows its key. Each
+  entry in a computer's menu says what it does.
+- Windows: adding a computer needs its address. One that can only connect to yours has a choice of its own, **It connects
+  to this PC instead**.
+- Windows: **Quit Glide** in the notification area closes everything, also open windows and connections. It asks once, and
+  only while something is connected.
+- Windows: clearer words in the settings, dates as your system writes them, and **This computer** next to **Settings** at the
+  bottom of the window.
+- Texts no longer take the other computer for a Mac, or for a PC, where it can be either. When a computer doesn't answer,
+  isn't found or isn't paired yet, the advice fits it.
+- When you control a computer that is locked, or a PC that shows an administrator prompt or another user's desktop,
+  Glide says so instead of leaving a stopped picture. What you type at a stopped picture isn't sent, so it can't end up in
+  another window later. The lock screen of a Mac or a Linux computer can be seen and unlocked from where you are.
+- Turning clipboard sync off or on during a session works at once on both computers.
+- Mac: with clipboard sync turned off in **Settings → Sharing**, files copied there aren't sent any more either. Glide on
+  the other computer says why. Windows and Linux already did this.
+- A partly received file is named `.tmp` in its hidden folder, so OneDrive and iCloud Drive don't upload it before it is
+  complete. What a crash leaves there is deleted when Glide starts again.
+- The log of a PC or Linux computer being controlled (`host.log`) says once a minute how the picture is doing, and at the
+  end whether the other computer disconnected or the connection was lost.
+- Mac: the `.zip` download has only the app's own files in it.
 
 ### Fixed
 
-- Mac: after you turned "Allow this computer to be controlled" off, quit Glide, and turned it on again, macOS
-  could refuse to start Glide at the next login ("Operation not permitted"). Glide now tries again by itself
-  until macOS accepts it.
-- Mac: Glide also warns in its menu and main window when nothing is set up to start it at login although this
-  Mac may be controlled.
-- Windows: on a PC without Microsoft's HEVC Video Extensions, the window stayed black. Now there is a picture. If
-  a decoder stops working during a session, Glide switches to another kind of video by itself, and tries the
-  better one again in the next session. A driver update or waking from sleep doesn't count as a failure.
-- Controlling a computer with a very large display, such as 3840 x 2560 pixels, from one
-  that uses H.264: the picture is now made small enough for its decoder.
+**Connection, picture and sound**
+
+- Over a slow or far connection (a VPN, mobile data) the session stays connected. Before, the other computer sent more than
+  the line could carry, and the Mac gave up after 6 seconds. Now Glide finds out within a moment what the line carries
+  and stays just below that, in every direction, so typing and the pointer stay quick. It remembers a slow line for the next
+  connection.
+- When a connection stands still for a moment, the video waits for up to about a second and then shows the newest picture.
+  Before, it moved to a slower way for 10 seconds or more, with a delay of up to several seconds.
+- When the computer you control stops answering, the window says so after 3 seconds. Before, the picture just stood
+  still, for up to 6 seconds on a Mac and 15 on Windows and Linux. A Mac no longer says that the connection is lost while the
+  picture still arrives.
+- Sound no longer breaks up for a moment when the network is uneven.
+- Windows: on a PC without Microsoft's HEVC Video Extensions the window stayed black. If a decoder stops working during a
+  session, Glide switches to another kind of video by itself.
+- Mac: the connection no longer ends when this Mac can't decode the picture for a few seconds, for example right after the
+  start.
 - Controlling a PC whose graphics card keeps failing at HEVC: Glide sends H.264 instead of trying forever.
-- From one Mac to another, ⌘ and ⌃ no longer arrive swapped: ⌘C copies there, too.
-- Windows: `install.ps1` stopped with an error after closing Glide, before it had installed anything. It concerned only the script on the main branch of 25 December 2026, not a release.
-- Linux: `glide host off`, signing out and shutting down no longer wait up to 90 seconds while a notification of Glide with
-  a button is open.
-- Mac, controlling another computer: the connection no longer ends when this Mac can't decode the picture for a
-  few seconds, for example right after the start. Keys and the mouse go on meanwhile, and then the picture does.
-- Mac: with many computers in groups or from Tailscale, the list no longer starts with its first computer half hidden
-  under the heading, and *Connect* stays at the right also when nothing is selected.
-- Mac: on macOS 27 *Settings* shows its tabs again. They had moved into the title bar, where they didn't fit, and were only
-  behind a *»* button.
-- Mac: every computer in the list has the same plain display as its symbol. Windows PCs had an old monitor with a sad face.
-- Mac: in *Settings*, the choice for the virtual display is no longer cut off. What it does is explained under it.
-- Mac: *This Mac's key* says that it is shown when sharing is on, instead of "?".
-- Mac: the connection bar in full screen shows longer names of computers and displays in full.
-- Mac: a computer's name that can't be found is said so, instead of advice about the port and the firewall.
-- Mac: the pairing code is as large where you connect from as on the Mac that is controlled.
-- Mac: *Files → Show Received Files* is there also when only the other computer's folders can be opened.
-- Windows: a question or a form that a screen reader's press opens in Glide's window appears at once. Before, it stayed
-  invisible until the mouse was moved or a key pressed.
-- Windows: when the display can't be captured, the log and the viewer no longer always blame the secure desktop. They
-  name it only when that is the reason.
-- Windows and Linux viewers: the computer you control always learns at once how large your screen is. Sometimes that got
-  lost, and its screen didn't fit yours until you changed the size of the window.
-- When a connection stands still for a moment (Wi-Fi, mobile data and VPNs do that), the video no longer moves to
-  the slower way for 10 seconds or more, with a delay of up to several seconds. For up to about a second it now waits
-  for the line, and then shows the newest picture instead of catching up on the ones in between.
-- A PC or Linux computer that is controlled ends a session when nothing at all has come from the other computer for 15 seconds, as a Mac does. When the other computer's network was gone, the session, and any mouse button or modifier key held in it, could stay for minutes.
-- A key that is held when the connection stalls is let go after 2 seconds on a PC too, as on Linux.
-- Over a slow or far connection (a VPN, mobile data) the session stays connected. Before, the other computer
-  sent more than the line could carry, so everything else had to wait behind the picture, and the iPhone and Mac
-  viewers gave up after 6 seconds with "connection lost". Now Glide finds out within a moment what the line
-  carries and stays just below that, over UDP and over TCP, in both directions between Mac, Windows and Linux.
-  Typing and the pointer stay quick there, and the picture gets as sharp as the line allows. At home it is at
-  full quality after about a tenth of a second.
-- The iPhone, iPad and Mac viewers no longer say that the connection is lost while the picture still arrives.
-- When a viewer connects again over a line that was slow a moment ago, or where UDP didn't work, the other
-  computer remembers that and doesn't start with too much again.
-- Sound no longer breaks up for a moment when the network is uneven. How much waits now follows the network: less
-  than before on a cable, as much as needed on Wi-Fi or far away, and short gaps are covered up.
+- Controlling a computer with a very large display from one that uses H.264: the picture is made small enough for its
+  decoder.
 - Windows: the picture of a monitor turned to portrait was turned the wrong way.
-- Text that another device types on a Windows PC (**Type the clipboard**, the keyboard of an iPhone or iPad) arrives complete in Windows 11's Notepad and similar programs. The PC types one character after another, about 45 a second, and waits for a program that is busy.
-- Windows and Linux: closing the window of another computer always ends that session's program within a few seconds,
-  even if the graphics driver no longer answers.
-- Windows and Linux: the window to add or edit a computer showed a scroll bar, or its content too high, although
-  everything fit.
-- Windows and Linux: selected text was hard to read in the light look.
-- Windows and Linux: in names with Arabic digits the number was written backwards, and without a font for Arabic or
-  Hebrew also the Latin words beside it.
-- Windows: questions from the notification area appeared in the top left corner of the screen.
-- Windows and Linux: the question before unpairing a computer says when it was paired and its key, since two can have
-  the same name. A screen reader says for each *Unpair* button which computer it is for.
+- Windows: when the display can't be captured, Glide no longer always blames the secure desktop.
+- Windows viewer: the computer you control always learns at once how large your screen is. Sometimes its screen didn't fit
+  yours until you changed the size of the window.
 
-## [0.9.8] - 2026-12-24
+**Keyboard and mouse**
 
-Controlling a PC from a Mac gets a steadier picture, because it now travels over UDP, and files copied in Finder
-can be pasted into any folder on the PC. A Linux computer that runs Omarchy can now control your other computers
-too, as a preview. Protocol version 2 is unchanged.
+- When the other computer's network goes away, a PC or a Linux computer that is controlled lets go of held keys after
+  2 seconds and ends the session after 15. Before, a key could stay pressed and the session open for minutes.
+- Controlling a PC: a screen saver ends when you move the mouse, click or press a key. Before, it ran on until somebody ended
+  it at the PC. If it asks for a password, the PC is locked then, as always.
+- From one Mac to another, ⌘ and ⌃ no longer arrive swapped: ⌘C copies there, too.
+- Linux computer being controlled: scrolling with a touchpad follows that computer's touchpad settings.
 
-### Added
+**Mac app**
 
-- Mac, controlling a PC: copy files in Finder and paste them in any folder on the PC. The PC gets their
-  names and contents only when something there pastes them. Needs this version on both computers.
-- Preview: control your other computers from a Linux computer that runs [Omarchy](https://omarchy.org), with
-  `glide connect ADDRESS`: picture, keyboard, mouse, sound, clipboard, files and choosing the display, in a
-  window with the same bar and menu as on Windows. Tested with a Mac, not yet with a PC.
-  [How to use it, and what doesn't work yet](docs/LINUX_HOST.md#control-another-computer).
-- Preview: a Linux computer being controlled takes files and folders, and gives those copied in its file
-  manager. Received ones go to `Glide` in the Downloads folder.
-  [More about files](docs/LINUX_HOST.md#files).
-- Preview: the picture of a Linux computer being controlled travels over UDP too, if the viewer can do that, and
-  its bitrate follows what the network can carry. The firewall needs no new rule.
-- Windows and Linux, controlling a PC or a Linux computer: while that computer shows an administrator prompt, its
-  lock screen or another user's desktop, Glide says so instead of leaving a stopped picture. What you type
-  meanwhile isn't sent, so it can't end up in another window later. Controlling a PC from a Mac already did this.
+- After you turned **Allow this computer to be controlled** off, quit Glide and turned it on again, macOS could refuse to
+  start Glide at the next login. Glide tries again until macOS accepts it, and warns when nothing is set up to start it
+  at login.
+- On macOS 27, **Settings** shows its tabs again. They were only behind a *»* button.
+- The computer list says what each computer is, and all have the same plain symbol. A Linux computer was called a Windows PC.
+- With many computers, the list no longer starts with its first one half hidden, and **Connect** stays at the right.
+- In **Settings**, the choice for the virtual display is no longer cut off, and **This Mac's key** says that it is shown
+  when sharing is on, instead of "?".
+- The connection bar in full screen shows longer names in full.
+- **Remove…** also forgets which of the computer's displays you last chose.
+- Opening a new Glide from the `.dmg` after quitting the old one ran it from there and installed nothing, so the old one was
+  back after a restart. Glide now offers to move itself to Applications.
+- When one Glide took over from another, at login or after an update, it could run without answering the installer, updates
+  and other copies of Glide until it was restarted.
+- Uninstalling with `--purge` said that it removed the two permissions, but macOS kept them. They are removed now, or the
+  uninstaller says how to do it.
+- The `.pkg` can no longer be held up by a program that a user put in their own Applications folder in Glide's place.
 
-### Changed
+**Windows app**
 
-- Mac, controlling a PC: the picture travels over UDP now, as it already does when a PC controls a Mac, so
-  a lost packet no longer freezes it for a moment. That helps most over Wi-Fi and Tailscale. The bitrate
-  follows what the network can carry, and where UDP doesn't get through, the picture uses TCP as before.
-  Needs this version on both computers.
-- Turning clipboard sync off or on during a session works at once on both computers, from a Mac or a PC.
-  Before, the computer you control kept sending what was copied there until the next connection, and
-  turning it on could mean connecting again. Needs this version on both computers.
-- The log of a PC or Linux computer being controlled (`host.log`) now says once a minute how the picture is
-  doing: frames per second, bitrate, delay and what was skipped. At the end it says whether the other
-  computer disconnected or the connection was lost.
+- **Disconnect** while Glide is still connecting is no longer ignored, and closing a window always ends its session within a
+  few seconds, even if the graphics driver no longer answers.
+- In a narrow window, a long name no longer pushes the bar's buttons out of view, and a long message is no longer cut off.
+- The window to add a computer no longer shows a scroll bar when everything fits, and selected text can be read in the light
+  look.
+- Questions from the notification area open in the middle of the screen, not in its corner.
+- Names with Arabic digits, or with Latin words beside Arabic or Hebrew, are no longer drawn backwards.
+- A screen reader says for each **Unpair** button which computer it is for, and what its press opens appears at once.
+  Before, a question or a form could stay invisible until the mouse was moved or a key pressed.
+- The log says how a session went when you end it by closing the window, too.
 
-### Fixed
+**Linux**
 
-- When the computer you control stops answering, for example because the network is gone, the window says so after
-  3 seconds. Before, the picture just stood still, for up to 6 seconds on a Mac and 15 on Windows and Linux.
-- Controlling a PC: a screen saver no longer gets in the way. Before, it ran on until somebody ended it at the
-  PC. Now it ends when you move the mouse, click or press a key. If it asks for a password, the PC is locked
-  then, as always.
-- Mac: the computer list says what each computer is. A Linux computer was called a Windows PC, with a
-  PC's icon. A computer you just added is simply a "Computer" until you connect to it for the first time.
-- Mac: when a computer doesn't answer or isn't paired yet, the advice fits a Windows PC, a Mac or a
-  Linux computer and uses the names in today's Glide. Before, it was always about "Glide Host" and the
-  Windows Firewall.
-- Mac: **Remove…** also forgets which of the computer's displays you last chose, with the display's name
-  and serial number. What earlier versions left behind is deleted when Glide starts.
-- Mac, controlling a computer whose lock screen you can see and use, such as one with Linux: Glide tells you
-  that it is the lock screen and that you can unlock it from the Mac.
-- Mac `.pkg`: a program that a user put in their own Applications folder in Glide's place can no longer hold
-  up the installation.
-- Windows viewer: **Disconnect** while Glide is still connecting is no longer ignored.
-- Windows viewer: when pairing doesn't work, the message now says what to do on a PC or a Linux computer too, not
-  only on a Mac.
-- Windows viewer: in a narrow window, a long name no longer pushes the bar's buttons out of view, and a long
-  message is no longer cut off. Both follow when you change the window's width.
-- Windows viewer: the log says how a session went when you end it by closing the window, too.
-- Linux computer being controlled: scrolling with a touchpad follows that computer's touchpad settings. On
-  Omarchy, pages in Chrome moved almost four times as far as on a Mac; now it's one and a half times.
-- Linux computer being controlled: a key held down when the connection ends no longer stays pressed. When the
-  network goes away, that computer releases it after about 2 seconds. Before, programs could go on typing or
-  deleting for more than half a minute.
+- After an update, Glide on a Linux computer that is controlled starts again with the new version by itself, once nobody is
+  connected. Before, it went on with the old one until the next login. An open Glide window says that it still runs the
+  old version.
 
 ### Security
 
-- A password that clipboard sync brought from the other computer is taken off the clipboard when the
-  session ends, when you turn the sync off, and when Glide quits. Before, it stayed until something else was
-  copied.
-- With passwords included in clipboard sync: when something that isn't sent takes the password's place, for
-  example an image that is too large, the password now goes from the other computer's clipboard too. Before,
-  it stayed until the next copy.
-- While a computer is locked, or runs a screen saver that asks for a password, a computer that controls it can no
-  longer paste files copied there, even if they were copied before. A file that is on its way then still arrives,
-  the next one isn't started. After unlocking, pasting works again. On Linux this needs Hyprland, as in Omarchy.
-- Text and pictures that a program copies while a computer is locked, or runs a screen saver that asks for a
-  password, now stay on that computer, also after it is unlocked. That goes for both computers. On Linux this
-  needs Hyprland, as in Omarchy.
+- A password that clipboard sync brought from the other computer is taken off the clipboard when the session ends, when you
+  turn the sync off, and when Glide quits. Before, it stayed until something else was copied.
+- With passwords included in clipboard sync: when something that isn't sent takes the password's place, for example an image
+  that is too large, the password goes from the other computer's clipboard, too.
+- While a computer is locked, or runs a screen saver that asks for a password, a computer that controls it can no longer
+  paste files copied there, even if they were copied before. A file that is on its way then still arrives, the next one
+  isn't started. On Linux this needs Hyprland, GNOME or KDE Plasma.
+- Text and pictures that a program copies while a computer is locked, or runs a screen saver that asks for a password, stay
+  on that computer, also after it is unlocked. That goes for both computers. On Linux this needs
+  Hyprland, GNOME or KDE Plasma.
 
 ## [0.9.7] - 2026-12-24
 
@@ -1892,8 +1733,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v0.9.8...HEAD
-[0.9.8]: https://github.com/sudoBrandino/glide/compare/v0.9.7...v0.9.8
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/sudoBrandino/glide/compare/v0.9.7...v1.0.0
 [0.9.7]: https://github.com/sudoBrandino/glide/compare/v0.9.5...v0.9.7
 [0.9.5]: https://github.com/sudoBrandino/glide/compare/v0.9.4...v0.9.5
 [0.9.4]: https://github.com/sudoBrandino/glide/compare/v0.9.3...v0.9.4
