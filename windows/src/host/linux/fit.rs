@@ -97,6 +97,8 @@ pub struct Hyprland<H: Hypr> {
     able: Option<bool>,
     /// Since when somebody at this computer has been using it.
     since: Option<Instant>,
+    /// The monitor that the last output stood for.
+    last: Option<String>,
     /// Who takes pictures of the output.
     uses: &'static Uses,
 }
@@ -186,7 +188,7 @@ fn lua(s: &str) -> String {
 
 impl<H: Hypr> Hyprland<H> {
     pub fn new(hypr: H, idle: Idle) -> Hyprland<H> {
-        Hyprland { hypr, idle, able: None, since: None, uses: &USES }
+        Hyprland { hypr, idle, able: None, since: None, last: None, uses: &USES }
     }
 
     /// Asks for something that is answered with "ok".
@@ -206,6 +208,15 @@ impl<H: Hypr> Hyprland<H> {
 
     fn monitor(&mut self, name: &str) -> Option<Monitor> {
         self.monitors()?.into_iter().find(|m| m.name == name)
+    }
+
+    /// The monitor that `device` is or stands for. The session may still name the output just after it went away.
+    fn real(&self, device: Option<&str>, all: &[Monitor]) -> Option<String> {
+        match device {
+            Some(OUTPUT) if all.iter().any(|m| m.name == OUTPUT) => stands_for(),
+            Some(OUTPUT) => self.last.clone(),
+            d => d.map(Into::into),
+        }
     }
 
     /// It has to be Hyprland 0.55 or newer with its Lua configuration: others have no way to set up an
@@ -411,6 +422,7 @@ impl<H: Hypr> Hyprland<H> {
             }
         }
         set_stands_for(None);
+        self.last = k.monitor;
         Undo::Done
     }
 }
@@ -425,7 +437,7 @@ impl<H: Hypr> Fitter for Hyprland<H> {
             return None;
         }
         let all = self.monitors()?;
-        let device = if device == Some(OUTPUT) { stands_for() } else { device.map(Into::into) };
+        let device = self.real(device, &all);
         let choice = Choice::Any { max_pixels: MAX_PIXELS };
         let Some(device) = device else { return Some(Look { id: String::new(), now: None, choice }) };
         let m = all.into_iter().find(|m| m.name == device && !m.mirror)?;
@@ -438,8 +450,9 @@ impl<H: Hypr> Fitter for Hyprland<H> {
 
     fn save(&mut self, device: Option<&str>, _: &Look) -> Result<Value, String> {
         let all = self.monitors().ok_or("Hyprland doesn't answer")?;
+        let monitor = self.real(device, &all);
         let focused = all.into_iter().find(|m| m.focused).map(|m| m.name);
-        let k = Kept { monitor: device.filter(|d| *d != OUTPUT).map(Into::into), focused, to: None };
+        let k = Kept { monitor, focused, to: None };
         serde_json::to_value(k).map_err(|e| e.to_string())
     }
 
@@ -930,6 +943,22 @@ mod tests {
         assert_eq!((f.undo(&mut kept), hypr.seen()), (Undo::Done, before));
         // Not its list, or a broken one: the numbers stay.
         assert_eq!([block_of("x\n0\n\n-1\tDP-1\ta\n", "DP-1"), block_of("99999999\tDP-1\ta", "DP-1"), block_of("2\tDP-1", "DP-1")], [None, None, Some((21, 30))]);
+    }
+
+    #[test]
+    fn again_right_after_it_came_back_it_is_the_same_monitor() {
+        let _g = alone();
+        let hypr = Fake::new();
+        let mut f = hypr.fitter();
+        let (before, look) = (hypr.seen(), f.look(Some("DP-1")));
+        let mut kept = fit(&mut f, Some("DP-1"));
+        let fitted = hypr.seen();
+        assert_eq!(f.undo(&mut kept), Undo::Done);
+        // The session hasn't looked at the displays since.
+        assert_eq!(f.look(Some(OUTPUT)), look);
+        let mut kept = fit(&mut f, Some(OUTPUT));
+        assert_eq!((hypr.seen(), stands_for().as_deref()), (fitted, Some("DP-1")));
+        assert_eq!((f.undo(&mut kept), hypr.seen()), (Undo::Done, before));
     }
 
     /// Hyprland gives the focus to the monitor with the mouse, whenever that moves.
