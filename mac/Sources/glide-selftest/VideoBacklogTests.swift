@@ -7,10 +7,11 @@ func videoBacklogTests() {
     func now() -> Double { ProcessInfo.processInfo.systemUptime }
     func timed(_ body: () -> Void) -> Double { let t = now(); body(); return now() - t }
 
-    let quick = VideoBacklog()
+    // Waiting even once would take the whole patience, so a busy computer can't look like waiting.
+    let quick = VideoBacklog(patience: 60)
     var ok = true
     let took = timed { for i in 0 ..< 1000 { ok = quick.take(keyframe: i == 0) && !quick.done() && ok } }
-    check(ok && !quick.needsKeyframe && took < 0.1, "a decoder that keeps up: nothing waits, nothing is asked for (\(took) s)")
+    check(ok && !quick.needsKeyframe && took < 30, "a decoder that keeps up: nothing waits, nothing is asked for (\(took) s)")
 
     // Slow, but going on: the ninth picture waits for the first one, as long as that takes.
     let slow = VideoBacklog(patience: 2)
