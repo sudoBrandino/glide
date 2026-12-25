@@ -82,13 +82,10 @@ $userSid = (Get-LocalUser glidetest).SID.Value
 # The service's own event log: only SYSTEM writes there, only administrators may read it and clear it.
 $log = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Glide Secure'
 New-Item $log -Force | Out-Null
-$rule = 'O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)'
-Set-ItemProperty $log CustomSD $rule
 New-Item "$log\GlideSecure" -Force | Out-Null
-# If Windows notices the log before the rule is there, it never uses the rule, and every user can read the log. So it is
-# told the rule itself too.
-wevtutil.exe sl 'Glide Secure' "/ca:$rule"
-if ($LASTEXITCODE) { throw "the rule of the event log: $LASTEXITCODE" }
+# On purpose too late: Windows has noticed the log by now, and never uses this rule. The service has to set it itself.
+Start-Sleep 2
+Set-ItemProperty $log CustomSD 'O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)'
 sc.exe create GlideSecure binPath= "`"$program\glide-secure.exe`" --service" start= demand | Out-Null
 sc.exe sidtype GlideSecure unrestricted | Out-Null
 # The last two are for the programs that it starts in the user's session.

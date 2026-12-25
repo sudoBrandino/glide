@@ -207,10 +207,10 @@ fn is_on(root: HKEY, key: &str, name: &str) -> bool {
     }
 }
 
-/// Where the service keeps what it still has to lock: under its own entry, so it goes with it, and only until the
-/// PC restarts. Administrators and SYSTEM may write there.
+/// Where the service keeps what it still has to lock, until the PC restarts. Not under its own entry: an update of Glide
+/// removes that and makes it anew. Only administrators and SYSTEM may write there, and in what is above it.
 fn note_key() -> Result<HKEY, Error> {
-    let (name, mut key) = (wide(&format!(r"SYSTEM\CurrentControlSet\Services\{}\Again", super::SERVICE)), HKEY::default());
+    let (name, mut key) = (wide(r"SOFTWARE\Glide Secure\Again"), HKEY::default());
     // SAFETY: the name ends with 0; a valid out pointer. The caller closes the key.
     ok(unsafe { RegCreateKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(name.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_QUERY_VALUE | KEY_SET_VALUE, None, &mut key, None) }).map(|_| key)
 }

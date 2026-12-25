@@ -81,8 +81,24 @@ fn write_bin_rc(out_dir: &Path, rc: &str, bin: &str, desc: &str) -> PathBuf {
     );
     std::fs::write(out_dir.join(format!("{bin}_version.h")), h).expect("write version header");
     let path = out_dir.join(format!("{bin}.rc"));
-    std::fs::write(&path, rc.replace(INCLUDE, &format!("#include \"{bin}_version.h\""))).expect("write rc");
+    let mut rc = rc.replace(INCLUDE, &format!("#include \"{bin}_version.h\""));
+    if bin == SECURE.0 {
+        std::fs::write(out_dir.join("messages.bin"), messages()).expect("write messages");
+        rc.push_str("\n1 11 \"messages.bin\"\n");
+    }
+    std::fs::write(&path, rc).expect("write rc");
     path
+}
+
+/// A message table (RT_MESSAGETABLE) with one message, number 1: "%1", the text itself. Without it, the event log says
+/// before each line that it can't find the description. One MESSAGE_RESOURCE_BLOCK, then one MESSAGE_RESOURCE_ENTRY.
+fn messages() -> Vec<u8> {
+    let text: Vec<u8> = "%1\r\n\0\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let (unicode, size) = (1u16, 4 + text.len() as u16);
+    let mut all: Vec<u8> = [1u32, 1, 1, 16].iter().flat_map(|n| n.to_le_bytes()).collect();
+    all.extend([size, unicode].iter().flat_map(|n| n.to_le_bytes()));
+    all.extend(text);
+    all
 }
 
 fn windres(out_dir: &Path, rc: &Path, bin: &str) {

@@ -259,6 +259,12 @@ impl Again {
         self.swapped = self.swapped.filter(|t| now.saturating_sub(*t) <= SWAPPED);
     }
 
+    /// The service stops, and nobody may come after it: what a viewer has unlocked is locked now, also while that viewer
+    /// is still there.
+    pub fn stopping(&self) -> Vec<Session> {
+        self.sessions.iter().filter(|(_, e)| e.locked == Some(false) && (e.note || e.due.is_some())).map(|(s, _)| *s).collect()
+    }
+
     /// The session was disconnected instead of locked.
     pub fn disconnected(&mut self, now: Tick) {
         self.swapped = Some(now);
@@ -677,5 +683,27 @@ mod tests {
         // Signed out: there is nothing left to lock.
         pc.a.signed_in(|s| s != 1);
         assert!(pc.a.sessions(Some(2)).is_empty());
+    }
+
+    #[test]
+    fn a_service_that_stops_locks_what_a_viewer_unlocked() {
+        // Nobody has touched the lock screen: whoever unlocked it sits at the PC.
+        let mut pc = Pc::new();
+        pc.locked.insert(1, Some(false));
+        pc.pass(1000);
+        assert!(pc.a.stopping().is_empty());
+        // Letters alone: still locked, and there is nothing to lock.
+        let mut pc = Pc::new();
+        pc.a.input(1, &LETTER, pc.now);
+        pc.a.input(1, &ENTER, pc.now);
+        assert!(pc.a.stopping().is_empty());
+        // Unlocked, with the viewer connected.
+        pc.locked.insert(1, Some(false));
+        pc.pass(1000);
+        assert_eq!((pc.a.stopping(), pc.done.len()), (vec![1], 0));
+        // Once it is locked there is nothing to keep, and nothing to do.
+        pc.locked.insert(1, Some(true));
+        pc.pass(250);
+        assert_eq!((pc.a.stopping(), pc.a.saved()), (vec![], BTreeMap::new()));
     }
 }

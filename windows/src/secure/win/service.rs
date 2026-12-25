@@ -153,6 +153,8 @@ fn prepare(folder: &Path) -> Result<List> {
 }
 
 pub fn run() -> Result<()> {
+    // Also if there is nothing to say yet: older lines are in it.
+    super::log_is_closed();
     let folder = files::folder()?;
     let list = prepare(&folder)?;
     let kept = wts::kept_notes().unwrap_or_else(|e| {
@@ -221,6 +223,19 @@ pub fn run() -> Result<()> {
             if let Some(list) = service.last_write() {
                 disk.save_last(list);
             }
+            // What a computer has unlocked doesn't stay open: after a removal nobody would lock it any more. It may have
+            // been unlocked since the last look.
+            let look = |service: &mut Service, session| {
+                if let Some(seen) = wts::lock_state(session) {
+                    service.lock_state(session, seen, tick());
+                }
+            };
+            service.to_lock(wts::at_the_screen()).into_iter().for_each(|s| look(&mut service, s));
+            let open = service.stopping();
+            for session in open.clone() {
+                let inbox = inbox.clone();
+                let _ = std::thread::Builder::new().name("lock".into()).spawn(move || lock_again(session, Do::Lock, &inbox));
+            }
             // Nothing that was typed stays in a field.
             if helper.is_some() {
                 let (last, _) = service.helper_ends();
@@ -228,7 +243,8 @@ pub fn run() -> Result<()> {
                 ending = Some(Ending::new(helpers));
             }
             let until = Instant::now() + LAST_WORDS;
-            while ending.is_some() && Instant::now() < until {
+            while (ending.is_some() || !service.stopping().is_empty()) && Instant::now() < until {
+                open.iter().for_each(|s| look(&mut service, *s));
                 for e in inbox.take() {
                     match e {
                         Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
@@ -238,6 +254,9 @@ pub fn run() -> Result<()> {
                     }
                 }
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            for session in service.stopping() {
+                log(SERVICE, &format!("Session {session} couldn't be locked before this service stopped. When it starts again, it locks it."));
             }
             keep(&mut kept, &service);
             service.last_log().iter().for_each(|l| record(SERVICE, l));

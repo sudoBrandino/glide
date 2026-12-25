@@ -695,6 +695,11 @@ impl Service {
         self.again.todo(now)
     }
 
+    /// The service stops: what has to be locked before that.
+    pub fn stopping(&self) -> Vec<Session> {
+        self.again.stopping()
+    }
+
     pub fn disconnected(&mut self, now: Tick) {
         self.again.disconnected(now);
     }
