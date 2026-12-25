@@ -91,7 +91,7 @@ pub fn locked_now() -> bool {
     #[cfg(windows)]
     return win::power::locked();
     #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
-    return linux::power::locked();
+    return linux::power::locked_here();
     #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
     false
 }

@@ -142,11 +142,16 @@ fn can_lock() -> bool {
 
 /// The program that locks this desktop, if it doesn't do that itself.
 fn locker() -> Option<&'static str> {
-    let name = match hyprland::is_here() {
-        true => "hyprlock",
-        false if saver::own().is_some() => return None,
-        false => "swaylock",
-    };
+    if locks_itself() { None } else { locker_here() }
+}
+
+fn locks_itself() -> bool {
+    !hyprland::is_here() && saver::own().is_some()
+}
+
+/// `locker` where the privacy screen is possible, so neither on GNOME nor on KDE.
+fn locker_here() -> Option<&'static str> {
+    let name = if hyprland::is_here() { "hyprlock" } else { "swaylock" };
     installed(name).then_some(name)
 }
 
@@ -189,11 +194,16 @@ fn runs_in(proc: &Path, name: &str, uid: u32, here: Option<PathBuf>) -> bool {
     })
 }
 
-pub fn locked() -> bool {
+fn locked() -> bool {
+    let itself = if hyprland::is_here() { None } else { saver::answer() };
+    itself.map_or_else(locked_here, |r| r == Ok(true))
+}
+
+/// For the privacy screen and its second process, which ask all the time and must not wait: without the session bus,
+/// so not for GNOME and KDE, which have no privacy screen.
+pub fn locked_here() -> bool {
     if hyprland::is_here() {
         hyprland::locked() == Some(true)
-    } else if let Some(r) = saver::answer() {
-        r == Ok(true)
     } else {
         // Sway doesn't say. swaylock leaves the process that started it once the screen is locked.
         locker_runs("swaylock") && !starting()
@@ -208,14 +218,25 @@ static STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 /// Asks the desktop's own setup first (hypridle and the like, which may do more than lock), then
 /// starts the locker itself. Returns once it is known which.
-pub fn lock() -> Result<(), String> {
+fn lock() -> Result<(), String> {
+    if locks_itself() { ask_for_lock(ANSWER, locked) } else { lock_here() }
+}
+
+fn lock_here() -> Result<(), String> {
+    ask_for_lock(Duration::from_secs(2), locked_here).or_else(|_| {
+        let name = locker_here().ok_or("this desktop didn't lock, and there is no program that does it (hyprlock or swaylock)")?;
+        // Or it is about to.
+        if locker_runs(name) { Ok(()) } else { start(name) }
+    })
+}
+
+fn ask_for_lock(within: Duration, locked: fn() -> bool) -> Result<(), String> {
     if locked() {
         return Ok(());
     }
     if let Some(s) = own_session() {
         let _ = run(Command::new("loginctl").args(["--no-ask-password", "lock-session", &s]));
-        // GNOME and KDE have nothing else that could do it.
-        let end = Instant::now() + if saver::own().is_some() { ANSWER } else { Duration::from_secs(2) };
+        let end = Instant::now() + within;
         while Instant::now() < end {
             std::thread::sleep(Duration::from_millis(100));
             if locked() {
@@ -223,24 +244,20 @@ pub fn lock() -> Result<(), String> {
             }
         }
     }
-    let name = locker().ok_or("this desktop didn't lock, and there is no program that does it (hyprlock or swaylock)")?;
-    if locker_runs(name) {
-        return Ok(()); // about to
-    }
-    start(name)
+    Err("this desktop didn't lock".into())
 }
 
 /// For the privacy screen, which has to be sure: the second time the locker itself, without asking the
 /// desktop's setup and waiting for it; then another locker, if this desktop takes it and there is one.
 pub fn try_lock(again: u32) -> Result<(), String> {
     if again == 0 {
-        return lock();
+        return lock_here();
     }
-    if locked() {
+    if locked_here() {
         return Ok(());
     }
     let other = again >= 2 && hyprland::is_here() && installed("swaylock");
-    let name = if other { Some("swaylock") } else { locker() }.ok_or("no program that locks this desktop")?;
+    let name = if other { Some("swaylock") } else { locker_here() }.ok_or("no program that locks this desktop")?;
     if locker_runs(name) {
         return Ok(()); // about to
     }

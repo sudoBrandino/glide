@@ -126,7 +126,7 @@ impl Curtain for Gamma {
     }
 
     fn locked(&mut self) -> bool {
-        power::locked()
+        power::locked_here()
     }
 }
 
